@@ -4609,6 +4609,20 @@ async fn list_forge_prs(cwd: &std::path::Path) -> Result<ForgeList, String> {
             prs,
         });
     }
+    if let Some(repo) = crate::gitcafe::detect(cwd)
+        .await
+        .map_err(|error| format!("{error:#}"))?
+    {
+        let prs = crate::gitcafe::reviews(&repo)
+            .await
+            .map_err(|error| format!("{error:#}"))?;
+        return Ok(ForgeList {
+            kind: "gitcafe".to_string(),
+            host: repo.host.clone(),
+            repository: repo.repository.clone(),
+            prs,
+        });
+    }
     let prs = crate::forge::pull_requests(cwd)
         .await
         .map_err(|error| format!("{error:#}"))?;
@@ -4664,6 +4678,13 @@ pub(crate) async fn forge_identity(
         .to_string();
         return Ok(ForgeIdentity {
             kind,
+            host: repo.host,
+            repository: repo.repository,
+        });
+    }
+    if let Ok(Some(repo)) = crate::gitcafe::detect(cwd).await {
+        return Ok(ForgeIdentity {
+            kind: "gitcafe".to_string(),
             host: repo.host,
             repository: repo.repository,
         });

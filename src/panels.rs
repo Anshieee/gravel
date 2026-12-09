@@ -1243,12 +1243,16 @@ enum RemoteForge {
     GitHub,
     Alternate(Repo),
     Cloud(more_forges::Repo),
+    Gitcafe(crate::gitcafe::Repo),
 }
 
 impl RemoteForge {
     async fn detect(cwd: &Path) -> PanelResult<Self> {
         if let Some(repo) = extra_forges::detect(cwd).await.map_err(ApiError::operation)? {
             return Ok(Self::Alternate(repo));
+        }
+        if let Some(repo) = crate::gitcafe::detect(cwd).await.map_err(ApiError::operation)? {
+            return Ok(Self::Gitcafe(repo));
         }
         Ok(more_forges::detect(cwd)
             .await.map_err(ApiError::operation)?
@@ -1270,6 +1274,7 @@ impl RemoteForge {
                 more_forges::ForgeKind::BitbucketCloud => "Bitbucket Cloud",
                 more_forges::ForgeKind::AzureDevOpsServices => "Azure DevOps",
             },
+            Self::Gitcafe(_) => "GitCafe",
         }
     }
 
@@ -1295,6 +1300,7 @@ impl RemoteForge {
             Self::GitHub => forge::pull_requests(cwd).await,
             Self::Alternate(repo) => extra_forges::reviews(repo).await,
             Self::Cloud(repo) => more_forges::reviews(repo).await,
+            Self::Gitcafe(repo) => crate::gitcafe::reviews(repo).await,
         }
     }
 
@@ -1303,6 +1309,7 @@ impl RemoteForge {
             Self::GitHub => forge::issues(cwd).await,
             Self::Alternate(repo) => extra_forges::issues(repo).await,
             Self::Cloud(repo) => more_forges::issues(repo).await,
+            Self::Gitcafe(repo) => crate::gitcafe::issues(repo).await,
         }
     }
 
@@ -1328,6 +1335,10 @@ impl RemoteForge {
             Self::Cloud(repo) => {
                 more_forges::create_review(cwd, repo, &form.title, &form.body, base, form.draft).await
             }
+            Self::Gitcafe(repo) => {
+                crate::gitcafe::create_review(cwd, repo, &form.title, &form.body, base, form.draft)
+                    .await
+            }
         }
         .map_err(ApiError::operation)?;
         Ok(CreatedPullRequest { url })
@@ -1340,6 +1351,7 @@ impl RemoteForge {
                 extra_forges::create_issue(repo, &form.title, &form.body).await
             }
             Self::Cloud(repo) => more_forges::create_issue(repo, &form.title, &form.body).await,
+            Self::Gitcafe(repo) => crate::gitcafe::create_issue(repo, &form.title, &form.body).await,
         }
         .map_err(ApiError::operation)?;
         Ok(CreatedPullRequest { url })
@@ -1369,6 +1381,9 @@ async fn forge_info_json(
             RemoteForge::Cloud(repo) => serde_json::json!({
                 "kind": repo.kind, "host": repo.host, "repository": repo.repository,
                 "capabilities": repo.capabilities()
+            }),
+            RemoteForge::Gitcafe(repo) => serde_json::json!({
+                "kind": "gitcafe", "host": repo.host, "repository": repo.repository
             }),
         },
     ))

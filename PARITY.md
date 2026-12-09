@@ -785,7 +785,7 @@ Azure `src/more_forges.rs`. All Rust forge ops are explicit user actions over
 | `source-control-forgejo` | `src/extra_forges.rs` Forgejo/Codeberg REST | Partial | List PRs/issues + create |
 | `source-control-bitbucket` | `src/more_forges.rs` Bitbucket Cloud REST | Partial | List PRs + create PR; issues explicitly not offered (file header) |
 | `source-control-azure-devops` | `src/more_forges.rs` Azure REST (upstream uses `az` CLI; Rust REST+PAT documented in header) | Partial | List PRs/work items + create (incl. draft) |
-| `source-control-gitcafe` | — | Pending | No GitCafe adapter |
+| `source-control-gitcafe` | `src/gitcafe.rs` (detect by exact git.cafe/staging host; list PRs/issues over `https://{host}/api`; create PR via head-repo lookup + POST pulls; host-bound tokens via `WORKBENCH_GITCAFE_TOKEN__<HOST>`/`CAFE_TOKEN`; wired into `forge_identity`/`list_forge_prs` kind `gitcafe` + panels `RemoteForge::Gitcafe`) | Partial | Exercised 2026-12-09 by `gitcafe` unit tests (remote parsing incl. percent-decoded segments, token env naming, pulls/issues mapping, real-repo detection). Gaps: no live git.cafe network exercise (hosts are fixed production/staging), issue creation refused (upstream capability is `create:false`), comments/reviews/merge actions unimplemented |
 | `source-control-tanstack-source` | — | Pending | No TanStack Source adapter (upstream: private beta, flag-gated) |
 | `source-control-cursor-origin` | — | Pending | No Cursor Origin adapter |
 | `source-control-core` / `-definitions` / `-testing` | ad-hoc `ForgeKind` enums, no definition registry | Partial | No registry/claim-order semantics (`claimChangeRequestUrlsFirst` etc.) |

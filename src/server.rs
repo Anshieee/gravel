@@ -43,6 +43,7 @@ pub(crate) struct App {
     pub(crate) auth: Auth,
     pub(crate) worktrees: PathBuf,
     pub(crate) workflows: Arc<crate::workflows::WorkflowsState>,
+    pub(crate) workflow_engine: Arc<crate::wf_engine::Engine>,
     pub(crate) acp_catalog: Arc<crate::acp_registry::Catalog>,
     runs: Arc<Mutex<HashMap<i64, CancellationToken>>>,
     pub(crate) updates: broadcast::Sender<i64>,
@@ -114,6 +115,7 @@ impl Server {
                 store,
                 worktrees,
                 workflows: Arc::new(crate::workflows::WorkflowsState::new()),
+                workflow_engine: Arc::new(crate::wf_engine::Engine::new()),
                 acp_catalog: Arc::default(),
                 runs: Arc::default(),
                 updates: broadcast::channel(128).0,
@@ -152,6 +154,13 @@ impl Server {
         self.app.terminals.shutdown().await;
         self.app.workers.close();
         self.app.workers.wait().await;
+    }
+
+    /// Start the workflow engine's sweep (definition refresh, triggers,
+    /// auto-resume) and re-drive runs a previous process left unfinished.
+    pub fn start_workflow_engine(&self) {
+        crate::wf_engine::start_sweep(&self.app);
+        crate::wf_engine::resume_unfinished(&self.app);
     }
 
     pub fn start_scheduler(&self) {
@@ -339,6 +348,15 @@ impl IntoResponse for ApiError {
 }
 
 impl App {
+    /// Spawn a tracked worker (workflow drives and sweeps ride the same
+    /// shutdown accounting as thread runs).
+    pub(crate) fn spawn_worker(
+        &self,
+        future: impl std::future::Future<Output = ()> + Send + 'static,
+    ) {
+        self.workers.spawn(future);
+    }
+
     pub(crate) fn thread(&self, id: i64) -> WebResult<Thread> {
         self.store
             .thread(id)?
@@ -1509,6 +1527,9 @@ async fn webhook_hook(
     req: Request,
 ) -> Response {
     use subtle::ConstantTimeEq;
+    if hook_id.starts_with("wf-") {
+        return workflow_hook(app, &hook_id, &token, req).await;
+    }
     fn hook_json(
         status: StatusCode,
         body: serde_json::Value,
@@ -1724,6 +1745,109 @@ async fn webhook_hook(
                 "dispatch_failed",
                 &[],
             )
+        }
+    }
+}
+
+/// Workflow hook ingress (`/api/hooks/wf-<workflow>.<name>/<token>`):
+/// token-verified delivery to a workflow's `webhook(...)` trigger. Mirrors
+/// upstream `WorkflowRuntime` hook handling: unknown hook/token is a 404,
+/// bodies over 1 MiB are refused, delivery headers dedupe retries into one
+/// run, and a hook starts at most 60 runs a minute (429 past that).
+async fn workflow_hook(
+    app: App,
+    hook_id: &str,
+    token: &str,
+    req: Request,
+) -> Response {
+    use subtle::ConstantTimeEq;
+    fn hook_reply(status: StatusCode, value: serde_json::Value) -> Response {
+        (status, Json(value)).into_response()
+    }
+    const MAX_BODY: usize = 1024 * 1024;
+    let method = req.method().clone();
+    if method == axum::http::Method::HEAD {
+        return hook_reply(
+            StatusCode::METHOD_NOT_ALLOWED,
+            json!({ "error": "method_not_allowed" }),
+        );
+    }
+    let rest = hook_id.strip_prefix("wf-").unwrap_or(hook_id);
+    let Some((workflow_part, name_part)) = rest.split_once('.') else {
+        return hook_reply(
+            StatusCode::NOT_FOUND,
+            json!({ "error": "unknown_hook" }),
+        );
+    };
+    let workflow = crate::wf_engine::decode_hook_part(workflow_part);
+    let name = crate::wf_engine::decode_hook_part(name_part);
+    let Some(expected) = crate::wf_engine::hook_token(&app, &workflow, &name) else {
+        return hook_reply(
+            StatusCode::NOT_FOUND,
+            json!({ "error": "unknown_hook" }),
+        );
+    };
+    if expected.len() != token.len() || expected.as_bytes().ct_eq(token.as_bytes()).unwrap_u8() != 1 {
+        return hook_reply(
+            StatusCode::NOT_FOUND,
+            json!({ "error": "unknown_hook" }),
+        );
+    }
+    let (parts, body) = req.into_parts();
+    if let Some(length) = parts
+        .headers
+        .get(header::CONTENT_LENGTH)
+        .and_then(|v| v.to_str().ok())
+        .and_then(|v| v.trim().parse::<usize>().ok())
+        && length > MAX_BODY
+    {
+        return hook_reply(
+            StatusCode::PAYLOAD_TOO_LARGE,
+            json!({ "error": "body_too_large" }),
+        );
+    }
+    let bytes = match axum::body::to_bytes(body, MAX_BODY + 1).await {
+        Ok(bytes) => bytes,
+        Err(_) => {
+            return hook_reply(
+                StatusCode::PAYLOAD_TOO_LARGE,
+                json!({ "error": "body_too_large_or_unreadable" }),
+            );
+        }
+    };
+    if bytes.len() > MAX_BODY {
+        return hook_reply(
+            StatusCode::PAYLOAD_TOO_LARGE,
+            json!({ "error": "body_too_large" }),
+        );
+    }
+    let mut headers: std::collections::BTreeMap<String, String> = Default::default();
+    for (key, value) in parts.headers.iter() {
+        headers.insert(
+            key.as_str().to_lowercase(),
+            value.to_str().unwrap_or_default().to_string(),
+        );
+    }
+    let delivery_id = [
+        "x-github-delivery",
+        "x-gitea-delivery",
+        "x-gitlab-event-uuid",
+        "linear-delivery",
+        "webhook-id",
+        "idempotency-key",
+    ]
+    .iter()
+    .find_map(|header| headers.get(*header).cloned());
+    let request = crate::wf_engine::HookRequest {
+        method: method.to_string(),
+        headers,
+        query: parts.uri.query().unwrap_or_default().to_string(),
+        body: String::from_utf8_lossy(&bytes).into_owned(),
+    };
+    match crate::wf_engine::deliver_hook(&app, &workflow, &name, &request, delivery_id).await {
+        Ok(run_id) => hook_reply(StatusCode::ACCEPTED, json!({ "runId": run_id })),
+        Err((status, message)) => {
+            hook_reply(StatusCode::from_u16(status).unwrap_or(StatusCode::INTERNAL_SERVER_ERROR), json!({ "error": message }))
         }
     }
 }

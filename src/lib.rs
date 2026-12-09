@@ -32,6 +32,8 @@ pub mod store;
 mod tracker_panel;
 mod voice;
 mod web;
+mod wf_engine;
+mod wf_js;
 mod workflows;
 pub mod workspace;
 mod ws;

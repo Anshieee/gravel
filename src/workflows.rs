@@ -555,7 +555,46 @@ pub(crate) fn definition_value(app: &App) -> Value {
             "problem": null,
         });
     }
-    rescan(app).to_value()
+    let view = rescan(app);
+    let mut value = view.to_value();
+    let engine_problems = app.workflow_engine.engine_problems();
+    if !engine_problems.is_empty() {
+        if let Some(problems) = value.get_mut("problems").and_then(Value::as_array_mut) {
+            for (file, message) in &engine_problems {
+                problems.push(json!({ "message": message, "file": file }));
+            }
+        }
+        let extra: Vec<String> = engine_problems
+            .iter()
+            .map(|(file, message)| format!("{file}: {message}"))
+            .collect();
+        let joined = extra.join("\n");
+        match value.get_mut("problem") {
+            Some(Value::String(current)) => {
+                *current = format!("{current}\n{joined}");
+            }
+            Some(slot) => {
+                *slot = Value::String(joined);
+            }
+            None => {
+                value["problem"] = Value::String(joined);
+            }
+        }
+    }
+    value
+}
+
+/// `(directory, [(file name, source)])` for the definition files on disk,
+/// used by the engine to (re)load workflow modules.
+pub(crate) fn loadable_files(app: &App) -> (PathBuf, Vec<(String, String)>) {
+    let (directory, _, _) = location(app);
+    let view = rescan(app);
+    let files = view
+        .files
+        .iter()
+        .map(|file| (file.name.clone(), file.source.clone()))
+        .collect();
+    (directory, files)
 }
 
 pub(crate) fn snapshot_value(app: &App) -> Value {
@@ -563,16 +602,18 @@ pub(crate) fn snapshot_value(app: &App) -> Value {
         return json!({ "workflows": [], "runs": [], "questions": [] });
     }
     let view = rescan(app);
-    json!({
-        "workflows": view.summaries(),
-        "runs": [],
-        "questions": [],
-        "definition": view.state_value(),
-    })
+    crate::wf_engine::snapshot_data(
+        app,
+        Value::Array(view.summaries()),
+        view.state_value(),
+    )
 }
 
-pub(crate) fn counts_value() -> Value {
-    json!({ "needsYou": 0, "active": 0, "total": 0 })
+pub(crate) fn counts_value(app: &App) -> Value {
+    if !enabled(app) {
+        return json!({ "needsYou": 0, "active": 0, "total": 0 });
+    }
+    crate::wf_engine::counts_json(app)
 }
 
 pub(crate) fn defined_count(app: &App) -> usize {
@@ -2385,6 +2426,19 @@ pub(crate) fn routes() -> Router<App> {
             "/workflows/definitions/delete",
             post(definition_delete_form),
         )
+        .route("/workflows/runs/start", post(run_start_form))
+        .route(
+            "/workflows/runs/{run_id}/answer",
+            post(run_answer_form),
+        )
+        .route(
+            "/workflows/runs/{run_id}/resume",
+            post(run_resume_form),
+        )
+        .route(
+            "/workflows/runs/{run_id}/cancel",
+            post(run_cancel_form),
+        )
         .route(
             "/api/v1/workflows/definitions",
             get(definitions_json).post(definitions_save_json),
@@ -2392,6 +2446,36 @@ pub(crate) fn routes() -> Router<App> {
         .route(
             "/api/v1/workflows/definitions/delete",
             post(definitions_delete_json),
+        )
+        .route(
+            "/api/v1/workflows/runs",
+            get(runs_list_json).post(run_start_json),
+        )
+        .route("/api/v1/workflows/runs/{run_id}", get(run_get_json))
+        .route(
+            "/api/v1/workflows/runs/{run_id}/answer",
+            post(run_answer_json),
+        )
+        .route(
+            "/api/v1/workflows/runs/{run_id}/resume",
+            post(run_resume_json),
+        )
+        .route(
+            "/api/v1/workflows/runs/{run_id}/cancel",
+            post(run_cancel_json),
+        )
+        .route(
+            "/api/v1/workflows/runs/{run_id}/withdraw",
+            post(run_withdraw_json),
+        )
+        .route("/api/v1/workflows/questions", get(questions_json))
+        .route("/api/v1/workflows/hooks", get(hooks_json))
+        .route("/api/v1/workflows/signal", post(signal_json))
+        .route("/api/v1/workflows/store", get(store_list_json))
+        .route("/api/v1/workflows/store/set", post(store_set_json))
+        .route(
+            "/api/v1/workflows/store/delete",
+            post(store_delete_json),
         )
 }
 
@@ -2548,6 +2632,483 @@ async fn definitions_delete_json(
     Json(delete_definition(&app, &form.name).to_value())
 }
 
+// Runs over HTTP and the web workspace ----------------------------------------
+
+fn require_operator(principal: &Principal) -> Result<(), ApiError> {
+    if principal.operates() {
+        Ok(())
+    } else {
+        Err(ApiError::forbidden(
+            "A read-only session cannot change workflow runs",
+        ))
+    }
+}
+
+fn answered_by_label(principal: &Principal) -> String {
+    match principal.device_id() {
+        Some(id) => format!("device {id}"),
+        None if principal.administers() => "administrator".to_string(),
+        None => "operator".to_string(),
+    }
+}
+
+#[derive(Debug, Deserialize)]
+struct RunStartBody {
+    workflow: String,
+    #[serde(default)]
+    version: Option<i64>,
+    #[serde(default)]
+    input: Option<Value>,
+    #[serde(default)]
+    key: Option<String>,
+}
+
+#[derive(Debug, Deserialize)]
+struct RunAnswerBody {
+    name: String,
+    choice: String,
+    #[serde(default)]
+    reason: Option<String>,
+}
+
+#[derive(Debug, Deserialize)]
+struct RunCancelBody {
+    #[serde(default)]
+    reason: Option<String>,
+}
+
+#[derive(Debug, Deserialize)]
+struct RunWithdrawBody {
+    name: String,
+    #[serde(default)]
+    reason: Option<String>,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct SignalBody {
+    #[serde(default)]
+    run_id: Option<String>,
+    #[serde(default)]
+    wait: Option<String>,
+    #[serde(default)]
+    workflow: Option<String>,
+    #[serde(default)]
+    channel: Option<String>,
+    #[serde(default)]
+    value: Option<Value>,
+    #[serde(default)]
+    id: Option<String>,
+    #[serde(default)]
+    ttl_seconds: Option<f64>,
+}
+
+#[derive(Debug, Deserialize)]
+struct StoreSetBody {
+    key: String,
+    value: Value,
+}
+
+#[derive(Debug, Deserialize)]
+struct StoreDeleteBody {
+    key: String,
+}
+
+#[derive(Debug, Default, Deserialize)]
+struct RunsQuery {
+    #[serde(default)]
+    status: Option<String>,
+    #[serde(default)]
+    tag: Option<String>,
+    #[serde(default)]
+    subject: Option<String>,
+    #[serde(default)]
+    before: Option<String>,
+    #[serde(default)]
+    limit: Option<i64>,
+    #[serde(default)]
+    kind: Option<String>,
+    #[serde(default)]
+    prefix: Option<String>,
+}
+
+fn default_key() -> String {
+    match crate::server::random_hex::<12>() {
+        Ok(hex) => format!("manual:{hex}"),
+        Err(_) => format!("manual:{}", crate::wf_js::now_ms()),
+    }
+}
+
+async fn run_start_inner(
+    app: &App,
+    workflow: &str,
+    version: Option<i64>,
+    input: Value,
+    key: Option<String>,
+) -> Result<String, ApiError> {
+    crate::wf_engine::start_run(
+        app,
+        workflow,
+        version,
+        input,
+        &key.unwrap_or_else(default_key),
+        None,
+        None,
+    )
+    .await
+    .map_err(ApiError::bad)
+}
+
+async fn runs_list_json(
+    State(app): State<App>,
+    Query(query): Query<RunsQuery>,
+) -> Result<Json<Value>, ApiError> {
+    if !enabled(&app) {
+        return Err(ApiError::bad(OFF));
+    }
+    let filter = crate::wf_engine::RunFilter {
+        status: query.status,
+        tag: query.tag,
+        subject: query.subject,
+        before: query.before,
+        limit: query.limit,
+    };
+    let runs = crate::wf_engine::list_runs_values(&app, &filter).map_err(ApiError::bad)?;
+    Ok(Json(json!({ "runs": runs })))
+}
+
+async fn questions_json(
+    State(app): State<App>,
+    Query(query): Query<RunsQuery>,
+) -> Result<Json<Value>, ApiError> {
+    if !enabled(&app) {
+        return Err(ApiError::bad(OFF));
+    }
+    Ok(Json(json!({
+        "questions": crate::wf_engine::questions_value(&app, query.kind.as_deref())
+    })))
+}
+
+async fn hooks_json(State(app): State<App>) -> Result<Json<Value>, ApiError> {
+    if !enabled(&app) {
+        return Err(ApiError::bad(OFF));
+    }
+    Ok(Json(json!({ "hooks": crate::wf_engine::hooks_value(&app) })))
+}
+
+async fn run_start_json(
+    State(app): State<App>,
+    Extension(principal): Extension<Principal>,
+    Json(body): Json<RunStartBody>,
+) -> Result<Json<Value>, ApiError> {
+    require_operator(&principal)?;
+    let run_id = run_start_inner(
+        &app,
+        &body.workflow,
+        body.version,
+        body.input.unwrap_or_else(|| json!({})),
+        body.key,
+    )
+    .await?;
+    Ok(Json(json!({ "runId": run_id })))
+}
+
+async fn run_get_json(
+    State(app): State<App>,
+    axum::extract::Path(run_id): axum::extract::Path<String>,
+) -> Result<Json<Value>, ApiError> {
+    if !enabled(&app) {
+        return Err(ApiError::bad(OFF));
+    }
+    crate::wf_engine::get_run_value(&app, &run_id)
+        .map(Json)
+        .map_err(|message| {
+            if message.contains("was not found") {
+                ApiError::missing(message)
+            } else {
+                ApiError::bad(message)
+            }
+        })
+}
+
+async fn run_answer_json(
+    State(app): State<App>,
+    Extension(principal): Extension<Principal>,
+    axum::extract::Path(run_id): axum::extract::Path<String>,
+    Json(body): Json<RunAnswerBody>,
+) -> Result<Json<Value>, ApiError> {
+    require_operator(&principal)?;
+    crate::wf_engine::answer_run(
+        &app,
+        &run_id,
+        &body.name,
+        &body.choice,
+        body.reason.as_deref(),
+        Some(&answered_by_label(&principal)),
+        None,
+    )
+    .await
+    .map_err(ApiError::bad)?;
+    Ok(Json(json!({ "runId": run_id })))
+}
+
+async fn run_resume_json(
+    State(app): State<App>,
+    Extension(principal): Extension<Principal>,
+    axum::extract::Path(run_id): axum::extract::Path<String>,
+) -> Result<Json<Value>, ApiError> {
+    require_operator(&principal)?;
+    crate::wf_engine::resume_run(&app, &run_id)
+        .await
+        .map_err(ApiError::bad)?;
+    Ok(Json(json!({ "runId": run_id })))
+}
+
+async fn run_cancel_json(
+    State(app): State<App>,
+    Extension(principal): Extension<Principal>,
+    axum::extract::Path(run_id): axum::extract::Path<String>,
+    Json(body): Json<RunCancelBody>,
+) -> Result<Json<Value>, ApiError> {
+    require_operator(&principal)?;
+    crate::wf_engine::cancel_run(&app, &run_id, body.reason.as_deref())
+        .await
+        .map_err(ApiError::bad)?;
+    Ok(Json(json!({ "runId": run_id })))
+}
+
+async fn run_withdraw_json(
+    State(app): State<App>,
+    Extension(principal): Extension<Principal>,
+    axum::extract::Path(run_id): axum::extract::Path<String>,
+    Json(body): Json<RunWithdrawBody>,
+) -> Result<Json<Value>, ApiError> {
+    require_operator(&principal)?;
+    let outcome = crate::wf_engine::withdraw_run(
+        &app,
+        &run_id,
+        &body.name,
+        &answered_by_label(&principal),
+        body.reason.as_deref(),
+    )
+    .await
+    .map_err(ApiError::bad)?;
+    Ok(Json(json!({ "runId": run_id, "outcome": outcome })))
+}
+
+async fn signal_json(
+    State(app): State<App>,
+    Extension(principal): Extension<Principal>,
+    Json(body): Json<SignalBody>,
+) -> Result<Json<Value>, ApiError> {
+    require_operator(&principal)?;
+    if !enabled(&app) {
+        return Err(ApiError::bad(OFF));
+    }
+    let value = body.value.unwrap_or(Value::Null);
+    let ttl_ms = body
+        .ttl_seconds
+        .map(|seconds| (seconds * 1000.0) as i64)
+        .unwrap_or(7 * 86_400_000);
+    let signal_id = body.id.clone().unwrap_or_else(|| {
+        format!(
+            "api:{}:{}",
+            crate::server::random_hex::<8>().unwrap_or_default(),
+            crate::wf_js::now_ms()
+        )
+    });
+    let sender = json!({
+        "answeredBy": answered_by_label(&principal),
+        "answeredAt": crate::wf_engine::now_iso(),
+    });
+    let outcome = if let (Some(run_id), Some(wait)) = (&body.run_id, &body.wait) {
+        crate::wf_engine::signal_insert(
+            &app,
+            "run",
+            Some(run_id),
+            Some(wait),
+            None,
+            None,
+            &value,
+            &signal_id,
+            ttl_ms,
+            Some(&sender),
+        )
+    } else if let Some(channel) = &body.channel {
+        crate::wf_engine::signal_insert(
+            &app,
+            "channel",
+            None,
+            None,
+            body.workflow.as_deref().or(Some("")),
+            Some(channel),
+            &value,
+            &signal_id,
+            ttl_ms,
+            Some(&sender),
+        )
+    } else {
+        return Err(ApiError::bad(
+            "Signal needs { runId, wait } or { workflow, channel }",
+        ));
+    };
+    let outcome = outcome.map_err(ApiError::bad)?;
+    Ok(Json(json!({ "outcome": outcome })))
+}
+
+async fn store_list_json(
+    State(app): State<App>,
+    Query(query): Query<RunsQuery>,
+) -> Result<Json<Value>, ApiError> {
+    if !enabled(&app) {
+        return Err(ApiError::bad(OFF));
+    }
+    let prefix = query.prefix.clone().unwrap_or_default();
+    crate::wf_engine::kv_list(&app, &prefix)
+        .map(|entries| json!({ "entries": entries }))
+        .map_err(ApiError::bad)
+        .map(Json)
+}
+
+async fn store_set_json(
+    State(app): State<App>,
+    Extension(principal): Extension<Principal>,
+    Json(body): Json<StoreSetBody>,
+) -> Result<Json<Value>, ApiError> {
+    require_operator(&principal)?;
+    if !enabled(&app) {
+        return Err(ApiError::bad(OFF));
+    }
+    crate::wf_engine::kv_set(&app, &body.key, &body.value).map_err(ApiError::bad)?;
+    Ok(Json(json!({ "key": body.key })))
+}
+
+async fn store_delete_json(
+    State(app): State<App>,
+    Extension(principal): Extension<Principal>,
+    Json(body): Json<StoreDeleteBody>,
+) -> Result<Json<Value>, ApiError> {
+    require_operator(&principal)?;
+    if !enabled(&app) {
+        return Err(ApiError::bad(OFF));
+    }
+    crate::wf_engine::kv_delete(&app, &body.key).map_err(ApiError::bad)?;
+    Ok(Json(json!({ "key": body.key })))
+}
+
+#[derive(Debug, Deserialize)]
+struct RunStartForm {
+    workflow: String,
+    #[serde(default)]
+    version: Option<String>,
+    #[serde(default)]
+    key: String,
+    #[serde(default)]
+    input: String,
+}
+
+#[derive(Debug, Deserialize)]
+struct RunAnswerForm {
+    name: String,
+    choice: String,
+    #[serde(default)]
+    reason: String,
+    #[serde(default)]
+    next: String,
+}
+
+#[derive(Debug, Deserialize)]
+struct RunCancelForm {
+    #[serde(default)]
+    reason: String,
+}
+
+async fn run_start_form(
+    State(app): State<App>,
+    Extension(principal): Extension<Principal>,
+    Form(form): Form<RunStartForm>,
+) -> Result<Response, ApiError> {
+    require_operator(&principal)?;
+    let input: Value = if form.input.trim().is_empty() {
+        json!({})
+    } else {
+        serde_json::from_str(&form.input)
+            .map_err(|error| ApiError::bad(format!("Input is not JSON: {error}")))?
+    };
+    let version = form
+        .version
+        .as_deref()
+        .and_then(|v| v.trim().parse::<i64>().ok());
+    let key = if form.key.trim().is_empty() {
+        None
+    } else {
+        Some(form.key.trim().to_string())
+    };
+    let run_id = run_start_inner(&app, &form.workflow, version, input, key).await?;
+    Ok(Redirect::to(&format!("/workflows?run={run_id}")).into_response())
+}
+
+async fn run_answer_form(
+    State(app): State<App>,
+    Extension(principal): Extension<Principal>,
+    axum::extract::Path(run_id): axum::extract::Path<String>,
+    Form(form): Form<RunAnswerForm>,
+) -> Result<Response, ApiError> {
+    require_operator(&principal)?;
+    let reason = if form.reason.is_empty() {
+        None
+    } else {
+        Some(form.reason.as_str())
+    };
+    crate::wf_engine::answer_run(
+        &app,
+        &run_id,
+        &form.name,
+        &form.choice,
+        reason,
+        Some(&answered_by_label(&principal)),
+        None,
+    )
+    .await
+    .map_err(ApiError::bad)?;
+    let target = if form.next == "queue" {
+        "/workflows?view=queue".to_string()
+    } else {
+        format!("/workflows?run={run_id}")
+    };
+    Ok(Redirect::to(&target).into_response())
+}
+
+async fn run_resume_form(
+    State(app): State<App>,
+    Extension(principal): Extension<Principal>,
+    axum::extract::Path(run_id): axum::extract::Path<String>,
+) -> Result<Response, ApiError> {
+    require_operator(&principal)?;
+    crate::wf_engine::resume_run(&app, &run_id)
+        .await
+        .map_err(ApiError::bad)?;
+    Ok(Redirect::to(&format!("/workflows?run={run_id}")).into_response())
+}
+
+async fn run_cancel_form(
+    State(app): State<App>,
+    Extension(principal): Extension<Principal>,
+    axum::extract::Path(run_id): axum::extract::Path<String>,
+    Form(form): Form<RunCancelForm>,
+) -> Result<Response, ApiError> {
+    require_operator(&principal)?;
+    let reason = if form.reason.is_empty() {
+        None
+    } else {
+        Some(form.reason.as_str())
+    };
+    crate::wf_engine::cancel_run(&app, &run_id, reason)
+        .await
+        .map_err(ApiError::bad)?;
+    Ok(Redirect::to(&format!("/workflows?run={run_id}")).into_response())
+}
+
 #[derive(Default)]
 struct PageState {
     editor_source: Option<String>,
@@ -2652,7 +3213,7 @@ fn render_workflows(
         return workflow_document(&body);
     }
 
-    // Runs workspace: this server records definitions but executes no runs.
+    // Runs workspace: real runs from the engine store.
     if view.problem.is_some() {
         body.push_str(&problem_list(
             "A workflow file has a problem. Its last valid definition is still listed.",
@@ -2671,18 +3232,41 @@ fn render_workflows(
     }
     body.push_str(r#">All runs</a> <a href="/workflows?definitions=true">Definitions</a></p>"#);
 
-    if query.run.is_some() {
-        body.push_str(&empty_state(
-            "This run is not here",
-            "This environment has no run with that link. \
-             <a href=\"/workflows\">Back to the runs</a>",
-        ));
+    if let Some(run_id) = &query.run {
+        body.push_str(&render_run_detail(app, principal, &run_id.clone()));
         body.push_str("</div>");
         return workflow_document(&body);
     }
 
+    let counts = crate::wf_engine::counts_json(app);
+    let needs_you = counts["needsYou"].as_i64().unwrap_or(0);
+    let total_runs = counts["total"].as_i64().unwrap_or(0);
+    let questions = crate::wf_engine::questions_value(app, None);
+    let question_items: Vec<Value> = questions.as_array().cloned().unwrap_or_default();
+
+    if queue {
+        body.push_str(r#"<section class="panel workspace-output"><h2>Needs you</h2>"#);
+        if question_items.is_empty() {
+            body.push_str("<p>Nothing waits on you.</p>");
+        } else {
+            body.push_str("<ul class=\"workflow-question-list\">");
+            for question in &question_items {
+                body.push_str("<li>");
+                body.push_str(&render_question(app, principal, question, true));
+                body.push_str("</li>");
+            }
+            body.push_str("</ul>");
+        }
+        let _ = write!(
+            body,
+            "<p class=\"form-hint\">{needs_you} waiting on you</p>"
+        );
+        body.push_str("</section></div>");
+        return workflow_document(&body);
+    }
+
     let summaries = view.summaries();
-    if summaries.is_empty() {
+    if summaries.is_empty() && total_runs == 0 {
         body.push_str(&empty_state(
             "No workflow runs yet",
             "A workflow ties agents, code, schedules and questions to you into one \
@@ -2695,6 +3279,63 @@ fn render_workflows(
         body.push_str("</div>");
         return workflow_document(&body);
     }
+
+    if !question_items.is_empty() {
+        body.push_str(r#"<section class="panel workspace-output"><h2>Needs you</h2><ul class="workflow-question-list">"#);
+        for question in &question_items {
+            body.push_str("<li>");
+            body.push_str(&render_question(app, principal, question, false));
+            body.push_str("</li>");
+        }
+        body.push_str("</ul></section>");
+    }
+
+    let run_filter = crate::wf_engine::RunFilter {
+        limit: Some(50),
+        ..crate::wf_engine::RunFilter::default()
+    };
+    let runs = crate::wf_engine::list_runs_values(app, &run_filter).unwrap_or(json!([]));
+    let run_items: Vec<Value> = runs.as_array().cloned().unwrap_or_default();
+    body.push_str(r#"<section class="panel workspace-output"><h2>Runs</h2>"#);
+    if run_items.is_empty() {
+        body.push_str("<p class=\"form-hint\">No runs yet.</p>");
+    } else {
+        body.push_str("<ul class=\"workflow-run-list\">");
+        for run in &run_items {
+            let run_id = run["runId"].as_str().unwrap_or_default();
+            let title = run["title"].as_str().unwrap_or_default();
+            let workflow = run["workflow"].as_str().unwrap_or_default();
+            let status = run["status"].as_str().unwrap_or_default();
+            let detail = run["detail"].as_str().unwrap_or_default();
+            let _ = write!(
+                body,
+                "<li><a href=\"/workflows?run={}\"><strong>{}</strong></a> <code>{}@{}</code> <span class=\"badge\">{}</span>",
+                esc(run_id),
+                esc(if title.is_empty() { workflow } else { title }),
+                esc(workflow),
+                run["version"].as_i64().unwrap_or_default(),
+                esc(status),
+            );
+            if !detail.is_empty() {
+                let _ = write!(body, " — {}", esc(detail));
+            }
+            if let Some(progress) = run.get("progress") {
+                let _ = write!(
+                    body,
+                    " <span class=\"form-hint\">{} done · {} failed</span>",
+                    progress["done"].as_i64().unwrap_or_default(),
+                    progress["failed"].as_i64().unwrap_or_default(),
+                );
+            }
+            body.push_str("</li>");
+        }
+        body.push_str("</ul>");
+    }
+    let _ = write!(
+        body,
+        "<p class=\"form-hint\">{total_runs} runs · {needs_you} waiting on you</p>"
+    );
+    body.push_str("</section>");
 
     body.push_str(r#"<section class="panel workspace-output"><h2>Workflows</h2><ul class="workflow-summary-list">"#);
     for summary in &summaries {
@@ -2730,21 +3371,280 @@ fn render_workflows(
                     .join("; "),
             );
         }
-        body.push_str("<br><span class=\"form-hint\">Has not run yet.</span></li>");
+        let has_runs = run_items
+            .iter()
+            .any(|run| run["workflow"].as_str() == Some(name));
+        if !has_runs {
+            body.push_str("<br><span class=\"form-hint\">Has not run yet.</span>");
+        }
+        if principal.operates() {
+            let _ = write!(
+                body,
+                "<form method=\"post\" action=\"/workflows/runs/start\" class=\"workflow-start-form\">\
+                 <input type=\"hidden\" name=\"workflow\" value=\"{}\">\
+                 <input type=\"hidden\" name=\"version\" value=\"{}\">\
+                 <label>Key (optional) <input type=\"text\" name=\"key\" placeholder=\"manual run\"></label>\
+                 <label>Input (JSON) <textarea name=\"input\" rows=\"2\" spellcheck=\"false\">{{}}</textarea></label>\
+                 <button type=\"submit\">Run</button></form>",
+                esc(name),
+                version,
+            );
+        }
+        body.push_str("</li>");
     }
     body.push_str("</ul>");
-    if queue {
-        body.push_str("<p>Nothing waits on you.</p><p class=\"form-hint\">0 waiting</p>");
-    } else {
-        body.push_str(
-            "<p class=\"form-hint\">0 runs · 0 waiting on you</p>\
-             <p class=\"form-hint\">Definitions are stored and checked here; \
-             this server does not execute workflow runs yet, so nothing starts \
-             from them.</p>",
-        );
+    let hooks = crate::wf_engine::hooks_value(app);
+    if let Some(hooks) = hooks.as_array().filter(|hooks| !hooks.is_empty()) {
+        body.push_str("<h3>Webhook hooks</h3><ul class=\"workflow-hook-list\">");
+        for hook in hooks {
+            let _ = write!(
+                body,
+                "<li><code>{} · {}</code> <code>{}</code></li>",
+                esc(hook["workflow"].as_str().unwrap_or_default()),
+                esc(hook["name"].as_str().unwrap_or_default()),
+                esc(hook["path"].as_str().unwrap_or_default()),
+            );
+        }
+        body.push_str("</ul>");
     }
     body.push_str("</section></div>");
     workflow_document(&body)
+}
+
+fn render_question(_app: &App, principal: &Principal, question: &Value, from_queue: bool) -> String {
+    let run_id = question["runId"].as_str().unwrap_or_default();
+    let name = question["name"].as_str().unwrap_or_default();
+    let request = &question["request"];
+    let title = request["title"].as_str().unwrap_or_default();
+    let mut out = format!(
+        "<p><a href=\"/workflows?run={}\"><strong>{}</strong></a></p>",
+        esc(run_id),
+        esc(if title.is_empty() { name } else { title })
+    );
+    if let Some(data) = request.get("data") {
+        if !data.is_null() {
+            let _ = write!(out, "<pre class=\"workflow-question-data\">{}</pre>", esc(&truncate(&data.to_string(), 1200)));
+        }
+    }
+    if let Some(links) = request["links"].as_array() {
+        for link in links {
+            let _ = write!(
+                out,
+                "<p><a href=\"{}\" target=\"_blank\" rel=\"noreferrer\">{}</a></p>",
+                esc(link["url"].as_str().unwrap_or_default()),
+                esc(link["label"].as_str().unwrap_or_default()),
+            );
+        }
+    }
+    if principal.operates() {
+        out.push_str(&format!(
+            "<form method=\"post\" action=\"/workflows/runs/{}/answer\" class=\"workflow-answer-form\">\
+             <input type=\"hidden\" name=\"name\" value=\"{}\">",
+            esc(run_id),
+            esc(name),
+        ));
+        if from_queue {
+            out.push_str("<input type=\"hidden\" name=\"next\" value=\"queue\">");
+        }
+        if let Some(choices) = request["choices"].as_array() {
+            out.push_str("<label>Answer <select name=\"choice\" required>");
+            for choice in choices {
+                let value = choice.as_str().unwrap_or_default();
+                let _ = write!(out, "<option value=\"{}\">{}</option>", esc(value), esc(value));
+            }
+            out.push_str("</select></label>");
+        }
+        out.push_str(
+            "<label>Reason (if required) <input type=\"text\" name=\"reason\"></label>\
+             <button type=\"submit\">Answer</button></form>",
+        );
+    } else {
+        out.push_str("<p class=\"form-hint\">Read-only — an operator session can answer.</p>");
+    }
+    out
+}
+
+fn truncate(text: &str, max: usize) -> String {
+    if text.len() <= max {
+        text.to_string()
+    } else {
+        let mut end = max;
+        while end > 0 && !text.is_char_boundary(end) {
+            end -= 1;
+        }
+        format!("{}…", &text[..end])
+    }
+}
+
+fn render_run_detail(app: &App, principal: &Principal, run_id: &str) -> String {
+    let detail = match crate::wf_engine::get_run_value(app, run_id) {
+        Ok(detail) => detail,
+        Err(_) => {
+            return empty_state(
+                "This run is not here",
+                "This environment has no run with that link. \
+                 <a href=\"/workflows\">Back to the runs</a>",
+            );
+        }
+    };
+    let run = &detail["run"];
+    let mut out = String::new();
+    let can_operate = principal.operates();
+    let title = run["title"].as_str().unwrap_or_default();
+    let workflow = run["workflow"].as_str().unwrap_or_default();
+    let status = run["status"].as_str().unwrap_or_default();
+    let _ = write!(
+        out,
+        "<section class=\"panel workspace-output\"><h2>{}</h2>\
+         <p><code>{}@{}</code> <span class=\"badge\">{}</span></p>",
+        esc(if title.is_empty() { workflow } else { title }),
+        esc(workflow),
+        run["version"].as_i64().unwrap_or_default(),
+        esc(status),
+    );
+    if let Some(detail_text) = run["detail"].as_str() {
+        if !detail_text.is_empty() {
+            let _ = write!(out, "<p>{}</p>", esc(detail_text));
+        }
+    }
+    let _ = write!(
+        out,
+        "<p class=\"form-hint\">Started {} · updated {} · {} pauses</p>",
+        esc(run["startedAt"].as_str().unwrap_or_default()),
+        esc(run["updatedAt"].as_str().unwrap_or_default()),
+        run["pauses"].as_i64().unwrap_or_default(),
+    );
+    if run["retired"].as_bool().unwrap_or(false) {
+        out.push_str("<p class=\"form-hint\">This run's workflow version is no longer registered, so it cannot continue until that version is back.</p>");
+    }
+    if let Some(resumes) = run["resumesAt"].as_str() {
+        let _ = write!(out, "<p class=\"form-hint\">Resumes by itself at {}</p>", esc(resumes));
+    }
+    if let Some(tags) = run["tags"].as_array() {
+        if !tags.is_empty() {
+            let _ = write!(
+                out,
+                "<p class=\"form-hint\">Tags: {}</p>",
+                esc(&tags.iter().filter_map(Value::as_str).collect::<Vec<_>>().join(", "))
+            );
+        }
+    }
+    if let Some(subject) = run.get("subject") {
+        let _ = write!(
+            out,
+            "<p class=\"form-hint\">About: {}</p>",
+            esc(&truncate(&subject.to_string(), 300))
+        );
+    }
+    match run.get("result") {
+        Some(result) if !result.is_null() => {
+            let text = serde_json::to_string_pretty(result).unwrap_or_default();
+            let _ = write!(out, "<h3>Result</h3><pre>{}</pre>", esc(&truncate(&text, 4000)));
+        }
+        _ => {}
+    }
+    if let Some(steps) = detail["steps"].as_array() {
+        out.push_str("<h3>Steps</h3>");
+        if steps.is_empty() {
+            out.push_str("<p class=\"form-hint\">No steps yet.</p>");
+        } else {
+            out.push_str("<ol class=\"workflow-step-list\">");
+            for step in steps {
+                let _ = write!(
+                    out,
+                    "<li><strong>{}</strong> <code>{}</code> <span class=\"badge\">{}</span>",
+                    esc(step["name"].as_str().unwrap_or_default()),
+                    esc(step["kind"].as_str().unwrap_or_default()),
+                    esc(step["status"].as_str().unwrap_or_default()),
+                );
+                if let Some(thread_id) = step["threadId"].as_str() {
+                    if !thread_id.is_empty() {
+                        let _ = write!(
+                            out,
+                            " <a href=\"/?thread={}\">open agent thread</a>",
+                            esc(thread_id)
+                        );
+                    }
+                }
+                if let Some(detail_text) = step["detail"].as_str() {
+                    if !detail_text.is_empty() {
+                        let _ = write!(out, " — {}", esc(detail_text));
+                    }
+                }
+                match step.get("result") {
+                    Some(result) if !result.is_null() => {
+                        let text = result.to_string();
+                        let _ = write!(out, "<pre>{}</pre>", esc(&truncate(&text, 1200)));
+                    }
+                    _ => {}
+                }
+                if let Some(said) = step["said"].as_str() {
+                    if !said.is_empty() {
+                        let _ = write!(out, "<p class=\"form-hint\">{}</p>", esc(&truncate(said, 600)));
+                    }
+                }
+                out.push_str("</li>");
+            }
+            out.push_str("</ol>");
+        }
+    }
+    if let Some(references) = detail["references"].as_array() {
+        if !references.is_empty() {
+            out.push_str("<h3>Touched</h3><ul>");
+            for reference in references {
+                let label = reference["title"].as_str().filter(|t| !t.is_empty()).unwrap_or_else(|| reference["key"].as_str().unwrap_or_default());
+                match reference["url"].as_str() {
+                    Some(url) if !url.is_empty() => {
+                        let _ = write!(out, "<li><a href=\"{}\" target=\"_blank\" rel=\"noreferrer\">{}</a> <code>{}</code></li>", esc(url), esc(label), esc(reference["kind"].as_str().unwrap_or_default()));
+                    }
+                    _ => {
+                        let _ = write!(out, "<li>{} <code>{}</code></li>", esc(label), esc(reference["kind"].as_str().unwrap_or_default()));
+                    }
+                }
+            }
+            out.push_str("</ul>");
+        }
+    }
+    if let Some(children) = detail["children"].as_array() {
+        if !children.is_empty() {
+            out.push_str("<h3>Child runs</h3><ul>");
+            for child in children {
+                let _ = write!(
+                    out,
+                    "<li><a href=\"/workflows?run={}\">{} · {}</a></li>",
+                    esc(child["runId"].as_str().unwrap_or_default()),
+                    esc(child["workflow"].as_str().unwrap_or_default()),
+                    esc(child["status"].as_str().unwrap_or_default()),
+                );
+            }
+            out.push_str("</ul>");
+        }
+    }
+    if let Some(questions) = detail["questions"].as_array() {
+        if !questions.is_empty() {
+            out.push_str("<h3>Waiting on you</h3>");
+            for question in questions {
+                out.push_str(&render_question(app, principal, question, false));
+            }
+        }
+    }
+    let ended = run["endedAt"].is_string();
+    if can_operate && !ended {
+        if status == "paused" {
+            out.push_str(
+                "<form method=\"post\" action=\"/workflows/runs/") ;
+            let _ = write!(out, "{}/resume\"><button type=\"submit\">Resume</button></form>", esc(run_id));
+        }
+        let _ = write!(
+            out,
+            "<form method=\"post\" action=\"/workflows/runs/{}/cancel\" class=\"workflow-cancel-form\">\
+             <label>Cancel reason <input type=\"text\" name=\"reason\" placeholder=\"why\"></label>\
+             <button type=\"submit\">Cancel run</button></form>",
+            esc(run_id),
+        );
+    }
+    out.push_str("</section>");
+    out
 }
 
 fn view_problems(view: &View) -> Vec<Problem> {

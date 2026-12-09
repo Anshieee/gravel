@@ -385,6 +385,125 @@ impl Store {
                 access TEXT NOT NULL CHECK (access IN ('read-only', 'operator', 'admin')),
                 created_at INTEGER NOT NULL,
                 last_seen_at INTEGER NOT NULL
+            );
+            CREATE TABLE IF NOT EXISTS workflow_runs (
+                run_id TEXT PRIMARY KEY,
+                workflow TEXT NOT NULL,
+                version INTEGER NOT NULL,
+                idempotency_key TEXT NOT NULL,
+                title TEXT NOT NULL,
+                status TEXT NOT NULL,
+                detail TEXT,
+                result_json TEXT,
+                pauses INTEGER NOT NULL DEFAULT 0,
+                held INTEGER NOT NULL DEFAULT 0,
+                parent_run_id TEXT,
+                parent_step TEXT,
+                input_json TEXT NOT NULL DEFAULT 'null',
+                tags_json TEXT NOT NULL DEFAULT '[]',
+                subject_json TEXT,
+                started_at TEXT NOT NULL,
+                updated_at TEXT NOT NULL,
+                ended_at TEXT,
+                UNIQUE(workflow, idempotency_key)
+            );
+            CREATE INDEX IF NOT EXISTS workflow_runs_started ON workflow_runs(started_at DESC);
+            CREATE TABLE IF NOT EXISTS workflow_steps (
+                run_id TEXT NOT NULL,
+                name TEXT NOT NULL,
+                kind TEXT NOT NULL,
+                status TEXT NOT NULL,
+                attempts INTEGER NOT NULL DEFAULT 0,
+                detail TEXT,
+                thread_id TEXT,
+                result_json TEXT,
+                said TEXT,
+                started_at TEXT NOT NULL,
+                ended_at TEXT,
+                PRIMARY KEY(run_id, name)
+            );
+            CREATE TABLE IF NOT EXISTS workflow_journal (
+                run_id TEXT NOT NULL,
+                action TEXT NOT NULL,
+                value_json TEXT NOT NULL,
+                PRIMARY KEY(run_id, action)
+            );
+            CREATE TABLE IF NOT EXISTS workflow_waits (
+                run_id TEXT NOT NULL,
+                name TEXT NOT NULL,
+                kind TEXT NOT NULL,
+                workflow TEXT NOT NULL,
+                channel TEXT,
+                token TEXT NOT NULL,
+                request_json TEXT,
+                schema_json TEXT,
+                deadline TEXT,
+                status TEXT NOT NULL DEFAULT 'open',
+                answer_json TEXT,
+                answered_by TEXT,
+                created_at TEXT NOT NULL,
+                PRIMARY KEY(run_id, name)
+            );
+            CREATE TABLE IF NOT EXISTS workflow_mail (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                signal_id TEXT NOT NULL UNIQUE,
+                addr_kind TEXT NOT NULL,
+                run_id TEXT,
+                wait_name TEXT,
+                workflow TEXT,
+                channel TEXT,
+                value_json TEXT NOT NULL,
+                sender_json TEXT,
+                delivered INTEGER NOT NULL DEFAULT 0,
+                expires_at TEXT,
+                created_at TEXT NOT NULL
+            );
+            CREATE TABLE IF NOT EXISTS workflow_kv (
+                key TEXT PRIMARY KEY,
+                value_json TEXT NOT NULL,
+                updated_at TEXT NOT NULL
+            );
+            CREATE TABLE IF NOT EXISTS workflow_agent_starts (
+                key TEXT PRIMARY KEY,
+                run_id TEXT NOT NULL,
+                thread_id INTEGER NOT NULL,
+                since_message_id INTEGER NOT NULL DEFAULT 0,
+                created_ms INTEGER NOT NULL
+            );
+            CREATE TABLE IF NOT EXISTS workflow_references (
+                run_id TEXT NOT NULL,
+                kind TEXT NOT NULL,
+                ref_key TEXT NOT NULL,
+                address_json TEXT NOT NULL,
+                state TEXT,
+                title TEXT,
+                url TEXT,
+                steps_json TEXT NOT NULL DEFAULT '[]',
+                origin TEXT NOT NULL,
+                PRIMARY KEY(run_id, kind, ref_key)
+            );
+            CREATE TABLE IF NOT EXISTS workflow_pool_places (
+                run_id TEXT NOT NULL,
+                step_name TEXT NOT NULL,
+                pool TEXT NOT NULL,
+                place_limit INTEGER NOT NULL,
+                granted INTEGER NOT NULL DEFAULT 0,
+                priority INTEGER NOT NULL DEFAULT 0,
+                requested_at TEXT NOT NULL,
+                PRIMARY KEY(run_id, step_name)
+            );
+            CREATE TABLE IF NOT EXISTS workflow_hooks (
+                workflow TEXT NOT NULL,
+                name TEXT NOT NULL,
+                token TEXT NOT NULL,
+                PRIMARY KEY(workflow, name)
+            );
+            CREATE TABLE IF NOT EXISTS workflow_trigger_state (
+                trigger_id TEXT PRIMARY KEY,
+                workflow TEXT NOT NULL,
+                next_at TEXT,
+                state_json TEXT NOT NULL DEFAULT '{}',
+                updated_at TEXT NOT NULL
             );",
         )?;
         tx.commit()?;

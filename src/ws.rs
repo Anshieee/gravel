@@ -130,6 +130,7 @@ const READ_METHODS: &[&str] = &[
     "provider.auth.subscribe",
     "provider.chatgpt.reconnect-profile",
     "peerLinks.names",
+    "device.list",
     "issues.list",
     "issues.detail",
     "issues.comments",
@@ -193,6 +194,7 @@ const STREAM_METHODS: &[&str] = &[
     "subscribeProjectClones",
     "peerLinks.subscribeThread",
     "cloud.installRelayClient",
+    "server.updateServerWithProgress",
 ];
 
 pub(crate) async fn upgrade(
@@ -539,6 +541,28 @@ async fn dispatch(
         | "mcpGateway.signIn.start"
         | "mcpGateway.signIn.complete"
         | "mcpGateway.signOut"
+        | "device.list"
+        | "device.configure"
+        | "device.open"
+        | "device.close"
+        | "device.shutdown"
+        | "device.detail"
+        | "device.action"
+        | "device.testHost"
+        | "device.easAccount"
+        | "device.simlockIdentity"
+        | "server.updateProvider"
+        | "server.updateServer"
+        | "server.updateServerWithProgress"
+        | "server.commitDesktopUpdate"
+        | "server.acceptAcpRegistryUrlAuth"
+        | "server.listAcpRegistrySessions"
+        | "server.importAcpRegistrySession"
+        | "server.deleteAcpRegistrySession"
+        | "server.listAcpRegistryProviders"
+        | "server.setAcpRegistryProvider"
+        | "server.disableAcpRegistryProvider"
+        | "server.logoutAcpRegistry"
         | "provider.chatgpt.reconnect-profile"
         | "provider.chatgpt.import-profile"
         | "server.prepareAcpRegistryAgent"
@@ -769,6 +793,39 @@ async fn handle_unary(
         "projectClone.start" => project_clone_start(app, payload).await,
         "projectClone.cancel" => project_clone_cancel(app, payload),
         "projectClone.retry" => project_clone_retry(app, payload),
+        "device.list" => Ok(device_service_state_value(app)),
+        "device.configure" => device_configure(app, payload),
+        "device.open" | "device.close" | "device.shutdown" | "device.detail" | "device.action" => {
+            device_host_unavailable(payload)
+        }
+        "device.testHost" | "device.easAccount" | "device.simlockIdentity" => {
+            Err("Device hosts are not available on this server".to_string())
+        }
+        "server.updateProvider" => server_update_provider(payload),
+        "server.updateServer" | "server.commitDesktopUpdate" => Err(
+            "Server self-update is not available on this host (the binary is not installed via npm)"
+                .to_string(),
+        ),
+        "server.acceptAcpRegistryUrlAuth" => Ok(json!({ "accepted": false })),
+        "server.listAcpRegistrySessions" => Err(
+            "ACP registry sessions require a configured provider instance".to_string(),
+        ),
+        "server.importAcpRegistrySession" => Err(
+            "ACP registry session import requires a configured provider instance".to_string(),
+        ),
+        "server.deleteAcpRegistrySession" => Err(
+            "ACP registry session deletion requires a configured provider instance".to_string(),
+        ),
+        "server.listAcpRegistryProviders" => Ok(json!({ "providers": [] })),
+        "server.setAcpRegistryProvider" => Err(
+            "Configuring ACP registry providers requires a provider instance".to_string(),
+        ),
+        "server.disableAcpRegistryProvider" => Err(
+            "Configuring ACP registry providers requires a provider instance".to_string(),
+        ),
+        "server.logoutAcpRegistry" => Err(
+            "ACP registry logout requires a configured provider instance".to_string(),
+        ),
         "server.prepareAcpRegistryAgent" => prepare_acp_registry_agent(app, payload).await,
         "server.uninstallAcpRegistryManagedBinary" => {
             uninstall_acp_registry_agent(app, payload)
@@ -997,6 +1054,12 @@ async fn stream_loop(
     }
     if tag == "cloud.installRelayClient" {
         return cloud_install_relay_client_stream(app, id, tx).await;
+    }
+    if tag == "server.updateServerWithProgress" {
+        return Err(
+            "Server self-update is not available on this host (the binary is not installed via npm)"
+                .to_string(),
+        );
     }
     let thread_id = if tag == "orchestration.subscribeThread" {
         Some(
@@ -4193,7 +4256,7 @@ pub(crate) fn merged_server_settings(app: &App) -> Result<Value, String> {
     let mut merged = default_server_settings();
     for (key, value) in stored_server_settings(app)? {
         // Internal rule stores, not ServerSettings fields.
-        if key == "__keybindings" || key == "__connect_preferences" {
+        if key == "__keybindings" || key == "__connect_preferences" || key == "__device_service" {
             continue;
         }
         merged.insert(key, value);
@@ -7497,18 +7560,9 @@ async fn device_state_stream(
     tx: &mpsc::Sender<String>,
 ) -> Result<(), String> {
     // No device hosts (emulators/physical-device previews) exist on this
-    // server: the honest state is an empty, disabled device service.
-    let state = json!({
-        "hosts": [],
-        "hostStatus": "disabled",
-        "hostStatuses": {},
-        "devices": [],
-        "sessions": [],
-        "onboardingCompleted": false,
-        "agentAccessEnabled": false,
-        "hubBasePath": "",
-        "revision": 0,
-    });
+    // server: the honest state is an empty device service (disabled
+    // unless configured on through `device.configure`).
+    let state = device_service_state_value(app);
     tx.send(chunk_frame(id, vec![state]))
         .await
         .map_err(|_| "connection closed".to_string())?;
@@ -9019,7 +9073,7 @@ fn provider_auth_state_value(app: &App, payload: &Value) -> Result<Value, String
         .ok_or_else(|| "instanceId required".to_string())?;
     let provider = resolve_catalog_provider(instance_id)?;
     let _ = app;
-    let signed_in = provider_credentials_present(provider.id.as_str());
+    let signed_in = provider_credentials_present(provider.id);
     Ok(json!({
         "instanceId": provider.id,
         "phase": "idle",
@@ -10038,6 +10092,95 @@ fn agent_sessions_import(app: &App, payload: &Value) -> Result<Value, String> {
         imported += 1;
     }
     Ok(json!({ "importedCount": imported, "skippedCount": skipped }))
+}
+
+fn device_service_prefs(app: &App) -> Value {
+    app.store
+        .server_settings_json()
+        .ok()
+        .flatten()
+        .and_then(|text| serde_json::from_str::<Value>(&text).ok())
+        .and_then(|value| {
+            value
+                .get("__device_service")
+                .cloned()
+                .filter(Value::is_object)
+        })
+        .unwrap_or_else(|| json!({}))
+}
+
+fn device_service_state_value(app: &App) -> Value {
+    let prefs = device_service_prefs(app);
+    let enabled = prefs.get("enabled").and_then(Value::as_bool).unwrap_or(false);
+    json!({
+        "hosts": [],
+        "hostStatus": if enabled { "idle" } else { "disabled" },
+        "hostStatuses": {},
+        "devices": [],
+        "sessions": [],
+        "onboardingCompleted": prefs
+            .get("onboardingCompleted")
+            .and_then(Value::as_bool)
+            .unwrap_or(false),
+        "agentAccessEnabled": prefs
+            .get("agentAccessEnabled")
+            .and_then(Value::as_bool)
+            .unwrap_or(false),
+        "hubBasePath": "",
+        "revision": 0,
+    })
+}
+
+fn device_configure(app: &App, payload: &Value) -> Result<Value, String> {
+    let mut prefs = device_service_prefs(app);
+    let object = prefs
+        .as_object_mut()
+        .expect("prefs object from helper");
+    for field in ["enabled", "agentAccessEnabled", "onboardingCompleted"] {
+        if let Some(value) = payload.get(field) {
+            object.insert(field.to_string(), value.clone());
+        }
+    }
+    let mut stored = app
+        .store
+        .server_settings_json()
+        .map_err(|error| error.to_string())?
+        .and_then(|text| serde_json::from_str::<Value>(&text).ok())
+        .and_then(|value| value.as_object().cloned())
+        .unwrap_or_default();
+    stored.insert("__device_service".to_string(), prefs);
+    let text = Value::Object(stored).to_string();
+    app.store
+        .set_server_settings_json(&text)
+        .map_err(|error| error.to_string())?;
+    Ok(device_service_state_value(app))
+}
+
+fn device_host_unavailable(payload: &Value) -> Result<Value, String> {
+    let _device_id = required_payload_id(payload, "deviceId")?;
+    Err("Device hosts are not available on this server".to_string())
+}
+
+fn server_update_provider(payload: &Value) -> Result<Value, String> {
+    let provider_kind = payload
+        .get("provider")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|text| !text.is_empty())
+        .ok_or_else(|| "provider required".to_string())?;
+    let provider = crate::provider::providers()
+        .into_iter()
+        .find(|candidate| candidate.id == provider_kind)
+        .ok_or_else(|| {
+            format!("Provider update failed for {provider_kind}: unknown provider")
+        })?;
+    if provider.available {
+        return Ok(refresh_providers_value());
+    }
+    Err(format!(
+        "Provider update failed for {}: {} is not installed on this host; install `{}` manually",
+        provider.id, provider.label, provider.command
+    ))
 }
 
 fn preview_list_value() -> Value {

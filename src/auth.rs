@@ -1565,7 +1565,7 @@ async fn revoke_connect_device(
 }
 
 fn connect_prefs(auth: &Auth) -> Value {
-    let prefs = auth
+    auth
         .store
         .server_settings_json()
         .ok()
@@ -1577,8 +1577,7 @@ fn connect_prefs(auth: &Auth) -> Value {
                 .cloned()
                 .filter(Value::is_object)
         })
-        .unwrap_or_else(|| json!({}));
-    prefs
+        .unwrap_or_else(|| json!({}))
 }
 
 fn save_connect_prefs(auth: &Auth, prefs: &Value) -> Result<(), String> {

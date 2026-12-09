@@ -28,6 +28,7 @@ use reqwest::{Client, Url};
 
 use crate::{
     AddedProject, ApiError, BranchDestination, BrowseEntry, CommentsPageView, CreatedNewProject,
+    HostResourcesView, ProcessDiagnosticsView,
     CreatedTask, FileEntryView, ForgeInfoView, IssueCommentView, IssueDetailView, IssuePageView,
     IssueSummaryView, ListsData, MobileConfig, NewThreadRequest, PairResponse, Project,
     ProjectBranches, ProviderInfo, PullRequestView, RepositoryLookup, ServerConfigSummary,
@@ -37,7 +38,8 @@ use crate::{
     build_new_thread_request, cancel_thread, clean_issue_scope, clean_new_project_name,
     clone_and_register_project, clone_destination_path, create_new_project, create_task,
     decide_approval, discover_source_control, fetch_archived_threads, fetch_folder_browse,
-    fetch_issue_detail, fetch_issue_trackers, fetch_lists, fetch_new_projects_root,
+    fetch_host_resources, fetch_issue_detail, fetch_issue_trackers, fetch_lists,
+    fetch_new_projects_root, fetch_process_diagnostics,
     fetch_older_issue_comments, fetch_project_branches, fetch_scope_issues,
     fetch_server_config_summary, fetch_snapshot, fetch_thread_files, fetch_thread_forge,
     fetch_thread_git, fetch_thread_pull_requests, fetch_threads, fetch_tracker_probe,
@@ -94,6 +96,7 @@ enum Screen {
     ThreadFiles(i64),
     ThreadTerminal(i64),
     ThreadPullRequests(i64),
+    Diagnostics,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -299,6 +302,11 @@ enum Command {
         token: Option<String>,
         generation: u64,
     },
+    Diagnostics {
+        origin: Url,
+        token: Option<String>,
+        generation: u64,
+    },
 }
 
 enum Msg {
@@ -450,6 +458,10 @@ enum Msg {
     ServerConfig {
         generation: u64,
         result: Result<ServerConfigSummary, ApiError>,
+    },
+    Diagnostics {
+        generation: u64,
+        result: Result<(ProcessDiagnosticsView, Option<HostResourcesView>), ApiError>,
     },
 }
 
@@ -903,6 +915,20 @@ fn spawn_command(
                 let result = fetch_server_config_summary(&origin, token.as_deref()).await;
                 Msg::ServerConfig { generation, result }
             }
+            Command::Diagnostics {
+                origin,
+                token,
+                generation,
+            } => {
+                let result = match fetch_process_diagnostics(&origin, token.as_deref()).await {
+                    Ok(processes) => {
+                        let host = fetch_host_resources(&origin, token.as_deref()).await.ok();
+                        Ok((processes, host))
+                    }
+                    Err(error) => Err(error),
+                };
+                Msg::Diagnostics { generation, result }
+            }
         };
         let _ = tx.send(msg);
         ctx.request_repaint();
@@ -1048,6 +1074,10 @@ pub struct MobileApp {
     server_config: Option<ServerConfigSummary>,
     server_config_loaded: bool,
     server_config_error: Option<String>,
+    diag_processes: Option<ProcessDiagnosticsView>,
+    diag_host: Option<HostResourcesView>,
+    diag_error: Option<String>,
+    diag_loaded: bool,
 }
 
 impl MobileApp {
@@ -1187,6 +1217,10 @@ impl MobileApp {
             server_config: None,
             server_config_loaded: false,
             server_config_error: None,
+            diag_processes: None,
+            diag_host: None,
+            diag_error: None,
+            diag_loaded: false,
         };
 
         // Reconnect a previously paired/entry session when one is saved.
@@ -1509,6 +1543,24 @@ impl MobileApp {
             .map(|t| t.project_id)
     }
 
+    fn fetch_diagnostics(&mut self) {
+        if self.diag_loaded || self.busy("diagnostics") || !self.ready() {
+            return;
+        }
+        let generation = self.generation;
+        self.pending.insert("diagnostics".into());
+        self.spawn(Command::Diagnostics {
+            origin: self.origin.clone().expect("ready implies origin"),
+            token: self.token.clone(),
+            generation,
+        });
+    }
+
+    fn refresh_diagnostics(&mut self) {
+        self.diag_loaded = false;
+        self.fetch_diagnostics();
+    }
+
     // -- new-task draft -----------------------------------------------------
 
     fn clear_branch_list(&mut self) {
@@ -1597,6 +1649,10 @@ impl MobileApp {
         self.server_config = None;
         self.server_config_loaded = false;
         self.server_config_error = None;
+        self.diag_processes = None;
+        self.diag_host = None;
+        self.diag_error = None;
+        self.diag_loaded = false;
     }
 
     fn fetch_archived_threads(&mut self) {
@@ -4300,6 +4356,28 @@ impl MobileApp {
                         }
                     }
                 }
+                Msg::Diagnostics { generation, result } => {
+                    self.pending.remove("diagnostics");
+                    if generation != self.generation {
+                        continue;
+                    }
+                    self.diag_loaded = true;
+                    match result {
+                        Ok((processes, host)) => {
+                            self.diag_processes = Some(processes);
+                            self.diag_host = host;
+                            self.diag_error = None;
+                        }
+                        Err(error) => {
+                            if error.unauthorized {
+                                self.on_unauthorized(error);
+                            } else {
+                                self.diag_error =
+                                    Some(format!("Diagnostics unavailable: {}", error.message));
+                            }
+                        }
+                    }
+                }
             }
         }
     }
@@ -4365,6 +4443,7 @@ impl MobileApp {
             | Screen::ThreadFiles(_)
             | Screen::ThreadTerminal(_)
             | Screen::ThreadPullRequests(_)
+            | Screen::Diagnostics
             | Screen::Connection => {}
         }
     }
@@ -4512,6 +4591,7 @@ impl eframe::App for MobileApp {
                 Screen::ThreadPullRequests(thread_id) => {
                     self.show_thread_pull_requests(ui, thread_id)
                 }
+                Screen::Diagnostics => self.show_diagnostics(ui),
             }
         });
     }
@@ -5356,6 +5436,7 @@ impl MobileApp {
             ("Usage", Screen::Usage),
             ("Archived threads", Screen::ArchivedThreads),
             ("Workflows", Screen::Workflows),
+            ("Diagnostics", Screen::Diagnostics),
         ] {
             if big_button(ui, label, true) {
                 self.error = None;
@@ -5664,6 +5745,87 @@ impl MobileApp {
                         );
                     }
                     ui.separator();
+                }
+            });
+    }
+
+    fn show_diagnostics(&mut self, ui: &mut egui::Ui) {
+        let (back, refresh) = self.top_bar(ui, Some("‹ Settings"), "Diagnostics", true);
+        if back {
+            self.screen = Screen::MobileSettings;
+            return;
+        }
+        if refresh {
+            self.refresh_diagnostics();
+            return;
+        }
+        if !self.diag_loaded && !self.busy("diagnostics") {
+            self.fetch_diagnostics();
+        }
+        if self.busy("diagnostics") {
+            ui.horizontal(|ui| {
+                ui.spinner();
+                ui.label("Sampling processes…");
+            });
+        }
+        if let Some(error) = &self.diag_error {
+            ui.colored_label(Color32::from_rgb(230, 90, 70), RichText::new(error).size(17.0));
+            if big_button(ui, "Retry", true) {
+                self.diag_error = None;
+                self.refresh_diagnostics();
+            }
+            return;
+        }
+        if let Some(host) = &self.diag_host {
+            ui.strong("Host");
+            if let Some(cpu) = host.cpu_utilization {
+                ui.label(format!("CPU: {cpu:.1}% across {} cores", host.cpu_count));
+            }
+            ui.label(format!(
+                "Memory: {} MiB available of {} MiB total",
+                host.available_memory_bytes / (1024 * 1024),
+                host.total_memory_bytes / (1024 * 1024),
+            ));
+            ui.separator();
+        }
+        let Some(processes) = self.diag_processes.clone() else {
+            return;
+        };
+        ui.strong("Server processes");
+        ui.label(format!(
+            "Server pid {} · {} processes · {:.1}% CPU · {} MiB RSS",
+            processes.server_pid,
+            processes.process_count,
+            processes.total_cpu_percent,
+            processes.total_rss_bytes / (1024 * 1024),
+        ));
+        if let Some(error) = &processes.error {
+            ui.label(format!("Sampler note: {}", error.message));
+        }
+        egui::ScrollArea::vertical()
+            .id_salt("diagnostics-processes")
+            .auto_shrink([false, false])
+            .show(ui, |ui| {
+                for process in processes.processes.iter().take(50) {
+                    ui.label(format!(
+                        "{} {} — {:.1}% · {} MiB{}",
+                        process.pid,
+                        if process.command.is_empty() {
+                            "?".to_string()
+                        } else {
+                            process.command.clone()
+                        },
+                        process.cpu_percent,
+                        process.rss_bytes / (1024 * 1024),
+                        if process.pid == processes.server_pid {
+                            " (server)"
+                        } else {
+                            ""
+                        },
+                    ));
+                }
+                if processes.processes.len() > 50 {
+                    ui.small(format!("…and {} more", processes.processes.len() - 50));
                 }
             });
     }

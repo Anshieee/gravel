@@ -232,6 +232,7 @@ impl Server {
             .route("/thread/{id}/export", get(export_thread))
             .route("/thread/{id}/restore", post(restore_form))
             .route("/transcript/{id}", get(transcript))
+            .route("/linked/{via}/{env}/{thread}", get(linked_thread_route))
             .route(
                 "/api/v1/providers",
                 get(|| async { Json(provider::providers()) }),
@@ -1234,6 +1235,22 @@ async fn render_workspace(
 struct TranscriptView {
     #[serde(default)]
     embed: bool,
+}
+
+/// Upstream `_chat.linked.$viaEnvironmentId.$linkedEnvironmentId.$linkedThreadId`
+/// route, single-environment edition: the via/linked environment segments
+/// do not exist here, so a linked route resolves purely by thread id.
+async fn linked_thread_route(
+    State(app): State<App>,
+    RoutePath((_, _, thread)): RoutePath<(String, String, String)>,
+) -> Response {
+    let Ok(id) = thread.trim().parse::<i64>() else {
+        return (StatusCode::NOT_FOUND, "Linked thread not found").into_response();
+    };
+    match app.store.thread(id) {
+        Ok(Some(_)) => Redirect::to(&format!("/?thread={id}")).into_response(),
+        _ => (StatusCode::NOT_FOUND, "Linked thread not found").into_response(),
+    }
 }
 
 async fn transcript(

@@ -2096,10 +2096,7 @@ async fn general_page(State(app): State<App>, req: Request) -> SettingsResult {
         ),
         None,
     );
-    let content = format!(
-        "{}",
-        settings_section("general", "General", true, &format!("{row}{unavailable}"))
-    );
+    let content = settings_section("general", "General", true, &format!("{row}{unavailable}"));
     Ok(Html(render_shell(
         &app,
         theme,
@@ -2507,7 +2504,7 @@ fn render_devices(
         settings_section("devices", "Devices", true, &rows)
     );
     Ok(Html(render_shell(
-        &app,
+        app,
         theme,
         "/settings/devices",
         "Devices",

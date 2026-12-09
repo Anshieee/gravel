@@ -1314,6 +1314,101 @@ pub async fn fetch_server_config_summary(
     Ok(parse_server_config_summary(&value))
 }
 
+/// One live process row from `server.getProcessDiagnostics`.
+#[derive(Debug, Clone, Deserialize)]
+pub struct ProcessView {
+    pub pid: u32,
+    #[serde(default, rename = "startTimeMs")]
+    pub start_time_ms: u64,
+    pub ppid: u32,
+    #[serde(default)]
+    pub status: String,
+    #[serde(default, rename = "cpuPercent")]
+    pub cpu_percent: f64,
+    #[serde(default, rename = "rssBytes")]
+    pub rss_bytes: u64,
+    #[serde(default)]
+    pub command: String,
+    #[serde(default)]
+    pub depth: usize,
+    #[serde(default, rename = "childPids")]
+    pub child_pids: Vec<u32>,
+}
+
+/// `server.getProcessDiagnostics` payload (server + live descendants).
+#[derive(Debug, Clone, Deserialize)]
+pub struct ProcessDiagnosticsView {
+    #[serde(default, rename = "serverPid")]
+    pub server_pid: u32,
+    #[serde(default, rename = "readAt")]
+    pub read_at: String,
+    #[serde(default, rename = "processCount")]
+    pub process_count: usize,
+    #[serde(default, rename = "totalRssBytes")]
+    pub total_rss_bytes: u64,
+    #[serde(default, rename = "totalCpuPercent")]
+    pub total_cpu_percent: f64,
+    #[serde(default)]
+    pub processes: Vec<ProcessView>,
+    #[serde(default)]
+    pub error: Option<DiagnosticErrorView>,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+pub struct DiagnosticErrorView {
+    #[serde(default)]
+    pub message: String,
+}
+
+/// `server.getHostResources` payload.
+#[derive(Debug, Clone, Deserialize)]
+pub struct HostResourcesView {
+    #[serde(default, rename = "sampledAt")]
+    pub sampled_at: u64,
+    #[serde(default, rename = "cpuUtilization")]
+    pub cpu_utilization: Option<f64>,
+    #[serde(default, rename = "cpuCount")]
+    pub cpu_count: usize,
+    #[serde(default, rename = "availableMemoryBytes")]
+    pub available_memory_bytes: u64,
+    #[serde(default, rename = "totalMemoryBytes")]
+    pub total_memory_bytes: u64,
+}
+
+/// `server.getProcessDiagnostics` over the WS RPC transport.
+pub async fn fetch_process_diagnostics(
+    origin: &Url,
+    token: Option<&str>,
+) -> Result<ProcessDiagnosticsView, ApiError> {
+    let value = ws_rpc_call(
+        origin,
+        token,
+        "server.getProcessDiagnostics",
+        serde_json::json!({}),
+        WS_OVERALL_TIMEOUT,
+    )
+    .await?;
+    serde_json::from_value(value)
+        .map_err(|e| api_err(format!("Server returned diagnostics in an unexpected shape: {e}")))
+}
+
+/// `server.getHostResources` over the WS RPC transport.
+pub async fn fetch_host_resources(
+    origin: &Url,
+    token: Option<&str>,
+) -> Result<HostResourcesView, ApiError> {
+    let value = ws_rpc_call(
+        origin,
+        token,
+        "server.getHostResources",
+        serde_json::json!({}),
+        WS_OVERALL_TIMEOUT,
+    )
+    .await?;
+    serde_json::from_value(value)
+        .map_err(|e| api_err(format!("Server returned host resources in an unexpected shape: {e}")))
+}
+
 /// Current branch from `git status --porcelain=v1 --branch` text (the first
 /// `## …` header): `## main...origin/main [ahead 1]` → `main`;
 /// `## No commits yet on main` → `main`; detached HEAD → `None`.
@@ -4294,6 +4389,26 @@ mod tests {
         assert!(issue_list_route("github", "ENG", "open", None, None, None).is_err());
         assert!(issue_list_route("linear", " a/b ", "open", None, None, None).is_err());
         assert!(issue_list_route("linear", "ENG", "done", None, None, None).is_err());
+    }
+
+    #[test]
+    fn diagnostics_payloads_parse_host_shapes() {
+        let processes: ProcessDiagnosticsView = serde_json::from_str(
+            r#"{"serverPid":42,"readAt":"2026-12-09T00:00:00Z","processCount":2,"totalRssBytes":1048576,"totalCpuPercent":3.5,"processes":[{"pid":42,"startTimeMs":1000,"ppid":1,"pgid":42,"status":"S","cpuPercent":1.5,"rssBytes":524288,"elapsed":"1d","command":"workbench","depth":0,"childPids":[43]},{"pid":43,"startTimeMs":2000,"ppid":42,"pgid":42,"status":"R","cpuPercent":2.0,"rssBytes":524288,"elapsed":"1h","command":"codex","depth":1,"childPids":[]}],"error":null}"#,
+        )
+        .unwrap();
+        assert_eq!(processes.server_pid, 42);
+        assert_eq!(processes.processes.len(), 2);
+        assert_eq!(processes.processes[1].command, "codex");
+        assert_eq!(processes.processes[0].child_pids, vec![43]);
+
+        let host: HostResourcesView = serde_json::from_str(
+            r#"{"sampledAt":1700000000000,"cpuUtilization":12.5,"cpuCount":8,"availableMemoryBytes":8000000,"totalMemoryBytes":16000000}"#,
+        )
+        .unwrap();
+        assert_eq!(host.cpu_count, 8);
+        assert_eq!(host.cpu_utilization, Some(12.5));
+        assert_eq!(host.total_memory_bytes, 16_000_000);
     }
 
     #[test]

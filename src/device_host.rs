@@ -28,6 +28,13 @@ use std::{
 use serde::Serialize;
 use serde_json::{Value, json};
 use tokio::sync::watch;
+use axum::{
+    Form,
+    extract::{Extension, Path as RoutePath, State},
+    http::{HeaderMap, StatusCode},
+    response::{Html, IntoResponse, Redirect, Response},
+};
+use crate::{auth::Principal, server::App, web::esc, ws};
 
 pub(crate) const LOCAL_HOST_ID: &str = "local";
 pub(crate) const LOCAL_HOST_LABEL: &str = "This machine";
@@ -1663,8 +1670,11 @@ pub(crate) async fn shutdown_device(
 // for screenshot/stream so <img> clients without cookies can watch)
 // ---------------------------------------------------------------------------
 
-pub(crate) fn routes() -> axum::Router<crate::server::App> {
+pub(crate) fn routes() -> axum::Router<App> {
     axum::Router::new()
+        .route("/thread/{thread_id}/devices", axum::routing::get(thread_panel))
+        .route("/thread/{thread_id}/devices/open", axum::routing::post(panel_open))
+        .route("/thread/{thread_id}/devices/close", axum::routing::post(panel_close))
         .route("/api/v1/devices", axum::routing::get(list_devices))
         .route(
             "/api/v1/devices/{device_id}/screenshot",
@@ -1680,6 +1690,165 @@ pub(crate) fn routes() -> axum::Router<crate::server::App> {
         )
 }
 
+#[derive(Default, serde::Deserialize)]
+struct PanelSelection {
+    device: Option<String>,
+    #[serde(default)]
+    refresh: bool,
+}
+
+async fn thread_panel(
+    State(app): State<App>,
+    RoutePath(thread_id): RoutePath<i64>,
+    Extension(principal): Extension<Principal>,
+    headers: HeaderMap,
+    axum::extract::Query(selection): axum::extract::Query<PanelSelection>,
+) -> Response {
+    if let Err(error) = app.thread(thread_id) {
+        return error.into_response();
+    }
+    render_thread_panel(&app, thread_id, principal, &headers, selection, None).await
+}
+
+async fn render_thread_panel(
+    app: &App,
+    thread_id: i64,
+    principal: Principal,
+    headers: &HeaderMap,
+    selection: PanelSelection,
+    error: Option<&str>,
+) -> Response {
+    use std::fmt::Write as _;
+    let enabled = ws::device_prefs(app).enabled;
+    if enabled && selection.refresh {
+        let listing = discover(&Tools::resolve()).await;
+        app.device_host.store_listing(&listing);
+    }
+    let (_, tools, devices) = snapshot(app).await;
+    let thread_key = thread_id.to_string();
+    let sessions = if enabled {
+        app.device_host.sessions().into_iter().filter(|session| session.thread_id == thread_key)
+            .collect::<Vec<_>>()
+    } else {
+        Vec::new()
+    };
+    let active = selection.device.as_deref()
+        .and_then(|selected| sessions.iter().find(|session| session.device_id == selected))
+        .or_else(|| sessions.last());
+
+    let mut body = String::new();
+    write!(body, r#"<header class="device-panel-header"><h1>Devices</h1><a class="icon-control" href="/?thread={thread_id}" target="_parent" aria-label="Close Devices">{}</a></header>"#,
+        crate::web::symbol("close")).unwrap();
+    if let Some(message) = error {
+        write!(body, "<p class=\"device-panel-error\" role=\"alert\">{}</p>", esc(message)).unwrap();
+    }
+    if !enabled {
+        body.push_str(r#"<p class="device-panel-empty">Turn on device support in <a href="/settings/devices" target="_parent">Settings</a> to open an emulator or phone.</p>"#);
+    } else {
+        body.push_str("<nav class=\"device-panel-tabs\" aria-label=\"Open devices\">");
+        for session in &sessions {
+            let label = devices.iter().find(|device| device.id == session.device_id)
+                .map_or(session.device_id.as_str(), |device| device.name.as_str());
+            let selected = active.is_some_and(|active| active.device_id == session.device_id);
+            write!(body, r#"<a class="btn" href="?device={}"{}>{}</a>"#,
+                crate::settings_ui::url_segment(&session.device_id),
+                if selected { " aria-current=\"page\"" } else { "" },
+                esc(label)).unwrap();
+        }
+        body.push_str("</nav>");
+
+        if let Some(session) = active {
+            let serial = crate::settings_ui::url_segment(&session.device_id);
+            let label = devices.iter().find(|device| device.id == session.device_id)
+                .map_or(session.device_id.as_str(), |device| device.name.as_str());
+            let touch = if principal.operates() {
+                format!(r#" data-device-shot="{}" data-device-stream"#, esc(&session.device_id))
+            } else { String::new() };
+            write!(body, r#"<section class="device-session"><div class="device-frame">
+<img src="{DEVICE_HTTP_BASE}/{serial}/stream.mjpeg" alt="Live screen of {}"{touch}></div>"#, esc(label)).unwrap();
+            if principal.operates() {
+                write!(body, r#"<div class="device-control-bar">
+<button class="btn" type="button" data-device-key="back">Back</button>
+<button class="btn" type="button" data-device-key="home">Home</button>
+<button class="btn" type="button" data-device-key="recents">Recents</button>
+<form data-device-text><input type="text" name="text" aria-label="Text to send" placeholder="Send text" maxlength="250" required><button class="btn">Send</button></form>
+<form method="post" action="/thread/{thread_id}/devices/close"><input type="hidden" name="device_id" value="{}"><button class="btn">Disconnect</button></form>
+</div><p role="status" data-device-status></p>"#, esc(&session.device_id)).unwrap();
+            }
+            body.push_str("</section>");
+        }
+        if principal.operates() {
+            write!(body, r#"<details class="device-picker"{}><summary>{}</summary>
+<a class="btn" href="?refresh=true">Refresh devices</a>"#,
+                if active.is_none() { " open" } else { "" },
+                if active.is_none() { "Select a device" } else { "Open another device" }).unwrap();
+            if devices.is_empty() {
+                let detail = tools.android_unavailable_reason().unwrap_or_else(|| "Connect an Android device or start an emulator to get started.".into());
+                write!(body, "<p>{}</p>", esc(&detail)).unwrap();
+            }
+            for device in &devices {
+                if sessions.iter().any(|session| session.device_id == device.id) {
+                    continue;
+                }
+                write!(body, r#"<form method="post" action="/thread/{thread_id}/devices/open"><input type="hidden" name="device_id" value="{}">
+<div><strong>{}</strong><small>{}</small></div><button class="btn">{}</button></form>"#,
+                    esc(&device.id), esc(&device.name), esc(&device.version),
+                    if device.booted { "Open" } else { "Boot and open" }).unwrap();
+            }
+            body.push_str("</details>");
+        } else if active.is_none() {
+            body.push_str(r#"<p class="device-panel-empty">There are no devices open in this thread.</p>"#);
+        }
+    }
+    body.push_str(r#"<script src="/workbench-device.js" defer></script>"#);
+    let appearance = crate::settings_ui::theme_from_headers(headers).as_str();
+    let html = crate::panels::document("Devices", &body)
+        .replacen("class=\"workspace-panel\"", "class=\"device-panel\"", 1)
+        .replacen("<html lang=\"en\">", &format!("<html lang=\"en\" data-appearance-mode=\"{appearance}\">"), 1);
+    Html(html).into_response()
+}
+
+#[derive(serde::Deserialize)]
+struct PanelDeviceForm {
+    device_id: String,
+}
+
+async fn panel_open(
+    State(app): State<App>,
+    RoutePath(thread_id): RoutePath<i64>,
+    Extension(principal): Extension<Principal>,
+    headers: HeaderMap,
+    Form(form): Form<PanelDeviceForm>,
+) -> Response {
+    let payload = json!({"threadId": thread_id, "hostId": LOCAL_HOST_ID,
+        "deviceId": form.device_id, "platform": "android", "boot": true});
+    match ws::device_open(&app, principal, &payload).await {
+        Ok(session) => {
+            let device = session["deviceId"].as_str().unwrap_or_default();
+            Redirect::to(&format!("/thread/{thread_id}/devices?device={}",
+                crate::settings_ui::url_segment(device))).into_response()
+        }
+        Err(error) => render_thread_panel(&app, thread_id, principal, &headers, PanelSelection::default(), Some(&error)).await,
+    }
+}
+
+async fn panel_close(
+    State(app): State<App>,
+    RoutePath(thread_id): RoutePath<i64>,
+    Extension(principal): Extension<Principal>,
+    headers: HeaderMap,
+    Form(form): Form<PanelDeviceForm>,
+) -> Response {
+    if let Err(error) = app.thread(thread_id) {
+        return error.into_response();
+    }
+    let payload = json!({"threadId": thread_id, "hostId": LOCAL_HOST_ID, "deviceId": form.device_id});
+    match ws::device_close(&app, principal, &payload).await {
+        Ok(_) => Redirect::to(&format!("/thread/{thread_id}/devices")).into_response(),
+        Err(error) => render_thread_panel(&app, thread_id, principal, &headers, PanelSelection::default(), Some(&error)).await,
+    }
+}
+
 fn json_error(status: axum::http::StatusCode, message: &str) -> axum::response::Response {
     (
         status,
@@ -1687,8 +1856,6 @@ fn json_error(status: axum::http::StatusCode, message: &str) -> axum::response::
     )
         .into_response()
 }
-
-use axum::response::IntoResponse;
 
 async fn list_devices(
     axum::extract::State(app): axum::extract::State<crate::server::App>,
@@ -1709,9 +1876,13 @@ pub(crate) struct ScreenshotQuery {
 }
 
 async fn screenshot_png(
+    State(app): State<App>,
     axum::extract::Path(device_id): axum::extract::Path<String>,
     axum::extract::Query(_query): axum::extract::Query<ScreenshotQuery>,
 ) -> axum::response::Response {
+    if let Err(message) = ws::device_require_enabled(&app) {
+        return json_error(StatusCode::FORBIDDEN, &message);
+    }
     let tools = Tools::resolve();
     match screenshot(&tools, &device_id).await {
         Ok((png, _, _)) => (
@@ -1740,9 +1911,13 @@ async fn screenshot_png(
 /// `frames` query bounds the stream for clients and tests that need a
 /// finite response, `ms` clamps the poll interval to 100..=5000.
 async fn screenshot_stream(
+    State(app): State<App>,
     axum::extract::Path(device_id): axum::extract::Path<String>,
     axum::extract::Query(query): axum::extract::Query<ScreenshotQuery>,
 ) -> axum::response::Response {
+    if let Err(message) = ws::device_require_enabled(&app) {
+        return json_error(StatusCode::FORBIDDEN, &message);
+    }
     let tools = Tools::resolve();
     let device = match resolve_booted_android(&tools, &device_id).await {
         Ok(device) => device,
@@ -1762,8 +1937,10 @@ async fn screenshot_stream(
     let serial = device.id.clone();
     let stream = futures_util::stream::unfold(
         (tools, serial, 0u64, max_frames),
-        move |(tools, serial, sent, max_frames)| async move {
-            if max_frames.is_some_and(|max| sent >= max) {
+        move |(tools, serial, sent, max_frames)| {
+            let app = app.clone();
+            async move {
+            if max_frames.is_some_and(|max| sent >= max) || !ws::device_prefs(&app).enabled {
                 return None;
             }
             match screenshot_serial(&tools, &serial).await {
@@ -1786,6 +1963,7 @@ async fn screenshot_stream(
                 }
                 Err(_) => None,
             }
+            }
         },
     );
     let body = axum::body::Body::from_stream(stream);
@@ -1800,9 +1978,13 @@ async fn screenshot_stream(
 }
 
 async fn device_input(
+    State(app): State<App>,
     axum::extract::Path(device_id): axum::extract::Path<String>,
     axum::Json(payload): axum::Json<Value>,
 ) -> axum::response::Response {
+    if let Err(message) = ws::device_require_enabled(&app) {
+        return json_error(StatusCode::FORBIDDEN, &message);
+    }
     let command = match parse_input(&payload) {
         Ok(command) => command,
         Err(message) => {

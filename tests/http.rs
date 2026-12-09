@@ -8365,6 +8365,20 @@ exit 0
         .unwrap();
     assert_eq!(android["available"], true, "{body}");
 
+    for path in [
+        "/api/v1/devices/R9XYZ123/screenshot",
+        "/api/v1/devices/R9XYZ123/stream.mjpeg",
+    ] {
+        assert_eq!(get(&router, path).await?.status(), StatusCode::FORBIDDEN);
+    }
+    let disabled_input = json_post(
+        &router,
+        "/api/v1/devices/R9XYZ123/input",
+        json!({"type":"key","key":"home"}),
+    ).await?;
+    assert_eq!(disabled_input.status(), StatusCode::FORBIDDEN);
+    assert!(adb_log_text().is_empty());
+
     let response = form(
         &router,
         "/settings/devices/host-configure",
@@ -8398,6 +8412,26 @@ exit 0
     assert!(page.contains("/api/v1/devices/R9XYZ123/screenshot"), "{page}");
     assert!(page.contains("workbench-device.js"), "{page}");
     assert!(page.contains("Local device hosts"), "{page}");
+
+    // The thread header opens the embedded device surface. Its forms
+    // reuse device.open and device.close, with a stream scoped to the chosen tab.
+    let workspace = text(get(&router, &format!("/?thread={thread_ref}&devices=true")).await?).await?;
+    assert!(workspace.contains(&format!("/thread/{thread_ref}/devices")), "{workspace}");
+    let panel_path = format!("/thread/{thread_ref}/devices");
+    let panel = text(get(&router, &panel_path).await?).await?;
+    assert!(panel.contains("Google Pixel 8"), "{panel}");
+    let opened = form(&router, &format!("{panel_path}/open"), "device_id=R9XYZ123".into()).await?;
+    assert_eq!(opened.status(), StatusCode::SEE_OTHER);
+    assert_eq!(opened.headers()[header::LOCATION], format!("{panel_path}?device=R9XYZ123"));
+    let panel = get(&router, &panel_path).await?;
+    assert!(panel.headers()[header::CONTENT_SECURITY_POLICY].to_str()?.contains("connect-src 'self'"));
+    let panel = text(panel).await?;
+    assert!(panel.contains("/api/v1/devices/R9XYZ123/stream.mjpeg"), "{panel}");
+    assert!(panel.contains("data-device-text"), "{panel}");
+    let closed = form(&router, &format!("{panel_path}/close"), "device_id=R9XYZ123".into()).await?;
+    assert_eq!(closed.status(), StatusCode::SEE_OTHER);
+    let panel = text(get(&router, &panel_path).await?).await?;
+    assert!(!panel.contains("/stream.mjpeg"), "{panel}");
 
     // Screenshot: exact PNG bytes from the fake device.
     let response = get(&router, "/api/v1/devices/R9XYZ123/screenshot").await?;
@@ -8486,9 +8520,8 @@ exit 0
     // Token-host: screenshot requires authentication.
     let host_token = "a".repeat(64);
     let token_router = {
-        let token_store = Store::open(Path::new(":memory:"))?;
         Server::new(
-            token_store,
+            store.clone(),
             dir.path().join("worktrees"),
             None,
             Some(host_token.clone()),

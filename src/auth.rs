@@ -297,6 +297,9 @@ pub(crate) async fn guard(State(auth): State<Auth>, mut req: Request, next: Next
 
     let path = req.uri().path();
     let workspace_shell = path == "/" || path.starts_with("/draft/");
+    let settings_shell = path.starts_with("/settings/");
+    let device_surface = path == "/settings/devices"
+        || (path.starts_with("/thread/") && path.ends_with("/devices"));
     if !matches!(*req.method(), Method::GET | Method::HEAD | Method::OPTIONS)
         || matches!(path, "/mcp" | "/api/preview-stream/ws")
     {
@@ -328,6 +331,7 @@ pub(crate) async fn guard(State(auth): State<Auth>, mut req: Request, next: Next
                 | "/workbench-composer.js"
                 | "/workbench-browser.js"
                 | "/workbench-device.js"
+                | "/workbench-settings.js"
                 | "/inter-variable.woff2"
                 | "/pair"
                 | "/api/v1/auth/pair/redeem"
@@ -472,7 +476,9 @@ pub(crate) async fn guard(State(auth): State<Auth>, mut req: Request, next: Next
         ("x-frame-options", "SAMEORIGIN"),
         (
             "content-security-policy",
-            if workspace_shell {
+            if device_surface {
+                "default-src 'none'; script-src 'self'; style-src 'self'; font-src 'self'; img-src 'self'; connect-src 'self'; frame-src 'self'; frame-ancestors 'self'; form-action 'self'; base-uri 'none'"
+            } else if workspace_shell || settings_shell {
                 "default-src 'none'; script-src 'self'; style-src 'self'; font-src 'self'; img-src 'self'; frame-src 'self'; frame-ancestors 'self'; form-action 'self'; base-uri 'none'"
             } else {
                 "default-src 'none'; style-src 'self'; font-src 'self'; img-src 'self'; frame-src 'self'; frame-ancestors 'self'; form-action 'self'; base-uri 'none'"
@@ -556,6 +562,7 @@ fn read_only_route(method: &Method, path: &str) -> bool {
         (Some("events"), None, None) => true,
         (Some("events"), Some("terminal"), Some("session" | "events")) => segments.next().is_none(),
         (Some("export"), Some("terminal"), Some("output")) => segments.next().is_none(),
+        (Some("export"), Some("devices"), None) => true,
         (Some(expected), Some(actual), None) => expected == actual,
         _ => false,
     }

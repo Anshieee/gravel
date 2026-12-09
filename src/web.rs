@@ -42,6 +42,8 @@ pub struct Page<'a> {
     pub inspector: bool,
     pub inspector_explicit: bool,
     pub browser: bool,
+    pub devices: bool,
+    pub devices_enabled: bool,
     pub appearance: &'static str,
     pub timestamp_format: &'static str,
     pub guest_pending: &'a [crate::store::GuestMessage],
@@ -502,6 +504,8 @@ fn selected_thread_html(page: &Page<'_>, thread: &Thread) -> String {
     out.push_str("</div>");
     if page.browser {
         write!(out, r#"<iframe class="workspace-browser" src="/thread/{id}/preview?embed=true" title="Browser"></iframe>"#).unwrap();
+    } else if page.devices && page.devices_enabled {
+        write!(out, r#"<iframe class="workspace-browser" src="/thread/{id}/devices" title="Devices"></iframe>"#).unwrap();
     } else if page.inspector {
         out.push_str(&thread_inspector(page, thread));
     }
@@ -1033,19 +1037,28 @@ fn thread_header(page: &Page<'_>, project: Option<&Project>, title: &str) -> Str
     };
     let separator = if context.contains('?') { '&' } else { '?' };
     if page.selected.is_some() || project.is_some() {
+        let other_surface = page.browser || (page.devices && page.devices_enabled);
         out.push_str(&icon_link(
             "details",
-            if page.inspector && !page.browser {
+            if page.inspector && !other_surface {
                 "Hide details"
             } else {
                 "Show details"
             },
-            &format!("{context}{separator}inspector={}", !page.inspector || page.browser),
+            &format!("{context}{separator}inspector={}", !page.inspector || other_surface),
         ));
     }
     if page.selected.is_none() && !page.inspector_explicit && !page.scratch && project.is_some() {
         write!(out, r#"<a class="icon-control mobile-draft-details" href="{}" aria-label="Show details" title="Show details">{}</a>"#,
             esc(&format!("{context}{separator}inspector=true")), symbol("details")).unwrap();
+    }
+    if let Some(thread) = page.selected.filter(|_| page.devices_enabled) {
+        let label = if page.devices { "Hide devices" } else { "Devices" };
+        out.push_str(&icon_link(
+            "device",
+            label,
+            &format!("/?thread={}&devices={}", thread.id, !page.devices),
+        ));
     }
     if let Some(thread) = page.selected.filter(|_| page.can_operate) {
         let browser_label = if page.browser { "Hide browser" } else { "Browser" };
@@ -1555,6 +1568,8 @@ mod tests {
             inspector: true,
             inspector_explicit: false,
             browser: false,
+            devices: false,
+            devices_enabled: false,
             appearance: "system",
             timestamp_format: "locale",
             guest_pending: &[],

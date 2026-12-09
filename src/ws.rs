@@ -10883,7 +10883,7 @@ fn device_require_operator(principal: Principal) -> Result<(), String> {
     }
 }
 
-fn device_require_enabled(app: &App) -> Result<(), String> {
+pub(crate) fn device_require_enabled(app: &App) -> Result<(), String> {
     if device_prefs(app).enabled {
         Ok(())
     } else {
@@ -10937,7 +10937,7 @@ async fn device_detail_value(
     })
 }
 
-async fn device_open(app: &App, principal: Principal, payload: &Value) -> Result<Value, String> {
+pub(crate) async fn device_open(app: &App, principal: Principal, payload: &Value) -> Result<Value, String> {
     device_require_operator(principal)?;
     crate::device_host::resolve_host_id(payload)?;
     let device_id = crate::device_host::target_device_id(payload)?;
@@ -11001,7 +11001,7 @@ async fn device_open(app: &App, principal: Principal, payload: &Value) -> Result
     serde_json::to_value(session).map_err(|error| error.to_string())
 }
 
-async fn device_close(app: &App, principal: Principal, payload: &Value) -> Result<Value, String> {
+pub(crate) async fn device_close(app: &App, principal: Principal, payload: &Value) -> Result<Value, String> {
     device_require_operator(principal)?;
     crate::device_host::resolve_host_id(payload)?;
     device_require_enabled(app)?;

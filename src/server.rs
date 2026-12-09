@@ -200,6 +200,15 @@ impl Server {
                 }),
             )
             .route(
+                "/workbench-settings.js",
+                get(|| async {
+                    (
+                        [(header::CONTENT_TYPE, "text/javascript; charset=utf-8")],
+                        include_str!("../assets/workbench-settings.js"),
+                    )
+                }),
+            )
+            .route(
                 "/workbench.css",
                 get(|| async {
                     (
@@ -1064,6 +1073,8 @@ struct Selection {
     #[serde(default)]
     browser: bool,
     #[serde(default)]
+    devices: bool,
+    #[serde(default)]
     archived: bool,
     #[serde(default)]
     scratch: bool,
@@ -1244,6 +1255,8 @@ async fn render_workspace(
         inspector: query.inspector.unwrap_or(true),
         inspector_explicit: query.inspector.is_some(),
         browser: query.browser && principal.operates(),
+        devices: query.devices,
+        devices_enabled: crate::ws::device_prefs(&app).enabled,
         appearance: crate::settings_ui::theme_from_headers(&headers).as_str(),
         timestamp_format: crate::settings_ui::timestamp_format_from_headers(&headers),
         guest_pending: &guest_pending,

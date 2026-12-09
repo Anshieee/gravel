@@ -520,16 +520,17 @@ fn render_shell_with_dialog(
     dialog: Option<&str>,
 ) -> String {
     let nav = settings_nav(active_nav_path(active_path));
-    let overlay = matches!(active_path, "/settings/diagnostics" | "/settings/maintenance");
-    let (body_class, backdrop, close) = if overlay {
-        (
-            " class=\"settings-overlay\"",
-            r#"<iframe class="settings-backdrop" title="" src="/?inspector=false" tabindex="-1" aria-hidden="true" sandbox="allow-same-origin" loading="lazy"></iframe>"#,
-            format!(r#"<a class="icon-control" href="/" aria-label="Close settings" title="Close settings">{}</a>"#, crate::web::symbol("close")),
-        )
-    } else {
-        ("", "", r#"<a class="btn" href="/">Back to workspace</a>"#.to_string())
-    };
+    let wide_content = matches!(active_path, "/settings/diagnostics" | "/settings/maintenance");
+    let body_class = if wide_content { "settings-overlay settings-overlay-wide" } else { "settings-overlay" };
+    let backdrop = r#"<iframe class="settings-backdrop" title="" src="/?inspector=false" tabindex="-1" aria-hidden="true" sandbox="allow-same-origin" loading="lazy"></iframe>"#;
+    let close = format!(
+        r#"<a class="icon-control" href="/" aria-label="Close settings" title="Close settings">{}</a>"#,
+        crate::web::symbol("close")
+    );
+    let search = format!(
+        r#"<label class="settings-search">{}<input type="search" aria-label="Search settings" placeholder="Search" autocomplete="off"><kbd aria-hidden="true">/</kbd></label>"#,
+        crate::web::symbol("search")
+    );
     let sign_out = if app.auth.requires_token() {
         r#"<div class="settings-sidebar-footer"><form method="post" action="/logout"><button class="btn" type="submit">Sign out</button></form></div>"#
     } else {
@@ -541,10 +542,10 @@ fn render_shell_with_dialog(
 <head><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1">
 <meta name="color-scheme" content="light dark">
 <title>{label} · Settings · T3 Code</title><link rel="stylesheet" href="/workbench.css"></head>
-<body{body_class}><a class="skip-link" href="#settings-content">Skip to settings content</a>
+<body class="{body_class}"><a class="skip-link" href="#settings-content">Skip to settings content</a>
 {backdrop}
 <div class="settings-shell"{inert}>
-<aside class="settings-sidebar">{nav}{sign_out}</aside>
+<aside class="settings-sidebar">{search}{nav}{sign_out}</aside>
 <main class="settings-main" id="settings-content"><header class="settings-header">
 <nav class="settings-breadcrumb" aria-label="Settings breadcrumb"><ol><li>Settings</li><li aria-hidden="true">/</li><li aria-current="page">{label}</li></ol></nav>
 {close}
@@ -553,6 +554,7 @@ fn render_shell_with_dialog(
 </div></main>
 </div>
 {dialog}
+<script src="/workbench-settings.js" defer></script>
 </body></html>"##,
         mode = theme.as_str(),
         label = esc(label),
@@ -2429,7 +2431,7 @@ async fn secrets_page(State(app): State<App>, req: Request) -> SettingsResult {
     )))
 }
 
-fn url_segment(value: &str) -> String {
+pub(crate) fn url_segment(value: &str) -> String {
     let mut out = String::with_capacity(value.len());
     for byte in value.bytes() {
         match byte {

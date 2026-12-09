@@ -44,7 +44,7 @@ use crate::{
     },
 };
 
-const READ_METHODS: [&str; 64] = [
+const READ_METHODS: [&str; 71] = [
     "server.probe",
     "server.refreshProviders",
     "tools.list",
@@ -65,6 +65,13 @@ const READ_METHODS: [&str; 64] = [
     "workspace.scanFolders",
     "workspace.taskFolder",
     "server.getProviderRuntimeModeLimits",
+    "server.getTraceDiagnostics",
+    "server.getProcessDiagnostics",
+    "server.getHostResources",
+    "server.getProcessResourceHistory",
+    "server.getResourceTelemetryHistory",
+    "server.listTextGeneratorModels",
+    "mcpGateway.servers",
     "server.getSettings",
     "server.getConfig",
     "server.getDatabaseStorage",
@@ -319,6 +326,16 @@ async fn dispatch(
         | "workspace.taskFolder"
         | "workspace.addTaskFolderRepository"
         | "server.getProviderRuntimeModeLimits"
+        | "server.getTraceDiagnostics"
+        | "server.getProcessDiagnostics"
+        | "server.getHostResources"
+        | "server.getProcessResourceHistory"
+        | "server.getResourceTelemetryHistory"
+        | "server.listTextGeneratorModels"
+        | "mcpGateway.servers"
+        | "server.checkOtlpEndpoint"
+        | "server.upsertKeybinding"
+        | "server.removeKeybinding"
         | "server.getSettings"
         | "server.getConfig"
         | "server.getDatabaseStorage"
@@ -470,6 +487,16 @@ async fn handle_unary(
             "multi-repository task folders are not supported".to_string(),
         ),
         "server.getProviderRuntimeModeLimits" => Ok(json!({ "limits": [] })),
+        "server.getTraceDiagnostics" => Ok(trace_diagnostics_value()),
+        "server.getProcessDiagnostics" => Ok(process_diagnostics_value()),
+        "server.getHostResources" => Ok(host_resources_value()),
+        "server.getProcessResourceHistory" => Ok(process_resource_history_value(payload)),
+        "server.getResourceTelemetryHistory" => Ok(resource_telemetry_history_value(payload)),
+        "server.listTextGeneratorModels" => list_text_generator_models(payload),
+        "mcpGateway.servers" => mcp_gateway_servers(app),
+        "server.checkOtlpEndpoint" => check_otlp_endpoint(payload).await,
+        "server.upsertKeybinding" => upsert_keybinding(app, payload).await,
+        "server.removeKeybinding" => remove_keybinding(app, payload).await,
         "server.getSettings" => server_settings_value(app),
         "server.getConfig" => server_config_value(app),
         "server.runStorageCleanup" => run_storage_cleanup(app).await,
@@ -3659,6 +3686,10 @@ fn stored_server_settings(app: &App) -> Result<serde_json::Map<String, Value>, S
 fn merged_server_settings(app: &App) -> Result<Value, String> {
     let mut merged = default_server_settings();
     for (key, value) in stored_server_settings(app)? {
+        // Internal rule store, not a ServerSettings field.
+        if key == "__keybindings" {
+            continue;
+        }
         merged.insert(key, value);
     }
     Ok(Value::Object(merged))
@@ -3885,7 +3916,7 @@ fn server_config_value(app: &App) -> Result<Value, String> {
         "auth": crate::auth::auth_descriptor_value(&app.auth),
         "cwd": cwd,
         "keybindingsConfigPath": format!("{cwd}/keybindings.json"),
-        "keybindings": [],
+        "keybindings": keybindings_value(app),
         "issues": [],
         "providers": refresh_providers_value()["providers"],
         "availableEditors": [],
@@ -4765,6 +4796,323 @@ async fn prepare_pull_request_thread(app: &App, payload: &Value) -> Result<Value
         "worktreePath": worktree_path,
         "isOnPullRequestHead": on_head,
     }))
+}
+
+fn meminfo_kib(name: &str) -> i64 {
+    let Ok(text) = std::fs::read_to_string("/proc/meminfo") else {
+        return 0;
+    };
+    for line in text.lines() {
+        if let Some(rest) = line.strip_prefix(name) {
+            return rest
+                .split_whitespace()
+                .next()
+                .and_then(|v| v.parse().ok())
+                .unwrap_or(0);
+        }
+    }
+    0
+}
+
+fn trace_diagnostics_value() -> Value {
+    let cwd = std::env::current_dir()
+        .map(|path| path.to_string_lossy().into_owned())
+        .unwrap_or_else(|_| ".".to_string());
+    json!({
+        "traceFilePath": format!("{cwd}/logs"),
+        "scannedFilePaths": [],
+        "readAt": now_iso(),
+        "recordCount": 0,
+        "parseErrorCount": 0,
+        "firstSpanAt": null,
+        "lastSpanAt": null,
+        "failureCount": 0,
+        "interruptionCount": 0,
+        "slowSpanThresholdMs": 0,
+        "slowSpanCount": 0,
+        "logLevelCounts": {},
+        "topSpansByCount": [],
+        "slowestSpans": [],
+        "commonFailures": [],
+        "latestFailures": [],
+        "latestWarningAndErrorLogs": [],
+        "partialFailure": null,
+        "error": null,
+    })
+}
+
+fn self_rss_bytes() -> i64 {
+    std::fs::read_to_string("/proc/self/status")
+        .map(|text| {
+            text.lines()
+                .find_map(|line| line.strip_prefix("VmRSS:"))
+                .and_then(|rest| rest.split_whitespace().next())
+                .and_then(|v| v.parse::<i64>().ok())
+                .map(|kib| kib * 1024)
+                .unwrap_or(0)
+        })
+        .unwrap_or(0)
+}
+
+fn process_diagnostics_value() -> Value {
+    let pid = std::process::id();
+    let rss = self_rss_bytes();
+    let entry = json!({
+        "pid": pid,
+        "startTimeMs": 0,
+        "ppid": 0,
+        "pgid": null,
+        "status": "running",
+        "cpuPercent": 0,
+        "rssBytes": rss,
+        "elapsed": "0s",
+        "command": "workbench",
+        "depth": 0,
+        "childPids": [],
+    });
+    json!({
+        "serverPid": pid,
+        "readAt": now_iso(),
+        "processCount": 1,
+        "totalRssBytes": rss,
+        "totalCpuPercent": 0,
+        "processes": [entry],
+        "error": null,
+    })
+}
+
+fn host_resources_value() -> Value {
+    let cpu_count = std::thread::available_parallelism().map_or(0, |n| n.get() as i64);
+    json!({
+        "sampledAt": std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map_or(0, |d| d.as_millis() as i64),
+        "cpuUtilization": null,
+        "cpuCount": cpu_count,
+        "availableMemoryBytes": meminfo_kib("MemAvailable:") * 1024,
+        "totalMemoryBytes": meminfo_kib("MemTotal:") * 1024,
+    })
+}
+
+fn process_resource_history_value(payload: &Value) -> Value {
+    json!({
+        "readAt": now_iso(),
+        "windowMs": payload.get("windowMs").and_then(Value::as_i64).unwrap_or(0),
+        "bucketMs": payload.get("bucketMs").and_then(Value::as_i64).unwrap_or(0),
+        "sampleIntervalMs": 0,
+        "retainedSampleCount": 0,
+        "totalCpuSecondsApprox": 0,
+        "buckets": [],
+        "topProcesses": [],
+        "error": null,
+    })
+}
+
+fn telemetry_health_value() -> Value {
+    let source = json!({ "status": "unavailable", "lastSampleAt": null, "lastError": null });
+    json!({
+        "native": source.clone(),
+        "desktop": source,
+        "sidecarVersion": null,
+        "sidecarPid": null,
+        "restartCount": 0,
+        "collectionDurationMicros": 0,
+        "scannedProcessCount": 0,
+        "retainedProcessCount": 0,
+        "inaccessibleProcessCount": 0,
+    })
+}
+
+fn resource_telemetry_history_value(payload: &Value) -> Value {
+    json!({
+        "readAt": now_iso(),
+        "windowMs": payload.get("windowMs").and_then(Value::as_i64).unwrap_or(0),
+        "bucketMs": payload.get("bucketMs").and_then(Value::as_i64).unwrap_or(0),
+        "sampleIntervalMs": 0,
+        "retainedSampleCount": 0,
+        "buckets": [],
+        "topProcesses": [],
+        "health": telemetry_health_value(),
+    })
+}
+
+fn list_text_generator_models(payload: &Value) -> Result<Value, String> {
+    if payload.get("test") == Some(&Value::Bool(true)) {
+        return Err("text generator testing is not supported".to_string());
+    }
+    let id = payload
+        .get("id")
+        .and_then(Value::as_str)
+        .unwrap_or_default()
+        .trim();
+    let known = crate::provider::providers()
+        .iter()
+        .any(|provider| provider.id == id);
+    if !known {
+        return Err(format!("unknown provider instance: {id}"));
+    }
+    Ok(json!({ "models": [] }))
+}
+
+fn mcp_gateway_servers(app: &App) -> Result<Value, String> {
+    let settings = merged_server_settings(app)?;
+    let enabled = settings.get("mcpGatewayEnabled") == Some(&Value::Bool(true));
+    Ok(json!({ "enabled": enabled, "servers": [] }))
+}
+
+async fn check_otlp_endpoint(payload: &Value) -> Result<Value, String> {
+    let url = payload_str(payload, "url")?.to_string();
+    let parsed = reqwest::Url::parse(&url).map_err(|error| error.to_string())?;
+    if !matches!(parsed.scheme(), "http" | "https") {
+        return Err("url must be http(s)".to_string());
+    }
+    let client = reqwest::Client::builder()
+        .redirect(reqwest::redirect::Policy::none())
+        .timeout(std::time::Duration::from_secs(5))
+        .build()
+        .map_err(|error| error.to_string())?;
+    let started = std::time::Instant::now();
+    match client.post(parsed).send().await {
+        Ok(response) => {
+            let status = response.status().as_u16();
+            if (200..300).contains(&status) {
+                Ok(json!({
+                    "_tag": "Accepted",
+                    "latencyMs": started.elapsed().as_millis() as f64,
+                }))
+            } else {
+                Ok(json!({ "_tag": "Rejected", "status": status }))
+            }
+        }
+        Err(error) => Ok(json!({
+            "_tag": "Unreachable",
+            "timedOut": error.is_timeout(),
+        })),
+    }
+}
+
+fn shortcut_from_value(raw: &str) -> Value {
+    let mut meta = false;
+    let mut ctrl = false;
+    let mut shift = false;
+    let mut alt = false;
+    let mut modifier = false;
+    let mut key = String::new();
+    for part in raw.split('+') {
+        let part = part.trim().to_ascii_lowercase();
+        match part.as_str() {
+            "meta" | "cmd" | "command" | "super" => meta = true,
+            "ctrl" | "control" => ctrl = true,
+            "shift" => shift = true,
+            "alt" | "option" => alt = true,
+            "mod" => modifier = true,
+            "" => {}
+            other => key = other.to_string(),
+        }
+    }
+    if key.is_empty() {
+        key = raw.trim().to_ascii_lowercase();
+    }
+    json!({
+        "key": key,
+        "metaKey": meta,
+        "ctrlKey": ctrl,
+        "shiftKey": shift,
+        "altKey": alt,
+        "modKey": modifier,
+    })
+}
+
+fn raw_keybinding_rules(app: &App) -> Result<Vec<Value>, String> {
+    let stored = stored_server_settings(app)?;
+    Ok(match stored.get("__keybindings") {
+        Some(Value::Array(items)) => items.clone(),
+        _ => Vec::new(),
+    })
+}
+
+fn resolved_keybindings(rules: &[Value]) -> Vec<Value> {
+    rules
+        .iter()
+        .filter_map(|rule| {
+            let obj = rule.as_object()?;
+            let command = obj.get("command")?.as_str()?;
+            let key = obj.get("key").and_then(Value::as_str).unwrap_or("");
+            Some(json!({
+                "command": command,
+                "shortcut": shortcut_from_value(key),
+            }))
+        })
+        .collect()
+}
+
+fn keybindings_value(app: &App) -> Value {
+    match raw_keybinding_rules(app) {
+        Ok(rules) => Value::Array(resolved_keybindings(&rules)),
+        Err(_) => json!([]),
+    }
+}
+
+fn rule_identity(rule: &Value) -> (String, String, String) {
+    let get = |field: &str| {
+        rule.get(field)
+            .and_then(Value::as_str)
+            .unwrap_or_default()
+            .trim()
+            .to_string()
+    };
+    (get("key"), get("command"), get("when"))
+}
+
+fn persist_keybindings(app: &App, rules: Vec<Value>) -> Result<Value, String> {
+    let mut stored = stored_server_settings(app)?;
+    stored.insert("__keybindings".to_string(), Value::Array(rules));
+    let text = serde_json::to_string(&Value::Object(stored)).map_err(|e| e.to_string())?;
+    app.store
+        .set_server_settings_json(&text)
+        .map_err(|error| error.to_string())?;
+    Ok(json!({
+        "keybindings": keybindings_value(app),
+        "issues": [],
+    }))
+}
+
+async fn upsert_keybinding(app: &App, payload: &Value) -> Result<Value, String> {
+    let key = payload_str(payload, "key")?.to_string();
+    let command = payload_str(payload, "command")?.to_string();
+    let when = payload
+        .get("when")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|w| !w.is_empty());
+    let mut rules = raw_keybinding_rules(app)?;
+    let replace_identity = payload
+        .get("replace")
+        .map(|target| rule_identity(target));
+    let new_rule = {
+        let mut rule = json!({ "key": key, "command": command });
+        if let Some(when) = when {
+            rule["when"] = json!(when);
+        }
+        rule
+    };
+    let new_identity = rule_identity(&new_rule);
+    rules.retain(|rule| {
+        let identity = rule_identity(rule);
+        identity != new_identity && Some(&identity) != replace_identity.as_ref()
+    });
+    if rules.len() >= 256 {
+        return Err("keybinding limit reached".to_string());
+    }
+    rules.push(new_rule);
+    persist_keybindings(app, rules)
+}
+
+async fn remove_keybinding(app: &App, payload: &Value) -> Result<Value, String> {
+    let target = rule_identity(payload);
+    let mut rules = raw_keybinding_rules(app)?;
+    rules.retain(|rule| rule_identity(rule) != target);
+    persist_keybindings(app, rules)
 }
 
 fn selection_parts(selection: &Value) -> (String, Option<String>) {

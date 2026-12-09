@@ -2699,6 +2699,103 @@ async fn websocket_rpc_probe_projection_subscribe_and_launch() -> Result<()> {
     let reply = recv_json(&mut socket).await?;
     assert_eq!(reply["exit"]["_tag"], "Failure", "{reply}");
 
+    // Diagnostics + text-generator models + MCP gateway + OTLP check.
+    send_json(
+        &mut socket,
+        json!({"_tag": "Request", "id": 110, "tag": "server.getTraceDiagnostics", "payload": {}, "headers": []}),
+    )
+    .await?;
+    let reply = recv_json(&mut socket).await?;
+    assert_eq!(reply["exit"]["value"]["recordCount"], 0, "{reply}");
+    assert_eq!(reply["exit"]["value"]["error"], Value::Null);
+
+    send_json(
+        &mut socket,
+        json!({"_tag": "Request", "id": 111, "tag": "server.getProcessDiagnostics", "payload": {}, "headers": []}),
+    )
+    .await?;
+    let reply = recv_json(&mut socket).await?;
+    assert!(reply["exit"]["value"]["serverPid"].as_i64().unwrap() > 0, "{reply}");
+    assert_eq!(reply["exit"]["value"]["processes"].as_array().unwrap().len(), 1);
+
+    send_json(
+        &mut socket,
+        json!({"_tag": "Request", "id": 112, "tag": "server.getHostResources", "payload": {}, "headers": []}),
+    )
+    .await?;
+    let reply = recv_json(&mut socket).await?;
+    assert!(reply["exit"]["value"]["totalMemoryBytes"].as_i64().unwrap() > 0, "{reply}");
+    assert!(reply["exit"]["value"]["cpuCount"].as_i64().unwrap() >= 1);
+
+    send_json(
+        &mut socket,
+        json!({"_tag": "Request", "id": 113, "tag": "server.getProcessResourceHistory", "payload": {"windowMs": 60000, "bucketMs": 1000}, "headers": []}),
+    )
+    .await?;
+    let reply = recv_json(&mut socket).await?;
+    assert_eq!(reply["exit"]["value"]["buckets"], json!([]));
+    assert_eq!(reply["exit"]["value"]["windowMs"], 60000);
+
+    send_json(
+        &mut socket,
+        json!({"_tag": "Request", "id": 114, "tag": "server.getResourceTelemetryHistory", "payload": {"windowMs": 60000, "bucketMs": 1000}, "headers": []}),
+    )
+    .await?;
+    let reply = recv_json(&mut socket).await?;
+    assert_eq!(reply["exit"]["value"]["health"]["native"]["status"], "unavailable", "{reply}");
+
+    send_json(
+        &mut socket,
+        json!({"_tag": "Request", "id": 115, "tag": "server.listTextGeneratorModels", "payload": {"id": "codex"}, "headers": []}),
+    )
+    .await?;
+    let reply = recv_json(&mut socket).await?;
+    assert_eq!(reply["exit"]["value"]["models"], json!([]), "{reply}");
+
+    send_json(
+        &mut socket,
+        json!({"_tag": "Request", "id": 116, "tag": "mcpGateway.servers", "payload": {}, "headers": []}),
+    )
+    .await?;
+    let reply = recv_json(&mut socket).await?;
+    assert_eq!(reply["exit"]["value"], json!({ "enabled": false, "servers": [] }), "{reply}");
+
+    send_json(
+        &mut socket,
+        json!({"_tag": "Request", "id": 117, "tag": "server.checkOtlpEndpoint", "payload": {"signal": "traces", "url": "http://127.0.0.1:1/"}, "headers": []}),
+    )
+    .await?;
+    let reply = recv_json(&mut socket).await?;
+    assert_eq!(reply["exit"]["value"]["_tag"], "Unreachable", "{reply}");
+
+    // Keybindings round-trip through getConfig.
+    send_json(
+        &mut socket,
+        json!({"_tag": "Request", "id": 118, "tag": "server.upsertKeybinding", "payload": {"key": "mod+shift+k", "command": "sidebar.toggle"}, "headers": []}),
+    )
+    .await?;
+    let reply = recv_json(&mut socket).await?;
+    assert_eq!(reply["exit"]["_tag"], "Success", "{reply}");
+    assert_eq!(reply["exit"]["value"]["keybindings"][0]["shortcut"]["key"], "k");
+    assert_eq!(reply["exit"]["value"]["keybindings"][0]["shortcut"]["shiftKey"], true);
+    assert_eq!(reply["exit"]["value"]["keybindings"][0]["shortcut"]["modKey"], true);
+
+    send_json(
+        &mut socket,
+        json!({"_tag": "Request", "id": 119, "tag": "server.getConfig", "payload": {}, "headers": []}),
+    )
+    .await?;
+    let reply = recv_json(&mut socket).await?;
+    assert_eq!(reply["exit"]["value"]["keybindings"].as_array().unwrap().len(), 1, "{reply}");
+
+    send_json(
+        &mut socket,
+        json!({"_tag": "Request", "id": 120, "tag": "server.removeKeybinding", "payload": {"key": "mod+shift+k", "command": "sidebar.toggle"}, "headers": []}),
+    )
+    .await?;
+    let reply = recv_json(&mut socket).await?;
+    assert_eq!(reply["exit"]["value"]["keybindings"], json!([]), "{reply}");
+
     drop(socket);
     serve.abort();
     Ok(())

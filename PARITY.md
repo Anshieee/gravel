@@ -370,7 +370,7 @@ snapshots instead of domain events/patches. Method strings are the raw
 | `mcpApps.updateModelContext` | — | Pending |
 | `provider.uploadFeedback` | — | Pending |
 | `provider.mcpSignIn.start` | — | Pending |
-| `mcpGateway.servers` | `toolsList`-ish via `/mcp` discovery only | Partial |
+| `mcpGateway.servers` | WS `mcpGateway.servers` (`src/ws.rs`: stored `mcpGatewayEnabled` + empty servers); `/mcp` discovery | Partial | Exercised 2026-12-09 over a real websocket. Gaps: no gateway accounts/sign-in state, servers always empty (no gateway registry exists) |
 | `mcpGateway.serverIcons` | — | Pending |
 | `mcpGateway.signIn.start` / `mcpGateway.signIn.complete` / `mcpGateway.signOut` | — | Pending |
 | `provider.mcpSignIn.complete` | — | Pending |
@@ -439,7 +439,8 @@ snapshots instead of domain events/patches. Method strings are the raw
 | `server.updateServer` / `server.updateServerWithProgress` / `server.commitDesktopUpdate` | — | Pending |
 | `tools.list` | WS `tools.list` (`src/ws.rs` → empty `mcpServers`/`skills`); `/mcp` tool list (stateless subset, `src/mcp.rs`) | Partial | Exercised 2026-12-09 over a real websocket. Gap: agent-config MCP server + skill discovery not implemented (empty lists are truthful for our config surface, which has neither) |
 | `tools.agentMcpServers` | WS `tools.agentMcpServers` (`src/ws.rs` → empty list) | Partial | Exercised 2026-12-09. Gap: agent-config MCP discovery not implemented (empty is truthful for our config surface) |
-| `server.upsertKeybinding` / `server.removeKeybinding` | — (settings page pending) | Pending |
+| `server.upsertKeybinding` | WS `server.upsertKeybinding` (`src/ws.rs`: rules persisted in the settings table under a stripped internal key; shortcut parsed from `mod+shift+k` form) | Partial | Exercised 2026-12-09 over a real websocket (upsert → getConfig shows rule → remove). Gaps: `whenAst` not computed (when-clause semantics lost), command validation is shallow (any string accepted), no keybindings file on disk |
+| `server.removeKeybinding` | WS `server.removeKeybinding` (`src/ws.rs`: exact key+command+when removal) | Partial | Exercised 2026-12-09 over a real websocket |
 | `server.runStorageCleanup` | WS `server.runStorageCleanup` (`src/ws.rs`: managed-worktree retention sweep honoring stored storageCleanup settings; default null retention removes nothing) | Partial | Exercised 2026-12-09 over a real websocket (manual trigger, empty sweep). Gaps: browser-artifacts/logs kinds never emitted, keepWhen modes approximated from porcelain files, settled-thread retention ignored |
 | `server.getStorageCleanupReport` | WS stream (`src/ws.rs`: initial null chunk held open) | Partial | Exercised 2026-12-09. Gap: reports are not persisted, so later cleanups never push (runStorageCleanup's own reply carries the report) |
 | `server.getDatabaseStorage` | WS stream (`src/ws.rs` → `store::database_storage` PRAGMA page/freelist math, resend on updates) | Partial | Exercised 2026-12-09 over a real websocket. Gaps: compactCommand is our CLI name, canReclaim always true |
@@ -449,8 +450,13 @@ snapshots instead of domain events/patches. Method strings are the raw
 | `server.discoverSourceControl` | WS `server.discoverSourceControl` (`src/ws.rs`: git/gh PATH probe + our five forge kinds with env-token hints); forge detect (`GET /api/v1/threads/{id}/forge`) | Partial | Exercised 2026-12-09 over a real websocket. Gaps: auth always `unknown` (no per-host probing), no jj/cursor-origin/gitcafe/tanstack entries, versions null |
 | `server.checkSecretSource` | WS `server.checkSecretSource` (`src/ws.rs`: env-kind providers resolve iff the named env var is non-empty; other providers Failed) | Partial | Exercised 2026-12-09 over a real websocket (unset → Failed, PATH → Resolved). Gaps: no 1Password/vault providers, provider-id matching is substring `env` |
 | `server.searchAcpRegistry`, `server.prepareAcpRegistryAgent`, `server.uninstallAcpRegistryManagedBinary`, `server.acceptAcpRegistryUrlAuth`, `server.listAcpRegistrySessions`, `server.importAcpRegistrySession`, `server.deleteAcpRegistrySession`, `server.listAcpRegistryProviders`, `server.setAcpRegistryProvider`, `server.disableAcpRegistryProvider`, `server.logoutAcpRegistry` | generic ACP via `WORKBENCH_ACP_COMMAND` (`src/acp.rs`) | Partial (one row per method when upgraded; registry/catalogue itself Pending) |
-| `server.getTraceDiagnostics` / `server.getProcessDiagnostics` / `server.getHostResources` / `server.getProcessResourceHistory` / `server.getResourceTelemetryHistory` / `server.retryResourceTelemetry` / `server.checkOtlpEndpoint` | — | Pending |
-| `server.listTextGeneratorModels` | — | Pending |
+| `server.getTraceDiagnostics` | WS (`src/ws.rs`: zero-count result over the logs dir; stderr tracing only) | Partial | Exercised 2026-12-09 over a real websocket. Gaps: no span files are scanned (counts always zero), slowSpanThresholdMs 0 = unconfigured |
+| `server.getProcessDiagnostics` | WS (`src/ws.rs`: self entry from `/proc/self/status` RSS + pid) | Partial | Exercised 2026-12-09. Gaps: single-process list, cpuPercent/elapsed/startTime placeholders, no child-process tree |
+| `server.getHostResources` | WS (`src/ws.rs`: real `/proc/meminfo` totals + parallelism; cpuUtilization null) | Partial | Exercised 2026-12-09. Gaps: no CPU sampling loop, disk fields omitted |
+| `server.getProcessResourceHistory` / `server.getResourceTelemetryHistory` | WS (`src/ws.rs`: empty buckets/topProcesses echoing window inputs; telemetry health unavailable) | Partial | Exercised 2026-12-09. Gaps: no sampling retention exists (all counts zero) |
+| `server.retryResourceTelemetry` | — (unknown-tag defect over `/ws`) | Pending | No telemetry collector exists to retry |
+| `server.checkOtlpEndpoint` | WS (`src/ws.rs`: real POST probe, 5s timeout, no redirects → Accepted/Rejected/Unreachable tagged results) | Partial | Exercised 2026-12-09 over a real websocket (loopback-refused → Unreachable). Gap: empty POST body (no signal payload), operator-gated via scope check |
+| `server.listTextGeneratorModels` | WS (`src/ws.rs`: known catalog instances → empty models; unknown instance/test=true are defects) | Partial | Exercised 2026-12-09 over a real websocket. Gaps: no text-generation drivers exist (no model listing or probe runs) |
 | `server.prepareTriage` | — | Pending |
 | `server.signalProcess` | — | Pending |
 | `server.reportClientActivity` | WS `server.reportClientActivity` (`src/ws.rs` → accepts, returns void) | Partial | Exercised 2026-12-09. Gap: activity is not retained (no notification/background state consumes it) |
@@ -700,7 +706,7 @@ errors (`src/more_forges.rs` header; `src/forge.rs:1054`).
 | i18n desktop (`apps/desktop/src/i18n/messages.ts`) | hardcoded English | Pending | — |
 | Keyboard shortcuts web (`apps/web/src/shortcuts/{dispatcher,chatRouteCommands,commandPaletteCommands,rightPanelShortcuts}.ts`, `contracts/keybindings.ts`) | form submits; Enter-to-send in desktop (`workbench-desktop.rs:4627 enter_pressed`) | Partial | No shortcut registry, palette, keybinding settings, or dispatcher |
 | Keyboard shortcuts mobile (`features/keyboard/*`) | — | Pending | No hardware-keyboard commands/palette |
-| Server keybindings storage (`server.upsertKeybinding` RPC) | — | Pending | See §5d |
+| Server keybindings storage (`server.upsertKeybinding` RPC) | WS upsert/remove with rules persisted in the settings table (see §5d) | Partial | Exercised 2026-12-09; whenAst not computed |
 | Auth: OAuth2/OIDC + DPoP (`auth.ts`, `cloud/dpop.ts`, Clerk shells) | bearer token + cookie login + pairing (`src/auth.rs`) | Partial | Local token model only; no OAuth/DPoP/Clerk |
 | Auth scopes/permissions (`clientRpcPermissions.ts`, environment authorization) | read-only vs operator device roles (`src/auth.rs:256` admin gate) | Partial | Two roles only; no scoped RPC permission matrix |
 | Agent connect/approve (`approve-agent.tsx`, `connect-agent.tsx`, `components/auth/*`) | `/pair` redeem (partial analogue) | Partial | No agent-approval flow |

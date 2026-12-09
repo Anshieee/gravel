@@ -124,6 +124,40 @@ pub(crate) async fn sample() -> Snapshot {
     snapshot_from_samples(previous, current, server_pid, started.elapsed())
 }
 
+#[cfg(target_os = "linux")]
+pub(crate) struct LocalProcess {
+    pub parent: u32,
+    pub name: String,
+    start_ticks: u64,
+}
+
+#[cfg(target_os = "linux")]
+impl LocalProcess {
+    pub(crate) fn still_live(&self, pid: u32) -> bool {
+        std::fs::read_to_string(format!("/proc/{pid}/stat"))
+            .ok()
+            .and_then(|stat| platform::process_stat(&stat, pid, 0, 1))
+            .is_some_and(|process| {
+                process.start_ticks == self.start_ticks && !matches!(process.status, 'Z' | 'X')
+            })
+    }
+}
+
+#[cfg(target_os = "linux")]
+pub(crate) fn local_processes() -> BTreeMap<u32, LocalProcess> {
+    platform::sample(std::process::id())
+        .processes
+        .into_iter()
+        .map(|(pid, process)| {
+            (pid, LocalProcess {
+                parent: process.parent,
+                name: process.command,
+                start_ticks: process.start_ticks,
+            })
+        })
+        .collect()
+}
+
 async fn read_sample(server_pid: u32) -> Sample {
     tokio::task::spawn_blocking(move || platform::sample(server_pid))
         .await

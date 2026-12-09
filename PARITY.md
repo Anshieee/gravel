@@ -627,7 +627,7 @@ Rust analogues: forge panels + `/api/v1/threads/{id}/forge*`
 | `subscribeTerminalMetadata` | WS `subscribeTerminalMetadata` (`src/ws.rs`: snapshot chunk + 2s-polled upsert/remove from `pty::summaries`) | Partial | Exercised 2026-12-09 over a real websocket (reopened terminal appears in snapshot). Gaps: one terminal per thread (terminalId always "default"), hasRunningSubprocess mirrors liveness only |
 | `subscribePreviewEvents` | — | Pending |
 | `subscribeHtmlPreviewTheme` | — | Pending |
-| `subscribeDiscoveredLocalServers` | — | Pending |
+| `subscribeDiscoveredLocalServers` | WS stream and Linux TCP listener discovery for running terminal descendants (`src/local_servers.rs`) | Partial | 2026-12-09 live websocket received an empty snapshot, a scratch PTY-owned HTTP listener with thread attribution, then removal after terminal shutdown. A separate listener stayed out of the results. Configured URL probing, agent attribution, other interfaces, and non-Linux discovery remain pending. |
 | `subscribeDeviceState` | — (device = paired client here) | Pending |
 | `subscribeServerConfig` | WS `subscribeServerConfig` (`src/ws.rs`: snapshot chunk, then full snapshot resend per store update) | Partial | Exercised 2026-12-09 over a real websocket. Gaps: no settingsPatched/provider-delta events, subscribe options (digests/omit flags) ignored |
 | `subscribeServerLifecycle` | WS `subscribeServerLifecycle` (`src/ws.rs`: welcome+ready chunks, then held open) | Partial | Exercised 2026-12-09 over a real websocket. Gaps: bootstrap fields static (`complete`, no project/thread ids), no legacy-migration or update-outcome events |
@@ -758,7 +758,7 @@ errors (`src/more_forges.rs` header; `src/forge.rs:1054`).
 |---|---|---|---|
 | Interactive browser sessions (`apps/web/src/browser/*`, `preview/BrowserSession.ts`, CDP relay, pick/annotation, passkeys) | — | Pending | Rust has no interactive browser |
 | Headless HTML preview capture/record (`apps/server/src/htmlRender/*`, `previewCapture.ts`) | `src/browser.rs` Chromium capture + ≤10s recording, `POST .../preview/capture|record` | Partial | Capture/record only; `WORKBENCH_BROWSER_BIN`; upstream preview RPC surface (§5c) mostly Pending. Browser tests are `#[ignore]`d fixtures per `README.md:113` |
-| Local preview servers / discovered servers (`preview.stopLocalServer`, `subscribeDiscoveredLocalServers`) | — | Pending | No local-server discovery/management |
+| Local preview servers / discovered servers (`preview.stopLocalServer`, `subscribeDiscoveredLocalServers`) | `src/local_servers.rs`, Browser panel Local servers list and RPC stream | Partial | 2026-12-09 scratch Chromium opened Browser from the task toolbar, displayed a live Linux terminal server, and removed it after the terminal closed. Upstream uses an embedded desktop preview. Standalone stop, preview sessions, and cross-host/device access remain pending. |
 | Device previews/emulators (`apps/mobile/src/features/devices/*`, `device.*` RPC) | — | Pending | No device streaming (Rust "devices" = paired API clients) |
 | Paired-device access / roles (`contracts/device.ts`, `server/device/*`) | `src/devices.rs`, `src/auth.rs` pairing codes (10-min expiry), read-only vs operator (`README.md:85`) | Partial | CLI/browser pairing only; test `device_pairing_narrows_access_persists_and_revokes` (Unverified) |
 | Hosted account / T3 Connect / Clerk (`apps/web/src/cloud/*`, `components/clerk/*`, `apps/server/src/cloud/*`) | — | Pending | No hosted accounts, sign-in, user profiles, or billing |

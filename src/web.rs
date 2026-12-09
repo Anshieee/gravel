@@ -1005,6 +1005,11 @@ fn thread_header(page: &Page<'_>, project: Option<&Project>, title: &str) -> Str
     }
     if let Some(thread) = page.selected.filter(|_| page.can_operate) {
         out.push_str(&icon_link(
+            "globe",
+            "Browser",
+            &format!("/thread/{}/preview", thread.id),
+        ));
+        out.push_str(&icon_link(
             "terminal",
             "Terminal",
             &format!("/thread/{}/terminal", thread.id),

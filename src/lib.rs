@@ -14,6 +14,7 @@ mod extra_providers;
 mod forge;
 pub mod import_t3;
 mod issue_tracker;
+mod local_servers;
 mod mcp;
 mod more_forges;
 mod onboarding;

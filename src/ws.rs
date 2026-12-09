@@ -72,6 +72,7 @@ const READ_METHODS: &[&str] = &[
     "server.getNpmRelease",
     "server.prepareTriage",
     "preview.list",
+    "subscribeDiscoveredLocalServers",
     "mcpGateway.servers",
     "server.getSettings",
     "server.getConfig",
@@ -127,7 +128,7 @@ const READ_METHODS: &[&str] = &[
     "orchestration.subscribeShell",
 ];
 
-const STREAM_METHODS: [&str; 16] = [
+const STREAM_METHODS: &[&str] = &[
     "orchestration.subscribeThread",
     "orchestration.subscribeShell",
     "terminal.attach",
@@ -144,6 +145,7 @@ const STREAM_METHODS: [&str; 16] = [
     "server.getStorageCleanupReport",
     "subscribeServerLifecycle",
     "subscribeAuthAccess",
+    "subscribeDiscoveredLocalServers",
 ];
 
 pub(crate) async fn upgrade(
@@ -687,6 +689,9 @@ async fn stream_loop(
     if tag == "subscribeTerminalMetadata" {
         return terminal_metadata_stream(app, id, tx).await;
     }
+    if tag == "subscribeDiscoveredLocalServers" {
+        return local_servers_stream(app, id, tx).await;
+    }
     if tag == "scheduledTasks.subscribe" {
         return scheduled_tasks_stream(app, id, tx).await;
     }
@@ -759,6 +764,32 @@ async fn stream_loop(
                     .await
                     .map_err(|_| "connection closed".to_string())?;
             }
+        }
+    }
+}
+
+async fn local_servers_stream(
+    app: &App,
+    id: &Value,
+    tx: &mpsc::Sender<String>,
+) -> Result<(), String> {
+    let mut last = None;
+    let mut tick = tokio::time::interval(std::time::Duration::from_secs(2));
+    tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+    loop {
+        tokio::select! {
+            _ = app.shutdown.cancelled() => return Ok(()),
+            _ = tick.tick() => {}
+        }
+        let servers = crate::local_servers::scan(app, None).await;
+        if last.as_ref() != Some(&servers) {
+            tx.send(chunk_frame(id, vec![json!({
+                "servers": servers,
+                "scannedAt": now_iso(),
+            })]))
+            .await
+            .map_err(|_| "connection closed".to_string())?;
+            last = Some(servers);
         }
     }
 }

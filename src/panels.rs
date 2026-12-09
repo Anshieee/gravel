@@ -514,6 +514,40 @@ async fn preview_panel(
     Query(selection): Query<FileSelection>,
 ) -> PanelResult<Html<String>> {
     let thread = app.thread(id)?;
+    if selection.path.is_empty() {
+        let servers = crate::local_servers::scan(&app, Some(id)).await;
+        let mut body = format!(
+            r#"<section class="preview-local-servers"><header><h2>{}Local servers</h2>
+<a class="icon-control" href="/thread/{id}/preview" aria-label="Refresh local servers" title="Refresh local servers">{}</a>
+</header>"#,
+            crate::web::symbol("globe"),
+            crate::web::symbol("refresh"),
+        );
+        if servers.is_empty() {
+            let message = if cfg!(target_os = "linux") {
+                "Run a development server in this task’s terminal to see its address here."
+            } else {
+                "Local server discovery is unavailable on this environment."
+            };
+            write!(body, "<p>{message}</p>").unwrap();
+        } else {
+            body.push_str(r#"<ul aria-label="Local server addresses">"#);
+            for server in servers {
+                write!(
+                    body,
+                    "<li><strong>{}</strong><code>{}</code></li>",
+                    escape(server.process_name.as_deref().unwrap_or("Server")),
+                    escape(&server.url),
+                )
+                .unwrap();
+            }
+            body.push_str("</ul>");
+        }
+        write!(body,
+            r#"<a class="btn" href="/thread/{id}/terminal">Open terminal</a></section>"#
+        ).unwrap();
+        return Ok(Html(panel("Browser", &thread, &body)));
+    }
     if !html_file(&selection.path) {
         return Err(ApiError::bad("Select an HTML file inside this workspace"));
     }

@@ -2195,7 +2195,15 @@ async fn websocket_rpc_probe_projection_subscribe_and_launch() -> Result<()> {
         }, "headers": []}),
     )
     .await?;
-    let reply = recv_json(&mut socket).await?;
+    let mut reply = None;
+    for _ in 0..10 {
+        let frame = recv_json(&mut socket).await?;
+        if frame.get("requestId") == Some(&json!(63)) {
+            reply = Some(frame);
+            break;
+        }
+    }
+    let reply = reply.expect("archived upsert answers");
     assert_eq!(reply["exit"]["_tag"], "Success", "{reply}");
     let archived_task = reply["exit"]["value"]["task"]["id"].as_str().unwrap().to_string();
     send_json(

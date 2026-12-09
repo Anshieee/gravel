@@ -2554,6 +2554,7 @@ async fn scheduled_tasks_stream(
     let mut updates = app.updates.subscribe();
     let mut tick = tokio::time::interval(std::time::Duration::from_secs(5));
     tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+    tick.tick().await; // interval's first tick is immediate; don't resend yet
     loop {
         tokio::select! {
             _ = app.shutdown.cancelled() => return Ok(()),

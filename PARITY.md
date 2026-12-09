@@ -216,7 +216,7 @@ Rust server.
 | `ipc/methods/window.ts` (window/fullscreen/popout) | — | Pending | No popout/fullscreen handling found |
 | `ipc/methods/clientSettings.ts`, `settings/` | Appearance cookie page (unwired `settings_ui.rs`) | Partial | No desktop settings store |
 | `ipc/methods/connectionCatalog.ts`, `app/DesktopConnectionCatalogStore.ts` | URL/token config `workbench-desktop.rs:416 validate_server_url` | Partial | Single-server config; no multi-environment catalog |
-| `ipc/methods/localEnvironment.ts`, `backend/*` (managed server pool/recovery) | — (server is separate process) | Pending | Desktop does not spawn/supervise the server |
+| `ipc/methods/localEnvironment.ts`, `backend/*` (managed server pool/recovery) | `src/desktop_local.rs`, desktop Start/Stop controls, `--managed-local` | Partial | 2026-12-09 Linux native X11 run started, authenticated, stopped and restarted a scratch server through the desktop controls. `tests/desktop_local.rs` also verified token enforcement and external server adoption. Owned startup requires the child listener announcement and a successful health probe. Remaining: multiple managed environments, SSH/WSL/Tailscale, fd3 bootstrap and per-launch readiness token, persisted enable setting and relaunch, crash recovery, and macOS/Windows runs. |
 | `ipc/methods/sshEnvironment.ts`, `ssh/DesktopSshEnvironment.ts` | `src/tunnel.rs` CLI tunnel only | Partial | SSH forwarding CLI; no SSH environment onboarding |
 | `ipc/methods/wsl.ts`, `wsl/*` | — | Pending | No WSL |
 | `ipc/methods/updates.ts`, `updates/DesktopUpdates.ts`, `ElectronUpdater.ts` | — | Pending | No self-update |

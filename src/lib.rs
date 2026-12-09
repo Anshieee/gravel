@@ -4,6 +4,8 @@ mod auth;
 mod browser;
 mod codex_app;
 mod cursor;
+#[cfg(feature = "desktop")]
+pub mod desktop_local;
 mod diagnostics;
 mod devices;
 mod draft_workspace;

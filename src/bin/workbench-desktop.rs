@@ -47,6 +47,11 @@
 //!   rejected before any request is sent.
 //! * No `Origin` header is sent, matching the CLI; the server's CSRF guard
 //!   accepts header-less non-browser requests.
+//! * Managed local server (opt-in, see `workbench::desktop_local`): for a
+//!   loopback HTTP URL the desktop can spawn `workbench serve
+//!   --require-token` itself and stop only that child. A server that is
+//!   already running at the URL is adopted as external and never owned
+//!   or stopped; remote/HTTPS URLs always use the plain Connect flow.
 
 use std::{
     collections::HashSet,
@@ -60,6 +65,9 @@ use clap::Parser;
 use eframe::egui::{self, Color32, RichText};
 use reqwest::{Client, Method, Url};
 use serde::Deserialize;
+use workbench::desktop_local::{
+    LocalServerConfig, LocalStartOutcome, ManagedLocalServer, loopback_http_origin,
+};
 
 const DEFAULT_URL: &str = "http://127.0.0.1:7878";
 /// Mirrors the server's prompt size limit (`MAX_PROMPT` in `server.rs`).
@@ -89,15 +97,30 @@ struct Cli {
     /// File containing the bearer access token (first line, trimmed).
     #[arg(long, env = "WORKBENCH_TOKEN_FILE")]
     token_file: Option<PathBuf>,
+    /// `workbench` server binary the managed local server is spawned
+    /// from. Defaults to a sibling of this executable, then PATH.
+    #[arg(long, env = "WORKBENCH_SERVER_BIN")]
+    server_bin: Option<PathBuf>,
+    /// Data directory of the managed local server (its access token
+    /// lives at `<data-dir>/access-token`). Defaults to the CLI's
+    /// per-user Workbench data directory.
+    #[arg(long, env = "WORKBENCH_DATA_DIR")]
+    data_dir: Option<PathBuf>,
+    /// Start the managed local server at launch when the server URL is
+    /// loopback HTTP; an already-running server is adopted, not owned.
+    /// Remote/HTTPS URLs are unaffected (plain Connect).
+    #[arg(long, env = "WORKBENCH_MANAGED_LOCAL_SERVER")]
+    managed_local: bool,
 }
 
 fn main() -> Result<()> {
     let cli = Cli::parse();
+    let data_dir = cli.data_dir.clone().unwrap_or_else(default_data_dir);
     let token_path = cli
         .token_file
         .filter(|path| !path.as_os_str().is_empty())
         .map(|path| path.display().to_string())
-        .unwrap_or_else(default_token_path);
+        .unwrap_or_else(|| data_dir.join("access-token").display().to_string());
 
     let runtime = tokio::runtime::Builder::new_multi_thread()
         .enable_all()
@@ -114,6 +137,8 @@ fn main() -> Result<()> {
         .context("Could not build the HTTP client")?;
 
     let url = cli.url;
+    let server_bin = cli.server_bin;
+    let managed_local = cli.managed_local;
     let options = eframe::NativeOptions {
         viewport: egui::ViewportBuilder::default()
             .with_title("Workbench")
@@ -127,7 +152,14 @@ fn main() -> Result<()> {
         options,
         Box::new(move |_cc| {
             Ok(Box::new(DesktopApp::new(
-                runtime, handle, client, url, token_path,
+                runtime,
+                handle,
+                client,
+                url,
+                token_path,
+                server_bin,
+                data_dir,
+                managed_local,
             )))
         }),
     )
@@ -135,12 +167,11 @@ fn main() -> Result<()> {
     Ok(())
 }
 
-/// Same default token location as the `workbench` CLI.
-fn default_token_path() -> String {
+/// Same default data directory as the `workbench` CLI.
+fn default_data_dir() -> PathBuf {
     directories::ProjectDirs::from("", "", "Workbench")
-        .map(|dirs| dirs.data_local_dir().join("access-token"))
-        .map(|path| path.display().to_string())
-        .unwrap_or_default()
+        .map(|dirs| dirs.data_local_dir().to_path_buf())
+        .unwrap_or_else(|| PathBuf::from("workbench-data"))
 }
 
 // ---------------------------------------------------------------------------
@@ -776,6 +807,9 @@ enum Command {
         token: Option<String>,
         spec: Box<WorkspaceSpec>,
     },
+    StartLocal {
+        config: LocalServerConfig,
+    },
 }
 
 enum Msg {
@@ -817,6 +851,14 @@ enum Msg {
         kind: WorkspaceKind,
         thread_id: i64,
         result: std::result::Result<WorkspaceOutcome, String>,
+    },
+    LocalStarted {
+        origin: Url,
+        outcome: std::result::Result<LocalStartOutcome, String>,
+    },
+    LocalStopped {
+        pid: u32,
+        result: std::result::Result<String, String>,
     },
 }
 
@@ -989,6 +1031,21 @@ fn spawn_command(
                     thread_id,
                     result: result.map_err(|error| format!("{error:#}")),
                 }
+            }
+            Command::StartLocal { config } => {
+                // Spawning and the readiness wait block; keep them off the
+                // async workers. The owned child comes back through the
+                // message so the UI thread holds the only other handle.
+                let origin = config.origin().clone();
+                let joined = tokio::task::spawn_blocking(move || {
+                    ManagedLocalServer::start_with_timeout(&config, Duration::from_secs(20))
+                })
+                .await;
+                let outcome = match joined {
+                    Ok(result) => result,
+                    Err(error) => Err(format!("Local server start task failed: {error}")),
+                };
+                Msg::LocalStarted { origin, outcome }
             }
         };
         let _ = tx.send(msg);
@@ -1810,6 +1867,57 @@ async fn execute_mutation(
 // The egui application
 // ---------------------------------------------------------------------------
 
+/// Managed-local-server lifecycle shown in the top bar. `External`
+/// means a server was already running at the URL: the desktop adopted
+/// it for connecting and will never stop it. Only `Running` holds a
+/// child this process spawned (in `DesktopApp::local_server`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum LocalStatus {
+    NotStarted,
+    Starting,
+    External(String),
+    Running { pid: u32, origin: String },
+    Stopping,
+    Stopped(String),
+    Failed(String),
+}
+
+impl LocalStatus {
+    fn describe(&self) -> String {
+        match self {
+            LocalStatus::NotStarted => {
+                "Local server: not started (external/remote server only)".to_owned()
+            }
+            LocalStatus::Starting => "Local server: starting…".to_owned(),
+            LocalStatus::External(origin) => format!(
+                "Local server: already running at {origin} (external; not owned, will not be stopped)"
+            ),
+            LocalStatus::Running { pid, origin } => {
+                format!("Local server: running (pid {pid}) at {origin}")
+            }
+            LocalStatus::Stopping => "Local server: stopping…".to_owned(),
+            LocalStatus::Stopped(note) => format!("Local server: stopped ({note})"),
+            LocalStatus::Failed(message) => {
+                format!(
+                    "Local server: failed — {}",
+                    first_line_truncated(message, 160)
+                )
+            }
+        }
+    }
+}
+
+/// First line of `message`, truncated, for one-line status labels.
+fn first_line_truncated(message: &str, max_chars: usize) -> String {
+    let first = message.lines().next().unwrap_or_default();
+    let truncated: String = first.chars().take(max_chars).collect();
+    if first.chars().count() > max_chars {
+        format!("{truncated}…")
+    } else {
+        truncated
+    }
+}
+
 struct DesktopApp {
     /// Kept alive for the app's lifetime; dropping it aborts background tasks.
     _runtime: tokio::runtime::Runtime,
@@ -1830,6 +1938,14 @@ struct DesktopApp {
     pending: HashSet<&'static str>,
     error: Option<String>,
     notice: Option<String>,
+
+    // Managed local server (session-only enable flag; no persisted
+    // setting and no relaunch-on-toggle, unlike upstream).
+    local_enabled: bool,
+    local_status: LocalStatus,
+    local_server: Option<ManagedLocalServer>,
+    local_server_bin: Option<PathBuf>,
+    local_data_dir: PathBuf,
 
     // Server data.
     providers: Vec<ProviderInfo>,
@@ -1908,12 +2024,16 @@ struct DesktopApp {
 }
 
 impl DesktopApp {
+    #[allow(clippy::too_many_arguments)]
     fn new(
         runtime: tokio::runtime::Runtime,
         handle: tokio::runtime::Handle,
         client: Client,
         server_url: String,
         token_path: String,
+        server_bin: Option<PathBuf>,
+        data_dir: PathBuf,
+        managed_local: bool,
     ) -> Self {
         let (tx, rx) = channel();
         Self {
@@ -1933,6 +2053,11 @@ impl DesktopApp {
             pending: HashSet::new(),
             error: None,
             notice: None,
+            local_enabled: managed_local,
+            local_status: LocalStatus::NotStarted,
+            local_server: None,
+            local_server_bin: server_bin,
+            local_data_dir: data_dir,
             providers: Vec::new(),
             projects: Vec::new(),
             threads: Vec::new(),
@@ -2050,6 +2175,89 @@ impl DesktopApp {
                     },
                 );
             }
+        }
+    }
+
+    /// Managed-start configuration from the current URL/bin/data-dir
+    /// fields. Fails with the reason remote/HTTPS URLs are not spawned.
+    fn local_config(&self) -> std::result::Result<LocalServerConfig, String> {
+        let origin = loopback_http_origin(&self.server_url)?;
+        LocalServerConfig::new(
+            self.local_server_bin.clone(),
+            self.local_data_dir.clone(),
+            &origin,
+        )
+    }
+
+    fn start_local(&mut self, ctx: &egui::Context) {
+        if self.busy("local_start") || self.busy("local_stop") || self.local_server.is_some() {
+            return;
+        }
+        match self.local_config() {
+            Err(message) => {
+                self.local_status = LocalStatus::Failed(message.clone());
+                self.set_error(message);
+            }
+            Ok(config) => {
+                self.local_status = LocalStatus::Starting;
+                self.error = None;
+                self.notice = None;
+                self.pending.insert("local_start");
+                self.spawn(ctx, Command::StartLocal { config });
+            }
+        }
+    }
+
+    fn stop_local(&mut self, ctx: &egui::Context) {
+        if self.busy("local_stop") {
+            return;
+        }
+        let Some(server) = self.local_server.take() else {
+            return;
+        };
+        self.local_status = LocalStatus::Stopping;
+        self.pending.insert("local_stop");
+        let pid = server.pid();
+        let tx = self.tx.clone();
+        self.handle.spawn_blocking(move || {
+            let mut server = server;
+            let result = server.stop();
+            let _ = tx.send(Msg::LocalStopped { pid, result });
+        });
+        ctx.request_repaint();
+    }
+
+    /// Notice an unexpected exit of the owned child (crash) between
+    /// frames. No automatic restart: report it with the captured log
+    /// tail so the user can restart deliberately.
+    fn poll_local_exit(&mut self) {
+        let exited = self
+            .local_server
+            .as_mut()
+            .and_then(ManagedLocalServer::poll_exit);
+        if let Some(exit) = exited {
+            let logs = self
+                .local_server
+                .as_ref()
+                .map_or_else(Vec::new, ManagedLocalServer::logs);
+            let tail = if logs.is_empty() {
+                String::new()
+            } else {
+                let start = logs.len().saturating_sub(10);
+                format!("\nLast server output:\n{}", logs[start..].join("\n"))
+            };
+            self.local_server = None;
+            self.connected = false;
+            let message = format!("Managed local server exited unexpectedly: {exit}{tail}");
+            self.local_status = LocalStatus::Failed(message.clone());
+            self.set_error(message);
+        }
+    }
+
+    /// Graceful stop on app exit (also the `Drop` backstop's job).
+    fn shutdown_local_server(&mut self) {
+        if let Some(mut server) = self.local_server.take() {
+            let _ = server.stop();
         }
     }
 
@@ -2379,6 +2587,12 @@ impl DesktopApp {
                         Ok(data) => {
                             self.connected = true;
                             self.error = None;
+                            if matches!(
+                                self.local_status,
+                                LocalStatus::Failed(_) | LocalStatus::Stopped(_)
+                            ) {
+                                self.local_status = LocalStatus::NotStarted;
+                            }
                             self.notice = Some(format!("Connected to {origin}"));
                             // A (re)connect may point at a different server:
                             // workspace panels must not show the old one's data.
@@ -2401,6 +2615,12 @@ impl DesktopApp {
                         Ok(data) => {
                             self.connected = true;
                             self.error = None;
+                            if matches!(
+                                self.local_status,
+                                LocalStatus::Failed(_) | LocalStatus::Stopped(_)
+                            ) {
+                                self.local_status = LocalStatus::NotStarted;
+                            }
                             self.notice = Some("Server data refreshed".into());
                             self.apply_lists(data);
                             self.after_lists_loaded(ctx);
@@ -2602,6 +2822,54 @@ impl DesktopApp {
                         Err(message) => self.set_error(message),
                     }
                 }
+                Msg::LocalStarted { origin, outcome } => {
+                    self.pending.remove("local_start");
+                    match outcome {
+                        Ok(LocalStartOutcome::External { origin }) => {
+                            self.local_status = LocalStatus::External(origin.to_string());
+                            self.server_url = origin.to_string();
+                            self.connect(ctx);
+                            self.notice = Some(format!("Connected to an existing server at {origin}."));
+                        }
+                        Ok(LocalStartOutcome::Managed(server)) => {
+                            let pid = server.pid();
+                            self.token_path = server.token_path().display().to_string();
+                            self.local_data_dir = server.data_dir().to_path_buf();
+                            // The managed server enforces the token in its
+                            // data dir; a typed token for some other server
+                            // would only earn a 401 here.
+                            self.typed_token.clear();
+                            self.local_status = LocalStatus::Running {
+                                pid,
+                                origin: origin.to_string(),
+                            };
+                            self.local_server = Some(server);
+                            self.server_url = origin.to_string();
+                            self.connect(ctx);
+                            self.notice = Some(format!("Local server started (PID {pid})."));
+                        }
+                        Err(message) => {
+                            self.local_status = LocalStatus::Failed(message.clone());
+                            self.set_error(message);
+                        }
+                    }
+                }
+                Msg::LocalStopped { pid, result } => {
+                    self.pending.remove("local_stop");
+                    self.connected = false;
+                    match result {
+                        Ok(note) => {
+                            self.local_status = LocalStatus::Stopped(note.clone());
+                            self.notice = Some(note);
+                        }
+                        Err(message) => {
+                            let message =
+                                format!("Could not stop local server (pid {pid}): {message}");
+                            self.local_status = LocalStatus::Failed(message.clone());
+                            self.set_error(message);
+                        }
+                    }
+                }
                 Msg::Mutation {
                     kind,
                     thread_id,
@@ -2665,6 +2933,15 @@ impl DesktopApp {
     /// Poll the selected thread's snapshot (fast while running) and the
     /// thread list (slower), single-flighted by the pending set.
     fn maybe_poll(&mut self, ctx: &egui::Context) {
+        // A deliberately stopped (or crashed and reported) managed
+        // server should not turn polling into a stream of errors;
+        // Start/Refresh re-enables it. External servers keep polling.
+        if matches!(
+            self.local_status,
+            LocalStatus::Stopping | LocalStatus::Stopped(_) | LocalStatus::Failed(_)
+        ) {
+            return;
+        }
         let Some(thread_id) = self.selected_thread else {
             return;
         };
@@ -3032,6 +3309,75 @@ impl DesktopApp {
 
     // -- Panels ------------------------------------------------------------
 
+    /// Managed-local-server row: session-only enable checkbox, status,
+    /// Start/Stop for the child this desktop owns, and the reason a
+    /// remote/HTTPS URL cannot be spawned for. Snapshots are taken
+    /// before rendering so button intents run after borrowing ends.
+    fn ui_local_server(&mut self, ui: &mut egui::Ui, ctx: &egui::Context) {
+        let status_text = self.local_status.describe();
+        let eligibility = loopback_http_origin(&self.server_url);
+        let managed_info = self.local_server.as_ref().map(|server| {
+            (
+                server.pid(),
+                server.data_dir().display().to_string(),
+                server.server_bin().display().to_string(),
+                server
+                    .logs()
+                    .last()
+                    .map_or_else(String::new, |line| first_line_truncated(line, 160)),
+            )
+        });
+        let can_start = self.local_enabled
+            && eligibility.is_ok()
+            && self.local_server.is_none()
+            && !self.busy("local_start")
+            && !self.busy("local_stop")
+            && !matches!(
+                self.local_status,
+                LocalStatus::Starting | LocalStatus::Stopping
+            );
+        let can_stop = self.local_server.is_some() && !self.busy("local_stop");
+
+        let mut start_clicked = false;
+        let mut stop_clicked = false;
+        ui.horizontal_wrapped(|ui| {
+            ui.checkbox(&mut self.local_enabled, "Managed local server");
+            ui.label(status_text);
+            if self.busy("local_start") || self.busy("local_stop") {
+                ui.spinner();
+            }
+            start_clicked = ui
+                .add_enabled(can_start, egui::Button::new("Start local server"))
+                .clicked();
+            stop_clicked = ui
+                .add_enabled(can_stop, egui::Button::new("Stop local server"))
+                .clicked();
+        });
+        if let Some((pid, data_dir, bin, last_log)) = managed_info {
+            ui.horizontal_wrapped(|ui| {
+                ui.label(format!(
+                    "Managed pid {pid} · data dir {data_dir} · server {bin}"
+                ));
+            });
+            if !last_log.is_empty() {
+                ui.horizontal_wrapped(|ui| {
+                    ui.label(format!("Local server log: {last_log}"));
+                });
+            }
+        }
+        if self.local_enabled && let Err(reason) = &eligibility {
+            ui.horizontal_wrapped(|ui| {
+                ui.label(reason);
+            });
+        }
+        if start_clicked {
+            self.start_local(ctx);
+        }
+        if stop_clicked {
+            self.stop_local(ctx);
+        }
+    }
+
     fn ui_top_bar(&mut self, ui: &mut egui::Ui, ctx: &egui::Context) {
         ui.horizontal_wrapped(|ui| {
             ui.heading("Workbench");
@@ -3114,6 +3460,7 @@ impl DesktopApp {
         ui.horizontal_wrapped(|ui| {
             ui.label(self.token_source.describe());
         });
+        self.ui_local_server(ui, ctx);
         ui.horizontal_wrapped(|ui| {
             ui.label(
                 "Connect applies the URL and token above. Remote servers must use HTTPS; \
@@ -4516,12 +4863,23 @@ impl DesktopApp {
 }
 
 impl eframe::App for DesktopApp {
+    fn on_exit(&mut self, _gl: Option<&eframe::glow::Context>) {
+        self.shutdown_local_server();
+    }
+
     fn update(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
         if !self.started {
             self.started = true;
-            self.connect(ctx);
+            // Opt-in managed startup; remote/HTTPS URLs (and an unchecked
+            // box) keep the plain external Connect behaviour.
+            if self.local_enabled && loopback_http_origin(&self.server_url).is_ok() {
+                self.start_local(ctx);
+            } else {
+                self.connect(ctx);
+            }
         }
         self.drain_messages(ctx);
+        self.poll_local_exit();
         self.maybe_poll(ctx);
 
         egui::TopBottomPanel::top("top_bar").show(ctx, |ui| {
@@ -4544,7 +4902,8 @@ impl eframe::App for DesktopApp {
             self.ui_central(ui, ctx);
         });
 
-        if self.selected_thread.is_some() || !self.pending.is_empty() {
+        if self.selected_thread.is_some() || !self.pending.is_empty() || self.local_server.is_some()
+        {
             ctx.request_repaint_after(Duration::from_millis(500));
         }
     }
@@ -4751,6 +5110,24 @@ mod tests {
         assert_eq!(parent_path("src"), Some(".".to_owned()));
         assert_eq!(parent_path("src/lib.rs"), Some("src".to_owned()));
         assert_eq!(parent_path("src/lib/"), Some("src".to_owned()));
+    }
+
+    #[test]
+    fn local_status_describes_ownership_honestly() {
+        assert!(LocalStatus::NotStarted.describe().contains("not started"));
+        let external = LocalStatus::External("http://127.0.0.1:7878/".into()).describe();
+        assert!(external.contains("not owned"), "{external}");
+        let running = LocalStatus::Running {
+            pid: 42,
+            origin: "http://127.0.0.1:7878/".into(),
+        }
+        .describe();
+        assert!(running.contains("pid 42"), "{running}");
+        let failed = LocalStatus::Failed("boom\ndetails".into()).describe();
+        assert!(
+            failed.contains("boom") && !failed.contains("details"),
+            "{failed}"
+        );
     }
 
     #[test]

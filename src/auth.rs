@@ -480,7 +480,7 @@ fn read_only_route(method: &Method, path: &str) -> bool {
     }
     if matches!(
         path,
-        "/" | "/search"
+        "/" | "/search" | "/welcome"
             | "/api/v1/search"
             | "/api/v1/providers"
             | "/api/v1/projects"

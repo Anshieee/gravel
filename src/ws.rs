@@ -5630,10 +5630,10 @@ async fn publish_repository(payload: &Value) -> Result<Value, String> {
 }
 
 fn jsonl_cwd(path: &std::path::Path, budget: &mut usize) -> Option<String> {
-    use std::io::{BufRead, BufReader};
+    use std::io::{BufRead, BufReader, Read};
     let file = std::fs::File::open(path).ok()?;
     let reader = BufReader::new(file);
-    for line in reader.lines().take(40) {
+    for line in reader.take(1024 * 1024).lines().take(40) {
         if *budget == 0 {
             return None;
         }
@@ -5647,7 +5647,7 @@ fn jsonl_cwd(path: &std::path::Path, budget: &mut usize) -> Option<String> {
             .and_then(Value::as_str)
             .or_else(|| value.pointer("/payload/cwd").and_then(Value::as_str))
             .map(str::trim)
-            .filter(|cwd| !cwd.is_empty());
+            .filter(|cwd| std::path::Path::new(cwd).is_absolute());
         if let Some(cwd) = cwd {
             return Some(cwd.to_string());
         }
@@ -5655,35 +5655,35 @@ fn jsonl_cwd(path: &std::path::Path, budget: &mut usize) -> Option<String> {
     None
 }
 
-async fn agent_sessions_scan(app: &App) -> Value {
-    let home = std::env::var_os("HOME")
-        .map(std::path::PathBuf::from)
-        .unwrap_or_else(|| std::path::PathBuf::from("."));
-    // path -> (sources, files, last_active_unix)
-    let mut by_path: std::collections::BTreeMap<
-        String,
-        (std::collections::BTreeSet<&'static str>, Vec<std::path::PathBuf>, i64),
-    > = Default::default();
+type AgentHistoryProjects = std::collections::BTreeMap<
+    String,
+    (std::collections::BTreeSet<&'static str>, u64, i64),
+>;
+
+fn scan_agent_histories(home: &std::path::Path) -> (AgentHistoryProjects, bool) {
+    let mut by_path = AgentHistoryProjects::new();
     let mut truncated = false;
     let mut budget = 500usize;
     let scan_dir = |root: &std::path::Path,
                         source: &'static str,
-                        by_path: &mut std::collections::BTreeMap<
-        String,
-        (std::collections::BTreeSet<&'static str>, Vec<std::path::PathBuf>, i64),
-    >,
+                        by_path: &mut AgentHistoryProjects,
                         budget: &mut usize,
                         truncated: &mut bool| {
         let Ok(top) = std::fs::read_dir(root) else {
             return;
         };
         for project_entry in top.flatten() {
+            if !project_entry.file_type().is_ok_and(|kind| kind.is_dir()) {
+                continue;
+            }
             let Ok(files) = std::fs::read_dir(project_entry.path()) else {
                 continue;
             };
             for file in files.flatten() {
                 let path = file.path();
-                if path.extension().and_then(|e| e.to_str()) != Some("jsonl") {
+                if path.extension().and_then(|e| e.to_str()) != Some("jsonl")
+                    || !file.file_type().is_ok_and(|kind| kind.is_file())
+                {
                     continue;
                 }
                 if *budget == 0 {
@@ -5698,11 +5698,9 @@ async fn agent_sessions_scan(app: &App) -> Value {
                     .ok()
                     .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
                     .map_or(0, |d| d.as_secs() as i64);
-                let slot = by_path.entry(cwd).or_insert_with(|| {
-                    (std::collections::BTreeSet::new(), Vec::new(), 0)
-                });
+                let slot = by_path.entry(cwd).or_default();
                 slot.0.insert(source);
-                slot.1.push(path);
+                slot.1 += 1;
                 slot.2 = slot.2.max(mtime);
             }
         }
@@ -5717,14 +5715,53 @@ async fn agent_sessions_scan(app: &App) -> Value {
     // Codex sessions nest by date: sessions/YYYY/MM/DD/*.jsonl — walk those.
     let codex_root = home.join(".codex/sessions");
     if let Ok(years) = std::fs::read_dir(&codex_root) {
-        for year in years.flatten() {
-            scan_dir(&year.path(), "codex", &mut by_path, &mut budget, &mut truncated);
+        'years: for year in years.flatten() {
+            if !year.file_type().is_ok_and(|kind| kind.is_dir()) {
+                continue;
+            }
+            for month in std::fs::read_dir(year.path()).into_iter().flatten().flatten() {
+                if month.file_type().is_ok_and(|kind| kind.is_dir()) {
+                    scan_dir(&month.path(), "codex", &mut by_path, &mut budget, &mut truncated);
+                }
+                if truncated {
+                    break 'years;
+                }
+            }
         }
     }
+    (by_path, truncated)
+}
+
+#[cfg(test)]
+#[test]
+fn agent_history_discovery_includes_dated_codex_and_claude_sessions() {
+    let home = tempfile::tempdir().unwrap();
+    let project = home.path().join("project");
+    let codex = home.path().join(".codex/sessions/2026/12/09");
+    let claude = home.path().join(".claude/projects/fixture");
+    std::fs::create_dir_all(&codex).unwrap();
+    std::fs::create_dir_all(&claude).unwrap();
+    std::fs::write(codex.join("session.jsonl"), json!({"payload": {"cwd": project}}).to_string()).unwrap();
+    std::fs::write(claude.join("session.jsonl"), json!({"cwd": project}).to_string()).unwrap();
+    std::fs::write(claude.join("invalid.jsonl"), r#"{"cwd":"relative/path"}"#).unwrap();
+    let (projects, truncated) = scan_agent_histories(home.path());
+    assert!(!truncated);
+    assert_eq!(projects.len(), 1);
+    let (sources, count, _) = projects.get(project.to_str().unwrap()).unwrap();
+    assert_eq!(*count, 2);
+    assert_eq!(sources.iter().copied().collect::<Vec<_>>(), ["claudeAgent", "codex"]);
+}
+
+pub(crate) async fn agent_sessions_scan(app: &App) -> Value {
+    let home = std::env::var_os("HOME")
+        .map(std::path::PathBuf::from)
+        .unwrap_or_else(|| std::path::PathBuf::from("."));
+    let (by_path, truncated) = tokio::task::spawn_blocking(move || scan_agent_histories(&home))
+        .await
+        .unwrap_or_default();
     let projects = app.store.projects().unwrap_or_default();
     let mut candidates = Vec::new();
-    for (path, (sources, files, last_active)) in by_path {
-        let thread_count = files.len() as u64;
+    for (path, (sources, thread_count, last_active)) in by_path {
         let existing_project = projects.iter().find(|p| p.path == path);
         let already_imported = existing_project.is_some_and(|project| {
             app.store

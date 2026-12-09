@@ -130,6 +130,7 @@ impl Server {
     pub fn router(&self) -> Router {
         Router::new()
             .route("/", get(index))
+            .merge(crate::onboarding::routes())
             .route("/new", get(new_draft))
             .route("/draft/{draft_id}", get(draft_index))
             .route("/healthz", get(|| async { "ok" }))
@@ -354,7 +355,7 @@ impl App {
         Ok(())
     }
 
-    async fn add_project(&self, form: NewProject) -> WebResult<Project> {
+    pub(crate) async fn add_project(&self, form: NewProject) -> WebResult<Project> {
         if form.path.trim().is_empty() {
             return Err(ApiError::bad("A project directory is required"));
         }
@@ -880,7 +881,7 @@ fn handoff_prompt(snapshot: &Snapshot, prompt: &str) -> String {
 }
 
 #[derive(Deserialize)]
-struct NewProject {
+pub(crate) struct NewProject {
     path: String,
     name: Option<String>,
 }
@@ -1098,6 +1099,18 @@ async fn render_workspace(
     let threads = app
         .store
         .threads(query.archived || selected.as_ref().is_some_and(|s| s.thread.archived))?;
+    if draft_id.is_none()
+        && query.thread.is_none()
+        && query.project.is_none()
+        && !query.archived
+        && !scratch
+        && scratch_project_id.is_none()
+        && projects.is_empty()
+        && principal.operates()
+        && !crate::onboarding::completed(&headers)
+    {
+        return Ok(crate::onboarding::first_run(&headers, principal));
+    }
     let providers = provider::providers();
     let (settled_threads, limited_threads) = app.store.sidebar_thread_state()?;
     let environment_label = auth::environment_label(&app.store);

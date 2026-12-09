@@ -799,7 +799,7 @@ fn project_badge(project: &Project) -> String {
     )
 }
 
-fn provider_avatar(provider: &str, label: &str) -> String {
+pub(crate) fn provider_avatar(provider: &str, label: &str) -> String {
     let avatar = match provider {
         "opencode" => r#"<svg viewBox="0 0 16 16" aria-hidden="true"><path fill="currentColor" d="M2 1h12v14H2z"/><path fill="var(--background)" d="M5 4h6v8H5z"/><path fill="currentColor" opacity=".3" d="M5 9h6v3H5z"/></svg>"#.into(),
         "codex" | "codex-app" => symbol("provider"),

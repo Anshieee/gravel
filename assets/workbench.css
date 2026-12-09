@@ -1647,6 +1647,41 @@ body.workspace-app .draft-view .composer-form { min-height: 112px; margin-bottom
 .settings-row-title { font-size: 14px; font-weight: 500; margin: 0; }
 .settings-row-description { font-size: 13px; color: var(--muted-foreground); margin: 2px 0; }
 .settings-nav-item > .ui-icon { display: none; }
+.welcome-page { max-width: 45rem; min-height: 100dvh; margin: 0 auto; padding: 78px 0 34px; }
+.welcome-header { display: flex; flex-wrap: wrap; justify-content: space-between; align-items: center; gap: 10px; margin-bottom: 40px; }
+.welcome-header h1 { margin: 0; font-size: 24px; font-weight: 650; letter-spacing: -.027em; }
+.welcome-header h1 span { color: var(--muted-foreground); }
+.welcome-header .btn, .welcome-page .btn { min-height: 28px; padding: 3px 9px; font-size: 14px; }
+.welcome-section { display: grid; grid-template-columns: 7.5rem minmax(0, 1fr); gap: 16px; padding: 21px 0; border-top: 1px solid var(--border); }
+.welcome-section > h2 { margin: 3px 0 0; font-size: 14px; color: var(--muted-foreground); font-weight: 400; }
+.welcome-row { display: flex; align-items: center; gap: 14px; min-height: 41px; }
+.welcome-row > div { flex: 1; min-width: 0; }
+.welcome-row h3 { margin: 0; font-size: 14px; font-weight: 550; line-height: 1.35; overflow-wrap: anywhere; }
+.welcome-row p, .welcome-note { margin: 3px 0 0; font-size: 12px; color: var(--muted-foreground); line-height: 1.4; overflow-wrap: anywhere; }
+.welcome-row > .ui-icon { color: var(--muted-foreground); margin-left: 1px; }
+.welcome-row p[data-available="true"] { color: var(--success-foreground); }
+.welcome-found { border-top: 1px solid var(--border); margin-top: 8px; padding-top: 8px; }
+.welcome-found > span { color: var(--success-foreground); font-size: 12px; }
+.welcome-extra { margin-top: 10px; }
+.welcome-extra summary { cursor: pointer; color: var(--muted-foreground); font-size: 14px; padding: 3px 0; }
+.welcome-extra summary:hover { color: var(--foreground); }
+.welcome-project-choice, .welcome-add-form { display: flex; flex-wrap: wrap; align-items: end; gap: 9px; margin-top: 10px; font-size: 13px; }
+.welcome-add-form label { flex: 1 1 10rem; }
+.welcome-add-form input { display: block; width: 100%; margin-top: 2px; }
+.welcome-actions { display: flex; justify-content: flex-end; padding-top: 24px; border-top: 1px solid var(--border); }
+.welcome-actions .btn { min-height: 32px; padding: 5px 12px; }
+.welcome-error { margin: 0 0 12px; color: var(--error-foreground); font-size: 13px; }
+@media (max-width: 780px) {
+  .welcome-page { padding-inline: 24px; }
+}
+@media (max-width: 550px) {
+  .welcome-page { padding: 45px 30px 34px; }
+  .welcome-header { margin-bottom: 26px; }
+  .welcome-header h1 { font-size: 22px; }
+  .welcome-section { grid-template-columns: 1fr; gap: 12px; }
+  .welcome-row:has(> a) { flex-wrap: wrap; }
+  .welcome-row:has(> a) > a { margin-left: 31px; }
+}
 .settings-overlay { overflow: hidden; }
 .settings-backdrop {
   position: fixed; inset: 0; width: 100%; height: 100%; border: 0;

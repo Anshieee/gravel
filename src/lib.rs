@@ -14,6 +14,7 @@ pub mod import_t3;
 mod issue_tracker;
 mod mcp;
 mod more_forges;
+mod onboarding;
 mod panels;
 pub mod provider;
 pub(crate) mod pty;

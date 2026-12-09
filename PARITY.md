@@ -140,7 +140,7 @@ hierarchy (wired 2026-12-09; see §1b).
 | `_chat.workflows.tsx` | — | Pending | No workflows screen or engine; see §8 |
 | `projects.$projectKey.tsx` | `GET /?project={id}` `src/web.rs:761` | Partial | Project filter only; no project detail/enrichment page |
 | `threads.$environmentId.$threadId.tsx` | `GET /transcript/{id}` `src/server.rs:160` | Partial | Transcript page; no environment routing |
-| `welcome.tsx` | — (`GET /` when empty) | Pending | No welcome/onboarding screen |
+| `welcome.tsx` | `src/onboarding.rs`, `GET /welcome`, fresh workspace at `GET /` | Partial | 2026-12-09 Chromium compared desktop and narrow layouts to live T3, detected an installed CLI, rejected a missing folder, added a project, and landed in its draft. Authentication readiness, install/sign-in, session import, usage setup, and multi-environment onboarding are pending. |
 | `connect.tsx`, `connect-agent.tsx`, `approve-agent.tsx` | `GET /pair`, `src/auth.rs:338 pair_page` (partial analogue) | Partial | Pairing-code redeem exists; Connect/agent-approval flows (Clerk/DPoP) absent |
 | `pair.tsx` | `GET /pair` `src/auth.rs` `pair_page`/`render_pair` | Partial | Token pairing only; upstream pairing surface larger. Visual check 2026-12-09 vs real T3 pair screen at `127.0.0.1:3773` (card/header/alert/info-box match); no-token hosts now render the card with an explanation instead of raw JSON |
 | `guest.tsx` | — | Pending | No guest-share screen/route in Rust |
@@ -427,7 +427,7 @@ snapshots instead of domain events/patches. Method strings are the raw
 | `workspace.layoutCommands` | — | Pending |
 | `workspace.approveLayoutCommands` | — | Pending |
 | `filesystem.getMetadata` | WS `filesystem.getMetadata` (`src/ws.rs`: batch stat, null for missing) | Partial | Exercised 2026-12-09 over a real websocket. Gap: no mimeType detection |
-| `agentSessions.scan` | WS `agentSessions.scan` (`src/ws.rs`: ~/.claude/projects + ~/.codex/sessions JSONL cwd grouping, capped, project matching); `workbench import-t3` | Partial | Exercised 2026-12-09 over a real websocket (candidate shape + scannedAt). Gaps: pi sessions not scanned, cwd sniffing limited to first 40 lines/file, titles are path basenames |
+| `agentSessions.scan` | WS `agentSessions.scan` and `/welcome?scan=true` (`ws::scan_agent_histories`: Claude and dated Codex JSONL grouping) | Partial | Exercised 2026-12-09 over a real websocket and by `agent_history_discovery_includes_dated_codex_and_claude_sessions` with fixture files in both layouts. Pi sessions are absent, cwd scan is bounded to 40 lines and 1 MiB per file, and titles are directory basenames. |
 | `agentSessions.import` | `src/import_t3.rs` (sqlite); WS returns a defect | Partial | JSONL session import into threads not implemented over WS; sqlite backup import remains the exercised path |
 | `assets.createUrl` | — | Pending |
 | `assets.persistChatAttachments` | — | Pending |
@@ -772,7 +772,7 @@ errors (`src/more_forges.rs` header; `src/forge.rs:1054`).
 | Terminal (Ghostty web terminal `apps/web/src/terminal/ghostty/*`) | PTY sessions (`src/pty.rs`, `src/panels.rs` terminal) | Partial | Server PTY + output polling/SSE; no Ghostty rendering/attach-observe parity. Test `terminal_keeps_the_same_shell_between_browser_requests` (Unverified) |
 | Files/office/media previews (`components/files/office/*`, mobile file previews) | text file open/edit + HTML preview (`src/panels.rs` files) | Partial | No office/PDF/EPUB/media preview parity |
 | Search (global) (`components/search/*`, `threadSearch.ts`, workspace search index) | `GET /search`, `GET /api/v1/search` (thread messages) | Partial | No workspace-contents index parity |
-| Import existing sessions (`agentSessions.scan/import`, `AgentSessionScanner.ts`) | `workbench import-t3 <statev2.sqlite>` (`src/import_t3.rs`) | Partial | SQLite backup import only; no live session scanning. Test `cli_imports_t3_backup_idempotently` (Unverified) |
+| Import existing sessions (`agentSessions.scan/import`, `AgentSessionScanner.ts`) | `workbench import-t3 <statev2.sqlite>` (`src/import_t3.rs`), `agentSessions.scan`, `/welcome?scan=true` | Partial | 2026-12-09 `cli_imports_t3_backup_idempotently` and `agent_history_discovery_includes_dated_codex_and_claude_sessions` passed. Welcome can register a discovered project folder. Importing individual live session transcripts remains pending. |
 
 ---
 
@@ -789,7 +789,7 @@ errors (`src/more_forges.rs` header; `src/forge.rs:1054`).
 | Auth: OAuth2/OIDC + DPoP (`auth.ts`, `cloud/dpop.ts`, Clerk shells) | bearer token + cookie login + pairing (`src/auth.rs`) | Partial | Local token model only; no OAuth/DPoP/Clerk |
 | Auth scopes/permissions (`clientRpcPermissions.ts`, environment authorization) | read-only vs operator device roles (`src/auth.rs:256` admin gate) | Partial | Two roles only; no scoped RPC permission matrix |
 | Agent connect/approve (`approve-agent.tsx`, `connect-agent.tsx`, `components/auth/*`) | `/pair` redeem (partial analogue) | Partial | No agent-approval flow |
-| Onboarding (`components/onboarding/*`, `onboarding/*`, `welcome.tsx`) | empty-state home | Pending | No onboarding flow |
+| Onboarding (`components/onboarding/*`, `onboarding/*`, `welcome.tsx`) | `src/onboarding.rs` first-run gate, provider discovery, folder registration, completion cookie | Partial | 2026-12-09 Chromium opened Welcome from an empty workspace and created a project draft through Start. See §1 for account and environment gaps. |
 | Managed policy (`contracts/managedPolicy.ts`, `DesktopManagedPolicy.ts`, `policy/managedSettings.ts`) | — | Pending | No managed settings/policy |
 | Desktop/browser/server updates (`updates/*`, `server.updateServer*`, npm release) | — | Pending | No update checks/channels/install |
 | Feedback/diagnostics upload (`feedback/*`, `diagnostics/*`) | — | Pending | No feedback submission |

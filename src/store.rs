@@ -761,6 +761,62 @@ impl Store {
         })
     }
 
+    pub fn set_schedule_enabled(&self, thread_id: i64, id: i64, enabled: bool) -> Result<bool> {
+        self.query(|conn| {
+            Ok(conn.execute(
+                "UPDATE schedules SET enabled = ?3 WHERE thread_id = ?1 AND id = ?2",
+                params![thread_id, id, enabled as i64],
+            )? == 1)
+        })
+    }
+
+    pub fn delete_schedule(&self, thread_id: i64, id: i64) -> Result<bool> {
+        self.query(|conn| {
+            Ok(conn.execute(
+                "DELETE FROM schedules WHERE thread_id = ?1 AND id = ?2",
+                params![thread_id, id],
+            )? == 1)
+        })
+    }
+
+    pub fn update_schedule(
+        &self,
+        id: i64,
+        prompt: &str,
+        next_at: i64,
+        interval_seconds: Option<i64>,
+        enabled: bool,
+    ) -> Result<Option<Schedule>> {
+        self.query(|conn| {
+            let updated = conn.execute(
+                "UPDATE schedules SET prompt = ?2, next_at = ?3, interval_seconds = ?4, enabled = ?5 WHERE id = ?1",
+                params![id, prompt, next_at, interval_seconds, enabled as i64],
+            )? == 1;
+            if !updated {
+                return Ok(None);
+            }
+            Ok(Some(conn.query_row(
+                "SELECT id, thread_id, prompt, next_at, interval_seconds, enabled
+                FROM schedules WHERE id = ?1",
+                [id],
+                schedule_row,
+            )?))
+        })
+    }
+
+    /// Every schedule across all threads (for the global scheduled-tasks surface).
+    pub fn all_schedules(&self) -> Result<Vec<Schedule>> {
+        self.query(|conn| {
+            let mut stmt = conn.prepare(
+                "SELECT id, thread_id, prompt, next_at, interval_seconds, enabled
+                FROM schedules ORDER BY enabled DESC, next_at ASC, id ASC",
+            )?;
+            Ok(stmt
+                .query_map([], schedule_row)?
+                .collect::<rusqlite::Result<_>>()?)
+        })
+    }
+
     pub fn dispatch_schedules(&self) -> Result<(Vec<i64>, Vec<i64>)> {
         self.query(|conn| {
             let tx = conn.transaction()?;

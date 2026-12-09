@@ -406,6 +406,14 @@ impl Terminals {
         Ok((snapshot, receiver))
     }
 
+    /// (thread_id, running, pid) for every known terminal session.
+    pub(crate) async fn summaries(&self) -> Vec<(i64, bool, Option<u32>)> {
+        lock(&self.inner.sessions)
+            .values()
+            .map(|session| (session.thread_id, session.is_live(), session.pid))
+            .collect()
+    }
+
     /// Clear the scrollback for `thread_id` (the shell keeps running).
     pub(crate) async fn clear(&self, thread_id: i64) -> Result<()> {
         let Some(session) = self.session(thread_id) else {

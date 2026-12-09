@@ -679,6 +679,36 @@ pub(crate) async fn branch_commits(cwd: &Path, base: Option<&str>) -> Result<Vec
     Ok(commits)
 }
 
+/// Diff of `base..HEAD` (merge-base three-dot form).
+pub(crate) async fn branch_diff(cwd: &Path, base: &str) -> Result<String> {
+    let out = run_git_text(
+        cwd,
+        "git diff",
+        &[
+            "diff".to_string(),
+            format!("{base}...HEAD"),
+        ],
+        GIT_TIMEOUT,
+    )
+    .await?;
+    Ok(finish_text(out))
+}
+
+/// File contents at `rev:path`, or empty when the path does not exist there.
+pub(crate) async fn show_file(cwd: &Path, rev: &str, path: &str) -> Result<String> {
+    match run_git_text(
+        cwd,
+        "git show",
+        &["show".to_string(), format!("{rev}:{path}")],
+        GIT_TIMEOUT,
+    )
+    .await
+    {
+        Ok(out) => Ok(out.stdout),
+        Err(_) => Ok(String::new()),
+    }
+}
+
 /// Untracked files git ignores (one relative path per line).
 pub(crate) async fn ignored_files(cwd: &Path) -> Result<Vec<String>> {
     let out = run_git_text(

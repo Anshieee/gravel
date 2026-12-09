@@ -1444,7 +1444,7 @@ fn projected_item(item: &serde_json::Value, thread_id: i64, position: usize) -> 
     })
 }
 
-fn model_selection(thread: &Thread) -> serde_json::Value {
+pub(crate) fn model_selection(thread: &Thread) -> serde_json::Value {
     let (model, variant) = match thread.model.as_deref().map(str::trim) {
         Some(raw) if !raw.is_empty() => {
             let (path, variant) = match raw.split_once('#') {

@@ -44,7 +44,7 @@ use crate::{
     },
 };
 
-const READ_METHODS: [&str; 38] = [
+const READ_METHODS: [&str; 44] = [
     "server.probe",
     "server.refreshProviders",
     "tools.list",
@@ -55,6 +55,12 @@ const READ_METHODS: [&str; 38] = [
     "vcs.listRefs",
     "terminal.observe",
     "subscribeVcsStatus",
+    "subscribeTerminalMetadata",
+    "scheduledTasks.subscribe",
+    "review.getDiffPreview",
+    "review.getDiffFileContents",
+    "filesystem.browse",
+    "filesystem.getMetadata",
     "server.discoverSourceControl",
     "server.getUsageSummary",
     "server.refreshUsageRates",
@@ -85,12 +91,14 @@ const READ_METHODS: [&str; 38] = [
     "orchestration.subscribeShell",
 ];
 
-const STREAM_METHODS: [&str; 5] = [
+const STREAM_METHODS: [&str; 7] = [
     "orchestration.subscribeThread",
     "orchestration.subscribeShell",
     "terminal.attach",
     "terminal.observe",
     "subscribeVcsStatus",
+    "subscribeTerminalMetadata",
+    "scheduledTasks.subscribe",
 ];
 
 pub(crate) async fn upgrade(
@@ -293,6 +301,16 @@ async fn dispatch(
         | "terminal.clear"
         | "terminal.close"
         | "subscribeVcsStatus"
+        | "subscribeTerminalMetadata"
+        | "scheduledTasks.subscribe"
+        | "scheduledTasks.upsert"
+        | "scheduledTasks.setEnabled"
+        | "scheduledTasks.delete"
+        | "scheduledTasks.runNow"
+        | "review.getDiffPreview"
+        | "review.getDiffFileContents"
+        | "filesystem.browse"
+        | "filesystem.getMetadata"
         | "issues.list"
         | "issues.detail"
         | "issues.comments"
@@ -430,6 +448,14 @@ async fn handle_unary(
         "issues.candidates" => issues_candidates(payload).await,
         "issues.templates" => Ok(json!({ "templates": [], "blankIssuesEnabled": true })),
         "issues.linkedThreads" => issues_linked_threads(app, payload),
+        "scheduledTasks.upsert" => scheduled_tasks_upsert(app, payload).await,
+        "scheduledTasks.setEnabled" => scheduled_tasks_set_enabled(app, payload).await,
+        "scheduledTasks.delete" => scheduled_tasks_delete(app, payload).await,
+        "scheduledTasks.runNow" => scheduled_tasks_run_now(app, payload).await,
+        "review.getDiffPreview" => review_diff_preview(payload).await,
+        "review.getDiffFileContents" => review_diff_file_contents(payload).await,
+        "filesystem.browse" => filesystem_browse(payload).await,
+        "filesystem.getMetadata" => filesystem_get_metadata(payload).await,
         _ => Err(format!("Unknown request tag: {tag}")),
     }
 }
@@ -452,6 +478,12 @@ async fn stream_loop(
     }
     if tag == "subscribeVcsStatus" {
         return vcs_status_stream(app, payload, id, tx).await;
+    }
+    if tag == "subscribeTerminalMetadata" {
+        return terminal_metadata_stream(app, id, tx).await;
+    }
+    if tag == "scheduledTasks.subscribe" {
+        return scheduled_tasks_stream(app, id, tx).await;
     }
     let thread_id = if tag == "orchestration.subscribeThread" {
         Some(
@@ -2392,6 +2424,608 @@ async fn projects_create_new(app: &App, payload: &Value) -> Result<Value, String
         result["commitError"] = json!(message);
     }
     Ok(result)
+}
+
+fn scheduled_task_value(
+    app: &App,
+    schedule: &crate::store::Schedule,
+) -> Option<Value> {
+    let thread = app.store.thread(schedule.thread_id).ok().flatten()?;
+    let title = schedule
+        .prompt
+        .lines()
+        .next()
+        .map(str::trim)
+        .filter(|line| !line.is_empty())
+        .unwrap_or("Scheduled prompt")
+        .chars()
+        .take(200)
+        .collect::<String>();
+    let schedule_value = match schedule.interval_seconds {
+        Some(seconds) if seconds > 0 => {
+            json!({ "type": "interval", "everyMs": seconds * 1000 })
+        }
+        _ => json!({ "type": "once", "runAt": iso_utc(schedule.next_at) }),
+    };
+    Some(json!({
+        "id": schedule.id.to_string(),
+        "title": title,
+        "prompt": schedule.prompt,
+        "enabled": schedule.enabled,
+        "schedule": schedule_value,
+        "projectId": thread.project_id.to_string(),
+        "threadId": schedule.thread_id.to_string(),
+        "workspaceStrategy": { "type": "root" },
+        "modelSelection": crate::server::model_selection(&thread),
+        "runtimeMode": if thread.writable { "auto-accept-edits" } else { "approval-required" },
+        "interactionMode": "default",
+        "createdBy": "user",
+        "creationSource": "web",
+        "createdAt": iso_utc(0),
+        "updatedAt": iso_utc(0),
+        "nextRunAt": if schedule.enabled { json!(iso_utc(schedule.next_at)) } else { Value::Null },
+        "lastRunAt": null,
+        "lastRunStatus": "never",
+        "lastRunError": null,
+        "runCount": 0,
+    }))
+}
+
+fn all_scheduled_task_values(app: &App) -> Result<Vec<Value>, String> {
+    let mut out = Vec::new();
+    for schedule in app
+        .store
+        .all_schedules()
+        .map_err(|error| error.to_string())?
+    {
+        if let Some(value) = scheduled_task_value(app, &schedule) {
+            out.push(value);
+        }
+    }
+    Ok(out)
+}
+
+fn scheduled_tasks_list_value(app: &App) -> Result<Value, String> {
+    Ok(json!({
+        "tasks": all_scheduled_task_values(app)?,
+        "timeZone": "UTC",
+    }))
+}
+
+async fn scheduled_tasks_stream(
+    app: &App,
+    id: &Value,
+    tx: &mpsc::Sender<String>,
+) -> Result<(), String> {
+    tx.send(chunk_frame(id, vec![scheduled_tasks_list_value(app)?]))
+        .await
+        .map_err(|_| "connection closed".to_string())?;
+    let mut updates = app.updates.subscribe();
+    let mut tick = tokio::time::interval(std::time::Duration::from_secs(5));
+    tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+    loop {
+        tokio::select! {
+            _ = app.shutdown.cancelled() => return Ok(()),
+            update = updates.recv() => {
+                match update {
+                    Ok(_) | Err(broadcast::error::RecvError::Lagged(_)) => {}
+                    Err(broadcast::error::RecvError::Closed) => return Ok(()),
+                }
+            }
+            _ = tick.tick() => {}
+        }
+        tx.send(chunk_frame(id, vec![scheduled_tasks_list_value(app)?]))
+            .await
+            .map_err(|_| "connection closed".to_string())?;
+    }
+}
+
+/// Parse an ISO-8601 datetime with `Z` or `±HH:MM` offset to epoch seconds.
+fn parse_iso_offset(text: &str) -> Option<i64> {
+    let text = text.trim();
+    let (date_time, offset_seconds) = if let Some(stripped) = text.strip_suffix('Z') {
+        (stripped, 0i64)
+    } else if text.len() > 6 && (text.as_bytes()[text.len() - 6] == b'+' || text.as_bytes()[text.len() - 6] == b'-') {
+        let sign = if text.as_bytes()[text.len() - 6] == b'-' { -1 } else { 1 };
+        let hours: i64 = text[text.len() - 5..text.len() - 3].parse().ok()?;
+        let minutes: i64 = text[text.len() - 2..].parse().ok()?;
+        (text[..text.len() - 6].trim_end_matches(['+', '-'].as_ref()), sign * (hours * 3600 + minutes * 60))
+    } else {
+        (text, 0)
+    };
+    let (date, time) = date_time.split_once('T')?;
+    let mut date_parts = date.split('-');
+    let year: i64 = date_parts.next()?.parse().ok()?;
+    let month: i64 = date_parts.next()?.parse().ok()?;
+    let day: i64 = date_parts.next()?.parse().ok()?;
+    let mut time_parts = time.split(':');
+    let hour: i64 = time_parts.next()?.parse().ok()?;
+    let minute: i64 = time_parts.next().unwrap_or("0").parse().ok()?;
+    let second: i64 = time_parts.next().unwrap_or("0").split('.').next()?.parse().ok()?;
+    // days-from-civil (Howard Hinnant's algorithm)
+    let y = if month <= 2 { year - 1 } else { year };
+    let era = y.div_euclid(400);
+    let yoe = y - era * 400;
+    let mp = (month + 9) % 12;
+    let doy = (153 * mp + 2) / 5 + day - 1;
+    let doe = yoe * 365 + yoe / 4 - yoe / 100 + doy;
+    let days = era * 146_097 + doe - 719_468;
+    Some(days * 86_400 + hour * 3600 + minute * 60 + second - offset_seconds)
+}
+
+fn find_schedule(app: &App, payload: &Value) -> Result<crate::store::Schedule, String> {
+    let id = parse_id(payload.get("id")).ok_or_else(|| "id required".to_string())?;
+    app.store
+        .all_schedules()
+        .map_err(|error| error.to_string())?
+        .into_iter()
+        .find(|schedule| schedule.id == id)
+        .ok_or_else(|| "Scheduled task not found".to_string())
+}
+
+async fn scheduled_tasks_upsert(app: &App, payload: &Value) -> Result<Value, String> {
+    let prompt = payload_str(payload, "prompt")?.to_string();
+    let title = payload
+        .get("title")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|t| !t.is_empty())
+        .unwrap_or("Scheduled prompt")
+        .to_string();
+    let enabled = payload.get("enabled") == Some(&Value::Bool(true));
+    let schedule = payload.get("schedule").cloned().unwrap_or(Value::Null);
+    let schedule_type = schedule.get("type").and_then(Value::as_str).unwrap_or("");
+    let now = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0, |d| d.as_secs() as i64);
+    let (delay, interval): (i64, Option<i64>) = match schedule_type {
+        "interval" => {
+            let every_ms = schedule
+                .get("everyMs")
+                .and_then(Value::as_i64)
+                .ok_or_else(|| "everyMs required".to_string())?;
+            if every_ms < 60_000 {
+                return Err("interval minimum is 60000ms".to_string());
+            }
+            (every_ms / 1000, Some(every_ms / 1000))
+        }
+        "once" => {
+            let run_at_raw = schedule
+                .get("runAt")
+                .and_then(Value::as_str)
+                .ok_or_else(|| "runAt required".to_string())?;
+            let run_at = parse_iso_offset(run_at_raw)
+                .ok_or_else(|| "runAt must be an ISO date and time with an offset".to_string())?;
+            ((run_at - now).max(0), None)
+        }
+        other => return Err(format!("unsupported schedule type: {other}")),
+    };
+
+    let existing_id = parse_id(payload.get("id"));
+    if let Some(existing_id) = existing_id {
+        let existing = app
+            .store
+            .all_schedules()
+            .map_err(|error| error.to_string())?
+            .into_iter()
+            .find(|s| s.id == existing_id)
+            .ok_or_else(|| "Scheduled task not found".to_string())?;
+        let target_thread = parse_id(payload.get("threadId")).unwrap_or(existing.thread_id);
+        if target_thread == existing.thread_id {
+            let updated = app
+                .store
+                .update_schedule(existing_id, &prompt, now + delay, interval, enabled)
+                .map_err(|error| error.to_string())?
+                .ok_or_else(|| "Scheduled task not found".to_string())?;
+            let value = scheduled_task_value(app, &updated)
+                .ok_or_else(|| "Scheduled task not found".to_string())?;
+            return Ok(json!({ "task": value }));
+        }
+        app.store
+            .delete_schedule(existing.thread_id, existing_id)
+            .map_err(|error| error.to_string())?;
+    } else if payload.get("requireExisting") == Some(&Value::Bool(true)) {
+        return Err("Scheduled task not found".to_string());
+    }
+
+    // Create path: bind to the named thread or mint a new one.
+    let thread_id = match parse_id(payload.get("threadId")) {
+        Some(thread_id) => thread_id,
+        None => {
+            let project_id = parse_id(payload.get("projectId"))
+                .ok_or_else(|| "projectId required".to_string())?;
+            let selection = payload.get("modelSelection").cloned().unwrap_or(Value::Null);
+            let (provider, model) = selection_parts(&selection);
+            if provider.is_empty() {
+                return Err("modelSelection.instanceId required".to_string());
+            }
+            let writable =
+                payload.get("runtimeMode").and_then(Value::as_str) != Some("approval-required");
+            let strategy = payload.get("workspaceStrategy").cloned().unwrap_or(Value::Null);
+            let settings = Settings {
+                title: title.clone(),
+                provider,
+                model,
+                writable,
+            };
+            let thread = match strategy.get("type").and_then(Value::as_str).unwrap_or("") {
+                "existing_worktree" => {
+                    let cwd = strategy
+                        .get("worktreePath")
+                        .and_then(Value::as_str)
+                        .map(str::trim)
+                        .filter(|p| !p.is_empty())
+                        .ok_or_else(|| "worktreePath required".to_string())?
+                        .to_string();
+                    let validated = settings.validate().map_err(|e| e.message().to_string())?;
+                    app.store
+                        .add_thread(project_id, &cwd, &validated)
+                        .map_err(|error| error.to_string())?
+                }
+                _ => {
+                    let branch = match strategy.get("type").and_then(Value::as_str) {
+                        Some("worktree") => strategy
+                            .get("branch")
+                            .and_then(Value::as_str)
+                            .or_else(|| strategy.get("baseRef").and_then(Value::as_str))
+                            .map(str::to_string),
+                        Some("root") => strategy
+                            .get("branch")
+                            .and_then(Value::as_str)
+                            .map(str::to_string),
+                        _ => None,
+                    };
+                    app.add_thread(NewThread {
+                        project_id,
+                        branch,
+                        settings,
+                    })
+                    .await
+                    .map_err(|e| e.message().to_string())?
+                }
+            };
+            thread.id
+        }
+    };
+    let schedule = app
+        .store
+        .add_schedule(thread_id, &prompt, delay, interval)
+        .map_err(|error| error.to_string())?;
+    if !enabled {
+        app.store
+            .set_schedule_enabled(thread_id, schedule.id, false)
+            .map_err(|error| error.to_string())?;
+    }
+    let refreshed = app
+        .store
+        .all_schedules()
+        .map_err(|error| error.to_string())?
+        .into_iter()
+        .find(|s| s.id == schedule.id)
+        .ok_or_else(|| "Scheduled task not found".to_string())?;
+    let value = scheduled_task_value(app, &refreshed)
+        .ok_or_else(|| "Scheduled task not found".to_string())?;
+    Ok(json!({ "task": value }))
+}
+
+async fn scheduled_tasks_set_enabled(app: &App, payload: &Value) -> Result<Value, String> {
+    let schedule = find_schedule(app, payload)?;
+    let enabled = payload.get("enabled") == Some(&Value::Bool(true));
+    app.store
+        .set_schedule_enabled(schedule.thread_id, schedule.id, enabled)
+        .map_err(|error| error.to_string())?;
+    let refreshed = app
+        .store
+        .all_schedules()
+        .map_err(|error| error.to_string())?
+        .into_iter()
+        .find(|s| s.id == schedule.id)
+        .ok_or_else(|| "Scheduled task not found".to_string())?;
+    let value = scheduled_task_value(app, &refreshed)
+        .ok_or_else(|| "Scheduled task not found".to_string())?;
+    Ok(json!({ "task": value }))
+}
+
+async fn scheduled_tasks_delete(app: &App, payload: &Value) -> Result<Value, String> {
+    let schedule = find_schedule(app, payload)?;
+    app.store
+        .delete_schedule(schedule.thread_id, schedule.id)
+        .map_err(|error| error.to_string())?;
+    Ok(json!({ "id": schedule.id.to_string() }))
+}
+
+async fn scheduled_tasks_run_now(app: &App, payload: &Value) -> Result<Value, String> {
+    let schedule = find_schedule(app, payload)?;
+    app.send(schedule.thread_id, schedule.prompt.clone())
+        .await
+        .map_err(|error| error.message().to_string())?;
+    let value = scheduled_task_value(app, &schedule)
+        .ok_or_else(|| "Scheduled task not found".to_string())?;
+    Ok(json!({ "task": value }))
+}
+
+fn terminal_summary_value(
+    app: &App,
+    thread_id: i64,
+    running: bool,
+    pid: Option<u32>,
+) -> Value {
+    let cwd = app
+        .store
+        .thread(thread_id)
+        .ok()
+        .flatten()
+        .map(|thread| thread.cwd)
+        .unwrap_or_else(|| ".".to_string());
+    json!({
+        "threadId": thread_id.to_string(),
+        "terminalId": "default",
+        "cwd": cwd,
+        "worktreePath": null,
+        "status": if running { "running" } else { "exited" },
+        "pid": pid,
+        "exitCode": null,
+        "exitSignal": null,
+        "hasRunningSubprocess": running,
+        "label": "Terminal",
+        "updatedAt": now_iso(),
+    })
+}
+
+async fn terminal_metadata_stream(
+    app: &App,
+    id: &Value,
+    tx: &mpsc::Sender<String>,
+) -> Result<(), String> {
+    let snapshot_of = |app: &App,
+                       summaries: &[(i64, bool, Option<u32>)]|
+     -> Vec<Value> {
+        summaries
+            .iter()
+            .map(|(tid, running, pid)| terminal_summary_value(app, *tid, *running, *pid))
+            .collect()
+    };
+    let mut known: std::collections::HashMap<i64, (bool, Option<u32>)> = Default::default();
+    let initial = app.terminals.summaries().await;
+    for (tid, running, pid) in &initial {
+        known.insert(*tid, (*running, *pid));
+    }
+    let event = json!({
+        "type": "snapshot",
+        "terminals": snapshot_of(app, &initial),
+    });
+    tx.send(chunk_frame(id, vec![event]))
+        .await
+        .map_err(|_| "connection closed".to_string())?;
+    let mut tick = tokio::time::interval(std::time::Duration::from_secs(2));
+    tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+    loop {
+        tokio::select! {
+            _ = app.shutdown.cancelled() => return Ok(()),
+            _ = tick.tick() => {}
+        }
+        let current = app.terminals.summaries().await;
+        let current_map: std::collections::HashMap<i64, (bool, Option<u32>)> = current
+            .iter()
+            .map(|(tid, running, pid)| (*tid, (*running, *pid)))
+            .collect();
+        let mut events = Vec::new();
+        for (tid, running, pid) in &current {
+            if known.get(tid) != Some(&(*running, *pid)) {
+                events.push(json!({
+                    "type": "upsert",
+                    "terminal": terminal_summary_value(app, *tid, *running, *pid),
+                }));
+            }
+        }
+        for tid in known.keys() {
+            if !current_map.contains_key(tid) {
+                events.push(json!({
+                    "type": "remove",
+                    "threadId": tid.to_string(),
+                    "terminalId": "default",
+                }));
+            }
+        }
+        known = current_map;
+        if !events.is_empty() {
+            tx.send(chunk_frame(id, events))
+                .await
+                .map_err(|_| "connection closed".to_string())?;
+        }
+    }
+}
+
+async fn review_diff_preview(payload: &Value) -> Result<Value, String> {
+    let cwd = payload_str(payload, "cwd")?.to_string();
+    if payload.get("commitSha").is_some_and(|v| !v.is_null()) {
+        return Err("commitSha diffs are not supported".to_string());
+    }
+    let source_kind = payload
+        .get("sourceKind")
+        .and_then(Value::as_str)
+        .unwrap_or("working-tree");
+    let root = std::path::Path::new(&cwd);
+    let (diff, base_ref, title) = match source_kind {
+        "branch-range" => {
+            let base = payload_str(payload, "baseRef")?.to_string();
+            (
+                crate::workspace::branch_diff(root, &base)
+                    .await
+                    .map_err(|error| format!("{error:#}"))?,
+                json!(base.clone()),
+                base,
+            )
+        }
+        "working-tree" => (
+            crate::workspace::diff(root)
+                .await
+                .map_err(|error| format!("{error:#}"))?,
+            Value::Null,
+            "Working tree".to_string(),
+        ),
+        other => return Err(format!("unsupported sourceKind: {other}")),
+    };
+    let head_ref = crate::workspace::current_branch(root)
+        .await
+        .ok()
+        .map(|branch| json!(branch));
+    let truncated = diff.contains("[output truncated]");
+    let hash = crate::workspace::revision(&diff);
+    Ok(json!({
+        "cwd": cwd,
+        "generatedAt": now_iso(),
+        "sources": [{
+            "id": source_kind,
+            "kind": source_kind,
+            "title": title,
+            "baseRef": base_ref,
+            "headRef": head_ref,
+            "diff": diff,
+            "diffHash": hash,
+            "truncated": truncated,
+        }],
+    }))
+}
+
+async fn review_diff_file_contents(payload: &Value) -> Result<Value, String> {
+    let cwd = payload_str(payload, "cwd")?.to_string();
+    let old_path = payload_str(payload, "oldPath")?;
+    let new_path = payload_str(payload, "newPath")?;
+    let source_kind = payload
+        .get("sourceKind")
+        .and_then(Value::as_str)
+        .unwrap_or("working-tree");
+    let root = std::path::Path::new(&cwd);
+    let (old_contents, new_contents) = match source_kind {
+        "branch-range" => {
+            let base = payload
+                .get("baseRef")
+                .and_then(Value::as_str)
+                .unwrap_or("HEAD");
+            let head = payload
+                .get("headRef")
+                .and_then(Value::as_str)
+                .unwrap_or("HEAD");
+            (
+                crate::workspace::show_file(root, base, old_path)
+                    .await
+                    .map_err(|error| format!("{error:#}"))?,
+                crate::workspace::show_file(root, head, new_path)
+                    .await
+                    .map_err(|error| format!("{error:#}"))?,
+            )
+        }
+        "working-tree" => {
+            let old = crate::workspace::show_file(root, "HEAD", old_path)
+                .await
+                .map_err(|error| format!("{error:#}"))?;
+            let new = crate::workspace::read(root, new_path)
+                .await
+                .unwrap_or_default();
+            (old, new)
+        }
+        other => return Err(format!("unsupported sourceKind: {other}")),
+    };
+    Ok(json!({
+        "oldContents": old_contents,
+        "newContents": new_contents,
+    }))
+}
+
+fn expand_home(path: &str) -> std::path::PathBuf {
+    if let Some(rest) = path.strip_prefix("~/") {
+        if let Some(home) = std::env::var_os("HOME") {
+            return std::path::PathBuf::from(home).join(rest);
+        }
+    }
+    std::path::PathBuf::from(path)
+}
+
+async fn filesystem_browse(payload: &Value) -> Result<Value, String> {
+    let partial = payload_str(payload, "partialPath")?.to_string();
+    let mut target = expand_home(&partial);
+    if !target.is_absolute() {
+        let base = payload
+            .get("cwd")
+            .and_then(Value::as_str)
+            .map(|cwd| std::path::PathBuf::from(cwd.trim()))
+            .filter(|cwd| !cwd.as_os_str().is_empty())
+            .unwrap_or_else(|| {
+                std::env::current_dir().unwrap_or_else(|_| std::path::PathBuf::from("."))
+            });
+        target = base.join(target);
+    }
+    let (parent, prefix) = match tokio::fs::metadata(&target).await {
+        Ok(meta) if meta.is_dir() => (target.clone(), String::new()),
+        _ => {
+            let parent = target
+                .parent()
+                .map(std::path::Path::to_path_buf)
+                .unwrap_or_else(|| std::path::PathBuf::from("/"));
+            let prefix = target
+                .file_name()
+                .map(|name| name.to_string_lossy().into_owned())
+                .unwrap_or_default();
+            (parent, prefix)
+        }
+    };
+    let mut read_dir = tokio::fs::read_dir(&parent)
+        .await
+        .map_err(|error| format!("read_directory_failed: {error}"))?;
+    let mut entries = Vec::new();
+    while let Some(entry) = read_dir
+        .next_entry()
+        .await
+        .map_err(|error| error.to_string())?
+    {
+        let name = entry.file_name().to_string_lossy().into_owned();
+        if name.starts_with(&prefix) {
+            entries.push(json!({
+                "name": name,
+                "fullPath": entry.path().to_string_lossy(),
+            }));
+        }
+    }
+    entries.sort_by(|a, b| {
+        a["name"]
+            .as_str()
+            .unwrap_or_default()
+            .cmp(b["name"].as_str().unwrap_or_default())
+    });
+    Ok(json!({
+        "parentPath": parent.to_string_lossy(),
+        "entries": entries,
+    }))
+}
+
+async fn filesystem_get_metadata(payload: &Value) -> Result<Value, String> {
+    let paths = payload
+        .get("paths")
+        .and_then(Value::as_array)
+        .ok_or_else(|| "paths required".to_string())?;
+    if paths.is_empty() || paths.len() > 64 {
+        return Err("paths must contain 1 to 64 entries".to_string());
+    }
+    let mut entries = Vec::new();
+    for raw in paths {
+        let Some(path) = raw.as_str().map(str::trim).filter(|p| !p.is_empty()) else {
+            entries.push(Value::Null);
+            continue;
+        };
+        let resolved = expand_home(path);
+        match tokio::fs::metadata(&resolved).await {
+            Ok(meta) if meta.is_dir() => {
+                entries.push(json!({ "kind": "directory" }));
+            }
+            Ok(meta) if meta.is_file() => {
+                entries.push(json!({ "kind": "file", "byteLength": meta.len() }));
+            }
+            Ok(_) => entries.push(json!({ "kind": "other" })),
+            Err(_) => entries.push(Value::Null),
+        }
+    }
+    Ok(json!({ "entries": entries }))
 }
 
 fn selection_parts(selection: &Value) -> (String, Option<String>) {

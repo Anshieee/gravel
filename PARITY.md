@@ -345,14 +345,14 @@ snapshots instead of domain events/patches. Method strings are the raw
 | `projects.createFromThread` | — | Pending |
 | `threads.moveWorkspace` | — | Pending |
 | `shell.openInEditor` | — | Pending |
-| `filesystem.browse` | — | Pending |
+| `filesystem.browse` | WS `filesystem.browse` (`src/ws.rs`: parent-dir listing filtered by partial prefix, `~` expanded, cwd-anchored relatives) | Partial | Exercised 2026-12-09 over a real websocket. Gaps: no typed FilesystemBrowseError fields (defect strings), entries unsorted beyond name order guarantee |
 | `workspace.listFolders` | — | Pending |
 | `workspace.scanFolders` | — | Pending |
 | `workspace.taskFolder` | — | Pending |
 | `workspace.addTaskFolderRepository` | — | Pending |
 | `workspace.layoutCommands` | — | Pending |
 | `workspace.approveLayoutCommands` | — | Pending |
-| `filesystem.getMetadata` | — | Pending |
+| `filesystem.getMetadata` | WS `filesystem.getMetadata` (`src/ws.rs`: batch stat, null for missing) | Partial | Exercised 2026-12-09 over a real websocket. Gap: no mimeType detection |
 | `agentSessions.scan` | `workbench import-t3` (`src/import_t3.rs`, one-shot) | Partial |
 | `agentSessions.import` | `src/import_t3.rs` | Partial |
 | `assets.createUrl` | — | Pending |
@@ -403,8 +403,8 @@ snapshots instead of domain events/patches. Method strings are the raw
 | `git.resolvePullRequest` | — | Pending |
 | `git.preparePullRequestThread` | forge "create review" (push-gated, `src/forge.rs`) | Partial |
 | `review.getBranchCommits` | WS `review.getBranchCommits` (`src/ws.rs` → `git log` range, 100 cap) | Partial | Exercised 2026-12-09 over a real websocket. Gap: no baseRef default-branch detection (HEAD when absent) |
-| `review.getDiffPreview` | run-diff panel (`/thread/{id}/runs/{run_id}/diff`) | Partial |
-| `review.getDiffFileContents` | files panel | Partial |
+| `review.getDiffPreview` | WS `review.getDiffPreview` (`src/ws.rs`: working-tree `workspace::diff` or branch-range `base...HEAD`, single source, sha256 hash); run-diff panel | Partial | Exercised 2026-12-09 over a real websocket against a dirty repo. Gaps: commitSha sources unsupported, no per-file stats/fingerprints/completion tokens, metadataOnly ignored |
+| `review.getDiffFileContents` | WS `review.getDiffFileContents` (`src/ws.rs`: HEAD/base `git show` vs working-tree read); files panel | Partial | Exercised 2026-12-09 (old HEAD content vs dirty working copy). Gaps: binary contents rejected by the text reader (empty), changeType ignored |
 | `terminal.open` | WS `terminal.open` (`src/ws.rs` → `pty::Terminals::open`); also `POST /api/v1/threads/{id}/terminal/session {operation:open}` | Partial | Exercised 2026-12-09 over a real websocket + PTY shell. Gaps: one terminal per thread (upstream client-chosen terminalIds per thread), `pid`/exit codes null, env overrides ignored |
 | `terminal.attach` | WS `terminal.attach` stream (`src/ws.rs`: snapshot chunk, then output chunks from PTY broadcast; opens if absent given cwd) | Partial | Exercised 2026-12-09 (snapshot + live `echo` output). Gaps: output decoded lossily to UTF-8 strings, no sequence/incremental attach cursors, no started/exited/activity events |
 | `terminal.observe` | WS `terminal.observe` stream (same loop, never auto-opens); also `GET .../terminal/output` + SSE | Partial | Exercised 2026-12-09 (observe on closed terminal = Die defect Exit). Gaps as attach |
@@ -460,7 +460,7 @@ snapshots instead of domain events/patches. Method strings are the raw
 | `peerLinks.list` / `peerLinks.names` / `peerLinks.link` / `peerLinks.unlink` / `peerLinks.answerRequest` / `peerLinks.subscribeThread` / `peerLinks.threadHistoryPage` / `peerLinks.threadItem` / `peerLinks.pairClient` / `peerLinks.pairLink` | thread delegate parent/child links (`POST /thread/{id}/delegate`, default model `opencode/muse-ember-1.1-free` per `README.md:48`) | Partial (peer-link protocol itself Pending; one row per method when upgraded) |
 | `threadHandoff.options` / `threadHandoff.start` / `threadHandoff.cancel` / `threadHandoff.adopt` | — | Pending |
 | `workflows.subscribe` / `workflows.counts` / `workflows.get` / `workflows.about` / `workflows.answer` / `workflows.resume` / `workflows.cancel` / `workflows.getDefinition` / `workflows.saveDefinition` / `workflows.deleteDefinition` | — | Pending (no workflow engine in Rust; upstream `apps/server/src/workflows/*`) |
-| `scheduledTasks.subscribe` / `scheduledTasks.upsert` / `scheduledTasks.setEnabled` / `scheduledTasks.delete` / `scheduledTasks.runNow` | per-thread schedules (`src/panels.rs:164 schedules_json`, `src/server.rs start_scheduler`/`dispatch_schedules`) | Partial |
+| `scheduledTasks.subscribe` / `scheduledTasks.upsert` / `scheduledTasks.setEnabled` / `scheduledTasks.delete` / `scheduledTasks.runNow` | WS implementations (`src/ws.rs` over per-thread store schedules + new store set/delete/update/all fns; subscribe stream = list chunks on broadcast/5s poll); `src/panels.rs` schedules, `src/server.rs` scheduler | Partial | Exercised 2026-12-09 over a real websocket (interval upsert, disable, subscribe chunk, runNow-on-archived defect, delete). Gaps: fixed_time/webhook schedules are defects, task titles derive from prompt first line (not stored), created/updated epoch (not stored), runCount/lastRun never advance, threadMode/workspaceStrategy beyond root+worktree approximated, webhook delivery listing remains Pending (next row) |
 | `scheduledTasks.rotateWebhookToken` | — | Pending |
 | `scheduledTasks.listWebhookDeliveries` / `scheduledTasks.getWebhookDelivery` | — | Pending |
 | `secrets.answerRequest` | — | Pending |
@@ -528,7 +528,7 @@ Rust analogues: forge panels + `/api/v1/threads/{id}/forge*`
 | `vcs.refreshBranch` | git panel | Partial |
 | `subscribeWorktreeSetup` | — | Pending |
 | `worktreeSetup.cancel` | — | Pending |
-| `subscribeTerminalMetadata` | terminal SSE output | Partial |
+| `subscribeTerminalMetadata` | WS `subscribeTerminalMetadata` (`src/ws.rs`: snapshot chunk + 2s-polled upsert/remove from `pty::summaries`) | Partial | Exercised 2026-12-09 over a real websocket (reopened terminal appears in snapshot). Gaps: one terminal per thread (terminalId always "default"), hasRunningSubprocess mirrors liveness only |
 | `subscribePreviewEvents` | — | Pending |
 | `subscribeHtmlPreviewTheme` | — | Pending |
 | `subscribeDiscoveredLocalServers` | — | Pending |

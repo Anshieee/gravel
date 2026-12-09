@@ -2136,6 +2136,174 @@ async fn websocket_rpc_probe_projection_subscribe_and_launch() -> Result<()> {
         .project(mutated_id.parse().unwrap())?
         .is_none());
 
+    // scheduledTasks.* over the store-backed per-thread schedules.
+    send_json(
+        &mut socket,
+        json!({"_tag": "Request", "id": 60, "tag": "scheduledTasks.upsert", "payload": {
+            "title": "Hourly ping", "prompt": "ping the thing", "enabled": true,
+            "schedule": {"type": "interval", "everyMs": 3600000},
+            "projectId": project.id.to_string(), "threadId": thread.id.to_string(),
+            "workspaceStrategy": {"type": "root"},
+            "modelSelection": {"instanceId": "codex", "model": "gpt-5-codex"},
+            "runtimeMode": "full-access", "interactionMode": "default"
+        }, "headers": []}),
+    )
+    .await?;
+    let reply = recv_json(&mut socket).await?;
+    assert_eq!(reply["exit"]["_tag"], "Success", "{reply}");
+    let task_id = reply["exit"]["value"]["task"]["id"].as_str().unwrap().to_string();
+    assert_eq!(reply["exit"]["value"]["task"]["enabled"], true);
+    assert_eq!(
+        reply["exit"]["value"]["task"]["schedule"],
+        json!({ "type": "interval", "everyMs": 3600000 })
+    );
+
+    send_json(
+        &mut socket,
+        json!({"_tag": "Request", "id": 61, "tag": "scheduledTasks.setEnabled", "payload": {"id": task_id, "enabled": false}, "headers": []}),
+    )
+    .await?;
+    let reply = recv_json(&mut socket).await?;
+    assert_eq!(reply["exit"]["value"]["task"]["enabled"], false, "{reply}");
+
+    send_json(
+        &mut socket,
+        json!({"_tag": "Request", "id": 62, "tag": "scheduledTasks.subscribe", "payload": {}, "headers": []}),
+    )
+    .await?;
+    let frame = recv_json(&mut socket).await?;
+    assert_eq!(frame["_tag"], "Chunk");
+    assert!(frame["values"][0]["tasks"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .any(|t| t["id"] == json!(task_id)));
+    send_json(&mut socket, json!({"_tag": "Interrupt", "requestId": 62})).await?;
+
+    // runNow on an archived thread's schedule refuses deterministically.
+    let launched_numeric: i64 = launched_id.parse().unwrap();
+    assert!(store.archive(launched_numeric, true)?);
+    send_json(
+        &mut socket,
+        json!({"_tag": "Request", "id": 63, "tag": "scheduledTasks.upsert", "payload": {
+            "title": "Archived ping", "prompt": "ping archived", "enabled": true,
+            "schedule": {"type": "interval", "everyMs": 3600000},
+            "projectId": project.id.to_string(), "threadId": launched_numeric.to_string(),
+            "workspaceStrategy": {"type": "root"},
+            "modelSelection": {"instanceId": "codex", "model": "gpt-5-codex"},
+            "runtimeMode": "full-access", "interactionMode": "default"
+        }, "headers": []}),
+    )
+    .await?;
+    let reply = recv_json(&mut socket).await?;
+    assert_eq!(reply["exit"]["_tag"], "Success", "{reply}");
+    let archived_task = reply["exit"]["value"]["task"]["id"].as_str().unwrap().to_string();
+    send_json(
+        &mut socket,
+        json!({"_tag": "Request", "id": 64, "tag": "scheduledTasks.runNow", "payload": {"id": archived_task}, "headers": []}),
+    )
+    .await?;
+    // The subscribe stream may interleave; collect until id 64 answers.
+    let mut run_now_reply = None;
+    for _ in 0..10 {
+        let frame = recv_json(&mut socket).await?;
+        if frame.get("requestId") == Some(&json!(64)) {
+            run_now_reply = Some(frame);
+            break;
+        }
+    }
+    let reply = run_now_reply.expect("runNow answers");
+    assert_eq!(reply["exit"]["_tag"], "Failure", "{reply}");
+    assert!(reply["exit"]["cause"][0]["defect"]
+        .as_str()
+        .unwrap()
+        .contains("Restore"));
+
+    // Drain any subscribe chunks before the next unary assertions.
+    while tokio::time::timeout(Duration::from_millis(150), socket.next())
+        .await
+        .is_ok()
+    {}
+
+    send_json(
+        &mut socket,
+        json!({"_tag": "Request", "id": 65, "tag": "scheduledTasks.delete", "payload": {"id": task_id}, "headers": []}),
+    )
+    .await?;
+    let reply = recv_json(&mut socket).await?;
+    assert_eq!(reply["exit"]["value"]["id"], task_id, "{reply}");
+
+    // review diffs against the dirty repo.
+    send_json(
+        &mut socket,
+        json!({"_tag": "Request", "id": 66, "tag": "review.getDiffPreview", "payload": {"cwd": repo_cwd}, "headers": []}),
+    )
+    .await?;
+    let reply = recv_json(&mut socket).await?;
+    assert_eq!(reply["exit"]["_tag"], "Success", "{reply}");
+    let diff_text = reply["exit"]["value"]["sources"][0]["diff"].as_str().unwrap();
+    assert!(diff_text.contains("+two"), "diff was: {diff_text}");
+    assert_eq!(reply["exit"]["value"]["sources"][0]["truncated"], false);
+
+    send_json(
+        &mut socket,
+        json!({"_tag": "Request", "id": 67, "tag": "review.getDiffFileContents", "payload": {"cwd": repo_cwd, "sourceKind": "working-tree", "changeType": "modified", "baseRef": null, "headRef": null, "oldPath": "a.txt", "newPath": "a.txt"}, "headers": []}),
+    )
+    .await?;
+    let reply = recv_json(&mut socket).await?;
+    assert_eq!(reply["exit"]["value"]["oldContents"], "one\n", "{reply}");
+    assert!(reply["exit"]["value"]["newContents"]
+        .as_str()
+        .unwrap()
+        .contains("three"));
+
+    // filesystem browse/metadata (host paths).
+    send_json(
+        &mut socket,
+        json!({"_tag": "Request", "id": 68, "tag": "filesystem.browse", "payload": {"partialPath": format!("{repo_cwd}/a")}, "headers": []}),
+    )
+    .await?;
+    let reply = recv_json(&mut socket).await?;
+    assert_eq!(reply["exit"]["_tag"], "Success", "{reply}");
+    assert!(reply["exit"]["value"]["entries"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .any(|e| e["name"] == "a.txt"));
+
+    send_json(
+        &mut socket,
+        json!({"_tag": "Request", "id": 69, "tag": "filesystem.getMetadata", "payload": {"paths": [format!("{repo_cwd}/a.txt"), format!("{repo_cwd}/missing.txt")]}, "headers": []}),
+    )
+    .await?;
+    let reply = recv_json(&mut socket).await?;
+    assert_eq!(reply["exit"]["value"]["entries"][0]["kind"], "file", "{reply}");
+    assert!(reply["exit"]["value"]["entries"][0]["byteLength"].as_u64().unwrap() > 0);
+    assert_eq!(reply["exit"]["value"]["entries"][1], Value::Null);
+
+    // Reopen the terminal, then subscribeTerminalMetadata sees it.
+    send_json(
+        &mut socket,
+        json!({"_tag": "Request", "id": 70, "tag": "terminal.open", "payload": {"threadId": thread.id.to_string(), "terminalId": "term-1", "cwd": repo_cwd}, "headers": []}),
+    )
+    .await?;
+    let reply = recv_json(&mut socket).await?;
+    assert_eq!(reply["exit"]["_tag"], "Success", "{reply}");
+
+    send_json(
+        &mut socket,
+        json!({"_tag": "Request", "id": 71, "tag": "subscribeTerminalMetadata", "payload": {}, "headers": []}),
+    )
+    .await?;
+    let frame = recv_json(&mut socket).await?;
+    assert_eq!(frame["values"][0]["type"], "snapshot", "{frame}");
+    assert!(frame["values"][0]["terminals"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .any(|t| t["threadId"] == json!(thread.id.to_string())));
+    send_json(&mut socket, json!({"_tag": "Interrupt", "requestId": 71})).await?;
+
     drop(socket);
     serve.abort();
     Ok(())

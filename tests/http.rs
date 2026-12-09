@@ -2927,6 +2927,42 @@ async fn websocket_rpc_probe_projection_subscribe_and_launch() -> Result<()> {
     assert!(frame["values"][0]["payload"]["clientSessions"].is_array());
     send_json(&mut socket, json!({"_tag": "Interrupt", "requestId": 127})).await?;
 
+    // PR write actions fail honestly without a forge remote.
+    send_json(
+        &mut socket,
+        json!({"_tag": "Request", "id": 128, "tag": "pullRequests.comment", "payload": {"projectId": project.id.to_string(), "repository": "x/y", "number": 1, "body": "hello"}, "headers": []}),
+    )
+    .await?;
+    let reply = recv_json(&mut socket).await?;
+    assert_eq!(reply["exit"]["_tag"], "Failure", "{reply}");
+
+    send_json(
+        &mut socket,
+        json!({"_tag": "Request", "id": 129, "tag": "pullRequests.setLabels", "payload": {"projectId": project.id.to_string(), "repository": "x/y", "number": 1, "labels": ["bug"], "applied": true}, "headers": []}),
+    )
+    .await?;
+    let reply = recv_json(&mut socket).await?;
+    assert_eq!(reply["exit"]["_tag"], "Failure", "{reply}");
+
+    send_json(
+        &mut socket,
+        json!({"_tag": "Request", "id": 130, "tag": "mcpGateway.serverIcons", "payload": {}, "headers": []}),
+    )
+    .await?;
+    let reply = recv_json(&mut socket).await?;
+    assert_eq!(reply["exit"]["value"], json!({ "icons": {} }), "{reply}");
+
+    // subscribeVcsBranch: initial branch snapshot.
+    send_json(
+        &mut socket,
+        json!({"_tag": "Request", "id": 131, "tag": "subscribeVcsBranch", "payload": {"cwd": repo_cwd}, "headers": []}),
+    )
+    .await?;
+    let frame = recv_json(&mut socket).await?;
+    assert_eq!(frame["values"][0]["refName"], "main", "{frame}");
+    assert_eq!(frame["values"][0]["isRepo"], true);
+    send_json(&mut socket, json!({"_tag": "Interrupt", "requestId": 131})).await?;
+
     drop(socket);
     serve.abort();
     Ok(())

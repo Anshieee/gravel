@@ -217,6 +217,93 @@ pub(crate) async fn publish_repository(
         .context("GitHub reported success without a repository URL")
 }
 
+/// Comment on a pull request via `gh pr comment`.
+pub(crate) async fn pr_comment(cwd: &Path, number: i64, body: &str) -> Result<()> {
+    use std::io::Write;
+    let mut description = tempfile::NamedTempFile::new()?;
+    description.write_all(body.as_bytes())?;
+    run_gh(
+        cwd,
+        &gh_program(),
+        "gh pr comment",
+        &[
+            "pr".into(),
+            "comment".into(),
+            number.to_string(),
+            format!("--body-file={}", description.path().to_string_lossy()),
+        ],
+        CREATE_TIMEOUT,
+        MAX_CREATE_OUTPUT_BYTES,
+    )
+    .await?;
+    Ok(())
+}
+
+/// Edit a pull request's title/body via `gh pr edit`.
+pub(crate) async fn pr_update(
+    cwd: &Path,
+    number: i64,
+    title: Option<&str>,
+    body: Option<&str>,
+) -> Result<()> {
+    use std::io::Write;
+    let mut args: Vec<String> = vec!["pr".into(), "edit".into(), number.to_string()];
+    if let Some(title) = title {
+        args.push(format!("--title={title}"));
+    }
+    let mut description = None;
+    if let Some(body) = body {
+        let mut file = tempfile::NamedTempFile::new()?;
+        file.write_all(body.as_bytes())?;
+        args.push(format!("--body-file={}", file.path().to_string_lossy()));
+        description = Some(file);
+    }
+    let _ = &description;
+    run_gh(cwd, &gh_program(), "gh pr edit", &args, CREATE_TIMEOUT, MAX_CREATE_OUTPUT_BYTES)
+        .await?;
+    Ok(())
+}
+
+/// Add or remove labels on a pull request via `gh pr edit`.
+pub(crate) async fn pr_set_labels(
+    cwd: &Path,
+    number: i64,
+    labels: &[String],
+    applied: bool,
+) -> Result<()> {
+    let flag = if applied { "--add-label" } else { "--remove-label" };
+    let mut args: Vec<String> = vec!["pr".into(), "edit".into(), number.to_string()];
+    for label in labels {
+        args.push(flag.into());
+        args.push(label.clone());
+    }
+    run_gh(cwd, &gh_program(), "gh pr edit", &args, CREATE_TIMEOUT, MAX_CREATE_OUTPUT_BYTES)
+        .await?;
+    Ok(())
+}
+
+/// Request or remove reviewers via `gh pr edit --add-reviewer/--remove-reviewer`.
+pub(crate) async fn pr_request_reviewers(
+    cwd: &Path,
+    number: i64,
+    reviewers: &[String],
+    requested: bool,
+) -> Result<()> {
+    let flag = if requested {
+        "--add-reviewer"
+    } else {
+        "--remove-reviewer"
+    };
+    let mut args: Vec<String> = vec!["pr".into(), "edit".into(), number.to_string()];
+    for reviewer in reviewers {
+        args.push(flag.into());
+        args.push(reviewer.clone());
+    }
+    run_gh(cwd, &gh_program(), "gh pr edit", &args, CREATE_TIMEOUT, MAX_CREATE_OUTPUT_BYTES)
+        .await?;
+    Ok(())
+}
+
 pub(crate) async fn create_issue(cwd: &Path, title: &str, body: &str) -> Result<String> {
     use std::io::Write;
 

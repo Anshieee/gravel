@@ -44,7 +44,7 @@ use crate::{
     },
 };
 
-const READ_METHODS: [&str; 77] = [
+const READ_METHODS: [&str; 79] = [
     "server.probe",
     "server.refreshProviders",
     "tools.list",
@@ -95,6 +95,8 @@ const READ_METHODS: [&str; 77] = [
     "projects.searchEntries",
     "projects.listIgnoredFiles",
     "pullRequests.list",
+    "subscribeVcsBranch",
+    "mcpGateway.serverIcons",
     "pullRequests.filterOptions",
     "pullRequests.detail",
     "pullRequests.checks",
@@ -124,7 +126,7 @@ const READ_METHODS: [&str; 77] = [
     "orchestration.subscribeShell",
 ];
 
-const STREAM_METHODS: [&str; 15] = [
+const STREAM_METHODS: [&str; 16] = [
     "orchestration.subscribeThread",
     "orchestration.subscribeShell",
     "terminal.attach",
@@ -132,6 +134,7 @@ const STREAM_METHODS: [&str; 15] = [
     "subscribeVcsStatus",
     "subscribeTerminalMetadata",
     "scheduledTasks.subscribe",
+    "subscribeVcsBranch",
     "orchestration.subscribeCommandOutput",
     "workflows.subscribe",
     "workflows.counts",
@@ -401,6 +404,12 @@ async fn dispatch(
         | "filesystem.browse"
         | "filesystem.getMetadata"
         | "pullRequests.list"
+        | "pullRequests.comment"
+        | "pullRequests.update"
+        | "pullRequests.setLabels"
+        | "pullRequests.requestReviewers"
+        | "subscribeVcsBranch"
+        | "mcpGateway.serverIcons"
         | "pullRequests.filterOptions"
         | "pullRequests.detail"
         | "pullRequests.checks"
@@ -570,6 +579,11 @@ async fn handle_unary(
         "orchestration.getTurnDiff" => turn_diff(app, principal, payload, false).await,
         "orchestration.getFullThreadDiff" => turn_diff(app, principal, payload, true).await,
         "pullRequests.list" => pull_requests_list(app, payload).await,
+        "pullRequests.comment" => pull_requests_comment(app, payload).await,
+        "pullRequests.update" => pull_requests_update(app, payload).await,
+        "pullRequests.setLabels" => pull_requests_set_labels(app, payload).await,
+        "pullRequests.requestReviewers" => pull_requests_request_reviewers(app, payload).await,
+        "mcpGateway.serverIcons" => Ok(json!({ "icons": {} })),
         "pullRequests.filterOptions" => pull_requests_filter_options(app, payload).await,
         "pullRequests.detail" => pull_requests_detail(app, payload).await,
         "pullRequests.checks" => pull_requests_checks(app, payload).await,
@@ -617,6 +631,9 @@ async fn stream_loop(
     }
     if tag == "subscribeVcsStatus" {
         return vcs_status_stream(app, payload, id, tx).await;
+    }
+    if tag == "subscribeVcsBranch" {
+        return vcs_branch_stream(app, payload, id, tx).await;
     }
     if tag == "subscribeTerminalMetadata" {
         return terminal_metadata_stream(app, id, tx).await;
@@ -5767,6 +5784,126 @@ async fn auth_access_stream(
         tx.send(chunk_frame(id, vec![event]))
             .await
             .map_err(|_| "connection closed".to_string())?;
+    }
+}
+
+fn require_github(list: &ForgeList) -> Result<(), String> {
+    if list.kind != "github" {
+        return Err(format!(
+            "unsupported provider for this action: {}",
+            list.kind
+        ));
+    }
+    Ok(())
+}
+
+async fn pull_requests_comment(app: &App, payload: &Value) -> Result<Value, String> {
+    let (project, list, pr) = find_pr(app, payload).await?;
+    require_github(&list)?;
+    let body = payload_str(payload, "body")?;
+    crate::forge::pr_comment(std::path::Path::new(&project.path), pr.number, body)
+        .await
+        .map_err(|error| format!("{error:#}"))?;
+    Ok(Value::Null)
+}
+
+async fn pull_requests_update(app: &App, payload: &Value) -> Result<Value, String> {
+    if payload.get("maintainerCanModify").is_some_and(|v| !v.is_null()) {
+        return Err("maintainerCanModify is not supported".to_string());
+    }
+    let (project, list, pr) = find_pr(app, payload).await?;
+    require_github(&list)?;
+    let title = payload.get("title").and_then(Value::as_str).map(str::trim).filter(|t| !t.is_empty());
+    let body = payload.get("body").and_then(Value::as_str);
+    if title.is_none() && body.is_none() {
+        return Err("nothing to update".to_string());
+    }
+    crate::forge::pr_update(std::path::Path::new(&project.path), pr.number, title, body)
+        .await
+        .map_err(|error| format!("{error:#}"))?;
+    Ok(Value::Null)
+}
+
+async fn pull_requests_set_labels(app: &App, payload: &Value) -> Result<Value, String> {
+    let (project, list, pr) = find_pr(app, payload).await?;
+    require_github(&list)?;
+    let labels = payload_strings(payload, "labels");
+    if labels.is_empty() {
+        return Err("labels required".to_string());
+    }
+    let applied = payload.get("applied") == Some(&Value::Bool(true));
+    crate::forge::pr_set_labels(std::path::Path::new(&project.path), pr.number, &labels, applied)
+        .await
+        .map_err(|error| format!("{error:#}"))?;
+    Ok(Value::Null)
+}
+
+async fn pull_requests_request_reviewers(app: &App, payload: &Value) -> Result<Value, String> {
+    let (project, list, pr) = find_pr(app, payload).await?;
+    require_github(&list)?;
+    let reviewers: Vec<String> = payload
+        .get("reviewers")
+        .and_then(Value::as_array)
+        .map(|items| {
+            items
+                .iter()
+                .filter_map(|item| item.get("id").and_then(Value::as_str).map(str::to_string))
+                .collect()
+        })
+        .unwrap_or_default();
+    if reviewers.is_empty() {
+        return Err("reviewers required".to_string());
+    }
+    let requested = payload.get("requested") == Some(&Value::Bool(true));
+    crate::forge::pr_request_reviewers(
+        std::path::Path::new(&project.path),
+        pr.number,
+        &reviewers,
+        requested,
+    )
+    .await
+    .map_err(|error| format!("{error:#}"))?;
+    Ok(Value::Null)
+}
+
+async fn vcs_branch_stream(
+    app: &App,
+    payload: &Value,
+    id: &Value,
+    tx: &mpsc::Sender<String>,
+) -> Result<(), String> {
+    let cwd = payload_str(payload, "cwd")?.to_string();
+    let root = std::path::Path::new(&cwd);
+    let mut last = branch_status_value(root).await;
+    tx.send(chunk_frame(id, vec![last.clone()]))
+        .await
+        .map_err(|_| "connection closed".to_string())?;
+    let mut tick = tokio::time::interval(std::time::Duration::from_secs(2));
+    tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+    tick.tick().await;
+    loop {
+        tokio::select! {
+            _ = app.shutdown.cancelled() => return Ok(()),
+            _ = tick.tick() => {}
+        }
+        let current = branch_status_value(root).await;
+        if current == last {
+            continue;
+        }
+        last = current;
+        tx.send(chunk_frame(id, vec![last.clone()]))
+            .await
+            .map_err(|_| "connection closed".to_string())?;
+    }
+}
+
+async fn branch_status_value(root: &std::path::Path) -> Value {
+    match crate::workspace::status_detail(root).await {
+        Ok(detail) => json!({
+            "refName": detail.ref_name,
+            "isRepo": detail.is_repo,
+        }),
+        Err(_) => json!({ "refName": null, "isRepo": false }),
     }
 }
 

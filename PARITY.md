@@ -371,7 +371,7 @@ snapshots instead of domain events/patches. Method strings are the raw
 | `provider.uploadFeedback` | — | Pending |
 | `provider.mcpSignIn.start` | — | Pending |
 | `mcpGateway.servers` | WS `mcpGateway.servers` (`src/ws.rs`: stored `mcpGatewayEnabled` + empty servers); `/mcp` discovery | Partial | Exercised 2026-12-09 over a real websocket. Gaps: no gateway accounts/sign-in state, servers always empty (no gateway registry exists) |
-| `mcpGateway.serverIcons` | — | Pending |
+| `mcpGateway.serverIcons` | WS `mcpGateway.serverIcons` (`src/ws.rs` → empty icons record) | Partial | Exercised 2026-12-09 over a real websocket. Gap: no gateway servers exist to iconify (sign-in flows unimplemented) |
 | `mcpGateway.signIn.start` / `mcpGateway.signIn.complete` / `mcpGateway.signOut` | — | Pending |
 | `provider.mcpSignIn.complete` | — | Pending |
 | `provider.auth.start` | — (provider login stays in provider CLI, per README) | Pending |
@@ -504,10 +504,14 @@ Rust analogues: forge panels + `/api/v1/threads/{id}/forge*`
 | `pullRequests.filesViewed` / `pullRequests.setFilesViewed` | — | Pending |
 | `pullRequests.changeBreakdown` | — | Pending |
 | `pullRequests.runAction` | forge create-review/issue actions | Partial |
-| `pullRequests.update` / `pullRequests.comment` / `pullRequests.updateComment` / `pullRequests.submitReview` / `pullRequests.replyToThread` / `pullRequests.setThreadResolution` / `pullRequests.setReaction` | — | Pending |
+| `pullRequests.update` | WS (`src/ws.rs` → `forge::pr_update` via `gh pr edit`, GitHub only; maintainerCanModify refused) | Partial | Exercised 2026-12-09 over a real websocket (remote-less defect path). Gaps: non-GitHub forges unsupported |
+| `pullRequests.comment` | WS (`src/ws.rs` → `forge::pr_comment` via `gh pr comment --body-file`, GitHub only) | Partial | Exercised 2026-12-09 (defect path). Gaps as update |
+| `pullRequests.updateComment` / `pullRequests.submitReview` / `pullRequests.replyToThread` / `pullRequests.setThreadResolution` / `pullRequests.setReaction` | — (unknown-tag defects over `/ws`) | Pending | No comment/review mutation drivers beyond create-comment |
 | `pullRequests.invalidate` / `pullRequests.reportState` | — | Pending |
 | `pullRequests.subscribeRefreshes` / `pullRequests.subscribeLinkedThreadRefreshes` | SSE thread events (different scope) | Partial |
-| `pullRequests.reviewerCandidates` / `pullRequests.requestReviewers` / `pullRequests.labelCandidates` / `pullRequests.setLabels` | — | Pending |
+| `pullRequests.requestReviewers` | WS (`src/ws.rs` → `gh pr edit --add-reviewer/--remove-reviewer`, GitHub only) | Partial | Wired 2026-12-09 (same defect path as comment; no live GitHub exercised). Gap: reviewer kind (user/team) not distinguished |
+| `pullRequests.setLabels` | WS (`src/ws.rs` → `gh pr edit --add-label/--remove-label`, GitHub only) | Partial | Exercised 2026-12-09 (defect path over websocket) |
+| `pullRequests.reviewerCandidates` / `pullRequests.labelCandidates` | — (unknown-tag defects over `/ws`) | Pending | No candidate search drivers |
 | `issues.list` | WS `issues.list` (`src/ws.rs`: empty listing + per-project "no issue tracker bound" error); `GET /api/v1/issue-trackers/{kind}/scopes/{scope}/issues` | Partial | Exercised 2026-12-09 over a real websocket. Gap: workspace listing needs project→tracker bindings we don't model (env credentials per kind only); no scope discovery in list |
 | `issues.detail` | WS `issues.detail` (`src/ws.rs` → `linear_get_issue`/`jira_get_issue`, + projectId/projectTitle/writable); `GET .../issues/{key}` | Partial | Exercised 2026-12-09 (unconfigured-tracker defect path over websocket; happy path covered by REST fixture tests in `src/issue_tracker.rs`). Gaps: host/project credential resolution ignored, typed IssueRpcError not reproduced |
 | `issues.comments` | WS `issues.comments` (cursor page → tracker drivers); `GET .../issues/{key}/comments` | Partial | Same driver path as detail; cursor paging exercised via fixtures, not live network |
@@ -536,7 +540,7 @@ Rust analogues: forge panels + `/api/v1/threads/{id}/forge*`
 | WS method | Rust analogue | Status |
 |---|---|---|
 | `subscribeVcsStatus` | WS `subscribeVcsStatus` (`src/ws.rs`: snapshot chunk, then 2s-polled localUpdated/remoteUpdated) | Partial | Exercised 2026-12-09 over a real websocket against a local git repo (file write produced localUpdated). Gaps: polling instead of fs-watch, `pr` always null, no refsRevision |
-| `subscribeVcsBranch` | — | Pending |
+| `subscribeVcsBranch` | WS stream (`src/ws.rs`: initial branch status + 2s-polled changes) | Partial | Exercised 2026-12-09 over a real websocket. Gap: polling instead of git watch; refreshBranch shares the same status_detail path |
 | `vcs.refreshBranch` | git panel | Partial |
 | `subscribeWorktreeSetup` | — | Pending |
 | `worktreeSetup.cancel` | — | Pending |

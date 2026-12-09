@@ -2,7 +2,7 @@
 
 ## Handoff (2026-12-09, Muse Ember session)
 
-Just finished (all committed, `cargo test` green at 318 tests):
+Just finished (all committed, `cargo test` green at 332 tests):
 visual parity pass (tokens/layout/footer/inspector/auth cards/mobile sheet,
 screenshots at 1440px/390px/dark vs live T3 pair screen + upstream source);
 wired unwired modules (settings_ui, attachments, cursor — cursor parser
@@ -24,7 +24,10 @@ nativeChildWork/commandOutput, scheduledTasks CRUD + webhook ingress/
 deliveries/rotate, issues.* over tracker drivers, pullRequests
 list/filterOptions/detail/checks + gh write actions, sourceControl
 lookup/clone/publish, discoverSourceControl, openInEditor, agentSessions.scan,
-workflows counts/subscribe (empty). Auth: browser-session, websocket tickets
+workflow definitions CRUD (`getDefinition`/`saveDefinition`/`deleteDefinition`
+over persisted files in the data dir's `workflows` folder, statically checked
+with upstream-shaped problems) + `subscribe`/`counts` summaries gated by
+`workflowsEnabled` (no engine: runs/triggers stay empty, see §5e). Auth: browser-session, websocket tickets
 (rpc/media, single-use), pairing-token mint + revokes, OAuth discovery docs,
 and a lite OAuth AS (register/authorize/approval/decision/token/revoke,
 PKCE, approval page) — token↔device-session mapping is the documented gap.
@@ -137,7 +140,7 @@ hierarchy (wired 2026-12-09; see §1b).
 | `_chat.linked.$viaEnvironmentId.$linkedEnvironmentId.$linkedThreadId.tsx` | — (parent/child links in `src/web.rs:626` only) | Pending | Cross-environment linked-thread route absent |
 | `_chat.pull-requests.tsx` | `GET /pull-requests` `pull_requests_panel` (`src/panels.rs`), per-thread `GET /thread/{id}/source-control` | Partial | Global inbox grouped by thread exists (2026-12-09 Chromium run at 1440px: per-thread section, honest `gh` missing error when CLI absent); no filters/stacks/detail/checks parity |
 | `_chat.usage.tsx` | `GET /usage` `usage_panel` (`src/panels.rs`) | Partial | Local counts screen exists (2026-12-09 Chromium run: projects/threads/messages/by-provider); no provider token/pricing/limits parity — see §9 |
-| `_chat.workflows.tsx` | — | Pending | No workflows screen or engine; see §8 |
+| `_chat.workflows.tsx` | `GET /workflows`, definitions list and editor, sidebar link | Partial | 2026-12-09 compared the disabled workspace to live T3 in Chromium at 1440×900. Scratch Chromium verified the Labs toggle, definition editor, save to disk, and list at desktop width and checked the disabled page at 390×844. Multi-environment selection, editor dirty tracking, run feed, filters, and question answering are pending. |
 | `projects.$projectKey.tsx` | `GET /?project={id}` `src/web.rs:761` | Partial | Project filter only; no project detail/enrichment page |
 | `threads.$environmentId.$threadId.tsx` | `GET /transcript/{id}` `src/server.rs:160` | Partial | Transcript page; no environment routing |
 | `welcome.tsx` | `src/onboarding.rs`, `GET /welcome`, fresh workspace at `GET /` | Partial | 2026-12-09 Chromium compared desktop and narrow layouts to live T3, detected an installed CLI, rejected a missing folder, added a project, and landed in its draft. Authentication readiness, install/sign-in, session import, usage setup, and multi-environment onboarding are pending. |
@@ -194,7 +197,7 @@ Archive, Providers (catalog status), Access (link to `/access`), About
 | `_chat.settings.secrets.tsx` | `/settings/secrets` (pending) | Pending | See §9 secrets |
 | `_chat.settings.maintenance.tsx` | `/settings/maintenance` (`settings_diagnostics::maintenance_page`) | Partial | 2026-12-09 Chromium verified storage from live SQLite page counts and navigation to Diagnostics. Cleanup reports, retention controls, and reclaim actions are pending in this page. |
 | `_chat.settings.diagnostics.tsx` | `/settings/diagnostics` (`settings_diagnostics::diagnostics_page`, `diagnostics::sample`) | Partial | 2026-12-09 Chromium captures against live T3 at 1440×900 and 390×844. Scratch PTY verified a descendant appears, refresh re-samples, and closing the PTY removes it. 2026-12-09 Chromium canceled then confirmed SIGKILL on a scratch PTY child, and sent SIGINT to a second child. Resource history, desktop and non-Linux counters, and live trace collection remain pending. |
-| `_chat.settings.labs.tsx` | `/settings/labs` (pending) | Pending | No feature-flag/lab controls |
+| `_chat.settings.labs.tsx` | `/settings/labs` `labs_page` (`src/settings_ui.rs`): Workflows on/off toggle posting to `/workflows/enable` | Partial | Exercised 2026-12-09 in the scratch Chromium run (Labs screenshot, toggle persisted through the enable form). Gaps: the only lab control; no other feature flags |
 | `_chat.settings.beta.tsx` | `/settings/beta` (pending via catch-all) | Pending | No controls |
 | `_chat.settings.about.tsx` | `/settings/about` | Partial | Version only; upstream about/update/licenses scope larger |
 | `_chat.settings.archived.tsx` | `/settings/archived` | Partial | Real archived rows + restore forms |
@@ -381,6 +384,8 @@ settings`, `/search`), panel routes (`/thread/{id}/files|git|preview*|
 schedules|source-control*|terminal*`), `/access*`, `/issues*` forms,
 `/api/v1/search`, `/api/v1/threads/{id}/events` (SSE),
 `/api/v1/threads/{id}/terminal/events` (SSE), `/api/v1/issue-trackers*`,
+`/workflows*` forms + `/api/v1/workflows/definitions*` JSON (form/JSON
+analogues of the §5e WS definitions methods, same core in `src/workflows.rs`),
 `/mcp` (see §7). Listed here so future parity work doesn't mistake them for
 upstream endpoints.
 
@@ -543,8 +548,9 @@ snapshots instead of domain events/patches. Method strings are the raw
 |---|---|---|
 | `peerLinks.list` / `peerLinks.names` / `peerLinks.link` / `peerLinks.unlink` / `peerLinks.answerRequest` / `peerLinks.subscribeThread` / `peerLinks.threadHistoryPage` / `peerLinks.threadItem` / `peerLinks.pairClient` / `peerLinks.pairLink` | thread delegate parent/child links (`POST /thread/{id}/delegate`, default model `opencode/muse-ember-1.1-free` per `README.md:48`) | Partial (peer-link protocol itself Pending; one row per method when upgraded) |
 | `threadHandoff.options` / `threadHandoff.start` / `threadHandoff.cancel` / `threadHandoff.adopt` | — | Pending |
-| `workflows.subscribe` / `workflows.counts` | WS streams (`src/ws.rs`: one empty snapshot/counts frame held open; no engine exists) | Partial | Exercised 2026-12-09 over a real websocket (empty frames). The remaining workflows.* methods below stay Pending (unknown-tag defects; no workflow engine in Rust, upstream `apps/server/src/workflows/*`) |
-| `workflows.get` / `workflows.about` / `workflows.answer` / `workflows.resume` / `workflows.cancel` / `workflows.getDefinition` / `workflows.saveDefinition` / `workflows.deleteDefinition` | — (unknown-tag defects over `/ws`) | Pending | No workflow engine, definitions, or runs exist to answer these |
+| `workflows.subscribe` / `workflows.counts` | WS streams (`src/ws.rs` → `src/workflows.rs`: snapshot recomputed on store updates + 1s poll, resent on change; summaries `name`/`version`/`triggers`/`asks` from parsed definitions, `definition` state when enabled; counts always zero — no runs exist) | Partial | Exercised 2026-12-09 over a real websocket by `tests/http.rs workflow_definitions_persist_validate_and_render_over_scratch_files` (summary with `every 1 hour`/`webhook push` trigger text + asks, revision ≥ 1). Gaps: full snapshots only (upstream `changed` deltas for `changes:true` not sent), polling instead of a folder watch, off state omits `definition` like upstream's off service |
+| `workflows.getDefinition` / `workflows.saveDefinition` / `workflows.deleteDefinition` | WS (`src/ws.rs` → `src/workflows.rs`: persisted files under `<data>/workflows` — `WORKBENCH_WORKFLOWS_DIR`/`T3CODE_WORKFLOWS` override, single-file targets supported — with upstream file-name rule, single-file refusal, misnamed-file and cross-file `name@version` clash problems, last-good held versions, `workflowsEnabled` gate/off shape); web forms + `GET/POST /api/v1/workflows/definitions*` share the core | Partial | Exercised 2026-12-09 over a real websocket and a scratch binary (raw-socket client): save writes the real file, invalid `daily("9am")` refused unwritten with line + file, duplicate `release@1` across files refused, off gate blocks writes. Gaps: static checking only (balanced source, `workflow(...)` options/triggers/asks shapes, simple `const` literals) — no TS execution, so body/step/agent errors, helper imports (not followed), default-exported lists with dynamic names, and engine start failures are not detected upstream-style; delete has no unfinished-run guard (no runs) |
+| `workflows.get` / `workflows.about` / `workflows.answer` / `workflows.resume` / `workflows.cancel` | Disabled, empty, or not-found replies only | Pending | These need an execution engine and persisted runs, steps, and questions before the methods can serve live state. |
 | `scheduledTasks.subscribe` / `scheduledTasks.upsert` / `scheduledTasks.setEnabled` / `scheduledTasks.delete` / `scheduledTasks.runNow` | WS implementations (`src/ws.rs` over per-thread store schedules + new store set/delete/update/all fns; subscribe stream = list chunks on broadcast/5s poll); `src/panels.rs` schedules, `src/server.rs` scheduler | Partial | Exercised 2026-12-09 over a real websocket (interval upsert, disable, subscribe chunk, runNow-on-archived defect, delete). Gaps: fixed_time/webhook schedules are defects, task titles derive from prompt first line (not stored), created/updated epoch (not stored), runCount/lastRun never advance, threadMode/workspaceStrategy beyond root+worktree approximated, webhook delivery listing remains Pending (next row) |
 | `scheduledTasks.rotateWebhookToken` | WS (`src/ws.rs`: rotates stored token, returns `{task}` with new webhook path) | Partial | Exercised 2026-12-09 over a real websocket (path changes). Gap: schedules without a token are defects (no auto-conversion) |
 | `scheduledTasks.listWebhookDeliveries` | WS (`src/ws.rs` → `store::webhook_deliveries` summaries) | Partial | Exercised 2026-12-09 (empty list over websocket; rows verified via store in the HTTP webhook test). Gaps: signatureVerified always false, missingFields always [] |
@@ -731,7 +737,7 @@ errors (`src/more_forges.rs` header; `src/forge.rs:1054`).
 | Scheduled tasks CRUD/enable/run-now (`apps/server/src/scheduledTasks/ScheduledTaskService.ts`, `contracts/scheduledTask.ts`) | per-thread schedules `src/panels.rs:129 add_schedule`, store `src/store.rs` | Partial | Delay/interval prompts only; no cron/templates/destination-thread model |
 | Scheduler persistence across restart (`Schedule.ts`) | `start_scheduler` + `dispatch_schedules` tick (`src/server.rs:120`) | Unverified | README claims persistence (`README.md:50`); not exercised in this audit |
 | Webhook-triggered tasks (`webhookRoute.ts`, `webhookVerification.ts`, dedupe/filter/template) | — | Pending | No `/api/hooks/*` route (§4a) |
-| Workflows engine/definitions/runs/triggers (`apps/server/src/workflows/*`, `contracts/workflow.ts`) | — | Pending | No engine, store, or UI |
+| Workflows engine/definitions/runs/triggers (`apps/server/src/workflows/*`, `contracts/workflow.ts`) | Definitions + web workspace (`src/workflows.rs`, see §1/§5e); runs/triggers store absent | Partial | Exercised 2026-12-09 (definitions CRUD + summaries over a real websocket and scratch binary). Gaps: no Effect engine, so bodies (`step`/`agent`/`ask`/`wait`/`sleep`/`within`/`invoke`) never execute, schedules/webhooks/opened-item triggers never fire, no run/step/question records, approval/hosted behaviour absent; typed workflow errors are Die defects |
 | Thread queue ordering (`ComposerQueuedEdit`, orchestration queue) | queue start/remove routes (`src/server.rs:149-153`), queued prompts resume/remove (`README.md:50`) | Unverified | Present; upstream queue-edit/held-send scope larger |
 | Approval decisions (one-time command/patch) | `POST .../approval`, Codex approvals (`src/codex_app.rs`), desktop/mobile `PendingApproval` | Partial | Codex-app subset; upstream pending-user-input/secret/feedback cards absent |
 | Handoff between environments/peers (`apps/server/src/peer/handoff/*`) | — | Pending | Delegate is same-server child thread only |

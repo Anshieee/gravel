@@ -110,6 +110,9 @@ const READ_METHODS: &[&str] = &[
     "orchestration.subscribeCommandOutput",
     "workflows.counts",
     "workflows.subscribe",
+    "workflows.get",
+    "workflows.about",
+    "workflows.getDefinition",
     "orchestration.getThreadProjection",
     "orchestration.getThreadTitles",
     "orchestration.getThreadLinkMetadata",
@@ -391,6 +394,14 @@ async fn dispatch(
         | "orchestration.subscribeCommandOutput"
         | "workflows.counts"
         | "workflows.subscribe"
+        | "workflows.get"
+        | "workflows.about"
+        | "workflows.answer"
+        | "workflows.resume"
+        | "workflows.cancel"
+        | "workflows.getDefinition"
+        | "workflows.saveDefinition"
+        | "workflows.deleteDefinition"
         | "projects.mutate"
         | "projects.createNew"
         | "terminal.open"
@@ -635,6 +646,14 @@ async fn handle_unary(
         "scheduledTasks.rotateWebhookToken" => scheduled_tasks_rotate_webhook_token(app, payload).await,
         "scheduledTasks.listWebhookDeliveries" => scheduled_tasks_list_deliveries(app, payload).await,
         "scheduledTasks.getWebhookDelivery" => scheduled_tasks_get_delivery(app, payload).await,
+        "workflows.get" => workflows_get(app, payload),
+        "workflows.about" => workflows_about(app, payload),
+        "workflows.answer" | "workflows.resume" | "workflows.cancel" => {
+            workflows_missing_run(app, payload)
+        }
+        "workflows.getDefinition" => Ok(crate::workflows::definition_value(app)),
+        "workflows.saveDefinition" => workflows_save_definition(app, payload),
+        "workflows.deleteDefinition" => workflows_delete_definition(app, payload),
         "review.getDiffPreview" => review_diff_preview(payload).await,
         "review.getDiffFileContents" => review_diff_file_contents(payload).await,
         "filesystem.browse" => filesystem_browse(payload).await,
@@ -3603,28 +3622,101 @@ async fn workflows_stream(
     id: &Value,
     tx: &mpsc::Sender<String>,
 ) -> Result<(), String> {
-    // No workflow engine exists, so the honest stream is one empty
-    // snapshot/counts frame held open until interrupt/disconnect.
-    let first = if tag == "workflows.counts" {
-        json!({ "needsYou": 0, "active": 0, "total": 0 })
-    } else {
-        json!({ "workflows": [], "runs": [], "questions": [] })
-    };
-    tx.send(chunk_frame(id, vec![first]))
-        .await
-        .map_err(|_| "connection closed".to_string())?;
+    // Definition files can change under the server (saved here or edited in
+    // the folder), and the enabled gate can flip, so snapshots are recomputed
+    // on store updates and once a second and resent only when they change.
+    // Full snapshots are sent each time; upstream sends `changed` deltas to
+    // clients that ask for them.
+    let mut last: Option<String> = None;
     let mut updates = app.updates.subscribe();
+    let mut tick = tokio::time::interval(std::time::Duration::from_secs(1));
+    tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
     loop {
+        let value = if tag == "workflows.counts" {
+            crate::workflows::counts_value()
+        } else {
+            let app = app.clone();
+            tokio::task::spawn_blocking(move || crate::workflows::snapshot_value(&app))
+                .await
+                .map_err(|error| error.to_string())?
+        };
+        let text = value.to_string();
+        if last.as_deref() != Some(text.as_str()) {
+            tx.send(chunk_frame(id, vec![value]))
+                .await
+                .map_err(|_| "connection closed".to_string())?;
+            last = Some(text);
+        }
         tokio::select! {
             _ = app.shutdown.cancelled() => return Ok(()),
             update = updates.recv() => {
                 match update {
-                    Ok(_) | Err(broadcast::error::RecvError::Lagged(_)) => continue,
+                    Ok(_) | Err(broadcast::error::RecvError::Lagged(_)) => {}
                     Err(broadcast::error::RecvError::Closed) => return Ok(()),
                 }
             }
+            _ = tick.tick() => {}
         }
     }
+}
+
+fn workflows_get(app: &App, payload: &Value) -> Result<Value, String> {
+    if let Some(message) = crate::workflows::off_or_no_workflows(app) {
+        return Err(message);
+    }
+    let run_id = payload
+        .get("runId")
+        .and_then(Value::as_str)
+        .ok_or_else(|| "runId required".to_string())?;
+    // No engine records runs, so every named run is honestly absent.
+    Err(format!("Workflow run {run_id} was not found."))
+}
+
+fn workflows_about(app: &App, payload: &Value) -> Result<Value, String> {
+    if let Some(message) = crate::workflows::off_or_no_workflows(app) {
+        return Err(message);
+    }
+    if payload.get("subject").and_then(Value::as_str).is_none()
+        && payload.get("issue").is_none()
+        && payload.get("pullRequest").is_none()
+    {
+        return Err("subject required".to_string());
+    }
+    Ok(json!({ "runs": [], "questions": [] }))
+}
+
+fn workflows_missing_run(app: &App, payload: &Value) -> Result<Value, String> {
+    if let Some(message) = crate::workflows::off_or_no_workflows(app) {
+        return Err(message);
+    }
+    if crate::workflows::defined_count(app) == 0 {
+        return Err(crate::workflows::no_workflows_message().to_string());
+    }
+    let run_id = payload
+        .get("runId")
+        .and_then(Value::as_str)
+        .ok_or_else(|| "runId required".to_string())?;
+    Err(format!("Workflow run {run_id} was not found."))
+}
+
+fn workflows_save_definition(app: &App, payload: &Value) -> Result<Value, String> {
+    let name = payload
+        .get("name")
+        .and_then(Value::as_str)
+        .ok_or_else(|| "name required".to_string())?;
+    let source = payload
+        .get("source")
+        .and_then(Value::as_str)
+        .ok_or_else(|| "source required".to_string())?;
+    Ok(crate::workflows::save_definition(app, name, source).to_value())
+}
+
+fn workflows_delete_definition(app: &App, payload: &Value) -> Result<Value, String> {
+    let name = payload
+        .get("name")
+        .and_then(Value::as_str)
+        .ok_or_else(|| "name required".to_string())?;
+    Ok(crate::workflows::delete_definition(app, name).to_value())
 }
 
 /// Upstream `DEFAULT_SERVER_SETTINGS` (decoding defaults from

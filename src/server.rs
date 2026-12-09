@@ -42,6 +42,7 @@ pub(crate) struct App {
     pub(crate) store: Store,
     pub(crate) auth: Auth,
     pub(crate) worktrees: PathBuf,
+    pub(crate) workflows: Arc<crate::workflows::WorkflowsState>,
     runs: Arc<Mutex<HashMap<i64, CancellationToken>>>,
     pub(crate) updates: broadcast::Sender<i64>,
     pub(crate) shutdown: CancellationToken,
@@ -81,6 +82,7 @@ impl Server {
                 auth: Auth::new(public_origin, token, store.clone())?,
                 store,
                 worktrees,
+                workflows: Arc::new(crate::workflows::WorkflowsState::new()),
                 runs: Arc::default(),
                 updates: broadcast::channel(128).0,
                 shutdown: CancellationToken::new(),
@@ -230,6 +232,7 @@ impl Server {
             .merge(panels::routes())
             .merge(crate::tracker_panel::routes())
             .merge(crate::settings_ui::routes())
+            .merge(crate::workflows::routes())
             .layer(DefaultBodyLimit::max(2 * 1024 * 1024))
             .layer(middleware::from_fn_with_state(
                 self.app.auth.clone(),

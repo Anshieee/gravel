@@ -63,6 +63,7 @@ pub fn routes() -> Router<App> {
             "/settings/diagnostics/signal",
             get(settings_diagnostics::confirm_signal).post(settings_diagnostics::send_signal),
         )
+        .route("/settings/labs", get(labs_page))
         .route("/settings/{section}", get(pending_page))
 }
 
@@ -250,7 +251,7 @@ const NAV_GROUPS: &[(&str, bool, &[NavItem])] = &[
         true,
         &[
             nav("/settings/maintenance", "Maintenance"),
-            pending("/settings/labs", "Labs"),
+            nav("/settings/labs", "Labs"),
             nav("/settings/about", "About"),
             nav("/settings/archived", "Archive"),
         ],
@@ -308,6 +309,7 @@ const SUPPORTED_PATHS: &[&str] = &[
     "/settings/about",
     "/settings/maintenance",
     "/settings/diagnostics",
+    "/settings/labs",
 ];
 
 // ---------------------------------------------------------------------------
@@ -811,6 +813,44 @@ async fn providers_page(State(app): State<App>, req: Request) -> SettingsResult 
 // ---------------------------------------------------------------------------
 // Sharing & access / About / pending sections
 // ---------------------------------------------------------------------------
+
+async fn labs_page(State(app): State<App>, req: Request) -> SettingsResult {
+    let theme = theme_from_headers(req.headers());
+    let on = crate::workflows::enabled(&app);
+    let control = if principal(&req).is_some_and(Principal::administers) {
+        let (true_selected, false_selected) = if on {
+            (" selected", "")
+        } else {
+            ("", " selected")
+        };
+        Some(format!(
+            "<form method=\"post\" action=\"/workflows/enable\">\
+             <input type=\"hidden\" name=\"next\" value=\"/settings/labs\">\
+             <label>Workflows <select name=\"enabled\">\
+             <option value=\"true\"{true_selected}>On</option>\
+             <option value=\"false\"{false_selected}>Off</option></select></label> \
+             <button type=\"submit\">Save</button></form>"
+        ))
+    } else {
+        None
+    };
+    let row = settings_row(
+        "Workflows",
+        Some(
+            "Definition files under <a href=\"/workflows?definitions=true\">Definitions</a> \
+             are stored and checked on this server. Runs are not executed yet.",
+        ),
+        control.as_deref(),
+    );
+    let content = settings_section("labs", "Labs", true, &row);
+    Ok(Html(render_shell(
+        &app,
+        theme,
+        "/settings/labs",
+        "Labs",
+        &content,
+    )))
+}
 
 async fn access_page(State(app): State<App>, req: Request) -> SettingsResult {
     let theme = theme_from_headers(req.headers());

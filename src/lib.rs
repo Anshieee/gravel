@@ -26,5 +26,6 @@ mod settings_ui;
 pub mod store;
 mod tracker_panel;
 mod web;
+mod workflows;
 pub mod workspace;
 mod ws;

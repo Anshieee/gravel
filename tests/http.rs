@@ -3770,3 +3770,386 @@ async fn oauth_flow_register_authorize_decide_token_revoke() -> Result<()> {
     assert_eq!(response.status(), StatusCode::UNAUTHORIZED);
     Ok(())
 }
+#[tokio::test]
+async fn workflow_definitions_persist_validate_and_render_over_scratch_files() -> Result<()> {
+    use futures_util::{SinkExt as _, StreamExt as _};
+
+    const RELEASE: &str = r#"const { workflow, step } = T3;
+
+workflow(
+  "release",
+  {
+    version: 1,
+    payload: Schema.Struct({}),
+    triggers: [every("1 hour"), webhook("push")],
+    asks: { feature: "Feature wanted?" },
+  },
+  Effect.fn(function* () {
+    yield* step("one", { returns: Schema.String }, Effect.succeed("x"));
+  }),
+);
+"#;
+    const NIGHTLY: &str = r#"T3.workflow("nightly", { version: 1, payload: T3.Tick }, () => Effect.void);
+"#;
+
+    fn urlenc(value: &str) -> String {
+        value
+            .bytes()
+            .map(|byte| match byte {
+                b'A'..=b'Z' | b'a'..=b'z' | b'0'..=b'9' | b'-' | b'_' | b'.' | b'~' => {
+                    (byte as char).to_string()
+                }
+                _ => format!("%{byte:02X}"),
+            })
+            .collect()
+    }
+
+    let directory = tempfile::tempdir()?;
+    let store = Store::open(Path::new(":memory:"))?;
+    let server = Server::new(
+        store.clone(),
+        directory.path().join("worktrees"),
+        None,
+        None,
+    )?;
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
+    let addr = listener.local_addr()?;
+    let router = server.router();
+    let serve_router = router.clone();
+    let serve = tokio::spawn(async move {
+        let _ = axum::serve(listener, serve_router).await;
+    });
+
+    let (mut socket, _) =
+        tokio_tungstenite::connect_async(format!("ws://{addr}/ws?orchestrationProtocol=2")).await?;
+
+    type ClientSocket = tokio_tungstenite::WebSocketStream<
+        tokio_tungstenite::MaybeTlsStream<tokio::net::TcpStream>,
+    >;
+
+    async fn recv_json(socket: &mut ClientSocket) -> Result<Value> {
+        let message = tokio::time::timeout(Duration::from_secs(5), socket.next())
+            .await?
+            .expect("frame")?;
+        let text = message.into_text()?;
+        Ok(serde_json::from_str(&text)?)
+    }
+
+    async fn send_json(socket: &mut ClientSocket, value: Value) -> Result<()> {
+        socket
+            .send(tokio_tungstenite::tungstenite::Message::Text(
+                value.to_string().into(),
+            ))
+            .await?;
+        Ok(())
+    }
+
+    async fn request(
+        socket: &mut ClientSocket,
+        id: u32,
+        tag: &str,
+        payload: Value,
+    ) -> Result<Value> {
+        send_json(
+            socket,
+            json!({"_tag": "Request", "id": id, "tag": tag, "payload": payload, "headers": []}),
+        )
+        .await?;
+        Ok(recv_json(socket).await?)
+    }
+
+    let definitions_dir = directory.path().join("workflows");
+
+    // Off by default: reads report the gate, writes change nothing.
+    let reply = request(&mut socket, 1, "workflows.getDefinition", json!({})).await?;
+    assert_eq!(reply["exit"]["_tag"], "Success", "{reply}");
+    assert_eq!(reply["exit"]["value"]["files"], json!([]));
+    assert_eq!(reply["exit"]["value"]["revision"], 0);
+    assert!(
+        reply["exit"]["value"]["problems"][0]["message"]
+            .as_str()
+            .unwrap()
+            .contains("Workflows are off"),
+        "{reply}"
+    );
+    let reply = request(
+        &mut socket,
+        2,
+        "workflows.saveDefinition",
+        json!({ "name": "release.ts", "source": RELEASE }),
+    )
+    .await?;
+    assert_eq!(reply["exit"]["value"]["changed"], false, "{reply}");
+    assert!(!definitions_dir.join("release.ts").exists());
+
+    let reply = request(
+        &mut socket,
+        3,
+        "server.updateSettings",
+        json!({ "patch": { "workflowsEnabled": true } }),
+    )
+    .await?;
+    assert_eq!(reply["exit"]["_tag"], "Success", "{reply}");
+    assert_eq!(reply["exit"]["value"]["workflowsEnabled"], true);
+
+    let reply = request(&mut socket, 4, "workflows.getDefinition", json!({})).await?;
+    let value = &reply["exit"]["value"];
+    assert_eq!(value["_tag"], Value::Null);
+    assert!(
+        value["directory"].as_str().unwrap().ends_with("workflows"),
+        "{value}"
+    );
+    assert_eq!(value["single"], false);
+    assert_eq!(value["files"], json!([]));
+    assert_eq!(value["problems"], json!([]));
+    assert_eq!(value["problem"], Value::Null);
+
+    // A valid save writes the real file and is listed back.
+    let reply = request(
+        &mut socket,
+        5,
+        "workflows.saveDefinition",
+        json!({ "name": "release.ts", "source": RELEASE }),
+    )
+    .await?;
+    assert_eq!(
+        reply["exit"]["value"],
+        json!({ "changed": true, "problems": [] }),
+        "{reply}"
+    );
+    assert_eq!(
+        std::fs::read_to_string(definitions_dir.join("release.ts"))?,
+        RELEASE
+    );
+
+    let reply = request(&mut socket, 6, "workflows.getDefinition", json!({})).await?;
+    let value = &reply["exit"]["value"];
+    assert_eq!(value["files"][0]["name"], "release.ts");
+    assert_eq!(value["files"][0]["workflows"], json!(["release@1"]));
+    assert_eq!(value["files"][0]["source"], RELEASE);
+    assert_eq!(value["files"][0]["problems"], json!([]));
+
+    // An invalid save is refused before anything is written.
+    let invalid = RELEASE.replace("webhook(\"push\")", "daily(\"9am\")");
+    let reply = request(
+        &mut socket,
+        7,
+        "workflows.saveDefinition",
+        json!({ "name": "release.ts", "source": invalid }),
+    )
+    .await?;
+    assert_eq!(reply["exit"]["value"]["changed"], false, "{reply}");
+    let problem = &reply["exit"]["value"]["problems"][0];
+    assert!(
+        problem["message"]
+            .as_str()
+            .unwrap()
+            .contains("needs a 24-hour time"),
+        "{problem}"
+    );
+    assert_eq!(problem["file"], "release.ts");
+    assert_eq!(
+        std::fs::read_to_string(definitions_dir.join("release.ts"))?,
+        RELEASE
+    );
+
+    // A second file defining the same name@version is refused, unwritten.
+    let reply = request(
+        &mut socket,
+        8,
+        "workflows.saveDefinition",
+        json!({ "name": "other.ts", "source": RELEASE }),
+    )
+    .await?;
+    assert_eq!(reply["exit"]["value"]["changed"], false, "{reply}");
+    assert!(
+        reply["exit"]["value"]["problems"][0]["message"]
+            .as_str()
+            .unwrap()
+            .contains("release@1 is defined twice"),
+        "{reply}"
+    );
+    assert!(!definitions_dir.join("other.ts").exists());
+
+    // Names outside the upstream file-name rule are refused.
+    let reply = request(
+        &mut socket,
+        9,
+        "workflows.saveDefinition",
+        json!({ "name": "../evil.ts", "source": RELEASE }),
+    )
+    .await?;
+    assert_eq!(reply["exit"]["value"]["changed"], false, "{reply}");
+    assert!(
+        reply["exit"]["value"]["problems"][0]["message"]
+            .as_str()
+            .unwrap()
+            .contains("Name the file with letters"),
+        "{reply}"
+    );
+
+    // Subscribe/counts carry the summaries of what is defined; runs stay empty.
+    send_json(
+        &mut socket,
+        json!({"_tag": "Request", "id": 10, "tag": "workflows.subscribe", "payload": {}, "headers": []}),
+    )
+    .await?;
+    let frame = recv_json(&mut socket).await?;
+    assert_eq!(frame["_tag"], "Chunk", "{frame}");
+    assert_eq!(
+        frame["values"][0]["workflows"],
+        json!([{
+            "name": "release",
+            "version": 1,
+            "triggers": ["every 1 hour", "webhook push"],
+            "asks": [{ "kind": "feature", "label": "Feature wanted?" }],
+        }]),
+        "{frame}"
+    );
+    assert_eq!(frame["values"][0]["runs"], json!([]));
+    assert_eq!(frame["values"][0]["questions"], json!([]));
+    assert!(
+        frame["values"][0]["definition"]["revision"]
+            .as_i64()
+            .unwrap()
+            >= 1
+    );
+    send_json(&mut socket, json!({"_tag": "Interrupt", "requestId": 10})).await?;
+
+    send_json(
+        &mut socket,
+        json!({"_tag": "Request", "id": 11, "tag": "workflows.counts", "payload": {}, "headers": []}),
+    )
+    .await?;
+    let frame = recv_json(&mut socket).await?;
+    assert_eq!(
+        frame["values"][0],
+        json!({ "needsYou": 0, "active": 0, "total": 0 })
+    );
+    send_json(&mut socket, json!({"_tag": "Interrupt", "requestId": 11})).await?;
+
+    // Run-scoped methods are honest defects: no engine, no runs.
+    let reply = request(&mut socket, 12, "workflows.get", json!({ "runId": "nope" })).await?;
+    assert_eq!(reply["exit"]["_tag"], "Failure", "{reply}");
+    assert!(
+        reply["exit"]["cause"][0]["defect"]
+            .as_str()
+            .unwrap()
+            .contains("was not found"),
+        "{reply}"
+    );
+    let reply = request(
+        &mut socket,
+        13,
+        "workflows.answer",
+        json!({ "runId": "nope", "name": "q", "choice": "yes" }),
+    )
+    .await?;
+    assert_eq!(reply["exit"]["_tag"], "Failure", "{reply}");
+    let reply = request(
+        &mut socket,
+        14,
+        "workflows.about",
+        json!({ "subject": "https://example.com/item" }),
+    )
+    .await?;
+    assert_eq!(
+        reply["exit"]["value"],
+        json!({ "runs": [], "questions": [] }),
+        "{reply}"
+    );
+
+    // The web workspace reads the same files.
+    let page = text(get(&router, "/workflows").await?).await?;
+    assert!(page.contains("release@1"), "{page}");
+    assert!(page.contains("every 1 hour"));
+    assert!(page.contains("Asks: Feature wanted?"));
+    assert!(page.contains("Has not run yet."));
+
+    let page = text(get(&router, "/workflows?view=queue").await?).await?;
+    assert!(page.contains("Nothing waits on you."), "{page}");
+
+    let page = text(get(&router, "/workflows?run=nope").await?).await?;
+    assert!(page.contains("This run is not here"), "{page}");
+
+    let page = text(get(&router, "/workflows?definitions=true").await?).await?;
+    assert!(page.contains("Every file in"), "{page}");
+    assert!(page.contains("release.ts"), "{page}");
+
+    let page = text(get(&router, "/workflows?definitions=true&file=release.ts").await?).await?;
+    assert!(page.contains("Schema.Struct"), "{page}");
+
+    // Saving through the form writes the same file the wire reads.
+    let response = form(
+        &router,
+        "/workflows/definitions/save",
+        format!("name=second.ts&source={}", urlenc(NIGHTLY)),
+    )
+    .await?;
+    assert_eq!(response.status(), StatusCode::SEE_OTHER, "{response:?}");
+    assert_eq!(
+        std::fs::read_to_string(definitions_dir.join("second.ts"))?,
+        NIGHTLY
+    );
+    let reply = request(&mut socket, 15, "workflows.getDefinition", json!({})).await?;
+    let names: Vec<String> = reply["exit"]["value"]["files"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|file| file["name"].as_str().unwrap().to_string())
+        .collect();
+    assert_eq!(names, ["release.ts", "second.ts"], "{reply}");
+
+    // A refused form save re-renders with the problems and keeps the draft.
+    let bad_source =
+        NIGHTLY.replace("payload: T3.Tick", "payload: T3.Tick, triggers: [daily(\"9am\")]");
+    let response = form(
+        &router,
+        "/workflows/definitions/save",
+        format!("name=second.ts&source={}", urlenc(&bad_source)),
+    )
+    .await?;
+    assert_eq!(response.status(), StatusCode::OK, "{response:?}");
+    let page = text(response).await?;
+    assert!(
+        page.contains("Not saved. Nothing changed on the server."),
+        "{page}"
+    );
+    assert!(page.contains("needs a 24-hour time"), "{page}");
+    assert_eq!(
+        std::fs::read_to_string(definitions_dir.join("second.ts"))?,
+        NIGHTLY
+    );
+
+    // Deleting through the form removes the file from both surfaces.
+    let response = form(
+        &router,
+        "/workflows/definitions/delete",
+        "name=second.ts".to_string(),
+    )
+    .await?;
+    assert_eq!(response.status(), StatusCode::SEE_OTHER, "{response:?}");
+    assert!(!definitions_dir.join("second.ts").exists());
+    let page = text(get(&router, "/workflows?definitions=true").await?).await?;
+    assert!(!page.contains("second.ts"), "{page}");
+
+    // Turning off returns every surface to the gated shape.
+    let response = form(&router, "/workflows/enable", "enabled=false".to_string()).await?;
+    assert_eq!(response.status(), StatusCode::SEE_OTHER, "{response:?}");
+    let page = text(get(&router, "/workflows").await?).await?;
+    assert!(page.contains("Workflows are off"), "{page}");
+    assert!(page.contains("Workflows are off") && page.contains("href=\"/settings/labs\""), "{page}");
+    let reply = request(&mut socket, 16, "workflows.getDefinition", json!({})).await?;
+    assert!(
+        reply["exit"]["value"]["problems"][0]["message"]
+            .as_str()
+            .unwrap()
+            .contains("Workflows are off"),
+        "{reply}"
+    );
+    assert_eq!(reply["exit"]["value"]["files"], json!([]));
+
+    drop(socket);
+    serve.abort();
+    Ok(())
+}

@@ -485,6 +485,8 @@ fn read_only_route(method: &Method, path: &str) -> bool {
             | "/api/v1/providers"
             | "/api/v1/projects"
             | "/api/v1/threads"
+            | "/workflows"
+            | "/api/v1/workflows/definitions"
             | "/api/auth/session"
             | "/.well-known/t3/environment"
     ) {

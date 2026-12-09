@@ -741,6 +741,9 @@ pub(crate) fn symbol(name: &str) -> String {
         "wrench" => r#"<path d="M14 6a5 5 0 0 0-6 6l-5 5a2 2 0 0 0 3 3l5-5a5 5 0 0 0 6-6l-3 3-2-2Z"/>"#,
         "lab" => r#"<path d="M9 3h6m-5 0v7l-5 8a2 2 0 0 0 2 3h10a2 2 0 0 0 2-3l-5-8V3m-6 13h8"/>"#,
         "archive" => r#"<rect x="3" y="3" width="18" height="5" rx="1"/><path d="M5 8v12h14V8m-9 5h4"/>"#,
+        "workflow" => {
+            r#"<rect width="8" height="8" x="3" y="3" rx="2"/><path d="M7 11v4a2 2 0 0 0 2 2h4"/><rect width="8" height="8" x="13" y="13" rx="2"/>"#
+        }
         "details" => {
             r#"<rect x="4" y="3" width="16" height="18" rx="2"/><path d="M8 8h8m-8 4h8m-8 4h5"/>"#
         }
@@ -950,6 +953,7 @@ fn sidebar(page: &Page<'_>) -> String {
             "/pull-requests",
         ));
         out.push_str(&icon_link("issue", "Issues", "/issues"));
+        out.push_str(&icon_link("workflow", "Workflows", "/workflows"));
     }
     out.push_str(&icon_link("activity", "Usage", "/usage"));
     if page.can_manage_access {
@@ -1531,6 +1535,7 @@ mod tests {
         assert!(html.contains("href=\"/pull-requests\""));
         assert!(html.contains("href=\"/usage\""));
         assert!(html.contains("href=\"/issues\""));
+        assert!(html.contains("href=\"/workflows\""));
         assert!(html.contains("href=\"/thread/7/git\""));
         assert!(html.contains("href=\"/thread/7/files\""));
         assert!(html.contains("href=\"/thread/7/terminal\""));

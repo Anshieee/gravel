@@ -1623,7 +1623,7 @@ async fn render_forge_panel(thread: &Thread, backend: RemoteForge, route: &str) 
 async fn pull_requests_panel(State(app): State<App>) -> PanelResult<Html<String>> {
     let threads = app.store.threads(false)?;
     let mut body = String::from(
-        r#"<nav aria-label="Workspace"><a href="/">Threads</a> <a href="/issues">Issues</a> <a href="/usage">Usage</a></nav>
+        r#"<nav aria-label="Workspace"><a href="/">Threads</a> <a href="/issues">Issues</a> <a href="/usage">Usage</a> <a href="/workflows">Workflows</a></nav>
 <h1>Pull requests</h1><p class="form-hint">Open reviews across your threads, grouped by thread. Each thread reads its own repository remote.</p>"#,
     );
     if threads.is_empty() {
@@ -1697,7 +1697,7 @@ async fn usage_panel(State(app): State<App>) -> PanelResult<Html<String>> {
         if count == 1 { singular } else { plural }
     };
     let mut body = format!(
-        r#"<nav aria-label="Workspace"><a href="/">Threads</a> <a href="/pull-requests">Pull requests</a> <a href="/issues">Issues</a></nav>
+        r#"<nav aria-label="Workspace"><a href="/">Threads</a> <a href="/pull-requests">Pull requests</a> <a href="/issues">Issues</a> <a href="/workflows">Workflows</a></nav>
 <h1>Usage</h1><section class="panel workspace-output"><h2>Workspace</h2><ul>
 <li>{} {}</li><li>{} active {} ({} running)</li><li>{} archived {}</li><li>{} recorded {}</li></ul>
 <p class="form-hint">Token usage, pricing, limits, and reset credits are reported by each provider. T3 Code records thread and message counts locally; it does not estimate provider billing.</p></section>"#,

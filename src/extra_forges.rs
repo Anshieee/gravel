@@ -187,10 +187,12 @@ pub(crate) async fn create_review(
     create_review_with(
         cwd,
         &validated,
-        &title,
-        &body,
-        base.as_deref(),
-        draft,
+        ReviewInput {
+            title: &title,
+            body: &body,
+            base: base.as_deref(),
+            draft,
+        },
         &git,
         &client,
         token.as_deref(),
@@ -554,7 +556,7 @@ fn parse_remote_url(name: &str, raw: &str) -> Option<ParsedRemote> {
             return None;
         }
         let is_ssh = matches!(scheme.to_ascii_lowercase().as_str(), "ssh" | "git");
-        let segments = path_segments(&url.path())?;
+        let segments = path_segments(url.path())?;
         Some(ParsedRemote {
             hostname: hostname.clone(),
             web_candidate_authority: if is_ssh {
@@ -611,7 +613,7 @@ fn path_segments(path: &str) -> Option<Vec<String>> {
 
 /// Strip a trailing `.git` from the last segment; report whether every
 /// segment is a usable repository path segment.
-fn strip_git_suffix(segments: &mut Vec<String>) -> bool {
+fn strip_git_suffix(segments: &mut [String]) -> bool {
     let Some(last) = segments.last_mut() else {
         return false;
     };
@@ -869,10 +871,10 @@ fn resolve_token(repo: &Repo, env: EnvFn<'_>) -> Option<String> {
             .find_map(|name| trimmed_env(env, name))
         }
         ForgeKind::Forgejo => {
-            if host == "codeberg.org" {
-                if let Some(token) = trimmed_env(env, "CODEBERG_TOKEN") {
-                    return Some(token);
-                }
+            if host == "codeberg.org"
+                && let Some(token) = trimmed_env(env, "CODEBERG_TOKEN")
+            {
+                return Some(token);
             }
             if !same_authority(&host, &forgejo_default_authority(env)) {
                 return None;
@@ -995,10 +997,11 @@ fn canonical_authority(authority: &str, scheme: &str) -> String {
         if default_port == Some(port) && !authority.starts_with('[') {
             return hostname_of_authority(authority);
         }
-        if default_port == Some(port) && authority.starts_with('[') {
-            if let Some((host, _)) = authority[1..].split_once(']') {
-                return wrap_ipv6(host);
-            }
+        if default_port == Some(port)
+            && authority.starts_with('[')
+            && let Some((host, _)) = authority[1..].split_once(']')
+        {
+            return wrap_ipv6(host);
         }
     }
     authority.to_string()
@@ -1046,8 +1049,7 @@ fn query_string(params: &[(&str, &str)]) -> String {
 async fn send_bounded(
     client: &Client,
     repo: &ValidatedRepo,
-    method: Method,
-    path_and_query: &str,
+    (method, path_and_query): (Method, &str),
     body: Option<&Value>,
     token: Option<&str>,
     max_bytes: usize,
@@ -1108,13 +1110,13 @@ async fn send_bounded(
             repo.host
         );
     }
-    if let Some(length) = response.content_length() {
-        if length > max_bytes as u64 {
-            bail!(
-                "{op} response from {} exceeded the {max_bytes}-byte limit ({length} bytes); refusing to read it",
-                repo.host
-            );
-        }
+    if let Some(length) = response.content_length()
+        && length > max_bytes as u64
+    {
+        bail!(
+            "{op} response from {} exceeded the {max_bytes}-byte limit ({length} bytes); refusing to read it",
+            repo.host
+        );
     }
     let mut bytes: Vec<u8> = Vec::new();
     while let Some(chunk) = response
@@ -1235,8 +1237,7 @@ async fn reviews_with(
     let bytes = send_bounded(
         client,
         repo,
-        Method::GET,
-        &target,
+        (Method::GET, &target),
         None,
         token,
         max_bytes,
@@ -1290,8 +1291,7 @@ async fn issues_with(
     let bytes = send_bounded(
         client,
         repo,
-        Method::GET,
-        &target,
+        (Method::GET, &target),
         None,
         token,
         max_bytes,
@@ -1628,15 +1628,16 @@ fn forgejo_label_names(labels: Option<Vec<RawForgejoLabel>>) -> Vec<String> {
 /// Mirror upstream `forgejoHeadBranch`: once a head branch is deleted the
 /// API reports `refs/pull/<N>/head`, with the branch name only in `label`.
 fn forgejo_head_branch(head: &RawForgejoBranch, flow: Option<i64>) -> String {
-    if head.ref_name.starts_with("refs/pull/") && flow != Some(1) && head.repo.is_some() {
-        if let Some(label) = head
+    if head.ref_name.starts_with("refs/pull/")
+        && flow != Some(1)
+        && head.repo.is_some()
+        && let Some(label) = head
             .label
             .as_deref()
             .map(str::trim)
             .filter(|l| !l.is_empty())
-        {
-            return label.to_string();
-        }
+    {
+        return label.to_string();
     }
     head.ref_name.clone()
 }
@@ -1764,7 +1765,16 @@ async fn default_branch(
         ForgeKind::Gitlab => format!("api/v4/projects/{}", gitlab_project_path(repo)),
         ForgeKind::Forgejo => format!("api/v1/repos/{}", forgejo_repo_path(repo)),
     };
-    let bytes = send_bounded(client, repo, Method::GET, &path, None, token, max_bytes, op).await?;
+    let bytes = send_bounded(
+        client,
+        repo,
+        (Method::GET, &path),
+        None,
+        token,
+        max_bytes,
+        op,
+    )
+    .await?;
     let raw: RawDefaultBranch = serde_json::from_slice(&bytes)
         .with_context(|| format!("{op} returned unexpected output (expected default_branch)"))?;
     nonempty(raw.default_branch).with_context(|| {
@@ -1781,26 +1791,33 @@ async fn default_branch(
 /// already authority-checked) so a hostile/compromised answer cannot
 /// bounce the caller to another origin.
 fn created_url(repo: &ValidatedRepo, server_url: Option<&str>, fallback: String) -> String {
-    if let Some(server_url) = server_url {
-        if let Ok(parsed) = Url::parse(server_url) {
-            if parsed.origin() == repo.base.origin()
-                && parsed.username().is_empty()
-                && parsed.password().is_none()
-            {
-                return server_url.to_string();
-            }
-        }
+    if let Some(server_url) = server_url
+        && let Ok(parsed) = Url::parse(server_url)
+        && parsed.origin() == repo.base.origin()
+        && parsed.username().is_empty()
+        && parsed.password().is_none()
+    {
+        return server_url.to_string();
     }
     fallback
+}
+
+struct ReviewInput<'a> {
+    title: &'a str,
+    body: &'a str,
+    base: Option<&'a str>,
+    draft: bool,
 }
 
 async fn create_review_with(
     cwd: &Path,
     repo: &ValidatedRepo,
-    title: &str,
-    body: &str,
-    base: Option<&str>,
-    draft: bool,
+    ReviewInput {
+        title,
+        body,
+        base,
+        draft,
+    }: ReviewInput<'_>,
     git: &Path,
     client: &Client,
     token: Option<&str>,
@@ -1856,8 +1873,7 @@ async fn create_review_with(
     let bytes = send_bounded(
         client,
         repo,
-        Method::POST,
-        &path,
+        (Method::POST, &path),
         Some(&payload),
         token,
         max_bytes,
@@ -1917,8 +1933,7 @@ async fn create_issue_with(
     let bytes = send_bounded(
         client,
         repo,
-        Method::POST,
-        &path,
+        (Method::POST, &path),
         Some(&payload),
         token,
         max_bytes,
@@ -2192,12 +2207,13 @@ async fn resolve_pushed_head(cwd: &Path, git: &Path, repo: &ValidatedRepo) -> Re
         return Err(not_known());
     }
 
-    if let Some((remote_name, upstream_branch)) = upstream_remote_branch(cwd, git, &branch).await {
-        if matching.contains(remote_name.as_str()) && upstream_branch == branch {
-            let refname = format!("refs/remotes/{remote_name}/{upstream_branch}");
-            if show_ref_exists(cwd, git, &refname).await {
-                return Ok(upstream_branch);
-            }
+    if let Some((remote_name, upstream_branch)) = upstream_remote_branch(cwd, git, &branch).await
+        && matching.contains(remote_name.as_str())
+        && upstream_branch == branch
+    {
+        let refname = format!("refs/remotes/{remote_name}/{upstream_branch}");
+        if show_ref_exists(cwd, git, &refname).await {
+            return Ok(upstream_branch);
         }
     }
 
@@ -2281,10 +2297,11 @@ async fn remote_tracking_branches(cwd: &Path, git: &Path) -> Result<Vec<(String,
         let Some(rest) = line.trim().strip_prefix("refs/remotes/") else {
             continue;
         };
-        if let Some((remote, branch)) = rest.split_once('/') {
-            if !remote.is_empty() && !branch.is_empty() {
-                out.push((remote.to_string(), branch.to_string()));
-            }
+        if let Some((remote, branch)) = rest.split_once('/')
+            && !remote.is_empty()
+            && !branch.is_empty()
+        {
+            out.push((remote.to_string(), branch.to_string()));
         }
     }
     Ok(out)
@@ -2445,7 +2462,9 @@ mod tests {
 
     // -- helpers --
 
-    fn fake_env(pairs: &[(&str, &str)]) -> Box<dyn Fn(&str) -> Option<String> + Send + Sync> {
+    type FixtureEnv = Box<dyn Fn(&str) -> Option<String> + Send + Sync>;
+
+    fn fake_env(pairs: &[(&str, &str)]) -> FixtureEnv {
         let map: HashMap<String, String> = pairs
             .iter()
             .map(|(k, v)| (k.to_string(), v.to_string()))
@@ -2453,7 +2472,7 @@ mod tests {
         Box::new(move |name| map.get(name).cloned())
     }
 
-    fn empty_env() -> Box<dyn Fn(&str) -> Option<String> + Send + Sync> {
+    fn empty_env() -> FixtureEnv {
         fake_env(&[])
     }
 
@@ -3371,10 +3390,12 @@ mod tests {
         let url = create_review_with(
             dir.path(),
             &repo,
-            "My MR",
-            "Body text",
-            None,
-            true,
+            ReviewInput {
+                title: "My MR",
+                body: "Body text",
+                base: None,
+                draft: true,
+            },
             Path::new("git"),
             &client,
             Some("tok"),
@@ -3435,10 +3456,12 @@ mod tests {
         let url = create_review_with(
             dir.path(),
             &repo,
-            "My PR",
-            "PR body",
-            None,
-            true,
+            ReviewInput {
+                title: "My PR",
+                body: "PR body",
+                base: None,
+                draft: true,
+            },
             Path::new("git"),
             &client,
             Some("ftok"),
@@ -3494,10 +3517,12 @@ mod tests {
         let err = create_review_with(
             dir.path(),
             &repo,
-            "Title",
-            "Body",
-            None,
-            false,
+            ReviewInput {
+                title: "Title",
+                body: "Body",
+                base: None,
+                draft: false,
+            },
             Path::new("git"),
             &client,
             Some("tok"),

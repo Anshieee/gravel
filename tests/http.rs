@@ -286,6 +286,34 @@ async fn issue_tracker_catalogue_and_panel_are_available_without_a_network_probe
 }
 
 #[tokio::test]
+async fn appearance_preference_changes_the_workspace_theme_cookie() -> Result<()> {
+    let directory = tempfile::tempdir()?;
+    let router = app(&directory, None, None)?;
+    let changed = form(&router, "/settings/appearance", "theme=dark".into()).await?;
+    assert_eq!(changed.status(), StatusCode::SEE_OTHER);
+    let cookie = changed.headers()[header::SET_COOKIE]
+        .to_str()?
+        .split(';')
+        .next()
+        .unwrap();
+    assert_eq!(cookie, "workbench_theme=dark");
+    let response = router
+        .oneshot(
+            Request::get("/")
+                .header(header::HOST, "127.0.0.1:7878")
+                .header(header::COOKIE, cookie)
+                .body(Body::empty())?,
+        )
+        .await?;
+    assert!(
+        text(response)
+            .await?
+            .contains(r#"data-appearance-mode="dark""#)
+    );
+    Ok(())
+}
+
+#[tokio::test]
 async fn cli_imports_t3_backup_idempotently() -> Result<()> {
     let dir = tempfile::tempdir()?;
     let backup = dir.path().join("state.sqlite");
@@ -808,6 +836,48 @@ printf '%s\n' '{"type":"text","sessionID":"muse-test","part":{"type":"text","tex
             .unwrap()
             .iter()
             .any(|message| message["text"] == "Muse delegation finished")
+    );
+    let draft = reqwest::Client::builder()
+        .redirect(reqwest::redirect::Policy::none())
+        .build()?;
+    let body = format!(
+        "--draft-form\r\nContent-Disposition: form-data; name=\"project_id\"\r\n\r\n{}\r\n\
+         --draft-form\r\nContent-Disposition: form-data; name=\"provider\"\r\n\r\ncodex\r\n\
+         --draft-form\r\nContent-Disposition: form-data; name=\"prompt\"\r\n\r\nRead the attached notes\r\n\
+         --draft-form\r\nContent-Disposition: form-data; name=\"attachments\"; filename=\"notes.txt\"\r\n\
+         Content-Type: text/plain\r\n\r\nWorkspace fixture\r\n--draft-form--\r\n",
+        project["id"],
+    );
+    let created = draft
+        .post(format!("{url}/thread/draft"))
+        .header(
+            header::CONTENT_TYPE,
+            "multipart/form-data; boundary=draft-form",
+        )
+        .body(body)
+        .send()
+        .await?;
+    assert_eq!(
+        created.status(),
+        StatusCode::SEE_OTHER,
+        "{}",
+        created.text().await?
+    );
+    let location = created.headers()[header::LOCATION].to_str()?;
+    let draft_id = location.strip_prefix("/?thread=").unwrap();
+    let snapshot: Value = client
+        .get(format!("{base}/threads/{draft_id}"))
+        .send()
+        .await?
+        .error_for_status()?
+        .json()
+        .await?;
+    assert_eq!(snapshot["thread"]["title"], "Read the attached notes");
+    assert!(
+        snapshot["messages"][0]["text"]
+            .as_str()
+            .unwrap()
+            .contains("Workspace fixture")
     );
     assert!(dir.path().join("data/workbench.sqlite").exists());
     let cli = Command::new(env!("CARGO_BIN_EXE_workbench"))

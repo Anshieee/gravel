@@ -201,6 +201,7 @@ pub fn providers() -> Vec<ProviderInfo> {
         command: "codex",
         available: crate::codex_app::available(),
     });
+    providers.extend(crate::cursor::providers());
     providers.extend(crate::extra_providers::providers());
     providers
 }
@@ -219,6 +220,9 @@ pub async fn run(
 ) -> Result<()> {
     if request.provider == "acp" {
         return crate::acp::run(request, events, cancel).await;
+    }
+    if crate::cursor::supports(&request.provider) {
+        return crate::cursor::run(request, events, cancel).await;
     }
     if crate::extra_providers::supports(&request.provider) {
         return crate::extra_providers::run(request, events, cancel).await;
@@ -1486,6 +1490,7 @@ mod tests {
             ("opencode", "OpenCode", "opencode"),
             ("acp", "ACP agent", "WORKBENCH_ACP_COMMAND"),
             ("codex-app", "Codex with approvals", "codex"),
+            ("cursor", "Cursor Agent", "cursor-agent"),
             ("pi", "Pi", "pi"),
             ("kiro", "Kiro", "kiro-cli"),
             ("muse", "Muse Code", "muse"),

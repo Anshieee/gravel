@@ -879,10 +879,7 @@ fn linear_config_from_env_with(env: EnvFn<'_>) -> Result<Option<LinearConfig>> {
         Some(raw) if !raw.trim().is_empty() => parse_linear_api_url(raw.trim())?,
         _ => Url::parse(DEFAULT_LINEAR_API_URL).expect("default Linear endpoint parses"),
     };
-    Ok(Some(LinearConfig {
-        api_url,
-        token: Secret(token),
-    }))
+    Ok(Some(LinearConfig::new(token, api_url.as_str())?))
 }
 
 /// A manually configured Jira account: a site origin, the account email,
@@ -977,11 +974,11 @@ fn jira_config_from_env_with(env: EnvFn<'_>) -> Result<Option<JiraConfig>> {
             ),
         ));
     }
-    Ok(Some(JiraConfig {
-        origin: parse_jira_origin(base_url.as_deref().expect("checked present"))?,
-        email: validate_jira_email(email_raw.as_deref().expect("checked present"))?,
-        token: Secret(token.expect("checked present")),
-    }))
+    Ok(Some(JiraConfig::new(
+        base_url.as_deref().expect("checked present"),
+        email_raw.as_deref().expect("checked present"),
+        token.expect("checked present"),
+    )?))
 }
 
 fn validate_jira_email(raw: &str) -> Result<String> {
@@ -1013,13 +1010,13 @@ fn availability_with_env(env: EnvFn<'_>) -> Vec<TrackerAvailability> {
     let linear = match linear_config_from_env_with(env) {
         Ok(Some(_)) => TrackerAvailability {
             tracker: TrackerKind::Linear,
-            host: LINEAR_HOST.to_string(),
+            host: TrackerKind::Linear.host().to_string(),
             configured: true,
             detail: None,
         },
         Ok(None) => TrackerAvailability {
             tracker: TrackerKind::Linear,
-            host: LINEAR_HOST.to_string(),
+            host: TrackerKind::Linear.host().to_string(),
             configured: false,
             detail: Some(format!(
                 "Linear is not configured; set {LINEAR_TOKEN_ENV} to a personal API key"
@@ -1027,7 +1024,7 @@ fn availability_with_env(env: EnvFn<'_>) -> Vec<TrackerAvailability> {
         },
         Err(err) => TrackerAvailability {
             tracker: TrackerKind::Linear,
-            host: LINEAR_HOST.to_string(),
+            host: TrackerKind::Linear.host().to_string(),
             configured: false,
             detail: Some(err.detail),
         },
@@ -1041,7 +1038,7 @@ fn availability_with_env(env: EnvFn<'_>) -> Vec<TrackerAvailability> {
         },
         Ok(None) => TrackerAvailability {
             tracker: TrackerKind::Jira,
-            host: JIRA_HOST.to_string(),
+            host: TrackerKind::Jira.host().to_string(),
             configured: false,
             detail: Some(format!(
                 "Jira is not configured; set {JIRA_BASE_URL_ENV}, {JIRA_EMAIL_ENV} and {JIRA_TOKEN_ENV}"
@@ -1049,7 +1046,7 @@ fn availability_with_env(env: EnvFn<'_>) -> Vec<TrackerAvailability> {
         },
         Err(err) => TrackerAvailability {
             tracker: TrackerKind::Jira,
-            host: JIRA_HOST.to_string(),
+            host: TrackerKind::Jira.host().to_string(),
             configured: false,
             detail: Some(err.detail),
         },
@@ -1209,6 +1206,11 @@ fn parse_jira_origin(raw: &str) -> Result<Url> {
     if trimmed.is_empty() {
         return Err(invalid());
     }
+    // A bare localhost names a loopback stub, never a Jira site: refusing it
+    // here keeps the bare-site expansion below from inventing one.
+    if trimmed.eq_ignore_ascii_case("localhost") {
+        return Err(invalid());
+    }
     let candidate = if !trimmed.contains("://")
         && trimmed
             .chars()
@@ -1222,8 +1224,9 @@ fn parse_jira_origin(raw: &str) -> Result<Url> {
     };
     let url = Url::parse(&candidate).map_err(|_| invalid())?;
     let hostname = validate_url_shape(TrackerKind::Jira, &url, "the Jira site")?;
-    let is_loopback = is_loopback_hostname(&hostname);
-    if !is_loopback && !hostname.contains('.') {
+    // Upstream requires a dotted hostname (a bare word is read as a site
+    // name above; loopback IPs qualify, a bare `localhost` does not).
+    if !hostname.contains('.') {
         return Err(invalid());
     }
     if !(url.path().is_empty() || url.path() == "/") {
@@ -1604,7 +1607,7 @@ pub(crate) fn parse_linear_issue_url(raw: &str) -> Option<ParsedIssueUrl> {
     }
     let scope = issue_url_scope(key)?;
     Some(ParsedIssueUrl {
-        host: LINEAR_HOST.to_string(),
+        host: TrackerKind::Linear.host().to_string(),
         workspace: workspace.to_string(),
         scope,
         key: key.to_string(),
@@ -1630,7 +1633,7 @@ pub(crate) fn parse_jira_issue_url(raw: &str) -> Option<ParsedIssueUrl> {
     }
     let scope = issue_url_scope(key)?;
     Some(ParsedIssueUrl {
-        host: JIRA_HOST.to_string(),
+        host: TrackerKind::Jira.host().to_string(),
         workspace: site,
         scope,
         key: key.to_string(),
@@ -1826,17 +1829,17 @@ async fn send_raw(
             )
         })
         .collect();
-    if let Some(length) = response.content_length() {
-        if length > max_bytes as u64 {
-            return Err(fail(
-                tracker,
-                operation,
-                ErrorReason::Failed,
-                format!(
-                    "response exceeded the {max_bytes}-byte limit ({length} bytes); refusing to read it"
-                ),
-            ));
-        }
+    if let Some(length) = response.content_length()
+        && length > max_bytes as u64
+    {
+        return Err(fail(
+            tracker,
+            operation,
+            ErrorReason::Failed,
+            format!(
+                "response exceeded the {max_bytes}-byte limit ({length} bytes); refusing to read it"
+            ),
+        ));
     }
     let mut bytes: Vec<u8> = Vec::new();
     loop {
@@ -2079,8 +2082,6 @@ struct LinearIssueTeamRaw {
     #[serde(default)]
     key: String,
     #[serde(default)]
-    id: Option<String>,
-    #[serde(default)]
     states: Option<LinearConnection<LinearWorkflowStateRaw>>,
 }
 
@@ -2089,8 +2090,6 @@ struct LinearIssueTeamRaw {
 struct LinearIssueRaw {
     id: String,
     identifier: String,
-    #[serde(default)]
-    number: i64,
     title: String,
     url: String,
     created_at: String,
@@ -2131,8 +2130,6 @@ struct LinearAttachmentRaw {
     #[serde(default)]
     title: String,
     #[serde(default)]
-    source_type: Option<String>,
-    #[serde(default)]
     metadata: Option<Value>,
 }
 
@@ -2169,8 +2166,6 @@ struct LinearHistoryRaw {
 #[serde(rename_all = "camelCase")]
 struct LinearTeamRefRaw {
     #[serde(default)]
-    id: String,
-    #[serde(default)]
     key: String,
     #[serde(default)]
     name: String,
@@ -2180,18 +2175,12 @@ struct LinearTeamRefRaw {
 #[serde(rename_all = "camelCase")]
 struct LinearTeamRaw {
     id: String,
-    key: String,
-    #[serde(default)]
-    name: String,
     #[serde(default)]
     states: LinearConnection<LinearWorkflowStateRaw>,
     #[serde(default)]
     labels: LinearConnection<LinearLabelRaw>,
     #[serde(default)]
     members: LinearConnection<LinearUserRaw>,
-    /// Template nodes are parsed but not surfaced by this adapter.
-    #[serde(default)]
-    templates: Option<Value>,
 }
 
 /// A team with the workspace-wide labels any of its issues may also carry.
@@ -2355,7 +2344,7 @@ const LINEAR_TEAM_LABEL_FRAGMENT: &str =
 const LINEAR_REACTION_FRAGMENT: &str =
     "fragment LinearReaction on Reaction { id emoji user { ...LinearUser } }";
 const LINEAR_COMMENT_FRAGMENT: &str = "fragment LinearComment on Comment { id body createdAt url user { ...LinearUser } botActor { ...LinearBot } reactions { ...LinearReaction } }";
-const LINEAR_ISSUE_FRAGMENT: &str = "fragment LinearIssue on Issue { id identifier number title url createdAt updatedAt completedAt canceledAt state { ...LinearWorkflowState } team { key } creator { ...LinearUser } botActor { ...LinearBot } assignee { ...LinearUser } labels { nodes { ...LinearLabel } } }";
+const LINEAR_ISSUE_FRAGMENT: &str = "fragment LinearIssue on Issue { id identifier title url createdAt updatedAt completedAt canceledAt state { ...LinearWorkflowState } team { key } creator { ...LinearUser } botActor { ...LinearBot } assignee { ...LinearUser } labels { nodes { ...LinearLabel } } }";
 const LINEAR_PAGE_FRAGMENT: &str = "fragment LinearPageInfo on PageInfo { hasNextPage endCursor }";
 
 fn gql(fragments: &[&str], operation: &str) -> String {
@@ -2380,13 +2369,14 @@ async fn linear_graphql<T: DeserializeOwned>(
     let tracker = TrackerKind::Linear;
     let secrets = linear_secrets(config);
     let body = json!({ "query": query, "variables": variables });
+    let origin = config.origin();
     let response = send_raw(
         client,
         tracker,
         operation,
         Method::POST,
-        &config.origin(),
-        &config.api_url,
+        &origin,
+        config.api_url(),
         Some(("authorization", config.token.expose().to_string())),
         Some(&body),
         MAX_RESPONSE_BYTES,
@@ -2494,7 +2484,7 @@ fn linear_failed_not_found(err: &TrackerError) -> bool {
 async fn linear_viewer_data(client: &Client, config: &LinearConfig) -> Result<LinearViewerData> {
     let query = gql(
         &[LINEAR_USER_FRAGMENT],
-        "query T3Viewer { viewer { ...LinearUser } organization { urlKey } teams(first: 250) { nodes { id key name } } }",
+        "query T3Viewer { viewer { ...LinearUser } organization { urlKey } teams(first: 250) { nodes { key name } } }",
     );
     linear_graphql(client, config, "viewer", query, json!({})).await
 }
@@ -2545,7 +2535,7 @@ async fn linear_issue_raw(
             LINEAR_ISSUE_FRAGMENT,
             LINEAR_PAGE_FRAGMENT,
         ],
-        "query T3Issue($id: String!, $comments: Int!) { issue(id: $id) { ...LinearIssue allLabels: labels(first: 250) { nodes { ...LinearLabel } } description team { id states(first: 100) { nodes { ...LinearWorkflowState } } } comments(first: $comments, orderBy: createdAt) { nodes { ...LinearComment } pageInfo { ...LinearPageInfo } } reactions { ...LinearReaction } attachments(first: 50) { nodes { url title sourceType metadata } } history(first: 100, orderBy: createdAt) { nodes { id createdAt actor { ...LinearUser } botActor { ...LinearBot } fromState { ...LinearWorkflowState } toState { ...LinearWorkflowState } fromAssignee { ...LinearUser } toAssignee { ...LinearUser } addedLabels { ...LinearLabel } removedLabels { ...LinearLabel } fromTitle toTitle } } } }",
+        "query T3Issue($id: String!, $comments: Int!) { issue(id: $id) { ...LinearIssue allLabels: labels(first: 250) { nodes { ...LinearLabel } } description team { states(first: 100) { nodes { ...LinearWorkflowState } } } comments(first: $comments, orderBy: createdAt) { nodes { ...LinearComment } pageInfo { ...LinearPageInfo } } reactions { ...LinearReaction } attachments(first: 50) { nodes { url title metadata } } history(first: 100, orderBy: createdAt) { nodes { id createdAt actor { ...LinearUser } botActor { ...LinearBot } fromState { ...LinearWorkflowState } toState { ...LinearWorkflowState } fromAssignee { ...LinearUser } toAssignee { ...LinearUser } addedLabels { ...LinearLabel } removedLabels { ...LinearLabel } fromTitle toTitle } } } }",
     );
     let data: LinearIssueData = match linear_graphql(
         client,
@@ -2613,7 +2603,7 @@ async fn linear_team_scope(
             LINEAR_TEAM_LABEL_FRAGMENT,
             LINEAR_PAGE_FRAGMENT,
         ],
-        "query T3Team($key: String!) { teams(first: 1, filter: { key: { eq: $key } }) { nodes { id key name states(first: 100) { nodes { ...LinearWorkflowState } pageInfo { ...LinearPageInfo } } labels(first: 250) { nodes { ...LinearTeamLabel } pageInfo { ...LinearPageInfo } } members(first: 250) { nodes { ...LinearUser } pageInfo { ...LinearPageInfo } } templates { nodes { id name description content type hasFormFields templateData } } } } issueLabels(first: 250, filter: { team: { null: true } }) { nodes { ...LinearTeamLabel } pageInfo { ...LinearPageInfo } } }",
+        "query T3Team($key: String!) { teams(first: 1, filter: { key: { eq: $key } }) { nodes { id states(first: 100) { nodes { ...LinearWorkflowState } pageInfo { ...LinearPageInfo } } labels(first: 250) { nodes { ...LinearTeamLabel } pageInfo { ...LinearPageInfo } } members(first: 250) { nodes { ...LinearUser } pageInfo { ...LinearPageInfo } } } } issueLabels(first: 250, filter: { team: { null: true } }) { nodes { ...LinearTeamLabel } pageInfo { ...LinearPageInfo } } }",
     );
     let data: LinearTeamData =
         linear_graphql(client, config, operation, query, json!({ "key": team_key })).await?;
@@ -2717,7 +2707,7 @@ fn linear_to_summary(issue: &LinearIssueRaw, comment_count: u64) -> IssueSummary
     };
     IssueSummary {
         tracker: TrackerKind::Linear,
-        host: LINEAR_HOST.to_string(),
+        host: TrackerKind::Linear.host().to_string(),
         scope,
         key: issue.identifier.clone(),
         display_key: issue.identifier.clone(),
@@ -2893,10 +2883,10 @@ fn linear_to_events(history: &[LinearHistoryRaw]) -> Vec<IssueEvent> {
                 );
             }
         }
-        if let Some(to_title) = &entry.to_title {
-            if entry.from_title.as_deref() != Some(to_title.as_str()) {
-                add("renamed", Some(to_title.clone()), "title".to_string());
-            }
+        if let Some(to_title) = &entry.to_title
+            && entry.from_title.as_deref() != Some(to_title.as_str())
+        {
+            add("renamed", Some(to_title.clone()), "title".to_string());
         }
     }
     events
@@ -3001,7 +2991,7 @@ async fn linear_probe_with(client: &Client, config: &LinearConfig) -> Result<Tra
     let data = linear_viewer_data(client, config).await?;
     Ok(TrackerProbe {
         tracker: TrackerKind::Linear,
-        host: LINEAR_HOST.to_string(),
+        host: TrackerKind::Linear.host().to_string(),
         account: linear_user_name(&data.viewer),
         workspace: nonempty(Some(data.organization.url_key.clone())),
         scopes: data
@@ -4024,7 +4014,6 @@ struct JiraFieldsRaw {
 #[derive(Debug, Clone, Deserialize)]
 #[serde(rename_all = "camelCase")]
 struct JiraIssueRaw {
-    id: String,
     key: String,
     fields: JiraFieldsRaw,
     #[serde(default)]
@@ -4138,7 +4127,7 @@ struct JiraProjectOnlyFields {
 }
 
 fn jira_basic_value(config: &JiraConfig) -> String {
-    BASE64_STANDARD.encode(format!("{}:{}", config.email, config.token.expose()))
+    BASE64_STANDARD.encode(format!("{}:{}", config.email(), config.token.expose()))
 }
 
 fn jira_secrets(config: &JiraConfig) -> Vec<String> {
@@ -4253,7 +4242,7 @@ async fn jira_request(
 ) -> Result<HttpResponse> {
     let mut url = Url::parse(&format!(
         "{}/{}",
-        origin_string(&config.origin),
+        origin_string(config.origin()),
         path.trim_start_matches('/')
     ))
     .map_err(|_| {
@@ -4275,7 +4264,7 @@ async fn jira_request(
         TrackerKind::Jira,
         operation,
         method,
-        &config.origin,
+        config.origin(),
         &url,
         Some(("authorization", auth)),
         body,
@@ -4662,8 +4651,9 @@ fn jira_iso(value: &str) -> String {
         {
             let split = value.len() - 5;
             return format!(
-                "{}:+{}{}",
+                "{}{}{}:{}",
                 &value[..split],
+                tail[0] as char,
                 &value[split + 1..split + 3],
                 &value[split + 3..]
             );
@@ -4722,7 +4712,7 @@ fn jira_to_summary(issue: &JiraIssueRaw, origin: &Url, comment_count: u64) -> Is
         .unwrap_or_else(|| issue.key.split('-').next().unwrap_or_default().to_string());
     IssueSummary {
         tracker: TrackerKind::Jira,
-        host: JIRA_HOST.to_string(),
+        host: TrackerKind::Jira.host().to_string(),
         scope,
         key: issue.key.clone(),
         display_key: issue.key.clone(),
@@ -4928,7 +4918,7 @@ async fn jira_probe_with(client: &Client, config: &JiraConfig) -> Result<Tracker
         .unwrap_or_else(|| me.account_id.clone());
     Ok(TrackerProbe {
         tracker: TrackerKind::Jira,
-        host: JIRA_HOST.to_string(),
+        host: TrackerKind::Jira.host().to_string(),
         account,
         workspace: Some(config.host()),
         scopes: projects
@@ -5184,7 +5174,7 @@ async fn jira_list_with(
     let mut items: Vec<IssueSummary> = page
         .issues
         .iter()
-        .map(|issue| jira_to_summary(issue, &config.origin, 0))
+        .map(|issue| jira_to_summary(issue, config.origin(), 0))
         .collect();
     items.truncate(limit);
     Ok(IssuePage {
@@ -5297,7 +5287,7 @@ async fn jira_get_issue_with(
         .await
         .ok();
     let me = jira_myself_raw(client, config).await.ok();
-    let summary = jira_to_summary(&issue, &config.origin, page.total);
+    let summary = jira_to_summary(&issue, config.origin(), page.total);
     let viewer_permissions = match &allowed {
         None => ViewerPermissions::all_granted(),
         Some(map) => ViewerPermissions {
@@ -5371,7 +5361,7 @@ async fn jira_list_comments_with(
     let read = start_at + page.comments.len();
     let issue_url = format!(
         "{}/browse/{}",
-        origin_string(&config.origin),
+        origin_string(config.origin()),
         encode_segment(&issue_key)
     );
     Ok(CommentsPage {
@@ -5639,13 +5629,13 @@ fn adf_value_has_unwritable(value: &Value, depth: usize) -> bool {
                     }
                 }
             }
-            if let Some(marks) = map.get("marks").and_then(Value::as_array) {
-                if marks.iter().any(|mark| {
+            if let Some(marks) = map.get("marks").and_then(Value::as_array)
+                && marks.iter().any(|mark| {
                     let mark_type = mark.get("type").and_then(Value::as_str).unwrap_or_default();
                     !WRITABLE_ADF_MARKS.contains(&mark_type)
-                }) {
-                    return true;
-                }
+                })
+            {
+                return true;
             }
             map.values()
                 .any(|child| adf_value_has_unwritable(child, depth + 1))
@@ -5736,6 +5726,7 @@ fn jira_require_project_key(operation: &'static str, scope: &str, key: &str) -> 
     Ok(issue_key)
 }
 
+#[allow(clippy::too_many_arguments)]
 async fn jira_create_issue_with(
     client: &Client,
     config: &JiraConfig,
@@ -5823,7 +5814,7 @@ async fn jira_create_issue_with(
     Ok(CreatedIssue {
         url: format!(
             "{}/browse/{}",
-            origin_string(&config.origin),
+            origin_string(config.origin()),
             encode_segment(&created.key)
         ),
         display_key: created.key.clone(),
@@ -6114,7 +6105,9 @@ mod tests {
 
     // -- helpers --
 
-    fn fake_env(pairs: &[(&str, &str)]) -> Box<dyn Fn(&str) -> Option<String> + Send + Sync> {
+    type FakeEnvFn = Box<dyn Fn(&str) -> Option<String> + Send + Sync>;
+
+    fn fake_env(pairs: &[(&str, &str)]) -> FakeEnvFn {
         let map: HashMap<String, String> = pairs
             .iter()
             .map(|(k, v)| (k.to_string(), v.to_string()))
@@ -7272,7 +7265,9 @@ mod tests {
             Some(format!("{}/browse/ENG-12?focusedCommentId=c1", stub.base_url).as_str())
         );
         assert_eq!(detail.comments_cursor.as_deref(), Some("1"));
-        assert_eq!(detail.events.len(), 2);
+        // One closed event: the status change carries it, the resolution
+        // item beside it adds none (upstream's toEvents).
+        assert_eq!(detail.events.len(), 1);
         assert_eq!(detail.events[0].kind, "closed");
 
         let page = jira_list_comments(&config, "ENG-12", Some("1"))

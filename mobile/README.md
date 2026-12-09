@@ -147,9 +147,8 @@ deliberately avoids); custom-CA TLS is not trusted (WebPKI roots only).
 
 ## iOS packaging (requires a Mac; fully-Rust entry)
 
-No Objective-C glue and no staticlib: `src/main.rs` calls
-`workbench_mobile::workbench_ios_main()` directly, and winit's
-`run_app`/`UIApplicationMain` drives the lifecycle.
+The Rust entry in `src/main.rs` calls `workbench_mobile::workbench_ios_main()`.
+winit drives `UIApplicationMain`, and eframe renders through wgpu and Metal.
 
 ```sh
 # On macOS with Xcode installed:
@@ -162,8 +161,7 @@ cargo build --release --target aarch64-apple-ios --manifest-path mobile/Cargo.to
 
 `ios/Info.plist` is a starter (bundle id, orientations, ATS policy);
 icons, signing, and App Store requirements are yours on the Mac. This
-path has **not** been compiled or run — expect first-build fixes
-(e.g. deployment-target/GL availability) on Apple tooling.
+path requires verification with the Apple SDK on a simulator or device.
 
 ## Layout
 

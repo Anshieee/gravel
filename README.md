@@ -1,6 +1,6 @@
 # Workbench
 
-Workbench is an unofficial Rust implementation of the coding-agent workspace in [Theo Browne's T3 Code](https://github.com/pingdotgg/t3code). A Rust server owns the provider processes, SQLite database, Git worktrees, and terminals. It serves a responsive browser interface and an API used by the CLI and native desktop client.
+Workbench is a Rust port of [T3 Code](https://github.com/pingdotgg/t3code). Its specification is the [pinned upstream source](https://github.com/pingdotgg/t3code/tree/2d4fe89052d351bc99153ba25b3adf5bd1ad082e). Progress toward matching the upstream screens, endpoints, adapters, and behavior is recorded in [PARITY.md](PARITY.md).
 
 ## Run locally
 
@@ -112,4 +112,4 @@ cargo test --locked --all-features
 
 Provider integration tests use local stubs. Git tests use temporary repositories and a local bare remote. Forge API tests use local HTTP fixtures. Run the optional Chromium fixtures with `cargo test --locked browser::tests -- --ignored`.
 
-Remaining capabilities from the [pinned upstream source](https://github.com/pingdotgg/t3code/tree/2d4fe89052d351bc99153ba25b3adf5bd1ad082e) include hosted account and relay infrastructure, interactive browser sessions, broader approval and session controls, and additional provider, source-control, and issue-tracker integrations.
+The [parity checklist](PARITY.md) records verified results and the remaining work for each upstream surface.

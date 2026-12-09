@@ -2222,7 +2222,7 @@ async fn apply_fx_setup(
         if current_model.as_deref() != Some(target.model.as_str()) {
             if is_default {
                 match model_option {
-                    Some(option) if option.values.iter().any(|v| *v == target.model) => {}
+                    Some(option) if option.values.contains(&target.model) => {}
                     _ => {
                         if changing_backend {
                             fx_rollback_backend(
@@ -2340,7 +2340,6 @@ async fn run_acp(
         &request,
         &cwd,
         program,
-        flavor,
         &suppress_replay,
         &prompt_activity,
         &events,
@@ -2360,11 +2359,11 @@ async fn run_acp_phases(
     request: &NormalizedRequest,
     cwd: &Path,
     program: &str,
-    flavor: AcpFlavor,
     suppress_replay: &AtomicBool,
     prompt_activity: &AtomicBool,
     events: &Sender<AgentEvent>,
 ) -> FlowResult<()> {
+    let flavor = sess.flavor;
     let provider_id = flavor.provider_id();
     // initialize
     let init_result = sess

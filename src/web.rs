@@ -7,6 +7,8 @@
 //! the composer is outside that frame, so a typed draft is never replaced
 //! by a refresh.
 
+use std::fmt::Write;
+
 use crate::provider::ProviderInfo;
 use crate::store::{ApprovalRequest, Message, Project, QueuedPrompt, Thread, ThreadIssue};
 
@@ -26,6 +28,9 @@ pub struct Page<'a> {
     pub signed_in: bool,
     pub can_operate: bool,
     pub can_manage_access: bool,
+    pub project_id: Option<i64>,
+    pub inspector: bool,
+    pub appearance: &'static str,
 }
 
 /// Escape text for both element and double-quoted attribute contexts.
@@ -147,26 +152,6 @@ fn provider_options(providers: &[ProviderInfo], selected: Option<&str>) -> Strin
             esc(p.id),
             attrs,
             esc(&label)
-        ));
-    }
-    out
-}
-
-fn project_options(projects: &[Project]) -> String {
-    let mut out = String::new();
-    if projects.is_empty() {
-        out.push_str("<option value=\"\" disabled selected>No projects — add one first</option>");
-    }
-    for p in projects {
-        let name = if p.name.trim().is_empty() {
-            "Untitled project"
-        } else {
-            p.name.as_str()
-        };
-        out.push_str(&format!(
-            "<option value=\"{}\">{}</option>",
-            p.id,
-            esc(name)
         ));
     }
     out
@@ -294,44 +279,69 @@ fn head_html(title: &str, refresh_url: Option<i64>) -> String {
 
 /// Standalone transcript document served at `/transcript/{thread_id}`.
 /// Meta-refreshes every 3 seconds only while the thread's run is active.
-pub fn transcript(thread: &Thread, messages: &[Message], approvals: &[ApprovalRequest]) -> String {
+pub fn transcript(
+    thread: &Thread,
+    messages: &[Message],
+    approvals: &[ApprovalRequest],
+    embed: bool,
+    appearance: &str,
+) -> String {
     let active = is_active(thread);
     let title = display_title(thread);
     let mut out = String::with_capacity(4096);
-    out.push_str(&head_html(
+    let mut head = head_html(
         &format!("Transcript: {} — Workbench", esc(title)),
         active.then_some(thread.id),
-    ));
-    out.push_str("<body class=\"transcript-page\">\n");
-    out.push_str("<header class=\"transcript-page-head\">\n");
-    out.push_str("<p class=\"eyebrow\">Workbench transcript</p>\n");
-    out.push_str(&format!("<h1>{}</h1>\n", esc(title)));
-    let model = thread
-        .model
-        .as_deref()
-        .map(str::trim)
-        .filter(|m| !m.is_empty());
-    out.push_str("<dl class=\"meta-line\" aria-label=\"Thread details\">\n");
-    out.push_str(&format!(
-        "<div><dt>Provider</dt> <dd>{}{}</dd></div>\n",
-        esc(&thread.provider),
-        model.map_or(" (default model)".to_string(), |m| format!(" ({})", esc(m)))
-    ));
-    out.push_str(&format!(
-        "<div><dt>Status</dt> \
-         <dd><span class=\"pill\" data-status=\"{}\">{}</span></dd></div>\n",
-        esc(&token(&thread.status)),
-        esc(display_status(&thread.status))
-    ));
-    out.push_str("</dl>\n");
-    if active {
-        out.push_str("<p class=\"form-hint\" role=\"status\">Live — updating automatically.</p>\n");
+    )
+    .replacen(
+        "<html lang=\"en\">",
+        &format!(
+            "<html lang=\"en\" data-appearance-mode=\"{}\">",
+            esc(appearance)
+        ),
+        1,
+    );
+    if embed {
+        let source = format!("/transcript/{}", thread.id);
+        head = head.replace(&format!("{source}\""), &format!("{source}?embed=true\""));
     }
-    out.push_str(&format!(
-        "<p><a href=\"/?thread={}\">Open in Workbench</a></p>\n",
-        thread.id
-    ));
-    out.push_str("</header>\n");
+    out.push_str(&head);
+    if embed {
+        out.push_str(r#"<body class="transcript-page transcript-embedded">"#);
+    } else {
+        out.push_str("<body class=\"transcript-page\">\n");
+        out.push_str("<header class=\"transcript-page-head\">\n");
+        out.push_str("<p class=\"eyebrow\">Workbench transcript</p>\n");
+        out.push_str(&format!("<h1>{}</h1>\n", esc(title)));
+        let model = thread
+            .model
+            .as_deref()
+            .map(str::trim)
+            .filter(|m| !m.is_empty());
+        out.push_str("<dl class=\"meta-line\" aria-label=\"Thread details\">\n");
+        out.push_str(&format!(
+            "<div><dt>Provider</dt> <dd>{}{}</dd></div>\n",
+            esc(&thread.provider),
+            model.map_or(" (default model)".to_string(), |m| format!(" ({})", esc(m)))
+        ));
+        out.push_str(&format!(
+            "<div><dt>Status</dt> \
+         <dd><span class=\"pill\" data-status=\"{}\">{}</span></dd></div>\n",
+            esc(&token(&thread.status)),
+            esc(display_status(&thread.status))
+        ));
+        out.push_str("</dl>\n");
+        if active {
+            out.push_str(
+                "<p class=\"form-hint\" role=\"status\">Live — updating automatically.</p>\n",
+            );
+        }
+        out.push_str(&format!(
+            "<p><a href=\"/?thread={}\">Open in Workbench</a></p>\n",
+            thread.id
+        ));
+        out.push_str("</header>\n");
+    }
     for approval in approvals {
         use std::fmt::Write;
         let id = thread.id;
@@ -356,81 +366,121 @@ pub fn transcript(thread: &Thread, messages: &[Message], approvals: &[ApprovalRe
     out
 }
 
-fn thread_list_html(page: &Page<'_>) -> String {
-    if page.threads.is_empty() {
-        return "<p class=\"empty-note\">No threads to show. \
-                Create one with the form below.</p>"
-            .to_string();
-    }
-    let mut out = String::new();
-    for thread in page.threads {
-        let is_selected = page.selected.is_some_and(|s| s.id == thread.id);
-        let model = thread
-            .model
-            .as_deref()
-            .map(str::trim)
-            .filter(|m| !m.is_empty());
-        let mut badges = String::new();
-        if thread.writable {
-            badges.push_str("<span class=\"badge\">Writable</span>");
-        }
-        if thread.archived {
-            badges.push_str("<span class=\"badge\">Archived</span>");
-        }
-        out.push_str(&format!(
-            "<li><a class=\"thread-item{}\" href=\"/?thread={}\"{}>\
-             <span class=\"thread-item-title\">{title}</span>\
-             <span class=\"thread-meta\">{project}</span>\
-             <span class=\"thread-meta\">{provider}{model}</span>\
-             <span class=\"thread-meta-row\">\
-             <span class=\"pill\" data-status=\"{status_token}\">{status}</span>{badges}\
-             </span>\
-             </a></li>\n",
-            if is_selected { " is-selected" } else { "" },
-            thread.id,
-            if is_selected {
-                " aria-current=\"page\""
-            } else {
-                ""
-            },
-            title = esc(display_title(thread)),
-            project = esc(&project_label(page.projects, thread.project_id)),
-            provider = esc(&thread.provider),
-            model = model.map_or(String::new(), |m| format!(" · {}", esc(m))),
-            status_token = esc(&token(&thread.status)),
-            status = esc(display_status(&thread.status)),
-        ));
-    }
-    out
+fn model_label<'a>(page: &'a Page<'_>, thread: &Thread) -> &'a str {
+    page.providers
+        .iter()
+        .find(|provider| provider.id == thread.provider)
+        .map_or("Provider", |provider| provider.label)
 }
 
 fn selected_thread_html(page: &Page<'_>, thread: &Thread) -> String {
     let active = is_active(thread);
+    let id = thread.id;
     let title = display_title(thread);
+    let project = page
+        .projects
+        .iter()
+        .find(|project| project.id == thread.project_id);
+    let mut out = format!(
+        r#"<article class="selected-thread">{}<div class="thread-grid"><div class="conversation">
+<section class="conversation-transcript" aria-label="Transcript">"#,
+        thread_header(page, project, title),
+    );
+    if active {
+        write!(out, r#"<iframe class="transcript-frame" src="/transcript/{id}?embed=true" title="Live transcript for {}"></iframe>"#, esc(title)).unwrap();
+    } else {
+        out.push_str(&messages_html(page.messages));
+    }
+    out.push_str("</section>");
+
+    if page.can_operate && !page.queue.is_empty() {
+        write!(
+            out,
+            r#"<details class="queued-prompts"><summary>{} queued prompts</summary><ol>"#,
+            page.queue.len()
+        )
+        .unwrap();
+        for item in page.queue {
+            let prompt = esc(&item.prompt);
+            let prompt_id = item.id;
+            write!(out, r#"<li><pre>{prompt}</pre><form method="post" action="/thread/{id}/queue/{prompt_id}/remove"><button class="btn" type="submit">Remove prompt</button></form></li>"#).unwrap();
+        }
+        out.push_str("</ol>");
+        if !thread.archived {
+            write!(out, r#"<form method="post" action="/thread/{id}/queue/start"><button class="btn" type="submit">Run next queued prompt</button></form>"#).unwrap();
+        }
+        out.push_str("</details>");
+    }
+
+    if page.can_operate {
+        if thread.archived {
+            out.push_str(r#"<p class="archived-note">This thread is archived. Restore it to send new prompts.</p>"#);
+        }
+        let disabled = if thread.archived { " disabled" } else { "" };
+        let provider = esc(model_label(page, thread));
+        let (model, reasoning) = thread
+            .model
+            .as_deref()
+            .map(|model| model.rsplit_once('#').unwrap_or((model, "Default")))
+            .unwrap_or(("", "Default"));
+        let model = esc(model.rsplit('/').next().unwrap_or(model));
+        let reasoning = esc(reasoning);
+        let action = if active {
+            "Queue prompt"
+        } else {
+            "Send prompt"
+        };
+        write!(out, r#"<form id="composer" class="composer-form" method="post" action="/thread/{id}/send" enctype="multipart/form-data">
+<label class="visually-hidden" for="prompt">Prompt</label>
+<textarea id="prompt" name="prompt" rows="2" placeholder="Ask anything. @ files, $ skills, / commands"{disabled}></textarea>
+<div class="composer-toolbar">{}<span class="spacer"></span>
+<a class="model-picker" href="/?thread={id}&amp;inspector=true#thread-settings" title="Change model">{} <span>{provider} {model}</span> <span class="reasoning-label">{reasoning}</span></a>
+<button class="btn btn-primary send-button" type="submit" aria-label="{action}" title="{action}"{disabled}>{}</button>
+</div></form>"#,
+            attachment_input("message-attachments", disabled), symbol("provider"), symbol("send"),
+        ).unwrap();
+        if active {
+            write!(
+                out,
+                r#"<form class="pause-turn" method="post" action="/thread/{id}/cancel">
+<button class="btn" type="submit">Cancel run</button></form>"#
+            )
+            .unwrap();
+        }
+    }
+    out.push_str("</div>");
+    if page.inspector {
+        out.push_str(&thread_inspector(page, thread));
+    }
+    out.push_str("</div></article>");
+    out
+}
+
+fn attachment_input(id: &str, disabled: &str) -> String {
+    format!(
+        r#"<label class="icon-control attachment-control" title="Attach UTF-8 text files">{}
+<input id="{id}" type="file" class="visually-hidden" name="attachments" multiple aria-label="Attach UTF-8 text files"{disabled}></label>"#,
+        symbol("clip"),
+    )
+}
+
+fn thread_inspector(page: &Page<'_>, thread: &Thread) -> String {
+    let active = is_active(thread);
     let model = thread
         .model
         .as_deref()
         .map(str::trim)
-        .filter(|m| !m.is_empty());
-    let mut out = String::with_capacity(8192);
-
-    out.push_str("<article class=\"selected-thread\">\n");
-    out.push_str("<header class=\"thread-head\">\n");
-    out.push_str(&format!(
-        "<p class=\"eyebrow\">Thread #{} \
-         <span class=\"pill\" data-status=\"{}\">{}</span></p>\n",
-        thread.id,
-        esc(&token(&thread.status)),
-        esc(display_status(&thread.status))
-    ));
-    out.push_str(&format!("<h1>{}</h1>\n", esc(title)));
+        .filter(|model| !model.is_empty());
+    let mut out = String::from(
+        r#"<aside class="inspector" aria-label="Thread details"><section class="inspector-card">"#,
+    );
     out.push_str("<dl class=\"meta-line\" aria-label=\"Thread details\">\n");
     out.push_str(&format!(
         "<div><dt>Project</dt> <dd>{}</dd></div>\n",
         esc(&project_label(page.projects, thread.project_id))
     ));
     out.push_str(&format!(
-        "<div><dt>Working directory</dt> <dd><code>{}</code></dd></div>\n",
+        "<div class=\"meta-path\"><dt>Working directory</dt> <dd><code>{}</code></dd></div>\n",
         esc(&thread.cwd)
     ));
     out.push_str(&format!(
@@ -441,12 +491,12 @@ fn selected_thread_html(page: &Page<'_>, thread: &Thread) -> String {
     out.push_str(&format!(
         "<div><dt>Access</dt> <dd>{}{}</dd></div>\n",
         if thread.writable {
-            "<span class=\"badge\">Writable</span>"
+            "<span class=\"pill\">Writable</span>"
         } else {
-            "<span class=\"badge\">Read-only</span>"
+            "<span class=\"pill\">Read-only</span>"
         },
         if thread.archived {
-            " <span class=\"badge\">Archived</span>"
+            " <span class=\"pill\">Archived</span>"
         } else {
             ""
         }
@@ -510,7 +560,7 @@ fn selected_thread_html(page: &Page<'_>, thread: &Thread) -> String {
         out.push_str("</div>\n");
 
         // Settings
-        out.push_str("<details class=\"settings-details\">\n");
+        out.push_str(r#"<details class="settings-details" id="thread-settings">"#);
         out.push_str("<summary>Thread settings</summary>\n");
         out.push_str(&format!(
             "<form class=\"stacked-form settings-form\" method=\"post\" \
@@ -549,37 +599,7 @@ fn selected_thread_html(page: &Page<'_>, thread: &Thread) -> String {
             thread.id
         ));
     }
-    out.push_str("</header>\n"); // closes .thread-head (settings inside header is valid)
-
-    out.push_str("<div class=\"main-stack\">\n");
-
-    // Transcript: live iframe while active, inline messages otherwise.
-    out.push_str("<section class=\"panel\" aria-labelledby=\"transcript-heading\">\n");
-    out.push_str("<div class=\"transcript-head\">\n");
-    out.push_str("<h2 id=\"transcript-heading\">Transcript</h2>\n");
-    if active {
-        out.push_str("<span class=\"live-badge\" role=\"status\">Live · updating</span>\n");
-    }
-    out.push_str("<span class=\"spacer\"></span>\n");
-    out.push_str(&format!(
-        "<a href=\"/transcript/{}\">Open transcript</a>\n",
-        thread.id
-    ));
-    out.push_str("</div>\n");
-    if active {
-        out.push_str(&format!(
-            "<iframe class=\"transcript-frame\" src=\"/transcript/{}\" \
-             title=\"Live transcript for {}\"></iframe>\n",
-            thread.id,
-            esc(title)
-        ));
-    } else {
-        out.push_str("<div class=\"transcript-scroll\">\n");
-        out.push_str(&messages_html(page.messages));
-        out.push_str("\n</div>\n");
-    }
-    out.push_str("</section>\n");
-
+    out.push_str("</section>");
     if page.can_operate {
         if !page.issues.is_empty() {
             let id = thread.id;
@@ -594,68 +614,7 @@ fn selected_thread_html(page: &Page<'_>, thread: &Thread) -> String {
             }
             out.push_str("</section>");
         }
-        // Composer
-        out.push_str("<section class=\"panel\" aria-labelledby=\"composer-heading\">\n");
-        out.push_str("<h2 class=\"panel-title\" id=\"composer-heading\">Composer</h2>\n");
-        if thread.archived {
-            out.push_str(
-                "<p class=\"empty-note\">This thread is archived. \
-             Restore it to send new prompts.</p>\n",
-            );
-        }
-        out.push_str(&format!(
-            "<form class=\"composer-form\" method=\"post\" action=\"/thread/{}/send\">\n",
-            thread.id
-        ));
-        let disabled = if thread.archived { " disabled" } else { "" };
-        out.push_str(&format!(
-            "<div class=\"field\"><label for=\"prompt\">Prompt</label>\
-         <textarea id=\"prompt\" name=\"prompt\" rows=\"4\" required \
-         placeholder=\"Message the agent…\" \
-         aria-describedby=\"composer-hint\"{disabled}></textarea></div>\n"
-        ));
-        out.push_str(&format!(
-            "<p class=\"form-hint\" id=\"composer-hint\">Sent to {}.</p>\n",
-            esc(&thread.provider)
-        ));
-        let action = if active {
-            "Queue prompt"
-        } else {
-            "Send prompt"
-        };
-        out.push_str(&format!(
-        "<div><button class=\"btn btn-primary\" type=\"submit\"{disabled}>{action}</button></div>\n"
-    ));
-        out.push_str("</form>\n</section>\n");
-
-        if !page.queue.is_empty() {
-            use std::fmt::Write;
-            let id = thread.id;
-            out.push_str("<section class=\"panel workspace-output\"><h2>Queued prompts</h2><ol>");
-            for item in page.queue {
-                let prompt = esc(&item.prompt);
-                let prompt_id = item.id;
-                write!(
-                    out,
-                    r#"<li><pre>{prompt}</pre>
-<form method="post" action="/thread/{id}/queue/{prompt_id}/remove">
-<button class="btn" type="submit">Remove prompt</button></form></li>"#
-                )
-                .unwrap();
-            }
-            out.push_str("</ol>");
-            if !thread.archived {
-                write!(
-                    out,
-                    r#"<form method="post" action="/thread/{id}/queue/start">
-            <button class="btn" type="submit">Run next queued prompt</button></form>"#
-                )
-                .unwrap();
-            }
-            out.push_str("</section>");
-        }
     }
-
     if page.parent_id.is_some()
         || !page.children.is_empty()
         || (page.can_operate && !thread.archived)
@@ -703,179 +662,307 @@ fn selected_thread_html(page: &Page<'_>, thread: &Thread) -> String {
         out.push_str("</section>");
     }
 
-    out.push_str("</div>\n</article>\n");
+    out.push_str("</aside>");
     out
 }
 
-/// Render the full Workbench page.
-pub fn render(page: Page<'_>) -> String {
-    let mut out = String::with_capacity(16_384);
-    out.push_str(&head_html("Workbench", None));
-    out.push_str("<body>\n");
-    out.push_str("<a class=\"skip-link\" href=\"#main-content\">Skip to main content</a>\n");
+fn symbol(name: &str) -> String {
+    let paths = match name {
+        "sidebar" => {
+            r#"<rect x="3" y="4" width="18" height="16" rx="2"/><path d="M9 4v16m6-12-3 4 3 4"/>"#
+        }
+        "search" => r#"<circle cx="11" cy="11" r="7"/><path d="m20 20-4-4"/>"#,
+        "folder" => {
+            r#"<path d="M20 20H4a2 2 0 0 1-2-2V6a2 2 0 0 1 2-2h5l2 2h9a2 2 0 0 1 2 2v10a2 2 0 0 1-2 2Z"/>"#
+        }
+        "edit" => {
+            r#"<path d="M12 3H5a2 2 0 0 0-2 2v14a2 2 0 0 0 2 2h14a2 2 0 0 0 2-2v-7"/><path d="m16 4 4 4m-1-5a2 2 0 0 1 3 3L12 16l-4 1 1-4Z"/>"#
+        }
+        "settings" => {
+            r#"<circle cx="12" cy="12" r="3"/><path d="M10 3h4l1 3 3 1 2-1 2 4-2 2v2l2 2-2 4-2-1-3 1-1 3h-4l-1-3-3-1-2 1-2-4 2-2v-2L2 10l2-4 2 1 3-1Z"/>"#
+        }
+        "git" => {
+            r#"<circle cx="6" cy="6" r="2"/><circle cx="6" cy="18" r="2"/><circle cx="18" cy="6" r="2"/><path d="M6 8v8m12-8a7 7 0 0 1-7 7H6"/>"#
+        }
+        "pull-request" => {
+            r#"<circle cx="18" cy="18" r="3"/><circle cx="6" cy="6" r="3"/><path d="M13 6h3a2 2 0 0 1 2 2v7"/><path d="M6 9v3a6 6 0 0 0 6 6"/>"#
+        }
+        "issue" => r#"<circle cx="12" cy="12" r="9"/><path d="M12 8v4m0 4h.01"/>"#,
+        "activity" => r#"<path d="M5 20V9m7 11V4m7 16v-7"/>"#,
+        "details" => {
+            r#"<rect x="4" y="3" width="16" height="18" rx="2"/><path d="M8 8h8m-8 4h8m-8 4h5"/>"#
+        }
+        "terminal" => {
+            r#"<rect x="3" y="4" width="18" height="16" rx="2"/><path d="M3 15h18m-14-8 2 2-2 2m5 0h5"/>"#
+        }
+        "panel" => r#"<rect x="3" y="4" width="18" height="16" rx="2"/><path d="M15 4v16"/>"#,
+        "chevron" => r#"<path d="m6 9 6 6 6-6"/>"#,
+        "send" => r#"<path d="M12 19V5m-7 7 7-7 7 7"/>"#,
+        "clip" => {
+            r#"<path d="m20 11-9 9a5 5 0 1 1-7-7l10-10a3.5 3.5 0 1 1 5 5l-9 9a2 2 0 0 1-3-3l8-8"/>"#
+        }
+        "cloud" => r#"<path d="M20 17H6a4 4 0 1 1 1-8 6 6 0 0 1 11 2h2a3 3 0 0 1 0 6Z"/>"#,
+        "external" => r#"<path d="M13 5h6v6m0-6-9 9"/><path d="M19 13v6H5V5h6"/>"#,
+        "lock" => {
+            r#"<rect x="5" y="10" width="14" height="11" rx="2"/><path d="M8 10V7a4 4 0 0 1 8 0v3"/>"#
+        }
+        "provider" => {
+            r#"<path d="M12 3a5 5 0 0 1 5 5v2m0-2a5 5 0 0 1 3 8l-2 1m2-1a5 5 0 0 1-5 5l-2-1m2 1a5 5 0 0 1-7-3v-2m0 2a5 5 0 0 1-5-6l2-2m-2 2a5 5 0 0 1 4-7l2 1m-2-1a5 5 0 0 1 5-2"/><path d="m9 10 3-2 3 2v4l-3 2-3-2Z"/>"#
+        }
+        _ => "",
+    };
+    format!(
+        r#"<svg class="ui-icon" viewBox="0 0 24 24" width="16" height="16" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">{paths}</svg>"#
+    )
+}
 
-    out.push_str("<header class=\"topbar\">\n");
-    out.push_str(
-        "<a class=\"brand\" href=\"/\" aria-label=\"Workbench home\">\
-         <span class=\"brand-mark\" aria-hidden=\"true\">W</span>\
-         <span class=\"brand-text\"><strong>Workbench</strong>\
-         <small>Rust coding workspace</small></span></a>\n",
-    );
-    out.push_str(
-        "<nav class=\"topnav\" aria-label=\"Workbench views\">\
-         <a href=\"/\">Open threads</a>\
-         <a href=\"/?archived=true\">Archived</a>\
-         <a href=\"/search\">Search</a>\
-         </nav>\n",
+fn icon_link(name: &str, title: &str, href: &str) -> String {
+    format!(
+        r#"<a class="icon-control" href="{}" aria-label="{}" title="{}">{}</a>"#,
+        esc(href),
+        esc(title),
+        esc(title),
+        symbol(name),
+    )
+}
+
+fn sidebar(page: &Page<'_>) -> String {
+    let mut out = format!(
+        r#"<aside class="sidebar" aria-label="Threads">
+<header class="sidebar-header">
+<div class="sidebar-brand-row">
+<label class="icon-control sidebar-toggle" for="sidebar-closed" title="Toggle sidebar">{}</label>
+<a class="sidebar-brand" href="/" aria-label="Workbench"><strong>Work</strong><span>bench</span></a>
+</div>
+<div class="sidebar-actions">
+<form class="sidebar-search" action="/search" method="get">
+{}<input type="search" name="q" aria-label="Search threads" placeholder="Search"></form>"#,
+        symbol("sidebar"),
+        symbol("search"),
     );
     if page.can_operate {
-        out.push_str("<a class=\"action-link\" href=\"/issues\">Issue trackers</a>");
-        out.push_str("<a class=\"action-link\" href=\"#new-thread\">New thread</a>");
+        write!(
+            out,
+            r#"<details class="add-project"><summary class="icon-control" title="Add project" aria-label="Add project">{}</summary>
+<form method="post" action="/project" class="floating-form">
+<label>Project path <input name="path" required autocomplete="off"></label>
+<label>Name <input name="name" autocomplete="off"></label>
+<button class="btn btn-primary" type="submit">Add project</button></form></details>{}"#,
+            symbol("folder"), icon_link("edit", "New thread", "/"),
+        ).unwrap();
     }
+    out.push_str(r#"</div></header><div class="sidebar-scroll">"#);
+    if page.threads.is_empty() {
+        out.push_str(r#"<p class="sidebar-empty">No threads yet</p>"#);
+    }
+    for project in page.projects {
+        let threads = page
+            .threads
+            .iter()
+            .filter(|thread| thread.project_id == project.id);
+        if threads.clone().next().is_none() {
+            continue;
+        }
+        let count = page
+            .threads
+            .iter()
+            .filter(|thread| thread.project_id == project.id)
+            .count();
+        write!(out, r#"<section class="thread-group"><div class="project-row">{}<a href="/?project={}" title="{}">{}</a><span class="project-count">{count}</span></div><ul class="thread-list">"#,
+            symbol("folder"), project.id, esc(&project.path), esc(&project.name)).unwrap();
+        for thread in threads {
+            let selected = page.selected.is_some_and(|current| current.id == thread.id);
+            let current = if selected {
+                r#" aria-current="page""#
+            } else {
+                ""
+            };
+            let css = if selected { " is-selected" } else { "" };
+            let status = esc(display_status(&thread.status));
+            let status_token = esc(&token(&thread.status));
+            write!(
+                out,
+                r#"<li><a class="thread-item{css}" href="/?thread={}"{current}>
+<span class="thread-item-title">{}</span><span class="thread-status" data-status="{status_token}" aria-label="{status}" title="{status}"></span></a></li>"#,
+                thread.id, esc(display_title(thread)),
+            ).unwrap();
+        }
+        out.push_str("</ul></section>");
+    }
+    out.push_str(r#"</div><footer class="sidebar-footer">"#);
+    out.push_str(&icon_link("settings", "Settings", "/settings"));
+    if page.can_operate {
+        out.push_str(&icon_link(
+            "pull-request",
+            "Pull requests",
+            "/pull-requests",
+        ));
+        out.push_str(&icon_link("issue", "Issues", "/issues"));
+    }
+    out.push_str(&icon_link("activity", "Usage", "/usage"));
     if page.can_manage_access {
-        out.push_str("<a class=\"action-link\" href=\"/access\">Device access</a>");
+        out.push_str(&icon_link("lock", "Device access", "/access"));
     }
     if page.signed_in {
-        out.push_str(
-            r#"<form method="post" action="/logout">
-<button class="btn" type="submit">Sign out</button></form>"#,
-        );
+        out.push_str(r#"<form method="post" action="/logout"><button type="submit" class="icon-control" title="Sign out" aria-label="Sign out">↪</button></form>"#);
     }
-    out.push_str("</header>\n");
+    out.push_str("</footer></aside>");
+    out
+}
 
-    if let Some(notice) = page.notice.filter(|n| !n.trim().is_empty()) {
-        out.push_str("<div class=\"notice-wrap\"><p class=\"notice\" role=\"status\">");
-        out.push_str(&esc(notice));
-        out.push_str("</p></div>\n");
-    }
-
-    out.push_str("<div class=\"layout\">\n");
-
-    // Sidebar: projects, threads, creation forms.
-    out.push_str("<aside class=\"sidebar\" aria-label=\"Projects and threads\">\n");
-
-    out.push_str("<section class=\"panel\" aria-labelledby=\"projects-heading\">\n");
-    out.push_str(&format!(
-        "<h2 class=\"panel-title\" id=\"projects-heading\">Projects \
-         <span class=\"count\">{}</span></h2>\n",
-        page.projects.len()
-    ));
-    if page.projects.is_empty() {
-        out.push_str("<p class=\"empty-note\">No projects yet.</p>\n");
-    } else {
-        out.push_str("<ul class=\"project-list\">\n");
-        for project in page.projects {
-            let name = if project.name.trim().is_empty() {
-                "Untitled project"
-            } else {
-                project.name.as_str()
-            };
-            out.push_str(&format!(
-                "<li class=\"project-item\">\
-                 <span class=\"project-name\">{}</span>\
-                 <span class=\"project-path\">{}</span></li>\n",
-                esc(name),
-                esc(&project.path)
-            ));
-        }
-        out.push_str("</ul>\n");
-    }
-    if page.can_operate {
-        out.push_str(
-            "<form class=\"stacked-form\" method=\"post\" action=\"/project\">\n\
-         <div class=\"field\"><label for=\"project-path\">Project path</label>\
-         <input type=\"text\" id=\"project-path\" name=\"path\" required \
-         placeholder=\"/path/to/project\" autocomplete=\"off\"></div>\n\
-         <div class=\"field\"><label for=\"project-name\">Name (optional)</label>\
-         <input type=\"text\" id=\"project-name\" name=\"name\" \
-         placeholder=\"Display name\" autocomplete=\"off\"></div>\n\
-         <button class=\"btn\" type=\"submit\">Add project</button>\n\
-         </form>\n",
-        );
-    }
-    out.push_str("</section>\n");
-
-    out.push_str("<section class=\"panel\" aria-labelledby=\"threads-heading\">\n");
-    out.push_str(&format!(
-        "<h2 class=\"panel-title\" id=\"threads-heading\">Threads \
-         <span class=\"count\">{}</span></h2>\n",
-        page.threads.len()
-    ));
-    if page.threads.is_empty() {
-        out.push_str(&thread_list_html(&page));
-    } else {
-        out.push_str("<ul class=\"thread-list\">\n");
-        out.push_str(&thread_list_html(&page));
-        out.push_str("</ul>\n");
-    }
-    out.push_str("</section>\n");
-
-    if page.can_operate {
-        out.push_str(
-            "<section class=\"panel\" id=\"new-thread\" aria-labelledby=\"new-thread-heading\">\n",
-        );
-        out.push_str("<h2 class=\"panel-title\" id=\"new-thread-heading\">New thread</h2>\n");
-        out.push_str("<form class=\"stacked-form\" method=\"post\" action=\"/thread\">\n");
-        out.push_str(&format!(
-            "<div class=\"field\"><label for=\"thread-project\">Project</label>\
-         <select id=\"thread-project\" name=\"project_id\" required>{}</select></div>\n",
-            project_options(page.projects)
-        ));
-        out.push_str(
-            "<div class=\"field\"><label for=\"thread-title\">Title</label>\
-         <input type=\"text\" id=\"thread-title\" name=\"title\" required \
-         placeholder=\"Thread title\" autocomplete=\"off\"></div>\n",
-        );
-        out.push_str(&format!(
-            "<div class=\"field\"><label for=\"thread-provider\">Provider</label>\
-         <select id=\"thread-provider\" name=\"provider\" required>{}</select></div>\n",
-            provider_options(page.providers, None)
-        ));
-        out.push_str(
-            "<div class=\"field\"><label for=\"thread-model\">Model (optional)</label>\
-         <input type=\"text\" id=\"thread-model\" name=\"model\" \
-         placeholder=\"Provider default\" autocomplete=\"off\"></div>\n",
-        );
-        out.push_str(
-            "<label class=\"checkbox-row\" for=\"thread-writable\">\
-         <input type=\"checkbox\" id=\"thread-writable\" name=\"writable\" \
-         value=\"true\"> Writable workspace</label>\n",
-        );
-        out.push_str(
-            "<div class=\"field\"><label for=\"thread-branch\">Branch (optional)</label>\
-         <input type=\"text\" id=\"thread-branch\" name=\"branch\" \
-         placeholder=\"New worktree branch\" autocomplete=\"off\"></div>\n\
-         <p class=\"form-hint\">Leave branch blank to work in the project directory.</p>\n",
-        );
-        out.push_str("<button class=\"btn btn-primary\" type=\"submit\">Create thread</button>\n");
-        out.push_str("</form>\n</section>\n");
-    }
-
-    out.push_str("</aside>\n");
-
-    // Main column.
-    out.push_str("<main class=\"main\" id=\"main-content\">\n");
-    match page.selected {
-        Some(thread) => out.push_str(&selected_thread_html(&page, thread)),
-        None => {
-            out.push_str(
-                "<section class=\"panel empty-state\">\
-                 <p class=\"eyebrow\">Workbench</p>\
-                 <h1>Select a thread</h1>\
-                 <p>Choose a thread from the sidebar to read its transcript \
-                and send prompts, or create a new thread to get started.</p>\
-                 </section>\n",
-            );
-        }
-    }
-    out.push_str("</main>\n");
-    out.push_str("</div>\n");
-
-    out.push_str(
-        "<footer class=\"footer\"><p>Workbench — an unofficial, \
-         from-scratch Rust rebuild interface. Server-rendered HTML.</p></footer>\n",
+fn thread_header(page: &Page<'_>, project: Option<&Project>, title: &str) -> String {
+    let mut out = String::from(
+        r#"<header class="thread-head"><div class="thread-breadcrumb"><label class="icon-control main-sidebar-toggle" for="sidebar-closed" title="Toggle sidebar">"#,
     );
-    out.push_str("</body>\n</html>\n");
+    out.push_str(&symbol("sidebar"));
+    out.push_str("</label>");
+    if let Some(project) = project {
+        let badge: String = project
+            .name
+            .chars()
+            .take(2)
+            .flat_map(char::to_uppercase)
+            .collect();
+        write!(out, r#"<a href="/?project={}" class="breadcrumb-project"><span class="project-badge">{}</span>{}</a><span class="breadcrumb-separator">/</span>"#,
+            project.id, esc(&badge), esc(&project.name)).unwrap();
+    }
+    write!(
+        out,
+        r#"<h1>{}</h1></div><nav class="header-controls" aria-label="Workspace panels">"#,
+        esc(title)
+    )
+    .unwrap();
+    let location = match page.selected {
+        Some(thread) => format!("/?thread={}&inspector={}", thread.id, !page.inspector),
+        None => format!("/?inspector={}", !page.inspector),
+    };
+    out.push_str(&icon_link(
+        "details",
+        if page.inspector {
+            "Hide details"
+        } else {
+            "Show details"
+        },
+        &location,
+    ));
+    if let Some(thread) = page.selected.filter(|_| page.can_operate) {
+        out.push_str(&icon_link(
+            "terminal",
+            "Terminal",
+            &format!("/thread/{}/terminal", thread.id),
+        ));
+        out.push_str(&icon_link(
+            "panel",
+            "Files",
+            &format!("/thread/{}/files", thread.id),
+        ));
+    }
+    out.push_str("</nav></header>");
+    out
+}
+
+fn draft_view(page: &Page<'_>, project: Option<&Project>) -> String {
+    let headline = project.map_or_else(
+        || "What should we build?".to_owned(),
+        |project| {
+            format!(
+                "What should we build in <strong>{}</strong>?",
+                esc(&project.name)
+            )
+        },
+    );
+    let mut out = format!(
+        r#"<article class="selected-thread draft-thread">{}<div class="thread-grid"><div class="conversation draft-view"><div class="draft-stack"><h2>{headline}</h2>"#,
+        thread_header(page, project, "New thread")
+    );
+    if page.can_operate {
+        if let Some(project) = project {
+            let id = project.id;
+            let providers = provider_options(page.providers, None);
+            write!(
+                out,
+                r#"<details class="draft-project"><summary>Choose another project</summary><nav aria-label="Projects">"#,
+            ).unwrap();
+            for item in page.projects {
+                write!(
+                    out,
+                    r#"<a href="/?project={}">{}</a>"#,
+                    item.id,
+                    esc(&item.name)
+                )
+                .unwrap();
+            }
+            write!(
+                out,
+                r#"</nav></details>
+<form class="composer-form" id="draft-composer" action="/thread/draft" method="post" enctype="multipart/form-data">
+<input name="project_id" type="hidden" value="{id}">
+<label class="visually-hidden" for="draft-prompt">Prompt</label>
+<textarea id="draft-prompt" name="prompt" rows="2" placeholder="Ask anything. @ files, $ skills, / commands"></textarea>
+<div class="composer-toolbar">{}<span class="spacer"></span>
+<details class="model-picker"><summary>{} <span>Model</span> <span class="reasoning-label">Default</span></summary>
+<div class="picker-fields"><label>Provider <select name="provider" required>{providers}</select></label>
+<label>Model <input name="model" placeholder="Provider default"></label></div></details>
+<button class="btn btn-primary send-button" type="submit" aria-label="Send prompt" title="Send prompt">{}</button></div>
+</form>
+<div class="composer-context">
+<span>{} Current checkout</span><span class="spacer"></span>
+<details><summary>{} Select ref</summary><label>Worktree branch <input name="branch" form="draft-composer"></label></details>
+<label><input type="checkbox" name="writable" form="draft-composer" value="true"> Workspace write</label>
+</div>"#,
+                attachment_input("draft-attachments", ""),
+                symbol("provider"), symbol("send"), symbol("folder"), symbol("git"),
+            ).unwrap();
+        } else {
+            out.push_str("<p>Add a project to start a thread.</p>");
+        }
+    }
+    out.push_str("</div></div>");
+    if page.inspector
+        && let Some(project) = project
+    {
+        write!(out, r#"<aside class="inspector" aria-label="Project details"><section class="inspector-card">
+<div class="inspector-row">{} <span>This environment</span></div>
+<details><summary class="inspector-row">{} <span>{}</span>{}</summary><p><code>{}</code></p></details>
+<div class="inspector-footer"><span class="inspector-row">{} <span>Current checkout</span></span></div>
+</section></aside>"#, symbol("cloud"), symbol("folder"), esc(&project.name), symbol("chevron"), esc(&project.path), symbol("git")).unwrap();
+    }
+    out.push_str("</div></article>");
+    out
+}
+
+pub fn render(page: Page<'_>) -> String {
+    let mut out = head_html("Workbench", None).replacen(
+        "<html lang=\"en\">",
+        &format!(
+            "<html lang=\"en\" data-appearance-mode=\"{}\">",
+            esc(page.appearance)
+        ),
+        1,
+    );
+    out.push_str(r##"<body class="workspace-app"><a class="skip-link" href="#main-content">Skip to main content</a>
+<input id="sidebar-closed" class="visually-hidden" type="checkbox" aria-label="Hide sidebar">
+<div class="layout">"##);
+    out.push_str(&sidebar(&page));
+    out.push_str(r#"<main class="main" id="main-content">"#);
+    if let Some(notice) = page.notice.filter(|notice| !notice.trim().is_empty()) {
+        write!(
+            out,
+            r#"<p class="notice" role="status">{}</p>"#,
+            esc(notice)
+        )
+        .unwrap();
+    }
+    let project = page
+        .project_id
+        .and_then(|id| page.projects.iter().find(|item| item.id == id))
+        .or_else(|| page.projects.first());
+    if let Some(thread) = page.selected {
+        out.push_str(&selected_thread_html(&page, thread));
+    } else {
+        out.push_str(&draft_view(&page, project));
+    }
+    out.push_str("</main></div></body></html>");
     out
 }
 
@@ -969,6 +1056,9 @@ mod tests {
             signed_in: false,
             can_operate: true,
             can_manage_access: false,
+            project_id: None,
+            inspector: true,
+            appearance: "system",
         }
     }
 
@@ -992,7 +1082,9 @@ mod tests {
         assert!(html.contains("Saved &lt;ok&gt;"));
         assert!(html.contains("/tmp/demo &amp; co"));
         assert!(html.contains("href=\"/?thread=7\""));
-        assert!(html.contains("href=\"/?archived=true\""));
+        assert!(html.contains("href=\"/pull-requests\""));
+        assert!(html.contains("href=\"/usage\""));
+        assert!(html.contains("href=\"/issues\""));
         assert!(html.contains("href=\"/thread/7/git\""));
         assert!(html.contains("href=\"/thread/7/files\""));
         assert!(html.contains("href=\"/thread/7/terminal\""));
@@ -1019,19 +1111,15 @@ mod tests {
             "action=\"/project\"",
             "name=\"path\"",
             "name=\"name\"",
-            "action=\"/thread\"",
-            "name=\"project_id\"",
             "name=\"title\"",
             "name=\"provider\"",
             "name=\"model\"",
             "name=\"writable\"",
-            "name=\"branch\"",
             "action=\"/thread/7/send\"",
             "name=\"prompt\"",
             "action=\"/thread/7/archive\"",
             "action=\"/thread/7/settings\"",
             "for=\"prompt\"",
-            "for=\"thread-project\"",
             "for=\"settings-provider\"",
         ] {
             assert!(html.contains(fragment), "missing {fragment}");
@@ -1058,7 +1146,9 @@ mod tests {
             &messages,
             &providers,
         ));
-        assert!(html.contains("<iframe class=\"transcript-frame\" src=\"/transcript/7\""));
+        assert!(
+            html.contains("<iframe class=\"transcript-frame\" src=\"/transcript/7?embed=true\"")
+        );
         assert!(html.contains("action=\"/thread/7/cancel\""));
         assert!(!html.contains("http-equiv=\"refresh\""));
     }
@@ -1089,11 +1179,11 @@ mod tests {
         let idle = thread("idle");
         let messages = vec![message()];
 
-        let live = transcript(&running, &messages, &[]);
+        let live = transcript(&running, &messages, &[], false, "system");
         assert!(live.contains("http-equiv=\"refresh\" content=\"3; url=/transcript/7\""));
         assert!(live.contains("&lt;script&gt;"));
 
-        let settled = transcript(&idle, &messages, &[]);
+        let settled = transcript(&idle, &messages, &[], false, "system");
         assert!(!settled.contains("http-equiv=\"refresh\""));
         assert!(settled.contains("href=\"/workbench.css\""));
     }

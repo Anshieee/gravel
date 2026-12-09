@@ -9,8 +9,8 @@ use std::{
 use anyhow::{Context, Result};
 use axum::{
     Extension, Form, Json, Router,
-    extract::{DefaultBodyLimit, FromRef, Path as RoutePath, Query, State},
-    http::{StatusCode, header},
+    extract::{DefaultBodyLimit, FromRef, Path as RoutePath, Query, Request, State},
+    http::{HeaderMap, StatusCode, header},
     middleware,
     response::{
         Html, IntoResponse, Redirect, Response, Sse,
@@ -24,6 +24,7 @@ use tokio::sync::{Mutex, broadcast, mpsc};
 use tokio_util::{sync::CancellationToken, task::TaskTracker};
 
 use crate::{
+    attachments,
     auth::{self, Auth, Principal},
     mcp, panels,
     provider::{self, AgentEvent, ApprovalDecision, RunRequest},
@@ -32,7 +33,7 @@ use crate::{
     web, workspace,
 };
 
-const MAX_PROMPT: usize = 60_000;
+const MAX_PROMPT: usize = attachments::MAX_PROVIDER_PROMPT_BYTES;
 const DELEGATE_PROVIDER: &str = "opencode";
 const DELEGATE_MODEL: &str = "opencode/muse-ember-1.1-free";
 
@@ -139,10 +140,20 @@ impl Server {
                     )
                 }),
             )
+            .route(
+                "/inter-variable.woff2",
+                get(|| async {
+                    (
+                        [(header::CONTENT_TYPE, "font/woff2")],
+                        include_bytes!("../assets/inter-variable.woff2").as_slice(),
+                    )
+                }),
+            )
             .merge(auth::routes())
             .route("/mcp", post(mcp::endpoint))
             .route("/project", post(project_form))
             .route("/thread", post(thread_form))
+            .route("/thread/draft", post(draft_form))
             .route("/thread/{id}/settings", post(settings_form))
             .route("/thread/{id}/send", post(send_form))
             .route("/thread/{id}/delegate", post(delegate_form))
@@ -179,6 +190,7 @@ impl Server {
             .route("/api/v1/threads/{id}/events", get(events))
             .merge(panels::routes())
             .merge(crate::tracker_panel::routes())
+            .merge(crate::settings_ui::routes())
             .layer(DefaultBodyLimit::max(256 * 1024))
             .layer(middleware::from_fn_with_state(
                 self.app.auth.clone(),
@@ -925,6 +937,8 @@ struct Pin {
 #[derive(Deserialize)]
 struct Selection {
     thread: Option<i64>,
+    project: Option<i64>,
+    inspector: Option<bool>,
     #[serde(default)]
     archived: bool,
 }
@@ -939,6 +953,7 @@ struct AcceptedRun {
 async fn index(
     State(app): State<App>,
     Extension(principal): Extension<Principal>,
+    headers: HeaderMap,
     Query(query): Query<Selection>,
 ) -> WebResult<Html<String>> {
     let selected = query.thread.map(|id| app.snapshot(id)).transpose()?;
@@ -969,14 +984,25 @@ async fn index(
         signed_in: app.auth.requires_token(),
         can_operate: principal.operates(),
         can_manage_access: app.auth.requires_token() && principal.administers(),
+        project_id: query.project,
+        inspector: query.inspector.unwrap_or(true),
+        appearance: crate::settings_ui::theme_from_headers(&headers).as_str(),
     };
     Ok(Html(web::render(page)))
+}
+
+#[derive(Deserialize)]
+struct TranscriptView {
+    #[serde(default)]
+    embed: bool,
 }
 
 async fn transcript(
     State(app): State<App>,
     Extension(principal): Extension<Principal>,
     RoutePath(id): RoutePath<i64>,
+    headers: HeaderMap,
+    Query(view): Query<TranscriptView>,
 ) -> WebResult<Html<String>> {
     let snapshot = app.snapshot(id)?;
     let approvals = if principal.operates() {
@@ -988,6 +1014,8 @@ async fn transcript(
         &snapshot.thread,
         &snapshot.messages,
         approvals,
+        view.embed,
+        crate::settings_ui::theme_from_headers(&headers).as_str(),
     )))
 }
 
@@ -1021,6 +1049,51 @@ async fn thread_form(State(app): State<App>, Form(form): Form<ThreadForm>) -> Re
     )
 }
 
+async fn draft_form(State(app): State<App>, request: Request) -> Response {
+    let result = async {
+        let input = attachments::prompt_from_request(request).await?;
+        let field = |name: &str| {
+            input
+                .extra_fields
+                .iter()
+                .find(|(key, _)| key == name)
+                .map(|(_, value)| value)
+        };
+        let project_id = field("project_id")
+            .and_then(|value| value.parse().ok())
+            .ok_or_else(|| ApiError::bad("Choose a project for this thread"))?;
+        let provider = field("provider").cloned().unwrap_or_else(|| "codex".into());
+        check_available(&provider)?;
+        let title: String = input
+            .prompt
+            .trim()
+            .lines()
+            .next()
+            .filter(|line| !line.is_empty())
+            .or_else(|| input.attachments.first().map(|item| item.filename.as_str()))
+            .unwrap_or("New thread")
+            .chars()
+            .take(120)
+            .collect();
+        let form = NewThread {
+            project_id,
+            branch: field("branch").cloned(),
+            settings: Settings {
+                title,
+                provider,
+                model: field("model").cloned(),
+                writable: field("writable").is_some_and(|value| value == "true"),
+            },
+        };
+        let prompt = input.into_prompt()?;
+        let thread = app.add_thread(form).await?;
+        app.send(thread.id, prompt).await?;
+        Ok(thread_url(thread.id))
+    }
+    .await;
+    form_response(result, "/")
+}
+
 async fn settings_form(
     State(app): State<App>,
     RoutePath(id): RoutePath<i64>,
@@ -1032,9 +1105,16 @@ async fn settings_form(
 async fn send_form(
     State(app): State<App>,
     RoutePath(id): RoutePath<i64>,
-    Form(form): Form<Prompt>,
+    request: Request,
 ) -> Response {
-    thread_response(id, app.send(id, form.prompt).await)
+    let result = async {
+        let prompt = attachments::prompt_from_request(request)
+            .await?
+            .into_prompt()?;
+        app.send(id, prompt).await
+    }
+    .await;
+    thread_response(id, result)
 }
 
 async fn delegate_form(

@@ -1,0 +1,957 @@
+//! Server-rendered Workbench settings pages.
+//!
+//! Ports the appearance and structure of the upstream MIT T3 Code
+//! `_chat.settings` route hierarchy (sidebar groups, breadcrumb header,
+//! grouped settings rows) to plain Rust-rendered HTML. There is no inline
+//! script and no inline CSS: styling lives in `/workbench.css` under the
+//! `.settings-*` / `.appearance-*` classes used below.
+//!
+//! Root wiring (see `src/server.rs`): declare `mod settings_ui;` and merge
+//! [`routes`] in the same position as `panels::routes()`, i.e. before the
+//! auth-guard layer, so `Principal` is present in request extensions when
+//! the guard runs. The index handler can call [`theme_from_headers`] and
+//! put the result on `<html data-appearance-mode="…">`.
+//!
+//! Only sections with a real Rust backend render controls: Appearance
+//! (System/Light/Dark in the `workbench_theme` cookie), Threads and
+//! Archive (real thread rows, archive/restore forms), Providers (status
+//! from the provider catalog), Sharing & access (link to the existing
+//! `/access` page), and About (package version). Every other upstream
+//! section keeps its route and navigation entry but renders a pending
+//! notice with no controls.
+
+use std::fmt::Write;
+
+use axum::{
+    Form, Router,
+    extract::{Path as RoutePath, Request, State},
+    http::{HeaderMap, HeaderValue, StatusCode, Uri, header},
+    response::{Html, IntoResponse, Redirect, Response},
+    routing::get,
+};
+use serde::Deserialize;
+
+use crate::{
+    auth::Principal,
+    provider,
+    server::{ApiError, App},
+    store::{Project, Thread},
+    web::esc,
+};
+
+/// Cookie carrying the appearance preference (`system` / `light` / `dark`).
+pub const THEME_COOKIE: &str = "workbench_theme";
+const THEME_COOKIE_MAX_AGE: u64 = 31_536_000;
+
+pub fn routes() -> Router<App> {
+    Router::new()
+        .route("/settings", get(settings_root))
+        .route(
+            "/settings/appearance",
+            get(appearance_page).post(appearance_form),
+        )
+        .route("/settings/threads", get(threads_page))
+        .route("/settings/archived", get(archived_page))
+        .route("/settings/providers", get(providers_page))
+        .route("/settings/access", get(access_page))
+        .route("/settings/about", get(about_page))
+        .route("/settings/{section}", get(pending_page))
+}
+
+/// Appearance preference, mirroring upstream `appearanceMode` values.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum ThemeMode {
+    #[default]
+    System,
+    Light,
+    Dark,
+}
+
+impl ThemeMode {
+    /// Parses a cookie/form value; anything else is `None`.
+    pub fn parse(value: &str) -> Option<Self> {
+        match value.trim().to_ascii_lowercase().as_str() {
+            "system" => Some(Self::System),
+            "light" => Some(Self::Light),
+            "dark" => Some(Self::Dark),
+            _ => None,
+        }
+    }
+
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::System => "system",
+            Self::Light => "light",
+            Self::Dark => "dark",
+        }
+    }
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::System => "System",
+            Self::Light => "Light",
+            Self::Dark => "Dark",
+        }
+    }
+
+    /// Upstream tile wording for the appearance-mode picker.
+    pub fn aria_label(self) -> &'static str {
+        match self {
+            Self::System => "Follow the system appearance",
+            Self::Light => "Use light mode",
+            Self::Dark => "Use dark mode",
+        }
+    }
+}
+
+/// Reads the theme cookie from request headers. Missing or invalid values
+/// fall back to [`ThemeMode::System`], so the index page can always render
+/// `data-appearance-mode` from this helper.
+pub fn theme_from_headers(headers: &HeaderMap) -> ThemeMode {
+    for value in headers.get_all(header::COOKIE) {
+        let Ok(value) = value.to_str() else {
+            continue;
+        };
+        for pair in value.split(';') {
+            let Some((name, value)) = pair.trim().split_once('=') else {
+                continue;
+            };
+            if name.trim() == THEME_COOKIE
+                && let Some(mode) = ThemeMode::parse(value.trim().trim_matches('"'))
+            {
+                return mode;
+            }
+        }
+    }
+    ThemeMode::System
+}
+
+fn theme_set_cookie(mode: ThemeMode, secure: bool) -> HeaderValue {
+    let mut cookie = format!(
+        "{THEME_COOKIE}={}; Path=/; Max-Age={THEME_COOKIE_MAX_AGE}; SameSite=Lax",
+        mode.as_str()
+    );
+    if secure {
+        cookie.push_str("; Secure");
+    }
+    HeaderValue::from_str(&cookie).expect("Theme cookie contains only fixed ASCII")
+}
+
+/// Lowercase token safe for CSS class / `data-status` values (mirrors the
+/// helper in `web.rs`).
+fn token(value: &str) -> String {
+    let mut out = String::new();
+    for ch in value.trim().chars() {
+        if ch.is_ascii_alphanumeric() {
+            out.push(ch.to_ascii_lowercase());
+        } else if !out.ends_with('-') {
+            out.push('-');
+        }
+    }
+    let out = out.trim_matches('-').to_string();
+    if out.is_empty() {
+        "unknown".to_string()
+    } else {
+        out
+    }
+}
+
+fn principal(req: &Request) -> Option<Principal> {
+    req.extensions().get::<Principal>().copied()
+}
+
+fn can_manage_access(app: &App, principal: Option<Principal>) -> bool {
+    app.auth.requires_token() && principal.is_some_and(Principal::administers)
+}
+
+// ---------------------------------------------------------------------------
+// Navigation model (upstream sidebar groups, labels, and order)
+// ---------------------------------------------------------------------------
+
+struct NavItem {
+    path: &'static str,
+    label: &'static str,
+    supported: bool,
+}
+
+const fn nav(path: &'static str, label: &'static str) -> NavItem {
+    NavItem {
+        path,
+        label,
+        supported: true,
+    }
+}
+
+const fn pending(path: &'static str, label: &'static str) -> NavItem {
+    NavItem {
+        path,
+        label,
+        supported: false,
+    }
+}
+
+/// Upstream `settingsNavGroups`: heading, heading-hidden flag, paths.
+/// Supported items link to real pages; pending items link to their route,
+/// which renders a "not yet available" notice and no controls.
+const NAV_GROUPS: &[(&str, bool, &[NavItem])] = &[
+    (
+        "Preferences",
+        true,
+        &[
+            pending("/settings/general", "General"),
+            nav("/settings/appearance", "Appearance"),
+            pending("/settings/chat", "Chat"),
+            pending("/settings/diffs", "Diffs & pull requests"),
+            pending("/settings/keybindings", "Keybindings"),
+            pending("/settings/voice", "Voice"),
+            pending("/settings/snap-shot", "SnapShots"),
+        ],
+    ),
+    (
+        "Agents",
+        false,
+        &[
+            nav("/settings/providers", "Providers"),
+            pending("/settings/tools", "Tools"),
+            nav("/settings/threads", "Threads"),
+            pending("/settings/browser", "Browser"),
+            pending("/settings/devices", "Devices"),
+            pending("/settings/scheduled-tasks", "Scheduled tasks"),
+        ],
+    ),
+    (
+        "Code",
+        false,
+        &[
+            pending("/settings/projects", "Projects"),
+            pending("/settings/source-control", "Source control & issues"),
+            pending("/settings/worktrees", "Worktrees"),
+        ],
+    ),
+    (
+        "Connections",
+        false,
+        &[
+            pending("/settings/connections", "Environments"),
+            nav("/settings/access", "Sharing & access"),
+            pending("/settings/secrets", "Secrets"),
+        ],
+    ),
+    (
+        "More",
+        true,
+        &[
+            pending("/settings/maintenance", "Maintenance"),
+            pending("/settings/labs", "Labs"),
+            nav("/settings/about", "About"),
+            nav("/settings/archived", "Archive"),
+        ],
+    ),
+];
+
+/// Section label for a `/settings/…` path, including detail pages that
+/// have no navigation entry of their own (upstream breadcrumb labels).
+fn section_label(path: &str) -> Option<&'static str> {
+    match path {
+        "/settings/general" => Some("General"),
+        "/settings/appearance" => Some("Appearance"),
+        "/settings/chat" => Some("Chat"),
+        "/settings/diffs" => Some("Diffs & pull requests"),
+        "/settings/keybindings" => Some("Keybindings"),
+        "/settings/voice" => Some("Voice"),
+        "/settings/snap-shot" => Some("SnapShots"),
+        "/settings/providers" => Some("Providers"),
+        "/settings/tools" => Some("Tools"),
+        "/settings/threads" => Some("Threads"),
+        "/settings/browser" => Some("Browser"),
+        "/settings/devices" => Some("Devices"),
+        "/settings/scheduled-tasks" => Some("Scheduled tasks"),
+        "/settings/projects" => Some("Projects"),
+        "/settings/source-control" => Some("Source control & issues"),
+        "/settings/worktrees" => Some("Worktrees"),
+        "/settings/connections" => Some("Environments"),
+        "/settings/access" => Some("Sharing & access"),
+        "/settings/secrets" => Some("Secrets"),
+        "/settings/maintenance" => Some("Maintenance"),
+        "/settings/diagnostics" => Some("Diagnostics"),
+        "/settings/labs" => Some("Labs"),
+        "/settings/about" => Some("About"),
+        "/settings/archived" => Some("Archive"),
+        "/settings/open-source-licenses" => Some("Open source licenses"),
+        _ => None,
+    }
+}
+
+/// Navigation entry highlighted for detail pages (upstream parents).
+fn active_nav_path(path: &str) -> &str {
+    match path {
+        "/settings/diagnostics" => "/settings/maintenance",
+        "/settings/open-source-licenses" => "/settings/about",
+        other => other,
+    }
+}
+
+const SUPPORTED_PATHS: &[&str] = &[
+    "/settings/appearance",
+    "/settings/providers",
+    "/settings/threads",
+    "/settings/archived",
+    "/settings/access",
+    "/settings/about",
+];
+
+// ---------------------------------------------------------------------------
+// Page shell
+// ---------------------------------------------------------------------------
+
+fn settings_nav(active_path: &str) -> String {
+    let mut out = String::from(r#"<nav class="settings-nav" aria-label="Settings sections">"#);
+    for (index, (heading, heading_hidden, items)) in NAV_GROUPS.iter().enumerate() {
+        let heading_id = format!("settings-nav-group-{index}");
+        write!(
+            out,
+            "<div class=\"settings-nav-group\"{}>",
+            if *heading_hidden {
+                " data-heading-hidden=\"true\""
+            } else {
+                ""
+            }
+        )
+        .unwrap();
+        write!(
+            out,
+            "<h3 class=\"settings-nav-heading\" id=\"{heading_id}\">{heading}</h3>"
+        )
+        .unwrap();
+        write!(
+            out,
+            "<div role=\"group\" aria-labelledby=\"{heading_id}\"><ul>"
+        )
+        .unwrap();
+        for item in items.iter() {
+            let is_active = item.path == active_path;
+            let class = match (is_active, item.supported) {
+                (true, true) => "settings-nav-item is-active",
+                (true, false) => "settings-nav-item is-active is-pending",
+                (false, true) => "settings-nav-item",
+                (false, false) => "settings-nav-item is-pending",
+            };
+            write!(out, "<li><a class=\"{class}\" href=\"{}\"", item.path).unwrap();
+            if is_active {
+                out.push_str(" aria-current=\"page\"");
+            }
+            if !item.supported {
+                write!(
+                    out,
+                    " aria-label=\"{} (not yet available)\"",
+                    esc(item.label)
+                )
+                .unwrap();
+            }
+            write!(
+                out,
+                " data-settings-section=\"{}\"><span>{}</span></a></li>",
+                item.path,
+                esc(item.label)
+            )
+            .unwrap();
+        }
+        out.push_str("</ul></div></div>");
+    }
+    out.push_str("</nav>");
+    out
+}
+
+fn render_shell(
+    app: &App,
+    theme: ThemeMode,
+    active_path: &str,
+    label: &str,
+    content: &str,
+) -> String {
+    let nav = settings_nav(active_nav_path(active_path));
+    let sign_out = if app.auth.requires_token() {
+        r#"<div class="settings-sidebar-footer"><form method="post" action="/logout"><button class="btn" type="submit">Sign out</button></form></div>"#
+    } else {
+        ""
+    };
+    format!(
+        r##"<!doctype html>
+<html lang="en" data-appearance-mode="{mode}">
+<head><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1">
+<meta name="color-scheme" content="light dark">
+<title>{label} · Settings · Workbench</title><link rel="stylesheet" href="/workbench.css"></head>
+<body><a class="skip-link" href="#settings-content">Skip to settings content</a>
+<div class="settings-shell">
+<aside class="settings-sidebar">{nav}{sign_out}</aside>
+<main class="settings-main" id="settings-content"><header class="settings-header">
+<nav class="settings-breadcrumb" aria-label="Settings breadcrumb"><ol><li>Settings</li><li aria-hidden="true">/</li><li aria-current="page">{label}</li></ol></nav>
+<a class="btn" href="/">Back to workspace</a>
+</header><div class="settings-content">
+{content}
+</div></main>
+</div>
+</body></html>"##,
+        mode = theme.as_str(),
+        label = esc(label),
+        nav = nav,
+        sign_out = sign_out,
+        content = content,
+    )
+}
+
+fn settings_section(id: &str, title: &str, grouped: bool, body: &str) -> String {
+    let heading_id = format!("{id}-heading");
+    let inner = if grouped {
+        format!("<div class=\"settings-group\">{body}</div>")
+    } else {
+        body.to_string()
+    };
+    format!(
+        "<section class=\"settings-section\" aria-labelledby=\"{heading_id}\">\
+         <h2 class=\"settings-section-title\" id=\"{heading_id}\">{title}</h2>{inner}</section>"
+    )
+}
+
+fn settings_row(title: &str, description: Option<&str>, control: Option<&str>) -> String {
+    let description = description.map_or_else(String::new, |text| {
+        format!("<p class=\"settings-row-description\">{text}</p>")
+    });
+    let control = control.map_or_else(String::new, |html| {
+        format!("<div class=\"settings-row-control\">{html}</div>")
+    });
+    format!(
+        "<div class=\"settings-row\"><div class=\"settings-row-text\">\
+         <h3 class=\"settings-row-title\">{title}</h3>{description}</div>{control}</div>"
+    )
+}
+
+fn status_pill(status: &str) -> String {
+    let label = if status.trim().is_empty() {
+        "Unknown"
+    } else {
+        status.trim()
+    };
+    format!(
+        "<span class=\"pill\" data-status=\"{}\">{}</span>",
+        esc(&token(label)),
+        esc(label)
+    )
+}
+
+// ---------------------------------------------------------------------------
+// Appearance
+// ---------------------------------------------------------------------------
+
+async fn settings_root() -> Redirect {
+    Redirect::to("/settings/appearance")
+}
+
+fn preview_pane(mode: ThemeMode) -> String {
+    format!(
+        "<span class=\"appearance-preview-pane\" data-preview-mode=\"{}\">\
+         <span class=\"appearance-preview-sidebar\" aria-hidden=\"true\"></span>\
+         <span class=\"appearance-preview-main\" aria-hidden=\"true\">\
+         <span class=\"appearance-preview-line\"></span>\
+         <span class=\"appearance-preview-line\"></span></span>\
+         <span class=\"appearance-preview-inspector\" aria-hidden=\"true\">\
+         <span class=\"appearance-preview-line\"></span></span>\
+         <span class=\"appearance-preview-composer\" aria-hidden=\"true\"></span></span>",
+        mode.as_str()
+    )
+}
+
+fn appearance_tiles(current: ThemeMode) -> String {
+    let mut out = String::from(
+        "<div class=\"appearance-modes\" role=\"group\" aria-label=\"Appearance mode\">",
+    );
+    for mode in [ThemeMode::System, ThemeMode::Light, ThemeMode::Dark] {
+        let is_active = mode == current;
+        let preview = match mode {
+            ThemeMode::System => format!(
+                "<span class=\"appearance-preview\" aria-hidden=\"true\">{}{}</span>",
+                preview_pane(ThemeMode::Light),
+                preview_pane(ThemeMode::Dark)
+            ),
+            other => format!(
+                "<span class=\"appearance-preview\" aria-hidden=\"true\">{}</span>",
+                preview_pane(other)
+            ),
+        };
+        write!(
+            out,
+            "<form class=\"appearance-mode-form\" method=\"post\" action=\"/settings/appearance\">\
+             <input type=\"hidden\" name=\"theme\" value=\"{}\">\
+             <button type=\"submit\" class=\"appearance-mode-tile{}\" aria-pressed=\"{}\" \
+             aria-label=\"{}\">{preview}<span class=\"appearance-mode-label\">{}</span></button></form>",
+            mode.as_str(),
+            if is_active { " is-active" } else { "" },
+            is_active,
+            mode.aria_label(),
+            mode.label(),
+        )
+        .unwrap();
+    }
+    out.push_str("</div>");
+    out
+}
+
+fn render_appearance(app: &App, theme: ThemeMode, error: Option<&str>) -> String {
+    let alert = error.map_or_else(String::new, |message| {
+        format!("<p class=\"form-hint\" role=\"alert\">{}</p>", esc(message))
+    });
+    let body = format!("{alert}{}", appearance_tiles(theme));
+    let interface_row = settings_row(
+        "Interface customization",
+        Some(
+            "Contrast, glass opacity, chat width, and typography are not yet \
+             part of the Rust build.",
+        ),
+        None,
+    );
+    let content = format!(
+        "{}{}",
+        settings_section("color-scheme", "Color scheme", false, &body),
+        settings_section("interface", "Interface", true, &interface_row),
+    );
+    render_shell(app, theme, "/settings/appearance", "Appearance", &content)
+}
+
+type SettingsResult = Result<Html<String>, ApiError>;
+
+async fn appearance_page(State(app): State<App>, req: Request) -> SettingsResult {
+    let theme = theme_from_headers(req.headers());
+    Ok(Html(render_appearance(&app, theme, None)))
+}
+
+#[derive(Deserialize)]
+struct AppearanceForm {
+    theme: String,
+}
+
+async fn appearance_form(
+    State(app): State<App>,
+    uri: Uri,
+    headers: HeaderMap,
+    Form(form): Form<AppearanceForm>,
+) -> Response {
+    let Some(mode) = ThemeMode::parse(&form.theme) else {
+        return (
+            StatusCode::BAD_REQUEST,
+            Html(render_appearance(
+                &app,
+                theme_from_headers(&headers),
+                Some("Choose System, Light, or Dark."),
+            )),
+        )
+            .into_response();
+    };
+    let secure = uri.scheme_str() == Some("https")
+        || headers
+            .get("x-forwarded-proto")
+            .and_then(|value| value.to_str().ok())
+            .is_some_and(|value| {
+                value
+                    .split(',')
+                    .next()
+                    .is_some_and(|proto| proto.trim() == "https")
+            });
+    let mut response = Redirect::to("/settings/appearance").into_response();
+    response
+        .headers_mut()
+        .insert(header::SET_COOKIE, theme_set_cookie(mode, secure));
+    response
+}
+
+// ---------------------------------------------------------------------------
+// Threads / Archive
+// ---------------------------------------------------------------------------
+
+/// Threads grouped by project (project order first, then any thread whose
+/// project is missing under its id).
+fn thread_groups(projects: &[Project], threads: &[Thread]) -> Vec<(String, Vec<Thread>)> {
+    let mut groups: Vec<(String, Vec<Thread>)> = Vec::new();
+    for project in projects {
+        let owned: Vec<Thread> = threads
+            .iter()
+            .filter(|thread| thread.project_id == project.id)
+            .cloned()
+            .collect();
+        if !owned.is_empty() {
+            let title = if project.name.trim().is_empty() {
+                format!("Project #{}", project.id)
+            } else {
+                project.name.clone()
+            };
+            groups.push((title, owned));
+        }
+    }
+    for thread in threads {
+        if projects
+            .iter()
+            .any(|project| project.id == thread.project_id)
+        {
+            continue;
+        }
+        let title = format!("Project #{}", thread.project_id);
+        match groups.iter_mut().find(|(name, _)| *name == title) {
+            Some((_, owned)) => owned.push(thread.clone()),
+            None => groups.push((title, vec![thread.clone()])),
+        }
+    }
+    groups
+}
+
+fn thread_row(thread: &Thread, can_operate: bool, archived_page: bool) -> String {
+    let title = if thread.title.trim().is_empty() {
+        "Untitled thread".to_string()
+    } else {
+        thread.title.clone()
+    };
+    let model = thread
+        .model
+        .as_deref()
+        .map(str::trim)
+        .filter(|model| !model.is_empty());
+    let description = format!(
+        "{} · {} · {} · {}",
+        esc(&thread.provider),
+        model.map_or_else(|| "Default model".to_string(), |model| esc(model)),
+        status_pill(&thread.status),
+        if thread.writable {
+            "Writable"
+        } else {
+            "Read-only"
+        }
+    );
+    let control = if can_operate {
+        let (action, verb) = if archived_page {
+            ("restore", "Restore")
+        } else {
+            ("archive", "Archive")
+        };
+        Some(format!(
+            "<form class=\"inline-form\" method=\"post\" action=\"/thread/{}/{action}\">\
+             <button class=\"btn\" type=\"submit\" aria-label=\"{verb} thread {}\">{verb} thread</button></form>",
+            thread.id,
+            esc(&title)
+        ))
+    } else {
+        None
+    };
+    settings_row(
+        &format!("<a href=\"/?thread={}\">{}</a>", thread.id, esc(&title)),
+        Some(&description),
+        control.as_deref(),
+    )
+}
+
+fn render_thread_list(
+    app: &App,
+    theme: ThemeMode,
+    path: &'static str,
+    label: &'static str,
+    can_operate: bool,
+    archived_page: bool,
+) -> SettingsResult {
+    let threads = app.store.threads(archived_page)?;
+    let projects = app.store.projects()?;
+    let content = if threads.is_empty() {
+        let (title, description) = if archived_page {
+            ("No archived threads", "Archived threads will appear here.")
+        } else {
+            (
+                "No threads",
+                "Threads will appear here. Create one from the workspace.",
+            )
+        };
+        settings_section(
+            "threads-empty",
+            label,
+            true,
+            &settings_row(title, Some(description), None),
+        )
+    } else {
+        let mut out = String::new();
+        for (index, (project_title, owned)) in thread_groups(&projects, &threads).iter().enumerate()
+        {
+            let rows: String = owned
+                .iter()
+                .map(|thread| thread_row(thread, can_operate, archived_page))
+                .collect();
+            out.push_str(&settings_section(
+                &format!("project-{index}"),
+                &esc(project_title),
+                true,
+                &rows,
+            ));
+        }
+        out
+    };
+    Ok(Html(render_shell(app, theme, path, label, &content)))
+}
+
+async fn threads_page(State(app): State<App>, req: Request) -> SettingsResult {
+    let theme = theme_from_headers(req.headers());
+    let can_operate = principal(&req).is_some_and(Principal::operates);
+    render_thread_list(
+        &app,
+        theme,
+        "/settings/threads",
+        "Threads",
+        can_operate,
+        false,
+    )
+}
+
+async fn archived_page(State(app): State<App>, req: Request) -> SettingsResult {
+    let theme = theme_from_headers(req.headers());
+    let can_operate = principal(&req).is_some_and(Principal::operates);
+    render_thread_list(
+        &app,
+        theme,
+        "/settings/archived",
+        "Archive",
+        can_operate,
+        true,
+    )
+}
+
+// ---------------------------------------------------------------------------
+// Providers
+// ---------------------------------------------------------------------------
+
+async fn providers_page(State(app): State<App>, req: Request) -> SettingsResult {
+    let theme = theme_from_headers(req.headers());
+    let providers = provider::providers();
+    let rows = if providers.is_empty() {
+        settings_row(
+            "No providers",
+            Some("No providers are configured on this host."),
+            None,
+        )
+    } else {
+        let mut out = String::new();
+        for item in &providers {
+            let (status, label) = if item.available {
+                ("available", "Available")
+            } else {
+                ("unavailable", "Unavailable")
+            };
+            let control = format!("<span class=\"pill\" data-status=\"{status}\">{label}</span>");
+            let description = format!("<code>{}</code> · {}", esc(item.command), esc(item.id));
+            out.push_str(&settings_row(
+                &esc(item.label),
+                Some(&description),
+                Some(&control),
+            ));
+        }
+        out
+    };
+    let hint = "<p class=\"form-hint\">Availability is checked on this host \
+                when the page loads.</p>";
+    let content = format!(
+        "{}{hint}",
+        settings_section("providers", "Providers", true, &rows)
+    );
+    Ok(Html(render_shell(
+        &app,
+        theme,
+        "/settings/providers",
+        "Providers",
+        &content,
+    )))
+}
+
+// ---------------------------------------------------------------------------
+// Sharing & access / About / pending sections
+// ---------------------------------------------------------------------------
+
+async fn access_page(State(app): State<App>, req: Request) -> SettingsResult {
+    let theme = theme_from_headers(req.headers());
+    let (description, control) = if can_manage_access(&app, principal(&req)) {
+        (
+            "Pair devices and manage authorized sessions for this environment.",
+            Some("<a class=\"btn btn-primary\" href=\"/access\">Open device access</a>"),
+        )
+    } else if app.auth.requires_token() {
+        ("Device access requires administrator access.", None)
+    } else {
+        (
+            "Device access requires token authentication on the host, so \
+             there is nothing to manage here.",
+            None,
+        )
+    };
+    let row = settings_row("Device access", Some(description), control);
+    let content = settings_section("access", "Sharing & access", true, &row);
+    Ok(Html(render_shell(
+        &app,
+        theme,
+        "/settings/access",
+        "Sharing & access",
+        &content,
+    )))
+}
+
+async fn about_page(State(app): State<App>, req: Request) -> SettingsResult {
+    let theme = theme_from_headers(req.headers());
+    let row = settings_row(
+        "Version",
+        Some("Current version of the application."),
+        Some(&format!("<code>{}</code>", esc(env!("CARGO_PKG_VERSION")))),
+    );
+    let content = settings_section("about", "App", true, &row);
+    Ok(Html(render_shell(
+        &app,
+        theme,
+        "/settings/about",
+        "About",
+        &content,
+    )))
+}
+
+async fn pending_page(
+    State(app): State<App>,
+    RoutePath(section): RoutePath<String>,
+    req: Request,
+) -> Response {
+    let theme = theme_from_headers(req.headers());
+    let path = format!("/settings/{section}");
+    let (status, label, title, description) = match section_label(&path) {
+        Some(label) if SUPPORTED_PATHS.contains(&path.as_str()) => {
+            // Supported sections have their own handlers and never reach
+            // this catch-all; keep a safe fallback if routing changes.
+            (
+                StatusCode::OK,
+                label,
+                label,
+                "This section is not yet available.",
+            )
+        }
+        Some(label) => (
+            StatusCode::OK,
+            label,
+            "Not yet available",
+            "This settings section is not yet part of the Rust build.",
+        ),
+        None => (
+            StatusCode::NOT_FOUND,
+            "Settings",
+            "Unknown settings section",
+            "Check the address, or choose a section from the navigation.",
+        ),
+    };
+    let row = settings_row(title, Some(description), None);
+    let content = settings_section("pending", label, true, &row);
+    (
+        status,
+        Html(render_shell(&app, theme, &path, label, &content)),
+    )
+        .into_response()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use axum::http::HeaderValue;
+
+    fn headers_with_cookie(cookie: &str) -> HeaderMap {
+        let mut headers = HeaderMap::new();
+        headers.insert(header::COOKIE, HeaderValue::from_str(cookie).unwrap());
+        headers
+    }
+
+    #[test]
+    fn theme_cookie_parsing() {
+        assert_eq!(
+            theme_from_headers(&headers_with_cookie("workbench_theme=dark")),
+            ThemeMode::Dark
+        );
+        assert_eq!(
+            theme_from_headers(&headers_with_cookie("other=1; workbench_theme=light; x=y")),
+            ThemeMode::Light
+        );
+        assert_eq!(
+            theme_from_headers(&headers_with_cookie("workbench_theme=system")),
+            ThemeMode::System
+        );
+        // Missing or invalid values fall back to System.
+        assert_eq!(theme_from_headers(&HeaderMap::new()), ThemeMode::System);
+        assert_eq!(
+            theme_from_headers(&headers_with_cookie("workbench_theme=neon")),
+            ThemeMode::System
+        );
+        assert_eq!(ThemeMode::parse(" DARK "), Some(ThemeMode::Dark));
+        assert_eq!(ThemeMode::parse(""), None);
+    }
+
+    #[test]
+    fn nav_covers_the_upstream_hierarchy() {
+        // Every upstream section keeps its route: supported ones render
+        // real pages, the rest render the pending notice.
+        for path in SUPPORTED_PATHS {
+            assert!(section_label(path).is_some(), "missing label for {path}");
+        }
+        for slug in [
+            "general",
+            "chat",
+            "diffs",
+            "keybindings",
+            "voice",
+            "snap-shot",
+            "tools",
+            "browser",
+            "devices",
+            "scheduled-tasks",
+            "projects",
+            "source-control",
+            "worktrees",
+            "connections",
+            "secrets",
+            "maintenance",
+            "diagnostics",
+            "labs",
+            "open-source-licenses",
+        ] {
+            assert!(
+                section_label(&format!("/settings/{slug}")).is_some(),
+                "missing pending label for {slug}"
+            );
+        }
+        assert_eq!(
+            active_nav_path("/settings/diagnostics"),
+            "/settings/maintenance"
+        );
+        assert_eq!(
+            active_nav_path("/settings/open-source-licenses"),
+            "/settings/about"
+        );
+    }
+
+    #[test]
+    fn appearance_tiles_mark_only_the_current_mode() {
+        let html = appearance_tiles(ThemeMode::Dark);
+        assert!(html.contains("action=\"/settings/appearance\""));
+        assert!(html.contains("name=\"theme\" value=\"dark\""));
+        assert_eq!(html.matches("aria-pressed=\"true\"").count(), 1);
+        assert_eq!(html.matches("aria-pressed=\"false\"").count(), 2);
+        assert!(html.contains("aria-label=\"Follow the system appearance\""));
+        assert!(html.contains("aria-label=\"Use light mode\""));
+        assert!(html.contains("aria-label=\"Use dark mode\""));
+        assert!(!html.contains("<script"));
+        assert!(!html.contains("style=\""));
+    }
+
+    #[test]
+    fn pending_sections_have_no_controls() {
+        let row = settings_row(
+            "Not yet available",
+            Some("This settings section is not yet part of the Rust build."),
+            None,
+        );
+        assert!(!row.contains("<button"));
+        assert!(!row.contains("<form"));
+        assert!(!row.contains("<input"));
+    }
+}

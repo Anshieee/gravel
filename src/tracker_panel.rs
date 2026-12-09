@@ -390,26 +390,39 @@ fn tracker_option(available: &TrackerAvailability, kind: Option<TrackerKind>) ->
     } else {
         " disabled"
     };
-    format!(r#"<option value="{value}"{selection}{disabled}>{label}</option>"#)
+    let suffix = if available.configured {
+        ""
+    } else {
+        " (not configured)"
+    };
+    format!(r#"<option value="{value}"{selection}{disabled}>{label}{suffix}</option>"#)
 }
 
 async fn issues(State(app): State<App>, Query(view): Query<IssueView>) -> Html<String> {
     let available = tracker::tracker_availability();
-    let options = available
-        .iter()
-        .map(|item| tracker_option(item, view.kind))
-        .collect::<String>();
+    let placeholder = if view.kind.is_none() {
+        r#"<option value="" disabled selected>Select a tracker</option>"#
+    } else {
+        ""
+    };
+    let options = format!(
+        "{placeholder}{}",
+        available
+            .iter()
+            .map(|item| tracker_option(item, view.kind))
+            .collect::<String>()
+    );
     let q = esc(view.q.as_deref().unwrap_or_default());
     let scope = esc(view.scope.as_deref().unwrap_or_default());
     let checked = if view.all { " checked" } else { "" };
     let mut body = format!(
-        r#"<nav aria-label="Workspace"><a href="/">Threads</a></nav>
-<h1>Issue trackers</h1><form class="panel workspace-forms" action="/issues" method="get">
-<label>Tracker <select name="kind" required>{options}</select></label>
-<label>Team or project key <input name="scope" value="{scope}" required></label>
-<label>Search issues <input name="q" value="{q}" maxlength="200"></label>
-<label><input type="checkbox" value="true" name="all"{checked}> Include closed issues</label>
-<button type="submit">Search</button></form>"#
+        r#"<nav aria-label="Workspace"><a href="/">Threads</a> <a href="/pull-requests">Pull requests</a> <a href="/usage">Usage</a></nav>
+<h1>Issue trackers</h1><form class="panel stacked-form" action="/issues" method="get">
+<div class="field"><label for="issues-tracker">Tracker</label><select id="issues-tracker" name="kind" required>{options}</select></div>
+<div class="field"><label for="issues-scope">Team or project key</label><input id="issues-scope" type="text" name="scope" value="{scope}" required autocomplete="off"></div>
+<div class="field"><label for="issues-q">Search issues</label><input id="issues-q" type="text" name="q" value="{q}" maxlength="200" autocomplete="off"></div>
+<label class="checkbox-row"><input type="checkbox" value="true" name="all"{checked}> Include closed issues</label>
+<button class="btn btn-primary" type="submit">Search</button></form>"#
     );
     for unavailable in available.iter().filter(|item| !item.configured) {
         if let Some(reason) = &unavailable.detail {
@@ -481,7 +494,7 @@ async fn render_issues(
                 .unwrap();
             }
             body.push_str(
-                r#"</select></label><button type="submit">Link issue</button></form></section>"#,
+                r#"</select></label><button class="btn btn-primary" type="submit">Link issue</button></form></section>"#,
             );
         }
     } else if let Some(scope) = view
@@ -570,9 +583,9 @@ fn render_results(
 <form class="workspace-forms" action="/issues/create" method="post">
 <input type="hidden" name="kind" value="{kind}">
 <input type="hidden" name="scope" value="{scope}">
-<label>Title <input name="title" required maxlength="1024"></label>
+<label>Title <input type="text" name="title" required maxlength="1024"></label>
 <label>Description <textarea name="body" rows="5"></textarea></label>
-<button type="submit">Create issue</button></form></details>"#
+<button class="btn btn-primary" type="submit">Create issue</button></form></details>"#
     )
     .unwrap();
 }
@@ -650,7 +663,7 @@ fn render_detail(body: &mut String, issue: &IssueDetail, older_comments: Option<
         write!(body, r#"<form class="workspace-forms" action="/issues/comment" method="post">
 <input type="hidden" name="kind" value="{kind}"><input type="hidden" name="scope" value="{scope}">
 <input type="hidden" name="key" value="{key}">{audience}
-<label>New comment <textarea name="body" required rows="4"></textarea></label><button type="submit">Post comment</button>
+<label>New comment <textarea name="body" required rows="4"></textarea></label><button class="btn btn-primary" type="submit">Post comment</button>
 </form>"#).unwrap();
     }
     body.push_str("</article>");

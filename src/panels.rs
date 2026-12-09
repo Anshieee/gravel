@@ -18,6 +18,7 @@ use crate::{
     browser::{self, CaptureOptions, Recording},
     extra_forges::{self, ForgeKind, Repo},
     forge,
+    more_forges,
     pty::TerminalSnapshot,
     server::{ApiError, App, validate_prompt},
     store::{RunDiff, Schedule, SearchHit, Thread},
@@ -28,6 +29,8 @@ type PanelResult<T> = Result<T, ApiError>;
 
 pub(crate) fn routes() -> Router<App> {
     Router::new()
+        .route("/pull-requests", get(pull_requests_panel))
+        .route("/usage", get(usage_panel))
         .route("/search", get(search_panel))
         .route("/api/v1/search", get(search_json))
         .route(
@@ -1186,19 +1189,17 @@ struct NewIssue {
 enum RemoteForge {
     GitHub,
     Alternate(Repo),
+    Cloud(more_forges::Repo),
 }
 
 impl RemoteForge {
     async fn detect(cwd: &Path) -> PanelResult<Self> {
-        Ok(
-            match extra_forges::detect(cwd)
-                .await
-                .map_err(ApiError::operation)?
-            {
-                Some(repo) => Self::Alternate(repo),
-                None => Self::GitHub,
-            },
-        )
+        if let Some(repo) = extra_forges::detect(cwd).await.map_err(ApiError::operation)? {
+            return Ok(Self::Alternate(repo));
+        }
+        Ok(more_forges::detect(cwd)
+            .await.map_err(ApiError::operation)?
+            .map_or(Self::GitHub, Self::Cloud))
     }
 
     fn label(&self) -> &'static str {
@@ -1212,6 +1213,17 @@ impl RemoteForge {
                 kind: ForgeKind::Forgejo,
                 ..
             }) => "Forgejo",
+            Self::Cloud(repo) => match repo.kind {
+                more_forges::ForgeKind::BitbucketCloud => "Bitbucket Cloud",
+                more_forges::ForgeKind::AzureDevOpsServices => "Azure DevOps",
+            },
+        }
+    }
+
+    fn capabilities(&self) -> Option<more_forges::Capabilities> {
+        match self {
+            Self::Cloud(repo) => Some(repo.capabilities()),
+            _ => None,
         }
     }
 
@@ -1229,6 +1241,7 @@ impl RemoteForge {
         match self {
             Self::GitHub => forge::pull_requests(cwd).await,
             Self::Alternate(repo) => extra_forges::reviews(repo).await,
+            Self::Cloud(repo) => more_forges::reviews(repo).await,
         }
     }
 
@@ -1236,6 +1249,7 @@ impl RemoteForge {
         match self {
             Self::GitHub => forge::issues(cwd).await,
             Self::Alternate(repo) => extra_forges::issues(repo).await,
+            Self::Cloud(repo) => more_forges::issues(repo).await,
         }
     }
 
@@ -1258,6 +1272,9 @@ impl RemoteForge {
                 extra_forges::create_review(cwd, repo, &form.title, &form.body, base, form.draft)
                     .await
             }
+            Self::Cloud(repo) => {
+                more_forges::create_review(cwd, repo, &form.title, &form.body, base, form.draft).await
+            }
         }
         .map_err(ApiError::operation)?;
         Ok(CreatedPullRequest { url })
@@ -1269,6 +1286,7 @@ impl RemoteForge {
             Self::Alternate(repo) => {
                 extra_forges::create_issue(repo, &form.title, &form.body).await
             }
+            Self::Cloud(repo) => more_forges::create_issue(repo, &form.title, &form.body).await,
         }
         .map_err(ApiError::operation)?;
         Ok(CreatedPullRequest { url })
@@ -1294,6 +1312,10 @@ async fn forge_info_json(
             RemoteForge::GitHub => serde_json::json!({"kind": "github"}),
             RemoteForge::Alternate(repo) => serde_json::json!({
                 "kind": repo.kind, "host": repo.host, "repository": repo.repository
+            }),
+            RemoteForge::Cloud(repo) => serde_json::json!({
+                "kind": repo.kind, "host": repo.host, "repository": repo.repository,
+                "capabilities": repo.capabilities()
             }),
         },
     ))
@@ -1513,7 +1535,12 @@ async fn render_forge_panel(thread: &Thread, backend: RemoteForge, route: &str) 
     } else {
         "Pull requests"
     };
-    let (prs, issues) = tokio::join!(backend.reviews(cwd), backend.issues(cwd));
+    let capabilities = backend.capabilities();
+    let list_issues = capabilities.as_ref().is_none_or(|caps| caps.list_issues);
+    let issue_fetch = async {
+        if list_issues { backend.issues(cwd).await } else { Ok(Vec::new()) }
+    };
+    let (prs, issues) = tokio::join!(backend.reviews(cwd), issue_fetch);
     let mut body = String::new();
     match prs {
         Ok(prs) => {
@@ -1539,6 +1566,9 @@ async fn render_forge_panel(thread: &Thread, backend: RemoteForge, route: &str) 
         ),
     }
     match issues {
+        Ok(_) if !list_issues => {
+            write!(body, "<p>Issue tracking is unavailable for {label}.</p>").unwrap();
+        }
         Ok(issues) => {
             body.push_str(r#"<section class="panel workspace-output"><h2>Issues</h2>"#);
             if issues.is_empty() {
@@ -1558,31 +1588,141 @@ async fn render_forge_panel(thread: &Thread, backend: RemoteForge, route: &str) 
         Err(error) => pre(&mut body, "Could not list issues", &format!("{error:#}")),
     }
     if !thread.archived && thread.status != "running" {
+        let draft = if capabilities.as_ref().is_none_or(|caps| caps.create_draft_review) {
+            r#"<label><input name="draft" type="checkbox" value="true"> Draft</label>"#
+        } else {
+            ""
+        };
         write!(
             body,
             r#"<section class="panel workspace-output"><h2>Create a {item}</h2>
 <p>Push the topic branch before creating a {item}.</p>
 <form class="workspace-forms" method="post" action="/thread/{id}/{route}">
-<label>Title <input name="title" required></label>
+<label>Title <input type="text" name="title" required></label>
 <label>Description <textarea name="body" rows="5"></textarea></label>
-<label>Base branch <input name="base" placeholder="Repository default"></label>
-<label><input name="draft" type="checkbox" value="true"> Draft</label>
-<button type="submit">Create {item}</button></form></section>"#
+<label>Base branch <input type="text" name="base" placeholder="Repository default"></label>
+{draft}
+<button class="btn btn-primary" type="submit">Create {item}</button></form></section>"#
         )
         .unwrap();
-        if route == "source-control" {
+        if route == "source-control" && capabilities.as_ref().is_none_or(|caps| caps.create_issue) {
             write!(
                 body,
                 r#"<section class="panel workspace-output"><h2>Create an issue</h2>
 <form class="workspace-forms" method="post" action="/thread/{id}/source-control/issues">
-<label>Title <input name="title" required></label>
+<label>Title <input type="text" name="title" required></label>
 <label>Description <textarea name="body" rows="5"></textarea></label>
-<button type="submit">Create issue</button></form></section>"#
+<button class="btn btn-primary" type="submit">Create issue</button></form></section>"#
             )
             .unwrap();
         }
     }
     panel(label, thread, &body)
+}
+
+async fn pull_requests_panel(State(app): State<App>) -> PanelResult<Html<String>> {
+    let threads = app.store.threads(false)?;
+    let mut body = String::from(
+        r#"<nav aria-label="Workspace"><a href="/">Threads</a> <a href="/issues">Issues</a> <a href="/usage">Usage</a></nav>
+<h1>Pull requests</h1><p class="form-hint">Open reviews across your threads, grouped by thread. Each thread reads its own repository remote.</p>"#,
+    );
+    if threads.is_empty() {
+        body.push_str("<p>No threads yet.</p>");
+        return Ok(Html(document("Pull requests", &body)));
+    }
+    for thread in &threads {
+        let cwd = Path::new(&thread.cwd);
+        let backend = match RemoteForge::detect(cwd).await {
+            Ok(backend) => backend,
+            Err(error) => {
+                write!(
+                    body,
+                    r#"<section class="panel workspace-output"><h2><a href="/?thread={}">{}</a></h2><p role="alert">{}</p></section>"#,
+                    thread.id,
+                    escape(&thread.title),
+                    escape(error.message())
+                )
+                .unwrap();
+                continue;
+            }
+        };
+        let label = backend.label();
+        let item = backend.review_label();
+        write!(
+            body,
+            r#"<section class="panel workspace-output"><h2><a href="/?thread={}">{}</a> <span class="badge">{label}</span></h2>"#,
+            thread.id,
+            escape(&thread.title)
+        )
+        .unwrap();
+        match backend.reviews(cwd).await {
+            Ok(prs) => {
+                if prs.is_empty() {
+                    write!(body, "<p>No open {item}s.</p>").unwrap();
+                }
+                for pr in prs {
+                    body.push_str("<div>");
+                    remote_link(&mut body, &pr.url, &format!("#{} {}", pr.number, pr.title));
+                    body.push_str("</div>");
+                }
+            }
+            Err(error) => {
+                write!(body, "<p>{}</p>", escape(&format!("{error:#}"))).unwrap();
+            }
+        }
+        write!(
+            body,
+            r#"<p><a href="/thread/{}/source-control">Open source control for this thread</a></p></section>"#,
+            thread.id
+        )
+        .unwrap();
+    }
+    Ok(Html(document("Pull requests", &body)))
+}
+
+async fn usage_panel(State(app): State<App>) -> PanelResult<Html<String>> {
+    let projects = app.store.projects()?;
+    let active = app.store.threads(false)?;
+    let archived = app.store.threads(true)?;
+    let mut messages = 0usize;
+    let mut by_provider: std::collections::BTreeMap<String, usize> = Default::default();
+    for thread in active.iter().chain(archived.iter()) {
+        *by_provider.entry(thread.provider.clone()).or_default() += 1;
+        if let Ok(snapshot) = app.snapshot(thread.id) {
+            messages += snapshot.messages.len();
+        }
+    }
+    let running = active.iter().filter(|thread| thread.status == "running").count();
+    let plural = |count: usize, singular: &'static str, plural: &'static str| {
+        if count == 1 { singular } else { plural }
+    };
+    let mut body = format!(
+        r#"<nav aria-label="Workspace"><a href="/">Threads</a> <a href="/pull-requests">Pull requests</a> <a href="/issues">Issues</a></nav>
+<h1>Usage</h1><section class="panel workspace-output"><h2>Workspace</h2><ul>
+<li>{} {}</li><li>{} active {} ({} running)</li><li>{} archived {}</li><li>{} recorded {}</li></ul>
+<p class="form-hint">Token usage, pricing, limits, and reset credits are reported by each provider. Workbench records thread and message counts locally; it does not estimate provider billing.</p></section>"#,
+        projects.len(),
+        plural(projects.len(), "project", "projects"),
+        active.len(),
+        plural(active.len(), "thread", "threads"),
+        running,
+        archived.len(),
+        plural(archived.len(), "thread", "threads"),
+        messages,
+        plural(messages, "message", "messages")
+    );
+    body.push_str(r#"<section class="panel workspace-output"><h2>Threads by provider</h2>"#);
+    if by_provider.is_empty() {
+        body.push_str("<p>No threads yet.</p>");
+    } else {
+        body.push_str("<ul>");
+        for (provider, count) in &by_provider {
+            write!(body, "<li>{} — {count}</li>", escape(provider)).unwrap();
+        }
+        body.push_str("</ul>");
+    }
+    body.push_str("</section>");
+    Ok(Html(document("Usage", &body)))
 }
 
 pub(crate) fn remote_link(body: &mut String, url: &str, label: &str) {

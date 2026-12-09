@@ -200,7 +200,12 @@ pub(crate) async fn guard(State(auth): State<Auth>, mut req: Request, next: Next
 
     let public = matches!(
         path,
-        "/healthz" | "/login" | "/workbench.css" | "/pair" | "/api/v1/auth/pair/redeem"
+        "/healthz"
+            | "/login"
+            | "/workbench.css"
+            | "/inter-variable.woff2"
+            | "/pair"
+            | "/api/v1/auth/pair/redeem"
     );
     let mut refresh_cookie = None;
     let principal = if auth.requires_token() && !public {
@@ -276,7 +281,7 @@ pub(crate) async fn guard(State(auth): State<Auth>, mut req: Request, next: Next
         ("x-frame-options", "SAMEORIGIN"),
         (
             "content-security-policy",
-            "default-src 'none'; style-src 'self'; img-src 'self'; frame-src 'self'; frame-ancestors 'self'; form-action 'self'; base-uri 'none'",
+            "default-src 'none'; style-src 'self'; font-src 'self'; img-src 'self'; frame-src 'self'; frame-ancestors 'self'; form-action 'self'; base-uri 'none'",
         ),
     ] {
         headers
@@ -287,11 +292,14 @@ pub(crate) async fn guard(State(auth): State<Auth>, mut req: Request, next: Next
 }
 
 fn read_only_route(method: &Method, path: &str) -> bool {
-    if method == Method::POST && path == "/logout" {
+    if method == Method::POST && matches!(path, "/logout" | "/settings/appearance") {
         return true;
     }
     if !matches!(*method, Method::GET | Method::HEAD) {
         return false;
+    }
+    if path == "/settings" || path.starts_with("/settings/") {
+        return true;
     }
     if matches!(
         path,
@@ -350,18 +358,47 @@ where
         .route("/api/v1/auth/devices/{id}/revoke", post(revoke_device_json))
 }
 
-const LOGIN_PAGE: &str = r#"<!DOCTYPE html>
+// The auth frame mirrors upstream `StandalonePage` / `StandalonePageHeader`
+// (apps/web/src/components/ui/standalone-page.tsx): a full-height shell
+// centering one glass card, with the wordmark row above the title.
+fn auth_alert(error: Option<&str>) -> String {
+    match error {
+        None => String::new(),
+        Some(message) => format!(
+            r#"<div class="auth-alert alert alert-error" role="alert" data-slot="alert"><div class="auth-alert-description alert-description" data-slot="alert-description">{}</div></div>"#,
+            esc(message)
+        ),
+    }
+}
+
+fn render_login(error: Option<&str>) -> String {
+    format!(
+        r#"<!DOCTYPE html>
 <html lang="en">
 <head><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1">
 <title>Sign in · Workbench</title><link rel="stylesheet" href="/workbench.css"></head>
-<body><main class="workspace-panel"><h1>Sign in to Workbench</h1>
-<form method="post" action="/login">
-<label>Access token <input name="token" type="password" required autocomplete="current-password"></label>
-<button type="submit">Sign in</button>
-</form><p><a href="/pair">Pair a device</a></p></main></body></html>"#;
+<body><main class="auth-shell"><section class="auth-card dialog-glass">
+<div class="auth-header standalone-page-header"><span class="auth-brand" role="img" aria-label="Workbench"><strong class="auth-wordmark">Work</strong><span class="auth-brand-name">bench</span></span><span class="auth-context"><a class="auth-context-link" href="/pair">Pair a device</a></span></div>
+<h1 class="auth-title">Sign in to Workbench</h1>
+<p class="auth-description">Enter the host access token to start a session with this environment.</p>
+<form class="auth-form stacked-form" method="post" action="/login">
+<div class="auth-field field">
+<label class="auth-label" for="access-token">Access token</label>
+<span class="auth-input-control input-control" data-slot="input-control"><input class="auth-input" id="access-token" name="token" type="password" required autocomplete="current-password" autocapitalize="off" autocorrect="off" spellcheck="false" placeholder="Paste your access token" data-slot="input"></span>
+</div>
+{}
+<div class="auth-actions">
+<button class="btn btn-primary auth-button" type="submit">Sign in</button>
+</div>
+</form>
+<div class="auth-info">This environment accepts the host access token. Device pairing codes are redeemed on the pair page.</div>
+</section></main></body></html>"#,
+        auth_alert(error)
+    )
+}
 
-pub(crate) async fn login_page() -> Html<&'static str> {
-    Html(LOGIN_PAGE)
+pub(crate) async fn login_page() -> Html<String> {
+    Html(render_login(None))
 }
 
 #[derive(Deserialize)]
@@ -374,7 +411,11 @@ pub(crate) async fn login(
     Form(form): Form<Login>,
 ) -> Result<Response, ApiError> {
     if !auth.authenticates(form.token.trim()) {
-        return Ok((StatusCode::UNAUTHORIZED, Html(LOGIN_PAGE)).into_response());
+        return Ok((
+            StatusCode::UNAUTHORIZED,
+            Html(render_login(Some("Access token is incorrect."))),
+        )
+            .into_response());
     }
     let token = auth.devices.administrator_cookie()?;
     Ok(sign_in(&auth, &token))
@@ -402,24 +443,49 @@ pub(crate) async fn logout(
     Ok(response)
 }
 
-const PAIR_PAGE: &str = r#"<!doctype html>
+// Mirrors upstream `PairingRouteSurface` (one-time-token branch of
+// `describeAuthGate` / `describeSupportedMethods`) in the same auth frame.
+// "Reload app" is a plain link to this page rather than button+script: the
+// response CSP forbids inline scripts, and a link keeps it keyboard-operable.
+fn render_pair(error: Option<&str>) -> String {
+    format!(
+        r#"<!doctype html>
 <html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1">
-<title>Pair a device · Workbench</title><link rel="stylesheet" href="/workbench.css"></head>
-<body><main class="workspace-panel"><h1>Pair a device</h1>
-<p>Enter a one-time code from the host's access settings.</p>
-<form class="stacked-form" method="post" action="/pair">
-<label>Pairing code <input name="code" type="password" autocomplete="one-time-code"
- required maxlength="52" autocapitalize="off" spellcheck="false"></label>
-<button class="btn btn-primary" type="submit">Pair device</button>
-</form><p><a href="/login">Sign in with an access token</a></p></main></body></html>"#;
+<title>Pair with this environment · Workbench</title><link rel="stylesheet" href="/workbench.css"></head>
+<body><main class="auth-shell"><section class="auth-card dialog-glass">
+<div class="auth-header standalone-page-header"><span class="auth-brand" role="img" aria-label="Workbench"><strong class="auth-wordmark">Work</strong><span class="auth-brand-name">bench</span></span><span class="auth-context"><a class="auth-context-link" href="/login">Sign in with an access token</a></span></div>
+<h1 class="auth-title">Pair with this environment</h1>
+<p class="auth-description">Enter a pairing token to start a session with this environment.</p>
+<form class="auth-form stacked-form" method="post" action="/pair">
+<div class="auth-field field">
+<label class="auth-label" for="pairing-token">Pairing token</label>
+<span class="auth-input-control input-control" data-slot="input-control"><input class="auth-input" id="pairing-token" name="code" type="password" autocomplete="one-time-code" autocapitalize="off" autocorrect="off" spellcheck="false" required maxlength="52" placeholder="Paste a one-time token or pairing secret" data-slot="input"></span>
+</div>
+{}
+<div class="auth-actions">
+<button class="btn btn-primary auth-button" type="submit">Continue</button>
+<a class="btn auth-button auth-button-outline" href="/pair">Reload app</a>
+</div>
+</form>
+<div class="auth-info">This environment accepts one-time pairing tokens. Pairing links can open this page directly, or you can paste the token here.</div>
+</section></main></body></html>"#,
+        auth_alert(error)
+    )
+}
 
-async fn pair_page(State(auth): State<Auth>) -> Result<Html<&'static str>, ApiError> {
+async fn pair_page(State(auth): State<Auth>) -> Result<impl IntoResponse, ApiError> {
     if !auth.requires_token() {
-        return Err(ApiError::forbidden(
-            "Device pairing requires token authentication on the host",
-        ));
+        // A browser navigation gets the pairing card with an explanation
+        // instead of raw JSON; the JSON redeem route keeps its error shape.
+        return Ok((
+            StatusCode::FORBIDDEN,
+            Html(render_pair(Some(
+                "This host does not require token sign-in, so there is nothing to pair. Open Workbench to continue.",
+            ))),
+        )
+            .into_response());
     }
-    Ok(Html(PAIR_PAGE))
+    Ok(Html(render_pair(None)).into_response())
 }
 
 #[derive(Deserialize)]
@@ -432,8 +498,14 @@ async fn pair_form(
     State(auth): State<Auth>,
     Form(form): Form<PairRequest>,
 ) -> Result<Response, ApiError> {
-    let paired = redeem(&auth, form)?;
-    Ok(sign_in(&auth, &paired.token))
+    match redeem(&auth, form) {
+        Ok(paired) => Ok(sign_in(&auth, &paired.token)),
+        // Browser-form failures re-render the surface with an alert, keeping
+        // the validation status; the JSON redeem route is unchanged.
+        Err(error) => {
+            Ok((error.status(), Html(render_pair(Some(error.message())))).into_response())
+        }
+    }
 }
 
 async fn redeem_json(

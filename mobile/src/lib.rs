@@ -877,10 +877,10 @@ pub fn run_desktop() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
 /// re-export) calls this once the activity is created; the app-private
 /// internal-data path becomes the session directory.
 #[cfg(target_os = "android")]
-#[no_mangle]
-pub unsafe extern "C" fn android_main(app: winit::platform::android::activity::AndroidApp) {
-    let config = MobileConfig::from_env(Some(app.internal_data_path().to_path_buf()))
-        .session_dir_or_default();
+// android-activity resolves this symbol using the Rust ABI.
+#[unsafe(no_mangle)]
+pub fn android_main(app: winit::platform::android::activity::AndroidApp) {
+    let config = MobileConfig::from_env(app.internal_data_path()).session_dir_or_default();
     let mut options = mobile_options();
     options.android_app = Some(app);
     if let Err(error) = eframe::run_native(
@@ -899,8 +899,7 @@ pub unsafe extern "C" fn android_main(app: winit::platform::android::activity::A
 /// `ios/Info.plist` as the app bundle's executable. Packaging/signing a
 /// `.app` requires a Mac with the Apple SDKs — see `README.md`.
 #[cfg(target_os = "ios")]
-#[no_mangle]
-pub extern "C" fn workbench_ios_main() {
+pub fn workbench_ios_main() {
     let config = MobileConfig::from_env(None).session_dir_or_default();
     if let Err(error) = eframe::run_native(
         "Workbench",

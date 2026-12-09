@@ -18,7 +18,7 @@ required-features = ["desktop"]
 [dependencies]
 anyhow = "1.0"
 async-stream = "0.3"
-axum = { version = "0.8", features = ["json", "form"] }
+axum = { version = "0.8", features = ["json", "form", "multipart"] }
 base64 = "0.22"
 clap = { version = "4.5", features = ["derive", "env"] }
 directories = "6.0"

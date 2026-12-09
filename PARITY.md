@@ -47,10 +47,12 @@ declared in `src/lib.rs` (or the mobile crate root) is **not** wired — say so.
   `apps/mobile/src/Stack.tsx` + nested workspace stacks) plus
   `apps/mobile-nitro` native modules; Rust mobile is an eframe app
   (`mobile/src/app.rs`, `mobile/src/lib.rs`).
-- Unwired-on-disk Rust files at audit time (present, but **no** `mod`
-  declaration in `src/lib.rs` and no merge in `src/server.rs`):
-  `src/settings_ui.rs` (its own header documents the pending root wiring),
-  `src/cursor.rs`, `src/attachments.rs`. Rows below say "unwired" for these.
+- Wiring update (2026-12-09): `src/settings_ui.rs`, `src/attachments.rs`,
+  and `src/cursor.rs` are now declared in `src/lib.rs` and merged/dispatched
+  (`settings_ui::routes()` in `src/server.rs` router; `attachments` in
+  draft/send forms; `cursor` in `provider::run` + `provider::providers()`).
+  The cursor parser session-capture bug this exposed was fixed (Session only
+  from init/assistant-text/result events).
 
 ---
 
@@ -59,25 +61,25 @@ declared in `src/lib.rs` (or the mobile crate root) is **not** wired — say so.
 Rust web shell: `src/web.rs` (sidebar/thread list/composer forms),
 `src/panels.rs` (per-thread panels), `src/auth.rs` (login/pair/access),
 `src/tracker_panel.rs` (`/issues`). `src/settings_ui.rs` covers the settings
-hierarchy but is unwired (see §10).
+hierarchy (wired 2026-12-09; see §1b).
 
 | Upstream route file | Rust counterpart | Status | Evidence / gap |
 |---|---|---|---|
-| `_chat.tsx` (workspace layout) | `GET /` `src/server.rs:131 index`, `src/web.rs` shell | Partial | Server-rendered shell, not the React layout; no drag/split panes verified |
+| `_chat.tsx` (workspace layout) | `GET /` `src/server.rs:131 index`, `src/web.rs` shell | Partial | Server-rendered shell, not the React layout; no drag/split panes verified. Visual pass 2026-12-09 (Chromium 1440x900 thread/draft + 390x844 mobile + dark `workbench_theme=dark`): sidebar/search/thread rows/header/composer/inspector geometry and tokens matched to upstream `index.css`; footer fixed to icon row (Settings/Pull requests/Issues/Usage) |
 | `_chat.index.tsx` | `GET /?thread={id}` / `/?project={id}` `src/web.rs` | Partial | Thread list + transcript; upstream home/search/saved-views scope larger |
 | `_chat.$environmentId.$threadId.tsx` | `GET /?thread={id}`, `GET /api/v1/threads/{id}` | Partial | No environment dimension; single-server only |
 | `_chat.draft.$draftId.tsx` | — | Pending | No draft-thread route found |
 | `_chat.new.tsx` | `POST /thread` form, `POST /api/v1/threads` | Unverified | New-thread form exists; upstream composer controls (model/effort/permissions) not at parity |
 | `_chat.issues.tsx` | `GET /issues`, `src/tracker_panel.rs:29 issues` | Partial | Tracker browse/link; upstream issue detail/edit surfaces larger |
 | `_chat.linked.$viaEnvironmentId.$linkedEnvironmentId.$linkedThreadId.tsx` | — (parent/child links in `src/web.rs:626` only) | Pending | Cross-environment linked-thread route absent |
-| `_chat.pull-requests.tsx` | `GET /thread/{id}/source-control`, forge PR lists `src/panels.rs:100` | Partial | Per-thread lists only; no global PR inbox/filters/stacks |
-| `_chat.usage.tsx` | — | Pending | No usage screen; see §9 |
+| `_chat.pull-requests.tsx` | `GET /pull-requests` `pull_requests_panel` (`src/panels.rs`), per-thread `GET /thread/{id}/source-control` | Partial | Global inbox grouped by thread exists (2026-12-09 Chromium run at 1440px: per-thread section, honest `gh` missing error when CLI absent); no filters/stacks/detail/checks parity |
+| `_chat.usage.tsx` | `GET /usage` `usage_panel` (`src/panels.rs`) | Partial | Local counts screen exists (2026-12-09 Chromium run: projects/threads/messages/by-provider); no provider token/pricing/limits parity — see §9 |
 | `_chat.workflows.tsx` | — | Pending | No workflows screen or engine; see §8 |
 | `projects.$projectKey.tsx` | `GET /?project={id}` `src/web.rs:761` | Partial | Project filter only; no project detail/enrichment page |
 | `threads.$environmentId.$threadId.tsx` | `GET /transcript/{id}` `src/server.rs:160` | Partial | Transcript page; no environment routing |
 | `welcome.tsx` | — (`GET /` when empty) | Pending | No welcome/onboarding screen |
 | `connect.tsx`, `connect-agent.tsx`, `approve-agent.tsx` | `GET /pair`, `src/auth.rs:338 pair_page` (partial analogue) | Partial | Pairing-code redeem exists; Connect/agent-approval flows (Clerk/DPoP) absent |
-| `pair.tsx` | `GET /pair` `src/auth.rs:338` | Partial | Token pairing only; upstream pairing surface larger |
+| `pair.tsx` | `GET /pair` `src/auth.rs` `pair_page`/`render_pair` | Partial | Token pairing only; upstream pairing surface larger. Visual check 2026-12-09 vs real T3 pair screen at `127.0.0.1:3773` (card/header/alert/info-box match); no-token hosts now render the card with an explanation instead of raw JSON |
 | `guest.tsx` | — | Pending | No guest-share screen/route in Rust |
 | `__root.tsx` | `src/web.rs` HTML head/skip-link (`web.rs:936`) | Partial | Root shell only; no SPA providers/themes/i18n |
 
@@ -86,8 +88,9 @@ hierarchy but is unwired (see §10).
 Rust: `src/settings_ui.rs` `routes()` (`/settings`, `/settings/appearance`,
 `/settings/threads`, `/settings/archived`, `/settings/providers`,
 `/settings/access`, `/settings/about`, catch-all `/settings/{section}` →
-pending notice). **Unwired at audit time** — every row below is Partial at
-best until `mod settings_ui;` + router merge land and are exercised. Real
+pending notice). Wired 2026-12-09 (`mod settings_ui;` in `src/lib.rs`,
+router merge in `src/server.rs`); rows below remain Partial/Pending until
+each control is exercised. Real
 controls exist only for Appearance (cookie `workbench_theme`), Threads,
 Archive, Providers (catalog status), Access (link to `/access`), About
 (version); all other sections render a pending notice with no controls
@@ -95,7 +98,7 @@ Archive, Providers (catalog status), Access (link to `/access`), About
 
 | Upstream settings file | Rust `/settings/...` | Status | Evidence / gap |
 |---|---|---|---|
-| `_chat.settings.tsx` (layout) | `/settings` `settings_root` | Partial | Unwired; nav groups ported, controls mostly pending |
+| `_chat.settings.tsx` (layout) | `/settings` `settings_root` | Partial | Nav groups ported and exercised 2026-12-09 (Chromium 1440px appearance screen); controls mostly pending |
 | `_chat.settings.general.tsx` | `/settings/general` (pending notice) | Pending | No controls |
 | `_chat.settings.appearance.tsx` | `/settings/appearance` | Partial | Theme cookie only; upstream appearance/theme files absent |
 | `_chat.settings.chat.tsx` | `/settings/chat` (pending) | Pending | No controls |
@@ -570,7 +573,7 @@ Upstream: packages `provider-core`, `provider-acp`, `provider-acp-registry`,
 `AntigravityDriver`, …) and `apps/server/src/orchestration-v2/Adapters/`.
 Rust dispatch: `provider::run` (`src/provider.rs:220`) → `acp` |
 `extra_providers` | CLI subprocess; catalog `provider::providers()`
-(`src/provider.rs:1484` test expects exactly 9 entries).
+(`src/provider.rs` test expects exactly 10 entries since 2026-12-09, incl. cursor).
 
 | Upstream adapter | Rust counterpart | Status | Evidence / gap |
 |---|---|---|---|
@@ -583,11 +586,11 @@ Rust dispatch: `provider::run` (`src/provider.rs:220`) → `acp` |
 | fx (`provider-fx`) | `fx` ACP flavour (`src/extra_providers.rs:1065`) | Unverified | Present; not exercised here |
 | ACP generic (`provider-acp`, `effect-acp`) | `acp` (`src/acp.rs`, `WORKBENCH_ACP_COMMAND`) | Partial | ACP v1 subset (plan/usage/notices → `Status`, `acp.rs:443`); no registry catalogue |
 | ACP registry (`provider-acp-registry`, `server.*AcpRegistry`) | — | Pending | No registry search/install/session management |
-| Cursor (`provider-cursor`, `@cursor/sdk`) | `src/cursor.rs` CLI adapter (`cursor-agent --print`) | Partial | **Unwired** (not in `src/lib.rs`, not in `providers()`); CLI only, SDK parity explicitly not claimed in file header |
+| Cursor (`provider-cursor`, `@cursor/sdk`) | `src/cursor.rs` CLI adapter (`cursor-agent --print`), wired in `src/lib.rs`, `provider::run` dispatch, `provider::providers()` | Partial | CLI only, SDK parity explicitly not claimed in file header. Exercised 2026-12-09: `cursor::tests` (22 tests incl. stub-binary runs) pass in `cargo test`; catalog lists `cursor/Cursor Agent/cursor-agent` via `GET /api/v1/providers` |
 | Antigravity (`Drivers/AntigravityDriver.ts`, `provider/acp/Antigravity*`) | — | Pending | No Antigravity adapter found |
 | Provider instance/config (`providerInstance.ts`, `providerSetup.ts`, `providerPolicy.ts`, `providerRuntime.ts`, runtime-mode limits) | env/config only; `doctor` presence check | Partial | No instance CRUD, setup, auth, install, or policy surface |
 | Provider usage/limits (`providerUsageLimits.ts`, `Drivers/*Usage.ts`) | token status lines only (`acp.rs:447`, `extra_providers.rs:3274`) | Partial | No limits/reset-credit/quota UI |
-| Attachments to providers (`chatAttachment.ts`) | `src/attachments.rs` text-only staging | Partial | **Unwired**; images explicitly unsupported (`attachments.rs:43` SUPPORTS_IMAGE_ATTACHMENTS=false) |
+| Attachments to providers (`chatAttachment.ts`) | `src/attachments.rs` text-only staging (wired in draft/send forms) | Partial | Images explicitly unsupported (`attachments.rs` SUPPORTS_IMAGE_ATTACHMENTS=false); no binary/image attachment parity |
 | Delegation target default | `opencode/muse-ember-1.1-free` (`README.md:48`) | Unverified | Delegation = child thread with own session; upstream subagent/orchestrator scope larger |
 
 ---
@@ -706,7 +709,8 @@ browser/CLI check) and recording date + command in the row.
 | Evidence | Location |
 |---|---|
 | HTTP integration tests (auth/pairing, import, forms↔JSON, MCP opt-in, terminal persistence, forge detect, issue catalogue) | `tests/http.rs` (`device_pairing_narrows_access_persists_and_revokes:145`, `cli_imports_t3_backup_idempotently:289`, `browser_forms_round_trip_to_json_and_escape_workspace_content:336`, `mcp_exposes_discovery_and_keeps_delegation_opt_in:442`, `terminal_keeps_the_same_shell_between_browser_requests:483`, `source_control_detects_the_current_repository_and_blocks_archived_writes:87`, `issue_tracker_catalogue_and_panel_are_available_without_a_network_probe:274`) |
-| Provider catalogue contract test (9 providers) | `src/provider.rs:1484 providers_include_native_clis_and_acp` |
+| Provider catalogue contract test (10 providers, incl. cursor since 2026-12-09) | `src/provider.rs` `providers_include_native_clis_and_acp`; cursor adapter tests `src/cursor.rs` `#[cfg(test)]` |
+| Visual parity screenshots 2026-12-09 (Chromium headless, this machine) | Thread/draft/settings appearance/issues/pair/login/pull-requests/usage/source-control at 1440x900, thread at 390x844, dark via `workbench_theme=dark` file capture; real T3 pair screen captured at `127.0.0.1:3773` |
 | Forge fixture tests (GitHub/GitLab/Forgejo/Bitbucket/Azure parsers) | `src/forge.rs`, `src/extra_forges.rs`, `src/more_forges.rs` `#[cfg(test)]` modules |
 | Issue-tracker fixture tests (Linear/Jira) | `src/issue_tracker.rs` `#[cfg(test)]` modules |
 | Browser capture tests | `src/browser.rs` tests; Chromium fixtures ignored (`README.md:107-113`) |
@@ -715,10 +719,10 @@ browser/CLI check) and recording date + command in the row.
 
 ## 12. How to make progress measurable
 
-1. Wire the unwired files (`src/settings_ui.rs`, `src/cursor.rs`,
-   `src/attachments.rs`): declare modules, merge routes, add providers()
-   entry for cursor — then upgrade their rows from Partial/Pending to
-   Unverified only after a run.
+1. ~~Wire the unwired files~~ (done 2026-12-09: `settings_ui`, `cursor`,
+   `attachments` declared, merged, dispatched; cursor tests pass). Next:
+   exercise settings sections beyond Appearance, and image attachments,
+   before upgrading those rows.
 2. Split grouped rows when implementing (peerLinks, ACP registry, pullRequests
    write actions): one row per method before claiming any of them.
 3. The biggest structural gaps, in upstream-spec order: `/ws` RPC transport

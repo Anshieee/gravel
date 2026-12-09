@@ -263,6 +263,32 @@ struct PendingApproval {
     details: String,
 }
 
+/// One persisted agent-awareness inbox row (`GET /api/v1/agent-awareness/deliveries`).
+#[derive(Debug, Clone, Deserialize)]
+struct AwarenessDelivery {
+    id: i64,
+    #[serde(default, rename = "threadId")]
+    thread_id: String,
+    #[serde(default)]
+    phase: String,
+    #[serde(default)]
+    headline: String,
+    #[serde(default)]
+    detail: Option<String>,
+    #[serde(default, rename = "channel")]
+    channel: String,
+    #[serde(default, rename = "status")]
+    status: String,
+    #[serde(default, rename = "createdAt")]
+    created_at: String,
+}
+
+#[derive(Debug, Deserialize)]
+struct AwarenessDeliveries {
+    #[serde(default)]
+    deliveries: Vec<AwarenessDelivery>,
+}
+
 #[derive(Debug, Clone, Deserialize)]
 struct ProviderInfo {
     id: String,
@@ -796,6 +822,10 @@ enum Command {
         token: Option<String>,
         language: String,
     },
+    Awareness {
+        origin: Url,
+        token: Option<String>,
+    },
     Threads {
         origin: Url,
         token: Option<String>,
@@ -853,6 +883,7 @@ enum Msg {
     Lists(std::result::Result<ListsData, String>),
     LanguageFetched(std::result::Result<String, String>),
     LanguageSaved(std::result::Result<(), String>),
+    Awareness(std::result::Result<Vec<AwarenessDelivery>, String>),
     Threads(std::result::Result<Vec<Thread>, String>),
     Snapshot {
         thread_id: i64,
@@ -1037,6 +1068,10 @@ fn spawn_command(
                 .await
                 .map(|_| ());
                 Msg::LanguageSaved(result)
+            }
+            Command::Awareness { origin, token } => {
+                let result = get_awareness_deliveries(&client, &origin, token.as_deref()).await;
+                Msg::Awareness(result.map_err(|error| format!("{error:#}")))
             }
             Command::RefreshLists {
                 origin,
@@ -1483,6 +1518,29 @@ async fn get_terminal_session(
         .await?,
     )
     .await
+}
+
+/// `GET /api/v1/agent-awareness/deliveries` (the same persisted inbox the
+/// mobile Notifications screen polls).
+async fn get_awareness_deliveries(
+    client: &Client,
+    origin: &Url,
+    token: Option<&str>,
+) -> Result<Vec<AwarenessDelivery>> {
+    let data: AwarenessDeliveries = body_json(
+        send_request(
+            client,
+            Method::GET,
+            origin,
+            token,
+            "/agent-awareness/deliveries".to_string(),
+            Some(("limit", "50".to_string())),
+            None,
+        )
+        .await?,
+    )
+    .await?;
+    Ok(data.deliveries)
 }
 
 async fn get_forge_data(
@@ -2111,6 +2169,15 @@ struct DesktopApp {
     last_snapshot_at: Option<Instant>,
     last_threads_at: Option<Instant>,
 
+    // Agent-awareness inbox (local notifications). Delivery rows are read
+    // from the server; "seen" is device-local and only clears the badge.
+    awareness: Vec<AwarenessDelivery>,
+    awareness_seen_id: i64,
+    awareness_initialized: bool,
+    awareness_last_at: Option<Instant>,
+    awareness_open: bool,
+    awareness_error: Option<String>,
+
     // Forms.
     new_project_path: String,
     new_project_name: String,
@@ -2239,6 +2306,12 @@ impl DesktopApp {
             snapshot: None,
             last_snapshot_at: None,
             last_threads_at: None,
+            awareness: Vec::new(),
+            awareness_seen_id: 0,
+            awareness_initialized: false,
+            awareness_last_at: None,
+            awareness_open: false,
+            awareness_error: None,
             new_project_path: String::new(),
             new_project_name: String::new(),
             new_thread_project: None,
@@ -2804,6 +2877,11 @@ impl DesktopApp {
                             self.notice = Some(format!("Connected to {origin}"));
                             // A (re)connect may point at a different server:
                             // workspace panels must not show the old one's data.
+                            self.awareness.clear();
+                            self.awareness_seen_id = 0;
+                            self.awareness_initialized = false;
+                            self.awareness_last_at = None;
+                            self.awareness_error = None;
                             self.reset_workspace_data();
                             self.apply_lists(data);
                             self.after_lists_loaded(ctx);
@@ -2836,6 +2914,32 @@ impl DesktopApp {
                         self.set_error(format!(
                             "Language saved on this device, but not on the server: {error}"
                         ));
+                    }
+                }
+                Msg::Awareness(result) => {
+                    self.pending.remove("awareness");
+                    match result {
+                        Ok(mut deliveries) => {
+                            deliveries.sort_by(|a, b| b.id.cmp(&a.id));
+                            let newest = deliveries.iter().map(|d| d.id).max().unwrap_or(0);
+                            if self.awareness_initialized && newest > self.awareness_seen_id {
+                                if let Some(delivery) =
+                                    deliveries.iter().find(|d| d.id == newest)
+                                {
+                                    self.notice = Some(format!(
+                                        "Notification: {}",
+                                        delivery.headline
+                                    ));
+                                }
+                            }
+                            if !self.awareness_initialized {
+                                self.awareness_initialized = true;
+                                self.awareness_seen_id = newest;
+                            }
+                            self.awareness = deliveries;
+                            self.awareness_error = None;
+                        }
+                        Err(error) => self.awareness_error = Some(error),
                     }
                 }
                 Msg::Lists(result) => {
@@ -3161,6 +3265,31 @@ impl DesktopApp {
 
     /// Poll the selected thread's snapshot (fast while running) and the
     /// thread list (slower), single-flighted by the pending set.
+    /// Poll the persisted notification inbox even with no thread selected.
+    fn poll_awareness(&mut self, ctx: &egui::Context) {
+        if !self.ready() || self.busy("awareness") {
+            return;
+        }
+        let due = self
+            .awareness_last_at
+            .is_none_or(|last| last.elapsed() >= Duration::from_secs(15));
+        if !due {
+            return;
+        }
+        let Some(origin) = self.origin.clone() else {
+            return;
+        };
+        self.pending.insert("awareness");
+        self.awareness_last_at = Some(Instant::now());
+        self.spawn(
+            ctx,
+            Command::Awareness {
+                origin,
+                token: self.token.clone(),
+            },
+        );
+    }
+
     fn maybe_poll(&mut self, ctx: &egui::Context) {
         // A deliberately stopped (or crashed and reported) managed
         // server should not turn polling into a stream of errors;
@@ -3641,9 +3770,94 @@ impl DesktopApp {
         }
     }
 
+    fn ui_awareness_window(&mut self, ctx: &egui::Context) {
+        if !self.awareness_open {
+            return;
+        }
+        let mut open = true;
+        let mut open_thread: Option<i64> = None;
+        // Opening the inbox marks everything currently listed as seen.
+        self.awareness_seen_id = self
+            .awareness
+            .iter()
+            .map(|delivery| delivery.id)
+            .max()
+            .unwrap_or(self.awareness_seen_id);
+        egui::Window::new("Notifications")
+            .open(&mut open)
+            .default_width(420.0)
+            .resizable(true)
+            .show(ctx, |ui| {
+                if let Some(error) = &self.awareness_error {
+                    ui.colored_label(Color32::from_rgb(220, 38, 38), error);
+                }
+                ui.label(
+                    "Local agent-awareness inbox — approval and completion alerts from this server.",
+                );
+                if self.awareness.is_empty() {
+                    ui.label("No notifications yet.");
+                    return;
+                }
+                egui::ScrollArea::vertical()
+                    .id_salt("desktop-awareness")
+                    .max_height(420.0)
+                    .show(ui, |ui| {
+                        for delivery in &self.awareness {
+                            ui.horizontal(|ui| {
+                                ui.label(
+                                    RichText::new(&delivery.headline)
+                                        .strong()
+                                        .color(status_color(&delivery.phase)),
+                                );
+                                ui.label(
+                                    RichText::new(&delivery.created_at)
+                                        .small()
+                                        .color(Color32::GRAY),
+                                );
+                            });
+                            if let Some(detail) = &delivery.detail {
+                                ui.label(detail);
+                            }
+                            ui.horizontal(|ui| {
+                                ui.small(format!(
+                                    "{} · {}",
+                                    delivery.channel, delivery.status
+                                ));
+                                if delivery.thread_id.parse::<i64>().is_ok()
+                                    && ui.small_button("Open thread").clicked()
+                                {
+                                    open_thread = delivery.thread_id.parse().ok();
+                                }
+                            });
+                            ui.separator();
+                        }
+                    });
+            });
+        if !open {
+            self.awareness_open = false;
+        }
+        if let Some(thread_id) = open_thread {
+            self.awareness_open = false;
+            self.select_thread(ctx, thread_id);
+        }
+    }
+
     fn ui_top_bar(&mut self, ui: &mut egui::Ui, ctx: &egui::Context) {
         ui.horizontal_wrapped(|ui| {
             ui.heading("T3 Code");
+            let unread = self
+                .awareness
+                .iter()
+                .filter(|delivery| delivery.id > self.awareness_seen_id)
+                .count();
+            let bell = if unread > 0 {
+                format!("Notifications ({unread})")
+            } else {
+                "Notifications".to_string()
+            };
+            if ui.button(bell).clicked() {
+                self.awareness_open = !self.awareness_open;
+            }
             if self.busy("connect") {
                 ui.spinner();
                 ui.label(self.tr("connecting"));
@@ -5197,6 +5411,7 @@ impl eframe::App for DesktopApp {
         self.drain_messages(ctx);
         self.poll_local_exit();
         self.maybe_poll(ctx);
+        self.poll_awareness(ctx);
 
         // Window title carries the pending-approval count (upstream's
         // notification badge, window-title edition).
@@ -5236,8 +5451,12 @@ impl eframe::App for DesktopApp {
         egui::CentralPanel::default().show(ctx, |ui| {
             self.ui_central(ui, ctx);
         });
+        self.ui_awareness_window(ctx);
 
-        if self.selected_thread.is_some() || !self.pending.is_empty() || self.local_server.is_some()
+        if self.selected_thread.is_some()
+            || self.connected
+            || !self.pending.is_empty()
+            || self.local_server.is_some()
         {
             ctx.request_repaint_after(Duration::from_millis(500));
         }

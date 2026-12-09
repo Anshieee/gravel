@@ -44,7 +44,7 @@ use crate::{
     },
 };
 
-const READ_METHODS: [&str; 55] = [
+const READ_METHODS: [&str; 57] = [
     "server.probe",
     "server.refreshProviders",
     "tools.list",
@@ -66,6 +66,8 @@ const READ_METHODS: [&str; 55] = [
     "workspace.taskFolder",
     "server.getProviderRuntimeModeLimits",
     "server.getSettings",
+    "server.getConfig",
+    "subscribeServerConfig",
     "server.checkSecretSource",
     "server.reportClientActivity",
     "server.discoverSourceControl",
@@ -102,7 +104,7 @@ const READ_METHODS: [&str; 55] = [
     "orchestration.subscribeShell",
 ];
 
-const STREAM_METHODS: [&str; 10] = [
+const STREAM_METHODS: [&str; 11] = [
     "orchestration.subscribeThread",
     "orchestration.subscribeShell",
     "terminal.attach",
@@ -113,6 +115,7 @@ const STREAM_METHODS: [&str; 10] = [
     "orchestration.subscribeCommandOutput",
     "workflows.subscribe",
     "workflows.counts",
+    "subscribeServerConfig",
 ];
 
 pub(crate) async fn upgrade(
@@ -307,6 +310,8 @@ async fn dispatch(
         | "workspace.addTaskFolderRepository"
         | "server.getProviderRuntimeModeLimits"
         | "server.getSettings"
+        | "server.getConfig"
+        | "subscribeServerConfig"
         | "server.updateSettings"
         | "server.checkSecretSource"
         | "server.reportClientActivity"
@@ -445,6 +450,7 @@ async fn handle_unary(
         ),
         "server.getProviderRuntimeModeLimits" => Ok(json!({ "limits": [] })),
         "server.getSettings" => server_settings_value(app),
+        "server.getConfig" => server_config_value(app),
         "server.updateSettings" => server_update_settings(app, payload).await,
         "server.checkSecretSource" => Ok(check_secret_source(payload)),
         "server.reportClientActivity" => Ok(Value::Null),
@@ -535,6 +541,9 @@ async fn stream_loop(
     }
     if tag == "workflows.subscribe" || tag == "workflows.counts" {
         return workflows_stream(app, tag, id, tx).await;
+    }
+    if tag == "subscribeServerConfig" {
+        return subscribe_server_config_stream(app, id, tx).await;
     }
     let thread_id = if tag == "orchestration.subscribeThread" {
         Some(
@@ -2433,14 +2442,7 @@ async fn projects_create_new(app: &App, payload: &Value) -> Result<Value, String
         .collect();
     let slug = slug.trim_matches('-').to_string();
     let slug = if slug.is_empty() { "project".to_string() } else { slug };
-    let base = app
-        .worktrees
-        .parent()
-        .filter(|p| !p.as_os_str().is_empty())
-        .map(std::path::Path::to_path_buf)
-        .unwrap_or_else(|| {
-            std::env::current_dir().unwrap_or_else(|_| std::path::PathBuf::from("."))
-        });
+    let base = data_base(app);
     let suffix = crate::server::random_hex::<4>().map_err(|e| e.to_string())?;
     let dir = base.join("new-projects").join(format!("{slug}-{suffix}"));
     crate::workspace::init_repo(&dir)
@@ -3257,14 +3259,7 @@ async fn clone_repository(payload: &Value) -> Result<Value, String> {
 }
 
 async fn projects_ensure_scratch(app: &App) -> Result<Value, String> {
-    let base = app
-        .worktrees
-        .parent()
-        .filter(|p| !p.as_os_str().is_empty())
-        .map(std::path::Path::to_path_buf)
-        .unwrap_or_else(|| {
-            std::env::current_dir().unwrap_or_else(|_| std::path::PathBuf::from("."))
-        });
+    let base = data_base(app);
     let dir = base.join("scratch");
     tokio::fs::create_dir_all(&dir)
         .await
@@ -3830,6 +3825,79 @@ async fn server_update_settings(app: &App, payload: &Value) -> Result<Value, Str
         .set_server_settings_json(&text)
         .map_err(|error| error.to_string())?;
     merged_server_settings(app)
+}
+
+fn data_base(app: &App) -> std::path::PathBuf {
+    app.worktrees
+        .parent()
+        .filter(|p| !p.as_os_str().is_empty())
+        .map(std::path::Path::to_path_buf)
+        .unwrap_or_else(|| {
+            std::env::current_dir().unwrap_or_else(|_| std::path::PathBuf::from("."))
+        })
+}
+
+fn server_config_value(app: &App) -> Result<Value, String> {
+    let cwd = std::env::current_dir()
+        .map(|path| path.to_string_lossy().into_owned())
+        .unwrap_or_else(|_| ".".to_string());
+    let base = data_base(app);
+    Ok(json!({
+        "environment": crate::auth::environment_descriptor_value(),
+        "auth": crate::auth::auth_descriptor_value(&app.auth),
+        "cwd": cwd,
+        "keybindingsConfigPath": format!("{cwd}/keybindings.json"),
+        "keybindings": [],
+        "issues": [],
+        "providers": refresh_providers_value()["providers"],
+        "availableEditors": [],
+        "observability": {
+            "logsDirectoryPath": format!("{cwd}/logs"),
+            "localTracingEnabled": false,
+            "otlpTracesEnabled": false,
+            "otlpMetricsEnabled": false,
+        },
+        "settings": merged_server_settings(app)?,
+        "serverTime": now_iso(),
+        "scratchWorkspaceRoot": base.join("scratch").to_string_lossy(),
+        "newProjectsRoot": base.join("new-projects").to_string_lossy(),
+        "shellThreadFamilies": true,
+        "threadLinkMetadata": true,
+        "threadFind": true,
+        "threadSnapshotPagination": true,
+    }))
+}
+
+async fn subscribe_server_config_stream(
+    app: &App,
+    id: &Value,
+    tx: &mpsc::Sender<String>,
+) -> Result<(), String> {
+    let snapshot_event = |app: &App| -> Result<Value, String> {
+        Ok(json!({
+            "version": 1,
+            "type": "snapshot",
+            "config": server_config_value(app)?,
+        }))
+    };
+    tx.send(chunk_frame(id, vec![snapshot_event(app)?]))
+        .await
+        .map_err(|_| "connection closed".to_string())?;
+    let mut updates = app.updates.subscribe();
+    loop {
+        tokio::select! {
+            _ = app.shutdown.cancelled() => return Ok(()),
+            update = updates.recv() => {
+                match update {
+                    Ok(_) | Err(broadcast::error::RecvError::Lagged(_)) => {}
+                    Err(broadcast::error::RecvError::Closed) => return Ok(()),
+                }
+                tx.send(chunk_frame(id, vec![snapshot_event(app)?]))
+                    .await
+                    .map_err(|_| "connection closed".to_string())?;
+            }
+        }
+    }
 }
 
 fn selection_parts(selection: &Value) -> (String, Option<String>) {

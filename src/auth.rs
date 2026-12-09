@@ -475,15 +475,40 @@ fn platform_arch() -> &'static str {
 /// Upstream `metadata.get descriptor`
 /// (`GET /.well-known/t3/environment`, success
 /// `ExecutionEnvironmentDescriptor`). Single-environment host: id `local`,
-/// no optional capabilities claimed (no `/ws` RPC transport yet).
-async fn environment_descriptor() -> Json<Value> {
-    Json(json!({
+/// no optional capabilities claimed.
+pub(crate) fn environment_descriptor_value() -> Value {
+    json!({
         "environmentId": "local",
         "label": "Workbench",
         "platform": { "os": platform_os(), "arch": platform_arch() },
         "serverVersion": env!("CARGO_PKG_VERSION"),
         "capabilities": {},
-    }))
+    })
+}
+
+async fn environment_descriptor() -> Json<Value> {
+    Json(environment_descriptor_value())
+}
+
+/// Upstream `ServerAuthDescriptor` for this host's auth configuration.
+pub(crate) fn auth_descriptor_value(auth: &Auth) -> Value {
+    let policy = if auth.origin.is_some() {
+        "remote-reachable"
+    } else if auth.requires_token() {
+        "loopback-browser"
+    } else {
+        "unsafe-no-auth"
+    };
+    json!({
+        "policy": policy,
+        "bootstrapMethods": if auth.requires_token() { json!(["one-time-token"]) } else { json!([]) },
+        "sessionMethods": if auth.requires_token() {
+            json!(["browser-session-cookie", "bearer-access-token"])
+        } else {
+            json!([])
+        },
+        "sessionCookieName": SESSION_COOKIE,
+    })
 }
 
 /// Upstream `auth.get session` (`GET /api/auth/session` with optional
@@ -494,25 +519,9 @@ async fn auth_session(
     Extension(principal): Extension<Principal>,
     Extension(info): Extension<SessionInfo>,
 ) -> Json<Value> {
-    let policy = if auth.origin.is_some() {
-        "remote-reachable"
-    } else if auth.requires_token() {
-        "loopback-browser"
-    } else {
-        "unsafe-no-auth"
-    };
     let mut body = json!({
         "authenticated": info.authenticated,
-        "auth": {
-            "policy": policy,
-            "bootstrapMethods": if auth.requires_token() { json!(["one-time-token"]) } else { json!([]) },
-            "sessionMethods": if auth.requires_token() {
-                json!(["browser-session-cookie", "bearer-access-token"])
-            } else {
-                json!([])
-            },
-            "sessionCookieName": SESSION_COOKIE,
-        },
+        "auth": auth_descriptor_value(&auth),
     });
     if info.authenticated {
         let scopes = scopes_for(principal.access);

@@ -431,7 +431,7 @@ snapshots instead of domain events/patches. Method strings are the raw
 | WS method | Rust analogue | Status |
 |---|---|---|
 | `server.probe` | WS `server.probe` (`src/ws.rs`) → `{serverTime}`; also `GET /healthz` | Partial | Exercised 2026-12-09 over a real websocket (`websocket_rpc_probe_projection_subscribe_and_launch`). Gap: typed `EnvironmentAuthorizationError` not reproduced (Die defect instead) |
-| `server.getConfig` | — | Pending |
+| `server.getConfig` | WS `server.getConfig` (`src/ws.rs` `server_config_value`: descriptor + auth descriptor + providers + merged settings + observability stub) | Partial | Exercised 2026-12-09 over a real websocket. Gaps: keybindings always [] (no keybinding store), availableEditors [], cwd/keybindingsConfigPath/logs paths approximated from process cwd, no managed policy/feature flags, compact/digest variants ignored |
 | `server.refreshProviders` | WS `server.refreshProviders` (`src/ws.rs` → `provider::providers()` mapped to `ServerProvider`); also `GET /api/v1/providers` | Partial | Exercised 2026-12-09 over a real websocket. Gaps: `models: []` (no catalog probing), auth always `unknown`, no per-instance/cwd snapshots (payload options ignored), no config-stream push |
 | `server.getProviderRuntimeModeLimits` | WS `server.getProviderRuntimeModeLimits` (`src/ws.rs` → empty limits) | Partial | Exercised 2026-12-09. Gap: no provider declares runtime-mode limits in our drivers; empty means unlimited, which matches current behaviour |
 | `server.updateProvider` | — | Pending |
@@ -535,7 +535,7 @@ Rust analogues: forge panels + `/api/v1/threads/{id}/forge*`
 | `subscribeHtmlPreviewTheme` | — | Pending |
 | `subscribeDiscoveredLocalServers` | — | Pending |
 | `subscribeDeviceState` | — (device = paired client here) | Pending |
-| `subscribeServerConfig` | — | Pending |
+| `subscribeServerConfig` | WS `subscribeServerConfig` (`src/ws.rs`: snapshot chunk, then full snapshot resend per store update) | Partial | Exercised 2026-12-09 over a real websocket. Gaps: no settingsPatched/provider-delta events, subscribe options (digests/omit flags) ignored |
 | `subscribeServerLifecycle` | — | Pending |
 | `subscribeAuthAccess` | — | Pending |
 | `subscribeResourceTelemetry` | — | Pending |

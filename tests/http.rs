@@ -2527,6 +2527,40 @@ async fn websocket_rpc_probe_projection_subscribe_and_launch() -> Result<()> {
     let reply = recv_json(&mut socket).await?;
     assert_eq!(reply["exit"]["value"]["favorites"], json!([]), "{reply}");
 
+    // server.getConfig + subscribeServerConfig snapshot.
+    send_json(
+        &mut socket,
+        json!({"_tag": "Request", "id": 94, "tag": "server.getConfig", "payload": {}, "headers": []}),
+    )
+    .await?;
+    let reply = recv_json(&mut socket).await?;
+    assert_eq!(reply["exit"]["_tag"], "Success", "{reply}");
+    let config = &reply["exit"]["value"];
+    assert_eq!(config["environment"]["label"], "Workbench");
+    assert_eq!(config["auth"]["policy"], "unsafe-no-auth");
+    assert!(config["providers"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .any(|p| p["instanceId"] == "codex"));
+    assert_eq!(config["settings"]["environmentName"], "My Machine");
+    assert_eq!(config["keybindings"], json!([]));
+    assert_eq!(config["availableEditors"], json!([]));
+
+    send_json(
+        &mut socket,
+        json!({"_tag": "Request", "id": 95, "tag": "subscribeServerConfig", "payload": {}, "headers": []}),
+    )
+    .await?;
+    let frame = recv_json(&mut socket).await?;
+    assert_eq!(frame["_tag"], "Chunk");
+    assert_eq!(frame["values"][0]["type"], "snapshot", "{frame}");
+    assert_eq!(
+        frame["values"][0]["config"]["settings"]["environmentName"],
+        "My Machine"
+    );
+    send_json(&mut socket, json!({"_tag": "Interrupt", "requestId": 95})).await?;
+
     drop(socket);
     serve.abort();
     Ok(())

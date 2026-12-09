@@ -523,7 +523,7 @@ Rust analogues: forge panels + `/api/v1/threads/{id}/forge*`
 
 | WS method | Rust analogue | Status |
 |---|---|---|
-| `subscribeVcsStatus` | git panel refresh | Partial |
+| `subscribeVcsStatus` | WS `subscribeVcsStatus` (`src/ws.rs`: snapshot chunk, then 2s-polled localUpdated/remoteUpdated) | Partial | Exercised 2026-12-09 over a real websocket against a local git repo (file write produced localUpdated). Gaps: polling instead of fs-watch, `pr` always null, no refsRevision |
 | `subscribeVcsBranch` | — | Pending |
 | `vcs.refreshBranch` | git panel | Partial |
 | `subscribeWorktreeSetup` | — | Pending |
@@ -547,10 +547,10 @@ protocol, projections, and subscriptions are Pending.
 | WS method | Rust analogue | Status |
 |---|---|---|
 | `orchestration.dispatchCommand` | WS `orchestration.dispatchCommand` (`src/ws.rs` subset: thread.create/archive/unarchive/pin/unpin/stop, thread.metadata.update (title only), thread.runtime-mode.set, thread.model-selection.set/provider.switch, message.dispatch (start_immediately/queue_after_active, text-only), runtime-request.respond (decision only)); REST thread actions remain the form analogue | Partial | Exercised 2026-12-09 over a real websocket (pin/metadata/runtime-mode/create apply to store; snooze + defer_start are honest defects). Gaps: remaining ~35 command types are `unsupported command` defects; client-minted ids ignored (store-assigned numeric); `sequence` is max message id, not a global event sequence; no command-id dedupe/log |
-| `orchestration.getTurnDiff` | run-diff panel | Partial |
-| `orchestration.getFullThreadDiff` | — | Pending |
+| `orchestration.getTurnDiff` | WS `orchestration.getTurnDiff` (`src/ws.rs` → per-run stored diffs, turn counts index runs); run-diff panel | Partial | Exercised 2026-12-09 over a real websocket. Gaps: range patch approximated by the last run's `after` diff (no true checkpoint-to-checkpoint diff), `ignoreWhitespace` ignored, multi-repo `repositories` omitted |
+| `orchestration.getFullThreadDiff` | WS `orchestration.getFullThreadDiff` (`src/ws.rs`, same builder with from=0) | Partial | Exercised 2026-12-09. Gaps as getTurnDiff |
 | `orchestration.searchThreads` | WS `orchestration.searchThreads` (`src/ws.rs` → `store::search`, hits mapped to `OrchestrationThreadSearchMatch`); `GET /api/v1/search` | Partial | Exercised 2026-12-09 over a real websocket. Gaps: quality scores omitted, `olderSettledBefore` extra rows not implemented, title-only hits use `source:user` with null timestamp |
-| `orchestration.searchThread` | `GET /api/v1/search` | Partial |
+| `orchestration.searchThread` | WS `orchestration.searchThread` (`src/ws.rs`: case-sensitive occurrence find over user/assistant messages); `GET /api/v1/search` | Partial | Exercised 2026-12-09 over a real websocket. Gaps: no streaming variant results, navigation summary omitted, theme/skills payload ignored |
 | `orchestration.searchThreadStream` | — | Pending |
 | `orchestration.getArchivedShellSnapshot` | WS `orchestration.getArchivedShellSnapshot` (`src/ws.rs` → shell value, archived threads) | Partial | Exercised 2026-12-09 over a real websocket. Gaps: compact-wire options ignored |
 | `orchestration.getThreadFamily` | WS `orchestration.getThreadFamily` (`src/ws.rs`: root-subtree filter over shell rows via parent-chain walk) | Partial | Exercised 2026-12-09. Gaps: forks have no distinct lineage kind (delegates only), compact options ignored |

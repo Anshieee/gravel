@@ -1886,6 +1886,58 @@ async fn websocket_rpc_probe_projection_subscribe_and_launch() -> Result<()> {
         .unwrap()
         .contains("No run is active"));
 
+    // subscribeVcsStatus: snapshot chunk, then localUpdated after a write.
+    send_json(
+        &mut socket,
+        json!({"_tag": "Request", "id": 40, "tag": "subscribeVcsStatus", "payload": {"cwd": repo_cwd, "includeRemote": true}, "headers": []}),
+    )
+    .await?;
+    let frame = recv_json(&mut socket).await?;
+    assert_eq!(frame["_tag"], "Chunk");
+    assert_eq!(frame["values"][0]["_tag"], "snapshot", "{frame}");
+    assert_eq!(frame["values"][0]["local"]["refName"], "main");
+    assert_eq!(frame["values"][0]["remote"]["aheadCount"], 0);
+
+    std::fs::write(repo.join("a.txt"), "one\ntwo\nthree\n")?;
+    let mut saw_update = false;
+    for _ in 0..8 {
+        let frame = recv_json(&mut socket).await?;
+        if frame["values"][0]["_tag"] == "localUpdated" {
+            assert_eq!(
+                frame["values"][0]["local"]["workingTree"]["insertions"],
+                2
+            );
+            saw_update = true;
+            break;
+        }
+    }
+    assert!(saw_update, "vcs stream must emit localUpdated after a write");
+    send_json(&mut socket, json!({"_tag": "Interrupt", "requestId": 40})).await?;
+
+    // Turn diffs from stored per-run diffs.
+    let (_t, run_id) = store.start_run(thread.id, "diff prompt")?.expect("run starts");
+    store.finish_run(thread.id, run_id, "completed", None)?;
+    store.store_run_diff(run_id, Some("before"), Some("+added line"))?;
+    send_json(
+        &mut socket,
+        json!({"_tag": "Request", "id": 41, "tag": "orchestration.getTurnDiff", "payload": {"threadId": thread.id.to_string(), "fromTurnCount": 0, "toTurnCount": 1}, "headers": []}),
+    )
+    .await?;
+    let reply = recv_json(&mut socket).await?;
+    assert_eq!(reply["exit"]["_tag"], "Success", "{reply}");
+    assert_eq!(reply["exit"]["value"]["diff"], "+added line");
+    assert_eq!(reply["exit"]["value"]["fromTurnCount"], 0);
+    assert_eq!(reply["exit"]["value"]["toTurnCount"], 1);
+
+    send_json(
+        &mut socket,
+        json!({"_tag": "Request", "id": 42, "tag": "orchestration.getFullThreadDiff", "payload": {"threadId": thread.id.to_string(), "toTurnCount": 1}, "headers": []}),
+    )
+    .await?;
+    let reply = recv_json(&mut socket).await?;
+    assert_eq!(reply["exit"]["value"]["diff"], "+added line");
+    assert_eq!(reply["exit"]["value"]["fromTurnCount"], 0);
+
     drop(socket);
     serve.abort();
     Ok(())

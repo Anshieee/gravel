@@ -44,7 +44,7 @@ use crate::{
     },
 };
 
-const READ_METHODS: [&str; 21] = [
+const READ_METHODS: [&str; 24] = [
     "server.probe",
     "server.refreshProviders",
     "tools.list",
@@ -54,6 +54,9 @@ const READ_METHODS: [&str; 21] = [
     "vcs.refreshStatus",
     "vcs.listRefs",
     "terminal.observe",
+    "subscribeVcsStatus",
+    "orchestration.getTurnDiff",
+    "orchestration.getFullThreadDiff",
     "orchestration.getThreadProjection",
     "orchestration.getThreadTitles",
     "orchestration.getThreadLinkMetadata",
@@ -68,11 +71,12 @@ const READ_METHODS: [&str; 21] = [
     "orchestration.subscribeShell",
 ];
 
-const STREAM_METHODS: [&str; 4] = [
+const STREAM_METHODS: [&str; 5] = [
     "orchestration.subscribeThread",
     "orchestration.subscribeShell",
     "terminal.attach",
     "terminal.observe",
+    "subscribeVcsStatus",
 ];
 
 pub(crate) async fn upgrade(
@@ -259,6 +263,9 @@ async fn dispatch(
         | "terminal.resize"
         | "terminal.clear"
         | "terminal.close"
+        | "subscribeVcsStatus"
+        | "orchestration.getTurnDiff"
+        | "orchestration.getFullThreadDiff"
         | "orchestration.getThreadTitles"
         | "orchestration.getThreadLinkMetadata"
         | "orchestration.getThreadFamily"
@@ -355,6 +362,8 @@ async fn handle_unary(
         "orchestration.searchThread" => search_thread(app, principal, payload).await,
         "orchestration.getTurnItem" => get_turn_item(app, principal, payload).await,
         "orchestration.forceStopThread" => force_stop_thread(app, payload).await,
+        "orchestration.getTurnDiff" => turn_diff(app, principal, payload, false).await,
+        "orchestration.getFullThreadDiff" => turn_diff(app, principal, payload, true).await,
         _ => Err(format!("Unknown request tag: {tag}")),
     }
 }
@@ -374,6 +383,9 @@ async fn stream_loop(
 ) -> Result<(), String> {
     if tag.starts_with("terminal.") {
         return terminal_stream(app, tag, payload, id, tx).await;
+    }
+    if tag == "subscribeVcsStatus" {
+        return vcs_status_stream(app, payload, id, tx).await;
     }
     let thread_id = if tag == "orchestration.subscribeThread" {
         Some(
@@ -1287,6 +1299,188 @@ async fn force_stop_thread(app: &App, payload: &Value) -> Result<Value, String> 
         .await
         .map_err(|error| error.message().to_string())?;
     Ok(json!({ "outcome": "killed", "sharedWithThreadIds": [] }))
+}
+
+fn vcs_local_value(detail: &crate::workspace::StatusDetail, omit_files: bool) -> Value {
+    let files: Vec<Value> = if omit_files {
+        Vec::new()
+    } else {
+        detail
+            .files
+            .iter()
+            .map(|(path, insertions, deletions)| {
+                json!({ "path": path, "insertions": insertions, "deletions": deletions })
+            })
+            .collect()
+    };
+    let mut working_tree = json!({
+        "files": files,
+        "insertions": detail.insertions,
+        "deletions": detail.deletions,
+    });
+    if omit_files {
+        working_tree["filesOmitted"] = json!(true);
+        working_tree["fileCount"] = json!(detail.files.len());
+    }
+    json!({
+        "isRepo": detail.is_repo,
+        "hasPrimaryRemote": detail.has_primary_remote,
+        "isDefaultRef": detail.is_default_ref,
+        "refName": detail.ref_name,
+        "hasWorkingTreeChanges": !detail.files.is_empty(),
+        "workingTree": working_tree,
+    })
+}
+
+fn vcs_remote_value(detail: &crate::workspace::StatusDetail) -> Value {
+    json!({
+        "hasUpstream": detail.has_upstream,
+        "aheadCount": detail.ahead,
+        "behindCount": detail.behind,
+        "pr": null,
+    })
+}
+
+fn vcs_digest(detail: &crate::workspace::StatusDetail) -> String {
+    // Cheap change detector over the fields the stream events carry.
+    let mut digest = format!(
+        "{}|{:?}|{}|{}|{}|{}|{}",
+        detail.ref_name.clone().unwrap_or_default(),
+        detail.is_default_ref,
+        detail.has_upstream,
+        detail.ahead,
+        detail.behind,
+        detail.insertions,
+        detail.deletions
+    );
+    for (path, ins, del) in &detail.files {
+        digest.push_str(&format!("|{path}:{ins}:{del}"));
+    }
+    digest
+}
+
+async fn vcs_status_stream(
+    app: &App,
+    payload: &Value,
+    id: &Value,
+    tx: &mpsc::Sender<String>,
+) -> Result<(), String> {
+    let cwd = payload_str(payload, "cwd")?.to_string();
+    let include_remote = payload.get("includeRemote") == Some(&Value::Bool(true));
+    let omit_files = payload.get("omitWorkingTreeFiles") == Some(&Value::Bool(true));
+    let root = std::path::Path::new(&cwd);
+    let mut last = crate::workspace::status_detail(root)
+        .await
+        .map_err(|error| format!("{error:#}"))?;
+    let mut last_digest = vcs_digest(&last);
+    let snapshot_event = json!({
+        "_tag": "snapshot",
+        "local": vcs_local_value(&last, omit_files),
+        "remote": if include_remote { vcs_remote_value(&last) } else { Value::Null },
+    });
+    tx.send(chunk_frame(id, vec![snapshot_event]))
+        .await
+        .map_err(|_| "connection closed".to_string())?;
+    let mut tick = tokio::time::interval(std::time::Duration::from_secs(2));
+    tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+    loop {
+        tokio::select! {
+            _ = app.shutdown.cancelled() => return Ok(()),
+            _ = tick.tick() => {}
+        }
+        let Ok(detail) = crate::workspace::status_detail(root).await else {
+            continue;
+        };
+        let digest = vcs_digest(&detail);
+        if digest == last_digest {
+            continue;
+        }
+        let local_changed = detail.ref_name != last.ref_name
+            || detail.files != last.files
+            || detail.insertions != last.insertions
+            || detail.deletions != last.deletions;
+        let remote_changed = detail.ahead != last.ahead || detail.behind != last.behind;
+        last_digest = digest;
+        last = detail;
+        if local_changed {
+            let event = json!({
+                "_tag": "localUpdated",
+                "local": vcs_local_value(&last, omit_files),
+            });
+            tx.send(chunk_frame(id, vec![event]))
+                .await
+                .map_err(|_| "connection closed".to_string())?;
+        }
+        if include_remote && remote_changed {
+            let event = json!({
+                "_tag": "remoteUpdated",
+                "remote": vcs_remote_value(&last),
+            });
+            tx.send(chunk_frame(id, vec![event]))
+                .await
+                .map_err(|_| "connection closed".to_string())?;
+        }
+    }
+}
+
+/// Turn/full-thread diffs approximated from per-run working-tree diffs:
+/// the patch text is the `after` diff of the last run in range (or the
+/// `before` diff of the next run for an empty range), capped like
+/// upstream checkpoint diffs. Turn counts index runs (one run per user
+/// prompt in our store, queued prompts included).
+async fn turn_diff(
+    app: &App,
+    principal: Principal,
+    payload: &Value,
+    full: bool,
+) -> Result<Value, String> {
+    let thread_id = parse_id(payload.get("threadId"))
+        .ok_or_else(|| "threadId required".to_string())?;
+    let snapshot = view_snapshot(app, thread_id, principal)
+        .map_err(|error| error.message().to_string())?;
+    let to_raw = payload
+        .get("toTurnCount")
+        .and_then(Value::as_i64)
+        .ok_or_else(|| "toTurnCount required".to_string())?;
+    let from_raw = if full {
+        0
+    } else {
+        payload
+            .get("fromTurnCount")
+            .and_then(Value::as_i64)
+            .ok_or_else(|| "fromTurnCount required".to_string())?
+    };
+    if from_raw < 0 || to_raw < from_raw {
+        return Err("invalid turn count range".to_string());
+    }
+    let runs = &snapshot.runs;
+    let from = (from_raw as usize).min(runs.len());
+    let to = (to_raw as usize).min(runs.len());
+    let mut diff = String::new();
+    if to > from {
+        if let Ok(Some(run_diff)) = app.store.run_diff(thread_id, runs[to - 1].id) {
+            diff = run_diff.after.or(run_diff.before).unwrap_or_default();
+        }
+    } else if let Some(run) = runs.get(from)
+        && let Ok(Some(run_diff)) = app.store.run_diff(thread_id, run.id)
+    {
+        diff = run_diff.before.unwrap_or_default();
+    }
+    const MAX_DIFF_BYTES: usize = 256 * 1024;
+    if diff.len() > MAX_DIFF_BYTES {
+        let mut cut = MAX_DIFF_BYTES;
+        while !diff.is_char_boundary(cut) {
+            cut -= 1;
+        }
+        diff.truncate(cut);
+        diff.push_str("\n\n[truncated]");
+    }
+    Ok(json!({
+        "threadId": thread_id.to_string(),
+        "fromTurnCount": from_raw,
+        "toTurnCount": to_raw,
+        "diff": diff,
+    }))
 }
 
 fn selection_parts(selection: &Value) -> (String, Option<String>) {

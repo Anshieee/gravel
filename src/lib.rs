@@ -7,6 +7,7 @@ mod browser;
 mod codex_app;
 mod cursor;
 pub(crate) mod cursor_origin;
+pub(crate) mod tanstack_source;
 #[cfg(feature = "desktop")]
 pub mod desktop_local;
 mod diagnostics;

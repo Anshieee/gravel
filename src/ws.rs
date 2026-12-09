@@ -2571,7 +2571,7 @@ pub(crate) fn discover_source_control() -> Value {
         }
         item
     };
-    json!({
+    let mut discovery = json!({
         "versionControlSystems": [{
             "kind": "git",
             "implemented": true,
@@ -2598,7 +2598,19 @@ pub(crate) fn discover_source_control() -> Value {
             provider_item("azure-devops", "Azure DevOps", None, true,
                 "Set AZURE_DEVOPS_PAT (or a host-scoped variant) on the host."),
         ],
-    })
+    });
+    if crate::tanstack_source::enabled()
+        && let Some(providers) = discovery["sourceControlProviders"].as_array_mut()
+    {
+        providers.push(provider_item(
+            crate::tanstack_source::KIND,
+            "TanStack Source",
+            Some("src"),
+            path_executable("src") || crate::tanstack_source::has_token(),
+            crate::tanstack_source::INSTALL_HINT,
+        ));
+    }
+    discovery
 }
 
 fn usage_pricing_value() -> Value {
@@ -2649,11 +2661,27 @@ fn usage_summary(payload: &Value) -> Result<Value, String> {
     }))
 }
 
+async fn lookup_tanstack_source(repository: &str) -> Result<Value, String> {
+    let repo = crate::tanstack_source::repository(repository)
+        .await
+        .map_err(|error| format!("{error:#}"))?;
+    let url = repo.clone_url().map_err(|error| format!("{error:#}"))?;
+    Ok(json!({
+        "provider": crate::tanstack_source::KIND,
+        "nameWithOwner": repo.name(),
+        "url": url,
+        "sshUrl": url,
+    }))
+}
+
 async fn lookup_repository(payload: &Value) -> Result<Value, String> {
     let provider = payload_str(payload, "provider")?.to_string();
     let repository = payload_str(payload, "repository")?.to_string();
     if !repository.contains('/') {
         return Err("repository must be owner/name".to_string());
+    }
+    if provider == crate::tanstack_source::KIND {
+        return lookup_tanstack_source(&repository).await;
     }
     if let Some(cwd) = payload
         .get("cwd")
@@ -2707,6 +2735,9 @@ async fn lookup_repository(payload: &Value) -> Result<Value, String> {
                 "url": urls.url,
                 "sshUrl": urls.ssh_url,
             }));
+        }
+        if let Some(repository) = crate::tanstack_source::detect(root).await {
+            return lookup_tanstack_source(&repository).await;
         }
         if let Ok(origin) = crate::workspace::remote_origin(root).await
             && !origin.is_empty()
@@ -3879,7 +3910,12 @@ async fn clone_repository(payload: &Value) -> Result<Value, String> {
                 "cursor-origin" => "origin.cursor.com",
                 _ => "github.com",
             };
-            if provider.trim().eq_ignore_ascii_case("cursor-origin") {
+            if provider.trim().eq_ignore_ascii_case(crate::tanstack_source::KIND) {
+                crate::tanstack_source::repository(repository)
+                    .await
+                    .and_then(|repo| repo.clone_url().map(ToOwned::to_owned))
+                    .map_err(|error| format!("{error:#}"))?
+            } else if provider.trim().eq_ignore_ascii_case("cursor-origin") {
                 let normalized = crate::cursor_origin::parse_origin_repository(repository)
                     .unwrap_or_else(|| repository.trim_end_matches(".git").to_string());
                 format!("https://{host}/{normalized}.git")
@@ -4560,6 +4596,7 @@ fn server_config_value(app: &App) -> Result<Value, String> {
             "otlpTracesEnabled": false,
             "otlpMetricsEnabled": false,
         },
+        "featureFlags": { "tanstackSource": crate::tanstack_source::enabled() },
         "settings": merged_server_settings(app)?,
         "serverTime": now_iso(),
         "scratchWorkspaceRoot": base.join("scratch").to_string_lossy(),
@@ -4702,6 +4739,17 @@ async fn list_forge_prs(cwd: &std::path::Path) -> Result<ForgeList, String> {
             prs,
         });
     }
+    if let Some(repository) = crate::tanstack_source::detect(cwd).await {
+        let prs = Box::pin(crate::tanstack_source::reviews(&repository))
+            .await
+            .map_err(|error| format!("{error:#}"))?;
+        return Ok(ForgeList {
+            kind: crate::tanstack_source::KIND.to_string(),
+            host: crate::tanstack_source::HOST.to_string(),
+            repository,
+            prs,
+        });
+    }
     let prs = crate::forge::pull_requests(cwd)
         .await
         .map_err(|error| format!("{error:#}"))?;
@@ -4773,6 +4821,13 @@ pub(crate) async fn forge_identity(
             kind: "cursor-origin".to_string(),
             host: repo.host,
             repository: repo.repository,
+        });
+    }
+    if let Some(repository) = crate::tanstack_source::detect(cwd).await {
+        return Ok(ForgeIdentity {
+            kind: crate::tanstack_source::KIND.to_string(),
+            host: crate::tanstack_source::HOST.to_string(),
+            repository,
         });
     }
     let (host, repository) = match crate::workspace::remote_origin(cwd).await {
@@ -5036,6 +5091,20 @@ async fn find_pr(
         .project(project_id)
         .map_err(|error| error.to_string())?
         .ok_or_else(|| "Project not found".to_string())?;
+    if let Some(repository) =
+        crate::tanstack_source::detect(std::path::Path::new(&project.path)).await
+    {
+        let pr = Box::pin(crate::tanstack_source::summary(&repository, number))
+            .await
+            .map_err(|error| format!("{error:#}"))?;
+        let list = ForgeList {
+            kind: crate::tanstack_source::KIND.to_string(),
+            host: crate::tanstack_source::HOST.to_string(),
+            repository,
+            prs: Vec::new(),
+        };
+        return Ok((project, list, pr));
+    }
     let list = list_forge_prs(std::path::Path::new(&project.path)).await?;
     let ForgeList {
         kind,
@@ -6760,6 +6829,16 @@ async fn pull_requests_run_action(app: &App, payload: &Value) -> Result<Value, S
             crate::cursor_origin::run_action(cwd, &repo, resolved.number, action, merge_method)
                 .await
                 .map_err(|error| format!("{error:#}"))?;
+        }
+        crate::tanstack_source::KIND => {
+            Box::pin(crate::tanstack_source::run_action(
+                &resolved.repository,
+                resolved.number,
+                action,
+                payload,
+            ))
+            .await
+            .map_err(|error| format!("{error:#}"))?;
         }
         other => {
             return Err(format!("unsupported provider for this action: {other}"));

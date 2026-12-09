@@ -674,10 +674,14 @@ pub(crate) async fn remove_worktree(cwd: &Path, path: &str, force: bool) -> Resu
 }
 
 pub(crate) async fn remote_origin(cwd: &Path) -> Result<String> {
+    remote_url(cwd, "origin").await
+}
+
+pub(crate) async fn remote_url(cwd: &Path, remote: &str) -> Result<String> {
     let out = run_git_text(
         cwd,
         "git remote get-url",
-        &["remote".to_string(), "get-url".to_string(), "origin".to_string()],
+        &["remote".to_string(), "get-url".to_string(), "--".to_string(), remote.to_string()],
         GIT_TIMEOUT,
     )
     .await?;

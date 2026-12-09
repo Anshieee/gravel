@@ -1344,6 +1344,7 @@ enum RemoteForge {
     Cloud(more_forges::Repo),
     Gitcafe(crate::gitcafe::Repo),
     CursorOrigin(crate::cursor_origin::Repo),
+    TanStackSource(String),
 }
 
 impl RemoteForge {
@@ -1359,6 +1360,9 @@ impl RemoteForge {
             .map_err(ApiError::operation)?
         {
             return Ok(Self::CursorOrigin(repo));
+        }
+        if let Some(repository) = crate::tanstack_source::detect(cwd).await {
+            return Ok(Self::TanStackSource(repository));
         }
         Ok(more_forges::detect(cwd)
             .await.map_err(ApiError::operation)?
@@ -1382,6 +1386,7 @@ impl RemoteForge {
             },
             Self::Gitcafe(_) => "GitCafe",
             Self::CursorOrigin(_) => "Cursor Origin",
+            Self::TanStackSource(_) => "TanStack Source",
         }
     }
 
@@ -1409,6 +1414,7 @@ impl RemoteForge {
             Self::Cloud(repo) => more_forges::reviews(repo).await,
             Self::Gitcafe(repo) => crate::gitcafe::reviews(repo).await,
             Self::CursorOrigin(repo) => crate::cursor_origin::reviews(cwd, repo).await,
+            Self::TanStackSource(repository) => Box::pin(crate::tanstack_source::reviews(repository)).await,
         }
     }
 
@@ -1420,6 +1426,7 @@ impl RemoteForge {
             Self::Gitcafe(repo) => crate::gitcafe::issues(repo).await,
             // Upstream registers no issue tracker for Cursor Origin.
             Self::CursorOrigin(_) => crate::cursor_origin::issues().await,
+            Self::TanStackSource(repository) => crate::tanstack_source::issues(repository).await,
         }
     }
 
@@ -1449,6 +1456,17 @@ impl RemoteForge {
                 crate::gitcafe::create_review(cwd, repo, &form.title, &form.body, base, form.draft)
                     .await
             }
+            Self::TanStackSource(repository) => {
+                crate::tanstack_source::create_review(
+                    cwd,
+                    repository,
+                    &form.title,
+                    Some(&form.body),
+                    base,
+                    form.draft,
+                )
+                .await
+            }
             Self::CursorOrigin(repo) => {
                 crate::cursor_origin::create_review(
                     cwd,
@@ -1474,6 +1492,9 @@ impl RemoteForge {
             Self::Cloud(repo) => more_forges::create_issue(repo, &form.title, &form.body).await,
             Self::Gitcafe(repo) => crate::gitcafe::create_issue(repo, &form.title, &form.body).await,
             Self::CursorOrigin(_) => crate::cursor_origin::create_issue().await,
+            Self::TanStackSource(repository) => {
+                crate::tanstack_source::create_issue(repository, &form.title, Some(&form.body)).await
+            }
         }
         .map_err(ApiError::operation)?;
         Ok(CreatedPullRequest { url })
@@ -1506,6 +1527,10 @@ async fn forge_info_json(
             }),
             RemoteForge::Gitcafe(repo) => serde_json::json!({
                 "kind": "gitcafe", "host": repo.host, "repository": repo.repository
+            }),
+            RemoteForge::TanStackSource(repository) => serde_json::json!({
+                "kind": crate::tanstack_source::KIND, "host": crate::tanstack_source::HOST,
+                "repository": repository
             }),
             RemoteForge::CursorOrigin(repo) => serde_json::json!({
                 "kind": "cursor-origin", "host": repo.host, "repository": repo.repository,

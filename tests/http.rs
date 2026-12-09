@@ -8189,13 +8189,13 @@ fn fake_png_bytes() -> Vec<u8> {
 }
 
 #[cfg(unix)]
-struct FakeAdbGuard {
+struct FixtureEnvGuard {
     _lock: EnvLockGuard,
     previous: Vec<(&'static str, Option<std::ffi::OsString>)>,
 }
 
 #[cfg(unix)]
-impl FakeAdbGuard {
+impl FixtureEnvGuard {
     fn set(entries: &[(&'static str, std::ffi::OsString)]) -> Self {
         let lock = EnvLockGuard::acquire();
         let previous = entries
@@ -8215,7 +8215,7 @@ impl FakeAdbGuard {
 }
 
 #[cfg(unix)]
-impl Drop for FakeAdbGuard {
+impl Drop for FixtureEnvGuard {
     fn drop(&mut self) {
         for (key, previous) in &self.previous {
             // SAFETY: see set().
@@ -8317,7 +8317,7 @@ exit 0
         std::fs::write(&path, script)?;
         std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o755))?;
     }
-    let _guard = FakeAdbGuard::set(&[
+    let _guard = FixtureEnvGuard::set(&[
         ("FAKE_ADB_STATE", state.clone().into_os_string()),
         ("FAKE_ADB_LOG", adb_log.clone().into_os_string()),
         ("FAKE_EMULATOR_LOG", emulator_log.clone().into_os_string()),
@@ -8754,5 +8754,123 @@ exit 0
 
     drop(socket);
     serve.abort();
+    Ok(())
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn tanstack_source_discovery_lookup_reviews_and_merge_use_the_source_api() -> Result<()> {
+    use axum::{Json, extract::Request, response::IntoResponse};
+    use futures_util::{SinkExt, StreamExt};
+
+    async fn source(request: Request) -> axum::response::Response {
+        let method = request.method().clone();
+        let uri = request.uri().clone();
+        if request.headers().get("authorization").and_then(|value| value.to_str().ok())
+            != Some("Bearer fixture-source-token")
+        {
+            return StatusCode::UNAUTHORIZED.into_response();
+        }
+        let row = json!({
+            "number": 4, "title": "A Source change", "state": "open", "draft": true,
+            "author": "ada", "labels": ["fix"], "head": "feature", "createdAt": 1796814000000_i64
+        });
+        match (method.as_str(), uri.path(), uri.query()) {
+            ("GET", "/api/v1/repos/acme/demo", None) => Json(json!({
+                "owner": "acme", "name": "demo", "defaultBranch": "main",
+                "cloneUrl": "https://source.tanstack.com/@acme/demo.git"
+            })).into_response(),
+            ("GET", "/api/v1/repos/acme/demo/pulls", Some("state=open")) => {
+                Json(json!({"items": [row], "next": "more+rows&"})).into_response()
+            }
+            ("GET", "/api/v1/repos/acme/demo/pulls", Some("state=open&cursor=more%2Brows%26")) |
+            ("GET", "/api/v1/repos/acme/demo/pulls", Some("state=closed")) => {
+                Json(json!({"items": [], "next": null})).into_response()
+            }
+            ("GET", "/api/v1/repos/acme/demo/pulls/4", None) => {
+                let mut detail = row;
+                detail["body"] = json!("Review body");
+                detail["base"] = json!("main");
+                detail["headSha"] = json!("fixture-head");
+                detail["mergeable"] = json!(true);
+                Json(detail).into_response()
+            }
+            ("PUT", "/api/v1/repos/acme/demo/pulls/4/merge", None) => {
+                let body = axum::body::to_bytes(request.into_body(), 1024).await;
+                match body.ok().and_then(|bytes| serde_json::from_slice::<Value>(&bytes).ok()) {
+                    Some(value) if value == json!({"merge_method":"squash","sha":"fixture-head"}) =>
+                        StatusCode::NO_CONTENT.into_response(),
+                    _ => StatusCode::CONFLICT.into_response(),
+                }
+            }
+            _ => StatusCode::NOT_FOUND.into_response(),
+        }
+    }
+
+    let fixture = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
+    let fixture_url = format!("http://{}", fixture.local_addr()?);
+    let fixture_task = tokio::spawn(async move {
+        axum::serve(fixture, axum::Router::new().fallback(source)).await
+    });
+    let _guard = FixtureEnvGuard::set(&[
+        ("T3CODE_FEATURE_FLAGS", "tanstack_source=true".into()),
+        ("SRC_TOKEN", "fixture-source-token".into()),
+        ("SRC_HOST", "source.tanstack.com".into()),
+        ("WORKBENCH_TANSTACK_SOURCE_API_ORIGIN", fixture_url.into()),
+    ]);
+    let directory = tempfile::tempdir()?;
+    for args in [
+        &["init", "-q"][..],
+        &["remote", "add", "upstream", "https://source.tanstack.com/%40acme/demo.git"][..],
+    ] {
+        assert!(std::process::Command::new("git")
+            .args(args)
+            .current_dir(directory.path())
+            .status()?
+            .success());
+    }
+    let store = Store::open(Path::new(":memory:"))?;
+    let project = store.add_project(directory.path().to_str().unwrap(), "Source")?;
+    let server = Server::new(store, directory.path().join("worktrees"), None, None)?;
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
+    let address = listener.local_addr()?;
+    let server_task = tokio::spawn(async move { axum::serve(listener, server.router()).await });
+    let (mut socket, _) = tokio_tungstenite::connect_async(
+        format!("ws://{address}/ws?orchestrationProtocol=2")
+    ).await?;
+
+    let reference = json!({
+        "projectId":project.id.to_string(), "repository":"acme/demo",
+        "host":"source.tanstack.com", "number":4
+    });
+    let mut merge = reference.clone();
+    merge["action"] = json!("merge");
+    merge["mergeMethod"] = json!("squash");
+    let expected = [
+        ("server.getConfig", json!({}), "/featureFlags/tanstackSource", json!(true)),
+        ("server.discoverSourceControl", json!({}), "/sourceControlProviders/6/kind",
+            json!("tanstack-source")),
+        ("sourceControl.lookupRepository", json!({"provider":"tanstack-source","repository":"acme/demo"}),
+            "/sshUrl", json!("https://source.tanstack.com/@acme/demo.git")),
+        ("pullRequests.list", json!({"projectId":project.id.to_string(),"state":"open"}),
+            "/entries/0/provider", json!("tanstack-source")),
+        ("pullRequests.detail", reference.clone(), "/body", json!("Review body")),
+        ("pullRequests.summary", reference, "/headBranch", json!("feature")),
+        ("pullRequests.runAction", merge, "", Value::Null),
+    ];
+    for (id, (tag, payload, pointer, result)) in expected.into_iter().enumerate() {
+        socket.send(tokio_tungstenite::tungstenite::Message::Text(
+            json!({"_tag":"Request","id":id,"tag":tag,"payload":payload,"headers":[]})
+                .to_string().into()
+        )).await?;
+        let reply = tokio::time::timeout(Duration::from_secs(15), socket.next()).await?
+            .expect("RPC reply")?.into_text()?;
+        let reply: Value = serde_json::from_str(&reply)?;
+        assert_eq!(reply["requestId"], id, "{reply}");
+        assert_eq!(reply["exit"]["_tag"], "Success", "{tag}: {reply}");
+        assert_eq!(reply["exit"]["value"].pointer(pointer), Some(&result), "{tag}: {reply}");
+    }
+    server_task.abort();
+    fixture_task.abort();
     Ok(())
 }

@@ -2957,7 +2957,7 @@ fn git_command(cwd: &Path, program: &Path) -> Command {
 // Input validation
 // ---------------------------------------------------------------------------
 
-fn validate_create_inputs(
+pub(crate) fn validate_create_inputs(
     title: &str,
     body: &str,
     base: Option<&str>,

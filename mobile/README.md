@@ -16,6 +16,9 @@ Connection / profile ──► Projects ──► Threads (per project or all) �
   server URL, profile      tap a project     tap a thread              approvals, queued prompts,
   name, pairing code,                                      message composer, Send / Cancel run
   or existing token
+Projects also links to Issues, Archived threads, Usage, Workflows and
+Settings; a thread links to Diff, Files (read-only), Terminal (one-shot
+commands) and Pull requests (read-only).
 ```
 
 ## API surface used (only these)
@@ -30,6 +33,13 @@ Connection / profile ──► Projects ──► Threads (per project or all) �
 | `POST /api/v1/threads/{id}/cancel` | Cancel the running agent |
 | `POST /api/v1/threads/{id}/approval` | `{request_id, approved}` |
 | `POST /api/v1/auth/pair/redeem` | `{code, access?}` → `{token, id, access}` |
+| `GET /api/v1/threads?archived=true`, `POST /api/v1/threads/{id}/archive` | Archived threads list + restore |
+| `GET /api/v1/threads/{id}/git` | Diff screen (status/diff/log text) |
+| `GET /api/v1/threads/{id}/files?path=&file=` | File browser (directory listing or one text file, read-only) |
+| `POST /api/v1/threads/{id}/terminal` | One-shot terminal command |
+| `GET /api/v1/threads/{id}/forge`, `…/forge/pull-requests` | Pull requests screen (read-only) |
+| `GET /api/v1/workflows/definitions` | Workflow definitions + problems (read-only) |
+| WS `server.getConfig` | Settings summary (environment, workflows gate, keybinding count) |
 
 Project/thread **creation is intentionally out of scope** for this
 client (no such endpoints are called); create them on the host with the

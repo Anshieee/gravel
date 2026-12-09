@@ -991,6 +991,329 @@ pub async fn fetch_thread_git(
     .await
 }
 
+/// `GET /api/v1/threads?archived=true` — the archived-threads screen's
+/// listing (the server defaults to active threads only).
+pub async fn fetch_archived_threads(
+    client: &Client,
+    origin: &Url,
+    token: Option<&str>,
+) -> Result<Vec<Thread>, ApiError> {
+    request_json(
+        client,
+        Method::GET,
+        origin,
+        token,
+        "/threads?archived=true",
+        None,
+    )
+    .await
+}
+
+/// `POST /api/v1/threads/{id}/archive` with `{archived}` (restore when
+/// false), returning the updated thread.
+pub async fn set_thread_archived(
+    client: &Client,
+    origin: &Url,
+    token: Option<&str>,
+    thread_id: i64,
+    archived: bool,
+) -> Result<Thread, ApiError> {
+    request_json(
+        client,
+        Method::POST,
+        origin,
+        token,
+        &format!("/threads/{thread_id}/archive"),
+        Some(serde_json::json!({ "archived": archived })),
+    )
+    .await
+}
+
+/// Local usage counts derived from the lists the client already caches
+/// (providers/projects/threads), mirroring the web Usage panel's local
+/// counts. The server records no token usage, so this never estimates
+/// provider billing — it counts what the host actually stores.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct UsageCounts {
+    pub projects: usize,
+    pub threads: usize,
+    pub running: usize,
+    pub providers_total: usize,
+    pub providers_available: usize,
+    /// `(provider id, thread count)` sorted by provider id.
+    pub by_provider: Vec<(String, usize)>,
+}
+
+pub fn usage_counts(
+    providers: &[ProviderInfo],
+    projects: &[Project],
+    threads: &[Thread],
+) -> UsageCounts {
+    let mut by_provider: Vec<(String, usize)> = Vec::new();
+    let mut running = 0usize;
+    for thread in threads {
+        if thread.status == "running" {
+            running += 1;
+        }
+        match by_provider.iter_mut().find(|(id, _)| id == &thread.provider) {
+            Some((_, count)) => *count += 1,
+            None => by_provider.push((thread.provider.clone(), 1)),
+        }
+    }
+    by_provider.sort_by(|a, b| a.0.cmp(&b.0));
+    UsageCounts {
+        projects: projects.len(),
+        threads: threads.len(),
+        running,
+        providers_total: providers.len(),
+        providers_available: providers.iter().filter(|p| p.available).count(),
+        by_provider,
+    }
+}
+
+/// One entry of a thread directory listing (`GET …/files`).
+#[derive(Debug, Clone, Deserialize)]
+pub struct FileEntryView {
+    pub name: String,
+    pub path: String,
+    pub directory: bool,
+}
+
+/// `GET /api/v1/threads/{id}/files` payload: either a directory listing
+/// or one text file's contents (read-only on mobile for now).
+#[derive(Debug, Clone, Deserialize)]
+#[serde(untagged)]
+pub enum ThreadFilesView {
+    Directory { entries: Vec<FileEntryView> },
+    File { text: String, revision: String },
+}
+
+/// List `path` in a thread's checkout, or read `file` when `file` is set.
+pub async fn fetch_thread_files(
+    client: &Client,
+    origin: &Url,
+    token: Option<&str>,
+    thread_id: i64,
+    path: &str,
+    file: bool,
+) -> Result<ThreadFilesView, ApiError> {
+    let route = format!(
+        "/threads/{thread_id}/files?path={}&file={}",
+        encode_query_value(path),
+        file
+    );
+    request_json(client, Method::GET, origin, token, &route, None).await
+}
+
+/// One workflow definition problem (`{message, file?, line?}`).
+#[derive(Debug, Clone, Deserialize)]
+pub struct WorkflowProblemView {
+    pub message: String,
+    #[serde(default)]
+    pub file: Option<String>,
+    #[serde(default)]
+    pub line: Option<i64>,
+}
+
+/// One workflow definition file in the definitions listing.
+#[derive(Debug, Clone, Deserialize)]
+pub struct WorkflowFileView {
+    pub name: String,
+    #[serde(default)]
+    pub problems: Vec<WorkflowProblemView>,
+}
+
+/// `GET /api/v1/workflows/definitions` payload (read-only on mobile:
+/// definition files and their static-check problems; no runs exist on
+/// this server yet).
+#[derive(Debug, Clone, Deserialize)]
+pub struct WorkflowDefinitionsView {
+    #[serde(default)]
+    pub directory: String,
+    #[serde(default)]
+    pub single: bool,
+    #[serde(default)]
+    pub files: Vec<WorkflowFileView>,
+    #[serde(default)]
+    pub problems: Vec<WorkflowProblemView>,
+}
+
+pub async fn fetch_workflow_definitions(
+    client: &Client,
+    origin: &Url,
+    token: Option<&str>,
+) -> Result<WorkflowDefinitionsView, ApiError> {
+    request_json(
+        client,
+        Method::GET,
+        origin,
+        token,
+        "/workflows/definitions",
+        None,
+    )
+    .await
+}
+
+/// Client-side mirror of the server's one-shot terminal command rules
+/// (`POST /api/v1/threads/{id}/terminal`): 1–16,384 bytes, no NUL.
+pub fn validate_terminal_command(command: &str) -> Result<(), String> {
+    if command.is_empty() || command.len() > 16_384 || command.contains('\0') {
+        return Err("Command must contain 1 to 16,384 bytes of text".to_string());
+    }
+    Ok(())
+}
+
+/// Result of a one-shot terminal command (`{output}`).
+#[derive(Debug, Clone, Deserialize)]
+pub struct TerminalRunView {
+    #[serde(default)]
+    pub output: String,
+}
+
+/// Run one command in a thread's checkout (one-shot, not a TTY session).
+pub async fn run_terminal_command(
+    client: &Client,
+    origin: &Url,
+    token: Option<&str>,
+    thread_id: i64,
+    command: &str,
+) -> Result<TerminalRunView, ApiError> {
+    validate_terminal_command(command).map_err(api_err)?;
+    request_json(
+        client,
+        Method::POST,
+        origin,
+        token,
+        &format!("/threads/{thread_id}/terminal"),
+        Some(serde_json::json!({ "command": command })),
+    )
+    .await
+}
+
+/// Forge identity of a thread's checkout (`GET …/forge`).
+#[derive(Debug, Clone, Deserialize)]
+pub struct ForgeInfoView {
+    #[serde(default)]
+    pub kind: String,
+    #[serde(default)]
+    pub host: Option<String>,
+    #[serde(default)]
+    pub repository: Option<String>,
+}
+
+/// One pull/merge request row (`GET …/forge/pull-requests`). Fields
+/// mirror the server's forge `PullRequest` shape; absent ones stay
+/// empty/default rather than being guessed.
+#[derive(Debug, Clone, Deserialize)]
+pub struct PullRequestView {
+    pub number: i64,
+    #[serde(default)]
+    pub title: String,
+    #[serde(default)]
+    pub url: String,
+    #[serde(default)]
+    pub state: String,
+    #[serde(default, rename = "isDraft")]
+    pub is_draft: bool,
+    #[serde(default, rename = "headRefName")]
+    pub head_ref_name: Option<String>,
+    #[serde(default, rename = "baseRefName")]
+    pub base_ref_name: Option<String>,
+    #[serde(default)]
+    pub labels: Vec<String>,
+    #[serde(default, rename = "reviewDecision")]
+    pub review_decision: Option<String>,
+    #[serde(default)]
+    pub body: Option<String>,
+}
+
+pub async fn fetch_thread_forge(
+    client: &Client,
+    origin: &Url,
+    token: Option<&str>,
+    thread_id: i64,
+) -> Result<ForgeInfoView, ApiError> {
+    request_json(
+        client,
+        Method::GET,
+        origin,
+        token,
+        &format!("/threads/{thread_id}/forge"),
+        None,
+    )
+    .await
+}
+
+pub async fn fetch_thread_pull_requests(
+    client: &Client,
+    origin: &Url,
+    token: Option<&str>,
+    thread_id: i64,
+) -> Result<Vec<PullRequestView>, ApiError> {
+    request_json(
+        client,
+        Method::GET,
+        origin,
+        token,
+        &format!("/threads/{thread_id}/forge/pull-requests"),
+        None,
+    )
+    .await
+}
+
+/// Minimal server-config summary for the mobile Settings screen,
+/// parsed from the `server.getConfig` payload.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ServerConfigSummary {
+    pub environment_id: String,
+    pub label: String,
+    pub server_version: String,
+    pub workflows_enabled: bool,
+    pub keybindings_count: usize,
+}
+
+pub fn parse_server_config_summary(value: &Value) -> ServerConfigSummary {
+    let environment = value.get("environment").cloned().unwrap_or(Value::Null);
+    let text = |source: &Value, field: &str| {
+        source
+            .get(field)
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|text| !text.is_empty())
+            .map(str::to_owned)
+    };
+    ServerConfigSummary {
+        environment_id: text(&environment, "environmentId").unwrap_or_else(|| "local".into()),
+        label: text(&environment, "label").unwrap_or_else(|| "Local".into()),
+        server_version: text(&environment, "serverVersion").unwrap_or_default(),
+        workflows_enabled: value
+            .pointer("/settings/workflowsEnabled")
+            .and_then(Value::as_bool)
+            .unwrap_or(false),
+        keybindings_count: value
+            .get("keybindings")
+            .and_then(Value::as_array)
+            .map_or(0, Vec::len),
+    }
+}
+
+/// `server.getConfig` over the WS RPC transport, reduced to the
+/// summary the Settings screen shows.
+pub async fn fetch_server_config_summary(
+    origin: &Url,
+    token: Option<&str>,
+) -> Result<ServerConfigSummary, ApiError> {
+    let value = ws_rpc_call(
+        origin,
+        token,
+        "server.getConfig",
+        serde_json::json!({}),
+        WS_OVERALL_TIMEOUT,
+    )
+    .await?;
+    Ok(parse_server_config_summary(&value))
+}
+
 /// Current branch from `git status --porcelain=v1 --branch` text (the first
 /// `## …` header): `## main...origin/main [ahead 1]` → `main`;
 /// `## No commits yet on main` → `main`; detached HEAD → `None`.
@@ -3971,6 +4294,149 @@ mod tests {
         assert!(issue_list_route("github", "ENG", "open", None, None, None).is_err());
         assert!(issue_list_route("linear", " a/b ", "open", None, None, None).is_err());
         assert!(issue_list_route("linear", "ENG", "done", None, None, None).is_err());
+    }
+
+    #[test]
+    fn usage_counts_tally_threads_by_provider_and_running() {
+        let thread = |id: i64, provider: &str, status: &str| Thread {
+            id,
+            project_id: 1,
+            title: format!("t{id}"),
+            provider: provider.into(),
+            model: None,
+            status: status.into(),
+            writable: true,
+            cwd: "/repo".into(),
+            archived: false,
+            pinned: false,
+        };
+        let providers = vec![
+            ProviderInfo {
+                id: "codex".into(),
+                label: "Codex".into(),
+                command: "codex".into(),
+                available: true,
+            },
+            ProviderInfo {
+                id: "claude".into(),
+                label: "Claude".into(),
+                command: "claude".into(),
+                available: false,
+            },
+        ];
+        let projects = vec![Project {
+            id: 1,
+            name: "Repo".into(),
+            path: "/repo".into(),
+        }];
+        let threads = vec![
+            thread(1, "codex", "running"),
+            thread(2, "codex", "idle"),
+            thread(3, "claude", "idle"),
+        ];
+        let counts = usage_counts(&providers, &projects, &threads);
+        assert_eq!(counts.projects, 1);
+        assert_eq!(counts.threads, 3);
+        assert_eq!(counts.running, 1);
+        assert_eq!(counts.providers_total, 2);
+        assert_eq!(counts.providers_available, 1);
+        assert_eq!(
+            counts.by_provider,
+            vec![("claude".to_string(), 1), ("codex".to_string(), 2)]
+        );
+        assert_eq!(
+            usage_counts(&[], &[], &[]),
+            UsageCounts {
+                projects: 0,
+                threads: 0,
+                running: 0,
+                providers_total: 0,
+                providers_available: 0,
+                by_provider: Vec::new(),
+            }
+        );
+    }
+
+    #[test]
+    fn terminal_command_validation_mirrors_server_rules() {
+        assert!(validate_terminal_command("echo hi").is_ok());
+        assert!(validate_terminal_command("").is_err());
+        assert!(validate_terminal_command(&"x".repeat(16_384)).is_ok());
+        assert!(validate_terminal_command(&"x".repeat(16_385)).is_err());
+        assert!(validate_terminal_command("echo \0 hi").is_err());
+    }
+
+    #[test]
+    fn server_config_summary_parses_environment_and_settings() {
+        let value = serde_json::json!({
+            "environment": {
+                "environmentId": "local",
+                "label": "Bench",
+                "serverVersion": "0.1.15",
+                "capabilities": {},
+            },
+            "settings": { "workflowsEnabled": true },
+            "keybindings": [{ "command": "a", "shortcut": {} }, { "command": "b", "shortcut": {} }],
+        });
+        let summary = parse_server_config_summary(&value);
+        assert_eq!(summary.environment_id, "local");
+        assert_eq!(summary.label, "Bench");
+        assert_eq!(summary.server_version, "0.1.15");
+        assert!(summary.workflows_enabled);
+        assert_eq!(summary.keybindings_count, 2);
+        let empty = parse_server_config_summary(&serde_json::json!({}));
+        assert_eq!(empty.environment_id, "local");
+        assert!(!empty.workflows_enabled);
+        assert_eq!(empty.keybindings_count, 0);
+    }
+
+    #[test]
+    fn aux_payload_shapes_parse_host_responses() {
+        let dir: ThreadFilesView = serde_json::from_str(
+            r#"{"entries":[{"name":"src","path":"src","directory":true},{"name":"README.md","path":"README.md","directory":false}]}"#,
+        )
+        .unwrap();
+        match dir {
+            ThreadFilesView::Directory { entries } => {
+                assert_eq!(entries.len(), 2);
+                assert!(entries[0].directory);
+                assert_eq!(entries[1].path, "README.md");
+            }
+            ThreadFilesView::File { .. } => panic!("expected directory"),
+        }
+        let file: ThreadFilesView =
+            serde_json::from_str(r#"{"text":"hello\n","revision":"rev1"}"#).unwrap();
+        match file {
+            ThreadFilesView::File { text, revision } => {
+                assert_eq!(text, "hello\n");
+                assert_eq!(revision, "rev1");
+            }
+            ThreadFilesView::Directory { .. } => panic!("expected file"),
+        }
+
+        let definitions: WorkflowDefinitionsView = serde_json::from_str(
+            r#"{"directory":"/data/workflows","single":false,"files":[{"name":"nightly.ts","source":"x","workflows":[],"problems":[]}],"problems":[{"message":"bad thing","file":"nightly.ts","line":3}],"revision":2,"problem":null}"#,
+        )
+        .unwrap();
+        assert_eq!(definitions.directory, "/data/workflows");
+        assert_eq!(definitions.files.len(), 1);
+        assert_eq!(definitions.files[0].name, "nightly.ts");
+        assert_eq!(definitions.problems[0].line, Some(3));
+
+        let prs: Vec<PullRequestView> = serde_json::from_str(
+            r#"[{"number":42,"title":"Fix","url":"https://github.com/example/repo/pull/42","state":"OPEN","isDraft":true,"author":{"login":"octocat"},"headRefName":"fix","baseRefName":"main","labels":["bug"],"mergeable":"MERGEABLE","reviewDecision":"REVIEW_REQUIRED","checkSummary":null,"body":"Body"}]"#,
+        )
+        .unwrap();
+        assert_eq!(prs[0].number, 42);
+        assert!(prs[0].is_draft);
+        assert_eq!(prs[0].head_ref_name.as_deref(), Some("fix"));
+        assert_eq!(prs[0].labels, vec!["bug".to_string()]);
+
+        let forge: ForgeInfoView =
+            serde_json::from_str(r#"{"kind":"gitlab","host":"gitlab.com","repository":"example/repo"}"#)
+                .unwrap();
+        assert_eq!(forge.kind, "gitlab");
+        assert_eq!(forge.host.as_deref(), Some("gitlab.com"));
     }
 
     #[test]

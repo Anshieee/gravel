@@ -13,9 +13,11 @@ use std::{
 };
 
 use workbench_mobile::{
-    add_local_project, cancel_thread, decide_approval, fetch_issue_detail, fetch_issue_trackers,
-    fetch_lists, fetch_older_issue_comments, fetch_scope_issues, fetch_snapshot,
-    fetch_tracker_probe, http_client, redeem_pairing, register_project, send_prompt,
+    ThreadFilesView, add_local_project, cancel_thread, decide_approval, fetch_archived_threads,
+    fetch_issue_detail, fetch_issue_trackers, fetch_lists, fetch_older_issue_comments,
+    fetch_scope_issues, fetch_snapshot, fetch_thread_files, fetch_thread_forge,
+    fetch_thread_pull_requests, fetch_tracker_probe, fetch_workflow_definitions, http_client,
+    redeem_pairing, register_project, run_terminal_command, send_prompt, set_thread_archived,
 };
 
 const DEVICE_TOKEN: &str = "wbd_0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef";
@@ -220,6 +222,73 @@ fn handle(stream: &mut TcpStream, seen: &Arc<Mutex<Vec<Recorded>>>) {
             "200 OK",
             "application/json",
             r#"{"tracker":"linear","host":"linear.app","scope":"ENG","key":"ENG-1","displayKey":"ENG-1","title":"Fix parser","url":"https://linear.app/acme/issue/ENG-1","author":{"login":"ada"},"state":{"category":"open","name":"Todo"},"createdAt":"2026-01-01T00:00:00Z","updatedAt":"2026-01-02T00:00:00Z","closedAt":null,"assignees":[{"login":"grace"}],"labels":[{"name":"bug"}],"commentCount":2,"body":"Parser body","viewer":"ada","viewerPermissions":{"setState":true,"comment":true,"edit":true,"labels":true,"assignees":true},"capabilities":{"create":true,"edit":true,"comment":true,"labels":true,"assignees":true,"reactions":true,"templates":false,"linkedPullRequests":true,"events":true,"search":true,"internalComments":false},"states":[{"category":"open","name":"Todo"},{"category":"closed","name":"Done"}],"reactions":[],"comments":[{"id":"c1","author":{"login":"grace"},"body":"first page note","createdAt":"2026-01-03T00:00:00Z","reactions":[]}],"commentsCursor":"older-1","commentAudiences":false,"events":[],"linkedPullRequests":[]}"#,
+        );
+    } else if path == "/api/v1/threads?archived=true" {
+        respond(
+            stream,
+            "200 OK",
+            "application/json",
+            r#"[{"id":9,"project_id":1,"title":"Old thread","provider":"codex","model":null,"status":"idle","writable":true,"cwd":"/repo","archived":true,"pinned":false}]"#,
+        );
+    } else if path == "/api/v1/threads/9/archive" && method == "POST" {
+        respond(
+            stream,
+            "200 OK",
+            "application/json",
+            r#"{"id":9,"project_id":1,"title":"Old thread","provider":"codex","model":null,"status":"idle","writable":true,"cwd":"/repo","archived":false,"pinned":false}"#,
+        );
+    } else if path.starts_with("/api/v1/threads/7/files") {
+        if path.contains("file=true") {
+            respond(
+                stream,
+                "200 OK",
+                "application/json",
+                r##"{"text":"# Fixture\n","revision":"rev1"}"##,
+            );
+        } else {
+            respond(
+                stream,
+                "200 OK",
+                "application/json",
+                r#"{"entries":[{"name":"src","path":"src","directory":true},{"name":"README.md","path":"README.md","directory":false}]}"#,
+            );
+        }
+    } else if path == "/api/v1/threads/7/terminal" && method == "POST" {
+        if body.contains("echo hello") {
+            respond(
+                stream,
+                "200 OK",
+                "application/json",
+                r#"{"output":"hello\n"}"#,
+            );
+        } else {
+            respond(
+                stream,
+                "400 Bad Request",
+                "application/json",
+                r#"{"error":"Command must contain 1 to 16,384 bytes of text"}"#,
+            );
+        }
+    } else if path == "/api/v1/threads/7/forge" {
+        respond(
+            stream,
+            "200 OK",
+            "application/json",
+            r#"{"kind":"github"}"#,
+        );
+    } else if path == "/api/v1/threads/7/forge/pull-requests" {
+        respond(
+            stream,
+            "200 OK",
+            "application/json",
+            r#"[{"number":42,"title":"Fix the frobnicate","url":"https://github.com/example/repo/pull/42","state":"OPEN","isDraft":false,"author":{"login":"octocat"},"headRefName":"fix/frob","baseRefName":"main","labels":["bug"],"mergeable":"MERGEABLE","reviewDecision":null,"checkSummary":null,"body":"Details"}]"#,
+        );
+    } else if path == "/api/v1/workflows/definitions" {
+        respond(
+            stream,
+            "200 OK",
+            "application/json",
+            r#"{"directory":"/data/workflows","single":false,"files":[{"name":"nightly.ts","source":"T3.workflow({})","workflows":[{"name":"nightly"}],"problems":[]}],"problems":[],"revision":3,"problem":null}"#,
         );
     } else if path.starts_with("/redirect-me") {
         // A redirect must never be followed (no token leakage).
@@ -633,6 +702,118 @@ async fn issue_discovery_listing_detail_and_older_comments_hit_tracker_endpoints
             assert_eq!(request.method, "GET", "issue reads must be GETs");
         }
     }
+
+    stub.shutdown();
+}
+
+#[tokio::test]
+async fn archived_files_workflows_terminal_and_prs_hit_documented_endpoints() {
+    let stub = start_stub();
+    let client = http_client().unwrap();
+    let token = Some("tok_test123");
+
+    let archived = fetch_archived_threads(&client, &stub.base, token)
+        .await
+        .unwrap();
+    assert_eq!(archived.len(), 1);
+    assert_eq!(archived[0].id, 9);
+    assert!(archived[0].archived);
+
+    let restored = set_thread_archived(&client, &stub.base, token, 9, false)
+        .await
+        .unwrap();
+    assert!(!restored.archived);
+
+    let listing = fetch_thread_files(&client, &stub.base, token, 7, "", false)
+        .await
+        .unwrap();
+    match listing {
+        ThreadFilesView::Directory { entries } => {
+            assert_eq!(entries.len(), 2);
+            assert!(entries[0].directory);
+            assert_eq!(entries[1].name, "README.md");
+        }
+        ThreadFilesView::File { .. } => panic!("expected directory listing"),
+    }
+    let file = fetch_thread_files(&client, &stub.base, token, 7, "README.md", true)
+        .await
+        .unwrap();
+    match file {
+        ThreadFilesView::File { text, revision } => {
+            assert_eq!(text, "# Fixture\n");
+            assert_eq!(revision, "rev1");
+        }
+        ThreadFilesView::Directory { .. } => panic!("expected file contents"),
+    }
+
+    let definitions = fetch_workflow_definitions(&client, &stub.base, token)
+        .await
+        .unwrap();
+    assert_eq!(definitions.files.len(), 1);
+    assert_eq!(definitions.files[0].name, "nightly.ts");
+    assert!(definitions.problems.is_empty());
+
+    let run = run_terminal_command(&client, &stub.base, token, 7, "echo hello")
+        .await
+        .unwrap();
+    assert_eq!(run.output, "hello\n");
+    // Client-side validation refuses before any request is sent.
+    let before = stub.recorded().len();
+    assert!(
+        run_terminal_command(&client, &stub.base, token, 7, &"x".repeat(16_385))
+            .await
+            .is_err()
+    );
+    assert_eq!(stub.recorded().len(), before, "oversize must not be sent");
+
+    let forge = fetch_thread_forge(&client, &stub.base, token, 7)
+        .await
+        .unwrap();
+    assert_eq!(forge.kind, "github");
+    let prs = fetch_thread_pull_requests(&client, &stub.base, token, 7)
+        .await
+        .unwrap();
+    assert_eq!(prs.len(), 1);
+    assert_eq!(prs[0].number, 42);
+    assert_eq!(prs[0].labels, vec!["bug".to_string()]);
+
+    let seen = stub.recorded();
+    let paths: Vec<&str> = seen.iter().map(|r| r.path.as_str()).collect();
+    for expected in [
+        "/api/v1/threads?archived=true",
+        "/api/v1/threads/9/archive",
+        "/api/v1/threads/7/files?path=&file=false",
+        "/api/v1/threads/7/files?path=README.md&file=true",
+        "/api/v1/workflows/definitions",
+        "/api/v1/threads/7/terminal",
+        "/api/v1/threads/7/forge",
+        "/api/v1/threads/7/forge/pull-requests",
+    ] {
+        assert!(
+            paths.contains(&expected),
+            "missing {expected}; saw {paths:?}"
+        );
+    }
+    for request in &seen {
+        assert_eq!(
+            request.authorization.as_deref(),
+            Some("Bearer tok_test123"),
+            "{}",
+            request.path
+        );
+    }
+    let archive = seen
+        .iter()
+        .find(|r| r.path == "/api/v1/threads/9/archive")
+        .unwrap();
+    assert_eq!(archive.method, "POST");
+    assert!(archive.body.contains("\"archived\":false"), "{}", archive.body);
+    let terminal = seen
+        .iter()
+        .find(|r| r.path == "/api/v1/threads/7/terminal")
+        .unwrap();
+    assert_eq!(terminal.method, "POST");
+    assert!(terminal.body.contains("echo hello"), "{}", terminal.body);
 
     stub.shutdown();
 }

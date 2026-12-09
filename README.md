@@ -28,7 +28,7 @@ The native desktop client runs alongside the server.
 cargo run --locked --features desktop --bin workbench-desktop
 ```
 
-The touch-first native client uses the same server and can sign in with a pairing code. The [mobile build instructions](mobile/README.md) cover running the client on a development machine and packaging it for Android and iOS. The mobile client currently covers projects, threads, prompts, cancellation, and approval decisions.
+The touch-first native client uses the same server and can sign in with a pairing code. The [mobile build instructions](mobile/README.md) cover running the client on a development machine and packaging it for Android and iOS. The mobile client currently covers projects, threads, prompts, cancellation, approval decisions, archived threads, usage counts, workflow definitions, per-thread diffs/files/one-shot terminal/pull requests, and a settings summary.
 
 Set `WORKBENCH_URL` and `WORKBENCH_TOKEN_FILE` when connecting to a different authenticated server. The default data directory follows the operating system's application-data convention. Set `WORKBENCH_DATA_DIR` to choose a directory.
 

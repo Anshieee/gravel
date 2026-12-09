@@ -28,19 +28,25 @@ use reqwest::{Client, Url};
 
 use crate::{
     AddedProject, ApiError, BranchDestination, BrowseEntry, CommentsPageView, CreatedNewProject,
-    CreatedTask, IssueCommentView, IssueDetailView, IssuePageView, IssueSummaryView, ListsData,
-    MobileConfig, NewThreadRequest, PairResponse, Project, ProjectBranches, ProviderInfo,
-    RepositoryLookup, SessionStore, Snapshot, SourceProviderInfo, Thread, TrackerAvailability,
-    TrackerProbe, access_allows_mutation, add_local_project, browse_directory_path,
-    browse_filter_for_path, build_new_thread_request, cancel_thread, clean_issue_scope,
-    clean_new_project_name, clone_and_register_project, clone_destination_path, create_new_project,
-    create_task, decide_approval, discover_source_control, fetch_folder_browse, fetch_issue_detail,
-    fetch_issue_trackers, fetch_lists, fetch_new_projects_root, fetch_older_issue_comments,
-    fetch_project_branches, fetch_scope_issues, fetch_snapshot, fetch_threads, fetch_tracker_probe,
-    filter_branches, filter_projects, get_clone_directory_name, issue_state_filter_label,
-    lookup_repository, models_for_provider, new_project_slug, normalize_clone_url, path_parent,
-    redeem_pairing, resolve_add_project_path, send_prompt, tracker_label, validate_branch_name,
-    validate_prompt, validate_repository_input, validate_server_url, visible_folder_entries,
+    CreatedTask, FileEntryView, ForgeInfoView, IssueCommentView, IssueDetailView, IssuePageView,
+    IssueSummaryView, ListsData, MobileConfig, NewThreadRequest, PairResponse, Project,
+    ProjectBranches, ProviderInfo, PullRequestView, RepositoryLookup, ServerConfigSummary,
+    SessionStore, Snapshot, SourceProviderInfo, TerminalRunView, Thread, ThreadFilesView,
+    ThreadGitView, TrackerAvailability, TrackerProbe, WorkflowDefinitionsView,
+    access_allows_mutation, add_local_project, browse_directory_path, browse_filter_for_path,
+    build_new_thread_request, cancel_thread, clean_issue_scope, clean_new_project_name,
+    clone_and_register_project, clone_destination_path, create_new_project, create_task,
+    decide_approval, discover_source_control, fetch_archived_threads, fetch_folder_browse,
+    fetch_issue_detail, fetch_issue_trackers, fetch_lists, fetch_new_projects_root,
+    fetch_older_issue_comments, fetch_project_branches, fetch_scope_issues,
+    fetch_server_config_summary, fetch_snapshot, fetch_thread_files, fetch_thread_forge,
+    fetch_thread_git, fetch_thread_pull_requests, fetch_threads, fetch_tracker_probe,
+    fetch_workflow_definitions, filter_branches, filter_projects, get_clone_directory_name,
+    issue_state_filter_label, lookup_repository, models_for_provider, new_project_slug,
+    normalize_clone_url, path_parent, redeem_pairing, resolve_add_project_path,
+    run_terminal_command, send_prompt, set_thread_archived, tracker_label, usage_counts,
+    validate_branch_name, validate_prompt, validate_repository_input, validate_server_url,
+    validate_terminal_command, visible_folder_entries,
 };
 
 const CHANNEL_CAPACITY: usize = 32;
@@ -75,6 +81,19 @@ enum Screen {
     Issues,
     IssueList,
     IssueDetail,
+    // Archived threads / usage / workflows / settings root (upstream
+    // archive, usage and workflow screens + the settings stack's
+    // reachable subset on this client).
+    ArchivedThreads,
+    Usage,
+    Workflows,
+    MobileSettings,
+    // Per-thread auxiliary screens reached from the thread header:
+    // diff review, file browser, one-shot terminal, pull requests.
+    ThreadDiff(i64),
+    ThreadFiles(i64),
+    ThreadTerminal(i64),
+    ThreadPullRequests(i64),
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -232,6 +251,54 @@ enum Command {
         cursor: String,
         generation: u64,
     },
+    ArchivedThreads {
+        origin: Url,
+        token: Option<String>,
+        generation: u64,
+    },
+    RestoreThread {
+        origin: Url,
+        token: Option<String>,
+        thread_id: i64,
+        generation: u64,
+    },
+    ThreadGit {
+        origin: Url,
+        token: Option<String>,
+        thread_id: i64,
+        generation: u64,
+    },
+    ThreadFiles {
+        origin: Url,
+        token: Option<String>,
+        thread_id: i64,
+        path: String,
+        file: bool,
+        generation: u64,
+    },
+    WorkflowDefinitions {
+        origin: Url,
+        token: Option<String>,
+        generation: u64,
+    },
+    TerminalRun {
+        origin: Url,
+        token: Option<String>,
+        thread_id: i64,
+        command: String,
+        generation: u64,
+    },
+    ThreadPullRequests {
+        origin: Url,
+        token: Option<String>,
+        thread_id: i64,
+        generation: u64,
+    },
+    ServerConfig {
+        origin: Url,
+        token: Option<String>,
+        generation: u64,
+    },
 }
 
 enum Msg {
@@ -344,6 +411,45 @@ enum Msg {
         key: String,
         generation: u64,
         result: Result<CommentsPageView, ApiError>,
+    },
+    ArchivedThreads {
+        generation: u64,
+        result: Result<Vec<Thread>, ApiError>,
+    },
+    RestoreThread {
+        thread_id: i64,
+        generation: u64,
+        result: Result<Thread, ApiError>,
+    },
+    ThreadGit {
+        thread_id: i64,
+        generation: u64,
+        result: Result<ThreadGitView, ApiError>,
+    },
+    ThreadFiles {
+        thread_id: i64,
+        path: String,
+        file: bool,
+        generation: u64,
+        result: Result<ThreadFilesView, ApiError>,
+    },
+    WorkflowDefinitions {
+        generation: u64,
+        result: Result<WorkflowDefinitionsView, ApiError>,
+    },
+    TerminalRun {
+        generation: u64,
+        result: Result<TerminalRunView, ApiError>,
+    },
+    ThreadPullRequests {
+        thread_id: i64,
+        generation: u64,
+        forge: Option<ForgeInfoView>,
+        result: Result<Vec<PullRequestView>, ApiError>,
+    },
+    ServerConfig {
+        generation: u64,
+        result: Result<ServerConfigSummary, ApiError>,
     },
 }
 
@@ -689,6 +795,114 @@ fn spawn_command(
                     result,
                 }
             }
+            Command::ArchivedThreads {
+                origin,
+                token,
+                generation,
+            } => {
+                let result = fetch_archived_threads(&client, &origin, token.as_deref()).await;
+                Msg::ArchivedThreads { generation, result }
+            }
+            Command::RestoreThread {
+                origin,
+                token,
+                thread_id,
+                generation,
+            } => {
+                let result =
+                    set_thread_archived(&client, &origin, token.as_deref(), thread_id, false)
+                        .await;
+                Msg::RestoreThread {
+                    thread_id,
+                    generation,
+                    result,
+                }
+            }
+            Command::ThreadGit {
+                origin,
+                token,
+                thread_id,
+                generation,
+            } => {
+                let result = fetch_thread_git(&client, &origin, token.as_deref(), thread_id).await;
+                Msg::ThreadGit {
+                    thread_id,
+                    generation,
+                    result,
+                }
+            }
+            Command::ThreadFiles {
+                origin,
+                token,
+                thread_id,
+                path,
+                file,
+                generation,
+            } => {
+                let result = fetch_thread_files(
+                    &client,
+                    &origin,
+                    token.as_deref(),
+                    thread_id,
+                    &path,
+                    file,
+                )
+                .await;
+                Msg::ThreadFiles {
+                    thread_id,
+                    path,
+                    file,
+                    generation,
+                    result,
+                }
+            }
+            Command::WorkflowDefinitions {
+                origin,
+                token,
+                generation,
+            } => {
+                let result = fetch_workflow_definitions(&client, &origin, token.as_deref()).await;
+                Msg::WorkflowDefinitions { generation, result }
+            }
+            Command::TerminalRun {
+                origin,
+                token,
+                thread_id,
+                command,
+                generation,
+            } => {
+                let result =
+                    run_terminal_command(&client, &origin, token.as_deref(), thread_id, &command)
+                        .await;
+                Msg::TerminalRun { generation, result }
+            }
+            Command::ThreadPullRequests {
+                origin,
+                token,
+                thread_id,
+                generation,
+            } => {
+                let forge = fetch_thread_forge(&client, &origin, token.as_deref(), thread_id)
+                    .await
+                    .ok();
+                let result =
+                    fetch_thread_pull_requests(&client, &origin, token.as_deref(), thread_id)
+                        .await;
+                Msg::ThreadPullRequests {
+                    thread_id,
+                    generation,
+                    forge,
+                    result,
+                }
+            }
+            Command::ServerConfig {
+                origin,
+                token,
+                generation,
+            } => {
+                let result = fetch_server_config_summary(&origin, token.as_deref()).await;
+                Msg::ServerConfig { generation, result }
+            }
         };
         let _ = tx.send(msg);
         ctx.request_repaint();
@@ -805,6 +1019,35 @@ pub struct MobileApp {
     issue_older_comments: Vec<IssueCommentView>,
     issue_older_cursor: Option<String>,
     issue_older_error: Option<String>,
+
+    // Archived threads / usage / workflows / settings + per-thread aux
+    // screens (diff, files, terminal, pull requests). Host-derived data
+    // is dropped on disconnect like the issues state above; typed draft
+    // text (terminal input, file path) is kept.
+    archived_threads: Vec<Thread>,
+    archived_loaded: bool,
+    archived_error: Option<String>,
+    thread_diff: Option<ThreadGitView>,
+    thread_diff_for: Option<i64>,
+    thread_diff_error: Option<String>,
+    files_path: String,
+    files_entries: Vec<FileEntryView>,
+    files_text: Option<String>,
+    files_error: Option<String>,
+    files_loaded_for: Option<i64>,
+    terminal_input: String,
+    terminal_output: Option<TerminalRunView>,
+    terminal_error: Option<String>,
+    pr_forge: Option<ForgeInfoView>,
+    pr_items: Vec<PullRequestView>,
+    pr_error: Option<String>,
+    pr_loaded_for: Option<i64>,
+    workflow_definitions: Option<WorkflowDefinitionsView>,
+    workflows_loaded: bool,
+    workflows_error: Option<String>,
+    server_config: Option<ServerConfigSummary>,
+    server_config_loaded: bool,
+    server_config_error: Option<String>,
 }
 
 impl MobileApp {
@@ -920,6 +1163,30 @@ impl MobileApp {
             issue_older_comments: Vec::new(),
             issue_older_cursor: None,
             issue_older_error: None,
+            archived_threads: Vec::new(),
+            archived_loaded: false,
+            archived_error: None,
+            thread_diff: None,
+            thread_diff_for: None,
+            thread_diff_error: None,
+            files_path: String::new(),
+            files_entries: Vec::new(),
+            files_text: None,
+            files_error: None,
+            files_loaded_for: None,
+            terminal_input: String::new(),
+            terminal_output: None,
+            terminal_error: None,
+            pr_forge: None,
+            pr_items: Vec::new(),
+            pr_error: None,
+            pr_loaded_for: None,
+            workflow_definitions: None,
+            workflows_loaded: false,
+            workflows_error: None,
+            server_config: None,
+            server_config_loaded: false,
+            server_config_error: None,
         };
 
         // Reconnect a previously paired/entry session when one is saved.
@@ -1110,6 +1377,7 @@ impl MobileApp {
         self.reset_new_task_destination();
         self.reset_add_project_state();
         self.reset_issues_state();
+        self.reset_aux_state();
         self.screen = Screen::Connection;
         self.notice = Some("Disconnected. Tap “Reconnect saved session” to reconnect.".into());
         self.error = None;
@@ -1133,6 +1401,7 @@ impl MobileApp {
         self.reset_new_task_destination();
         self.reset_add_project_state();
         self.reset_issues_state();
+        self.reset_aux_state();
         self.screen = Screen::Connection;
         self.notice = Some("Saved session forgotten on this device.".into());
         self.error = None;
@@ -1144,6 +1413,7 @@ impl MobileApp {
         self.reset_new_task_destination();
         self.reset_add_project_state();
         self.reset_issues_state();
+        self.reset_aux_state();
         self.screen = Screen::Connection;
         let mut message = error.message;
         if kind == Some(TokenOrigin::Saved) {
@@ -1298,6 +1568,158 @@ impl MobileApp {
         self.issue_older_comments.clear();
         self.issue_older_cursor = None;
         self.issue_older_error = None;
+    }
+
+    /// Host-derived aux-screen data (archived list, diff/files/terminal/
+    /// PR views, workflow definitions, server config summary) belongs to
+    /// the connected server, so disconnect/forget/unauthorized drops it;
+    /// typed draft text (terminal input, files path) is kept.
+    fn reset_aux_state(&mut self) {
+        self.archived_threads.clear();
+        self.archived_loaded = false;
+        self.archived_error = None;
+        self.thread_diff = None;
+        self.thread_diff_for = None;
+        self.thread_diff_error = None;
+        self.files_entries.clear();
+        self.files_text = None;
+        self.files_error = None;
+        self.files_loaded_for = None;
+        self.terminal_output = None;
+        self.terminal_error = None;
+        self.pr_forge = None;
+        self.pr_items.clear();
+        self.pr_error = None;
+        self.pr_loaded_for = None;
+        self.workflow_definitions = None;
+        self.workflows_loaded = false;
+        self.workflows_error = None;
+        self.server_config = None;
+        self.server_config_loaded = false;
+        self.server_config_error = None;
+    }
+
+    fn fetch_archived_threads(&mut self) {
+        if self.busy("archived") || !self.ready() {
+            return;
+        }
+        let generation = self.generation;
+        self.pending.insert("archived".into());
+        self.spawn(Command::ArchivedThreads {
+            origin: self.origin.clone().expect("ready implies origin"),
+            token: self.token.clone(),
+            generation,
+        });
+    }
+
+    fn restore_thread(&mut self, thread_id: i64) {
+        let key = format!("restore:{thread_id}");
+        if self.busy(&key) || self.read_only() || !self.ready() {
+            return;
+        }
+        let generation = self.generation;
+        self.pending.insert(key);
+        self.spawn(Command::RestoreThread {
+            origin: self.origin.clone().expect("ready implies origin"),
+            token: self.token.clone(),
+            thread_id,
+            generation,
+        });
+    }
+
+    fn fetch_thread_diff(&mut self, thread_id: i64) {
+        if self.busy("thread-git") || !self.ready() {
+            return;
+        }
+        let generation = self.generation;
+        self.pending.insert("thread-git".into());
+        self.spawn(Command::ThreadGit {
+            origin: self.origin.clone().expect("ready implies origin"),
+            token: self.token.clone(),
+            thread_id,
+            generation,
+        });
+    }
+
+    fn fetch_thread_files(&mut self, thread_id: i64, path: String, file: bool) {
+        if self.busy("thread-files") || !self.ready() {
+            return;
+        }
+        let generation = self.generation;
+        self.pending.insert("thread-files".into());
+        self.files_path = path.clone();
+        self.spawn(Command::ThreadFiles {
+            origin: self.origin.clone().expect("ready implies origin"),
+            token: self.token.clone(),
+            thread_id,
+            path,
+            file,
+            generation,
+        });
+    }
+
+    fn fetch_workflows(&mut self) {
+        if self.workflows_loaded || self.busy("workflows") || !self.ready() {
+            return;
+        }
+        let generation = self.generation;
+        self.pending.insert("workflows".into());
+        self.spawn(Command::WorkflowDefinitions {
+            origin: self.origin.clone().expect("ready implies origin"),
+            token: self.token.clone(),
+            generation,
+        });
+    }
+
+    fn refresh_workflows(&mut self) {
+        self.workflows_loaded = false;
+        self.fetch_workflows();
+    }
+
+    fn run_terminal(&mut self, thread_id: i64) {
+        if self.busy("terminal-run") || self.read_only() || !self.ready() {
+            return;
+        }
+        if let Err(error) = validate_terminal_command(&self.terminal_input) {
+            self.terminal_error = Some(error);
+            return;
+        }
+        let generation = self.generation;
+        self.pending.insert("terminal-run".into());
+        self.spawn(Command::TerminalRun {
+            origin: self.origin.clone().expect("ready implies origin"),
+            token: self.token.clone(),
+            thread_id,
+            command: self.terminal_input.clone(),
+            generation,
+        });
+    }
+
+    fn fetch_thread_prs(&mut self, thread_id: i64) {
+        if self.busy("thread-prs") || !self.ready() {
+            return;
+        }
+        let generation = self.generation;
+        self.pending.insert("thread-prs".into());
+        self.spawn(Command::ThreadPullRequests {
+            origin: self.origin.clone().expect("ready implies origin"),
+            token: self.token.clone(),
+            thread_id,
+            generation,
+        });
+    }
+
+    fn fetch_server_config(&mut self) {
+        if self.server_config_loaded || self.busy("server-config") || !self.ready() {
+            return;
+        }
+        let generation = self.generation;
+        self.pending.insert("server-config".into());
+        self.spawn(Command::ServerConfig {
+            origin: self.origin.clone().expect("ready implies origin"),
+            token: self.token.clone(),
+            generation,
+        });
     }
 
     /// Listing identity for caching/refetch decisions:
@@ -3674,6 +4096,210 @@ impl MobileApp {
                         }
                     }
                 }
+                Msg::ArchivedThreads { generation, result } => {
+                    self.pending.remove("archived");
+                    if generation != self.generation {
+                        continue;
+                    }
+                    self.archived_loaded = true;
+                    match result {
+                        Ok(threads) => {
+                            self.archived_threads = threads;
+                            self.archived_error = None;
+                        }
+                        Err(error) => {
+                            if error.unauthorized {
+                                self.on_unauthorized(error);
+                            } else {
+                                self.archived_error =
+                                    Some(format!("Archived threads unavailable: {}", error.message));
+                            }
+                        }
+                    }
+                }
+                Msg::RestoreThread {
+                    thread_id,
+                    generation,
+                    result,
+                } => {
+                    self.pending.remove(&format!("restore:{thread_id}"));
+                    if generation != self.generation {
+                        continue;
+                    }
+                    match result {
+                        Ok(restored) => {
+                            self.archived_threads.retain(|t| t.id != thread_id);
+                            self.notice = Some(format!(
+                                "Restored “{}”",
+                                if restored.title.trim().is_empty() {
+                                    format!("Thread #{}", restored.id)
+                                } else {
+                                    restored.title.clone()
+                                }
+                            ));
+                            self.refresh_lists();
+                        }
+                        Err(error) => {
+                            if error.unauthorized {
+                                self.on_unauthorized(error);
+                            } else {
+                                self.set_error(format!(
+                                    "Could not restore the thread: {}",
+                                    error.message
+                                ));
+                            }
+                        }
+                    }
+                }
+                Msg::ThreadGit {
+                    thread_id,
+                    generation,
+                    result,
+                } => {
+                    self.pending.remove("thread-git");
+                    if generation != self.generation {
+                        continue;
+                    }
+                    match result {
+                        Ok(view) => {
+                            self.thread_diff = Some(view);
+                            self.thread_diff_for = Some(thread_id);
+                            self.thread_diff_error = None;
+                        }
+                        Err(error) => {
+                            // Record the attempt so the screen does not
+                            // refetch in a loop; Refresh retries.
+                            self.thread_diff_for = Some(thread_id);
+                            self.thread_diff_error = Some(error.message.clone());
+                            if error.unauthorized {
+                                self.on_unauthorized(error);
+                            }
+                        }
+                    }
+                }
+                Msg::ThreadFiles {
+                    thread_id,
+                    path,
+                    file,
+                    generation,
+                    result,
+                } => {
+                    self.pending.remove("thread-files");
+                    if generation != self.generation {
+                        continue;
+                    }
+                    // Stale listing for a directory the user has since left.
+                    if self.files_path != path {
+                        continue;
+                    }
+                    match result {
+                        Ok(ThreadFilesView::Directory { entries }) => {
+                            self.files_entries = entries;
+                            self.files_text = None;
+                            self.files_error = None;
+                            self.files_loaded_for = Some(thread_id);
+                        }
+                        Ok(ThreadFilesView::File { text, .. }) => {
+                            self.files_text = Some(text);
+                            self.files_error = None;
+                            self.files_loaded_for = Some(thread_id);
+                        }
+                        Err(error) => {
+                            self.files_loaded_for = Some(thread_id);
+                            self.files_error = Some(error.message.clone());
+                            if error.unauthorized {
+                                self.on_unauthorized(error);
+                            }
+                        }
+                    }
+                    let _ = file;
+                }
+                Msg::WorkflowDefinitions { generation, result } => {
+                    self.pending.remove("workflows");
+                    if generation != self.generation {
+                        continue;
+                    }
+                    self.workflows_loaded = true;
+                    match result {
+                        Ok(view) => {
+                            self.workflow_definitions = Some(view);
+                            self.workflows_error = None;
+                        }
+                        Err(error) => {
+                            if error.unauthorized {
+                                self.on_unauthorized(error);
+                            } else {
+                                self.workflows_error =
+                                    Some(format!("Workflows unavailable: {}", error.message));
+                            }
+                        }
+                    }
+                }
+                Msg::TerminalRun { generation, result } => {
+                    self.pending.remove("terminal-run");
+                    if generation != self.generation {
+                        continue;
+                    }
+                    match result {
+                        Ok(view) => {
+                            self.terminal_output = Some(view);
+                            self.terminal_error = None;
+                        }
+                        Err(error) => {
+                            self.terminal_error = Some(error.message.clone());
+                            if error.unauthorized {
+                                self.on_unauthorized(error);
+                            }
+                        }
+                    }
+                }
+                Msg::ThreadPullRequests {
+                    thread_id,
+                    generation,
+                    forge,
+                    result,
+                } => {
+                    self.pending.remove("thread-prs");
+                    if generation != self.generation {
+                        continue;
+                    }
+                    self.pr_forge = forge;
+                    self.pr_loaded_for = Some(thread_id);
+                    match result {
+                        Ok(items) => {
+                            self.pr_items = items;
+                            self.pr_error = None;
+                        }
+                        Err(error) => {
+                            self.pr_items.clear();
+                            self.pr_error = Some(error.message.clone());
+                            if error.unauthorized {
+                                self.on_unauthorized(error);
+                            }
+                        }
+                    }
+                }
+                Msg::ServerConfig { generation, result } => {
+                    self.pending.remove("server-config");
+                    if generation != self.generation {
+                        continue;
+                    }
+                    self.server_config_loaded = true;
+                    match result {
+                        Ok(summary) => {
+                            self.server_config = Some(summary);
+                            self.server_config_error = None;
+                        }
+                        Err(error) => {
+                            if error.unauthorized {
+                                self.on_unauthorized(error);
+                            } else {
+                                self.server_config_error =
+                                    Some(format!("Server settings unavailable: {}", error.message));
+                            }
+                        }
+                    }
+                }
             }
         }
     }
@@ -3731,6 +4357,14 @@ impl MobileApp {
             | Screen::Issues
             | Screen::IssueList
             | Screen::IssueDetail
+            | Screen::ArchivedThreads
+            | Screen::Usage
+            | Screen::Workflows
+            | Screen::MobileSettings
+            | Screen::ThreadDiff(_)
+            | Screen::ThreadFiles(_)
+            | Screen::ThreadTerminal(_)
+            | Screen::ThreadPullRequests(_)
             | Screen::Connection => {}
         }
     }
@@ -3868,6 +4502,16 @@ impl eframe::App for MobileApp {
                 Screen::Issues => self.show_issues(ui),
                 Screen::IssueList => self.show_issue_list(ui),
                 Screen::IssueDetail => self.show_issue_detail(ui),
+                Screen::ArchivedThreads => self.show_archived_threads(ui),
+                Screen::Usage => self.show_usage(ui),
+                Screen::Workflows => self.show_workflows(ui),
+                Screen::MobileSettings => self.show_mobile_settings(ui),
+                Screen::ThreadDiff(thread_id) => self.show_thread_diff(ui, thread_id),
+                Screen::ThreadFiles(thread_id) => self.show_thread_files(ui, thread_id),
+                Screen::ThreadTerminal(thread_id) => self.show_thread_terminal(ui, thread_id),
+                Screen::ThreadPullRequests(thread_id) => {
+                    self.show_thread_pull_requests(ui, thread_id)
+                }
             }
         });
     }
@@ -4165,6 +4809,30 @@ impl MobileApp {
             self.screen = Screen::Issues;
         }
         ui.add_space(6.0);
+        if big_button(ui, "Archived threads", true) {
+            self.error = None;
+            self.notice = None;
+            self.screen = Screen::ArchivedThreads;
+        }
+        ui.add_space(6.0);
+        if big_button(ui, "Usage\nLocal counts from this host", true) {
+            self.error = None;
+            self.notice = None;
+            self.screen = Screen::Usage;
+        }
+        ui.add_space(6.0);
+        if big_button(ui, "Workflows\nDefinitions stored on this host", true) {
+            self.error = None;
+            self.notice = None;
+            self.screen = Screen::Workflows;
+        }
+        ui.add_space(6.0);
+        if big_button(ui, "Settings\nEnvironment, providers, and more", true) {
+            self.error = None;
+            self.notice = None;
+            self.screen = Screen::MobileSettings;
+        }
+        ui.add_space(6.0);
         let projects = self.projects.clone();
         if projects.is_empty() {
             ui.label(
@@ -4331,6 +4999,31 @@ impl MobileApp {
             );
         }
 
+        // Per-thread tools: diff, files, one-shot terminal, pull requests.
+        let mut aux_target: Option<Screen> = None;
+        ui.horizontal(|ui| {
+            for (label, target) in [
+                ("Diff", Screen::ThreadDiff(thread_id)),
+                ("Files", Screen::ThreadFiles(thread_id)),
+                ("Terminal", Screen::ThreadTerminal(thread_id)),
+                ("Pull requests", Screen::ThreadPullRequests(thread_id)),
+            ] {
+                if ui
+                    .add(egui::Button::new(label).min_size(egui::vec2(110.0, 48.0)))
+                    .clicked()
+                {
+                    aux_target = Some(target);
+                }
+            }
+        });
+        ui.add_space(6.0);
+        if let Some(target) = aux_target {
+            self.error = None;
+            self.notice = None;
+            self.screen = target;
+            return;
+        }
+
         // Approvals first: they block the running agent.
         let mut decision: Option<(String, bool)> = None;
         for approval in &approvals {
@@ -4422,6 +5115,554 @@ impl MobileApp {
                             .selectable(true),
                     );
                     ui.add_space(8.0);
+                    ui.separator();
+                }
+            });
+    }
+
+    fn show_archived_threads(&mut self, ui: &mut egui::Ui) {
+        let (back, refresh) = self.top_bar(ui, Some("‹ Projects"), "Archived threads", true);
+        if back {
+            self.screen = Screen::Projects;
+            return;
+        }
+        if refresh {
+            self.archived_loaded = false;
+            self.fetch_archived_threads();
+            return;
+        }
+        if !self.archived_loaded && !self.busy("archived") {
+            self.fetch_archived_threads();
+        }
+        if self.busy("archived") {
+            ui.horizontal(|ui| {
+                ui.spinner();
+                ui.label("Loading archived threads…");
+            });
+        }
+        if let Some(error) = &self.archived_error {
+            ui.colored_label(Color32::from_rgb(230, 90, 70), RichText::new(error).size(17.0));
+            if big_button(ui, "Retry", true) {
+                self.archived_loaded = false;
+                self.archived_error = None;
+                self.fetch_archived_threads();
+            }
+            return;
+        }
+        if self.archived_threads.is_empty() {
+            if self.archived_loaded {
+                ui.label("No archived threads.");
+            }
+            return;
+        }
+        let read_only = self.read_only();
+        let threads = self.archived_threads.clone();
+        let mut chosen: Option<i64> = None;
+        let mut restore: Option<i64> = None;
+        egui::ScrollArea::vertical()
+            .id_salt("archived-threads")
+            .auto_shrink([false, false])
+            .show(ui, |ui| {
+                for thread in &threads {
+                    let label = format!(
+                        "{}\n{} · {} · {}",
+                        if thread.title.trim().is_empty() {
+                            format!("Thread #{}", thread.id)
+                        } else {
+                            thread.title.clone()
+                        },
+                        thread.provider,
+                        thread.model.as_deref().unwrap_or("-"),
+                        thread.status,
+                    );
+                    ui.horizontal(|ui| {
+                        if ui
+                            .add(
+                                egui::Button::new(RichText::new(label).size(19.0))
+                                    .min_size(egui::vec2(ui.available_width() * 0.68, 64.0)),
+                            )
+                            .clicked()
+                        {
+                            chosen = Some(thread.id);
+                        }
+                        let key = format!("restore:{}", thread.id);
+                        if ui
+                            .add_enabled(
+                                !read_only && !self.busy(&key),
+                                egui::Button::new("Restore")
+                                    .min_size(egui::vec2(ui.available_width(), 52.0)),
+                            )
+                            .clicked()
+                        {
+                            restore = Some(thread.id);
+                        }
+                    });
+                    ui.add_space(8.0);
+                }
+            });
+        if let Some(thread_id) = restore {
+            self.restore_thread(thread_id);
+        }
+        if let Some(thread_id) = chosen {
+            self.select_thread(thread_id);
+        }
+    }
+
+    fn show_usage(&mut self, ui: &mut egui::Ui) {
+        let (back, _refresh) = self.top_bar(ui, Some("‹ Projects"), "Usage", false);
+        if back {
+            self.screen = Screen::Projects;
+            return;
+        }
+        let counts = usage_counts(&self.providers, &self.projects, &self.threads);
+        ui.label(format!("Projects: {}", counts.projects));
+        ui.label(format!("Threads: {} ({} running)", counts.threads, counts.running));
+        ui.label(format!(
+            "Providers available: {} of {}",
+            counts.providers_available, counts.providers_total
+        ));
+        ui.add_space(8.0);
+        ui.strong("Threads by provider");
+        if counts.by_provider.is_empty() {
+            ui.label("No threads yet.");
+        } else {
+            for (provider, count) in &counts.by_provider {
+                ui.label(format!("{provider}: {count}"));
+            }
+        }
+        ui.add_space(8.0);
+        ui.label(
+            "These counts are recorded locally on this host. The host does \
+             not track provider token usage or pricing, so no billing \
+             estimate is shown.",
+        );
+    }
+
+    fn show_workflows(&mut self, ui: &mut egui::Ui) {
+        let (back, refresh) = self.top_bar(ui, Some("‹ Projects"), "Workflows", true);
+        if back {
+            self.screen = Screen::Projects;
+            return;
+        }
+        if refresh {
+            self.refresh_workflows();
+            return;
+        }
+        if !self.workflows_loaded && !self.busy("workflows") {
+            self.fetch_workflows();
+        }
+        if self.busy("workflows") {
+            ui.horizontal(|ui| {
+                ui.spinner();
+                ui.label("Loading workflow definitions…");
+            });
+        }
+        if let Some(error) = &self.workflows_error {
+            ui.colored_label(Color32::from_rgb(230, 90, 70), RichText::new(error).size(17.0));
+            if big_button(ui, "Retry", true) {
+                self.workflows_error = None;
+                self.refresh_workflows();
+            }
+            return;
+        }
+        let Some(view) = self.workflow_definitions.clone() else {
+            return;
+        };
+        if !view.directory.is_empty() {
+            ui.small(&view.directory);
+        }
+        ui.label("Runs are not executed by this server yet; definitions are stored and checked on the host.");
+        if view.files.is_empty() {
+            ui.label("No workflow definition files.");
+        }
+        for file in &view.files {
+            ui.strong(&file.name);
+            for problem in &file.problems {
+                ui.label(format!(
+                    "• {}{}",
+                    problem.message,
+                    problem
+                        .file
+                        .as_deref()
+                        .map_or_else(String::new, |name| format!(" ({name})")),
+                ));
+            }
+        }
+        if !view.problems.is_empty() {
+            ui.add_space(6.0);
+            ui.strong("Problems");
+            for problem in &view.problems {
+                let location = match (&problem.file, problem.line) {
+                    (Some(file), Some(line)) => format!(" ({file}:{line})"),
+                    (Some(file), None) => format!(" ({file})"),
+                    _ => String::new(),
+                };
+                ui.label(format!("• {}{location}", problem.message));
+            }
+        }
+    }
+
+    fn show_mobile_settings(&mut self, ui: &mut egui::Ui) {
+        let (back, refresh) = self.top_bar(ui, Some("‹ Projects"), "Settings", true);
+        if back {
+            self.screen = Screen::Projects;
+            return;
+        }
+        if refresh {
+            self.server_config_loaded = false;
+            self.fetch_server_config();
+            return;
+        }
+        if !self.server_config_loaded && !self.busy("server-config") {
+            self.fetch_server_config();
+        }
+        if self.busy("server-config") {
+            ui.horizontal(|ui| {
+                ui.spinner();
+                ui.label("Loading server settings…");
+            });
+        }
+        if let Some(error) = &self.server_config_error {
+            ui.colored_label(Color32::from_rgb(230, 90, 70), RichText::new(error).size(17.0));
+        }
+        if let Some(config) = &self.server_config {
+            ui.strong(&config.label);
+            ui.label(format!("Environment: {}", config.environment_id));
+            if !config.server_version.is_empty() {
+                ui.label(format!("Server version: {}", config.server_version));
+            }
+            ui.label(format!(
+                "Workflows: {}",
+                if config.workflows_enabled { "on" } else { "off" }
+            ));
+            ui.label(format!("Custom keybindings: {}", config.keybindings_count));
+        }
+        ui.separator();
+        ui.strong("Providers on this host");
+        if self.providers.is_empty() {
+            ui.label("No providers reported. Refresh from Projects to reload.");
+        } else {
+            for provider in &self.providers {
+                ui.label(format!(
+                    "{} · {}",
+                    provider.label,
+                    if provider.available { "available" } else { "unavailable" }
+                ));
+            }
+        }
+        ui.separator();
+        for (label, target) in [
+            ("Connection", Screen::Connection),
+            ("Usage", Screen::Usage),
+            ("Archived threads", Screen::ArchivedThreads),
+            ("Workflows", Screen::Workflows),
+        ] {
+            if big_button(ui, label, true) {
+                self.error = None;
+                self.notice = None;
+                self.screen = target;
+                return;
+            }
+            ui.add_space(6.0);
+        }
+        ui.label(format!("Mobile client version: {}", env!("CARGO_PKG_VERSION")));
+    }
+
+    fn show_thread_diff(&mut self, ui: &mut egui::Ui, thread_id: i64) {
+        let (back, refresh) = self.top_bar(ui, Some("‹ Thread"), "Diff", true);
+        if back {
+            self.screen = Screen::Thread(thread_id);
+            return;
+        }
+        if refresh {
+            self.fetch_thread_diff(thread_id);
+            return;
+        }
+        if self.thread_diff_for != Some(thread_id) && !self.busy("thread-git") {
+            self.fetch_thread_diff(thread_id);
+        }
+        if self.busy("thread-git") {
+            ui.horizontal(|ui| {
+                ui.spinner();
+                ui.label("Loading diff…");
+            });
+        }
+        if let Some(error) = &self.thread_diff_error {
+            ui.colored_label(Color32::from_rgb(230, 90, 70), RichText::new(error).size(17.0));
+            return;
+        }
+        let Some(view) = self.thread_diff.clone() else {
+            return;
+        };
+        egui::ScrollArea::vertical()
+            .id_salt("thread-diff")
+            .auto_shrink([false, false])
+            .show(ui, |ui| {
+                if !view.status.trim().is_empty() {
+                    ui.strong("Status");
+                    ui.add(egui::Label::new(RichText::new(&view.status).monospace().size(15.0)).wrap_mode(egui::TextWrapMode::Wrap));
+                    ui.separator();
+                }
+                ui.strong("Diff");
+                if view.diff.trim().is_empty() {
+                    ui.label("No working-tree changes.");
+                } else {
+                    ui.add(egui::Label::new(RichText::new(&view.diff).monospace().size(15.0)).wrap_mode(egui::TextWrapMode::Wrap));
+                }
+                if !view.log.trim().is_empty() {
+                    ui.separator();
+                    ui.strong("Recent commits");
+                    ui.add(egui::Label::new(RichText::new(&view.log).monospace().size(15.0)).wrap_mode(egui::TextWrapMode::Wrap));
+                }
+            });
+    }
+
+    fn show_thread_files(&mut self, ui: &mut egui::Ui, thread_id: i64) {
+        let (back, refresh) = self.top_bar(ui, Some("‹ Thread"), "Files", true);
+        if back {
+            self.screen = Screen::Thread(thread_id);
+            return;
+        }
+        if refresh {
+            let path = self.files_path.clone();
+            let file = self.files_text.is_some();
+            self.fetch_thread_files(thread_id, path, file);
+            return;
+        }
+        if self.files_loaded_for != Some(thread_id) && !self.busy("thread-files") {
+            let path = self.files_path.clone();
+            self.fetch_thread_files(thread_id, path, false);
+        }
+        if self.busy("thread-files") {
+            ui.horizontal(|ui| {
+                ui.spinner();
+                ui.label("Loading files…");
+            });
+        }
+        if let Some(error) = &self.files_error {
+            ui.colored_label(Color32::from_rgb(230, 90, 70), RichText::new(error).size(17.0));
+            return;
+        }
+        if let Some(text) = self.files_text.clone() {
+            ui.strong(if self.files_path.is_empty() {
+                "File".to_string()
+            } else {
+                self.files_path.clone()
+            });
+            if big_button(ui, "‹ Back to listing", true) {
+                self.files_text = None;
+                let parent = path_parent(&self.files_path).unwrap_or_default();
+                self.fetch_thread_files(thread_id, parent, false);
+                return;
+            }
+            egui::ScrollArea::vertical()
+                .id_salt("thread-file-text")
+                .auto_shrink([false, false])
+                .show(ui, |ui| {
+                    ui.add(
+                        egui::Label::new(RichText::new(text).monospace().size(15.0))
+                            .wrap_mode(egui::TextWrapMode::Wrap)
+                            .selectable(true),
+                    );
+                });
+            return;
+        }
+        if !self.files_path.is_empty() {
+            ui.small(&self.files_path);
+        }
+        let entries = self.files_entries.clone();
+        if entries.is_empty() {
+            if self.files_loaded_for == Some(thread_id) {
+                ui.label("This directory is empty.");
+            }
+            return;
+        }
+        let mut descend: Option<String> = None;
+        let mut open_file: Option<String> = None;
+        egui::ScrollArea::vertical()
+            .id_salt("thread-files")
+            .auto_shrink([false, false])
+            .show(ui, |ui| {
+                if !self.files_path.is_empty()
+                    && ui
+                        .add(egui::Button::new("‹ ..").min_size(egui::vec2(ui.available_width(), 52.0)))
+                        .clicked()
+                {
+                    descend = Some(path_parent(&self.files_path).unwrap_or_default());
+                }
+                for entry in &entries {
+                    let label = if entry.directory {
+                        format!("📁 {}", entry.name)
+                    } else {
+                        entry.name.clone()
+                    };
+                    if ui
+                        .add(
+                            egui::Button::new(RichText::new(label).size(18.0))
+                                .min_size(egui::vec2(ui.available_width(), 52.0)),
+                        )
+                        .clicked()
+                    {
+                        if entry.directory {
+                            descend = Some(entry.path.clone());
+                        } else {
+                            open_file = Some(entry.path.clone());
+                        }
+                    }
+                    ui.add_space(4.0);
+                }
+            });
+        if let Some(path) = descend {
+            self.fetch_thread_files(thread_id, path, false);
+        } else if let Some(path) = open_file {
+            self.fetch_thread_files(thread_id, path, true);
+        }
+    }
+
+    fn show_thread_terminal(&mut self, ui: &mut egui::Ui, thread_id: i64) {
+        let (back, _refresh) = self.top_bar(ui, Some("‹ Thread"), "Terminal", false);
+        if back {
+            self.screen = Screen::Thread(thread_id);
+            return;
+        }
+        ui.label("One-shot command in the thread checkout (not an interactive shell).");
+        if self.read_only() {
+            ui.colored_label(
+                Color32::from_rgb(230, 170, 60),
+                "Read-only session — running commands is disabled here.",
+            );
+        }
+        ui.add_enabled(
+            !self.read_only(),
+            egui::TextEdit::multiline(&mut self.terminal_input)
+                .hint_text("Command to run…")
+                .desired_rows(3)
+                .desired_width(f32::INFINITY),
+        );
+        let valid = validate_terminal_command(&self.terminal_input).is_ok();
+        let running = self.busy("terminal-run");
+        ui.horizontal(|ui| {
+            if ui
+                .add_enabled(
+                    !self.read_only() && valid && !running,
+                    egui::Button::new("Run").min_size(egui::vec2(140.0, 52.0)),
+                )
+                .clicked()
+            {
+                self.run_terminal(thread_id);
+            }
+            if running {
+                ui.spinner();
+                ui.label("Running…");
+            }
+        });
+        if let Some(error) = &self.terminal_error {
+            ui.colored_label(Color32::from_rgb(230, 90, 70), RichText::new(error).size(17.0));
+        }
+        if let Some(view) = &self.terminal_output {
+            ui.separator();
+            ui.strong("Output");
+            egui::ScrollArea::vertical()
+                .id_salt("terminal-output")
+                .auto_shrink([false, false])
+                .show(ui, |ui| {
+                    ui.add(
+                        egui::Label::new(RichText::new(&view.output).monospace().size(15.0))
+                            .wrap_mode(egui::TextWrapMode::Wrap)
+                            .selectable(true),
+                    );
+                });
+        }
+    }
+
+    fn show_thread_pull_requests(&mut self, ui: &mut egui::Ui, thread_id: i64) {
+        let (back, refresh) = self.top_bar(ui, Some("‹ Thread"), "Pull requests", true);
+        if back {
+            self.screen = Screen::Thread(thread_id);
+            return;
+        }
+        if refresh {
+            self.pr_loaded_for = None;
+            self.fetch_thread_prs(thread_id);
+            return;
+        }
+        if self.pr_loaded_for != Some(thread_id) && !self.busy("thread-prs") {
+            self.fetch_thread_prs(thread_id);
+        }
+        if self.busy("thread-prs") {
+            ui.horizontal(|ui| {
+                ui.spinner();
+                ui.label("Loading pull requests…");
+            });
+        }
+        if let Some(forge) = &self.pr_forge {
+            let kind = if forge.kind.trim().is_empty() {
+                "github"
+            } else {
+                forge.kind.as_str()
+            };
+            let repo = forge
+                .repository
+                .as_deref()
+                .filter(|text| !text.trim().is_empty())
+                .unwrap_or("this repository");
+            ui.small(format!("{kind} · {repo}"));
+        }
+        if let Some(error) = &self.pr_error {
+            ui.colored_label(Color32::from_rgb(230, 90, 70), RichText::new(error).size(17.0));
+            if big_button(ui, "Retry", true) {
+                self.pr_loaded_for = None;
+                self.pr_error = None;
+                self.fetch_thread_prs(thread_id);
+            }
+            return;
+        }
+        let items = self.pr_items.clone();
+        if items.is_empty() {
+            if self.pr_loaded_for == Some(thread_id) {
+                ui.label("No open pull requests found for this checkout.");
+            }
+            return;
+        }
+        egui::ScrollArea::vertical()
+            .id_salt("thread-prs")
+            .auto_shrink([false, false])
+            .show(ui, |ui| {
+                for pr in &items {
+                    ui.strong(format!("#{} {}", pr.number, pr.title));
+                    let state = if pr.is_draft {
+                        format!("{} · draft", pr.state)
+                    } else {
+                        pr.state.clone()
+                    };
+                    ui.small(format!(
+                        "{} · {} → {}",
+                        state,
+                        pr.head_ref_name.as_deref().unwrap_or("-"),
+                        pr.base_ref_name.as_deref().unwrap_or("-"),
+                    ));
+                    if !pr.labels.is_empty() {
+                        ui.small(format!("Labels: {}", pr.labels.join(", ")));
+                    }
+                    if let Some(decision) = &pr.review_decision {
+                        ui.small(format!("Review: {decision}"));
+                    }
+                    if !pr.url.trim().is_empty() {
+                        ui.add(
+                            egui::Label::new(RichText::new(&pr.url).size(14.0))
+                                .wrap_mode(egui::TextWrapMode::Wrap)
+                                .selectable(true),
+                        );
+                    }
+                    if let Some(body) = &pr.body
+                        && !body.trim().is_empty()
+                    {
+                        ui.add(
+                            egui::Label::new(RichText::new(body).size(16.0))
+                                .wrap_mode(egui::TextWrapMode::Wrap)
+                                .selectable(true),
+                        );
+                    }
                     ui.separator();
                 }
             });

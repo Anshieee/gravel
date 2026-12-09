@@ -220,7 +220,10 @@ async fn dispatch(
             });
             streams.insert(id.to_string(), handle.abort_handle());
         }
-        "server.probe" | "orchestration.getThreadProjection" | "orchestration.launchThread" => {
+        "server.probe"
+        | "orchestration.getThreadProjection"
+        | "orchestration.launchThread"
+        | "orchestration.dispatchCommand" => {
             let app = app.clone();
             let tx = tx.clone();
             let req_id = id.clone();
@@ -275,6 +278,7 @@ async fn handle_unary(
             Ok(projection(&snapshot, path.as_deref(), range))
         }
         "orchestration.launchThread" => launch_thread(app, principal, payload).await,
+        "orchestration.dispatchCommand" => dispatch_command(app, principal, payload).await,
         _ => Err(format!("Unknown request tag: {tag}")),
     }
 }
@@ -344,6 +348,312 @@ async fn stream_loop(
     }
 }
 
+fn selection_parts(selection: &Value) -> (String, Option<String>) {
+    let provider = provider_alias(
+        selection
+            .get("instanceId")
+            .and_then(Value::as_str)
+            .unwrap_or_default(),
+    );
+    let mut model = selection
+        .get("model")
+        .and_then(Value::as_str)
+        .unwrap_or_default()
+        .trim()
+        .to_string();
+    if let Some(options) = selection.get("options").and_then(Value::as_array) {
+        for option in options {
+            if option.get("id").and_then(Value::as_str) == Some("reasoningEffort")
+                && let Some(value) = option.get("value").and_then(Value::as_str)
+                && !value.trim().is_empty()
+                && !model.contains('#')
+            {
+                model = format!("{model}#{}", value.trim());
+            }
+        }
+    }
+    (provider, (!model.is_empty()).then_some(model))
+}
+
+fn command_thread_id(payload: &Value) -> Result<i64, String> {
+    parse_id(payload.get("threadId")).ok_or_else(|| "threadId required".to_string())
+}
+
+async fn sequence_for(app: &App, principal: Principal, thread_id: i64) -> i64 {
+    view_snapshot(app, thread_id, principal)
+        .map(|snapshot| snapshot_sequence(&snapshot))
+        .unwrap_or(0)
+}
+
+/// `orchestration.dispatchCommand` subset. Commands without a store
+/// analogue fail with a defect naming the command, rather than
+/// pretending to apply. Client-minted thread/message ids are accepted
+/// and ignored (ours are store-assigned numeric ids).
+async fn dispatch_command(
+    app: &App,
+    principal: Principal,
+    payload: &Value,
+) -> Result<Value, String> {
+    let command = payload.get("type").and_then(Value::as_str).unwrap_or("");
+    let err = |msg: &str| msg.to_string();
+    match command {
+        "thread.create" => {
+            let project_id =
+                parse_id(payload.get("projectId")).ok_or_else(|| err("projectId required"))?;
+            let title = payload
+                .get("title")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|t| !t.is_empty())
+                .ok_or_else(|| err("title required"))?
+                .to_string();
+            let selection = payload.get("modelSelection").cloned().unwrap_or(Value::Null);
+            let (provider, model) = selection_parts(&selection);
+            if provider.is_empty() {
+                return Err(err("modelSelection.instanceId required"));
+            }
+            let writable =
+                payload.get("runtimeMode").and_then(Value::as_str) != Some("approval-required");
+            let settings = Settings {
+                title,
+                provider,
+                model,
+                writable,
+            };
+            let thread = if let Some(path) = payload
+                .get("worktreePath")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|p| !p.is_empty())
+            {
+                let validated = settings.validate().map_err(|e| e.message().to_string())?;
+                app.store
+                    .add_thread(project_id, path, &validated)
+                    .map_err(|e| e.to_string())?
+            } else {
+                let branch = payload
+                    .get("branch")
+                    .and_then(Value::as_str)
+                    .map(str::trim)
+                    .filter(|b| !b.is_empty())
+                    .map(str::to_string);
+                app.add_thread(NewThread {
+                    project_id,
+                    branch,
+                    settings,
+                })
+                .await
+                .map_err(|e| e.message().to_string())?
+            };
+            Ok(json!({ "sequence": sequence_for(app, principal, thread.id).await }))
+        }
+        "thread.archive" | "thread.unarchive" => {
+            let id = command_thread_id(payload)?;
+            app.archive(id, command == "thread.archive")
+                .map_err(|e| e.message().to_string())?;
+            Ok(json!({ "sequence": sequence_for(app, principal, id).await }))
+        }
+        "thread.pin" | "thread.unpin" => {
+            let id = command_thread_id(payload)?;
+            app.pin(id, command == "thread.pin")
+                .map_err(|e| e.message().to_string())?;
+            Ok(json!({ "sequence": sequence_for(app, principal, id).await }))
+        }
+        "thread.stop" => {
+            let id = command_thread_id(payload)?;
+            match app.cancel(id).await {
+                Ok(()) => {}
+                Err(error) if error.message() == "No run is active" => {}
+                Err(error) => return Err(error.message().to_string()),
+            }
+            Ok(json!({ "sequence": sequence_for(app, principal, id).await }))
+        }
+        "thread.metadata.update" => {
+            for field in [
+                "branch",
+                "worktreePath",
+                "regenerateTitle",
+                "continuation",
+                "expectedEmpty",
+                "limitRecovery",
+                "linkedPullRequest",
+            ] {
+                if payload.get(field).is_some_and(|v| !v.is_null()) {
+                    return Err(format!("unsupported command field: {field}"));
+                }
+            }
+            let id = command_thread_id(payload)?;
+            let Some(title) = payload
+                .get("title")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|t| !t.is_empty())
+            else {
+                return Ok(json!({ "sequence": sequence_for(app, principal, id).await }));
+            };
+            let thread = app
+                .store
+                .thread(id)
+                .ok()
+                .flatten()
+                .ok_or_else(|| "Thread not found".to_string())?;
+            app.update_thread(
+                id,
+                Settings {
+                    title: title.to_string(),
+                    provider: thread.provider,
+                    model: thread.model,
+                    writable: thread.writable,
+                },
+            )
+            .map_err(|e| e.message().to_string())?;
+            Ok(json!({ "sequence": sequence_for(app, principal, id).await }))
+        }
+        "thread.runtime-mode.set" => {
+            let id = command_thread_id(payload)?;
+            let thread = app
+                .store
+                .thread(id)
+                .ok()
+                .flatten()
+                .ok_or_else(|| "Thread not found".to_string())?;
+            let writable =
+                payload.get("runtimeMode").and_then(Value::as_str) != Some("approval-required");
+            app.update_thread(
+                id,
+                Settings {
+                    title: thread.title,
+                    provider: thread.provider,
+                    model: thread.model,
+                    writable,
+                },
+            )
+            .map_err(|e| e.message().to_string())?;
+            Ok(json!({ "sequence": sequence_for(app, principal, id).await }))
+        }
+        "thread.model-selection.set" | "provider.switch" => {
+            let id = command_thread_id(payload)?;
+            let thread = app
+                .store
+                .thread(id)
+                .ok()
+                .flatten()
+                .ok_or_else(|| "Thread not found".to_string())?;
+            let selection = payload.get("modelSelection").cloned().unwrap_or(Value::Null);
+            let (provider, model) = selection_parts(&selection);
+            if provider.is_empty() {
+                return Err(err("modelSelection.instanceId required"));
+            }
+            app.update_thread(
+                id,
+                Settings {
+                    title: thread.title,
+                    provider,
+                    model,
+                    writable: thread.writable,
+                },
+            )
+            .map_err(|e| e.message().to_string())?;
+            Ok(json!({ "sequence": sequence_for(app, principal, id).await }))
+        }
+        "message.dispatch" => {
+            let id = command_thread_id(payload)?;
+            if payload.get("guestMessageId").is_some_and(|v| !v.is_null()) {
+                return Err(err("unsupported command field: guestMessageId"));
+            }
+            if payload
+                .get("attachments")
+                .and_then(Value::as_array)
+                .is_some_and(|items| !items.is_empty())
+            {
+                return Err(err("unsupported command field: attachments"));
+            }
+            let mode = payload
+                .get("dispatchMode")
+                .and_then(|m| m.get("type"))
+                .and_then(Value::as_str)
+                .unwrap_or("");
+            match mode {
+                "" | "start_immediately" | "queue_after_active" => {}
+                other => return Err(format!("unsupported dispatchMode: {other}")),
+            }
+            if let Some(selection) = payload.get("modelSelection") {
+                let thread = app
+                    .store
+                    .thread(id)
+                    .ok()
+                    .flatten()
+                    .ok_or_else(|| "Thread not found".to_string())?;
+                let (provider, model) = selection_parts(selection);
+                if !provider.is_empty() {
+                    app.update_thread(
+                        id,
+                        Settings {
+                            title: thread.title,
+                            provider,
+                            model,
+                            writable: thread.writable,
+                        },
+                    )
+                    .map_err(|e| e.message().to_string())?;
+                }
+            }
+            let text = payload
+                .get("text")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|t| !t.is_empty())
+                .ok_or_else(|| err("text required"))?
+                .to_string();
+            app.send(id, text)
+                .await
+                .map_err(|e| e.message().to_string())?;
+            Ok(json!({ "sequence": sequence_for(app, principal, id).await }))
+        }
+        "runtime-request.respond" => {
+            let id = command_thread_id(payload)?;
+            if payload.get("feedback").is_some_and(|v| !v.is_null())
+                || payload.get("answers").is_some_and(|v| !v.is_null())
+            {
+                return Err(err("unsupported runtime-request.respond fields: feedback/answers"));
+            }
+            let decision = payload
+                .get("decision")
+                .and_then(Value::as_str)
+                .ok_or_else(|| err("decision required"))?;
+            let approved = match decision {
+                "accept" | "acceptForSession" | "acceptAlways" => true,
+                "decline" | "cancel" => false,
+                other => return Err(format!("unsupported decision: {other}")),
+            };
+            let bare = payload
+                .get("requestId")
+                .and_then(Value::as_str)
+                .unwrap_or_default()
+                .trim()
+                .to_string();
+            let snapshot = view_snapshot(app, id, principal)
+                .map_err(|e| e.message().to_string())?;
+            let full = snapshot
+                .approvals
+                .iter()
+                .map(|a| a.request_id.clone())
+                .find(|rid| rid == &bare || rid.rsplit(':').next() == Some(bare.as_str()))
+                .ok_or_else(|| "The request is no longer pending".to_string())?;
+            app.decide(
+                id,
+                crate::provider::ApprovalDecision {
+                    request_id: full,
+                    approved,
+                },
+            )
+            .map_err(|e| e.message().to_string())?;
+            Ok(json!({ "sequence": sequence_for(app, principal, id).await }))
+        }
+        other => Err(format!("unsupported command: {other}")),
+    }
+}
+
 fn provider_alias(instance: &str) -> String {
     match instance.trim().to_ascii_lowercase().as_str() {
         "claude-code" | "claudecode" => "claude".to_string(),
@@ -382,32 +692,11 @@ async fn launch_thread(
         .ok_or_else(|| "title required".to_string())?
         .to_string();
     let selection = payload.get("modelSelection").cloned().unwrap_or(Value::Null);
-    let provider = provider_alias(
-        selection
-            .get("instanceId")
-            .and_then(Value::as_str)
-            .unwrap_or_default(),
-    );
+    let (provider, model) = selection_parts(&selection);
     if provider.is_empty() {
         return Err("modelSelection.instanceId required".to_string());
     }
-    let mut model = selection
-        .get("model")
-        .and_then(Value::as_str)
-        .unwrap_or_default()
-        .trim()
-        .to_string();
-    if let Some(options) = selection.get("options").and_then(Value::as_array) {
-        for option in options {
-            if option.get("id").and_then(Value::as_str) == Some("reasoningEffort")
-                && let Some(value) = option.get("value").and_then(Value::as_str)
-                && !value.trim().is_empty()
-                && !model.contains('#')
-            {
-                model = format!("{model}#{}", value.trim());
-            }
-        }
-    }
+    let model = model.unwrap_or_default();
     let writable = payload.get("runtimeMode").and_then(Value::as_str) != Some("approval-required");
     let settings = Settings {
         title,

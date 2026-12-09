@@ -320,7 +320,8 @@ JSON Effect-RPC envelopes (`Request`/`Exit`/`Chunk`/`Ping`/`Pong`/`Ack`/
 upstream-shaped), guard cookie/bearer auth + read-only scope gating.
 Implemented methods (2026-12-09): `server.probe`,
 `orchestration.getThreadProjection`, `orchestration.subscribeThread`,
-`orchestration.subscribeShell`, `orchestration.launchThread` — exercised by
+`orchestration.subscribeShell`, `orchestration.launchThread`,
+`orchestration.dispatchCommand` (subset, see §5h) — exercised by
 `tests/http.rs websocket_rpc_probe_projection_subscribe_and_launch` over a
 real socket. All other methods answer an upstream-style
 `Unknown request tag` Die defect. Typed error schemas are not reproduced
@@ -545,7 +546,7 @@ protocol, projections, and subscriptions are Pending.
 
 | WS method | Rust analogue | Status |
 |---|---|---|
-| `orchestration.dispatchCommand` | REST thread actions (different protocol) | Partial |
+| `orchestration.dispatchCommand` | WS `orchestration.dispatchCommand` (`src/ws.rs` subset: thread.create/archive/unarchive/pin/unpin/stop, thread.metadata.update (title only), thread.runtime-mode.set, thread.model-selection.set/provider.switch, message.dispatch (start_immediately/queue_after_active, text-only), runtime-request.respond (decision only)); REST thread actions remain the form analogue | Partial | Exercised 2026-12-09 over a real websocket (pin/metadata/runtime-mode/create apply to store; snooze + defer_start are honest defects). Gaps: remaining ~35 command types are `unsupported command` defects; client-minted ids ignored (store-assigned numeric); `sequence` is max message id, not a global event sequence; no command-id dedupe/log |
 | `orchestration.getTurnDiff` | run-diff panel | Partial |
 | `orchestration.getFullThreadDiff` | — | Pending |
 | `orchestration.searchThreads` | `GET /api/v1/search` | Partial |

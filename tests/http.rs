@@ -1423,6 +1423,91 @@ async fn websocket_rpc_probe_projection_subscribe_and_launch() -> Result<()> {
     assert_eq!(reply["exit"]["value"]["resumed"], true);
     assert_eq!(reply["exit"]["value"]["threadId"], launched_id);
 
+    // dispatchCommand: pin + metadata + runtime-mode apply to the store.
+    send_json(
+        &mut socket,
+        json!({"_tag": "Request", "id": 7, "tag": "orchestration.dispatchCommand", "payload": {
+            "type": "thread.pin", "commandId": "dc-1", "threadId": thread.id.to_string()
+        }, "headers": []}),
+    )
+    .await?;
+    let reply = recv_json(&mut socket).await?;
+    assert_eq!(reply["exit"]["_tag"], "Success", "{reply}");
+    assert!(reply["exit"]["value"]["sequence"].as_i64().unwrap() >= 0);
+    assert!(store.thread(thread.id)?.expect("thread").pinned);
+
+    send_json(
+        &mut socket,
+        json!({"_tag": "Request", "id": 8, "tag": "orchestration.dispatchCommand", "payload": {
+            "type": "thread.metadata.update", "commandId": "dc-2",
+            "threadId": thread.id.to_string(), "title": "Renamed over WS"
+        }, "headers": []}),
+    )
+    .await?;
+    let reply = recv_json(&mut socket).await?;
+    assert_eq!(reply["exit"]["_tag"], "Success", "{reply}");
+    assert_eq!(store.thread(thread.id)?.expect("thread").title, "Renamed over WS");
+
+    send_json(
+        &mut socket,
+        json!({"_tag": "Request", "id": 9, "tag": "orchestration.dispatchCommand", "payload": {
+            "type": "thread.runtime-mode.set", "commandId": "dc-3",
+            "threadId": thread.id.to_string(), "runtimeMode": "approval-required"
+        }, "headers": []}),
+    )
+    .await?;
+    let reply = recv_json(&mut socket).await?;
+    assert_eq!(reply["exit"]["_tag"], "Success", "{reply}");
+    assert!(!store.thread(thread.id)?.expect("thread").writable);
+
+    // thread.create mints a store thread (client ids are ignored).
+    let before = store.threads(false)?.len();
+    send_json(
+        &mut socket,
+        json!({"_tag": "Request", "id": 10, "tag": "orchestration.dispatchCommand", "payload": {
+            "type": "thread.create", "commandId": "dc-4", "threadId": "client-minted",
+            "projectId": project.id.to_string(), "title": "Created by dispatch",
+            "modelSelection": {"instanceId": "codex", "model": "gpt-5-codex"},
+            "runtimeMode": "full-access", "interactionMode": "default",
+            "branch": null, "worktreePath": null
+        }, "headers": []}),
+    )
+    .await?;
+    let reply = recv_json(&mut socket).await?;
+    assert_eq!(reply["exit"]["_tag"], "Success", "{reply}");
+    assert_eq!(store.threads(false)?.len(), before + 1);
+
+    // Unsupported commands and archived sends are defects, not fake success.
+    send_json(
+        &mut socket,
+        json!({"_tag": "Request", "id": 11, "tag": "orchestration.dispatchCommand", "payload": {
+            "type": "thread.snooze", "commandId": "dc-5", "threadId": thread.id.to_string()
+        }, "headers": []}),
+    )
+    .await?;
+    let reply = recv_json(&mut socket).await?;
+    assert_eq!(reply["exit"]["_tag"], "Failure");
+    assert!(reply["exit"]["cause"][0]["defect"]
+        .as_str()
+        .unwrap()
+        .contains("unsupported command: thread.snooze"));
+
+    send_json(
+        &mut socket,
+        json!({"_tag": "Request", "id": 12, "tag": "orchestration.dispatchCommand", "payload": {
+            "type": "message.dispatch", "commandId": "dc-6",
+            "threadId": thread.id.to_string(), "messageId": "m-1", "text": "hi",
+            "attachments": [], "dispatchMode": {"type": "defer_start"}
+        }, "headers": []}),
+    )
+    .await?;
+    let reply = recv_json(&mut socket).await?;
+    assert_eq!(reply["exit"]["_tag"], "Failure");
+    assert!(reply["exit"]["cause"][0]["defect"]
+        .as_str()
+        .unwrap()
+        .contains("unsupported dispatchMode: defer_start"));
+
     drop(socket);
     serve.abort();
     Ok(())

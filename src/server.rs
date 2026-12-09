@@ -300,7 +300,7 @@ impl App {
         Ok(snapshot)
     }
 
-    fn decide(&self, id: i64, form: ApprovalDecision) -> WebResult<()> {
+    pub(crate) fn decide(&self, id: i64, form: ApprovalDecision) -> WebResult<()> {
         let mut state = self.approvals.lock().map_err(|_| approval_lock_error())?;
         let inbox = state
             .get_mut(&id)
@@ -429,7 +429,7 @@ impl App {
         })
     }
 
-    fn update_thread(&self, id: i64, form: Settings) -> WebResult<Thread> {
+    pub(crate) fn update_thread(&self, id: i64, form: Settings) -> WebResult<Thread> {
         self.thread(id)?;
         if !self.store.update_settings(id, &form.validate()?)? {
             return Err(ApiError::conflict(
@@ -440,7 +440,7 @@ impl App {
         self.thread(id)
     }
 
-    fn archive(&self, id: i64, archived: bool) -> WebResult<Thread> {
+    pub(crate) fn archive(&self, id: i64, archived: bool) -> WebResult<Thread> {
         self.thread(id)?;
         if !self.store.archive(id, archived)? {
             return Err(ApiError::conflict(
@@ -451,7 +451,7 @@ impl App {
         self.thread(id)
     }
 
-    fn pin(&self, id: i64, pinned: bool) -> WebResult<Thread> {
+    pub(crate) fn pin(&self, id: i64, pinned: bool) -> WebResult<Thread> {
         self.thread(id)?;
         self.store.pin(id, pinned)?;
         let _ = self.updates.send(id);
@@ -581,7 +581,7 @@ impl App {
         }
     }
 
-    async fn cancel(&self, id: i64) -> WebResult<()> {
+    pub(crate) async fn cancel(&self, id: i64) -> WebResult<()> {
         self.thread(id)?;
         let runs = self.runs.lock().await;
         let token = runs

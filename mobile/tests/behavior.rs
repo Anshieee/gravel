@@ -13,8 +13,9 @@ use std::{
 };
 
 use workbench_mobile::{
-    add_local_project, cancel_thread, decide_approval, fetch_lists, fetch_snapshot, http_client,
-    redeem_pairing, register_project, send_prompt,
+    add_local_project, cancel_thread, decide_approval, fetch_issue_detail, fetch_issue_trackers,
+    fetch_lists, fetch_older_issue_comments, fetch_scope_issues, fetch_snapshot,
+    fetch_tracker_probe, http_client, redeem_pairing, register_project, send_prompt,
 };
 
 const DEVICE_TOKEN: &str = "wbd_0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef";
@@ -168,6 +169,57 @@ fn handle(stream: &mut TcpStream, seen: &Arc<Mutex<Vec<Recorded>>>) {
             "201 Created",
             "application/json",
             &format!(r#"{{"token":"{DEVICE_TOKEN}","id":5,"access":"operator"}}"#),
+        );
+    } else if path == "/api/v1/issue-trackers" {
+        respond(
+            stream,
+            "200 OK",
+            "application/json",
+            r#"[{"tracker":"linear","host":"linear.app","configured":true,"detail":null},{"tracker":"jira","host":"atlassian.net","configured":false,"detail":"Jira is not configured; set WORKBENCH_JIRA_BASE_URL, WORKBENCH_JIRA_EMAIL and WORKBENCH_JIRA_TOKEN"}]"#,
+        );
+    } else if path == "/api/v1/issue-trackers/linear" {
+        respond(
+            stream,
+            "200 OK",
+            "application/json",
+            r#"{"tracker":"linear","host":"linear.app","account":"ada","workspace":"acme","scopes":[{"key":"ENG","name":"Engineering"},{"key":"OPS","name":"Operations"}]}"#,
+        );
+    } else if path == "/api/v1/issue-trackers/jira" {
+        respond(
+            stream,
+            "409 Conflict",
+            "application/json",
+            r#"{"error":"Configure the Jira connection on the T3 Code host"}"#,
+        );
+    } else if path.starts_with("/api/v1/issue-trackers/linear/scopes/ENG/issues") {
+        if path.contains("cursor=abc") {
+            respond(
+                stream,
+                "200 OK",
+                "application/json",
+                r#"{"items":[{"tracker":"linear","host":"linear.app","scope":"ENG","key":"ENG-2","displayKey":"ENG-2","title":"Second page issue","url":"https://linear.app/acme/issue/ENG-2","author":null,"state":{"category":"open","name":"Todo"},"createdAt":"2026-01-01T00:00:00Z","updatedAt":"2026-01-02T00:00:00Z","closedAt":null,"assignees":[],"labels":[],"commentCount":0}],"nextCursor":null}"#,
+            );
+        } else {
+            respond(
+                stream,
+                "200 OK",
+                "application/json",
+                r#"{"items":[{"tracker":"linear","host":"linear.app","scope":"ENG","key":"ENG-1","displayKey":"ENG-1","title":"Fix parser","url":"https://linear.app/acme/issue/ENG-1","author":{"login":"ada"},"state":{"category":"open","name":"Todo"},"createdAt":"2026-01-01T00:00:00Z","updatedAt":"2026-01-02T00:00:00Z","closedAt":null,"assignees":[{"login":"grace"}],"labels":[{"name":"bug"}],"commentCount":2}],"nextCursor":"abc"}"#,
+            );
+        }
+    } else if path.starts_with("/api/v1/issue-trackers/linear/issues/ENG-1/comments") {
+        respond(
+            stream,
+            "200 OK",
+            "application/json",
+            r#"{"comments":[{"id":"c0","author":{"login":"ada"},"body":"older note","createdAt":"2025-12-31T00:00:00Z","reactions":[]}],"nextCursor":null}"#,
+        );
+    } else if path == "/api/v1/issue-trackers/linear/issues/ENG-1" {
+        respond(
+            stream,
+            "200 OK",
+            "application/json",
+            r#"{"tracker":"linear","host":"linear.app","scope":"ENG","key":"ENG-1","displayKey":"ENG-1","title":"Fix parser","url":"https://linear.app/acme/issue/ENG-1","author":{"login":"ada"},"state":{"category":"open","name":"Todo"},"createdAt":"2026-01-01T00:00:00Z","updatedAt":"2026-01-02T00:00:00Z","closedAt":null,"assignees":[{"login":"grace"}],"labels":[{"name":"bug"}],"commentCount":2,"body":"Parser body","viewer":"ada","viewerPermissions":{"setState":true,"comment":true,"edit":true,"labels":true,"assignees":true},"capabilities":{"create":true,"edit":true,"comment":true,"labels":true,"assignees":true,"reactions":true,"templates":false,"linkedPullRequests":true,"events":true,"search":true,"internalComments":false},"states":[{"category":"open","name":"Todo"},{"category":"closed","name":"Done"}],"reactions":[],"comments":[{"id":"c1","author":{"login":"grace"},"body":"first page note","createdAt":"2026-01-03T00:00:00Z","reactions":[]}],"commentsCursor":"older-1","commentAudiences":false,"events":[],"linkedPullRequests":[]}"#,
         );
     } else if path.starts_with("/redirect-me") {
         // A redirect must never be followed (no token leakage).
@@ -427,6 +479,160 @@ async fn unauthorized_surfaces_and_bad_token_never_reaches_header() {
         .unwrap_err();
     assert!(err.message.contains("whitespace"), "got: {}", err.message);
     assert_eq!(stub.recorded().len(), before, "no request may be sent");
+
+    stub.shutdown();
+}
+
+#[tokio::test]
+async fn issue_discovery_listing_detail_and_older_comments_hit_tracker_endpoints() {
+    let stub = start_stub();
+    let client = http_client().unwrap();
+
+    // Discovery: configured Linear row + honest unconfigured Jira detail.
+    let trackers = fetch_issue_trackers(&client, &stub.base, Some("tok_test123"))
+        .await
+        .unwrap();
+    assert_eq!(trackers.len(), 2);
+    assert!(trackers[0].configured);
+    assert_eq!(trackers[0].tracker, "linear");
+    assert!(!trackers[1].configured);
+    assert!(
+        trackers[1]
+            .detail
+            .as_deref()
+            .unwrap()
+            .contains("WORKBENCH_JIRA_BASE_URL"),
+        "{}",
+        trackers[1].detail.as_deref().unwrap()
+    );
+
+    // Probe: account + scopes for the configured tracker.
+    let probe = fetch_tracker_probe(&client, &stub.base, Some("tok_test123"), "linear")
+        .await
+        .unwrap();
+    assert_eq!(probe.account, "ada");
+    assert_eq!(probe.workspace.as_deref(), Some("acme"));
+    assert_eq!(probe.scopes.len(), 2);
+    assert_eq!(probe.scopes[0].key, "ENG");
+
+    // Unconfigured probe fails honestly with the server's message.
+    let err = fetch_tracker_probe(&client, &stub.base, Some("tok_test123"), "jira")
+        .await
+        .unwrap_err();
+    assert!(
+        err.message.contains("Configure the Jira connection"),
+        "{}",
+        err.message
+    );
+
+    // First listing page (default open state), then the cursor page.
+    let page = fetch_scope_issues(
+        &client,
+        &stub.base,
+        Some("tok_test123"),
+        "linear",
+        "ENG",
+        "open",
+        None,
+        None,
+    )
+    .await
+    .unwrap();
+    assert_eq!(page.items.len(), 1);
+    assert_eq!(page.items[0].key, "ENG-1");
+    assert_eq!(page.items[0].title, "Fix parser");
+    assert_eq!(page.items[0].labels[0].name, "bug");
+    assert_eq!(page.next_cursor.as_deref(), Some("abc"));
+
+    let page2 = fetch_scope_issues(
+        &client,
+        &stub.base,
+        Some("tok_test123"),
+        "linear",
+        "ENG",
+        "open",
+        None,
+        Some("abc"),
+    )
+    .await
+    .unwrap();
+    assert_eq!(page2.items[0].key, "ENG-2");
+    assert_eq!(page2.next_cursor, None);
+
+    // Read-only detail: flattened summary + body + first comment page.
+    let detail = fetch_issue_detail(&client, &stub.base, Some("tok_test123"), "linear", "ENG-1")
+        .await
+        .unwrap();
+    assert_eq!(detail.summary.key, "ENG-1");
+    assert_eq!(detail.summary.scope, "ENG");
+    assert_eq!(detail.body, "Parser body");
+    assert!(detail.viewer_permissions.comment);
+    assert_eq!(detail.comments[0].body, "first page note");
+    assert_eq!(detail.comments_cursor.as_deref(), Some("older-1"));
+
+    // Older comments page past the detail's cursor.
+    let older = fetch_older_issue_comments(
+        &client,
+        &stub.base,
+        Some("tok_test123"),
+        "linear",
+        "ENG-1",
+        "older-1",
+    )
+    .await
+    .unwrap();
+    assert_eq!(older.comments[0].body, "older note");
+    assert_eq!(older.next_cursor, None);
+
+    // Unknown tracker kinds are refused before any request is sent.
+    let before = stub.recorded().len();
+    let err = fetch_scope_issues(
+        &client,
+        &stub.base,
+        Some("tok_test123"),
+        "github",
+        "ENG",
+        "open",
+        None,
+        None,
+    )
+    .await
+    .unwrap_err();
+    assert!(
+        err.message.contains("Unknown issue tracker"),
+        "{}",
+        err.message
+    );
+    assert_eq!(stub.recorded().len(), before, "no request may be sent");
+
+    let seen = stub.recorded();
+    let paths: Vec<&str> = seen.iter().map(|r| r.path.as_str()).collect();
+    for expected in [
+        "/api/v1/issue-trackers",
+        "/api/v1/issue-trackers/linear",
+        "/api/v1/issue-trackers/jira",
+        "/api/v1/issue-trackers/linear/scopes/ENG/issues?state=open&limit=50",
+        "/api/v1/issue-trackers/linear/scopes/ENG/issues?state=open&limit=50&cursor=abc",
+        "/api/v1/issue-trackers/linear/issues/ENG-1",
+        "/api/v1/issue-trackers/linear/issues/ENG-1/comments?cursor=older-1",
+    ] {
+        assert!(
+            paths.contains(&expected),
+            "missing {expected}; saw {paths:?}"
+        );
+    }
+    // Bearer token on every tracker call (reads included).
+    for request in &seen {
+        if request.path.starts_with("/api/v1/issue-trackers") {
+            assert_eq!(
+                request.authorization.as_deref(),
+                Some("Bearer tok_test123"),
+                "{}",
+                request.path
+            );
+            assert_eq!(request.method, "GET", "issue reads must be GETs");
+        }
+    }
 
     stub.shutdown();
 }

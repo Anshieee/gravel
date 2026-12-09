@@ -318,6 +318,8 @@ async fn device_pairing_narrows_access_persists_and_revokes() -> Result<()> {
     let workspace = text(workspace).await?;
     assert!(workspace.contains("Test thread"));
     assert!(!workspace.contains("Send prompt") && !workspace.contains("Device access"));
+    let trackers = auth_request(&router, Method::GET, "/api/v1/issue-trackers", Some(device), None).await?;
+    assert_eq!(trackers.status(), StatusCode::OK);
     for (method, path) in [
         (
             Method::GET,
@@ -325,6 +327,7 @@ async fn device_pairing_narrows_access_persists_and_revokes() -> Result<()> {
         ),
         (Method::POST, format!("/api/v1/threads/{}/send", thread.id)),
         (Method::GET, "/issues".into()),
+        (Method::POST, "/api/v1/issue-trackers/jira/scopes/ENG/issues".into()),
         (Method::GET, "/api/v1/auth/devices".into()),
         (Method::POST, "/mcp".into()),
     ] {

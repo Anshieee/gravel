@@ -345,8 +345,14 @@ pub fn http_client() -> Result<Client, ApiError> {
 
 fn api_url(origin: &Url, route: &str) -> Url {
     let mut url = origin.clone();
-    url.set_path(&format!("/api/v1{route}"));
-    url.set_query(None);
+    // Routes may carry an already-percent-encoded query (`?state=open&q=…`);
+    // it is split off here so `set_path` never encodes the `?` itself.
+    let (path, query) = match route.split_once('?') {
+        Some((path, query)) => (path, Some(query)),
+        None => (route, None),
+    };
+    url.set_path(&format!("/api/v1{path}"));
+    url.set_query(query);
     url.set_fragment(None);
     url
 }
@@ -2056,6 +2062,547 @@ pub async fn clone_and_register_project(
 }
 
 // ---------------------------------------------------------------------------
+// Issues inbox + read-only detail (PARITY §3 — upstream `features/issues`)
+// ---------------------------------------------------------------------------
+//
+// Mirrors upstream `IssuesScreen` + `IssueRouteScreen` as far as this
+// server's real APIs go, for the one environment this client is connected
+// to. The host exposes tracker reads over plain HTTP (upstream uses WS
+// `issues.*` RPCs, which this client only uses for branch/git calls):
+//
+// * discovery: `GET /api/v1/issue-trackers` (`TrackerAvailability` rows:
+//   `linear`/`jira`, `configured`, and a `detail` naming what is missing);
+// * scopes: `GET /api/v1/issue-trackers/{kind}` (`TrackerProbe`: account,
+//   workspace host, and the team/project keys the credential can reach);
+// * listing: `GET /api/v1/issue-trackers/{kind}/scopes/{scope}/issues`
+//   with `state` (`open` default, mirroring upstream), `q`, `cursor`, and
+//   `limit` — the server's `Search` shape;
+// * detail: `GET /api/v1/issue-trackers/{kind}/issues/{key}` (flattened
+//   summary + body, comments first page, events, linked PRs, viewer
+//   permissions/capabilities) and `…/issues/{key}/comments?cursor=` for
+//   older comment pages.
+//
+// This client is *read-only* for issues: it never calls the host's
+// comment/create/update/state/reaction endpoints. Detail surfaces state
+// the permissions/capabilities the host reported and says commenting and
+// editing are not offered here, rather than pretending they worked.
+// Upstream groups an inbox across environments/projects by each project's
+// tracker; this single-connection client groups by the host-discovered
+// tracker scopes instead (no project→tracker mapping exists on this host).
+
+/// Human label for a tracker kind (`linear` → `Linear`).
+pub fn tracker_label(kind: &str) -> String {
+    match kind.trim().to_ascii_lowercase().as_str() {
+        "linear" => "Linear".to_owned(),
+        "jira" => "Jira".to_owned(),
+        other => other.to_owned(),
+    }
+}
+
+/// Validate/normalise a tracker kind to its URL spelling (`linear`/`jira`).
+pub fn clean_tracker_kind(raw: &str) -> Result<String, String> {
+    let kind = raw.trim().to_ascii_lowercase();
+    match kind.as_str() {
+        "linear" | "jira" => Ok(kind),
+        "" => Err("No issue tracker selected.".into()),
+        other => Err(format!(
+            "Unknown issue tracker {other:?}. This host only exposes Linear and Jira trackers."
+        )),
+    }
+}
+
+/// Validate a tracker scope (a Linear team key or a Jira project key).
+pub fn clean_issue_scope(raw: &str) -> Result<String, String> {
+    let scope = raw.trim();
+    if scope.is_empty() {
+        return Err("Enter a team or project key first (for example ENG).".into());
+    }
+    if scope.len() > 120 || scope.chars().any(char::is_control) {
+        return Err("Team/project key is too long or contains control characters.".into());
+    }
+    if scope.contains(['/', '\\', '?', '#']) {
+        return Err("Team/project key cannot contain `/`, `\\`, `?`, or `#`.".into());
+    }
+    Ok(scope.to_owned())
+}
+
+/// Validate an issue key (`ENG-123`, `OPS-42`, …).
+pub fn clean_issue_key(raw: &str) -> Result<String, String> {
+    let key = raw.trim();
+    if key.is_empty() {
+        return Err("No issue selected.".into());
+    }
+    if key.len() > 120 || key.chars().any(char::is_control) || key.contains(['/', '\\', '?', '#']) {
+        return Err("Issue key is malformed.".into());
+    }
+    Ok(key.to_owned())
+}
+
+/// Percent-encode one path segment (RFC 3986 unreserved characters kept).
+pub fn encode_path_segment(value: &str) -> String {
+    encode_component(value)
+}
+
+/// Percent-encode one query value (same unreserved set; spaces become
+/// `%20`, never `+`, so a cursor round-trips byte-for-byte).
+pub fn encode_query_value(value: &str) -> String {
+    encode_component(value)
+}
+
+fn encode_component(value: &str) -> String {
+    let mut out = String::with_capacity(value.len());
+    for byte in value.bytes() {
+        match byte {
+            b'A'..=b'Z' | b'a'..=b'z' | b'0'..=b'9' | b'-' | b'_' | b'.' | b'~' => {
+                out.push(byte as char);
+            }
+            _ => out.push_str(&format!("%{byte:02X}")),
+        }
+    }
+    out
+}
+
+/// Normalise a listing state filter to `open`/`closed`/`all` (default
+/// `open`, upstream `DEFAULT_ISSUE_LIST_INPUT`).
+pub fn clean_issue_state_filter(raw: &str) -> Result<String, String> {
+    let state = raw.trim().to_ascii_lowercase();
+    match state.as_str() {
+        "" | "open" => Ok("open".to_owned()),
+        "closed" | "all" => Ok(state),
+        other => Err(format!(
+            "Unknown issue state filter {other:?}; use open, closed, or all."
+        )),
+    }
+}
+
+/// Display label for a state filter value.
+pub fn issue_state_filter_label(state: &str) -> &'static str {
+    match state {
+        "closed" => "Closed",
+        "all" => "All states",
+        _ => "Open",
+    }
+}
+
+const ISSUES_DEFAULT_LIMIT: usize = 50;
+
+/// Route (path + encoded query) for one scope listing page.
+pub fn issue_list_route(
+    kind: &str,
+    scope: &str,
+    state: &str,
+    query: Option<&str>,
+    cursor: Option<&str>,
+    limit: Option<usize>,
+) -> Result<String, String> {
+    let kind = clean_tracker_kind(kind)?;
+    let scope = clean_issue_scope(scope)?;
+    let state = clean_issue_state_filter(state)?;
+    let limit = limit.unwrap_or(ISSUES_DEFAULT_LIMIT).clamp(1, 100);
+    let mut route = format!(
+        "/issue-trackers/{kind}/scopes/{}/issues?state={}&limit={limit}",
+        encode_path_segment(&scope),
+        encode_query_value(&state),
+    );
+    if let Some(query) = query.filter(|q| !q.trim().is_empty()) {
+        route.push_str(&format!("&q={}", encode_query_value(query.trim())));
+    }
+    if let Some(cursor) = cursor.filter(|c| !c.is_empty()) {
+        route.push_str(&format!("&cursor={}", encode_query_value(cursor)));
+    }
+    Ok(route)
+}
+
+/// One row of `GET /api/v1/issue-trackers` (`TrackerAvailability`).
+#[derive(Debug, Clone, Default, Deserialize)]
+pub struct TrackerAvailability {
+    #[serde(default)]
+    pub tracker: String,
+    #[serde(default)]
+    pub host: String,
+    #[serde(default)]
+    pub configured: bool,
+    #[serde(default)]
+    pub detail: Option<String>,
+}
+
+impl TrackerAvailability {
+    pub fn label(&self) -> String {
+        tracker_label(&self.tracker)
+    }
+}
+
+/// One scope from a tracker probe (a team/project the credential sees).
+#[derive(Debug, Clone, Default, Deserialize)]
+pub struct TrackerScope {
+    #[serde(default)]
+    pub key: String,
+    #[serde(default)]
+    pub name: String,
+}
+
+/// `GET /api/v1/issue-trackers/{kind}` (`TrackerProbe`).
+#[derive(Debug, Clone, Default, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct TrackerProbe {
+    #[serde(default)]
+    pub tracker: String,
+    #[serde(default)]
+    pub host: String,
+    #[serde(default)]
+    pub account: String,
+    #[serde(default)]
+    pub workspace: Option<String>,
+    #[serde(default)]
+    pub scopes: Vec<TrackerScope>,
+}
+
+/// A workflow state as the tracker names it, plus its open/closed category.
+#[derive(Debug, Clone, Default, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct IssueStateView {
+    #[serde(default)]
+    pub category: String,
+    #[serde(default)]
+    pub name: String,
+    #[serde(default)]
+    pub close_reason: Option<String>,
+}
+
+/// A person/bot as a tracker names them.
+#[derive(Debug, Clone, Default, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct IssueActorView {
+    #[serde(default)]
+    pub login: String,
+    #[serde(default)]
+    pub name: Option<String>,
+    #[serde(default)]
+    pub avatar_url: Option<String>,
+    #[serde(default)]
+    pub is_bot: bool,
+}
+
+impl IssueActorView {
+    /// Login with the display name appended when present and different.
+    pub fn display(&self) -> String {
+        match &self.name {
+            Some(name) if !name.trim().is_empty() && name.trim() != self.login => {
+                format!("{} ({})", self.login, name.trim())
+            }
+            _ => {
+                if self.login.trim().is_empty() {
+                    "Unknown".to_owned()
+                } else {
+                    self.login.clone()
+                }
+            }
+        }
+    }
+}
+
+/// A label name with its tracker colour, where reported.
+#[derive(Debug, Clone, Default, Deserialize)]
+pub struct IssueLabelView {
+    #[serde(default)]
+    pub name: String,
+    #[serde(default)]
+    pub color: Option<String>,
+}
+
+/// One issue row (`IssueSummary`).
+#[derive(Debug, Clone, Default, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct IssueSummaryView {
+    #[serde(default)]
+    pub tracker: String,
+    #[serde(default)]
+    pub host: String,
+    #[serde(default)]
+    pub scope: String,
+    #[serde(default)]
+    pub key: String,
+    #[serde(default)]
+    pub display_key: String,
+    #[serde(default)]
+    pub title: String,
+    #[serde(default)]
+    pub url: String,
+    #[serde(default)]
+    pub author: Option<IssueActorView>,
+    #[serde(default)]
+    pub state: IssueStateView,
+    #[serde(default)]
+    pub created_at: String,
+    #[serde(default)]
+    pub updated_at: String,
+    #[serde(default)]
+    pub closed_at: Option<String>,
+    #[serde(default)]
+    pub assignees: Vec<IssueActorView>,
+    #[serde(default)]
+    pub labels: Vec<IssueLabelView>,
+    #[serde(default)]
+    pub comment_count: u64,
+}
+
+/// One page of a scope listing (`IssuePage`).
+#[derive(Debug, Clone, Default, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct IssuePageView {
+    #[serde(default)]
+    pub items: Vec<IssueSummaryView>,
+    #[serde(default)]
+    pub next_cursor: Option<String>,
+}
+
+/// A grouped reaction (`IssueReaction`).
+#[derive(Debug, Clone, Default, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct IssueReactionView {
+    #[serde(default)]
+    pub content: String,
+    #[serde(default)]
+    pub count: u64,
+    #[serde(default)]
+    pub actors: Vec<String>,
+    #[serde(default)]
+    pub viewer_has_reacted: bool,
+}
+
+/// One comment on an issue detail (`IssueComment`).
+#[derive(Debug, Clone, Default, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct IssueCommentView {
+    #[serde(default)]
+    pub id: String,
+    #[serde(default)]
+    pub author: Option<IssueActorView>,
+    #[serde(default)]
+    pub body: String,
+    #[serde(default)]
+    pub created_at: String,
+    #[serde(default)]
+    pub url: Option<String>,
+    #[serde(default)]
+    pub reactions: Vec<IssueReactionView>,
+    #[serde(default)]
+    pub internal: bool,
+}
+
+/// One timeline event (`IssueEvent`): a raw kind + optional detail. The
+/// upstream sentence rendering (`issueEventSentence`) is not reproduced;
+/// the kind/detail text is shown verbatim instead of inventing prose.
+#[derive(Debug, Clone, Default, Deserialize)]
+pub struct IssueEventView {
+    #[serde(default)]
+    pub id: String,
+    #[serde(default)]
+    pub kind: String,
+    #[serde(default)]
+    pub actor: Option<IssueActorView>,
+    #[serde(default, rename = "createdAt")]
+    pub created_at: String,
+    #[serde(default)]
+    pub detail: Option<String>,
+}
+
+/// A pull/merge request an issue links to (`IssueLinkedPullRequest`).
+#[derive(Debug, Clone, Default, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct IssueLinkedPullRequestView {
+    #[serde(default)]
+    pub repository: String,
+    #[serde(default)]
+    pub number: u64,
+    #[serde(default)]
+    pub title: String,
+    #[serde(default)]
+    pub url: String,
+    #[serde(default)]
+    pub state: String,
+    #[serde(default)]
+    pub is_draft: bool,
+    #[serde(default)]
+    pub closes_issue: bool,
+}
+
+/// What the signed-in tracker account may do with one issue.
+#[derive(Debug, Clone, Default, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ViewerPermissionsView {
+    #[serde(default)]
+    pub set_state: bool,
+    #[serde(default)]
+    pub comment: bool,
+    #[serde(default)]
+    pub edit: bool,
+    #[serde(default)]
+    pub labels: bool,
+    #[serde(default)]
+    pub assignees: bool,
+}
+
+/// What a tracker adapter can do at all (reported on every detail).
+#[derive(Debug, Clone, Default, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct IssueCapabilitiesView {
+    #[serde(default)]
+    pub create: bool,
+    #[serde(default)]
+    pub edit: bool,
+    #[serde(default)]
+    pub comment: bool,
+    #[serde(default)]
+    pub labels: bool,
+    #[serde(default)]
+    pub assignees: bool,
+    #[serde(default)]
+    pub reactions: bool,
+    #[serde(default)]
+    pub templates: bool,
+    #[serde(default)]
+    pub linked_pull_requests: bool,
+    #[serde(default)]
+    pub events: bool,
+    #[serde(default)]
+    pub search: bool,
+    #[serde(default)]
+    pub internal_comments: bool,
+}
+
+/// A full issue read (`IssueDetail`): the summary fields are flattened
+/// beside `body`, so this nests [`IssueSummaryView`] with `#[serde(flatten)]`.
+#[derive(Debug, Clone, Default, Deserialize)]
+pub struct IssueDetailView {
+    #[serde(flatten)]
+    pub summary: IssueSummaryView,
+    #[serde(default)]
+    pub body: String,
+    #[serde(default)]
+    pub viewer: Option<String>,
+    #[serde(default, rename = "viewerPermissions")]
+    pub viewer_permissions: ViewerPermissionsView,
+    #[serde(default)]
+    pub capabilities: IssueCapabilitiesView,
+    #[serde(default)]
+    pub states: Vec<IssueStateView>,
+    #[serde(default)]
+    pub reactions: Vec<IssueReactionView>,
+    #[serde(default)]
+    pub comments: Vec<IssueCommentView>,
+    #[serde(default, rename = "commentsCursor")]
+    pub comments_cursor: Option<String>,
+    #[serde(default, rename = "commentAudiences")]
+    pub comment_audiences: bool,
+    #[serde(default)]
+    pub events: Vec<IssueEventView>,
+    #[serde(default, rename = "linkedPullRequests")]
+    pub linked_pull_requests: Vec<IssueLinkedPullRequestView>,
+}
+
+/// One page of older comments (`CommentsPage`).
+#[derive(Debug, Clone, Default, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct CommentsPageView {
+    #[serde(default)]
+    pub comments: Vec<IssueCommentView>,
+    #[serde(default)]
+    pub next_cursor: Option<String>,
+}
+
+/// `GET /api/v1/issue-trackers` — which trackers the host has configured,
+/// without probing any of them. Unconfigured rows carry the honest reason.
+pub async fn fetch_issue_trackers(
+    client: &Client,
+    origin: &Url,
+    token: Option<&str>,
+) -> Result<Vec<TrackerAvailability>, ApiError> {
+    request_json(client, Method::GET, origin, token, "/issue-trackers", None).await
+}
+
+/// `GET /api/v1/issue-trackers/{kind}` — who the credential signs in as and
+/// which scopes (teams/projects) it can reach.
+pub async fn fetch_tracker_probe(
+    client: &Client,
+    origin: &Url,
+    token: Option<&str>,
+    kind: &str,
+) -> Result<TrackerProbe, ApiError> {
+    let kind = clean_tracker_kind(kind).map_err(api_err)?;
+    request_json(
+        client,
+        Method::GET,
+        origin,
+        token,
+        &format!("/issue-trackers/{kind}"),
+        None,
+    )
+    .await
+}
+
+/// One page of issues in a tracker scope. `state` defaults to `open`
+/// (upstream's default listing); an empty/blank `query` is omitted.
+#[allow(clippy::too_many_arguments)]
+pub async fn fetch_scope_issues(
+    client: &Client,
+    origin: &Url,
+    token: Option<&str>,
+    kind: &str,
+    scope: &str,
+    state: &str,
+    query: Option<&str>,
+    cursor: Option<&str>,
+) -> Result<IssuePageView, ApiError> {
+    let route = issue_list_route(kind, scope, state, query, cursor, None).map_err(api_err)?;
+    request_json(client, Method::GET, origin, token, &route, None).await
+}
+
+/// `GET /api/v1/issue-trackers/{kind}/issues/{key}` — the full read-only
+/// detail (body, first comment page, events, linked PRs, permissions).
+pub async fn fetch_issue_detail(
+    client: &Client,
+    origin: &Url,
+    token: Option<&str>,
+    kind: &str,
+    key: &str,
+) -> Result<IssueDetailView, ApiError> {
+    let kind = clean_tracker_kind(kind).map_err(api_err)?;
+    let key = clean_issue_key(key).map_err(api_err)?;
+    request_json(
+        client,
+        Method::GET,
+        origin,
+        token,
+        &format!(
+            "/issue-trackers/{kind}/issues/{}",
+            encode_path_segment(&key)
+        ),
+        None,
+    )
+    .await
+}
+
+/// `GET …/issues/{key}/comments?cursor=` — the next older comment page.
+pub async fn fetch_older_issue_comments(
+    client: &Client,
+    origin: &Url,
+    token: Option<&str>,
+    kind: &str,
+    key: &str,
+    cursor: &str,
+) -> Result<CommentsPageView, ApiError> {
+    let kind = clean_tracker_kind(kind).map_err(api_err)?;
+    let key = clean_issue_key(key).map_err(api_err)?;
+    let route = format!(
+        "/issue-trackers/{kind}/issues/{}/comments?cursor={}",
+        encode_path_segment(&key),
+        encode_query_value(cursor),
+    );
+    request_json(client, Method::GET, origin, token, &route, None).await
+}
+
+// ---------------------------------------------------------------------------
 // Session storage (app-private; see module docs for honest limits)
 // ---------------------------------------------------------------------------
 
@@ -3366,5 +3913,114 @@ mod tests {
             "{}",
             error.message
         );
+    }
+
+    // -- issues inbox/detail (PARITY §3) --------------------------------------
+
+    #[test]
+    fn issue_kind_scope_key_and_state_rules() {
+        assert_eq!(clean_tracker_kind(" Linear ").unwrap(), "linear");
+        assert_eq!(clean_tracker_kind("JIRA").unwrap(), "jira");
+        assert!(clean_tracker_kind("github").is_err());
+        assert!(clean_tracker_kind("").is_err());
+        assert_eq!(tracker_label("linear"), "Linear");
+        assert_eq!(tracker_label("jira"), "Jira");
+        assert_eq!(tracker_label("other"), "other");
+
+        assert_eq!(clean_issue_scope(" ENG ").unwrap(), "ENG");
+        assert_eq!(clean_issue_scope("OPS").unwrap(), "OPS");
+        assert!(clean_issue_scope("").is_err());
+        assert!(clean_issue_scope("a/b").is_err());
+        assert!(clean_issue_scope("a?b").is_err());
+        assert_eq!(clean_issue_key("ENG-123").unwrap(), "ENG-123");
+        assert!(clean_issue_key("").is_err());
+        assert!(clean_issue_key("ENG/123").is_err());
+
+        assert_eq!(clean_issue_state_filter("").unwrap(), "open");
+        assert_eq!(clean_issue_state_filter("OPEN").unwrap(), "open");
+        assert_eq!(clean_issue_state_filter("closed").unwrap(), "closed");
+        assert_eq!(clean_issue_state_filter("All").unwrap(), "all");
+        assert!(clean_issue_state_filter("done").is_err());
+        assert_eq!(issue_state_filter_label("open"), "Open");
+        assert_eq!(issue_state_filter_label("all"), "All states");
+    }
+
+    #[test]
+    fn issue_list_route_encodes_query_and_cursor() {
+        assert_eq!(
+            issue_list_route("linear", "ENG", "open", None, None, None).unwrap(),
+            "/issue-trackers/linear/scopes/ENG/issues?state=open&limit=50"
+        );
+        assert_eq!(
+            issue_list_route(
+                "jira",
+                "OPS",
+                "all",
+                Some("  fix parser & co "),
+                Some("cur/sor+1"),
+                Some(500)
+            )
+            .unwrap(),
+            "/issue-trackers/jira/scopes/OPS/issues?state=all&limit=100&q=fix%20parser%20%26%20co&cursor=cur%2Fsor%2B1"
+        );
+        assert_eq!(encode_path_segment("a b/c"), "a%20b%2Fc");
+        assert_eq!(encode_query_value("a+b"), "a%2Bb");
+        assert!(issue_list_route("github", "ENG", "open", None, None, None).is_err());
+        assert!(issue_list_route("linear", " a/b ", "open", None, None, None).is_err());
+        assert!(issue_list_route("linear", "ENG", "done", None, None, None).is_err());
+    }
+
+    #[test]
+    fn issue_json_shapes_parse_host_payloads() {
+        let trackers: Vec<TrackerAvailability> = serde_json::from_str(
+            r#"[{"tracker":"linear","host":"linear.app","configured":true,"detail":null},{"tracker":"jira","host":"atlassian.net","configured":false,"detail":"Jira is not configured; set WORKBENCH_JIRA_BASE_URL"}]"#,
+        )
+        .unwrap();
+        assert!(trackers[0].configured);
+        assert_eq!(trackers[0].label(), "Linear");
+        assert!(!trackers[1].configured);
+        assert!(
+            trackers[1]
+                .detail
+                .as_deref()
+                .unwrap()
+                .contains("WORKBENCH_JIRA_BASE_URL")
+        );
+
+        let probe: TrackerProbe = serde_json::from_str(
+            r#"{"tracker":"linear","host":"linear.app","account":"ada","workspace":"acme","scopes":[{"key":"ENG","name":"Engineering"}]}"#,
+        )
+        .unwrap();
+        assert_eq!(probe.account, "ada");
+        assert_eq!(probe.scopes[0].key, "ENG");
+
+        let page: IssuePageView = serde_json::from_str(
+            r#"{"items":[{"tracker":"linear","host":"linear.app","scope":"ENG","key":"ENG-1","displayKey":"ENG-1","title":"Fix parser","url":"https://linear.app/acme/issue/ENG-1","author":{"login":"ada","name":"Ada L"},"state":{"category":"open","name":"Todo"},"createdAt":"2026-01-01T00:00:00Z","updatedAt":"2026-01-02T00:00:00Z","closedAt":null,"assignees":[{"login":"grace"}],"labels":[{"name":"bug","color":"red"}],"commentCount":3}],"nextCursor":"abc"}"#,
+        )
+        .unwrap();
+        assert_eq!(page.items.len(), 1);
+        assert_eq!(page.items[0].display_key, "ENG-1");
+        assert_eq!(page.items[0].state.name, "Todo");
+        assert_eq!(
+            page.items[0].author.as_ref().unwrap().display(),
+            "ada (Ada L)"
+        );
+        assert_eq!(page.next_cursor.as_deref(), Some("abc"));
+
+        let detail: IssueDetailView = serde_json::from_str(
+            r#"{"tracker":"linear","host":"linear.app","scope":"ENG","key":"ENG-1","displayKey":"ENG-1","title":"Fix parser","url":"https://linear.app/acme/issue/ENG-1","author":null,"state":{"category":"open","name":"Todo"},"createdAt":"2026-01-01T00:00:00Z","updatedAt":"2026-01-02T00:00:00Z","closedAt":null,"assignees":[],"labels":[],"commentCount":1,"body":"Body text","viewer":"ada","viewerPermissions":{"setState":true,"comment":true,"edit":false,"labels":true,"assignees":false},"capabilities":{"create":true,"edit":true,"comment":true,"labels":true,"assignees":true,"reactions":true,"templates":false,"linkedPullRequests":true,"events":true,"search":true,"internalComments":false},"states":[{"category":"open","name":"Todo"}],"reactions":[{"content":"heart","count":2,"actors":["grace"],"viewerHasReacted":true}],"comments":[{"id":"c1","author":{"login":"ada"},"body":"hi","createdAt":"2026-01-03T00:00:00Z","url":null,"reactions":[],"internal":false}],"commentsCursor":"older-1","commentAudiences":false,"events":[{"id":"e1","kind":"created","actor":{"login":"ada"},"createdAt":"2026-01-01T00:00:00Z","detail":null}],"linkedPullRequests":[{"repository":"octo/repo","number":9,"title":"Fix it","url":"https://github.com/octo/repo/pull/9","state":"open","isDraft":true,"closesIssue":true}]}"#,
+        )
+        .unwrap();
+        assert_eq!(detail.summary.key, "ENG-1");
+        assert_eq!(detail.body, "Body text");
+        assert!(detail.viewer_permissions.comment);
+        assert!(!detail.viewer_permissions.edit);
+        assert!(detail.capabilities.reactions);
+        assert_eq!(detail.comments_cursor.as_deref(), Some("older-1"));
+        assert_eq!(detail.comments[0].body, "hi");
+        assert_eq!(detail.events[0].kind, "created");
+        assert_eq!(detail.linked_pull_requests[0].number, 9);
+        assert!(detail.linked_pull_requests[0].closes_issue);
+        assert_eq!(detail.reactions[0].content, "heart");
     }
 }

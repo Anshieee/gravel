@@ -27,18 +27,20 @@ use eframe::egui::{self, Color32, RichText};
 use reqwest::{Client, Url};
 
 use crate::{
-    AddedProject, ApiError, BranchDestination, BrowseEntry, CreatedNewProject, CreatedTask,
-    ListsData, MobileConfig, NewThreadRequest, PairResponse, Project, ProjectBranches,
-    ProviderInfo, RepositoryLookup, SessionStore, Snapshot, SourceProviderInfo, Thread,
-    access_allows_mutation, add_local_project, browse_directory_path, browse_filter_for_path,
-    build_new_thread_request, cancel_thread, clean_new_project_name, clone_and_register_project,
-    clone_destination_path, create_new_project, create_task, decide_approval,
-    discover_source_control, fetch_folder_browse, fetch_lists, fetch_new_projects_root,
-    fetch_project_branches, fetch_snapshot, fetch_threads, filter_branches, filter_projects,
-    get_clone_directory_name, lookup_repository, models_for_provider, new_project_slug,
-    normalize_clone_url, path_parent, redeem_pairing, resolve_add_project_path, send_prompt,
-    validate_branch_name, validate_prompt, validate_repository_input, validate_server_url,
-    visible_folder_entries,
+    AddedProject, ApiError, BranchDestination, BrowseEntry, CommentsPageView, CreatedNewProject,
+    CreatedTask, IssueCommentView, IssueDetailView, IssuePageView, IssueSummaryView, ListsData,
+    MobileConfig, NewThreadRequest, PairResponse, Project, ProjectBranches, ProviderInfo,
+    RepositoryLookup, SessionStore, Snapshot, SourceProviderInfo, Thread, TrackerAvailability,
+    TrackerProbe, access_allows_mutation, add_local_project, browse_directory_path,
+    browse_filter_for_path, build_new_thread_request, cancel_thread, clean_issue_scope,
+    clean_new_project_name, clone_and_register_project, clone_destination_path, create_new_project,
+    create_task, decide_approval, discover_source_control, fetch_folder_browse, fetch_issue_detail,
+    fetch_issue_trackers, fetch_lists, fetch_new_projects_root, fetch_older_issue_comments,
+    fetch_project_branches, fetch_scope_issues, fetch_snapshot, fetch_threads, fetch_tracker_probe,
+    filter_branches, filter_projects, get_clone_directory_name, issue_state_filter_label,
+    lookup_repository, models_for_provider, new_project_slug, normalize_clone_url, path_parent,
+    redeem_pairing, resolve_add_project_path, send_prompt, tracker_label, validate_branch_name,
+    validate_prompt, validate_repository_input, validate_server_url, visible_folder_entries,
 };
 
 const CHANNEL_CAPACITY: usize = 32;
@@ -66,6 +68,13 @@ enum Screen {
     AddProjectLocal,
     AddProjectRepository,
     AddProjectDestination,
+    // Issues inbox/detail (upstream `IssuesScreen` + `IssueRouteScreen`):
+    // tracker/scope discovery, one scope's listing, then a read-only
+    // issue. The selected kind/scope/key live on the app (see below) so
+    // this enum stays `Copy` like every other screen.
+    Issues,
+    IssueList,
+    IssueDetail,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -186,6 +195,43 @@ enum Command {
         partial_path: String,
         generation: u64,
     },
+    IssueTrackers {
+        origin: Url,
+        token: Option<String>,
+        generation: u64,
+    },
+    TrackerProbe {
+        origin: Url,
+        token: Option<String>,
+        kind: String,
+        generation: u64,
+    },
+    ScopeIssues {
+        origin: Url,
+        token: Option<String>,
+        kind: String,
+        scope: String,
+        state: String,
+        query: Option<String>,
+        cursor: Option<String>,
+        append: bool,
+        generation: u64,
+    },
+    IssueDetail {
+        origin: Url,
+        token: Option<String>,
+        kind: String,
+        key: String,
+        generation: u64,
+    },
+    OlderIssueComments {
+        origin: Url,
+        token: Option<String>,
+        kind: String,
+        key: String,
+        cursor: String,
+        generation: u64,
+    },
 }
 
 enum Msg {
@@ -269,6 +315,35 @@ enum Msg {
         partial_path: String,
         generation: u64,
         result: Result<crate::FolderBrowse, ApiError>,
+    },
+    IssueTrackers {
+        generation: u64,
+        result: Result<Vec<TrackerAvailability>, ApiError>,
+    },
+    TrackerProbe {
+        kind: String,
+        generation: u64,
+        result: Result<TrackerProbe, ApiError>,
+    },
+    ScopeIssues {
+        kind: String,
+        scope: String,
+        state: String,
+        append: bool,
+        generation: u64,
+        result: Result<IssuePageView, ApiError>,
+    },
+    IssueDetail {
+        kind: String,
+        key: String,
+        generation: u64,
+        result: Result<IssueDetailView, ApiError>,
+    },
+    OlderIssueComments {
+        kind: String,
+        key: String,
+        generation: u64,
+        result: Result<CommentsPageView, ApiError>,
     },
 }
 
@@ -522,6 +597,98 @@ fn spawn_command(
                     result,
                 }
             }
+            Command::IssueTrackers {
+                origin,
+                token,
+                generation,
+            } => {
+                let result = fetch_issue_trackers(&client, &origin, token.as_deref()).await;
+                Msg::IssueTrackers { generation, result }
+            }
+            Command::TrackerProbe {
+                origin,
+                token,
+                kind,
+                generation,
+            } => {
+                let result = fetch_tracker_probe(&client, &origin, token.as_deref(), &kind).await;
+                Msg::TrackerProbe {
+                    kind,
+                    generation,
+                    result,
+                }
+            }
+            Command::ScopeIssues {
+                origin,
+                token,
+                kind,
+                scope,
+                state,
+                query,
+                cursor,
+                append,
+                generation,
+            } => {
+                let result = fetch_scope_issues(
+                    &client,
+                    &origin,
+                    token.as_deref(),
+                    &kind,
+                    &scope,
+                    &state,
+                    query.as_deref(),
+                    cursor.as_deref(),
+                )
+                .await;
+                Msg::ScopeIssues {
+                    kind,
+                    scope,
+                    state,
+                    append,
+                    generation,
+                    result,
+                }
+            }
+            Command::IssueDetail {
+                origin,
+                token,
+                kind,
+                key,
+                generation,
+            } => {
+                let result =
+                    fetch_issue_detail(&client, &origin, token.as_deref(), &kind, &key).await;
+                Msg::IssueDetail {
+                    kind,
+                    key,
+                    generation,
+                    result,
+                }
+            }
+            Command::OlderIssueComments {
+                origin,
+                token,
+                kind,
+                key,
+                cursor,
+                generation,
+            } => {
+                let result = fetch_older_issue_comments(
+                    &client,
+                    &origin,
+                    token.as_deref(),
+                    &kind,
+                    &key,
+                    &cursor,
+                )
+                .await;
+                Msg::OlderIssueComments {
+                    kind,
+                    key,
+                    generation,
+                    result,
+                }
+            }
         };
         let _ = tx.send(msg);
         ctx.request_repaint();
@@ -611,6 +778,33 @@ pub struct MobileApp {
     browse_partial: String,
     browse_loaded_partial: String,
     browse_note: Option<String>,
+
+    // Issues inbox/detail state (upstream `IssuesScreen`/`IssueRouteScreen`,
+    // read-only edition). Host-derived data (tracker discovery, probes,
+    // listings, the open detail) is dropped on disconnect; the search text
+    // is kept like other draft text.
+    issue_trackers: Vec<TrackerAvailability>,
+    issue_trackers_loaded: bool,
+    issue_trackers_note: Option<String>,
+    issue_probes: Vec<TrackerProbe>,
+    issue_probe_notes: Vec<(String, String)>,
+    issue_scope_inputs: std::collections::HashMap<String, String>,
+    issue_kind: Option<String>,
+    issue_scope: String,
+    issue_state_filter: String,
+    issue_search: String,
+    issue_applied_search: String,
+    issue_items: Vec<IssueSummaryView>,
+    issue_next_cursor: Option<String>,
+    issue_list_loaded_for: Option<String>,
+    issue_list_error: Option<String>,
+    issue_key: Option<String>,
+    issue_detail: Option<IssueDetailView>,
+    issue_detail_for: Option<String>,
+    issue_detail_error: Option<String>,
+    issue_older_comments: Vec<IssueCommentView>,
+    issue_older_cursor: Option<String>,
+    issue_older_error: Option<String>,
 }
 
 impl MobileApp {
@@ -704,6 +898,28 @@ impl MobileApp {
             browse_partial: String::new(),
             browse_loaded_partial: String::new(),
             browse_note: None,
+            issue_trackers: Vec::new(),
+            issue_trackers_loaded: false,
+            issue_trackers_note: None,
+            issue_probes: Vec::new(),
+            issue_probe_notes: Vec::new(),
+            issue_scope_inputs: std::collections::HashMap::new(),
+            issue_kind: None,
+            issue_scope: String::new(),
+            issue_state_filter: "open".to_owned(),
+            issue_search: String::new(),
+            issue_applied_search: String::new(),
+            issue_items: Vec::new(),
+            issue_next_cursor: None,
+            issue_list_loaded_for: None,
+            issue_list_error: None,
+            issue_key: None,
+            issue_detail: None,
+            issue_detail_for: None,
+            issue_detail_error: None,
+            issue_older_comments: Vec::new(),
+            issue_older_cursor: None,
+            issue_older_error: None,
         };
 
         // Reconnect a previously paired/entry session when one is saved.
@@ -893,6 +1109,7 @@ impl MobileApp {
         self.snapshot = None;
         self.reset_new_task_destination();
         self.reset_add_project_state();
+        self.reset_issues_state();
         self.screen = Screen::Connection;
         self.notice = Some("Disconnected. Tap “Reconnect saved session” to reconnect.".into());
         self.error = None;
@@ -915,6 +1132,7 @@ impl MobileApp {
         self.snapshot = None;
         self.reset_new_task_destination();
         self.reset_add_project_state();
+        self.reset_issues_state();
         self.screen = Screen::Connection;
         self.notice = Some("Saved session forgotten on this device.".into());
         self.error = None;
@@ -925,6 +1143,7 @@ impl MobileApp {
         self.connected = false;
         self.reset_new_task_destination();
         self.reset_add_project_state();
+        self.reset_issues_state();
         self.screen = Screen::Connection;
         let mut message = error.message;
         if kind == Some(TokenOrigin::Saved) {
@@ -1054,6 +1273,189 @@ impl MobileApp {
         self.browse_partial.clear();
         self.browse_loaded_partial.clear();
         self.browse_note = None;
+    }
+
+    /// Host-derived issue data (tracker discovery, probes, listings, the
+    /// open detail) belongs to the connected server, so a disconnect /
+    /// forget / rejected session drops it; the search text is kept.
+    fn reset_issues_state(&mut self) {
+        self.issue_trackers.clear();
+        self.issue_trackers_loaded = false;
+        self.issue_trackers_note = None;
+        self.issue_probes.clear();
+        self.issue_probe_notes.clear();
+        self.issue_scope_inputs.clear();
+        self.issue_kind = None;
+        self.issue_scope.clear();
+        self.issue_items.clear();
+        self.issue_next_cursor = None;
+        self.issue_list_loaded_for = None;
+        self.issue_list_error = None;
+        self.issue_key = None;
+        self.issue_detail = None;
+        self.issue_detail_for = None;
+        self.issue_detail_error = None;
+        self.issue_older_comments.clear();
+        self.issue_older_cursor = None;
+        self.issue_older_error = None;
+    }
+
+    /// Listing identity for caching/refetch decisions:
+    /// `kind|scope|state|<applied search>`.
+    fn issue_list_identity(&self) -> String {
+        format!(
+            "{}|{}|{}|{}",
+            self.issue_kind.as_deref().unwrap_or_default(),
+            self.issue_scope,
+            self.issue_state_filter,
+            self.issue_applied_search
+        )
+    }
+
+    fn fetch_issue_trackers(&mut self) {
+        if self.issue_trackers_loaded || self.busy("issue-trackers") || !self.ready() {
+            return;
+        }
+        let generation = self.generation;
+        self.pending.insert("issue-trackers".into());
+        self.spawn(Command::IssueTrackers {
+            origin: self.origin.clone().expect("ready implies origin"),
+            token: self.token.clone(),
+            generation,
+        });
+    }
+
+    fn fetch_tracker_probe(&mut self, kind: &str) {
+        let key = format!("issue-probe:{kind}");
+        if self.busy(&key) || !self.ready() {
+            return;
+        }
+        if self.issue_probes.iter().any(|p| p.tracker == kind) {
+            return;
+        }
+        if self.issue_probe_notes.iter().any(|(k, _)| k == kind) {
+            return;
+        }
+        let generation = self.generation;
+        self.pending.insert(key);
+        self.spawn(Command::TrackerProbe {
+            origin: self.origin.clone().expect("ready implies origin"),
+            token: self.token.clone(),
+            kind: kind.to_owned(),
+            generation,
+        });
+    }
+
+    /// Fetch one listing page for the currently selected scope. A first
+    /// page (`append=false`) replaces the rows; continuations append.
+    fn fetch_issue_list(&mut self, append: bool) {
+        if self.busy("issue-list") || !self.ready() {
+            return;
+        }
+        let (Some(kind), false) = (self.issue_kind.clone(), self.issue_scope.trim().is_empty())
+        else {
+            return;
+        };
+        let cursor = if append {
+            self.issue_next_cursor.clone()
+        } else {
+            None
+        };
+        if append && cursor.is_none() {
+            return;
+        }
+        let query = if self.issue_applied_search.trim().is_empty() {
+            None
+        } else {
+            Some(self.issue_applied_search.trim().to_owned())
+        };
+        let generation = self.generation;
+        self.pending.insert("issue-list".into());
+        self.spawn(Command::ScopeIssues {
+            origin: self.origin.clone().expect("ready implies origin"),
+            token: self.token.clone(),
+            kind,
+            scope: self.issue_scope.clone(),
+            state: self.issue_state_filter.clone(),
+            query,
+            cursor,
+            append,
+            generation,
+        });
+    }
+
+    fn fetch_issue_detail_now(&mut self) {
+        if self.busy("issue-detail") || !self.ready() {
+            return;
+        }
+        let (Some(kind), Some(key)) = (self.issue_kind.clone(), self.issue_key.clone()) else {
+            return;
+        };
+        let generation = self.generation;
+        self.pending.insert("issue-detail".into());
+        self.spawn(Command::IssueDetail {
+            origin: self.origin.clone().expect("ready implies origin"),
+            token: self.token.clone(),
+            kind,
+            key,
+            generation,
+        });
+    }
+
+    fn fetch_older_comments_now(&mut self) {
+        if self.busy("issue-comments") || !self.ready() {
+            return;
+        }
+        let (Some(kind), Some(key), Some(cursor)) = (
+            self.issue_kind.clone(),
+            self.issue_key.clone(),
+            self.issue_older_cursor.clone(),
+        ) else {
+            return;
+        };
+        let generation = self.generation;
+        self.pending.insert("issue-comments".into());
+        self.spawn(Command::OlderIssueComments {
+            origin: self.origin.clone().expect("ready implies origin"),
+            token: self.token.clone(),
+            kind,
+            key,
+            cursor,
+            generation,
+        });
+    }
+
+    /// Enter the listing for a discovered (or typed) scope.
+    fn open_issue_scope(&mut self, kind: &str, scope: &str) {
+        self.issue_kind = Some(kind.to_owned());
+        self.issue_scope = scope.trim().to_owned();
+        self.issue_items.clear();
+        self.issue_next_cursor = None;
+        self.issue_list_loaded_for = None;
+        self.issue_list_error = None;
+        self.issue_applied_search = self.issue_search.trim().to_owned();
+        self.error = None;
+        self.notice = None;
+        self.screen = Screen::IssueList;
+    }
+
+    /// Enter the read-only detail for a listing row (upstream pushes the
+    /// `Issue` route with the row as its initial summary; here the detail
+    /// fetch is the only source, so a failure shows honestly).
+    fn open_issue_detail(&mut self, summary: &IssueSummaryView) {
+        self.issue_kind = Some(summary.tracker.clone());
+        self.issue_scope = summary.scope.clone();
+        self.issue_key = Some(summary.key.clone());
+        self.issue_detail = None;
+        self.issue_detail_for = None;
+        self.issue_detail_error = None;
+        self.issue_older_comments.clear();
+        self.issue_older_cursor = None;
+        self.issue_older_error = None;
+        self.issue_list_loaded_for = Some(self.issue_list_identity());
+        self.error = None;
+        self.notice = None;
+        self.screen = Screen::IssueDetail;
     }
 
     fn set_new_task_project(&mut self, project_id: i64) {
@@ -1868,6 +2270,637 @@ impl MobileApp {
             });
     }
 
+    // -- issues inbox + read-only detail (PARITY §3: upstream `features/issues`) --
+
+    fn show_issues(&mut self, ui: &mut egui::Ui) {
+        let (back, _) = self.top_bar(ui, Some("‹ Projects"), "Issues", false);
+        if back {
+            self.screen = Screen::Projects;
+            return;
+        }
+        self.fetch_issue_trackers();
+        let trackers = self.issue_trackers.clone();
+        let probes = self.issue_probes.clone();
+        let probe_notes = self.issue_probe_notes.clone();
+        let loaded = self.issue_trackers_loaded;
+        let note = self.issue_trackers_note.clone();
+        let discovering = self.busy("issue-trackers");
+        let read_only = self.read_only();
+
+        let mut chosen_scope: Option<(String, String)> = None;
+        let mut retry_discovery = false;
+        let mut retry_probe: Option<String> = None;
+
+        egui::ScrollArea::vertical()
+            .id_salt("issues")
+            .auto_shrink([false, false])
+            .show(ui, |ui| {
+                ui.label(self.connection_line());
+                ui.small("Select a team or project.");
+                if read_only {
+                    ui.small("Read-only access");
+                }
+                if discovering {
+                    ui.horizontal(|ui| {
+                        ui.spinner();
+                        ui.label("Discovering trackers on the host…");
+                    });
+                }
+                if let Some(note) = &note {
+                    ui.colored_label(Color32::from_rgb(230, 170, 60), note.as_str());
+                    if big_button(ui, "Retry tracker discovery", true) {
+                        retry_discovery = true;
+                    }
+                }
+                if loaded && trackers.is_empty() && note.is_none() && !discovering {
+                    ui.label("This host reports no issue trackers.");
+                }
+                let mut first = true;
+                for tracker in &trackers {
+                    if !first {
+                        ui.add_space(10.0);
+                        ui.separator();
+                    }
+                    first = false;
+                    ui.heading(tracker.label());
+                    if !tracker.host.trim().is_empty() {
+                        ui.small(format!("Host: {}", tracker.host));
+                    }
+                    if !tracker.configured {
+                        ui.label(
+                            tracker
+                                .detail
+                                .as_deref()
+                                .unwrap_or("Not configured on the host."),
+                        );
+                        continue;
+                    }
+                    let kind = tracker.tracker.clone();
+                    if let Some(probe) = probes.iter().find(|p| p.tracker == kind) {
+                        let mut who = format!("Signed in as {}", probe.account);
+                        if let Some(workspace) = &probe.workspace
+                            && !workspace.trim().is_empty()
+                        {
+                            who.push_str(&format!(" · {workspace}"));
+                        }
+                        ui.small(who);
+                        if probe.scopes.is_empty() {
+                            ui.label("No teams or projects found for this account.");
+                        }
+                        for scope in &probe.scopes {
+                            let subtitle = if scope.name.trim().is_empty()
+                                || scope.name.trim() == scope.key.trim()
+                            {
+                                "Browse issues".to_owned()
+                            } else {
+                                format!("{} — Browse issues", scope.name)
+                            };
+                            if big_button(ui, format!("{}\n{subtitle}", scope.key), true) {
+                                chosen_scope = Some((kind.clone(), scope.key.clone()));
+                            }
+                            ui.add_space(4.0);
+                        }
+                    } else if self.busy(&format!("issue-probe:{kind}")) {
+                        ui.horizontal(|ui| {
+                            ui.spinner();
+                            ui.label("Checking scopes…");
+                        });
+                    } else if let Some((_, probe_note)) =
+                        probe_notes.iter().find(|(k, _)| *k == kind)
+                    {
+                        ui.colored_label(Color32::from_rgb(230, 170, 60), probe_note.as_str());
+                        if big_button(ui, "Retry scope lookup", true) {
+                            retry_probe = Some(kind.clone());
+                        }
+                    }
+                    // Typed-scope fallback (the host web form allows the same):
+                    // useful when a probe fails or lists nothing, and harmless
+                    // otherwise — a bad key fails honestly at listing time.
+                    ui.label(format!("Or enter a {} team/project key:", tracker.label()));
+                    let input = self.issue_scope_inputs.entry(kind.clone()).or_default();
+                    ui.add(
+                        egui::TextEdit::singleline(input)
+                            .hint_text("ENG")
+                            .desired_width(f32::INFINITY),
+                    );
+                    let typed = self
+                        .issue_scope_inputs
+                        .get(&kind)
+                        .map(|value| value.trim().to_owned())
+                        .unwrap_or_default();
+                    if big_button(ui, "Browse issues in this scope", !typed.is_empty()) {
+                        chosen_scope = Some((kind.clone(), typed));
+                    }
+                }
+            });
+
+        if retry_discovery {
+            self.issue_trackers_loaded = false;
+            self.issue_trackers_note = None;
+            self.issue_probes.clear();
+            self.issue_probe_notes.clear();
+            self.fetch_issue_trackers();
+        }
+        if let Some(kind) = retry_probe {
+            self.issue_probe_notes.retain(|(k, _)| *k != kind);
+            self.fetch_tracker_probe(&kind);
+        }
+        if let Some((kind, scope)) = chosen_scope {
+            match clean_issue_scope(&scope) {
+                Ok(scope) => self.open_issue_scope(&kind, &scope),
+                Err(message) => self.set_error(message),
+            }
+        }
+    }
+
+    fn show_issue_list(&mut self, ui: &mut egui::Ui) {
+        let title = if self.issue_scope.trim().is_empty() {
+            "Issues".to_owned()
+        } else {
+            self.issue_scope.clone()
+        };
+        let (back, _) = self.top_bar(ui, Some("‹ Issues"), &title, false);
+        if back {
+            self.screen = Screen::Issues;
+            return;
+        }
+        if self.issue_kind.is_none() || self.issue_scope.trim().is_empty() {
+            ui.label("No tracker scope selected. Pick a tracker scope first.");
+            if big_button(ui, "‹ Tracker scopes", true) {
+                self.screen = Screen::Issues;
+            }
+            return;
+        }
+
+        // Fetch the first page when the identity (kind|scope|state|search)
+        // has not been loaded yet; an error pins the identity so this does
+        // not refetch in a loop — Retry clears it.
+        let identity = self.issue_list_identity();
+        if self.issue_list_loaded_for.as_deref() != Some(identity.as_str())
+            && !self.busy("issue-list")
+        {
+            self.fetch_issue_list(false);
+        }
+
+        let kind_label = tracker_label(self.issue_kind.as_deref().unwrap_or_default());
+        let items = self.issue_items.clone();
+        let has_more = self.issue_next_cursor.is_some();
+        let list_error = self.issue_list_error.clone();
+        let loading = self.busy("issue-list");
+        let loaded = self.issue_list_loaded_for.is_some();
+        let state_filter = self.issue_state_filter.clone();
+        let applied_search = self.issue_applied_search.clone();
+
+        let mut chosen: Option<IssueSummaryView> = None;
+        let mut load_more = false;
+        let mut retry_list = false;
+        let mut new_state: Option<String> = None;
+        let mut apply_search = false;
+
+        egui::ScrollArea::vertical()
+            .id_salt("issue-list")
+            .auto_shrink([false, false])
+            .show(ui, |ui| {
+                ui.label(self.connection_line());
+                ui.small(format!(
+                    "{kind_label} · {} · {}",
+                    self.issue_scope,
+                    issue_state_filter_label(&state_filter)
+                ));
+                ui.horizontal_wrapped(|ui| {
+                    for value in ["open", "closed", "all"] {
+                        let selected = state_filter == value;
+                        if ui
+                            .add(
+                                egui::Button::new(issue_state_filter_label(value))
+                                    .selected(selected)
+                                    .min_size(egui::vec2(110.0, 48.0)),
+                            )
+                            .clicked()
+                            && !selected
+                        {
+                            new_state = Some(value.to_owned());
+                        }
+                    }
+                });
+                ui.add(
+                    egui::TextEdit::singleline(&mut self.issue_search)
+                        .hint_text("Search issues…")
+                        .desired_width(f32::INFINITY),
+                );
+                if big_button(
+                    ui,
+                    "Search",
+                    self.issue_search.trim() != applied_search.trim(),
+                ) {
+                    apply_search = true;
+                }
+                ui.add_space(6.0);
+                if loading && items.is_empty() {
+                    ui.horizontal(|ui| {
+                        ui.spinner();
+                        ui.label("Loading issues…");
+                    });
+                }
+                if let Some(error) = &list_error {
+                    ui.colored_label(Color32::from_rgb(230, 90, 70), error.as_str());
+                    if big_button(ui, "Retry", !loading) {
+                        retry_list = true;
+                    }
+                } else if loaded && !loading && items.is_empty() {
+                    ui.label("No matching issues.");
+                    ui.small(
+                        "Nothing in this scope matches the current state/search. \
+                         Try the other states above, clear the search, or pick a \
+                         different scope from the Issues screen.",
+                    );
+                }
+                for issue in &items {
+                    let key_text = if issue.display_key.trim().is_empty() {
+                        issue.key.as_str()
+                    } else {
+                        issue.display_key.as_str()
+                    };
+                    let mut subtitle = String::new();
+                    if !issue.state.name.trim().is_empty() {
+                        subtitle.push_str(&issue.state.name);
+                    }
+                    if !issue.updated_at.trim().is_empty() {
+                        if !subtitle.is_empty() {
+                            subtitle.push_str(" · ");
+                        }
+                        subtitle.push_str(&format!("updated {}", issue.updated_at));
+                    }
+                    subtitle.push_str(&format!(" · 💬 {}", issue.comment_count));
+                    let mut label = format!("{key_text} {}\n{subtitle}", issue.title);
+                    if !issue.labels.is_empty() {
+                        let labels: Vec<String> = issue
+                            .labels
+                            .iter()
+                            .map(|l| l.name.clone())
+                            .filter(|name| !name.trim().is_empty())
+                            .collect();
+                        if !labels.is_empty() {
+                            label.push_str(&format!("\nLabels: {}", labels.join(", ")));
+                        }
+                    }
+                    if !issue.assignees.is_empty() {
+                        let people: Vec<String> =
+                            issue.assignees.iter().map(|a| a.display()).collect();
+                        label.push_str(&format!("\nAssignees: {}", people.join(", ")));
+                    }
+                    if ui
+                        .add(
+                            egui::Button::new(RichText::new(label).size(18.0))
+                                .min_size(egui::vec2(ui.available_width(), 72.0)),
+                        )
+                        .clicked()
+                    {
+                        chosen = Some(issue.clone());
+                    }
+                    ui.add_space(8.0);
+                }
+                if loading && !items.is_empty() {
+                    ui.horizontal(|ui| {
+                        ui.spinner();
+                        ui.label("Loading more…");
+                    });
+                } else if has_more && big_button(ui, "Load more", true) {
+                    load_more = true;
+                }
+            });
+
+        if let Some(value) = new_state {
+            self.issue_state_filter = value;
+            self.issue_items.clear();
+            self.issue_next_cursor = None;
+            self.issue_list_loaded_for = None;
+            self.issue_list_error = None;
+        }
+        if apply_search {
+            self.issue_applied_search = self.issue_search.trim().to_owned();
+            self.issue_items.clear();
+            self.issue_next_cursor = None;
+            self.issue_list_loaded_for = None;
+            self.issue_list_error = None;
+        }
+        if retry_list {
+            self.issue_list_loaded_for = None;
+            self.issue_list_error = None;
+        }
+        if load_more {
+            self.fetch_issue_list(true);
+        }
+        if let Some(summary) = chosen {
+            self.open_issue_detail(&summary);
+        }
+    }
+
+    fn show_issue_detail(&mut self, ui: &mut egui::Ui) {
+        let detail_title = self
+            .issue_detail
+            .as_ref()
+            .map(|d| {
+                if d.summary.display_key.trim().is_empty() {
+                    d.summary.key.clone()
+                } else {
+                    d.summary.display_key.clone()
+                }
+            })
+            .or_else(|| self.issue_key.clone())
+            .unwrap_or_else(|| "Issue".to_owned());
+        let back_label = if self.issue_scope.trim().is_empty() {
+            "‹ Issues".to_owned()
+        } else {
+            format!("‹ {}", self.issue_scope)
+        };
+        let (back, _) = self.top_bar(ui, Some(&back_label), &detail_title, false);
+        if back {
+            self.screen = Screen::IssueList;
+            return;
+        }
+        if self.issue_key.is_none() {
+            ui.label("No issue selected. Open one from a scope listing first.");
+            if big_button(ui, "‹ Issues", true) {
+                self.screen = Screen::Issues;
+            }
+            return;
+        }
+
+        // Fetch once per selected issue; an error pins the identity (Retry
+        // clears it) instead of refetching in a loop.
+        let identity = format!(
+            "{}|{}",
+            self.issue_kind.as_deref().unwrap_or_default(),
+            self.issue_key.as_deref().unwrap_or_default()
+        );
+        if self.issue_detail_for.as_deref() != Some(identity.as_str())
+            && self.issue_detail_error.is_none()
+            && !self.busy("issue-detail")
+        {
+            self.fetch_issue_detail_now();
+        }
+
+        let detail = self.issue_detail.clone();
+        let detail_error = self.issue_detail_error.clone();
+        let older = self.issue_older_comments.clone();
+        let has_older = self.issue_older_cursor.is_some();
+        let older_error = self.issue_older_error.clone();
+        let loading = self.busy("issue-detail");
+        let loading_older = self.busy("issue-comments");
+        let read_only = self.read_only();
+
+        let mut retry_detail = false;
+        let mut load_older = false;
+
+        egui::ScrollArea::vertical()
+            .id_salt("issue-detail")
+            .auto_shrink([false, false])
+            .show(ui, |ui| {
+                ui.label(self.connection_line());
+                if loading && detail.is_none() {
+                    ui.horizontal(|ui| {
+                        ui.spinner();
+                        ui.label("Loading issue…");
+                    });
+                }
+                if let Some(error) = &detail_error
+                    && detail.is_none()
+                {
+                    ui.colored_label(
+                        Color32::from_rgb(230, 90, 70),
+                        format!("Couldn't load this issue: {error}"),
+                    );
+                    if big_button(ui, "Retry", !loading) {
+                        retry_detail = true;
+                    }
+                    return;
+                }
+                let Some(detail) = &detail else {
+                    return;
+                };
+                let summary = &detail.summary;
+                let key_text = if summary.display_key.trim().is_empty() {
+                    summary.key.as_str()
+                } else {
+                    summary.display_key.as_str()
+                };
+                ui.label(
+                    RichText::new(format!("{} {}", key_text, tracker_label(&summary.tracker)))
+                        .size(15.0)
+                        .color(Color32::from_rgb(150, 150, 150)),
+                );
+                ui.label(
+                    RichText::new(if summary.title.trim().is_empty() {
+                        "(untitled issue)"
+                    } else {
+                        summary.title.as_str()
+                    })
+                    .size(24.0)
+                    .strong(),
+                );
+                let mut state_line = if summary.state.name.trim().is_empty() {
+                    "State: unknown".to_owned()
+                } else {
+                    format!("State: {}", summary.state.name)
+                };
+                if !summary.state.category.trim().is_empty() {
+                    state_line.push_str(&format!(" ({})", summary.state.category));
+                }
+                if let Some(reason) = &summary.state.close_reason
+                    && !reason.trim().is_empty()
+                {
+                    state_line.push_str(&format!(" · closed as {reason}"));
+                }
+                ui.label(state_line);
+                let author = summary
+                    .author
+                    .as_ref()
+                    .map_or_else(|| "Unknown author".to_owned(), |a| a.display());
+                ui.label(format!("Author: {author}"));
+                let mut times: Vec<String> = Vec::new();
+                if !summary.created_at.trim().is_empty() {
+                    times.push(format!("opened {}", summary.created_at));
+                }
+                if let Some(closed) = &summary.closed_at
+                    && !closed.trim().is_empty()
+                {
+                    times.push(format!("closed {closed}"));
+                }
+                if !summary.updated_at.trim().is_empty() {
+                    times.push(format!("updated {}", summary.updated_at));
+                }
+                if !times.is_empty() {
+                    ui.small(times.join(" · "));
+                }
+                if summary.assignees.is_empty() {
+                    ui.label("Assignees: none");
+                } else {
+                    let people: Vec<String> =
+                        summary.assignees.iter().map(|a| a.display()).collect();
+                    ui.label(format!("Assignees: {}", people.join(", ")));
+                }
+                if summary.labels.is_empty() {
+                    ui.label("Labels: none");
+                } else {
+                    let labels: Vec<String> =
+                        summary.labels.iter().map(|l| l.name.clone()).collect();
+                    ui.label(format!("Labels: {}", labels.join(", ")));
+                }
+                if !summary.url.trim().is_empty() {
+                    ui.hyperlink(&summary.url);
+                }
+                ui.small(if read_only { "Read-only access" } else { "Read-only issue view" });
+                let permissions = &detail.viewer_permissions;
+                let mut denied: Vec<&str> = Vec::new();
+                if !permissions.comment {
+                    denied.push("comment");
+                }
+                if !permissions.edit {
+                    denied.push("edit");
+                }
+                if !permissions.set_state {
+                    denied.push("change state");
+                }
+                if !permissions.labels {
+                    denied.push("edit labels");
+                }
+                if !permissions.assignees {
+                    denied.push("assign people");
+                }
+                if !denied.is_empty() {
+                    ui.small(format!(
+                        "Your tracker account cannot {}.",
+                        denied.join(", ")
+                    ));
+                }
+
+                ui.add_space(8.0);
+                ui.heading("Description");
+                if detail.body.trim().is_empty() {
+                    ui.label("(no description)");
+                } else {
+                    ui.label(RichText::new(detail.body.trim()).size(18.0));
+                }
+
+                if !detail.reactions.is_empty() {
+                    ui.add_space(8.0);
+                    ui.heading("Reactions");
+                    let parts: Vec<String> = detail
+                        .reactions
+                        .iter()
+                        .map(|r| {
+                            let you = if r.viewer_has_reacted { " (you)" } else { "" };
+                            format!("{} ×{}{you}", r.content, r.count)
+                        })
+                        .collect();
+                    ui.label(parts.join(" · "));
+                }
+
+                if detail.states.len() > 1 {
+                    ui.add_space(8.0);
+                    ui.heading("Workflow states");
+                    let parts: Vec<String> = detail
+                        .states
+                        .iter()
+                        .map(|s| {
+                            if s.name == summary.state.name {
+                                format!("{} (current)", s.name)
+                            } else {
+                                s.name.clone()
+                            }
+                        })
+                        .collect();
+                    ui.label(parts.join(" · "));
+                }
+
+                if !detail.linked_pull_requests.is_empty() {
+                    ui.add_space(8.0);
+                    ui.heading("Linked pull requests");
+                    for link in &detail.linked_pull_requests {
+                        let mut line =
+                            format!("{}#{} {}", link.repository, link.number, link.title);
+                        line.push_str(&format!(" · {}", link.state));
+                        if link.is_draft {
+                            line.push_str(" · draft");
+                        }
+                        if link.closes_issue {
+                            line.push_str(" · closes this issue");
+                        }
+                        ui.label(line);
+                        if !link.url.trim().is_empty() {
+                            ui.small(&link.url);
+                        }
+                    }
+                }
+
+                ui.add_space(8.0);
+                ui.heading(format!("Comments ({})", summary.comment_count));
+                if detail.comments.is_empty() {
+                    ui.label("No comments.");
+                }
+                for comment in &detail.comments {
+                    show_issue_comment(ui, comment);
+                }
+                if let Some(error) = &older_error {
+                    ui.colored_label(Color32::from_rgb(230, 170, 60), error.as_str());
+                }
+                if has_older {
+                    if loading_older {
+                        ui.horizontal(|ui| {
+                            ui.spinner();
+                            ui.label("Loading older comments…");
+                        });
+                    } else if big_button(
+                        ui,
+                        if older_error.is_some() {
+                            "Retry older comments"
+                        } else {
+                            "Load older comments"
+                        },
+                        true,
+                    ) {
+                        load_older = true;
+                    }
+                }
+                if !older.is_empty() {
+                    ui.heading("Older comments");
+                    for comment in &older {
+                        show_issue_comment(ui, comment);
+                    }
+                }
+
+                if !detail.events.is_empty() {
+                    ui.add_space(8.0);
+                    ui.heading("Activity");
+                    for event in &detail.events {
+                        let actor = event
+                            .actor
+                            .as_ref()
+                            .map_or_else(|| "Someone".to_owned(), |a| a.display());
+                        let mut line = format!("{actor} · {}", event.kind);
+                        if let Some(text) = &event.detail
+                            && !text.trim().is_empty()
+                        {
+                            line.push_str(&format!(": {text}"));
+                        }
+                        if !event.created_at.trim().is_empty() {
+                            line.push_str(&format!(" · {}", event.created_at));
+                        }
+                        ui.label(line);
+                    }
+                }
+            });
+
+        if retry_detail {
+            self.issue_detail_error = None;
+            self.issue_detail_for = None;
+        }
+        if load_older {
+            self.fetch_older_comments_now();
+        }
+    }
+
     // -- mutations ----------------------------------------------------------
 
     fn try_send(&mut self) {
@@ -2465,6 +3498,182 @@ impl MobileApp {
                         }
                     }
                 }
+                Msg::IssueTrackers { generation, result } => {
+                    self.pending.remove("issue-trackers");
+                    if generation != self.generation {
+                        continue;
+                    }
+                    // Loaded either way so the inbox does not refetch in a
+                    // loop; failures surface as an inline note + retry.
+                    self.issue_trackers_loaded = true;
+                    match result {
+                        Ok(trackers) => {
+                            self.issue_trackers = trackers;
+                            self.issue_trackers_note = None;
+                            // Probe every configured tracker (single-flight
+                            // per kind) so scopes appear without extra taps.
+                            let kinds: Vec<String> = self
+                                .issue_trackers
+                                .iter()
+                                .filter(|t| t.configured)
+                                .map(|t| t.tracker.clone())
+                                .collect();
+                            for kind in kinds {
+                                self.fetch_tracker_probe(&kind);
+                            }
+                        }
+                        Err(error) => {
+                            self.issue_trackers.clear();
+                            if error.unauthorized {
+                                self.on_unauthorized(error);
+                            } else {
+                                self.issue_trackers_note =
+                                    Some(format!("Issue trackers unavailable: {}", error.message));
+                            }
+                        }
+                    }
+                }
+                Msg::TrackerProbe {
+                    kind,
+                    generation,
+                    result,
+                } => {
+                    self.pending.remove(&format!("issue-probe:{kind}"));
+                    if generation != self.generation {
+                        continue;
+                    }
+                    match result {
+                        Ok(probe) => {
+                            self.issue_probe_notes.retain(|(k, _)| *k != kind);
+                            if let Some(existing) =
+                                self.issue_probes.iter_mut().find(|p| p.tracker == kind)
+                            {
+                                *existing = probe;
+                            } else {
+                                self.issue_probes.push(probe);
+                            }
+                        }
+                        Err(error) => {
+                            if error.unauthorized {
+                                self.on_unauthorized(error);
+                            } else {
+                                self.issue_probe_notes.retain(|(k, _)| *k != kind);
+                                self.issue_probe_notes.push((
+                                    kind,
+                                    format!("Scope lookup failed: {}", error.message),
+                                ));
+                            }
+                        }
+                    }
+                }
+                Msg::ScopeIssues {
+                    kind,
+                    scope,
+                    state,
+                    append,
+                    generation,
+                    result,
+                } => {
+                    self.pending.remove("issue-list");
+                    if generation != self.generation {
+                        continue;
+                    }
+                    // Stale page for a scope/state the user has since left.
+                    if self.issue_kind.as_deref() != Some(kind.as_str())
+                        || self.issue_scope != scope
+                        || self.issue_state_filter != state
+                    {
+                        continue;
+                    }
+                    match result {
+                        Ok(page) => {
+                            if append {
+                                self.issue_items.extend(page.items);
+                            } else {
+                                self.issue_items = page.items;
+                            }
+                            self.issue_next_cursor = page.next_cursor;
+                            self.issue_list_loaded_for = Some(self.issue_list_identity());
+                            self.issue_list_error = None;
+                        }
+                        Err(error) => {
+                            if error.unauthorized {
+                                self.on_unauthorized(error);
+                            } else if append {
+                                // Keep the rows already on screen; retry is
+                                // the same Load-more button.
+                                self.issue_list_error =
+                                    Some(format!("Loading more issues failed: {}", error.message));
+                            } else {
+                                self.issue_items.clear();
+                                self.issue_next_cursor = None;
+                                self.issue_list_loaded_for = Some(self.issue_list_identity());
+                                self.issue_list_error = Some(error.message);
+                            }
+                        }
+                    }
+                }
+                Msg::IssueDetail {
+                    kind,
+                    key,
+                    generation,
+                    result,
+                } => {
+                    self.pending.remove("issue-detail");
+                    if generation != self.generation {
+                        continue;
+                    }
+                    if self.issue_kind.as_deref() != Some(kind.as_str())
+                        || self.issue_key.as_deref() != Some(key.as_str())
+                    {
+                        continue;
+                    }
+                    match result {
+                        Ok(detail) => {
+                            self.issue_older_cursor = detail.comments_cursor.clone();
+                            self.issue_detail = Some(detail);
+                            self.issue_detail_for = Some(format!("{kind}|{key}"));
+                            self.issue_detail_error = None;
+                        }
+                        Err(error) => {
+                            self.issue_detail = None;
+                            self.issue_detail_error = Some(error.message.clone());
+                            if error.unauthorized {
+                                self.on_unauthorized(error);
+                            }
+                        }
+                    }
+                }
+                Msg::OlderIssueComments {
+                    kind,
+                    key,
+                    generation,
+                    result,
+                } => {
+                    self.pending.remove("issue-comments");
+                    if generation != self.generation {
+                        continue;
+                    }
+                    if self.issue_kind.as_deref() != Some(kind.as_str())
+                        || self.issue_key.as_deref() != Some(key.as_str())
+                    {
+                        continue;
+                    }
+                    match result {
+                        Ok(page) => {
+                            self.issue_older_comments.extend(page.comments);
+                            self.issue_older_cursor = page.next_cursor;
+                            self.issue_older_error = None;
+                        }
+                        Err(error) => {
+                            self.issue_older_error =
+                                Some(format!("Older comments failed: {}", error.message));
+                            if error.unauthorized {
+                                self.on_unauthorized(error);
+                            }
+                        }
+                    }
+                }
             }
         }
     }
@@ -2519,6 +3728,9 @@ impl MobileApp {
             | Screen::AddProjectLocal
             | Screen::AddProjectRepository
             | Screen::AddProjectDestination
+            | Screen::Issues
+            | Screen::IssueList
+            | Screen::IssueDetail
             | Screen::Connection => {}
         }
     }
@@ -2547,6 +3759,43 @@ impl MobileApp {
             .filter(|t| t.project_id == project_id)
             .count()
     }
+}
+
+/// One read-only comment card (author, time, internal-note marker, body,
+/// grouped reactions as text). Used for the detail's first page and for
+/// older pages loaded on demand.
+fn show_issue_comment(ui: &mut egui::Ui, comment: &IssueCommentView) {
+    ui.group(|ui| {
+        let author = comment
+            .author
+            .as_ref()
+            .map_or_else(|| "Unknown author".to_owned(), |a| a.display());
+        let mut header = author;
+        if comment.internal {
+            header.push_str(" · Internal note");
+        }
+        if !comment.created_at.trim().is_empty() {
+            header.push_str(&format!(" · {}", comment.created_at));
+        }
+        ui.label(RichText::new(header).strong());
+        if comment.body.trim().is_empty() {
+            ui.label("(empty comment)");
+        } else {
+            ui.label(RichText::new(comment.body.trim()).size(18.0));
+        }
+        if !comment.reactions.is_empty() {
+            let parts: Vec<String> = comment
+                .reactions
+                .iter()
+                .map(|r| {
+                    let you = if r.viewer_has_reacted { " (you)" } else { "" };
+                    format!("{} ×{}{you}", r.content, r.count)
+                })
+                .collect();
+            ui.small(format!("Reactions: {}", parts.join(" · ")));
+        }
+    });
+    ui.add_space(6.0);
 }
 
 fn role_color(role: &str) -> Color32 {
@@ -2616,6 +3865,9 @@ impl eframe::App for MobileApp {
                 Screen::AddProjectLocal => self.show_add_project_local(ui),
                 Screen::AddProjectRepository => self.show_add_project_repository(ui),
                 Screen::AddProjectDestination => self.show_add_project_destination(ui),
+                Screen::Issues => self.show_issues(ui),
+                Screen::IssueList => self.show_issue_list(ui),
+                Screen::IssueDetail => self.show_issue_detail(ui),
             }
         });
     }
@@ -2905,6 +4157,12 @@ impl MobileApp {
         ui.add_space(6.0);
         if big_button(ui, "＋ Add project", true) {
             self.open_add_project(Screen::Projects);
+        }
+        ui.add_space(6.0);
+        if big_button(ui, "Issues\nBrowse the host’s issue trackers", true) {
+            self.error = None;
+            self.notice = None;
+            self.screen = Screen::Issues;
         }
         ui.add_space(6.0);
         let projects = self.projects.clone();

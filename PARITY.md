@@ -2,15 +2,36 @@
 
 ## Handoff (2026-12-09, Muse Ember session)
 
-Latest batch (committed, `cargo test` green: 317 unit + 20 http):
-finished the interrupted ACP Registry WIP (bcd0a64) — `server.searchAcpRegistry`
-+ Settings → Providers registry dialog verified over a real websocket against a
-fixture index and live against the real CDN (2026-12-09 Chromium); rows now
-drop whole on schema-invalid fields like upstream, index URL overridable via
-`WORKBENCH_ACP_REGISTRY_URL`. §5d ACP rows split per method (prepare/sessions/
-providers still Pending). Note: this toolchain's `cargo fmt` reformats the
-whole tree (HEAD is not fmt-clean) and clippy has one pre-existing warning in
-`tests/http.rs` (workflow test helper) — neither introduced by this batch.
+Latest session (2026-12-09, all committed, `cargo test` green: 327 unit +
+32 http + mobile 33 unit/7 behavior; `--features desktop` also green
+serially for the fixture-gh tests): finished the interrupted ACP
+Registry WIP (bcd0a64); §5f pull-requests completed (preview/routing/
+stack/breakdown/viewed/candidates, refresh+linked subscriptions,
+activity, thread comments, all write mutations, review-guide stage A);
+§5g/§5c/§5h/§5a sweep (worktree setup, stacked actions, layout-command
+approvals, preview/device/telemetry streams, searchThreadStream,
+workflow scripts); signed asset URLs + attachment uploads + persisted
+chat images; settings batch 1+2 (scheduled tasks, projects, source
+control, worktrees, connections, keybindings, general/chat/diffs
+wired preferences, tools/browser/secrets/devices/licenses);
+mobile archived/usage/workflows/settings + per-thread
+diff/files/terminal/PRs + diagnostics; guest shares;
+OAuth token exchange + honest Connect surface; voice honest surface;
+provider install/auth states + feedback + ACP prepare/uninstall;
+peer/handoff/relay/star/clone-tracking/session-import sweep;
+device service states + update refusals; Antigravity ACP flavor;
+desktop menu bar/fullscreen/title badge (compile-verified only);
+GitCafe forge driver; env-lock test serialization fix. PARITY now
+455 Partial / 41 Pending / 9 Unverified rows; remaining Pending are
+mostly whole subsystems with no local analogue (hosted Connect/Clerk,
+interactive browser/device streams, Cursor Origin + TanStack Source
+forges, i18n application, desktop Electron IPC/packaging, workflow
+engine, push notifications) — each row names its specific gap.
+Notes: this toolchain's `cargo fmt` reformats the whole tree (HEAD is
+not fmt-clean — do not run it tree-wide); remaining clippy warnings
+are pre-existing in untouched files. No display server exists in this
+environment, so native desktop/mobile GUI was compile/test-verified
+only this session (recorded per-row).
 
 Just finished earlier (all committed, `cargo test` green at 332 tests):
 visual parity pass (tokens/layout/footer/inspector/auth cards/mobile sheet,

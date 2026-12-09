@@ -1893,3 +1893,5 @@ body.workspace-app .draft-view .composer-form { min-height: 112px; margin-bottom
   .workspace-app .thread-grid:has(> .workspace-browser) { grid-template-columns: minmax(0, 1fr); }
   .workspace-browser { height: 75dvh; border-left: 0; border-top: 1px solid var(--border); }
 }
+
+.device-shot { display: block; width: 9rem; max-height: 14rem; object-fit: contain; margin: 0 0 0.5rem auto; border: 1px solid var(--border); border-radius: 8px; background: var(--muted); cursor: pointer; }

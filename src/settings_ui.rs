@@ -89,6 +89,8 @@ pub fn routes() -> Router<App> {
         .route("/settings/devices", get(devices_page))
         .route("/settings/devices/revoke", axum::routing::post(device_revoke))
         .route("/settings/devices/revoke-pairing", axum::routing::post(device_revoke_pairing))
+        .route("/settings/devices/host-configure", axum::routing::post(device_host_configure))
+        .route("/settings/devices/input", axum::routing::post(device_input_form))
         .route("/settings/open-source-licenses", get(licenses_page))
         .route("/settings/voice", get(voice_page))
         .route("/settings/{section}", get(pending_page))
@@ -2427,10 +2429,26 @@ async fn secrets_page(State(app): State<App>, req: Request) -> SettingsResult {
     )))
 }
 
-fn render_devices(
+fn url_segment(value: &str) -> String {
+    let mut out = String::with_capacity(value.len());
+    for byte in value.bytes() {
+        match byte {
+            b'A'..=b'Z' | b'a'..=b'z' | b'0'..=b'9' | b'-' | b'_' | b'.' | b'~' => {
+                out.push(byte as char)
+            }
+            _ => {
+                let _ = write!(out, "%{byte:02X}");
+            }
+        }
+    }
+    out
+}
+
+async fn render_devices(
     app: &App,
     theme: ThemeMode,
     manage: bool,
+    can_operate: bool,
     error: Option<&str>,
 ) -> SettingsResult {
     let alert = settings_alert(error);
@@ -2498,10 +2516,124 @@ fn render_devices(
             }
         }
     }
+    let paired_section = settings_section("devices", "Devices", true, &rows);
+
+    // Local device host section: Android devices discovered through adb
+    // on this machine, with a live screenshot and navigation controls.
+    let (prefs, tools, host_devices) = crate::device_host::snapshot(app).await;
+    let mut host_rows = String::new();
+    let android_availability = tools
+        .platform_availability()
+        .into_iter()
+        .find(|p| p.platform == "android")
+        .expect("android availability");
+    let ios_availability = tools
+        .platform_availability()
+        .into_iter()
+        .find(|p| p.platform == "ios")
+        .expect("ios availability");
+    let host_description = format!(
+        "Device support is {} · Android: {} · iOS: {}",
+        if prefs.enabled { "on" } else { "off" },
+        android_availability
+            .reason
+            .as_deref()
+            .unwrap_or("available through adb"),
+        ios_availability
+            .reason
+            .as_deref()
+            .unwrap_or("available"),
+    );
+    let host_control = if can_operate {
+        format!(
+            "<form class=\"inline-form\" method=\"post\" action=\"/settings/devices/host-configure\">\
+             <label>Device support <select name=\"enabled\">\
+             <option value=\"true\"{}>On</option><option value=\"false\"{}>Off</option></select></label> \
+             <label>Agent access <select name=\"agent_access_enabled\">\
+             <option value=\"true\"{}>On</option><option value=\"false\"{}>Off</option></select></label> \
+             <button class=\"btn\" type=\"submit\">Save</button></form>",
+            if prefs.enabled { " selected" } else { "" },
+            if prefs.enabled { "" } else { " selected" },
+            if prefs.agent_access_enabled { " selected" } else { "" },
+            if prefs.agent_access_enabled { "" } else { " selected" },
+        )
+    } else {
+        String::new()
+    };
+    host_rows.push_str(&settings_row(
+        "This machine (local)",
+        Some(&esc(&host_description)),
+        Some(&host_control),
+    ));
+    if !prefs.enabled {
+        host_rows.push_str(&settings_row(
+            "Android devices are hidden while device support is off.",
+            Some("Turn device support on above, then refresh to discover devices connected through adb."),
+            None,
+        ));
+    }
+    let mut any_booted = false;
+    for device in &host_devices {
+        let state = if device.booted {
+            if device.physical { "Booted · physical" } else { "Booted · emulator" }
+        } else {
+            "Off"
+        };
+        let description = format!(
+            "{} {} · {} · id {}",
+            esc(device.platform),
+            esc(&device.version),
+            state,
+            esc(&device.id),
+        );
+        let mut control = String::new();
+        if device.booted {
+            any_booted = true;
+            let encoded = url_segment(&device.id);
+            control.push_str(&format!(
+                "<img data-device-shot=\"{}\" class=\"device-shot\" alt=\"Live screenshot of {}\" \
+                 src=\"/api/v1/devices/{}/screenshot\">",
+                esc(&device.id),
+                esc(&device.name),
+                encoded,
+            ));
+            if can_operate {
+                for (key, label) in [("home", "Home"), ("back", "Back"), ("recents", "Recents")] {
+                    let _ = write!(
+                        control,
+                        "<form class=\"inline-form\" method=\"post\" action=\"/settings/devices/input\">\
+                         <input type=\"hidden\" name=\"device_id\" value=\"{}\">\
+                         <input type=\"hidden\" name=\"key\" value=\"{}\">\
+                         <button class=\"btn\" type=\"submit\">{}</button></form>",
+                        esc(&device.id),
+                        key,
+                        label,
+                    );
+                }
+            }
+        }
+        host_rows.push_str(&settings_row(
+            &esc(&device.name),
+            Some(&description),
+            Some(&control),
+        ));
+    }
+    host_rows.push_str(&settings_row(
+        "Cloud and iOS device hosts are not available on this server.",
+        Some("iOS simulators need macOS with Xcode; Expo (EAS) simulators need a paid Expo account and Simlock needs its own gateway — none run here."),
+        None,
+    ));
+    let script = if any_booted {
+        "<script src=\"/workbench-device.js\" defer></script>"
+    } else {
+        ""
+    };
     let content = format!(
-        "{}{}",
+        "{}{}{}{}",
         alert,
-        settings_section("devices", "Devices", true, &rows)
+        paired_section,
+        settings_section("local-device-hosts", "Local device hosts", true, &host_rows),
+        script,
     );
     Ok(Html(render_shell(
         app,
@@ -2514,7 +2646,121 @@ fn render_devices(
 
 async fn devices_page(State(app): State<App>, req: Request) -> SettingsResult {
     let theme = theme_from_headers(req.headers());
-    render_devices(&app, theme, can_manage_access(&app, principal(&req)), None)
+    let principal = principal(&req);
+    let can_operate = principal.is_none_or(|p| p.operates());
+    render_devices(
+        &app,
+        theme,
+        can_manage_access(&app, principal),
+        can_operate,
+        None,
+    )
+    .await
+}
+
+fn parse_bool_field(value: &str) -> Option<bool> {
+    match value {
+        "true" | "on" => Some(true),
+        "false" | "off" => Some(false),
+        _ => None,
+    }
+}
+
+#[derive(Deserialize)]
+struct DeviceHostConfigureForm {
+    enabled: String,
+    agent_access_enabled: String,
+}
+
+async fn device_host_configure(
+    State(app): State<App>,
+    headers: HeaderMap,
+    Extension(principal): Extension<Principal>,
+    Form(form): Form<DeviceHostConfigureForm>,
+) -> Response {
+    let theme = theme_from_headers(&headers);
+    if !principal.operates() {
+        return match render_devices(&app, theme, false, false, Some("This change requires operator access.")).await {
+            Ok(html) => (StatusCode::FORBIDDEN, html).into_response(),
+            Err(error) => error.into_response(),
+        };
+    }
+    let (Some(enabled), Some(agent_access_enabled)) = (
+        parse_bool_field(&form.enabled),
+        parse_bool_field(&form.agent_access_enabled),
+    ) else {
+        return match render_devices(&app, theme, false, true, Some("Device support settings must be on or off.")).await {
+            Ok(html) => html.into_response(),
+            Err(error) => error.into_response(),
+        };
+    };
+    let mut prefs = crate::ws::device_prefs(&app);
+    prefs.enabled = enabled;
+    prefs.agent_access_enabled = agent_access_enabled;
+    if enabled {
+        prefs.onboarding_completed = true;
+    }
+    if let Err(error) = crate::ws::device_persist_prefs(&app, prefs) {
+        return match render_devices(&app, theme, false, true, Some(&format!("Could not save device host settings: {error}"))).await {
+            Ok(html) => html.into_response(),
+            Err(error) => error.into_response(),
+        };
+    }
+    if !enabled {
+        app.device_host.clear();
+        app.device_host.bump();
+    } else {
+        let tools = crate::device_host::Tools::resolve();
+        let listing = crate::device_host::discover(&tools).await;
+        app.device_host.store_listing(&listing);
+        app.device_host.bump();
+    }
+    Redirect::to("/settings/devices").into_response()
+}
+
+#[derive(Deserialize)]
+struct DeviceInputForm {
+    device_id: String,
+    key: String,
+}
+
+async fn device_input_form(
+    State(app): State<App>,
+    headers: HeaderMap,
+    Extension(principal): Extension<Principal>,
+    Form(form): Form<DeviceInputForm>,
+) -> Response {
+    let theme = theme_from_headers(&headers);
+    if !principal.operates() {
+        return match render_devices(&app, theme, false, false, Some("This change requires operator access.")).await {
+            Ok(html) => (StatusCode::FORBIDDEN, html).into_response(),
+            Err(error) => error.into_response(),
+        };
+    }
+    let command = crate::device_host::parse_input(&json!({ "type": "key", "key": form.key }));
+    let result = async {
+        let command = command?;
+        let tools = crate::device_host::Tools::resolve();
+        crate::device_host::run_input(&tools, &form.device_id, &command).await
+    }
+    .await;
+    match result {
+        Ok(_) => Redirect::to("/settings/devices").into_response(),
+        Err(error) => {
+            match render_devices(
+                &app,
+                theme,
+                false,
+                true,
+                Some(&format!("Could not send {} to the device: {error}", form.key)),
+            )
+            .await
+            {
+                Ok(html) => html.into_response(),
+                Err(error) => error.into_response(),
+            }
+        }
+    }
 }
 
 #[derive(Deserialize)]
@@ -2535,9 +2781,10 @@ async fn device_revoke(
 ) -> Response {
     let theme = theme_from_headers(&headers);
     if !can_manage_access(&app, Some(principal)) {
-        return operate_forbidden(&app, theme, "/settings/devices", "Devices", |a, t, _op, e| {
-            render_devices(a, t, false, e)
-        });
+        return match render_devices(&app, theme, false, false, Some("This change requires operator access.")).await {
+            Ok(html) => (StatusCode::FORBIDDEN, html).into_response(),
+            Err(error) => error.into_response(),
+        };
     }
     match app.auth.devices.revoke(form.device_id) {
         Ok(_) => Redirect::to("/settings/devices").into_response(),
@@ -2545,8 +2792,11 @@ async fn device_revoke(
             &app,
             theme,
             true,
+            true,
             Some(&format!("Could not revoke the device: {error:#}")),
-        ) {
+        )
+        .await
+        {
             Ok(html) => html.into_response(),
             Err(error) => error.into_response(),
         },
@@ -2561,9 +2811,10 @@ async fn device_revoke_pairing(
 ) -> Response {
     let theme = theme_from_headers(&headers);
     if !can_manage_access(&app, Some(principal)) {
-        return operate_forbidden(&app, theme, "/settings/devices", "Devices", |a, t, _op, e| {
-            render_devices(a, t, false, e)
-        });
+        return match render_devices(&app, theme, false, false, Some("This change requires operator access.")).await {
+            Ok(html) => (StatusCode::FORBIDDEN, html).into_response(),
+            Err(error) => error.into_response(),
+        };
     }
     match app.auth.devices.revoke_pairing(form.pairing_id) {
         Ok(_) => Redirect::to("/settings/devices").into_response(),
@@ -2571,8 +2822,11 @@ async fn device_revoke_pairing(
             &app,
             theme,
             true,
+            true,
             Some(&format!("Could not revoke the pairing code: {error:#}")),
-        ) {
+        )
+        .await
+        {
             Ok(html) => html.into_response(),
             Err(error) => error.into_response(),
         },

@@ -327,6 +327,7 @@ pub(crate) async fn guard(State(auth): State<Auth>, mut req: Request, next: Next
                 | "/workbench.css"
                 | "/workbench-composer.js"
                 | "/workbench-browser.js"
+                | "/workbench-device.js"
                 | "/inter-variable.woff2"
                 | "/pair"
                 | "/api/v1/auth/pair/redeem"
@@ -367,6 +368,9 @@ pub(crate) async fn guard(State(auth): State<Auth>, mut req: Request, next: Next
         let ticket_use = match path {
             "/ws" => "rpc",
             "/api/preview-stream/ws" => "media",
+            path if path.starts_with("/api/v1/devices/")
+                && matches!(*req.method(), Method::GET | Method::HEAD)
+                && (path.ends_with("/screenshot") || path.ends_with("/stream.mjpeg")) => "media",
             _ => "",
         };
         let ticket = (!ticket_use.is_empty()).then(|| ticket_from_query(req.uri().query())).flatten();
@@ -499,6 +503,14 @@ fn read_only_route(method: &Method, path: &str) -> bool {
         return true;
     }
     if path == "/settings" || path.starts_with("/settings/") {
+        return true;
+    }
+    // Viewing the device list/screenshots is read-only; sending input
+    // (POST) and every `device.*` mutation stay operator-level.
+    if path == "/api/v1/devices"
+        || (path.starts_with("/api/v1/devices/")
+            && (path.ends_with("/screenshot") || path.ends_with("/stream.mjpeg")))
+    {
         return true;
     }
     if matches!(

@@ -791,14 +791,21 @@ async fn handle_unary(
         "projectClone.start" => project_clone_start(app, payload).await,
         "projectClone.cancel" => project_clone_cancel(app, payload),
         "projectClone.retry" => project_clone_retry(app, payload),
-        "device.list" => Ok(device_service_state_value(app)),
-        "device.configure" => device_configure(app, payload),
-        "device.open" | "device.close" | "device.shutdown" | "device.detail" | "device.action" => {
-            device_host_unavailable(payload)
-        }
-        "device.testHost" | "device.easAccount" | "device.simlockIdentity" => {
-            Err("Device hosts are not available on this server".to_string())
-        }
+        "device.list" => device_list(app, payload).await,
+        "device.configure" => device_configure(app, payload).await,
+        "device.open" => device_open(app, principal, payload).await,
+        "device.close" => device_close(app, principal, payload).await,
+        "device.shutdown" => device_shutdown(app, principal, payload).await,
+        "device.detail" => device_detail(app, payload).await,
+        "device.action" => device_action(app, principal, payload).await,
+        "device.testHost" => device_test_host(payload),
+        "device.easAccount" => Err(
+            "Expo device hosts require a paid Expo account and are not available on this server"
+                .to_string(),
+        ),
+        "device.simlockIdentity" => Err(
+            "Simlock gateway device hosts are not available on this server".to_string(),
+        ),
         "server.updateProvider" => server_update_provider(payload),
         "server.updateServer" | "server.commitDesktopUpdate" => Err(
             "Server self-update is not available on this host (the binary is not installed via npm)"
@@ -8216,14 +8223,26 @@ async fn device_state_stream(
     id: &Value,
     tx: &mpsc::Sender<String>,
 ) -> Result<(), String> {
-    // No device hosts (emulators/physical-device previews) exist on this
-    // server: the honest state is an empty device service (disabled
-    // unless configured on through `device.configure`).
-    let state = device_service_state_value(app);
-    tx.send(chunk_frame(id, vec![state]))
+    // Local adb device host: send the current state, then a fresh one on
+    // every host revision bump (list/open/close/configure).
+    tx.send(chunk_frame(id, vec![device_service_state_value(app)]))
         .await
         .map_err(|_| "connection closed".to_string())?;
-    hold_open_stream(app).await
+    let mut changed = app.device_host.subscribe_changed();
+    loop {
+        tokio::select! {
+            result = changed.changed() => {
+                if result.is_err() {
+                    break;
+                }
+            }
+            _ = app.shutdown.cancelled() => break,
+        }
+        tx.send(chunk_frame(id, vec![device_service_state_value(app)]))
+            .await
+            .map_err(|_| "connection closed".to_string())?;
+    }
+    Ok(())
 }
 
 fn html_preview_color_ok(value: &str) -> bool {
@@ -10680,53 +10699,24 @@ fn agent_sessions_import(app: &App, payload: &Value) -> Result<Value, String> {
     Ok(json!({ "importedCount": imported, "skippedCount": skipped }))
 }
 
-fn device_service_prefs(app: &App) -> Value {
-    app.store
+/// Device-service preferences persisted in the server settings blob
+/// under `__device_service` (the local adb host's only stored config).
+pub(crate) fn device_prefs(app: &App) -> crate::device_host::Prefs {
+    let value = app
+        .store
         .server_settings_json()
         .ok()
         .flatten()
         .and_then(|text| serde_json::from_str::<Value>(&text).ok())
-        .and_then(|value| {
-            value
-                .get("__device_service")
-                .cloned()
-                .filter(Value::is_object)
-        })
-        .unwrap_or_else(|| json!({}))
+        .and_then(|value| value.get("__device_service").cloned())
+        .unwrap_or_else(|| json!({}));
+    crate::device_host::Prefs::from_value(&value)
 }
 
-fn device_service_state_value(app: &App) -> Value {
-    let prefs = device_service_prefs(app);
-    let enabled = prefs.get("enabled").and_then(Value::as_bool).unwrap_or(false);
-    json!({
-        "hosts": [],
-        "hostStatus": if enabled { "idle" } else { "disabled" },
-        "hostStatuses": {},
-        "devices": [],
-        "sessions": [],
-        "onboardingCompleted": prefs
-            .get("onboardingCompleted")
-            .and_then(Value::as_bool)
-            .unwrap_or(false),
-        "agentAccessEnabled": prefs
-            .get("agentAccessEnabled")
-            .and_then(Value::as_bool)
-            .unwrap_or(false),
-        "hubBasePath": "",
-        "revision": 0,
-    })
-}
-
-fn device_configure(app: &App, payload: &Value) -> Result<Value, String> {
-    let mut prefs = device_service_prefs(app);
-    let object = prefs
-        .as_object_mut()
-        .expect("prefs object from helper");
-    for field in ["enabled", "agentAccessEnabled", "onboardingCompleted"] {
-        if let Some(value) = payload.get(field) {
-            object.insert(field.to_string(), value.clone());
-        }
-    }
+pub(crate) fn device_persist_prefs(
+    app: &App,
+    prefs: crate::device_host::Prefs,
+) -> Result<(), String> {
     let mut stored = app
         .store
         .server_settings_json()
@@ -10734,17 +10724,277 @@ fn device_configure(app: &App, payload: &Value) -> Result<Value, String> {
         .and_then(|text| serde_json::from_str::<Value>(&text).ok())
         .and_then(|value| value.as_object().cloned())
         .unwrap_or_default();
-    stored.insert("__device_service".to_string(), prefs);
+    stored.insert(
+        "__device_service".to_string(),
+        json!({
+            "enabled": prefs.enabled,
+            "agentAccessEnabled": prefs.agent_access_enabled,
+            "onboardingCompleted": prefs.onboarding_completed,
+        }),
+    );
     let text = Value::Object(stored).to_string();
     app.store
         .set_server_settings_json(&text)
-        .map_err(|error| error.to_string())?;
-    Ok(device_service_state_value(app))
+        .map_err(|error| error.to_string())
 }
 
-fn device_host_unavailable(payload: &Value) -> Result<Value, String> {
-    let _device_id = required_payload_id(payload, "deviceId")?;
-    Err("Device hosts are not available on this server".to_string())
+fn device_service_state_value(app: &App) -> Value {
+    app.device_host
+        .state_value(device_prefs(app), &crate::device_host::Tools::resolve())
+}
+
+async fn device_refresh(app: &App) -> Value {
+    let prefs = device_prefs(app);
+    if prefs.enabled {
+        let tools = crate::device_host::Tools::resolve();
+        let listing = crate::device_host::discover(&tools).await;
+        app.device_host.store_listing(&listing);
+        app.device_host.bump();
+    }
+    device_service_state_value(app)
+}
+
+async fn device_list(app: &App, payload: &Value) -> Result<Value, String> {
+    if payload.get("updateTool").is_some_and(|v| !v.is_null()) {
+        return Err(
+            "Updating device tools is not available on this server (the Rust host drives adb directly)"
+                .to_string(),
+        );
+    }
+    if let Some(retry) = payload.get("retryHostId").filter(|v| !v.is_null()) {
+        crate::device_host::resolve_host_id(&json!({ "hostId": retry }))?;
+    }
+    if payload.get("inspectOnly").and_then(Value::as_bool) == Some(true) {
+        return Ok(device_service_state_value(app));
+    }
+    // Upstream returns the current state without discovering while
+    // device support is disabled; discovery alone never boots anything.
+    Ok(device_refresh(app).await)
+}
+
+async fn device_configure(app: &App, payload: &Value) -> Result<Value, String> {
+    let mut prefs = device_prefs(app);
+    for (field, target) in [
+        ("enabled", &mut prefs.enabled),
+        ("agentAccessEnabled", &mut prefs.agent_access_enabled),
+        ("onboardingCompleted", &mut prefs.onboarding_completed),
+    ] {
+        if let Some(value) = payload.get(field) {
+            *target = value
+                .as_bool()
+                .ok_or_else(|| format!("{field} must be a boolean"))?;
+        }
+    }
+    device_persist_prefs(app, prefs)?;
+    if !prefs.enabled {
+        app.device_host.clear();
+        app.device_host.bump();
+        return Ok(device_service_state_value(app));
+    }
+    Ok(device_refresh(app).await)
+}
+
+fn device_require_operator(principal: Principal) -> Result<(), String> {
+    // The WS dispatch already refuses read-only principals for these
+    // tags; keep the check at the handler so it cannot regress.
+    if principal.operates() {
+        Ok(())
+    } else {
+        Err("This device has read-only access".to_string())
+    }
+}
+
+fn device_require_enabled(app: &App) -> Result<(), String> {
+    if device_prefs(app).enabled {
+        Ok(())
+    } else {
+        Err(format!(
+            "{} is unavailable: Device support is turned off. Enable it in Settings → Devices.",
+            crate::device_host::LOCAL_HOST_LABEL
+        ))
+    }
+}
+
+async fn device_resolve_android(app: &App, payload: &Value) -> Result<crate::device_host::DeviceSummary, String> {
+    crate::device_host::resolve_host_id(payload)?;
+    let device_id = crate::device_host::target_device_id(payload)?;
+    device_require_enabled(app)?;
+    let tools = crate::device_host::Tools::resolve();
+    if let Some(reason) = tools.android_unavailable_reason() {
+        return Err(format!(
+            "android devices are unavailable on host {}: {reason}",
+            crate::device_host::LOCAL_HOST_ID
+        ));
+    }
+    let listing = crate::device_host::discover(&tools).await;
+    app.device_host.store_listing(&listing);
+    match crate::device_host::find_device(&listing.devices, &device_id) {
+        Some(device) => Ok(device.clone()),
+        None => Err(format!(
+            "Device {device_id} was not found on host {}.",
+            crate::device_host::LOCAL_HOST_ID
+        )),
+    }
+}
+
+async fn device_detail(app: &App, payload: &Value) -> Result<Value, String> {
+    let device = device_resolve_android(app, payload).await?;
+    let tools = crate::device_host::Tools::resolve();
+    Ok(device_detail_value(&tools, &device).await)
+}
+
+async fn device_detail_value(
+    tools: &crate::device_host::Tools,
+    device: &crate::device_host::DeviceSummary,
+) -> Value {
+    let (settings, foreground) =
+        crate::device_host::read_android_detail(tools, &device.id).await;
+    json!({
+        "hostId": crate::device_host::LOCAL_HOST_ID,
+        "deviceId": device.id,
+        "settings": settings,
+        "foregroundApp": foreground,
+        "readAt": iso_utc(crate::device_host::now_unix()),
+    })
+}
+
+async fn device_open(app: &App, principal: Principal, payload: &Value) -> Result<Value, String> {
+    device_require_operator(principal)?;
+    crate::device_host::resolve_host_id(payload)?;
+    let device_id = crate::device_host::target_device_id(payload)?;
+    let platform = payload
+        .get("platform")
+        .and_then(Value::as_str)
+        .ok_or_else(|| "platform required".to_string())?;
+    let thread_id = parse_id(payload.get("threadId"))
+        .ok_or_else(|| "threadId required".to_string())?;
+    let exists = app
+        .store
+        .snapshot(thread_id)
+        .map_err(|error| error.to_string())?
+        .is_some();
+    if !exists {
+        return Err(format!("Thread {thread_id} was not found"));
+    }
+    device_require_enabled(app)?;
+    let tools = crate::device_host::Tools::resolve();
+    if platform == "ios" {
+        let reason = tools.ios_unavailable_reason().unwrap_or_else(|| {
+            "iOS device support is not available on this server yet".to_string()
+        });
+        return Err(format!(
+            "ios devices are unavailable on host {}: {reason}",
+            crate::device_host::LOCAL_HOST_ID
+        ));
+    }
+    if platform != "android" {
+        return Err(format!("unsupported device platform: {platform}"));
+    }
+    if let Some(reason) = tools.android_unavailable_reason() {
+        return Err(format!(
+            "android devices are unavailable on host {}: {reason}",
+            crate::device_host::LOCAL_HOST_ID
+        ));
+    }
+    let listing = crate::device_host::discover(&tools).await;
+    app.device_host.store_listing(&listing);
+    let mut device = crate::device_host::find_device(&listing.devices, &device_id)
+        .cloned()
+        .ok_or_else(|| {
+            format!(
+                "Device {device_id} was not found on host {}.",
+                crate::device_host::LOCAL_HOST_ID
+            )
+        })?;
+    let boot = payload.get("boot").and_then(Value::as_bool).unwrap_or(true);
+    if !device.booted && boot {
+        device = crate::device_host::boot_avd(
+            &app.device_host,
+            &tools,
+            &device,
+            &thread_id.to_string(),
+        )
+        .await?;
+    }
+    let session = app
+        .device_host
+        .open_session(&thread_id.to_string(), &device, &device_id);
+    serde_json::to_value(session).map_err(|error| error.to_string())
+}
+
+async fn device_close(app: &App, principal: Principal, payload: &Value) -> Result<Value, String> {
+    device_require_operator(principal)?;
+    crate::device_host::resolve_host_id(payload)?;
+    device_require_enabled(app)?;
+    let thread_id = parse_id(payload.get("threadId"))
+        .ok_or_else(|| "threadId required".to_string())?;
+    let device_id = payload
+        .get("deviceId")
+        .filter(|v| !v.is_null())
+        .and_then(Value::as_str)
+        .map(crate::device_host::validate_device_id)
+        .transpose()?;
+    let removed = app
+        .device_host
+        .close_sessions(&thread_id.to_string(), device_id.as_deref());
+    if payload.get("shutdown").and_then(Value::as_bool) == Some(true) {
+        let tools = crate::device_host::Tools::resolve();
+        let listing = crate::device_host::discover(&tools).await;
+        let mut seen: Vec<String> = Vec::new();
+        for session in &removed {
+            if seen.contains(&session.device_id) {
+                continue;
+            }
+            seen.push(session.device_id.clone());
+            app.device_host.close_device_sessions(&session.device_id);
+            if let Some(device) = crate::device_host::find_device(&listing.devices, &session.device_id) {
+                crate::device_host::shutdown_device(&tools, device).await?;
+            }
+        }
+        let listing = crate::device_host::discover(&tools).await;
+        app.device_host.store_listing(&listing);
+        app.device_host.bump();
+    }
+    Ok(Value::Null)
+}
+
+async fn device_shutdown(app: &App, principal: Principal, payload: &Value) -> Result<Value, String> {
+    device_require_operator(principal)?;
+    let device = device_resolve_android(app, payload).await?;
+    app.device_host.close_device_sessions(&device.id);
+    let tools = crate::device_host::Tools::resolve();
+    crate::device_host::shutdown_device(&tools, &device).await?;
+    let listing = crate::device_host::discover(&tools).await;
+    app.device_host.store_listing(&listing);
+    app.device_host.bump();
+    Ok(Value::Null)
+}
+
+async fn device_action(app: &App, principal: Principal, payload: &Value) -> Result<Value, String> {
+    device_require_operator(principal)?;
+    let device = device_resolve_android(app, payload).await?;
+    let tools = crate::device_host::Tools::resolve();
+    crate::device_host::run_android_action(&tools, &device.id, payload).await?;
+    Ok(device_detail_value(&tools, &device).await)
+}
+
+fn device_test_host(payload: &Value) -> Result<Value, String> {
+    // Upstream probes an SSH host config; this server has only the local
+    // adb host, so a local id returns its summary and anything else is
+    // an honest unavailable error.
+    let id = payload.get("id").and_then(Value::as_str).unwrap_or("");
+    if id == crate::device_host::LOCAL_HOST_ID {
+        let tools = crate::device_host::Tools::resolve();
+        return serde_json::to_value(tools.summary()).map_err(|error| error.to_string());
+    }
+    let label = payload
+        .get("label")
+        .and_then(Value::as_str)
+        .filter(|label| !label.is_empty())
+        .unwrap_or(id);
+    Err(format!(
+        "{label} is unavailable: SSH device hosts are not available on this server; only the local device host is supported."
+    ))
 }
 
 fn server_update_provider(payload: &Value) -> Result<Value, String> {

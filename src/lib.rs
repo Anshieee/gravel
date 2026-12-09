@@ -10,6 +10,7 @@ pub(crate) mod cursor_origin;
 #[cfg(feature = "desktop")]
 pub mod desktop_local;
 mod diagnostics;
+mod device_host;
 mod devices;
 mod draft_workspace;
 pub(crate) mod extra_forges;

@@ -5737,10 +5737,12 @@ exit 1
     assert_eq!(frame["_tag"], "Chunk", "{frame}");
     assert_eq!(frame["values"][0]["totalMatches"], 1, "{frame}");
 
-    // Device state: empty/disabled snapshot.
+    // Device state: local host present, support disabled by default.
     let frame = subscribe_first(&mut socket, 5, "subscribeDeviceState", json!({})).await?;
     assert_eq!(frame["values"][0]["hostStatus"], "disabled", "{frame}");
-    assert_eq!(frame["values"][0]["hosts"], json!([]), "{frame}");
+    assert_eq!(frame["values"][0]["hosts"][0]["id"], "local", "{frame}");
+    assert_eq!(frame["values"][0]["hosts"][0]["kind"], "local", "{frame}");
+    assert_eq!(frame["values"][0]["devices"], json!([]), "{frame}");
     interrupt(&mut socket, 5).await?;
 
     // HTML preview theme: accepted with a true chunk.
@@ -8129,5 +8131,628 @@ async fn cursor_origin_pull_requests_over_websocket_with_loopback_fixture() -> R
             && line.contains("\"draft\":true")),
         "{sent:?}"
     );
+    Ok(())
+}
+
+/// Instrumented fake adb/emulator install for the device-host test:
+/// records every invocation to a log and answers from state files, so
+/// discovery, screenshots, input, actions, and AVD boot are exercised
+/// end to end without Android hardware, an SDK, or /dev/kvm.
+#[cfg(unix)]
+fn fake_png_bytes() -> Vec<u8> {
+    fn crc32(data: &[u8]) -> u32 {
+        let mut crc = 0xFFFF_FFFFu32;
+        for &byte in data {
+            crc ^= u32::from(byte);
+            for _ in 0..8 {
+                crc = if crc & 1 != 0 {
+                    (crc >> 1) ^ 0xEDB8_8320
+                } else {
+                    crc >> 1
+                };
+            }
+        }
+        crc ^ 0xFFFF_FFFF
+    }
+    fn chunk(out: &mut Vec<u8>, kind: &[u8; 4], data: &[u8]) {
+        out.extend_from_slice(&(data.len() as u32).to_be_bytes());
+        out.extend_from_slice(kind);
+        out.extend_from_slice(data);
+        let mut crc_data = kind.to_vec();
+        crc_data.extend_from_slice(data);
+        out.extend_from_slice(&crc32(&crc_data).to_be_bytes());
+    }
+    // 4x3 RGB image, one stored (uncompressed) zlib block.
+    let raw: Vec<u8> = (0..3)
+        .flat_map(|_| [0u8, 255, 0, 0, 0, 255, 0, 0, 0, 255, 255, 255, 0].iter().copied())
+        .collect();
+    let mut zlib = vec![0x78, 0x01, 0x01];
+    let len = raw.len() as u16;
+    zlib.extend_from_slice(&len.to_le_bytes());
+    zlib.extend_from_slice(&(!len).to_le_bytes());
+    zlib.extend_from_slice(&raw);
+    let (mut a, mut b) = (1u32, 0u32);
+    for &byte in &raw {
+        a = (a + u32::from(byte)) % 65521;
+        b = (b + a) % 65521;
+    }
+    zlib.extend_from_slice(&((b << 16) | a).to_be_bytes());
+    let mut out = b"\x89PNG\r\n\x1a\n".to_vec();
+    let mut ihdr = Vec::new();
+    ihdr.extend_from_slice(&4u32.to_be_bytes());
+    ihdr.extend_from_slice(&3u32.to_be_bytes());
+    ihdr.extend_from_slice(&[8, 2, 0, 0, 0]);
+    chunk(&mut out, b"IHDR", &ihdr);
+    chunk(&mut out, b"IDAT", &zlib);
+    chunk(&mut out, b"IEND", &[]);
+    out
+}
+
+#[cfg(unix)]
+struct FakeAdbGuard {
+    _lock: EnvLockGuard,
+    previous: Vec<(&'static str, Option<std::ffi::OsString>)>,
+}
+
+#[cfg(unix)]
+impl FakeAdbGuard {
+    fn set(entries: &[(&'static str, std::ffi::OsString)]) -> Self {
+        let lock = EnvLockGuard::acquire();
+        let previous = entries
+            .iter()
+            .map(|(key, _)| (*key, std::env::var_os(key)))
+            .collect::<Vec<_>>();
+        for (key, value) in entries {
+            // SAFETY: the env lock serializes env mutation in this binary
+            // (see EnvLockGuard); previous values are restored on drop.
+            unsafe { std::env::set_var(key, value) };
+        }
+        Self {
+            _lock: lock,
+            previous,
+        }
+    }
+}
+
+#[cfg(unix)]
+impl Drop for FakeAdbGuard {
+    fn drop(&mut self) {
+        for (key, previous) in &self.previous {
+            // SAFETY: see set().
+            unsafe {
+                match previous {
+                    Some(value) => std::env::set_var(key, value),
+                    None => std::env::remove_var(key),
+                }
+            }
+        }
+    }
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn device_host_android_discovery_screenshot_input_and_ws_lifecycle() -> Result<()> {
+    use std::os::unix::fs::PermissionsExt as _;
+
+    let dir = tempfile::tempdir()?;
+    let bin = dir.path().join("bin");
+    let state = dir.path().join("state");
+    std::fs::create_dir_all(&bin)?;
+    std::fs::create_dir_all(&state)?;
+    let adb_log = dir.path().join("adb.log");
+    let emulator_log = dir.path().join("emulator.log");
+
+    std::fs::write(
+        state.join("devices.txt"),
+        "List of devices attached\n\
+         R9XYZ123\tdevice product:panther model:Pixel_8 device:panther\n\
+         emulator-5554\tdevice product:sdk model:sdk_gphone64 device:emu64a\n\
+         NEWONE\tunauthorized\n\n",
+    )?;
+    std::fs::write(
+        state.join("getprop-phone.txt"),
+        "[ro.product.model]: [Pixel 8]\n[ro.product.manufacturer]: [Google]\n[ro.build.version.release]: [14]\n",
+    )?;
+    std::fs::write(
+        state.join("getprop-emu.txt"),
+        "[ro.kernel.qemu]: [1]\n[ro.product.model]: [sdk_gphone64]\n[ro.build.version.release]: [14]\n",
+    )?;
+    std::fs::write(state.join("avd_name-emulator-5554.txt"), "TestAVD\n")?;
+    std::fs::write(state.join("uimode.txt"), "Night mode: yes\n")?;
+    std::fs::write(state.join("font_scale.txt"), "1.15\n")?;
+    std::fs::write(state.join("animator.txt"), "0\n")?;
+    std::fs::write(
+        state.join("dumpsys.txt"),
+        "mCurrentFocus=Window{abc u0 com.example.app/com.example.app.MainActivity}\n",
+    )?;
+    std::fs::write(state.join("wm_size.txt"), "Physical size: 1080x2400\n")?;
+    let png = fake_png_bytes();
+    std::fs::write(state.join("screen.png"), &png)?;
+
+    let adb_script = r#"#!/bin/sh
+printf '%s\n' "$*" >> "$FAKE_ADB_LOG"
+S="$FAKE_ADB_STATE"
+serial=""
+if [ "$1" = "-s" ]; then serial="$2"; shift 2; fi
+last=""
+for a in "$@"; do last="$a"; done
+case "$*" in
+  "devices -l") cat "$S/devices.txt";;
+  "devices") cat "$S/devices.txt";;
+  "shell getprop") case "$serial" in emulator-*) cat "$S/getprop-emu.txt";; *) cat "$S/getprop-phone.txt";; esac;;
+  "shell getprop sys.boot_completed") echo 1;;
+  "emu avd name") if [ -f "$S/avd_name-$serial.txt" ]; then cat "$S/avd_name-$serial.txt"; else printf 'Unknown\n'; fi; printf 'OK\n';;
+  "emu kill") exit 0;;
+  "emu geo fix "*) exit 0;;
+  "emu sensor set "*) exit 0;;
+  "exec-out screencap -p") cat "$S/screen.png";;
+  "shell cmd uimode night") cat "$S/uimode.txt";;
+  "shell cmd uimode night yes") printf 'Night mode: yes\n' > "$S/uimode.txt";;
+  "shell cmd uimode night no") printf 'Night mode: no\n' > "$S/uimode.txt";;
+  "shell settings get system font_scale") cat "$S/font_scale.txt";;
+  "shell settings put system font_scale "*) printf '%s\n' "$last" > "$S/font_scale.txt";;
+  "shell settings get global animator_duration_scale") cat "$S/animator.txt";;
+  "shell settings put global "*) printf '%s\n' "$last" > "$S/animator.txt";;
+  "shell settings get global wifi_on") echo 1;;
+  "shell dumpsys window") cat "$S/dumpsys.txt";;
+  "shell wm size") cat "$S/wm_size.txt";;
+  *) exit 0;;
+esac
+exit 0
+"#;
+    let emulator_script = r#"#!/bin/sh
+printf '%s\n' "$*" >> "$FAKE_EMULATOR_LOG"
+S="$FAKE_ADB_STATE"
+case "$*" in
+  "-list-avds") printf 'TestAVD\nPixel_API\n';;
+  "-avd "*)
+    printf '%s\n' "$2" > "$S/avd_name-emulator-5555.txt"
+    grep -q 'emulator-5555' "$S/devices.txt" || printf 'emulator-5555\tdevice product:sdk model:sdk_gphone64 device:emu64a\n' >> "$S/devices.txt"
+    ;;
+esac
+exit 0
+"#;
+    for (name, script) in [("adb", adb_script), ("emulator", emulator_script)] {
+        let path = bin.join(name);
+        std::fs::write(&path, script)?;
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o755))?;
+    }
+    let _guard = FakeAdbGuard::set(&[
+        ("FAKE_ADB_STATE", state.clone().into_os_string()),
+        ("FAKE_ADB_LOG", adb_log.clone().into_os_string()),
+        ("FAKE_EMULATOR_LOG", emulator_log.clone().into_os_string()),
+        ("WORKBENCH_ADB_BIN", bin.join("adb").into_os_string()),
+        ("WORKBENCH_EMULATOR_BIN", bin.join("emulator").into_os_string()),
+        ("WORKBENCH_DEVICE_BOOT_TIMEOUT_MS", "5000".into()),
+        ("WORKBENCH_DEVICE_BOOT_POLL_MS", "50".into()),
+    ]);
+    let adb_log_text = || std::fs::read_to_string(&adb_log).unwrap_or_default();
+
+    let store = Store::open(Path::new(":memory:"))?;
+    let project = store.add_project(dir.path().to_str().unwrap(), "Demo")?;
+    let thread = store.add_thread(
+        project.id,
+        &project.path,
+        &workbench::store::ThreadSettings {
+            title: "Device host check".into(),
+            provider: "codex".into(),
+            model: None,
+            writable: false,
+        },
+    )?;
+    let server = Server::new(
+        store.clone(),
+        dir.path().join("worktrees"),
+        None,
+        None,
+    )?;
+    let router = server.router();
+    let thread_ref = thread.id.to_string();
+
+    // --- HTTP: disabled by default, then enabled through Settings. ---
+    let response = get(&router, "/api/v1/devices").await?;
+    assert_eq!(response.status(), StatusCode::OK);
+    let body: Value = serde_json::from_str(&text(response).await?)?;
+    assert_eq!(body["hostStatus"], "disabled", "{body}");
+    assert_eq!(body["devices"], json!([]), "{body}");
+    assert_eq!(body["hosts"][0]["id"], "local", "{body}");
+    assert_eq!(body["hubBasePath"], "/api/v1/devices", "{body}");
+    let android = body["hosts"][0]["platforms"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|p| p["platform"] == "android")
+        .unwrap();
+    assert_eq!(android["available"], true, "{body}");
+
+    let response = form(
+        &router,
+        "/settings/devices/host-configure",
+        "enabled=true&agent_access_enabled=true".into(),
+    )
+    .await?;
+    assert_eq!(response.status(), StatusCode::SEE_OTHER, "{response:?}");
+
+    let response = get(&router, "/api/v1/devices").await?;
+    let body: Value = serde_json::from_str(&text(response).await?)?;
+    assert_eq!(body["hostStatus"], "ready", "{body}");
+    let devices = body["devices"].as_array().unwrap();
+    let phone = devices.iter().find(|d| d["id"] == "R9XYZ123").expect("phone");
+    assert_eq!(phone["name"], "Google Pixel 8", "{body}");
+    assert_eq!(phone["version"], "Android 14.0", "{body}");
+    assert_eq!(phone["physical"], true, "{body}");
+    assert_eq!(phone["booted"], true, "{body}");
+    let emu = devices.iter().find(|d| d["id"] == "emulator-5554").expect("emu");
+    assert_eq!(emu["name"], "TestAVD", "{body}");
+    assert_eq!(emu["physical"], false, "{body}");
+    let avd = devices.iter().find(|d| d["id"] == "Pixel_API").expect("avd");
+    assert_eq!(avd["booted"], false, "{body}");
+    assert!(
+        !devices.iter().any(|d| d["id"] == "NEWONE"),
+        "unauthorized device must not be listed as usable: {body}"
+    );
+
+    // Settings page: real device rows, live screenshot, nav controls.
+    let page = text(get(&router, "/settings/devices").await?).await?;
+    assert!(page.contains("Google Pixel 8"), "{page}");
+    assert!(page.contains("/api/v1/devices/R9XYZ123/screenshot"), "{page}");
+    assert!(page.contains("workbench-device.js"), "{page}");
+    assert!(page.contains("Local device hosts"), "{page}");
+
+    // Screenshot: exact PNG bytes from the fake device.
+    let response = get(&router, "/api/v1/devices/R9XYZ123/screenshot").await?;
+    assert_eq!(response.status(), StatusCode::OK);
+    assert_eq!(
+        response
+            .headers()
+            .get(header::CONTENT_TYPE)
+            .unwrap()
+            .to_str()
+            .unwrap(),
+        "image/png"
+    );
+    let bytes = to_bytes(response.into_body(), 1024 * 1024).await?;
+    assert_eq!(&bytes[..], &png[..]);
+    let response = get(&router, "/api/v1/devices/nope-device/screenshot").await?;
+    assert_eq!(response.status(), StatusCode::NOT_FOUND);
+
+    // Input: tap, key, text reach adb verbatim; bad input is refused
+    // before any command runs.
+    let response = json_post(
+        &router,
+        "/api/v1/devices/R9XYZ123/input",
+        json!({"type": "tap", "x": 10, "y": 20}),
+    )
+    .await?;
+    assert_eq!(response.status(), StatusCode::OK);
+    let body: Value = serde_json::from_str(&text(response).await?)?;
+    assert_eq!(body["ok"], true, "{body}");
+    assert!(adb_log_text().contains("-s R9XYZ123 shell input tap 10 20"), "{}", adb_log_text());
+
+    let response = json_post(
+        &router,
+        "/api/v1/devices/R9XYZ123/input",
+        json!({"type": "key", "key": "home"}),
+    )
+    .await?;
+    assert_eq!(response.status(), StatusCode::OK);
+    assert!(adb_log_text().contains("input keyevent 3"), "{}", adb_log_text());
+
+    let response = json_post(
+        &router,
+        "/api/v1/devices/R9XYZ123/input",
+        json!({"type": "text", "text": "hello world"}),
+    )
+    .await?;
+    assert_eq!(response.status(), StatusCode::OK);
+    assert!(adb_log_text().contains("input text"), "{}", adb_log_text());
+
+    let response = json_post(
+        &router,
+        "/api/v1/devices/R9XYZ123/input",
+        json!({"type": "tap", "x": -1, "y": 20}),
+    )
+    .await?;
+    assert_eq!(response.status(), StatusCode::BAD_REQUEST);
+
+    // Settings-page navigation form sends the Android back keycode.
+    let response = form(
+        &router,
+        "/settings/devices/input",
+        "device_id=R9XYZ123&key=back".into(),
+    )
+    .await?;
+    assert_eq!(response.status(), StatusCode::SEE_OTHER);
+    assert!(adb_log_text().contains("input keyevent 4"), "{}", adb_log_text());
+
+    // MJPEG stream: two PNG frames under the multipart boundary.
+    let response = get(&router, "/api/v1/devices/R9XYZ123/stream.mjpeg?frames=2&ms=100").await?;
+    assert_eq!(response.status(), StatusCode::OK);
+    let content_type = response
+        .headers()
+        .get(header::CONTENT_TYPE)
+        .unwrap()
+        .to_str()
+        .unwrap()
+        .to_string();
+    assert!(content_type.contains("multipart/x-mixed-replace"), "{content_type}");
+    let stream_body = to_bytes(response.into_body(), 1024 * 1024).await?;
+    let png_count = stream_body
+        .windows(8)
+        .filter(|window| *window == b"\x89PNG\r\n\x1a\n")
+        .count();
+    assert_eq!(png_count, 2, "expected two screencap frames");
+
+    // Token-host: screenshot requires authentication.
+    let host_token = "a".repeat(64);
+    let token_router = {
+        let token_store = Store::open(Path::new(":memory:"))?;
+        Server::new(
+            token_store,
+            dir.path().join("worktrees"),
+            None,
+            Some(host_token.clone()),
+        )?
+        .router()
+    };
+    let denied = get(&token_router, "/api/v1/devices/R9XYZ123/screenshot").await?;
+    assert_eq!(denied.status(), StatusCode::UNAUTHORIZED);
+    let allowed = auth_request(
+        &token_router,
+        Method::GET,
+        "/api/v1/devices/R9XYZ123/screenshot",
+        Some(&host_token),
+        None,
+    )
+    .await?;
+    assert_eq!(allowed.status(), StatusCode::OK);
+
+    // --- WS device.* lifecycle over a real socket. ---
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
+    let addr = listener.local_addr()?;
+    let serve = tokio::spawn(async move {
+        let _ = axum::serve(listener, router).await;
+    });
+    let (mut socket, _) =
+        tokio_tungstenite::connect_async(format!("ws://{addr}/ws?orchestrationProtocol=2")).await?;
+
+    type ClientSocket = tokio_tungstenite::WebSocketStream<
+        tokio_tungstenite::MaybeTlsStream<tokio::net::TcpStream>,
+    >;
+    async fn send_json(socket: &mut ClientSocket, value: Value) -> Result<()> {
+        use futures_util::SinkExt as _;
+        socket
+            .send(tokio_tungstenite::tungstenite::Message::Text(
+                value.to_string().into(),
+            ))
+            .await?;
+        Ok(())
+    }
+    async fn recv_json(socket: &mut ClientSocket) -> Result<Value> {
+        use futures_util::StreamExt as _;
+        let message = tokio::time::timeout(Duration::from_secs(15), socket.next())
+            .await?
+            .expect("frame")?;
+        Ok(serde_json::from_str(&message.into_text()?)?)
+    }
+    async fn request(
+        socket: &mut ClientSocket,
+        id: u32,
+        tag: &str,
+        payload: Value,
+    ) -> Result<Value> {
+        send_json(
+            socket,
+            json!({"_tag": "Request", "id": id, "tag": tag, "payload": payload, "headers": []}),
+        )
+        .await?;
+        let reply = recv_json(socket).await?;
+        assert_eq!(reply["requestId"], id, "{reply}");
+        Ok(reply)
+    }
+
+    let reply = request(&mut socket, 1, "device.list", json!({})).await?;
+    assert_eq!(reply["exit"]["_tag"], "Success", "{reply}");
+    let state = &reply["exit"]["value"];
+    assert_eq!(state["hostStatus"], "ready", "{state}");
+    assert!(
+        state["devices"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|d| d["id"] == "R9XYZ123"),
+        "{state}"
+    );
+
+    // Open the booted physical phone for the thread.
+    let reply = request(
+        &mut socket,
+        2,
+        "device.open",
+        json!({"threadId": thread_ref, "deviceId": "R9XYZ123", "platform": "android"}),
+    )
+    .await?;
+    assert_eq!(reply["exit"]["_tag"], "Success", "{reply}");
+    let session = &reply["exit"]["value"];
+    assert_eq!(session["deviceId"], "R9XYZ123", "{reply}");
+    assert_eq!(session["threadId"], thread_ref, "{reply}");
+    assert_eq!(session["platform"], "android", "{reply}");
+
+    // Unknown device and unknown thread are refused.
+    let reply = request(
+        &mut socket,
+        3,
+        "device.open",
+        json!({"threadId": thread_ref, "deviceId": "ghost", "platform": "android"}),
+    )
+    .await?;
+    assert_eq!(reply["exit"]["_tag"], "Failure", "{reply}");
+    assert!(
+        reply["exit"]["cause"][0]["defect"]
+            .as_str()
+            .unwrap()
+            .contains("was not found"),
+        "{reply}"
+    );
+    let reply = request(
+        &mut socket,
+        4,
+        "device.open",
+        json!({"threadId": "9999", "deviceId": "R9XYZ123", "platform": "android"}),
+    )
+    .await?;
+    assert_eq!(reply["exit"]["_tag"], "Failure", "{reply}");
+    assert!(
+        reply["exit"]["cause"][0]["defect"]
+            .as_str()
+            .unwrap()
+            .contains("Thread 9999 was not found"),
+        "{reply}"
+    );
+
+    // Opening an off AVD boots it through the emulator binary; the
+    // session names the requested AVD as openedAs.
+    let reply = request(
+        &mut socket,
+        5,
+        "device.open",
+        json!({"threadId": thread_ref, "deviceId": "Pixel_API", "platform": "android"}),
+    )
+    .await?;
+    assert_eq!(reply["exit"]["_tag"], "Success", "{reply}");
+    let session = &reply["exit"]["value"];
+    assert_eq!(session["deviceId"], "emulator-5555", "{reply}");
+    assert_eq!(session["openedAs"], "Pixel_API", "{reply}");
+    let emulator_log = std::fs::read_to_string(&emulator_log).unwrap_or_default();
+    assert!(emulator_log.contains("-avd Pixel_API"), "{emulator_log}");
+
+    // Detail reads the fake device's real settings state.
+    let reply = request(
+        &mut socket,
+        6,
+        "device.detail",
+        json!({"deviceId": "R9XYZ123"}),
+    )
+    .await?;
+    assert_eq!(reply["exit"]["_tag"], "Success", "{reply}");
+    let detail = &reply["exit"]["value"];
+    assert_eq!(detail["settings"]["appearance"], "dark", "{detail}");
+    assert_eq!(detail["settings"]["textSize"], "large", "{detail}");
+    assert_eq!(detail["settings"]["reduceMotion"], true, "{detail}");
+    assert_eq!(detail["settings"]["networkEnabled"], true, "{detail}");
+    assert_eq!(detail["foregroundApp"]["id"], "com.example.app", "{detail}");
+
+    // Actions mutate device state and re-read the detail.
+    let reply = request(
+        &mut socket,
+        7,
+        "device.action",
+        json!({"deviceId": "R9XYZ123", "type": "setTextSize", "value": "small"}),
+    )
+    .await?;
+    assert_eq!(reply["exit"]["_tag"], "Success", "{reply}");
+    assert_eq!(reply["exit"]["value"]["settings"]["textSize"], "small", "{reply}");
+    assert!(
+        adb_log_text().contains("settings put system font_scale 0.85"),
+        "{}",
+        adb_log_text()
+    );
+
+    let reply = request(
+        &mut socket,
+        8,
+        "device.action",
+        json!({"deviceId": "R9XYZ123", "type": "setAppearance", "value": "light"}),
+    )
+    .await?;
+    assert_eq!(reply["exit"]["_tag"], "Success", "{reply}");
+    assert_eq!(reply["exit"]["value"]["settings"]["appearance"], "light", "{reply}");
+
+    // Unsupported-for-Android actions and unknown types are defects.
+    let reply = request(
+        &mut socket,
+        9,
+        "device.action",
+        json!({"deviceId": "R9XYZ123", "type": "shake"}),
+    )
+    .await?;
+    assert_eq!(reply["exit"]["_tag"], "Failure", "{reply}");
+    assert!(
+        reply["exit"]["cause"][0]["defect"]
+            .as_str()
+            .unwrap()
+            .contains("not supported on android"),
+        "{reply}"
+    );
+
+    // Close only the phone session; the emulator session remains.
+    let reply = request(
+        &mut socket,
+        10,
+        "device.close",
+        json!({"threadId": thread_ref, "deviceId": "R9XYZ123"}),
+    )
+    .await?;
+    assert_eq!(reply["exit"]["_tag"], "Success", "{reply}");
+    let reply = request(&mut socket, 11, "device.list", json!({})).await?;
+    let sessions = reply["exit"]["value"]["sessions"].as_array().unwrap().clone();
+    assert!(
+        !sessions.iter().any(|s| s["deviceId"] == "R9XYZ123"),
+        "{sessions:?}"
+    );
+    assert!(
+        sessions.iter().any(|s| s["deviceId"] == "emulator-5555"),
+        "{sessions:?}"
+    );
+
+    // Shutdown resolves the AVD name to its serial and emu-kills it.
+    let reply = request(
+        &mut socket,
+        12,
+        "device.shutdown",
+        json!({"deviceId": "Pixel_API", "platform": "android"}),
+    )
+    .await?;
+    assert_eq!(reply["exit"]["_tag"], "Success", "{reply}");
+    assert!(
+        adb_log_text().contains("-s emulator-5555 emu kill"),
+        "{}",
+        adb_log_text()
+    );
+
+    // testHost: local id resolves; EAS stays an honest gap.
+    let reply = request(
+        &mut socket,
+        13,
+        "device.testHost",
+        json!({"id": "local", "label": "This machine", "target": "local"}),
+    )
+    .await?;
+    assert_eq!(reply["exit"]["_tag"], "Success", "{reply}");
+    assert_eq!(reply["exit"]["value"]["id"], "local", "{reply}");
+    let reply = request(&mut socket, 14, "device.easAccount", json!({})).await?;
+    assert_eq!(reply["exit"]["_tag"], "Failure", "{reply}");
+    assert!(
+        reply["exit"]["cause"][0]["defect"]
+            .as_str()
+            .unwrap()
+            .contains("paid Expo"),
+        "{reply}"
+    );
+
+    // Disabling support clears sessions and stops discovery.
+    let reply = request(
+        &mut socket,
+        15,
+        "device.configure",
+        json!({"enabled": false}),
+    )
+    .await?;
+    assert_eq!(reply["exit"]["_tag"], "Success", "{reply}");
+    assert_eq!(reply["exit"]["value"]["hostStatus"], "disabled", "{reply}");
+    assert_eq!(reply["exit"]["value"]["sessions"], json!([]), "{reply}");
+
+    drop(socket);
+    serve.abort();
     Ok(())
 }

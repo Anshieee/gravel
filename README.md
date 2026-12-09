@@ -72,6 +72,8 @@ workbench preview 1 demo.html --duration-ms 3000 --out recording.html
 
 The Terminal panel runs one-off commands and persistent shell sessions.
 
+Local Android devices can be previewed and driven from **Settings → Devices** once device support is turned on there: devices connected through `adb` (or SDK AVDs through the `emulator` binary) are listed with a live screenshot you can tap, plus Home/Back/Recents buttons. The same host backs the `device.*` websocket methods and authenticated HTTP endpoints (`GET /api/v1/devices/{id}/screenshot`, `…/stream.mjpeg`, `POST …/input` for tap/swipe/key/text). Set `WORKBENCH_ADB_BIN`/`WORKBENCH_EMULATOR_BIN` to override the binaries, or install the Android SDK and set `ANDROID_HOME`. iOS simulators (macOS/Xcode), SSH device hosts, Expo EAS simulators, and Simlock gateways are not supported — see [PARITY.md](PARITY.md) §5c/§9.
+
 Open **Issue trackers** for Linear and Jira. Configure the host with `WORKBENCH_LINEAR_TOKEN` for Linear, or `WORKBENCH_JIRA_BASE_URL`, `WORKBENCH_JIRA_EMAIL`, and `WORKBENCH_JIRA_TOKEN` for Jira Cloud. Browse teams and projects, search and read issues, file new issues, post comments, and link issues to threads. The API under `/api/v1/issue-trackers` also supports pagination, workflow state changes, and issue edits.
 
 ~~~sh

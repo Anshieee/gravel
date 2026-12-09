@@ -72,6 +72,8 @@ pub(crate) struct App {
     pub(crate) project_clones:
         Arc<SyncMutex<HashMap<String, crate::ws::ProjectCloneState>>>,
     pub(crate) clones_watch: tokio::sync::watch::Sender<u64>,
+    /// Local device-host sessions/listing cache (`device.*` RPC + HTTP).
+    pub(crate) device_host: crate::device_host::HostState,
 }
 
 /// Refresh-subscription state for pull requests. `stream_id` is minted on
@@ -133,6 +135,7 @@ impl Server {
                 html_preview_themes: Arc::default(),
                 project_clones: Arc::default(),
                 clones_watch: tokio::sync::watch::channel(0).0,
+                device_host: crate::device_host::HostState::new(),
             },
         })
     }
@@ -184,6 +187,15 @@ impl Server {
                     (
                         [(header::CONTENT_TYPE, "text/javascript; charset=utf-8")],
                         include_str!("../assets/workbench-composer.js"),
+                    )
+                }),
+            )
+            .route(
+                "/workbench-device.js",
+                get(|| async {
+                    (
+                        [(header::CONTENT_TYPE, "text/javascript; charset=utf-8")],
+                        include_str!("../assets/workbench-device.js"),
                     )
                 }),
             )
@@ -272,6 +284,7 @@ impl Server {
                 "/api/orchestration/threads/{thread_id}/history",
                 get(orchestration_thread_history),
             )
+            .merge(crate::device_host::routes())
             .merge(panels::routes())
             .merge(crate::preview::routes())
             .merge(crate::tracker_panel::routes())

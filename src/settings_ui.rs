@@ -25,17 +25,19 @@ use std::fmt::Write;
 
 use axum::{
     Form, Router,
-    extract::{Path as RoutePath, Query, Request, State},
+    extract::{Extension, Path as RoutePath, Query, Request, State},
     http::{HeaderMap, HeaderValue, StatusCode, Uri, header},
     response::{Html, IntoResponse, Redirect, Response},
     routing::get,
 };
 use serde::Deserialize;
 
+use serde_json::{Value, json};
+
 use crate::{
     auth::Principal,
     provider,
-    server::{ApiError, App},
+    server::{ApiError, App, iso_utc},
     settings_diagnostics,
     store::{Project, Thread},
     web::esc,
@@ -64,6 +66,20 @@ pub fn routes() -> Router<App> {
             get(settings_diagnostics::confirm_signal).post(settings_diagnostics::send_signal),
         )
         .route("/settings/labs", get(labs_page))
+        .route("/settings/beta", get(beta_redirect))
+        .route("/settings/scheduled-tasks", get(scheduled_tasks_page))
+        .route("/settings/scheduled-tasks/toggle", axum::routing::post(scheduled_task_toggle))
+        .route("/settings/scheduled-tasks/delete", axum::routing::post(scheduled_task_delete))
+        .route("/settings/scheduled-tasks/create", axum::routing::post(scheduled_task_create))
+        .route("/settings/projects", get(projects_page))
+        .route("/settings/projects/rename", axum::routing::post(project_rename))
+        .route("/settings/projects/delete", axum::routing::post(project_delete))
+        .route("/settings/source-control", get(source_control_page))
+        .route("/settings/worktrees", get(worktrees_page).post(worktrees_form))
+        .route("/settings/connections", get(connections_page))
+        .route("/settings/keybindings", get(keybindings_page))
+        .route("/settings/keybindings/add", axum::routing::post(keybinding_add))
+        .route("/settings/keybindings/remove", axum::routing::post(keybinding_remove))
         .route("/settings/{section}", get(pending_page))
 }
 
@@ -211,7 +227,7 @@ const NAV_GROUPS: &[(&str, bool, &[NavItem])] = &[
             nav("/settings/appearance", "Appearance"),
             pending("/settings/chat", "Chat"),
             pending("/settings/diffs", "Diffs & pull requests"),
-            pending("/settings/keybindings", "Keybindings"),
+            nav("/settings/keybindings", "Keybindings"),
             pending("/settings/voice", "Voice"),
             pending("/settings/snap-shot", "SnapShots"),
         ],
@@ -225,23 +241,23 @@ const NAV_GROUPS: &[(&str, bool, &[NavItem])] = &[
             nav("/settings/threads", "Threads"),
             pending("/settings/browser", "Browser"),
             pending("/settings/devices", "Devices"),
-            pending("/settings/scheduled-tasks", "Scheduled tasks"),
+            nav("/settings/scheduled-tasks", "Scheduled tasks"),
         ],
     ),
     (
         "Code",
         false,
         &[
-            pending("/settings/projects", "Projects"),
-            pending("/settings/source-control", "Source control & issues"),
-            pending("/settings/worktrees", "Worktrees"),
+            nav("/settings/projects", "Projects"),
+            nav("/settings/source-control", "Source control & issues"),
+            nav("/settings/worktrees", "Worktrees"),
         ],
     ),
     (
         "Connections",
         false,
         &[
-            pending("/settings/connections", "Environments"),
+            nav("/settings/connections", "Environments"),
             nav("/settings/access", "Sharing & access"),
             pending("/settings/secrets", "Secrets"),
         ],
@@ -287,6 +303,7 @@ fn section_label(path: &str) -> Option<&'static str> {
         "/settings/about" => Some("About"),
         "/settings/archived" => Some("Archive"),
         "/settings/open-source-licenses" => Some("Open source licenses"),
+        "/settings/beta" => Some("Labs"),
         _ => None,
     }
 }
@@ -310,6 +327,12 @@ const SUPPORTED_PATHS: &[&str] = &[
     "/settings/maintenance",
     "/settings/diagnostics",
     "/settings/labs",
+    "/settings/scheduled-tasks",
+    "/settings/projects",
+    "/settings/source-control",
+    "/settings/worktrees",
+    "/settings/connections",
+    "/settings/keybindings",
 ];
 
 // ---------------------------------------------------------------------------
@@ -968,6 +991,984 @@ async fn about_page(State(app): State<App>, req: Request) -> SettingsResult {
         "About",
         &content,
     )))
+}
+
+fn can_operate(req: &Request) -> bool {
+    principal(req).is_some_and(Principal::operates)
+}
+
+fn settings_alert(error: Option<&str>) -> String {
+    error.map_or_else(String::new, |message| {
+        format!("<p class=\"form-hint\" role=\"alert\">{}</p>", esc(message))
+    })
+}
+
+/// Upstream's beta route was renamed to Labs (empty page redirecting
+/// there); mirror the redirect instead of falling into the catch-all.
+async fn beta_redirect() -> Redirect {
+    Redirect::to("/settings/labs")
+}
+
+// ---------------------------------------------------------------------------
+// Scheduled tasks (global view over the per-thread schedule store)
+// ---------------------------------------------------------------------------
+
+fn schedule_title(prompt: &str) -> String {
+    prompt
+        .lines()
+        .next()
+        .map(str::trim)
+        .filter(|line| !line.is_empty())
+        .unwrap_or("Scheduled prompt")
+        .chars()
+        .take(200)
+        .collect()
+}
+
+fn render_scheduled_tasks(
+    app: &App,
+    theme: ThemeMode,
+    operate: bool,
+    error: Option<&str>,
+) -> SettingsResult {
+    let schedules = app.store.all_schedules()?;
+    let alert = settings_alert(error);
+    let mut rows = String::new();
+    if schedules.is_empty() {
+        rows.push_str(&settings_row(
+            "No scheduled tasks",
+            Some("Schedules created for any thread will appear here."),
+            None,
+        ));
+    }
+    for schedule in &schedules {
+        let thread = app.store.thread(schedule.thread_id).ok().flatten();
+        let thread_title = thread
+            .as_ref()
+            .map(|thread| {
+                if thread.title.trim().is_empty() {
+                    format!("Thread #{}", thread.id)
+                } else {
+                    thread.title.clone()
+                }
+            })
+            .unwrap_or_else(|| format!("Thread #{}", schedule.thread_id));
+        let kind = if schedule.webhook_token.is_some() {
+            format!("Webhook · <code>/api/hooks/{}/{}</code>", schedule.id, schedule.webhook_token.as_deref().unwrap_or_default())
+        } else {
+            match schedule.interval_seconds {
+                Some(seconds) if seconds > 0 => format!("Every {seconds} seconds"),
+                _ => format!("Once · {}", iso_utc(schedule.next_at)),
+            }
+        };
+        let state = if schedule.enabled { "Scheduled" } else { "Inactive" };
+        let description = format!(
+            "<a href=\"/?thread={}\">{}</a> · {} · {}",
+            schedule.thread_id,
+            esc(&thread_title),
+            esc(&kind.replace("<code>", "").replace("</code>", "")),
+            status_pill(state),
+        );
+        let description = if schedule.webhook_token.is_some() {
+            // Keep the webhook path readable as code, not as link text.
+            format!(
+                "<a href=\"/?thread={}\">{}</a> · Webhook · <code>{}</code> · {}",
+                schedule.thread_id,
+                esc(&thread_title),
+                esc(&format!(
+                    "/api/hooks/{}/{}",
+                    schedule.id,
+                    schedule.webhook_token.as_deref().unwrap_or_default()
+                )),
+                status_pill(state),
+            )
+        } else {
+            description
+        };
+        let control = if operate {
+            let (next_enabled, verb) = if schedule.enabled {
+                ("false", "Disable")
+            } else {
+                ("true", "Enable")
+            };
+            Some(format!(
+                "<form class=\"inline-form\" method=\"post\" action=\"/settings/scheduled-tasks/toggle\">\
+                 <input type=\"hidden\" name=\"schedule_id\" value=\"{}\">\
+                 <input type=\"hidden\" name=\"thread_id\" value=\"{}\">\
+                 <input type=\"hidden\" name=\"enabled\" value=\"{}\">\
+                 <button class=\"btn\" type=\"submit\">{verb}</button></form> \
+                 <form class=\"inline-form\" method=\"post\" action=\"/settings/scheduled-tasks/delete\">\
+                 <input type=\"hidden\" name=\"schedule_id\" value=\"{}\">\
+                 <input type=\"hidden\" name=\"thread_id\" value=\"{}\">\
+                 <button class=\"btn\" type=\"submit\">Delete</button></form>",
+                schedule.id, schedule.thread_id, next_enabled, schedule.id, schedule.thread_id,
+            ))
+        } else {
+            None
+        };
+        rows.push_str(&settings_row(
+            &esc(&schedule_title(&schedule.prompt)),
+            Some(&description),
+            control.as_deref(),
+        ));
+    }
+    let mut content = format!(
+        "{}{}",
+        alert,
+        settings_section("scheduled-tasks", "Scheduled tasks", true, &rows)
+    );
+    if operate {
+        let threads = app.store.threads(false)?;
+        let mut options = String::new();
+        for thread in &threads {
+            let title = if thread.title.trim().is_empty() {
+                format!("Thread #{}", thread.id)
+            } else {
+                thread.title.clone()
+            };
+            write!(
+                options,
+                "<option value=\"{}\">{}</option>",
+                thread.id,
+                esc(&title)
+            )
+            .unwrap();
+        }
+        let form = format!(
+            "<form method=\"post\" action=\"/settings/scheduled-tasks/create\">\
+             <label>Thread <select name=\"thread_id\" required>{options}</select></label> \
+             <label>Prompt <textarea name=\"prompt\" rows=\"3\" required></textarea></label> \
+             <label>Delay in seconds <input type=\"number\" name=\"delay_seconds\" min=\"0\" max=\"31536000\" value=\"300\" required></label> \
+             <label>Repeat <select name=\"interval_seconds\">\
+             <option value=\"0\">Once</option><option value=\"900\">Every 15 minutes</option>\
+             <option value=\"3600\">Every hour</option><option value=\"86400\">Every day</option>\
+             <option value=\"604800\">Every week</option></select></label> \
+             <button class=\"btn\" type=\"submit\">Schedule prompt</button></form>"
+        );
+        content.push_str(&settings_section("scheduled-tasks-new", "New schedule", true, &form));
+    }
+    Ok(Html(render_shell(
+        app,
+        theme,
+        "/settings/scheduled-tasks",
+        "Scheduled tasks",
+        &content,
+    )))
+}
+
+async fn scheduled_tasks_page(State(app): State<App>, req: Request) -> SettingsResult {
+    let theme = theme_from_headers(req.headers());
+    render_scheduled_tasks(&app, theme, can_operate(&req), None)
+}
+
+#[derive(Deserialize)]
+struct ScheduleToggleForm {
+    schedule_id: i64,
+    thread_id: i64,
+    enabled: bool,
+}
+
+#[derive(Deserialize)]
+struct ScheduleDeleteForm {
+    schedule_id: i64,
+    thread_id: i64,
+}
+
+#[derive(Deserialize)]
+struct ScheduleCreateForm {
+    thread_id: i64,
+    prompt: String,
+    delay_seconds: i64,
+    #[serde(default)]
+    interval_seconds: i64,
+}
+
+fn operate_forbidden(
+    app: &App,
+    theme: ThemeMode,
+    path: &'static str,
+    label: &'static str,
+    render: impl FnOnce(&App, ThemeMode, bool, Option<&str>) -> SettingsResult,
+) -> Response {
+    let _ = (path, label);
+    match render(app, theme, false, Some("This change requires operator access.")) {
+        Ok(html) => (StatusCode::FORBIDDEN, html).into_response(),
+        Err(error) => error.into_response(),
+    }
+}
+
+async fn scheduled_task_toggle(
+    State(app): State<App>,
+    headers: HeaderMap,
+    Extension(principal): Extension<Principal>,
+    Form(form): Form<ScheduleToggleForm>,
+) -> Response {
+    let theme = theme_from_headers(&headers);
+    if !principal.operates() {
+        return operate_forbidden(&app, theme, "/settings/scheduled-tasks", "Scheduled tasks", |a, t, op, e| {
+            render_scheduled_tasks(a, t, op, e)
+        });
+    }
+    match app
+        .store
+        .set_schedule_enabled(form.thread_id, form.schedule_id, form.enabled)
+    {
+        Ok(_) => Redirect::to("/settings/scheduled-tasks").into_response(),
+        Err(error) => match render_scheduled_tasks(
+            &app,
+            theme,
+            true,
+            Some(&format!("Could not update the schedule: {error:#}")),
+        ) {
+            Ok(html) => html.into_response(),
+            Err(error) => error.into_response(),
+        },
+    }
+}
+
+async fn scheduled_task_delete(
+    State(app): State<App>,
+    headers: HeaderMap,
+    Extension(principal): Extension<Principal>,
+    Form(form): Form<ScheduleDeleteForm>,
+) -> Response {
+    let theme = theme_from_headers(&headers);
+    if !principal.operates() {
+        return operate_forbidden(&app, theme, "/settings/scheduled-tasks", "Scheduled tasks", |a, t, op, e| {
+            render_scheduled_tasks(a, t, op, e)
+        });
+    }
+    match app.store.delete_schedule(form.thread_id, form.schedule_id) {
+        Ok(_) => Redirect::to("/settings/scheduled-tasks").into_response(),
+        Err(error) => match render_scheduled_tasks(
+            &app,
+            theme,
+            true,
+            Some(&format!("Could not delete the schedule: {error:#}")),
+        ) {
+            Ok(html) => html.into_response(),
+            Err(error) => error.into_response(),
+        },
+    }
+}
+
+async fn scheduled_task_create(
+    State(app): State<App>,
+    headers: HeaderMap,
+    Extension(principal): Extension<Principal>,
+    Form(form): Form<ScheduleCreateForm>,
+) -> Response {
+    let theme = theme_from_headers(&headers);
+    if !principal.operates() {
+        return operate_forbidden(&app, theme, "/settings/scheduled-tasks", "Scheduled tasks", |a, t, op, e| {
+            render_scheduled_tasks(a, t, op, e)
+        });
+    }
+    let fail = |app: &App, message: String| -> Response {
+        match render_scheduled_tasks(app, theme, true, Some(&message)) {
+            Ok(html) => html.into_response(),
+            Err(error) => error.into_response(),
+        }
+    };
+    let prompt = form.prompt.trim();
+    if prompt.is_empty() {
+        return fail(&app, "A schedule needs a prompt.".to_string());
+    }
+    if !(0..=31_536_000).contains(&form.delay_seconds) {
+        return fail(&app, "Delay must be between zero seconds and one year.".to_string());
+    }
+    let interval = match form.interval_seconds {
+        0 => None,
+        seconds @ 60..=31_536_000 => Some(seconds),
+        _ => {
+            return fail(
+                &app,
+                "Repeating schedules require an interval from 60 seconds to one year."
+                    .to_string(),
+            );
+        }
+    };
+    let thread = match app.store.thread(form.thread_id) {
+        Ok(Some(thread)) => thread,
+        Ok(None) => return fail(&app, "Thread not found.".to_string()),
+        Err(error) => return fail(&app, format!("Could not load the thread: {error:#}")),
+    };
+    if thread.archived {
+        return fail(&app, "Restore the thread before scheduling a prompt.".to_string());
+    }
+    match app.store.add_schedule(form.thread_id, prompt, form.delay_seconds, interval) {
+        Ok(_) => Redirect::to("/settings/scheduled-tasks").into_response(),
+        Err(error) => fail(&app, format!("Could not create the schedule: {error:#}")),
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Projects
+// ---------------------------------------------------------------------------
+
+fn render_projects(
+    app: &App,
+    theme: ThemeMode,
+    operate: bool,
+    error: Option<&str>,
+) -> SettingsResult {
+    let projects = app.store.projects()?;
+    let active = app.store.threads(false)?;
+    let archived = app.store.threads(true)?;
+    let alert = settings_alert(error);
+    let mut rows = String::new();
+    if projects.is_empty() {
+        rows.push_str(&settings_row(
+            "No projects",
+            Some("Projects you add to the workspace will appear here."),
+            None,
+        ));
+    }
+    for project in &projects {
+        let active_count = active.iter().filter(|t| t.project_id == project.id).count();
+        let archived_count = archived.iter().filter(|t| t.project_id == project.id).count();
+        let total = active_count + archived_count;
+        let thread_text = if total == 1 {
+            "1 thread".to_string()
+        } else {
+            format!("{total} threads")
+        };
+        let name = if project.name.trim().is_empty() {
+            project.path.clone()
+        } else {
+            project.name.clone()
+        };
+        let description = format!(
+            "<code>{}</code> · {} · {} archived",
+            esc(&project.path),
+            thread_text,
+            archived_count,
+        );
+        let control = if operate {
+            Some(format!(
+                "<form class=\"inline-form\" method=\"post\" action=\"/settings/projects/rename\">\
+                 <input type=\"hidden\" name=\"project_id\" value=\"{}\">\
+                 <input name=\"name\" value=\"{}\" aria-label=\"New name for {}\" required>\
+                 <button class=\"btn\" type=\"submit\">Rename</button></form> \
+                 <form class=\"inline-form\" method=\"post\" action=\"/settings/projects/delete\">\
+                 <input type=\"hidden\" name=\"project_id\" value=\"{}\">\
+                 <button class=\"btn\" type=\"submit\">Delete project</button></form>",
+                project.id,
+                esc(&project.name),
+                esc(&name),
+                project.id,
+            ))
+        } else {
+            None
+        };
+        rows.push_str(&settings_row(&esc(&name), Some(&description), control.as_deref()));
+    }
+    let hint = "<p class=\"form-hint\">To import or clone a project, use \
+                <a href=\"/welcome\">Welcome</a>. Deleting a project with \
+                threads is refused; archive or delete its threads first.</p>";
+    let content = format!(
+        "{}{}{hint}",
+        alert,
+        settings_section("projects", "Projects", true, &rows)
+    );
+    Ok(Html(render_shell(
+        app,
+        theme,
+        "/settings/projects",
+        "Projects",
+        &content,
+    )))
+}
+
+async fn projects_page(State(app): State<App>, req: Request) -> SettingsResult {
+    let theme = theme_from_headers(req.headers());
+    render_projects(&app, theme, can_operate(&req), None)
+}
+
+#[derive(Deserialize)]
+struct ProjectRenameForm {
+    project_id: i64,
+    name: String,
+}
+
+#[derive(Deserialize)]
+struct ProjectDeleteForm {
+    project_id: i64,
+}
+
+async fn project_rename(
+    State(app): State<App>,
+    headers: HeaderMap,
+    Extension(principal): Extension<Principal>,
+    Form(form): Form<ProjectRenameForm>,
+) -> Response {
+    let theme = theme_from_headers(&headers);
+    if !principal.operates() {
+        return operate_forbidden(&app, theme, "/settings/projects", "Projects", |a, t, op, e| {
+            render_projects(a, t, op, e)
+        });
+    }
+    let name = form.name.trim();
+    if name.is_empty() {
+        return match render_projects(&app, theme, true, Some("A project name must not be empty.")) {
+            Ok(html) => html.into_response(),
+            Err(error) => error.into_response(),
+        };
+    }
+    match app.store.update_project(form.project_id, Some(name), None) {
+        Ok(_) => Redirect::to("/settings/projects").into_response(),
+        Err(error) => match render_projects(
+            &app,
+            theme,
+            true,
+            Some(&format!("Could not rename the project: {error:#}")),
+        ) {
+            Ok(html) => html.into_response(),
+            Err(error) => error.into_response(),
+        },
+    }
+}
+
+async fn project_delete(
+    State(app): State<App>,
+    headers: HeaderMap,
+    Extension(principal): Extension<Principal>,
+    Form(form): Form<ProjectDeleteForm>,
+) -> Response {
+    let theme = theme_from_headers(&headers);
+    if !principal.operates() {
+        return operate_forbidden(&app, theme, "/settings/projects", "Projects", |a, t, op, e| {
+            render_projects(a, t, op, e)
+        });
+    }
+    match app.store.delete_project(form.project_id) {
+        Ok(_) => Redirect::to("/settings/projects").into_response(),
+        Err(error) => match render_projects(
+            &app,
+            theme,
+            true,
+            Some(&format!("Could not delete the project: {error:#}")),
+        ) {
+            Ok(html) => html.into_response(),
+            Err(error) => error.into_response(),
+        },
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Source control (read-only environment scan + per-project identities)
+// ---------------------------------------------------------------------------
+
+async fn source_control_page(State(app): State<App>, req: Request) -> SettingsResult {
+    let theme = theme_from_headers(req.headers());
+    let discovered = crate::ws::discover_source_control();
+    let mut rows = String::new();
+    if let Some(items) = discovered
+        .get("versionControlSystems")
+        .and_then(Value::as_array)
+    {
+        for item in items {
+            let status = item.get("status").and_then(Value::as_str).unwrap_or("unknown");
+            let label = item.get("label").and_then(Value::as_str).unwrap_or("Git");
+            let hint = item.get("installHint").and_then(Value::as_str).unwrap_or_default();
+            rows.push_str(&settings_row(
+                &esc(label),
+                Some(&esc(hint)),
+                Some(&status_pill(status)),
+            ));
+        }
+    }
+    if let Some(items) = discovered
+        .get("sourceControlProviders")
+        .and_then(Value::as_array)
+    {
+        for item in items {
+            let status = item.get("status").and_then(Value::as_str).unwrap_or("unknown");
+            let label = item.get("label").and_then(Value::as_str).unwrap_or("Provider");
+            let hint = item.get("installHint").and_then(Value::as_str).unwrap_or_default();
+            rows.push_str(&settings_row(
+                &esc(label),
+                Some(&format!(
+                    "{} Auth is checked by the provider tool itself when used; \
+                     this host does not verify sign-in here.",
+                    esc(hint)
+                )),
+                Some(&status_pill(status)),
+            ));
+        }
+    }
+    let mut content = settings_section("source-control-scan", "This environment", true, &rows);
+    let projects = app.store.projects()?;
+    let mut project_rows = String::new();
+    if projects.is_empty() {
+        project_rows.push_str(&settings_row(
+            "No projects",
+            Some("Project source-control identities will appear here."),
+            None,
+        ));
+    }
+    for project in &projects {
+        let identity = crate::ws::forge_identity(std::path::Path::new(&project.path)).await.map_err(ApiError::bad)?;
+        let name = if project.name.trim().is_empty() {
+            project.path.clone()
+        } else {
+            project.name.clone()
+        };
+        let description = if identity.repository.is_empty() {
+            format!("<code>{}</code> · No origin remote detected", esc(&project.path))
+        } else {
+            format!(
+                "<code>{}</code> · {} · {}",
+                esc(&project.path),
+                esc(&identity.kind),
+                esc(&identity.repository),
+            )
+        };
+        project_rows.push_str(&settings_row(
+            &esc(&name),
+            Some(&description),
+            Some(&status_pill(&identity.kind)),
+        ));
+    }
+    content.push_str(&settings_section(
+        "source-control-projects",
+        "Projects",
+        true,
+        &project_rows,
+    ));
+    Ok(Html(render_shell(
+        &app,
+        theme,
+        "/settings/source-control",
+        "Source control & issues",
+        &content,
+    )))
+}
+
+// ---------------------------------------------------------------------------
+// Worktrees (managed root + retention controls with a real consumer)
+// ---------------------------------------------------------------------------
+
+const WORKTREE_KEEP_WHEN: &[&str] = &["any-local-files", "uncommitted-changes", "tracked-changes"];
+
+fn render_worktrees(
+    app: &App,
+    theme: ThemeMode,
+    operate: bool,
+    error: Option<&str>,
+) -> SettingsResult {
+    let settings = crate::ws::merged_server_settings(app).map_err(ApiError::bad)?;
+    let cleanup = settings
+        .get("storageCleanup")
+        .cloned()
+        .unwrap_or_else(|| json!({}));
+    let after_days = cleanup
+        .get("worktreeAfterDays")
+        .and_then(Value::as_i64)
+        .map(|days| days.to_string())
+        .unwrap_or_default();
+    let keep_when = cleanup
+        .get("worktreeKeepWhen")
+        .and_then(Value::as_str)
+        .unwrap_or("uncommitted-changes")
+        .to_string();
+    let alert = settings_alert(error);
+    let mut rows = String::new();
+    rows.push_str(&settings_row(
+        "Worktrees directory",
+        Some(&format!(
+            "Managed worktrees live under <code>{}</code>.",
+            esc(&app.worktrees.to_string_lossy())
+        )),
+        None,
+    ));
+    // Existing managed worktree checkouts (project dir → worktree dirs).
+    let mut managed: Vec<String> = Vec::new();
+    if let Ok(projects) = std::fs::read_dir(&app.worktrees) {
+        for project in projects.flatten() {
+            if let Ok(worktrees) = std::fs::read_dir(project.path()) {
+                for worktree in worktrees.flatten() {
+                    if worktree.path().is_dir() {
+                        managed.push(worktree.path().to_string_lossy().into_owned());
+                    }
+                }
+            }
+        }
+    }
+    managed.sort();
+    let managed_text = if managed.is_empty() {
+        "No managed worktree checkouts on this host right now.".to_string()
+    } else {
+        let shown: Vec<String> = managed.iter().take(50).map(|path| esc(path)).collect();
+        format!(
+            "{} managed worktree(s):\n{}",
+            managed.len(),
+            shown.join("\n")
+        )
+    };
+    rows.push_str(&settings_row(
+        "Managed worktrees",
+        Some(&format!("<code>{}</code>", esc(&managed_text).replace('\n', "<br>"))),
+        None,
+    ));
+    let retention_label = if after_days.is_empty() {
+        "Retention is not configured: cleanup keeps every worktree."
+    } else {
+        "Past-retention clean worktrees are removed by storage cleanup; dirty ones are kept per the rule below."
+    };
+    let control = if operate {
+        let mut options = String::new();
+        for value in WORKTREE_KEEP_WHEN {
+            write!(
+                options,
+                "<option value=\"{value}\"{selected}>{value}</option>",
+                selected = if *value == keep_when { " selected" } else { "" }
+            )
+            .unwrap();
+        }
+        Some(format!(
+            "<form method=\"post\" action=\"/settings/worktrees\">\
+             <label>Remove clean worktrees older than (days) \
+             <input type=\"number\" name=\"worktree_after_days\" min=\"0\" max=\"3650\" value=\"{after_days}\" placeholder=\"Never\"></label> \
+             <label>Keep when <select name=\"worktree_keep_when\">{options}</select></label> \
+             <button class=\"btn\" type=\"submit\">Save retention</button></form>"
+        ))
+    } else {
+        None
+    };
+    rows.push_str(&settings_row(
+        "Worktree retention",
+        Some(retention_label),
+        control.as_deref(),
+    ));
+    let content = format!(
+        "{}{}",
+        alert,
+        settings_section("worktrees", "Worktrees", true, &rows)
+    );
+    Ok(Html(render_shell(
+        app,
+        theme,
+        "/settings/worktrees",
+        "Worktrees",
+        &content,
+    )))
+}
+
+async fn worktrees_page(State(app): State<App>, req: Request) -> SettingsResult {
+    let theme = theme_from_headers(req.headers());
+    render_worktrees(&app, theme, can_operate(&req), None)
+}
+
+#[derive(Deserialize)]
+struct WorktreesForm {
+    #[serde(default)]
+    worktree_after_days: String,
+    worktree_keep_when: String,
+}
+
+async fn worktrees_form(
+    State(app): State<App>,
+    headers: HeaderMap,
+    Extension(principal): Extension<Principal>,
+    Form(form): Form<WorktreesForm>,
+) -> Response {
+    let theme = theme_from_headers(&headers);
+    if !principal.operates() {
+        return operate_forbidden(&app, theme, "/settings/worktrees", "Worktrees", |a, t, op, e| {
+            render_worktrees(a, t, op, e)
+        });
+    }
+    let fail = |app: &App, message: String| -> Response {
+        match render_worktrees(app, theme, true, Some(&message)) {
+            Ok(html) => html.into_response(),
+            Err(error) => error.into_response(),
+        }
+    };
+    if !WORKTREE_KEEP_WHEN.contains(&form.worktree_keep_when.as_str()) {
+        return fail(&app, "Choose a valid keep-when rule.".to_string());
+    }
+    let after_raw = form.worktree_after_days.trim();
+    let after_days: Value = if after_raw.is_empty() {
+        Value::Null
+    } else {
+        match after_raw.parse::<i64>() {
+            Ok(days) if (0..=3650).contains(&days) => json!(days),
+            _ => return fail(&app, "Retention days must be blank or between 0 and 3650.".to_string()),
+        }
+    };
+    let patch = json!({
+        "storageCleanup": {
+            "worktreeAfterDays": after_days,
+            "worktreeKeepWhen": form.worktree_keep_when,
+        }
+    });
+    match crate::ws::server_update_settings(&app, &json!({ "patch": patch })).await {
+        Ok(_) => Redirect::to("/settings/worktrees").into_response(),
+        Err(error) => fail(&app, format!("Could not save retention: {error}")),
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Environments / connections (this single environment, read-only)
+// ---------------------------------------------------------------------------
+
+async fn connections_page(State(app): State<App>, req: Request) -> SettingsResult {
+    let theme = theme_from_headers(req.headers());
+    let descriptor = crate::auth::environment_descriptor_value(&app.store);
+    let auth_descriptor = crate::auth::auth_descriptor_value(&app.auth);
+    let label = descriptor
+        .get("label")
+        .and_then(Value::as_str)
+        .unwrap_or("Local")
+        .to_string();
+    let environment_id = descriptor
+        .get("environmentId")
+        .and_then(Value::as_str)
+        .unwrap_or("local")
+        .to_string();
+    let platform = descriptor
+        .get("platform")
+        .cloned()
+        .unwrap_or_else(|| json!({}));
+    let platform_text = format!(
+        "{} / {}",
+        platform.get("os").and_then(Value::as_str).unwrap_or("unknown"),
+        platform.get("arch").and_then(Value::as_str).unwrap_or("unknown"),
+    );
+    let version = descriptor
+        .get("serverVersion")
+        .and_then(Value::as_str)
+        .unwrap_or_default()
+        .to_string();
+    let capabilities = descriptor
+        .get("capabilities")
+        .and_then(Value::as_object)
+        .map(|caps| {
+            if caps.is_empty() {
+                "None claimed".to_string()
+            } else {
+                caps.keys().cloned().collect::<Vec<_>>().join(", ")
+            }
+        })
+        .unwrap_or_else(|| "None claimed".to_string());
+    let policy = auth_descriptor
+        .get("policy")
+        .and_then(Value::as_str)
+        .unwrap_or("unknown")
+        .to_string();
+    let mut rows = String::new();
+    rows.push_str(&settings_row(
+        &esc(&label),
+        Some(&format!(
+            "Environment <code>{}</code> · {} · server <code>{}</code>",
+            esc(&environment_id),
+            esc(&capabilities),
+            esc(&version),
+        )),
+        Some(&status_pill(&platform_text)),
+    ));
+    rows.push_str(&settings_row(
+        "Authentication",
+        Some(&format!(
+            "Policy <code>{}</code>. This host serves one environment; \
+             multi-environment connection management is not part of the Rust build.",
+            esc(&policy),
+        )),
+        None,
+    ));
+    let (device_description, device_control) = if can_manage_access(&app, principal(&req)) {
+        (
+            "Pair devices and manage authorized sessions for this environment.",
+            Some("<a class=\"btn btn-primary\" href=\"/access\">Open device access</a>"),
+        )
+    } else if app.auth.requires_token() {
+        ("Device access requires administrator access.", None)
+    } else {
+        (
+            "Device access requires token authentication on the host, so \
+             there is nothing to manage here.",
+            None,
+        )
+    };
+    rows.push_str(&settings_row(
+        "Devices",
+        Some(device_description),
+        device_control,
+    ));
+    let content = settings_section("connections", "Environments", true, &rows);
+    Ok(Html(render_shell(
+        &app,
+        theme,
+        "/settings/connections",
+        "Environments",
+        &content,
+    )))
+}
+
+// ---------------------------------------------------------------------------
+// Keybindings (over the persisted rule store the WS handlers already use)
+// ---------------------------------------------------------------------------
+
+fn render_keybindings(
+    app: &App,
+    theme: ThemeMode,
+    operate: bool,
+    error: Option<&str>,
+) -> SettingsResult {
+    let rules = crate::ws::raw_keybinding_rules(app).map_err(ApiError::bad)?;
+    let alert = settings_alert(error);
+    let mut rows = String::new();
+    rows.push_str("<p class=\"form-hint\">Custom rules are stored on this \
+                    server and served to clients through the server config. \
+                    The web UI itself executes no bindings; clients that \
+                    read the config apply them.</p>");
+    if rules.is_empty() {
+        rows.push_str(&settings_row(
+            "No keybindings",
+            Some("Custom keybinding rules will appear here."),
+            None,
+        ));
+    }
+    for rule in &rules {
+        let key = rule.get("key").and_then(Value::as_str).unwrap_or_default();
+        let command = rule.get("command").and_then(Value::as_str).unwrap_or_default();
+        let when = rule.get("when").and_then(Value::as_str).unwrap_or_default();
+        let resolved = crate::ws::resolved_keybindings(std::slice::from_ref(rule));
+        let shortcut_text = resolved
+            .first()
+            .and_then(|entry| entry.get("shortcut"))
+            .and_then(|shortcut| {
+                let key_name = shortcut.get("key").and_then(Value::as_str).unwrap_or_default();
+                let mut parts: Vec<String> = Vec::new();
+                for (field, label) in [
+                    ("modKey", "mod"),
+                    ("ctrlKey", "ctrl"),
+                    ("metaKey", "meta"),
+                    ("altKey", "alt"),
+                    ("shiftKey", "shift"),
+                ] {
+                    if shortcut.get(field) == Some(&Value::Bool(true)) {
+                        parts.push(label.to_string());
+                    }
+                }
+                if !key_name.is_empty() {
+                    parts.push(key_name.to_string());
+                }
+                let text = parts.join("+");
+                (!text.is_empty()).then_some(text)
+            })
+            .unwrap_or_else(|| key.to_string());
+        let description = format!(
+            "<code>{}</code> · {}",
+            esc(&shortcut_text),
+            if when.is_empty() {
+                "always".to_string()
+            } else {
+                format!("when <code>{}</code>", esc(when))
+            },
+        );
+        let control = if operate {
+            Some(format!(
+                "<form class=\"inline-form\" method=\"post\" action=\"/settings/keybindings/remove\">\
+                 <input type=\"hidden\" name=\"key\" value=\"{}\">\
+                 <input type=\"hidden\" name=\"command\" value=\"{}\">\
+                 <input type=\"hidden\" name=\"when\" value=\"{}\">\
+                 <button class=\"btn\" type=\"submit\">Remove</button></form>",
+                esc(key),
+                esc(command),
+                esc(when),
+            ))
+        } else {
+            None
+        };
+        rows.push_str(&settings_row(
+            &esc(command),
+            Some(&description),
+            control.as_deref(),
+        ));
+    }
+    let mut content = format!(
+        "{}{}",
+        alert,
+        settings_section("keybindings", "Keybindings", true, &rows)
+    );
+    if operate {
+        let form = "<form method=\"post\" action=\"/settings/keybindings/add\">\
+             <label>Shortcut <input name=\"key\" placeholder=\"mod+shift+k\" required></label> \
+             <label>Command <input name=\"command\" placeholder=\"command.id\" required></label> \
+             <label>When (optional) <input name=\"when\"></label> \
+             <button class=\"btn\" type=\"submit\">Add keybinding</button></form>";
+        content.push_str(&settings_section("keybindings-new", "New keybinding", true, form));
+    }
+    Ok(Html(render_shell(
+        app,
+        theme,
+        "/settings/keybindings",
+        "Keybindings",
+        &content,
+    )))
+}
+
+async fn keybindings_page(State(app): State<App>, req: Request) -> SettingsResult {
+    let theme = theme_from_headers(req.headers());
+    render_keybindings(&app, theme, can_operate(&req), None)
+}
+
+#[derive(Deserialize)]
+struct KeybindingForm {
+    key: String,
+    command: String,
+    #[serde(default)]
+    when: String,
+}
+
+async fn keybinding_add(
+    State(app): State<App>,
+    headers: HeaderMap,
+    Extension(principal): Extension<Principal>,
+    Form(form): Form<KeybindingForm>,
+) -> Response {
+    let theme = theme_from_headers(&headers);
+    if !principal.operates() {
+        return operate_forbidden(&app, theme, "/settings/keybindings", "Keybindings", |a, t, op, e| {
+            render_keybindings(a, t, op, e)
+        });
+    }
+    let mut payload = json!({ "key": form.key, "command": form.command });
+    let when = form.when.trim();
+    if !when.is_empty() {
+        payload["when"] = json!(when);
+    }
+    match crate::ws::upsert_keybinding(&app, &payload).await {
+        Ok(_) => Redirect::to("/settings/keybindings").into_response(),
+        Err(error) => match render_keybindings(&app, theme, true, Some(&error)) {
+            Ok(html) => html.into_response(),
+            Err(error) => error.into_response(),
+        },
+    }
+}
+
+async fn keybinding_remove(
+    State(app): State<App>,
+    headers: HeaderMap,
+    Extension(principal): Extension<Principal>,
+    Form(form): Form<KeybindingForm>,
+) -> Response {
+    let theme = theme_from_headers(&headers);
+    if !principal.operates() {
+        return operate_forbidden(&app, theme, "/settings/keybindings", "Keybindings", |a, t, op, e| {
+            render_keybindings(a, t, op, e)
+        });
+    }
+    let payload = json!({ "key": form.key, "command": form.command, "when": form.when });
+    match crate::ws::remove_keybinding(&app, &payload).await {
+        Ok(_) => Redirect::to("/settings/keybindings").into_response(),
+        Err(error) => match render_keybindings(&app, theme, true, Some(&error)) {
+            Ok(html) => html.into_response(),
+            Err(error) => error.into_response(),
+        },
+    }
 }
 
 async fn pending_page(

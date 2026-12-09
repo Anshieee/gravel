@@ -2259,7 +2259,7 @@ fn path_executable(name: &str) -> bool {
     })
 }
 
-fn discover_source_control() -> Value {
+pub(crate) fn discover_source_control() -> Value {
     let git_available = path_executable("git");
     let gh_available = path_executable("gh");
     let provider_item = |kind: &str,
@@ -3981,7 +3981,7 @@ fn stored_server_settings(app: &App) -> Result<serde_json::Map<String, Value>, S
     }
 }
 
-fn merged_server_settings(app: &App) -> Result<Value, String> {
+pub(crate) fn merged_server_settings(app: &App) -> Result<Value, String> {
     let mut merged = default_server_settings();
     for (key, value) in stored_server_settings(app)? {
         // Internal rule store, not a ServerSettings field.
@@ -4174,7 +4174,7 @@ fn apply_settings_patch(
     }
 }
 
-async fn server_update_settings(app: &App, payload: &Value) -> Result<Value, String> {
+pub(crate) async fn server_update_settings(app: &App, payload: &Value) -> Result<Value, String> {
     if payload
         .get("providerInstanceMutation")
         .is_some_and(|v| !v.is_null())
@@ -6691,7 +6691,7 @@ fn shortcut_from_value(raw: &str) -> Value {
     })
 }
 
-fn raw_keybinding_rules(app: &App) -> Result<Vec<Value>, String> {
+pub(crate) fn raw_keybinding_rules(app: &App) -> Result<Vec<Value>, String> {
     let stored = stored_server_settings(app)?;
     Ok(match stored.get("__keybindings") {
         Some(Value::Array(items)) => items.clone(),
@@ -6699,7 +6699,7 @@ fn raw_keybinding_rules(app: &App) -> Result<Vec<Value>, String> {
     })
 }
 
-fn resolved_keybindings(rules: &[Value]) -> Vec<Value> {
+pub(crate) fn resolved_keybindings(rules: &[Value]) -> Vec<Value> {
     rules
         .iter()
         .filter_map(|rule| {
@@ -6745,7 +6745,7 @@ fn persist_keybindings(app: &App, rules: Vec<Value>) -> Result<Value, String> {
     }))
 }
 
-async fn upsert_keybinding(app: &App, payload: &Value) -> Result<Value, String> {
+pub(crate) async fn upsert_keybinding(app: &App, payload: &Value) -> Result<Value, String> {
     let key = payload_str(payload, "key")?.to_string();
     let command = payload_str(payload, "command")?.to_string();
     let when = payload
@@ -6776,7 +6776,7 @@ async fn upsert_keybinding(app: &App, payload: &Value) -> Result<Value, String> 
     persist_keybindings(app, rules)
 }
 
-async fn remove_keybinding(app: &App, payload: &Value) -> Result<Value, String> {
+pub(crate) async fn remove_keybinding(app: &App, payload: &Value) -> Result<Value, String> {
     let target = rule_identity(payload);
     let mut rules = raw_keybinding_rules(app)?;
     rules.retain(|rule| rule_identity(rule) != target);

@@ -5273,3 +5273,166 @@ exit 1
     serve.abort();
     Ok(())
 }
+
+/// The new settings sections render real store data and their forms
+/// mutate it: beta redirects to Labs, scheduled tasks list/toggle/
+/// create/delete, projects rename/delete (refused with threads),
+/// worktree retention persists into server settings, connections shows
+/// the environment descriptor, keybindings round-trip through the
+/// shared rule store.
+#[tokio::test]
+async fn settings_pages_render_real_data_and_mutations_apply() -> Result<()> {
+    let directory = tempfile::tempdir()?;
+    let other = tempfile::tempdir()?;
+    let store = Store::open(Path::new(":memory:"))?;
+    let project = store.add_project(directory.path().to_str().unwrap(), "Demo")?;
+    let empty_project = store.add_project(other.path().to_str().unwrap(), "Empty")?;
+    let thread = store.add_thread(
+        project.id,
+        &project.path,
+        &workbench::store::ThreadSettings {
+            title: "Settings thread".into(),
+            provider: "codex".into(),
+            model: None,
+            writable: true,
+        },
+    )?;
+    let schedule = store.add_schedule(thread.id, "Nightly check", 300, Some(3600))?;
+    let server = Server::new(
+        store.clone(),
+        directory.path().join("worktrees"),
+        None,
+        None,
+    )?;
+    let router = server.router();
+
+    // /settings/beta is upstream's renamed Labs route.
+    let response = get(&router, "/settings/beta").await?;
+    assert_eq!(response.status(), StatusCode::SEE_OTHER, "{response:?}");
+    assert_eq!(
+        response.headers().get(header::LOCATION).unwrap(),
+        "/settings/labs"
+    );
+
+    // Scheduled tasks: list, toggle, create, delete.
+    let page = text(get(&router, "/settings/scheduled-tasks").await?).await?;
+    assert!(page.contains("Nightly check"), "{page}");
+    assert!(page.contains("Settings thread"), "{page}");
+    assert!(page.contains("Every 3600 seconds"), "{page}");
+    let response = form(
+        &router,
+        "/settings/scheduled-tasks/toggle",
+        format!(
+            "schedule_id={}&thread_id={}&enabled=false",
+            schedule.id, thread.id
+        ),
+    )
+    .await?;
+    assert_eq!(response.status(), StatusCode::SEE_OTHER, "{response:?}");
+    assert!(!store.schedules(thread.id)?[0].enabled);
+    let response = form(
+        &router,
+        "/settings/scheduled-tasks/create",
+        format!(
+            "thread_id={}&prompt=Second+job&delay_seconds=60&interval_seconds=0",
+            thread.id
+        ),
+    )
+    .await?;
+    assert_eq!(response.status(), StatusCode::SEE_OTHER, "{response:?}");
+    assert_eq!(store.schedules(thread.id)?.len(), 2);
+    let response = form(
+        &router,
+        "/settings/scheduled-tasks/delete",
+        format!("schedule_id={}&thread_id={}", schedule.id, thread.id),
+    )
+    .await?;
+    assert_eq!(response.status(), StatusCode::SEE_OTHER, "{response:?}");
+    let remaining = store.schedules(thread.id)?;
+    assert_eq!(remaining.len(), 1);
+    assert_eq!(remaining[0].prompt, "Second job");
+
+    // Projects: counts, rename, delete refusal with threads, delete empty.
+    let page = text(get(&router, "/settings/projects").await?).await?;
+    assert!(page.contains("Demo"), "{page}");
+    assert!(page.contains("1 thread"), "{page}");
+    let response = form(
+        &router,
+        "/settings/projects/rename",
+        format!("project_id={}&name=Renamed", project.id),
+    )
+    .await?;
+    assert_eq!(response.status(), StatusCode::SEE_OTHER, "{response:?}");
+    assert_eq!(
+        store.project(project.id)?.unwrap().name,
+        "Renamed"
+    );
+    let response = form(
+        &router,
+        "/settings/projects/delete",
+        format!("project_id={}", project.id),
+    )
+    .await?;
+    assert_eq!(response.status(), StatusCode::OK, "{response:?}");
+    let page = text(response).await?;
+    assert!(page.contains("project still has threads"), "{page}");
+    let response = form(
+        &router,
+        "/settings/projects/delete",
+        format!("project_id={}", empty_project.id),
+    )
+    .await?;
+    assert_eq!(response.status(), StatusCode::SEE_OTHER, "{response:?}");
+    assert!(store.project(empty_project.id)?.is_none());
+
+    // Source control scan renders (no network): git + providers + projects.
+    let page = text(get(&router, "/settings/source-control").await?).await?;
+    assert!(page.contains("This environment"), "{page}");
+    assert!(page.contains("GitHub"), "{page}");
+    assert!(page.contains("Renamed"), "{page}");
+
+    // Worktrees: retention form persists into the settings store.
+    let page = text(get(&router, "/settings/worktrees").await?).await?;
+    assert!(page.contains("Worktrees directory"), "{page}");
+    let response = form(
+        &router,
+        "/settings/worktrees",
+        "worktree_after_days=30&worktree_keep_when=tracked-changes".to_string(),
+    )
+    .await?;
+    assert_eq!(response.status(), StatusCode::SEE_OTHER, "{response:?}");
+    let stored: Value =
+        serde_json::from_str(&store.server_settings_json()?.unwrap()).unwrap();
+    assert_eq!(stored["storageCleanup"]["worktreeKeepWhen"], "tracked-changes");
+    assert_eq!(stored["storageCleanup"]["worktreeAfterDays"], 30);
+    let page = text(get(&router, "/settings/worktrees").await?).await?;
+    assert!(page.contains("tracked-changes"), "{page}");
+
+    // Connections shows the single local environment descriptor.
+    let page = text(get(&router, "/settings/connections").await?).await?;
+    assert!(page.contains("<code>local</code>"), "{page}");
+
+    // Keybindings round-trip through the shared rule store.
+    let page = text(get(&router, "/settings/keybindings").await?).await?;
+    assert!(page.contains("No keybindings"), "{page}");
+    let response = form(
+        &router,
+        "/settings/keybindings/add",
+        "key=mod%2Bshift%2Bk&command=test.command&when=".to_string(),
+    )
+    .await?;
+    assert_eq!(response.status(), StatusCode::SEE_OTHER, "{response:?}");
+    let page = text(get(&router, "/settings/keybindings").await?).await?;
+    assert!(page.contains("test.command"), "{page}");
+    assert!(page.contains("mod+shift+k"), "{page}");
+    let response = form(
+        &router,
+        "/settings/keybindings/remove",
+        "key=mod%2Bshift%2Bk&command=test.command&when=".to_string(),
+    )
+    .await?;
+    assert_eq!(response.status(), StatusCode::SEE_OTHER, "{response:?}");
+    let page = text(get(&router, "/settings/keybindings").await?).await?;
+    assert!(page.contains("No keybindings"), "{page}");
+    Ok(())
+}

@@ -27,12 +27,18 @@ use eframe::egui::{self, Color32, RichText};
 use reqwest::{Client, Url};
 
 use crate::{
-    ApiError, BranchDestination, CreatedTask, ListsData, MobileConfig, NewThreadRequest,
-    PairResponse, Project, ProjectBranches, ProviderInfo, SessionStore, Snapshot, Thread,
-    access_allows_mutation, build_new_thread_request, cancel_thread, create_task, decide_approval,
-    fetch_lists, fetch_project_branches, fetch_snapshot, fetch_threads, filter_branches,
-    filter_projects, models_for_provider, redeem_pairing, send_prompt, validate_branch_name,
-    validate_prompt, validate_server_url,
+    AddedProject, ApiError, BranchDestination, BrowseEntry, CreatedNewProject, CreatedTask,
+    ListsData, MobileConfig, NewThreadRequest, PairResponse, Project, ProjectBranches,
+    ProviderInfo, RepositoryLookup, SessionStore, Snapshot, SourceProviderInfo, Thread,
+    access_allows_mutation, add_local_project, browse_directory_path, browse_filter_for_path,
+    build_new_thread_request, cancel_thread, clean_new_project_name, clone_and_register_project,
+    clone_destination_path, create_new_project, create_task, decide_approval,
+    discover_source_control, fetch_folder_browse, fetch_lists, fetch_new_projects_root,
+    fetch_project_branches, fetch_snapshot, fetch_threads, filter_branches, filter_projects,
+    get_clone_directory_name, lookup_repository, models_for_provider, new_project_slug,
+    normalize_clone_url, path_parent, redeem_pairing, resolve_add_project_path, send_prompt,
+    validate_branch_name, validate_prompt, validate_repository_input, validate_server_url,
+    visible_folder_entries,
 };
 
 const CHANNEL_CAPACITY: usize = 32;
@@ -53,6 +59,13 @@ enum Screen {
     NewTaskProjects,
     NewTaskBranches,
     NewTaskEnvironment,
+    // Add-project flow (upstream `AddProject*` screens): source chooser,
+    // then new-project / local-folder / repository / clone-destination.
+    AddProject,
+    AddProjectNew,
+    AddProjectLocal,
+    AddProjectRepository,
+    AddProjectDestination,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -129,6 +142,50 @@ enum Command {
         fallback_thread_id: Option<i64>,
         generation: u64,
     },
+    AddLocalProject {
+        origin: Url,
+        token: Option<String>,
+        raw_path: String,
+        known_projects: Vec<Project>,
+        generation: u64,
+    },
+    CreateNewProject {
+        origin: Url,
+        token: Option<String>,
+        name: String,
+        generation: u64,
+    },
+    CloneProject {
+        origin: Url,
+        token: Option<String>,
+        remote_url: String,
+        destination: String,
+        known_projects: Vec<Project>,
+        generation: u64,
+    },
+    LookupRepository {
+        origin: Url,
+        token: Option<String>,
+        provider: String,
+        repository: String,
+        generation: u64,
+    },
+    DiscoverProviders {
+        origin: Url,
+        token: Option<String>,
+        generation: u64,
+    },
+    NewProjectsRoot {
+        origin: Url,
+        token: Option<String>,
+        generation: u64,
+    },
+    BrowseFolders {
+        origin: Url,
+        token: Option<String>,
+        partial_path: String,
+        generation: u64,
+    },
 }
 
 enum Msg {
@@ -183,6 +240,35 @@ enum Msg {
         project_id: i64,
         generation: u64,
         result: Result<ProjectBranches, ApiError>,
+    },
+    AddLocalProject {
+        generation: u64,
+        result: Result<AddedProject, ApiError>,
+    },
+    CreateNewProject {
+        generation: u64,
+        result: Result<CreatedNewProject, ApiError>,
+    },
+    CloneProject {
+        generation: u64,
+        result: Result<Project, ApiError>,
+    },
+    LookupRepository {
+        generation: u64,
+        result: Result<RepositoryLookup, ApiError>,
+    },
+    DiscoverProviders {
+        generation: u64,
+        result: Result<Vec<SourceProviderInfo>, ApiError>,
+    },
+    NewProjectsRoot {
+        generation: u64,
+        result: Result<Option<String>, ApiError>,
+    },
+    BrowseFolders {
+        partial_path: String,
+        generation: u64,
+        result: Result<crate::FolderBrowse, ApiError>,
     },
 }
 
@@ -351,6 +437,91 @@ fn spawn_command(
                     result,
                 }
             }
+            Command::AddLocalProject {
+                origin,
+                token,
+                raw_path,
+                known_projects,
+                generation,
+            } => {
+                let result = add_local_project(
+                    &client,
+                    &origin,
+                    token.as_deref(),
+                    &raw_path,
+                    &known_projects,
+                )
+                .await;
+                Msg::AddLocalProject { generation, result }
+            }
+            Command::CreateNewProject {
+                origin,
+                token,
+                name,
+                generation,
+            } => {
+                let result = create_new_project(&origin, token.as_deref(), &name).await;
+                Msg::CreateNewProject { generation, result }
+            }
+            Command::CloneProject {
+                origin,
+                token,
+                remote_url,
+                destination,
+                known_projects,
+                generation,
+            } => {
+                let result = clone_and_register_project(
+                    &client,
+                    &origin,
+                    token.as_deref(),
+                    &remote_url,
+                    &destination,
+                    &known_projects,
+                )
+                .await;
+                Msg::CloneProject { generation, result }
+            }
+            Command::LookupRepository {
+                origin,
+                token,
+                provider,
+                repository,
+                generation,
+            } => {
+                let result =
+                    lookup_repository(&origin, token.as_deref(), &provider, &repository).await;
+                Msg::LookupRepository { generation, result }
+            }
+            Command::DiscoverProviders {
+                origin,
+                token,
+                generation,
+            } => {
+                let result = discover_source_control(&origin, token.as_deref()).await;
+                Msg::DiscoverProviders { generation, result }
+            }
+            Command::NewProjectsRoot {
+                origin,
+                token,
+                generation,
+            } => {
+                let result = fetch_new_projects_root(&origin, token.as_deref()).await;
+                Msg::NewProjectsRoot { generation, result }
+            }
+            Command::BrowseFolders {
+                origin,
+                token,
+                partial_path,
+                generation,
+            } => {
+                let result = fetch_folder_browse(&origin, token.as_deref(), &partial_path).await;
+                Msg::BrowseFolders {
+                    partial_path,
+                    generation,
+                    result,
+                }
+            }
         };
         let _ = tx.send(msg);
         ctx.request_repaint();
@@ -419,6 +590,27 @@ pub struct MobileApp {
     branches_is_repo: Option<bool>,
     branches_current: Option<String>,
     branches_note: Option<String>,
+
+    // Add-project flow state (upstream `AddProject*` screens). Typed paths
+    // and names are session-local like the new-task draft; host-derived
+    // data (browse listings, provider discovery) is dropped on disconnect.
+    add_project_return: Screen,
+    add_source: String,
+    add_repo_input: String,
+    add_remote_url: String,
+    add_repo_title: String,
+    add_local_path: String,
+    add_clone_path: String,
+    add_new_name: String,
+    source_providers: Vec<SourceProviderInfo>,
+    source_providers_loaded: bool,
+    source_providers_note: Option<String>,
+    new_projects_root: Option<String>,
+    new_projects_root_loaded: bool,
+    browse_entries: Vec<BrowseEntry>,
+    browse_partial: String,
+    browse_loaded_partial: String,
+    browse_note: Option<String>,
 }
 
 impl MobileApp {
@@ -495,6 +687,23 @@ impl MobileApp {
             branches_is_repo: None,
             branches_current: None,
             branches_note: None,
+            add_project_return: Screen::Projects,
+            add_source: "url".to_owned(),
+            add_repo_input: String::new(),
+            add_remote_url: String::new(),
+            add_repo_title: String::new(),
+            add_local_path: String::new(),
+            add_clone_path: String::new(),
+            add_new_name: String::new(),
+            source_providers: Vec::new(),
+            source_providers_loaded: false,
+            source_providers_note: None,
+            new_projects_root: None,
+            new_projects_root_loaded: false,
+            browse_entries: Vec::new(),
+            browse_partial: String::new(),
+            browse_loaded_partial: String::new(),
+            browse_note: None,
         };
 
         // Reconnect a previously paired/entry session when one is saved.
@@ -683,6 +892,7 @@ impl MobileApp {
         self.connected = false;
         self.snapshot = None;
         self.reset_new_task_destination();
+        self.reset_add_project_state();
         self.screen = Screen::Connection;
         self.notice = Some("Disconnected. Tap “Reconnect saved session” to reconnect.".into());
         self.error = None;
@@ -704,6 +914,7 @@ impl MobileApp {
         self.connected = false;
         self.snapshot = None;
         self.reset_new_task_destination();
+        self.reset_add_project_state();
         self.screen = Screen::Connection;
         self.notice = Some("Saved session forgotten on this device.".into());
         self.error = None;
@@ -713,6 +924,7 @@ impl MobileApp {
         let kind = self.pending_origin.take().or(self.token_origin);
         self.connected = false;
         self.reset_new_task_destination();
+        self.reset_add_project_state();
         self.screen = Screen::Connection;
         let mut message = error.message;
         if kind == Some(TokenOrigin::Saved) {
@@ -824,6 +1036,24 @@ impl MobileApp {
         self.new_task_project_id = None;
         self.new_task_branch = BranchDestination::ProjectFolder;
         self.clear_branch_list();
+    }
+
+    /// Host-derived Add-project data (browse listings, provider discovery,
+    /// the looked-up clone target) belongs to the connected server, so a
+    /// disconnect/forget drops it; typed paths/names are kept like draft
+    /// text.
+    fn reset_add_project_state(&mut self) {
+        self.add_remote_url.clear();
+        self.add_repo_title.clear();
+        self.source_providers.clear();
+        self.source_providers_loaded = false;
+        self.source_providers_note = None;
+        self.new_projects_root = None;
+        self.new_projects_root_loaded = false;
+        self.browse_entries.clear();
+        self.browse_partial.clear();
+        self.browse_loaded_partial.clear();
+        self.browse_note = None;
     }
 
     fn set_new_task_project(&mut self, project_id: i64) {
@@ -938,6 +1168,704 @@ impl MobileApp {
             prompt,
             generation,
         });
+    }
+
+    // -- add-project flow (PARITY §3: upstream `AddProject*` screens) --------
+
+    /// Open the Add-project source chooser, remembering where Back goes
+    /// (Projects, or the new-task project picker when entered from there).
+    fn open_add_project(&mut self, ret: Screen) {
+        self.add_project_return = ret;
+        self.error = None;
+        self.notice = None;
+        self.screen = Screen::AddProject;
+    }
+
+    /// Move to the clone-destination screen for a resolved remote (upstream
+    /// push to `AddProjectDestination`), seeding the destination path to
+    /// `~/<repo>` like upstream's browse-path seed.
+    fn enter_clone_destination(&mut self, remote_url: String, title: String) {
+        let dir_name = get_clone_directory_name(&remote_url);
+        let dir_name = if dir_name.is_empty() {
+            get_clone_directory_name(&title)
+        } else {
+            dir_name
+        };
+        self.add_remote_url = remote_url;
+        self.add_repo_title = title;
+        self.add_clone_path = if dir_name.is_empty() {
+            "~/".to_owned()
+        } else {
+            clone_destination_path("~", &dir_name)
+        };
+        self.browse_entries.clear();
+        self.browse_partial.clear();
+        self.browse_loaded_partial.clear();
+        self.browse_note = None;
+        self.error = None;
+        self.screen = Screen::AddProjectDestination;
+    }
+
+    /// A project was added/created/cloned: make it resolvable locally at
+    /// once (the host list refresh confirms it in the background, the way
+    /// upstream waits for the project to reach the client store), then
+    /// open a new-task draft pitched at it — including when the flow was
+    /// entered from the new-task project chooser, whose in-memory draft
+    /// text is retained.
+    fn after_project_added(&mut self, project: Project, notice: String) {
+        if let Some(existing) = self
+            .projects
+            .iter_mut()
+            .find(|p| p.id == project.id || p.path == project.path)
+        {
+            *existing = project.clone();
+        } else {
+            self.projects.push(project.clone());
+        }
+        let project_id = project.id;
+        self.notice = Some(notice);
+        self.error = None;
+        self.refresh_lists();
+        self.open_new_task(Some(project_id));
+    }
+
+    fn fetch_discovery(&mut self) {
+        if self.source_providers_loaded || self.busy("discover-providers") || !self.ready() {
+            return;
+        }
+        let generation = self.generation;
+        self.pending.insert("discover-providers".into());
+        self.spawn(Command::DiscoverProviders {
+            origin: self.origin.clone().expect("ready implies origin"),
+            token: self.token.clone(),
+            generation,
+        });
+    }
+
+    fn fetch_new_projects_root(&mut self) {
+        if self.new_projects_root_loaded || self.busy("new-projects-root") || !self.ready() {
+            return;
+        }
+        let generation = self.generation;
+        self.pending.insert("new-projects-root".into());
+        self.spawn(Command::NewProjectsRoot {
+            origin: self.origin.clone().expect("ready implies origin"),
+            token: self.token.clone(),
+            generation,
+        });
+    }
+
+    /// Path field of whichever Add-project screen is showing (local folder
+    /// vs. clone destination); empty elsewhere.
+    fn add_path_input(&self) -> &str {
+        match self.screen {
+            Screen::AddProjectLocal => &self.add_local_path,
+            Screen::AddProjectDestination => &self.add_clone_path,
+            _ => "",
+        }
+    }
+
+    fn set_add_path_input(&mut self, value: String) {
+        match self.screen {
+            Screen::AddProjectLocal => self.add_local_path = value,
+            Screen::AddProjectDestination => self.add_clone_path = value,
+            _ => {}
+        }
+    }
+
+    /// Fetch the folder listing for the currently typed path when it (or
+    /// the screen) changed since the last request. Single-flight; stale
+    /// replies are dropped in `drain_messages`.
+    fn sync_browse_fetch(&mut self) {
+        if !self.ready() || self.busy("browse-folders") {
+            return;
+        }
+        let typed = self.add_path_input().trim().to_owned();
+        let partial = if typed.is_empty() {
+            "~/".to_owned()
+        } else {
+            typed
+        };
+        if partial == self.browse_partial {
+            return;
+        }
+        self.browse_partial = partial.clone();
+        let generation = self.generation;
+        self.pending.insert("browse-folders".into());
+        self.spawn(Command::BrowseFolders {
+            origin: self.origin.clone().expect("ready implies origin"),
+            token: self.token.clone(),
+            partial_path: partial,
+            generation,
+        });
+    }
+
+    fn add_project_not_ready(&mut self) -> bool {
+        if self.ready() {
+            return false;
+        }
+        self.set_error("Not connected. Reconnect from the Connection screen.");
+        self.screen = Screen::Connection;
+        true
+    }
+
+    fn try_add_local_project(&mut self) {
+        if self.busy("add-local-project") {
+            return;
+        }
+        if self.read_only() {
+            self.set_error(
+                "Read-only session — adding projects is disabled here \
+                 (the host enforces this too).",
+            );
+            return;
+        }
+        if let Err(message) = resolve_add_project_path(&self.add_local_path) {
+            self.set_error(message);
+            return;
+        }
+        if self.add_project_not_ready() {
+            return;
+        }
+        let generation = self.generation;
+        self.pending.insert("add-local-project".into());
+        self.spawn(Command::AddLocalProject {
+            origin: self.origin.clone().expect("ready implies origin"),
+            token: self.token.clone(),
+            raw_path: self.add_local_path.clone(),
+            known_projects: self.projects.clone(),
+            generation,
+        });
+    }
+
+    fn try_create_new_project(&mut self) {
+        if self.busy("create-new-project") {
+            return;
+        }
+        if self.read_only() {
+            self.set_error(
+                "Read-only session — creating projects is disabled here \
+                 (the host enforces this too).",
+            );
+            return;
+        }
+        let name = match clean_new_project_name(&self.add_new_name) {
+            Ok(name) => name,
+            Err(message) => {
+                self.set_error(message);
+                return;
+            }
+        };
+        if self.add_project_not_ready() {
+            return;
+        }
+        let generation = self.generation;
+        self.pending.insert("create-new-project".into());
+        self.spawn(Command::CreateNewProject {
+            origin: self.origin.clone().expect("ready implies origin"),
+            token: self.token.clone(),
+            name,
+            generation,
+        });
+    }
+
+    fn try_clone_project(&mut self) {
+        if self.busy("clone-project") {
+            return;
+        }
+        if self.read_only() {
+            self.set_error(
+                "Read-only session — cloning projects is disabled here \
+                 (the host enforces this too).",
+            );
+            return;
+        }
+        if self.add_remote_url.trim().is_empty() {
+            self.set_error("No repository selected. Go back and enter one first.");
+            return;
+        }
+        if let Err(message) = resolve_add_project_path(&self.add_clone_path) {
+            self.set_error(message);
+            return;
+        }
+        if self.add_project_not_ready() {
+            return;
+        }
+        let generation = self.generation;
+        self.pending.insert("clone-project".into());
+        self.spawn(Command::CloneProject {
+            origin: self.origin.clone().expect("ready implies origin"),
+            token: self.token.clone(),
+            remote_url: self.add_remote_url.clone(),
+            destination: self.add_clone_path.clone(),
+            known_projects: self.projects.clone(),
+            generation,
+        });
+    }
+
+    fn try_lookup_or_continue(&mut self) {
+        if self.busy("lookup-repository") {
+            return;
+        }
+        if self.add_source == "url" {
+            match normalize_clone_url(&self.add_repo_input) {
+                Ok(url) => {
+                    let title = url.clone();
+                    self.enter_clone_destination(url, title);
+                }
+                Err(message) => self.set_error(message),
+            }
+            return;
+        }
+        let provider = self.add_source.clone();
+        let repository = match validate_repository_input(&provider, &self.add_repo_input) {
+            Ok(repository) => repository,
+            Err(message) => {
+                self.set_error(message);
+                return;
+            }
+        };
+        if self.add_project_not_ready() {
+            return;
+        }
+        let generation = self.generation;
+        self.pending.insert("lookup-repository".into());
+        self.spawn(Command::LookupRepository {
+            origin: self.origin.clone().expect("ready implies origin"),
+            token: self.token.clone(),
+            provider,
+            repository,
+            generation,
+        });
+    }
+
+    /// Upstream `FolderBrowser`: the folders of the directory the typed
+    /// path points into (`..` + entries), tapped to fill the path field.
+    /// Hidden folders stay hidden unless the typed filter starts with `.`
+    /// (see `visible_folder_entries`).
+    fn show_folder_browser(&mut self, ui: &mut egui::Ui, cloning: bool) {
+        self.sync_browse_fetch();
+        let input = self.add_path_input().to_owned();
+        let directory = browse_directory_path(&input);
+        let parent = path_parent(&directory);
+        let entries = visible_folder_entries(
+            &self.browse_entries.clone(),
+            &browse_filter_for_path(&input),
+        );
+        let loaded =
+            self.browse_loaded_partial == self.browse_partial && !self.browse_partial.is_empty();
+        let note = self.browse_note.clone();
+        let loading = self.busy("browse-folders");
+
+        ui.heading("Browse folders");
+        if loading {
+            ui.horizontal(|ui| {
+                ui.spinner();
+                ui.label("Loading folders…");
+            });
+        }
+        if let Some(note) = &note {
+            ui.colored_label(Color32::from_rgb(230, 170, 60), note.as_str());
+            if cloning && note.contains("read_directory_failed") {
+                ui.small("This folder does not exist yet. Cloning creates it.");
+            }
+        }
+        let mut chosen_path: Option<String> = None;
+        if let Some(parent) = &parent
+            && big_button(ui, format!("..\n{parent}"), true)
+        {
+            chosen_path = Some(format!("{parent}/"));
+        }
+        if loaded && !loading && entries.is_empty() && note.is_none() {
+            ui.label("No folders here.");
+        }
+        let salt = match self.screen {
+            Screen::AddProjectDestination => "add-project-clone-browse",
+            _ => "add-project-local-browse",
+        };
+        egui::ScrollArea::vertical()
+            .id_salt(salt)
+            .auto_shrink([false, false])
+            .max_height(320.0)
+            .show(ui, |ui| {
+                for entry in &entries {
+                    if ui
+                        .add(
+                            egui::Button::new(RichText::new(entry.name.clone()).size(19.0))
+                                .min_size(egui::vec2(ui.available_width(), 56.0)),
+                        )
+                        .clicked()
+                    {
+                        chosen_path = Some(entry.full_path.clone());
+                    }
+                    ui.add_space(8.0);
+                }
+            });
+        if let Some(path) = chosen_path {
+            self.set_add_path_input(path);
+        }
+    }
+
+    fn provider_label(&self, kind: &str) -> String {
+        self.source_providers
+            .iter()
+            .find(|provider| provider.kind == kind)
+            .map_or_else(|| kind.to_owned(), |provider| provider.label.clone())
+    }
+
+    fn show_add_project(&mut self, ui: &mut egui::Ui) {
+        let (back, _) = self.top_bar(ui, Some("‹ Back"), "Add project", false);
+        if back {
+            self.screen = self.add_project_return;
+            return;
+        }
+        self.fetch_discovery();
+        let read_only = self.read_only();
+        let providers = self.source_providers.clone();
+        let discovering = self.busy("discover-providers");
+        let discovery_note = self.source_providers_note.clone();
+
+        egui::ScrollArea::vertical()
+            .id_salt("add-project")
+            .auto_shrink([false, false])
+            .show(ui, |ui| {
+                ui.label(self.connection_line());
+                ui.small(
+                    "One environment — the connected server. Projects are \
+                     created on that host, not on this device.",
+                );
+                if read_only {
+                    ui.colored_label(
+                        Color32::from_rgb(230, 170, 60),
+                        "Read-only session — this connection cannot add projects \
+                         (the host enforces this too).",
+                    );
+                }
+                if let Some(note) = &discovery_note {
+                    ui.colored_label(Color32::from_rgb(230, 170, 60), note.as_str());
+                }
+                ui.add_space(8.0);
+                if big_button(
+                    ui,
+                    "New project\nStart a new Git repository from a name",
+                    !read_only,
+                ) {
+                    self.error = None;
+                    self.screen = Screen::AddProjectNew;
+                }
+                if big_button(
+                    ui,
+                    format!(
+                        "Local folder\n{}",
+                        if read_only {
+                            "This connection cannot add projects."
+                        } else {
+                            "Browse a folder on disk"
+                        }
+                    ),
+                    !read_only,
+                ) {
+                    self.error = None;
+                    self.screen = Screen::AddProjectLocal;
+                }
+                if big_button(ui, "Git URL\nClone from a remote URL", !read_only) {
+                    self.add_source = "url".to_owned();
+                    self.add_repo_input.clear();
+                    self.error = None;
+                    self.screen = Screen::AddProjectRepository;
+                }
+                if discovering {
+                    ui.horizontal(|ui| {
+                        ui.spinner();
+                        ui.label("Checking providers on the host…");
+                    });
+                }
+                // Available providers first (upstream sorts by readiness).
+                let mut ordered = providers.clone();
+                ordered.sort_by_key(|provider| !provider.available);
+                for provider in &ordered {
+                    let subtitle = if read_only {
+                        "This connection cannot clone projects.".to_owned()
+                    } else if provider.available {
+                        format!(
+                            "Clone a {} repository — look up owner/repository",
+                            provider.label
+                        )
+                    } else {
+                        provider
+                            .detail
+                            .clone()
+                            .unwrap_or_else(|| "Not available on the host.".to_owned())
+                    };
+                    if big_button(
+                        ui,
+                        format!("{} repository\n{subtitle}", provider.label),
+                        !read_only && provider.available,
+                    ) {
+                        self.add_source = provider.kind.clone();
+                        self.add_repo_input.clear();
+                        self.error = None;
+                        self.screen = Screen::AddProjectRepository;
+                    }
+                }
+                ui.small(
+                    "Cloning runs `git clone` on the host and registers the \
+                     result here. Provider lookup on this server builds the \
+                     clone URL from owner/repository — it does not prove the \
+                     repository exists or that the host is signed in; a bad \
+                     or private repository fails at clone time with the host \
+                     git error.",
+                );
+            });
+    }
+
+    fn show_add_project_new(&mut self, ui: &mut egui::Ui) {
+        let (back, _) = self.top_bar(ui, Some("‹ Add project"), "New project", false);
+        if back {
+            self.screen = Screen::AddProject;
+            return;
+        }
+        self.fetch_new_projects_root();
+        let read_only = self.read_only();
+        let creating = self.busy("create-new-project");
+        let name_empty = self.add_new_name.trim().is_empty();
+        let root = self.new_projects_root.clone();
+        let preview = match &root {
+            Some(root) if name_empty => format!("Goes in {}", root.trim_end_matches('/')),
+            Some(root) => format!(
+                "Creates {}/{}… (the host appends a short random suffix)",
+                root.trim_end_matches('/'),
+                new_project_slug(self.add_new_name.trim())
+            ),
+            None => "Created under the host's new-projects folder (the exact path \
+                 is shown after creation)."
+                .to_owned(),
+        };
+
+        egui::ScrollArea::vertical()
+            .id_salt("add-project-new")
+            .auto_shrink([false, false])
+            .show(ui, |ui| {
+                ui.label(self.connection_line());
+                ui.label("Project name");
+                ui.add(
+                    egui::TextEdit::singleline(&mut self.add_new_name)
+                        .hint_text("Project name")
+                        .desired_width(f32::INFINITY),
+                );
+                ui.small(preview);
+                if read_only {
+                    ui.colored_label(
+                        Color32::from_rgb(230, 170, 60),
+                        "Read-only session — creating projects is disabled here \
+                         (the host enforces this too).",
+                    );
+                }
+                ui.add_space(8.0);
+                if creating {
+                    ui.horizontal(|ui| {
+                        ui.spinner();
+                        ui.label("Creating project on the host…");
+                    });
+                } else if big_button(ui, "Create project", !read_only && !name_empty) {
+                    self.try_create_new_project();
+                }
+                ui.small(
+                    "The host creates the folder, initialises a Git repository \
+                     there, and makes a first commit. Publishing it as a \
+                     private forge repository (upstream's toggle) is not \
+                     offered here — publish from the host app afterwards.",
+                );
+                if big_button(
+                    ui,
+                    "Add existing project\nOpen a folder or clone a repository",
+                    true,
+                ) {
+                    self.screen = Screen::AddProject;
+                }
+            });
+    }
+
+    fn show_add_project_local(&mut self, ui: &mut egui::Ui) {
+        let (back, _) = self.top_bar(ui, Some("‹ Add project"), "Local folder", false);
+        if back {
+            self.screen = Screen::AddProject;
+            return;
+        }
+        let read_only = self.read_only();
+        let submitting = self.busy("add-local-project");
+        let path_empty = self.add_local_path.trim().is_empty();
+
+        egui::ScrollArea::vertical()
+            .id_salt("add-project-local")
+            .auto_shrink([false, false])
+            .show(ui, |ui| {
+                ui.label(self.connection_line());
+                if read_only {
+                    ui.colored_label(
+                        Color32::from_rgb(230, 170, 60),
+                        "This connection cannot add projects.",
+                    );
+                }
+                ui.label("Folder path (on the host)");
+                ui.add(
+                    egui::TextEdit::singleline(&mut self.add_local_path)
+                        .hint_text("~/projects/my-app")
+                        .desired_width(f32::INFINITY),
+                );
+                ui.small(
+                    "An absolute path, or ~/… resolved against the host home \
+                     directory. The folder must already exist on the host; a \
+                     folder that is already a project opens as that project \
+                     instead of being added twice.",
+                );
+                if submitting {
+                    ui.horizontal(|ui| {
+                        ui.spinner();
+                        ui.label("Adding project…");
+                    });
+                } else if big_button(ui, "Add project", !read_only && !path_empty) {
+                    self.try_add_local_project();
+                }
+                ui.add_space(8.0);
+                self.show_folder_browser(ui, false);
+            });
+    }
+
+    fn show_add_project_repository(&mut self, ui: &mut egui::Ui) {
+        let is_url = self.add_source == "url";
+        let title = if is_url {
+            "Git URL".to_owned()
+        } else {
+            format!("{} repository", self.provider_label(&self.add_source))
+        };
+        let (back, _) = self.top_bar(ui, Some("‹ Add project"), &title, false);
+        if back {
+            self.screen = Screen::AddProject;
+            return;
+        }
+        let submitting = self.busy("lookup-repository");
+        let input_empty = self.add_repo_input.trim().is_empty();
+        let hint = if is_url {
+            "https://example.com/org/repo.git"
+        } else {
+            "owner/repository"
+        };
+
+        egui::ScrollArea::vertical()
+            .id_salt("add-project-repository")
+            .auto_shrink([false, false])
+            .show(ui, |ui| {
+                ui.label(self.connection_line());
+                ui.label(if is_url {
+                    "Repository URL — a full git URL, an scp-like address \
+                     (git@host:owner/repo), a local path, or owner/repository"
+                } else {
+                    "Repository as owner/repository"
+                });
+                ui.add(
+                    egui::TextEdit::singleline(&mut self.add_repo_input)
+                        .hint_text(hint)
+                        .desired_width(f32::INFINITY),
+                );
+                if submitting {
+                    ui.horizontal(|ui| {
+                        ui.spinner();
+                        ui.label("Looking up…");
+                    });
+                } else if big_button(
+                    ui,
+                    if is_url {
+                        "Continue"
+                    } else {
+                        "Lookup repository"
+                    },
+                    !input_empty,
+                ) {
+                    self.try_lookup_or_continue();
+                }
+                ui.small(if is_url {
+                    "Cloning runs on the host; SSH or private repositories use \
+                     whatever credentials the host's git already has."
+                } else {
+                    "Lookup asks the host for the clone URL; this server \
+                     synthesises it from the provider host, so existence and \
+                     host sign-in are only proven by the clone itself."
+                });
+            });
+    }
+
+    fn show_add_project_destination(&mut self, ui: &mut egui::Ui) {
+        let (back, _) = self.top_bar(ui, Some("‹ Repository"), "Clone destination", false);
+        if back {
+            self.screen = Screen::AddProjectRepository;
+            return;
+        }
+        let read_only = self.read_only();
+        let submitting = self.busy("clone-project");
+        let path_empty = self.add_clone_path.trim().is_empty();
+        let remote_empty = self.add_remote_url.trim().is_empty();
+        let repo_title = self.add_repo_title.clone();
+        let remote_url = self.add_remote_url.clone();
+
+        egui::ScrollArea::vertical()
+            .id_salt("add-project-destination")
+            .auto_shrink([false, false])
+            .show(ui, |ui| {
+                ui.label(self.connection_line());
+                ui.group(|ui| {
+                    ui.strong(if repo_title.is_empty() {
+                        remote_url.as_str()
+                    } else {
+                        repo_title.as_str()
+                    });
+                    ui.add(
+                        egui::Label::new(RichText::new(remote_url.clone()).size(15.0))
+                            .wrap_mode(egui::TextWrapMode::Wrap),
+                    );
+                });
+                if remote_empty {
+                    ui.colored_label(
+                        Color32::from_rgb(230, 170, 60),
+                        "No repository selected — go back and enter one first.",
+                    );
+                }
+                if read_only {
+                    ui.colored_label(
+                        Color32::from_rgb(230, 170, 60),
+                        "This connection cannot clone projects.",
+                    );
+                }
+                ui.label("Clone destination (on the host)");
+                ui.add(
+                    egui::TextEdit::singleline(&mut self.add_clone_path)
+                        .hint_text("~/projects/my-repo")
+                        .desired_width(f32::INFINITY),
+                );
+                if submitting {
+                    ui.horizontal(|ui| {
+                        ui.spinner();
+                        ui.label(
+                            "Cloning on the host… (large repositories can take \
+                             a while; the host's git timeout applies)",
+                        );
+                    });
+                } else if big_button(
+                    ui,
+                    "Clone project",
+                    !read_only && !path_empty && !remote_empty,
+                ) {
+                    self.try_clone_project();
+                }
+                ui.small(
+                    "Cloning creates the folder if needed, runs `git clone` \
+                     on the host, then registers it as a project and opens a \
+                     new task for it. A destination that is already a \
+                     registered project is refused instead of overwritten.",
+                );
+                ui.add_space(8.0);
+                self.show_folder_browser(ui, true);
+            });
     }
 
     // -- mutations ----------------------------------------------------------
@@ -1366,6 +2294,177 @@ impl MobileApp {
                         }
                     }
                 }
+                Msg::AddLocalProject { generation, result } => {
+                    self.pending.remove("add-local-project");
+                    if generation != self.generation {
+                        continue;
+                    }
+                    match result {
+                        Ok(added) => {
+                            let name = if added.project.name.trim().is_empty() {
+                                added.project.path.clone()
+                            } else {
+                                added.project.name.clone()
+                            };
+                            let notice = if added.already_existed {
+                                format!(
+                                    "Project already exists: {name} — opened a new \
+                                     task for it."
+                                )
+                            } else {
+                                format!("Project added: {name}.")
+                            };
+                            self.after_project_added(added.project, notice);
+                        }
+                        Err(error) => {
+                            if error.unauthorized {
+                                self.on_unauthorized(error);
+                            } else {
+                                self.set_error(error.message);
+                            }
+                        }
+                    }
+                }
+                Msg::CreateNewProject { generation, result } => {
+                    self.pending.remove("create-new-project");
+                    if generation != self.generation {
+                        continue;
+                    }
+                    match result {
+                        Ok(created) => {
+                            let name = created.project.name.clone();
+                            let mut notice = format!("Project created: {name}.");
+                            if let Some(commit_error) = &created.commit_error {
+                                notice.push_str(&format!(
+                                    " Created without a first commit: {commit_error}."
+                                ));
+                            }
+                            self.after_project_added(created.project, notice);
+                        }
+                        Err(error) => {
+                            if error.unauthorized {
+                                self.on_unauthorized(error);
+                            } else {
+                                self.set_error(error.message);
+                            }
+                        }
+                    }
+                }
+                Msg::CloneProject { generation, result } => {
+                    self.pending.remove("clone-project");
+                    if generation != self.generation {
+                        continue;
+                    }
+                    match result {
+                        Ok(project) => {
+                            let name = if project.name.trim().is_empty() {
+                                project.path.clone()
+                            } else {
+                                project.name.clone()
+                            };
+                            self.after_project_added(
+                                project,
+                                format!("Project cloned and added: {name}."),
+                            );
+                        }
+                        Err(error) => {
+                            // Typed destination/URL are kept so a failed
+                            // clone (or a clone that registered late) can be
+                            // retried or added from Local folder instead.
+                            if error.unauthorized {
+                                self.on_unauthorized(error);
+                            } else {
+                                self.set_error(error.message);
+                            }
+                        }
+                    }
+                }
+                Msg::LookupRepository { generation, result } => {
+                    self.pending.remove("lookup-repository");
+                    if generation != self.generation {
+                        continue;
+                    }
+                    match result {
+                        Ok(lookup) => {
+                            self.error = None;
+                            self.enter_clone_destination(lookup.clone_url, lookup.name_with_owner);
+                        }
+                        Err(error) => {
+                            if error.unauthorized {
+                                self.on_unauthorized(error);
+                            } else {
+                                self.set_error(error.message);
+                            }
+                        }
+                    }
+                }
+                Msg::DiscoverProviders { generation, result } => {
+                    self.pending.remove("discover-providers");
+                    if generation != self.generation {
+                        continue;
+                    }
+                    // Loaded either way so the source screen does not
+                    // refetch in a loop; failures surface as a note while
+                    // Git URL / Local / New stay usable.
+                    self.source_providers_loaded = true;
+                    match result {
+                        Ok(providers) => {
+                            self.source_providers = providers;
+                            self.source_providers_note = None;
+                        }
+                        Err(error) => {
+                            if error.unauthorized {
+                                self.on_unauthorized(error);
+                            } else {
+                                self.source_providers_note = Some(format!(
+                                    "Provider discovery unavailable: {}. Git URL, \
+                                     Local folder, and New project still work.",
+                                    error.message
+                                ));
+                            }
+                        }
+                    }
+                }
+                Msg::NewProjectsRoot { generation, result } => {
+                    self.pending.remove("new-projects-root");
+                    if generation != self.generation {
+                        continue;
+                    }
+                    self.new_projects_root_loaded = true;
+                    if let Ok(Some(root)) = result {
+                        self.new_projects_root = Some(root);
+                    }
+                }
+                Msg::BrowseFolders {
+                    partial_path,
+                    generation,
+                    result,
+                } => {
+                    self.pending.remove("browse-folders");
+                    if generation != self.generation {
+                        continue;
+                    }
+                    // Stale listing for a path the user has since edited.
+                    if self.browse_partial != partial_path {
+                        continue;
+                    }
+                    self.browse_loaded_partial = partial_path;
+                    match result {
+                        Ok(browse) => {
+                            self.browse_entries = browse.entries;
+                            self.browse_note = None;
+                        }
+                        Err(error) => {
+                            self.browse_entries.clear();
+                            if error.unauthorized {
+                                self.on_unauthorized(error);
+                            } else {
+                                self.browse_note =
+                                    Some(format!("Folder listing unavailable: {}", error.message));
+                            }
+                        }
+                    }
+                }
             }
         }
     }
@@ -1415,6 +2514,11 @@ impl MobileApp {
             | Screen::NewTaskProjects
             | Screen::NewTaskBranches
             | Screen::NewTaskEnvironment
+            | Screen::AddProject
+            | Screen::AddProjectNew
+            | Screen::AddProjectLocal
+            | Screen::AddProjectRepository
+            | Screen::AddProjectDestination
             | Screen::Connection => {}
         }
     }
@@ -1507,6 +2611,11 @@ impl eframe::App for MobileApp {
                 Screen::NewTaskProjects => self.show_new_task_projects(ui),
                 Screen::NewTaskBranches => self.show_new_task_branches(ui),
                 Screen::NewTaskEnvironment => self.show_new_task_environment(ui),
+                Screen::AddProject => self.show_add_project(ui),
+                Screen::AddProjectNew => self.show_add_project_new(ui),
+                Screen::AddProjectLocal => self.show_add_project_local(ui),
+                Screen::AddProjectRepository => self.show_add_project_repository(ui),
+                Screen::AddProjectDestination => self.show_add_project_destination(ui),
             }
         });
     }
@@ -1759,10 +2868,12 @@ impl MobileApp {
 
                 ui.add_space(12.0);
                 ui.small(
-                    "This client talks only to the Workbench HTTP API on your \
-                     host. It does not run agents locally. Projects are added \
-                     on the host (web/desktop/CLI); tasks can be created from \
-                     here via “＋ New task” on the Projects screen.",
+                    "This client talks only to the Workbench HTTP/WS API on \
+                     your host. It does not run agents locally. Projects can \
+                     be added here via “＋ Add project” on the Projects \
+                     screen (a local host folder, a new project, or a git \
+                     clone — all created on the host), and tasks via \
+                     “＋ New task”.",
                 );
             });
     }
@@ -1792,11 +2903,16 @@ impl MobileApp {
             self.open_new_task(None);
         }
         ui.add_space(6.0);
+        if big_button(ui, "＋ Add project", true) {
+            self.open_add_project(Screen::Projects);
+        }
+        ui.add_space(6.0);
         let projects = self.projects.clone();
         if projects.is_empty() {
             ui.label(
-                "No projects on this server yet. Add one from the host app, \
-                 then pull to refresh here.",
+                "No projects on this server yet. Tap “＋ Add project” above to \
+                 add a local folder, start a new project, or clone one on \
+                 the host — or add one from the host app, then Refresh.",
             );
             return;
         }
@@ -2327,9 +3443,8 @@ impl MobileApp {
         let mut chosen: Option<i64> = None;
         if all_projects.is_empty() {
             ui.label(
-                "No projects found on this server. Add one from the host app \
-                 (web/desktop/CLI) — adding projects from mobile is not \
-                 supported yet — then tap Refresh.",
+                "No projects found on this server. Add one below, or from \
+                 the host app (web/desktop/CLI), then tap Refresh.",
             );
         } else if projects.is_empty() {
             ui.label("No matching projects — try a different name or path.");
@@ -2366,6 +3481,10 @@ impl MobileApp {
             "Cross-environment selection is not supported: this client is \
              connected to one server at a time (see Environment).",
         );
+        if big_button(ui, "＋ Add project", true) {
+            self.open_add_project(Screen::NewTaskProjects);
+            return;
+        }
         if let Some(project_id) = chosen {
             self.set_new_task_project(project_id);
             self.screen = Screen::NewTask;

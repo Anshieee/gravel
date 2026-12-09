@@ -1117,21 +1117,9 @@ fn find_defect(value: &Value) -> Option<String> {
     }
 }
 
-fn parse_list_refs_response(value: Value) -> Result<(Vec<BranchRef>, bool), ApiError> {
-    let payload = match value.get("exit") {
-        Some(exit) => match exit.get("_tag").and_then(Value::as_str) {
-            Some("Success") => exit
-                .get("value")
-                .cloned()
-                .ok_or_else(|| api_err("Server branch-list reply had no value."))?,
-            _ => {
-                let defect =
-                    find_defect(&value).unwrap_or_else(|| "unknown server error".to_owned());
-                return Err(api_err(format!("Server refused the branch list: {defect}")));
-            }
-        },
-        None => value,
-    };
+/// Parse a `vcs.listRefs` success value (already unwrapped from its Exit
+/// envelope by [`ws_rpc_call`]).
+fn parse_list_refs_response(payload: Value) -> Result<(Vec<BranchRef>, bool), ApiError> {
     let refs: Vec<BranchRef> = serde_json::from_value(
         payload
             .get("refs")
@@ -1146,31 +1134,44 @@ fn parse_list_refs_response(value: Value) -> Result<(Vec<BranchRef>, bool), ApiE
     Ok((refs, is_repo))
 }
 
-/// Fetch one page of branch refs over the environment WebSocket.
-pub async fn fetch_branches_ws(
+/// Unwrap an Effect-RPC `Exit` envelope to its success value. A reply with
+/// no `exit` field is taken as the value itself (plain-object servers).
+fn exit_success_value(value: Value, what: &str) -> Result<Value, ApiError> {
+    match value.get("exit") {
+        Some(exit) => match exit.get("_tag").and_then(Value::as_str) {
+            Some("Success") => exit
+                .get("value")
+                .cloned()
+                .ok_or_else(|| api_err(format!("Server {what} reply had no value."))),
+            _ => {
+                let defect =
+                    find_defect(&value).unwrap_or_else(|| "unknown server error".to_owned());
+                Err(api_err(format!("Server refused {what}: {defect}")))
+            }
+        },
+        None => Ok(value),
+    }
+}
+
+/// One Effect-RPC request/response over a fresh `/ws` connection (the server
+/// answers each request with an `Exit` frame; `Ping` is acked with `Pong`).
+/// Used by the branch list and every Add-project call below.
+async fn ws_rpc_call(
     origin: &Url,
     token: Option<&str>,
-    cwd: &str,
-    query: &str,
-) -> Result<(Vec<BranchRef>, bool), ApiError> {
-    let cwd = cwd.trim();
-    if cwd.is_empty() {
-        return Err(api_err("Choose a project first."));
-    }
+    tag: &str,
+    payload: Value,
+    timeout: Duration,
+) -> Result<Value, ApiError> {
     let request = branch_socket_request(origin, token)?;
-    let payload = serde_json::json!({
+    let envelope = serde_json::json!({
         "_tag": "Request",
         "id": 1,
-        "tag": "vcs.listRefs",
-        "payload": {
-            "cwd": cwd,
-            "query": sanitize_branch_query(query),
-            "refKind": "all",
-            "includeMatchingRemoteRefs": true,
-            "limit": 500,
-        },
+        "tag": tag,
+        "payload": payload,
         "headers": [],
     });
+    let what = format!("the {tag} request");
     let work = async {
         let config = WebSocketConfig::default()
             .max_message_size(Some(MAX_RESPONSE_BYTES))
@@ -1179,17 +1180,19 @@ pub async fn fetch_branches_ws(
             .await
             .map_err(|error| ApiError {
                 unauthorized: matches!(&error, WebSocketError::Http(response) if response.status().as_u16() == 401),
-                message: format!("Could not open the branch list connection: {error}"),
+                message: format!("Could not open the {tag} connection: {error}"),
             })?;
         socket
-            .send(SocketMessage::Text(payload.to_string().into()))
+            .send(SocketMessage::Text(envelope.to_string().into()))
             .await
-            .map_err(|error| api_err(format!("Could not request branches: {error}")))?;
+            .map_err(|error| api_err(format!("Could not send the {tag} request: {error}")))?;
         while let Some(message) = socket.next().await {
-            match message.map_err(|error| api_err(format!("Could not read branches: {error}")))? {
+            match message
+                .map_err(|error| api_err(format!("Could not read the {tag} reply: {error}")))?
+            {
                 SocketMessage::Text(text) => {
                     let value = serde_json::from_str::<Value>(&text)
-                        .map_err(|error| api_err(format!("Invalid branch list reply: {error}")))?;
+                        .map_err(|error| api_err(format!("Invalid {tag} reply: {error}")))?;
                     if value["_tag"] == "Ping" {
                         socket
                             .send(SocketMessage::Text(r#"{"_tag":"Pong"}"#.into()))
@@ -1202,7 +1205,7 @@ pub async fn fetch_branches_ws(
                     if value["_tag"] == "Exit"
                         && (value["requestId"] == 1 || value["requestId"] == "1")
                     {
-                        let result = parse_list_refs_response(value);
+                        let result = exit_success_value(value, &what);
                         let _ = socket.close(None).await;
                         return result;
                     }
@@ -1211,11 +1214,845 @@ pub async fn fetch_branches_ws(
                 _ => {}
             }
         }
-        Err(api_err("Server closed the branch list connection."))
+        Err(api_err(format!("Server closed the {tag} connection.")))
     };
-    tokio::time::timeout(WS_OVERALL_TIMEOUT, work)
+    tokio::time::timeout(timeout, work)
         .await
-        .map_err(|_| api_err("Branch list timed out."))?
+        .map_err(|_| api_err(format!("The {tag} request timed out.")))?
+}
+
+/// Fetch one page of branch refs over the environment WebSocket.
+pub async fn fetch_branches_ws(
+    origin: &Url,
+    token: Option<&str>,
+    cwd: &str,
+    query: &str,
+) -> Result<(Vec<BranchRef>, bool), ApiError> {
+    let cwd = cwd.trim();
+    if cwd.is_empty() {
+        return Err(api_err("Choose a project first."));
+    }
+    let value = ws_rpc_call(
+        origin,
+        token,
+        "vcs.listRefs",
+        serde_json::json!({
+            "cwd": cwd,
+            "query": sanitize_branch_query(query),
+            "refKind": "all",
+            "includeMatchingRemoteRefs": true,
+            "limit": 500,
+        }),
+        WS_OVERALL_TIMEOUT,
+    )
+    .await
+    .map_err(|error| {
+        if error.unauthorized {
+            error
+        } else {
+            // Preserve the branch-list wording this error carried before
+            // the shared WS helper: "Server refused the branch list: …".
+            let defect = error
+                .message
+                .strip_prefix("Server refused the vcs.listRefs request: ")
+                .unwrap_or(&error.message);
+            api_err(format!("Server refused the branch list: {defect}"))
+        }
+    })?;
+    parse_list_refs_response(value)
+}
+
+// ---------------------------------------------------------------------------
+// Add-project flow (PARITY §3 — upstream `AddProject*` screens)
+// ---------------------------------------------------------------------------
+//
+// Mirrors upstream `AddProjectSourceScreen` / `AddProjectNewScreen` /
+// `AddProjectLocalFolderScreen` / `AddProjectRepositoryScreen` /
+// `AddProjectDestinationScreen` as far as this server's real APIs go, for
+// the one environment this client is connected to:
+//
+// * New project: WS `projects.createNew` (host creates + git-inits a folder
+//   under its new-projects root);
+// * Local folder: typed/`filesystem.browse`+`filesystem.getMetadata`
+//   picking, then HTTP `POST /api/v1/projects` (host canonicalises and
+//   upserts by path, so re-adding a folder returns the existing project);
+// * Git URL / provider repository: WS `sourceControl.lookupRepository`
+//   for `owner/repo` inputs, then WS `sourceControl.cloneRepository`
+//   (synchronous host `git clone`) followed by the same HTTP register.
+//   There is no clone-progress/background-clone model on this server, so
+//   the clone call simply waits for the host (its git timeout is 120s).
+// * Provider rows: WS `server.discoverSourceControl`.
+//
+// Paths are host paths in POSIX form (`/abs/...` or `~/...`); a leading
+// `~` is resolved against the host home via `filesystem.browse` before any
+// mutating call, because the register/clone endpoints do not expand it.
+// Windows-style paths on a Windows host are not specially handled here.
+
+/// Timeout for a clone RPC: the host caps `git clone` at 120s server-side.
+const WS_CLONE_TIMEOUT: Duration = Duration::from_secs(180);
+
+/// Upstream `inferProjectTitleFromPath`, POSIX edition: the last non-empty
+/// path segment, or `"Project"` when there is none.
+pub fn infer_project_title(path: &str) -> String {
+    let segments: Vec<&str> = path
+        .split(['/', '\\'])
+        .filter(|segment| !segment.trim().is_empty() && *segment != ".")
+        .collect();
+    segments
+        .last()
+        .map(|segment| (*segment).to_owned())
+        .unwrap_or_else(|| "Project".to_owned())
+}
+
+/// Validate a typed host path for Add-project (upstream
+/// `resolveAddProjectPath`, single-environment edition): absolute POSIX or
+/// `~/…` only; relative paths have no active project to anchor to here.
+pub fn resolve_add_project_path(raw: &str) -> Result<String, String> {
+    let path = raw.trim();
+    if path.is_empty() {
+        return Err("Enter a project path.".into());
+    }
+    if path.chars().any(char::is_control) {
+        return Err("Project path contains control characters.".into());
+    }
+    if path == "~" || path.starts_with("~/") || path.starts_with('/') {
+        // Strip trailing slashes (except the root / "~/" itself) so the
+        // same folder typed two ways compares and registers identically.
+        let trimmed = path.trim_end_matches('/');
+        return Ok(if trimmed.is_empty() {
+            "/".to_owned()
+        } else if path == "~/" {
+            "~/".to_owned()
+        } else {
+            trimmed.to_owned()
+        });
+    }
+    Err(
+        "Relative paths are not supported here. Enter an absolute path on \
+         the host (e.g. /home/you/projects/my-app) or ~/projects/my-app."
+            .into(),
+    )
+}
+
+/// Normalise a host path for equality checks: collapse repeated separators
+/// and `.` segments, drop trailing separators. `..` segments are kept
+/// verbatim (only the host can fold them against symlinks).
+pub fn normalize_path_for_compare(path: &str) -> String {
+    let path = path.trim();
+    let absolute = path.starts_with('/');
+    let mut segments: Vec<&str> = Vec::new();
+    for segment in path.split('/') {
+        if segment.is_empty() || segment == "." {
+            continue;
+        }
+        segments.push(segment);
+    }
+    let joined = segments.join("/");
+    if absolute {
+        format!("/{joined}")
+    } else {
+        joined
+    }
+}
+
+/// The already-registered project at `path`, if any (upstream
+/// `findExistingAddProject`).
+pub fn find_existing_project<'a>(projects: &'a [Project], path: &str) -> Option<&'a Project> {
+    let needle = normalize_path_for_compare(path);
+    projects
+        .iter()
+        .find(|project| normalize_path_for_compare(&project.path) == needle)
+}
+
+/// Clean a new-project name (upstream name field feeding folder creation).
+pub fn clean_new_project_name(raw: &str) -> Result<String, String> {
+    let name = raw.trim();
+    if name.is_empty() {
+        return Err("Enter a project name.".into());
+    }
+    if name.len() > 120 {
+        return Err("Project name is too long (120 bytes maximum).".into());
+    }
+    if name.contains(['/', '\\']) || name.chars().any(char::is_control) {
+        return Err("Project name cannot contain path separators or control characters.".into());
+    }
+    Ok(name.to_owned())
+}
+
+/// Folder slug the host derives from a new-project name (mirrors the
+/// server's `projects.createNew` slug so the UI preview matches).
+pub fn new_project_slug(name: &str) -> String {
+    let slug: String = name
+        .to_lowercase()
+        .chars()
+        .map(|c| if c.is_ascii_alphanumeric() { c } else { '-' })
+        .collect();
+    let slug = slug.trim_matches('-');
+    if slug.is_empty() {
+        "project".to_owned()
+    } else {
+        slug.to_owned()
+    }
+}
+
+/// Upstream `REPOSITORY_SHORTHAND`: `owner/repo` (optional `.git`) with the
+/// owner's shape restricted to GitHub-style logins.
+fn is_repository_shorthand(value: &str) -> bool {
+    let Some((owner, repo)) = value.split_once('/') else {
+        return false;
+    };
+    if repo.contains('/') {
+        return false;
+    }
+    let owner_ok = !owner.is_empty()
+        && owner.len() <= 39
+        && owner
+            .chars()
+            .next()
+            .is_some_and(|c| c.is_ascii_alphanumeric())
+        && owner.chars().all(|c| c.is_ascii_alphanumeric() || c == '-');
+    let repo_name = repo.strip_suffix(".git").unwrap_or(repo);
+    let repo_ok = !repo_name.is_empty()
+        && repo_name
+            .chars()
+            .next()
+            .is_some_and(|c| c.is_ascii_alphanumeric())
+        && repo_name
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '_' | '-'));
+    owner_ok && repo_ok
+}
+
+/// Validate/normalise a pasted clone URL (upstream
+/// `normalizePastedCloneUrl`): `owner/repo` shorthand expands to the
+/// default GitHub clone URL; anything else is passed to host `git clone`
+/// verbatim (it judges scheme/host/auth and errors honestly).
+pub fn normalize_clone_url(raw: &str) -> Result<String, String> {
+    let url = raw.trim();
+    if url.is_empty() {
+        return Err("Enter a repository URL (or owner/repository).".into());
+    }
+    if url.chars().any(|c| c.is_whitespace() || c.is_control()) {
+        return Err("That does not look like a clone URL (it contains whitespace).".into());
+    }
+    if is_repository_shorthand(url) {
+        let path = if url.ends_with(".git") {
+            url.to_owned()
+        } else {
+            format!("{url}.git")
+        };
+        return Ok(format!("https://github.com/{path}"));
+    }
+    Ok(url.to_owned())
+}
+
+/// Upstream `getCloneDirectoryName`, simplified to the shapes this client
+/// accepts: the last path segment of the URL/repository, minus a `.git`
+/// suffix; empty when a host URL has no repository segment.
+pub fn get_clone_directory_name(input: &str) -> String {
+    let trimmed = input.trim();
+    if trimmed.is_empty() {
+        return String::new();
+    }
+    // Local paths keep both delimiters; URLs drop query/fragment.
+    let is_local = !trimmed.contains("://")
+        && (trimmed.starts_with('/')
+            || trimmed.starts_with('~')
+            || trimmed.starts_with("./")
+            || trimmed.starts_with("../"));
+    let without_query: &str = if is_local {
+        trimmed
+    } else if trimmed.contains('@') && !trimmed.contains("://") {
+        // scp-like `git@host:owner/repo` — drop a query if present.
+        trimmed.split('?').next().unwrap_or(trimmed)
+    } else {
+        trimmed.split(['?', '#']).next().unwrap_or(trimmed)
+    };
+    let scheme_index = without_query.find("://");
+    let has_host = scheme_index
+        .is_some_and(|idx| !without_query[..idx].eq_ignore_ascii_case("file"))
+        || (without_query.contains('@')
+            && without_query
+                .find(':')
+                .is_some_and(|idx| !without_query[..idx].contains('/')));
+    let path_part = match scheme_index {
+        Some(idx) => &without_query[idx + 3..],
+        None => without_query,
+    };
+    let segments: Vec<&str> = path_part
+        .split(['/', '\\', ':'])
+        .filter(|segment| !segment.trim().is_empty())
+        .collect();
+    if has_host && segments.len() < 2 {
+        return String::new();
+    }
+    let last = segments.last().copied().unwrap_or("").trim();
+    if has_host && segments.len() == 2 && last.chars().all(|c| c.is_ascii_digit()) {
+        return String::new();
+    }
+    let name = last.strip_suffix(".git").unwrap_or(last);
+    if name == "." || name == ".." {
+        String::new()
+    } else {
+        name.to_owned()
+    }
+}
+
+/// Join a clone directory name under a base path with a single `/`
+/// (upstream `getCloneDestinationPath`, POSIX edition).
+pub fn clone_destination_path(base: &str, directory_name: &str) -> String {
+    let name = directory_name.trim();
+    let base = base.trim();
+    if name.is_empty() {
+        return base.to_owned();
+    }
+    if base.is_empty() {
+        return name.to_owned();
+    }
+    format!("{}/{}", base.trim_end_matches('/'), name)
+}
+
+/// Validate a provider repository input (`owner/repo`) for
+/// `sourceControl.lookupRepository`; returns the normalised `owner/repo`.
+/// `source == "url"` is not handled here (see [`normalize_clone_url`]).
+pub fn validate_repository_input(source: &str, raw: &str) -> Result<String, String> {
+    let input = raw.trim();
+    if input.is_empty() {
+        return Err("Enter the repository as owner/repository.".into());
+    }
+    // Upstream's GitHub-specific "owner/ only" hint, applied to every
+    // provider because the host lookup needs the same shape.
+    let owner_only = !input.contains("://")
+        && input.ends_with('/')
+        && !input.trim_end_matches('/').contains('/');
+    if owner_only {
+        return Err("Enter the full owner/repository name.".into());
+    }
+    if input.chars().any(|c| c.is_whitespace() || c.is_control())
+        || input.contains("://")
+        || input.starts_with('/')
+        || input.starts_with('@')
+    {
+        return Err(format!(
+            "Enter the {} repository as owner/repository (no URL, host, or spaces).",
+            if source.is_empty() {
+                "provider"
+            } else {
+                source
+            }
+        ));
+    }
+    let Some((owner, repo)) = input.split_once('/') else {
+        return Err("Enter the full owner/repository name.".into());
+    };
+    if owner.is_empty() || repo.is_empty() || repo.contains('/') {
+        return Err("Enter the full owner/repository name.".into());
+    }
+    let repo = repo.strip_suffix(".git").unwrap_or(repo);
+    if repo.is_empty() {
+        return Err("Enter the full owner/repository name.".into());
+    }
+    Ok(format!("{owner}/{repo}"))
+}
+
+/// Parent of a POSIX/`~/` path (`"/a/b"` → `"/a"`, `"~"` → `None`).
+pub fn path_parent(path: &str) -> Option<String> {
+    let trimmed = path.trim().trim_end_matches('/');
+    if trimmed.is_empty() || trimmed == "~" {
+        return None;
+    }
+    match trimmed.rsplit_once('/') {
+        Some((parent, _leaf)) if !parent.is_empty() => Some(parent.to_owned()),
+        Some(_) => Some("/".to_owned()),
+        None => None,
+    }
+}
+
+/// The directory a folder browse should list for a typed path: the path
+/// itself when it ends in `/` (or is empty/`~/`), otherwise its parent —
+/// the server then prefix-filters that listing by the typed leaf.
+pub fn browse_directory_path(input: &str) -> String {
+    let trimmed = input.trim();
+    if trimmed.is_empty() {
+        return "~/".to_owned();
+    }
+    if trimmed.ends_with('/') {
+        return trimmed.to_owned();
+    }
+    path_parent(trimmed).unwrap_or_else(|| trimmed.to_owned())
+}
+
+/// Leaf filter for the current browse (empty when the typed path ends in
+/// `/`, i.e. the whole directory is being listed).
+pub fn browse_filter_for_path(input: &str) -> String {
+    let trimmed = input.trim();
+    if trimmed.is_empty() || trimmed.ends_with('/') {
+        return String::new();
+    }
+    trimmed.rsplit('/').next().unwrap_or("").to_owned()
+}
+
+/// One entry of a `filesystem.browse` listing. `kind` comes from a
+/// best-effort `filesystem.getMetadata` batch call (`"directory"`,
+/// `"file"`, …) and is `None` when that call was unavailable.
+#[derive(Debug, Clone, Default)]
+pub struct BrowseEntry {
+    pub name: String,
+    pub full_path: String,
+    pub kind: Option<String>,
+}
+
+/// Result of [`fetch_folder_browse`].
+#[derive(Debug, Clone, Default)]
+pub struct FolderBrowse {
+    pub parent_path: String,
+    pub entries: Vec<BrowseEntry>,
+}
+
+/// Parse a `filesystem.browse` success value.
+pub fn parse_folder_browse(value: &Value) -> Result<FolderBrowse, ApiError> {
+    let parent_path = value
+        .get("parentPath")
+        .and_then(Value::as_str)
+        .unwrap_or_default()
+        .to_owned();
+    let mut entries = Vec::new();
+    if let Some(list) = value.get("entries").and_then(Value::as_array) {
+        for entry in list {
+            let name = entry
+                .get("name")
+                .and_then(Value::as_str)
+                .unwrap_or_default();
+            if name.is_empty() {
+                continue;
+            }
+            entries.push(BrowseEntry {
+                name: name.to_owned(),
+                full_path: entry
+                    .get("fullPath")
+                    .and_then(Value::as_str)
+                    .unwrap_or(name)
+                    .to_owned(),
+                kind: entry.get("kind").and_then(Value::as_str).map(str::to_owned),
+            });
+        }
+    }
+    Ok(FolderBrowse {
+        parent_path,
+        entries,
+    })
+}
+
+/// Entries a folder picker should show (upstream
+/// `filterFilesystemBrowseEntries`, folder edition): known-non-directory
+/// entries are hidden, dotfiles are hidden unless the typed filter starts
+/// with `.`, and a non-empty filter narrows by case-insensitive substring
+/// (the server already prefix-filters partial paths, so this is a no-op in
+/// that case and only bites on whole-directory listings typed mid-name).
+pub fn visible_folder_entries(entries: &[BrowseEntry], filter_query: &str) -> Vec<BrowseEntry> {
+    let show_hidden = filter_query.starts_with('.');
+    let needle = filter_query.to_lowercase();
+    entries
+        .iter()
+        .filter(|entry| {
+            if entry
+                .kind
+                .as_deref()
+                .is_some_and(|kind| kind != "directory")
+            {
+                return false;
+            }
+            if !show_hidden && entry.name.starts_with('.') {
+                return false;
+            }
+            needle.is_empty() || entry.name.to_lowercase().contains(&needle)
+        })
+        .cloned()
+        .collect()
+}
+
+/// Raw `filesystem.browse` with no metadata round-trip.
+async fn browse_raw_ws(
+    origin: &Url,
+    token: Option<&str>,
+    partial_path: &str,
+) -> Result<FolderBrowse, ApiError> {
+    let value = ws_rpc_call(
+        origin,
+        token,
+        "filesystem.browse",
+        serde_json::json!({ "partialPath": partial_path }),
+        WS_OVERALL_TIMEOUT,
+    )
+    .await?;
+    parse_folder_browse(&value)
+}
+
+/// List a host directory for the folder picker, tagging each entry with
+/// its kind via one batched `filesystem.getMetadata` call (best-effort:
+/// if that fails, entries keep `kind: None` and all are shown).
+pub async fn fetch_folder_browse(
+    origin: &Url,
+    token: Option<&str>,
+    partial_path: &str,
+) -> Result<FolderBrowse, ApiError> {
+    let mut browse = browse_raw_ws(origin, token, partial_path).await?;
+    if !browse.entries.is_empty() {
+        let paths: Vec<Value> = browse
+            .entries
+            .iter()
+            .take(64)
+            .map(|entry| Value::String(entry.full_path.clone()))
+            .collect();
+        if let Ok(meta) = ws_rpc_call(
+            origin,
+            token,
+            "filesystem.getMetadata",
+            serde_json::json!({ "paths": paths }),
+            WS_OVERALL_TIMEOUT,
+        )
+        .await
+            && let Some(kinds) = meta.get("entries").and_then(Value::as_array)
+        {
+            for (entry, kind) in browse.entries.iter_mut().zip(kinds.iter()) {
+                entry.kind = kind.get("kind").and_then(Value::as_str).map(str::to_owned);
+            }
+        }
+    }
+    Ok(browse)
+}
+
+/// Resolve a leading `~` against the host home (via `filesystem.browse`
+/// on `"~/"`, whose `parentPath` is the home directory). Non-`~` paths are
+/// returned unchanged. The register/clone endpoints do not expand `~`,
+/// so every mutating Add-project call goes through here first.
+pub async fn resolve_host_home_path(
+    origin: &Url,
+    token: Option<&str>,
+    path: &str,
+) -> Result<String, ApiError> {
+    if path != "~" && !path.starts_with("~/") {
+        return Ok(path.to_owned());
+    }
+    let browse = browse_raw_ws(origin, token, "~/").await.map_err(|error| {
+        api_err(format!(
+            "Could not resolve {} against the host home directory: {}",
+            path, error.message
+        ))
+    })?;
+    if browse.parent_path.is_empty() {
+        return Err(api_err(format!(
+            "Could not resolve {path} against the host home directory."
+        )));
+    }
+    if path == "~" {
+        return Ok(browse.parent_path);
+    }
+    Ok(format!(
+        "{}{}",
+        browse.parent_path.trim_end_matches('/'),
+        &path[1..]
+    ))
+}
+
+/// `POST /api/v1/projects` with `{path, name}` — the host canonicalises
+/// the path, requires an existing directory, and upserts by path.
+pub async fn register_project(
+    client: &Client,
+    origin: &Url,
+    token: Option<&str>,
+    path: &str,
+) -> Result<Project, ApiError> {
+    let body = serde_json::json!({
+        "path": path,
+        "name": infer_project_title(path),
+    });
+    request_json(client, Method::POST, origin, token, "/projects", Some(body)).await
+}
+
+/// Outcome of [`add_local_project`].
+#[derive(Debug, Clone)]
+pub struct AddedProject {
+    pub project: Project,
+    /// True when the folder was already registered (locally known, or the
+    /// host upsert returned a project that was already in `known`).
+    pub already_existed: bool,
+}
+
+/// Add an existing host folder as a project (upstream
+/// `AddProjectLocalFolderScreen` submit): validate, resolve `~`, open the
+/// already-registered project at that path instead of re-registering, or
+/// register it over HTTP.
+pub async fn add_local_project(
+    client: &Client,
+    origin: &Url,
+    token: Option<&str>,
+    raw_path: &str,
+    known: &[Project],
+) -> Result<AddedProject, ApiError> {
+    let validated = resolve_add_project_path(raw_path).map_err(api_err)?;
+    let resolved = resolve_host_home_path(origin, token, &validated).await?;
+    if let Some(existing) = find_existing_project(known, &resolved) {
+        return Ok(AddedProject {
+            project: existing.clone(),
+            already_existed: true,
+        });
+    }
+    let project = register_project(client, origin, token, &resolved).await?;
+    let already_existed = known.iter().any(|known_project| {
+        known_project.id == project.id
+            || normalize_path_for_compare(&known_project.path)
+                == normalize_path_for_compare(&project.path)
+    });
+    Ok(AddedProject {
+        project,
+        already_existed,
+    })
+}
+
+/// A host provider row from `server.discoverSourceControl`.
+#[derive(Debug, Clone)]
+pub struct SourceProviderInfo {
+    pub kind: String,
+    pub label: String,
+    pub available: bool,
+    pub detail: Option<String>,
+}
+
+/// Parse a `server.discoverSourceControl` success value.
+pub fn parse_source_providers(value: &Value) -> Vec<SourceProviderInfo> {
+    let mut providers = Vec::new();
+    if let Some(list) = value
+        .get("sourceControlProviders")
+        .and_then(Value::as_array)
+    {
+        for item in list {
+            let kind = item.get("kind").and_then(Value::as_str).unwrap_or_default();
+            if kind.is_empty() {
+                continue;
+            }
+            let detail = item
+                .get("detail")
+                .and_then(Value::as_str)
+                .filter(|text| !text.trim().is_empty())
+                .map(str::to_owned)
+                .or_else(|| {
+                    item.get("installHint")
+                        .and_then(Value::as_str)
+                        .filter(|text| !text.trim().is_empty())
+                        .map(str::to_owned)
+                });
+            providers.push(SourceProviderInfo {
+                label: item
+                    .get("label")
+                    .and_then(Value::as_str)
+                    .filter(|text| !text.trim().is_empty())
+                    .unwrap_or(kind)
+                    .to_owned(),
+                kind: kind.to_owned(),
+                available: item.get("status").and_then(Value::as_str) == Some("available"),
+                detail,
+            });
+        }
+    }
+    providers
+}
+
+/// `server.discoverSourceControl` — which forge providers the host can
+/// look repositories up on (GitHub needs `gh` on the host).
+pub async fn discover_source_control(
+    origin: &Url,
+    token: Option<&str>,
+) -> Result<Vec<SourceProviderInfo>, ApiError> {
+    let value = ws_rpc_call(
+        origin,
+        token,
+        "server.discoverSourceControl",
+        serde_json::json!({}),
+        WS_OVERALL_TIMEOUT,
+    )
+    .await?;
+    Ok(parse_source_providers(&value))
+}
+
+/// `server.getConfig` → `newProjectsRoot` (where `projects.createNew`
+/// puts new projects), for the New-project screen preview.
+pub async fn fetch_new_projects_root(
+    origin: &Url,
+    token: Option<&str>,
+) -> Result<Option<String>, ApiError> {
+    let value = ws_rpc_call(
+        origin,
+        token,
+        "server.getConfig",
+        serde_json::json!({}),
+        WS_OVERALL_TIMEOUT,
+    )
+    .await?;
+    Ok(value
+        .get("newProjectsRoot")
+        .and_then(Value::as_str)
+        .filter(|root| !root.trim().is_empty())
+        .map(str::to_owned))
+}
+
+/// Outcome of `projects.createNew` as a mobile [`Project`].
+#[derive(Debug, Clone)]
+pub struct CreatedNewProject {
+    pub project: Project,
+    pub commit_error: Option<String>,
+}
+
+/// Parse a `projects.createNew` success value for a project named `name`
+/// (`{projectId, workspaceRoot, commitError?}`; id may be string or number).
+pub fn parse_created_new_project(name: &str, value: &Value) -> Result<CreatedNewProject, ApiError> {
+    let workspace_root = value
+        .get("workspaceRoot")
+        .and_then(Value::as_str)
+        .filter(|root| !root.trim().is_empty())
+        .ok_or_else(|| api_err("Server created the project but returned no workspace root."))?;
+    let id = parse_id_value(value.get("projectId"))
+        .ok_or_else(|| api_err("Server created the project but returned no project id."))?;
+    Ok(CreatedNewProject {
+        project: Project {
+            id,
+            name: name.to_owned(),
+            path: workspace_root.to_owned(),
+        },
+        commit_error: value
+            .get("commitError")
+            .and_then(Value::as_str)
+            .filter(|text| !text.trim().is_empty())
+            .map(str::to_owned),
+    })
+}
+
+fn parse_id_value(value: Option<&Value>) -> Option<i64> {
+    match value {
+        Some(Value::Number(number)) => number.as_i64(),
+        Some(Value::String(text)) => text.trim().parse::<i64>().ok(),
+        _ => None,
+    }
+}
+
+/// Create a brand-new git project on the host by name (upstream
+/// `AddProjectNewScreen` submit → WS `projects.createNew`).
+pub async fn create_new_project(
+    origin: &Url,
+    token: Option<&str>,
+    raw_name: &str,
+) -> Result<CreatedNewProject, ApiError> {
+    let name = clean_new_project_name(raw_name).map_err(api_err)?;
+    let value = ws_rpc_call(
+        origin,
+        token,
+        "projects.createNew",
+        serde_json::json!({ "name": name }),
+        WS_OVERALL_TIMEOUT,
+    )
+    .await?;
+    parse_created_new_project(&name, &value)
+}
+
+/// Result of `sourceControl.lookupRepository`.
+#[derive(Debug, Clone)]
+pub struct RepositoryLookup {
+    pub name_with_owner: String,
+    /// Clone URL to offer at the destination step (`url`, else `sshUrl`).
+    pub clone_url: String,
+}
+
+/// Parse a `sourceControl.lookupRepository` success value. Note this
+/// server synthesises the clone URL from the provider host table (with a
+/// `cwd`-based detection shortcut); it does not verify that the repository
+/// exists or that the host is authenticated — the subsequent host
+/// `git clone` is what fails honestly for a bad/private repository.
+pub fn parse_repository_lookup(value: &Value) -> Result<RepositoryLookup, ApiError> {
+    let clone_url = value
+        .get("url")
+        .and_then(Value::as_str)
+        .filter(|url| !url.trim().is_empty())
+        .or_else(|| value.get("sshUrl").and_then(Value::as_str))
+        .filter(|url| !url.trim().is_empty())
+        .ok_or_else(|| api_err("Server lookup returned no clone URL for that repository."))?;
+    Ok(RepositoryLookup {
+        name_with_owner: value
+            .get("nameWithOwner")
+            .and_then(Value::as_str)
+            .filter(|name| !name.trim().is_empty())
+            .unwrap_or(clone_url)
+            .to_owned(),
+        clone_url: clone_url.to_owned(),
+    })
+}
+
+/// `sourceControl.lookupRepository` for an `owner/repo` input.
+pub async fn lookup_repository(
+    origin: &Url,
+    token: Option<&str>,
+    provider: &str,
+    repository: &str,
+) -> Result<RepositoryLookup, ApiError> {
+    let repository = validate_repository_input(provider, repository).map_err(api_err)?;
+    let value = ws_rpc_call(
+        origin,
+        token,
+        "sourceControl.lookupRepository",
+        serde_json::json!({ "provider": provider, "repository": repository }),
+        WS_OVERALL_TIMEOUT,
+    )
+    .await?;
+    parse_repository_lookup(&value)
+}
+
+/// Clone `remote_url` into `raw_destination` on the host and register the
+/// result as a project (upstream `AddProjectDestinationScreen` submit).
+/// Refuses to clone over a folder that is already a registered project
+/// (this client cannot verify the existing project's remote matches, so —
+/// unlike upstream — it never silently opens it as "the" clone).
+pub async fn clone_and_register_project(
+    client: &Client,
+    origin: &Url,
+    token: Option<&str>,
+    remote_url: &str,
+    raw_destination: &str,
+    known: &[Project],
+) -> Result<Project, ApiError> {
+    let remote_url = normalize_clone_url(remote_url).map_err(api_err)?;
+    let validated = resolve_add_project_path(raw_destination).map_err(api_err)?;
+    let resolved = resolve_host_home_path(origin, token, &validated).await?;
+    if find_existing_project(known, &resolved).is_some() {
+        return Err(api_err(format!(
+            "A project already exists at {resolved}. Open it from Projects \
+             instead of cloning over it — pick a different destination here."
+        )));
+    }
+    ws_rpc_call(
+        origin,
+        token,
+        "sourceControl.cloneRepository",
+        serde_json::json!({
+            "destinationPath": resolved,
+            "remoteUrl": remote_url,
+        }),
+        WS_CLONE_TIMEOUT,
+    )
+    .await?;
+    match register_project(client, origin, token, &resolved).await {
+        Ok(project) => Ok(project),
+        Err(error) => {
+            let message = format!(
+                "Cloned into {resolved}, but registering it as a project failed: {}. \
+                 The clone is on the host disk — fix the problem, then add the \
+                 folder again from “Local folder”.",
+                error.message
+            );
+            Err(ApiError {
+                unauthorized: error.unauthorized,
+                message,
+            })
+        }
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -2111,7 +2948,10 @@ mod tests {
             assert_eq!(request["tag"], "vcs.listRefs");
             assert_eq!(request["payload"]["cwd"], "/repo");
             let reply = r#"{"_tag":"Exit","requestId":1,"exit":{"_tag":"Success","value":{"refs":[{"name":"main","isRemote":false,"remoteName":null,"current":true,"isDefault":true,"worktreePath":"/repo"},{"name":"feat/x","isRemote":false,"remoteName":null,"current":false,"isDefault":false,"worktreePath":null}],"isRepo":true,"hasPrimaryRemote":true,"nextCursor":null,"totalCount":2}}}"#;
-            socket.send(SocketMessage::Text(reply.into())).await.unwrap();
+            socket
+                .send(SocketMessage::Text(reply.into()))
+                .await
+                .unwrap();
             let _ = socket.next().await;
         });
 
@@ -2125,5 +2965,406 @@ mod tests {
         assert!(refs[0].current && refs[0].is_default);
         assert_eq!(refs[1].name, "feat/x");
         server.await.unwrap();
+    }
+
+    // -- add-project flow (PARITY §3) ----------------------------------------
+
+    #[test]
+    fn add_project_path_and_title_rules() {
+        assert_eq!(
+            resolve_add_project_path("  /home/u/my-app/ ").unwrap(),
+            "/home/u/my-app"
+        );
+        assert_eq!(resolve_add_project_path("~").unwrap(), "~");
+        assert_eq!(resolve_add_project_path("~/").unwrap(), "~/");
+        assert_eq!(
+            resolve_add_project_path("~/projects/x/").unwrap(),
+            "~/projects/x"
+        );
+        assert_eq!(resolve_add_project_path("/").unwrap(), "/");
+        assert!(resolve_add_project_path("").is_err());
+        assert!(resolve_add_project_path("   ").is_err());
+        assert!(resolve_add_project_path("relative/path").is_err());
+        assert!(resolve_add_project_path("./x").is_err());
+        assert!(resolve_add_project_path("../x").is_err());
+        assert!(resolve_add_project_path("/ok\n/bad").is_err());
+
+        assert_eq!(infer_project_title("/home/u/my-app"), "my-app");
+        assert_eq!(infer_project_title("/home/u/my-app/"), "my-app");
+        assert_eq!(infer_project_title("~/projects/x.git"), "x.git");
+        assert_eq!(infer_project_title("/"), "Project");
+        assert_eq!(infer_project_title(""), "Project");
+
+        assert_eq!(
+            normalize_path_for_compare("/home//u/./my-app/"),
+            "/home/u/my-app"
+        );
+        assert_eq!(normalize_path_for_compare("~/projects/x"), "~/projects/x");
+        let projects = vec![
+            sample_project(1, "Alpha", "/srv/alpha"),
+            sample_project(2, "Beta", "/srv/beta"),
+        ];
+        assert_eq!(
+            find_existing_project(&projects, "/srv/alpha/").map(|p| p.id),
+            Some(1)
+        );
+        assert!(find_existing_project(&projects, "/srv/nope").is_none());
+        assert!(find_existing_project(&projects, "~/srv/alpha").is_none());
+    }
+
+    #[test]
+    fn add_project_name_slug_and_browse_helpers() {
+        assert_eq!(clean_new_project_name("  My App ").unwrap(), "My App");
+        assert!(clean_new_project_name("").is_err());
+        assert!(clean_new_project_name("a/b").is_err());
+        assert!(clean_new_project_name("a\\b").is_err());
+        assert!(clean_new_project_name(&"x".repeat(121)).is_err());
+        assert_eq!(new_project_slug("My App!"), "my-app");
+        assert_eq!(new_project_slug("---"), "project");
+        assert_eq!(new_project_slug("Already-Slug_2"), "already-slug-2");
+
+        assert_eq!(path_parent("/a/b"), Some("/a".to_owned()));
+        assert_eq!(path_parent("/a"), Some("/".to_owned()));
+        assert_eq!(path_parent("/"), None);
+        assert_eq!(path_parent("~/projects"), Some("~".to_owned()));
+        assert_eq!(path_parent("~"), None);
+
+        assert_eq!(browse_directory_path(""), "~/");
+        assert_eq!(browse_directory_path("~/projects/"), "~/projects/");
+        assert_eq!(browse_directory_path("/home/u/pro"), "/home/u");
+        assert_eq!(browse_filter_for_path("/home/u/pro"), "pro");
+        assert_eq!(browse_filter_for_path("/home/u/"), "");
+
+        let entries = vec![
+            BrowseEntry {
+                name: "repo".into(),
+                full_path: "/h/repo".into(),
+                kind: Some("directory".into()),
+            },
+            BrowseEntry {
+                name: "file.txt".into(),
+                full_path: "/h/file.txt".into(),
+                kind: Some("file".into()),
+            },
+            BrowseEntry {
+                name: ".hidden".into(),
+                full_path: "/h/.hidden".into(),
+                kind: Some("directory".into()),
+            },
+            BrowseEntry {
+                name: "unknown".into(),
+                full_path: "/h/unknown".into(),
+                kind: None,
+            },
+        ];
+        let names: Vec<String> = visible_folder_entries(&entries, "")
+            .iter()
+            .map(|e| e.name.clone())
+            .collect();
+        assert_eq!(names, vec!["repo".to_owned(), "unknown".to_owned()]);
+        let names: Vec<String> = visible_folder_entries(&entries, ".h")
+            .iter()
+            .map(|e| e.name.clone())
+            .collect();
+        assert_eq!(names, vec![".hidden".to_owned()]);
+        let names: Vec<String> = visible_folder_entries(&entries, "REP")
+            .iter()
+            .map(|e| e.name.clone())
+            .collect();
+        assert_eq!(names, vec!["repo".to_owned()]);
+    }
+
+    #[test]
+    fn add_project_clone_url_and_repository_rules() {
+        assert_eq!(
+            normalize_clone_url("octo/hello").unwrap(),
+            "https://github.com/octo/hello.git"
+        );
+        assert_eq!(
+            normalize_clone_url("https://github.com/octo/hello").unwrap(),
+            "https://github.com/octo/hello"
+        );
+        assert_eq!(
+            normalize_clone_url("git@github.com:octo/hello.git").unwrap(),
+            "git@github.com:octo/hello.git"
+        );
+        assert!(normalize_clone_url("").is_err());
+        assert!(normalize_clone_url("two words").is_err());
+
+        assert_eq!(
+            validate_repository_input("github", " octo/hello ").unwrap(),
+            "octo/hello"
+        );
+        assert_eq!(
+            validate_repository_input("github", "octo/hello.git").unwrap(),
+            "octo/hello"
+        );
+        assert!(validate_repository_input("github", "octo/").is_err());
+        assert!(validate_repository_input("github", "octo").is_err());
+        assert!(validate_repository_input("github", "a/b/c").is_err());
+        assert!(validate_repository_input("github", "https://github.com/a/b").is_err());
+        assert!(validate_repository_input("gitlab", "has space/repo").is_err());
+
+        assert_eq!(
+            get_clone_directory_name("https://github.com/octo/hello.git"),
+            "hello"
+        );
+        assert_eq!(
+            get_clone_directory_name("git@github.com:octo/hello.git"),
+            "hello"
+        );
+        assert_eq!(get_clone_directory_name("octo/hello"), "hello");
+        assert_eq!(get_clone_directory_name("/local/path/my-repo/"), "my-repo");
+        assert_eq!(get_clone_directory_name("https://github.com/octo"), "octo");
+        assert_eq!(get_clone_directory_name("https://github.com/123"), "");
+        assert_eq!(get_clone_directory_name(""), "");
+
+        assert_eq!(clone_destination_path("~/", "hello"), "~/hello");
+        assert_eq!(
+            clone_destination_path("/srv/repos/", "hello"),
+            "/srv/repos/hello"
+        );
+        assert_eq!(clone_destination_path("/srv/repos", ""), "/srv/repos");
+    }
+
+    #[test]
+    fn add_project_response_parsing() {
+        let browse = parse_folder_browse(&serde_json::json!({
+            "parentPath": "/home/u",
+            "entries": [
+                {"name": "a", "fullPath": "/home/u/a"},
+                {"name": "", "fullPath": "/x"},
+                {"name": "b", "fullPath": "/home/u/b", "kind": "directory"},
+            ],
+        }))
+        .unwrap();
+        assert_eq!(browse.parent_path, "/home/u");
+        assert_eq!(browse.entries.len(), 2);
+        assert_eq!(browse.entries[1].kind.as_deref(), Some("directory"));
+
+        let providers = parse_source_providers(&serde_json::json!({
+            "sourceControlProviders": [
+                {"kind": "github", "label": "GitHub", "status": "missing", "installHint": "install gh"},
+                {"kind": "gitlab", "status": "available"},
+                {"kind": "", "status": "available"},
+            ],
+        }));
+        assert_eq!(providers.len(), 2);
+        assert!(!providers[0].available);
+        assert_eq!(providers[0].detail.as_deref(), Some("install gh"));
+        assert!(providers[1].available);
+        assert_eq!(providers[1].label, "gitlab");
+
+        let created = parse_created_new_project(
+            "My App",
+            &serde_json::json!({"projectId": "42", "workspaceRoot": "/data/new-projects/my-app-ab12"}),
+        )
+        .unwrap();
+        assert_eq!(created.project.id, 42);
+        assert_eq!(created.project.path, "/data/new-projects/my-app-ab12");
+        assert_eq!(created.commit_error, None);
+        let created = parse_created_new_project(
+            "My App",
+            &serde_json::json!({"projectId": 7, "workspaceRoot": "/x", "commitError": "no git user"}),
+        )
+        .unwrap();
+        assert_eq!(created.commit_error.as_deref(), Some("no git user"));
+        assert!(parse_created_new_project("N", &serde_json::json!({"projectId": "1"})).is_err());
+
+        let lookup = parse_repository_lookup(&serde_json::json!({
+            "nameWithOwner": "octo/hello",
+            "url": "https://github.com/octo/hello",
+            "sshUrl": "git@github.com:octo/hello.git",
+        }))
+        .unwrap();
+        assert_eq!(lookup.name_with_owner, "octo/hello");
+        assert_eq!(lookup.clone_url, "https://github.com/octo/hello");
+        assert!(parse_repository_lookup(&serde_json::json!({"nameWithOwner": "a/b"})).is_err());
+    }
+
+    /// One-connection WS stub that records the request envelope and replies
+    /// with `reply` as the Exit success value.
+    async fn ws_stub_reply(reply: Value) -> (Url, tokio::task::JoinHandle<(Value, String)>) {
+        use tokio_tungstenite::accept_async;
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let server = tokio::spawn(async move {
+            let (stream, _) = listener.accept().await.unwrap();
+            let mut socket = accept_async(stream).await.unwrap();
+            let text = socket.next().await.unwrap().unwrap().into_text().unwrap();
+            let request: Value = serde_json::from_str(&text).unwrap();
+            let tag = request["tag"].as_str().unwrap_or_default().to_owned();
+            socket
+                .send(SocketMessage::Text(
+                    serde_json::json!({
+                        "_tag": "Exit",
+                        "requestId": 1,
+                        "exit": {"_tag": "Success", "value": reply},
+                    })
+                    .to_string()
+                    .into(),
+                ))
+                .await
+                .unwrap();
+            let _ = socket.next().await;
+            (request, tag)
+        });
+        (
+            validate_server_url(&format!("http://127.0.0.1:{port}")).unwrap(),
+            server,
+        )
+    }
+
+    #[tokio::test]
+    async fn create_new_project_posts_name_and_parses_reply() {
+        let (origin, server) = ws_stub_reply(serde_json::json!({
+            "projectId": "9",
+            "workspaceRoot": "/data/new-projects/demo-1234",
+        }))
+        .await;
+        let created = tokio::time::timeout(
+            Duration::from_secs(10),
+            create_new_project(&origin, Some("tok_test123"), "  Demo "),
+        )
+        .await
+        .expect("timed out")
+        .unwrap();
+        assert_eq!(created.project.id, 9);
+        assert_eq!(created.project.name, "Demo");
+        let (request, tag) = server.await.unwrap();
+        assert_eq!(tag, "projects.createNew");
+        assert_eq!(request["payload"], serde_json::json!({ "name": "Demo" }));
+    }
+
+    #[tokio::test]
+    async fn lookup_repository_validates_before_the_wire() {
+        // Invalid input must fail locally without any connection attempt.
+        let origin = validate_server_url("http://127.0.0.1:1").unwrap();
+        let error = lookup_repository(&origin, None, "github", "octo/")
+            .await
+            .unwrap_err();
+        assert!(
+            error.message.contains("owner/repository"),
+            "{}",
+            error.message
+        );
+    }
+
+    #[tokio::test]
+    async fn discover_and_lookup_parse_stub_replies() {
+        let (origin, server) = ws_stub_reply(serde_json::json!({
+            "sourceControlProviders": [
+                {"kind": "github", "label": "GitHub", "status": "available"},
+            ],
+        }))
+        .await;
+        let providers = tokio::time::timeout(
+            Duration::from_secs(10),
+            discover_source_control(&origin, Some("tok_test123")),
+        )
+        .await
+        .expect("timed out")
+        .unwrap();
+        assert_eq!(providers.len(), 1);
+        assert!(providers[0].available);
+        let (_request, tag) = server.await.unwrap();
+        assert_eq!(tag, "server.discoverSourceControl");
+
+        let (origin, server) = ws_stub_reply(serde_json::json!({
+            "nameWithOwner": "octo/hello",
+            "url": "https://github.com/octo/hello",
+            "sshUrl": "git@github.com:octo/hello.git",
+        }))
+        .await;
+        let lookup = tokio::time::timeout(
+            Duration::from_secs(10),
+            lookup_repository(&origin, Some("tok_test123"), "github", "octo/hello"),
+        )
+        .await
+        .expect("timed out")
+        .unwrap();
+        assert_eq!(lookup.clone_url, "https://github.com/octo/hello");
+        let (request, tag) = server.await.unwrap();
+        assert_eq!(tag, "sourceControl.lookupRepository");
+        assert_eq!(
+            request["payload"],
+            serde_json::json!({ "provider": "github", "repository": "octo/hello" })
+        );
+    }
+
+    #[tokio::test]
+    async fn add_local_project_short_circuits_existing_and_registers_new() {
+        let known = vec![sample_project(3, "Alpha", "/srv/alpha")];
+        let client = http_client().unwrap();
+
+        // Already registered: no network at all (origin port 1 refuses).
+        let dead = validate_server_url("http://127.0.0.1:1").unwrap();
+        let added = add_local_project(&client, &dead, None, "/srv/alpha/", &known)
+            .await
+            .unwrap();
+        assert!(added.already_existed);
+        assert_eq!(added.project.id, 3);
+
+        // New folder: POST /api/v1/projects with the inferred title.
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let server = tokio::spawn(async move {
+            let (mut stream, _) = tokio::time::timeout(Duration::from_secs(10), listener.accept())
+                .await
+                .expect("accept timed out")
+                .unwrap();
+            let (head, body) = read_http_request(&mut stream).await;
+            write_http(
+                &mut stream,
+                "201 Created",
+                r#"{"id":11,"name":"beta","path":"/srv/beta"}"#,
+            )
+            .await;
+            (head, body)
+        });
+        let origin = validate_server_url(&format!("http://127.0.0.1:{port}")).unwrap();
+        let added = tokio::time::timeout(
+            Duration::from_secs(10),
+            add_local_project(&client, &origin, Some("tok_test123"), "/srv/beta", &known),
+        )
+        .await
+        .expect("timed out")
+        .unwrap();
+        assert!(!added.already_existed);
+        assert_eq!(added.project.id, 11);
+        let (head, body) = server.await.unwrap();
+        assert!(head.starts_with("POST /api/v1/projects "), "{head}");
+        assert!(
+            head.to_lowercase()
+                .contains("authorization: bearer tok_test123"),
+            "{head}"
+        );
+        let body: Value = serde_json::from_str(&body).unwrap();
+        assert_eq!(
+            body,
+            serde_json::json!({ "path": "/srv/beta", "name": "beta" })
+        );
+    }
+
+    #[tokio::test]
+    async fn clone_refuses_a_registered_destination_without_network() {
+        let known = vec![sample_project(3, "Alpha", "/srv/alpha")];
+        let client = http_client().unwrap();
+        let dead = validate_server_url("http://127.0.0.1:1").unwrap();
+        let error = clone_and_register_project(
+            &client,
+            &dead,
+            None,
+            "https://github.com/octo/hello",
+            "/srv/alpha",
+            &known,
+        )
+        .await
+        .unwrap_err();
+        assert!(
+            error.message.contains("already exists at /srv/alpha"),
+            "{}",
+            error.message
+        );
     }
 }

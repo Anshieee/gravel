@@ -13,8 +13,8 @@ use std::{
 };
 
 use workbench_mobile::{
-    cancel_thread, decide_approval, fetch_lists, fetch_snapshot, http_client, redeem_pairing,
-    send_prompt,
+    add_local_project, cancel_thread, decide_approval, fetch_lists, fetch_snapshot, http_client,
+    redeem_pairing, register_project, send_prompt,
 };
 
 const DEVICE_TOKEN: &str = "wbd_0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef";
@@ -103,6 +103,8 @@ fn handle(stream: &mut TcpStream, seen: &Arc<Mutex<Vec<Recorded>>>) {
         return;
     };
     let path = request.path.clone();
+    let method = request.method.clone();
+    let body = request.body.clone();
     seen.lock().unwrap().push(request);
 
     if path == "/api/v1/providers" {
@@ -112,6 +114,22 @@ fn handle(stream: &mut TcpStream, seen: &Arc<Mutex<Vec<Recorded>>>) {
             "application/json",
             r#"[{"id":"codex","label":"Codex","command":"codex","available":true}]"#,
         );
+    } else if path == "/api/v1/projects" && method == "POST" {
+        if body.contains("/missing") {
+            respond(
+                stream,
+                "400 Bad Request",
+                "application/json",
+                r#"{"error":"Could not open project directory: No such file or directory (os error 2)"}"#,
+            );
+        } else {
+            respond(
+                stream,
+                "201 Created",
+                "application/json",
+                r#"{"id":12,"name":"Cloned","path":"/srv/cloned"}"#,
+            );
+        }
     } else if path == "/api/v1/projects" {
         respond(
             stream,
@@ -271,6 +289,62 @@ async fn lists_snapshot_and_mutations_hit_the_documented_endpoints() {
     assert_eq!(
         approval_body,
         serde_json::json!({ "request_id": "item-5", "approved": true })
+    );
+
+    stub.shutdown();
+}
+
+#[tokio::test]
+async fn register_project_posts_path_with_inferred_name_and_surfaces_errors() {
+    let stub = start_stub();
+    let client = http_client().unwrap();
+
+    let project = register_project(&client, &stub.base, Some("tok_test123"), "/srv/cloned")
+        .await
+        .unwrap();
+    assert_eq!(project.id, 12);
+    assert_eq!(project.path, "/srv/cloned");
+
+    // Server refusal (e.g. a nonexistent folder) surfaces its message.
+    let err = register_project(&client, &stub.base, Some("tok_test123"), "/missing/nope")
+        .await
+        .unwrap_err();
+    assert!(
+        err.message.contains("Could not open project directory"),
+        "{}",
+        err.message
+    );
+    assert!(!err.unauthorized);
+
+    // Re-adding a locally known project makes no request at all.
+    let before = stub.recorded().len();
+    let added = add_local_project(
+        &client,
+        &stub.base,
+        Some("tok_test123"),
+        "/srv/cloned/",
+        std::slice::from_ref(&project),
+    )
+    .await
+    .unwrap();
+    assert!(added.already_existed);
+    assert_eq!(added.project.id, 12);
+    assert_eq!(stub.recorded().len(), before, "no request may be sent");
+
+    let seen = stub.recorded();
+    let posts: Vec<&Recorded> = seen
+        .iter()
+        .filter(|r| r.path == "/api/v1/projects" && r.method == "POST")
+        .collect();
+    assert_eq!(posts.len(), 2);
+    assert_eq!(
+        posts[0].authorization.as_deref(),
+        Some("Bearer tok_test123")
+    );
+    let first: serde_json::Value = serde_json::from_str(&posts[0].body).unwrap();
+    assert_eq!(
+        first,
+        serde_json::json!({ "path": "/srv/cloned", "name": "cloned" })
     );
 
     stub.shutdown();

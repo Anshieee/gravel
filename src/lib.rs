@@ -29,6 +29,7 @@ mod settings_diagnostics;
 mod settings_ui;
 pub mod store;
 mod tracker_panel;
+mod voice;
 mod web;
 mod workflows;
 pub mod workspace;

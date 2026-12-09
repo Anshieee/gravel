@@ -192,7 +192,7 @@ Archive, Providers (catalog status), Access (link to `/access`), About
 | `_chat.settings.chat.tsx` | `/settings/chat` (send-shortcut select → `workbench_send_shortcut` cookie consumed by `assets/workbench-composer.js`) | Partial | Same test (cookie persisted). Gaps: applies to the draft composer only (existing-thread composer unchanged); upstream `composerRequiresModifier` semantics ported for enter/mod-enter/mod-enter-multiline, keybinding-system resolution absent; rich-text/slash/follow-up keys not offered |
 | `_chat.settings.diffs.tsx` | `/settings/diffs` (ignore-whitespace select → `workbench_diff_ignore_ws` cookie consumed by `panels::git_view` → `workspace::diff_opts` `git diff -w`) | Partial | Same test (whitespace-only change hidden with `-w`, shown with `=0`) and Chromium. Gaps: layout/collapsed/proactive panels need a diff component; upstream default is ignore=true, ours matches via cookie absence |
 | `_chat.settings.keybindings.tsx` | `/settings/keybindings` (`src/settings_ui.rs`: list/add/remove over the persisted rule store shared with WS `server.upsertKeybinding/removeKeybinding`) | Partial | Exercised 2026-12-09 by `tests/http.rs settings_pages_render_real_data_and_mutations_apply` (add → list → remove round-trip) and Chromium (seeded rule rendered). Gaps: no upstream default command catalogue/conflict detection or shortcut recorder; this web UI executes no bindings (clients reading `server.getConfig.keybindings` do) — see §11 |
-| `_chat.settings.voice.tsx` | `/settings/voice` (pending) | Pending | See §9 speech |
+| `_chat.settings.voice.tsx` | `/settings/voice` (`src/settings_ui.rs`: engine-unsupported row + cloud-key presence rows over the voice module) | Partial | Exercised 2026-12-09 by the voice integration test (page renders status + key rows). Gaps: mic/dictation/models/dictionary controls need the speech subsystem (§4c/§9) |
 | `_chat.settings.snap-shot.tsx` | `/settings/snap-shot` (pending) | Pending | No SnapShots |
 | `_chat.settings.providers.tsx` | `/settings/providers` + ACP Registry search dialog (`?registry=true`, live CDN search 2026-12-09 Chromium) | Partial | Catalog status from `provider::providers()`; no per-instance setup/auth/install, registry prepare pending (§5d) |
 | `_chat.settings.tools.tsx` | `/settings/tools` (`src/settings_ui.rs`: read-only gateway flag, stored MCP-server count, `/mcp` endpoint link from merged server settings) | Partial | Same test (page renders gateway row). Gaps: no MCP client subsystem (sign-in/server management/editing would be dead controls — see §7/§9) |
@@ -348,46 +348,48 @@ means behaviour, not path equality — but the upstream path is the spec.
 | `projects.post mutate` `POST /api/projects/mutate` | WS `projects.mutate` (`src/ws.rs` create/update/title+root/delete); `POST /api/v1/projects`, `POST /project` | Partial | WS mutate exercised 2026-12-09 over a real websocket (create/update/delete). HTTP mutate path still create-only; update payloads beyond title/workspaceRoot are defects; force-delete with threads unsupported |
 | `pullRequests.post diff` `POST /api/pull-requests/diff` | `GET /api/v1/threads/{id}/runs/{run_id}/diff` `src/panels.rs:96` | Partial | Run-diff only; no PR diff endpoint |
 
-### 4c. voice HTTP group (`EnvironmentVoiceHttpApi`, ~35 endpoints) — all Pending
+### 4c. voice HTTP group (`EnvironmentVoiceHttpApi`, ~35 endpoints) — honest unavailable surface
 
-Rust has no voice/speech server code (no `/api/voice/*` routes in
-`src/server.rs`/`src/panels.rs`). Upstream impl:
-`apps/server/src/speech/*` (`CloudSpeech.ts`, `OpenRouterSignIn.ts`,
-`SpeechModelStore.ts`) and `apps/web/src/speech/`.
+Rust: `src/voice.rs` routes (authenticated like upstream; body-capped
+transcribe reads are not specially limited beyond axum defaults). No
+speech engine or models exist on this host, so status/catalog
+endpoints return upstream's unsupported/empty shapes and
+engine-needing actions refuse with 501 `{error}` (typed
+Speech*Error/CloudSpeechError unions are not reproduced — Die-style
+JSON errors, as elsewhere). Settings → Voice renders the same state.
 
 | Upstream endpoint | Rust | Status |
 |---|---|---|
-| `GET /api/voice/synthesis/:provider/models` | — | Pending |
-| `POST /api/voice/synthesis/:provider/stream` | — | Pending |
-| `POST /api/voice/synthesis/timings` | — | Pending |
-| `POST /api/voice/synthesis/math` | — | Pending |
-| `POST /api/voice/synthesis/local/prepare` | — | Pending |
-| `POST /api/voice/synthesis/local/models/download` | — | Pending |
-| `POST /api/voice/synthesis/local/models/cancel` | — | Pending |
-| `POST /api/voice/synthesis/local/models/link` | — | Pending |
-| `POST /api/voice/synthesis/local/models/remove` | — | Pending |
-| `GET /api/voice/cloud/keys` | — | Pending |
-| `POST /api/voice/cloud/:provider/key` | — | Pending |
-| `POST /api/voice/cloud/openrouter/sign-in` | — | Pending |
-| `POST /api/voice/cloud/openrouter/sign-in/code` | — | Pending |
-| `POST /api/voice/cloud/openrouter/sign-in/status` | — | Pending |
-| `GET /api/voice/cloud/openrouter/callback` | — | Pending |
-| `GET /api/voice/cloud/openrouter/models` | — | Pending |
-| `POST /api/voice/cloud/:provider/transcribe` | — | Pending |
-| `GET /api/voice/status` | — | Pending |
-| `POST /api/voice/models/prepare` | — | Pending |
-| `POST /api/voice/models/unload` | — | Pending |
-| `GET /api/voice/models` | — | Pending |
-| `POST /api/voice/models/download` | — | Pending |
-| `POST /api/voice/models/select` | — | Pending |
-| `POST /api/voice/models/cancel` | — | Pending |
-| `POST /api/voice/models/remove` | — | Pending |
-| `POST /api/voice/models/link` | — | Pending |
-| `POST /api/voice/acceleration` | — | Pending |
-| `POST /api/voice/model-unload-timeout` | — | Pending |
-| `POST /api/voice/transcribe` | — | Pending |
-| `POST /api/voice/post-process` | — | Pending |
-
+| `GET /api/voice/synthesis/:provider/models` | `GET …/synthesis/{provider}/models` → upstream EMPTY catalog (provider validated against xai/openrouter/elevenlabs/local) | Partial | Exercised 2026-12-09 by `tests/http.rs voice_endpoints_report_unsupported_and_store_keys` (local catalog empty; bogus provider 400). Gaps: no engine/models/providers behind any of it; typed speech errors not reproduced |
+| `POST /api/voice/synthesis/:provider/stream` | 501 refusal | Partial | Same test (action refusals). Gaps: no engine/models/providers behind any of it; typed speech errors not reproduced |
+| `POST /api/voice/synthesis/timings` | → `{words:[], done:true}` for every token (upstream's expired-token answer; no synthesis ever starts here) | Partial | Same test. Gaps: no engine/models/providers behind any of it; typed speech errors not reproduced |
+| `POST /api/voice/synthesis/math` | → `{words:[null,…]}` per formula (schema's read-as-TeX fallback; no Speech Rule Engine) | Partial | Same test. Gaps: no engine/models/providers behind any of it; typed speech errors not reproduced |
+| `POST /api/voice/synthesis/local/prepare` | 501 refusal | Partial | Same test (action refusals). Gaps: no engine/models/providers behind any of it; typed speech errors not reproduced |
+| `POST /api/voice/synthesis/local/models/download` | 501 refusal | Partial | Same test. Gaps: no engine/models/providers behind any of it; typed speech errors not reproduced |
+| `POST /api/voice/synthesis/local/models/cancel` | → empty catalog (nothing downloading) | Partial | Same test (catalog routes). Gaps: no engine/models/providers behind any of it; typed speech errors not reproduced |
+| `POST /api/voice/synthesis/local/models/link` | validates path exists → empty catalog (nothing linkable without engines) | Partial | Implementation only; happy path not separately asserted. Gaps: no engine/models/providers behind any of it; typed speech errors not reproduced |
+| `POST /api/voice/synthesis/local/models/remove` | → empty catalog | Partial | Same test (catalog routes). Gaps: no engine/models/providers behind any of it; typed speech errors not reproduced |
+| `GET /api/voice/cloud/keys` | → presence booleans from `cloudSpeechCredentials` settings (values never returned) | Partial | Same test (set → present → clear). Gaps: no engine/models/providers behind any of it; typed speech errors not reproduced |
+| `POST /api/voice/cloud/:provider/key` | stores/clears the credential in server settings (string/null only; secret references refused) | Partial | Same test. Gaps: no engine/models/providers behind any of it; typed speech errors not reproduced |
+| `POST /api/voice/cloud/openrouter/sign-in` | 501 refusal | Partial | Same test (action refusals). Gaps: no engine/models/providers behind any of it; typed speech errors not reproduced |
+| `POST /api/voice/cloud/openrouter/sign-in/code` | 501 refusal | Partial | Same test. Gaps: no engine/models/providers behind any of it; typed speech errors not reproduced |
+| `POST /api/voice/cloud/openrouter/sign-in/status` | → `{status:"unavailable"}` | Partial | Same test. Gaps: no engine/models/providers behind any of it; typed speech errors not reproduced |
+| `GET /api/voice/cloud/openrouter/callback` | 501 text refusal (whitelisted like upstream's unauthenticated callback) | Partial | Implementation only. Gaps: no engine/models/providers behind any of it; typed speech errors not reproduced |
+| `GET /api/voice/cloud/openrouter/models` | → `{models:[]}` (no live OpenRouter catalog fetch) | Partial | Implementation only. Gaps: no engine/models/providers behind any of it; typed speech errors not reproduced |
+| `POST /api/voice/cloud/:provider/transcribe` | 501 refusal | Partial | Same test (transcribe refusal via /api/voice/transcribe). Gaps: no engine/models/providers behind any of it; typed speech errors not reproduced |
+| `GET /api/voice/status` | → `{supported:false, reason}` (upstream unsupported variant) | Partial | Same test. Gaps: no engine/models/providers behind any of it; typed speech errors not reproduced |
+| `POST /api/voice/models/prepare` | 501 refusal | Partial | Same test. Gaps: no engine/models/providers behind any of it; typed speech errors not reproduced |
+| `POST /api/voice/models/unload` | 200 no-op (nothing is ever loaded; upstream success is Void) | Partial | Same test. Gaps: no engine/models/providers behind any of it; typed speech errors not reproduced |
+| `GET /api/voice/models` | → `{models:[]}` | Partial | Same test. Gaps: no engine/models/providers behind any of it; typed speech errors not reproduced |
+| `POST /api/voice/models/download` | 501 refusal | Partial | Same test. Gaps: no engine/models/providers behind any of it; typed speech errors not reproduced |
+| `POST /api/voice/models/select` | 501 refusal | Partial | Same test (action refusals). Gaps: no engine/models/providers behind any of it; typed speech errors not reproduced |
+| `POST /api/voice/models/cancel` | → `{models:[]}` | Partial | Same test (catalog routes). Gaps: no engine/models/providers behind any of it; typed speech errors not reproduced |
+| `POST /api/voice/models/remove` | → `{models:[]}` | Partial | Same test. Gaps: no engine/models/providers behind any of it; typed speech errors not reproduced |
+| `POST /api/voice/models/link` | validates path exists → `{models:[]}` | Partial | Implementation only. Gaps: no engine/models/providers behind any of it; typed speech errors not reproduced |
+| `POST /api/voice/acceleration` | validates literal, persists `speechAcceleration`, returns unsupported status | Partial | Same test (bogus 400, cpu persisted + unsupported). Gaps: no engine/models/providers behind any of it; typed speech errors not reproduced |
+| `POST /api/voice/model-unload-timeout` | validates literal, persists `speechModelUnloadTimeout`, returns unsupported status | Partial | Implementation only. Gaps: no engine/models/providers behind any of it; typed speech errors not reproduced |
+| `POST /api/voice/transcribe` | 501 refusal | Partial | Same test. Gaps: no engine/models/providers behind any of it; typed speech errors not reproduced |
+| `POST /api/voice/post-process` | 501 refusal (no text-generation backend; input is never silently echoed as processed) | Partial | Same test. Gaps: no engine/models/providers behind any of it; typed speech errors not reproduced |
 ### 4d. Rust-only HTTP surface (no upstream counterpart — keep for Workbench, not parity)
 
 `GET /healthz`, `GET /workbench.css`, form routes (`/project`, `/thread`,
@@ -796,7 +798,7 @@ errors (`src/more_forges.rs` header; `src/forge.rs:1054`).
 | Hosted account / T3 Connect / Clerk (`apps/web/src/cloud/*`, `components/clerk/*`, `apps/server/src/cloud/*`) | — | Pending | No hosted accounts, sign-in, user profiles, or billing |
 | Managed relay (`contracts/relay*.ts`, `apps/server/src/relay/*`, `cloud/managedRelay*`) | reverse-proxy docs + SSH tunnel (`src/tunnel.rs`, `README.md:95-102`) | Partial | Self-hosted proxy/SSH only; no managed relay/DPoP/enrollment |
 | Always-on service management (`cloud/serviceProtection.ts`, `alwaysOn.ts`, teaser) | — | Pending | No service installer/supervision |
-| Speech-to-text + TTS (`apps/server/src/speech/*`, voice HTTP §4c, `speech.ts`, `readAloud.ts`) | — | Pending | No dictation/read-aloud/models/accelerators |
+| Speech-to-text + TTS (`apps/server/src/speech/*`, voice HTTP §4c, `speech.ts`, `readAloud.ts`) | `src/voice.rs` honest unavailable HTTP surface + Settings → Voice page; cloud credentials persist in server settings | Partial | Exercised 2026-12-09 by the voice integration test. Gaps: no dictation/read-aloud/models/accelerators or `/ws/voice` streaming — every engine action refuses (see §4c per-endpoint rows) |
 | Usage aggregation/pricing/limits (`apps/server/src/usage/*`, `contracts/usage.ts`, `usagePricing.ts`) | token counts as status text (`acp.rs:447`) | Partial | No usage summary, pricing, limits, reset credits, or charts |
 | Usage-limit sources / pooled accounts (`UsageLimitSources.ts`, mobile `UsageLimitsPooled`) | — | Pending | No limit-source endpoints/UI |
 | Secrets: 1Password provider (`secret-provider-onepassword`, `secret-provider-definitions` registry) | env-var tokens only | Partial | No secret-provider registry, resolver, or settings secret values |

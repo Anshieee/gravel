@@ -266,6 +266,7 @@ impl Server {
             .merge(crate::settings_ui::routes())
             .merge(crate::assets::routes())
             .merge(crate::guest::routes())
+            .merge(crate::voice::routes())
             .merge(crate::workflows::routes())
             .layer(DefaultBodyLimit::max(2 * 1024 * 1024))
             .layer(middleware::from_fn_with_state(

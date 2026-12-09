@@ -90,6 +90,7 @@ pub fn routes() -> Router<App> {
         .route("/settings/devices/revoke", axum::routing::post(device_revoke))
         .route("/settings/devices/revoke-pairing", axum::routing::post(device_revoke_pairing))
         .route("/settings/open-source-licenses", get(licenses_page))
+        .route("/settings/voice", get(voice_page))
         .route("/settings/{section}", get(pending_page))
 }
 
@@ -296,7 +297,7 @@ const NAV_GROUPS: &[(&str, bool, &[NavItem])] = &[
             nav("/settings/chat", "Chat"),
             nav("/settings/diffs", "Diffs & pull requests"),
             nav("/settings/keybindings", "Keybindings"),
-            pending("/settings/voice", "Voice"),
+            nav("/settings/voice", "Voice"),
             pending("/settings/snap-shot", "SnapShots"),
         ],
     ),
@@ -409,6 +410,7 @@ const SUPPORTED_PATHS: &[&str] = &[
     "/settings/secrets",
     "/settings/devices",
     "/settings/open-source-licenses",
+    "/settings/voice",
 ];
 
 // ---------------------------------------------------------------------------
@@ -2633,6 +2635,50 @@ async fn licenses_page(State(app): State<App>, req: Request) -> SettingsResult {
         theme,
         "/settings/open-source-licenses",
         "Open source licenses",
+        &content,
+    )))
+}
+
+async fn voice_page(State(app): State<App>, req: Request) -> SettingsResult {
+    let theme = theme_from_headers(req.headers());
+    let keys = crate::voice::cloud_keys_value(&app).await;
+    let mut rows = String::new();
+    rows.push_str(&settings_row(
+        "Speech engine",
+        Some(&format!(
+            "{} Dictation shortcuts, microphone selection, and model \
+             downloads need a speech engine this host does not have.",
+            crate::voice::UNSUPPORTED_REASON
+        )),
+        Some(&status_pill("unsupported")),
+    ));
+    for (label, field) in [
+        ("OpenAI key", "openai"),
+        ("xAI key", "xai"),
+        ("OpenRouter key", "openrouter"),
+        ("ElevenLabs key", "elevenlabs"),
+    ] {
+        let present = keys.get(field) == Some(&Value::Bool(true));
+        rows.push_str(&settings_row(
+            label,
+            Some("Stored in this environment’s cloud speech credentials (presence only; values are never shown)."),
+            Some(&status_pill(if present { "present" } else { "missing" })),
+        ));
+    }
+    rows.push_str(&settings_row(
+        "Read-aloud voices",
+        Some(
+            "Hosted and local synthesis providers report an empty catalog \
+             on this host; text-to-speech cannot start.",
+        ),
+        None,
+    ));
+    let content = settings_section("voice", "Voice", true, &rows);
+    Ok(Html(render_shell(
+        &app,
+        theme,
+        "/settings/voice",
+        "Voice",
         &content,
     )))
 }

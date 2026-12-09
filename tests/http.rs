@@ -6801,3 +6801,153 @@ async fn oauth_token_exchange_and_connect_endpoints() -> Result<()> {
     assert_eq!(revoked["revoked"], false);
     Ok(())
 }
+
+/// The voice surface reports unsupported/empty honestly: status and
+/// catalogs are shaped like upstream's empty states, cloud keys
+/// persist presence (never values), and engine-needing actions refuse.
+#[tokio::test]
+async fn voice_endpoints_report_unsupported_and_store_keys() -> Result<()> {
+    let directory = tempfile::tempdir()?;
+    let router = app(&directory, None, None)?;
+
+    let response = get(&router, "/api/voice/status").await?;
+    assert_eq!(response.status(), StatusCode::OK, "{response:?}");
+    let status: Value = serde_json::from_str(&text(response).await?)?;
+    assert_eq!(status["supported"], false);
+    assert!(status["reason"].as_str().unwrap().contains("not available"), "{status}");
+
+    let response = get(&router, "/api/voice/models").await?;
+    let models: Value = serde_json::from_str(&text(response).await?)?;
+    assert_eq!(models, json!({ "models": [] }));
+    let response = get(&router, "/api/voice/synthesis/local/models").await?;
+    let catalog: Value = serde_json::from_str(&text(response).await?)?;
+    assert_eq!(catalog["defaultModel"], "");
+    assert_eq!(catalog["models"], json!([]));
+    let response = get(&router, "/api/voice/synthesis/bogus/models").await?;
+    assert_eq!(response.status(), StatusCode::BAD_REQUEST, "{response:?}");
+
+    let response = auth_request(
+        &router,
+        Method::POST,
+        "/api/voice/synthesis/timings",
+        None,
+        Some(json!({ "token": "nope", "after": 0 })),
+    )
+    .await?;
+    assert_eq!(response.status(), StatusCode::OK, "{response:?}");
+    let timings: Value = serde_json::from_str(&text(response).await?)?;
+    assert_eq!(timings, json!({ "words": [], "done": true }));
+
+    let response = auth_request(
+        &router,
+        Method::POST,
+        "/api/voice/synthesis/math",
+        None,
+        Some(json!({ "formulas": [{ "tex": "x^2", "display": false }], "language": "en" })),
+    )
+    .await?;
+    assert_eq!(response.status(), StatusCode::OK, "{response:?}");
+    let math: Value = serde_json::from_str(&text(response).await?)?;
+    assert_eq!(math, json!({ "words": [null] }));
+
+    // Cloud keys: presence only, set then clear.
+    let response = get(&router, "/api/voice/cloud/keys").await?;
+    let keys: Value = serde_json::from_str(&text(response).await?)?;
+    assert_eq!(keys["openai"], false);
+    let response = auth_request(
+        &router,
+        Method::POST,
+        "/api/voice/cloud/openai/key",
+        None,
+        Some(json!({ "key": "sk-test-value" })),
+    )
+    .await?;
+    assert_eq!(response.status(), StatusCode::NO_CONTENT, "{response:?}");
+    let response = get(&router, "/api/voice/cloud/keys").await?;
+    let keys: Value = serde_json::from_str(&text(response).await?)?;
+    assert_eq!(keys["openai"], true, "{keys}");
+    // The stored value never appears in responses.
+    assert!(!keys.to_string().contains("sk-test-value"));
+    let response = auth_request(
+        &router,
+        Method::POST,
+        "/api/voice/cloud/openai/key",
+        None,
+        Some(json!({ "key": null })),
+    )
+    .await?;
+    assert_eq!(response.status(), StatusCode::NO_CONTENT, "{response:?}");
+    let response = get(&router, "/api/voice/cloud/keys").await?;
+    let keys: Value = serde_json::from_str(&text(response).await?)?;
+    assert_eq!(keys["openai"], false);
+
+    let response = auth_request(
+        &router,
+        Method::POST,
+        "/api/voice/cloud/openrouter/sign-in/status",
+        None,
+        Some(json!({ "state": "s" })),
+    )
+    .await?;
+    assert_eq!(response.status(), StatusCode::OK, "{response:?}");
+    let signin: Value = serde_json::from_str(&text(response).await?)?;
+    assert_eq!(signin, json!({ "status": "unavailable" }));
+
+    // Engine-needing actions refuse with 501.
+    for (path, body) in [
+        ("/api/voice/models/download", json!({ "modelId": "m" })),
+        ("/api/voice/models/prepare", json!({})),
+        (
+            "/api/voice/post-process",
+            json!({ "options": { "mode": "default", "customInstructions": "" }, "transcript": "hi", "draft": { "text": "hi", "selection": { "start": 0, "end": 2 } } }),
+        ),
+    ] {
+        let response = auth_request(&router, Method::POST, path, None, Some(body)).await?;
+        assert_eq!(response.status(), StatusCode::NOT_IMPLEMENTED, "{path}: {response:?}");
+    }
+    let response = router
+        .clone()
+        .oneshot(
+            Request::post("/api/voice/transcribe")
+                .header(header::HOST, "127.0.0.1:7878")
+                .body(Body::from("fake-audio"))?,
+        )
+        .await?;
+    assert_eq!(response.status(), StatusCode::NOT_IMPLEMENTED, "{response:?}");
+    // Unload is a truthful no-op; acceleration validates + persists.
+    let response = auth_request(
+        &router,
+        Method::POST,
+        "/api/voice/models/unload",
+        None,
+        Some(json!({})),
+    )
+    .await?;
+    assert_eq!(response.status(), StatusCode::OK, "{response:?}");
+    let response = auth_request(
+        &router,
+        Method::POST,
+        "/api/voice/acceleration",
+        None,
+        Some(json!({ "acceleration": "bogus" })),
+    )
+    .await?;
+    assert_eq!(response.status(), StatusCode::BAD_REQUEST, "{response:?}");
+    let response = auth_request(
+        &router,
+        Method::POST,
+        "/api/voice/acceleration",
+        None,
+        Some(json!({ "acceleration": "cpu" })),
+    )
+    .await?;
+    assert_eq!(response.status(), StatusCode::OK, "{response:?}");
+    let status: Value = serde_json::from_str(&text(response).await?)?;
+    assert_eq!(status["supported"], false);
+
+    // The settings page mirrors the same honest state.
+    let page = text(get(&router, "/settings/voice").await?).await?;
+    assert!(page.contains("Speech engine"), "{page}");
+    assert!(page.contains("OpenAI key"), "{page}");
+    Ok(())
+}

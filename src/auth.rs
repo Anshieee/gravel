@@ -340,6 +340,7 @@ pub(crate) async fn guard(State(auth): State<Auth>, mut req: Request, next: Next
                 | "/oauth/token"
                 | "/api/t3-connect/health"
                 | "/api/t3-connect/mint-credential"
+                | "/api/voice/cloud/openrouter/callback"
                 | "/connect-agent"
                 | "/connect-agent/decision"
                 | "/.well-known/oauth-protected-resource"

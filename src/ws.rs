@@ -21,7 +21,10 @@
 //! `Unknown request tag` defect, matching upstream behaviour for
 //! unregistered tags.
 
-use std::collections::HashMap;
+use std::{
+    collections::HashMap,
+    path::{Path, PathBuf},
+};
 
 use axum::{
     Extension, Json,
@@ -126,6 +129,7 @@ const READ_METHODS: &[&str] = &[
     "provider.install.subscribe",
     "provider.auth.subscribe",
     "provider.chatgpt.reconnect-profile",
+    "peerLinks.names",
     "issues.list",
     "issues.detail",
     "issues.comments",
@@ -186,6 +190,9 @@ const STREAM_METHODS: &[&str] = &[
     "provider.install.subscribe",
     "provider.auth.subscribe",
     "provider.chatgpt.handoff.subscribe",
+    "subscribeProjectClones",
+    "peerLinks.subscribeThread",
+    "cloud.installRelayClient",
 ];
 
 pub(crate) async fn upgrade(
@@ -536,6 +543,32 @@ async fn dispatch(
         | "provider.chatgpt.import-profile"
         | "server.prepareAcpRegistryAgent"
         | "server.uninstallAcpRegistryManagedBinary"
+        | "secrets.answerRequest"
+        | "agentFeedback.answerRequest"
+        | "peerLinks.list"
+        | "peerLinks.names"
+        | "peerLinks.link"
+        | "peerLinks.unlink"
+        | "peerLinks.answerRequest"
+        | "peerLinks.threadHistoryPage"
+        | "peerLinks.threadItem"
+        | "peerLinks.pairClient"
+        | "peerLinks.pairLink"
+        | "threadHandoff.options"
+        | "threadHandoff.start"
+        | "threadHandoff.cancel"
+        | "threadHandoff.adopt"
+        | "cloud.getRelayClientStatus"
+        | "mcpApps.callTool"
+        | "mcpApps.toolInfo"
+        | "mcpApps.readResource"
+        | "mcpApps.updateModelContext"
+        | "sourceControl.appAccess"
+        | "sourceControl.starred"
+        | "sourceControl.star"
+        | "projectClone.start"
+        | "projectClone.cancel"
+        | "projectClone.retry"
         | "issues.list"
         | "issues.detail"
         | "issues.comments"
@@ -710,6 +743,32 @@ async fn handle_unary(
         "mcpGateway.signOut" => mcp_gateway_sign_out(payload),
         "provider.chatgpt.reconnect-profile" => chatgpt_reconnect_profile(app, payload),
         "provider.chatgpt.import-profile" => chatgpt_import_profile(app, payload),
+        "secrets.answerRequest" => secrets_answer_request(payload),
+        "agentFeedback.answerRequest" => agent_feedback_answer_request(payload),
+        "peerLinks.list" => Ok(json!({ "links": [] })),
+        "peerLinks.names" => Ok(json!({ "links": [] })),
+        "peerLinks.link" => peer_links_link(payload),
+        "peerLinks.unlink" => peer_links_unlink(payload),
+        "peerLinks.answerRequest" => peer_links_answer_request(payload),
+        "peerLinks.threadHistoryPage" => peer_links_thread_read(payload),
+        "peerLinks.threadItem" => peer_links_thread_read(payload),
+        "peerLinks.pairClient" => peer_links_pair_client(payload),
+        "peerLinks.pairLink" => peer_links_pair_link(payload),
+        "threadHandoff.options" => thread_handoff_options(app, payload),
+        "threadHandoff.start" => thread_handoff_start(payload),
+        "threadHandoff.cancel" => thread_handoff_cancel(app, payload),
+        "threadHandoff.adopt" => thread_handoff_adopt(app, payload),
+        "cloud.getRelayClientStatus" => cloud_get_relay_client_status(app).await,
+        "mcpApps.callTool" => mcp_app_unsupported(payload, "name"),
+        "mcpApps.toolInfo" => mcp_app_unsupported(payload, "name"),
+        "mcpApps.readResource" => mcp_app_unsupported(payload, "uri"),
+        "mcpApps.updateModelContext" => mcp_app_unsupported(payload, "conversationThreadId"),
+        "sourceControl.appAccess" => Ok(json!({ "status": "signed-out" })),
+        "sourceControl.starred" => source_control_starred(app, payload, false).await,
+        "sourceControl.star" => source_control_starred(app, payload, true).await,
+        "projectClone.start" => project_clone_start(app, payload).await,
+        "projectClone.cancel" => project_clone_cancel(app, payload),
+        "projectClone.retry" => project_clone_retry(app, payload),
         "server.prepareAcpRegistryAgent" => prepare_acp_registry_agent(app, payload).await,
         "server.uninstallAcpRegistryManagedBinary" => {
             uninstall_acp_registry_agent(app, payload)
@@ -731,7 +790,7 @@ async fn handle_unary(
         "sourceControl.publishRepository" => publish_repository(payload).await,
         "shell.openInEditor" => open_in_editor(payload).await,
         "agentSessions.scan" => Ok(agent_sessions_scan(app).await),
-        "agentSessions.import" => Err("session import is not supported over WS".to_string()),
+        "agentSessions.import" => agent_sessions_import(app, payload),
         "server.discoverSourceControl" => Ok(discover_source_control()),
         "server.getUsageSummary" => usage_summary(payload),
         "server.refreshUsageRates" => Ok(usage_pricing_value()),
@@ -929,6 +988,15 @@ async fn stream_loop(
     }
     if tag == "provider.chatgpt.handoff.subscribe" {
         return chatgpt_handoff_stream(app, payload, id, tx).await;
+    }
+    if tag == "subscribeProjectClones" {
+        return project_clones_stream(app, id, tx).await;
+    }
+    if tag == "peerLinks.subscribeThread" {
+        return peer_links_subscribe_thread_stream(app, payload, id, tx).await;
+    }
+    if tag == "cloud.installRelayClient" {
+        return cloud_install_relay_client_stream(app, id, tx).await;
     }
     let thread_id = if tag == "orchestration.subscribeThread" {
         Some(
@@ -8951,7 +9019,7 @@ fn provider_auth_state_value(app: &App, payload: &Value) -> Result<Value, String
         .ok_or_else(|| "instanceId required".to_string())?;
     let provider = resolve_catalog_provider(instance_id)?;
     let _ = app;
-    let signed_in = provider_credentials_present(&provider.id);
+    let signed_in = provider_credentials_present(provider.id.as_str());
     Ok(json!({
         "instanceId": provider.id,
         "phase": "idle",
@@ -9162,6 +9230,814 @@ fn uninstall_acp_registry_agent(app: &App, payload: &Value) -> Result<Value, Str
     let tools_root = data_base(app).join("acp-tools");
     let removed = crate::acp_registry::Catalog::uninstall_agent(&tools_root, agent_id)?;
     Ok(json!({ "agentId": agent_id, "removed": removed }))
+}
+
+fn secrets_answer_request(payload: &Value) -> Result<Value, String> {
+    let _thread_id = required_payload_id(payload, "threadId")?;
+    let _turn_item_id = required_payload_id(payload, "turnItemId")?;
+    let answer = payload
+        .get("answer")
+        .ok_or_else(|| "answer required".to_string())?;
+    let answer_type = answer
+        .get("type")
+        .and_then(Value::as_str)
+        .unwrap_or_default()
+        .trim();
+    match answer_type {
+        "save" => {
+            let has_secret = answer
+                .get("secret")
+                .and_then(Value::as_str)
+                .is_some_and(|text| !text.trim().is_empty());
+            let has_values = answer
+                .get("values")
+                .and_then(Value::as_object)
+                .is_some_and(|values| {
+                    !values.is_empty()
+                        && values
+                            .values()
+                            .all(|v| v.as_str().is_some_and(|s| !s.trim().is_empty()))
+                });
+            if !has_secret && !has_values {
+                return Err("answer.secret or answer.values is required".to_string());
+            }
+        }
+        "decline" => {}
+        "reference" => {
+            if !answer.get("reference").is_some_and(Value::is_object) {
+                return Err("answer.reference is required".to_string());
+            }
+        }
+        other => return Err(format!("unsupported secret answer type: {other}")),
+    }
+    Err("No secret request is pending for this thread".to_string())
+}
+
+fn agent_feedback_answer_request(payload: &Value) -> Result<Value, String> {
+    let _thread_id = required_payload_id(payload, "threadId")?;
+    let _turn_item_id = required_payload_id(payload, "turnItemId")?;
+    let answer = payload
+        .get("answer")
+        .and_then(Value::as_str)
+        .unwrap_or_default()
+        .trim();
+    if answer != "send" && answer != "decline" {
+        return Err("answer must be send or decline".to_string());
+    }
+    Err("No agent feedback report is pending for this thread".to_string())
+}
+
+fn peer_links_link(payload: &Value) -> Result<Value, String> {
+    let _url = required_payload_id(payload, "url")?;
+    let _pairing_code = required_payload_id(payload, "pairingCode")?;
+    let _access = required_payload_id(payload, "access")?;
+    Err("Peer linking is not available on this server: no peer environments are configured".to_string())
+}
+
+fn peer_links_unlink(payload: &Value) -> Result<Value, String> {
+    let _environment_id = required_payload_id(payload, "environmentId")?;
+    // Nothing is ever linked here, so there is nothing to remove.
+    Ok(json!({ "removed": false }))
+}
+
+fn peer_links_answer_request(payload: &Value) -> Result<Value, String> {
+    let _thread_id = required_payload_id(payload, "threadId")?;
+    let _turn_item_id = required_payload_id(payload, "turnItemId")?;
+    let answer = payload
+        .get("answer")
+        .ok_or_else(|| "answer required".to_string())?;
+    let answer_type = answer.get("type").and_then(Value::as_str).unwrap_or_default().trim();
+    if answer_type.is_empty() {
+        return Err("answer.type required".to_string());
+    }
+    Err("No peer-link request is pending for this thread".to_string())
+}
+
+fn peer_links_thread_read(payload: &Value) -> Result<Value, String> {
+    let environment_id = required_payload_id(payload, "environmentId")?;
+    let _thread_id = required_payload_id(payload, "threadId")?;
+    Err(format!("Unknown linked environment: {environment_id}"))
+}
+
+fn peer_links_pair_client(payload: &Value) -> Result<Value, String> {
+    let environment_id = required_payload_id(payload, "environmentId")?;
+    Err(format!("Unknown linked environment: {environment_id}"))
+}
+
+fn peer_links_pair_link(payload: &Value) -> Result<Value, String> {
+    let environment_id = required_payload_id(payload, "environmentId")?;
+    let _access = required_payload_id(payload, "access")?;
+    Err(format!("Unknown linked environment: {environment_id}"))
+}
+
+async fn peer_links_subscribe_thread_stream(
+    _app: &App,
+    payload: &Value,
+    _id: &Value,
+    _tx: &mpsc::Sender<String>,
+) -> Result<(), String> {
+    let environment_id = required_payload_id(payload, "environmentId")?;
+    let _thread_id = required_payload_id(payload, "threadId")?;
+    Err(format!("Unknown linked environment: {environment_id}"))
+}
+
+fn thread_handoff_options(app: &App, payload: &Value) -> Result<Value, String> {
+    let thread_id = parse_id(payload.get("threadId"))
+        .ok_or_else(|| "threadId required".to_string())?;
+    app.store
+        .thread(thread_id)
+        .map_err(|error| error.to_string())?
+        .ok_or_else(|| "Thread not found".to_string())?;
+    // No peer environments are linked, so there is nowhere to hand off to.
+    Ok(json!({ "options": [] }))
+}
+
+fn thread_handoff_start(payload: &Value) -> Result<Value, String> {
+    let _thread_id = required_payload_id(payload, "threadId")?;
+    let environment_id = required_payload_id(payload, "environmentId")?;
+    Err(format!(
+        "No linked environment {environment_id} is available for handoff"
+    ))
+}
+
+fn thread_exists(app: &App, payload: &Value) -> Result<(), String> {
+    let thread_id = parse_id(payload.get("threadId"))
+        .ok_or_else(|| "threadId required".to_string())?;
+    app.store
+        .thread(thread_id)
+        .map_err(|error| error.to_string())?
+        .ok_or_else(|| "Thread not found".to_string())?;
+    Ok(())
+}
+
+fn thread_handoff_cancel(app: &App, payload: &Value) -> Result<Value, String> {
+    thread_exists(app, payload)?;
+    // No handoff is ever pending here, so cancelling is a no-op success.
+    Ok(json!({}))
+}
+
+fn thread_handoff_adopt(app: &App, payload: &Value) -> Result<Value, String> {
+    thread_exists(app, payload)?;
+    // Threads on this server are already ordinary local threads.
+    Ok(json!({}))
+}
+
+async fn cloud_get_relay_client_status(app: &App) -> Result<Value, String> {
+    let mut candidates: Vec<(std::path::PathBuf, &'static str)> = Vec::new();
+    if let Some(override_path) = std::env::var_os("WORKBENCH_CLOUDFLARED_BIN")
+        .filter(|v| !v.is_empty())
+    {
+        candidates.push((std::path::PathBuf::from(override_path), "override"));
+    }
+    candidates.push((
+        data_base(app).join("relay").join("cloudflared"),
+        "managed",
+    ));
+    for (path, source) in candidates {
+        if crate::provider::command_available(&path.to_string_lossy()) {
+            let version = relay_client_version(&path).await;
+            return Ok(json!({
+                "status": "available",
+                "executablePath": path.to_string_lossy(),
+                "source": source,
+                "version": version,
+            }));
+        }
+    }
+    if crate::provider::command_available("cloudflared") {
+        let version = relay_client_version(std::path::Path::new("cloudflared")).await;
+        return Ok(json!({
+            "status": "available",
+            "executablePath": "cloudflared",
+            "source": "path",
+            "version": version,
+        }));
+    }
+    let platform = std::env::consts::OS;
+    if matches!(platform, "linux" | "macos" | "windows") {
+        Ok(json!({ "status": "missing", "version": "" }))
+    } else {
+        Ok(json!({
+            "status": "unsupported",
+            "platform": platform,
+            "arch": std::env::consts::ARCH,
+            "version": "",
+        }))
+    }
+}
+
+async fn relay_client_version(binary: &Path) -> String {
+    let output = tokio::time::timeout(
+        std::time::Duration::from_secs(5),
+        tokio::process::Command::new(binary)
+            .arg("--version")
+            .stdin(std::process::Stdio::null())
+            .output(),
+    )
+    .await;
+    match output {
+        Ok(Ok(output)) => {
+            let text = format!(
+                "{}{}",
+                String::from_utf8_lossy(&output.stdout),
+                String::from_utf8_lossy(&output.stderr)
+            );
+            text.lines()
+                .next()
+                .unwrap_or_default()
+                .trim()
+                .chars()
+                .take(120)
+                .collect()
+        }
+        _ => String::new(),
+    }
+}
+
+async fn cloud_install_relay_client_stream(
+    app: &App,
+    id: &Value,
+    tx: &mpsc::Sender<String>,
+) -> Result<(), String> {
+    let _ = app;
+    tx.send(chunk_frame(
+        id,
+        vec![json!({ "type": "progress", "stage": "checking" })],
+    ))
+    .await
+    .map_err(|_| "connection closed".to_string())?;
+    Err(
+        "unsupported_platform: installing the relay client is not supported on this server; install cloudflared manually"
+            .to_string(),
+    )
+}
+
+fn mcp_app_unsupported(payload: &Value, field: &str) -> Result<Value, String> {
+    let _thread_id = required_payload_id(payload, "threadId")?;
+    let _item_id = required_payload_id(payload, "itemId")?;
+    let _field = required_payload_id(payload, field)?;
+    Err("MCP apps are not hosted on this server".to_string())
+}
+
+async fn source_control_starred(
+    app: &App,
+    payload: &Value,
+    star: bool,
+) -> Result<Value, String> {
+    // Upstream answers false (never an error) when the forge cannot say.
+    let provider = payload
+        .get("provider")
+        .and_then(Value::as_str)
+        .unwrap_or_default()
+        .trim()
+        .to_ascii_lowercase();
+    let host = payload
+        .get("host")
+        .and_then(Value::as_str)
+        .unwrap_or_default()
+        .trim()
+        .to_ascii_lowercase();
+    let repository = payload
+        .get("repository")
+        .and_then(Value::as_str)
+        .unwrap_or_default()
+        .trim()
+        .to_string();
+    if provider != "github" || host != "github.com" || !repository.contains('/') {
+        return Ok(json!(false));
+    }
+    let cwd = data_base(app);
+    let path = format!("user/starred/{repository}");
+    let result = if star {
+        crate::forge::gh_api(&cwd, "PUT", &path, None).await
+    } else {
+        crate::forge::gh_api(&cwd, "GET", &path, None).await
+    };
+    Ok(json!(result.is_ok()))
+}
+
+// ---------------------------------------------------------------------------
+// Project clones (tracked background clones)
+// ---------------------------------------------------------------------------
+
+pub(crate) struct ProjectCloneState {
+    pub project_id: String,
+    pub remote_url: String,
+    pub destination_path: String,
+    pub phase: &'static str,
+    pub stage: &'static str,
+    pub detail: Option<String>,
+    pub error: Option<String>,
+    pub started_at: i64,
+    pub ended_at: Option<i64>,
+    pub sequence: i64,
+}
+
+impl ProjectCloneState {
+    fn snapshot_value(&self) -> Value {
+        json!({
+            "projectId": self.project_id,
+            "remoteUrl": self.remote_url,
+            "destinationPath": self.destination_path,
+            "repository": Value::Null,
+            "phase": self.phase,
+            "stage": self.stage,
+            "percent": Value::Null,
+            "detail": self.detail,
+            "error": self.error,
+            "startedAt": iso_utc(self.started_at),
+            "endedAt": self.ended_at.map(iso_utc),
+            "sequence": self.sequence,
+        })
+    }
+}
+
+fn project_clones_list_value(app: &App) -> Value {
+    let clones = app
+        .project_clones
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
+    let mut states: Vec<&ProjectCloneState> = clones.values().collect();
+    states.sort_by_key(|state| state.started_at);
+    Value::Array(states.iter().map(|state| state.snapshot_value()).collect())
+}
+
+fn bump_project_clones(app: &App) {
+    app.clones_watch.send_modify(|value| *value += 1);
+}
+
+fn spawn_project_clone(app: &App, state: ProjectCloneState) {
+    let project_id = state.project_id.clone();
+    let remote_url = state.remote_url.clone();
+    let destination = state.destination_path.clone();
+    {
+        let mut clones = app
+            .project_clones
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        clones.insert(project_id.clone(), state);
+    }
+    bump_project_clones(app);
+    let app = app.clone();
+    tokio::spawn(async move {
+        let result = crate::workspace::clone_repo(
+            &remote_url,
+            std::path::Path::new(&destination),
+        )
+        .await;
+        let mut clones = app
+            .project_clones
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        if let Some(entry) = clones.get_mut(&project_id)
+            && entry.phase == "running"
+        {
+            entry.sequence += 1;
+            entry.ended_at = Some(now_millis() / 1000);
+            match result {
+                Ok(()) => {
+                    entry.phase = "done";
+                    entry.stage = "checkout";
+                    entry.error = None;
+                }
+                Err(error) => {
+                    entry.phase = "failed";
+                    entry.error = Some(
+                        format!("{error:#}")
+                            .chars()
+                            .take(1000)
+                            .collect::<String>(),
+                    );
+                }
+            }
+        }
+        drop(clones);
+        bump_project_clones(&app);
+    });
+}
+
+async fn project_clone_start(app: &App, payload: &Value) -> Result<Value, String> {
+    let project_id_value = payload
+        .get("projectId")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|text| !text.is_empty())
+        .ok_or_else(|| "projectId required".to_string())?
+        .to_string();
+    let project_id = parse_id(Some(&json!(project_id_value)))
+        .ok_or_else(|| "projectId required".to_string())?;
+    app.store
+        .project(project_id)
+        .map_err(|error| error.to_string())?
+        .ok_or_else(|| "Project not found".to_string())?;
+    let _title = required_payload_id(payload, "title")?;
+    if payload.get("createdAt").and_then(Value::as_str).is_none() {
+        return Err("createdAt required".to_string());
+    }
+    let destination = payload_str(payload, "destinationPath")?.to_string();
+    let dest_path = std::path::Path::new(&destination);
+    if dest_path.exists() {
+        let non_empty = !dest_path.is_dir()
+            || std::fs::read_dir(dest_path)
+                .map(|mut entries| entries.next().is_some())
+                .unwrap_or(false);
+        if non_empty {
+            return Err(format!("clone destination already exists and is not empty: {destination}"));
+        }
+    }
+    let remote_url = match payload
+        .get("remoteUrl")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|url| !url.is_empty())
+    {
+        Some(url) => url.to_string(),
+        None => {
+            let provider = payload
+                .get("provider")
+                .and_then(Value::as_str)
+                .unwrap_or("github");
+            let repository = payload_str(payload, "repository")?;
+            let host = match provider.trim().to_ascii_lowercase().as_str() {
+                "gitlab" => "gitlab.com",
+                "bitbucket" => "bitbucket.org",
+                "azure-devops" => "dev.azure.com",
+                "forgejo" => "codeberg.org",
+                _ => "github.com",
+            };
+            let protocol = payload
+                .get("protocol")
+                .and_then(Value::as_str)
+                .unwrap_or("auto")
+                .trim()
+                .to_ascii_lowercase();
+            if protocol == "ssh" {
+                let repo = repository.trim_end_matches(".git");
+                format!("git@{host}:{repo}.git")
+            } else {
+                format!("https://{host}/{repository}")
+            }
+        }
+    };
+    let state = ProjectCloneState {
+        project_id: project_id_value.clone(),
+        remote_url: remote_url.clone(),
+        destination_path: destination.clone(),
+        phase: "running",
+        stage: "connecting",
+        detail: None,
+        error: None,
+        started_at: now_millis() / 1000,
+        ended_at: None,
+        sequence: 1,
+    };
+    spawn_project_clone(app, state);
+    Ok(json!({
+        "projectId": project_id_value,
+        "cwd": destination,
+        "remoteUrl": remote_url,
+        "repository": Value::Null,
+    }))
+}
+
+fn project_clone_cancel(app: &App, payload: &Value) -> Result<Value, String> {
+    let project_id = required_payload_id(payload, "projectId")?;
+    let mut clones = app
+        .project_clones
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
+    let applied = match clones.get_mut(&project_id) {
+        Some(entry) if entry.phase == "running" => {
+            entry.phase = "cancelled";
+            entry.ended_at = Some(now_millis() / 1000);
+            entry.sequence += 1;
+            true
+        }
+        _ => false,
+    };
+    drop(clones);
+    if applied {
+        bump_project_clones(app);
+    }
+    Ok(json!({ "applied": applied }))
+}
+
+fn project_clone_retry(app: &App, payload: &Value) -> Result<Value, String> {
+    let project_id = required_payload_id(payload, "projectId")?;
+    let snapshot = {
+        let clones = app
+            .project_clones
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        clones.get(&project_id).map(|entry| {
+            (
+                entry.remote_url.clone(),
+                entry.destination_path.clone(),
+                entry.phase,
+            )
+        })
+    };
+    let Some((remote_url, destination, phase)) = snapshot else {
+        return Ok(json!({ "applied": false }));
+    };
+    if phase != "failed" && phase != "cancelled" {
+        return Ok(json!({ "applied": false }));
+    }
+    spawn_project_clone(
+        app,
+        ProjectCloneState {
+            project_id,
+            remote_url,
+            destination_path: destination,
+            phase: "running",
+            stage: "connecting",
+            detail: None,
+            error: None,
+            started_at: now_millis() / 1000,
+            ended_at: None,
+            sequence: 1,
+        },
+    );
+    Ok(json!({ "applied": true }))
+}
+
+async fn project_clones_stream(
+    app: &App,
+    id: &Value,
+    tx: &mpsc::Sender<String>,
+) -> Result<(), String> {
+    let mut rx = app.clones_watch.subscribe();
+    tx.send(chunk_frame(id, vec![project_clones_list_value(app)]))
+        .await
+        .map_err(|_| "connection closed".to_string())?;
+    loop {
+        tokio::select! {
+            _ = app.shutdown.cancelled() => return Ok(()),
+            changed = rx.changed() => {
+                match changed {
+                    Ok(()) => {
+                        tx.send(chunk_frame(id, vec![project_clones_list_value(app)]))
+                            .await
+                            .map_err(|_| "connection closed".to_string())?;
+                    }
+                    Err(_) => return Ok(()),
+                }
+            }
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Agent session import (project-level, from Claude/Codex JSONL history)
+// ---------------------------------------------------------------------------
+
+fn session_text_parts(content: &Value) -> String {
+    match content {
+        Value::String(text) => text.clone(),
+        Value::Array(parts) => parts
+            .iter()
+            .filter_map(|part| {
+                let kind = part.get("type").and_then(Value::as_str).unwrap_or("");
+                if matches!(kind, "text" | "input_text" | "output_text") {
+                    part.get("text").and_then(Value::as_str)
+                } else {
+                    None
+                }
+            })
+            .collect::<Vec<_>>()
+            .join("\n"),
+        _ => String::new(),
+    }
+}
+
+fn truncate_chars(text: &str, max: usize) -> String {
+    text.chars().take(max).collect()
+}
+
+fn claude_session_messages(path: &Path) -> Vec<(String, String)> {
+    use std::io::{BufRead, BufReader, Read};
+    let Ok(file) = std::fs::File::open(path) else {
+        return Vec::new();
+    };
+    let reader = BufReader::new(file.take(8 * 1024 * 1024));
+    let mut messages = Vec::new();
+    for line in reader.lines() {
+        if messages.len() >= 1000 {
+            break;
+        }
+        let Ok(line) = line else { continue };
+        let Ok(value) = serde_json::from_str::<Value>(&line) else {
+            continue;
+        };
+        let role = value.get("type").and_then(Value::as_str).unwrap_or_default();
+        if role != "user" && role != "assistant" {
+            continue;
+        }
+        if value.get("isMeta") == Some(&Value::Bool(true)) {
+            continue;
+        }
+        let Some(content) = value.pointer("/message/content") else {
+            continue;
+        };
+        let text = session_text_parts(content);
+        let text = truncate_chars(text.trim(), 100_000);
+        if !text.is_empty() {
+            messages.push((role.to_string(), text));
+        }
+    }
+    messages
+}
+
+fn codex_session_messages(path: &Path) -> Vec<(String, String)> {
+    use std::io::{BufRead, BufReader, Read};
+    let Ok(file) = std::fs::File::open(path) else {
+        return Vec::new();
+    };
+    let reader = BufReader::new(file.take(8 * 1024 * 1024));
+    let mut messages = Vec::new();
+    for line in reader.lines() {
+        if messages.len() >= 1000 {
+            break;
+        }
+        let Ok(line) = line else { continue };
+        let Ok(value) = serde_json::from_str::<Value>(&line) else {
+            continue;
+        };
+        if value.get("type").and_then(Value::as_str) != Some("response_item") {
+            continue;
+        }
+        let Some(payload) = value.get("payload") else {
+            continue;
+        };
+        if payload.get("type").and_then(Value::as_str) != Some("message") {
+            continue;
+        }
+        let role = payload
+            .get("role")
+            .and_then(Value::as_str)
+            .unwrap_or_default()
+            .to_string();
+        if role != "user" && role != "assistant" {
+            continue;
+        }
+        let Some(content) = payload.get("content") else {
+            continue;
+        };
+        let text = truncate_chars(session_text_parts(content).trim(), 100_000);
+        if !text.is_empty() {
+            messages.push((role, text));
+        }
+    }
+    messages
+}
+
+fn codex_session_id(path: &Path) -> Option<String> {
+    use std::io::{BufRead, BufReader, Read};
+    let file = std::fs::File::open(path).ok()?;
+    let reader = BufReader::new(file.take(1024 * 1024));
+    for line in reader.lines().take(5) {
+        let Ok(line) = line else { continue };
+        let Ok(value) = serde_json::from_str::<Value>(&line) else {
+            continue;
+        };
+        if value.get("type").and_then(Value::as_str) == Some("session_meta")
+            && let Some(id) = value.pointer("/payload/id").and_then(Value::as_str)
+            && !id.trim().is_empty()
+        {
+            return Some(id.trim().to_string());
+        }
+    }
+    None
+}
+
+fn collect_session_files(root: &Path, depth: usize, out: &mut Vec<PathBuf>) {
+    if depth == 0 || out.len() >= 500 {
+        return;
+    }
+    let Ok(entries) = std::fs::read_dir(root) else {
+        return;
+    };
+    for entry in entries.flatten() {
+        let path = entry.path();
+        if path.is_dir() {
+            collect_session_files(&path, depth - 1, out);
+        } else if path.extension().and_then(|ext| ext.to_str()) == Some("jsonl") {
+            out.push(path);
+        }
+    }
+}
+
+fn agent_sessions_import(app: &App, payload: &Value) -> Result<Value, String> {
+    let project_id = parse_id(payload.get("projectId"))
+        .ok_or_else(|| "projectId required".to_string())?;
+    let project = app
+        .store
+        .project(project_id)
+        .map_err(|error| error.to_string())?
+        .ok_or_else(|| format!("Project '{project_id}' does not exist."))?;
+    if let Some(expected) = payload
+        .get("expectedWorkspaceRoot")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|text| !text.is_empty())
+        && expected != project.path
+    {
+        return Err(format!(
+            "Project '{project_id}' changed directories. Scan for projects again before importing history."
+        ));
+    }
+    let home = std::env::var_os("HOME")
+        .map(std::path::PathBuf::from)
+        .unwrap_or_else(|| std::path::PathBuf::from("."));
+    let mut session_files: Vec<(&'static str, PathBuf)> = Vec::new();
+    let claude_root = home.join(".claude/projects");
+    let mut claude_files = Vec::new();
+    collect_session_files(&claude_root, 2, &mut claude_files);
+    session_files.extend(claude_files.into_iter().map(|path| ("claude", path)));
+    let codex_root = home.join(".codex/sessions");
+    let mut codex_files = Vec::new();
+    collect_session_files(&codex_root, 6, &mut codex_files);
+    session_files.extend(codex_files.into_iter().map(|path| ("codex", path)));
+
+    let existing: std::collections::HashSet<String> = app
+        .store
+        .threads(false)
+        .map(|threads| {
+            let mut archived = app.store.threads(true).unwrap_or_default();
+            threads
+                .into_iter()
+                .chain(archived.drain(..))
+                .filter(|t| t.project_id == project.id)
+                .filter_map(|t| t.session_id)
+                .collect()
+        })
+        .unwrap_or_default();
+
+    let (mut imported, mut skipped) = (0u64, 0u64);
+    for (source, path) in session_files {
+        let mut budget = 40usize;
+        if jsonl_cwd(&path, &mut budget).as_deref() != Some(project.path.as_str()) {
+            continue;
+        }
+        let session_id = match source {
+            "codex" => codex_session_id(&path)
+                .or_else(|| path.file_stem().map(|s| s.to_string_lossy().into_owned())),
+            _ => path.file_stem().map(|s| s.to_string_lossy().into_owned()),
+        };
+        let Some(session_id) = session_id.filter(|s| !s.trim().is_empty()) else {
+            skipped += 1;
+            continue;
+        };
+        if existing.contains(&session_id) {
+            skipped += 1;
+            continue;
+        }
+        let messages = if source == "codex" {
+            codex_session_messages(&path)
+        } else {
+            claude_session_messages(&path)
+        };
+        if messages.is_empty() {
+            skipped += 1;
+            continue;
+        }
+        let title = messages
+            .iter()
+            .find(|(role, _)| role == "user")
+            .and_then(|(_, text)| text.lines().next())
+            .map(|line| truncate_chars(line.trim(), 80))
+            .filter(|title| !title.is_empty())
+            .unwrap_or_else(|| {
+                std::path::Path::new(&project.path)
+                    .file_name()
+                    .map(|n| n.to_string_lossy().into_owned())
+                    .unwrap_or_else(|| project.path.clone())
+            });
+        let provider = if source == "codex" { "codex" } else { "claude" };
+        let thread = app
+            .store
+            .add_thread(
+                project.id,
+                &project.path,
+                &crate::store::ThreadSettings {
+                    title,
+                    provider: provider.to_string(),
+                    model: None,
+                    writable: true,
+                },
+            )
+            .map_err(|error| error.to_string())?;
+        app.store
+            .set_session_id(thread.id, &session_id)
+            .map_err(|error| error.to_string())?;
+        for (role, text) in &messages {
+            app.store
+                .add_message(thread.id, role, text)
+                .map_err(|error| error.to_string())?;
+        }
+        imported += 1;
+    }
+    Ok(json!({ "importedCount": imported, "skippedCount": skipped }))
 }
 
 fn preview_list_value() -> Value {

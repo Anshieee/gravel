@@ -1651,6 +1651,18 @@ impl Store {
         })
     }
 
+    /// Set a thread's provider session id unconditionally (session
+    /// import; `set_session` is the running-only variant).
+    pub fn set_session_id(&self, thread_id: i64, session_id: &str) -> Result<()> {
+        self.query(|conn| {
+            conn.execute(
+                "UPDATE threads SET session_id = ?1 WHERE id = ?2",
+                params![session_id, thread_id],
+            )?;
+            Ok(())
+        })
+    }
+
     pub fn set_session(&self, thread_id: i64, session_id: &str) -> Result<()> {
         self.query(|conn| {
             conn.execute(

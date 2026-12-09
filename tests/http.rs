@@ -7295,3 +7295,371 @@ async fn provider_setup_states_feedback_and_acp_prepare_uninstall() -> Result<()
     fixture_server.abort();
     Ok(())
 }
+
+/// §5e/§5f sweep: peer links (empty/honest), handoff (no destinations),
+/// secret/feedback answers, MCP-app refusals, relay client status,
+/// forge star/appAccess, tracked project clones, and JSONL session
+/// import for Claude + Codex histories under a fixture HOME.
+#[cfg(unix)]
+#[tokio::test]
+async fn ws_sweep_peer_handoff_relay_clone_and_session_import() -> Result<()> {
+    use futures_util::{SinkExt as _, StreamExt as _};
+
+    let directory = tempfile::tempdir()?;
+    // Source repo + bare remote for the clone tracker.
+    let source = directory.path().join("source");
+    std::fs::create_dir_all(&source)?;
+    for arguments in [
+        ["init", "--quiet", "-b", "main"].as_slice(),
+        &["config", "user.email", "t@example.com"],
+        &["config", "user.name", "T"],
+    ] {
+        anyhow::ensure!(
+            std::process::Command::new("git")
+                .args(arguments)
+                .current_dir(&source)
+                .status()?
+                .success(),
+            "git {arguments:?} failed"
+        );
+    }
+    std::fs::write(source.join("README.md"), "# Clone me\n")?;
+    for arguments in [["add", "."].as_slice(), &["commit", "--quiet", "-m", "seed"]] {
+        anyhow::ensure!(
+            std::process::Command::new("git")
+                .args(arguments)
+                .current_dir(&source)
+                .status()?
+                .success(),
+            "git {arguments:?} failed"
+        );
+    }
+    let bare = directory.path().join("remote.git");
+    anyhow::ensure!(
+        std::process::Command::new("git")
+            .args(["init", "--quiet", "--bare", "-b", "main", bare.to_str().unwrap()])
+            .status()?
+            .success()
+    );
+    anyhow::ensure!(
+        std::process::Command::new("git")
+            .args(["push", "--quiet", bare.to_str().unwrap(), "main"])
+            .current_dir(&source)
+            .status()?
+            .success()
+    );
+
+    // Fixture HOME with Claude + Codex histories for the project path.
+    let home = directory.path().join("home");
+    let claude_dir = home.join(".claude/projects/-tmp-proj");
+    std::fs::create_dir_all(&claude_dir)?;
+    let project_path = directory.path().join("imported-project");
+    std::fs::create_dir_all(&project_path)?;
+    let project_path_text = project_path.to_str().unwrap().to_string();
+    std::fs::write(
+        claude_dir.join("claude-sess-1.jsonl"),
+        format!(
+            "{{\"type\":\"user\",\"cwd\":\"{project_path_text}\",\"message\":{{\"role\":\"user\",\"content\":\"hello from claude\"}}}}\n\
+             {{\"type\":\"assistant\",\"message\":{{\"role\":\"assistant\",\"content\":[{{\"type\":\"text\",\"text\":\"hi from claude\"}}]}}}}\n"
+        ),
+    )?;
+    let codex_dir = home.join(".codex/sessions/2026/01/01");
+    std::fs::create_dir_all(&codex_dir)?;
+    std::fs::write(
+        codex_dir.join("rollout-codex-sess-1.jsonl"),
+        format!(
+            "{{\"type\":\"session_meta\",\"payload\":{{\"id\":\"codex-sess-1\",\"cwd\":\"{project_path_text}\"}}}}\n\
+             {{\"type\":\"response_item\",\"payload\":{{\"type\":\"message\",\"role\":\"user\",\"content\":[{{\"type\":\"input_text\",\"text\":\"hello from codex\"}}]}}}}\n\
+             {{\"type\":\"response_item\",\"payload\":{{\"type\":\"message\",\"role\":\"assistant\",\"content\":[{{\"type\":\"output_text\",\"text\":\"hi from codex\"}}]}}}}\n"
+        ),
+    )?;
+    let _home_guard = EnvGuard::set("HOME", home.to_str().unwrap());
+
+    let store = Store::open(Path::new(":memory:"))?;
+    let project = store.add_project(directory.path().to_str().unwrap(), "Demo")?;
+    let import_project = store.add_project(&project_path_text, "Imported")?;
+    let clone_dest = directory.path().join("clone-dest");
+    let clone_project =
+        store.add_project(clone_dest.to_str().unwrap(), "CloneTarget")?;
+    let thread = store.add_thread(
+        project.id,
+        &project.path,
+        &workbench::store::ThreadSettings {
+            title: "Sweep thread".into(),
+            provider: "codex".into(),
+            model: None,
+            writable: true,
+        },
+    )?;
+    let server = Server::new(
+        store.clone(),
+        directory.path().join("worktrees"),
+        None,
+        None,
+    )?;
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
+    let addr = listener.local_addr()?;
+    let serve_router = server.router();
+    let serve = tokio::spawn(async move {
+        let _ = axum::serve(listener, serve_router).await;
+    });
+    let (mut socket, _) =
+        tokio_tungstenite::connect_async(format!("ws://{addr}/ws?orchestrationProtocol=2")).await?;
+    type ClientSocket = tokio_tungstenite::WebSocketStream<
+        tokio_tungstenite::MaybeTlsStream<tokio::net::TcpStream>,
+    >;
+    async fn recv_json(socket: &mut ClientSocket) -> Result<Value> {
+        let message = tokio::time::timeout(Duration::from_secs(20), socket.next())
+            .await?
+            .expect("frame")?;
+        Ok(serde_json::from_str(&message.into_text()?)?)
+    }
+    async fn send_json(socket: &mut ClientSocket, value: Value) -> Result<()> {
+        socket
+            .send(tokio_tungstenite::tungstenite::Message::Text(
+                value.to_string().into(),
+            ))
+            .await?;
+        Ok(())
+    }
+    async fn request(
+        socket: &mut ClientSocket,
+        id: i64,
+        tag: &str,
+        payload: Value,
+    ) -> Result<Value> {
+        send_json(
+            socket,
+            json!({"_tag": "Request", "id": id, "tag": tag, "payload": payload, "headers": []}),
+        )
+        .await?;
+        recv_json(socket).await
+    }
+    let thread_ref = thread.id.to_string();
+
+    for (id, tag, payload, expect) in [
+        (1, "peerLinks.list", json!({}), json!({ "links": [] })),
+        (2, "peerLinks.names", json!({}), json!({ "links": [] })),
+        (
+            3,
+            "peerLinks.unlink",
+            json!({ "environmentId": "env-1" }),
+            json!({ "removed": false }),
+        ),
+        (
+            4,
+            "threadHandoff.options",
+            json!({ "threadId": thread_ref }),
+            json!({ "options": [] }),
+        ),
+        (5, "threadHandoff.cancel", json!({ "threadId": thread_ref }), json!({})),
+        (6, "threadHandoff.adopt", json!({ "threadId": thread_ref }), json!({})),
+        (
+            7,
+            "sourceControl.appAccess",
+            json!({ "provider": "github", "host": "github.com", "repository": "example/repo" }),
+            json!({ "status": "signed-out" }),
+        ),
+    ] {
+        let reply = request(&mut socket, id, tag, payload).await?;
+        assert_eq!(reply["exit"]["_tag"], "Success", "{tag}: {reply}");
+        assert_eq!(reply["exit"]["value"], expect, "{tag}: {reply}");
+    }
+    let reply = request(
+        &mut socket,
+        8,
+        "peerLinks.link",
+        json!({ "url": "https://peer.example", "pairingCode": "code123", "access": "operator" }),
+    )
+    .await?;
+    assert!(reply["exit"]["_tag"] == "Failure", "{reply}");
+    let reply = request(
+        &mut socket,
+        9,
+        "threadHandoff.start",
+        json!({ "threadId": thread_ref, "environmentId": "env-1" }),
+    )
+    .await?;
+    assert!(
+        reply["exit"]["cause"][0]["defect"].as_str().unwrap().contains("No linked environment"),
+        "{reply}"
+    );
+    let reply = request(
+        &mut socket,
+        10,
+        "secrets.answerRequest",
+        json!({ "threadId": thread_ref, "turnItemId": "item-1", "answer": { "type": "decline" } }),
+    )
+    .await?;
+    assert!(
+        reply["exit"]["cause"][0]["defect"].as_str().unwrap().contains("No secret request is pending"),
+        "{reply}"
+    );
+    let reply = request(
+        &mut socket,
+        11,
+        "agentFeedback.answerRequest",
+        json!({ "threadId": thread_ref, "turnItemId": "item-1", "answer": "decline" }),
+    )
+    .await?;
+    assert!(
+        reply["exit"]["cause"][0]["defect"].as_str().unwrap().contains("No agent feedback report"),
+        "{reply}"
+    );
+    let reply = request(
+        &mut socket,
+        12,
+        "mcpApps.callTool",
+        json!({ "threadId": thread_ref, "itemId": "item-1", "name": "tool", "arguments": {} }),
+    )
+    .await?;
+    assert!(
+        reply["exit"]["cause"][0]["defect"].as_str().unwrap().contains("not hosted"),
+        "{reply}"
+    );
+    let reply = request(&mut socket, 13, "cloud.getRelayClientStatus", json!({})).await?;
+    assert_eq!(reply["exit"]["_tag"], "Success", "{reply}");
+    assert!(
+        ["available", "missing", "unsupported"].contains(
+            &reply["exit"]["value"]["status"].as_str().unwrap_or_default()
+        ),
+        "{reply}"
+    );
+    let reply = request(
+        &mut socket,
+        14,
+        "sourceControl.starred",
+        json!({ "provider": "github", "host": "github.com", "repository": "example/repo" }),
+    )
+    .await?;
+    assert_eq!(reply["exit"]["value"], false, "{reply}");
+
+    // Project clone tracking: start → subscribe until done.
+    let reply = request(
+        &mut socket,
+        15,
+        "projectClone.start",
+        json!({
+            "projectId": clone_project.id.to_string(),
+            "title": "Clone",
+            "createdAt": "2026-12-09T00:00:00Z",
+            "remoteUrl": bare.to_str().unwrap(),
+            "destinationPath": clone_dest.to_str().unwrap(),
+        }),
+    )
+    .await?;
+    assert_eq!(reply["exit"]["_tag"], "Success", "{reply}");
+    assert_eq!(reply["exit"]["value"]["cwd"], clone_dest.to_str().unwrap());
+    send_json(
+        &mut socket,
+        json!({"_tag": "Request", "id": 16, "tag": "subscribeProjectClones", "payload": {}, "headers": []}),
+    )
+    .await?;
+    let mut saw_done = false;
+    for _ in 0..30 {
+        let frame = recv_json(&mut socket).await?;
+        if frame["_tag"] != "Chunk" {
+            continue;
+        }
+        let Some(list) = frame["values"][0].as_array() else {
+            continue;
+        };
+        if list.iter().any(|snap| {
+            snap["phase"] == "done"
+                && snap["projectId"] == clone_project.id.to_string()
+        }) {
+            saw_done = true;
+            break;
+        }
+    }
+    assert!(saw_done, "clone never reported done");
+    assert!(clone_dest.join("README.md").is_file());
+    send_json(&mut socket, json!({"_tag": "Interrupt", "requestId": 16})).await?;
+    let reply = request(
+        &mut socket,
+        17,
+        "projectClone.cancel",
+        json!({ "projectId": clone_project.id.to_string() }),
+    )
+    .await?;
+    assert_eq!(reply["exit"]["value"], json!({ "applied": false }), "{reply}");
+    let reply = request(
+        &mut socket,
+        18,
+        "projectClone.retry",
+        json!({ "projectId": clone_project.id.to_string() }),
+    )
+    .await?;
+    assert_eq!(reply["exit"]["value"], json!({ "applied": false }), "{reply}");
+
+    // Session import: Claude + Codex histories for the imported project.
+    let reply = request(
+        &mut socket,
+        19,
+        "agentSessions.import",
+        json!({ "projectId": import_project.id.to_string() }),
+    )
+    .await?;
+    assert_eq!(reply["exit"]["_tag"], "Success", "{reply}");
+    assert_eq!(reply["exit"]["value"]["importedCount"], 2, "{reply}");
+    assert_eq!(reply["exit"]["value"]["skippedCount"], 0, "{reply}");
+    let imported_threads: Vec<_> = store
+        .threads(false)?
+        .into_iter()
+        .filter(|t| t.project_id == import_project.id)
+        .collect();
+    assert_eq!(imported_threads.len(), 2);
+    let claude_thread = imported_threads
+        .iter()
+        .find(|t| t.provider == "claude")
+        .expect("claude thread");
+    let snapshot = store.snapshot(claude_thread.id)?.unwrap();
+    let texts: Vec<&str> = snapshot.messages.iter().map(|m| m.text.as_str()).collect();
+    assert!(texts.contains(&"hello from claude"), "{texts:?}");
+    assert!(texts.contains(&"hi from claude"), "{texts:?}");
+    assert_eq!(claude_thread.session_id.as_deref(), Some("claude-sess-1"));
+    let codex_thread = imported_threads
+        .iter()
+        .find(|t| t.provider == "codex")
+        .expect("codex thread");
+    assert_eq!(codex_thread.session_id.as_deref(), Some("codex-sess-1"));
+
+    // Re-import skips everything already imported.
+    let reply = request(
+        &mut socket,
+        20,
+        "agentSessions.import",
+        json!({ "projectId": import_project.id.to_string() }),
+    )
+    .await?;
+    assert_eq!(reply["exit"]["value"]["importedCount"], 0, "{reply}");
+    assert_eq!(reply["exit"]["value"]["skippedCount"], 2, "{reply}");
+
+    // Workspace-root mismatch and unknown project are refused.
+    let reply = request(
+        &mut socket,
+        21,
+        "agentSessions.import",
+        json!({ "projectId": import_project.id.to_string(), "expectedWorkspaceRoot": "/elsewhere" }),
+    )
+    .await?;
+    assert!(
+        reply["exit"]["cause"][0]["defect"].as_str().unwrap().contains("changed directories"),
+        "{reply}"
+    );
+    let reply = request(
+        &mut socket,
+        22,
+        "agentSessions.import",
+        json!({ "projectId": "9999" }),
+    )
+    .await?;
+    assert!(
+        reply["exit"]["cause"][0]["defect"].as_str().unwrap().contains("does not exist"),
+        "{reply}"
+    );
+
+    drop(socket);
+    serve.abort();
+    Ok(())
+}

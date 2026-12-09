@@ -66,6 +66,11 @@ pub(crate) struct App {
     /// Latest HTML-preview theme reported per thread id
     /// (`subscribeHtmlPreviewTheme`); desktop previews read it back.
     pub(crate) html_preview_themes: Arc<SyncMutex<HashMap<String, serde_json::Value>>>,
+    /// Tracked project clones keyed by project id string
+    /// (`projectClone.*` / `subscribeProjectClones`).
+    pub(crate) project_clones:
+        Arc<SyncMutex<HashMap<String, crate::ws::ProjectCloneState>>>,
+    pub(crate) clones_watch: tokio::sync::watch::Sender<u64>,
 }
 
 /// Refresh-subscription state for pull requests. `stream_id` is minted on
@@ -124,6 +129,8 @@ impl Server {
                 pr_linked: tokio::sync::watch::channel(0).0,
                 guide_runs: Arc::default(),
                 html_preview_themes: Arc::default(),
+                project_clones: Arc::default(),
+                clones_watch: tokio::sync::watch::channel(0).0,
             },
         })
     }

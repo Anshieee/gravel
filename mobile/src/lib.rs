@@ -40,8 +40,19 @@ use std::{
     time::Duration,
 };
 
+use futures_util::{SinkExt, StreamExt};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
+use tokio_tungstenite::{
+    connect_async_with_config,
+    tungstenite::{
+        Error as WebSocketError, Message as SocketMessage,
+        client::IntoClientRequest,
+        handshake::client::Request as WebSocketRequest,
+        http::{HeaderValue, header::AUTHORIZATION},
+        protocol::WebSocketConfig,
+    },
+};
 
 pub use app::MobileApp;
 use reqwest::{Client, Method, Url};
@@ -593,6 +604,621 @@ pub async fn decide_approval(
 }
 
 // ---------------------------------------------------------------------------
+// New-task flow: project / provider+model / branch destination (PARITY §3)
+// ---------------------------------------------------------------------------
+//
+// Mirrors upstream `NewTaskRouteScreen` (project picker) and
+// `NewTaskContextPickerScreens` (environment/branch/repositories pickers) as
+// far as this server's real APIs go:
+//
+// * project: `GET /api/v1/projects` (already used for the project list);
+// * provider: `GET /api/v1/providers` (id/label/available — the host reports
+//   no model catalogue there, and the WS `server.refreshProviders` /
+//   `server.listTextGeneratorModels` answers carry empty `models`, so the
+//   model is an optional free-text override plus suggestions harvested from
+//   existing threads, exactly like the web draft composer);
+// * branch list: WS `vcs.listRefs` over `/ws?orchestrationProtocol=2`;
+// * creation: `POST /api/v1/threads` with `{project_id, branch?, title,
+//   provider, model?, writable}` — on this server `branch: None` runs in the
+//   project folder itself and `branch: Some(name)` creates a fresh worktree
+//   on that branch (creating the branch from HEAD when it does not exist).
+//   That is deliberately *not* upstream's local-mode "check out the branch
+//   in the project folder" semantics; the UI labels it as a worktree.
+// * environment: this client holds exactly one server connection, so the
+//   upstream environment picker has nothing to switch between (see app.rs).
+
+/// One row of a WS `vcs.listRefs` answer (`VcsRef`-shaped).
+#[derive(Debug, Clone, Default, Deserialize)]
+pub struct BranchRef {
+    #[serde(default)]
+    pub name: String,
+    #[serde(default, rename = "isRemote")]
+    pub is_remote: bool,
+    #[serde(default, rename = "remoteName")]
+    pub remote_name: Option<String>,
+    #[serde(default)]
+    pub current: bool,
+    #[serde(default, rename = "isDefault")]
+    pub is_default: bool,
+    #[serde(default, rename = "worktreePath")]
+    pub worktree_path: Option<String>,
+}
+
+/// Where a new task runs, in this server's terms (see the section comment).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum BranchDestination {
+    /// `branch` omitted: the thread shares the project folder as-is.
+    ProjectFolder,
+    /// `branch: Some(name)`: the server creates a worktree on `name`.
+    Worktree(String),
+}
+
+impl BranchDestination {
+    pub fn branch_param(&self) -> Option<String> {
+        match self {
+            BranchDestination::ProjectFolder => None,
+            BranchDestination::Worktree(name) => Some(name.clone()),
+        }
+    }
+
+    pub fn label(&self, project_path: &str, current_branch: Option<&str>) -> String {
+        match self {
+            BranchDestination::ProjectFolder => match current_branch {
+                Some(branch) if !branch.is_empty() => {
+                    format!("Current checkout · {branch} — {project_path}")
+                }
+                _ => format!("Project folder · {project_path}"),
+            },
+            BranchDestination::Worktree(name) => format!("New worktree on “{name}”"),
+        }
+    }
+}
+
+/// `POST /api/v1/threads` body. Field-for-field the server's `NewThread`
+/// (flattened `Settings`); `None` fields are omitted, never sent as null.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct NewThreadRequest {
+    pub project_id: i64,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub branch: Option<String>,
+    pub title: String,
+    pub provider: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub model: Option<String>,
+    pub writable: bool,
+}
+
+/// Outcome of [`create_task`]: the created thread plus the first prompt's
+/// fate. A prompt failure does not un-create the thread.
+#[derive(Debug, Clone)]
+pub struct CreatedTask {
+    pub thread: Thread,
+    pub run: Option<AcceptedRun>,
+    pub prompt_error: Option<String>,
+}
+
+/// `GET /api/v1/threads/{id}/git` payload (status/diff/log text).
+#[derive(Debug, Clone, Deserialize)]
+pub struct ThreadGitView {
+    #[serde(default)]
+    pub status: String,
+    #[serde(default)]
+    pub diff: String,
+    #[serde(default)]
+    pub log: String,
+}
+
+/// Result of [`fetch_project_branches`]. `refs` is empty (with `note` set)
+/// when no live list could be obtained; the typed-branch path stays usable.
+/// `is_repo: None` means "unknown" (no source answered), distinct from a
+/// confirmed non-repository (`Some(false)`), so the UI never tells a user
+/// their project is not a repo merely because the listing failed.
+#[derive(Debug, Clone)]
+pub struct ProjectBranches {
+    pub refs: Vec<BranchRef>,
+    pub is_repo: Option<bool>,
+    pub current_branch: Option<String>,
+    pub note: Option<String>,
+}
+
+/// Branch-name rules mirroring the server's `workspace::validate_branch_name`
+/// (which `POST /threads` reaches via `worktree()`), so invalid names are
+/// refused in the UI instead of round-tripping a server error.
+pub fn validate_branch_name(branch: &str) -> Result<String, String> {
+    let invalid = |reason: &str| format!("Invalid branch name {branch:?}: {reason}");
+    if branch.is_empty() {
+        return Err(invalid("must not be empty"));
+    }
+    if branch != branch.trim() {
+        return Err(invalid("must not have surrounding whitespace"));
+    }
+    if branch.starts_with('-') {
+        return Err(invalid("must not start with '-'"));
+    }
+    if branch.starts_with('/') || branch.starts_with('.') {
+        return Err(invalid("must not start with '/' or '.'"));
+    }
+    if branch.ends_with('/') || branch.ends_with('.') || branch.ends_with(".lock") {
+        return Err(invalid("must not end with '/', '.', or '.lock'"));
+    }
+    if branch == "@" || branch.contains("..") || branch.contains("//") || branch.contains("@{") {
+        return Err(invalid("contains a forbidden sequence"));
+    }
+    for ch in branch.chars() {
+        if ch.is_control() || matches!(ch, ' ' | '~' | '^' | ':' | '?' | '*' | '[' | '\\') {
+            return Err(invalid("contains a forbidden character"));
+        }
+    }
+    for component in branch.split('/') {
+        if component.starts_with('.') || component.ends_with(".lock") {
+            return Err(invalid("a component starts with '.' or ends with '.lock'"));
+        }
+    }
+    Ok(branch.to_owned())
+}
+
+/// Upstream `sanitizeNewRefName`: trim ASCII whitespace and collapse inner
+/// ASCII-whitespace runs to single `-`s, so a search box cannot inject
+/// whitespace into a ref query. Used for branch-picker searches only —
+/// validating a destination branch goes through [`validate_branch_name`].
+pub fn sanitize_branch_query(raw: &str) -> String {
+    let is_ws = |c: char| matches!(c, ' ' | '\t' | '\n' | '\r' | '\x0c' | '\x0b');
+    let mut out = String::with_capacity(raw.len());
+    let mut pending_dash = false;
+    for c in raw.trim_matches(|c| is_ws(c)).chars() {
+        if is_ws(c) {
+            pending_dash = true;
+        } else {
+            if pending_dash {
+                out.push('-');
+                pending_dash = false;
+            }
+            out.push(c);
+        }
+    }
+    out
+}
+
+/// Case-insensitive substring filter over branch names (upstream
+/// `filterNewTaskBranches`); an empty sanitized query keeps every branch.
+pub fn filter_branches(branches: &[BranchRef], query: &str) -> Vec<BranchRef> {
+    let needle = sanitize_branch_query(query).to_lowercase();
+    if needle.is_empty() {
+        return branches.to_vec();
+    }
+    branches
+        .iter()
+        .filter(|b| b.name.to_lowercase().contains(&needle))
+        .cloned()
+        .collect()
+}
+
+/// Case-insensitive substring filter over project names and paths
+/// (upstream `filterProjectScopes` notion, single-environment edition).
+pub fn filter_projects(projects: &[Project], query: &str) -> Vec<Project> {
+    let needle = query.trim().to_lowercase();
+    if needle.is_empty() {
+        return projects.to_vec();
+    }
+    projects
+        .iter()
+        .filter(|p| {
+            p.name.to_lowercase().contains(&needle) || p.path.to_lowercase().contains(&needle)
+        })
+        .cloned()
+        .collect()
+}
+
+/// Distinct, sorted model names already used with `provider` by threads on
+/// this host. The server publishes no model catalogue, so these real, host-
+/// proven identifiers are the only honest suggestions; anything else is
+/// free text the caller types (and the provider CLI judges).
+pub fn models_for_provider(threads: &[Thread], provider: &str) -> Vec<String> {
+    let mut models: Vec<String> = Vec::new();
+    for thread in threads {
+        if thread.provider != provider {
+            continue;
+        }
+        if let Some(model) = thread
+            .model
+            .as_deref()
+            .map(str::trim)
+            .filter(|m| !m.is_empty())
+            && !models.iter().any(|m| m == model)
+        {
+            models.push(model.to_owned());
+        }
+    }
+    models.sort();
+    models
+}
+
+/// Title fallback mirroring the server's draft form: the prompt's first
+/// non-blank line, capped at 120 chars, or `"New task"`.
+pub fn default_title_from_prompt(prompt: &str) -> String {
+    for line in prompt.lines() {
+        let trimmed = line.trim();
+        if !trimmed.is_empty() {
+            return trimmed.chars().take(120).collect();
+        }
+    }
+    "New task".to_owned()
+}
+
+/// Clean an optional model override with the server's `Settings::validate`
+/// model rules (≤256 bytes, no leading `-`, no whitespace/control). Blank
+/// means "provider default" (`None`).
+pub fn clean_model(raw: &str) -> Result<Option<String>, String> {
+    let model = raw.trim();
+    if model.is_empty() {
+        return Ok(None);
+    }
+    if model.len() > 256
+        || model.starts_with('-')
+        || model.chars().any(|c| c.is_whitespace() || c.is_control())
+    {
+        return Err(
+            "Model must be a single identifier without whitespace (the host passes it to the \
+             provider CLI verbatim). Leave it blank for the provider default."
+                .into(),
+        );
+    }
+    Ok(Some(model.to_owned()))
+}
+
+fn validate_title(title: &str) -> Result<String, String> {
+    let title = title.trim();
+    if title.is_empty() || title.len() > 240 || title.chars().any(char::is_control) {
+        return Err("Title must be 1 to 240 bytes on one line.".into());
+    }
+    Ok(title.to_owned())
+}
+
+/// Build (and locally validate, mirroring the server) a new-thread request.
+/// `known_providers`, when supplied, must contain `provider` as an available
+/// entry — the same catalogue `GET /api/v1/providers` returned.
+#[allow(clippy::too_many_arguments)]
+pub fn build_new_thread_request(
+    project_id: Option<i64>,
+    destination: &BranchDestination,
+    title: &str,
+    prompt: &str,
+    provider: &str,
+    model: &str,
+    writable: bool,
+    known_providers: Option<&[ProviderInfo]>,
+) -> Result<NewThreadRequest, String> {
+    let project_id = project_id.ok_or_else(|| "Choose a project first.".to_owned())?;
+    let title = if title.trim().is_empty() {
+        validate_title(&default_title_from_prompt(prompt))?
+    } else {
+        validate_title(title)?
+    };
+    let provider = provider.trim();
+    if provider.is_empty() {
+        return Err("Choose a provider.".into());
+    }
+    if provider
+        .chars()
+        .any(|c| c.is_whitespace() || c.is_control())
+    {
+        return Err("Provider id contains whitespace or control characters.".into());
+    }
+    if let Some(known) = known_providers {
+        match known.iter().find(|p| p.id == provider) {
+            Some(info) if info.available => {}
+            Some(_) => {
+                return Err(format!(
+                    "Provider “{}” ({provider}) is not available on the host \
+                     (its command was not found there).",
+                    known
+                        .iter()
+                        .find(|p| p.id == provider)
+                        .map(|p| p.label.as_str())
+                        .unwrap_or(provider)
+                ));
+            }
+            None => return Err(format!("Unknown provider {provider:?} for this host.")),
+        }
+    }
+    let branch = match destination {
+        BranchDestination::ProjectFolder => None,
+        BranchDestination::Worktree(name) => Some(validate_branch_name(name.trim())?),
+    };
+    Ok(NewThreadRequest {
+        project_id,
+        branch,
+        title,
+        provider: provider.to_owned(),
+        model: clean_model(model)?,
+        writable,
+    })
+}
+
+/// `POST /api/v1/threads`, then (when `prompt` is a non-blank message)
+/// `POST /api/v1/threads/{id}/send` for the first turn. The prompt is
+/// validated before anything is created.
+pub async fn create_task(
+    client: &Client,
+    origin: &Url,
+    token: Option<&str>,
+    request: &NewThreadRequest,
+    prompt: Option<&str>,
+) -> Result<CreatedTask, ApiError> {
+    let prompt = match prompt {
+        Some(text) if !text.trim().is_empty() => Some(validate_prompt(text).map_err(api_err)?),
+        _ => None,
+    };
+    let body = serde_json::to_value(request)
+        .map_err(|e| api_err(format!("Could not encode the new task: {e}")))?;
+    let thread: Thread =
+        request_json(client, Method::POST, origin, token, "/threads", Some(body)).await?;
+    let mut created = CreatedTask {
+        thread,
+        run: None,
+        prompt_error: None,
+    };
+    if let Some(text) = prompt {
+        match send_prompt(client, origin, token, created.thread.id, &text).await {
+            Ok(run) => created.run = Some(run),
+            Err(error) => created.prompt_error = Some(error.message),
+        }
+    }
+    Ok(created)
+}
+
+/// `GET /api/v1/threads/{id}/git` (`{status, diff, log}` text view).
+pub async fn fetch_thread_git(
+    client: &Client,
+    origin: &Url,
+    token: Option<&str>,
+    thread_id: i64,
+) -> Result<ThreadGitView, ApiError> {
+    request_json(
+        client,
+        Method::GET,
+        origin,
+        token,
+        &format!("/threads/{thread_id}/git"),
+        None,
+    )
+    .await
+}
+
+/// Current branch from `git status --porcelain=v1 --branch` text (the first
+/// `## …` header): `## main...origin/main [ahead 1]` → `main`;
+/// `## No commits yet on main` → `main`; detached HEAD → `None`.
+pub fn current_branch_from_status(status: &str) -> Option<String> {
+    let header = status.lines().next()?.trim().strip_prefix("## ")?;
+    if let Some(rest) = header.strip_prefix("No commits yet on ") {
+        let name = rest.split_whitespace().next()?;
+        return (!name.is_empty()).then(|| name.to_owned());
+    }
+    if header == "HEAD (no branch)" || header.starts_with("HEAD ") {
+        return None;
+    }
+    let branch = header.split("...").next()?.trim();
+    let name = branch.split_whitespace().next()?;
+    (!name.is_empty() && name != "HEAD").then(|| name.to_owned())
+}
+
+/// Branches for the new-task picker for `project_path`.
+///
+/// The primary source is `vcs.listRefs` over a loopback or TLS connection.
+/// Fall back to the current branch of an existing thread in the project via
+/// `GET /threads/{id}/git`, then an honest `note` with an empty list (the
+/// typed-branch destination remains available). 401s are returned as errors
+/// so the UI can drop the dead session instead of masking it as "no branches".
+pub async fn fetch_project_branches(
+    client: &Client,
+    origin: &Url,
+    token: Option<&str>,
+    project_path: &str,
+    fallback_thread_id: Option<i64>,
+) -> Result<ProjectBranches, ApiError> {
+    let mut note = match fetch_branches_ws(origin, token, project_path, "").await {
+        Ok((refs, is_repo)) => {
+            let current_branch = refs.iter().find(|r| r.current).map(|r| r.name.clone());
+            return Ok(ProjectBranches {
+                refs,
+                is_repo: Some(is_repo),
+                current_branch,
+                note: None,
+            });
+        }
+        Err(error) if error.unauthorized => return Err(error),
+        Err(error) => Some(error.message),
+    };
+    // HTTP fallback: current branch of an existing thread sitting in the
+    // project folder, from its git status header.
+    if let Some(thread_id) = fallback_thread_id {
+        match fetch_thread_git(client, origin, token, thread_id).await {
+            Ok(view) => {
+                let current = current_branch_from_status(&view.status);
+                let refs = match &current {
+                    Some(name) => vec![BranchRef {
+                        name: name.clone(),
+                        current: true,
+                        ..BranchRef::default()
+                    }],
+                    None => Vec::new(),
+                };
+                // `git status` answered, so this is a repository (the
+                // current branch is just unparseable when detached).
+                return Ok(ProjectBranches {
+                    is_repo: Some(true),
+                    refs,
+                    current_branch: current,
+                    note,
+                });
+            }
+            Err(error) if error.unauthorized => return Err(error),
+            Err(error) => {
+                if let Some(existing) = &note {
+                    note = Some(format!(
+                        "{existing} (Current-branch lookup also failed: {})",
+                        error.message
+                    ));
+                } else {
+                    note = Some(format!(
+                        "Could not determine the current branch: {}",
+                        error.message
+                    ));
+                }
+            }
+        }
+    }
+    Ok(ProjectBranches {
+        refs: Vec::new(),
+        is_repo: None,
+        current_branch: None,
+        note,
+    })
+}
+
+// ---------------------------------------------------------------------------
+// Effect RPC branch listing
+// ---------------------------------------------------------------------------
+
+const WS_OVERALL_TIMEOUT: Duration = Duration::from_secs(20);
+
+fn branch_socket_request(origin: &Url, token: Option<&str>) -> Result<WebSocketRequest, ApiError> {
+    let origin = validate_server_url(origin.as_str()).map_err(api_err)?;
+    let mut url = origin
+        .join("/ws?orchestrationProtocol=2")
+        .map_err(|error| api_err(format!("Could not resolve the branch list URL: {error}")))?;
+    let scheme = if url.scheme() == "https" { "wss" } else { "ws" };
+    url.set_scheme(scheme)
+        .map_err(|()| api_err("Could not set the branch list scheme."))?;
+    let mut request = url
+        .as_str()
+        .into_client_request()
+        .map_err(|error| api_err(format!("Could not build the branch list request: {error}")))?;
+    if let Some(raw) = token.filter(|raw| !raw.trim().is_empty()) {
+        let token = clean_credential(raw, "Access token").map_err(api_err)?;
+        let mut value = HeaderValue::from_str(&format!("Bearer {token}"))
+            .map_err(|_| api_err("Access token contains invalid characters."))?;
+        value.set_sensitive(true);
+        request.headers_mut().insert(AUTHORIZATION, value);
+    }
+    Ok(request)
+}
+
+fn find_defect(value: &Value) -> Option<String> {
+    match value {
+        Value::Object(map) => {
+            if let Some(defect) = map.get("defect").and_then(Value::as_str) {
+                return Some(defect.to_owned());
+            }
+            map.values().find_map(find_defect)
+        }
+        Value::Array(items) => items.iter().find_map(find_defect),
+        _ => None,
+    }
+}
+
+fn parse_list_refs_response(value: Value) -> Result<(Vec<BranchRef>, bool), ApiError> {
+    let payload = match value.get("exit") {
+        Some(exit) => match exit.get("_tag").and_then(Value::as_str) {
+            Some("Success") => exit
+                .get("value")
+                .cloned()
+                .ok_or_else(|| api_err("Server branch-list reply had no value."))?,
+            _ => {
+                let defect =
+                    find_defect(&value).unwrap_or_else(|| "unknown server error".to_owned());
+                return Err(api_err(format!("Server refused the branch list: {defect}")));
+            }
+        },
+        None => value,
+    };
+    let refs: Vec<BranchRef> = serde_json::from_value(
+        payload
+            .get("refs")
+            .cloned()
+            .unwrap_or(Value::Array(Vec::new())),
+    )
+    .map_err(|e| api_err(format!("Server returned an unreadable branch list: {e}")))?;
+    let is_repo = payload
+        .get("isRepo")
+        .and_then(Value::as_bool)
+        .unwrap_or_else(|| !refs.is_empty());
+    Ok((refs, is_repo))
+}
+
+/// Fetch one page of branch refs over the environment WebSocket.
+pub async fn fetch_branches_ws(
+    origin: &Url,
+    token: Option<&str>,
+    cwd: &str,
+    query: &str,
+) -> Result<(Vec<BranchRef>, bool), ApiError> {
+    let cwd = cwd.trim();
+    if cwd.is_empty() {
+        return Err(api_err("Choose a project first."));
+    }
+    let request = branch_socket_request(origin, token)?;
+    let payload = serde_json::json!({
+        "_tag": "Request",
+        "id": 1,
+        "tag": "vcs.listRefs",
+        "payload": {
+            "cwd": cwd,
+            "query": sanitize_branch_query(query),
+            "refKind": "all",
+            "includeMatchingRemoteRefs": true,
+            "limit": 500,
+        },
+        "headers": [],
+    });
+    let work = async {
+        let config = WebSocketConfig::default()
+            .max_message_size(Some(MAX_RESPONSE_BYTES))
+            .max_frame_size(Some(MAX_RESPONSE_BYTES));
+        let (mut socket, _) = connect_async_with_config(request, Some(config), false)
+            .await
+            .map_err(|error| ApiError {
+                unauthorized: matches!(&error, WebSocketError::Http(response) if response.status().as_u16() == 401),
+                message: format!("Could not open the branch list connection: {error}"),
+            })?;
+        socket
+            .send(SocketMessage::Text(payload.to_string().into()))
+            .await
+            .map_err(|error| api_err(format!("Could not request branches: {error}")))?;
+        while let Some(message) = socket.next().await {
+            match message.map_err(|error| api_err(format!("Could not read branches: {error}")))? {
+                SocketMessage::Text(text) => {
+                    let value = serde_json::from_str::<Value>(&text)
+                        .map_err(|error| api_err(format!("Invalid branch list reply: {error}")))?;
+                    if value["_tag"] == "Ping" {
+                        socket
+                            .send(SocketMessage::Text(r#"{"_tag":"Pong"}"#.into()))
+                            .await
+                            .map_err(|error| {
+                                api_err(format!("Could not acknowledge the server: {error}"))
+                            })?;
+                        continue;
+                    }
+                    if value["_tag"] == "Exit"
+                        && (value["requestId"] == 1 || value["requestId"] == "1")
+                    {
+                        let result = parse_list_refs_response(value);
+                        let _ = socket.close(None).await;
+                        return result;
+                    }
+                }
+                SocketMessage::Close(_) => break,
+                _ => {}
+            }
+        }
+        Err(api_err("Server closed the branch list connection."))
+    };
+    tokio::time::timeout(WS_OVERALL_TIMEOUT, work)
+        .await
+        .map_err(|_| api_err("Branch list timed out."))?
+}
+
+// ---------------------------------------------------------------------------
 // Session storage (app-private; see module docs for honest limits)
 // ---------------------------------------------------------------------------
 
@@ -1071,5 +1697,433 @@ mod tests {
         assert_eq!(store.token(), Some("t"));
         store.clear_all().unwrap();
         assert!(store.profile().is_none() && store.token().is_none());
+    }
+
+    // -- new-task flow (PARITY §3) -------------------------------------------
+
+    fn sample_project(id: i64, name: &str, path: &str) -> Project {
+        Project {
+            id,
+            name: name.to_owned(),
+            path: path.to_owned(),
+        }
+    }
+
+    fn sample_provider(id: &str, available: bool) -> ProviderInfo {
+        ProviderInfo {
+            id: id.to_owned(),
+            label: id.to_owned(),
+            command: id.to_owned(),
+            available,
+        }
+    }
+
+    #[test]
+    fn branch_socket_enforces_loopback_or_tls_and_sets_authorization() {
+        let origin = validate_server_url("https://example.com").unwrap();
+        let request = branch_socket_request(&origin, Some("tok_test123")).unwrap();
+        assert_eq!(
+            request.uri().to_string(),
+            "wss://example.com/ws?orchestrationProtocol=2"
+        );
+        assert_eq!(request.headers()[AUTHORIZATION], "Bearer tok_test123");
+        let public_http = Url::parse("http://example.com").unwrap();
+        assert!(branch_socket_request(&public_http, None).is_err());
+    }
+
+    #[test]
+    fn branch_name_rules_mirror_server() {
+        assert_eq!(validate_branch_name("main").unwrap(), "main");
+        assert_eq!(
+            validate_branch_name("fix/new-task").unwrap(),
+            "fix/new-task"
+        );
+        for bad in [
+            "",
+            " main",
+            "main ",
+            "-main",
+            "/main",
+            ".main",
+            "main/",
+            "main.",
+            "main.lock",
+            "a..b",
+            "a//b",
+            "a@{b}",
+            "@",
+            "a b",
+            "a:b",
+            "a[b",
+            "a\\b",
+            "a/.hidden",
+            "a/b.lock",
+        ] {
+            assert!(validate_branch_name(bad).is_err(), "expected err: {bad:?}");
+        }
+    }
+
+    #[test]
+    fn branch_query_sanitize_and_filter() {
+        assert_eq!(
+            sanitize_branch_query("  fix  now\t please "),
+            "fix-now-please"
+        );
+        assert_eq!(sanitize_branch_query("   "), "");
+        let branches = vec![
+            BranchRef {
+                name: "Main".into(),
+                ..BranchRef::default()
+            },
+            BranchRef {
+                name: "fix/new-task".into(),
+                current: true,
+                ..BranchRef::default()
+            },
+        ];
+        assert_eq!(filter_branches(&branches, "").len(), 2);
+        let hits = filter_branches(&branches, "NEW  task");
+        assert_eq!(hits.len(), 1);
+        assert_eq!(hits[0].name, "fix/new-task");
+        assert!(filter_branches(&branches, "nope").is_empty());
+    }
+
+    #[test]
+    fn project_filter_and_model_suggestions() {
+        let projects = vec![
+            sample_project(1, "Alpha", "/repos/alpha"),
+            sample_project(2, "Beta", "/srv/beta"),
+        ];
+        assert_eq!(filter_projects(&projects, "ALP").len(), 1);
+        assert_eq!(filter_projects(&projects, "srv").len(), 1);
+        assert_eq!(filter_projects(&projects, " ").len(), 2);
+
+        let thread = |id, provider: &str, model: Option<&str>| Thread {
+            id,
+            project_id: 1,
+            title: format!("t{id}"),
+            provider: provider.to_owned(),
+            model: model.map(str::to_owned),
+            status: "idle".into(),
+            writable: true,
+            cwd: "/repos/alpha".into(),
+            archived: false,
+            pinned: false,
+        };
+        let threads = vec![
+            thread(1, "codex", Some("gpt-x")),
+            thread(2, "codex", Some("gpt-x")),
+            thread(3, "codex", Some("gpt-a")),
+            thread(4, "codex", None),
+            thread(5, "claude", Some("sonnet")),
+        ];
+        assert_eq!(
+            models_for_provider(&threads, "codex"),
+            vec!["gpt-a".to_owned(), "gpt-x".to_owned()]
+        );
+        assert!(models_for_provider(&threads, "opencode").is_empty());
+    }
+
+    #[test]
+    fn current_branch_parsing_from_git_status() {
+        assert_eq!(
+            current_branch_from_status("## main...origin/main [ahead 1]\n M f.rs").as_deref(),
+            Some("main")
+        );
+        assert_eq!(
+            current_branch_from_status("## No commits yet on dev").as_deref(),
+            Some("dev")
+        );
+        assert_eq!(current_branch_from_status("## HEAD (no branch)"), None);
+        assert_eq!(current_branch_from_status(""), None);
+        assert_eq!(current_branch_from_status(" M unstaged.rs"), None);
+    }
+
+    #[test]
+    fn new_thread_request_shape_and_validation() {
+        let providers = vec![
+            sample_provider("codex", true),
+            sample_provider("claude", false),
+        ];
+        let current = BranchDestination::ProjectFolder;
+        let request = build_new_thread_request(
+            Some(3),
+            &current,
+            "  ",
+            "Fix the parser\nplease",
+            "codex",
+            "  ",
+            true,
+            Some(&providers),
+        )
+        .unwrap();
+        assert_eq!(request.project_id, 3);
+        assert_eq!(request.branch, None);
+        assert_eq!(request.title, "Fix the parser");
+        assert_eq!(request.model, None);
+        assert_eq!(
+            serde_json::to_value(&request).unwrap(),
+            serde_json::json!({
+                "project_id": 3,
+                "title": "Fix the parser",
+                "provider": "codex",
+                "writable": true,
+            })
+        );
+
+        let worktree = BranchDestination::Worktree("feat/x".into());
+        let request = build_new_thread_request(
+            Some(3),
+            &worktree,
+            "T",
+            "prompt",
+            "codex",
+            "gpt-x",
+            false,
+            Some(&providers),
+        )
+        .unwrap();
+        assert_eq!(
+            serde_json::to_value(&request).unwrap(),
+            serde_json::json!({
+                "project_id": 3,
+                "branch": "feat/x",
+                "title": "T",
+                "provider": "codex",
+                "model": "gpt-x",
+                "writable": false,
+            })
+        );
+        assert_eq!(
+            worktree.label("/repo", Some("main")),
+            "New worktree on “feat/x”"
+        );
+        assert_eq!(
+            current.label("/repo", Some("main")),
+            "Current checkout · main — /repo"
+        );
+        assert_eq!(current.label("/repo", None), "Project folder · /repo");
+
+        let base = |project: Option<i64>, dest: &BranchDestination, provider: &str, model: &str| {
+            build_new_thread_request(
+                project,
+                dest,
+                "T",
+                "p",
+                provider,
+                model,
+                false,
+                Some(&providers),
+            )
+        };
+        assert!(
+            base(None, &current, "codex", "")
+                .unwrap_err()
+                .contains("project")
+        );
+        assert!(
+            base(Some(1), &current, "claude", "")
+                .unwrap_err()
+                .contains("not available")
+        );
+        assert!(
+            base(Some(1), &current, "nope", "")
+                .unwrap_err()
+                .contains("Unknown provider")
+        );
+        assert!(base(Some(1), &current, "codex", "has space").is_err());
+        assert!(base(Some(1), &current, "codex", "-flag").is_err());
+        assert!(
+            base(
+                Some(1),
+                &BranchDestination::Worktree("-bad".into()),
+                "codex",
+                ""
+            )
+            .is_err()
+        );
+        assert_eq!(
+            default_title_from_prompt("  \n\n  hello world  \n"),
+            "hello world"
+        );
+        assert_eq!(default_title_from_prompt(""), "New task");
+    }
+
+    async fn read_http_request(stream: &mut tokio::net::TcpStream) -> (String, String) {
+        use tokio::io::AsyncReadExt as _;
+        let mut buf = Vec::new();
+        let mut chunk = [0u8; 4096];
+        loop {
+            let n = tokio::time::timeout(Duration::from_secs(5), stream.read(&mut chunk))
+                .await
+                .expect("stub read timed out")
+                .unwrap();
+            if n == 0 {
+                break;
+            }
+            buf.extend_from_slice(&chunk[..n]);
+            let text = String::from_utf8_lossy(&buf).into_owned();
+            if let Some(pos) = text.find("\r\n\r\n") {
+                let len = text[..pos]
+                    .lines()
+                    .filter_map(|line| {
+                        let (name, value) = line.split_once(':')?;
+                        name.eq_ignore_ascii_case("content-length")
+                            .then(|| value.trim().parse::<usize>().ok())
+                    })
+                    .flatten()
+                    .next()
+                    .unwrap_or(0);
+                if buf.len() >= pos + 4 + len {
+                    break;
+                }
+            }
+        }
+        let text = String::from_utf8_lossy(&buf).into_owned();
+        let (head, body) = text.split_once("\r\n\r\n").unwrap_or((&text, ""));
+        (head.to_owned(), body.to_owned())
+    }
+
+    async fn write_http(stream: &mut tokio::net::TcpStream, status: &str, body: &str) {
+        use tokio::io::AsyncWriteExt as _;
+        let response = format!(
+            "HTTP/1.1 {status}\r\ncontent-type: application/json\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{body}",
+            body.len()
+        );
+        stream.write_all(response.as_bytes()).await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn create_task_posts_thread_then_first_prompt() {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let server = tokio::spawn(async move {
+            let mut seen: Vec<(String, String, String)> = Vec::new();
+            for _ in 0..2 {
+                let (mut stream, _) =
+                    tokio::time::timeout(Duration::from_secs(10), listener.accept())
+                        .await
+                        .expect("stub accept timed out")
+                        .unwrap();
+                let (head, body) = read_http_request(&mut stream).await;
+                let first = head.lines().next().unwrap_or("").to_owned();
+                seen.push((first, head, body));
+                if seen.len() == 1 {
+                    write_http(
+                        &mut stream,
+                        "201 Created",
+                        r#"{"id":42,"project_id":3,"title":"T","provider":"codex","model":null,"status":"idle","writable":true,"cwd":"/repo","archived":false,"pinned":false}"#,
+                    )
+                    .await;
+                } else {
+                    write_http(
+                        &mut stream,
+                        "202 Accepted",
+                        r#"{"thread_id":42,"run_id":5,"queued_id":null}"#,
+                    )
+                    .await;
+                }
+            }
+            seen
+        });
+
+        let origin = validate_server_url(&format!("http://127.0.0.1:{port}")).unwrap();
+        let client = http_client().unwrap();
+        let request = NewThreadRequest {
+            project_id: 3,
+            branch: Some("feat/x".into()),
+            title: "T".into(),
+            provider: "codex".into(),
+            model: None,
+            writable: true,
+        };
+        let created = tokio::time::timeout(
+            Duration::from_secs(10),
+            create_task(
+                &client,
+                &origin,
+                Some("tok_test123"),
+                &request,
+                Some("hello agent"),
+            ),
+        )
+        .await
+        .expect("create_task timed out")
+        .unwrap();
+        assert_eq!(created.thread.id, 42);
+        assert_eq!(created.run.as_ref().unwrap().run_id, Some(5));
+        assert_eq!(created.prompt_error, None);
+
+        let seen = server.await.unwrap();
+        assert!(
+            seen[0].0.starts_with("POST /api/v1/threads "),
+            "{}",
+            seen[0].0
+        );
+        assert!(
+            seen[0]
+                .1
+                .to_lowercase()
+                .contains("authorization: bearer tok_test123"),
+            "{}",
+            seen[0].1
+        );
+        let body: Value = serde_json::from_str(&seen[0].2).unwrap();
+        assert_eq!(
+            body,
+            serde_json::json!({
+                "project_id": 3,
+                "branch": "feat/x",
+                "title": "T",
+                "provider": "codex",
+                "writable": true,
+            })
+        );
+        assert!(
+            seen[1].0.starts_with("POST /api/v1/threads/42/send "),
+            "{}",
+            seen[1].0
+        );
+    }
+
+    #[tokio::test]
+    async fn fetch_branches_ws_handshakes_and_parses_list_refs() {
+        use tokio_tungstenite::{
+            accept_hdr_async,
+            tungstenite::handshake::server::{Request, Response},
+        };
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let server = tokio::spawn(async move {
+            let (stream, _) = listener.accept().await.unwrap();
+            let mut socket = accept_hdr_async(stream, |request: &Request, response: Response| {
+                assert_eq!(request.headers()[AUTHORIZATION], "Bearer tok_test123");
+                assert_eq!(
+                    request.uri().path_and_query().unwrap().as_str(),
+                    "/ws?orchestrationProtocol=2"
+                );
+                Ok(response)
+            })
+            .await
+            .unwrap();
+            let text = socket.next().await.unwrap().unwrap().into_text().unwrap();
+            let request: Value = serde_json::from_str(&text).unwrap();
+            assert_eq!(request["tag"], "vcs.listRefs");
+            assert_eq!(request["payload"]["cwd"], "/repo");
+            let reply = r#"{"_tag":"Exit","requestId":1,"exit":{"_tag":"Success","value":{"refs":[{"name":"main","isRemote":false,"remoteName":null,"current":true,"isDefault":true,"worktreePath":"/repo"},{"name":"feat/x","isRemote":false,"remoteName":null,"current":false,"isDefault":false,"worktreePath":null}],"isRepo":true,"hasPrimaryRemote":true,"nextCursor":null,"totalCount":2}}}"#;
+            socket.send(SocketMessage::Text(reply.into())).await.unwrap();
+            let _ = socket.next().await;
+        });
+
+        let origin = validate_server_url(&format!("http://127.0.0.1:{port}")).unwrap();
+        let (refs, is_repo) = fetch_branches_ws(&origin, Some("tok_test123"), "/repo", "")
+            .await
+            .unwrap();
+        assert!(is_repo);
+        assert_eq!(refs.len(), 2);
+        assert_eq!(refs[0].name, "main");
+        assert!(refs[0].current && refs[0].is_default);
+        assert_eq!(refs[1].name, "feat/x");
+        server.await.unwrap();
     }
 }

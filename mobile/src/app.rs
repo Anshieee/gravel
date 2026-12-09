@@ -2,8 +2,10 @@
 //!
 //! One portable screen flow drives every platform:
 //! Connection/Profile → Projects → Threads (per project, or all) → Thread
-//! transcript. Layout is a single column with large touch targets; there
-//! is no hover-only or keyboard-only path to any action.
+//! transcript, with a New-task draft (project / environment / branch
+//! pickers, provider+model, prompt) reachable from Projects/Threads.
+//! Layout is a single column with large touch targets; there is no
+//! hover-only or keyboard-only path to any action.
 //!
 //! # Concurrency / backpressure
 //!
@@ -25,9 +27,12 @@ use eframe::egui::{self, Color32, RichText};
 use reqwest::{Client, Url};
 
 use crate::{
-    ApiError, ListsData, MobileConfig, PairResponse, Project, ProviderInfo, SessionStore, Snapshot,
-    Thread, access_allows_mutation, cancel_thread, decide_approval, fetch_lists, fetch_snapshot,
-    fetch_threads, redeem_pairing, send_prompt, validate_prompt, validate_server_url,
+    ApiError, BranchDestination, CreatedTask, ListsData, MobileConfig, NewThreadRequest,
+    PairResponse, Project, ProjectBranches, ProviderInfo, SessionStore, Snapshot, Thread,
+    access_allows_mutation, build_new_thread_request, cancel_thread, create_task, decide_approval,
+    fetch_lists, fetch_project_branches, fetch_snapshot, fetch_threads, filter_branches,
+    filter_projects, models_for_provider, redeem_pairing, send_prompt, validate_branch_name,
+    validate_prompt, validate_server_url,
 };
 
 const CHANNEL_CAPACITY: usize = 32;
@@ -41,6 +46,13 @@ enum Screen {
     Projects,
     Threads(Option<i64>), // None = all projects
     Thread(i64),
+    // New-task flow (upstream `NewTaskRouteScreen` +
+    // `NewTaskContextPickerScreens`): draft compose, then the project and
+    // branch pickers pushed from it, plus the (single-environment) picker.
+    NewTask,
+    NewTaskProjects,
+    NewTaskBranches,
+    NewTaskEnvironment,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -102,6 +114,21 @@ enum Command {
         approved: bool,
         generation: u64,
     },
+    CreateTask {
+        origin: Url,
+        token: Option<String>,
+        request: NewThreadRequest,
+        prompt: Option<String>,
+        generation: u64,
+    },
+    Branches {
+        origin: Url,
+        token: Option<String>,
+        project_id: i64,
+        project_path: String,
+        fallback_thread_id: Option<i64>,
+        generation: u64,
+    },
 }
 
 enum Msg {
@@ -147,6 +174,15 @@ enum Msg {
         request_id: String,
         generation: u64,
         result: Result<(), ApiError>,
+    },
+    CreateTask {
+        generation: u64,
+        result: Result<CreatedTask, ApiError>,
+    },
+    Branches {
+        project_id: i64,
+        generation: u64,
+        result: Result<ProjectBranches, ApiError>,
     },
 }
 
@@ -276,6 +312,45 @@ fn spawn_command(
                     result,
                 }
             }
+            Command::CreateTask {
+                origin,
+                token,
+                request,
+                prompt,
+                generation,
+            } => {
+                let result = create_task(
+                    &client,
+                    &origin,
+                    token.as_deref(),
+                    &request,
+                    prompt.as_deref(),
+                )
+                .await;
+                Msg::CreateTask { generation, result }
+            }
+            Command::Branches {
+                origin,
+                token,
+                project_id,
+                project_path,
+                fallback_thread_id,
+                generation,
+            } => {
+                let result = fetch_project_branches(
+                    &client,
+                    &origin,
+                    token.as_deref(),
+                    &project_path,
+                    fallback_thread_id,
+                )
+                .await;
+                Msg::Branches {
+                    project_id,
+                    generation,
+                    result,
+                }
+            }
         };
         let _ = tx.send(msg);
         ctx.request_repaint();
@@ -325,6 +400,25 @@ pub struct MobileApp {
     last_threads_at: Option<Instant>,
     style_applied: bool,
     forget_armed: bool,
+
+    // New-task draft (in-memory only; upstream persists drafts to disk —
+    // closing the app loses this, which the New-task screen does not hide).
+    new_task_return: Screen,
+    new_task_project_id: Option<i64>,
+    new_task_provider_id: Option<String>,
+    new_task_model: String,
+    new_task_title: String,
+    new_task_prompt: String,
+    new_task_writable: bool,
+    new_task_branch: BranchDestination,
+    new_task_project_query: String,
+    new_task_branch_query: String,
+    new_task_branch_name_input: String,
+    branches: Vec<crate::BranchRef>,
+    branches_project_id: Option<i64>,
+    branches_is_repo: Option<bool>,
+    branches_current: Option<String>,
+    branches_note: Option<String>,
 }
 
 impl MobileApp {
@@ -385,6 +479,22 @@ impl MobileApp {
             last_threads_at: None,
             style_applied: false,
             forget_armed: false,
+            new_task_return: Screen::Projects,
+            new_task_project_id: None,
+            new_task_provider_id: None,
+            new_task_model: String::new(),
+            new_task_title: String::new(),
+            new_task_prompt: String::new(),
+            new_task_writable: false,
+            new_task_branch: BranchDestination::ProjectFolder,
+            new_task_project_query: String::new(),
+            new_task_branch_query: String::new(),
+            new_task_branch_name_input: String::new(),
+            branches: Vec::new(),
+            branches_project_id: None,
+            branches_is_repo: None,
+            branches_current: None,
+            branches_note: None,
         };
 
         // Reconnect a previously paired/entry session when one is saved.
@@ -572,6 +682,7 @@ impl MobileApp {
         self.access = None;
         self.connected = false;
         self.snapshot = None;
+        self.reset_new_task_destination();
         self.screen = Screen::Connection;
         self.notice = Some("Disconnected. Tap “Reconnect saved session” to reconnect.".into());
         self.error = None;
@@ -592,6 +703,7 @@ impl MobileApp {
         self.access = None;
         self.connected = false;
         self.snapshot = None;
+        self.reset_new_task_destination();
         self.screen = Screen::Connection;
         self.notice = Some("Saved session forgotten on this device.".into());
         self.error = None;
@@ -600,6 +712,7 @@ impl MobileApp {
     fn on_unauthorized(&mut self, error: ApiError) {
         let kind = self.pending_origin.take().or(self.token_origin);
         self.connected = false;
+        self.reset_new_task_destination();
         self.screen = Screen::Connection;
         let mut message = error.message;
         if kind == Some(TokenOrigin::Saved) {
@@ -693,6 +806,138 @@ impl MobileApp {
             .iter()
             .find(|t| t.id == thread_id)
             .map(|t| t.project_id)
+    }
+
+    // -- new-task draft -----------------------------------------------------
+
+    fn clear_branch_list(&mut self) {
+        self.branches.clear();
+        self.branches_project_id = None;
+        self.branches_is_repo = None;
+        self.branches_current = None;
+        self.branches_note = None;
+    }
+
+    /// Project ids are only meaningful on the server that issued them, so a
+    /// disconnect/forget drops the chosen destination (draft text is kept).
+    fn reset_new_task_destination(&mut self) {
+        self.new_task_project_id = None;
+        self.new_task_branch = BranchDestination::ProjectFolder;
+        self.clear_branch_list();
+    }
+
+    fn set_new_task_project(&mut self, project_id: i64) {
+        self.new_task_project_id = Some(project_id);
+        self.new_task_branch = BranchDestination::ProjectFolder;
+        self.new_task_branch_name_input.clear();
+        self.clear_branch_list();
+    }
+
+    fn new_task_project(&self) -> Option<Project> {
+        let id = self.new_task_project_id?;
+        self.projects.iter().find(|p| p.id == id).cloned()
+    }
+
+    /// Open the new-task draft, optionally pinned to a project (entered from
+    /// that project's thread list). The provider defaults to the first
+    /// available one the host reported, like the web draft composer.
+    fn open_new_task(&mut self, project_id: Option<i64>) {
+        if matches!(self.screen, Screen::Projects | Screen::Threads(_)) {
+            self.new_task_return = self.screen;
+        }
+        if let Some(id) = project_id {
+            self.set_new_task_project(id);
+        }
+        let provider_still_valid = self
+            .new_task_provider_id
+            .as_ref()
+            .is_some_and(|id| self.providers.iter().any(|p| &p.id == id));
+        if !provider_still_valid {
+            self.new_task_provider_id = self
+                .providers
+                .iter()
+                .find(|p| p.available)
+                .or_else(|| self.providers.first())
+                .map(|p| p.id.clone());
+        }
+        self.error = None;
+        self.notice = None;
+        self.screen = Screen::NewTask;
+    }
+
+    fn fallback_thread_for_project(&self, project_id: i64) -> Option<i64> {
+        let project = self.projects.iter().find(|p| p.id == project_id)?;
+        self.threads
+            .iter()
+            .find(|t| t.project_id == project_id && t.cwd == project.path)
+            .map(|t| t.id)
+    }
+
+    fn fetch_branches(&mut self) {
+        if self.busy("branches") || !self.ready() {
+            return;
+        }
+        let Some(project) = self.new_task_project() else {
+            return;
+        };
+        let fallback_thread_id = self.fallback_thread_for_project(project.id);
+        let generation = self.generation;
+        self.pending.insert("branches".into());
+        self.spawn(Command::Branches {
+            origin: self.origin.clone().expect("ready implies origin"),
+            token: self.token.clone(),
+            project_id: project.id,
+            project_path: project.path,
+            fallback_thread_id,
+            generation,
+        });
+    }
+
+    fn try_create_task(&mut self) {
+        if self.busy("create-task") {
+            return;
+        }
+        if self.read_only() {
+            self.set_error(
+                "Read-only session — creating tasks is disabled here \
+                            (the host enforces this too).",
+            );
+            return;
+        }
+        let known: Option<&[ProviderInfo]> =
+            (!self.providers.is_empty()).then_some(&self.providers);
+        let request = match build_new_thread_request(
+            self.new_task_project_id,
+            &self.new_task_branch,
+            &self.new_task_title,
+            &self.new_task_prompt,
+            self.new_task_provider_id.as_deref().unwrap_or_default(),
+            &self.new_task_model,
+            self.new_task_writable,
+            known,
+        ) {
+            Ok(request) => request,
+            Err(message) => {
+                self.set_error(message);
+                return;
+            }
+        };
+        let (Some(origin), true) = (self.origin.clone(), self.ready()) else {
+            self.set_error("Not connected. Reconnect from the Connection screen.");
+            self.screen = Screen::Connection;
+            return;
+        };
+        let prompt =
+            (!self.new_task_prompt.trim().is_empty()).then(|| self.new_task_prompt.clone());
+        let generation = self.generation;
+        self.pending.insert("create-task".into());
+        self.spawn(Command::CreateTask {
+            origin,
+            token: self.token.clone(),
+            request,
+            prompt,
+            generation,
+        });
     }
 
     // -- mutations ----------------------------------------------------------
@@ -1033,6 +1278,94 @@ impl MobileApp {
                         }
                     }
                 }
+                Msg::CreateTask { generation, result } => {
+                    self.pending.remove("create-task");
+                    if generation != self.generation {
+                        continue;
+                    }
+                    match result {
+                        Ok(created) => {
+                            let thread_id = created.thread.id;
+                            self.error = None;
+                            match (&created.run, &created.prompt_error) {
+                                (_, Some(problem)) => {
+                                    self.notice = Some(format!(
+                                        "Task #{thread_id} created, but its first prompt \
+                                         failed: {problem} (your draft text is kept under \
+                                         New task.)"
+                                    ));
+                                }
+                                (Some(run), None) => {
+                                    self.notice = Some(format!(
+                                        "Task #{thread_id} created and sent (run #{}).",
+                                        run.run_id
+                                            .map_or_else(|| "?".to_owned(), |id| id.to_string())
+                                    ));
+                                    self.new_task_prompt.clear();
+                                    self.new_task_title.clear();
+                                }
+                                (None, None) => {
+                                    self.notice = Some(format!("Task #{thread_id} created."));
+                                    self.new_task_prompt.clear();
+                                    self.new_task_title.clear();
+                                }
+                            }
+                            self.refresh_lists();
+                            self.select_thread(thread_id);
+                        }
+                        Err(error) => {
+                            // Draft (project/provider/model/branch/prompt) is
+                            // untouched so the task can be retried as-is.
+                            if error.unauthorized {
+                                self.on_unauthorized(error);
+                            } else {
+                                self.set_error(error.message);
+                            }
+                        }
+                    }
+                }
+                Msg::Branches {
+                    project_id,
+                    generation,
+                    result,
+                } => {
+                    self.pending.remove("branches");
+                    if generation != self.generation {
+                        continue;
+                    }
+                    // Stale answer for a project the user has since changed.
+                    if self.new_task_project_id != Some(project_id) {
+                        continue;
+                    }
+                    match result {
+                        Ok(data) => {
+                            self.branches = data.refs;
+                            self.branches_current = data.current_branch.or_else(|| {
+                                self.branches
+                                    .iter()
+                                    .find(|b| b.current)
+                                    .map(|b| b.name.clone())
+                            });
+                            self.branches_is_repo = data.is_repo;
+                            self.branches_note = data.note;
+                            self.branches_project_id = Some(project_id);
+                        }
+                        Err(error) => {
+                            if error.unauthorized {
+                                self.on_unauthorized(error);
+                            } else {
+                                // Mark loaded so the picker shows the honest
+                                // note + typed entry instead of refetch-looping.
+                                self.branches_project_id = Some(project_id);
+                                self.branches_note = Some(format!(
+                                    "Branch list unavailable: {}. You can still type a \
+                                     branch name below.",
+                                    error.message
+                                ));
+                            }
+                        }
+                    }
+                }
             }
         }
     }
@@ -1076,7 +1409,13 @@ impl MobileApp {
                     self.fetch_threads();
                 }
             }
-            Screen::Connection => {}
+            // Drafts and pickers are local state; the branch list is fetched
+            // on demand when the picker opens, not polled.
+            Screen::NewTask
+            | Screen::NewTaskProjects
+            | Screen::NewTaskBranches
+            | Screen::NewTaskEnvironment
+            | Screen::Connection => {}
         }
     }
 
@@ -1164,6 +1503,10 @@ impl eframe::App for MobileApp {
                 Screen::Projects => self.show_projects(ui),
                 Screen::Threads(project_id) => self.show_threads(ui, project_id),
                 Screen::Thread(thread_id) => self.show_thread(ui, thread_id),
+                Screen::NewTask => self.show_new_task(ui),
+                Screen::NewTaskProjects => self.show_new_task_projects(ui),
+                Screen::NewTaskBranches => self.show_new_task_branches(ui),
+                Screen::NewTaskEnvironment => self.show_new_task_environment(ui),
             }
         });
     }
@@ -1417,8 +1760,9 @@ impl MobileApp {
                 ui.add_space(12.0);
                 ui.small(
                     "This client talks only to the Workbench HTTP API on your \
-                     host. It does not run agents locally. Projects and \
-                     threads are created on the host (web/desktop/CLI).",
+                     host. It does not run agents locally. Projects are added \
+                     on the host (web/desktop/CLI); tasks can be created from \
+                     here via “＋ New task” on the Projects screen.",
                 );
             });
     }
@@ -1442,6 +1786,10 @@ impl MobileApp {
         }
         if big_button(ui, "All threads", true) {
             self.screen = Screen::Threads(None);
+        }
+        ui.add_space(6.0);
+        if big_button(ui, "＋ New task", true) {
+            self.open_new_task(None);
         }
         ui.add_space(6.0);
         let projects = self.projects.clone();
@@ -1511,8 +1859,20 @@ impl MobileApp {
             .filter(|t| filter.is_none_or(|id| t.project_id == id))
             .cloned()
             .collect();
+        if big_button(
+            ui,
+            match filter {
+                Some(_) => "＋ New task in this project",
+                None => "＋ New task",
+            },
+            true,
+        ) {
+            self.open_new_task(filter);
+            return;
+        }
+        ui.add_space(6.0);
         if threads.is_empty() {
-            ui.label("No threads here yet. Threads are created on the host.");
+            ui.label("No threads here yet.");
             return;
         }
         let mut chosen: Option<i64> = None;
@@ -1747,5 +2107,468 @@ impl MobileApp {
                     }
                 });
             });
+    }
+
+    // -- new-task flow screens (PARITY §3) -----------------------------------
+    //
+    // Upstream: `NewTaskRouteScreen` (project picker) +
+    // `NewTaskContextPickerScreens` (environment / branch / repositories
+    // pickers) feeding `NewTaskDraftScreen` (provider/model composer +
+    // destination rows). This server has one environment per connection, no
+    // multi-repository task folders, and no model catalogue, so those
+    // pickers are honest stubs in exactly those spots (see each screen).
+
+    fn show_new_task(&mut self, ui: &mut egui::Ui) {
+        let (back, _) = self.top_bar(ui, Some("‹ Back"), "New task", false);
+        if back {
+            self.screen = self.new_task_return;
+            return;
+        }
+        let project = self.new_task_project();
+        let providers = self.providers.clone();
+        let selected_provider = self.new_task_provider_id.clone();
+        let model_suggestions = selected_provider
+            .as_deref()
+            .map_or_else(Vec::new, |id| models_for_provider(&self.threads, id));
+        let creating = self.busy("create-task");
+        let read_only = self.read_only();
+        let prompt_empty = self.new_task_prompt.trim().is_empty();
+        let prompt_len = self.new_task_prompt.len();
+        let origin_line = self
+            .origin
+            .as_ref()
+            .map_or_else(|| "Not connected".to_owned(), |o| o.to_string());
+        let project_label = match &project {
+            Some(p) => format!(
+                "{}\n{}",
+                if p.name.trim().is_empty() {
+                    p.path.as_str()
+                } else {
+                    p.name.as_str()
+                },
+                p.path
+            ),
+            None => "Choose project\nNo project selected yet".to_owned(),
+        };
+        let branch_label = match &project {
+            Some(p) => self
+                .new_task_branch
+                .label(&p.path, self.branches_current.as_deref()),
+            None => "Choose a project first".to_owned(),
+        };
+        let mut create_clicked = false;
+
+        egui::ScrollArea::vertical()
+            .id_salt("new-task")
+            .auto_shrink([false, false])
+            .show(ui, |ui| {
+                ui.label(self.connection_line());
+                if big_button(
+                    ui,
+                    format!("Environment\n{origin_line}"),
+                    true,
+                ) {
+                    self.screen = Screen::NewTaskEnvironment;
+                }
+                let mark = if project.is_some() { "✓ " } else { "" };
+                if big_button(ui, format!("{mark}Project\n{project_label}"), true) {
+                    self.screen = Screen::NewTaskProjects;
+                }
+                if ui
+                    .add_enabled(
+                        project.is_some(),
+                        egui::Button::new(format!("Branch\n{branch_label}"))
+                            .min_size(egui::vec2(ui.available_width(), 52.0)),
+                    )
+                    .clicked()
+                {
+                    self.screen = Screen::NewTaskBranches;
+                }
+                ui.add_space(10.0);
+                ui.heading("Provider");
+                if providers.is_empty() {
+                    ui.label("No providers reported by the host. Refresh from Projects.");
+                }
+                for provider in &providers {
+                    let picked = selected_provider.as_deref() == Some(provider.id.as_str());
+                    let sub = if provider.available {
+                        provider.command.as_str()
+                    } else {
+                        "Not found on the host — unavailable"
+                    };
+                    let label = format!(
+                        "{} {} ({})\n{sub}",
+                        if picked { "✓" } else { "○" },
+                        provider.label,
+                        provider.id
+                    );
+                    if ui
+                        .add_enabled(
+                            provider.available,
+                            egui::Button::new(RichText::new(label).size(19.0))
+                                .min_size(egui::vec2(ui.available_width(), 56.0)),
+                        )
+                        .clicked()
+                    {
+                        self.new_task_provider_id = Some(provider.id.clone());
+                    }
+                }
+                if selected_provider.is_some() {
+                    ui.label("Model (optional — blank uses the provider's own default)");
+                    ui.add(
+                        egui::TextEdit::singleline(&mut self.new_task_model)
+                            .hint_text("Provider default")
+                            .desired_width(f32::INFINITY),
+                    );
+                    if model_suggestions.is_empty() {
+                        ui.small(
+                            "The host reports no model catalogue. Models already used \
+                             on this host with this provider appear here as shortcuts; \
+                             otherwise type the provider's model identifier verbatim.",
+                        );
+                    } else {
+                        ui.horizontal_wrapped(|ui| {
+                            for model in &model_suggestions {
+                                if ui.button(model.as_str()).clicked() {
+                                    self.new_task_model = model.clone();
+                                }
+                            }
+                            if ui.button("Provider default").clicked() {
+                                self.new_task_model.clear();
+                            }
+                        });
+                    }
+                }
+
+                ui.add_space(10.0);
+                ui.heading("Title (optional)");
+                ui.add(
+                    egui::TextEdit::singleline(&mut self.new_task_title)
+                        .hint_text("Defaults to the first line of the task")
+                        .desired_width(f32::INFINITY),
+                );
+                ui.heading("Task");
+                ui.add(
+                    egui::TextEdit::multiline(&mut self.new_task_prompt)
+                        .hint_text("Describe the task for the agent…")
+                        .desired_rows(5)
+                        .desired_width(f32::INFINITY),
+                );
+                if prompt_len > 55_000 {
+                    ui.colored_label(
+                        Color32::from_rgb(230, 170, 60),
+                        format!("{prompt_len} / {} bytes", crate::MAX_PROMPT_BYTES),
+                    );
+                }
+
+                let write_label = if self.new_task_writable {
+                    "✓ Workspace write"
+                } else {
+                    "Workspace write"
+                };
+                if big_button(ui, write_label, true) {
+                    self.new_task_writable = !self.new_task_writable;
+                }
+                ui.small("Allow the agent to modify files in the project folder / worktree.");
+
+                if read_only {
+                    ui.colored_label(
+                        Color32::from_rgb(230, 170, 60),
+                        "Read-only session — creating tasks is disabled here (the host enforces this too).",
+                    );
+                }
+                ui.add_space(8.0);
+                if creating {
+                    ui.horizontal(|ui| {
+                        ui.spinner();
+                        ui.label("Creating task…");
+                    });
+                } else if big_button(
+                    ui,
+                    if prompt_empty {
+                        "Create task"
+                    } else {
+                        "Create task & send prompt"
+                    },
+                    !read_only,
+                ) {
+                    create_clicked = true;
+                }
+                ui.small(
+                    "The draft lives only in this app session (upstream persists \
+                     drafts per device). Creating sends nothing until you tap — \
+                     but leaving via Back keeps the text for this session.",
+                );
+            });
+        if create_clicked {
+            self.try_create_task();
+        }
+    }
+
+    fn show_new_task_projects(&mut self, ui: &mut egui::Ui) {
+        let (back, refresh) = self.top_bar(ui, Some("‹ New task"), "Choose project", true);
+        if back {
+            self.screen = Screen::NewTask;
+            return;
+        }
+        if refresh {
+            self.refresh_lists();
+            return;
+        }
+        ui.add(
+            egui::TextEdit::singleline(&mut self.new_task_project_query)
+                .hint_text("Search projects")
+                .desired_width(f32::INFINITY),
+        );
+        ui.add_space(6.0);
+        let all_projects = self.projects.clone();
+        let projects = filter_projects(&all_projects, &self.new_task_project_query);
+        let selected = self.new_task_project_id;
+        let mut chosen: Option<i64> = None;
+        if all_projects.is_empty() {
+            ui.label(
+                "No projects found on this server. Add one from the host app \
+                 (web/desktop/CLI) — adding projects from mobile is not \
+                 supported yet — then tap Refresh.",
+            );
+        } else if projects.is_empty() {
+            ui.label("No matching projects — try a different name or path.");
+        }
+        egui::ScrollArea::vertical()
+            .id_salt("new-task-projects")
+            .auto_shrink([false, false])
+            .show(ui, |ui| {
+                for project in &projects {
+                    let mark = if selected == Some(project.id) {
+                        "✓ "
+                    } else {
+                        ""
+                    };
+                    let name = if project.name.trim().is_empty() {
+                        project.path.as_str()
+                    } else {
+                        project.name.as_str()
+                    };
+                    let label = format!("{mark}{name}\n{}", project.path);
+                    if ui
+                        .add(
+                            egui::Button::new(RichText::new(label).size(19.0))
+                                .min_size(egui::vec2(ui.available_width(), 64.0)),
+                        )
+                        .clicked()
+                    {
+                        chosen = Some(project.id);
+                    }
+                    ui.add_space(8.0);
+                }
+            });
+        ui.small(
+            "Cross-environment selection is not supported: this client is \
+             connected to one server at a time (see Environment).",
+        );
+        if let Some(project_id) = chosen {
+            self.set_new_task_project(project_id);
+            self.screen = Screen::NewTask;
+        }
+    }
+
+    fn show_new_task_branches(&mut self, ui: &mut egui::Ui) {
+        let (back, refresh) = self.top_bar(ui, Some("‹ New task"), "Branch", true);
+        if back {
+            self.screen = Screen::NewTask;
+            return;
+        }
+        let Some(project) = self.new_task_project() else {
+            ui.label("Choose a project first.");
+            if big_button(ui, "Choose project", true) {
+                self.screen = Screen::NewTaskProjects;
+            }
+            return;
+        };
+        if refresh {
+            self.clear_branch_list();
+        }
+        if self.branches_project_id != Some(project.id) && !self.busy("branches") {
+            self.fetch_branches();
+        }
+        let loading = self.busy("branches");
+        let loaded = self.branches_project_id == Some(project.id);
+        let is_repo = self.branches_is_repo;
+        let note = self.branches_note.clone();
+        let current_dest = self.new_task_branch.clone();
+        let branches = filter_branches(&self.branches, &self.new_task_branch_query);
+        let query_empty = self.new_task_branch_query.trim().is_empty();
+        let mut dest_choice: Option<BranchDestination> = None;
+
+        let current_label =
+            BranchDestination::ProjectFolder.label(&project.path, self.branches_current.as_deref());
+        let mark = if current_dest == BranchDestination::ProjectFolder {
+            "✓ "
+        } else {
+            ""
+        };
+        if big_button(
+            ui,
+            format!("{mark}{current_label}\nRuns in the project folder itself"),
+            true,
+        ) {
+            dest_choice = Some(BranchDestination::ProjectFolder);
+        }
+        ui.add_space(8.0);
+
+        ui.label("Worktree branch name (new or existing)");
+        ui.add(
+            egui::TextEdit::singleline(&mut self.new_task_branch_name_input)
+                .hint_text("e.g. feat/new-task")
+                .desired_width(f32::INFINITY),
+        );
+        let typed = self.new_task_branch_name_input.trim().to_owned();
+        let typed_result = (!typed.is_empty()).then(|| validate_branch_name(&typed));
+        if let Some(Err(message)) = &typed_result {
+            ui.colored_label(Color32::from_rgb(230, 90, 70), message.as_str());
+        }
+        let typed_enabled =
+            matches!(&typed_result, Some(Ok(_))) && is_repo != Some(false) && !loading;
+        let typed_button = if typed.is_empty() {
+            "Use typed branch".to_owned()
+        } else {
+            format!("New worktree on “{typed}”")
+        };
+        if ui
+            .add_enabled(
+                typed_enabled,
+                egui::Button::new(typed_button).min_size(egui::vec2(ui.available_width(), 52.0)),
+            )
+            .clicked()
+        {
+            dest_choice = Some(BranchDestination::Worktree(typed.clone()));
+        }
+        if is_repo == Some(false) {
+            ui.small(
+                "This project folder is not a Git repository on the host, so \
+                 branch worktrees are unavailable; the task runs in the \
+                 project folder.",
+            );
+        }
+        if matches!(&typed_result, Some(Ok(_)))
+            && self.branches_current.as_deref() == Some(typed.as_str())
+        {
+            ui.colored_label(
+                Color32::from_rgb(230, 170, 60),
+                "That is the branch already checked out in the project folder — \
+                 a second worktree on it will be refused by Git. Use “Current \
+                 checkout” above instead.",
+            );
+        }
+
+        ui.add_space(8.0);
+        ui.add(
+            egui::TextEdit::singleline(&mut self.new_task_branch_query)
+                .hint_text("Find a branch")
+                .desired_width(f32::INFINITY),
+        );
+        if loading {
+            ui.horizontal(|ui| {
+                ui.spinner();
+                ui.label("Loading branches…");
+            });
+        }
+        if let Some(note) = &note {
+            ui.colored_label(Color32::from_rgb(230, 170, 60), note.as_str());
+        }
+        if loaded && !loading && branches.is_empty() {
+            ui.label(if query_empty {
+                "No branches available for this project."
+            } else {
+                "No matching branches."
+            });
+        }
+
+        egui::ScrollArea::vertical()
+            .id_salt("new-task-branches")
+            .auto_shrink([false, false])
+            .show(ui, |ui| {
+                for branch in &branches {
+                    let mut badges: Vec<String> = Vec::new();
+                    if branch.current {
+                        badges.push("current".to_owned());
+                    }
+                    if branch.is_default {
+                        badges.push("default".to_owned());
+                    }
+                    if branch.is_remote {
+                        badges.push(
+                            branch
+                                .remote_name
+                                .clone()
+                                .unwrap_or_else(|| "remote".to_owned()),
+                        );
+                    }
+                    let (enabled, action, hint): (bool, Option<BranchDestination>, &str) =
+                        if branch.current && !branch.is_remote {
+                            (
+                                true,
+                                Some(BranchDestination::ProjectFolder),
+                                "runs in the project folder",
+                            )
+                        } else if !branch.is_remote && branch.worktree_path.is_none() {
+                            (
+                                true,
+                                Some(BranchDestination::Worktree(branch.name.clone())),
+                                "new worktree on this branch",
+                            )
+                        } else if branch.is_remote {
+                            (false, None, "remote ref — shown for reference")
+                        } else {
+                            (false, None, "checked out in another worktree")
+                        };
+                    if !badges.is_empty() {
+                        badges.push(hint.to_owned());
+                    }
+                    let sub = if badges.is_empty() {
+                        hint.to_owned()
+                    } else {
+                        badges.join(" · ")
+                    };
+                    let picked = action.as_ref() == Some(&current_dest);
+                    let label =
+                        format!("{} {}\n{sub}", if picked { "✓" } else { "○" }, branch.name);
+                    if ui
+                        .add_enabled(
+                            enabled,
+                            egui::Button::new(RichText::new(label).size(19.0))
+                                .min_size(egui::vec2(ui.available_width(), 60.0)),
+                        )
+                        .clicked()
+                        && let Some(action) = action.clone()
+                    {
+                        dest_choice = Some(action);
+                    }
+                    ui.add_space(8.0);
+                }
+            });
+
+        if let Some(destination) = dest_choice {
+            self.new_task_branch = destination;
+            self.screen = Screen::NewTask;
+        }
+    }
+
+    fn show_new_task_environment(&mut self, ui: &mut egui::Ui) {
+        let (back, _) = self.top_bar(ui, Some("‹ New task"), "Environment", false);
+        if back {
+            self.screen = Screen::NewTask;
+            return;
+        }
+        let origin_line = self
+            .origin
+            .as_ref()
+            .map_or_else(|| "Not connected".to_owned(), |o| o.to_string());
+        ui.strong(format!("✓ {origin_line}"));
+        ui.small("Connected environment");
+        ui.add_space(8.0);
+        if big_button(ui, "Open Connection settings", true) {
+            self.screen = Screen::Connection;
+        }
     }
 }

@@ -1,4 +1,8 @@
-use std::{net::IpAddr, sync::Arc};
+use std::{
+    collections::HashMap,
+    net::IpAddr,
+    sync::{Arc, Mutex},
+};
 
 use anyhow::{Result, ensure};
 use axum::{
@@ -15,7 +19,7 @@ use subtle::ConstantTimeEq;
 
 use crate::{
     devices::{Access, DeviceSession, Devices, Grant, PairingCredential, SESSION_SECONDS},
-    server::ApiError,
+    server::{ApiError, random_hex},
     store::Store,
     web::esc,
 };
@@ -59,6 +63,8 @@ pub(crate) struct Auth {
     authority: Option<Authority>,
     token: Option<Arc<str>>,
     devices: Devices,
+    /// Single-use websocket tickets: ticket -> (access, use, expires_unix).
+    tickets: Arc<Mutex<HashMap<String, (String, String, i64)>>>,
 }
 
 impl Auth {
@@ -101,6 +107,7 @@ impl Auth {
             authority,
             token: token.map(Arc::from),
             devices: Devices::new(store),
+            tickets: Arc::default(),
         })
     }
 
@@ -156,6 +163,52 @@ impl Auth {
             }))
     }
 
+    fn now_unix() -> i64 {
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map_or(0, |d| d.as_secs() as i64)
+    }
+
+    /// Mint a single-use websocket ticket for `use_` ("" = either use).
+    pub(crate) fn mint_ticket(&self, principal: Principal, use_: &str) -> Result<(String, i64), ApiError> {
+        let ticket = random_hex::<32>().map_err(ApiError::from)?;
+        let expires = Self::now_unix() + 300;
+        let mut tickets = self
+            .tickets
+            .lock()
+            .map_err(|_| ApiError::from(anyhow::anyhow!("ticket lock poisoned")))?;
+        if tickets.len() > 1024 {
+            tickets.retain(|_, (_, _, expiry)| *expiry > Self::now_unix());
+        }
+        tickets.insert(
+            ticket.clone(),
+            (principal.access.as_str().to_string(), use_.to_string(), expires),
+        );
+        Ok((ticket, expires))
+    }
+
+    /// Consume a ticket for `required_use` ("rpc" for /ws). Tickets minted
+    /// at the bare path (empty use) validate for either use upstream.
+    pub(crate) fn consume_ticket(&self, ticket: &str, required_use: &str) -> Option<Principal> {
+        let mut tickets = self.tickets.lock().ok()?;
+        let (access, use_, expires) = tickets.remove(ticket)?;
+        if expires <= Self::now_unix() {
+            return None;
+        }
+        if !use_.is_empty() && use_ != required_use {
+            return None;
+        }
+        let access = match access.as_str() {
+            "operator" => Access::Operator,
+            "read-only" => Access::ReadOnly,
+            _ => Access::Admin,
+        };
+        Some(Principal {
+            access,
+            device: None,
+        })
+    }
+
     pub(crate) async fn session_ended(&self, principal: Principal) {
         if let Some(device) = principal.device {
             self.devices.session_ended(device.id).await;
@@ -175,6 +228,13 @@ impl Auth {
         ))
         .expect("Session cookies contain only fixed ASCII and generated credentials")
     }
+}
+
+fn ticket_from_query(query: Option<&str>) -> Option<String> {
+    query?.split('&').find_map(|pair| {
+        let (name, value) = pair.split_once('=')?;
+        (name == "ticket" && !value.is_empty()).then(|| value.to_string())
+    })
 }
 
 pub(crate) async fn guard(State(auth): State<Auth>, mut req: Request, next: Next) -> Response {
@@ -219,6 +279,7 @@ pub(crate) async fn guard(State(auth): State<Auth>, mut req: Request, next: Next
             | "/api/v1/auth/pair/redeem"
             | "/.well-known/t3/environment"
             | "/api/auth/session"
+            | "/api/auth/browser-session"
     );
     let mut refresh_cookie = None;
     let mut session_info = SessionInfo {
@@ -237,6 +298,11 @@ pub(crate) async fn guard(State(auth): State<Auth>, mut req: Request, next: Next
                 })
             });
         let authorization = req.headers().get(header::AUTHORIZATION);
+        let ticket = if path == "/ws" {
+            ticket_from_query(req.uri().query())
+        } else {
+            None
+        };
         let credential = match authorization {
             Some(value) => value
                 .to_str()
@@ -244,8 +310,12 @@ pub(crate) async fn guard(State(auth): State<Auth>, mut req: Request, next: Next
                 .and_then(|value| value.strip_prefix("Bearer ")),
             None => cookie,
         };
-        let principal = match credential
-            .map(|candidate| auth.resolve(candidate))
+        let via_ticket = authorization.is_none() && credential.is_none() && ticket.is_some();
+        let principal = if via_ticket {
+            auth.consume_ticket(ticket.as_deref().expect("checked"), "rpc")
+        } else {
+            match credential
+                .map(|candidate| auth.resolve(candidate))
             .transpose()
         {
             Ok(principal) => principal.flatten(),
@@ -257,6 +327,7 @@ pub(crate) async fn guard(State(auth): State<Auth>, mut req: Request, next: Next
                 )
                     .into_response();
             }
+            }
         };
         let Some(principal) = principal else {
             if path == "/mcp"
@@ -267,7 +338,7 @@ pub(crate) async fn guard(State(auth): State<Auth>, mut req: Request, next: Next
             }
             return Redirect::to("/login").into_response();
         };
-        session_info.via_cookie = authorization.is_none();
+        session_info.via_cookie = authorization.is_none() && cookie.is_some();
         if authorization.is_none() && principal.device.is_some_and(|device| device.refreshed) {
             refresh_cookie = cookie.map(|token| auth.cookie(token, SESSION_SECONDS));
         }
@@ -395,6 +466,12 @@ where
     Router::new()
         .route("/.well-known/t3/environment", get(environment_descriptor))
         .route("/api/auth/session", get(auth_session))
+        .route("/api/auth/browser-session", post(browser_session))
+        .route("/api/auth/websocket-ticket", post(websocket_ticket_bare))
+        .route(
+            "/api/auth/websocket-ticket/{use}",
+            post(websocket_ticket_for),
+        )
         .route("/login", get(login_page).post(login))
         .route("/logout", post(logout))
         .route("/pair", get(pair_page).post(pair_form))
@@ -539,6 +616,75 @@ async fn auth_session(
         }
     }
     Json(body)
+}
+
+#[derive(Deserialize)]
+struct BrowserSessionRequest {
+    credential: String,
+}
+
+/// Upstream `auth.post browserSession` (`POST /api/auth/browser-session`):
+/// exchange a host/device credential for a browser session cookie.
+async fn browser_session(
+    State(auth): State<Auth>,
+    Json(body): Json<BrowserSessionRequest>,
+) -> Result<Response, ApiError> {
+    let credential = body.credential.trim();
+    if credential.is_empty() {
+        return Err(ApiError::bad("credential required"));
+    }
+    let principal = auth
+        .resolve(credential)
+        .map_err(ApiError::from)?
+        .ok_or_else(|| ApiError::unauthorized("credential is not recognized"))?;
+    let scopes = scopes_for(principal.access);
+    let expires_at = Auth::now_unix() + SESSION_SECONDS;
+    let mut response = Json(json!({
+        "authenticated": true,
+        "scopes": scopes,
+        "permissions": scopes,
+        "sessionMethod": "browser-session-cookie",
+        "expiresAt": crate::server::iso_utc(expires_at),
+    }))
+    .into_response();
+    response.headers_mut().insert(
+        header::SET_COOKIE,
+        auth.cookie(credential, SESSION_SECONDS),
+    );
+    Ok(response)
+}
+
+fn mint_ticket_response(
+    auth: &Auth,
+    principal: Principal,
+    use_: &str,
+) -> Result<Json<Value>, ApiError> {
+    let (ticket, expires) = auth.mint_ticket(principal, use_)?;
+    Ok(Json(json!({
+        "ticket": ticket,
+        "expiresAt": crate::server::iso_utc(expires),
+    })))
+}
+
+/// Upstream `auth.post webSocketTicket` — bare-path tickets validate for
+/// either use, matching upstream's older-client compatibility note.
+async fn websocket_ticket_bare(
+    State(auth): State<Auth>,
+    Extension(principal): Extension<Principal>,
+) -> Result<Json<Value>, ApiError> {
+    mint_ticket_response(&auth, principal, "")
+}
+
+/// Upstream `auth.post webSocketTicketFor` (`POST /api/auth/websocket-ticket/:use`).
+async fn websocket_ticket_for(
+    State(auth): State<Auth>,
+    Extension(principal): Extension<Principal>,
+    Path(use_): Path<String>,
+) -> Result<Json<Value>, ApiError> {
+    match use_.as_str() {
+        "rpc" | "media" => mint_ticket_response(&auth, principal, &use_),
+        other => Err(ApiError::bad(format!("unknown ticket use: {other}"))),
+    }
 }
 
 // The auth frame mirrors upstream `StandalonePage` / `StandalonePageHeader`

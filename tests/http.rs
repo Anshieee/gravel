@@ -2796,7 +2796,149 @@ async fn websocket_rpc_probe_projection_subscribe_and_launch() -> Result<()> {
     let reply = recv_json(&mut socket).await?;
     assert_eq!(reply["exit"]["value"]["keybindings"], json!([]), "{reply}");
 
+    // openInEditor resolves against PATH (no editor guaranteed here).
+    send_json(
+        &mut socket,
+        json!({"_tag": "Request", "id": 120, "tag": "shell.openInEditor", "payload": {"cwd": repo_cwd, "editor": "vscode"}, "headers": []}),
+    )
+    .await?;
+    let reply = recv_json(&mut socket).await?;
+    if reply["exit"]["_tag"] == "Failure" {
+        assert!(reply["exit"]["cause"][0]["defect"]
+            .as_str()
+            .unwrap()
+            .contains("not available"), "{reply}");
+    }
+
+    // agentSessions.scan answers with the candidate shape.
+    send_json(
+        &mut socket,
+        json!({"_tag": "Request", "id": 121, "tag": "agentSessions.scan", "payload": {}, "headers": []}),
+    )
+    .await?;
+    let reply = recv_json(&mut socket).await?;
+    assert_eq!(reply["exit"]["_tag"], "Success", "{reply}");
+    assert!(reply["exit"]["value"]["candidates"].is_array());
+    assert!(reply["exit"]["value"]["scannedAt"].as_str().unwrap().ends_with('Z'));
+
+    // Publish is GitHub-only today.
+    send_json(
+        &mut socket,
+        json!({"_tag": "Request", "id": 122, "tag": "sourceControl.publishRepository", "payload": {"cwd": repo_cwd, "provider": "gitlab", "repository": "x/y", "visibility": "private"}, "headers": []}),
+    )
+    .await?;
+    let reply = recv_json(&mut socket).await?;
+    assert_eq!(reply["exit"]["_tag"], "Failure", "{reply}");
+    assert!(reply["exit"]["cause"][0]["defect"]
+        .as_str()
+        .unwrap()
+        .contains("unsupported provider"));
+
     drop(socket);
+    serve.abort();
+    Ok(())
+}
+
+#[tokio::test]
+async fn browser_session_and_websocket_tickets() -> Result<()> {
+    use futures_util::{SinkExt as _, StreamExt as _};
+
+    let directory = tempfile::tempdir()?;
+    let token = "b".repeat(64);
+    let store = Store::open(Path::new(":memory:"))?;
+    let server = Server::new(store, directory.path().join("wt2"), None, Some(token.clone()))?;
+    let secured = server.router();
+
+    // Wrong credential is refused; the host token mints a session cookie.
+    let response = json_post(
+        &secured,
+        "/api/auth/browser-session",
+        json!({ "credential": "wrong" }),
+    )
+    .await?;
+    assert_eq!(response.status(), StatusCode::UNAUTHORIZED);
+
+    let response = json_post(
+        &secured,
+        "/api/auth/browser-session",
+        json!({ "credential": token }),
+    )
+    .await?;
+    assert_eq!(response.status(), StatusCode::OK);
+    let cookie = response
+        .headers()
+        .get(header::SET_COOKIE)
+        .expect("session cookie")
+        .to_str()?
+        .to_string();
+    assert!(cookie.contains("workbench_session="), "{cookie}");
+    let body: Value = serde_json::from_str(&text(response).await?)?;
+    assert_eq!(body["authenticated"], true);
+    assert_eq!(body["sessionMethod"], "browser-session-cookie");
+    assert!(body["expiresAt"].as_str().unwrap().ends_with('Z'));
+    assert_eq!(body["scopes"].as_array().unwrap().len(), 17);
+
+    // Mint an rpc ticket with the bearer token, then connect with it.
+    let response = auth_request(
+        &secured,
+        Method::POST,
+        "/api/auth/websocket-ticket",
+        Some(&token),
+        None,
+    )
+    .await?;
+    assert_eq!(response.status(), StatusCode::OK);
+    let minted: Value = serde_json::from_str(&text(response).await?)?;
+    let ticket = minted["ticket"].as_str().expect("ticket").to_string();
+    assert!(minted["expiresAt"].as_str().unwrap().ends_with('Z'));
+
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
+    let addr = listener.local_addr()?;
+    let serve_router = secured.clone();
+    let serve = tokio::spawn(async move {
+        let _ = axum::serve(listener, serve_router).await;
+    });
+
+    let (mut socket, _) = tokio_tungstenite::connect_async(format!(
+        "ws://{addr}/ws?orchestrationProtocol=2&ticket={ticket}"
+    ))
+    .await?;
+    socket
+        .send(tokio_tungstenite::tungstenite::Message::Text(
+            json!({"_tag": "Request", "id": 1, "tag": "server.probe", "payload": {}, "headers": []})
+                .to_string()
+                .into(),
+        ))
+        .await?;
+    let frame = socket.next().await.expect("frame")?;
+    let reply: Value = serde_json::from_str(&frame.into_text()?)?;
+    assert_eq!(reply["exit"]["_tag"], "Success", "{reply}");
+    drop(socket);
+
+    // Tickets are single-use.
+    let reused = tokio_tungstenite::connect_async(format!(
+        "ws://{addr}/ws?orchestrationProtocol=2&ticket={ticket}"
+    ))
+    .await;
+    assert!(reused.is_err(), "reused ticket must not upgrade");
+
+    // A media ticket does not validate for rpc.
+    let response = auth_request(
+        &secured,
+        Method::POST,
+        "/api/auth/websocket-ticket/media",
+        Some(&token),
+        None,
+    )
+    .await?;
+    let minted: Value = serde_json::from_str(&text(response).await?)?;
+    let media_ticket = minted["ticket"].as_str().unwrap().to_string();
+    let refused = tokio_tungstenite::connect_async(format!(
+        "ws://{addr}/ws?orchestrationProtocol=2&ticket={media_ticket}"
+    ))
+    .await;
+    assert!(refused.is_err(), "media ticket must not upgrade rpc");
+
     serve.abort();
     Ok(())
 }

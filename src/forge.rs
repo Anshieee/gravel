@@ -180,6 +180,43 @@ pub(crate) async fn issues(cwd: &Path) -> anyhow::Result<Vec<Issue>> {
     issues_with_program(cwd, &gh_program()).await
 }
 
+/// Publish the checkout at `cwd` as a new GitHub repository via `gh`,
+/// pushing the current branch to `remote_name`. Returns the repository URL.
+pub(crate) async fn publish_repository(
+    cwd: &Path,
+    name: &str,
+    visibility: &str,
+    remote_name: &str,
+) -> Result<String> {
+    anyhow::ensure!(
+        matches!(visibility, "public" | "private"),
+        "visibility must be public or private"
+    );
+    let raw = run_gh(
+        cwd,
+        &gh_program(),
+        "gh repo create",
+        &[
+            "repo".into(),
+            "create".into(),
+            name.to_string(),
+            format!("--{visibility}"),
+            "--source=.".into(),
+            format!("--remote={remote_name}"),
+            "--push".into(),
+        ],
+        CREATE_TIMEOUT,
+        MAX_CREATE_OUTPUT_BYTES,
+    )
+    .await?;
+    let text = String::from_utf8_lossy(&raw.stdout).into_owned()
+        + &String::from_utf8_lossy(&raw.stderr);
+    text.split_whitespace()
+        .find(|token| token.starts_with("https://github.com/"))
+        .map(|token| token.trim_end_matches('.').to_string())
+        .context("GitHub reported success without a repository URL")
+}
+
 pub(crate) async fn create_issue(cwd: &Path, title: &str, body: &str) -> Result<String> {
     use std::io::Write;
 

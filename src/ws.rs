@@ -44,7 +44,7 @@ use crate::{
     },
 };
 
-const READ_METHODS: [&str; 71] = [
+const READ_METHODS: [&str; 72] = [
     "server.probe",
     "server.refreshProviders",
     "tools.list",
@@ -85,6 +85,7 @@ const READ_METHODS: [&str; 71] = [
     "server.refreshUsageRates",
     "tools.agentMcpServers",
     "sourceControl.lookupRepository",
+    "agentSessions.scan",
     "review.getBranchCommits",
     "projects.searchEntries",
     "projects.listIgnoredFiles",
@@ -350,6 +351,10 @@ async fn dispatch(
         | "server.checkSecretSource"
         | "server.reportClientActivity"
         | "sourceControl.cloneRepository"
+        | "sourceControl.publishRepository"
+        | "shell.openInEditor"
+        | "agentSessions.scan"
+        | "agentSessions.import"
         | "server.getUsageSummary"
         | "server.refreshUsageRates"
         | "tools.agentMcpServers"
@@ -507,6 +512,10 @@ async fn handle_unary(
         "server.checkSecretSource" => Ok(check_secret_source(payload)),
         "server.reportClientActivity" => Ok(Value::Null),
         "sourceControl.cloneRepository" => clone_repository(payload).await,
+        "sourceControl.publishRepository" => publish_repository(payload).await,
+        "shell.openInEditor" => open_in_editor(payload).await,
+        "agentSessions.scan" => Ok(agent_sessions_scan(app).await),
+        "agentSessions.import" => Err("session import is not supported over WS".to_string()),
         "server.discoverSourceControl" => Ok(discover_source_control()),
         "server.getUsageSummary" => usage_summary(payload),
         "server.refreshUsageRates" => Ok(usage_pricing_value()),
@@ -3919,7 +3928,7 @@ fn server_config_value(app: &App) -> Result<Value, String> {
         "keybindings": keybindings_value(app),
         "issues": [],
         "providers": refresh_providers_value()["providers"],
-        "availableEditors": [],
+        "availableEditors": available_editor_ids(),
         "observability": {
             "logsDirectoryPath": format!("{cwd}/logs"),
             "localTracingEnabled": false,
@@ -5113,6 +5122,315 @@ async fn remove_keybinding(app: &App, payload: &Value) -> Result<Value, String> 
     let mut rules = raw_keybinding_rules(app)?;
     rules.retain(|rule| rule_identity(rule) != target);
     persist_keybindings(app, rules)
+}
+
+/// (commands, baseArgs, launchStyle) per upstream `EDITORS` (editor.ts).
+fn editor_definition(id: &str) -> Option<(&'static [&'static str], &'static [&'static str], &'static str)> {
+    Some(match id {
+        "cursor" => (&["cursor"][..], &["--classic"][..], "goto"),
+        "trae" => (&["trae"][..], &[][..], "goto"),
+        "kiro" => (&["kiro"][..], &["ide"][..], "goto"),
+        "vscode" => (&["code"][..], &[][..], "goto"),
+        "vscode-insiders" => (&["code-insiders"][..], &[][..], "goto"),
+        "vscodium" => (&["codium"][..], &[][..], "goto"),
+        "zed" => (&["zed", "zeditor"][..], &[][..], "direct-path"),
+        "antigravity" => (&["antigravity-ide", "agy-ide"][..], &[][..], "goto"),
+        "idea" => (&["idea"][..], &[][..], "line-column"),
+        "aqua" => (&["aqua"][..], &[][..], "line-column"),
+        "clion" => (&["clion"][..], &[][..], "line-column"),
+        "datagrip" => (&["datagrip"][..], &[][..], "line-column"),
+        "dataspell" => (&["dataspell"][..], &[][..], "line-column"),
+        "goland" => (&["goland"][..], &[][..], "line-column"),
+        "phpstorm" => (&["phpstorm"][..], &[][..], "line-column"),
+        "pycharm" => (&["pycharm"][..], &[][..], "line-column"),
+        "rider" => (&["rider"][..], &[][..], "line-column"),
+        "rubymine" => (&["rubymine"][..], &[][..], "line-column"),
+        "rustrover" => (&["rustrover"][..], &[][..], "line-column"),
+        "webstorm" => (&["webstorm"][..], &[][..], "line-column"),
+        "file-manager" => (&["xdg-open"][..], &[][..], "direct-path"),
+        "devin" => (&["devin-desktop"][..], &[][..], "goto"),
+        _ => return None,
+    })
+}
+
+const EDITOR_IDS: [&str; 22] = [
+    "cursor", "trae", "kiro", "vscode", "vscode-insiders", "vscodium", "zed",
+    "antigravity", "idea", "aqua", "clion", "datagrip", "dataspell", "goland",
+    "phpstorm", "pycharm", "rider", "rubymine", "rustrover", "webstorm",
+    "file-manager", "devin",
+];
+
+fn available_editor_ids() -> Vec<Value> {
+    EDITOR_IDS
+        .iter()
+        .filter(|id| {
+            let Some((commands, _, _)) = editor_definition(id) else {
+                return false;
+            };
+            commands.iter().any(|cmd| path_executable(cmd))
+        })
+        .map(|id| json!(id))
+        .collect()
+}
+
+async fn open_in_editor(payload: &Value) -> Result<Value, String> {
+    let cwd = payload
+        .get("cwd")
+        .and_then(Value::as_str)
+        .filter(|s| !s.is_empty())
+        .ok_or_else(|| "cwd required".to_string())?
+        .to_string();
+    let editor_id = payload
+        .get("editor")
+        .and_then(Value::as_str)
+        .unwrap_or_default()
+        .trim()
+        .to_string();
+    let Some((commands, base_args, style)) = editor_definition(&editor_id) else {
+        return Err(format!("unknown editor: {editor_id}"));
+    };
+    let binary = commands
+        .iter()
+        .find(|cmd| path_executable(cmd))
+        .ok_or_else(|| format!("editor not available: {editor_id}"))?;
+    let position = payload.get("position").and_then(Value::as_object);
+    let line = position
+        .and_then(|p| p.get("line"))
+        .and_then(Value::as_i64)
+        .unwrap_or(1);
+    let column = position
+        .and_then(|p| p.get("column"))
+        .and_then(Value::as_i64)
+        .unwrap_or(1);
+    let target_explicit = position.is_some();
+    let mut args: Vec<String> = base_args.iter().map(|a| a.to_string()).collect();
+    match style {
+        "goto" if target_explicit => {
+            args.push("--goto".to_string());
+            args.push(format!("{cwd}:{line}:{column}"));
+        }
+        "line-column" if target_explicit => {
+            args.push("--line".to_string());
+            args.push(line.to_string());
+            args.push("--column".to_string());
+            args.push(column.to_string());
+            args.push(cwd.clone());
+        }
+        "direct-path" if target_explicit && editor_id == "zed" => {
+            args.push(format!("{cwd}:{line}:{column}"));
+        }
+        _ => args.push(cwd.clone()),
+    }
+    let mut command = std::process::Command::new(binary);
+    command
+        .args(&args)
+        .stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null());
+    let cwd_path = std::path::Path::new(&cwd);
+    if cwd_path.is_dir() {
+        command.current_dir(cwd_path);
+    }
+    command
+        .spawn()
+        .map_err(|error| format!("could not launch {editor_id}: {error}"))?;
+    Ok(Value::Null)
+}
+
+async fn publish_repository(payload: &Value) -> Result<Value, String> {
+    let cwd = payload_str(payload, "cwd")?.to_string();
+    let provider = payload
+        .get("provider")
+        .and_then(Value::as_str)
+        .unwrap_or_default()
+        .trim()
+        .to_ascii_lowercase();
+    if provider != "github" {
+        return Err(format!("unsupported provider for publish: {provider}"));
+    }
+    let name = payload_str(payload, "repository")?.to_string();
+    let visibility = payload
+        .get("visibility")
+        .and_then(Value::as_str)
+        .unwrap_or("private")
+        .trim()
+        .to_ascii_lowercase();
+    let remote_name = payload
+        .get("remoteName")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|n| !n.is_empty())
+        .unwrap_or("origin")
+        .to_string();
+    let root = std::path::Path::new(&cwd);
+    let branch = crate::workspace::current_branch(root)
+        .await
+        .map_err(|error| format!("{error:#}"))?;
+    let url = crate::forge::publish_repository(root, &name, &visibility, &remote_name)
+        .await
+        .map_err(|error| format!("{error:#}"))?;
+    let slug = url
+        .trim_end_matches('/')
+        .rsplit_once("github.com/")
+        .map_or_else(|| name.clone(), |(_, rest)| rest.to_string());
+    Ok(json!({
+        "repository": {
+            "provider": "github",
+            "nameWithOwner": slug,
+            "url": url,
+            "sshUrl": format!("git@github.com:{slug}.git"),
+        },
+        "remoteName": remote_name,
+        "remoteUrl": url,
+        "branch": branch,
+        "status": "pushed",
+    }))
+}
+
+fn jsonl_cwd(path: &std::path::Path, budget: &mut usize) -> Option<String> {
+    use std::io::{BufRead, BufReader};
+    let file = std::fs::File::open(path).ok()?;
+    let reader = BufReader::new(file);
+    for line in reader.lines().take(40) {
+        if *budget == 0 {
+            return None;
+        }
+        *budget -= 1;
+        let Ok(line) = line else { continue };
+        let Ok(value) = serde_json::from_str::<Value>(&line) else {
+            continue;
+        };
+        let cwd = value
+            .get("cwd")
+            .and_then(Value::as_str)
+            .or_else(|| value.pointer("/payload/cwd").and_then(Value::as_str))
+            .map(str::trim)
+            .filter(|cwd| !cwd.is_empty());
+        if let Some(cwd) = cwd {
+            return Some(cwd.to_string());
+        }
+    }
+    None
+}
+
+async fn agent_sessions_scan(app: &App) -> Value {
+    let home = std::env::var_os("HOME")
+        .map(std::path::PathBuf::from)
+        .unwrap_or_else(|| std::path::PathBuf::from("."));
+    // path -> (sources, files, last_active_unix)
+    let mut by_path: std::collections::BTreeMap<
+        String,
+        (std::collections::BTreeSet<&'static str>, Vec<std::path::PathBuf>, i64),
+    > = Default::default();
+    let mut truncated = false;
+    let mut budget = 500usize;
+    let scan_dir = |root: &std::path::Path,
+                        source: &'static str,
+                        by_path: &mut std::collections::BTreeMap<
+        String,
+        (std::collections::BTreeSet<&'static str>, Vec<std::path::PathBuf>, i64),
+    >,
+                        budget: &mut usize,
+                        truncated: &mut bool| {
+        let Ok(top) = std::fs::read_dir(root) else {
+            return;
+        };
+        for project_entry in top.flatten() {
+            let Ok(files) = std::fs::read_dir(project_entry.path()) else {
+                continue;
+            };
+            for file in files.flatten() {
+                let path = file.path();
+                if path.extension().and_then(|e| e.to_str()) != Some("jsonl") {
+                    continue;
+                }
+                if *budget == 0 {
+                    *truncated = true;
+                    return;
+                }
+                let Some(cwd) = jsonl_cwd(&path, budget) else {
+                    continue;
+                };
+                let mtime = std::fs::metadata(&path)
+                    .and_then(|m| m.modified())
+                    .ok()
+                    .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
+                    .map_or(0, |d| d.as_secs() as i64);
+                let slot = by_path.entry(cwd).or_insert_with(|| {
+                    (std::collections::BTreeSet::new(), Vec::new(), 0)
+                });
+                slot.0.insert(source);
+                slot.1.push(path);
+                slot.2 = slot.2.max(mtime);
+            }
+        }
+    };
+    scan_dir(
+        &home.join(".claude/projects"),
+        "claudeAgent",
+        &mut by_path,
+        &mut budget,
+        &mut truncated,
+    );
+    // Codex sessions nest by date: sessions/YYYY/MM/DD/*.jsonl — walk those.
+    let codex_root = home.join(".codex/sessions");
+    if let Ok(years) = std::fs::read_dir(&codex_root) {
+        for year in years.flatten() {
+            scan_dir(&year.path(), "codex", &mut by_path, &mut budget, &mut truncated);
+        }
+    }
+    let projects = app.store.projects().unwrap_or_default();
+    let mut candidates = Vec::new();
+    for (path, (sources, files, last_active)) in by_path {
+        let thread_count = files.len() as u64;
+        let existing_project = projects.iter().find(|p| p.path == path);
+        let already_imported = existing_project.is_some_and(|project| {
+            app.store
+                .threads(false)
+                .map(|threads| {
+                    threads
+                        .iter()
+                        .any(|t| t.project_id == project.id && t.session_id.is_some())
+                })
+                .unwrap_or(false)
+        });
+        let repository = match crate::workspace::remote_origin(std::path::Path::new(&path)).await {
+            Ok(origin) if !origin.is_empty() => {
+                let (_, slug) = parse_origin(&origin);
+                (!slug.is_empty()).then_some(slug)
+            }
+            _ => None,
+        };
+        let name = std::path::Path::new(&path)
+            .file_name()
+            .map(|n| n.to_string_lossy().into_owned())
+            .filter(|n| !n.is_empty())
+            .unwrap_or_else(|| path.clone());
+        let mut candidate = json!({
+            "path": path,
+            "title": name,
+            "sources": sources.into_iter().collect::<Vec<_>>(),
+            "threadCount": thread_count,
+            "lastActiveAt": if last_active > 0 { json!(iso_utc(last_active)) } else { Value::Null },
+            "alreadyImported": already_imported,
+            "git": {
+                "remoteKey": null,
+                "repository": repository,
+            },
+        });
+        if let Some(project) = existing_project {
+            candidate["projectId"] = json!(project.id.to_string());
+        }
+        candidates.push(candidate);
+    }
+    let mut result = json!({
+        "candidates": candidates,
+        "scannedAt": now_iso(),
+    });
+    if truncated {
+        result["truncated"] = json!(true);
+    }
+    result
 }
 
 fn selection_parts(selection: &Value) -> (String, Option<String>) {

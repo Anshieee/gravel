@@ -215,10 +215,10 @@ means behaviour, not path equality — but the upstream path is the spec.
 |---|---|---|---|
 | `metadata.get descriptor` `GET /.well-known/t3/environment` | `GET /.well-known/t3/environment` `environment_descriptor` (`src/auth.rs`), public in guard | Exercised | 2026-12-09: `tests/http.rs environment_descriptor_and_auth_session_match_upstream_contract` + live curl (200, schema fields `environmentId=local`, `label=Workbench`, platform os/arch, `serverVersion`, empty `capabilities` — no optional features claimed, honestly, since there is no `/ws` transport yet) |
 | `auth.get session` `GET /api/auth/session` | `GET /api/auth/session` `auth_session` (`src/auth.rs`), optional credential via guard `SessionInfo` | Partial | Same test 2026-12-09 (open host `unsafe-no-auth` authenticated; token host unauthenticated 200 `authenticated:false`, bearer `sessionMethod` + 17 grant scopes for admin). Gap: two-role device model mapped to upstream scopes (`scopes_for`); no OAuth/DPoP semantics, no `expiresAt` |
-| `auth.post browserSession` `POST /api/auth/browser-session` | `POST /login` `src/auth.rs:336` | Partial | Form login, not upstream browser-session contract |
+| `auth.post browserSession` `POST /api/auth/browser-session` | `POST /api/auth/browser-session` (`src/auth.rs`: credential → session cookie + `AuthBrowserSessionResult` JSON); form `POST /login` | Partial | Exercised 2026-12-09 by `tests/http.rs browser_session_and_websocket_tickets`. Gaps: no DPoP proof, error shape is our `{error}` not upstream tagged errors |
 | `auth.post token` `POST /oauth/token` | — | Pending | No OAuth token endpoint |
-| `auth.post webSocketTicket` `POST /api/auth/websocket-ticket` | — | Pending | No WS transport |
-| `auth.post webSocketTicketFor` `POST /api/auth/websocket-ticket/:use` | — | Pending | No WS transport |
+| `auth.post webSocketTicket` `POST /api/auth/websocket-ticket` | `POST /api/auth/websocket-ticket` (`src/auth.rs`: single-use 5-min tickets, bare-path = any use); `/ws` accepts `?ticket=` in guard | Partial | Exercised 2026-12-09 over a real websocket (probe via ticket; reuse refused). Gaps: no DPoP binding, server-restart loses tickets (in-memory) |
+| `auth.post webSocketTicketFor` `POST /api/auth/websocket-ticket/:use` | `POST /api/auth/websocket-ticket/{use}` (`rpc`/`media` validated; media tickets refused on /ws) | Partial | Exercised 2026-12-09 (media ticket refused on rpc upgrade). Gaps: no media routes consume media tickets yet |
 | `auth.post pairingCredential` `POST /api/auth/pairing-token` | `POST /api/v1/auth/pair/redeem` `src/auth.rs:343` | Partial | Pairing redeem exists; different contract |
 | `auth.post revokePairingLink` `POST /api/auth/pairing-links/revoke` | `POST /api/v1/auth/pairings/{id}/revoke` | Unverified | `tests/http.rs device_pairing_narrows_access_persists_and_revokes` |
 | `auth.post revokeClient` `POST /api/auth/clients/revoke` | `POST /api/v1/auth/devices/{id}/revoke` | Unverified | Same test as above |
@@ -344,7 +344,7 @@ snapshots instead of domain events/patches. Method strings are the raw
 | `projects.createNew` | WS `projects.createNew` (`src/ws.rs`: slug dir under `<data>/new-projects/`, git init + seed commit, register project) | Partial | Exercised 2026-12-09 over a real websocket (README seeded on disk). Gaps: folder location is our choice (upstream picker-driven), no template/remote options |
 | `projects.createFromThread` | WS `projects.createFromThread` (`src/ws.rs`: reuse project at thread cwd or register it under the thread title) | Partial | Exercised 2026-12-09 over a real websocket. Gaps: no template/git scaffolding beyond registering the existing folder |
 | `threads.moveWorkspace` | WS `threads.moveWorkspace` (`src/ws.rs` → `store::update_thread_workspace`; project/scratch/directory/project-directory targets, idle-only) | Partial | Exercised 2026-12-09 over a real websocket (project + directory moves). Gaps: no worktree creation for the destination (cwd must exist), running threads refused, no rollback of in-flight file operations |
-| `shell.openInEditor` | — | Pending |
+| `shell.openInEditor` | WS `shell.openInEditor` (`src/ws.rs`: upstream EDITORS table, PATH-resolved binary, detached spawn, goto/line-column/direct styles) | Partial | Exercised 2026-12-09 over a real websocket (missing-editor defect path on this host). Gaps: JetBrains remote/project semantics approximated, file-manager is xdg-open only, getConfig availableEditors now lists detected ids |
 | `filesystem.browse` | WS `filesystem.browse` (`src/ws.rs`: parent-dir listing filtered by partial prefix, `~` expanded, cwd-anchored relatives) | Partial | Exercised 2026-12-09 over a real websocket. Gaps: no typed FilesystemBrowseError fields (defect strings), entries unsorted beyond name order guarantee |
 | `workspace.listFolders` | WS `workspace.listFolders` (`src/ws.rs`: root folder + discovered child git repos) | Partial | Exercised 2026-12-09 over a real websocket. Gaps: no user-added folders (none modelled), hasCommits omitted |
 | `workspace.scanFolders` | WS `workspace.scanFolders` (`src/ws.rs`: child dirs, `.code-workspace` folders when present) | Partial | Exercised 2026-12-09 (git root detection). Gaps: no deeper recursive scan |
@@ -353,8 +353,8 @@ snapshots instead of domain events/patches. Method strings are the raw
 | `workspace.layoutCommands` | — | Pending |
 | `workspace.approveLayoutCommands` | — | Pending |
 | `filesystem.getMetadata` | WS `filesystem.getMetadata` (`src/ws.rs`: batch stat, null for missing) | Partial | Exercised 2026-12-09 over a real websocket. Gap: no mimeType detection |
-| `agentSessions.scan` | `workbench import-t3` (`src/import_t3.rs`, one-shot) | Partial |
-| `agentSessions.import` | `src/import_t3.rs` | Partial |
+| `agentSessions.scan` | WS `agentSessions.scan` (`src/ws.rs`: ~/.claude/projects + ~/.codex/sessions JSONL cwd grouping, capped, project matching); `workbench import-t3` | Partial | Exercised 2026-12-09 over a real websocket (candidate shape + scannedAt). Gaps: pi sessions not scanned, cwd sniffing limited to first 40 lines/file, titles are path basenames |
+| `agentSessions.import` | `src/import_t3.rs` (sqlite); WS returns a defect | Partial | JSONL session import into threads not implemented over WS; sqlite backup import remains the exercised path |
 | `assets.createUrl` | — | Pending |
 | `assets.persistChatAttachments` | — | Pending |
 | `attachments.createUploadUrl` | — (`src/attachments.rs` text-only, unwired) | Pending |
@@ -523,7 +523,7 @@ Rust analogues: forge panels + `/api/v1/threads/{id}/forge*`
 | `issueTrackers.bindProject` | issue↔thread link (project binding differs) | Partial |
 | `sourceControl.lookupRepository` | WS `sourceControl.lookupRepository` (`src/ws.rs`: cwd forge detect/origin parse, else provider-host construction) | Partial | Exercised 2026-12-09 (github owner/repo construction). Gaps: no live host verification, azure sshUrl is approximate, provider payload wins over detected kind only on the fallback path |
 | `sourceControl.cloneRepository` | WS `sourceControl.cloneRepository` (`src/ws.rs` → `workspace::clone_repo`, remoteUrl or provider+repository construction) | Partial | Exercised 2026-12-09 over a real websocket (local-path clone). Gaps: `repository` (info) always null, protocol option ignored, no auth/progress streaming, no projectClone tracking (see §5f projectClone rows) |
-| `sourceControl.publishRepository` | — | Pending |
+| `sourceControl.publishRepository` | WS `sourceControl.publishRepository` (`src/ws.rs` → `forge::publish_repository` via `gh repo create --source=. --push`, GitHub only) | Partial | Exercised 2026-12-09 over a real websocket (non-GitHub provider defect; happy path needs gh+network, not run). Gaps: no GitLab/Forgejo publish, status always `pushed` |
 | `sourceControl.signInStart` / `sourceControl.signInWait` / `sourceControl.signInCancel` | `gh` auth on host (GitHub only) | Partial |
 | `sourceControl.appAccess` | — | Pending |
 | `sourceControl.starred` / `sourceControl.star` | — | Pending |

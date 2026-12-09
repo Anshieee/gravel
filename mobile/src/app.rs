@@ -1315,6 +1315,9 @@ pub struct MobileApp {
     diag_host: Option<HostResourcesView>,
     diag_error: Option<String>,
     diag_loaded: bool,
+    // Hardware-keyboard command palette (upstream `features/keyboard/*`).
+    palette_open: bool,
+    palette_query: String,
 }
 
 impl MobileApp {
@@ -1478,6 +1481,8 @@ impl MobileApp {
             diag_host: None,
             diag_error: None,
             diag_loaded: false,
+            palette_open: false,
+            palette_query: String::new(),
         };
 
         // Reconnect a previously paired/entry session when one is saved.
@@ -1937,6 +1942,8 @@ impl MobileApp {
         self.diag_host = None;
         self.diag_error = None;
         self.diag_loaded = false;
+        self.palette_open = false;
+        self.palette_query.clear();
     }
 
     fn fetch_archived_threads(&mut self) {
@@ -5259,6 +5266,7 @@ impl eframe::App for MobileApp {
         self.apply_touch_style();
         self.drain_messages();
         self.maybe_poll();
+        self.handle_hardware_keys(ctx);
 
         // Composer docked at the bottom of the thread screen only.
         if let Screen::Thread(thread_id) = self.screen {
@@ -5302,6 +5310,7 @@ impl eframe::App for MobileApp {
                 Screen::Diagnostics => self.show_diagnostics(ui),
             }
         });
+        self.show_palette(ctx);
     }
 }
 
@@ -6788,6 +6797,164 @@ impl MobileApp {
             && let Some(error) = &self.device_frame_error
         {
             ui.colored_label(Color32::from_rgb(230, 90, 70), error);
+        }
+    }
+
+    fn handle_hardware_keys(&mut self, ctx: &egui::Context) {
+        let (palette, new_task, escape) = ctx.input(|input| {
+            (
+                (input.modifiers.command || input.modifiers.ctrl)
+                    && input.key_pressed(egui::Key::K),
+                (input.modifiers.command || input.modifiers.ctrl)
+                    && input.key_pressed(egui::Key::N),
+                input.key_pressed(egui::Key::Escape),
+            )
+        });
+        if palette {
+            self.palette_open = !self.palette_open;
+            self.palette_query.clear();
+        }
+        if new_task && self.ready() && !self.palette_open {
+            self.open_new_task(None);
+        }
+        if escape {
+            if self.palette_open {
+                self.palette_open = false;
+                self.palette_query.clear();
+            } else {
+                self.go_back();
+            }
+        }
+    }
+
+    /// Hardware Back/Escape: mirror the top bar's back target.
+    fn go_back(&mut self) {
+        self.screen = match self.screen {
+            Screen::Connection => return,
+            Screen::Projects | Screen::Threads(_) => Screen::Projects,
+            Screen::Thread(_) => Screen::Threads(None),
+            Screen::NewTask => Screen::Threads(None),
+            Screen::NewTaskProjects | Screen::NewTaskBranches | Screen::NewTaskEnvironment => {
+                Screen::NewTask
+            }
+            Screen::AddProject => Screen::Projects,
+            Screen::AddProjectNew
+            | Screen::AddProjectLocal
+            | Screen::AddProjectRepository
+            | Screen::AddProjectDestination => Screen::AddProject,
+            Screen::Issues => Screen::Threads(None),
+            Screen::IssueList => Screen::Issues,
+            Screen::IssueDetail => Screen::IssueList,
+            Screen::ArchivedThreads | Screen::Usage | Screen::Workflows | Screen::MobileSettings => {
+                Screen::Threads(None)
+            }
+            Screen::ThreadDiff(id)
+            | Screen::ThreadFiles(id)
+            | Screen::ThreadTerminal(id)
+            | Screen::ThreadPullRequests(id)
+            | Screen::ThreadDevices(id) => Screen::Thread(id),
+            Screen::Diagnostics => Screen::MobileSettings,
+        };
+    }
+
+    fn show_palette(&mut self, ctx: &egui::Context) {
+        if !self.palette_open {
+            return;
+        }
+        let actions: Vec<(&str, Screen)> = vec![
+            ("New task", Screen::NewTask),
+            ("Threads", Screen::Threads(None)),
+            ("Projects", Screen::Projects),
+            ("Issues", Screen::Issues),
+            ("Pull requests", Screen::ThreadPullRequests(
+                if let Screen::Thread(id) = self.screen { id } else { 0 },
+            )),
+            ("Devices", Screen::ThreadDevices(
+                if let Screen::Thread(id) = self.screen { id } else { 0 },
+            )),
+            ("Workflows", Screen::Workflows),
+            ("Usage", Screen::Usage),
+            ("Archived", Screen::ArchivedThreads),
+            ("Settings", Screen::MobileSettings),
+            ("Diagnostics", Screen::Diagnostics),
+            ("Connection", Screen::Connection),
+        ];
+        let mut chosen: Option<Screen> = None;
+        let mut close = false;
+        egui::Window::new("Commands")
+            .collapsible(false)
+            .resizable(false)
+            .anchor(egui::Align2::CENTER_CENTER, [0.0, 0.0])
+            .show(ctx, |ui| {
+                ui.set_min_width(320.0);
+                let response = ui.add(
+                    egui::TextEdit::singleline(&mut self.palette_query)
+                        .hint_text("Search commands")
+                        .desired_width(f32::INFINITY),
+                );
+                response.request_focus();
+                if ui.input(|input| input.key_pressed(egui::Key::Enter)) {
+                    close = true;
+                }
+                let query = self.palette_query.trim().to_lowercase();
+                ui.add_space(6.0);
+                egui::ScrollArea::vertical()
+                    .max_height(360.0)
+                    .show(ui, |ui| {
+                        for (label, target) in actions {
+                            if !query.is_empty() && !label.to_lowercase().contains(&query) {
+                                continue;
+                            }
+                            let touches_thread_tool = matches!(
+                                target,
+                                Screen::ThreadPullRequests(0) | Screen::ThreadDevices(0)
+                            );
+                            if touches_thread_tool {
+                                continue;
+                            }
+                            let enabled = target != Screen::Connection || !self.ready();
+                            if big_button(ui, label, enabled) {
+                                chosen = Some(target);
+                                close = true;
+                            }
+                        }
+                    });
+            });
+        if let Some(target) = chosen {
+            match target {
+                Screen::NewTask => self.open_new_task(None),
+                Screen::Threads(project) => {
+                    self.screen = Screen::Threads(project);
+                    self.fetch_threads();
+                }
+                Screen::Issues => {
+                    self.screen = Screen::Issues;
+                    self.fetch_issue_trackers();
+                }
+                Screen::Workflows => {
+                    self.screen = Screen::Workflows;
+                    self.fetch_workflows();
+                }
+                Screen::Usage | Screen::ArchivedThreads => {
+                    self.screen = target;
+                    if target == Screen::ArchivedThreads {
+                        self.fetch_archived_threads();
+                    }
+                }
+                Screen::MobileSettings => self.screen = Screen::MobileSettings,
+                Screen::Diagnostics => {
+                    self.screen = Screen::Diagnostics;
+                    self.refresh_diagnostics();
+                }
+                Screen::Connection => {
+                    self.disconnect();
+                }
+                other => self.screen = other,
+            }
+        }
+        if close {
+            self.palette_open = false;
+            self.palette_query.clear();
         }
     }
 

@@ -1559,7 +1559,7 @@ pub fn render(page: Page<'_>) -> String {
     if (page.selected.is_none() && page.can_operate) || page.sent_draft.is_some() {
         out = out.replacen(
             "</head>",
-            r#"<script src="/workbench-composer.js" defer></script><script src="/workbench-palette.js" defer></script></head>"#,
+            r#"<script src="/workbench-composer.js" defer></script><script src="/workbench-palette.js" defer></script><script src="/workbench-notifications.js" defer></script></head>"#,
             1,
         );
     }
@@ -1586,7 +1586,7 @@ pub fn render(page: Page<'_>) -> String {
     } else {
         out.push_str(&draft_view(&page));
     }
-    out.push_str("</main></div></body></html>");
+    out.push_str("</main></div><div class=\"workbench-toasts\" data-workbench-toasts aria-live=\"polite\"></div></body></html>");
     out
 }
 

@@ -391,6 +391,7 @@ pub(crate) async fn guard(State(auth): State<Auth>, mut req: Request, next: Next
                 | "/workbench-device.js"
                 | "/workbench-settings.js"
                 | "/workbench-palette.js"
+                | "/workbench-notifications.js"
                 | "/inter-variable.woff2"
                 | "/pair"
                 | "/api/v1/auth/pair/redeem"

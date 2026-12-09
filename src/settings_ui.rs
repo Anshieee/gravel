@@ -158,6 +158,28 @@ pub const DIFF_IGNORE_WS_COOKIE: &str = "workbench_diff_ignore_ws";
 /// Cookie carrying the UI language setting (a supported locale code or
 /// `system`, upstream client-settings `language`).
 pub const LANGUAGE_COOKIE: &str = "workbench_language";
+/// Cookie carrying the thread-notification mode (`off`, `notifications`,
+/// `sound`, `notifications-and-sound`; upstream `notificationMode`).
+pub const NOTIFICATION_MODE_COOKIE: &str = "workbench_notification_mode";
+/// Cookie carrying the in-app toast preference (`1`/`0`; upstream
+/// `inAppNotificationsEnabled`).
+pub const IN_APP_NOTIFICATIONS_COOKIE: &str = "workbench_in_app_notifications";
+
+pub(crate) fn notification_mode_from_headers(headers: &HeaderMap) -> &'static str {
+    match cookie_value(headers, NOTIFICATION_MODE_COOKIE).as_deref() {
+        Some("notifications") => "notifications",
+        Some("sound") => "sound",
+        Some("notifications-and-sound") => "notifications-and-sound",
+        _ => "off",
+    }
+}
+
+pub(crate) fn in_app_notifications_from_headers(headers: &HeaderMap) -> bool {
+    matches!(
+        cookie_value(headers, IN_APP_NOTIFICATIONS_COOKIE).as_deref(),
+        Some("1" | "true" | "on")
+    )
+}
 
 /// Saved language setting for a request: the browser cookie wins over the
 /// shared server-settings store (`server.updateSettings` `language`), the
@@ -615,7 +637,8 @@ fn render_shell_with_dialog(
 </div></main>
 </div>
 {dialog}
-<script src="/workbench-settings.js" defer></script><script src="/workbench-palette.js" defer></script>
+<script src="/workbench-settings.js" defer></script><script src="/workbench-palette.js" defer></script><script src="/workbench-notifications.js" defer></script>
+<div class="workbench-toasts" data-workbench-toasts aria-live="polite"></div>
 </body></html>"##,
         lang = esc(locale),
         mode = theme.as_str(),
@@ -2281,11 +2304,60 @@ async fn general_page(State(app): State<App>, req: Request) -> SettingsResult {
         Some(&tr(locale, "language_description")),
         Some(&language_control),
     );
-    let unavailable = settings_row(
-        "Notifications, sidebar grouping, and confirmations",
+    // Notifications (upstream General → Notifications). The browser keeps
+    // the choice in cookies; assets/workbench-notifications.js consumes it
+    // for OS notifications, sound and in-app toasts.
+    let mode = notification_mode_from_headers(req.headers());
+    let mode_options = [
+        ("off", "Off"),
+        ("notifications", "Notifications"),
+        ("sound", "Sound"),
+        ("notifications-and-sound", "Notifications and sound"),
+    ]
+    .into_iter()
+    .map(|(value, label)| {
+        format!(
+            "<option value=\"{value}\"{}>{label}</option>",
+            if value == mode { " selected" } else { "" }
+        )
+    })
+    .collect::<String>();
+    let mode_control = format!(
+        "<form method=\"post\" action=\"/settings/general\">\
+         <select name=\"notification_mode\" aria-label=\"Thread notifications\">{mode_options}</select> \
+         <button class=\"btn\" type=\"submit\">{}</button></form>",
+        esc(&tr(locale, "save"))
+    );
+    let notifications_row = settings_row(
+        "Thread notifications",
         Some(
-            "These general preferences have no consumer in the Rust build \
-             yet and are not offered as dead controls.",
+            "System alerts when a thread finishes, fails, or needs input or \
+             approval. Applies to this device while T3 Code is open.",
+        ),
+        Some(&mode_control),
+    );
+    let in_app = in_app_notifications_from_headers(req.headers());
+    let in_app_control = format!(
+        "<form method=\"post\" action=\"/settings/general\">\
+         <label class=\"settings-toggle\"><input type=\"checkbox\" name=\"in_app_notifications\" value=\"1\"{}> \
+         In-app notifications</label> <button class=\"btn\" type=\"submit\">{}</button></form>",
+        if in_app { " checked" } else { "" },
+        esc(&tr(locale, "save"))
+    );
+    let in_app_row = settings_row(
+        "In-app notifications",
+        Some(
+            "Show a toast when another thread finishes, fails, or needs input \
+             or approval while this app has focus.",
+        ),
+        Some(&in_app_control),
+    );
+    let unavailable = settings_row(
+        "Sidebar grouping and confirmations",
+        Some(
+            "Navigation entries, project grouping/order and confirmation \
+             prompts have no consumer in the Rust sidebar yet and are not \
+             offered as dead controls.",
         ),
         None,
     );
@@ -2293,7 +2365,11 @@ async fn general_page(State(app): State<App>, req: Request) -> SettingsResult {
         "general",
         &tr(locale, "settings_general"),
         true,
-        &format!("{language_row}{row}{unavailable}"),
+        &format!(
+            "{language_row}{row}\
+             <h3 class=\"settings-subsection-title\">Notifications</h3>\
+             {notifications_row}{in_app_row}{unavailable}"
+        ),
     );
     Ok(Html(render_shell(
         &app,
@@ -2311,6 +2387,10 @@ struct GeneralForm {
     timestamp_format: Option<String>,
     #[serde(default)]
     language: Option<String>,
+    #[serde(default)]
+    notification_mode: Option<String>,
+    #[serde(default)]
+    in_app_notifications: Option<String>,
 }
 
 async fn general_form(
@@ -2330,6 +2410,14 @@ async fn general_form(
         && !crate::i18n::is_supported(language)
     {
         return (StatusCode::BAD_REQUEST, "Choose a language.").into_response();
+    }
+    if let Some(mode) = form.notification_mode.as_deref()
+        && !matches!(
+            mode,
+            "off" | "notifications" | "sound" | "notifications-and-sound"
+        )
+    {
+        return (StatusCode::BAD_REQUEST, "Choose a notification mode.").into_response();
     }
     // The cookie is device-local (upstream client settings). The shared
     // server-settings store is only updated by callers allowed to operate
@@ -2353,6 +2441,28 @@ async fn general_form(
         response.headers_mut().append(
             header::SET_COOKIE,
             pref_set_cookie(LANGUAGE_COOKIE, language, secure),
+        );
+    }
+    if let Some(mode) = form.notification_mode.as_deref() {
+        response.headers_mut().append(
+            header::SET_COOKIE,
+            pref_set_cookie(NOTIFICATION_MODE_COOKIE, mode, secure),
+        );
+    }
+    if form.in_app_notifications.is_some() {
+        response.headers_mut().append(
+            header::SET_COOKIE,
+            pref_set_cookie(IN_APP_NOTIFICATIONS_COOKIE, "1", secure),
+        );
+    } else if form.notification_mode.is_none()
+        && form.timestamp_format.is_none()
+        && form.language.is_none()
+    {
+        // The checkbox has its own form; an unchecked submit arrives with
+        // no field at all, which means "turn it off".
+        response.headers_mut().append(
+            header::SET_COOKIE,
+            pref_set_cookie(IN_APP_NOTIFICATIONS_COOKIE, "0", secure),
         );
     }
     response

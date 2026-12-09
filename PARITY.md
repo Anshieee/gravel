@@ -1,5 +1,23 @@
 # Workbench parity tracker
 
+## Needs owner input
+
+One ask per externally blocked item. These rows stay Pending/Partial until the input exists; nothing here is faked.
+
+| Needs | Unblocks |
+|---|---|
+| A T3 Code account with permission to approve a new device in Clerk, plus a T3 Connect relay allocation/endpoint and its credentials (or a test relay URL + mint key). | Hosted account link, `connect.*` enrollment/reachability, remote access through the relay, hosted push fan-out, and the mobile Connect onboarding screens. |
+| An Apple Developer program team, APNs auth key (`.p8`), bundle IDs + provisioning profiles, and a macOS host with Xcode. | Real iOS builds, simulator device hosts, APNs delivery, ActivityKit Live Activities, and `Simlock`. |
+| A Firebase project with `google-services.json` or a service-account key. | Real Android FCM push and the native ongoing-notification module. |
+| A Node.js/pnpm toolchain plus macOS and Windows code-signing/notarization certificates (and a Windows build host). | Electron shell packaging, installers, auto-update channels/staging, and macOS/Windows-specific desktop IPC behaviour. |
+| Live credentials for the external services we currently fixture-test: GitHub (`gh auth`), GitLab/Forgejo/Bitbucket/Azure tokens, Cursor Origin CLI auth, a TanStack Source private-beta token, Jira, and Linear. | Live forge/issue verification, real review/merge/create flows, and hosted repository identity. |
+| An OpenRouter (or other cloud voice/LLM) API key and a permitted model. | Cloud voice transcription/read-aloud and real text-generation drivers (thread titles, summaries, commit/PR/branch/review-guide text). |
+| A GNOME Shell session (not just Xvfb) with permission to load the extension. | `gnome-extension/` capture service parity. |
+| A Windows or WSL2 host reachable from this box. | `ipc/methods/wsl.ts` environment onboarding and WSL-backed projects. |
+| A desktop OS session that can grant Screen Recording and Accessibility permissions (or an owner-run desktop). | SnapShots capture/annotation setup and permission flow. |
+| An MDM/managed-policy profile (or a sample managed settings document) and its trust key. | Managed policy/managed settings parity and policy-refusal testing. |
+| A publishing target/domain and release credentials for the marketing/docs sites and signed update artifacts. | Marketing/docs site parity and end-to-end update install verification. |
+
 ## Handoff (2026-12-09, workflow engine merge)
 
 Recovered the unmerged durable workflow engine branch
@@ -31,7 +49,12 @@ with loopback fixtures only (server unit + approval + HTTP incl. a real
 binary run against a fake provider CLI). After merging with the newer
 tree the mobile suite is 51 unit + 9 behavior. The desktop client now
 also polls the same inbox and shows a Notifications window with unread
-count and thread links (compile/test-verified only).
+count and thread links (compile/test-verified only). The web General
+page now has the upstream Notifications section (thread mode +
+in-app toggle) and `workbench-notifications.js` delivers OS
+notifications/sound/toasts from the inbox; compared side-by-side with
+the real 0.1.15 General screen at 1440×1000
+(`/home/t3code/workbench-notification-verification/`).
 
 ## Handoff (2026-12-09, i18n application session)
 
@@ -338,7 +361,7 @@ Archive, Providers (catalog status), Access (link to `/access`), About
 | Upstream settings file | Rust `/settings/...` | Status | Evidence / gap |
 |---|---|---|---|
 | `_chat.settings.tsx` (layout) | Settings modal shell across `/settings/*`, blurred workspace backdrop, section links, keyboard search and close | Partial | 2026-12-09 compared 1440×900 Devices settings with live 0.1.15, then used /, typed Browser, and opened the matching section with Enter. Scoped project/environment controls and search within settings contents remain pending. |
-| `_chat.settings.general.tsx` | `/settings/general` (`src/settings_ui.rs`: timestamp-format select persisting the `workbench_timestamp_format` cookie, consumed by `web::format_timestamp_mode` in the workspace + transcript renderers) | Partial | Exercised 2026-12-09 by `tests/http.rs settings_pages_batch2_preferences_and_readonly_pages` (cookie set → transcript renders 12-hour) and Chromium. Gaps: `locale` mode cannot localize server-rendered (falls back to 24-hour UTC); notifications/sidebar/confirmations keys have no consumer and are not offered. Language row added 2026-12-09 (System default + supported locales by native name, `workbench_language` cookie + server-settings persistence, exercised by `tests/http.rs language_preference_negotiates_persists_and_localizes_web_and_ws_settings` and the de General screenshot) |
+| `_chat.settings.general.tsx` | `/settings/general` (`src/settings_ui.rs`: language, timestamp-format, thread-notification mode and in-app-toggle preferences persisting `workbench_language` / `workbench_timestamp_format` / `workbench_notification_mode` / `workbench_in_app_notifications`) | Partial | Exercised 2026-12-09 by `tests/http.rs settings_pages_batch2_preferences_and_readonly_pages` (12-hour transcript), `language_preference_negotiates_persists_and_localizes_web_and_ws_settings`, and `general_notifications_preferences_persist_and_drive_the_client_script` (section renders, mode cookie + selected state, unchecked checkbox writes 0, bad mode 400, script served). Side-by-side Chromium at 1440×1000: upstream `/settings/general` Notifications/Sidebar sections vs Workbench (`/home/t3code/workbench-notification-verification/{upstream-settings-general,workbench-general}.png`). `assets/workbench-notifications.js` polls the agent-awareness inbox every 15 s, fires OS notifications/sound/in-app toasts per the cookies, and is loaded in the workspace and settings shells. Gaps: navigation-entry/project-grouping/project-order/working-section and confirmation controls are not offered; upstream's per-thread OS notification suppression while focused is not implemented; browser permission is requested through `Notification.requestPermission()` only when the mode is saved from a permission-capable page (the Workbench page does not yet prompt inline) |
 | `_chat.settings.appearance.tsx` | `/settings/appearance` | Partial | Theme cookie only; upstream appearance/theme files absent |
 | `_chat.settings.chat.tsx` | `/settings/chat` (send-shortcut select → `workbench_send_shortcut` cookie consumed by `assets/workbench-composer.js`) | Partial | Same test (cookie persisted). Gaps: applies to the draft composer only (existing-thread composer unchanged); upstream `composerRequiresModifier` semantics ported for enter/mod-enter/mod-enter-multiline, keybinding-system resolution absent; rich-text/slash/follow-up keys not offered |
 | `_chat.settings.diffs.tsx` | `/settings/diffs` (ignore-whitespace select → `workbench_diff_ignore_ws` cookie consumed by `panels::git_view` → `workspace::diff_opts` `git diff -w`) | Partial | Same test (whitespace-only change hidden with `-w`, shown with `=0`) and Chromium. Gaps: layout/collapsed/proactive panels need a diff component; upstream default is ignore=true, ours matches via cookie absence |

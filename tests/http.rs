@@ -10290,3 +10290,110 @@ echo '{"type":"turn.completed"}'
     assert_eq!(activity["aggregate"]["activeCount"], 0, "{activity}");
     Ok(())
 }
+
+#[tokio::test]
+async fn general_notifications_preferences_persist_and_drive_the_client_script() -> Result<()> {
+    let directory = tempfile::tempdir()?;
+    let store = Store::open(Path::new(":memory:"))?;
+    store.add_project(directory.path().to_str().unwrap(), "Demo")?;
+    let router = Server::new(store, directory.path().join("worktrees"), None, None)?.router();
+
+    let page = text(get(&router, "/settings/general").await?).await?;
+    for needle in [
+        "Thread notifications",
+        "In-app notifications",
+        "Notifications and sound",
+        "workbench-notifications.js",
+        "data-workbench-toasts",
+    ] {
+        assert!(page.contains(needle), "missing {needle}: {page}");
+    }
+
+    // Mode cookie is accepted, persisted, and reflected back selected.
+    let response = form(
+        &router,
+        "/settings/general",
+        "notification_mode=notifications-and-sound".to_string(),
+    )
+    .await?;
+    assert_eq!(response.status(), StatusCode::SEE_OTHER);
+    let cookie = response
+        .headers()
+        .get(header::SET_COOKIE)
+        .unwrap()
+        .to_str()?
+        .to_string();
+    assert!(
+        cookie.starts_with("workbench_notification_mode=notifications-and-sound"),
+        "{cookie}"
+    );
+    let response = router
+        .clone()
+        .oneshot(
+            Request::get("/settings/general")
+                .header(header::HOST, "127.0.0.1:7878")
+                .header(
+                    header::COOKIE,
+                    "workbench_notification_mode=notifications-and-sound",
+                )
+                .body(Body::empty())?,
+        )
+        .await?;
+    let page = text(response).await?;
+    assert!(
+        page.contains("value=\"notifications-and-sound\" selected"),
+        "{page}"
+    );
+
+    // The checkbox form with no field means off, not "leave unchanged".
+    let response = form(
+        &router,
+        "/settings/general",
+        "in_app_notifications=1".to_string(),
+    )
+    .await?;
+    let cookie = response
+        .headers()
+        .get(header::SET_COOKIE)
+        .unwrap()
+        .to_str()?
+        .to_string();
+    assert!(
+        cookie.starts_with("workbench_in_app_notifications=1"),
+        "{cookie}"
+    );
+    let response = form(&router, "/settings/general", String::new()).await?;
+    let cookies: Vec<&str> = response
+        .headers()
+        .get_all(header::SET_COOKIE)
+        .iter()
+        .filter_map(|value| value.to_str().ok())
+        .collect();
+    assert!(
+        cookies
+            .iter()
+            .any(|cookie| cookie.starts_with("workbench_in_app_notifications=0")),
+        "{cookies:?}"
+    );
+
+    // Bad mode is refused.
+    let response = form(
+        &router,
+        "/settings/general",
+        "notification_mode=loud".to_string(),
+    )
+    .await?;
+    assert_eq!(response.status(), StatusCode::BAD_REQUEST);
+
+    let response = get(&router, "/workbench-notifications.js").await?;
+    assert_eq!(response.status(), StatusCode::OK);
+    assert_eq!(
+        response.headers().get(header::CONTENT_TYPE).unwrap(),
+        "text/javascript; charset=utf-8"
+    );
+    let script = text(response).await?;
+    assert!(script.contains("agent-awareness/deliveries"), "{script}");
+    assert!(script.contains("Notification.requestPermission"), "{script}");
+    assert!(script.contains("workbench_notification_mode"), "{script}");
+    Ok(())
+}

@@ -25,6 +25,15 @@ use crate::{
     workspace::{self, Entry},
 };
 
+/// Localized catalog message for a server-rendered page.
+fn tr(locale: &str, id: &str) -> String {
+    crate::i18n::t(locale, id)
+}
+
+fn locale(app: &App, headers: &HeaderMap) -> &'static str {
+    crate::settings_ui::locale_for_request(app, headers)
+}
+
 type PanelResult<T> = Result<T, ApiError>;
 
 pub(crate) fn routes() -> Router<App> {
@@ -207,25 +216,40 @@ async fn stop_schedule_form(
 async fn schedules_panel(
     State(app): State<App>,
     RoutePath(id): RoutePath<i64>,
+    headers: HeaderMap,
 ) -> PanelResult<Html<String>> {
     let thread = app.thread(id)?;
     let schedules = app.store.schedules(id)?;
+    let locale = locale(&app, &headers);
     let mut body = String::new();
     if !thread.archived {
-        write!(body, r#"<form class="workspace-forms panel" method="post" action="/thread/{id}/schedules">
-<label>Prompt <textarea name="prompt" rows="4" required></textarea></label>
-<label>Delay in seconds <input type="number" name="delay_seconds" min="0" max="31536000" value="300" required></label>
-<label>Repeat <select name="interval_seconds"><option value="0">Once</option>
-<option value="900">Every 15 minutes</option><option value="3600">Every hour</option>
-<option value="86400">Every day</option><option value="604800">Every week</option></select></label>
-<button type="submit">Schedule prompt</button></form>"#).unwrap();
+        write!(
+            body,
+            r#"<form class="workspace-forms panel" method="post" action="/thread/{id}/schedules">
+<label>{} <textarea name="prompt" rows="4" required></textarea></label>
+<label>{} <input type="number" name="delay_seconds" min="0" max="31536000" value="300" required></label>
+<label>{} <select name="interval_seconds"><option value="0">{}</option>
+<option value="900">{}</option><option value="3600">{}</option>
+<option value="86400">{}</option><option value="604800">{}</option></select></label>
+<button type="submit">{}</button></form>"#,
+            tr(locale, "prompt"),
+            tr(locale, "local.delay_seconds"),
+            tr(locale, "repeat"),
+            tr(locale, "once"),
+            tr(locale, "local.every_15_minutes"),
+            tr(locale, "every_hour"),
+            tr(locale, "every_day"),
+            tr(locale, "every_week"),
+            tr(locale, "local.schedule_prompt"),
+        )
+        .unwrap();
     }
     for schedule in schedules {
         let schedule_id = schedule.id;
         let state = if schedule.enabled {
-            "Scheduled"
+            tr(locale, "local.scheduled")
         } else {
-            "Inactive"
+            tr(locale, "local.inactive")
         };
         let prompt = escape(&schedule.prompt);
         write!(
@@ -234,17 +258,24 @@ async fn schedules_panel(
         )
         .unwrap();
         if schedule.enabled {
-            let due = crate::web::format_timestamp(schedule.next_at);
-            write!(body, "<p>Next run {due}</p>").unwrap();
+            let due = crate::i18n::format_datetime(locale, schedule.next_at);
+            let next = crate::i18n::t_with(locale, "local.next_run", &[("date", &due)]);
+            write!(body, "<p>{next}</p>").unwrap();
         }
         write!(
             body,
             r#"<form method="post" action="/thread/{id}/schedules/{schedule_id}/stop">
-<button type="submit">Stop future or queued runs</button></form></section>"#
+<button type="submit">{}</button></form></section>"#,
+            tr(locale, "local.stop_future_runs"),
         )
         .unwrap();
     }
-    Ok(Html(panel("Schedules", &thread, &body)))
+    Ok(Html(panel(
+        locale,
+        &tr(locale, "settings_scheduled_tasks"),
+        &thread,
+        &body,
+    )))
 }
 
 #[derive(Deserialize)]
@@ -274,19 +305,25 @@ async fn search_json(
 
 async fn search_panel(
     State(app): State<App>,
+    headers: HeaderMap,
     Query(query): Query<Search>,
 ) -> PanelResult<Html<String>> {
     let matches = search(&app, &query.q)?;
+    let locale = locale(&app, &headers);
     let value = escape(&query.q);
     let mut body = format!(
-        r#"<nav aria-label="Navigation"><a href="/">Threads</a></nav><h1>Search</h1>
+        r#"<nav aria-label="Navigation"><a href="/">{}</a></nav><h1>{}</h1>
 <form class="panel workspace-forms" method="get" action="/search">
-<label for="q">Search thread titles and messages</label>
+<label for="q">{}</label>
 <input type="search" id="q" name="q" maxlength="256" value="{value}" required>
-<button type="submit">Search</button></form>"#
+<button type="submit">{}</button></form>"#,
+        tr(locale, "threads"),
+        tr(locale, "search"),
+        tr(locale, "local.search_thread_titles"),
+        tr(locale, "search"),
     );
     if !query.q.trim().is_empty() && matches.is_empty() {
-        body.push_str("<p>No matching titles or messages.</p>");
+        write!(body, "<p>{}</p>", tr(locale, "local.no_matching_titles")).unwrap();
     }
     for result in matches {
         let href = match result.message_id {
@@ -295,7 +332,11 @@ async fn search_panel(
         };
         let title = escape(&result.title);
         let project = escape(&result.project);
-        let archived = if result.archived { " · Archived" } else { "" };
+        let archived = if result.archived {
+            format!(" · {}", tr(locale, "archived"))
+        } else {
+            String::new()
+        };
         let excerpt = escape(&result.excerpt);
         write!(
             body,
@@ -304,7 +345,7 @@ async fn search_panel(
         )
         .unwrap();
     }
-    Ok(Html(document("Search", &body)))
+    Ok(Html(document_localized(locale, &tr(locale, "search"), &body)))
 }
 
 #[derive(Deserialize)]
@@ -383,6 +424,7 @@ async fn save_file(app: &App, id: i64, form: FileSave, from_form: bool) -> Panel
 async fn save_file_form(
     State(app): State<App>,
     RoutePath(id): RoutePath<i64>,
+    headers: HeaderMap,
     Form(form): Form<FileSave>,
 ) -> Response {
     let path = form.path.clone();
@@ -391,17 +433,22 @@ async fn save_file_form(
     match save_file(&app, id, form, true).await {
         Ok(_) => Redirect::to(&href).into_response(),
         Err(error) => {
+            let locale = locale(&app, &headers);
             let reason = escape(error.message());
             let back = escape(&href);
             let draft = escape(&draft);
-            let content = document(
-                "File save failed",
+            let content = document_localized(
+                locale,
+                &tr(locale, "local.file_save_failed"),
                 &format!(
-                    r#"<h1>File save failed</h1>
-<p role="alert">{reason}</p><p><a href="{back}">Reload file</a></p>
-<label for="unsaved-draft">Unsaved draft</label>
+                    r#"<h1>{}</h1>
+<p role="alert">{reason}</p><p><a href="{back}">{}</a></p>
+<label for="unsaved-draft">{}</label>
 <textarea id="unsaved-draft" rows="16" readonly>
-{draft}</textarea>"#
+{draft}</textarea>"#,
+                    tr(locale, "local.file_save_failed"),
+                    tr(locale, "local.reload_file"),
+                    tr(locale, "local.unsaved_draft"),
                 ),
             );
             (error.status(), Html(content)).into_response()
@@ -423,9 +470,11 @@ async fn save_file_json(
 async fn files_panel(
     State(app): State<App>,
     RoutePath(id): RoutePath<i64>,
+    headers: HeaderMap,
     Query(selection): Query<FileSelection>,
 ) -> PanelResult<Html<String>> {
     let thread = app.thread(id)?;
+    let locale = locale(&app, &headers);
     let mut body = String::new();
     let path = if selection.path.is_empty() {
         "."
@@ -439,11 +488,16 @@ async fn files_panel(
     let up = file_link(id, parent, false);
     write!(body, "<p><code>{}</code></p>", escape(path)).unwrap();
     if path != "." {
-        write!(body, r#"<p><a href="{up}">Parent folder</a></p>"#).unwrap();
+        write!(
+            body,
+            r#"<p><a href="{up}">{}</a></p>"#,
+            tr(locale, "parent_folder")
+        )
+        .unwrap();
     }
     match file_content(&thread, &selection).await {
         Ok(FileContent::Directory { entries }) if entries.is_empty() => {
-            body.push_str("<p>This folder is empty.</p>");
+            write!(body, "<p>{}</p>", tr(locale, "folder_empty")).unwrap();
         }
         Ok(FileContent::Directory { entries }) => {
             body.push_str(r#"<ul class="workspace-files">"#);
@@ -460,24 +514,32 @@ async fn files_panel(
             body.push_str("</ul>");
         }
         Ok(FileContent::File { text, revision }) => {
-            pre(&mut body, "File contents", &text);
+            pre(&mut body, locale, &tr(locale, "file_contents"), &text);
             if html_file(path) {
                 let href = escape(&path_url(&format!("/thread/{id}/preview"), path, None));
-                write!(body, r#"<p><a href="{href}">Preview HTML</a></p>"#).unwrap();
+                write!(
+                    body,
+                    r#"<p><a href="{href}">{}</a></p>"#,
+                    tr(locale, "local.preview_html")
+                )
+                .unwrap();
             }
             if !thread.archived {
                 let path = escape(path);
                 let text = escape(&text);
-                write!(body, r#"<details class="workspace-forms panel"><summary>Edit file</summary>
+                write!(body, r#"<details class="workspace-forms panel"><summary>{}</summary>
 <form method="post" action="/thread/{id}/files" class="workspace-forms">
 <input type="hidden" name="path" value="{path}"><input type="hidden" name="revision" value="{revision}">
-<label for="file-text">File contents</label><textarea id="file-text" name="text" rows="16" spellcheck="false">
-{text}</textarea><button type="submit">Save file</button></form></details>"#).unwrap();
+<label for="file-text">{}</label><textarea id="file-text" name="text" rows="16" spellcheck="false">
+{text}</textarea><button type="submit">{}</button></form></details>"#
+                    , tr(locale, "local.edit_file")
+                    , tr(locale, "file_contents")
+                    , tr(locale, "save_file")).unwrap();
             }
         }
         Err(error) => write!(body, "<p role=\"alert\">{}</p>", escape(error.message())).unwrap(),
     }
-    Ok(Html(panel("Files", &thread, &body)))
+    Ok(Html(panel(locale, &tr(locale, "files"), &thread, &body)))
 }
 
 fn file_link(id: i64, path: &str, file: bool) -> String {
@@ -524,6 +586,7 @@ async fn preview_panel(
     Query(selection): Query<PreviewSelection>,
 ) -> PanelResult<Response> {
     let thread = app.thread(id)?;
+    let locale = locale(&app, &headers);
     if selection.path.is_empty() {
         let list = app.previews.list(id);
         let sessions = list["sessions"].as_array().expect("preview session array");
@@ -546,8 +609,10 @@ async fn preview_panel(
         };
         let mut body = format!(
             r#"<section class="live-browser" data-browser="{id}" data-tab="{}">
-<div class="browser-tab-bar"><a class="btn" href="?tab=new{embed}" aria-label="New tab" title="New tab">{}</a>"#,
+<div class="browser-tab-bar"><a class="btn" href="?tab=new{embed}" aria-label="{}" title="{}">{}</a>"#,
             escape(tab),
+            tr(locale, "new_tab"),
+            tr(locale, "new_tab"),
             crate::web::symbol("plus")
         );
         for snapshot in sessions
@@ -574,31 +639,37 @@ async fn preview_panel(
             .unwrap();
         }
         body.push_str(r#"</div><div class="browser-toolbar">"#);
-        for (command, label, icon) in [
-            ("back", "Go back", "left"),
-            ("forward", "Go forward", "right"),
-            ("reload", "Reload", "refresh"),
+        for (command, label_id, icon) in [
+            ("back", "go_back", "left"),
+            ("forward", "go_forward", "right"),
+            ("reload", "reload", "refresh"),
         ] {
+            let label = tr(locale, label_id);
             write!(body, r#"<button class="icon-control" type="button" data-browser-command="{command}" aria-label="{label}" title="{label}" disabled>{}</button>"#,
                 crate::web::symbol(icon)).unwrap();
         }
-        write!(body, r#"<form data-browser-address><input name="url" type="text" aria-label="Browser address" placeholder="Search or enter URL" value="{}" required maxlength="2048">
-<button class="visually-hidden" type="submit">Go</button></form>"#, escape(url)).unwrap();
+        write!(body, r#"<form data-browser-address><input name="url" type="text" aria-label="{}" placeholder="{}" value="{}" required maxlength="2048">
+<button class="visually-hidden" type="submit">Go</button></form>"#, tr(locale, "local.browser_address"), tr(locale, "search_or_enter_url"), escape(url)).unwrap();
         if selected.is_some() {
-            write!(body, r#"<select data-browser-size aria-label="Viewport size"><option value="">Fill</option><option>390x844</option><option>768x1024</option><option>1440x900</option></select>
-<button class="btn" type="button" data-browser-command="takeControl" hidden>Take control</button>
-<button class="icon-control" type="button" data-browser-command="close" aria-label="Close tab" title="Close tab">{}</button>"#,
-                crate::web::symbol("close")).unwrap();
+            write!(body, r#"<select data-browser-size aria-label="{}"><option value="">Fill</option><option>390x844</option><option>768x1024</option><option>1440x900</option></select>
+<button class="btn" type="button" data-browser-command="takeControl" hidden>{}</button>
+<button class="icon-control" type="button" data-browser-command="close" aria-label="{}" title="{}">{}</button>"#,
+                tr(locale, "local.viewport_size"), tr(locale, "take_control"), tr(locale, "close_tab"), tr(locale, "close_tab"), crate::web::symbol("close")).unwrap();
         }
         body.push_str(r#"</div><p class="browser-status" data-browser-status role="status"></p>"#);
         if selected.is_some() {
             body.push_str(r#"<div class="browser-canvas"><img data-browser-frame hidden alt="Interactive browser" tabindex="0" draggable="false"></div>"#);
         } else {
             let servers = crate::local_servers::scan(&app, Some(id)).await;
-            write!(body, r#"<section class="preview-local-servers"><header><h2>{}Local servers</h2>
-<a class="icon-control" href="?tab=new{embed}" aria-label="Refresh local servers" title="Refresh local servers">{}</a>
+            let refresh_label = format!(
+                "{} {}",
+                tr(locale, "refresh"),
+                tr(locale, "local_servers")
+            );
+            write!(body, r#"<section class="preview-local-servers"><header><h2>{}{}</h2>
+<a class="icon-control" href="?tab=new{embed}" aria-label="{refresh_label}" title="{refresh_label}">{}</a>
 </header>"#,
-                crate::web::symbol("globe"), crate::web::symbol("refresh")).unwrap();
+                crate::web::symbol("globe"), tr(locale, "local_servers"), crate::web::symbol("refresh")).unwrap();
             if servers.is_empty() {
                 let message = if cfg!(target_os = "linux") {
                     "Run a development server in this task’s terminal to see its address here."
@@ -623,24 +694,25 @@ async fn preview_panel(
             }
             write!(
                 body,
-                r#"<a class="btn" href="/thread/{id}/terminal">Open terminal</a></section>"#
+                r#"<a class="btn" href="/thread/{id}/terminal">{}</a></section>"#,
+                tr(locale, "open_terminal")
             )
             .unwrap();
         }
         body.push_str(r#"</section><script src="/workbench-browser.js" defer></script>"#);
         let html = if selection.embed {
-            document("Browser", &body).replacen(
+            document_localized(locale, &tr(locale, "browser"), &body).replacen(
                 "class=\"workspace-panel\"",
                 "class=\"browser-embedded\"",
                 1,
             )
         } else {
-            panel("Browser", &thread, &body)
+            panel(locale, &tr(locale, "browser"), &thread, &body)
         };
         let appearance = crate::settings_ui::theme_from_headers(&headers).as_str();
         let html = html.replacen(
-            "<html lang=\"en\">",
-            &format!("<html lang=\"en\" data-appearance-mode=\"{appearance}\">"),
+            &format!("<html lang=\"{locale}\">"),
+            &format!("<html lang=\"{locale}\" data-appearance-mode=\"{appearance}\">"),
             1,
         );
         return Ok(([(header::CONTENT_SECURITY_POLICY,
@@ -669,7 +741,7 @@ async fn preview_panel(
 <button class="btn" type="submit" formaction="/thread/{id}/preview/record">Download recording</button>
 </form></details>"#
     );
-    Ok(Html(panel("HTML preview", &thread, &body)).into_response())
+    Ok(Html(panel(locale, &tr(locale, "local.html_preview"), &thread, &body)).into_response())
 }
 
 #[derive(Deserialize)]
@@ -920,8 +992,16 @@ async fn git_panel(
     headers: HeaderMap,
     RoutePath(id): RoutePath<i64>,
 ) -> PanelResult<Html<String>> {
+    let locale = locale(&app, &headers);
     Ok(Html(
-        render_git(&app, &app.thread(id)?, None, diff_ignore_whitespace(&headers)).await,
+        render_git(
+            &app,
+            &app.thread(id)?,
+            None,
+            diff_ignore_whitespace(&headers),
+            locale,
+        )
+        .await,
     ))
 }
 
@@ -933,8 +1013,16 @@ async fn git_form(
 ) -> PanelResult<Html<String>> {
     let thread = app.thread(id)?;
     let result = run_git(&thread, action).await;
+    let locale = locale(&app, &headers);
     Ok(Html(
-        render_git(&app, &thread, Some(result), diff_ignore_whitespace(&headers)).await,
+        render_git(
+            &app,
+            &thread,
+            Some(result),
+            diff_ignore_whitespace(&headers),
+            locale,
+        )
+        .await,
     ))
 }
 
@@ -943,39 +1031,45 @@ async fn render_git(
     thread: &Thread,
     result: Option<PanelResult<Output>>,
     ignore_whitespace: bool,
+    locale: &str,
 ) -> String {
     let id = thread.id;
     let mut body = String::new();
-    output(&mut body, result);
+    output(&mut body, result, locale);
     match git_view(thread, ignore_whitespace).await {
         Ok(view) => {
-            pre(&mut body, "Working tree", &view.status);
+            pre(&mut body, locale, &tr(locale, "local.working_tree"), &view.status);
             if !thread.archived && thread.status != "running" {
                 write!(
                     body,
                     r#"
 <section class="panel workspace-forms">
-    <h2>Changes</h2>
+    <h2>{}</h2>
     <form method="post" action="/thread/{id}/git">
         <input type="hidden" name="operation" value="stage">
         <label>Path <input name="value" placeholder="src/lib.rs" required></label>
-        <button type="submit">Stage path</button>
+        <button type="submit">{}</button>
     </form>
     <form method="post" action="/thread/{id}/git">
         <input type="hidden" name="operation" value="commit">
-        <label>Commit message <input name="value" required></label>
-        <button type="submit">Commit staged changes</button>
+        <label>{} <input name="value" required></label>
+        <button type="submit">{}</button>
     </form>
     <form method="post" action="/thread/{id}/git">
         <input type="hidden" name="operation" value="push">
-        <button type="submit">Push branch</button>
+        <button type="submit">{}</button>
     </form>
-</section>"#
+</section>"#,
+                    tr(locale, "changes"),
+                    tr(locale, "local.stage_path"),
+                    tr(locale, "commit_message"),
+                    tr(locale, "local.commit_staged_changes"),
+                    tr(locale, "local.push_branch"),
                 )
                 .unwrap();
             }
-            pre(&mut body, "Diff", &view.diff);
-            pre(&mut body, "Recent commits", &view.log);
+            pre(&mut body, locale, &tr(locale, "diff"), &view.diff);
+            pre(&mut body, locale, &tr(locale, "local.recent_commits"), &view.log);
         }
         Err(error) => {
             write!(body, "<p role=\"alert\">{}</p>", escape(error.message())).unwrap();
@@ -984,7 +1078,12 @@ async fn render_git(
     if let Ok(snapshot) = app.snapshot(id)
         && !snapshot.runs.is_empty()
     {
-        body.push_str(r#"<section class="panel workspace-output"><h2>Run changes</h2><ul>"#);
+        write!(
+            body,
+            r#"<section class="panel workspace-output"><h2>{}</h2><ul>"#,
+            tr(locale, "local.run_changes")
+        )
+        .unwrap();
         for run in snapshot.runs.iter().rev().take(20) {
             let run_id = run.id;
             let status = escape(&run.status);
@@ -996,7 +1095,7 @@ async fn render_git(
         }
         body.push_str("</ul></section>");
     }
-    panel("Git", thread, &body)
+    panel(locale, &tr(locale, "git"), thread, &body)
 }
 
 fn run_diff(app: &App, id: i64, run_id: i64) -> PanelResult<RunDiff> {
@@ -1008,25 +1107,38 @@ fn run_diff(app: &App, id: i64, run_id: i64) -> PanelResult<RunDiff> {
 async fn run_diff_panel(
     State(app): State<App>,
     RoutePath((id, run_id)): RoutePath<(i64, i64)>,
+    headers: HeaderMap,
 ) -> PanelResult<Html<String>> {
     let thread = app.thread(id)?;
+    let locale = locale(&app, &headers);
     let diff = run_diff(&app, id, run_id)?;
     let mut body = format!("<p>Run {run_id}</p>");
     if diff.before.is_some() || diff.after.is_some() {
         pre(
             &mut body,
-            "Working tree before the run",
-            diff.before.as_deref().unwrap_or("Unavailable"),
+            locale,
+            &tr(locale, "local.working_tree_before_run"),
+            diff.before
+                .as_deref()
+                .unwrap_or(&tr(locale, "unavailable")),
         );
         pre(
             &mut body,
-            "Working tree after the run",
-            diff.after.as_deref().unwrap_or("Unavailable"),
+            locale,
+            &tr(locale, "local.working_tree_after_run"),
+            diff.after
+                .as_deref()
+                .unwrap_or(&tr(locale, "unavailable")),
         );
     } else {
         body.push_str("<p>Working tree snapshots are unavailable for this run.</p>");
     }
-    Ok(Html(panel("Run changes", &thread, &body)))
+    Ok(Html(panel(
+        locale,
+        &tr(locale, "local.run_changes"),
+        &thread,
+        &body,
+    )))
 }
 
 async fn run_diff_json(
@@ -1069,25 +1181,31 @@ async fn terminal_json(
 async fn terminal_panel(
     State(app): State<App>,
     RoutePath(id): RoutePath<i64>,
+    headers: HeaderMap,
 ) -> PanelResult<Html<String>> {
+    let locale = locale(&app, &headers);
     Ok(Html(render_terminal(
         &app.thread(id)?,
         app.terminals.snapshot(id).await,
         None,
+        locale,
     )))
 }
 
 async fn terminal_form(
     State(app): State<App>,
     RoutePath(id): RoutePath<i64>,
+    headers: HeaderMap,
     Form(form): Form<Command>,
 ) -> PanelResult<Html<String>> {
     let thread = app.thread(id)?;
     let result = run_terminal(&thread, form).await;
+    let locale = locale(&app, &headers);
     Ok(Html(render_terminal(
         &thread,
         app.terminals.snapshot(id).await,
         Some(result),
+        locale,
     )))
 }
 
@@ -1168,15 +1286,18 @@ async fn terminal_session_json(
 async fn terminal_session_form(
     State(app): State<App>,
     RoutePath(id): RoutePath<i64>,
+    headers: HeaderMap,
     Form(form): Form<TerminalAction>,
 ) -> PanelResult<Response> {
     let thread = app.thread(id)?;
+    let locale = locale(&app, &headers);
     let result = interactive_terminal(&app, &thread, form).await;
     if let Err(error) = result {
         return Ok(Html(render_terminal(
             &thread,
             app.terminals.snapshot(id).await,
             Some(Err(error)),
+            locale,
         ))
         .into_response());
     }
@@ -1186,23 +1307,26 @@ async fn terminal_session_form(
 async fn terminal_output(
     State(app): State<App>,
     RoutePath(id): RoutePath<i64>,
+    headers: HeaderMap,
 ) -> PanelResult<Html<String>> {
     app.thread(id)?;
+    let locale = locale(&app, &headers);
     let mut content = String::new();
     let refresh = if let Some(snapshot) = app.terminals.snapshot(id).await {
         let plain = strip_ansi_escapes::strip_str(&snapshot.text);
-        pre(&mut content, "Terminal output", &plain);
+        pre(&mut content, locale, &tr(locale, "terminal_output"), &plain);
         if snapshot.running {
             r#"<meta http-equiv="refresh" content="2">"#
         } else {
             ""
         }
     } else {
-        content.push_str("<p>Terminal closed.</p>");
+        write!(content, "<p>{}</p>", tr(locale, "terminal_closed")).unwrap();
         ""
     };
-    Ok(Html(document_with_head(
-        "Terminal output",
+    Ok(Html(document_with_head_localized(
+        locale,
+        &tr(locale, "terminal_output"),
         refresh,
         &content,
     )))
@@ -1259,51 +1383,57 @@ fn render_terminal(
     thread: &Thread,
     session: Option<TerminalSnapshot>,
     result: Option<PanelResult<Output>>,
+    locale: &str,
 ) -> String {
     let mut body = String::new();
     let id = thread.id;
     write!(
         body,
-        "<p>Working directory <code>{}</code></p>",
+        "<p>{} <code>{}</code></p>",
+        tr(locale, "local.working_directory"),
         escape(&thread.cwd)
     )
     .unwrap();
     let running = session.as_ref().is_some_and(|session| session.running);
     if session.is_some() {
-        write!(body, r#"<iframe class="transcript-frame" src="/thread/{id}/terminal/output" title="Terminal output"></iframe>
+        write!(body, r#"<iframe class="transcript-frame" src="/thread/{id}/terminal/output" title="{}"></iframe>
 <form class="workspace-forms" method="post" action="/thread/{id}/terminal/session">
-<button type="submit" name="operation" value="close">Close terminal</button></form>"#).unwrap();
+<button type="submit" name="operation" value="close">{}</button></form>"#,
+            tr(locale, "terminal_output"), tr(locale, "close_terminal")).unwrap();
     }
     if !thread.archived && running {
         write!(body, r#"<form class="panel workspace-forms" method="post" action="/thread/{id}/terminal/session">
-<label for="terminal-input">Terminal input</label>
+<label for="terminal-input">{}</label>
 <input id="terminal-input" name="input" maxlength="16384" spellcheck="false">
-<button type="submit" name="operation" value="input">Send input</button>
-<button type="submit" name="operation" value="interrupt">Send Ctrl+C</button></form>"#).unwrap();
+<button type="submit" name="operation" value="input">{}</button>
+<button type="submit" name="operation" value="interrupt">{}</button></form>"#,
+            tr(locale, "terminal_input"), tr(locale, "local.send_input"), tr(locale, "local.send_ctrl_c")).unwrap();
     } else if !thread.archived {
         write!(
             body,
             r#"<form class="workspace-forms" method="post" action="/thread/{id}/terminal/session">
-<button type="submit" name="operation" value="open">Open interactive terminal</button></form>"#
+<button type="submit" name="operation" value="open">{}</button></form>"#,
+            tr(locale, "local.open_interactive_terminal")
         )
         .unwrap();
     }
     if !thread.archived {
         write!(body, r#"<form class="panel workspace-forms" method="post" action="/thread/{id}/terminal">
-<label for="command">One-off command</label>
+<label for="command">{}</label>
 <textarea id="command" name="command" rows="4" required maxlength="16384" spellcheck="false"></textarea>
-<button type="submit">Run command</button>
-</form>"#).unwrap();
+<button type="submit">{}</button>
+</form>"#, tr(locale, "local.one_off_command"), tr(locale, "local.run_command")).unwrap();
     }
-    output(&mut body, result);
-    panel("Terminal", thread, &body)
+    output(&mut body, result, locale);
+    panel(locale, &tr(locale, "terminal"), thread, &body)
 }
 
-fn pre(body: &mut String, title: &str, text: &str) {
+fn pre(body: &mut String, locale: &str, title: &str, text: &str) {
     if text.trim().is_empty() {
         write!(
             body,
-            r#"<section class="panel workspace-output"><h2>{title}</h2><p>No output.</p></section>"#
+            r#"<section class="panel workspace-output"><h2>{title}</h2><p>{}</p></section>"#,
+            tr(locale, "no_output")
         )
         .unwrap();
     } else {
@@ -1630,19 +1760,32 @@ async fn create_issue_json(
 async fn create_review_form(
     State(app): State<App>,
     RoutePath(id): RoutePath<i64>,
+    headers: HeaderMap,
     Form(form): Form<NewPullRequest>,
 ) -> PanelResult<Html<String>> {
     let thread = app.thread(id)?;
+    let locale = locale(&app, &headers);
     ensure_forge_edit(&thread)?;
     let backend = RemoteForge::detect(Path::new(&thread.cwd)).await?;
     let result = backend.create_review(&thread, form).await;
     if let Ok(created) = &result {
         link_created_pull_request(&app, &thread, &created.url).await;
     }
+    let item_label = if backend.review_label() == "merge request" {
+        tr(locale, "local.merge_requests")
+    } else {
+        tr(locale, "pull_requests")
+    };
     Ok(Html(render_forge_result(
+        locale,
         &thread,
         backend.label(),
-        backend.review_label(),
+        &item_label,
+        (
+            "local.pull_request_created",
+            "local.open_pull_request",
+            "local.could_not_create_pull_request",
+        ),
         result,
     )))
 }
@@ -1650,40 +1793,48 @@ async fn create_review_form(
 async fn create_issue_form(
     State(app): State<App>,
     RoutePath(id): RoutePath<i64>,
+    headers: HeaderMap,
     Form(form): Form<NewIssue>,
 ) -> PanelResult<Html<String>> {
     let thread = app.thread(id)?;
+    let locale = locale(&app, &headers);
     ensure_forge_edit(&thread)?;
     let cwd = Path::new(&thread.cwd);
     let backend = RemoteForge::detect(cwd).await?;
     let result = backend.create_issue(cwd, form).await;
+    let item_label = tr(locale, "issues");
     Ok(Html(render_forge_result(
+        locale,
         &thread,
         backend.label(),
-        "issue",
+        &item_label,
+        (
+            "local.issue_created",
+            "local.open_issue",
+            "local.could_not_create_issue",
+        ),
         result,
     )))
 }
 
 fn render_forge_result(
+    locale: &str,
     thread: &Thread,
     label: &str,
     item: &str,
+    ids: (&str, &str, &str),
     result: PanelResult<CreatedPullRequest>,
 ) -> String {
     let mut body = String::new();
+    let _ = item;
     match result {
         Ok(created) => {
-            write!(body, "<p>Created {item}.</p>").unwrap();
-            remote_link(&mut body, &created.url, &format!("Open {item}"));
+            write!(body, "<p>{}</p>", tr(locale, ids.0)).unwrap();
+            remote_link(&mut body, &created.url, &tr(locale, ids.1));
         }
-        Err(error) => pre(
-            &mut body,
-            &format!("Could not create {item}"),
-            error.message(),
-        ),
+        Err(error) => pre(&mut body, locale, &tr(locale, ids.2), error.message()),
     }
-    panel(label, thread, &body)
+    panel(locale, label, thread, &body)
 }
 
 async fn pull_requests_json(
@@ -1742,50 +1893,71 @@ async fn create_pr_json(
 async fn create_pr_form(
     State(app): State<App>,
     RoutePath(id): RoutePath<i64>,
+    headers: HeaderMap,
     Form(form): Form<NewPullRequest>,
 ) -> PanelResult<Html<String>> {
     let thread = app.thread(id)?;
+    let locale = locale(&app, &headers);
     let mut body = String::new();
     match create_pr(&thread, form).await {
         Ok(pr) => {
-            body.push_str("<p>Pull request created.</p>");
-            remote_link(&mut body, &pr.url, "Open pull request");
+            write!(body, "<p>{}</p>", tr(locale, "local.pull_request_created")).unwrap();
+            remote_link(&mut body, &pr.url, &tr(locale, "local.open_pull_request"));
         }
-        Err(error) => pre(&mut body, "Could not create pull request", error.message()),
+        Err(error) => pre(
+            &mut body,
+            locale,
+            &tr(locale, "local.could_not_create_pull_request"),
+            error.message(),
+        ),
     }
-    Ok(Html(panel("GitHub", &thread, &body)))
+    Ok(Html(panel(locale, "GitHub", &thread, &body)))
 }
 
 async fn github_panel(
     State(app): State<App>,
     RoutePath(id): RoutePath<i64>,
+    headers: HeaderMap,
 ) -> PanelResult<Html<String>> {
     let thread = app.thread(id)?;
+    let locale = locale(&app, &headers);
     Ok(Html(
-        render_forge_panel(&thread, RemoteForge::GitHub, "github").await,
+        render_forge_panel(locale, &thread, RemoteForge::GitHub, "github").await,
     ))
 }
 
 async fn source_control_panel(
     State(app): State<App>,
     RoutePath(id): RoutePath<i64>,
+    headers: HeaderMap,
 ) -> PanelResult<Html<String>> {
     let thread = app.thread(id)?;
+    let locale = locale(&app, &headers);
     let backend = RemoteForge::detect(Path::new(&thread.cwd)).await?;
     Ok(Html(
-        render_forge_panel(&thread, backend, "source-control").await,
+        render_forge_panel(locale, &thread, backend, "source-control").await,
     ))
 }
 
-async fn render_forge_panel(thread: &Thread, backend: RemoteForge, route: &str) -> String {
+async fn render_forge_panel(
+    locale: &str,
+    thread: &Thread,
+    backend: RemoteForge,
+    route: &str,
+) -> String {
     let id = thread.id;
     let cwd = Path::new(&thread.cwd);
     let label = backend.label();
-    let item = backend.review_label();
-    let items = if item == "merge request" {
-        "Merge requests"
+    let is_merge = backend.review_label() == "merge request";
+    let items = if is_merge {
+        tr(locale, "local.merge_requests")
     } else {
-        "Pull requests"
+        tr(locale, "pull_requests")
+    };
+    let item_singular = if is_merge {
+        tr(locale, "local.merge_requests")
+    } else {
+        tr(locale, "pull_requests")
     };
     let capabilities = backend.capabilities();
     let list_issues = capabilities.as_ref().is_none_or(|caps| caps.list_issues);
@@ -1802,7 +1974,19 @@ async fn render_forge_panel(thread: &Thread, backend: RemoteForge, route: &str) 
             )
             .unwrap();
             if prs.is_empty() {
-                write!(body, "<p>No open {item}s.</p>").unwrap();
+                write!(
+                    body,
+                    "<p>{}</p>",
+                    tr(
+                        locale,
+                        if is_merge {
+                            "local.no_open_merge_requests"
+                        } else {
+                            "local.no_open_pull_requests"
+                        }
+                    )
+                )
+                .unwrap();
             }
             for pr in prs {
                 body.push_str("<div>");
@@ -1813,18 +1997,29 @@ async fn render_forge_panel(thread: &Thread, backend: RemoteForge, route: &str) 
         }
         Err(error) => pre(
             &mut body,
-            &format!("Could not list {item}s"),
+            locale,
+            &format!("Could not list {item_singular}"),
             &format!("{error:#}"),
         ),
     }
     match issues {
         Ok(_) if !list_issues => {
-            write!(body, "<p>Issue tracking is unavailable for {label}.</p>").unwrap();
+            let message = crate::i18n::t_with(
+                locale,
+                "local.issue_tracking_unavailable",
+                &[("label", label)],
+            );
+            write!(body, "<p>{message}</p>").unwrap();
         }
         Ok(issues) => {
-            body.push_str(r#"<section class="panel workspace-output"><h2>Issues</h2>"#);
+            write!(
+                body,
+                r#"<section class="panel workspace-output"><h2>{}</h2>"#,
+                tr(locale, "issues")
+            )
+            .unwrap();
             if issues.is_empty() {
-                body.push_str("<p>No open issues.</p>");
+                write!(body, "<p>{}</p>", tr(locale, "local.no_open_issues")).unwrap();
             }
             for issue in issues {
                 body.push_str("<div>");
@@ -1837,50 +2032,85 @@ async fn render_forge_panel(thread: &Thread, backend: RemoteForge, route: &str) 
             }
             body.push_str("</section>");
         }
-        Err(error) => pre(&mut body, "Could not list issues", &format!("{error:#}")),
+        Err(error) => pre(
+            &mut body,
+            locale,
+            &tr(locale, "local.could_not_list_issues"),
+            &format!("{error:#}"),
+        ),
     }
     if !thread.archived && thread.status != "running" {
         let draft = if capabilities.as_ref().is_none_or(|caps| caps.create_draft_review) {
-            r#"<label><input name="draft" type="checkbox" value="true"> Draft</label>"#
+            format!(
+                r#"<label><input name="draft" type="checkbox" value="true"> {}</label>"#,
+                tr(locale, "draft")
+            )
         } else {
-            ""
+            String::new()
         };
+        let create_heading = tr(
+            locale,
+            if is_merge {
+                "local.create_a_merge_request"
+            } else {
+                "local.create_a_pull_request"
+            },
+        );
         write!(
             body,
-            r#"<section class="panel workspace-output"><h2>Create a {item}</h2>
-<p>Push the topic branch before creating a {item}.</p>
+            r#"<section class="panel workspace-output"><h2>{create_heading}</h2>
+<p>{}</p>
 <form class="workspace-forms" method="post" action="/thread/{id}/{route}">
-<label>Title <input type="text" name="title" required></label>
-<label>Description <textarea name="body" rows="5"></textarea></label>
-<label>Base branch <input type="text" name="base" placeholder="Repository default"></label>
+<label>{} <input type="text" name="title" required></label>
+<label>{} <textarea name="body" rows="5"></textarea></label>
+<label>{} <input type="text" name="base" placeholder="{}"></label>
 {draft}
-<button class="btn btn-primary" type="submit">Create {item}</button></form></section>"#
+<button class="btn btn-primary" type="submit">{create_heading}</button></form></section>"#,
+            tr(locale, "local.push_topic_branch"),
+            tr(locale, "title"),
+            tr(locale, "description"),
+            tr(locale, "branch"),
+            tr(locale, "default_branch"),
         )
         .unwrap();
         if route == "source-control" && capabilities.as_ref().is_none_or(|caps| caps.create_issue) {
             write!(
                 body,
-                r#"<section class="panel workspace-output"><h2>Create an issue</h2>
+                r#"<section class="panel workspace-output"><h2>{}</h2>
 <form class="workspace-forms" method="post" action="/thread/{id}/source-control/issues">
-<label>Title <input type="text" name="title" required></label>
-<label>Description <textarea name="body" rows="5"></textarea></label>
-<button class="btn btn-primary" type="submit">Create issue</button></form></section>"#
+<label>{} <input type="text" name="title" required></label>
+<label>{} <textarea name="body" rows="5"></textarea></label>
+<button class="btn btn-primary" type="submit">{}</button></form></section>"#,
+                tr(locale, "local.create_an_issue"),
+                tr(locale, "title"),
+                tr(locale, "description"),
+                tr(locale, "local.create_issue"),
             )
             .unwrap();
         }
     }
-    panel(label, thread, &body)
+    panel(locale, label, thread, &body)
 }
 
-async fn pull_requests_panel(State(app): State<App>) -> PanelResult<Html<String>> {
+async fn pull_requests_panel(
+    State(app): State<App>,
+    headers: HeaderMap,
+) -> PanelResult<Html<String>> {
+    let locale = locale(&app, &headers);
     let threads = app.store.threads(false)?;
-    let mut body = String::from(
-        r#"<nav aria-label="Workspace"><a href="/">Threads</a> <a href="/issues">Issues</a> <a href="/usage">Usage</a> <a href="/workflows">Workflows</a></nav>
-<h1>Pull requests</h1><p class="form-hint">Open reviews across your threads, grouped by thread. Each thread reads its own repository remote.</p>"#,
+    let mut body = format!(
+        r#"<nav aria-label="Workspace"><a href="/">{}</a> <a href="/issues">{}</a> <a href="/usage">{}</a> <a href="/workflows">{}</a></nav>
+<h1>{}</h1><p class="form-hint">{}</p>"#,
+        tr(locale, "threads"),
+        tr(locale, "issues"),
+        tr(locale, "usage"),
+        tr(locale, "workflows"),
+        tr(locale, "pull_requests"),
+        tr(locale, "local.open_reviews_hint"),
     );
     if threads.is_empty() {
-        body.push_str("<p>No threads yet.</p>");
-        return Ok(Html(document("Pull requests", &body)));
+        write!(body, "<p>{}</p>", tr(locale, "no_threads_yet")).unwrap();
+        return Ok(Html(document_localized(locale, &tr(locale, "pull_requests"), &body)));
     }
     for thread in &threads {
         let cwd = Path::new(&thread.cwd);
@@ -1899,7 +2129,7 @@ async fn pull_requests_panel(State(app): State<App>) -> PanelResult<Html<String>
             }
         };
         let label = backend.label();
-        let item = backend.review_label();
+        let is_merge = backend.review_label() == "merge request";
         write!(
             body,
             r#"<section class="panel workspace-output"><h2><a href="/?thread={}">{}</a> <span class="badge">{label}</span></h2>"#,
@@ -1910,7 +2140,19 @@ async fn pull_requests_panel(State(app): State<App>) -> PanelResult<Html<String>
         match backend.reviews(cwd).await {
             Ok(prs) => {
                 if prs.is_empty() {
-                    write!(body, "<p>No open {item}s.</p>").unwrap();
+                    write!(
+                        body,
+                        "<p>{}</p>",
+                        tr(
+                            locale,
+                            if is_merge {
+                                "local.no_open_merge_requests"
+                            } else {
+                                "local.no_open_pull_requests"
+                            }
+                        )
+                    )
+                    .unwrap();
                 }
                 for pr in prs {
                     body.push_str("<div>");
@@ -1924,15 +2166,17 @@ async fn pull_requests_panel(State(app): State<App>) -> PanelResult<Html<String>
         }
         write!(
             body,
-            r#"<p><a href="/thread/{}/source-control">Open source control for this thread</a></p></section>"#,
-            thread.id
+            r#"<p><a href="/thread/{}/source-control">{}</a></p></section>"#,
+            thread.id,
+            tr(locale, "local.open_source_control_for_thread")
         )
         .unwrap();
     }
-    Ok(Html(document("Pull requests", &body)))
+    Ok(Html(document_localized(locale, &tr(locale, "pull_requests"), &body)))
 }
 
-async fn usage_panel(State(app): State<App>) -> PanelResult<Html<String>> {
+async fn usage_panel(State(app): State<App>, headers: HeaderMap) -> PanelResult<Html<String>> {
+    let locale = locale(&app, &headers);
     let projects = app.store.projects()?;
     let active = app.store.threads(false)?;
     let archived = app.store.threads(true)?;
@@ -1945,36 +2189,86 @@ async fn usage_panel(State(app): State<App>) -> PanelResult<Html<String>> {
         }
     }
     let running = active.iter().filter(|thread| thread.status == "running").count();
-    let plural = |count: usize, singular: &'static str, plural: &'static str| {
-        if count == 1 { singular } else { plural }
+    let project_word = if projects.len() == 1 {
+        tr(locale, "project")
+    } else {
+        tr(locale, "projects")
     };
-    let mut body = format!(
-        r#"<nav aria-label="Workspace"><a href="/">Threads</a> <a href="/pull-requests">Pull requests</a> <a href="/issues">Issues</a> <a href="/workflows">Workflows</a></nav>
-<h1>Usage</h1><section class="panel workspace-output"><h2>Workspace</h2><ul>
-<li>{} {}</li><li>{} active {} ({} running)</li><li>{} archived {}</li><li>{} recorded {}</li></ul>
-<p class="form-hint">Token usage, pricing, limits, and reset credits are reported by each provider. T3 Code records thread and message counts locally; it does not estimate provider billing.</p></section>"#,
-        projects.len(),
-        plural(projects.len(), "project", "projects"),
-        active.len(),
-        plural(active.len(), "thread", "threads"),
-        running,
-        archived.len(),
-        plural(archived.len(), "thread", "threads"),
-        messages,
-        plural(messages, "message", "messages")
+    let thread_word = |count: usize| {
+        if count == 1 {
+            tr(locale, "thread")
+        } else {
+            tr(locale, "threads")
+        }
+    };
+    let message_word = if messages == 1 {
+        tr(locale, "local.message")
+    } else {
+        tr(locale, "local.messages")
+    };
+    let active_line = crate::i18n::t_with(
+        locale,
+        "local.active_threads",
+        &[
+            ("count", &crate::i18n::format_number(locale, active.len() as i64)),
+            ("threads", &thread_word(active.len())),
+            ("running", &crate::i18n::format_number(locale, running as i64)),
+        ],
     );
-    body.push_str(r#"<section class="panel workspace-output"><h2>Threads by provider</h2>"#);
+    let archived_line = crate::i18n::t_with(
+        locale,
+        "local.archived_threads",
+        &[
+            ("count", &crate::i18n::format_number(locale, archived.len() as i64)),
+            ("threads", &thread_word(archived.len())),
+        ],
+    );
+    let messages_line = crate::i18n::t_with(
+        locale,
+        "local.recorded_messages",
+        &[
+            ("count", &crate::i18n::format_number(locale, messages as i64)),
+            ("messages", &message_word),
+        ],
+    );
+    let mut body = format!(
+        r#"<nav aria-label="Workspace"><a href="/">{}</a> <a href="/pull-requests">{}</a> <a href="/issues">{}</a> <a href="/workflows">{}</a></nav>
+<h1>{}</h1><section class="panel workspace-output"><h2>{}</h2><ul>
+<li>{} {}</li><li>{active_line}</li><li>{archived_line}</li><li>{messages_line}</li></ul>
+<p class="form-hint">{}</p></section>"#,
+        tr(locale, "threads"),
+        tr(locale, "pull_requests"),
+        tr(locale, "issues"),
+        tr(locale, "workflows"),
+        tr(locale, "usage"),
+        tr(locale, "workspace"),
+        crate::i18n::format_number(locale, projects.len() as i64),
+        project_word,
+        tr(locale, "local.usage_hint"),
+    );
+    write!(
+        body,
+        r#"<section class="panel workspace-output"><h2>{}</h2>"#,
+        tr(locale, "local.threads_by_provider")
+    )
+    .unwrap();
     if by_provider.is_empty() {
-        body.push_str("<p>No threads yet.</p>");
+        write!(body, "<p>{}</p>", tr(locale, "no_threads_yet")).unwrap();
     } else {
         body.push_str("<ul>");
         for (provider, count) in &by_provider {
-            write!(body, "<li>{} — {count}</li>", escape(provider)).unwrap();
+            write!(
+                body,
+                "<li>{} — {}</li>",
+                escape(provider),
+                crate::i18n::format_number(locale, *count as i64)
+            )
+            .unwrap();
         }
         body.push_str("</ul>");
     }
     body.push_str("</section>");
-    Ok(Html(document("Usage", &body)))
+    Ok(Html(document_localized(locale, &tr(locale, "usage"), &body)))
 }
 
 pub(crate) fn remote_link(body: &mut String, url: &str, label: &str) {
@@ -1991,23 +2285,30 @@ pub(crate) fn remote_link(body: &mut String, url: &str, label: &str) {
     }
 }
 
-fn output(body: &mut String, result: Option<PanelResult<Output>>) {
+fn output(body: &mut String, result: Option<PanelResult<Output>>, locale: &str) {
     match result {
-        Some(Ok(result)) => pre(body, "Output", &result.output),
-        Some(Err(error)) => pre(body, "Command failed", error.message()),
+        Some(Ok(result)) => pre(body, locale, &tr(locale, "output"), &result.output),
+        Some(Err(error)) => pre(body, locale, &tr(locale, "local.command_failed"), error.message()),
         None => {}
     }
 }
 
-fn panel(title: &str, thread: &Thread, body: &str) -> String {
+fn panel(locale: &str, title: &str, thread: &Thread, body: &str) -> String {
     let id = thread.id;
-    document(
+    let thread_label = tr(locale, "thread");
+    let git_label = tr(locale, "git");
+    let files_label = tr(locale, "files");
+    let terminal_label = tr(locale, "terminal");
+    let schedules_label = tr(locale, "settings_scheduled_tasks");
+    let source_control_label = tr(locale, "source_control");
+    document_localized(
+        locale,
         title,
         &format!(
             r#"<nav aria-label="Workspace">
-<a href="/?thread={id}">Thread</a> <a href="/thread/{id}/git">Git</a>
-<a href="/thread/{id}/files">Files</a> <a href="/thread/{id}/terminal">Terminal</a>
-<a href="/thread/{id}/schedules">Schedules</a> <a href="/thread/{id}/source-control">Source control</a>
+<a href="/?thread={id}">{thread_label}</a> <a href="/thread/{id}/git">{git_label}</a>
+<a href="/thread/{id}/files">{files_label}</a> <a href="/thread/{id}/terminal">{terminal_label}</a>
+<a href="/thread/{id}/schedules">{schedules_label}</a> <a href="/thread/{id}/source-control">{source_control_label}</a>
 </nav><header><h1>{title}</h1><p>{}</p></header>{body}"#,
             escape(&thread.title),
         ),
@@ -2029,10 +2330,18 @@ pub(crate) fn document(title: &str, body: &str) -> String {
     document_with_head(title, "", body)
 }
 
+pub(crate) fn document_localized(locale: &str, title: &str, body: &str) -> String {
+    document_with_head_localized(locale, title, "", body)
+}
+
 fn document_with_head(title: &str, head: &str, body: &str) -> String {
+    document_with_head_localized(crate::i18n::DEFAULT_LOCALE, title, head, body)
+}
+
+fn document_with_head_localized(locale: &str, title: &str, head: &str, body: &str) -> String {
     format!(
         r#"<!doctype html>
-<html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1">
+<html lang="{locale}"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1">
 <title>{title} · T3 Code</title><link rel="stylesheet" href="/workbench.css">{head}</head>
 <body><main class="workspace-panel">{body}</main></body></html>"#
     )

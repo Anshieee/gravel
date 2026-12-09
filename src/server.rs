@@ -1194,7 +1194,7 @@ async fn render_workspace(
         && principal.operates()
         && !crate::onboarding::completed(&headers)
     {
-        return Ok(crate::onboarding::first_run(&headers, principal));
+        return Ok(crate::onboarding::first_run(&app, &headers, principal));
     }
     let providers = provider::providers();
     let (settled_threads, limited_threads) = app.store.sidebar_thread_state()?;

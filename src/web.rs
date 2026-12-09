@@ -194,9 +194,9 @@ pub(crate) fn format_timestamp(ts: i64) -> String {
 }
 
 /// [`format_timestamp`] with the settings-page format preference:
-/// `24-hour` (and `locale`, which server rendering cannot localize)
-/// keeps the `YYYY-MM-DD HH:MM:SS UTC` form; `12-hour` converts the
-/// hour with an AM/PM marker.
+/// `24-hour` keeps the `YYYY-MM-DD HH:MM:SS UTC` form; `12-hour` converts
+/// the hour with an AM/PM marker. `locale` is localized by
+/// `crate::i18n::format_datetime` at the renderer instead of here.
 pub(crate) fn format_timestamp_mode(ts: i64, mode: &str) -> String {
     let days = ts.div_euclid(86_400);
     let secs = ts.rem_euclid(86_400);
@@ -225,7 +225,7 @@ pub(crate) fn format_timestamp_mode(ts: i64, mode: &str) -> String {
     }
 }
 
-fn message_html(message: &Message, timestamp_format: &str) -> String {
+fn message_html(message: &Message, timestamp_format: &str, locale: &str) -> String {
     let role_token = token(&message.role);
     let (role_class, role_label) = match role_token.as_str() {
         "user" => ("message-user", message.role.trim()),
@@ -241,9 +241,21 @@ fn message_html(message: &Message, timestamp_format: &str) -> String {
         role_label
     };
     let time_html = if message.created_at > 0 {
-        let ts = format_timestamp_mode(message.created_at, timestamp_format);
-        let iso = ts.replace(" UTC", "Z").replace(' ', "T");
-        format!("<time class=\"message-time\" datetime=\"{iso}\">{ts}</time>")
+        let (display, iso) = if timestamp_format == "locale" {
+            let (year, month, day, hour, minute, second) =
+                crate::i18n::utc_parts(message.created_at);
+            (
+                crate::i18n::format_datetime(locale, message.created_at),
+                format!(
+                    "{year:04}-{month:02}-{day:02}T{hour:02}:{minute:02}:{second:02}Z"
+                ),
+            )
+        } else {
+            let display = format_timestamp_mode(message.created_at, timestamp_format);
+            let iso = display.replace(" UTC", "Z").replace(' ', "T");
+            (display, iso)
+        };
+        format!("<time class=\"message-time\" datetime=\"{iso}\">{display}</time>")
     } else {
         String::new()
     };
@@ -302,7 +314,7 @@ fn messages_html(locale: &str, messages: &[Message], timestamp_format: &str) -> 
     }
     let mut out = String::from("<ol class=\"messages\">\n");
     for message in messages {
-        out.push_str(&message_html(message, timestamp_format));
+        out.push_str(&message_html(message, timestamp_format, locale));
         out.push('\n');
     }
     out.push_str("</ol>");
@@ -1721,7 +1733,7 @@ mod tests {
         assert!(html.contains("href=\"/thread/7/git\""));
         assert!(html.contains("href=\"/thread/7/files\""));
         assert!(html.contains("href=\"/thread/7/terminal\""));
-        assert!(html.contains("2023-11-14 22:13:20 UTC"));
+        assert!(html.contains("Nov 14, 2023 10:13:20 PM UTC"));
         assert!(html.contains("datetime=\"2023-11-14T22:13:20Z\""));
         assert!(html.contains("<title>T3 Code</title>"));
     }

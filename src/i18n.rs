@@ -29,9 +29,13 @@
 //! default still reports `"en"` (see `ws::default_server_settings`).
 //!
 //! Not ported: GT plural/select/tag message shapes (only plain strings and
-//! simple `{variable}` templates were converted), and Intl date/number
-//! formatting. `formatting_locale` is computed for parity with upstream
-//! but no caller formats numbers/dates with it yet.
+//! simple `{variable}` templates were converted). A reduced deterministic
+//! stand-in for `Intl.DateTimeFormat`/`Intl.NumberFormat` lives in
+//! [`format_datetime`], [`format_date`], [`format_time`] and
+//! [`format_number`]: it covers the supported locale list with the right
+//! field order, 12/24-hour convention and grouping/decimal separators, but
+//! is not full ICU (no CLDR pattern data, month-name inflection, relative
+//! time, calendars other than Gregorian, or locale-specific digit systems).
 
 use std::{collections::HashMap, sync::OnceLock};
 
@@ -330,6 +334,149 @@ pub fn message_ids() -> Vec<String> {
     ids
 }
 
+/// UTC civil-time parts for a Unix timestamp: `(year, month, day, hour,
+/// minute, second)`. Uses the same civil-from-days algorithm as the web
+/// timestamp renderer so the two never disagree.
+pub fn utc_parts(ts: i64) -> (i32, u32, u32, u32, u32, u32) {
+    let days = ts.div_euclid(86_400);
+    let secs = ts.rem_euclid(86_400);
+    let (hour, minute, second) = (secs / 3600, (secs % 3600) / 60, secs % 60);
+    let z = days + 719_468;
+    let era = z.div_euclid(146_097);
+    let doe = z.rem_euclid(146_097);
+    let yoe = (doe - doe / 1460 + doe / 36_524 - doe / 146_096) / 365;
+    let mut year = yoe + era * 400;
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+    let mp = (5 * doy + 2) / 153;
+    let day = doy - (153 * mp + 2) / 5 + 1;
+    let month = if mp < 10 { mp + 3 } else { mp - 9 };
+    if month <= 2 {
+        year += 1;
+    }
+    (
+        year as i32,
+        month as u32,
+        day as u32,
+        hour as u32,
+        minute as u32,
+        second as u32,
+    )
+}
+
+fn month_abbreviation(month: u32) -> &'static str {
+    const MONTHS: [&str; 12] = [
+        "Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec",
+    ];
+    MONTHS[(month.saturating_sub(1) as usize).min(11)]
+}
+
+/// True when the locale's conventional clock is 12-hour. Matches the
+/// `Intl` `hourCycle` defaults for the supported catalogs (`en` and `ko`
+/// are 12-hour there; the rest are 24-hour).
+pub fn uses_twelve_hour_clock(locale: &str) -> bool {
+    matches!(locale, "en" | "ko")
+}
+
+/// Locale date in the locale's conventional field order and separator.
+/// Gregorian calendar, abbreviated English month names for `en` (the only
+/// catalog whose default `Intl.DateTimeFormat` medium date uses them).
+pub fn format_date(locale: &str, year: i32, month: u32, day: u32) -> String {
+    match locale {
+        "en" => format!("{} {day}, {year}", month_abbreviation(month)),
+        "ja" | "zh" => format!("{year}/{month:02}/{day:02}"),
+        "ko" => format!("{year}. {month}. {day}."),
+        "sv" => format!("{year}-{month:02}-{day:02}"),
+        "de" | "pl" | "ru" => format!("{day:02}.{month:02}.{year}"),
+        "es" | "fr" | "pt-BR" => format!("{day:02}/{month:02}/{year}"),
+        _ => format!("{year:04}-{month:02}-{day:02}"),
+    }
+}
+
+/// Locale time of day, following [`uses_twelve_hour_clock`]. English uses
+/// `AM`/`PM`; Korean uses `오전`/`오후`.
+pub fn format_time(locale: &str, hour: u32, minute: u32, second: u32) -> String {
+    if uses_twelve_hour_clock(locale) {
+        let (marker, hour12) = if hour < 12 { ("AM", hour % 12) } else { ("PM", hour % 12) };
+        let hour12 = if hour12 == 0 { 12 } else { hour12 };
+        let marker = if locale == "ko" {
+            if hour < 12 { "오전" } else { "오후" }
+        } else {
+            marker
+        };
+        format!("{hour12:02}:{minute:02}:{second:02} {marker}")
+    } else {
+        format!("{hour:02}:{minute:02}:{second:02}")
+    }
+}
+
+/// Locale-aware UTC date and time, used by the transcript/workspace
+/// renderer when the timestamp preference is `locale`. Intentionally
+/// deterministic and dependency-free; see the module note for the reduced
+/// scope compared with `Intl.DateTimeFormat`.
+pub fn format_datetime(locale: &str, ts: i64) -> String {
+    let (year, month, day, hour, minute, second) = utc_parts(ts);
+    format!(
+        "{} {} UTC",
+        format_date(locale, year, month, day),
+        format_time(locale, hour, minute, second)
+    )
+}
+
+fn number_separators(locale: &str) -> (char, char) {
+    match locale {
+        "de" | "es" => ('.', ','),
+        "fr" | "pl" | "ru" | "sv" => ('\u{00a0}', ','),
+        "pt-BR" => ('.', ','),
+        _ => (',', '.'),
+    }
+}
+
+/// Group an integer with the locale's grouping separator (`1,234` in
+/// English, `1.234` in German). Negative values keep a leading minus.
+pub fn format_number(locale: &str, value: i64) -> String {
+    let (group, _) = number_separators(locale);
+    let digits = value.unsigned_abs().to_string();
+    let mut grouped = String::with_capacity(digits.len() + digits.len() / 3);
+    for (index, ch) in digits.chars().enumerate() {
+        if index > 0 && (digits.len() - index) % 3 == 0 {
+            grouped.push(group);
+        }
+        grouped.push(ch);
+    }
+    if value < 0 {
+        format!("-{grouped}")
+    } else {
+        grouped
+    }
+}
+
+/// Fixed-fraction decimal with locale grouping and decimal separators.
+/// Rounds half away from zero (the same as Rust's `format!("{:.n}")`).
+pub fn format_decimal(locale: &str, value: f64, fraction_digits: usize) -> String {
+    let (_, decimal) = number_separators(locale);
+    let rendered = format!("{value:.fraction_digits$}");
+    let (integer, fraction) = rendered.split_once('.').unwrap_or((&rendered, ""));
+    let integer = integer.trim_start_matches('-');
+    let negative = rendered.starts_with('-');
+    let digits = integer.to_string();
+    let mut grouped = String::new();
+    let (group, _) = number_separators(locale);
+    for (index, ch) in digits.chars().enumerate() {
+        if index > 0 && (digits.len() - index) % 3 == 0 {
+            grouped.push(group);
+        }
+        grouped.push(ch);
+    }
+    if negative {
+        grouped.insert(0, '-');
+    }
+    if fraction.is_empty() {
+        grouped
+    } else {
+        format!("{grouped}{decimal}{fraction}")
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -480,5 +627,31 @@ mod tests {
         assert!(!filled.contains("{project}"), "{filled}");
         let unfilled = t_with("en", "what_should_we_build_in", &[]);
         assert!(unfilled.contains("{project}"), "{unfilled}");
+    }
+
+    #[test]
+    fn locale_number_formatting_uses_locale_separators() {
+        assert_eq!(format_number("en", 1_234_567), "1,234,567");
+        assert_eq!(format_number("de", 1_234_567), "1.234.567");
+        assert_eq!(format_number("pt-BR", 1_234_567), "1.234.567");
+        assert_eq!(format_number("fr", 1_234_567), "1\u{00a0}234\u{00a0}567");
+        assert_eq!(format_number("en", -42), "-42");
+        assert_eq!(format_decimal("en", 1234.5, 1), "1,234.5");
+        assert_eq!(format_decimal("de", 1234.5, 1), "1.234,5");
+    }
+
+    #[test]
+    fn locale_datetime_uses_locale_order_and_clock() {
+        // 2023-11-14T22:13:20Z.
+        let ts = 1_700_000_000;
+        assert_eq!(format_datetime("en", ts), "Nov 14, 2023 10:13:20 PM UTC");
+        assert_eq!(format_datetime("de", ts), "14.11.2023 22:13:20 UTC");
+        assert_eq!(format_datetime("fr", ts), "14/11/2023 22:13:20 UTC");
+        assert_eq!(format_datetime("ja", ts), "2023/11/14 22:13:20 UTC");
+        assert_eq!(format_datetime("ko", ts), "2023. 11. 14. 10:13:20 오후 UTC");
+        assert_eq!(format_datetime("sv", ts), "2023-11-14 22:13:20 UTC");
+        assert_eq!(format_datetime("zh", ts), "2023/11/14 22:13:20 UTC");
+        assert!(uses_twelve_hour_clock("en"));
+        assert!(!uses_twelve_hour_clock("de"));
     }
 }

@@ -8,7 +8,10 @@
 //! guest flow: there is no tunnel hostname, so `host` is the public
 //! origin host (or `localhost`) and the link is a same-origin path.
 
-use std::time::{SystemTime, UNIX_EPOCH};
+use std::{
+    fmt::Write,
+    time::{SystemTime, UNIX_EPOCH},
+};
 
 use axum::{
     Extension, Form, Router,
@@ -29,6 +32,10 @@ use crate::{
     store::{GuestMessage, GuestShare},
     web::esc,
 };
+
+fn tr(locale: &str, id: &str) -> String {
+    crate::i18n::t(locale, id)
+}
 
 pub(crate) const GUEST_SHARE_TTL_SECONDS: i64 = 24 * 60 * 60;
 pub(crate) const GUEST_PENDING_LIMIT: usize = 3;
@@ -180,10 +187,10 @@ struct GuestQuery {
     credential: Option<String>,
 }
 
-fn page_shell(title: &str, body: &str) -> String {
+fn page_shell(locale: &str, title: &str, body: &str) -> String {
     format!(
         r#"<!doctype html>
-<html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1">
+<html lang="{locale}"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1">
 <title>{title} · Guest view · T3 Code</title><link rel="stylesheet" href="/workbench.css"></head>
 <body><main class="guest-main">{body}</main></body></html>"#,
         title = esc(title),
@@ -196,10 +203,16 @@ async fn guest_page(
     Query(query): Query<GuestQuery>,
     req: Request,
 ) -> Response {
+    let locale = crate::settings_ui::locale_for_request(&app, req.headers());
     let Some(share_id) = query.share.filter(|s| !s.trim().is_empty()) else {
         return Html(page_shell(
-            "Guest link",
-            "<h1>Guest link</h1><p role=\"alert\">This guest link is missing its share id.</p>",
+            locale,
+            &tr(locale, "guest_link"),
+            &format!(
+                "<h1>{}</h1><p role=\"alert\">{}</p>",
+                tr(locale, "guest_link"),
+                tr(locale, "local.guest_link_missing")
+            ),
         ))
         .into_response();
     };
@@ -207,16 +220,26 @@ async fn guest_page(
         Ok(Some(share)) => share,
         _ => {
             return Html(page_shell(
-                "Guest link",
-                "<h1>Guest link</h1><p role=\"alert\">This guest link was not found.</p>",
+                locale,
+                &tr(locale, "guest_link"),
+                &format!(
+                    "<h1>{}</h1><p role=\"alert\">{}</p>",
+                    tr(locale, "guest_link"),
+                    tr(locale, "local.guest_link_not_found")
+                ),
             ))
             .into_response();
         }
     };
     if share_expired(&share) {
         return Html(page_shell(
-            "Guest link ended",
-            "<h1>This guest link has ended</h1><p>Ask the owner for a new link.</p>",
+            locale,
+            &tr(locale, "local.guest_link_ended"),
+            &format!(
+                "<h1>{}</h1><p>{}</p>",
+                tr(locale, "local.guest_link_has_ended"),
+                tr(locale, "local.ask_owner_new_link")
+            ),
         ))
         .into_response();
     }
@@ -224,8 +247,13 @@ async fn guest_page(
         Ok(Some(thread)) => thread,
         _ => {
             return Html(page_shell(
-                "Guest link",
-                "<h1>Guest link</h1><p role=\"alert\">The shared thread is no longer available.</p>",
+                locale,
+                &tr(locale, "guest_link"),
+                &format!(
+                    "<h1>{}</h1><p role=\"alert\">{}</p>",
+                    tr(locale, "guest_link"),
+                    tr(locale, "local.shared_thread_unavailable")
+                ),
             ))
             .into_response();
         }
@@ -240,38 +268,48 @@ async fn guest_page(
     if session.is_none() && share.guest_name.is_none() {
         let credential_field = query.credential.as_deref().unwrap_or_default();
         let body = format!(
-            "<h1>{}</h1><p>You were invited to watch this thread. Choose a display name to join; \
-             the owner will see it next to anything you propose.</p>\
+            "<h1>{}</h1><p>{}</p>\
              <form method=\"post\" action=\"/api/guest/redeem\">\
              <input type=\"hidden\" name=\"share_id\" value=\"{}\">\
              <input type=\"hidden\" name=\"credential\" value=\"{}\">\
-             <label>Display name <input name=\"name\" maxlength=\"40\" required></label>\
-             <button class=\"btn\" type=\"submit\">Join</button></form>",
+             <label>{} <input name=\"name\" maxlength=\"40\" required></label>\
+             <button class=\"btn\" type=\"submit\">{}</button></form>",
             esc(&thread.title),
+            tr(locale, "local.guest_invite"),
             esc(&share_id),
             esc(credential_field),
+            tr(locale, "display_name"),
+            tr(locale, "join"),
         );
-        return Html(page_shell("Join shared thread", &body)).into_response();
+        return Html(page_shell(locale, &tr(locale, "local.join_shared_thread"), &body))
+            .into_response();
     }
     if session.is_none() && !link_credential_ok {
         let body = format!(
-            "<h1>{}</h1><p role=\"alert\">This link needs its credential. Open the full link the owner sent you.</p>",
-            esc(&thread.title)
+            "<h1>{}</h1><p role=\"alert\">{}</p>",
+            esc(&thread.title),
+            tr(locale, "local.link_needs_credential")
         );
-        return Html(page_shell("Shared thread", &body)).into_response();
+        return Html(page_shell(locale, &tr(locale, "local.shared_thread"), &body))
+            .into_response();
     }
     let share = session.unwrap_or(share);
     let messages = app.store.guest_messages(&share.id).unwrap_or_default();
     let pending = messages.iter().filter(|m| m.status == "pending").count();
     let snapshot = app.store.snapshot(thread.id).ok().flatten();
     let mut body = String::new();
-    body.push_str(&format!(
-        "<h1>{}</h1><p>Watching as <strong>{}</strong> · link expires {}</p>",
-        esc(&thread.title),
-        esc(share.guest_name.as_deref().unwrap_or("guest")),
-        esc(&crate::server::iso_utc(share.expires_at)),
-    ));
-    body.push_str("<h2>Thread</h2>");
+    let expires = crate::i18n::format_datetime(locale, share.expires_at);
+    let guest_name = share
+        .guest_name
+        .clone()
+        .unwrap_or_else(|| tr(locale, "local.guest"));
+    let watching = crate::i18n::t_with(
+        locale,
+        "local.watching_as",
+        &[("name", &guest_name), ("date", &expires)],
+    );
+    write!(body, "<h1>{}</h1><p>{watching}</p>", esc(&thread.title)).unwrap();
+    write!(body, "<h2>{}</h2>", tr(locale, "thread")).unwrap();
     match &snapshot {
         Some(snapshot) if !snapshot.messages.is_empty() => {
             body.push_str("<ol class=\"guest-transcript\">");
@@ -284,11 +322,18 @@ async fn guest_page(
             }
             body.push_str("</ol>");
         }
-        _ => body.push_str("<p>No messages yet.</p>"),
+        _ => {
+            write!(body, "<p>{}</p>", tr(locale, "local.no_messages_yet")).unwrap();
+        }
     }
-    body.push_str("<h2>Your proposed messages</h2>");
+    write!(
+        body,
+        "<h2>{}</h2>",
+        tr(locale, "local.your_proposed_messages")
+    )
+    .unwrap();
     if messages.is_empty() {
-        body.push_str("<p>None yet.</p>");
+        write!(body, "<p>{}</p>", tr(locale, "local.none_yet")).unwrap();
     } else {
         body.push_str("<ul>");
         for message in &messages {
@@ -301,17 +346,26 @@ async fn guest_page(
         body.push_str("</ul>");
     }
     if pending >= GUEST_PENDING_LIMIT {
-        body.push_str("<p>The owner has not answered your earlier proposals yet; you can send more once they do.</p>");
+        write!(
+            body,
+            "<p>{}</p>",
+            tr(locale, "local.owner_not_answered")
+        )
+        .unwrap();
     } else {
-        body.push_str(&format!(
+        write!(
+            body,
             "<form method=\"post\" action=\"/api/guest/submit\">\
              <input type=\"hidden\" name=\"share_id\" value=\"{}\">\
-             <label>Propose a message <textarea name=\"text\" rows=\"3\" maxlength=\"4000\" required></textarea></label>\
-             <button class=\"btn\" type=\"submit\">Propose message</button></form>",
-            esc(&share.id)
-        ));
+             <label>{} <textarea name=\"text\" rows=\"3\" maxlength=\"4000\" required></textarea></label>\
+             <button class=\"btn\" type=\"submit\">{}</button></form>",
+            esc(&share.id),
+            tr(locale, "local.propose_a_message"),
+            tr(locale, "local.propose_message"),
+        )
+        .unwrap();
     }
-    Html(page_shell("Shared thread", &body)).into_response()
+    Html(page_shell(locale, &tr(locale, "local.shared_thread"), &body)).into_response()
 }
 
 #[derive(Deserialize)]

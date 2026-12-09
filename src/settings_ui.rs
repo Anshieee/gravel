@@ -908,18 +908,21 @@ fn render_thread_list(
     let projects = app.store.projects()?;
     let content = if threads.is_empty() {
         let (title, description) = if archived_page {
-            ("No archived threads", "Archived threads will appear here.")
+            (
+                tr(locale, "no_archived_threads"),
+                tr(locale, "archived_threads_appear_here"),
+            )
         } else {
             (
-                "No threads",
-                "Threads will appear here. Create one from the workspace.",
+                "No threads".to_string(),
+                "Threads will appear here. Create one from the workspace.".to_string(),
             )
         };
         settings_section(
             "threads-empty",
             &tr(locale, label),
             true,
-            &settings_row(title, Some(description), None),
+            &settings_row(&title, Some(&description), None),
         )
     } else {
         let mut out = String::new();
@@ -1164,7 +1167,7 @@ async fn about_page(State(app): State<App>, req: Request) -> SettingsResult {
     let locale = locale_for_request(&app, req.headers());
     let row = settings_row(
         &tr(locale, "version"),
-        Some("Current version of the application."),
+        Some(&tr(locale, "current_version_description")),
         Some(&format!("<code>{}</code>", esc(env!("CARGO_PKG_VERSION")))),
     );
     let content = settings_section("about", "App", true, &row);
@@ -1222,7 +1225,7 @@ fn render_scheduled_tasks(
     let mut rows = String::new();
     if schedules.is_empty() {
         rows.push_str(&settings_row(
-            "No scheduled tasks",
+            &tr(locale, "no_scheduled_tasks"),
             Some("Schedules created for any thread will appear here."),
             None,
         ));
@@ -2105,7 +2108,12 @@ fn render_keybindings(
              <label>Command <input name=\"command\" placeholder=\"command.id\" required></label> \
              <label>When (optional) <input name=\"when\"></label> \
              <button class=\"btn\" type=\"submit\">Add keybinding</button></form>";
-        content.push_str(&settings_section("keybindings-new", "New keybinding", true, form));
+        content.push_str(&settings_section(
+            "keybindings-new",
+            &tr(locale, "new_keybinding"),
+            true,
+            form,
+        ));
     }
     Ok(Html(render_shell(
         app,
@@ -2181,7 +2189,13 @@ async fn keybinding_remove(
     }
 }
 
-fn pref_select_form(locale: &str, action: &str, field: &str, current: &str, options: &[(&str, &str)]) -> String {
+fn pref_select_form(
+    locale: &str,
+    action: &str,
+    field: &str,
+    current: &str,
+    options: &[(&str, String)],
+) -> String {
     let mut opts = String::new();
     for (value, label) in options {
         write!(
@@ -2209,17 +2223,16 @@ async fn general_page(State(app): State<App>, req: Request) -> SettingsResult {
         "timestamp_format",
         current,
         &[
-            ("locale", "Locale (server default)"),
-            ("12-hour", "12-hour"),
-            ("24-hour", "24-hour"),
+            ("locale", "Locale (server default)".to_string()),
+            ("12-hour", "12-hour".to_string()),
+            ("24-hour", "24-hour".to_string()),
         ],
     );
     let row = settings_row(
         &tr(locale, "timestamp_format"),
         Some(
             "How message timestamps render in the workspace transcript. \
-             “Locale” uses this server’s default 24-hour UTC rendering \
-             (the browser locale is not visible to server-rendered pages).",
+             “Locale” uses this language’s date order and clock convention.",
         ),
         Some(&control),
     );
@@ -2357,9 +2370,12 @@ async fn chat_page(State(app): State<App>, req: Request) -> SettingsResult {
         "send_shortcut",
         &current,
         &[
-            ("enter", "Enter sends"),
-            ("mod-enter", "Ctrl/⌘+Enter sends"),
-            ("mod-enter-multiline", "Enter sends single-line drafts; Ctrl/⌘+Enter for multiline"),
+            ("enter", "Enter sends".to_string()),
+            ("mod-enter", "Ctrl/⌘+Enter sends".to_string()),
+            (
+                "mod-enter-multiline",
+                "Enter sends single-line drafts; Ctrl/⌘+Enter for multiline".to_string(),
+            ),
         ],
     );
     let row = settings_row(
@@ -2431,7 +2447,10 @@ async fn diffs_page(State(app): State<App>, req: Request) -> SettingsResult {
         "/settings/diffs",
         "diff_ignore_whitespace",
         current,
-        &[("true", "Ignore whitespace"), ("false", "Show whitespace changes")],
+        &[
+            ("true", "Ignore whitespace".to_string()),
+            ("false", tr(locale, "show_whitespace_changes")),
+        ],
     );
     let row = settings_row(
         "Whitespace in diffs",
@@ -2504,7 +2523,7 @@ async fn tools_page(State(app): State<App>, req: Request) -> SettingsResult {
         .map_or(0, serde_json::Map::len);
     let mut rows = String::new();
     rows.push_str(&settings_row(
-        "MCP gateway",
+        &tr(locale, "mcp_gateway"),
         Some(&format!(
             "Gateway sign-in is {} on this host. No gateway accounts or \
              servers are configured here; the gateway list is empty.",
@@ -2604,7 +2623,7 @@ async fn secrets_page(State(app): State<App>, req: Request) -> SettingsResult {
         .map_or(0, serde_json::Map::len);
     let mut rows = String::new();
     rows.push_str(&settings_row(
-        "Secret providers",
+        &tr(locale, "secret_providers"),
         Some(&format!(
             "Configured secret-provider entries: {providers_count}. No \
              secret resolver exists on this host, so stored entries are \
@@ -2822,7 +2841,8 @@ async fn render_devices(
                 encoded,
             ));
             if can_operate {
-                for (key, label) in [("home", "Home"), ("back", "Back"), ("recents", "Recents")] {
+                for (key, label_id) in [("home", "home"), ("back", "back"), ("recents", "recents")] {
+                    let label = tr(locale, label_id);
                     let _ = write!(
                         control,
                         "<form class=\"inline-form\" method=\"post\" action=\"/settings/devices/input\">\

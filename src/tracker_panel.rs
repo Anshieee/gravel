@@ -3,7 +3,7 @@ use std::fmt::Write;
 use axum::{
     Form, Json, Router,
     extract::{Path, Query, State},
-    http::StatusCode,
+    http::{HeaderMap, StatusCode},
     response::{Html, Redirect},
     routing::{get, post},
 };
@@ -16,11 +16,15 @@ use crate::{
         LinearConfig, ReactionContent, TrackerAvailability, TrackerError, TrackerKind,
         TrackerProbe,
     },
-    panels::{document, remote_link},
+    panels::{document_localized, remote_link},
     server::{ApiError, App},
     store::ThreadIssue,
     web::esc,
 };
+
+fn tr(locale: &str, id: &str) -> String {
+    crate::i18n::t(locale, id)
+}
 
 type Result<T> = std::result::Result<T, ApiError>;
 
@@ -377,7 +381,7 @@ pub(crate) fn linked_issue_url(issue: &ThreadIssue) -> String {
     issue_url(kind, &[("scope", &issue.scope), ("key", &issue.key)])
 }
 
-fn tracker_option(available: &TrackerAvailability, kind: Option<TrackerKind>) -> String {
+fn tracker_option(locale: &str, available: &TrackerAvailability, kind: Option<TrackerKind>) -> String {
     let label = kind_label(available.tracker);
     let value = available.tracker.as_str();
     let selection = if Some(available.tracker) == kind {
@@ -391,38 +395,55 @@ fn tracker_option(available: &TrackerAvailability, kind: Option<TrackerKind>) ->
         " disabled"
     };
     let suffix = if available.configured {
-        ""
+        String::new()
     } else {
-        " (not configured)"
+        format!(" ({})", tr(locale, "local.not_configured"))
     };
     format!(r#"<option value="{value}"{selection}{disabled}>{label}{suffix}</option>"#)
 }
 
-async fn issues(State(app): State<App>, Query(view): Query<IssueView>) -> Html<String> {
+async fn issues(
+    State(app): State<App>,
+    headers: HeaderMap,
+    Query(view): Query<IssueView>,
+) -> Html<String> {
+    let locale = crate::settings_ui::locale_for_request(&app, &headers);
     let available = tracker::tracker_availability();
     let placeholder = if view.kind.is_none() {
-        r#"<option value="" disabled selected>Select a tracker</option>"#
+        format!(
+            r#"<option value="" disabled selected>{}</option>"#,
+            tr(locale, "local.select_a_tracker")
+        )
     } else {
-        ""
+        String::new()
     };
     let options = format!(
         "{placeholder}{}",
         available
             .iter()
-            .map(|item| tracker_option(item, view.kind))
+            .map(|item| tracker_option(locale, item, view.kind))
             .collect::<String>()
     );
     let q = esc(view.q.as_deref().unwrap_or_default());
     let scope = esc(view.scope.as_deref().unwrap_or_default());
     let checked = if view.all { " checked" } else { "" };
     let mut body = format!(
-        r#"<nav aria-label="Workspace"><a href="/">Threads</a> <a href="/pull-requests">Pull requests</a> <a href="/usage">Usage</a></nav>
-<h1>Issue trackers</h1><form class="panel stacked-form" action="/issues" method="get">
-<div class="field"><label for="issues-tracker">Tracker</label><select id="issues-tracker" name="kind" required>{options}</select></div>
-<div class="field"><label for="issues-scope">Team or project key</label><input id="issues-scope" type="text" name="scope" value="{scope}" required autocomplete="off"></div>
-<div class="field"><label for="issues-q">Search issues</label><input id="issues-q" type="text" name="q" value="{q}" maxlength="200" autocomplete="off"></div>
-<label class="checkbox-row"><input type="checkbox" value="true" name="all"{checked}> Include closed issues</label>
-<button class="btn btn-primary" type="submit">Search</button></form>"#
+        r#"<nav aria-label="Workspace"><a href="/">{}</a> <a href="/pull-requests">{}</a> <a href="/usage">{}</a></nav>
+<h1>{}</h1><form class="panel stacked-form" action="/issues" method="get">
+<div class="field"><label for="issues-tracker">{}</label><select id="issues-tracker" name="kind" required>{options}</select></div>
+<div class="field"><label for="issues-scope">{}</label><input id="issues-scope" type="text" name="scope" value="{scope}" required autocomplete="off"></div>
+<div class="field"><label for="issues-q">{}</label><input id="issues-q" type="text" name="q" value="{q}" maxlength="200" autocomplete="off"></div>
+<label class="checkbox-row"><input type="checkbox" value="true" name="all"{checked}> {}</label>
+<button class="btn btn-primary" type="submit">{}</button></form>"#,
+        tr(locale, "threads"),
+        tr(locale, "pull_requests"),
+        tr(locale, "usage"),
+        tr(locale, "issue_trackers"),
+        tr(locale, "local.tracker"),
+        tr(locale, "local.team_or_project_key"),
+        tr(locale, "search_issues"),
+        tr(locale, "local.include_closed_issues"),
+        tr(locale, "search"),
     );
     for unavailable in available.iter().filter(|item| !item.configured) {
         if let Some(reason) = &unavailable.detail {
@@ -431,19 +452,16 @@ async fn issues(State(app): State<App>, Query(view): Query<IssueView>) -> Html<S
     }
     for configured in available.iter().filter(|item| item.configured) {
         let link = esc(&issue_url(configured.tracker, &[]));
-        write!(
-            body,
-            r#"<p><a href="{link}">Browse {} teams and projects</a></p>"#,
-            kind_label(configured.tracker),
-        )
-        .unwrap();
+        let label = kind_label(configured.tracker);
+        let browse = crate::i18n::t_with(locale, "local.browse_teams", &[("label", label)]);
+        write!(body, r#"<p><a href="{link}">{browse}</a></p>"#).unwrap();
     }
     if let Some(kind) = view.kind
-        && let Err(error) = render_issues(&mut body, &app, kind, &view).await
+        && let Err(error) = render_issues(&mut body, &app, kind, &view, locale).await
     {
         write!(body, r#"<p role="alert">{}</p>"#, esc(error.message())).unwrap();
     }
-    Html(document("Issue trackers", &body))
+    Html(document_localized(locale, &tr(locale, "issue_trackers"), &body))
 }
 
 async fn render_issues(
@@ -451,6 +469,7 @@ async fn render_issues(
     app: &App,
     kind: TrackerKind,
     view: &IssueView,
+    locale: &str,
 ) -> Result<()> {
     let connection = Connection::configured(kind)?;
     if let Some(key) = view.key.as_deref() {
@@ -469,18 +488,20 @@ async fn render_issues(
         } else {
             None
         };
-        render_detail(body, &issue, page);
+        render_detail(body, &issue, page, locale);
         let threads = app.store.threads(false)?;
         if !threads.is_empty() {
             let summary = &issue.summary;
             write!(
                 body,
-                r#"<section class="panel workspace-output"><h2>Link to a thread</h2>
+                r#"<section class="panel workspace-output"><h2>{}</h2>
 <form class="workspace-forms" action="/issues/link" method="post">
 <input type="hidden" name="kind" value="{}"><input type="hidden" name="key" value="{}">
-<label>Thread <select name="thread_id" required>"#,
+<label>{} <select name="thread_id" required>"#,
+                tr(locale, "local.link_to_thread"),
                 kind.as_str(),
-                esc(&summary.key)
+                esc(&summary.key),
+                tr(locale, "thread"),
             )
             .unwrap();
             for thread in threads {
@@ -493,9 +514,12 @@ async fn render_issues(
                 )
                 .unwrap();
             }
-            body.push_str(
-                r#"</select></label><button class="btn btn-primary" type="submit">Link issue</button></form></section>"#,
-            );
+            write!(
+                body,
+                r#"</select></label><button class="btn btn-primary" type="submit">{}</button></form></section>"#,
+                tr(locale, "local.link_issue")
+            )
+            .unwrap();
         }
     } else if let Some(scope) = view
         .scope
@@ -513,7 +537,7 @@ async fn render_issues(
             ..IssueListInput::default()
         };
         let page = connection.list(scope, query).await?;
-        render_results(body, kind, scope, view, page);
+        render_results(body, kind, scope, view, page, locale);
     } else {
         let profile = connection.probe().await?;
         write!(
@@ -523,7 +547,12 @@ async fn render_issues(
         )
         .unwrap();
         if profile.scopes.is_empty() {
-            body.push_str("<p>No teams or projects found for this account.</p>");
+            write!(
+                body,
+                "<p>{}</p>",
+                tr(locale, "local.no_teams_or_projects")
+            )
+            .unwrap();
         }
         for scope in profile.scopes {
             let link = esc(&issue_url(kind, &[("scope", &scope.key)]));
@@ -546,10 +575,16 @@ fn render_results(
     scope: &str,
     view: &IssueView,
     page: IssuePage,
+    locale: &str,
 ) {
-    body.push_str(r#"<section class="panel workspace-output"><h2>Issues</h2>"#);
+    write!(
+        body,
+        r#"<section class="panel workspace-output"><h2>{}</h2>"#,
+        tr(locale, "issues")
+    )
+    .unwrap();
     if page.items.is_empty() {
-        body.push_str("<p>No matching issues.</p>");
+        write!(body, "<p>{}</p>", tr(locale, "local.no_matching_issues")).unwrap();
     }
     for issue in page.items {
         let link = esc(&issue_url(kind, &[("scope", scope), ("key", &issue.key)]));
@@ -572,25 +607,39 @@ fn render_results(
                 ("all", if view.all { "true" } else { "false" }),
             ],
         ));
-        write!(body, r#"<p><a href="{link}">Next page</a></p>"#).unwrap();
+        write!(
+            body,
+            r#"<p><a href="{link}">{}</a></p>"#,
+            tr(locale, "next_page")
+        )
+        .unwrap();
     }
     let scope = esc(scope);
     let kind = kind.as_str();
     write!(
         body,
         r#"</section>
-<details class="panel workspace-output"><summary>Create issue</summary>
+<details class="panel workspace-output"><summary>{}</summary>
 <form class="workspace-forms" action="/issues/create" method="post">
 <input type="hidden" name="kind" value="{kind}">
 <input type="hidden" name="scope" value="{scope}">
-<label>Title <input type="text" name="title" required maxlength="1024"></label>
-<label>Description <textarea name="body" rows="5"></textarea></label>
-<button class="btn btn-primary" type="submit">Create issue</button></form></details>"#
+<label>{} <input type="text" name="title" required maxlength="1024"></label>
+<label>{} <textarea name="body" rows="5"></textarea></label>
+<button class="btn btn-primary" type="submit">{}</button></form></details>"#,
+        tr(locale, "local.create_issue"),
+        tr(locale, "title"),
+        tr(locale, "description"),
+        tr(locale, "local.create_issue"),
     )
     .unwrap();
 }
 
-fn render_detail(body: &mut String, issue: &IssueDetail, older_comments: Option<CommentsPage>) {
+fn render_detail(
+    body: &mut String,
+    issue: &IssueDetail,
+    older_comments: Option<CommentsPage>,
+    locale: &str,
+) {
     let summary = &issue.summary;
     let kind = summary.tracker;
     let key = esc(&summary.key);
@@ -605,7 +654,11 @@ fn render_detail(body: &mut String, issue: &IssueDetail, older_comments: Option<
         esc(&summary.state.name)
     )
     .unwrap();
-    remote_link(body, &summary.url, &format!("Open in {label}"));
+    remote_link(
+        body,
+        &summary.url,
+        &crate::i18n::t_with(locale, "local.open_in", &[("label", label)]),
+    );
     write!(body, "</p><pre>{}</pre>", esc(&issue.body)).unwrap();
     for review in &issue.linked_pull_requests {
         body.push_str("<p>");
@@ -616,27 +669,38 @@ fn render_detail(body: &mut String, issue: &IssueDetail, older_comments: Option<
         );
         body.push_str("</p>");
     }
-    body.push_str("<h3>Comments</h3>");
+    write!(
+        body,
+        "<h3>{}</h3>",
+        tr(locale, "comments")
+    )
+    .unwrap();
     let (comments, cursor) = older_comments.as_ref().map_or(
         (&issue.comments, issue.comments_cursor.as_deref()),
         |page| (&page.comments, page.next_cursor.as_deref()),
     );
     if comments.is_empty() {
-        body.push_str("<p>No comments.</p>");
+        write!(body, "<p>{}</p>", tr(locale, "no_comments_yet")).unwrap();
     }
     for comment in comments {
-        let user = comment.author.as_ref().map_or("Unknown author", |author| {
-            author.name.as_deref().unwrap_or(&author.login)
-        });
+        let user = comment
+            .author
+            .as_ref()
+            .map_or(tr(locale, "unknown_author"), |author| {
+                author
+                    .name
+                    .clone()
+                    .unwrap_or_else(|| author.login.clone())
+            });
         let internal = if comment.internal {
-            " · Internal note"
+            format!(" · {}", tr(locale, "internal_note"))
         } else {
-            ""
+            String::new()
         };
         write!(
             body,
             "<p><strong>{}</strong> {}{internal}</p><pre>{}</pre>",
-            esc(user),
+            esc(&user),
             esc(&comment.created_at),
             esc(&comment.body)
         )
@@ -651,20 +715,30 @@ fn render_detail(body: &mut String, issue: &IssueDetail, older_comments: Option<
                 ("comments_cursor", cursor),
             ],
         ));
-        write!(body, r#"<p><a href="{link}">Older comments</a></p>"#).unwrap();
+        write!(
+            body,
+            r#"<p><a href="{link}">{}</a></p>"#,
+            tr(locale, "load_older_comments")
+        )
+        .unwrap();
     }
     if issue.capabilities.comment && issue.viewer_permissions.comment {
         let audience = if issue.comment_audiences {
-            r#"<label>Audience <select name="audience"><option value="internal">Internal note</option><option value="public">Customer</option></select></label>"#
+            format!(
+                r#"<label>{} <select name="audience"><option value="internal">{}</option><option value="public">{}</option></select></label>"#,
+                tr(locale, "local.audience"),
+                tr(locale, "local.internal_note"),
+                tr(locale, "local.customer"),
+            )
         } else {
-            ""
+            String::new()
         };
         let kind = kind.as_str();
         write!(body, r#"<form class="workspace-forms" action="/issues/comment" method="post">
 <input type="hidden" name="kind" value="{kind}"><input type="hidden" name="scope" value="{scope}">
 <input type="hidden" name="key" value="{key}">{audience}
-<label>New comment <textarea name="body" required rows="4"></textarea></label><button class="btn btn-primary" type="submit">Post comment</button>
-</form>"#).unwrap();
+<label>{} <textarea name="body" required rows="4"></textarea></label><button class="btn btn-primary" type="submit">{}</button>
+</form>"#, tr(locale, "local.new_comment"), tr(locale, "post_comment")).unwrap();
     }
     body.push_str("</article>");
 }

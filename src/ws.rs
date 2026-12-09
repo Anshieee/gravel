@@ -118,6 +118,7 @@ const READ_METHODS: &[&str] = &[
     "orchestration.getWorkflowScript",
     "workspace.layoutCommands",
     "preview.reportStatus",
+    "assets.createUrl",
     "subscribePreviewEvents",
     "subscribeHtmlPreviewTheme",
     "subscribeDeviceState",
@@ -504,6 +505,10 @@ async fn dispatch(
         | "preview.stopLocalServer"
         | "worktreeSetup.cancel"
         | "server.retryResourceTelemetry"
+        | "assets.createUrl"
+        | "assets.persistChatAttachments"
+        | "attachments.createUploadUrl"
+        | "attachments.delete"
         | "issues.list"
         | "issues.detail"
         | "issues.comments"
@@ -655,6 +660,10 @@ async fn handle_unary(
         "orchestration.stopWorkflow" => stop_workflow(payload),
         "workspace.layoutCommands" => workspace_layout_commands(app, payload),
         "workspace.approveLayoutCommands" => workspace_approve_layout_commands(app, payload),
+        "assets.createUrl" => assets_create_url(app, payload).await,
+        "assets.persistChatAttachments" => assets_persist_chat_attachments(app, payload),
+        "attachments.createUploadUrl" => attachments_create_upload_url(app, payload),
+        "attachments.delete" => attachments_delete(app, payload),
         "mcpGateway.servers" => mcp_gateway_servers(app),
         "server.checkOtlpEndpoint" => check_otlp_endpoint(payload).await,
         "server.upsertKeybinding" => upsert_keybinding(app, payload).await,
@@ -8378,6 +8387,364 @@ async fn git_stacked_action_stream(
     send(finished).await?;
     let _ = app;
     Ok(())
+}
+
+fn asset_extension_kind(path: &std::path::Path) -> &'static str {
+    match path
+        .extension()
+        .and_then(|ext| ext.to_str())
+        .unwrap_or_default()
+        .to_ascii_lowercase()
+        .as_str()
+    {
+        "png" | "jpg" | "jpeg" | "gif" | "webp" | "avif" | "svg" | "bmp" | "ico" => "image",
+        "mp4" | "webm" | "mov" => "video",
+        "mp3" | "wav" | "ogg" => "audio",
+        "html" | "htm" => "html",
+        "pdf" => "pdf",
+        _ => "other",
+    }
+}
+
+async fn assets_create_url(app: &App, payload: &Value) -> Result<Value, String> {
+    let resource = payload
+        .get("resource")
+        .cloned()
+        .ok_or_else(|| "resource required".to_string())?;
+    let tag = resource
+        .get("_tag")
+        .and_then(Value::as_str)
+        .ok_or_else(|| "resource._tag required".to_string())?
+        .trim()
+        .to_string();
+    let (absolute_path, is_media) = match tag.as_str() {
+        "workspace-file" | "media-file" => {
+            let thread_id = parse_id(resource.get("threadId"))
+                .ok_or_else(|| "resource.threadId required".to_string())?;
+            let thread = app
+                .store
+                .thread(thread_id)
+                .map_err(|error| error.to_string())?
+                .ok_or_else(|| "Workspace context was not found.".to_string())?;
+            let relative = resource
+                .get("path")
+                .and_then(Value::as_str)
+                .ok_or_else(|| "resource.path required".to_string())?;
+            let resolved = crate::workspace::resolve_existing_within(
+                std::path::Path::new(&thread.cwd),
+                relative,
+            )
+            .await
+            .map_err(|error| {
+                if format!("{error:#}").contains("escapes") || format!("{error:#}").contains("absolute") {
+                    "Workspace file path must be relative to the project root.".to_string()
+                } else {
+                    format!("Workspace asset was not found. ({error:#})")
+                }
+            })?;
+            (resolved, tag == "media-file")
+        }
+        "draft-workspace-file" => {
+            let cwd = resource
+                .get("cwd")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|text| !text.is_empty())
+                .ok_or_else(|| "resource.cwd required".to_string())?;
+            let relative = resource
+                .get("path")
+                .and_then(Value::as_str)
+                .ok_or_else(|| "resource.path required".to_string())?;
+            let resolved = crate::workspace::resolve_existing_within(
+                std::path::Path::new(cwd),
+                relative,
+            )
+            .await
+            .map_err(|error| format!("Workspace asset was not found. ({error:#})"))?;
+            (resolved, true)
+        }
+        "attachment" => {
+            let attachment_id = resource
+                .get("attachmentId")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|text| !text.is_empty())
+                .ok_or_else(|| "resource.attachmentId required".to_string())?;
+            let path = crate::assets::uploaded_attachment_path(app, attachment_id)
+                .ok_or_else(|| "Attachment was not found.".to_string())?;
+            (path, false)
+        }
+        "project-favicon" => {
+            let cwd = resource
+                .get("cwd")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|text| !text.is_empty())
+                .ok_or_else(|| "resource.cwd required".to_string())?
+                .to_string();
+            let root = std::path::Path::new(&cwd);
+            let candidates: Vec<String> = match resource.get("path").and_then(Value::as_str) {
+                Some(path) if !path.trim().is_empty() => vec![path.to_string()],
+                _ => [
+                    "favicon.ico",
+                    "favicon.png",
+                    "favicon.svg",
+                    "public/favicon.ico",
+                    "public/favicon.png",
+                    "public/favicon.svg",
+                    "static/favicon.ico",
+                ]
+                .iter()
+                .map(|s| s.to_string())
+                .collect(),
+            };
+            let mut found: Option<std::path::PathBuf> = None;
+            for candidate in &candidates {
+                if let Ok(resolved) =
+                    crate::workspace::resolve_existing_within(root, candidate).await
+                {
+                    found = Some(resolved);
+                    break;
+                }
+            }
+            let Some(resolved) = found else {
+                return Err("Project favicon was not found.".to_string());
+            };
+            (resolved, false)
+        }
+        other => {
+            return Err(format!("{other} assets are not supported on this server"));
+        }
+    };
+    let kind = asset_extension_kind(&absolute_path);
+    // Uploaded attachments are served by their stored bytes regardless
+    // of extension (the uploader chose the type at mint time); favicons
+    // must be images.
+    let previewable = if tag == "attachment" {
+        true
+    } else if tag == "project-favicon" {
+        kind == "image"
+    } else if is_media {
+        matches!(kind, "image" | "video" | "audio" | "html" | "pdf")
+    } else {
+        matches!(kind, "image" | "html" | "pdf")
+    };
+    if !previewable {
+        return Err(if is_media {
+            "Only images, videos, audio, HTML, and PDF files can be previewed.".to_string()
+        } else {
+            "Only browser documents and images can be previewed.".to_string()
+        });
+    }
+    let disposition = resource
+        .get("disposition")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|text| !text.is_empty());
+    let (relative_url, expires_at) =
+        crate::assets::mint_asset_url(app, &absolute_path, disposition)
+            .map_err(|error| error.to_string())?;
+    let bytes = tokio::fs::read(&absolute_path)
+        .await
+        .map_err(|error| format!("Failed to inspect the workspace asset: {error}"))?;
+    if bytes.len() > crate::assets::MAX_ASSET_BYTES {
+        return Err("asset exceeds the 64 MiB serving limit".to_string());
+    }
+    let digest = ring::digest::digest(&ring::digest::SHA256, &bytes);
+    let file_revision: String = digest.as_ref().iter().map(|b| format!("{b:02x}")).collect();
+    Ok(json!({
+        "relativeUrl": relative_url,
+        "expiresAt": expires_at,
+        "sourcePath": absolute_path.to_string_lossy(),
+        "fileRevision": file_revision,
+    }))
+}
+
+fn attachments_create_upload_url(app: &App, payload: &Value) -> Result<Value, String> {
+    let name = payload
+        .get("name")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|text| !text.is_empty())
+        .ok_or_else(|| "name required".to_string())?
+        .to_string();
+    if name.encode_utf16().count() > 255 {
+        return Err("name exceeds 255 characters".to_string());
+    }
+    let mime_type = payload
+        .get("mimeType")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|text| !text.is_empty())
+        .ok_or_else(|| "mimeType required".to_string())?
+        .to_string();
+    if mime_type.encode_utf16().count() > 100 {
+        return Err("mimeType exceeds 100 characters".to_string());
+    }
+    let size_bytes = payload
+        .get("sizeBytes")
+        .and_then(Value::as_i64)
+        .ok_or_else(|| "sizeBytes required".to_string())?;
+    let kind = payload.get("type").and_then(Value::as_str).unwrap_or("image").trim();
+    match kind {
+        "image" => {
+            if !crate::assets::SUPPORTED_IMAGE_MIME_TYPES
+                .iter()
+                .any(|mime| mime.eq_ignore_ascii_case(&mime_type))
+            {
+                return Err(format!("unsupported image mimeType: {mime_type}"));
+            }
+            if !(1..=crate::assets::MAX_IMAGE_BYTES as i64).contains(&size_bytes) {
+                return Err("sizeBytes must be between 1 and 10485760 for images".to_string());
+            }
+        }
+        "file" => {
+            if !(1..=crate::assets::MAX_FILE_BYTES as i64).contains(&size_bytes) {
+                return Err("sizeBytes must be between 1 and 52428800 for files".to_string());
+            }
+        }
+        other => return Err(format!("unsupported attachment type: {other}")),
+    }
+    let (attachment_id, relative_url, expires_at) =
+        crate::assets::mint_upload_url(app, &name, &mime_type, size_bytes)
+            .map_err(|error| error.to_string())?;
+    Ok(json!({
+        "attachmentId": attachment_id,
+        "relativeUrl": relative_url,
+        "expiresAt": expires_at,
+    }))
+}
+
+fn attachments_delete(app: &App, payload: &Value) -> Result<Value, String> {
+    let attachment_id = payload
+        .get("attachmentId")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|text| !text.is_empty())
+        .ok_or_else(|| "attachmentId required".to_string())?;
+    crate::assets::delete_upload(app, attachment_id);
+    Ok(Value::Null)
+}
+
+fn assets_persist_chat_attachments(app: &App, payload: &Value) -> Result<Value, String> {
+    let thread_id = parse_id(payload.get("threadId"))
+        .ok_or_else(|| "threadId required".to_string())?;
+    let message_id = parse_id(payload.get("messageId"))
+        .ok_or_else(|| "messageId required".to_string())?;
+    let thread = app
+        .store
+        .thread(thread_id)
+        .map_err(|error| error.to_string())?
+        .ok_or_else(|| "Thread not found".to_string())?;
+    let _ = thread;
+    let snapshot = app
+        .store
+        .snapshot(thread_id)
+        .map_err(|error| error.to_string())?
+        .ok_or_else(|| "Thread not found".to_string())?;
+    if !snapshot.messages.iter().any(|m| m.id == message_id) {
+        return Err("Message not found in this thread".to_string());
+    }
+    let items = payload
+        .get("attachments")
+        .and_then(Value::as_array)
+        .ok_or_else(|| "attachments required".to_string())?;
+    if items.len() > 100 {
+        return Err("You can attach up to 100 files per message or question response.".to_string());
+    }
+    use base64::{Engine as _, engine::general_purpose::STANDARD};
+    let mut total_image_bytes: i64 = 0;
+    let mut results: Vec<Value> = Vec::new();
+    for item in items {
+        let kind = item.get("type").and_then(Value::as_str).unwrap_or_default().trim();
+        if kind != "image" {
+            return Err(format!("unsupported chat attachment type: {kind}"));
+        }
+        let name = item
+            .get("name")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|text| !text.is_empty())
+            .ok_or_else(|| "attachment name required".to_string())?
+            .to_string();
+        let mime_type = item
+            .get("mimeType")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|text| !text.is_empty())
+            .ok_or_else(|| "attachment mimeType required".to_string())?
+            .to_string();
+        if !mime_type.to_ascii_lowercase().starts_with("image/") {
+            return Err(format!("attachment mimeType must be an image type: {mime_type}"));
+        }
+        let size_bytes = item
+            .get("sizeBytes")
+            .and_then(Value::as_i64)
+            .ok_or_else(|| "attachment sizeBytes required".to_string())?;
+        if size_bytes <= 0 || size_bytes > crate::assets::MAX_IMAGE_BYTES as i64 {
+            return Err("attachment sizeBytes exceeds the 10 MiB image limit".to_string());
+        }
+        total_image_bytes += size_bytes;
+        if total_image_bytes > 80 * 1024 * 1024 {
+            return Err(
+                "Images can total up to 80 MiB per message or question response. Use smaller images or send fewer at once."
+                    .to_string(),
+            );
+        }
+        let data_url = item
+            .get("dataUrl")
+            .and_then(Value::as_str)
+            .ok_or_else(|| "attachment dataUrl required".to_string())?;
+        if data_url.encode_utf16().count() > 14_000_000 {
+            return Err("attachment dataUrl exceeds the size limit".to_string());
+        }
+        let Some((meta, encoded)) = data_url.split_once(',') else {
+            return Err("attachment dataUrl is malformed".to_string());
+        };
+        if !meta.to_ascii_lowercase().contains("base64") {
+            return Err("attachment dataUrl must be base64".to_string());
+        }
+        let cleaned: String = encoded.chars().filter(|c| !c.is_whitespace()).collect();
+        let bytes = STANDARD
+            .decode(cleaned.as_bytes())
+            .map_err(|error| format!("attachment dataUrl is not valid base64: {error}"))?;
+        if bytes.len() as i64 != size_bytes {
+            return Err(format!(
+                "attachment sizeBytes {size_bytes} does not match decoded length {}",
+                bytes.len()
+            ));
+        }
+        let attachment_id = item
+            .get("id")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|text| !text.is_empty())
+            .map(str::to_string)
+            .unwrap_or_else(|| sha256_hex(&format!("{}{name}", bytes.len())));
+        if !crate::assets::attachment_id_valid(&attachment_id)
+            || attachment_id.encode_utf16().count() > 128
+        {
+            return Err(format!("invalid attachment id: {attachment_id}"));
+        }
+        let safe_name = crate::assets::sanitize_file_name(&name);
+        crate::assets::store_chat_image(
+            app,
+            &thread_id.to_string(),
+            &message_id.to_string(),
+            &attachment_id,
+            &safe_name,
+            &bytes,
+        )
+        .map_err(|error| error.to_string())?;
+        results.push(json!({
+            "type": "image",
+            "id": attachment_id,
+            "name": name,
+            "mimeType": mime_type,
+            "sizeBytes": size_bytes,
+        }));
+    }
+    Ok(json!({ "attachments": results }))
 }
 
 fn preview_list_value() -> Value {

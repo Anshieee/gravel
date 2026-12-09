@@ -264,6 +264,7 @@ impl Server {
             .merge(panels::routes())
             .merge(crate::tracker_panel::routes())
             .merge(crate::settings_ui::routes())
+            .merge(crate::assets::routes())
             .merge(crate::workflows::routes())
             .layer(DefaultBodyLimit::max(2 * 1024 * 1024))
             .layer(middleware::from_fn_with_state(

@@ -309,6 +309,8 @@ pub(crate) async fn guard(State(auth): State<Auth>, mut req: Request, next: Next
     }
 
     let public = path.starts_with("/api/hooks/")
+        || path.starts_with("/api/assets/")
+        || path.starts_with("/api/attachments/upload/")
         || matches!(
             path,
             "/healthz"

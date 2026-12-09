@@ -5911,3 +5911,237 @@ exit 1
     serve.abort();
     Ok(())
 }
+
+/// Signed asset URLs end to end over a real socket + the HTTP router:
+/// mint → serve → tamper refused; upload URL → PUT → attachment asset →
+/// delete; persisted chat images land on disk with descriptors.
+#[tokio::test]
+async fn assets_signed_urls_uploads_and_persisted_chat_images() -> Result<()> {
+    use futures_util::{SinkExt as _, StreamExt as _};
+
+    let directory = tempfile::tempdir()?;
+    std::fs::write(directory.path().join("pic.png"), b"\x89PNG\r\n\x1a\nfake")?;
+    let store = Store::open(Path::new(":memory:"))?;
+    let project = store.add_project(directory.path().to_str().unwrap(), "Demo")?;
+    let thread = store.add_thread(
+        project.id,
+        &project.path,
+        &workbench::store::ThreadSettings {
+            title: "Assets thread".into(),
+            provider: "codex".into(),
+            model: None,
+            writable: true,
+        },
+    )?;
+    let message_id = store.add_message(thread.id, "user", "look at this")?;
+    let server = Server::new(
+        store.clone(),
+        directory.path().join("worktrees"),
+        None,
+        None,
+    )?;
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
+    let addr = listener.local_addr()?;
+    let router = server.router();
+    let serve_router = router.clone();
+    let serve = tokio::spawn(async move {
+        let _ = axum::serve(listener, serve_router).await;
+    });
+    let (mut socket, _) =
+        tokio_tungstenite::connect_async(format!("ws://{addr}/ws?orchestrationProtocol=2")).await?;
+    type ClientSocket = tokio_tungstenite::WebSocketStream<
+        tokio_tungstenite::MaybeTlsStream<tokio::net::TcpStream>,
+    >;
+    async fn recv_json(socket: &mut ClientSocket) -> Result<Value> {
+        let message = tokio::time::timeout(Duration::from_secs(10), socket.next())
+            .await?
+            .expect("frame")?;
+        Ok(serde_json::from_str(&message.into_text()?)?)
+    }
+    async fn request(
+        socket: &mut ClientSocket,
+        id: i64,
+        tag: &str,
+        payload: Value,
+    ) -> Result<Value> {
+        socket
+            .send(tokio_tungstenite::tungstenite::Message::Text(
+                json!({"_tag": "Request", "id": id, "tag": tag, "payload": payload, "headers": []})
+                .to_string()
+                .into(),
+            ))
+            .await?;
+        recv_json(socket).await
+    }
+    let thread_ref = thread.id.to_string();
+
+    let reply = request(
+        &mut socket,
+        1,
+        "assets.createUrl",
+        json!({ "resource": { "_tag": "workspace-file", "threadId": thread_ref, "path": "pic.png" } }),
+    )
+    .await?;
+    assert_eq!(reply["exit"]["_tag"], "Success", "{reply}");
+    let relative_url = reply["exit"]["value"]["relativeUrl"].as_str().unwrap().to_string();
+    assert!(relative_url.starts_with("/api/assets/"), "{relative_url}");
+    assert_eq!(reply["exit"]["value"]["fileRevision"].as_str().unwrap().len(), 64);
+    let response = get(&router, &relative_url).await?;
+    assert_eq!(response.status(), StatusCode::OK, "{response:?}");
+    let served = to_bytes(response.into_body(), 1024 * 1024).await?;
+    assert_eq!(&served[..], b"\x89PNG\r\n\x1a\nfake");
+    // A tampered signature is refused.
+    let mut tampered = relative_url.clone();
+    let last = tampered.pop().unwrap();
+    tampered.push(if last == '0' { '1' } else { '0' });
+    let response = get(&router, &tampered).await?;
+    assert_eq!(response.status(), StatusCode::FORBIDDEN, "{response:?}");
+
+    // Traversal and unsupported resource kinds are refused at mint time.
+    let reply = request(
+        &mut socket,
+        2,
+        "assets.createUrl",
+        json!({ "resource": { "_tag": "workspace-file", "threadId": thread_ref, "path": "../outside.png" } }),
+    )
+    .await?;
+    assert!(
+        reply["exit"]["cause"][0]["defect"].as_str().unwrap().contains("relative to the project root"),
+        "{reply}"
+    );
+    let reply = request(
+        &mut socket,
+        3,
+        "assets.createUrl",
+        json!({ "resource": { "_tag": "tool-output-image", "threadId": thread_ref, "itemId": "x", "index": 0 } }),
+    )
+    .await?;
+    assert!(
+        reply["exit"]["cause"][0]["defect"].as_str().unwrap().contains("not supported"),
+        "{reply}"
+    );
+
+    // Upload URL minting validates mime/size per kind.
+    let reply = request(
+        &mut socket,
+        4,
+        "attachments.createUploadUrl",
+        json!({ "name": "note.txt", "mimeType": "text/plain", "sizeBytes": 5 }),
+    )
+    .await?;
+    assert!(
+        reply["exit"]["cause"][0]["defect"].as_str().unwrap().contains("unsupported image mimeType"),
+        "{reply}"
+    );
+    let reply = request(
+        &mut socket,
+        5,
+        "attachments.createUploadUrl",
+        json!({ "type": "file", "name": "note.txt", "mimeType": "text/plain", "sizeBytes": 5 }),
+    )
+    .await?;
+    assert_eq!(reply["exit"]["_tag"], "Success", "{reply}");
+    let attachment_id = reply["exit"]["value"]["attachmentId"].as_str().unwrap().to_string();
+    let upload_url = reply["exit"]["value"]["relativeUrl"].as_str().unwrap().to_string();
+    assert!(upload_url.starts_with("/api/attachments/upload/"), "{upload_url}");
+    let response = router
+        .clone()
+        .oneshot(
+            Request::put(&upload_url)
+                .header(header::HOST, "127.0.0.1:7878")
+                .header(header::ORIGIN, "http://127.0.0.1:7878")
+                .body(Body::from("hello"))?,
+        )
+        .await?;
+    assert_eq!(response.status(), StatusCode::OK, "{response:?}");
+    let stored: Value = serde_json::from_str(&text(response).await?)?;
+    assert_eq!(stored["attachmentId"], attachment_id);
+    assert_eq!(stored["sizeBytes"], 5);
+
+    let reply = request(
+        &mut socket,
+        6,
+        "assets.createUrl",
+        json!({ "resource": { "_tag": "attachment", "attachmentId": attachment_id } }),
+    )
+    .await?;
+    assert_eq!(reply["exit"]["_tag"], "Success", "{reply}");
+    let asset_url = reply["exit"]["value"]["relativeUrl"].as_str().unwrap().to_string();
+    let response = get(&router, &asset_url).await?;
+    assert_eq!(response.status(), StatusCode::OK, "{response:?}");
+    assert_eq!(text(response).await?, "hello");
+
+    let reply = request(
+        &mut socket,
+        7,
+        "attachments.delete",
+        json!({ "attachmentId": attachment_id }),
+    )
+    .await?;
+    assert_eq!(reply["exit"]["_tag"], "Success", "{reply}");
+    let reply = request(
+        &mut socket,
+        8,
+        "assets.createUrl",
+        json!({ "resource": { "_tag": "attachment", "attachmentId": attachment_id } }),
+    )
+    .await?;
+    assert!(
+        reply["exit"]["cause"][0]["defect"].as_str().unwrap().contains("Attachment was not found"),
+        "{reply}"
+    );
+
+    // Persisted chat images: decoded, stored under the data dir, described.
+    let reply = request(
+        &mut socket,
+        9,
+        "assets.persistChatAttachments",
+        json!({
+            "threadId": thread_ref,
+            "messageId": message_id.to_string(),
+            "attachments": [{
+                "type": "image", "name": "shot.png", "mimeType": "image/png",
+                "sizeBytes": 4, "dataUrl": "data:image/png;base64,iVBORw=="
+            }]
+        }),
+    )
+    .await?;
+    assert_eq!(reply["exit"]["_tag"], "Success", "{reply}");
+    let persisted = &reply["exit"]["value"]["attachments"][0];
+    assert_eq!(persisted["type"], "image");
+    assert_eq!(persisted["name"], "shot.png");
+    assert_eq!(persisted["sizeBytes"], 4);
+    let stored_dir = directory.path().join("chat-attachments");
+    let mut found = Vec::new();
+    fn walk(dir: &std::path::Path, out: &mut Vec<std::path::PathBuf>) {
+        if let Ok(entries) = std::fs::read_dir(dir) {
+            for entry in entries.flatten() {
+                let path = entry.path();
+                if path.is_dir() {
+                    walk(&path, out);
+                } else {
+                    out.push(path);
+                }
+            }
+        }
+    }
+    walk(&stored_dir, &mut found);
+    assert_eq!(found.len(), 1, "{found:?}");
+    assert_eq!(std::fs::read(&found[0])?, b"\x89PNG".to_vec());
+    let reply = request(
+        &mut socket,
+        10,
+        "assets.persistChatAttachments",
+        json!({
+            "threadId": thread_ref,
+            "messageId": "9999",
+            "attachments": []
+        }),
+    )
+    .await?;
+    assert!(reply["exit"]["_tag"] == "Failure", "{reply}");
+
+    drop(socket);
+    serve.abort();
+    Ok(())
+}

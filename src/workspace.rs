@@ -1139,6 +1139,12 @@ struct ResolvedPath {
     relative: PathBuf,
 }
 
+/// Resolve an existing file inside `root` (traversal- and
+/// symlink-escape-checked), returning its canonical absolute path.
+pub(crate) async fn resolve_existing_within(root: &Path, relative: &str) -> Result<PathBuf> {
+    Ok(resolve_within_root(root, relative).await?.target)
+}
+
 async fn resolve_within_root(root: &Path, relative: &str) -> Result<ResolvedPath> {
     if root.as_os_str().is_empty() {
         bail!("workspace root must not be empty");

@@ -445,10 +445,10 @@ snapshots instead of domain events/patches. Method strings are the raw
 | `filesystem.getMetadata` | WS `filesystem.getMetadata` (`src/ws.rs`: batch stat, null for missing) | Partial | Exercised 2026-12-09 over a real websocket. Gap: no mimeType detection |
 | `agentSessions.scan` | WS `agentSessions.scan` and `/welcome?scan=true` (`ws::scan_agent_histories`: Claude and dated Codex JSONL grouping) | Partial | Exercised 2026-12-09 over a real websocket and by `agent_history_discovery_includes_dated_codex_and_claude_sessions` with fixture files in both layouts. Pi sessions are absent, cwd scan is bounded to 40 lines and 1 MiB per file, and titles are directory basenames. |
 | `agentSessions.import` | `src/import_t3.rs` (sqlite); WS returns a defect | Partial | JSONL session import into threads not implemented over WS; sqlite backup import remains the exercised path |
-| `assets.createUrl` | — | Pending |
-| `assets.persistChatAttachments` | — | Pending |
-| `attachments.createUploadUrl` | — (`src/attachments.rs` text-only, unwired) | Pending |
-| `attachments.delete` | — | Pending |
+| `assets.createUrl` | WS (`src/ws.rs` → `src/assets.rs` signed URLs: HMAC payload over absolute path + expiry under a per-install key in the data dir; `workspace-file`/`media-file`/`draft-workspace-file` resolved inside their roots with traversal checks, `attachment` from the upload store, `project-favicon` by candidate search; served at `GET /api/assets/{key}/{token}` behind the guard whitelist) | Partial | Exercised 2026-12-09 by `tests/http.rs assets_signed_urls_uploads_and_persisted_chat_images` (mint → serve bytes → tampered signature 403; traversal and unsupported-kind refusals). Gaps: tool-output-image/native-app-icon/environment-theme/github-media resources unsupported, no image-dimension decoding, 1h TTL chosen here (upstream TTL unverified), served HTML CSP is our own sandboxing |
+| `assets.persistChatAttachments` | WS (`src/ws.rs`: validates thread/message, decodes base64 data-URLs with upstream size/count caps, stores under `<data>/chat-attachments/{thread}/{message}/`) | Partial | Same test (stored bytes + descriptor; unknown message refused). Gaps: persisted images are not fed to providers (image attachments remain unsupported in send paths, §6) |
+| `attachments.createUploadUrl` | WS (`src/ws.rs` → `assets::mint_upload_url`: image mime/size rules ported (gif/jpeg/png/webp ≤10MiB), file ≤50MiB, 10-min signed upload URL; `PUT|POST /api/attachments/upload/{token}` stores bytes + metadata) | Partial | Same test (mime refusal, mint → PUT → stored size). Gaps: uploads are fetchable only as assets (no provider consumption) |
+| `attachments.delete` | WS (`src/ws.rs` → removes the upload dir; idempotent) | Partial | Same test (delete → subsequent createUrl reports not found). Gap: only upload-store attachments are deletable (chat-attachments are not swept) |
 
 ### 5b. MCP apps / provider auth+install / feedback
 

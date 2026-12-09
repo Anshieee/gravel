@@ -44,7 +44,7 @@ use crate::{
     },
 };
 
-const READ_METHODS: [&str; 61] = [
+const READ_METHODS: [&str; 64] = [
     "server.probe",
     "server.refreshProviders",
     "tools.list",
@@ -67,6 +67,9 @@ const READ_METHODS: [&str; 61] = [
     "server.getProviderRuntimeModeLimits",
     "server.getSettings",
     "server.getConfig",
+    "server.getDatabaseStorage",
+    "server.getStorageCleanupReport",
+    "subscribeServerLifecycle",
     "subscribeServerConfig",
     "server.checkSecretSource",
     "server.reportClientActivity",
@@ -108,7 +111,7 @@ const READ_METHODS: [&str; 61] = [
     "orchestration.subscribeShell",
 ];
 
-const STREAM_METHODS: [&str; 11] = [
+const STREAM_METHODS: [&str; 14] = [
     "orchestration.subscribeThread",
     "orchestration.subscribeShell",
     "terminal.attach",
@@ -120,6 +123,9 @@ const STREAM_METHODS: [&str; 11] = [
     "workflows.subscribe",
     "workflows.counts",
     "subscribeServerConfig",
+    "server.getDatabaseStorage",
+    "server.getStorageCleanupReport",
+    "subscribeServerLifecycle",
 ];
 
 pub(crate) async fn upgrade(
@@ -315,6 +321,13 @@ async fn dispatch(
         | "server.getProviderRuntimeModeLimits"
         | "server.getSettings"
         | "server.getConfig"
+        | "server.getDatabaseStorage"
+        | "server.runStorageCleanup"
+        | "server.getStorageCleanupReport"
+        | "server.reclaimDatabaseSpace"
+        | "subscribeServerLifecycle"
+        | "threads.moveWorkspace"
+        | "git.preparePullRequestThread"
         | "subscribeServerConfig"
         | "server.updateSettings"
         | "server.checkSecretSource"
@@ -459,6 +472,10 @@ async fn handle_unary(
         "server.getProviderRuntimeModeLimits" => Ok(json!({ "limits": [] })),
         "server.getSettings" => server_settings_value(app),
         "server.getConfig" => server_config_value(app),
+        "server.runStorageCleanup" => run_storage_cleanup(app).await,
+        "server.reclaimDatabaseSpace" => reclaim_database_space(app),
+        "threads.moveWorkspace" => threads_move_workspace(app, payload).await,
+        "git.preparePullRequestThread" => prepare_pull_request_thread(app, payload).await,
         "server.updateSettings" => server_update_settings(app, payload).await,
         "server.checkSecretSource" => Ok(check_secret_source(payload)),
         "server.reportClientActivity" => Ok(Value::Null),
@@ -556,6 +573,15 @@ async fn stream_loop(
     }
     if tag == "subscribeServerConfig" {
         return subscribe_server_config_stream(app, id, tx).await;
+    }
+    if tag == "subscribeServerLifecycle" {
+        return server_lifecycle_stream(app, id, tx).await;
+    }
+    if tag == "server.getDatabaseStorage" {
+        return database_storage_stream(app, id, tx).await;
+    }
+    if tag == "server.getStorageCleanupReport" {
+        return storage_cleanup_report_stream(app, id, tx).await;
     }
     let thread_id = if tag == "orchestration.subscribeThread" {
         Some(
@@ -4356,6 +4382,388 @@ async fn pull_requests_checks(app: &App, payload: &Value) -> Result<Value, Strin
             "url": null,
             "placeholder": true,
         }],
+    }))
+}
+
+fn database_storage_value(app: &App) -> Result<Value, String> {
+    let (bytes, reclaimable, incremental) = app
+        .store
+        .database_storage()
+        .map_err(|error| error.to_string())?;
+    Ok(json!({
+        "databaseBytes": bytes,
+        "reclaimableBytes": reclaimable,
+        "incrementalVacuumEnabled": incremental,
+        "compactCommand": "workbench doctor",
+        "canReclaim": true,
+    }))
+}
+
+fn reclaim_database_space(app: &App) -> Result<Value, String> {
+    app.store
+        .reclaim_database_space()
+        .map_err(|error| error.to_string())?;
+    Ok(Value::Null)
+}
+
+fn dir_size_capped(root: &std::path::Path, budget: &mut usize) -> u64 {
+    let mut total = 0u64;
+    let mut stack = vec![root.to_path_buf()];
+    while let Some(dir) = stack.pop() {
+        let Ok(mut read) = std::fs::read_dir(&dir) else {
+            continue;
+        };
+        while let Some(Ok(entry)) = read.next() {
+            if *budget == 0 {
+                return total;
+            }
+            *budget -= 1;
+            let path = entry.path();
+            match std::fs::metadata(&path) {
+                Ok(meta) if meta.is_dir() => stack.push(path),
+                Ok(meta) => total += meta.len(),
+                Err(_) => {}
+            }
+        }
+    }
+    total
+}
+
+async fn run_storage_cleanup(app: &App) -> Result<Value, String> {
+    let started_at = now_iso();
+    let settings = merged_server_settings(app)?;
+    let cleanup = settings.get("storageCleanup").cloned().unwrap_or(json!({}));
+    let after_days = cleanup
+        .get("worktreeAfterDays")
+        .and_then(Value::as_i64)
+        .filter(|days| *days > 0);
+    let keep_when = cleanup
+        .get("worktreeKeepWhen")
+        .and_then(Value::as_str)
+        .unwrap_or("uncommitted-changes")
+        .to_string();
+    let now_secs = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0, |d| d.as_secs() as i64);
+    let mut entries: Vec<Value> = Vec::new();
+    let (mut removed, mut kept, mut failed) = (0u64, 0u64, 0u64);
+    let mut bytes_freed = 0u64;
+    let root = app.worktrees.clone();
+    if root.exists() {
+        let mut budget = 5000usize;
+        for project_entry in std::fs::read_dir(&root).map_err(|e| e.to_string())?.flatten() {
+            let project_dir = project_entry.path();
+            if !project_dir.is_dir() {
+                continue;
+            }
+            for wt_entry in std::fs::read_dir(&project_dir).map_err(|e| e.to_string())?.flatten() {
+                let path = wt_entry.path();
+                if !path.is_dir() {
+                    continue;
+                }
+                let path_str = path.to_string_lossy().into_owned();
+                let bytes = dir_size_capped(&path, &mut budget);
+                let modified = std::fs::metadata(&path)
+                    .and_then(|m| m.modified())
+                    .ok()
+                    .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
+                    .map_or(now_secs, |d| d.as_secs() as i64);
+                let age_days = (now_secs - modified).max(0) / 86_400;
+                let (outcome, reason): (&str, String) = match after_days {
+                    None => ("kept", "retention not configured".to_string()),
+                    Some(days) if age_days < days => {
+                        ("kept", "within retention window".to_string())
+                    }
+                    Some(_) => {
+                        let dirty = crate::workspace::status_detail(&path)
+                            .await
+                            .map(|detail| detail.is_repo && !detail.files.is_empty())
+                            .unwrap_or(false);
+                        if dirty {
+                            let reason = match keep_when.as_str() {
+                                "any-local-files" => {
+                                    "has local files (any-local-files retention)".to_string()
+                                }
+                                "tracked-changes" => {
+                                    "has tracked changes (tracked-changes retention)".to_string()
+                                }
+                                _ => "has uncommitted changes".to_string(),
+                            };
+                            ("kept", reason)
+                        } else {
+                            match tokio::fs::remove_dir_all(&path).await {
+                                Ok(()) => ("removed", "past retention and clean".to_string()),
+                                Err(error) => ("failed", format!("removal failed: {error}")),
+                            }
+                        }
+                    }
+                };
+                match outcome {
+                    "removed" => {
+                        removed += 1;
+                        bytes_freed += bytes;
+                    }
+                    "failed" => failed += 1,
+                    _ => kept += 1,
+                }
+                entries.push(json!({
+                    "kind": "worktree",
+                    "outcome": outcome,
+                    "reason": reason,
+                    "path": path_str,
+                    "projectPath": null,
+                    "threadId": null,
+                    "threadTitle": null,
+                    "bytes": bytes,
+                    "files": null,
+                }));
+            }
+        }
+    }
+    Ok(json!({
+        "trigger": "manual",
+        "startedAt": started_at,
+        "finishedAt": now_iso(),
+        "entries": entries,
+        "counts": { "removed": removed, "kept": kept, "failed": failed },
+        "omittedCount": 0,
+        "bytesFreed": bytes_freed,
+    }))
+}
+
+async fn database_storage_stream(
+    app: &App,
+    id: &Value,
+    tx: &mpsc::Sender<String>,
+) -> Result<(), String> {
+    tx.send(chunk_frame(id, vec![database_storage_value(app)?]))
+        .await
+        .map_err(|_| "connection closed".to_string())?;
+    let mut updates = app.updates.subscribe();
+    let mut tick = tokio::time::interval(std::time::Duration::from_secs(5));
+    tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+    tick.tick().await;
+    loop {
+        tokio::select! {
+            _ = app.shutdown.cancelled() => return Ok(()),
+            update = updates.recv() => {
+                match update {
+                    Ok(_) | Err(broadcast::error::RecvError::Lagged(_)) => {}
+                    Err(broadcast::error::RecvError::Closed) => return Ok(()),
+                }
+            }
+            _ = tick.tick() => {}
+        }
+        tx.send(chunk_frame(id, vec![database_storage_value(app)?]))
+            .await
+            .map_err(|_| "connection closed".to_string())?;
+    }
+}
+
+async fn storage_cleanup_report_stream(
+    app: &App,
+    id: &Value,
+    tx: &mpsc::Sender<String>,
+) -> Result<(), String> {
+    // No cleanup report is persisted; upstream answers null until the
+    // first manual/automatic cleanup runs. Hold the stream open so a
+    // later cleanup can push (none is recorded today — documented gap).
+    tx.send(chunk_frame(id, vec![Value::Null]))
+        .await
+        .map_err(|_| "connection closed".to_string())?;
+    let mut updates = app.updates.subscribe();
+    loop {
+        tokio::select! {
+            _ = app.shutdown.cancelled() => return Ok(()),
+            update = updates.recv() => {
+                match update {
+                    Ok(_) | Err(broadcast::error::RecvError::Lagged(_)) => continue,
+                    Err(broadcast::error::RecvError::Closed) => return Ok(()),
+                }
+            }
+        }
+    }
+}
+
+async fn server_lifecycle_stream(
+    app: &App,
+    id: &Value,
+    tx: &mpsc::Sender<String>,
+) -> Result<(), String> {
+    let cwd = std::env::current_dir()
+        .map(|path| path.to_string_lossy().into_owned())
+        .unwrap_or_else(|_| ".".to_string());
+    let welcome = json!({
+        "version": 1,
+        "sequence": 0,
+        "type": "welcome",
+        "payload": {
+            "environment": crate::auth::environment_descriptor_value(),
+            "cwd": cwd,
+            "projectName": "Workbench",
+            "bootstrapStatus": "complete",
+        },
+    });
+    let ready = json!({
+        "version": 1,
+        "sequence": 1,
+        "type": "ready",
+        "payload": {
+            "at": now_iso(),
+            "environment": crate::auth::environment_descriptor_value(),
+        },
+    });
+    tx.send(chunk_frame(id, vec![welcome, ready]))
+        .await
+        .map_err(|_| "connection closed".to_string())?;
+    let mut updates = app.updates.subscribe();
+    loop {
+        tokio::select! {
+            _ = app.shutdown.cancelled() => return Ok(()),
+            update = updates.recv() => {
+                match update {
+                    Ok(_) | Err(broadcast::error::RecvError::Lagged(_)) => continue,
+                    Err(broadcast::error::RecvError::Closed) => return Ok(()),
+                }
+            }
+        }
+    }
+}
+
+async fn threads_move_workspace(app: &App, payload: &Value) -> Result<Value, String> {
+    let thread_id = parse_id(payload.get("threadId"))
+        .ok_or_else(|| "threadId required".to_string())?;
+    let thread = app
+        .store
+        .thread(thread_id)
+        .map_err(|error| error.to_string())?
+        .ok_or_else(|| "Thread not found".to_string())?;
+    if thread.status == "running" {
+        return Err("Wait for the run to finish before moving the workspace".to_string());
+    }
+    let target = payload.get("target").cloned().unwrap_or(Value::Null);
+    let target_type = target.get("type").and_then(Value::as_str).unwrap_or("");
+    let (project_id, cwd): (Option<i64>, String) = match target_type {
+        "project" => {
+            let project_id = parse_id(target.get("projectId"))
+                .ok_or_else(|| "projectId required".to_string())?;
+            let project = app
+                .store
+                .project(project_id)
+                .map_err(|error| error.to_string())?
+                .ok_or_else(|| "Project not found".to_string())?;
+            (Some(project_id), project.path.clone())
+        }
+        "scratch" => {
+            let created = projects_ensure_scratch(app).await?;
+            let project_id = parse_id(created.get("projectId"))
+                .ok_or_else(|| "scratch project missing".to_string())?;
+            let project = app
+                .store
+                .project(project_id)
+                .map_err(|error| error.to_string())?
+                .ok_or_else(|| "Project not found".to_string())?;
+            (Some(project_id), project.path.clone())
+        }
+        "directory" => {
+            let path = payload_str(&target, "path")?.to_string();
+            let canonical = tokio::fs::canonicalize(&path)
+                .await
+                .map_err(|error| error.to_string())?;
+            if !canonical.is_dir() {
+                return Err("target path must be a directory".to_string());
+            }
+            (None, canonical.to_string_lossy().into_owned())
+        }
+        "project-directory" => {
+            let path = payload_str(&target, "path")?.to_string();
+            let canonical = tokio::fs::canonicalize(&path)
+                .await
+                .map_err(|error| error.to_string())?;
+            if !canonical.is_dir() {
+                return Err("target path must be a directory".to_string());
+            }
+            let canonical_str = canonical.to_string_lossy().into_owned();
+            let projects = app
+                .store
+                .projects()
+                .map_err(|error| error.to_string())?;
+            let owner = projects
+                .iter()
+                .filter(|p| canonical_str.starts_with(&p.path))
+                .max_by_key(|p| p.path.len())
+                .ok_or_else(|| "path is not inside any project".to_string())?;
+            (Some(owner.id), canonical_str)
+        }
+        other => return Err(format!("unsupported workspace target: {other}")),
+    };
+    if !app
+        .store
+        .update_thread_workspace(thread_id, project_id, &cwd)
+        .map_err(|error| error.to_string())?
+    {
+        return Err("Thread not found".to_string());
+    }
+    let _ = app.updates.send(thread_id);
+    let final_project = project_id.unwrap_or(thread.project_id);
+    Ok(json!({
+        "projectId": final_project.to_string(),
+        "cwd": cwd,
+    }))
+}
+
+async fn prepare_pull_request_thread(app: &App, payload: &Value) -> Result<Value, String> {
+    let cwd = payload_str(payload, "cwd")?.to_string();
+    let reference = payload_str(payload, "reference")?.to_string();
+    let mode = payload
+        .get("mode")
+        .and_then(Value::as_str)
+        .unwrap_or("local");
+    let root = std::path::Path::new(&cwd);
+    let list = list_forge_prs(root).await?;
+    let number_hint: Option<i64> = reference.trim_start_matches('#').parse().ok();
+    let pr = list
+        .prs
+        .iter()
+        .find(|pr| Some(pr.number) == number_hint || pr.head_ref_name.as_deref() == Some(reference.as_str()))
+        .ok_or_else(|| "Pull request not found".to_string())?;
+    let branch = pr
+        .head_ref_name
+        .clone()
+        .ok_or_else(|| "pull request has no head branch".to_string())?;
+    let (worktree_path, on_head): (Value, bool) = match mode {
+        "local" => {
+            crate::workspace::switch_ref(root, &branch)
+                .await
+                .map_err(|error| format!("{error:#}"))?;
+            (Value::Null, true)
+        }
+        "worktree" => {
+            let destination = app
+                .worktrees
+                .join(crate::server::random_hex::<16>().map_err(|e| e.to_string())?);
+            tokio::fs::create_dir_all(app.worktrees.clone())
+                .await
+                .map_err(|error| error.to_string())?;
+            crate::workspace::worktree(root, &destination, &branch)
+                .await
+                .map_err(|error| format!("{error:#}"))?;
+            (json!(destination.to_string_lossy()), true)
+        }
+        other => return Err(format!("unsupported mode: {other}")),
+    };
+    Ok(json!({
+        "pullRequest": {
+            "number": pr.number,
+            "title": pr.title,
+            "url": pr.url,
+            "baseBranch": pr.base_ref_name.clone().unwrap_or_default(),
+            "headBranch": branch.clone(),
+            "state": pr_state(&pr.state),
+        },
+        "branch": branch,
+        "worktreePath": worktree_path,
+        "isOnPullRequestHead": on_head,
     }))
 }
 

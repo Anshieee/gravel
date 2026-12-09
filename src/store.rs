@@ -848,6 +848,48 @@ impl Store {
         })
     }
 
+    /// (databaseBytes, reclaimableBytes, incrementalVacuumEnabled):
+    /// page counts from PRAGMAs, freelist pages are reclaimable.
+    pub fn database_storage(&self) -> Result<(i64, i64, bool)> {
+        self.query(|conn| {
+            let page_size: i64 = conn.query_row("PRAGMA page_size", [], |r| r.get(0))?;
+            let page_count: i64 = conn.query_row("PRAGMA page_count", [], |r| r.get(0))?;
+            let freelist: i64 = conn.query_row("PRAGMA freelist_count", [], |r| r.get(0))?;
+            let auto_vacuum: i64 = conn.query_row("PRAGMA auto_vacuum", [], |r| r.get(0))?;
+            Ok((
+                page_count * page_size,
+                freelist * page_size,
+                auto_vacuum == 2,
+            ))
+        })
+    }
+
+    pub fn reclaim_database_space(&self) -> Result<()> {
+        self.query(|conn| {
+            let auto_vacuum: i64 = conn.query_row("PRAGMA auto_vacuum", [], |r| r.get(0))?;
+            if auto_vacuum == 2 {
+                conn.execute_batch("PRAGMA incremental_vacuum;")?;
+            } else {
+                conn.execute_batch("VACUUM;")?;
+            }
+            Ok(())
+        })
+    }
+
+    pub fn update_thread_workspace(
+        &self,
+        thread_id: i64,
+        project_id: Option<i64>,
+        cwd: &str,
+    ) -> Result<bool> {
+        self.query(|conn| {
+            Ok(conn.execute(
+                "UPDATE threads SET project_id = COALESCE(?2, project_id), cwd = ?3, updated_at = ?4 WHERE id = ?1",
+                params![thread_id, project_id, cwd, timestamp() / 1000],
+            )? == 1)
+        })
+    }
+
     pub fn dispatch_schedules(&self) -> Result<(Vec<i64>, Vec<i64>)> {
         self.query(|conn| {
             let tx = conn.transaction()?;

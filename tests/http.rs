@@ -2598,6 +2598,107 @@ async fn websocket_rpc_probe_projection_subscribe_and_launch() -> Result<()> {
     let reply = recv_json(&mut socket).await?;
     assert_eq!(reply["exit"]["_tag"], "Failure", "{reply}");
 
+    // Database storage stream + reclaim + cleanup report.
+    send_json(
+        &mut socket,
+        json!({"_tag": "Request", "id": 100, "tag": "server.getDatabaseStorage", "payload": {}, "headers": []}),
+    )
+    .await?;
+    let frame = recv_json(&mut socket).await?;
+    assert_eq!(frame["_tag"], "Chunk");
+    assert!(frame["values"][0]["databaseBytes"].as_i64().unwrap() > 0, "{frame}");
+    assert_eq!(frame["values"][0]["canReclaim"], true);
+    send_json(&mut socket, json!({"_tag": "Interrupt", "requestId": 100})).await?;
+
+    send_json(
+        &mut socket,
+        json!({"_tag": "Request", "id": 101, "tag": "server.getStorageCleanupReport", "payload": {}, "headers": []}),
+    )
+    .await?;
+    let mut report_frame = None;
+    for _ in 0..6 {
+        let frame = recv_json(&mut socket).await?;
+        if frame.get("requestId") == Some(&json!(101)) {
+            report_frame = Some(frame);
+            break;
+        }
+    }
+    let frame = report_frame.expect("cleanup report chunk");
+    assert_eq!(frame["values"], json!([null]), "{frame}");
+    send_json(&mut socket, json!({"_tag": "Interrupt", "requestId": 101})).await?;
+
+    send_json(
+        &mut socket,
+        json!({"_tag": "Request", "id": 102, "tag": "server.reclaimDatabaseSpace", "payload": {}, "headers": []}),
+    )
+    .await?;
+    let mut reclaimed = false;
+    for _ in 0..6 {
+        let frame = recv_json(&mut socket).await?;
+        if frame.get("requestId") == Some(&json!(102)) {
+            assert_eq!(frame["exit"]["_tag"], "Success", "{frame}");
+            reclaimed = true;
+            break;
+        }
+    }
+    assert!(reclaimed);
+
+    send_json(
+        &mut socket,
+        json!({"_tag": "Request", "id": 103, "tag": "server.runStorageCleanup", "payload": {}, "headers": []}),
+    )
+    .await?;
+    let reply = recv_json(&mut socket).await?;
+    assert_eq!(reply["exit"]["_tag"], "Success", "{reply}");
+    assert_eq!(reply["exit"]["value"]["trigger"], "manual");
+    assert!(reply["exit"]["value"]["counts"]["kept"].as_i64().is_some());
+
+    // Lifecycle stream: welcome + ready.
+    send_json(
+        &mut socket,
+        json!({"_tag": "Request", "id": 104, "tag": "subscribeServerLifecycle", "payload": {}, "headers": []}),
+    )
+    .await?;
+    let frame = recv_json(&mut socket).await?;
+    assert_eq!(frame["values"][0]["type"], "welcome", "{frame}");
+    assert_eq!(frame["values"][1]["type"], "ready");
+    send_json(&mut socket, json!({"_tag": "Interrupt", "requestId": 104})).await?;
+
+    // moveWorkspace to another project, then back via directory target.
+    let other_dir = directory.path().join("other-proj");
+    std::fs::create_dir(&other_dir)?;
+    let other = store.add_project(other_dir.to_str().unwrap(), "Other")?;
+    let launched_numeric: i64 = launched_id.parse().unwrap();
+    send_json(
+        &mut socket,
+        json!({"_tag": "Request", "id": 105, "tag": "threads.moveWorkspace", "payload": {"threadId": launched_id.clone(), "target": {"type": "project", "projectId": other.id.to_string()}}, "headers": []}),
+    )
+    .await?;
+    let reply = recv_json(&mut socket).await?;
+    assert_eq!(reply["exit"]["_tag"], "Success", "{reply}");
+    assert_eq!(reply["exit"]["value"]["projectId"], other.id.to_string());
+    assert_eq!(
+        store.thread(launched_numeric)?.expect("thread").project_id,
+        other.id
+    );
+
+    send_json(
+        &mut socket,
+        json!({"_tag": "Request", "id": 106, "tag": "threads.moveWorkspace", "payload": {"threadId": launched_id.clone(), "target": {"type": "directory", "path": other_dir.to_str().unwrap()}}, "headers": []}),
+    )
+    .await?;
+    let reply = recv_json(&mut socket).await?;
+    assert_eq!(reply["exit"]["_tag"], "Success", "{reply}");
+
+    // preparePullRequestThread on a remote-less repo is an honest defect.
+    send_json(
+        &mut socket,
+        json!({"_tag": "Request", "id": 107, "tag": "git.preparePullRequestThread", "payload": {"cwd": repo_cwd, "reference": "1", "mode": "local"}, "headers": []}),
+    )
+    .await?;
+    let reply = recv_json(&mut socket).await?;
+    assert_eq!(reply["exit"]["_tag"], "Failure", "{reply}");
+
     drop(socket);
     serve.abort();
     Ok(())

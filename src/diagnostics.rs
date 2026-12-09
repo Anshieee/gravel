@@ -60,6 +60,30 @@ pub(crate) struct SignalInput {
     pub signal: ProcessSignal,
 }
 
+/// Start time of a live process in epoch milliseconds (Linux `/proc`),
+/// for pidfd-verified signalling of processes we did not spawn (for
+/// example discovered local servers). `None` on other platforms or when
+/// the process is gone.
+#[cfg(target_os = "linux")]
+pub(crate) fn process_start_time_ms(pid: u32) -> Option<u64> {
+    let stat = std::fs::read_to_string(format!("/proc/{pid}/stat")).ok()?;
+    let close = stat.rfind(')')?;
+    let fields: Vec<&str> = stat[close + 2..].split_whitespace().collect();
+    // Fields after `comm` start at field 3 (state); starttime is field 22.
+    let start_ticks: u64 = fields.get(19)?.parse().ok()?;
+    let proc_stat = std::fs::read_to_string("/proc/stat").ok()?;
+    let boot_secs: u64 = proc_stat
+        .lines()
+        .find_map(|line| line.strip_prefix("btime "))?.trim().parse().ok()?;
+    let ticks_per_second = 100u64;
+    Some(boot_secs * 1000 + start_ticks * 1000 / ticks_per_second)
+}
+
+#[cfg(not(target_os = "linux"))]
+pub(crate) fn process_start_time_ms(_pid: u32) -> Option<u64> {
+    None
+}
+
 pub(crate) async fn signal(input: SignalInput) -> Result<(), String> {
     tokio::task::spawn_blocking(move || platform::signal(std::process::id(), input))
         .await

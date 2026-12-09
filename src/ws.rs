@@ -114,6 +114,14 @@ const READ_METHODS: &[&str] = &[
     "pullRequests.reviewGuide",
     "pullRequests.subscribeRefreshes",
     "pullRequests.subscribeLinkedThreadRefreshes",
+    "git.resolvePullRequest",
+    "orchestration.getWorkflowScript",
+    "workspace.layoutCommands",
+    "preview.reportStatus",
+    "subscribePreviewEvents",
+    "subscribeHtmlPreviewTheme",
+    "subscribeDeviceState",
+    "subscribeResourceTelemetry",
     "issues.list",
     "issues.detail",
     "issues.comments",
@@ -163,6 +171,14 @@ const STREAM_METHODS: &[&str] = &[
     "subscribeDiscoveredLocalServers",
     "pullRequests.subscribeRefreshes",
     "pullRequests.subscribeLinkedThreadRefreshes",
+    "subscribeWorktreeSetup",
+    "git.runStackedAction",
+    "orchestration.searchThreadStream",
+    "orchestration.subscribePromptSuggestion",
+    "subscribePreviewEvents",
+    "subscribeHtmlPreviewTheme",
+    "subscribeDeviceState",
+    "subscribeResourceTelemetry",
 ];
 
 pub(crate) async fn upgrade(
@@ -476,6 +492,18 @@ async fn dispatch(
         | "pullRequests.setReaction"
         | "pullRequests.reviewGuide"
         | "pullRequests.generateReviewGuide"
+        | "git.resolvePullRequest"
+        | "orchestration.getWorkflowScript"
+        | "orchestration.stopWorkflow"
+        | "workspace.layoutCommands"
+        | "workspace.approveLayoutCommands"
+        | "preview.resize"
+        | "preview.adjust"
+        | "preview.close"
+        | "preview.reportStatus"
+        | "preview.stopLocalServer"
+        | "worktreeSetup.cancel"
+        | "server.retryResourceTelemetry"
         | "issues.list"
         | "issues.detail"
         | "issues.comments"
@@ -611,6 +639,22 @@ async fn handle_unary(
         "preview.list" => Ok(preview_list_value()),
         "preview.clearProfile" => Ok(Value::Null),
         "preview.reportProfiles" => Ok(Value::Null),
+        "preview.resize" => preview_resize(payload),
+        "preview.adjust" => preview_adjust(payload),
+        "preview.close" => preview_close(payload),
+        "preview.reportStatus" => preview_report_status(payload),
+        "preview.stopLocalServer" => preview_stop_local_server(app, payload).await,
+        "worktreeSetup.cancel" => worktree_setup_cancel(payload),
+        "server.retryResourceTelemetry" => Err(
+            "Resource telemetry is sampled on demand on this server; \
+             there is no collector to retry"
+                .to_string(),
+        ),
+        "git.resolvePullRequest" => git_resolve_pull_request(payload).await,
+        "orchestration.getWorkflowScript" => get_workflow_script(payload),
+        "orchestration.stopWorkflow" => stop_workflow(payload),
+        "workspace.layoutCommands" => workspace_layout_commands(app, payload),
+        "workspace.approveLayoutCommands" => workspace_approve_layout_commands(app, payload),
         "mcpGateway.servers" => mcp_gateway_servers(app),
         "server.checkOtlpEndpoint" => check_otlp_endpoint(payload).await,
         "server.upsertKeybinding" => upsert_keybinding(app, payload).await,
@@ -789,6 +833,34 @@ async fn stream_loop(
     }
     if tag == "pullRequests.subscribeLinkedThreadRefreshes" {
         return pull_requests_linked_refresh_stream(app, id, tx).await;
+    }
+    if tag == "subscribeWorktreeSetup" {
+        return worktree_setup_stream(app, payload, id, tx).await;
+    }
+    if tag == "git.runStackedAction" {
+        return git_stacked_action_stream(app, payload, id, tx).await;
+    }
+    if tag == "orchestration.searchThreadStream" {
+        let result = search_thread(app, principal, payload).await?;
+        tx.send(chunk_frame(id, vec![result]))
+            .await
+            .map_err(|_| "connection closed".to_string())?;
+        return Ok(());
+    }
+    if tag == "orchestration.subscribePromptSuggestion" {
+        return prompt_suggestion_stream(app, payload, id, tx).await;
+    }
+    if tag == "subscribePreviewEvents" {
+        return hold_open_stream(app).await;
+    }
+    if tag == "subscribeHtmlPreviewTheme" {
+        return html_preview_theme_stream(app, payload, id, tx).await;
+    }
+    if tag == "subscribeDeviceState" {
+        return device_state_stream(app, id, tx).await;
+    }
+    if tag == "subscribeResourceTelemetry" {
+        return resource_telemetry_stream(app, id, tx).await;
     }
     let thread_id = if tag == "orchestration.subscribeThread" {
         Some(
@@ -7213,6 +7285,1099 @@ fn server_epoch() -> String {
             format!("{}-{now}", std::process::id())
         })
         .clone()
+}
+
+fn worktree_setup_cancel(payload: &Value) -> Result<Value, String> {
+    let _thread_id = payload
+        .get("threadId")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|text| !text.is_empty())
+        .ok_or_else(|| "threadId required".to_string())?;
+    // No worktree setup runs are tracked on this server (worktree
+    // creation is synchronous), so there is never anything to cancel.
+    Ok(json!({ "cancelled": false }))
+}
+
+async fn hold_open_stream(app: &App) -> Result<(), String> {
+    let mut updates = app.updates.subscribe();
+    loop {
+        tokio::select! {
+            _ = app.shutdown.cancelled() => return Ok(()),
+            update = updates.recv() => {
+                match update {
+                    Ok(_) | Err(broadcast::error::RecvError::Lagged(_)) => continue,
+                    Err(broadcast::error::RecvError::Closed) => return Ok(()),
+                }
+            }
+        }
+    }
+}
+
+async fn worktree_setup_stream(
+    app: &App,
+    payload: &Value,
+    id: &Value,
+    tx: &mpsc::Sender<String>,
+) -> Result<(), String> {
+    let _thread_id = payload
+        .get("threadId")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|text| !text.is_empty())
+        .ok_or_else(|| "threadId required".to_string())?;
+    // Upstream emits `null` when no setup attempt is active for the
+    // thread; worktree creation here is synchronous, so that is always
+    // the case. The stream then holds open like the other subscriptions.
+    tx.send(chunk_frame(id, vec![Value::Null]))
+        .await
+        .map_err(|_| "connection closed".to_string())?;
+    hold_open_stream(app).await
+}
+
+async fn prompt_suggestion_stream(
+    app: &App,
+    payload: &Value,
+    id: &Value,
+    tx: &mpsc::Sender<String>,
+) -> Result<(), String> {
+    let _thread_id = payload
+        .get("threadId")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|text| !text.is_empty())
+        .ok_or_else(|| "threadId required".to_string())?;
+    // No prompt-suggestion model exists on this server, so the current
+    // suggestion is always null (the stream's "none" value).
+    tx.send(chunk_frame(id, vec![Value::Null]))
+        .await
+        .map_err(|_| "connection closed".to_string())?;
+    hold_open_stream(app).await
+}
+
+async fn device_state_stream(
+    app: &App,
+    id: &Value,
+    tx: &mpsc::Sender<String>,
+) -> Result<(), String> {
+    // No device hosts (emulators/physical-device previews) exist on this
+    // server: the honest state is an empty, disabled device service.
+    let state = json!({
+        "hosts": [],
+        "hostStatus": "disabled",
+        "hostStatuses": {},
+        "devices": [],
+        "sessions": [],
+        "onboardingCompleted": false,
+        "agentAccessEnabled": false,
+        "hubBasePath": "",
+        "revision": 0,
+    });
+    tx.send(chunk_frame(id, vec![state]))
+        .await
+        .map_err(|_| "connection closed".to_string())?;
+    hold_open_stream(app).await
+}
+
+fn html_preview_color_ok(value: &str) -> bool {
+    // Upstream `HtmlPreviewColor`: hex, a named color, or a functional
+    // notation, at most 96 chars.
+    if value.is_empty() || value.encode_utf16().count() > 96 {
+        return false;
+    }
+    let lower = value.to_ascii_lowercase();
+    if let Some(hex) = lower.strip_prefix('#') {
+        return (3..=8).contains(&hex.len()) && hex.bytes().all(|c| c.is_ascii_hexdigit());
+    }
+    if lower.starts_with("rgb(")
+        || lower.starts_with("rgba(")
+        || lower.starts_with("hsl(")
+        || lower.starts_with("hsla(")
+        || lower.starts_with("oklch(")
+        || lower.starts_with("oklab(")
+        || lower.starts_with("lch(")
+        || lower.starts_with("lab(")
+        || lower.starts_with("hwb(")
+        || lower.starts_with("color(")
+    {
+        return value.ends_with(')');
+    }
+    lower.bytes().all(|c| c.is_ascii_alphabetic())
+}
+
+async fn html_preview_theme_stream(
+    app: &App,
+    payload: &Value,
+    id: &Value,
+    tx: &mpsc::Sender<String>,
+) -> Result<(), String> {
+    let thread_id = payload
+        .get("threadId")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|text| !text.is_empty())
+        .ok_or_else(|| "threadId required".to_string())?
+        .to_string();
+    let theme = payload
+        .get("theme")
+        .cloned()
+        .ok_or_else(|| "theme required".to_string())?;
+    let appearance = theme
+        .get("appearance")
+        .and_then(Value::as_str)
+        .unwrap_or_default()
+        .trim();
+    if appearance != "dark" && appearance != "light" {
+        return Err("theme.appearance must be dark or light".to_string());
+    }
+    let colors = theme
+        .get("colors")
+        .and_then(Value::as_object)
+        .ok_or_else(|| "theme.colors required".to_string())?;
+    if colors.len() > 48 {
+        return Err("theme.colors exceeds 48 entries".to_string());
+    }
+    for (name, value) in colors {
+        let valid_name = name.strip_prefix("--").is_some_and(|rest| {
+            !rest.is_empty()
+                && rest.len() <= 40
+                && rest.bytes().all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || c == b'-')
+        });
+        let valid_value = value
+            .as_str()
+            .is_some_and(html_preview_color_ok);
+        if !valid_name || !valid_value {
+            return Err("theme.colors entries must be --custom properties with valid colors".to_string());
+        }
+    }
+    {
+        let mut themes = app
+            .html_preview_themes
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        themes.insert(thread_id, theme);
+    }
+    // Upstream answers this subscription with a single `true` (the theme
+    // registration is accepted), then holds the stream open.
+    tx.send(chunk_frame(id, vec![Value::Bool(true)]))
+        .await
+        .map_err(|_| "connection closed".to_string())?;
+    hold_open_stream(app).await
+}
+
+fn telemetry_zero_aggregate() -> Value {
+    json!({
+        "processCount": 0,
+        "currentCpuPercent": 0.0,
+        "cpuTimeMs": 0,
+        "currentRssBytes": 0,
+        "peakRssBytes": 0,
+        "ioReadBytes": 0,
+        "ioWriteBytes": 0,
+        "ioReadBytesPerSecond": 0.0,
+        "ioWriteBytesPerSecond": 0.0,
+        "processStarts": 0,
+        "processExits": 0,
+    })
+}
+
+async fn resource_telemetry_snapshot_value() -> Value {
+    let snapshot = crate::diagnostics::sample().await;
+    let server_pid = std::process::id();
+    let read_at = snapshot.processes.read_at.clone();
+    let processes: Vec<Value> = snapshot
+        .processes
+        .processes
+        .iter()
+        .map(|process| {
+            json!({
+                "identity": {
+                    "pid": process.pid.max(1),
+                    "startTimeMs": process.start_time_ms,
+                },
+                "ppid": process.ppid,
+                "childPids": process.child_pids,
+                "depth": process.depth,
+                "name": process.command,
+                "command": process.command,
+                "status": process.status,
+                "category": if process.pid == server_pid { "server" } else { "server-child" },
+                "cpuPercent": process.cpu_percent,
+                "cpuTimeMs": 0,
+                "residentBytes": process.rss_bytes,
+                "peakResidentBytes": process.rss_bytes,
+                "virtualBytes": 0,
+                "ioReadBytes": 0,
+                "ioWriteBytes": 0,
+                "ioReadBytesPerSecond": 0.0,
+                "ioWriteBytesPerSecond": 0.0,
+            })
+        })
+        .collect();
+    let total_rss: u64 = snapshot.processes.processes.iter().map(|p| p.rss_bytes).sum();
+    let total_cpu: f64 = snapshot.processes.processes.iter().map(|p| p.cpu_percent).sum();
+    let mut backend = telemetry_zero_aggregate();
+    backend["processCount"] = json!(snapshot.processes.processes.len());
+    backend["currentCpuPercent"] = json!(total_cpu);
+    backend["currentRssBytes"] = json!(total_rss);
+    backend["peakRssBytes"] = json!(total_rss);
+    let zero = telemetry_zero_aggregate();
+    let last_error = snapshot
+        .processes
+        .error
+        .as_ref()
+        .map(|error| error.message.clone());
+    json!({
+        "readAt": read_at,
+        "sampleIntervalMs": 5000,
+        "processes": processes,
+        "groups": {
+            "backend": backend,
+            "electron": zero.clone(),
+            "monitor": zero.clone(),
+            "allT3": {
+                "processCount": snapshot.processes.processes.len(),
+                "currentCpuPercent": total_cpu,
+                "cpuTimeMs": 0,
+                "currentRssBytes": total_rss,
+                "peakRssBytes": total_rss,
+                "ioReadBytes": 0,
+                "ioWriteBytes": 0,
+                "ioReadBytesPerSecond": 0.0,
+                "ioWriteBytesPerSecond": 0.0,
+                "processStarts": 0,
+                "processExits": 0,
+            },
+        },
+        "power": {
+            "source": "unknown",
+            "idle": "unknown",
+            "idleSeconds": Value::Null,
+            "locked": "unknown",
+            "suspended": false,
+            "onBattery": "unknown",
+            "lowPowerMode": "unknown",
+            "thermalState": "unknown",
+            "stale": true,
+            "updatedAt": read_at,
+        },
+        "speedLimitPercent": Value::Null,
+        "attribution": { "readAt": read_at, "entries": [] },
+        "health": {
+            "native": {
+                "status": "degraded",
+                "lastSampleAt": read_at,
+                "lastError": last_error,
+            },
+            "desktop": {
+                "status": "unavailable",
+                "lastSampleAt": Value::Null,
+                "lastError": Value::Null,
+            },
+            "sidecarVersion": Value::Null,
+            "sidecarPid": Value::Null,
+            "restartCount": 0,
+            "collectionDurationMicros": 0,
+            "scannedProcessCount": snapshot.processes.process_count,
+            "retainedProcessCount": 0,
+            "inaccessibleProcessCount": 0,
+        },
+    })
+}
+
+async fn resource_telemetry_stream(
+    app: &App,
+    id: &Value,
+    tx: &mpsc::Sender<String>,
+) -> Result<(), String> {
+    // On-demand sampling only (no native collector): each tick takes a
+    // fresh diagnostics sample and reports it, with health marked
+    // degraded to say exactly that.
+    let mut tick = tokio::time::interval(std::time::Duration::from_secs(5));
+    tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+    loop {
+        let snapshot = resource_telemetry_snapshot_value().await;
+        tx.send(chunk_frame(id, vec![snapshot]))
+            .await
+            .map_err(|_| "connection closed".to_string())?;
+        tokio::select! {
+            _ = app.shutdown.cancelled() => return Ok(()),
+            _ = tick.tick() => {}
+        }
+    }
+}
+
+fn preview_report_status(payload: &Value) -> Result<Value, String> {
+    let _thread_id = payload
+        .get("threadId")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|text| !text.is_empty())
+        .ok_or_else(|| "threadId required".to_string())?;
+    let _tab_id = payload
+        .get("tabId")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|text| !text.is_empty())
+        .ok_or_else(|| "tabId required".to_string())?;
+    let _nav_status = payload
+        .get("navStatus")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|text| !text.is_empty())
+        .ok_or_else(|| "navStatus required".to_string())?;
+    for field in ["canGoBack", "canGoForward"] {
+        if payload.get(field).and_then(Value::as_bool).is_none() {
+            return Err(format!("{field} required"));
+        }
+    }
+    // Accepted like preview.reportProfiles: status is client-held; the
+    // server keeps no interactive preview sessions to update.
+    Ok(Value::Null)
+}
+
+fn preview_no_session() -> String {
+    "No interactive preview session is open for this tab on this server".to_string()
+}
+
+fn preview_resize(payload: &Value) -> Result<Value, String> {
+    let _thread_id = payload
+        .get("threadId")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|text| !text.is_empty())
+        .ok_or_else(|| "threadId required".to_string())?;
+    let _tab_id = payload
+        .get("tabId")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|text| !text.is_empty())
+        .ok_or_else(|| "tabId required".to_string())?;
+    let viewport = payload
+        .get("viewport")
+        .ok_or_else(|| "viewport required".to_string())?;
+    for (field, value) in [
+        ("width", viewport.get("width").and_then(Value::as_i64)),
+        ("height", viewport.get("height").and_then(Value::as_i64)),
+    ] {
+        match value {
+            Some(dim) if (240..3884).contains(&dim) => {}
+            _ => return Err(format!("viewport.{field} must be between 240 and 3840")),
+        }
+    }
+    let width = viewport.get("width").and_then(Value::as_i64).unwrap_or(0);
+    let height = viewport.get("height").and_then(Value::as_i64).unwrap_or(0);
+    if width * height > 3840 * 2160 {
+        return Err(format!(
+            "Viewport area must not exceed {} pixels.",
+            3840 * 2160
+        ));
+    }
+    Err(preview_no_session())
+}
+
+fn preview_adjust(payload: &Value) -> Result<Value, String> {
+    let _thread_id = payload
+        .get("threadId")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|text| !text.is_empty())
+        .ok_or_else(|| "threadId required".to_string())?;
+    let _tab_id = payload
+        .get("tabId")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|text| !text.is_empty())
+        .ok_or_else(|| "tabId required".to_string())?;
+    if let Some(zoom) = payload.get("zoomFactor")
+        && !zoom.is_null()
+        && zoom.as_f64().is_none_or(|z| z <= 0.0)
+    {
+        return Err("zoomFactor must be positive".to_string());
+    }
+    Err(preview_no_session())
+}
+
+fn preview_close(payload: &Value) -> Result<Value, String> {
+    let _thread_id = payload
+        .get("threadId")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|text| !text.is_empty())
+        .ok_or_else(|| "threadId required".to_string())?;
+    Err(preview_no_session())
+}
+
+async fn preview_stop_local_server(app: &App, payload: &Value) -> Result<Value, String> {
+    let pid = payload
+        .get("pid")
+        .and_then(Value::as_u64)
+        .filter(|pid| *pid > 0)
+        .ok_or_else(|| "pid must be positive".to_string())? as u32;
+    let port = payload
+        .get("port")
+        .and_then(Value::as_u64)
+        .filter(|port| (1..65536).contains(port))
+        .ok_or_else(|| "port must be between 1 and 65535".to_string())? as u16;
+    if !cfg!(target_os = "linux") {
+        return Err(
+            "unsupported: Stopping servers is not supported on this platform".to_string(),
+        );
+    }
+    let servers = crate::local_servers::scan(app, None).await;
+    if !servers.iter().any(|server| server.pid == pid && server.port == port) {
+        return Err("not-found: This server is no longer running".to_string());
+    }
+    let Some(start_time_ms) = crate::diagnostics::process_start_time_ms(pid) else {
+        return Err("not-found: This server is no longer running".to_string());
+    };
+    crate::diagnostics::signal(crate::diagnostics::SignalInput {
+        pid,
+        start_time_ms,
+        signal: crate::diagnostics::ProcessSignal::Interrupt,
+    })
+    .await
+    .map_err(|error| format!("signal-failed: {error}"))?;
+    Ok(Value::Null)
+}
+
+fn stop_workflow(payload: &Value) -> Result<Value, String> {
+    let _thread_id = payload
+        .get("threadId")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|text| !text.is_empty())
+        .ok_or_else(|| "threadId required".to_string())?;
+    let _subagent_id = payload
+        .get("subagentId")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|text| !text.is_empty())
+        .ok_or_else(|| "subagentId required".to_string())?;
+    Err("Workflow subagent not found: no native subagents run on this server".to_string())
+}
+
+fn get_workflow_script(payload: &Value) -> Result<Value, String> {
+    let _thread_id = payload
+        .get("threadId")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|text| !text.is_empty())
+        .ok_or_else(|| "threadId required".to_string())?;
+    let script_path = payload
+        .get("scriptPath")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|text| !text.is_empty())
+        .ok_or_else(|| "scriptPath required".to_string())?;
+    // Upstream reads Claude workflow scripts from ~/.claude/projects,
+    // absolute .js paths only, contained under that root (realpath).
+    let path = std::path::Path::new(script_path);
+    if !path.is_absolute() || path.extension().and_then(|ext| ext.to_str()) != Some("js") {
+        return Err(format!("invalid-path: {script_path}"));
+    }
+    let home = dirs_home().ok_or_else(|| "root-unavailable: no home directory".to_string())?;
+    let root = home.join(".claude").join("projects");
+    let root = std::fs::canonicalize(&root)
+        .map_err(|error| format!("root-unavailable: {error}"))?;
+    let resolved =
+        std::fs::canonicalize(path).map_err(|error| format!("not-found: {error}"))?;
+    if resolved != root && !resolved.starts_with(&root) {
+        return Err(format!(
+            "outside-root: {}",
+            resolved.to_string_lossy()
+        ));
+    }
+    if resolved.extension().and_then(|ext| ext.to_str()) != Some("js") {
+        return Err(format!("not-js: {}", resolved.to_string_lossy()));
+    }
+    const BYTE_CAP: usize = 256 * 1024;
+    let bytes = std::fs::read(&resolved).map_err(|error| format!("{error}"))?;
+    let truncated = bytes.len() > BYTE_CAP;
+    let slice = &bytes[..bytes.len().min(BYTE_CAP)];
+    // Cut at a char boundary so the contents stay valid UTF-8.
+    let mut end = slice.len();
+    while end > 0 && std::str::from_utf8(&slice[..end]).is_err() {
+        end -= 1;
+    }
+    let contents = String::from_utf8_lossy(&slice[..end]).into_owned();
+    Ok(json!({
+        "scriptPath": resolved.to_string_lossy(),
+        "contents": contents,
+        "truncated": truncated,
+    }))
+}
+
+fn dirs_home() -> Option<std::path::PathBuf> {
+    std::env::var_os("HOME")
+        .filter(|value| !value.is_empty())
+        .map(std::path::PathBuf::from)
+}
+
+fn sha256_hex(text: &str) -> String {
+    let digest = ring::digest::digest(&ring::digest::SHA256, text.as_bytes());
+    digest.as_ref().iter().map(|byte| format!("{byte:02x}")).collect()
+}
+
+fn layout_commands_value(app: &App, project_id: i64) -> Result<Value, String> {
+    let project = app
+        .store
+        .project(project_id)
+        .map_err(|error| error.to_string())?
+        .ok_or_else(|| "Project not found".to_string())?;
+    let config_path = std::path::Path::new(&project.path).join("t3.json");
+    let mut commands: Vec<Value> = Vec::new();
+    if let Ok(text) = std::fs::read_to_string(&config_path)
+        && let Ok(config) = serde_json::from_str::<Value>(&text)
+        && let Some(layout) = config.get("worktreeLayout").and_then(Value::as_object)
+    {
+        for kind in ["create", "remove"] {
+            let Some(command) = layout.get(kind).and_then(Value::as_str) else {
+                continue;
+            };
+            let approved_hash = app
+                .store
+                .layout_command_approval_hash(project_id, kind)
+                .map_err(|error| error.to_string())?;
+            let approved = approved_hash.is_some_and(|hash| hash == sha256_hex(command));
+            commands.push(json!({
+                "kind": kind,
+                "command": command,
+                "approved": approved,
+            }));
+        }
+    }
+    Ok(json!({ "commands": commands }))
+}
+
+fn workspace_layout_commands(app: &App, payload: &Value) -> Result<Value, String> {
+    let project_id = parse_id(payload.get("projectId"))
+        .ok_or_else(|| "projectId required".to_string())?;
+    layout_commands_value(app, project_id)
+}
+
+fn workspace_approve_layout_commands(app: &App, payload: &Value) -> Result<Value, String> {
+    let project_id = parse_id(payload.get("projectId"))
+        .ok_or_else(|| "projectId required".to_string())?;
+    // Project must exist before recording approvals for it.
+    let _project = app
+        .store
+        .project(project_id)
+        .map_err(|error| error.to_string())?
+        .ok_or_else(|| "Project not found".to_string())?;
+    let approvals = payload
+        .get("approvals")
+        .and_then(Value::as_array)
+        .ok_or_else(|| "approvals required".to_string())?;
+    for approval in approvals {
+        let kind = approval
+            .get("kind")
+            .and_then(Value::as_str)
+            .unwrap_or_default()
+            .trim();
+        if kind != "create" && kind != "remove" {
+            return Err("approval kind must be create or remove".to_string());
+        }
+        match approval.get("command") {
+            None | Some(Value::Null) => {
+                app.store
+                    .set_layout_command_approval(project_id, kind, None, "")
+                    .map_err(|error| error.to_string())?;
+            }
+            Some(Value::String(command)) => {
+                if command.encode_utf16().count() > 4096 {
+                    return Err("approval command exceeds 4096 characters".to_string());
+                }
+                let hash = sha256_hex(command);
+                app.store
+                    .set_layout_command_approval(project_id, kind, Some(&hash), &now_iso())
+                    .map_err(|error| error.to_string())?;
+            }
+            Some(_) => return Err("approval command must be a string or null".to_string()),
+        }
+    }
+    layout_commands_value(app, project_id)
+}
+
+async fn git_resolve_pull_request(payload: &Value) -> Result<Value, String> {
+    let cwd = payload
+        .get("cwd")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|text| !text.is_empty())
+        .ok_or_else(|| "cwd required".to_string())?
+        .to_string();
+    let reference = payload
+        .get("reference")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|text| !text.is_empty())
+        .ok_or_else(|| "reference required".to_string())?
+        .to_string();
+    let root = std::path::Path::new(&cwd);
+    let identity = forge_identity(root).await?;
+    // A reference is a number, a change-request URL, or a head branch.
+    let number: Option<i64> = if let Ok(n) = reference.parse::<i64>() {
+        Some(n)
+    } else {
+        reference
+            .split('/')
+            .collect::<Vec<_>>()
+            .windows(2)
+            .find_map(|pair| match pair[0] {
+                "pull" | "merge_requests" | "pull-requests" | "pulls" => {
+                    pair[1].parse::<i64>().ok()
+                }
+                _ => None,
+            })
+    };
+    let resolved_pr = |number: i64, title: String, url: String, base: String, head: String, state: &str| {
+        json!({ "pullRequest": {
+            "number": number,
+            "title": title,
+            "url": url,
+            "baseBranch": base,
+            "headBranch": head,
+            "state": state,
+        }})
+    };
+    if identity.kind == "github"
+        && let Some(number) = number
+    {
+        let summary = crate::forge::pr_summary(root, number)
+            .await
+            .map_err(|error| format!("{error:#}"))?;
+        return Ok(resolved_pr(
+            summary.number,
+            summary.title,
+            summary.url,
+            summary.base_ref_name,
+            summary.head_ref_name,
+            &summary.state,
+        ));
+    }
+    let branch = reference.trim_start_matches("refs/heads/");
+    let list = list_forge_prs(root).await?;
+    let found = list.prs.iter().find(|pr| {
+        number.is_some_and(|n| pr.number == n)
+            || pr.head_ref_name.as_deref() == Some(branch)
+    });
+    let Some(pr) = found else {
+        return Err(format!("Pull request not found for reference {reference}"));
+    };
+    Ok(resolved_pr(
+        pr.number,
+        pr.title.clone(),
+        pr.url.clone(),
+        pr.base_ref_name.clone().unwrap_or_default(),
+        pr.head_ref_name.clone().unwrap_or_default(),
+        pr_state(&pr.state),
+    ))
+}
+
+fn slugify_branch_hint(message: &str) -> String {
+    let mut slug = String::new();
+    let mut last_dash = true;
+    for ch in message.chars().take(120) {
+        if ch.is_ascii_alphanumeric() {
+            slug.push(ch.to_ascii_lowercase());
+            last_dash = false;
+        } else if !last_dash {
+            slug.push('-');
+            last_dash = true;
+        }
+        if slug.len() >= 50 {
+            break;
+        }
+    }
+    let slug = slug.trim_matches('-').to_string();
+    if slug.is_empty() {
+        "feature".to_string()
+    } else {
+        slug
+    }
+}
+
+async fn git_stacked_action_stream(
+    app: &App,
+    payload: &Value,
+    id: &Value,
+    tx: &mpsc::Sender<String>,
+) -> Result<(), String> {
+    let action_id = payload
+        .get("actionId")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|text| !text.is_empty())
+        .ok_or_else(|| "actionId required".to_string())?
+        .to_string();
+    let cwd = payload
+        .get("cwd")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|text| !text.is_empty())
+        .ok_or_else(|| "cwd required".to_string())?
+        .to_string();
+    let action = payload
+        .get("action")
+        .and_then(Value::as_str)
+        .unwrap_or_default()
+        .trim()
+        .to_string();
+    if !matches!(
+        action.as_str(),
+        "commit" | "push" | "create_pr" | "commit_push" | "commit_push_pr"
+    ) {
+        return Err(format!("unsupported stacked action: {action}"));
+    }
+    let commit_message = payload
+        .get("commitMessage")
+        .and_then(Value::as_str)
+        .map(|text| text.trim().to_string())
+        .filter(|text| !text.is_empty());
+    let feature_branch = payload.get("featureBranch") == Some(&Value::Bool(true));
+    let expected_branch = payload
+        .get("expectedBranch")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|text| !text.is_empty())
+        .map(str::to_string);
+    let file_paths: Vec<String> = payload
+        .get("filePaths")
+        .and_then(Value::as_array)
+        .map(|items| {
+            items
+                .iter()
+                .filter_map(|item| item.as_str().map(str::to_string))
+                .collect()
+        })
+        .unwrap_or_default();
+    let root = std::path::Path::new(&cwd);
+    let send = |event: Value| {
+        let tx = tx.clone();
+        let id = id.clone();
+        async move {
+            tx.send(chunk_frame(&id, vec![event]))
+                .await
+                .map_err(|_| "connection closed".to_string())
+        }
+    };
+    let base_event = |kind: &str| {
+        json!({
+            "actionId": action_id,
+            "cwd": cwd,
+            "action": action,
+            "kind": kind,
+        })
+    };
+    let fail = |phase: Option<&str>, message: String, created_branch: Option<String>| {
+        let mut event = base_event("action_failed");
+        event["phase"] = phase.map_or(Value::Null, |phase| json!(phase));
+        event["message"] = json!(message);
+        if let Some(branch) = created_branch {
+            event["createdBranch"] = json!(branch);
+        }
+        event
+    };
+
+    let initial = crate::workspace::status_detail(root)
+        .await
+        .map_err(|error| format!("{error:#}"))?;
+    if !initial.is_repo {
+        send(fail(None, format!("{cwd} is not a Git repository"), None)).await?;
+        return Ok(());
+    }
+    let wants_commit = matches!(action.as_str(), "commit" | "commit_push" | "commit_push_pr");
+    let wants_pr = matches!(action.as_str(), "create_pr" | "commit_push_pr");
+    // create_pr pushes first only when the branch has no upstream yet
+    // (upstream `createPrNeedsPush` approximated by the upstream check).
+    let wants_push = matches!(action.as_str(), "push" | "commit_push" | "commit_push_pr")
+        || (action == "create_pr" && !initial.has_upstream);
+    let mut phases: Vec<&str> = Vec::new();
+    if feature_branch {
+        phases.push("branch");
+    }
+    if wants_commit {
+        phases.push("commit");
+    }
+    if wants_push {
+        phases.push("push");
+    }
+    if wants_pr {
+        phases.push("pr");
+    }
+    let mut started = base_event("action_started");
+    started["phases"] = json!(phases);
+    send(started).await?;
+
+    if feature_branch && !wants_commit {
+        send(fail(
+            None,
+            "Feature-branch checkout is only supported for commit actions.".to_string(),
+            None,
+        ))
+        .await?;
+        return Ok(());
+    }
+    if !feature_branch && wants_push && initial.ref_name.is_none() {
+        send(fail(None, "Cannot push from detached HEAD.".to_string(), None)).await?;
+        return Ok(());
+    }
+    if !feature_branch && wants_pr && initial.ref_name.is_none() {
+        send(fail(
+            None,
+            "Cannot create a pull request from detached HEAD.".to_string(),
+            None,
+        ))
+        .await?;
+        return Ok(());
+    }
+    if let Some(expected) = &expected_branch
+        && initial.ref_name.as_deref() != Some(expected.as_str())
+    {
+        send(fail(
+            None,
+            format!("{expected} is no longer checked out at {cwd}. Nothing was changed."),
+            None,
+        ))
+        .await?;
+        return Ok(());
+    }
+
+    let mut created_branch: Option<String> = None;
+    let mut branch_step = json!({ "status": "skipped_not_requested" });
+    if feature_branch {
+        let mut phase = base_event("phase_started");
+        phase["phase"] = json!("branch");
+        phase["label"] = json!("Preparing feature branch...");
+        send(phase).await?;
+        let Some(message) = &commit_message else {
+            send(fail(
+                Some("branch"),
+                "A commit message is required to name the feature branch".to_string(),
+                None,
+            ))
+            .await?;
+            return Ok(());
+        };
+        let base_name = slugify_branch_hint(message);
+        let existing = crate::workspace::list_refs(root, false)
+            .await
+            .map_err(|error| format!("{error:#}"))?;
+        let mut name = base_name.clone();
+        let mut suffix = 2;
+        while existing.iter().any(|r| r.name == name && !r.is_remote) {
+            name = format!("{base_name}-{suffix}");
+            suffix += 1;
+        }
+        match crate::workspace::create_ref(root, &name, true).await {
+            Ok(()) => {
+                created_branch = Some(name.clone());
+                branch_step = json!({ "status": "created", "name": name });
+            }
+            Err(error) => {
+                send(fail(Some("branch"), format!("{error:#}"), None)).await?;
+                return Ok(());
+            }
+        }
+    }
+
+    let current_branch = created_branch
+        .clone()
+        .or_else(|| initial.ref_name.clone())
+        .unwrap_or_default();
+    let mut commit_step = json!({ "status": "skipped_not_requested" });
+    let mut commit_subject: Option<String> = None;
+    if wants_commit {
+        let mut phase = base_event("phase_started");
+        phase["phase"] = json!("commit");
+        phase["label"] = json!("Committing...");
+        send(phase).await?;
+        let Some(message) = &commit_message else {
+            send(fail(
+                Some("commit"),
+                "A commit message is required for commit actions".to_string(),
+                created_branch.clone(),
+            ))
+            .await?;
+            return Ok(());
+        };
+        if message.encode_utf16().count() > 10_000 {
+            send(fail(
+                Some("commit"),
+                "commitMessage exceeds 10000 characters".to_string(),
+                created_branch.clone(),
+            ))
+            .await?;
+            return Ok(());
+        }
+        let status = crate::workspace::status_detail(root)
+            .await
+            .map_err(|error| format!("{error:#}"))?;
+        let paths: Vec<String> = if file_paths.is_empty() {
+            status.files.iter().map(|(path, _, _)| path.clone()).collect()
+        } else {
+            file_paths.clone()
+        };
+        if paths.is_empty() {
+            commit_step = json!({ "status": "skipped_no_changes" });
+        } else {
+            let mut stage_error: Option<String> = None;
+            for path in &paths {
+                if let Err(error) = crate::workspace::stage(root, path).await {
+                    stage_error = Some(format!("{error:#}"));
+                    break;
+                }
+            }
+            if let Some(error) = stage_error {
+                send(fail(Some("commit"), error, created_branch.clone())).await?;
+                return Ok(());
+            }
+            match crate::workspace::commit(root, message).await {
+                Ok(_) => {
+                    let sha = crate::workspace::head_sha(root)
+                        .await
+                        .unwrap_or_default();
+                    let subject = message.lines().next().unwrap_or_default().to_string();
+                    commit_subject = Some(subject.clone());
+                    commit_step = json!({
+                        "status": "created",
+                        "commitSha": sha,
+                        "subject": subject,
+                    });
+                }
+                Err(error) => {
+                    send(fail(Some("commit"), format!("{error:#}"), created_branch.clone()))
+                        .await?;
+                    return Ok(());
+                }
+            }
+        }
+    }
+
+    let mut push_step = json!({ "status": "skipped_not_requested" });
+    if wants_push {
+        let mut phase = base_event("phase_started");
+        phase["phase"] = json!("push");
+        phase["label"] = json!("Pushing...");
+        send(phase).await?;
+        let had_upstream = crate::workspace::branch_upstream(root, &current_branch)
+            .await
+            .ok()
+            .flatten()
+            .is_some();
+        match crate::workspace::push(root).await {
+            Ok(_) => {
+                let upstream = crate::workspace::branch_upstream(root, &current_branch)
+                    .await
+                    .ok()
+                    .flatten();
+                push_step = json!({
+                    "status": "pushed",
+                    "branch": current_branch,
+                    "upstreamBranch": upstream,
+                    "setUpstream": !had_upstream,
+                });
+            }
+            Err(error) => {
+                send(fail(Some("push"), format!("{error:#}"), created_branch.clone())).await?;
+                return Ok(());
+            }
+        }
+    }
+
+    let mut pr_step = json!({ "status": "skipped_not_requested" });
+    let mut pr_url: Option<String> = None;
+    if wants_pr {
+        let mut phase = base_event("phase_started");
+        phase["phase"] = json!("pr");
+        phase["label"] = json!("Creating pull request...");
+        send(phase).await?;
+        let identity = forge_identity(root).await;
+        let existing = match list_forge_prs(root).await {
+            Ok(list) => list.prs.into_iter().find(|pr| {
+                pr.head_ref_name.as_deref() == Some(current_branch.as_str())
+                    && pr_state(&pr.state) == "open"
+            }),
+            Err(_) => None,
+        };
+        if let Some(pr) = existing {
+            pr_url = Some(pr.url.clone());
+            pr_step = json!({
+                "status": "opened_existing",
+                "url": pr.url,
+                "number": pr.number,
+                "baseBranch": pr.base_ref_name.clone().unwrap_or_default(),
+                "headBranch": current_branch,
+                "title": pr.title,
+            });
+        } else if identity.is_ok_and(|identity| identity.kind == "github") {
+            let title = commit_subject
+                .clone()
+                .filter(|subject| !subject.trim().is_empty())
+                .unwrap_or_else(|| current_branch.clone());
+            let body = commit_message.clone().unwrap_or_default();
+            match crate::forge::create_pull_request(root, &title, &body, None, false).await {
+                Ok(url) => {
+                    let number = url
+                        .trim_end_matches('/')
+                        .rsplit('/')
+                        .next()
+                        .and_then(|tail| tail.parse::<i64>().ok());
+                    pr_url = Some(url.clone());
+                    pr_step = json!({
+                        "status": "created",
+                        "url": url,
+                        "number": number,
+                        "headBranch": current_branch,
+                        "title": title,
+                    });
+                }
+                Err(error) => {
+                    send(fail(Some("pr"), format!("{error:#}"), created_branch.clone())).await?;
+                    return Ok(());
+                }
+            }
+        } else {
+            send(fail(
+                Some("pr"),
+                "Creating a pull request is only supported for GitHub repositories here".to_string(),
+                created_branch.clone(),
+            ))
+            .await?;
+            return Ok(());
+        }
+    }
+
+    let toast_title = match action.as_str() {
+        "commit" => "Committed",
+        "push" => "Pushed",
+        "create_pr" => {
+            if pr_step.get("status").and_then(Value::as_str) == Some("opened_existing") {
+                "Pull request already open"
+            } else {
+                "Pull request created"
+            }
+        }
+        "commit_push" => "Committed and pushed",
+        _ => "Committed, pushed, and pull request created",
+    };
+    let toast_cta = match &pr_url {
+        Some(url) => json!({ "kind": "open_pr", "label": "Open pull request", "url": url }),
+        None => json!({ "kind": "none" }),
+    };
+    let mut finished = base_event("action_finished");
+    finished["result"] = json!({
+        "action": action,
+        "branch": branch_step,
+        "commit": commit_step,
+        "push": push_step,
+        "pr": pr_step,
+        "toast": { "title": toast_title, "cta": toast_cta },
+    });
+    send(finished).await?;
+    let _ = app;
+    Ok(())
 }
 
 fn preview_list_value() -> Value {

@@ -63,6 +63,9 @@ pub(crate) struct App {
     /// In-flight review-guide generation runs, keyed by
     /// `host|repository|number` (`pullRequests.reviewGuide`).
     pub(crate) guide_runs: Arc<SyncMutex<HashMap<String, serde_json::Value>>>,
+    /// Latest HTML-preview theme reported per thread id
+    /// (`subscribeHtmlPreviewTheme`); desktop previews read it back.
+    pub(crate) html_preview_themes: Arc<SyncMutex<HashMap<String, serde_json::Value>>>,
 }
 
 /// Refresh-subscription state for pull requests. `stream_id` is minted on
@@ -120,6 +123,7 @@ impl Server {
                 pr_refresh_state: Arc::default(),
                 pr_linked: tokio::sync::watch::channel(0).0,
                 guide_runs: Arc::default(),
+                html_preview_themes: Arc::default(),
             },
         })
     }

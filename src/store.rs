@@ -266,6 +266,13 @@ impl Store {
                 generated_at TEXT NOT NULL,
                 PRIMARY KEY (host, repository, number)
             );
+            CREATE TABLE IF NOT EXISTS layout_command_approvals (
+                project_id INTEGER NOT NULL REFERENCES projects(id) ON DELETE CASCADE,
+                kind TEXT NOT NULL,
+                command_hash TEXT NOT NULL,
+                approved_at TEXT NOT NULL,
+                PRIMARY KEY (project_id, kind)
+            );
             CREATE TABLE IF NOT EXISTS schedules (
                 id INTEGER PRIMARY KEY AUTOINCREMENT,
                 thread_id INTEGER NOT NULL REFERENCES threads(id),
@@ -957,6 +964,59 @@ impl Store {
                     generated_at = excluded.generated_at",
                 params![host, repository, number, head_sha, guide_json, generated_at],
             )?;
+            Ok(())
+        })
+    }
+
+    /// Stored SHA-256 hash of the approved worktree layout command text
+    /// for one project/kind, when approved.
+    pub fn layout_command_approval_hash(
+        &self,
+        project_id: i64,
+        kind: &str,
+    ) -> Result<Option<String>> {
+        self.query(|conn| {
+            Ok(conn
+                .query_row(
+                    "SELECT command_hash FROM layout_command_approvals
+                     WHERE project_id = ?1 AND kind = ?2",
+                    params![project_id, kind],
+                    |row| row.get(0),
+                )
+                .optional()?)
+        })
+    }
+
+    /// Record (`Some(hash)`) or withdraw (`None`) a layout-command
+    /// approval for one project/kind.
+    pub fn set_layout_command_approval(
+        &self,
+        project_id: i64,
+        kind: &str,
+        hash: Option<&str>,
+        approved_at: &str,
+    ) -> Result<()> {
+        self.query(|conn| {
+            match hash {
+                Some(hash) => {
+                    conn.execute(
+                        "INSERT INTO layout_command_approvals
+                            (project_id, kind, command_hash, approved_at)
+                         VALUES (?1, ?2, ?3, ?4)
+                         ON CONFLICT(project_id, kind) DO UPDATE SET
+                            command_hash = excluded.command_hash,
+                            approved_at = excluded.approved_at",
+                        params![project_id, kind, hash, approved_at],
+                    )?;
+                }
+                None => {
+                    conn.execute(
+                        "DELETE FROM layout_command_approvals
+                         WHERE project_id = ?1 AND kind = ?2",
+                        params![project_id, kind],
+                    )?;
+                }
+            }
             Ok(())
         })
     }

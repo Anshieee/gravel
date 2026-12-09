@@ -5436,3 +5436,478 @@ async fn settings_pages_render_real_data_and_mutations_apply() -> Result<()> {
     assert!(page.contains("No keybindings"), "{page}");
     Ok(())
 }
+
+/// The §5 sweep: worktree-setup subscription/cancel, layout-command
+/// approvals over `t3.json`, preview report/resize/adjust/close/stop,
+/// device-state + telemetry subscriptions, prompt suggestions,
+/// workflow-script reads, stopWorkflow, resolvePullRequest, and the
+/// stacked commit→push→PR stream against a local bare remote with a
+/// fixture `gh` for PR creation.
+#[cfg(unix)]
+#[tokio::test]
+async fn ws_sweep_setup_layout_preview_stacked_action_and_streams() -> Result<()> {
+    use futures_util::{SinkExt as _, StreamExt as _};
+    use std::os::unix::fs::PermissionsExt as _;
+
+    let directory = tempfile::tempdir()?;
+    let bare = directory.path().join("remote.git");
+    let run_git = |args: &[&str]| -> Result<()> {
+        anyhow::ensure!(
+            std::process::Command::new("git")
+                .args(args)
+                .current_dir(directory.path())
+                .status()?
+                .success(),
+            "git {args:?} failed"
+        );
+        Ok(())
+    };
+    run_git(&["init", "--quiet", "-b", "main"])?;
+    run_git(&["config", "user.email", "t@example.com"])?;
+    run_git(&["config", "user.name", "T"])?;
+    std::fs::write(directory.path().join("README.md"), "# Fixture\n")?;
+    run_git(&["add", "."])?;
+    run_git(&["commit", "--quiet", "-m", "seed"])?;
+    anyhow::ensure!(
+        std::process::Command::new("git")
+            .args(["init", "--quiet", "--bare", bare.to_str().unwrap()])
+            .status()?
+            .success(),
+        "bare init failed"
+    );
+    run_git(&["remote", "add", "origin", bare.to_str().unwrap()])?;
+    run_git(&["push", "--quiet", "-u", "origin", "main"])?;
+
+    let fixture = directory.path().join("fixture-gh");
+    std::fs::write(
+        &fixture,
+        r#"#!/bin/sh
+case "$1" in
+  pr)
+    case "$2" in
+      view)
+        cat <<'JSON'
+{"number": 42, "title": "Fix the frobnicate", "url": "https://github.com/example/repo/pull/42", "state": "OPEN", "isDraft": false, "author": {"login": "octocat", "name": "The Octocat", "avatarUrl": "https://avatars.example/octocat.png"}, "headRefName": "fix/frob", "baseRefName": "main", "headRefOid": "abc123def456", "additions": 120, "deletions": 30, "changedFiles": 4, "reviewDecision": "REVIEW_REQUIRED", "mergeable": "MERGEABLE", "statusCheckRollup": [], "createdAt": "2026-12-01T10:00:00Z", "updatedAt": "2026-12-02T11:00:00Z", "closedAt": null, "mergedAt": null}
+JSON
+        exit 0 ;;
+      list)
+        cat <<'JSON'
+[{"number": 42, "title": "Fix the frobnicate", "url": "https://github.com/example/repo/pull/42", "state": "OPEN", "isDraft": false, "author": {"login": "octocat"}, "createdAt": "2026-12-01T10:00:00Z", "updatedAt": "2026-12-02T11:00:00Z", "headRefName": "fix/frob", "baseRefName": "main", "labels": [], "mergeable": "MERGEABLE", "reviewDecision": null, "statusCheckRollup": [], "body": ""}]
+JSON
+        exit 0 ;;
+      create) printf 'https://github.com/example/repo/pull/77\n'; exit 0 ;;
+    esac ;;
+esac
+echo "fixture gh: unsupported command: $*" >&2
+exit 1
+"#,
+    )?;
+    let mut perms = std::fs::metadata(&fixture)?.permissions();
+    perms.set_mode(0o755);
+    std::fs::set_permissions(&fixture, perms)?;
+    let _gh_guard = GhBinGuard::set(&fixture);
+
+    // A fake HOME holding a Claude workflow script for getWorkflowScript.
+    let home = directory.path().join("home");
+    let scripts = home.join(".claude/projects/wf");
+    std::fs::create_dir_all(&scripts)?;
+    std::fs::write(scripts.join("daily.js"), "// daily workflow\n")?;
+    let _home_guard = EnvGuard::set("HOME", home.to_str().unwrap());
+
+    let store = Store::open(Path::new(":memory:"))?;
+    let project = store.add_project(directory.path().to_str().unwrap(), "Demo")?;
+    let thread = store.add_thread(
+        project.id,
+        &project.path,
+        &workbench::store::ThreadSettings {
+            title: "Sweep thread".into(),
+            provider: "codex".into(),
+            model: None,
+            writable: true,
+        },
+    )?;
+    store.add_message(thread.id, "user", "hello needle world")?;
+    let server = Server::new(
+        store.clone(),
+        directory.path().join("worktrees"),
+        None,
+        None,
+    )?;
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
+    let addr = listener.local_addr()?;
+    let serve_router = server.router();
+    let serve = tokio::spawn(async move {
+        let _ = axum::serve(listener, serve_router).await;
+    });
+    let (mut socket, _) =
+        tokio_tungstenite::connect_async(format!("ws://{addr}/ws?orchestrationProtocol=2")).await?;
+    type ClientSocket = tokio_tungstenite::WebSocketStream<
+        tokio_tungstenite::MaybeTlsStream<tokio::net::TcpStream>,
+    >;
+    async fn recv_json(socket: &mut ClientSocket) -> Result<Value> {
+        let message = tokio::time::timeout(Duration::from_secs(15), socket.next())
+            .await?
+            .expect("frame")?;
+        Ok(serde_json::from_str(&message.into_text()?)?)
+    }
+    async fn send_json(socket: &mut ClientSocket, value: Value) -> Result<()> {
+        socket
+            .send(tokio_tungstenite::tungstenite::Message::Text(
+                value.to_string().into(),
+            ))
+            .await?;
+        Ok(())
+    }
+    async fn request(
+        socket: &mut ClientSocket,
+        id: i64,
+        tag: &str,
+        payload: Value,
+    ) -> Result<Value> {
+        send_json(
+            socket,
+            json!({"_tag": "Request", "id": id, "tag": tag, "payload": payload, "headers": []}),
+        )
+        .await?;
+        recv_json(socket).await
+    }
+    async fn subscribe_first(
+        socket: &mut ClientSocket,
+        id: i64,
+        tag: &str,
+        payload: Value,
+    ) -> Result<Value> {
+        send_json(
+            socket,
+            json!({"_tag": "Request", "id": id, "tag": tag, "payload": payload, "headers": []}),
+        )
+        .await?;
+        recv_json(socket).await
+    }
+    async fn interrupt(socket: &mut ClientSocket, id: i64) -> Result<()> {
+        send_json(socket, json!({"_tag": "Interrupt", "requestId": id})).await
+    }
+    let thread_ref = thread.id.to_string();
+
+    // Worktree setup: null snapshot (nothing running), cancel reports false.
+    let frame = subscribe_first(
+        &mut socket,
+        1,
+        "subscribeWorktreeSetup",
+        json!({ "threadId": thread_ref }),
+    )
+    .await?;
+    assert_eq!(frame["_tag"], "Chunk", "{frame}");
+    assert_eq!(frame["values"][0], Value::Null, "{frame}");
+    interrupt(&mut socket, 1).await?;
+    let reply = request(
+        &mut socket,
+        2,
+        "worktreeSetup.cancel",
+        json!({ "threadId": thread_ref }),
+    )
+    .await?;
+    assert_eq!(reply["exit"]["value"], json!({ "cancelled": false }), "{reply}");
+
+    // Prompt suggestion: null stream value.
+    let frame = subscribe_first(
+        &mut socket,
+        3,
+        "orchestration.subscribePromptSuggestion",
+        json!({ "threadId": thread_ref }),
+    )
+    .await?;
+    assert_eq!(frame["values"][0], Value::Null, "{frame}");
+    interrupt(&mut socket, 3).await?;
+
+    // Search thread stream: one result chunk, then the stream ends.
+    let frame = subscribe_first(
+        &mut socket,
+        4,
+        "orchestration.searchThreadStream",
+        json!({ "threadId": thread_ref, "query": "needle" }),
+    )
+    .await?;
+    assert_eq!(frame["_tag"], "Chunk", "{frame}");
+    assert_eq!(frame["values"][0]["totalMatches"], 1, "{frame}");
+
+    // Device state: empty/disabled snapshot.
+    let frame = subscribe_first(&mut socket, 5, "subscribeDeviceState", json!({})).await?;
+    assert_eq!(frame["values"][0]["hostStatus"], "disabled", "{frame}");
+    assert_eq!(frame["values"][0]["hosts"], json!([]), "{frame}");
+    interrupt(&mut socket, 5).await?;
+
+    // HTML preview theme: accepted with a true chunk.
+    let frame = subscribe_first(
+        &mut socket,
+        6,
+        "subscribeHtmlPreviewTheme",
+        json!({ "threadId": thread_ref, "theme": { "appearance": "dark", "colors": { "--bg": "#111111" } } }),
+    )
+    .await?;
+    assert_eq!(frame["values"][0], true, "{frame}");
+    interrupt(&mut socket, 6).await?;
+
+    // Resource telemetry: first snapshot reports degraded on-demand health.
+    let frame = subscribe_first(&mut socket, 7, "subscribeResourceTelemetry", json!({})).await?;
+    assert_eq!(frame["values"][0]["health"]["native"]["status"], "degraded", "{frame}");
+    assert!(frame["values"][0]["processes"].is_array(), "{frame}");
+    interrupt(&mut socket, 7).await?;
+    let reply = request(&mut socket, 8, "server.retryResourceTelemetry", json!({})).await?;
+    assert_eq!(reply["exit"]["_tag"], "Failure", "{reply}");
+    assert!(
+        reply["exit"]["cause"][0]["defect"].as_str().unwrap().contains("no collector to retry"),
+        "{reply}"
+    );
+
+    // Preview events subscription holds silently; a following unary works.
+    send_json(
+        &mut socket,
+        json!({"_tag": "Request", "id": 9, "tag": "subscribePreviewEvents", "payload": {}, "headers": []}),
+    )
+    .await?;
+    let reply = request(&mut socket, 10, "server.probe", json!({})).await?;
+    assert_eq!(reply["exit"]["_tag"], "Success", "{reply}");
+    interrupt(&mut socket, 9).await?;
+
+    // Preview report/resize/adjust/close/stop.
+    let reply = request(
+        &mut socket,
+        11,
+        "preview.reportStatus",
+        json!({ "threadId": thread_ref, "tabId": "tab-1", "navStatus": "loading", "canGoBack": true, "canGoForward": false }),
+    )
+    .await?;
+    assert_eq!(reply["exit"]["_tag"], "Success", "{reply}");
+    let reply = request(
+        &mut socket,
+        12,
+        "preview.resize",
+        json!({ "threadId": thread_ref, "tabId": "tab-1", "viewport": { "width": 800, "height": 600 } }),
+    )
+    .await?;
+    assert!(
+        reply["exit"]["cause"][0]["defect"].as_str().unwrap().contains("No interactive preview session"),
+        "{reply}"
+    );
+    let reply = request(
+        &mut socket,
+        13,
+        "preview.resize",
+        json!({ "threadId": thread_ref, "tabId": "tab-1", "viewport": { "width": 10, "height": 600 } }),
+    )
+    .await?;
+    assert!(
+        reply["exit"]["cause"][0]["defect"].as_str().unwrap().contains("between 240 and 3840"),
+        "{reply}"
+    );
+    let reply = request(
+        &mut socket,
+        14,
+        "preview.adjust",
+        json!({ "threadId": thread_ref, "tabId": "tab-1", "zoomFactor": -1 }),
+    )
+    .await?;
+    assert!(
+        reply["exit"]["cause"][0]["defect"].as_str().unwrap().contains("zoomFactor"),
+        "{reply}"
+    );
+    let reply = request(
+        &mut socket,
+        15,
+        "preview.close",
+        json!({ "threadId": thread_ref, "tabId": "tab-1" }),
+    )
+    .await?;
+    assert!(
+        reply["exit"]["cause"][0]["defect"].as_str().unwrap().contains("No interactive preview session"),
+        "{reply}"
+    );
+    let reply = request(
+        &mut socket,
+        16,
+        "preview.stopLocalServer",
+        json!({ "pid": 999999, "port": 3000 }),
+    )
+    .await?;
+    assert!(
+        reply["exit"]["cause"][0]["defect"].as_str().unwrap().contains("not-found"),
+        "{reply}"
+    );
+
+    // Workflow script reads: contained .js under ~/.claude/projects only.
+    let script_path = scripts.join("daily.js").to_string_lossy().into_owned();
+    let reply = request(
+        &mut socket,
+        17,
+        "orchestration.getWorkflowScript",
+        json!({ "threadId": thread_ref, "scriptPath": script_path }),
+    )
+    .await?;
+    assert_eq!(reply["exit"]["_tag"], "Success", "{reply}");
+    assert_eq!(reply["exit"]["value"]["contents"], "// daily workflow\n");
+    assert_eq!(reply["exit"]["value"]["truncated"], false);
+    let outside = directory.path().join("outside.js");
+    std::fs::write(&outside, "// outside\n")?;
+    let reply = request(
+        &mut socket,
+        18,
+        "orchestration.getWorkflowScript",
+        json!({ "threadId": thread_ref, "scriptPath": outside.to_string_lossy() }),
+    )
+    .await?;
+    assert!(
+        reply["exit"]["cause"][0]["defect"].as_str().unwrap().contains("outside-root"),
+        "{reply}"
+    );
+    let reply = request(
+        &mut socket,
+        19,
+        "orchestration.getWorkflowScript",
+        json!({ "threadId": thread_ref, "scriptPath": "relative.js" }),
+    )
+    .await?;
+    assert!(
+        reply["exit"]["cause"][0]["defect"].as_str().unwrap().contains("invalid-path"),
+        "{reply}"
+    );
+    let reply = request(
+        &mut socket,
+        20,
+        "orchestration.stopWorkflow",
+        json!({ "threadId": thread_ref, "subagentId": "sub-1" }),
+    )
+    .await?;
+    assert!(reply["exit"]["_tag"] == "Failure", "{reply}");
+
+    // Layout commands from t3.json + hash approvals.
+    let reply = request(
+        &mut socket,
+        21,
+        "workspace.layoutCommands",
+        json!({ "projectId": project.id.to_string() }),
+    )
+    .await?;
+    assert_eq!(reply["exit"]["value"], json!({ "commands": [] }), "{reply}");
+    std::fs::write(
+        directory.path().join("t3.json"),
+        r#"{"worktreeLayout":{"create":"node layout.cjs","remove":"rm -rf old"}}"#,
+    )?;
+    let reply = request(
+        &mut socket,
+        22,
+        "workspace.layoutCommands",
+        json!({ "projectId": project.id.to_string() }),
+    )
+    .await?;
+    let commands = reply["exit"]["value"]["commands"].as_array().unwrap().clone();
+    assert_eq!(commands.len(), 2, "{reply}");
+    assert_eq!(commands[0], json!({ "kind": "create", "command": "node layout.cjs", "approved": false }));
+    let reply = request(
+        &mut socket,
+        23,
+        "workspace.approveLayoutCommands",
+        json!({ "projectId": project.id.to_string(), "approvals": [{ "kind": "create", "command": "node layout.cjs" }] }),
+    )
+    .await?;
+    assert_eq!(reply["exit"]["_tag"], "Success", "{reply}");
+    assert_eq!(reply["exit"]["value"]["commands"][0]["approved"], true, "{reply}");
+    // Changing the text invalidates the approval (hash of exact text).
+    std::fs::write(
+        directory.path().join("t3.json"),
+        r#"{"worktreeLayout":{"create":"node other.cjs","remove":"rm -rf old"}}"#,
+    )?;
+    let reply = request(
+        &mut socket,
+        24,
+        "workspace.layoutCommands",
+        json!({ "projectId": project.id.to_string() }),
+    )
+    .await?;
+    assert_eq!(reply["exit"]["value"]["commands"][0]["approved"], false, "{reply}");
+    let reply = request(
+        &mut socket,
+        25,
+        "workspace.approveLayoutCommands",
+        json!({ "projectId": project.id.to_string(), "approvals": [{ "kind": "create", "command": null }] }),
+    )
+    .await?;
+    assert_eq!(reply["exit"]["_tag"], "Success", "{reply}");
+
+    // resolvePullRequest by number and by head branch.
+    let cwd = directory.path().to_str().unwrap();
+    let reply = request(
+        &mut socket,
+        26,
+        "git.resolvePullRequest",
+        json!({ "cwd": cwd, "reference": "42" }),
+    )
+    .await?;
+    assert_eq!(reply["exit"]["_tag"], "Success", "{reply}");
+    assert_eq!(reply["exit"]["value"]["pullRequest"]["number"], 42, "{reply}");
+    assert_eq!(reply["exit"]["value"]["pullRequest"]["headBranch"], "fix/frob", "{reply}");
+    let reply = request(
+        &mut socket,
+        27,
+        "git.resolvePullRequest",
+        json!({ "cwd": cwd, "reference": "fix/frob" }),
+    )
+    .await?;
+    assert_eq!(reply["exit"]["value"]["pullRequest"]["number"], 42, "{reply}");
+
+    // Stacked action: commit → push → PR over the local bare remote.
+    std::fs::write(directory.path().join("README.md"), "# Fixture\nmore\n")?;
+    send_json(
+        &mut socket,
+        json!({"_tag": "Request", "id": 30, "tag": "git.runStackedAction", "payload": {
+            "actionId": "act-1", "cwd": cwd, "action": "commit_push_pr",
+            "commitMessage": "Add readme line", "expectedBranch": "main"
+        }, "headers": []}),
+    )
+    .await?;
+    let mut kinds: Vec<String> = Vec::new();
+    let mut finished: Option<Value> = None;
+    for _ in 0..12 {
+        let frame = recv_json(&mut socket).await?;
+        if frame["_tag"] != "Chunk" {
+            continue;
+        }
+        for event in frame["values"].as_array().unwrap() {
+            kinds.push(event["kind"].as_str().unwrap_or_default().to_string());
+            if event["kind"] == "action_finished" {
+                finished = Some(event.clone());
+            }
+            if event["kind"] == "action_failed" {
+                panic!("stacked action failed: {event}");
+            }
+        }
+        if finished.is_some() {
+            break;
+        }
+    }
+    let finished = finished.expect("action_finished event");
+    assert_eq!(
+        kinds,
+        ["action_started", "phase_started", "phase_started", "phase_started", "action_finished"],
+        "{kinds:?}"
+    );
+    let result = &finished["result"];
+    assert_eq!(result["commit"]["status"], "created", "{result}");
+    assert!(
+        result["commit"]["commitSha"].as_str().is_some_and(|sha| sha.len() >= 7),
+        "{result}"
+    );
+    assert_eq!(result["push"]["status"], "pushed", "{result}");
+    assert_eq!(result["pr"]["status"], "created", "{result}");
+    assert_eq!(result["pr"]["number"], 77, "{result}");
+    assert_eq!(result["toast"]["cta"]["kind"], "open_pr", "{result}");
+    let subject = std::process::Command::new("git")
+        .args(["log", "-1", "--format=%s"])
+        .current_dir(directory.path())
+        .output()?;
+    assert_eq!(String::from_utf8_lossy(&subject.stdout).trim(), "Add readme line");
+
+    drop(socket);
+    serve.abort();
+    Ok(())
+}

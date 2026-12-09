@@ -298,6 +298,37 @@ pub(crate) struct StatusDetail {
     pub behind: u64,
 }
 
+/// Current HEAD commit sha (`git rev-parse HEAD`).
+pub(crate) async fn head_sha(cwd: &Path) -> Result<String> {
+    let out = run_git_text(
+        cwd,
+        "git rev-parse",
+        &["rev-parse".to_string(), "HEAD".to_string()],
+        GIT_TIMEOUT,
+    )
+    .await?;
+    let sha = out.stdout.trim().to_string();
+    anyhow::ensure!(!sha.is_empty(), "could not resolve HEAD");
+    Ok(sha)
+}
+
+/// Configured upstream ref of a local branch (`%(upstream)`), if any.
+pub(crate) async fn branch_upstream(cwd: &Path, branch: &str) -> Result<Option<String>> {
+    let out = run_git_text(
+        cwd,
+        "git upstream",
+        &[
+            "for-each-ref".to_string(),
+            "--format=%(upstream)".to_string(),
+            format!("refs/heads/{branch}"),
+        ],
+        GIT_TIMEOUT,
+    )
+    .await?;
+    let upstream = out.stdout.trim().to_string();
+    Ok((!upstream.is_empty()).then_some(upstream))
+}
+
 pub(crate) async fn status_detail(cwd: &Path) -> Result<StatusDetail> {
     let inside = run_git_text(
         cwd,

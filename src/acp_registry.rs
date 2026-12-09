@@ -1,4 +1,10 @@
 //! Search the public ACP Registry for agents compatible with this host.
+//!
+//! The index URL defaults to the official CDN; `WORKBENCH_ACP_REGISTRY_URL`
+//! overrides it (self-hosted mirrors and fixture tests, like the
+//! `WORKBENCH_GH_BIN` forge override). Agent rows are validated the way
+//! upstream's registry schema decodes them: a row with an invalid URL,
+//! checksum, or non-exact package spec is dropped whole.
 
 use std::{
     collections::HashMap,
@@ -161,6 +167,13 @@ impl Catalog {
     }
 }
 
+fn index_url() -> String {
+    std::env::var("WORKBENCH_ACP_REGISTRY_URL")
+        .ok()
+        .filter(|value| !value.trim().is_empty())
+        .unwrap_or_else(|| INDEX_URL.to_string())
+}
+
 async fn fetch_index() -> Result<Vec<Agent>, String> {
     let client = reqwest::Client::builder()
         .timeout(Duration::from_secs(30))
@@ -168,7 +181,7 @@ async fn fetch_index() -> Result<Vec<Agent>, String> {
         .build()
         .map_err(|error| format!("Could not initialize ACP Registry client: {error}"))?;
     let mut response = client
-        .get(INDEX_URL)
+        .get(index_url())
         .send()
         .await
         .map_err(|error| format!("Could not reach the ACP Registry: {error}"))?;
@@ -229,10 +242,38 @@ impl Agent {
         {
             return None;
         }
-        for url in [&mut self.website, &mut self.repository, &mut self.icon] {
-            if url.as_deref().is_some_and(|value| !public_link(value)) {
-                *url = None;
-            }
+        // Upstream decodes each registry row against its schema and drops
+        // rows that fail anywhere: a non-HTTPS link, a malformed binary
+        // target, or a package spec without an exact version.
+        if [&self.website, &self.repository, &self.icon]
+            .into_iter()
+            .flatten()
+            .any(|value| !public_link(value))
+        {
+            return None;
+        }
+        if self.distribution.binary.values().any(|binary| {
+            !public_link(&binary.archive)
+                || !bounded(&binary.cmd, 1_024)
+                || binary.cmd.trim().is_empty()
+                || binary.sha256.as_ref().is_some_and(|checksum| {
+                    !(checksum.len() == 64 && checksum.bytes().all(|c| c.is_ascii_hexdigit()))
+                })
+        }) {
+            return None;
+        }
+        if self
+            .distribution
+            .npx
+            .as_ref()
+            .is_some_and(|package| !exact_package_version(&package.package, false))
+            || self
+                .distribution
+                .uvx
+                .as_ref()
+                .is_some_and(|package| !exact_package_version(&package.package, true))
+        {
+            return None;
         }
         Some(self)
     }
@@ -314,28 +355,61 @@ fn version_valid(value: &str) -> bool {
             .all(|c| c.is_ascii_alphanumeric() || b"._+-".contains(&c))
 }
 
+fn exact_version(value: &str) -> bool {
+    // Upstream: `v?[0-9]+\.[0-9]+\.[0-9]+(-prerelease)?(+build)?` with
+    // non-empty dot-separated segments in the suffixes.
+    let value = value.trim_start_matches(['v', 'V']);
+    let (core, tail) = match value.split_once(['-', '+']) {
+        Some((core, tail)) => (core, Some(tail)),
+        None => (value, None),
+    };
+    let suffix_ok = tail.is_none_or(|tail| {
+        !tail.is_empty()
+            && tail.split('.').all(|part| {
+                !part.is_empty() && part.bytes().all(|c| c.is_ascii_alphanumeric() || c == b'-')
+            })
+    });
+    suffix_ok
+        && core.split('.').count() == 3
+        && core
+            .split('.')
+            .all(|part| !part.is_empty() && part.bytes().all(|c| c.is_ascii_digit()))
+}
+
+fn package_name_ok(name: &str, uv: bool) -> bool {
+    let name_ok = |value: &str| {
+        value
+            .bytes()
+            .next()
+            .is_some_and(|c| c.is_ascii_alphanumeric())
+            && value
+                .bytes()
+                .all(|c| c.is_ascii_alphanumeric() || b"._-".contains(&c))
+    };
+    if uv {
+        return name_ok(name);
+    }
+    // npm: either a scoped `@scope/name` or a bare package name.
+    match name.strip_prefix('@') {
+        Some(rest) => rest.split_once('/').is_some_and(|(scope, package)| {
+            name_ok(scope) && name_ok(package) && !package.contains('/')
+        }),
+        None => name_ok(name),
+    }
+}
+
 fn exact_package_version(spec: &str, uv: bool) -> bool {
     let parts = if uv {
-        spec.rsplit_once("==").or_else(|| spec.rsplit_once('@'))
+        spec.rsplit_once("==")
+            .filter(|(name, _)| !name.contains('@'))
+            .or_else(|| spec.rsplit_once('@'))
     } else {
         spec.rsplit_once('@')
     };
     let Some((name, version)) = parts else {
         return false;
     };
-    let core = version
-        .trim_start_matches(['v', 'V'])
-        .split(['-', '+'])
-        .next()
-        .unwrap_or_default();
-    spec.len() <= 256
-        && !name.is_empty()
-        && !name.contains(char::is_whitespace)
-        && version_valid(version)
-        && core.split('.').count() == 3
-        && core
-            .split('.')
-            .all(|part| !part.is_empty() && part.bytes().all(|c| c.is_ascii_digit()))
+    spec.len() <= 256 && package_name_ok(name, uv) && exact_version(version)
 }
 
 fn search_rank(agent: &Agent, name: &str, query: &str) -> Option<u8> {
@@ -386,8 +460,15 @@ mod tests {
             "agents": [
                 {"id":"../agent", "name":"Invalid"},
                 {
-                    "id":"test-acp", "name":"Test Agent", "version":"1.2.3",
+                    // A non-HTTPS link fails upstream's row schema, so the
+                    // whole agent is dropped, not just the link.
+                    "id":"bad-link-acp", "name":"Bad Link", "version":"1.2.3",
                     "description":"Reads fixtures", "website":"javascript:alert(1)",
+                    "distribution":{"npx":{"package":"@owner/agent@1.2.3"}}
+                },
+                {
+                    "id":"test-acp", "name":"Test Agent", "version":"1.2.3",
+                    "description":"Reads fixtures", "website":"https://example.invalid/test",
                     "distribution":{
                         "binary":{"linux-aarch64":{
                             "archive":"https://example.invalid/agent.tar.gz",
@@ -402,7 +483,11 @@ mod tests {
         let agents = parse_index(&serde_json::to_vec(&index).unwrap()).unwrap();
         assert_eq!(agents.len(), 1);
         let agent = &agents[0];
-        assert!(agent.website.is_none());
+        assert_eq!(agent.id, "test-acp");
+        assert_eq!(
+            agent.website.as_deref(),
+            Some("https://example.invalid/test")
+        );
         assert_eq!(
             agent
                 .distribution
@@ -415,7 +500,11 @@ mod tests {
         );
         assert_eq!(agent.distribution.for_host(&[], false, false), None);
         assert!(!exact_package_version("@owner/agent@latest", false));
+        assert!(!exact_package_version("@owner/agent@1.2", false));
+        assert!(!exact_package_version("owner/agent@1.2.3", false));
         assert!(exact_package_version("test-agent==1.2.3", true));
+        assert!(exact_package_version("test-agent@v1.2.3-rc.1", true));
+        assert!(!exact_package_version("test-agent==1.2.3-", true));
     }
 
     #[test]

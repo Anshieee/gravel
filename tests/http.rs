@@ -4156,3 +4156,175 @@ workflow(
     serve.abort();
     Ok(())
 }
+
+#[cfg(unix)]
+struct EnvGuard {
+    name: &'static str,
+    previous: Option<std::ffi::OsString>,
+}
+
+#[cfg(unix)]
+impl EnvGuard {
+    fn set(name: &'static str, value: &str) -> Self {
+        let previous = std::env::var_os(name);
+        // SAFETY: this test sets the variable before its fixture reads and
+        // the guard restores the previous value on drop.
+        unsafe { std::env::set_var(name, value) };
+        Self { name, previous }
+    }
+}
+
+#[cfg(unix)]
+impl Drop for EnvGuard {
+    fn drop(&mut self) {
+        match &self.previous {
+            Some(value) => unsafe { std::env::set_var(self.name, value) },
+            None => unsafe { std::env::remove_var(self.name) },
+        }
+    }
+}
+
+/// `server.searchAcpRegistry` over a real websocket against a fixture
+/// registry index served on loopback (via `WORKBENCH_ACP_REGISTRY_URL`),
+/// plus the Settings → Providers registry dialog backed by the same
+/// catalog. No real CDN fetch happens in the test.
+#[cfg(unix)]
+#[tokio::test]
+async fn acp_registry_search_over_websocket_and_settings_dialog() -> Result<()> {
+    use futures_util::{SinkExt as _, StreamExt as _};
+    use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
+
+    let arch = match std::env::consts::ARCH {
+        "x86_64" => "x86_64",
+        "aarch64" => "aarch64",
+        other => anyhow::bail!("fixture target unsupported on arch {other}"),
+    };
+    let target = format!("{}-{arch}", std::env::consts::OS.replace("macos", "darwin"));
+    let sha = "ab".repeat(32);
+    let body = json!({
+        "version": "1.0.0",
+        "agents": [
+            {
+                "id": "bad-link-acp", "name": "Bad Link Agent", "version": "1.2.3",
+                "description": "Dropped whole: non-HTTPS website",
+                "website": "javascript:alert(1)",
+                "distribution": {"npx": {"package": "@owner/bad@1.2.3"}}
+            },
+            {
+                "id": "test-acp", "name": "Test Agent", "version": "1.2.3",
+                "description": "Reads fixtures", "authors": ["Example Team"],
+                "distribution": {"binary": {target: {
+                    "archive": "https://example.invalid/agent.tar.gz",
+                    "cmd": "./agent",
+                    "sha256": sha
+                }}}
+            }
+        ]
+    })
+    .to_string();
+
+    // Fixture index server: one fixed response per connection.
+    let index = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
+    let index_addr = index.local_addr()?;
+    let index_server = tokio::spawn(async move {
+        loop {
+            let Ok((mut stream, _)) = index.accept().await else {
+                continue;
+            };
+            let response = format!(
+                "HTTP/1.1 200 OK\r\ncontent-type: application/json\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{}",
+                body.len(),
+                body
+            );
+            tokio::spawn(async move {
+                let mut sink = [0u8; 1024];
+                let _ = stream.read(&mut sink).await;
+                let _ = stream.write_all(response.as_bytes()).await;
+                let _ = stream.shutdown().await;
+            });
+        }
+    });
+    let _url_guard = EnvGuard::set(
+        "WORKBENCH_ACP_REGISTRY_URL",
+        &format!("http://{index_addr}/registry.json"),
+    );
+
+    let directory = tempfile::tempdir()?;
+    let store = Store::open(Path::new(":memory:"))?;
+    let server = Server::new(store, directory.path().join("worktrees"), None, None)?;
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
+    let addr = listener.local_addr()?;
+    let router = server.router();
+    let serve_router = router.clone();
+    let serve = tokio::spawn(async move {
+        let _ = axum::serve(listener, serve_router).await;
+    });
+
+    let (mut socket, _) =
+        tokio_tungstenite::connect_async(format!("ws://{addr}/ws?orchestrationProtocol=2")).await?;
+    type ClientSocket = tokio_tungstenite::WebSocketStream<
+        tokio_tungstenite::MaybeTlsStream<tokio::net::TcpStream>,
+    >;
+    async fn recv_json(socket: &mut ClientSocket) -> Result<Value> {
+        let message = tokio::time::timeout(Duration::from_secs(10), socket.next())
+            .await?
+            .expect("frame")?;
+        Ok(serde_json::from_str(&message.into_text()?)?)
+    }
+    async fn send_json(socket: &mut ClientSocket, value: Value) -> Result<()> {
+        socket
+            .send(tokio_tungstenite::tungstenite::Message::Text(
+                value.to_string().into(),
+            ))
+            .await?;
+        Ok(())
+    }
+
+    send_json(
+        &mut socket,
+        json!({"_tag": "Request", "id": 41, "tag": "server.searchAcpRegistry", "payload": {"query": "test", "limit": 5}, "headers": []}),
+    )
+    .await?;
+    let reply = recv_json(&mut socket).await?;
+    assert_eq!(reply["exit"]["_tag"], "Success", "{reply}");
+    let agents = reply["exit"]["value"]["agents"].as_array().unwrap();
+    assert_eq!(agents.len(), 1, "{reply}");
+    let agent = &agents[0];
+    assert_eq!(agent["id"], "test-acp");
+    assert_eq!(agent["name"], "Test Agent");
+    assert_eq!(agent["version"], "1.2.3");
+    assert_eq!(agent["authors"], json!(["Example Team"]));
+    assert_eq!(agent["license"], Value::Null);
+    assert_eq!(agent["website"], Value::Null);
+    assert_eq!(agent["distribution"], "binary");
+    assert_eq!(agent["integrity"], "sha256");
+
+    // An over-long query is refused before any fetch.
+    send_json(
+        &mut socket,
+        json!({"_tag": "Request", "id": 42, "tag": "server.searchAcpRegistry", "payload": {"query": "x".repeat(121)}, "headers": []}),
+    )
+    .await?;
+    let reply = recv_json(&mut socket).await?;
+    assert_eq!(reply["exit"]["_tag"], "Failure", "{reply}");
+    assert!(
+        reply["exit"]["cause"][0]["defect"]
+            .as_str()
+            .unwrap()
+            .contains("120 characters"),
+        "{reply}"
+    );
+
+    // The settings dialog renders the same catalog search.
+    let response = get(&router, "/settings/providers?registry=true&query=test").await?;
+    assert_eq!(response.status(), StatusCode::OK);
+    let page = text(response).await?;
+    assert!(page.contains("ACP Registry"), "{page}");
+    assert!(page.contains("Test Agent"), "{page}");
+    assert!(!page.contains("Bad Link Agent"), "{page}");
+
+    drop(socket);
+    serve.abort();
+    index_server.abort();
+    Ok(())
+}

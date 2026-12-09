@@ -2,7 +2,17 @@
 
 ## Handoff (2026-12-09, Muse Ember session)
 
-Just finished (all committed, `cargo test` green at 332 tests):
+Latest batch (committed, `cargo test` green: 317 unit + 20 http):
+finished the interrupted ACP Registry WIP (bcd0a64) — `server.searchAcpRegistry`
++ Settings → Providers registry dialog verified over a real websocket against a
+fixture index and live against the real CDN (2026-12-09 Chromium); rows now
+drop whole on schema-invalid fields like upstream, index URL overridable via
+`WORKBENCH_ACP_REGISTRY_URL`. §5d ACP rows split per method (prepare/sessions/
+providers still Pending). Note: this toolchain's `cargo fmt` reformats the
+whole tree (HEAD is not fmt-clean) and clippy has one pre-existing warning in
+`tests/http.rs` (workflow test helper) — neither introduced by this batch.
+
+Just finished earlier (all committed, `cargo test` green at 332 tests):
 visual parity pass (tokens/layout/footer/inspector/auth cards/mobile sheet,
 screenshots at 1440px/390px/dark vs live T3 pair screen + upstream source);
 wired unwired modules (settings_ui, attachments, cursor — cursor parser
@@ -184,7 +194,7 @@ Archive, Providers (catalog status), Access (link to `/access`), About
 | `_chat.settings.keybindings.tsx` | `/settings/keybindings` (pending) | Pending | See §11 shortcuts |
 | `_chat.settings.voice.tsx` | `/settings/voice` (pending) | Pending | See §9 speech |
 | `_chat.settings.snap-shot.tsx` | `/settings/snap-shot` (pending) | Pending | No SnapShots |
-| `_chat.settings.providers.tsx` | `/settings/providers` | Partial | Catalog status from `provider::providers()`; no per-instance setup/auth/install |
+| `_chat.settings.providers.tsx` | `/settings/providers` + ACP Registry search dialog (`?registry=true`, live CDN search 2026-12-09 Chromium) | Partial | Catalog status from `provider::providers()`; no per-instance setup/auth/install, registry prepare pending (§5d) |
 | `_chat.settings.tools.tsx` | `/settings/tools` (pending) | Pending | MCP/tools settings absent (see §7 MCP) |
 | `_chat.settings.threads.tsx` | `/settings/threads` | Partial | Real thread rows; upstream thread-defaults scope larger |
 | `_chat.settings.browser.tsx` | `/settings/browser` (pending) | Pending | Interactive browser settings absent (see §9) |
@@ -529,7 +539,17 @@ snapshots instead of domain events/patches. Method strings are the raw
 | `server.updateSettings` | WS `server.updateSettings` (`src/ws.rs`: direct field sets, nested-merge keys, per-entry map merges, setModelFavorites/setModelsHidden/setProviderModelOrder/migrateModelPreferences commands) | Partial | Exercised 2026-12-09 over a real websocket (patch persists across getSettings; favorite add/remove). Gaps: `providerInstanceMutation` is a defect, sparseResult digest replies ignored (full settings returned), per-field validation is shallow (values stored as sent) |
 | `server.discoverSourceControl` | WS `server.discoverSourceControl` (`src/ws.rs`: git/gh PATH probe + our five forge kinds with env-token hints); forge detect (`GET /api/v1/threads/{id}/forge`) | Partial | Exercised 2026-12-09 over a real websocket. Gaps: auth always `unknown` (no per-host probing), no jj/cursor-origin/gitcafe/tanstack entries, versions null |
 | `server.checkSecretSource` | WS `server.checkSecretSource` (`src/ws.rs`: env-kind providers resolve iff the named env var is non-empty; other providers Failed) | Partial | Exercised 2026-12-09 over a real websocket (unset → Failed, PATH → Resolved). Gaps: no 1Password/vault providers, provider-id matching is substring `env` |
-| `server.searchAcpRegistry`, `server.prepareAcpRegistryAgent`, `server.uninstallAcpRegistryManagedBinary`, `server.acceptAcpRegistryUrlAuth`, `server.listAcpRegistrySessions`, `server.importAcpRegistrySession`, `server.deleteAcpRegistrySession`, `server.listAcpRegistryProviders`, `server.setAcpRegistryProvider`, `server.disableAcpRegistryProvider`, `server.logoutAcpRegistry` | generic ACP via `WORKBENCH_ACP_COMMAND` (`src/acp.rs`) | Partial (one row per method when upgraded; registry/catalogue itself Pending) |
+| `server.searchAcpRegistry` | WS `server.searchAcpRegistry` (`src/ws.rs` → `src/acp_registry.rs` `Catalog::search`: official CDN index fetch (1 MiB cap, no redirects, 5-min cache), upstream-shaped query/limit validation, platform-target + package-manager availability gating, rank ordering 0/10/20/30/40/50/100, rows dropped whole on schema-invalid links/checksums/package specs); Settings → Providers "Browse ACP Registry" dialog (`GET /settings/providers?registry=true&query=…`, `src/settings_ui.rs` `acp_registry_dialog`) | Partial | Exercised 2026-12-09 by `tests/http.rs acp_registry_search_over_websocket_and_settings_dialog` (fixture index over loopback via `WORKBENCH_ACP_REGISTRY_URL`: binary agent returned with sha256 integrity, bad-link row dropped, 121-char query refused, dialog renders the same row) and live against the real CDN (Chromium 1440px dialog listed Claude Agent binary; codex-acp honestly absent on a host without `npm`, matching upstream's manager-availability gate). Gaps: no on-disk index cache (upstream persists `registry.json`), distribution `args`/`env` fields not validated, typed `AcpRegistryOperationError` not reproduced (Die defect), generic ACP launch remains via `WORKBENCH_ACP_COMMAND` (`src/acp.rs`) |
+| `server.prepareAcpRegistryAgent` | — (unknown-tag defect over `/ws`) | Pending | No binary/package install of registry agents |
+| `server.uninstallAcpRegistryManagedBinary` | — | Pending | No managed-binary installs exist to remove |
+| `server.acceptAcpRegistryUrlAuth` | — | Pending | No probe/URL-auth elicitation flow |
+| `server.listAcpRegistrySessions` | — | Pending | No registry-agent session listing (provider instances absent) |
+| `server.importAcpRegistrySession` | — | Pending | — |
+| `server.deleteAcpRegistrySession` | — | Pending | — |
+| `server.listAcpRegistryProviders` | — | Pending | No configurable-provider lists (provider instances absent) |
+| `server.setAcpRegistryProvider` | — | Pending | — |
+| `server.disableAcpRegistryProvider` | — | Pending | — |
+| `server.logoutAcpRegistry` | — | Pending | — |
 | `server.getTraceDiagnostics` | WS (`src/ws.rs`: zero-count result over the logs dir; stderr tracing only) | Partial | Exercised 2026-12-09 over a real websocket. Gaps: no span files are scanned (counts always zero), slowSpanThresholdMs 0 = unconfigured |
 | `server.getProcessDiagnostics` | WS (`src/ws.rs` → `diagnostics::sample`: Linux live descendants with parent/child IDs, CPU, RSS, elapsed time and start time) | Partial | 2026-12-09 real websocket and `diagnostics::tests::collects_a_live_descendant_and_excludes_the_server_from_child_totals`; scratch Chromium showed the server's PTY subprocess. Commands show executable names. Non-Linux collection and the native sidecar are pending. |
 | `server.getHostResources` | WS (`src/ws.rs` → `diagnostics::sample`: Linux /proc memory totals and two-sample CPU utilization) | Partial | 2026-12-09 `websocket_rpc_probe_projection_subscribe_and_launch` checked the CPU fraction contract and positive memory values. Cgroup accounting, disk fields, and non-Linux counters are pending. |
@@ -690,7 +710,7 @@ Rust dispatch: `provider::run` (`src/provider.rs:220`) → `acp` |
 | Muse (`provider-muse`) | `muse` internal RPC (`src/extra_providers.rs:2596 muse_*`) | Unverified | Present; not exercised here |
 | fx (`provider-fx`) | `fx` ACP flavour (`src/extra_providers.rs:1065`) | Unverified | Present; not exercised here |
 | ACP generic (`provider-acp`, `effect-acp`) | `acp` (`src/acp.rs`, `WORKBENCH_ACP_COMMAND`) | Partial | ACP v1 subset (plan/usage/notices → `Status`, `acp.rs:443`); no registry catalogue |
-| ACP registry (`provider-acp-registry`, `server.*AcpRegistry`) | — | Pending | No registry search/install/session management |
+| ACP registry (`provider-acp-registry`, `server.*AcpRegistry`) | `src/acp_registry.rs` catalog search (`server.searchAcpRegistry` + settings dialog); generic ACP launch via `WORKBENCH_ACP_COMMAND` (`src/acp.rs`) | Partial | Search exercised 2026-12-09 (see §5d `server.searchAcpRegistry` row). Gaps: prepare/uninstall, sessions, configurable providers, URL auth — all Pending in §5d; no provider-instance model to attach a prepared agent to |
 | Cursor (`provider-cursor`, `@cursor/sdk`) | `src/cursor.rs` CLI adapter (`cursor-agent --print`), wired in `src/lib.rs`, `provider::run` dispatch, `provider::providers()` | Partial | CLI only, SDK parity explicitly not claimed in file header. Exercised 2026-12-09: `cursor::tests` (22 tests incl. stub-binary runs) pass in `cargo test`; catalog lists `cursor/Cursor Agent/cursor-agent` via `GET /api/v1/providers` |
 | Antigravity (`Drivers/AntigravityDriver.ts`, `provider/acp/Antigravity*`) | — | Pending | No Antigravity adapter found |
 | Provider instance/config (`providerInstance.ts`, `providerSetup.ts`, `providerPolicy.ts`, `providerRuntime.ts`, runtime-mode limits) | env/config only; `doctor` presence check | Partial | No instance CRUD, setup, auth, install, or policy surface |

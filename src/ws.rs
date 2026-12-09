@@ -509,6 +509,7 @@ async fn dispatch(
         | "assets.persistChatAttachments"
         | "attachments.createUploadUrl"
         | "attachments.delete"
+        | "guestShare.create"
         | "issues.list"
         | "issues.detail"
         | "issues.comments"
@@ -664,6 +665,7 @@ async fn handle_unary(
         "assets.persistChatAttachments" => assets_persist_chat_attachments(app, payload),
         "attachments.createUploadUrl" => attachments_create_upload_url(app, payload),
         "attachments.delete" => attachments_delete(app, payload),
+        "guestShare.create" => guest_share_create(app, payload),
         "mcpGateway.servers" => mcp_gateway_servers(app),
         "server.checkOtlpEndpoint" => check_otlp_endpoint(payload).await,
         "server.upsertKeybinding" => upsert_keybinding(app, payload).await,
@@ -8745,6 +8747,40 @@ fn assets_persist_chat_attachments(app: &App, payload: &Value) -> Result<Value, 
         }));
     }
     Ok(json!({ "attachments": results }))
+}
+
+fn guest_share_create(app: &App, payload: &Value) -> Result<Value, String> {
+    let thread_id = parse_id(payload.get("threadId"))
+        .ok_or_else(|| "threadId required".to_string())?;
+    if app
+        .store
+        .thread(thread_id)
+        .map_err(|error| error.to_string())?
+        .is_none()
+    {
+        return Err("This thread cannot be shared.".to_string());
+    }
+    let settings = merged_server_settings(app)?;
+    if settings.get("guestSharingEnabled") != Some(&Value::Bool(true)) {
+        return Err("Guest links are off. Turn them on in Settings > Labs.".to_string());
+    }
+    let created = crate::guest::create_share(app, thread_id)?;
+    let share = app
+        .store
+        .guest_share(&created.id)
+        .map_err(|error| error.to_string())?
+        .ok_or_else(|| "share creation failed".to_string())?;
+    Ok(json!({
+        "url": format!("/guest?share={}&credential={}", created.id, created.credential),
+        "share": {
+            "id": share.id,
+            "host": share.host,
+            "createdAt": iso_utc(share.created_at),
+            "expiresAt": iso_utc(share.expires_at),
+            "guestName": Value::Null,
+            "messages": [],
+        },
+    }))
 }
 
 fn preview_list_value() -> Value {

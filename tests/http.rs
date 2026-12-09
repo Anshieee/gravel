@@ -6330,3 +6330,249 @@ async fn settings_pages_batch2_preferences_and_readonly_pages() -> Result<()> {
     assert!(page.contains(">serde<"), "{page}");
     Ok(())
 }
+
+#[cfg(unix)]
+/// Guest shares end to end: Labs gate, create, redeem the link
+/// credential for a session cookie, propose a message, watch the SSE
+/// stream's opening view, then the owner dismisses one proposal and
+/// sends another from the thread view.
+#[tokio::test]
+async fn guest_share_redeem_propose_stream_and_owner_answers() -> Result<()> {
+    use futures_util::{SinkExt as _, StreamExt as _};
+    use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
+
+    let directory = tempfile::tempdir()?;
+    let store = Store::open(Path::new(":memory:"))?;
+    let project = store.add_project(directory.path().to_str().unwrap(), "Demo")?;
+    let thread = store.add_thread(
+        project.id,
+        &project.path,
+        &workbench::store::ThreadSettings {
+            title: "Shared thread".into(),
+            provider: "acp".into(),
+            model: None,
+            writable: true,
+        },
+    )?;
+    store.add_message(thread.id, "user", "shared hello")?;
+    // The owner-send step goes through App::send, whose provider must
+    // be "available" on this host: the ACP provider with a stub
+    // command (the run itself fails async, send acceptance is what
+    // the guest flow records).
+    let _acp_guard = EnvGuard::set("WORKBENCH_ACP_COMMAND", "/bin/true");
+    let server = Server::new(
+        store.clone(),
+        directory.path().join("worktrees"),
+        None,
+        None,
+    )?;
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
+    let addr = listener.local_addr()?;
+    let router = server.router();
+    let serve_router = router.clone();
+    let serve = tokio::spawn(async move {
+        let _ = axum::serve(listener, serve_router).await;
+    });
+    let (mut socket, _) =
+        tokio_tungstenite::connect_async(format!("ws://{addr}/ws?orchestrationProtocol=2")).await?;
+    type ClientSocket = tokio_tungstenite::WebSocketStream<
+        tokio_tungstenite::MaybeTlsStream<tokio::net::TcpStream>,
+    >;
+    async fn recv_json(socket: &mut ClientSocket) -> Result<Value> {
+        let message = tokio::time::timeout(Duration::from_secs(10), socket.next())
+            .await?
+            .expect("frame")?;
+        Ok(serde_json::from_str(&message.into_text()?)?)
+    }
+    async fn request(
+        socket: &mut ClientSocket,
+        id: i64,
+        tag: &str,
+        payload: Value,
+    ) -> Result<Value> {
+        socket
+            .send(tokio_tungstenite::tungstenite::Message::Text(
+                json!({"_tag": "Request", "id": id, "tag": tag, "payload": payload, "headers": []})
+                    .to_string()
+                    .into(),
+            ))
+            .await?;
+        recv_json(socket).await
+    }
+    async fn get_with_cookie(app: &Router, path: &str, cookie: &str) -> Result<Response> {
+        Ok(app
+            .clone()
+            .oneshot(
+                Request::get(path)
+                    .header(header::HOST, "127.0.0.1:7878")
+                    .header(header::COOKIE, cookie)
+                    .body(Body::empty())?,
+            )
+            .await?)
+    }
+    async fn form_with_cookie(
+        app: &Router,
+        path: &str,
+        cookie: &str,
+        body: String,
+    ) -> Result<Response> {
+        Ok(app
+            .clone()
+            .oneshot(
+                Request::post(path)
+                    .header(header::HOST, "127.0.0.1:7878")
+                    .header(header::ORIGIN, "http://127.0.0.1:7878")
+                    .header(header::COOKIE, cookie)
+                    .header(header::CONTENT_TYPE, "application/x-www-form-urlencoded")
+                    .body(Body::from(body))?,
+            )
+            .await?)
+    }
+    let thread_ref = thread.id.to_string();
+
+    // Labs gate first.
+    let reply = request(
+        &mut socket,
+        1,
+        "guestShare.create",
+        json!({ "threadId": thread_ref }),
+    )
+    .await?;
+    assert_eq!(reply["exit"]["_tag"], "Failure", "{reply}");
+    assert!(
+        reply["exit"]["cause"][0]["defect"].as_str().unwrap().contains("Guest links are off"),
+        "{reply}"
+    );
+    let reply = request(
+        &mut socket,
+        2,
+        "server.updateSettings",
+        json!({ "patch": { "guestSharingEnabled": true } }),
+    )
+    .await?;
+    assert_eq!(reply["exit"]["_tag"], "Success", "{reply}");
+    let reply = request(
+        &mut socket,
+        3,
+        "guestShare.create",
+        json!({ "threadId": thread_ref }),
+    )
+    .await?;
+    assert_eq!(reply["exit"]["_tag"], "Success", "{reply}");
+    let url = reply["exit"]["value"]["url"].as_str().unwrap().to_string();
+    let share_id = reply["exit"]["value"]["share"]["id"].as_str().unwrap().to_string();
+    assert!(url.contains(&format!("/guest?share={share_id}")), "{url}");
+    assert!(url.contains("credential="), "{url}");
+    assert_eq!(reply["exit"]["value"]["share"]["guestName"], Value::Null);
+    let credential = url
+        .split("credential=")
+        .nth(1)
+        .expect("credential in url")
+        .to_string();
+
+    // First visit renders the redeem form (no session yet).
+    let page = text(get(&router, &url).await?).await?;
+    assert!(page.contains("Display name"), "{page}");
+    let response = form(
+        &router,
+        "/api/guest/redeem",
+        format!("share_id={share_id}&credential={credential}&name=Guest+One"),
+    )
+    .await?;
+    assert_eq!(response.status(), StatusCode::SEE_OTHER, "{response:?}");
+    let set_cookie = response
+        .headers()
+        .get(header::SET_COOKIE)
+        .unwrap()
+        .to_str()
+        .unwrap()
+        .to_string();
+    assert!(set_cookie.starts_with(&format!("t3_guest_{share_id}=")), "{set_cookie}");
+    let session_cookie = set_cookie.split(';').next().unwrap().to_string();
+
+    // Redeemed page shows the thread and the submit form.
+    let page = text(
+        get_with_cookie(&router, &format!("/guest?share={share_id}"), &session_cookie).await?,
+    )
+    .await?;
+    assert!(page.contains("Shared thread"), "{page}");
+    assert!(page.contains("Guest One"), "{page}");
+    assert!(page.contains("shared hello"), "{page}");
+
+    // Propose a message; it lands pending.
+    let response = form_with_cookie(
+        &router,
+        "/api/guest/submit",
+        &session_cookie,
+        format!("share_id={share_id}&text=Please+try+X"),
+    )
+    .await?;
+    assert_eq!(response.status(), StatusCode::SEE_OTHER, "{response:?}");
+    let messages = store.guest_messages(&share_id)?;
+    assert_eq!(messages.len(), 1);
+    assert_eq!(messages[0].status, "pending");
+    assert_eq!(messages[0].text, "Please try X");
+    let first_gid = messages[0].id.clone();
+
+    // SSE stream opens with the view event (raw socket read).
+    let mut stream = tokio::net::TcpStream::connect(addr).await?;
+    stream
+        .write_all(
+            format!(
+                "GET /api/guest/stream?share={share_id} HTTP/1.1\r\nhost: {addr}\r\ncookie: {session_cookie}\r\n\r\n"
+            )
+            .as_bytes(),
+        )
+        .await?;
+    let mut buf = [0u8; 8192];
+    let read = tokio::time::timeout(Duration::from_secs(5), stream.read(&mut buf)).await;
+    let chunk = match read {
+        Ok(Ok(n)) => String::from_utf8_lossy(&buf[..n]).into_owned(),
+        other => anyhow::bail!("stream read failed: {other:?}"),
+    };
+    assert!(chunk.contains("\"type\":\"view\""), "{chunk}");
+    assert!(chunk.contains("Guest One"), "{chunk}");
+    drop(stream);
+
+    // Owner sees the proposal in the thread view and dismisses it.
+    let page = text(get(&router, &format!("/?thread={thread_ref}")).await?).await?;
+    assert!(page.contains("Guest proposals"), "{page}");
+    assert!(page.contains("Please try X"), "{page}");
+    let response = form(
+        &router,
+        &format!("/thread/{thread_ref}/guest-messages/{first_gid}/dismiss"),
+        String::new(),
+    )
+    .await?;
+    assert_eq!(response.status(), StatusCode::SEE_OTHER, "{response:?}");
+    let messages = store.guest_messages(&share_id)?;
+    assert_eq!(messages[0].status, "dismissed");
+
+    // A second proposal can be sent by the owner (marks sent; the
+    // provider run itself is async and may fail on this host).
+    let response = form_with_cookie(
+        &router,
+        "/api/guest/submit",
+        &session_cookie,
+        format!("share_id={share_id}&text=Second+idea"),
+    )
+    .await?;
+    assert_eq!(response.status(), StatusCode::SEE_OTHER, "{response:?}");
+    let pending = store.pending_guest_messages_for_thread(thread.id)?;
+    assert_eq!(pending.len(), 1);
+    let second_gid = pending[0].id.clone();
+    let response = form(
+        &router,
+        &format!("/thread/{thread_ref}/guest-messages/{second_gid}/send"),
+        String::new(),
+    )
+    .await?;
+    assert_eq!(response.status(), StatusCode::SEE_OTHER, "{response:?}");
+    let messages = store.guest_messages(&share_id)?;
+    let sent = messages.iter().find(|m| m.id == second_gid).unwrap();
+    assert_eq!(sent.status, "sent");
+
+    drop(socket);
+    serve.abort();
+    Ok(())
+}

@@ -43,6 +43,7 @@ pub struct Page<'a> {
     pub inspector_explicit: bool,
     pub appearance: &'static str,
     pub timestamp_format: &'static str,
+    pub guest_pending: &'a [crate::store::GuestMessage],
 }
 
 /// Escape text for both element and double-quoted attribute contexts.
@@ -439,6 +440,26 @@ fn selected_thread_html(page: &Page<'_>, thread: &Thread) -> String {
             write!(out, r#"<form method="post" action="/thread/{id}/queue/start"><button class="btn" type="submit">Run next queued prompt</button></form>"#).unwrap();
         }
         out.push_str("</details>");
+    }
+
+    if page.can_operate && !page.guest_pending.is_empty() {
+        write!(
+            out,
+            r#"<section class="guest-proposals" aria-label="Guest proposals"><h2>Guest proposals ({})</h2><ol>"#,
+            page.guest_pending.len()
+        )
+        .unwrap();
+        for message in page.guest_pending {
+            write!(
+                out,
+                r#"<li><pre>{}</pre><form method="post" action="/thread/{id}/guest-messages/{}/send"><button class="btn btn-primary" type="submit">Send</button></form> <form method="post" action="/thread/{id}/guest-messages/{}/dismiss"><button class="btn" type="submit">Dismiss</button></form></li>"#,
+                esc(&message.text),
+                esc(&message.id),
+                esc(&message.id),
+            )
+            .unwrap();
+        }
+        out.push_str("</ol></section>");
     }
 
     if page.can_operate {
@@ -1532,6 +1553,7 @@ mod tests {
             inspector_explicit: false,
             appearance: "system",
             timestamp_format: "locale",
+            guest_pending: &[],
         }
     }
 

@@ -76,6 +76,14 @@ pub(crate) struct Auth {
 }
 
 impl Auth {
+    /// Host part of the configured public origin, when serving behind
+    /// an HTTPS reverse proxy.
+    pub(crate) fn origin_host(&self) -> Option<String> {
+        let origin = self.origin.as_deref()?;
+        let uri: Uri = origin.parse().ok()?;
+        uri.authority().map(|authority| authority.host().to_string())
+    }
+
     pub(crate) fn new(origin: Option<&str>, token: Option<String>, store: Store) -> Result<Self> {
         let authority = if let Some(origin) = origin {
             let uri: Uri = origin.parse()?;
@@ -311,6 +319,8 @@ pub(crate) async fn guard(State(auth): State<Auth>, mut req: Request, next: Next
     let public = path.starts_with("/api/hooks/")
         || path.starts_with("/api/assets/")
         || path.starts_with("/api/attachments/upload/")
+        || path == "/guest"
+        || path.starts_with("/api/guest/")
         || matches!(
             path,
             "/healthz"

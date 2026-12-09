@@ -156,7 +156,7 @@ hierarchy (wired 2026-12-09; see §1b).
 | `welcome.tsx` | `src/onboarding.rs`, `GET /welcome`, fresh workspace at `GET /` | Partial | 2026-12-09 Chromium compared desktop and narrow layouts to live T3, detected an installed CLI, rejected a missing folder, added a project, and landed in its draft. Authentication readiness, install/sign-in, session import, usage setup, and multi-environment onboarding are pending. |
 | `connect.tsx`, `connect-agent.tsx`, `approve-agent.tsx` | `GET /pair`, `src/auth.rs:338 pair_page` (partial analogue) | Partial | Pairing-code redeem exists; Connect/agent-approval flows (Clerk/DPoP) absent |
 | `pair.tsx` | `GET /pair` `src/auth.rs` `pair_page`/`render_pair` | Partial | Token pairing only; upstream pairing surface larger. Visual check 2026-12-09 vs real T3 pair screen at `127.0.0.1:3773` (card/header/alert/info-box match); no-token hosts now render the card with an explanation instead of raw JSON |
-| `guest.tsx` | — | Pending | No guest-share screen/route in Rust |
+| `guest.tsx` | `GET /guest` (`src/guest.rs`: redeem form → session cookie → thread transcript + own proposals + submit form; ended state after 24h expiry) | Partial | Exercised 2026-12-09 by `tests/http.rs guest_share_redeem_propose_stream_and_owner_answers` (redeem → cookie → page with thread + proposals). Gaps: no guest attachments, no render/item/history/command-output/media sub-routes, no live-updating page (refresh to reload; SSE available at `/api/guest/stream`) |
 | `__root.tsx` | `src/web.rs` HTML head/skip-link (`web.rs:936`) | Partial | Root shell only; no SPA providers/themes/i18n |
 
 ### 1a. Web workspace details
@@ -578,7 +578,7 @@ snapshots instead of domain events/patches. Method strings are the raw
 | `scheduledTasks.getWebhookDelivery` | WS (`src/ws.rs` → full delivery with query/headers/body/renderedPrompt) | Partial | Same path as list; headers persisted minus cookies |
 | `secrets.answerRequest` | — | Pending |
 | `agentFeedback.answerRequest` | — | Pending |
-| `guestShare.create` | — | Pending |
+| `guestShare.create` | WS (`src/ws.rs` → `guest::create_share`: Labs `guestSharingEnabled` gate with upstream's exact refusal, 24h TTL, credential hashed at rest, link as same-origin `/guest?share=…&credential=…`; owner pending proposals render in the thread view with Send/Dismiss forms over `POST /thread/{id}/guest-messages/{gid}/send|dismiss`) | Partial | Same test (disabled refusal → enable → create → redeem → propose → owner dismiss + send recorded). Gaps: no T3 Connect tunnel (host is public-origin host or localhost), credentials are random+stored-hash rather than derived from share id, SSE is view+snapshot items (no compact/dedupe wire forms, no file-text stripping) |
 | `cloud.getRelayClientStatus` / `cloud.installRelayClient` | SSH tunnel CLI (`src/tunnel.rs`) is the analogue, not a relay client | Partial |
 
 ### 5f. pull requests / issues / source-control / project-clone (RPC surface)
@@ -778,7 +778,7 @@ errors (`src/more_forges.rs` header; `src/forge.rs:1054`).
 | Triage (`apps/server/src/triage/*`, `server.prepareTriage`) | — | Pending | No triage |
 | Milestones (`apps/server/src/milestones/*`, `contracts/milestones.ts`) | — | Pending | No milestones |
 | Thread tags/search/title (`threadTags.ts`, `threadSearch.ts`, `threadTitle.ts`) | `/search` (`src/panels.rs:32`), pin/archive | Partial | No tags/title-generation parity |
-| Guest shares (`guest/*`, `guestShare.ts`, `guestStream.ts`) | — | Pending | No guest links/stream |
+| Guest shares (`guest/*`, `guestShare.ts`, `guestStream.ts`) | `src/guest.rs` + `guestShare.create` WS + owner thread-view proposals (see §1 `guest.tsx` / §5e rows) | Partial | Exercised 2026-12-09 by the guest integration test (create→redeem→propose→SSE view→owner dismiss/send). Gaps: no tunnel host, attachments, or sub-routes as listed in §1 |
 | Background work (`contracts/background.ts`, `WorkShimmer`/background-work cards) | run status in transcript | Partial | No background-work model/UI parity |
 
 ---

@@ -14,6 +14,7 @@ mod draft_workspace;
 pub(crate) mod extra_forges;
 mod extra_providers;
 mod forge;
+mod guest;
 pub mod import_t3;
 mod issue_tracker;
 mod local_servers;

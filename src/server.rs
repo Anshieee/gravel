@@ -265,6 +265,7 @@ impl Server {
             .merge(crate::tracker_panel::routes())
             .merge(crate::settings_ui::routes())
             .merge(crate::assets::routes())
+            .merge(crate::guest::routes())
             .merge(crate::workflows::routes())
             .layer(DefaultBodyLimit::max(2 * 1024 * 1024))
             .layer(middleware::from_fn_with_state(
@@ -1169,6 +1170,14 @@ async fn render_workspace(
         Some(project) => Some(crate::draft_workspace::DraftWorkspace::load(&app, project).await?),
         None => None,
     };
+    let guest_pending: Vec<crate::store::GuestMessage> = selected
+        .as_ref()
+        .map(|snapshot| {
+            app.store
+                .pending_guest_messages_for_thread(snapshot.thread.id)
+                .unwrap_or_default()
+        })
+        .unwrap_or_default();
     let page = web::Page {
         projects: &projects,
         threads: &threads,
@@ -1208,6 +1217,7 @@ async fn render_workspace(
         inspector_explicit: query.inspector.is_some(),
         appearance: crate::settings_ui::theme_from_headers(&headers).as_str(),
         timestamp_format: crate::settings_ui::timestamp_format_from_headers(&headers),
+        guest_pending: &guest_pending,
     };
     Ok(Html(web::render(page)))
 }

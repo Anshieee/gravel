@@ -148,6 +148,38 @@ pub struct ThreadIssue {
     pub title: String,
 }
 
+#[derive(Debug, Clone)]
+pub struct GuestShare {
+    pub id: String,
+    pub thread_id: i64,
+    pub credential_hash: String,
+    pub host: String,
+    pub created_at: i64,
+    pub expires_at: i64,
+    pub guest_name: Option<String>,
+}
+
+#[derive(Debug, Clone)]
+pub struct GuestMessage {
+    pub id: String,
+    pub share_id: String,
+    pub text: String,
+    pub status: String,
+    pub submitted_at: i64,
+    pub attachments_json: String,
+}
+
+fn guest_message_row(row: &Row<'_>) -> rusqlite::Result<GuestMessage> {
+    Ok(GuestMessage {
+        id: row.get(0)?,
+        share_id: row.get(1)?,
+        text: row.get(2)?,
+        status: row.get(3)?,
+        submitted_at: row.get(4)?,
+        attachments_json: row.get(5)?,
+    })
+}
+
 #[derive(Debug, Clone, Serialize)]
 pub struct Snapshot {
     pub thread: Thread,
@@ -272,6 +304,23 @@ impl Store {
                 command_hash TEXT NOT NULL,
                 approved_at TEXT NOT NULL,
                 PRIMARY KEY (project_id, kind)
+            );
+            CREATE TABLE IF NOT EXISTS guest_shares (
+                id TEXT PRIMARY KEY,
+                thread_id INTEGER NOT NULL REFERENCES threads(id) ON DELETE CASCADE,
+                credential_hash TEXT NOT NULL,
+                host TEXT NOT NULL,
+                created_at INTEGER NOT NULL,
+                expires_at INTEGER NOT NULL,
+                guest_name TEXT
+            );
+            CREATE TABLE IF NOT EXISTS guest_messages (
+                id TEXT PRIMARY KEY,
+                share_id TEXT NOT NULL REFERENCES guest_shares(id) ON DELETE CASCADE,
+                text TEXT NOT NULL,
+                status TEXT NOT NULL DEFAULT 'pending',
+                submitted_at INTEGER NOT NULL,
+                attachments_json TEXT NOT NULL DEFAULT '[]'
             );
             CREATE TABLE IF NOT EXISTS schedules (
                 id INTEGER PRIMARY KEY AUTOINCREMENT,
@@ -1018,6 +1067,116 @@ impl Store {
                 }
             }
             Ok(())
+        })
+    }
+
+    pub fn create_guest_share(
+        &self,
+        id: &str,
+        thread_id: i64,
+        credential_hash: &str,
+        host: &str,
+        created_at: i64,
+        expires_at: i64,
+    ) -> Result<()> {
+        self.query(|conn| {
+            conn.execute(
+                "INSERT INTO guest_shares (id, thread_id, credential_hash, host, created_at, expires_at)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
+                params![id, thread_id, credential_hash, host, created_at, expires_at],
+            )?;
+            Ok(())
+        })
+    }
+
+    pub fn guest_share(&self, id: &str) -> Result<Option<GuestShare>> {
+        self.query(|conn| {
+            Ok(conn
+                .query_row(
+                    "SELECT id, thread_id, credential_hash, host, created_at, expires_at, guest_name
+                     FROM guest_shares WHERE id = ?1",
+                    params![id],
+                    |row| {
+                        Ok(GuestShare {
+                            id: row.get(0)?,
+                            thread_id: row.get(1)?,
+                            credential_hash: row.get(2)?,
+                            host: row.get(3)?,
+                            created_at: row.get(4)?,
+                            expires_at: row.get(5)?,
+                            guest_name: row.get(6)?,
+                        })
+                    },
+                )
+                .optional()?)
+        })
+    }
+
+    /// Set the guest display name once (first redeem wins, like upstream).
+    pub fn redeem_guest_share(&self, id: &str, guest_name: &str) -> Result<bool> {
+        self.query(|conn| {
+            Ok(conn.execute(
+                "UPDATE guest_shares SET guest_name = ?2
+                 WHERE id = ?1 AND guest_name IS NULL",
+                params![id, guest_name],
+            )? != 0)
+        })
+    }
+
+    pub fn add_guest_message(
+        &self,
+        id: &str,
+        share_id: &str,
+        text: &str,
+        submitted_at: i64,
+    ) -> Result<()> {
+        self.query(|conn| {
+            conn.execute(
+                "INSERT INTO guest_messages (id, share_id, text, status, submitted_at)
+                 VALUES (?1, ?2, ?3, 'pending', ?4)",
+                params![id, share_id, text, submitted_at],
+            )?;
+            Ok(())
+        })
+    }
+
+    pub fn guest_messages(&self, share_id: &str) -> Result<Vec<GuestMessage>> {
+        self.query(|conn| {
+            let mut stmt = conn.prepare(
+                "SELECT id, share_id, text, status, submitted_at, attachments_json
+                 FROM guest_messages WHERE share_id = ?1 ORDER BY submitted_at ASC, id ASC",
+            )?;
+            Ok(stmt
+                .query_map(params![share_id], guest_message_row)?
+                .collect::<rusqlite::Result<_>>()?)
+        })
+    }
+
+    /// Pending guest messages for one thread across its shares (owner UI).
+    pub fn pending_guest_messages_for_thread(
+        &self,
+        thread_id: i64,
+    ) -> Result<Vec<GuestMessage>> {
+        self.query(|conn| {
+            let mut stmt = conn.prepare(
+                "SELECT m.id, m.share_id, m.text, m.status, m.submitted_at, m.attachments_json
+                 FROM guest_messages m
+                 JOIN guest_shares s ON s.id = m.share_id
+                 WHERE s.thread_id = ?1 AND m.status = 'pending'
+                 ORDER BY m.submitted_at ASC, m.id ASC",
+            )?;
+            Ok(stmt
+                .query_map(params![thread_id], guest_message_row)?
+                .collect::<rusqlite::Result<_>>()?)
+        })
+    }
+
+    pub fn set_guest_message_status(&self, id: &str, status: &str) -> Result<bool> {
+        self.query(|conn| {
+            Ok(conn.execute(
+                "UPDATE guest_messages SET status = ?2 WHERE id = ?1 AND status = 'pending'",
+                params![id, status],
+            )? != 0)
         })
     }
 

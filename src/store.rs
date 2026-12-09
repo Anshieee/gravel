@@ -102,6 +102,26 @@ pub struct Schedule {
     pub next_at: i64,
     pub interval_seconds: Option<i64>,
     pub enabled: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub webhook_token: Option<String>,
+}
+
+/// One recorded webhook delivery for a schedule.
+#[derive(Debug, Clone, Serialize)]
+pub struct WebhookDelivery {
+    pub id: i64,
+    pub schedule_id: i64,
+    pub received_at: i64,
+    pub method: String,
+    pub content_type: Option<String>,
+    pub body_bytes: i64,
+    pub outcome: String,
+    pub delivery_key: Option<String>,
+    pub query: String,
+    pub headers_json: String,
+    pub body: String,
+    pub rendered_prompt: Option<String>,
+    pub error: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -217,8 +237,25 @@ impl Store {
                 prompt TEXT NOT NULL,
                 next_at INTEGER NOT NULL,
                 interval_seconds INTEGER,
-                enabled INTEGER NOT NULL DEFAULT 1
+                enabled INTEGER NOT NULL DEFAULT 1,
+                webhook_token TEXT
             );
+            CREATE TABLE IF NOT EXISTS webhook_deliveries (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                schedule_id INTEGER NOT NULL REFERENCES schedules(id) ON DELETE CASCADE,
+                received_at INTEGER NOT NULL,
+                method TEXT NOT NULL,
+                content_type TEXT,
+                body_bytes INTEGER NOT NULL,
+                outcome TEXT NOT NULL,
+                delivery_key TEXT,
+                query TEXT NOT NULL DEFAULT '',
+                headers_json TEXT NOT NULL DEFAULT '{}',
+                body TEXT NOT NULL DEFAULT '',
+                rendered_prompt TEXT,
+                error TEXT
+            );
+            CREATE INDEX IF NOT EXISTS webhook_deliveries_schedule ON webhook_deliveries(schedule_id, id DESC);
             CREATE INDEX IF NOT EXISTS schedules_due ON schedules(next_at) WHERE enabled;
             CREATE TABLE IF NOT EXISTS server_settings (
                 id INTEGER PRIMARY KEY CHECK (id = 1),
@@ -245,6 +282,17 @@ impl Store {
             );",
         )?;
         tx.commit()?;
+        // Older databases: schedules gained webhook_token after creation.
+        let has_webhook_token = {
+            let mut stmt = conn.prepare("PRAGMA table_info(schedules)")?;
+            let cols = stmt
+                .query_map([], |row| row.get::<_, String>(1))?
+                .collect::<rusqlite::Result<Vec<_>>>()?;
+            cols.iter().any(|col| col == "webhook_token")
+        };
+        if !has_webhook_token {
+            conn.execute("ALTER TABLE schedules ADD COLUMN webhook_token TEXT", [])?;
+        }
         Ok(Self(Arc::new(Mutex::new(conn))))
     }
 
@@ -709,7 +757,7 @@ impl Store {
     pub fn schedules(&self, thread_id: i64) -> Result<Vec<Schedule>> {
         self.query(|conn| {
             let mut stmt = conn.prepare(
-                "SELECT id, thread_id, prompt, next_at, interval_seconds, enabled
+                "SELECT id, thread_id, prompt, next_at, interval_seconds, enabled, webhook_token
                 FROM schedules WHERE thread_id = ?1 ORDER BY enabled DESC, next_at DESC",
             )?;
             Ok(stmt
@@ -737,7 +785,7 @@ impl Store {
                 ],
             )?;
             Ok(conn.query_row(
-                "SELECT id, thread_id, prompt, next_at, interval_seconds, enabled
+                "SELECT id, thread_id, prompt, next_at, interval_seconds, enabled, webhook_token
                 FROM schedules WHERE id = ?1",
                 [conn.last_insert_rowid()],
                 schedule_row,
@@ -800,7 +848,7 @@ impl Store {
                 return Ok(None);
             }
             Ok(Some(conn.query_row(
-                "SELECT id, thread_id, prompt, next_at, interval_seconds, enabled
+                "SELECT id, thread_id, prompt, next_at, interval_seconds, enabled, webhook_token
                 FROM schedules WHERE id = ?1",
                 [id],
                 schedule_row,
@@ -812,7 +860,7 @@ impl Store {
     pub fn all_schedules(&self) -> Result<Vec<Schedule>> {
         self.query(|conn| {
             let mut stmt = conn.prepare(
-                "SELECT id, thread_id, prompt, next_at, interval_seconds, enabled
+                "SELECT id, thread_id, prompt, next_at, interval_seconds, enabled, webhook_token
                 FROM schedules ORDER BY enabled DESC, next_at ASC, id ASC",
             )?;
             Ok(stmt
@@ -890,13 +938,76 @@ impl Store {
         })
     }
 
+    pub fn set_schedule_webhook_token(
+        &self,
+        thread_id: i64,
+        id: i64,
+        token: Option<&str>,
+    ) -> Result<bool> {
+        self.query(|conn| {
+            Ok(conn.execute(
+                "UPDATE schedules SET webhook_token = ?3 WHERE thread_id = ?1 AND id = ?2",
+                params![thread_id, id, token],
+            )? == 1)
+        })
+    }
+
+    pub fn record_webhook_delivery(&self, delivery: &WebhookDelivery) -> Result<i64> {
+        self.query(|conn| {
+            conn.execute(
+                "INSERT INTO webhook_deliveries (schedule_id, received_at, method, content_type, body_bytes, outcome, delivery_key, query, headers_json, body, rendered_prompt, error)
+                VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12)",
+                params![
+                    delivery.schedule_id,
+                    delivery.received_at,
+                    delivery.method,
+                    delivery.content_type,
+                    delivery.body_bytes,
+                    delivery.outcome,
+                    delivery.delivery_key,
+                    delivery.query,
+                    delivery.headers_json,
+                    delivery.body,
+                    delivery.rendered_prompt,
+                    delivery.error,
+                ],
+            )?;
+            Ok(conn.last_insert_rowid())
+        })
+    }
+
+    pub fn webhook_deliveries(&self, schedule_id: i64) -> Result<Vec<WebhookDelivery>> {
+        self.query(|conn| {
+            let mut stmt = conn.prepare(
+                "SELECT id, schedule_id, received_at, method, content_type, body_bytes, outcome, delivery_key, query, headers_json, body, rendered_prompt, error
+                FROM webhook_deliveries WHERE schedule_id = ?1 ORDER BY id DESC LIMIT 100",
+            )?;
+            Ok(stmt
+                .query_map([schedule_id], webhook_delivery_row)?
+                .collect::<rusqlite::Result<_>>()?)
+        })
+    }
+
+    pub fn webhook_delivery(&self, id: i64) -> Result<Option<WebhookDelivery>> {
+        self.query(|conn| {
+            Ok(conn
+                .query_row(
+                    "SELECT id, schedule_id, received_at, method, content_type, body_bytes, outcome, delivery_key, query, headers_json, body, rendered_prompt, error
+                    FROM webhook_deliveries WHERE id = ?1",
+                    [id],
+                    webhook_delivery_row,
+                )
+                .optional()?)
+        })
+    }
+
     pub fn dispatch_schedules(&self) -> Result<(Vec<i64>, Vec<i64>)> {
         self.query(|conn| {
             let tx = conn.transaction()?;
             let now = timestamp() / 1000;
             let due = {
                 let mut stmt = tx.prepare(
-                    "SELECT s.id, s.thread_id, s.prompt, s.next_at, s.interval_seconds, s.enabled
+                    "SELECT s.id, s.thread_id, s.prompt, s.next_at, s.interval_seconds, s.enabled, s.webhook_token
                     FROM schedules s JOIN threads t ON t.id = s.thread_id
                     WHERE s.enabled AND s.next_at <= ?1 AND NOT t.archived
                         AND (SELECT COUNT(*) FROM prompt_queue q WHERE q.thread_id = t.id) < 20
@@ -1137,6 +1248,24 @@ fn queued_prompt_row(row: &Row<'_>) -> rusqlite::Result<QueuedPrompt> {
     })
 }
 
+fn webhook_delivery_row(row: &Row<'_>) -> rusqlite::Result<WebhookDelivery> {
+    Ok(WebhookDelivery {
+        id: row.get(0)?,
+        schedule_id: row.get(1)?,
+        received_at: row.get(2)?,
+        method: row.get(3)?,
+        content_type: row.get(4)?,
+        body_bytes: row.get(5)?,
+        outcome: row.get(6)?,
+        delivery_key: row.get(7)?,
+        query: row.get(8)?,
+        headers_json: row.get(9)?,
+        body: row.get(10)?,
+        rendered_prompt: row.get(11)?,
+        error: row.get(12)?,
+    })
+}
+
 fn schedule_row(row: &Row<'_>) -> rusqlite::Result<Schedule> {
     Ok(Schedule {
         id: row.get(0)?,
@@ -1145,6 +1274,7 @@ fn schedule_row(row: &Row<'_>) -> rusqlite::Result<Schedule> {
         next_at: row.get(3)?,
         interval_seconds: row.get(4)?,
         enabled: row.get(5)?,
+        webhook_token: row.get(6)?,
     })
 }
 

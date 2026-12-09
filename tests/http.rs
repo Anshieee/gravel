@@ -2834,8 +2834,155 @@ async fn websocket_rpc_probe_projection_subscribe_and_launch() -> Result<()> {
         .unwrap()
         .contains("unsupported provider"));
 
+    // Webhook schedule upsert mints a path; rotate replaces the token.
+    send_json(
+        &mut socket,
+        json!({"_tag": "Request", "id": 108, "tag": "scheduledTasks.upsert", "payload": {
+            "title": "Hooked", "prompt": "hook prompt", "enabled": true,
+            "schedule": {"type": "webhook", "signature": null},
+            "projectId": project.id.to_string(), "threadId": thread.id.to_string(),
+            "workspaceStrategy": {"type": "root"},
+            "modelSelection": {"instanceId": "codex", "model": "gpt-5-codex"},
+            "runtimeMode": "full-access", "interactionMode": "default"
+        }, "headers": []}),
+    )
+    .await?;
+    let reply = recv_json(&mut socket).await?;
+    assert_eq!(reply["exit"]["_tag"], "Success", "{reply}");
+    assert_eq!(reply["exit"]["value"]["task"]["schedule"]["type"], "webhook");
+    let hook_path = reply["exit"]["value"]["task"]["webhook"]["path"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    let hook_task_id = reply["exit"]["value"]["task"]["id"].as_str().unwrap().to_string();
+    assert!(hook_path.starts_with("/api/hooks/"), "{hook_path}");
+
+    send_json(
+        &mut socket,
+        json!({"_tag": "Request", "id": 109, "tag": "scheduledTasks.rotateWebhookToken", "payload": {"id": hook_task_id}, "headers": []}),
+    )
+    .await?;
+    let reply = recv_json(&mut socket).await?;
+    assert_eq!(reply["exit"]["_tag"], "Success", "{reply}");
+    let rotated_path = reply["exit"]["value"]["task"]["webhook"]["path"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    assert_ne!(rotated_path, hook_path);
+
+    send_json(
+        &mut socket,
+        json!({"_tag": "Request", "id": 110, "tag": "scheduledTasks.listWebhookDeliveries", "payload": {"id": hook_task_id}, "headers": []}),
+    )
+    .await?;
+    let reply = recv_json(&mut socket).await?;
+    assert_eq!(reply["exit"]["value"]["deliveries"], json!([]), "{reply}");
+
     drop(socket);
     serve.abort();
+    Ok(())
+}
+
+#[tokio::test]
+async fn webhook_delivery_verifies_token_records_and_dedupes() -> Result<()> {
+    let directory = tempfile::tempdir()?;
+    let store = Store::open(Path::new(":memory:"))?;
+    let project = store.add_project(directory.path().to_str().unwrap(), "Demo")?;
+    // Claude is not installed on this host, so dispatch fails deterministically.
+    let thread = store.add_thread(
+        project.id,
+        &project.path,
+        &workbench::store::ThreadSettings {
+            title: "Hook target".into(),
+            provider: "claude".into(),
+            model: None,
+            writable: false,
+        },
+    )?;
+    let schedule = store.add_schedule(thread.id, "hook prompt {{body}}", 3600, None)?;
+    assert!(store.set_schedule_webhook_token(thread.id, schedule.id, Some("sekrit"))?);
+    let router = Server::new(
+        store.clone(),
+        directory.path().join("worktrees"),
+        None,
+        None,
+    )?
+    .router();
+
+    async fn hook_post(
+        router: &Router,
+        path: &str,
+        delivery: &str,
+        body: &'static str,
+    ) -> Result<Response> {
+        Ok(router
+            .clone()
+            .oneshot(
+                Request::post(path)
+                    .header(header::HOST, "127.0.0.1:7878")
+                    .header("x-delivery-id", delivery)
+                    .body(Body::from(body))?,
+            )
+            .await?)
+    }
+
+    let hook_path = format!("/api/hooks/{}/sekrit", schedule.id);
+    let response = hook_post(&router, &hook_path, "d1", "payload-1").await?;
+    assert_eq!(response.status(), StatusCode::INTERNAL_SERVER_ERROR);
+    assert_eq!(
+        response.headers().get("x-t3-hook-outcome").unwrap(),
+        "dispatch_failed"
+    );
+    let deliveries = store.webhook_deliveries(schedule.id)?;
+    assert_eq!(deliveries.len(), 1);
+    assert_eq!(deliveries[0].outcome, "dispatch_failed");
+    assert_eq!(
+        deliveries[0].rendered_prompt.as_deref(),
+        Some("hook prompt payload-1")
+    );
+    assert!(deliveries[0].error.as_deref().unwrap_or_default().contains("unavailable"));
+
+    // Wrong token: 404, no new row.
+    let response = hook_post(
+        &router,
+        &format!("/api/hooks/{}/wrong", schedule.id),
+        "d2",
+        "payload-2",
+    )
+    .await?;
+    assert_eq!(response.status(), StatusCode::NOT_FOUND);
+    assert_eq!(store.webhook_deliveries(schedule.id)?.len(), 1);
+
+    // Dedupe only applies after an accepted delivery (none here), so the
+    // same delivery id dispatches (and fails) again.
+    let response = hook_post(&router, &hook_path, "d1", "payload-1").await?;
+    assert_eq!(response.status(), StatusCode::INTERNAL_SERVER_ERROR);
+    assert_eq!(store.webhook_deliveries(schedule.id)?.len(), 2);
+
+    // Disabled schedule records a disabled outcome with 409.
+    assert!(store.set_schedule_enabled(thread.id, schedule.id, false)?);
+    let response = hook_post(&router, &hook_path, "d3", "payload-3").await?;
+    assert_eq!(response.status(), StatusCode::CONFLICT);
+    assert_eq!(
+        response.headers().get("x-t3-hook-outcome").unwrap(),
+        "disabled"
+    );
+    let deliveries = store.webhook_deliveries(schedule.id)?;
+    assert_eq!(deliveries.len(), 3);
+    assert_eq!(deliveries[0].outcome, "disabled");
+
+    // Oversized body is capped before dispatch.
+    let big = "x".repeat(1024 * 1024 + 1);
+    let response = router
+        .clone()
+        .oneshot(
+            Request::post(&hook_path)
+                .header(header::HOST, "127.0.0.1:7878")
+                .header(header::CONTENT_LENGTH, big.len().to_string())
+                .body(Body::from(big))?,
+        )
+        .await?;
+    assert_eq!(response.status(), StatusCode::PAYLOAD_TOO_LARGE);
     Ok(())
 }
 
@@ -2938,6 +3085,27 @@ async fn browser_session_and_websocket_tickets() -> Result<()> {
     ))
     .await;
     assert!(refused.is_err(), "media ticket must not upgrade rpc");
+
+    // OAuth discovery documents are public and upstream-shaped.
+    let response = get(&secured, "/.well-known/oauth-protected-resource").await?;
+    assert_eq!(response.status(), StatusCode::OK);
+    let body: Value = serde_json::from_str(&text(response).await?)?;
+    assert_eq!(body["resource"], "http://127.0.0.1:7878");
+    assert_eq!(body["bearer_methods_supported"], json!(["header"]));
+    assert_eq!(body["scopes_supported"].as_array().unwrap().len(), 18);
+
+    let response = get(&secured, "/.well-known/oauth-protected-resource/mcp").await?;
+    let body: Value = serde_json::from_str(&text(response).await?)?;
+    assert_eq!(body["resource"], "http://127.0.0.1:7878/mcp");
+
+    let response = get(&secured, "/.well-known/oauth-authorization-server").await?;
+    let body: Value = serde_json::from_str(&text(response).await?)?;
+    assert_eq!(body["issuer"], "http://127.0.0.1:7878");
+    assert_eq!(
+        body["token_endpoint"],
+        "http://127.0.0.1:7878/oauth/mcp/token"
+    );
+    assert_eq!(body["grant_types_supported"], json!(["authorization_code"]));
 
     serve.abort();
     Ok(())

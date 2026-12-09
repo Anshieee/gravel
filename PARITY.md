@@ -225,9 +225,9 @@ means behaviour, not path equality — but the upstream path is the spec.
 | `auth.post approveConnectDevice` `POST /api/auth/connect-devices/approve` | — | Pending | No Connect device approval |
 | `auth.post revokeConnectDevice` `POST /api/auth/connect-devices/revoke` | — | Pending | No Connect devices |
 | `auth.post revokeOtherClients` `POST /api/auth/clients/revoke-others` | — | Pending | No equivalent |
-| `mcpOAuth.get protectedResource` `GET /.well-known/oauth-protected-resource` | — | Pending | No OAuth discovery |
-| `mcpOAuth.get mcpProtectedResource` `GET /.well-known/oauth-protected-resource/mcp` | — | Pending | — |
-| `mcpOAuth.get authorizationServer` `GET /.well-known/oauth-authorization-server` | — | Pending | — |
+| `mcpOAuth.get protectedResource` `GET /.well-known/oauth-protected-resource` | `GET /.well-known/oauth-protected-resource` (`src/auth.rs`, public) | Partial | Exercised 2026-12-09 by `browser_session_and_websocket_tickets`. Gap: discovery only — the OAuth AS endpoints below remain unimplemented, so clients cannot complete a flow against this document alone |
+| `mcpOAuth.get mcpProtectedResource` `GET /.well-known/oauth-protected-resource/mcp` | `GET /.well-known/oauth-protected-resource/mcp` (`src/auth.rs`) | Partial | Exercised 2026-12-09 (resource suffix `/mcp`) |
+| `mcpOAuth.get authorizationServer` `GET /.well-known/oauth-authorization-server` | `GET /.well-known/oauth-authorization-server` (`src/auth.rs`) | Partial | Exercised 2026-12-09 (issuer/endpoints/scopes shape). Gap: advertised endpoints are not implemented (register/authorize/token/revoke stay Pending) |
 | `mcpOAuth.post register` `POST /oauth/mcp/register` | — | Pending | `/mcp` is unauthenticated-discovery + bearer guard; no dynamic registration |
 | `mcpOAuth.get authorize` `GET /oauth/mcp/authorize` | — | Pending | — |
 | `mcpOAuth.post approval` `POST /oauth/mcp/approval` | — | Pending | — |
@@ -244,7 +244,7 @@ means behaviour, not path equality — but the upstream path is the spec.
 | `connect.post health` `POST /api/t3-connect/health` | `GET /healthz` `src/server.rs:132` (local only) | Partial | Local health only; no T3 Connect health |
 | `connect.post t3MintCredential` `POST /api/t3-connect/mint-credential` | — | Pending | No hosted credential minting |
 | `peerLink.post clientPairing` `POST /api/peer-link/client-pairing` | `POST /pair` redeem (partial analogue) | Partial | Device pairing ≠ peer-link client pairing |
-| `webhooks.*` `POST/PUT/PATCH/GET /api/hooks/:hookId/:token` (`WEBHOOK_PATH`) | — | Pending | Rust schedules are prompt timers only; no webhook ingress (`apps/server/src/scheduledTasks/webhookRoute.ts` absent analogue) |
+| `webhooks.*` `POST/PUT/PATCH/GET /api/hooks/:hookId/:token` (`WEBHOOK_PATH`) | `ANY /api/hooks/{hook_id}/{token}` (`src/server.rs` `webhook_hook`: token check, 1MiB cap, dedupe by delivery header/body hash, `{{body}}` template, dispatch via `App::send`, outcomes recorded + `x-t3-hook-outcome` header) | Partial | Exercised 2026-12-09 by `webhook_delivery_verifies_token_records_and_dedupes` (accepted→dispatch_failed recording, wrong-token 404, disabled 409, oversize 413). Gaps: no signature verification (signature-configured schedules refused at upsert), no relay proofs, no filters/coalescing/rate limits, workflows hooks unsupported, dedupe only matches previously-accepted deliveries |
 
 ### 4b. orchestration / projects / pull-requests HTTP
 
@@ -472,8 +472,9 @@ snapshots instead of domain events/patches. Method strings are the raw
 | `workflows.subscribe` / `workflows.counts` | WS streams (`src/ws.rs`: one empty snapshot/counts frame held open; no engine exists) | Partial | Exercised 2026-12-09 over a real websocket (empty frames). The remaining workflows.* methods below stay Pending (unknown-tag defects; no workflow engine in Rust, upstream `apps/server/src/workflows/*`) |
 | `workflows.get` / `workflows.about` / `workflows.answer` / `workflows.resume` / `workflows.cancel` / `workflows.getDefinition` / `workflows.saveDefinition` / `workflows.deleteDefinition` | — (unknown-tag defects over `/ws`) | Pending | No workflow engine, definitions, or runs exist to answer these |
 | `scheduledTasks.subscribe` / `scheduledTasks.upsert` / `scheduledTasks.setEnabled` / `scheduledTasks.delete` / `scheduledTasks.runNow` | WS implementations (`src/ws.rs` over per-thread store schedules + new store set/delete/update/all fns; subscribe stream = list chunks on broadcast/5s poll); `src/panels.rs` schedules, `src/server.rs` scheduler | Partial | Exercised 2026-12-09 over a real websocket (interval upsert, disable, subscribe chunk, runNow-on-archived defect, delete). Gaps: fixed_time/webhook schedules are defects, task titles derive from prompt first line (not stored), created/updated epoch (not stored), runCount/lastRun never advance, threadMode/workspaceStrategy beyond root+worktree approximated, webhook delivery listing remains Pending (next row) |
-| `scheduledTasks.rotateWebhookToken` | — | Pending |
-| `scheduledTasks.listWebhookDeliveries` / `scheduledTasks.getWebhookDelivery` | — | Pending |
+| `scheduledTasks.rotateWebhookToken` | WS (`src/ws.rs`: rotates stored token, returns `{task}` with new webhook path) | Partial | Exercised 2026-12-09 over a real websocket (path changes). Gap: schedules without a token are defects (no auto-conversion) |
+| `scheduledTasks.listWebhookDeliveries` | WS (`src/ws.rs` → `store::webhook_deliveries` summaries) | Partial | Exercised 2026-12-09 (empty list over websocket; rows verified via store in the HTTP webhook test). Gaps: signatureVerified always false, missingFields always [] |
+| `scheduledTasks.getWebhookDelivery` | WS (`src/ws.rs` → full delivery with query/headers/body/renderedPrompt) | Partial | Same path as list; headers persisted minus cookies |
 | `secrets.answerRequest` | — | Pending |
 | `agentFeedback.answerRequest` | — | Pending |
 | `guestShare.create` | — | Pending |

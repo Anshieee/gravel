@@ -44,7 +44,7 @@ use crate::{
     },
 };
 
-const READ_METHODS: [&str; 72] = [
+const READ_METHODS: [&str; 74] = [
     "server.probe",
     "server.refreshProviders",
     "tools.list",
@@ -57,6 +57,8 @@ const READ_METHODS: [&str; 72] = [
     "subscribeVcsStatus",
     "subscribeTerminalMetadata",
     "scheduledTasks.subscribe",
+    "scheduledTasks.listWebhookDeliveries",
+    "scheduledTasks.getWebhookDelivery",
     "review.getDiffPreview",
     "review.getDiffFileContents",
     "filesystem.browse",
@@ -381,6 +383,9 @@ async fn dispatch(
         | "scheduledTasks.setEnabled"
         | "scheduledTasks.delete"
         | "scheduledTasks.runNow"
+        | "scheduledTasks.rotateWebhookToken"
+        | "scheduledTasks.listWebhookDeliveries"
+        | "scheduledTasks.getWebhookDelivery"
         | "review.getDiffPreview"
         | "review.getDiffFileContents"
         | "filesystem.browse"
@@ -568,6 +573,9 @@ async fn handle_unary(
         "scheduledTasks.setEnabled" => scheduled_tasks_set_enabled(app, payload).await,
         "scheduledTasks.delete" => scheduled_tasks_delete(app, payload).await,
         "scheduledTasks.runNow" => scheduled_tasks_run_now(app, payload).await,
+        "scheduledTasks.rotateWebhookToken" => scheduled_tasks_rotate_webhook_token(app, payload).await,
+        "scheduledTasks.listWebhookDeliveries" => scheduled_tasks_list_deliveries(app, payload).await,
+        "scheduledTasks.getWebhookDelivery" => scheduled_tasks_get_delivery(app, payload).await,
         "review.getDiffPreview" => review_diff_preview(payload).await,
         "review.getDiffFileContents" => review_diff_file_contents(payload).await,
         "filesystem.browse" => filesystem_browse(payload).await,
@@ -2568,13 +2576,17 @@ fn scheduled_task_value(
         .chars()
         .take(200)
         .collect::<String>();
-    let schedule_value = match schedule.interval_seconds {
-        Some(seconds) if seconds > 0 => {
-            json!({ "type": "interval", "everyMs": seconds * 1000 })
+    let schedule_value = if let Some(_token) = &schedule.webhook_token {
+        json!({ "type": "webhook", "signature": null })
+    } else {
+        match schedule.interval_seconds {
+            Some(seconds) if seconds > 0 => {
+                json!({ "type": "interval", "everyMs": seconds * 1000 })
+            }
+            _ => json!({ "type": "once", "runAt": iso_utc(schedule.next_at) }),
         }
-        _ => json!({ "type": "once", "runAt": iso_utc(schedule.next_at) }),
     };
-    Some(json!({
+    let mut value = json!({
         "id": schedule.id.to_string(),
         "title": title,
         "prompt": schedule.prompt,
@@ -2595,7 +2607,15 @@ fn scheduled_task_value(
         "lastRunStatus": "never",
         "lastRunError": null,
         "runCount": 0,
-    }))
+    });
+    if let Some(token) = &schedule.webhook_token {
+        value["webhook"] = json!({
+            "path": format!("/api/hooks/{}/{}", schedule.id, token),
+            "url": null,
+            "hasSecret": false,
+        });
+    }
+    Some(value)
 }
 
 fn all_scheduled_task_values(app: &App) -> Result<Vec<Value>, String> {
@@ -2726,8 +2746,15 @@ async fn scheduled_tasks_upsert(app: &App, payload: &Value) -> Result<Value, Str
                 .ok_or_else(|| "runAt must be an ISO date and time with an offset".to_string())?;
             ((run_at - now).max(0), None)
         }
+        "webhook" => {
+            if schedule.get("signature").is_some_and(|v| !v.is_null()) {
+                return Err("webhook signatures are not supported".to_string());
+            }
+            (0, None)
+        }
         other => return Err(format!("unsupported schedule type: {other}")),
     };
+    let is_webhook = schedule_type == "webhook";
 
     let existing_id = parse_id(payload.get("id"));
     if let Some(existing_id) = existing_id {
@@ -2740,11 +2767,19 @@ async fn scheduled_tasks_upsert(app: &App, payload: &Value) -> Result<Value, Str
             .ok_or_else(|| "Scheduled task not found".to_string())?;
         let target_thread = parse_id(payload.get("threadId")).unwrap_or(existing.thread_id);
         if target_thread == existing.thread_id {
-            let updated = app
+            let mut updated = app
                 .store
                 .update_schedule(existing_id, &prompt, now + delay, interval, enabled)
                 .map_err(|error| error.to_string())?
                 .ok_or_else(|| "Scheduled task not found".to_string())?;
+            if is_webhook && updated.webhook_token.is_none() {
+                let token =
+                    crate::server::random_hex::<24>().map_err(|e| e.to_string())?;
+                app.store
+                    .set_schedule_webhook_token(updated.thread_id, updated.id, Some(&token))
+                    .map_err(|error| error.to_string())?;
+                updated.webhook_token = Some(token);
+            }
             let value = scheduled_task_value(app, &updated)
                 .ok_or_else(|| "Scheduled task not found".to_string())?;
             return Ok(json!({ "task": value }));
@@ -2822,6 +2857,12 @@ async fn scheduled_tasks_upsert(app: &App, payload: &Value) -> Result<Value, Str
     if !enabled {
         app.store
             .set_schedule_enabled(thread_id, schedule.id, false)
+            .map_err(|error| error.to_string())?;
+    }
+    if is_webhook {
+        let token = crate::server::random_hex::<24>().map_err(|e| e.to_string())?;
+        app.store
+            .set_schedule_webhook_token(thread_id, schedule.id, Some(&token))
             .map_err(|error| error.to_string())?;
     }
     let refreshed = app
@@ -5431,6 +5472,79 @@ async fn agent_sessions_scan(app: &App) -> Value {
         result["truncated"] = json!(true);
     }
     result
+}
+
+async fn scheduled_tasks_rotate_webhook_token(
+    app: &App,
+    payload: &Value,
+) -> Result<Value, String> {
+    let schedule = find_schedule(app, payload)?;
+    if schedule.webhook_token.is_none() {
+        return Err("schedule has no webhook token".to_string());
+    }
+    let token = crate::server::random_hex::<24>().map_err(|e| e.to_string())?;
+    app.store
+        .set_schedule_webhook_token(schedule.thread_id, schedule.id, Some(&token))
+        .map_err(|error| error.to_string())?;
+    let refreshed = app
+        .store
+        .all_schedules()
+        .map_err(|error| error.to_string())?
+        .into_iter()
+        .find(|s| s.id == schedule.id)
+        .ok_or_else(|| "Scheduled task not found".to_string())?;
+    let value = scheduled_task_value(app, &refreshed)
+        .ok_or_else(|| "Scheduled task not found".to_string())?;
+    Ok(json!({ "task": value }))
+}
+
+fn delivery_summary_value(delivery: &crate::store::WebhookDelivery) -> Value {
+    json!({
+        "id": delivery.id.to_string(),
+        "taskId": delivery.schedule_id.to_string(),
+        "receivedAt": iso_utc(delivery.received_at),
+        "method": delivery.method,
+        "contentType": delivery.content_type,
+        "bodyBytes": delivery.body_bytes,
+        "outcome": delivery.outcome,
+        "signatureVerified": false,
+        "missingFields": [],
+        "error": delivery.error,
+    })
+}
+
+async fn scheduled_tasks_list_deliveries(app: &App, payload: &Value) -> Result<Value, String> {
+    let schedule = find_schedule(app, payload)?;
+    let deliveries = app
+        .store
+        .webhook_deliveries(schedule.id)
+        .map_err(|error| error.to_string())?;
+    Ok(json!({
+        "deliveries": deliveries.iter().map(delivery_summary_value).collect::<Vec<_>>(),
+    }))
+}
+
+async fn scheduled_tasks_get_delivery(app: &App, payload: &Value) -> Result<Value, String> {
+    let schedule = find_schedule(app, payload)?;
+    let delivery_id = parse_id(payload.get("deliveryId"))
+        .ok_or_else(|| "deliveryId required".to_string())?;
+    let delivery = app
+        .store
+        .webhook_delivery(delivery_id)
+        .map_err(|error| error.to_string())?
+        .filter(|d| d.schedule_id == schedule.id)
+        .ok_or_else(|| "Delivery not found".to_string())?;
+    let mut value = delivery_summary_value(&delivery);
+    value["query"] = json!(delivery.query);
+    value["headers"] = serde_json::from_str::<Value>(&delivery.headers_json)
+        .unwrap_or_else(|_| json!({}));
+    value["body"] = json!(delivery.body);
+    value["bodyTruncated"] = json!(false);
+    value["renderedPrompt"] = match &delivery.rendered_prompt {
+        Some(prompt) => json!(prompt),
+        None => Value::Null,
+    };
+    Ok(json!({ "delivery": value }))
 }
 
 fn selection_parts(selection: &Value) -> (String, Option<String>) {

@@ -151,6 +151,13 @@ impl Server {
             )
             .merge(auth::routes())
             .route("/mcp", post(mcp::endpoint))
+            .route(
+                "/api/hooks/{hook_id}/{token}",
+                get(webhook_hook)
+                    .post(webhook_hook)
+                    .put(webhook_hook)
+                    .patch(webhook_hook),
+            )
             .route("/ws", get(crate::ws::upgrade))
             .route("/project", post(project_form))
             .route("/thread", post(thread_form))
@@ -209,7 +216,7 @@ impl Server {
             .merge(panels::routes())
             .merge(crate::tracker_panel::routes())
             .merge(crate::settings_ui::routes())
-            .layer(DefaultBodyLimit::max(256 * 1024))
+            .layer(DefaultBodyLimit::max(2 * 1024 * 1024))
             .layer(middleware::from_fn_with_state(
                 self.app.auth.clone(),
                 auth::guard,
@@ -1209,6 +1216,238 @@ async fn pin_json(
     Json(form): Json<Pin>,
 ) -> WebResult<Json<Thread>> {
     Ok(Json(app.pin(id, form.pinned)?))
+}
+
+/// Upstream webhook ingress (`POST /api/hooks/:hookId/:token`, also
+/// GET/PUT/PATCH): token-verified delivery to a webhook schedule.
+/// Lite semantics vs upstream `webhookRoute.ts`: no signature schemes,
+/// no relay proofs, no filters/coalescing windows — template is
+/// `{{body}}` substitution or prompt + body append; dedupe is by
+/// delivery header or body hash. Every outcome is recorded as a
+/// delivery row and mirrored in the `x-t3-hook-outcome` header.
+async fn webhook_hook(
+    State(app): State<App>,
+    RoutePath((hook_id, token)): RoutePath<(String, String)>,
+    req: Request,
+) -> Response {
+    use subtle::ConstantTimeEq;
+    fn hook_json(
+        status: StatusCode,
+        body: serde_json::Value,
+        outcome: &str,
+        extra: &[(&str, &str)],
+    ) -> Response {
+        let mut headers = axum::http::HeaderMap::new();
+        headers.insert(
+            header::CONTENT_TYPE,
+            axum::http::HeaderValue::from_static("application/json"),
+        );
+        if let Ok(value) = axum::http::HeaderValue::from_str(outcome) {
+            headers.insert("x-t3-hook-outcome", value);
+        }
+        for (name, value) in extra {
+            if let (Ok(n), Ok(v)) = (
+                axum::http::HeaderName::from_bytes(name.as_bytes()),
+                axum::http::HeaderValue::from_str(value),
+            ) {
+                headers.insert(n, v);
+            }
+        }
+        (status, headers, Json(body)).into_response()
+    }
+    const MAX_BODY: usize = 1024 * 1024;
+    let method = req.method().clone();
+    if method == axum::http::Method::HEAD {
+        return hook_json(
+            StatusCode::METHOD_NOT_ALLOWED,
+            json!({ "error": "method_not_allowed" }),
+            "method_not_allowed",
+            &[("allow", "GET, POST, PUT, PATCH")],
+        );
+    }
+    let (parts, body) = req.into_parts();
+    if let Some(length) = parts
+        .headers
+        .get(header::CONTENT_LENGTH)
+        .and_then(|v| v.to_str().ok())
+        .and_then(|v| v.trim().parse::<usize>().ok())
+        && length > MAX_BODY
+    {
+        return hook_json(
+            StatusCode::PAYLOAD_TOO_LARGE,
+            json!({ "error": "body_too_large" }),
+            "body_too_large",
+            &[],
+        );
+    }
+    let bytes = match axum::body::to_bytes(body, MAX_BODY + 1).await {
+        Ok(bytes) => bytes,
+        Err(_) => {
+            return hook_json(
+                StatusCode::PAYLOAD_TOO_LARGE,
+                json!({ "error": "body_too_large_or_unreadable" }),
+                "body_too_large",
+                &[],
+            );
+        }
+    };
+    if bytes.len() > MAX_BODY {
+        return hook_json(
+            StatusCode::PAYLOAD_TOO_LARGE,
+            json!({ "error": "body_too_large" }),
+            "body_too_large",
+            &[],
+        );
+    }
+    let not_found = || {
+        hook_json(
+            StatusCode::NOT_FOUND,
+            json!({ "error": "hook_not_found" }),
+            "not_found",
+            &[],
+        )
+    };
+    let Some(schedule_id) = hook_id
+        .rsplit(':')
+        .next()
+        .and_then(|tail| tail.trim().parse::<i64>().ok())
+    else {
+        return not_found();
+    };
+    let schedules = match app.store.all_schedules() {
+        Ok(schedules) => schedules,
+        Err(_) => {
+            return hook_json(
+                StatusCode::INTERNAL_SERVER_ERROR,
+                json!({ "error": "internal_error" }),
+                "error",
+                &[],
+            );
+        }
+    };
+    let Some(schedule) = schedules.iter().find(|s| s.id == schedule_id) else {
+        return not_found();
+    };
+    let Some(expected_token) = schedule.webhook_token.as_deref() else {
+        return not_found();
+    };
+    if expected_token.len() != token.len()
+        || bool::from(expected_token.as_bytes().ct_eq(token.as_bytes())) == false
+    {
+        return not_found();
+    }
+    let query = parts.uri.query().unwrap_or("").to_string();
+    let content_type = parts
+        .headers
+        .get(header::CONTENT_TYPE)
+        .and_then(|v| v.to_str().ok())
+        .map(str::to_string);
+    let mut headers_map = serde_json::Map::new();
+    for (name, value) in parts.headers.iter() {
+        if name == header::COOKIE {
+            continue;
+        }
+        if let Ok(text) = value.to_str() {
+            headers_map.insert(name.as_str().to_string(), json!(text));
+        }
+    }
+    let headers_json = serde_json::Value::Object(headers_map).to_string();
+    let body_text = String::from_utf8_lossy(&bytes).into_owned();
+    let delivery_key = parts
+        .headers
+        .get("x-delivery-id")
+        .or_else(|| parts.headers.get("idempotency-key"))
+        .and_then(|v| v.to_str().ok())
+        .map(str::to_string)
+        .unwrap_or_else(|| {
+            let mut hasher_input = format!("{method}:").into_bytes();
+            hasher_input.extend_from_slice(&bytes);
+            let digest = ring::digest::digest(&ring::digest::SHA256, &hasher_input);
+            let mut key = String::from("sha256:");
+            key.extend(digest.as_ref().iter().map(|b| format!("{b:02x}")));
+            key
+        });
+    let received_at = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0, |d| d.as_secs() as i64);
+    let record = |outcome: &str,
+                  rendered: Option<String>,
+                  error: Option<String>|
+     -> Result<i64, String> {
+        app.store
+            .record_webhook_delivery(&crate::store::WebhookDelivery {
+                id: 0,
+                schedule_id: schedule.id,
+                received_at,
+                method: method.to_string(),
+                content_type: content_type.clone(),
+                body_bytes: bytes.len() as i64,
+                outcome: outcome.to_string(),
+                delivery_key: Some(delivery_key.clone()),
+                query: query.clone(),
+                headers_json: headers_json.clone(),
+                body: body_text.clone(),
+                rendered_prompt: rendered,
+                error,
+            })
+            .map_err(|e| e.to_string())
+    };
+    if let Ok(existing) = app.store.webhook_deliveries(schedule.id)
+        && let Some(prior) = existing
+            .iter()
+            .find(|d| d.delivery_key.as_deref() == Some(delivery_key.as_str()) && d.outcome == "accepted")
+    {
+        let prior_id = prior.id;
+        let _ = record("duplicate", None, None);
+        return hook_json(
+            StatusCode::OK,
+            json!({ "status": "duplicate", "deliveryId": prior_id.to_string() }),
+            "duplicate",
+            &[],
+        );
+    }
+    if !schedule.enabled {
+        let _ = record("disabled", None, None);
+        return hook_json(
+            StatusCode::CONFLICT,
+            json!({ "error": "hook_disabled" }),
+            "disabled",
+            &[],
+        );
+    }
+    let capped_body: String = body_text.chars().take(32_768).collect();
+    let rendered = if schedule.prompt.contains("{{body}}") {
+        schedule.prompt.replace("{{body}}", &capped_body)
+    } else if capped_body.is_empty() {
+        schedule.prompt.clone()
+    } else {
+        format!("{}\n\n{capped_body}", schedule.prompt)
+    };
+    match app.send(schedule.thread_id, rendered.clone()).await {
+        Ok(_) => match record("accepted", Some(rendered), None) {
+            Ok(id) => hook_json(
+                StatusCode::ACCEPTED,
+                json!({ "deliveryId": id.to_string() }),
+                "accepted",
+                &[],
+            ),
+            Err(_) => hook_json(
+                StatusCode::INTERNAL_SERVER_ERROR,
+                json!({ "error": "internal_error" }),
+                "error",
+                &[],
+            ),
+        },
+        Err(error) => {
+            let _ = record("dispatch_failed", Some(rendered), Some(error.message().to_string()));
+            hook_json(
+                StatusCode::INTERNAL_SERVER_ERROR,
+                json!({ "error": "internal_error" }),
+                "dispatch_failed",
+                &[],
+            )
+        }
+    }
 }
 
 async fn export_thread(

@@ -8,7 +8,9 @@ use anyhow::{Result, ensure};
 use axum::{
     Extension, Form, Json, Router,
     extract::{FromRef, Path, Request, State},
-    http::{HeaderName, HeaderValue, Method, StatusCode, Uri, header, uri::Authority},
+    http::{
+        HeaderMap, HeaderName, HeaderValue, Method, StatusCode, Uri, header, uri::Authority,
+    },
     middleware::Next,
     response::{Html, IntoResponse, Redirect, Response},
     routing::{get, post},
@@ -269,7 +271,7 @@ pub(crate) async fn guard(State(auth): State<Auth>, mut req: Request, next: Next
         }
     }
 
-    let public = matches!(
+    let public = path.starts_with("/api/hooks/") || matches!(
         path,
         "/healthz"
             | "/login"
@@ -280,6 +282,9 @@ pub(crate) async fn guard(State(auth): State<Auth>, mut req: Request, next: Next
             | "/.well-known/t3/environment"
             | "/api/auth/session"
             | "/api/auth/browser-session"
+            | "/.well-known/oauth-protected-resource"
+            | "/.well-known/oauth-protected-resource/mcp"
+            | "/.well-known/oauth-authorization-server"
     );
     let mut refresh_cookie = None;
     let mut session_info = SessionInfo {
@@ -465,6 +470,18 @@ where
 {
     Router::new()
         .route("/.well-known/t3/environment", get(environment_descriptor))
+        .route(
+            "/.well-known/oauth-protected-resource",
+            get(oauth_protected_resource),
+        )
+        .route(
+            "/.well-known/oauth-protected-resource/mcp",
+            get(oauth_protected_resource_mcp),
+        )
+        .route(
+            "/.well-known/oauth-authorization-server",
+            get(oauth_authorization_server),
+        )
         .route("/api/auth/session", get(auth_session))
         .route("/api/auth/browser-session", post(browser_session))
         .route("/api/auth/websocket-ticket", post(websocket_ticket_bare))
@@ -616,6 +633,90 @@ async fn auth_session(
         }
     }
     Json(body)
+}
+
+/// All upstream `AuthEnvironmentScope` literals (incl. retained
+/// `review:write`, which grants nothing) for discovery documents.
+const ALL_ENVIRONMENT_SCOPES: [&str; 18] = [
+    "orchestration:read",
+    "orchestration:operate",
+    "settings:write",
+    "providers:manage",
+    "environment:maintain",
+    "preview:operate",
+    "diagnostics:read",
+    "terminal:read",
+    "terminal:operate",
+    "filesystem:read",
+    "filesystem:write",
+    "review:write",
+    "source-control:write",
+    "access:read",
+    "access:write",
+    "relay:read",
+    "relay:write",
+    "relay:configure",
+];
+
+fn request_origin(auth: &Auth, headers: &HeaderMap) -> String {
+    if let Some(origin) = &auth.origin {
+        return origin.to_string();
+    }
+    let scheme = if auth.origin.is_some() { "https" } else { "http" };
+    let host = headers
+        .get(header::HOST)
+        .and_then(|value| value.to_str().ok())
+        .unwrap_or("127.0.0.1");
+    format!("{scheme}://{host}")
+}
+
+/// Upstream `mcpOAuth.get protectedResource` /
+/// `mcpOAuth.get mcpProtectedResource` discovery documents.
+async fn oauth_protected_resource(
+    State(auth): State<Auth>,
+    headers: HeaderMap,
+) -> Json<Value> {
+    Json(protected_resource_value(&auth, &headers, ""))
+}
+
+async fn oauth_protected_resource_mcp(
+    State(auth): State<Auth>,
+    headers: HeaderMap,
+) -> Json<Value> {
+    Json(protected_resource_value(&auth, &headers, "/mcp"))
+}
+
+fn protected_resource_value(auth: &Auth, headers: &HeaderMap, suffix: &str) -> Value {
+    let origin = request_origin(auth, headers);
+    json!({
+        "resource": format!("{origin}{suffix}"),
+        "authorization_servers": [origin],
+        "scopes_supported": ALL_ENVIRONMENT_SCOPES,
+        "bearer_methods_supported": ["header"],
+        "resource_name": "Workbench",
+    })
+}
+
+/// Upstream `mcpOAuth.get authorizationServer` discovery document.
+/// The OAuth endpoints themselves are not implemented (see PARITY §4a);
+/// this only advertises their shapes for discovery clients.
+async fn oauth_authorization_server(
+    State(auth): State<Auth>,
+    headers: HeaderMap,
+) -> Json<Value> {
+    let issuer = request_origin(&auth, &headers);
+    Json(json!({
+        "issuer": issuer.clone(),
+        "authorization_endpoint": format!("{issuer}/oauth/mcp/authorize"),
+        "token_endpoint": format!("{issuer}/oauth/mcp/token"),
+        "registration_endpoint": format!("{issuer}/oauth/mcp/register"),
+        "response_types_supported": ["code"],
+        "grant_types_supported": ["authorization_code"],
+        "code_challenge_methods_supported": ["S256"],
+        "token_endpoint_auth_methods_supported": ["none"],
+        "scopes_supported": ALL_ENVIRONMENT_SCOPES,
+        "authorization_response_iss_parameter_supported": true,
+    }))
 }
 
 #[derive(Deserialize)]

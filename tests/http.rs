@@ -2723,8 +2723,11 @@ async fn websocket_rpc_probe_projection_subscribe_and_launch() -> Result<()> {
     )
     .await?;
     let reply = recv_json(&mut socket).await?;
-    assert!(reply["exit"]["value"]["serverPid"].as_i64().unwrap() > 0, "{reply}");
-    assert_eq!(reply["exit"]["value"]["processes"].as_array().unwrap().len(), 1);
+    let process_diagnostics = &reply["exit"]["value"];
+    assert!(process_diagnostics["serverPid"].as_u64().unwrap() > 0, "{reply}");
+    let child_rows = process_diagnostics["processes"].as_array().unwrap();
+    assert_eq!(process_diagnostics["processCount"], child_rows.len());
+    assert!(child_rows.iter().all(|row| row["pid"] != process_diagnostics["serverPid"]));
 
     send_json(
         &mut socket,
@@ -2734,6 +2737,9 @@ async fn websocket_rpc_probe_projection_subscribe_and_launch() -> Result<()> {
     let reply = recv_json(&mut socket).await?;
     assert!(reply["exit"]["value"]["totalMemoryBytes"].as_i64().unwrap() > 0, "{reply}");
     assert!(reply["exit"]["value"]["cpuCount"].as_i64().unwrap() >= 1);
+    if let Some(utilization) = reply["exit"]["value"]["cpuUtilization"].as_f64() {
+        assert!((0.0..=1.0).contains(&utilization), "{reply}");
+    }
 
     send_json(
         &mut socket,

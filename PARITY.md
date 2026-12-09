@@ -164,9 +164,10 @@ Rust: `src/settings_ui.rs` `routes()` (`/settings`, `/settings/appearance`,
 pending notice). Wired 2026-12-09 (`mod settings_ui;` in `src/lib.rs`,
 router merge in `src/server.rs`); rows below remain Partial/Pending until
 each control is exercised. Real
-controls exist only for Appearance (cookie `workbench_theme`), Threads,
+controls exist for Appearance (cookie `workbench_theme`), Threads,
 Archive, Providers (catalog status), Access (link to `/access`), About
-(version); all other sections render a pending notice with no controls
+(version), Maintenance (database storage and diagnostics), and Diagnostics
+(live Linux processes and host resources). Other sections render pending notices
 (`settings_ui.rs:201-247 NAV_GROUPS`).
 
 | Upstream settings file | Rust `/settings/...` | Status | Evidence / gap |
@@ -191,8 +192,8 @@ Archive, Providers (catalog status), Access (link to `/access`), About
 | `_chat.settings.connections.tsx` | `/settings/connections` (pending) | Pending | No environments/connections UI |
 | `_chat.settings.access.tsx` | `/settings/access` → links `/access` | Partial | Pairing/device admin exists at `/access` (`src/auth.rs:339`) |
 | `_chat.settings.secrets.tsx` | `/settings/secrets` (pending) | Pending | See §9 secrets |
-| `_chat.settings.maintenance.tsx` | `/settings/maintenance` (pending) | Pending | No storage cleanup/maintenance UI |
-| `_chat.settings.diagnostics.tsx` | `/settings/diagnostics` (pending) | Pending | No diagnostics page |
+| `_chat.settings.maintenance.tsx` | `/settings/maintenance` (`settings_diagnostics::maintenance_page`) | Partial | 2026-12-09 Chromium verified storage from live SQLite page counts and navigation to Diagnostics. Cleanup reports, retention controls, and reclaim actions are pending in this page. |
+| `_chat.settings.diagnostics.tsx` | `/settings/diagnostics` (`settings_diagnostics::diagnostics_page`, `diagnostics::sample`) | Partial | 2026-12-09 Chromium captures against live T3 at 1440×900 and 390×844. Scratch PTY verified a descendant appears, refresh re-samples, and closing the PTY removes it. Resource history, desktop and non-Linux counters, process signals, and live trace collection remain pending. |
 | `_chat.settings.labs.tsx` | `/settings/labs` (pending) | Pending | No feature-flag/lab controls |
 | `_chat.settings.beta.tsx` | `/settings/beta` (pending via catch-all) | Pending | No controls |
 | `_chat.settings.about.tsx` | `/settings/about` | Partial | Version only; upstream about/update/licenses scope larger |
@@ -524,8 +525,8 @@ snapshots instead of domain events/patches. Method strings are the raw
 | `server.checkSecretSource` | WS `server.checkSecretSource` (`src/ws.rs`: env-kind providers resolve iff the named env var is non-empty; other providers Failed) | Partial | Exercised 2026-12-09 over a real websocket (unset → Failed, PATH → Resolved). Gaps: no 1Password/vault providers, provider-id matching is substring `env` |
 | `server.searchAcpRegistry`, `server.prepareAcpRegistryAgent`, `server.uninstallAcpRegistryManagedBinary`, `server.acceptAcpRegistryUrlAuth`, `server.listAcpRegistrySessions`, `server.importAcpRegistrySession`, `server.deleteAcpRegistrySession`, `server.listAcpRegistryProviders`, `server.setAcpRegistryProvider`, `server.disableAcpRegistryProvider`, `server.logoutAcpRegistry` | generic ACP via `WORKBENCH_ACP_COMMAND` (`src/acp.rs`) | Partial (one row per method when upgraded; registry/catalogue itself Pending) |
 | `server.getTraceDiagnostics` | WS (`src/ws.rs`: zero-count result over the logs dir; stderr tracing only) | Partial | Exercised 2026-12-09 over a real websocket. Gaps: no span files are scanned (counts always zero), slowSpanThresholdMs 0 = unconfigured |
-| `server.getProcessDiagnostics` | WS (`src/ws.rs`: self entry from `/proc/self/status` RSS + pid) | Partial | Exercised 2026-12-09. Gaps: single-process list, cpuPercent/elapsed/startTime placeholders, no child-process tree |
-| `server.getHostResources` | WS (`src/ws.rs`: real `/proc/meminfo` totals + parallelism; cpuUtilization null) | Partial | Exercised 2026-12-09. Gaps: no CPU sampling loop, disk fields omitted |
+| `server.getProcessDiagnostics` | WS (`src/ws.rs` → `diagnostics::sample`: Linux live descendants with parent/child IDs, CPU, RSS, elapsed time and start time) | Partial | 2026-12-09 real websocket and `diagnostics::tests::collects_a_live_descendant_and_excludes_the_server_from_child_totals`; scratch Chromium showed the server's PTY subprocess. Commands show executable names. Non-Linux collection and the native sidecar are pending. |
+| `server.getHostResources` | WS (`src/ws.rs` → `diagnostics::sample`: Linux /proc memory totals and two-sample CPU utilization) | Partial | 2026-12-09 `websocket_rpc_probe_projection_subscribe_and_launch` checked the CPU fraction contract and positive memory values. Cgroup accounting, disk fields, and non-Linux counters are pending. |
 | `server.getProcessResourceHistory` / `server.getResourceTelemetryHistory` | WS (`src/ws.rs`: empty buckets/topProcesses echoing window inputs; telemetry health unavailable) | Partial | Exercised 2026-12-09. Gaps: no sampling retention exists (all counts zero) |
 | `server.retryResourceTelemetry` | — (unknown-tag defect over `/ws`) | Pending | No telemetry collector exists to retry |
 | `server.checkOtlpEndpoint` | WS (`src/ws.rs`: real POST probe, 5s timeout, no redirects → Accepted/Rejected/Unreachable tagged results) | Partial | Exercised 2026-12-09 over a real websocket (loopback-refused → Unreachable). Gap: empty POST body (no signal payload), operator-gated via scope check |
@@ -766,7 +767,7 @@ errors (`src/more_forges.rs` header; `src/forge.rs:1054`).
 | MCP gateway + toolkits (`apps/server/src/mcp/*` incl. 16 toolkits: attachment, device, environment, feedback, html, issues, message, orchestrator, preview, previewControls, project, pullRequests, theme, thread, toolSearch, workflow, worktree) | stateless `/mcp` (`src/mcp.rs`): list providers/projects/threads, read transcript; `delegate_task` only with `--mcp-delegation` (`README.md:103`) | Partial | No gateway sign-in/icons/apps; orchestrator toolkit subset only. Test `mcp_exposes_discovery_and_keeps_delegation_opt_in` (Unverified) |
 | MCP apps (`mcpApps.*`, `apps/server/src/mcpApps/*`) | — | Pending | No MCP-app hosting |
 | Text generation drivers (`apps/server/src/textGeneration/*`) | — | Pending | No server text-gen (titles/summaries/paraphrase) |
-| Resource telemetry (`resourceTelemetry/*`, native `resource-monitor`) | — | Pending | No host/process telemetry |
+| Resource telemetry (`resourceTelemetry/*`, native `resource-monitor`) | On-demand Linux sampling (`src/diagnostics.rs`), WS process/host diagnostics, `/settings/diagnostics` | Partial | 2026-12-09 scratch Chromium and websocket tests exercised real CPU, RSS and descendants. Server-side samples are on demand. Rolling history, process category aggregation, desktop/native sidecar integration and non-Linux collectors remain pending. |
 | Observability/tracing/OTLP (`observability/*`, `server.checkOtlpEndpoint`) | `tracing` logs to stderr only | Partial | No traces/diagnostics endpoints |
 | Terminal (Ghostty web terminal `apps/web/src/terminal/ghostty/*`) | PTY sessions (`src/pty.rs`, `src/panels.rs` terminal) | Partial | Server PTY + output polling/SSE; no Ghostty rendering/attach-observe parity. Test `terminal_keeps_the_same_shell_between_browser_requests` (Unverified) |
 | Files/office/media previews (`components/files/office/*`, mobile file previews) | text file open/edit + HTML preview (`src/panels.rs` files) | Partial | No office/PDF/EPUB/media preview parity |

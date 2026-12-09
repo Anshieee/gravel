@@ -699,7 +699,7 @@ fn thread_inspector(page: &Page<'_>, thread: &Thread) -> String {
     out
 }
 
-fn symbol(name: &str) -> String {
+pub(crate) fn symbol(name: &str) -> String {
     let paths = match name {
         "sidebar" => {
             r#"<rect x="3" y="4" width="18" height="16" rx="2"/><path d="M9 4v16m6-12-3 4 3 4"/>"#
@@ -722,6 +722,25 @@ fn symbol(name: &str) -> String {
         }
         "issue" => r#"<circle cx="12" cy="12" r="9"/><path d="M12 8v4m0 4h.01"/>"#,
         "activity" => r#"<path d="M5 20V9m7 11V4m7 16v-7"/>"#,
+        "pulse" => r#"<path d="M2 12h5l3-9 4 18 3-9h5"/>"#,
+        "cpu" => r#"<rect x="6" y="6" width="12" height="12" rx="2"/><rect x="9" y="9" width="6" height="6"/><path d="M9 3v3m6-3v3m-6 12v3m6-3v3M3 9h3m-3 6h3m12-6h3m-3 6h3"/>"#,
+        "memory" => r#"<rect x="2" y="7" width="20" height="10" rx="2"/><path d="M6 10v4m4-4v4m4-4v4m4-4v4M5 17v2m7-2v2m7-2v2"/>"#,
+        "drive" => r#"<rect x="3" y="11" width="18" height="9" rx="2"/><path d="m3 12 3-7h12l3 7M7 16h1m3 0h1"/>"#,
+        "gauge" => r#"<path d="M4.5 17a8 8 0 1 1 15 0M12 14l4-5"/><circle cx="12" cy="14" r="1"/>"#,
+        "refresh" => r#"<path d="M20 11a8 8 0 0 0-13-6L4 8m0-5v5h5m-5 5a8 8 0 0 0 13 6l3-3m0 5v-5h-5"/>"#,
+        "close" => r#"<path d="m6 6 12 12M18 6 6 18"/>"#,
+        "sliders" => r#"<path d="M3 7h4m4 0h10M3 17h10m4 0h4"/><circle cx="9" cy="7" r="2"/><circle cx="15" cy="17" r="2"/>"#,
+        "palette" => r#"<path d="M12 3a9 9 0 1 0 0 18h2a1.5 1.5 0 0 0 1-2.6 1.5 1.5 0 0 1 1-2.6h2a3 3 0 0 0 3-3c0-5.5-4.1-9.8-9-9.8Z"/><path d="M7 11h.01M10 7h.01M15 8h.01m3 4h.01"/>"#,
+        "chat" => r#"<path d="M21 11.5a8.5 8.5 0 1 1-4 7.2L3 21l2.3-4A8.5 8.5 0 0 1 13 3c4.4 0 8 3.8 8 8.5Z"/><path d="M8 10h8m-8 4h5"/>"#,
+        "keyboard" => r#"<rect x="2" y="5" width="20" height="14" rx="2"/><path d="M6 9h.01M10 9h.01M14 9h.01M18 9h.01M6 13h.01M10 13h.01M14 13h.01M18 13h.01M8 16h8"/>"#,
+        "mic" => r#"<rect x="9" y="2" width="6" height="13" rx="3"/><path d="M5 11v1a7 7 0 0 0 14 0v-1m-7 8v3"/>"#,
+        "capture" => r#"<rect x="7" y="7" width="10" height="10" rx="2"/><path d="M7 3H3v4m14-4h4v4M3 17v4h4m10 0h4v-4"/>"#,
+        "globe" => r#"<circle cx="12" cy="12" r="9"/><ellipse cx="12" cy="12" rx="4" ry="9"/><path d="M3 12h18"/>"#,
+        "device" => r#"<rect x="6" y="2" width="12" height="20" rx="2"/><path d="M11 18h2"/>"#,
+        "clock" => r#"<circle cx="12" cy="12" r="9"/><path d="M12 7v5l3 2"/>"#,
+        "wrench" => r#"<path d="M14 6a5 5 0 0 0-6 6l-5 5a2 2 0 0 0 3 3l5-5a5 5 0 0 0 6-6l-3 3-2-2Z"/>"#,
+        "lab" => r#"<path d="M9 3h6m-5 0v7l-5 8a2 2 0 0 0 2 3h10a2 2 0 0 0 2-3l-5-8V3m-6 13h8"/>"#,
+        "archive" => r#"<rect x="3" y="3" width="18" height="5" rx="1"/><path d="M5 8v12h14V8m-9 5h4"/>"#,
         "details" => {
             r#"<rect x="4" y="3" width="16" height="18" rx="2"/><path d="M8 8h8m-8 4h8m-8 4h5"/>"#
         }

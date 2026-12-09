@@ -521,8 +521,10 @@ async fn handle_unary(
         ),
         "server.getProviderRuntimeModeLimits" => Ok(json!({ "limits": [] })),
         "server.getTraceDiagnostics" => Ok(trace_diagnostics_value()),
-        "server.getProcessDiagnostics" => Ok(process_diagnostics_value()),
-        "server.getHostResources" => Ok(host_resources_value()),
+        "server.getProcessDiagnostics" => serde_json::to_value(crate::diagnostics::sample().await.processes)
+            .map_err(|error| error.to_string()),
+        "server.getHostResources" => serde_json::to_value(crate::diagnostics::sample().await.host)
+            .map_err(|error| error.to_string()),
         "server.getProcessResourceHistory" => Ok(process_resource_history_value(payload)),
         "server.getResourceTelemetryHistory" => Ok(resource_telemetry_history_value(payload)),
         "server.listTextGeneratorModels" => list_text_generator_models(payload),
@@ -5216,23 +5218,7 @@ async fn prepare_pull_request_thread(app: &App, payload: &Value) -> Result<Value
     }))
 }
 
-fn meminfo_kib(name: &str) -> i64 {
-    let Ok(text) = std::fs::read_to_string("/proc/meminfo") else {
-        return 0;
-    };
-    for line in text.lines() {
-        if let Some(rest) = line.strip_prefix(name) {
-            return rest
-                .split_whitespace()
-                .next()
-                .and_then(|v| v.parse().ok())
-                .unwrap_or(0);
-        }
-    }
-    0
-}
-
-fn trace_diagnostics_value() -> Value {
+pub(crate) fn trace_diagnostics_value() -> Value {
     let cwd = std::env::current_dir()
         .map(|path| path.to_string_lossy().into_owned())
         .unwrap_or_else(|_| ".".to_string());
@@ -5256,59 +5242,6 @@ fn trace_diagnostics_value() -> Value {
         "latestWarningAndErrorLogs": [],
         "partialFailure": null,
         "error": null,
-    })
-}
-
-fn self_rss_bytes() -> i64 {
-    std::fs::read_to_string("/proc/self/status")
-        .map(|text| {
-            text.lines()
-                .find_map(|line| line.strip_prefix("VmRSS:"))
-                .and_then(|rest| rest.split_whitespace().next())
-                .and_then(|v| v.parse::<i64>().ok())
-                .map(|kib| kib * 1024)
-                .unwrap_or(0)
-        })
-        .unwrap_or(0)
-}
-
-fn process_diagnostics_value() -> Value {
-    let pid = std::process::id();
-    let rss = self_rss_bytes();
-    let entry = json!({
-        "pid": pid,
-        "startTimeMs": 0,
-        "ppid": 0,
-        "pgid": null,
-        "status": "running",
-        "cpuPercent": 0,
-        "rssBytes": rss,
-        "elapsed": "0s",
-        "command": "workbench",
-        "depth": 0,
-        "childPids": [],
-    });
-    json!({
-        "serverPid": pid,
-        "readAt": now_iso(),
-        "processCount": 1,
-        "totalRssBytes": rss,
-        "totalCpuPercent": 0,
-        "processes": [entry],
-        "error": null,
-    })
-}
-
-fn host_resources_value() -> Value {
-    let cpu_count = std::thread::available_parallelism().map_or(0, |n| n.get() as i64);
-    json!({
-        "sampledAt": std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .map_or(0, |d| d.as_millis() as i64),
-        "cpuUtilization": null,
-        "cpuCount": cpu_count,
-        "availableMemoryBytes": meminfo_kib("MemAvailable:") * 1024,
-        "totalMemoryBytes": meminfo_kib("MemTotal:") * 1024,
     })
 }
 

@@ -16,7 +16,8 @@
 //! (System/Light/Dark in the `workbench_theme` cookie), Threads and
 //! Archive (real thread rows, archive/restore forms), Providers (status
 //! from the provider catalog), Sharing & access (link to the existing
-//! `/access` page), and About (package version). Every other upstream
+//! `/access` page), diagnostics, maintenance, and About (package version). Other
+//! upstream
 //! section keeps its route and navigation entry but renders a pending
 //! notice with no controls.
 
@@ -35,6 +36,7 @@ use crate::{
     auth::Principal,
     provider,
     server::{ApiError, App},
+    settings_diagnostics,
     store::{Project, Thread},
     web::esc,
 };
@@ -55,6 +57,8 @@ pub fn routes() -> Router<App> {
         .route("/settings/providers", get(providers_page))
         .route("/settings/access", get(access_page))
         .route("/settings/about", get(about_page))
+        .route("/settings/maintenance", get(settings_diagnostics::maintenance_page))
+        .route("/settings/diagnostics", get(settings_diagnostics::diagnostics_page))
         .route("/settings/{section}", get(pending_page))
 }
 
@@ -241,7 +245,7 @@ const NAV_GROUPS: &[(&str, bool, &[NavItem])] = &[
         "More",
         true,
         &[
-            pending("/settings/maintenance", "Maintenance"),
+            nav("/settings/maintenance", "Maintenance"),
             pending("/settings/labs", "Labs"),
             nav("/settings/about", "About"),
             nav("/settings/archived", "Archive"),
@@ -298,6 +302,8 @@ const SUPPORTED_PATHS: &[&str] = &[
     "/settings/archived",
     "/settings/access",
     "/settings/about",
+    "/settings/maintenance",
+    "/settings/diagnostics",
 ];
 
 // ---------------------------------------------------------------------------
@@ -347,11 +353,35 @@ fn settings_nav(active_path: &str) -> String {
                     esc(item.label)
                 )
                 .unwrap();
+            } else {
+                write!(out, " aria-label=\"{}\"", esc(item.label)).unwrap();
             }
+            let icon = match item.path {
+                "/settings/general" => "sliders",
+                "/settings/appearance" => "palette",
+                "/settings/chat" | "/settings/threads" => "chat",
+                "/settings/diffs" => "changes",
+                "/settings/keybindings" => "keyboard",
+                "/settings/voice" => "mic",
+                "/settings/snap-shot" => "capture",
+                "/settings/providers" | "/settings/tools" => "provider",
+                "/settings/browser" => "globe",
+                "/settings/devices" => "device",
+                "/settings/scheduled-tasks" => "clock",
+                "/settings/projects" => "panel",
+                "/settings/source-control" | "/settings/worktrees" => "git",
+                "/settings/connections" => "drive",
+                "/settings/access" | "/settings/secrets" => "lock",
+                "/settings/maintenance" => "wrench",
+                "/settings/labs" => "lab",
+                "/settings/archived" => "archive",
+                _ => "issue",
+            };
             write!(
                 out,
-                " data-settings-section=\"{}\"><span>{}</span></a></li>",
+                " data-settings-section=\"{}\">{}<span>{}</span></a></li>",
                 item.path,
+                crate::web::symbol(icon),
                 esc(item.label)
             )
             .unwrap();
@@ -362,7 +392,7 @@ fn settings_nav(active_path: &str) -> String {
     out
 }
 
-fn render_shell(
+pub(crate) fn render_shell(
     app: &App,
     theme: ThemeMode,
     active_path: &str,
@@ -370,6 +400,16 @@ fn render_shell(
     content: &str,
 ) -> String {
     let nav = settings_nav(active_nav_path(active_path));
+    let overlay = matches!(active_path, "/settings/diagnostics" | "/settings/maintenance");
+    let (body_class, backdrop, close) = if overlay {
+        (
+            " class=\"settings-overlay\"",
+            r#"<iframe class="settings-backdrop" title="" src="/?inspector=false" tabindex="-1" aria-hidden="true" sandbox="allow-same-origin" loading="lazy"></iframe>"#,
+            format!(r#"<a class="icon-control" href="/" aria-label="Close settings" title="Close settings">{}</a>"#, crate::web::symbol("close")),
+        )
+    } else {
+        ("", "", r#"<a class="btn" href="/">Back to workspace</a>"#.to_string())
+    };
     let sign_out = if app.auth.requires_token() {
         r#"<div class="settings-sidebar-footer"><form method="post" action="/logout"><button class="btn" type="submit">Sign out</button></form></div>"#
     } else {
@@ -381,12 +421,13 @@ fn render_shell(
 <head><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1">
 <meta name="color-scheme" content="light dark">
 <title>{label} · Settings · T3 Code</title><link rel="stylesheet" href="/workbench.css"></head>
-<body><a class="skip-link" href="#settings-content">Skip to settings content</a>
+<body{body_class}><a class="skip-link" href="#settings-content">Skip to settings content</a>
+{backdrop}
 <div class="settings-shell">
 <aside class="settings-sidebar">{nav}{sign_out}</aside>
 <main class="settings-main" id="settings-content"><header class="settings-header">
 <nav class="settings-breadcrumb" aria-label="Settings breadcrumb"><ol><li>Settings</li><li aria-hidden="true">/</li><li aria-current="page">{label}</li></ol></nav>
-<a class="btn" href="/">Back to workspace</a>
+{close}
 </header><div class="settings-content">
 {content}
 </div></main>

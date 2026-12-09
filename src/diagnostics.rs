@@ -1,0 +1,441 @@
+//! On-demand diagnostics for the server and its live descendants.
+
+use std::{
+    collections::BTreeMap,
+    time::{Duration, Instant, SystemTime, UNIX_EPOCH},
+};
+
+use serde::Serialize;
+
+use crate::server::iso_utc;
+
+const SAMPLE_INTERVAL: Duration = Duration::from_millis(150);
+
+#[derive(Debug, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub(crate) struct Process {
+    pub pid: u32,
+    pub start_time_ms: u64,
+    pub ppid: u32,
+    pub pgid: Option<i64>,
+    pub status: String,
+    pub cpu_percent: f64,
+    pub rss_bytes: u64,
+    pub elapsed: String,
+    pub command: String,
+    pub depth: usize,
+    pub child_pids: Vec<u32>,
+}
+
+#[derive(Debug, Serialize)]
+pub(crate) struct DiagnosticError {
+    pub message: String,
+}
+
+#[derive(Debug, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub(crate) struct ProcessDiagnostics {
+    pub server_pid: u32,
+    pub read_at: String,
+    pub process_count: usize,
+    pub total_rss_bytes: u64,
+    pub total_cpu_percent: f64,
+    pub processes: Vec<Process>,
+    pub error: Option<DiagnosticError>,
+}
+
+#[derive(Debug, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub(crate) struct HostResources {
+    pub sampled_at: u64,
+    pub cpu_utilization: Option<f64>,
+    pub cpu_count: usize,
+    pub available_memory_bytes: u64,
+    pub total_memory_bytes: u64,
+}
+
+pub(crate) struct Snapshot {
+    pub processes: ProcessDiagnostics,
+    pub server_cpu_percent: Option<f64>,
+    pub server_rss_bytes: Option<u64>,
+    pub read_bytes_per_second: Option<f64>,
+    pub write_bytes_per_second: Option<f64>,
+    pub host: HostResources,
+}
+
+#[derive(Default)]
+struct Sample {
+    processes: BTreeMap<u32, ProcessSample>,
+    host_cpu: Option<(u64, u64)>,
+    memory: Option<(u64, u64)>,
+    boot_ms: Option<u64>,
+    ticks_per_second: Option<u64>,
+    error: Option<DiagnosticError>,
+}
+
+struct ProcessSample {
+    pid: u32,
+    parent: u32,
+    group: i64,
+    command: String,
+    status: char,
+    start_ticks: u64,
+    cpu_ticks: u64,
+    rss_bytes: u64,
+    depth: usize,
+    io: Option<(u64, u64)>,
+}
+
+fn now_ms() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_millis() as u64
+}
+
+pub(crate) async fn sample() -> Snapshot {
+    let server_pid = std::process::id();
+    let previous = read_sample(server_pid).await;
+    let started = Instant::now();
+    tokio::time::sleep(SAMPLE_INTERVAL).await;
+    let current = read_sample(server_pid).await;
+    snapshot_from_samples(previous, current, server_pid, started.elapsed())
+}
+
+async fn read_sample(server_pid: u32) -> Sample {
+    tokio::task::spawn_blocking(move || platform::sample(server_pid))
+        .await
+        .unwrap_or_else(|error| Sample {
+            error: Some(DiagnosticError {
+                message: format!("Process collection failed: {error}"),
+            }),
+            ..Sample::default()
+        })
+}
+
+fn snapshot_from_samples(
+    previous: Sample,
+    current: Sample,
+    server_pid: u32,
+    interval: Duration,
+) -> Snapshot {
+    let now = now_ms();
+    let seconds = interval.as_secs_f64().max(0.001);
+    let ticks_per_second = current.ticks_per_second.unwrap_or(1) as f64;
+    let prior = |row: &ProcessSample| {
+        previous
+            .processes
+            .get(&row.pid)
+            .filter(|prior| prior.start_ticks == row.start_ticks)
+    };
+    let cpu_percent = |row: &ProcessSample| {
+        prior(row).map_or(0.0, |old| {
+            row.cpu_ticks.saturating_sub(old.cpu_ticks) as f64 / ticks_per_second / seconds * 100.0
+        })
+    };
+    let mut child_pids = BTreeMap::<u32, Vec<u32>>::new();
+    let mut rates: Option<(f64, f64)> = None;
+    for row in current.processes.values() {
+        if row.pid != server_pid {
+            child_pids.entry(row.parent).or_default().push(row.pid);
+        }
+        if let Some(((last_read, last_write), (read, write))) =
+            prior(row).and_then(|old| old.io).zip(row.io)
+        {
+            let (total_read, total_write) = rates.get_or_insert((0.0, 0.0));
+            *total_read += read.saturating_sub(last_read) as f64 / seconds;
+            *total_write += write.saturating_sub(last_write) as f64 / seconds;
+        }
+    }
+
+    let server = current.processes.get(&server_pid);
+    let processes: Vec<_> = current
+        .processes
+        .values()
+        .filter(|row| row.pid != server_pid)
+        .map(|row| {
+            let start_time_ms = current
+                .boot_ms
+                .unwrap_or(now)
+                .saturating_add((row.start_ticks as f64 / ticks_per_second * 1_000.0) as u64)
+                .min(now);
+            Process {
+                pid: row.pid,
+                start_time_ms,
+                ppid: row.parent,
+                pgid: Some(row.group),
+                status: row.status.to_string(),
+                cpu_percent: cpu_percent(row),
+                rss_bytes: row.rss_bytes,
+                elapsed: elapsed(now.saturating_sub(start_time_ms) / 1_000),
+                command: row.command.clone(),
+                depth: row.depth.saturating_sub(1),
+                child_pids: child_pids.remove(&row.pid).unwrap_or_default(),
+            }
+        })
+        .collect();
+    let cpu_utilization = previous.host_cpu.zip(current.host_cpu).and_then(
+        |((old_total, old_idle), (total, idle))| {
+            let ticks = total.saturating_sub(old_total);
+            let active = ticks.saturating_sub(idle.saturating_sub(old_idle));
+            (ticks > 0).then(|| active as f64 / ticks as f64)
+        },
+    );
+    let (available_memory_bytes, total_memory_bytes) = current.memory.unwrap_or_default();
+    Snapshot {
+        processes: ProcessDiagnostics {
+            server_pid,
+            read_at: iso_utc((now / 1_000) as i64),
+            process_count: processes.len(),
+            total_rss_bytes: processes.iter().map(|process| process.rss_bytes).sum(),
+            total_cpu_percent: processes.iter().map(|process| process.cpu_percent).sum(),
+            processes,
+            error: current.error,
+        },
+        server_cpu_percent: server.map(cpu_percent),
+        server_rss_bytes: server.map(|row| row.rss_bytes),
+        read_bytes_per_second: rates.map(|rate| rate.0),
+        write_bytes_per_second: rates.map(|rate| rate.1),
+        host: HostResources {
+            sampled_at: now,
+            cpu_utilization,
+            cpu_count: std::thread::available_parallelism().map_or(0, |count| count.get()),
+            available_memory_bytes,
+            total_memory_bytes,
+        },
+    }
+}
+
+fn elapsed(seconds: u64) -> String {
+    match seconds {
+        0..60 => format!("{seconds}s"),
+        60..3_600 => format!("{}m {}s", seconds / 60, seconds % 60),
+        _ => format!("{}h {}m", seconds / 3_600, seconds / 60 % 60),
+    }
+}
+
+#[cfg(target_os = "linux")]
+mod platform {
+    use std::{
+        collections::{BTreeSet, VecDeque},
+        fs,
+        path::Path,
+    };
+
+    use super::*;
+
+    const MAX_PROCESSES: usize = 2_048;
+
+    pub(super) fn sample(server_pid: u32) -> Sample {
+        // These sysconf keys take no pointers and read static system parameters.
+        let ticks = unsafe { libc::sysconf(libc::_SC_CLK_TCK) };
+        let page_size = unsafe { libc::sysconf(libc::_SC_PAGESIZE) };
+        let (Some(ticks_per_second), Some(page_size)) = (positive(ticks), positive(page_size))
+        else {
+            return Sample {
+                error: Some(DiagnosticError {
+                    message: "Linux clock or page size is unavailable".into(),
+                }),
+                ..Sample::default()
+            };
+        };
+        let host_stat = fs::read_to_string("/proc/stat").unwrap_or_default();
+        let boot_ms = host_stat
+            .lines()
+            .find_map(|line| line.strip_prefix("btime "))
+            .and_then(|value| value.parse::<u64>().ok())
+            .map(|seconds| seconds.saturating_mul(1_000));
+        let memory = fs::read_to_string("/proc/meminfo").ok().and_then(|text| {
+            Some((
+                memory_value(&text, "MemAvailable:")?,
+                memory_value(&text, "MemTotal:")?,
+            ))
+        });
+        let mut result = Sample {
+            host_cpu: host_cpu(&host_stat),
+            memory,
+            boot_ms,
+            ticks_per_second: Some(ticks_per_second),
+            ..Sample::default()
+        };
+        let mut pending = VecDeque::from([(server_pid, None, 0)]);
+        while let Some((pid, expected_parent, depth)) = pending.pop_front() {
+            if result.processes.contains_key(&pid) {
+                continue;
+            }
+            if result.processes.len() >= MAX_PROCESSES {
+                result.error = Some(DiagnosticError {
+                    message: format!(
+                        "Process collection reached the {MAX_PROCESSES} process limit"
+                    ),
+                });
+                break;
+            }
+            let directory = Path::new("/proc").join(pid.to_string());
+            let Some(text) = fs::read_to_string(directory.join("stat")).ok() else {
+                continue;
+            };
+            let Some(mut row) = process_stat(&text, pid, depth, page_size) else {
+                continue;
+            };
+            if expected_parent.is_some_and(|parent| parent != row.parent) {
+                continue;
+            }
+            row.io = fs::read_to_string(directory.join("io"))
+                .ok()
+                .and_then(|text| {
+                    Some((
+                        io_value(&text, "read_bytes:")?,
+                        io_value(&text, "write_bytes:")?,
+                    ))
+                });
+            pending.extend(
+                children(&directory)
+                    .into_iter()
+                    .map(|child| (child, Some(pid), depth + 1)),
+            );
+            result.processes.insert(pid, row);
+        }
+        if !result.processes.contains_key(&server_pid) {
+            result.error = Some(DiagnosticError {
+                message: "The server process could not be read from /proc".into(),
+            });
+        }
+        result
+    }
+
+    fn positive(value: libc::c_long) -> Option<u64> {
+        (value > 0).then_some(value as u64)
+    }
+
+    fn children(directory: &Path) -> BTreeSet<u32> {
+        fs::read_dir(directory.join("task"))
+            .into_iter()
+            .flatten()
+            .flatten()
+            .filter_map(|task| fs::read_to_string(task.path().join("children")).ok())
+            .flat_map(|text| {
+                text.split_whitespace()
+                    .filter_map(|pid| pid.parse().ok())
+                    .collect::<Vec<_>>()
+            })
+            .collect()
+    }
+
+    pub(super) fn process_stat(
+        text: &str,
+        pid: u32,
+        depth: usize,
+        page_size: u64,
+    ) -> Option<ProcessSample> {
+        let (_, named) = text.split_once('(')?;
+        let (command, stat) = named.rsplit_once(')')?;
+        // The remaining fields start with state (field 3 of proc_pid_stat).
+        let fields = stat.split_whitespace().take(22).collect::<Vec<_>>();
+        let number = |index: usize| fields.get(index)?.parse::<u64>().ok();
+        Some(ProcessSample {
+            pid,
+            parent: fields.get(1)?.parse().ok()?,
+            group: fields.get(2)?.parse().ok()?,
+            command: if command.trim().is_empty() {
+                "Unknown".into()
+            } else {
+                command.trim().into()
+            },
+            status: fields.first()?.chars().next()?,
+            cpu_ticks: number(11)?.saturating_add(number(12)?),
+            start_ticks: number(19)?,
+            rss_bytes: (fields.get(21)?.parse::<i64>().ok()?.max(0) as u64)
+                .saturating_mul(page_size),
+            depth,
+            io: None,
+        })
+    }
+
+    fn host_cpu(stat: &str) -> Option<(u64, u64)> {
+        let fields = stat
+            .lines()
+            .find_map(|line| line.strip_prefix("cpu "))?
+            .split_whitespace()
+            .take(8)
+            .map(str::parse::<u64>)
+            .collect::<Result<Vec<_>, _>>()
+            .ok()?;
+        let idle = fields.get(3)?.saturating_add(*fields.get(4)?);
+        Some((fields.into_iter().fold(0_u64, u64::saturating_add), idle))
+    }
+
+    fn memory_value(text: &str, name: &str) -> Option<u64> {
+        io_value(text, name).map(|kib| kib.saturating_mul(1024))
+    }
+
+    fn io_value(text: &str, name: &str) -> Option<u64> {
+        text.lines()
+            .find_map(|line| line.strip_prefix(name))?
+            .split_whitespace()
+            .next()?
+            .parse()
+            .ok()
+    }
+}
+
+#[cfg(not(target_os = "linux"))]
+mod platform {
+    use super::*;
+
+    pub(super) fn sample(_server_pid: u32) -> Sample {
+        Sample {
+            error: Some(DiagnosticError {
+                message: "Live process collection is unavailable on this platform".into(),
+            }),
+            ..Sample::default()
+        }
+    }
+}
+
+#[cfg(all(test, target_os = "linux"))]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn process_stat_handles_spaces_and_parentheses_in_the_command() {
+        let stat = "7 (my (child) process) S 3 4 0 0 0 0 0 0 0 0 12 8 0 0 0 0 0 0 109 0 4";
+        let process = platform::process_stat(stat, 7, 1, 4096).expect("valid proc stat");
+        assert_eq!(process.command, "my (child) process");
+        assert_eq!(process.parent, 3);
+        assert_eq!(process.cpu_ticks, 20);
+        assert_eq!(process.start_ticks, 109);
+        assert_eq!(process.rss_bytes, 16_384);
+    }
+
+    #[tokio::test]
+    async fn collects_a_live_descendant_and_excludes_the_server_from_child_totals() {
+        let mut child = tokio::process::Command::new("sleep")
+            .arg("5")
+            .kill_on_drop(true)
+            .spawn()
+            .expect("spawn scratch child");
+        let pid = child.id().expect("scratch child PID");
+        let snapshot = sample().await;
+        child.kill().await.expect("stop scratch child");
+        assert!(snapshot.processes.error.is_none());
+        assert!(snapshot.server_rss_bytes.is_some());
+        assert!(
+            !snapshot
+                .processes
+                .processes
+                .iter()
+                .any(|row| row.pid == snapshot.processes.server_pid)
+        );
+        let row = snapshot
+            .processes
+            .processes
+            .iter()
+            .find(|row| row.pid == pid)
+            .expect("scratch child");
+        assert_eq!(row.ppid, snapshot.processes.server_pid);
+        assert_eq!(row.command, "sleep");
+        assert_eq!(row.depth, 0);
+        assert!(row.start_time_ms > 0);
+    }
+}

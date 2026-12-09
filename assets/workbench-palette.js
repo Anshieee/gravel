@@ -52,27 +52,6 @@
         <ul class="wb-palette-list" role="listbox"></ul>
         <div class="wb-palette-hint">↑↓ choose · Enter open · Esc close</div>
       </div>`;
-    const style = document.createElement("style");
-    style.textContent = `
-      #wb-command-palette { position: fixed; inset: 0; z-index: 10000; font: 14px/1.4 system-ui, sans-serif; }
-      #wb-command-palette[hidden] { display: none; }
-      #wb-command-palette .wb-palette-backdrop { position: absolute; inset: 0; background: rgba(8, 10, 14, .55); backdrop-filter: blur(3px); }
-      #wb-command-palette .wb-palette-card { position: relative; width: min(640px, calc(100vw - 32px)); margin: 12vh auto 0; background: #171a20; color: #eceef2; border: 1px solid #333945; border-radius: 14px; box-shadow: 0 24px 80px rgba(0,0,0,.5); overflow: hidden; }
-      #wb-command-palette .wb-palette-input { width: 100%; box-sizing: border-box; padding: 16px 18px; border: 0; border-bottom: 1px solid #2b3039; background: transparent; color: inherit; font: inherit; font-size: 16px; outline: none; }
-      #wb-command-palette .wb-palette-list { list-style: none; margin: 0; padding: 6px; max-height: 52vh; overflow-y: auto; }
-      #wb-command-palette .wb-palette-item { display: flex; justify-content: space-between; gap: 16px; padding: 10px 12px; border-radius: 9px; cursor: pointer; }
-      #wb-command-palette .wb-palette-item[aria-selected="true"] { background: #2a3140; }
-      #wb-command-palette .wb-palette-detail { color: #9aa3b2; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
-      #wb-command-palette .wb-palette-hint { padding: 9px 14px; border-top: 1px solid #2b3039; color: #8b93a1; font-size: 12px; }
-      #wb-command-palette .wb-palette-empty { padding: 18px; color: #9aa3b2; }
-      @media (prefers-color-scheme: light) {
-        #wb-command-palette .wb-palette-card { background: #fff; color: #1b1f27; border-color: #d9dde5; }
-        #wb-command-palette .wb-palette-input { border-color: #e6e9ef; }
-        #wb-command-palette .wb-palette-item[aria-selected="true"] { background: #eef1f6; }
-        #wb-command-palette .wb-palette-detail { color: #667085; }
-        #wb-command-palette .wb-palette-hint { border-color: #e6e9ef; color: #667085; }
-      }`;
-    document.head.appendChild(style);
     document.body.appendChild(palette);
 
     const input = palette.querySelector(".wb-palette-input");
@@ -180,4 +159,7 @@
   });
 
   window.WorkbenchPalette = { open, close, toggle };
+  // Deep link for documentation/screenshots and for a link that should
+  // land directly in search.
+  if (new URLSearchParams(window.location.search).has("palette")) open();
 })();

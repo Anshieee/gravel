@@ -44,7 +44,7 @@ use crate::{
     },
 };
 
-const READ_METHODS: [&str; 79] = [
+const READ_METHODS: [&str; 81] = [
     "server.probe",
     "server.refreshProviders",
     "tools.list",
@@ -100,6 +100,8 @@ const READ_METHODS: [&str; 79] = [
     "pullRequests.filterOptions",
     "pullRequests.detail",
     "pullRequests.checks",
+    "pullRequests.summary",
+    "pullRequests.listStats",
     "issues.list",
     "issues.detail",
     "issues.comments",
@@ -413,6 +415,8 @@ async fn dispatch(
         | "pullRequests.filterOptions"
         | "pullRequests.detail"
         | "pullRequests.checks"
+        | "pullRequests.summary"
+        | "pullRequests.listStats"
         | "issues.list"
         | "issues.detail"
         | "issues.comments"
@@ -587,6 +591,8 @@ async fn handle_unary(
         "pullRequests.filterOptions" => pull_requests_filter_options(app, payload).await,
         "pullRequests.detail" => pull_requests_detail(app, payload).await,
         "pullRequests.checks" => pull_requests_checks(app, payload).await,
+        "pullRequests.summary" => pull_requests_summary(app, payload).await,
+        "pullRequests.listStats" => pull_requests_list_stats(app, payload).await,
         "issues.list" => issues_list(app, payload),
         "issues.detail" => issues_detail(app, payload).await,
         "issues.comments" => issues_comments(payload).await,
@@ -4126,6 +4132,59 @@ async fn list_forge_prs(cwd: &std::path::Path) -> Result<ForgeList, String> {
     })
 }
 
+#[derive(Clone)]
+struct ForgeIdentity {
+    kind: String,
+    host: String,
+    repository: String,
+}
+
+/// Which forge a checkout belongs to, without listing its pull requests.
+/// Mirrors the detection order in `list_forge_prs`: GitLab/Forgejo and
+/// Bitbucket/Azure detection first, GitHub (the `gh` driver) otherwise,
+/// with host/repository parsed from the origin remote.
+async fn forge_identity(cwd: &std::path::Path) -> Result<ForgeIdentity, String> {
+    if let Some(repo) = crate::extra_forges::detect(cwd)
+        .await
+        .map_err(|error| format!("{error:#}"))?
+    {
+        let kind = match repo.kind {
+            crate::extra_forges::ForgeKind::Gitlab => "gitlab",
+            crate::extra_forges::ForgeKind::Forgejo => "forgejo",
+        }
+        .to_string();
+        return Ok(ForgeIdentity {
+            kind,
+            host: repo.host,
+            repository: repo.repository,
+        });
+    }
+    if let Some(repo) = crate::more_forges::detect(cwd)
+        .await
+        .map_err(|error| format!("{error:#}"))?
+    {
+        let kind = match repo.kind {
+            crate::more_forges::ForgeKind::BitbucketCloud => "bitbucket",
+            crate::more_forges::ForgeKind::AzureDevOpsServices => "azure-devops",
+        }
+        .to_string();
+        return Ok(ForgeIdentity {
+            kind,
+            host: repo.host,
+            repository: repo.repository,
+        });
+    }
+    let (host, repository) = match crate::workspace::remote_origin(cwd).await {
+        Ok(origin) if !origin.is_empty() => parse_origin(&origin),
+        _ => ("github.com".to_string(), String::new()),
+    };
+    Ok(ForgeIdentity {
+        kind: "github".to_string(),
+        host,
+        repository,
+    })
+}
+
 fn pr_state(raw: &str) -> &'static str {
     match raw.trim().to_ascii_uppercase().as_str() {
         "CLOSED" => "closed",
@@ -4485,6 +4544,294 @@ async fn pull_requests_checks(app: &App, payload: &Value) -> Result<Value, Strin
             "placeholder": true,
         }],
     }))
+}
+
+fn now_millis() -> i64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0, |d| d.as_millis() as i64)
+}
+
+/// Upstream `PullRequestReviewDecision` vocabulary (host-reported value).
+fn upstream_review_decision(raw: &str) -> Option<&'static str> {
+    match raw.trim().to_ascii_uppercase().as_str() {
+        "APPROVED" => Some("approved"),
+        "CHANGES_REQUESTED" => Some("changes-requested"),
+        "REVIEW_REQUIRED" => Some("review-required"),
+        _ => None,
+    }
+}
+
+fn checks_state_from_counts(summary: &crate::forge::CheckSummary) -> Option<&'static str> {
+    if summary.total == 0 {
+        return None;
+    }
+    if summary.failed > 0 {
+        Some("failing")
+    } else if summary.pending > 0 {
+        Some("pending")
+    } else if summary.passed > 0 {
+        Some("passing")
+    } else {
+        None
+    }
+}
+
+async fn pull_requests_summary(app: &App, payload: &Value) -> Result<Value, String> {
+    let project_id =
+        parse_id(payload.get("projectId")).ok_or_else(|| "projectId required".to_string())?;
+    let number = payload
+        .get("number")
+        .and_then(Value::as_i64)
+        .ok_or_else(|| "number required".to_string())?;
+    if number <= 0 {
+        return Err("number must be positive".to_string());
+    }
+    let repository = payload
+        .get("repository")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|text| !text.is_empty())
+        .ok_or_else(|| "repository required".to_string())?
+        .to_string();
+    let host = payload
+        .get("host")
+        .and_then(Value::as_str)
+        .map(|text| text.trim().to_ascii_lowercase())
+        .filter(|text| !text.is_empty());
+    let project = app
+        .store
+        .project(project_id)
+        .map_err(|error| error.to_string())?
+        .ok_or_else(|| "Project not found".to_string())?;
+    let cwd = std::path::Path::new(&project.path);
+    let identity = forge_identity(cwd).await?;
+    // Upstream `requireProject` (PullRequestService.ts) resolves the ref
+    // against the selected project's repositories: a repository or host
+    // that the selected project is not on is a `resolveRepository`
+    // operation error there. We keep that defect for the selected project
+    // and do not implement upstream's cross-project / public-host routing
+    // to a different project. `allowStale` and `expectedAccountId` have no
+    // counterpart here (no read cache, no credential routing) and are
+    // ignored.
+    if !identity.repository.is_empty() && !identity.repository.eq_ignore_ascii_case(&repository) {
+        return Err("The change request does not belong to the selected project.".to_string());
+    }
+    if let Some(host) = &host
+        && !identity.host.is_empty()
+        && !identity.host.eq_ignore_ascii_case(host)
+    {
+        return Err("The change request does not belong to the selected project.".to_string());
+    }
+    let output_repository = if identity.repository.is_empty() {
+        repository
+    } else {
+        identity.repository
+    };
+    if identity.kind == "github" {
+        // Real driver read: one `gh pr view` for any state (open, closed,
+        // or merged), carrying the line counts listings omit.
+        let summary = crate::forge::pr_summary(cwd, number)
+            .await
+            .map_err(|error| format!("{error:#}"))?;
+        let author = match &summary.author {
+            Some(author) => json!({
+                "login": author.login,
+                "name": author.name,
+                "avatarUrl": author.avatar_url,
+            }),
+            None => Value::Null,
+        };
+        let mut value = json!({
+            "provider": "github",
+            "projectId": project.id.to_string(),
+            "repository": output_repository,
+            "number": summary.number,
+            "title": summary.title,
+            "url": summary.url,
+            "state": summary.state,
+            "isDraft": summary.is_draft,
+            "headBranch": summary.head_ref_name,
+            "baseBranch": summary.base_ref_name,
+            "closedAt": summary.closed_at,
+            "mergedAt": summary.merged_at,
+            "updatedAt": summary.updated_at,
+            "observedAt": now_millis(),
+            "author": author,
+            "additions": summary.additions.max(0),
+            "deletions": summary.deletions.max(0),
+            "changedFiles": summary.changed_files.max(0),
+            "reviewDecision": summary.review_decision,
+            "checksState": summary.checks_state,
+            "mergeability": pr_mergeability(&summary.mergeable),
+        });
+        if let Some(head_sha) = &summary.head_sha {
+            value["headSha"] = json!(head_sha);
+        }
+        return Ok(value);
+    }
+    // Other forges: the drivers expose only the listing shape, so the
+    // summary is mapped from the listed row (open rows only, as with
+    // `pullRequests.detail`). Counts, timestamps, stack, auto-merge, and
+    // head SHA are absent from those drivers and are omitted rather than
+    // guessed; upstream omits summary fields its providers do not report
+    // the same way.
+    let (_project, list, pr) = find_pr(app, payload).await?;
+    let author = match &pr.author {
+        Some(author) => json!({
+            "login": author.login,
+            "name": author.name,
+            "avatarUrl": Value::Null,
+        }),
+        None => Value::Null,
+    };
+    let mut value = json!({
+        "provider": list.kind,
+        "projectId": project.id.to_string(),
+        "repository": list.repository,
+        "number": pr.number,
+        "title": pr.title,
+        "url": pr.url,
+        "state": pr_state(&pr.state),
+        "isDraft": pr.is_draft,
+        "headBranch": pr.head_ref_name.clone().unwrap_or_default(),
+        "baseBranch": pr.base_ref_name.clone().unwrap_or_default(),
+        "updatedAt": pr.updated_at.clone().unwrap_or_else(|| iso_utc(0)),
+        "observedAt": now_millis(),
+        "author": author,
+        "mergeability": pr_mergeability(&pr.mergeable),
+    });
+    if let Some(decision) = pr
+        .review_decision
+        .as_deref()
+        .and_then(upstream_review_decision)
+    {
+        value["reviewDecision"] = json!(decision);
+    }
+    if let Some(checks_state) = pr.check_summary.as_ref().and_then(checks_state_from_counts) {
+        value["checksState"] = json!(checks_state);
+    }
+    Ok(value)
+}
+
+async fn pull_requests_list_stats(app: &App, payload: &Value) -> Result<Value, String> {
+    let refs = payload
+        .get("refs")
+        .and_then(Value::as_array)
+        .ok_or_else(|| "refs required".to_string())?;
+    // Upstream `PullRequestListStatsInput` caps refs at 500.
+    if refs.len() > 500 {
+        return Err("refs exceeds the 500-ref limit".to_string());
+    }
+    if refs.is_empty() {
+        return Ok(json!({ "stats": [] }));
+    }
+    // Resolve refs per project first, upstream-style: refs whose project
+    // is unknown/unsupported, whose repository or host does not match the
+    // project, or whose number is not positive are skipped silently, and
+    // identical refs collapse to one read. Each remaining project still
+    // gets its own row when several projects track the same pull request.
+    let mut identities: std::collections::HashMap<
+        i64,
+        Option<(crate::store::Project, ForgeIdentity)>,
+    > = std::collections::HashMap::new();
+    let mut wanted: Vec<(crate::store::Project, ForgeIdentity, String, i64)> = Vec::new();
+    let mut seen: std::collections::HashSet<(i64, String, String, i64)> =
+        std::collections::HashSet::new();
+    for reference in refs {
+        let Some(project_id) = parse_id(reference.get("projectId")) else {
+            continue;
+        };
+        let Some(repository) = reference
+            .get("repository")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|text| !text.is_empty())
+        else {
+            continue;
+        };
+        let Some(number) = reference.get("number").and_then(Value::as_i64) else {
+            continue;
+        };
+        if number <= 0 {
+            continue;
+        }
+        let host = reference
+            .get("host")
+            .and_then(Value::as_str)
+            .map(|text| text.trim().to_ascii_lowercase())
+            .filter(|text| !text.is_empty());
+        let resolved = match identities.get(&project_id) {
+            Some(resolved) => resolved.clone(),
+            None => {
+                let resolved = match app.store.project(project_id) {
+                    Ok(Some(project)) => {
+                        let cwd = std::path::Path::new(&project.path);
+                        match forge_identity(cwd).await {
+                            Ok(identity) => Some((project, identity)),
+                            Err(_) => None,
+                        }
+                    }
+                    _ => None,
+                };
+                identities.insert(project_id, resolved.clone());
+                resolved
+            }
+        };
+        let Some((project, identity)) = resolved else {
+            continue;
+        };
+        // Only the GitHub driver reports line counts today; other forges
+        // have no stats read in our drivers, so their refs are skipped
+        // (upstream likewise skips providers without the stats read).
+        if identity.kind != "github" {
+            continue;
+        }
+        if !identity.repository.is_empty() && !identity.repository.eq_ignore_ascii_case(repository)
+        {
+            continue;
+        }
+        if let Some(host) = &host
+            && !identity.host.is_empty()
+            && !identity.host.eq_ignore_ascii_case(host)
+        {
+            continue;
+        }
+        let output_repository = if identity.repository.is_empty() {
+            repository.to_string()
+        } else {
+            identity.repository.clone()
+        };
+        let key = (
+            project.id,
+            identity.host.to_ascii_lowercase(),
+            output_repository.to_ascii_lowercase(),
+            number,
+        );
+        if !seen.insert(key) {
+            continue;
+        }
+        wanted.push((project, identity, output_repository, number));
+    }
+    // One read-only `gh pr view` per wanted ref (upstream batches these
+    // into aliased GraphQL requests; `gh` has no batch form). A failed
+    // read drops only its own row, matching upstream's per-ref handling.
+    let mut stats: Vec<Value> = Vec::new();
+    for (project, identity, repository, number) in wanted {
+        let Ok(counts) = crate::forge::pr_stats(std::path::Path::new(&project.path), number).await
+        else {
+            continue;
+        };
+        stats.push(json!({
+            "projectId": project.id.to_string(),
+            "host": identity.host,
+            "repository": repository,
+            "number": number,
+            "additions": counts.additions.max(0),
+            "deletions": counts.deletions.max(0),
+        }));
+    }
+    Ok(json!({ "stats": stats }))
 }
 
 fn database_storage_value(app: &App) -> Result<Value, String> {

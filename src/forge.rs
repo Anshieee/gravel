@@ -63,6 +63,21 @@ pub(crate) const MAX_BODY_BYTES: usize = 100_000;
 pub(crate) const MAX_TITLE_CHARS: usize = 1_000;
 
 const PR_FIELDS: &str = "number,title,url,state,isDraft,author,createdAt,updatedAt,headRefName,baseRefName,labels,mergeable,reviewDecision,statusCheckRollup,body";
+/// Fields for `gh pr view` summary reads. This mirrors the upstream GitHub
+/// `PullRequestSummary` GraphQL selection
+/// (`packages/source-control-github/src/server/pullRequestBatches.graphql`:
+/// number/title/url/state/isDraft/mergeable/reviewDecision/additions/
+/// deletions/changedFiles/updatedAt/mergedAt/closedAt/headRefName/
+/// baseRefName/author), plus `statusCheckRollup` (the per-check form of the
+/// upstream commits-rollup state) and `headRefOid` (the summary contract's
+/// optional `headSha`). Stack fields are not requested: `gh` exposes no
+/// stack membership, and upstream only reads them on github.com.
+const PR_VIEW_FIELDS: &str = "number,title,url,state,isDraft,headRefName,baseRefName,author,additions,deletions,changedFiles,reviewDecision,mergeable,statusCheckRollup,updatedAt,closedAt,mergedAt,headRefOid";
+/// Fields for `gh pr view` line-stat reads, mirroring the upstream
+/// `PullRequestStats` GraphQL selection (additions/deletions only). GitHub
+/// listings omit counts because they cost a separate read upstream; the
+/// same separation applies here.
+const PR_STATS_FIELDS: &str = "additions,deletions";
 const ISSUE_FIELDS: &str =
     "number,title,url,state,author,createdAt,updatedAt,labels,assignees,body";
 
@@ -137,6 +152,62 @@ pub struct PullRequest {
     pub body: Option<String>,
 }
 
+/// Author of a single pull request as reported by `gh pr view`.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct PrSummaryAuthor {
+    pub login: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub name: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub avatar_url: Option<String>,
+}
+
+/// Summary of one pull request (any state) from `gh pr view`, normalised to
+/// the upstream `PullRequestSummary` vocabulary: `state` is already
+/// `"open"` / `"closed"` / `"merged"` (a non-empty `mergedAt` wins, as in
+/// upstream `toState`), `review_decision` is `"approved"` /
+/// `"changes-requested"` / `"review-required"` when GitHub reports one,
+/// and `checks_state` is `"passing"` / `"failing"` / `"pending"` rolled up
+/// from the status check roll-up (upstream `rollupCheckStatuses`).
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct PrSummary {
+    pub number: i64,
+    pub title: String,
+    pub url: String,
+    pub state: String,
+    pub is_draft: bool,
+    pub head_ref_name: String,
+    pub base_ref_name: String,
+    #[serde(default)]
+    pub closed_at: Option<String>,
+    #[serde(default)]
+    pub merged_at: Option<String>,
+    pub updated_at: String,
+    #[serde(default)]
+    pub author: Option<PrSummaryAuthor>,
+    pub additions: i64,
+    pub deletions: i64,
+    pub changed_files: i64,
+    #[serde(default)]
+    pub review_decision: Option<String>,
+    #[serde(default)]
+    pub checks_state: Option<String>,
+    /// `"MERGEABLE"` / `"CONFLICTING"` / `"UNKNOWN"` as reported by `gh`.
+    #[serde(default)]
+    pub mergeable: Option<String>,
+    #[serde(default)]
+    pub head_sha: Option<String>,
+}
+
+/// Line counts for one pull request from `gh pr view`.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PrStats {
+    pub additions: i64,
+    pub deletions: i64,
+}
+
 /// One open issue in the repository at the requested directory.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -178,6 +249,20 @@ pub(crate) async fn pull_requests(cwd: &Path) -> anyhow::Result<Vec<PullRequest>
 /// belongs to, via the authenticated `gh` CLI.
 pub(crate) async fn issues(cwd: &Path) -> anyhow::Result<Vec<Issue>> {
     issues_with_program(cwd, &gh_program()).await
+}
+
+/// Summary of pull request `number` (open, closed, or merged) for the
+/// GitHub repository at `cwd`, via a single read-only `gh pr view`.
+pub(crate) async fn pr_summary(cwd: &Path, number: i64) -> Result<PrSummary> {
+    pr_summary_with_program(cwd, &gh_program(), number).await
+}
+
+/// Addition/deletion counts for pull request `number` via `gh pr view`.
+/// This is the read upstream serves separately from listings
+/// (`pullRequests.listStats`), because GitHub line counts are not part of
+/// the listing rows.
+pub(crate) async fn pr_stats(cwd: &Path, number: i64) -> Result<PrStats> {
+    pr_stats_with_program(cwd, &gh_program(), number).await
 }
 
 /// Publish the checkout at `cwd` as a new GitHub repository via `gh`,
@@ -386,6 +471,52 @@ async fn pull_requests_with_program(cwd: &Path, gh: &Path) -> anyhow::Result<Vec
     let items = parse_pull_requests(&raw.stdout)?;
     tracing::debug!(count = items.len(), "parsed pull request list");
     Ok(items)
+}
+
+async fn pr_summary_with_program(cwd: &Path, gh: &Path, number: i64) -> Result<PrSummary> {
+    let raw = run_gh(
+        cwd,
+        gh,
+        "gh pr view",
+        &pr_view_args(number, PR_VIEW_FIELDS)?,
+        LIST_TIMEOUT,
+        MAX_LIST_OUTPUT_BYTES,
+    )
+    .await?;
+    ensure_not_truncated("gh pr view", &raw, MAX_LIST_OUTPUT_BYTES)?;
+    let summary = parse_pr_summary(&raw.stdout)?;
+    if summary.number != number {
+        bail!(
+            "GitHub CLI returned pull request {} for the requested pull request {number} \
+             (expected a single pull request object)",
+            summary.number
+        );
+    }
+    Ok(summary)
+}
+
+async fn pr_stats_with_program(cwd: &Path, gh: &Path, number: i64) -> Result<PrStats> {
+    let raw = run_gh(
+        cwd,
+        gh,
+        "gh pr view",
+        &pr_view_args(number, PR_STATS_FIELDS)?,
+        LIST_TIMEOUT,
+        MAX_LIST_OUTPUT_BYTES,
+    )
+    .await?;
+    ensure_not_truncated("gh pr view", &raw, MAX_LIST_OUTPUT_BYTES)?;
+    parse_pr_stats(&raw.stdout)
+}
+
+fn pr_view_args(number: i64, fields: &str) -> Result<Vec<String>> {
+    anyhow::ensure!(number > 0, "pull request number must be positive");
+    Ok(vec![
+        "pr".to_string(),
+        "view".to_string(),
+        number.to_string(),
+        format!("--json={fields}"),
+    ])
 }
 
 async fn issues_with_program(cwd: &Path, gh: &Path) -> anyhow::Result<Vec<Issue>> {
@@ -600,6 +731,8 @@ struct RawAuthor {
     login: Option<String>,
     #[serde(default)]
     name: Option<String>,
+    #[serde(default, rename = "avatarUrl")]
+    avatar_url: Option<String>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -692,6 +825,216 @@ fn parse_issues(stdout: &[u8]) -> Result<Vec<Issue>> {
          with number, title, and url for each issue)",
     )?;
     Ok(raw.into_iter().map(Issue::from).collect())
+}
+
+#[derive(Debug, Deserialize)]
+struct RawPrView {
+    number: i64,
+    title: String,
+    url: String,
+    #[serde(default)]
+    state: Option<String>,
+    #[serde(default, rename = "isDraft")]
+    is_draft: bool,
+    #[serde(default)]
+    author: Option<RawAuthor>,
+    #[serde(default, rename = "headRefName")]
+    head_ref_name: Option<String>,
+    #[serde(default, rename = "baseRefName")]
+    base_ref_name: Option<String>,
+    #[serde(default, rename = "headRefOid")]
+    head_ref_oid: Option<String>,
+    #[serde(default)]
+    additions: Option<i64>,
+    #[serde(default)]
+    deletions: Option<i64>,
+    #[serde(default, rename = "changedFiles")]
+    changed_files: Option<i64>,
+    #[serde(default, rename = "reviewDecision")]
+    review_decision: Option<String>,
+    #[serde(default)]
+    mergeable: Option<String>,
+    #[serde(default, rename = "statusCheckRollup")]
+    status_check_rollup: Option<Vec<RawCheck>>,
+    #[serde(default, rename = "updatedAt")]
+    updated_at: Option<String>,
+    #[serde(default, rename = "closedAt")]
+    closed_at: Option<String>,
+    #[serde(default, rename = "mergedAt")]
+    merged_at: Option<String>,
+}
+
+#[derive(Debug, Deserialize)]
+struct RawPrStats {
+    #[serde(default)]
+    additions: Option<i64>,
+    #[serde(default)]
+    deletions: Option<i64>,
+}
+
+fn trimmed_nonempty(value: Option<String>) -> Option<String> {
+    value.filter(|text| !text.trim().is_empty())
+}
+
+fn parse_pr_summary(stdout: &[u8]) -> Result<PrSummary> {
+    if stdout.iter().all(|b| b.is_ascii_whitespace()) {
+        bail!("GitHub CLI returned no pull request output (expected a JSON object)");
+    }
+    let raw: RawPrView = serde_json::from_slice(stdout).context(
+        "GitHub CLI returned unexpected pull request output (expected a JSON object \
+         with number, title, and url for the pull request)",
+    )?;
+    let updated_at = trimmed_nonempty(raw.updated_at).ok_or_else(|| {
+        anyhow::anyhow!("GitHub CLI returned unexpected pull request output (missing updatedAt)")
+    })?;
+    let head_ref_name = trimmed_nonempty(raw.head_ref_name).ok_or_else(|| {
+        anyhow::anyhow!("GitHub CLI returned unexpected pull request output (missing headRefName)")
+    })?;
+    let base_ref_name = trimmed_nonempty(raw.base_ref_name).ok_or_else(|| {
+        anyhow::anyhow!("GitHub CLI returned unexpected pull request output (missing baseRefName)")
+    })?;
+    if raw.title.trim().is_empty() || raw.url.trim().is_empty() {
+        bail!("GitHub CLI returned unexpected pull request output (empty title or url)");
+    }
+    let merged_at = trimmed_nonempty(raw.merged_at);
+    Ok(PrSummary {
+        number: raw.number,
+        title: raw.title,
+        url: raw.url,
+        // Upstream `toState`: a merged timestamp settles the state even
+        // when the host's own state field says something else.
+        state: summary_state(raw.state.as_deref(), merged_at.as_deref()).to_string(),
+        is_draft: raw.is_draft,
+        head_ref_name,
+        base_ref_name,
+        closed_at: trimmed_nonempty(raw.closed_at),
+        merged_at,
+        updated_at,
+        author: raw.author.and_then(pr_summary_author),
+        additions: raw.additions.unwrap_or_default().max(0),
+        deletions: raw.deletions.unwrap_or_default().max(0),
+        changed_files: raw.changed_files.unwrap_or_default().max(0),
+        review_decision: raw
+            .review_decision
+            .as_deref()
+            .and_then(summary_review_decision)
+            .map(str::to_string),
+        checks_state: checks_state(raw.status_check_rollup.as_deref().unwrap_or(&[]))
+            .map(str::to_string),
+        mergeable: raw.mergeable,
+        head_sha: trimmed_nonempty(raw.head_ref_oid),
+    })
+}
+
+fn parse_pr_stats(stdout: &[u8]) -> Result<PrStats> {
+    if stdout.iter().all(|b| b.is_ascii_whitespace()) {
+        bail!("GitHub CLI returned no pull request output (expected a JSON object)");
+    }
+    let raw: RawPrStats = serde_json::from_slice(stdout).context(
+        "GitHub CLI returned unexpected pull request output (expected a JSON object \
+         with additions and deletions)",
+    )?;
+    Ok(PrStats {
+        additions: raw.additions.unwrap_or_default().max(0),
+        deletions: raw.deletions.unwrap_or_default().max(0),
+    })
+}
+
+fn pr_summary_author(raw: RawAuthor) -> Option<PrSummaryAuthor> {
+    let login = trimmed_nonempty(raw.login)?;
+    Some(PrSummaryAuthor {
+        login,
+        name: trimmed_nonempty(raw.name),
+        avatar_url: trimmed_nonempty(raw.avatar_url),
+    })
+}
+
+/// Upstream `toState` (`gitHubPullRequestJson.ts`): `mergedAt` wins, then
+/// the host state, defaulting to open.
+fn summary_state(state: Option<&str>, merged_at: Option<&str>) -> &'static str {
+    if merged_at.is_some_and(|text| !text.trim().is_empty()) {
+        return "merged";
+    }
+    match state
+        .unwrap_or_default()
+        .trim()
+        .to_ascii_uppercase()
+        .as_str()
+    {
+        "MERGED" => "merged",
+        "CLOSED" => "closed",
+        _ => "open",
+    }
+}
+
+/// Upstream `toReviewDecision` on the host-reported decision. The upstream
+/// latest-reviews fallback (`toReviewDecisionWithReviews`) needs review
+/// nodes `gh pr view` does not reliably expose, so an absent/unknown
+/// decision stays `None` here rather than being guessed from reviews.
+fn summary_review_decision(value: &str) -> Option<&'static str> {
+    match value.trim().to_ascii_uppercase().as_str() {
+        "APPROVED" => Some("approved"),
+        "CHANGES_REQUESTED" => Some("changes-requested"),
+        "REVIEW_REQUIRED" => Some("review-required"),
+        _ => None,
+    }
+}
+
+/// Upstream `toCheckStatus` for one roll-up entry.
+fn check_status(check: &RawCheck) -> &'static str {
+    let status = check
+        .status
+        .as_deref()
+        .unwrap_or_default()
+        .trim()
+        .to_ascii_uppercase();
+    if !status.is_empty() && status != "COMPLETED" {
+        return "pending";
+    }
+    match check
+        .conclusion
+        .as_deref()
+        .or(check.state.as_deref())
+        .unwrap_or_default()
+        .trim()
+        .to_ascii_uppercase()
+        .as_str()
+    {
+        "SUCCESS" => "success",
+        "ACTION_REQUIRED" => "action-required",
+        "FAILURE" | "ERROR" | "TIMED_OUT" | "STARTUP_FAILURE" => "failure",
+        "CANCELLED" | "CANCELED" => "cancelled",
+        "SKIPPED" => "skipped",
+        "PENDING" | "EXPECTED" => "pending",
+        _ => "neutral",
+    }
+}
+
+/// Upstream `rollupCheckStatuses` over the roll-up entries: failure or
+/// cancellation fails the roll-up, then pending/action-required, then a
+/// present success passes it; anything else (empty, skipped, neutral)
+/// reports no state.
+fn checks_state(checks: &[RawCheck]) -> Option<&'static str> {
+    if checks.is_empty() {
+        return None;
+    }
+    let mut saw_pending = false;
+    let mut saw_success = false;
+    for check in checks {
+        match check_status(check) {
+            "failure" | "cancelled" => return Some("failing"),
+            "pending" | "action-required" => saw_pending = true,
+            "success" => saw_success = true,
+            _ => {}
+        }
+    }
+    if saw_pending {
+        Some("pending")
+    } else if saw_success {
+        Some("passing")
+    } else {
+        None
+    }
 }
 
 impl From<RawAuthor> for Option<Author> {
@@ -1738,6 +2081,194 @@ mod tests {
             .lines()
             .map(str::to_string)
             .collect()
+    }
+
+    const PR_VIEW_JSON: &str = r#"{
+        "number": 42,
+        "title": "Fix the frobnicate",
+        "url": "https://github.com/example/repo/pull/42",
+        "state": "OPEN",
+        "isDraft": false,
+        "author": {"login": "octocat", "name": "The Octocat", "avatarUrl": "https://avatars.example/octocat.png"},
+        "headRefName": "fix/frob",
+        "baseRefName": "main",
+        "headRefOid": "abc123def456",
+        "additions": 120,
+        "deletions": 30,
+        "changedFiles": 4,
+        "reviewDecision": "REVIEW_REQUIRED",
+        "mergeable": "MERGEABLE",
+        "statusCheckRollup": [
+          {"__typename": "CheckRun", "status": "COMPLETED", "conclusion": "SUCCESS"},
+          {"__typename": "CheckRun", "status": "COMPLETED", "conclusion": "FAILURE"}
+        ],
+        "updatedAt": "2026-12-02T11:00:00Z",
+        "closedAt": null,
+        "mergedAt": null
+    }"#;
+
+    #[test]
+    fn parse_pr_summary_reads_upstream_fields() {
+        let summary = parse_pr_summary(PR_VIEW_JSON.as_bytes()).expect("parse summary");
+        assert_eq!(summary.number, 42);
+        assert_eq!(summary.state, "open");
+        assert!(!summary.is_draft);
+        assert_eq!(summary.head_ref_name, "fix/frob");
+        assert_eq!(summary.base_ref_name, "main");
+        assert_eq!(summary.closed_at, None);
+        assert_eq!(summary.merged_at, None);
+        assert_eq!(summary.updated_at, "2026-12-02T11:00:00Z");
+        let author = summary.author.as_ref().expect("author");
+        assert_eq!(author.login, "octocat");
+        assert_eq!(author.name.as_deref(), Some("The Octocat"));
+        assert_eq!(
+            author.avatar_url.as_deref(),
+            Some("https://avatars.example/octocat.png")
+        );
+        assert_eq!(summary.additions, 120);
+        assert_eq!(summary.deletions, 30);
+        assert_eq!(summary.changed_files, 4);
+        assert_eq!(summary.review_decision.as_deref(), Some("review-required"));
+        // One completed failure fails the whole roll-up, upstream-style.
+        assert_eq!(summary.checks_state.as_deref(), Some("failing"));
+        assert_eq!(summary.mergeable.as_deref(), Some("MERGEABLE"));
+        assert_eq!(summary.head_sha.as_deref(), Some("abc123def456"));
+    }
+
+    #[test]
+    fn parse_pr_summary_merged_at_wins_over_host_state() {
+        let merged = PR_VIEW_JSON
+            .replace("\"state\": \"OPEN\"", "\"state\": \"CLOSED\"")
+            .replace(
+                "\"mergedAt\": null",
+                "\"mergedAt\": \"2026-12-03T10:00:00Z\"",
+            );
+        let summary = parse_pr_summary(merged.as_bytes()).expect("parse merged");
+        assert_eq!(summary.state, "merged");
+        assert_eq!(summary.merged_at.as_deref(), Some("2026-12-03T10:00:00Z"));
+        // An empty roll-up reports no checks state, not a guessed one.
+        let no_checks = merged.replace(
+            r#""statusCheckRollup": [
+          {"__typename": "CheckRun", "status": "COMPLETED", "conclusion": "SUCCESS"},
+          {"__typename": "CheckRun", "status": "COMPLETED", "conclusion": "FAILURE"}
+        ]"#,
+            "\"statusCheckRollup\": []",
+        );
+        let summary = parse_pr_summary(no_checks.as_bytes()).expect("parse no checks");
+        assert_eq!(summary.checks_state, None);
+    }
+
+    #[test]
+    fn parse_pr_summary_rejects_missing_required_fields() {
+        for bad in [
+            "{}",
+            "[{\"number\": 42}]",
+            "{\"number\": 42, \"title\": \"x\", \"url\": \"u\"}",
+            "{\"number\": 42, \"title\": \"x\", \"url\": \"u\", \"updatedAt\": \"2026-12-02T11:00:00Z\"}",
+        ] {
+            let err = parse_pr_summary(bad.as_bytes()).expect_err("must reject");
+            assert!(
+                format!("{err:#}").contains("unexpected pull request output"),
+                "unexpected error for {bad:?}: {err:#}"
+            );
+        }
+        let stats = parse_pr_stats(b"{\"additions\": 12, \"deletions\": 3}").expect("stats");
+        assert_eq!(stats.additions, 12);
+        assert_eq!(stats.deletions, 3);
+        assert!(parse_pr_stats(b"not json").is_err());
+    }
+
+    #[test]
+    fn checks_state_rolls_up_like_upstream() {
+        let raw = |status: &str, conclusion: &str, state: &str| RawCheck {
+            typename: Some("CheckRun".to_string()),
+            status: Some(status.to_string()),
+            conclusion: Some(conclusion.to_string()),
+            state: Some(state.to_string()),
+        };
+        assert_eq!(checks_state(&[]), None);
+        assert_eq!(
+            checks_state(&[raw("COMPLETED", "SUCCESS", "")]),
+            Some("passing")
+        );
+        assert_eq!(
+            checks_state(&[raw("COMPLETED", "SKIPPED", "")]),
+            None,
+            "skipped-only is neither passing nor failing upstream"
+        );
+        assert_eq!(checks_state(&[raw("IN_PROGRESS", "", "")]), Some("pending"));
+        assert_eq!(
+            checks_state(&[
+                raw("COMPLETED", "SUCCESS", ""),
+                raw("COMPLETED", "CANCELLED", "")
+            ]),
+            Some("failing")
+        );
+        assert_eq!(
+            checks_state(&[raw("QUEUED", "", "")]),
+            Some("pending"),
+            "a non-completed status is pending regardless of conclusion"
+        );
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn pr_summary_and_stats_via_fake_gh() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let fake = write_fake_program(dir.path(), PR_VIEW_JSON, "", 0);
+        let summary = pr_summary_with_program(dir.path(), &fake, 42)
+            .await
+            .expect("summary");
+        assert_eq!(summary.number, 42);
+        assert_eq!(summary.additions, 120);
+        let args = read_recorded_args(dir.path());
+        assert_eq!(
+            args[..3],
+            ["pr".to_string(), "view".to_string(), "42".to_string()]
+        );
+        assert!(
+            args.iter()
+                .any(|a| *a == format!("--json={PR_VIEW_FIELDS}")),
+            "{args:?}"
+        );
+        assert!(
+            args.iter().all(|a| !a.starts_with("--repo")),
+            "repo must come from cwd, not argv: {args:?}"
+        );
+
+        let fake_stats =
+            write_fake_program(dir.path(), "{\"additions\": 7, \"deletions\": 2}", "", 0);
+        let stats = pr_stats_with_program(dir.path(), &fake_stats, 42)
+            .await
+            .expect("stats");
+        assert_eq!(stats.additions, 7);
+        assert_eq!(stats.deletions, 2);
+        let args = read_recorded_args(dir.path());
+        assert_eq!(
+            args[..3],
+            ["pr".to_string(), "view".to_string(), "42".to_string()]
+        );
+        assert!(
+            args.iter()
+                .any(|a| *a == format!("--json={PR_STATS_FIELDS}")),
+            "{args:?}"
+        );
+
+        // A gh failure (e.g. unknown number) surfaces, never a guessed row.
+        let fake_missing = write_fake_program(dir.path(), "", "Pull request 999 not found\n", 1);
+        assert!(
+            pr_summary_with_program(dir.path(), &fake_missing, 999)
+                .await
+                .is_err()
+        );
+        assert!(
+            pr_stats_with_program(dir.path(), &fake_missing, 999)
+                .await
+                .is_err()
+        );
+        // Non-positive numbers never reach gh.
+        assert!(pr_summary_with_program(dir.path(), &fake, 0).await.is_err());
+        assert!(pr_stats_with_program(dir.path(), &fake, -1).await.is_err());
     }
 
     #[cfg(unix)]

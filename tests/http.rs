@@ -2976,6 +2976,278 @@ async fn websocket_rpc_probe_projection_subscribe_and_launch() -> Result<()> {
     Ok(())
 }
 
+#[cfg(unix)]
+struct GhBinGuard(Option<std::ffi::OsString>);
+
+#[cfg(unix)]
+impl GhBinGuard {
+    fn set(path: &Path) -> Self {
+        let previous = std::env::var_os("WORKBENCH_GH_BIN");
+        // SAFETY: this test sets the variable before its fixture reads and
+        // the guard restores the previous value on drop.
+        unsafe { std::env::set_var("WORKBENCH_GH_BIN", path) };
+        Self(previous)
+    }
+}
+
+#[cfg(unix)]
+impl Drop for GhBinGuard {
+    fn drop(&mut self) {
+        match &self.0 {
+            Some(value) => unsafe { std::env::set_var("WORKBENCH_GH_BIN", value) },
+            None => unsafe { std::env::remove_var("WORKBENCH_GH_BIN") },
+        }
+    }
+}
+
+/// `pullRequests.summary` / `pullRequests.listStats` over a real local
+/// websocket against a scratch git repo, with `gh` replaced by a fixture
+/// script via `WORKBENCH_GH_BIN` (the driver's documented test override).
+/// No real forge is touched: the fixture answers only `pr view` for two
+/// canned pull requests and fails everything else, so concurrent tests in
+/// this binary that expect honest forge failures keep theirs.
+#[cfg(unix)]
+#[tokio::test]
+async fn pull_requests_summary_and_list_stats_over_websocket_with_fixture_gh() -> Result<()> {
+    use futures_util::{SinkExt as _, StreamExt as _};
+    use std::os::unix::fs::PermissionsExt as _;
+
+    let directory = tempfile::tempdir()?;
+    for arguments in [
+        ["init", "--quiet"].as_slice(),
+        &[
+            "remote",
+            "add",
+            "origin",
+            "https://github.com/example/repo.git",
+        ],
+    ] {
+        anyhow::ensure!(
+            std::process::Command::new("git")
+                .args(arguments)
+                .current_dir(directory.path())
+                .status()?
+                .success(),
+            "could not prepare test Git repository"
+        );
+    }
+    let fixture = directory.path().join("fixture-gh");
+    std::fs::write(
+        &fixture,
+        r#"#!/bin/sh
+if [ "$1" = "pr" ] && [ "$2" = "view" ]; then
+  case "$3" in
+    42)
+      cat <<'JSON'
+{"number": 42, "title": "Fix the frobnicate", "url": "https://github.com/example/repo/pull/42", "state": "OPEN", "isDraft": false, "author": {"login": "octocat", "name": "The Octocat", "avatarUrl": "https://avatars.example/octocat.png"}, "headRefName": "fix/frob", "baseRefName": "main", "headRefOid": "abc123def456", "additions": 120, "deletions": 30, "changedFiles": 4, "reviewDecision": "REVIEW_REQUIRED", "mergeable": "MERGEABLE", "statusCheckRollup": [{"__typename": "CheckRun", "status": "COMPLETED", "conclusion": "SUCCESS"}, {"__typename": "CheckRun", "status": "COMPLETED", "conclusion": "FAILURE"}], "updatedAt": "2026-12-02T11:00:00Z", "closedAt": null, "mergedAt": null}
+JSON
+      exit 0 ;;
+    7)
+      cat <<'JSON'
+{"number": 7, "title": "Merged cleanup", "url": "https://github.com/example/repo/pull/7", "state": "CLOSED", "isDraft": false, "author": {"login": "hubot", "name": null}, "headRefName": "cleanup", "baseRefName": "main", "headRefOid": "def789", "additions": 5, "deletions": 2, "changedFiles": 1, "reviewDecision": "APPROVED", "mergeable": "MERGEABLE", "statusCheckRollup": [], "updatedAt": "2026-12-03T10:00:00Z", "closedAt": "2026-12-03T10:00:00Z", "mergedAt": "2026-12-03T10:00:00Z"}
+JSON
+      exit 0 ;;
+  esac
+  echo "Pull request $3 not found" >&2
+  exit 1
+fi
+echo "fixture gh: unsupported command: $*" >&2
+exit 1
+"#,
+    )?;
+    let mut perms = std::fs::metadata(&fixture)?.permissions();
+    perms.set_mode(0o755);
+    std::fs::set_permissions(&fixture, perms)?;
+    let _gh_guard = GhBinGuard::set(&fixture);
+
+    let store = Store::open(Path::new(":memory:"))?;
+    let project = store.add_project(directory.path().to_str().unwrap(), "Demo")?;
+    let server = Server::new(
+        store.clone(),
+        directory.path().join("worktrees"),
+        None,
+        None,
+    )?;
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
+    let addr = listener.local_addr()?;
+    let serve_router = server.router();
+    let serve = tokio::spawn(async move {
+        let _ = axum::serve(listener, serve_router).await;
+    });
+    let (mut socket, _) =
+        tokio_tungstenite::connect_async(format!("ws://{addr}/ws?orchestrationProtocol=2")).await?;
+
+    type ClientSocket = tokio_tungstenite::WebSocketStream<
+        tokio_tungstenite::MaybeTlsStream<tokio::net::TcpStream>,
+    >;
+
+    async fn recv_json(socket: &mut ClientSocket) -> Result<Value> {
+        let message = tokio::time::timeout(Duration::from_secs(10), socket.next())
+            .await?
+            .expect("frame")?;
+        let text = message.into_text()?;
+        Ok(serde_json::from_str(&text)?)
+    }
+
+    async fn send_json(socket: &mut ClientSocket, value: Value) -> Result<()> {
+        socket
+            .send(tokio_tungstenite::tungstenite::Message::Text(
+                value.to_string().into(),
+            ))
+            .await?;
+        Ok(())
+    }
+
+    async fn request(
+        socket: &mut ClientSocket,
+        id: u32,
+        tag: &str,
+        payload: Value,
+    ) -> Result<Value> {
+        send_json(
+            socket,
+            json!({"_tag": "Request", "id": id, "tag": tag, "payload": payload, "headers": []}),
+        )
+        .await?;
+        let reply = recv_json(socket).await?;
+        assert_eq!(reply["requestId"], id, "{reply}");
+        Ok(reply)
+    }
+
+    // Summary of an open PR: real fixture-gh fields, upstream vocabulary.
+    let reply = request(
+        &mut socket,
+        201,
+        "pullRequests.summary",
+        json!({"projectId": project.id.to_string(), "repository": "example/repo", "host": "github.com", "number": 42}),
+    )
+    .await?;
+    assert_eq!(reply["exit"]["_tag"], "Success", "{reply}");
+    let summary = &reply["exit"]["value"];
+    assert_eq!(summary["provider"], "github");
+    assert_eq!(summary["projectId"], project.id.to_string());
+    assert_eq!(summary["repository"], "example/repo");
+    assert_eq!(summary["number"], 42);
+    assert_eq!(summary["title"], "Fix the frobnicate");
+    assert_eq!(summary["url"], "https://github.com/example/repo/pull/42");
+    assert_eq!(summary["state"], "open");
+    assert_eq!(summary["isDraft"], false);
+    assert_eq!(summary["headBranch"], "fix/frob");
+    assert_eq!(summary["baseBranch"], "main");
+    assert_eq!(summary["closedAt"], Value::Null);
+    assert_eq!(summary["mergedAt"], Value::Null);
+    assert_eq!(summary["updatedAt"], "2026-12-02T11:00:00Z");
+    assert!(summary["observedAt"].as_i64().unwrap() > 0, "{summary}");
+    assert_eq!(summary["author"]["login"], "octocat");
+    assert_eq!(summary["author"]["name"], "The Octocat");
+    assert_eq!(
+        summary["author"]["avatarUrl"],
+        "https://avatars.example/octocat.png"
+    );
+    assert_eq!(summary["additions"], 120);
+    assert_eq!(summary["deletions"], 30);
+    assert_eq!(summary["changedFiles"], 4);
+    assert_eq!(summary["reviewDecision"], "review-required");
+    assert_eq!(summary["checksState"], "failing");
+    assert_eq!(summary["mergeability"], "mergeable");
+    assert_eq!(summary["headSha"], "abc123def456");
+
+    // Summary of a merged PR: `mergedAt` settles the state upstream-style.
+    let reply = request(
+        &mut socket,
+        202,
+        "pullRequests.summary",
+        json!({"projectId": project.id.to_string(), "repository": "example/repo", "number": 7}),
+    )
+    .await?;
+    assert_eq!(reply["exit"]["_tag"], "Success", "{reply}");
+    let summary = &reply["exit"]["value"];
+    assert_eq!(summary["state"], "merged");
+    assert_eq!(summary["mergedAt"], "2026-12-03T10:00:00Z");
+    assert_eq!(summary["reviewDecision"], "approved");
+    assert_eq!(summary["checksState"], Value::Null);
+    assert_eq!(summary["additions"], 5);
+
+    // A repository the selected project is not on is a resolve defect.
+    let reply = request(
+        &mut socket,
+        203,
+        "pullRequests.summary",
+        json!({"projectId": project.id.to_string(), "repository": "other/repo", "number": 42}),
+    )
+    .await?;
+    assert_eq!(reply["exit"]["_tag"], "Failure", "{reply}");
+    assert!(
+        reply["exit"]["cause"][0]["defect"]
+            .as_str()
+            .unwrap()
+            .contains("does not belong to the selected project"),
+        "{reply}"
+    );
+
+    // Missing repository and unknown number are defects, never guesses.
+    let reply = request(
+        &mut socket,
+        204,
+        "pullRequests.summary",
+        json!({"projectId": project.id.to_string(), "number": 42}),
+    )
+    .await?;
+    assert_eq!(reply["exit"]["_tag"], "Failure", "{reply}");
+    let reply = request(
+        &mut socket,
+        205,
+        "pullRequests.summary",
+        json!({"projectId": project.id.to_string(), "repository": "example/repo", "number": 999}),
+    )
+    .await?;
+    assert_eq!(reply["exit"]["_tag"], "Failure", "{reply}");
+
+    // listStats: duplicates collapse, unknown numbers/projects and
+    // mismatched repositories are skipped, rows keep input order.
+    let reply = request(
+        &mut socket,
+        206,
+        "pullRequests.listStats",
+        json!({"refs": [
+            {"projectId": project.id.to_string(), "repository": "example/repo", "host": "github.com", "number": 42},
+            {"projectId": project.id.to_string(), "repository": "example/repo", "number": 7},
+            {"projectId": project.id.to_string(), "repository": "example/repo", "number": 42},
+            {"projectId": project.id.to_string(), "repository": "example/repo", "number": 999},
+            {"projectId": project.id.to_string(), "repository": "other/repo", "number": 42},
+            {"projectId": "9999", "repository": "example/repo", "number": 42}
+        ]}),
+    )
+    .await?;
+    assert_eq!(reply["exit"]["_tag"], "Success", "{reply}");
+    let stats = reply["exit"]["value"]["stats"].as_array().expect("stats");
+    assert_eq!(stats.len(), 2, "{reply}");
+    assert_eq!(stats[0]["projectId"], project.id.to_string());
+    assert_eq!(stats[0]["host"], "github.com");
+    assert_eq!(stats[0]["repository"], "example/repo");
+    assert_eq!(stats[0]["number"], 42);
+    assert_eq!(stats[0]["additions"], 120);
+    assert_eq!(stats[0]["deletions"], 30);
+    assert_eq!(stats[1]["number"], 7);
+    assert_eq!(stats[1]["additions"], 5);
+    assert_eq!(stats[1]["deletions"], 2);
+
+    // Empty refs are an empty result, not an error.
+    let reply = request(
+        &mut socket,
+        207,
+        "pullRequests.listStats",
+        json!({"refs": []}),
+    )
+    .await?;
+    assert_eq!(reply["exit"]["_tag"], "Success", "{reply}");
+    assert_eq!(reply["exit"]["value"], json!({"stats": []}));
+
+    drop(socket);
+    serve.abort();
+    Ok(())
+}
+
 #[tokio::test]
 async fn webhook_delivery_verifies_token_records_and_dedupes() -> Result<()> {
     let directory = tempfile::tempdir()?;

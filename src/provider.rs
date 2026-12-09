@@ -1514,6 +1514,7 @@ mod tests {
             ("kiro", "Kiro", "kiro-cli"),
             ("muse", "Muse Code", "muse"),
             ("fx", "fx", "fx"),
+            ("antigravity", "Google Antigravity", "antigravity-acp"),
         ];
         assert_eq!(providers.len(), expected.len());
         for (info, (id, label, command)) in providers.iter().zip(expected) {

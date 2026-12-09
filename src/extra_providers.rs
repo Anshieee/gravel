@@ -140,6 +140,7 @@ pub(crate) fn providers() -> Vec<ProviderInfo> {
         ProviderKind::Kiro,
         ProviderKind::Muse,
         ProviderKind::Fx,
+        ProviderKind::Antigravity,
     ]
     .into_iter()
     .map(|kind| ProviderInfo {
@@ -227,7 +228,7 @@ pub(crate) async fn run_with_program(
     );
     match kind {
         ProviderKind::Pi => run_pi(&program, normalized, events, cancel).await,
-        ProviderKind::Kiro | ProviderKind::Fx => {
+        ProviderKind::Kiro | ProviderKind::Fx | ProviderKind::Antigravity => {
             run_acp(kind, &program, normalized, events, cancel).await
         }
         ProviderKind::Muse => run_muse(&program, normalized, events, cancel).await,
@@ -253,6 +254,7 @@ enum ProviderKind {
     Kiro,
     Muse,
     Fx,
+    Antigravity,
 }
 
 impl ProviderKind {
@@ -262,6 +264,7 @@ impl ProviderKind {
             ProviderKind::Kiro => "kiro",
             ProviderKind::Muse => "muse",
             ProviderKind::Fx => "fx",
+            ProviderKind::Antigravity => "antigravity",
         }
     }
 
@@ -271,6 +274,7 @@ impl ProviderKind {
             ProviderKind::Kiro => "Kiro",
             ProviderKind::Muse => "Muse Code",
             ProviderKind::Fx => "fx",
+            ProviderKind::Antigravity => "Google Antigravity",
         }
     }
 
@@ -280,6 +284,7 @@ impl ProviderKind {
             ProviderKind::Kiro => "kiro-cli",
             ProviderKind::Muse => "muse",
             ProviderKind::Fx => "fx",
+            ProviderKind::Antigravity => "antigravity-acp",
         }
     }
 
@@ -289,6 +294,7 @@ impl ProviderKind {
             ProviderKind::Kiro => ["T3_KIRO_BIN", "KIRO_BIN"],
             ProviderKind::Muse => ["T3_MUSE_BIN", "MUSE_BIN"],
             ProviderKind::Fx => ["T3_FX_BIN", "FX_BIN"],
+            ProviderKind::Antigravity => ["T3_ANTIGRAVITY_BIN", "ANTIGRAVITY_BIN"],
         }
     }
 }
@@ -310,7 +316,10 @@ fn parse_provider(name: &str) -> Result<ProviderKind> {
         "kiro" | "kiro-cli" => Ok(ProviderKind::Kiro),
         "muse" | "muse-code" | "musecode" => Ok(ProviderKind::Muse),
         "fx" => Ok(ProviderKind::Fx),
-        other => bail!("unknown provider {other:?}; expected one of: pi, kiro, muse, fx"),
+        "antigravity" | "antigravity-acp" | "agy-acp" => Ok(ProviderKind::Antigravity),
+        other => {
+            bail!("unknown provider {other:?}; expected one of: pi, kiro, muse, fx, antigravity")
+        }
     }
 }
 
@@ -1041,6 +1050,7 @@ fn extract_rpc_result(frame: &Value, provider: &'static str, method: &str) -> Fl
 enum AcpFlavor {
     Kiro,
     Fx,
+    Antigravity,
 }
 
 impl AcpFlavor {
@@ -1048,6 +1058,7 @@ impl AcpFlavor {
         match self {
             AcpFlavor::Kiro => "kiro",
             AcpFlavor::Fx => "fx",
+            AcpFlavor::Antigravity => "antigravity",
         }
     }
 }
@@ -1063,7 +1074,17 @@ fn acp_spec(kind: ProviderKind) -> (AcpFlavor, Vec<String>) {
             ],
         ),
         ProviderKind::Fx => (AcpFlavor::Fx, vec!["acp".to_string()]),
-        _ => unreachable!("acp_spec only called for kiro/fx"),
+        ProviderKind::Antigravity => (
+            AcpFlavor::Antigravity,
+            // The registry binary target carries `--uid=` on Linux;
+            // other platforms launch without arguments.
+            if cfg!(target_os = "linux") {
+                vec!["--uid=".to_string()]
+            } else {
+                Vec::new()
+            },
+        ),
+        _ => unreachable!("acp_spec only called for kiro/fx/antigravity"),
     }
 }
 
@@ -2459,6 +2480,9 @@ async fn run_acp_phases(
             )
             .await?
         }
+        // Antigravity uses the generic ACP setup (model selection via
+        // the session config options the agent advertises).
+        AcpFlavor::Antigravity => {}
     }
 
     // prompt phase
@@ -2478,7 +2502,7 @@ async fn run_acp_phases(
             }
             if !cancel_sent {
                 let may_send = match flavor {
-                    AcpFlavor::Fx => true,
+                    AcpFlavor::Fx | AcpFlavor::Antigravity => true,
                     // Kiro can drop a cancel sent just after session/prompt
                     // before the turn starts; hold it until prompt
                     // activity shows or the hold bound passes.
@@ -4459,6 +4483,7 @@ mod tests {
             ("kiro", "Kiro", "kiro-cli"),
             ("muse", "Muse Code", "muse"),
             ("fx", "fx", "fx"),
+            ("antigravity", "Google Antigravity", "antigravity-acp"),
         ];
         assert_eq!(providers.len(), expected.len());
         for (info, (id, label, command)) in providers.iter().zip(expected) {
@@ -4483,8 +4508,16 @@ mod tests {
         assert_eq!(parse_provider("muse_code").unwrap(), ProviderKind::Muse);
         assert_eq!(parse_provider("fx").unwrap(), ProviderKind::Fx);
         assert_eq!(parse_provider("FX").unwrap(), ProviderKind::Fx);
+        assert_eq!(
+            parse_provider("antigravity").unwrap(),
+            ProviderKind::Antigravity
+        );
+        assert_eq!(
+            parse_provider("antigravity-acp").unwrap(),
+            ProviderKind::Antigravity
+        );
         let err = parse_provider("gemini").unwrap_err().to_string();
-        assert!(err.contains("pi, kiro, muse, fx"), "{err}");
+        assert!(err.contains("pi, kiro, muse, fx, antigravity"), "{err}");
     }
 
     #[test]

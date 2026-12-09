@@ -744,7 +744,7 @@ Upstream: packages `provider-core`, `provider-acp`, `provider-acp-registry`,
 `AntigravityDriver`, …) and `apps/server/src/orchestration-v2/Adapters/`.
 Rust dispatch: `provider::run` (`src/provider.rs:220`) → `acp` |
 `extra_providers` | CLI subprocess; catalog `provider::providers()`
-(`src/provider.rs` test expects exactly 10 entries since 2026-12-09, incl. cursor).
+(`src/provider.rs` test expects exactly 11 entries since 2026-12-09, incl. cursor + antigravity).
 
 | Upstream adapter | Rust counterpart | Status | Evidence / gap |
 |---|---|---|---|
@@ -758,7 +758,7 @@ Rust dispatch: `provider::run` (`src/provider.rs:220`) → `acp` |
 | ACP generic (`provider-acp`, `effect-acp`) | `acp` (`src/acp.rs`, `WORKBENCH_ACP_COMMAND`) | Partial | ACP v1 subset (plan/usage/notices → `Status`, `acp.rs:443`); no registry catalogue |
 | ACP registry (`provider-acp-registry`, `server.*AcpRegistry`) | `src/acp_registry.rs` catalog search (`server.searchAcpRegistry` + settings dialog); generic ACP launch via `WORKBENCH_ACP_COMMAND` (`src/acp.rs`) | Partial | Search exercised 2026-12-09 (see §5d `server.searchAcpRegistry` row). Gaps: prepare/uninstall, sessions, configurable providers, URL auth — all Pending in §5d; no provider-instance model to attach a prepared agent to |
 | Cursor (`provider-cursor`, `@cursor/sdk`) | `src/cursor.rs` CLI adapter (`cursor-agent --print`), wired in `src/lib.rs`, `provider::run` dispatch, `provider::providers()` | Partial | CLI only, SDK parity explicitly not claimed in file header. Exercised 2026-12-09: `cursor::tests` (22 tests incl. stub-binary runs) pass in `cargo test`; catalog lists `cursor/Cursor Agent/cursor-agent` via `GET /api/v1/providers` |
-| Antigravity (`Drivers/AntigravityDriver.ts`, `provider/acp/Antigravity*`) | — | Pending | No Antigravity adapter found |
+| Antigravity (`Drivers/AntigravityDriver.ts`, `provider/acp/Antigravity*`) | `antigravity` ACP flavor in `src/extra_providers.rs` (`antigravity-acp` binary, Linux `--uid=` arg per the registry target, generic ACP setup/cancel; catalog via `provider::providers()`) | Partial | Exercised 2026-12-09 by catalog/alias unit tests (`providers_include_native_clis_and_acp` now 11 providers, `extra_providers` suite green). Gaps: no Antigravity skills dispatch/usage probes/login flow/maintenance (upstream driver scope), binary must be on PATH or env override (registry-prepared installs under `<data>/acp-tools` are not auto-discovered for launch), not run against a real binary here |
 | Provider instance/config (`providerInstance.ts`, `providerSetup.ts`, `providerPolicy.ts`, `providerRuntime.ts`, runtime-mode limits) | env/config only; `doctor` presence check | Partial | No instance CRUD, setup, auth, install, or policy surface |
 | Provider usage/limits (`providerUsageLimits.ts`, `Drivers/*Usage.ts`) | token status lines only (`acp.rs:447`, `extra_providers.rs:3274`) | Partial | No limits/reset-credit/quota UI |
 | Attachments to providers (`chatAttachment.ts`) | `src/attachments.rs` text-only staging (wired in draft/send forms) | Partial | Images explicitly unsupported (`attachments.rs` SUPPORTS_IMAGE_ATTACHMENTS=false); no binary/image attachment parity |

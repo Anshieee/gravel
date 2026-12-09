@@ -406,6 +406,15 @@ impl Terminals {
         Ok((snapshot, receiver))
     }
 
+    /// Clear the scrollback for `thread_id` (the shell keeps running).
+    pub(crate) async fn clear(&self, thread_id: i64) -> Result<()> {
+        let Some(session) = self.session(thread_id) else {
+            bail!("terminal for thread {thread_id} is not open");
+        };
+        lock(&session.scrollback).buffer.clear();
+        Ok(())
+    }
+
     /// Close the terminal for `thread_id`, terminating its shell.
     ///
     /// Closing a thread with no open terminal is a no-op. The scrollback

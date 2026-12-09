@@ -284,6 +284,284 @@ pub async fn current_branch(cwd: &Path) -> Result<String> {
     Ok(branch)
 }
 
+/// Structured status for the upstream `vcs.refreshStatus` projection.
+pub(crate) struct StatusDetail {
+    pub is_repo: bool,
+    pub ref_name: Option<String>,
+    pub has_primary_remote: bool,
+    pub is_default_ref: bool,
+    pub files: Vec<(String, u64, u64)>,
+    pub insertions: u64,
+    pub deletions: u64,
+    pub has_upstream: bool,
+    pub ahead: u64,
+    pub behind: u64,
+}
+
+pub(crate) async fn status_detail(cwd: &Path) -> Result<StatusDetail> {
+    let inside = run_git_text(
+        cwd,
+        "git rev-parse",
+        &["rev-parse".to_string(), "--is-inside-work-tree".to_string()],
+        GIT_TIMEOUT,
+    )
+    .await;
+    if inside.is_err() {
+        return Ok(StatusDetail {
+            is_repo: false,
+            ref_name: None,
+            has_primary_remote: false,
+            is_default_ref: false,
+            files: Vec::new(),
+            insertions: 0,
+            deletions: 0,
+            has_upstream: false,
+            ahead: 0,
+            behind: 0,
+        });
+    }
+    let porcelain = status(cwd).await?;
+    let mut ref_name: Option<String> = None;
+    let mut has_upstream = false;
+    let mut ahead = 0u64;
+    let mut behind = 0u64;
+    let mut paths: Vec<String> = Vec::new();
+    for line in porcelain.lines() {
+        if let Some(header) = line.strip_prefix("## ") {
+            let head = header.split(' ').next().unwrap_or_default();
+            let branch = head.split("...").next().unwrap_or_default();
+            if !branch.is_empty() && branch != "HEAD" {
+                ref_name = Some(branch.to_string());
+            }
+            has_upstream = head.contains("...");
+            if let Some(bracket) = header.split('[').nth(1) {
+                for part in bracket.trim_end_matches(']').split(',') {
+                    let part = part.trim();
+                    if let Some(value) = part.strip_prefix("ahead ") {
+                        ahead = value.trim().parse().unwrap_or(0);
+                    } else if let Some(value) = part.strip_prefix("behind ") {
+                        behind = value.trim().parse().unwrap_or(0);
+                    }
+                }
+            }
+        } else if line.len() > 3 {
+            let path = &line[3..];
+            let path = path.rsplit(" -> ").next().unwrap_or(path);
+            paths.push(path.to_string());
+        }
+    }
+    // Per-file insertions/deletions from numstat (binary files count 0).
+    let mut counts: std::collections::HashMap<String, (u64, u64)> = Default::default();
+    if let Ok(out) = run_git_text(
+        cwd,
+        "git diff numstat",
+        &[
+            "diff".to_string(),
+            "--numstat".to_string(),
+            "HEAD".to_string(),
+        ],
+        GIT_TIMEOUT,
+    )
+    .await
+    {
+        for line in out.stdout.lines() {
+            let mut fields = line.split('\t');
+            let (Some(ins), Some(del), Some(path)) = (fields.next(), fields.next(), fields.next())
+            else {
+                continue;
+            };
+            counts.insert(
+                path.to_string(),
+                (
+                    ins.parse().unwrap_or(0),
+                    del.parse().unwrap_or(0),
+                ),
+            );
+        }
+    }
+    let insertions: u64 = counts.values().map(|(i, _)| *i).sum();
+    let deletions: u64 = counts.values().map(|(_, d)| *d).sum();
+    let files: Vec<(String, u64, u64)> = paths
+        .iter()
+        .map(|path| {
+            let (ins, del) = counts.get(path).copied().unwrap_or((0, 0));
+            (path.clone(), ins, del)
+        })
+        .collect();
+    let remotes = run_git_text(cwd, "git remote", &["remote".to_string()], GIT_TIMEOUT)
+        .await
+        .map(|out| out.stdout)
+        .unwrap_or_default();
+    let has_primary_remote = !remotes.trim().is_empty();
+    let is_default_ref = match (&ref_name, default_branch(cwd).await) {
+        (Some(branch), Some(default)) => branch == &default,
+        _ => false,
+    };
+    Ok(StatusDetail {
+        is_repo: true,
+        ref_name,
+        has_primary_remote,
+        is_default_ref,
+        files,
+        insertions,
+        deletions,
+        has_upstream,
+        ahead,
+        behind,
+    })
+}
+
+async fn default_branch(cwd: &Path) -> Option<String> {
+    let out = run_git_text(
+        cwd,
+        "git symbolic-ref",
+        &[
+            "symbolic-ref".to_string(),
+            "--short".to_string(),
+            "refs/remotes/origin/HEAD".to_string(),
+        ],
+        GIT_TIMEOUT,
+    )
+    .await
+    .ok()?;
+    let short = out.stdout.trim().trim_start_matches("origin/").to_string();
+    (!short.is_empty()).then_some(short)
+}
+
+/// One branch/ref row for the upstream `vcs.listRefs` projection.
+pub(crate) struct RefInfo {
+    pub name: String,
+    pub is_remote: bool,
+    pub remote_name: Option<String>,
+    pub current: bool,
+    pub is_default: bool,
+    pub worktree_path: Option<String>,
+}
+
+pub(crate) async fn list_refs(cwd: &Path, include_remote: bool) -> Result<Vec<RefInfo>> {
+    let mut patterns = vec!["refs/heads".to_string()];
+    if include_remote {
+        patterns.push("refs/remotes".to_string());
+    }
+    let mut args = vec![
+        "for-each-ref".to_string(),
+        "--format=%(refname)".to_string(),
+    ];
+    args.extend(patterns);
+    let out = run_git_text(cwd, "git for-each-ref", &args, GIT_TIMEOUT).await?;
+    let current = run_git_text(
+        cwd,
+        "git branch",
+        &["branch".to_string(), "--show-current".to_string()],
+        GIT_TIMEOUT,
+    )
+    .await
+    .map(|out| out.stdout.trim().to_string())
+    .unwrap_or_default();
+    let default = default_branch(cwd).await;
+    // Worktree map: branch short name -> worktree path.
+    let mut worktrees: std::collections::HashMap<String, String> = Default::default();
+    if let Ok(wt) = run_git_text(
+        cwd,
+        "git worktree list",
+        &["worktree".to_string(), "list".to_string(), "--porcelain".to_string()],
+        GIT_TIMEOUT,
+    )
+    .await
+    {
+        let mut path: Option<String> = None;
+        for line in wt.stdout.lines() {
+            if let Some(p) = line.strip_prefix("worktree ") {
+                path = Some(p.to_string());
+            } else if let Some(branch_ref) = line.strip_prefix("branch refs/heads/") {
+                if let Some(p) = &path {
+                    worktrees.insert(branch_ref.to_string(), p.clone());
+                }
+            }
+        }
+    }
+    let mut refs = Vec::new();
+    for line in out.stdout.lines() {
+        let full = line.trim();
+        if let Some(local) = full.strip_prefix("refs/heads/") {
+            refs.push(RefInfo {
+                is_default: default.as_deref() == Some(local),
+                name: local.to_string(),
+                is_remote: false,
+                remote_name: None,
+                current: local == current,
+                worktree_path: worktrees.get(local).cloned(),
+            });
+        } else if let Some(remote) = full.strip_prefix("refs/remotes/") {
+            // Skip symbolic remote HEAD pointers (origin/HEAD).
+            if remote.ends_with("/HEAD") {
+                continue;
+            }
+            let (remote_name, short) = match remote.split_once('/') {
+                Some((r, s)) => (r.to_string(), s.to_string()),
+                None => continue,
+            };
+            refs.push(RefInfo {
+                name: short,
+                is_remote: true,
+                remote_name: Some(remote_name),
+                current: false,
+                is_default: false,
+                worktree_path: None,
+            });
+        }
+    }
+    refs.sort_by(|a, b| a.name.cmp(&b.name).then_with(|| a.is_remote.cmp(&b.is_remote)));
+    Ok(refs)
+}
+
+/// Outcome of `git pull --ff-only` on the current branch.
+pub(crate) struct PullOutcome {
+    pub status: &'static str,
+    pub ref_name: String,
+    pub upstream_ref: Option<String>,
+}
+
+pub(crate) async fn pull(cwd: &Path) -> Result<PullOutcome> {
+    let branch = current_branch(cwd).await?;
+    let upstream = run_git_text(
+        cwd,
+        "git upstream",
+        &[
+            "for-each-ref".into(),
+            "--format=%(upstream:short)".into(),
+            format!("refs/heads/{branch}"),
+        ],
+        GIT_TIMEOUT,
+    )
+    .await?
+    .stdout
+    .trim()
+    .to_string();
+    let args = if upstream.is_empty() {
+        vec![
+            "pull".to_string(),
+            "--ff-only".to_string(),
+            "origin".to_string(),
+            branch.clone(),
+        ]
+    } else {
+        vec!["pull".to_string(), "--ff-only".to_string()]
+    };
+    let out = run_git_text(cwd, "git pull", &args, GIT_TIMEOUT).await?;
+    let combined = format!("{}\n{}", out.stdout, out.stderr);
+    let status = if combined.contains("Already up to date") {
+        "skipped_up_to_date"
+    } else {
+        "pulled"
+    };
+    Ok(PullOutcome {
+        status,
+        ref_name: branch,
+        upstream_ref: (!upstream.is_empty()).then_some(upstream),
+    })
+}
+
 struct GitText {
     stdout: String,
     stderr: String,

@@ -391,9 +391,9 @@ snapshots instead of domain events/patches. Method strings are the raw
 
 | WS method | Rust analogue | Status |
 |---|---|---|
-| `vcs.pull` | git panel actions (`src/panels.rs` git routes) | Partial |
-| `vcs.refreshStatus` | `GET /api/v1/threads/{id}/git` | Partial |
-| `vcs.listRefs` | git panel | Partial |
+| `vcs.pull` | WS `vcs.pull` (`src/ws.rs` → `workspace::pull`, ff-only); git panel actions | Partial | Exercised 2026-12-09 over a real websocket against a local git repo (no-remote pull is an honest defect). Gaps: no upstream divergence handling beyond ff-only, no PR linkage |
+| `vcs.refreshStatus` | WS `vcs.refreshStatus` (`src/ws.rs` → `workspace::status_detail`: porcelain + numstat + ahead/behind); `GET /api/v1/threads/{id}/git` | Partial | Exercised 2026-12-09 (isRepo/refName/working-tree changes on a dirty repo). Gaps: `pr` always null (no forge lookup in status), `sourceControlProvider` omitted, `omitResult` returns `{omitted:true}` without refsDigest |
+| `vcs.listRefs` | WS `vcs.listRefs` (`src/ws.rs` → `workspace::list_refs`: for-each-ref + worktree map, query/cursor/limit); git panel | Partial | Exercised 2026-12-09 (current branch flagged). Gaps: remote refs only when requested, no fetch/refresh of remotes |
 | `vcs.createWorktree` | thread branch→worktree (`README.md:14`, `src/workspace.rs`) | Partial |
 | `vcs.removeWorktree` | — | Pending |
 | `vcs.createRef` | — | Pending |
@@ -405,13 +405,13 @@ snapshots instead of domain events/patches. Method strings are the raw
 | `review.getBranchCommits` | — | Pending |
 | `review.getDiffPreview` | run-diff panel (`/thread/{id}/runs/{run_id}/diff`) | Partial |
 | `review.getDiffFileContents` | files panel | Partial |
-| `terminal.open` | `POST /api/v1/threads/{id}/terminal/session {operation:open}` (`src/panels.rs:113`) | Partial |
-| `terminal.attach` | terminal session reuse | Partial |
-| `terminal.observe` | `GET .../terminal/output` + SSE `terminal/events` | Partial |
-| `terminal.write` | session `{operation:input}` | Partial |
-| `terminal.resize` | session `{operation:resize}` | Partial |
-| `terminal.clear` | — | Pending |
-| `terminal.close` | session `{operation:close}` | Partial |
+| `terminal.open` | WS `terminal.open` (`src/ws.rs` → `pty::Terminals::open`); also `POST /api/v1/threads/{id}/terminal/session {operation:open}` | Partial | Exercised 2026-12-09 over a real websocket + PTY shell. Gaps: one terminal per thread (upstream client-chosen terminalIds per thread), `pid`/exit codes null, env overrides ignored |
+| `terminal.attach` | WS `terminal.attach` stream (`src/ws.rs`: snapshot chunk, then output chunks from PTY broadcast; opens if absent given cwd) | Partial | Exercised 2026-12-09 (snapshot + live `echo` output). Gaps: output decoded lossily to UTF-8 strings, no sequence/incremental attach cursors, no started/exited/activity events |
+| `terminal.observe` | WS `terminal.observe` stream (same loop, never auto-opens); also `GET .../terminal/output` + SSE | Partial | Exercised 2026-12-09 (observe on closed terminal = Die defect Exit). Gaps as attach |
+| `terminal.write` | WS `terminal.write` (`src/ws.rs` → `pty::write`); also session `{operation:input}` | Partial | Exercised 2026-12-09 (`echo` round-trip). Gaps: bracketed-paste/binary phase inputs treated as plain text |
+| `terminal.resize` | WS `terminal.resize` (`src/ws.rs` → `pty::resize`); also session `{operation:resize}` | Partial | Exercised 2026-12-09. Gap: grid is per-thread, not shared across viewers |
+| `terminal.clear` | WS `terminal.clear` (`src/ws.rs` → `pty::clear` scrollback reset) | Partial | Exercised 2026-12-09. Gap: no `cleared` stream event / generation rotation |
+| `terminal.close` | WS `terminal.close` (`src/ws.rs` → `pty::close`); also session `{operation:close}` | Partial | Exercised 2026-12-09. Gap: `deleteHistory` ignored (close always discards) |
 | `preview.open` | preview panel (`/thread/{id}/preview`) | Partial |
 | `preview.resize` | — | Pending |
 | `preview.adjust` | — | Pending |

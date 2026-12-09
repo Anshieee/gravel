@@ -1599,6 +1599,172 @@ async fn websocket_rpc_probe_projection_subscribe_and_launch() -> Result<()> {
     assert_eq!(reply["exit"]["value"]["exists"], false);
     assert_eq!(reply["exit"]["value"]["contents"], "");
 
+    // VCS over a real git repo + terminal over a real PTY shell.
+    let repo = directory.path().join("repo");
+    std::fs::create_dir(&repo)?;
+    for args in [
+        ["init", "--quiet", "-b", "main"].as_slice(),
+        &["config", "user.email", "ws@test.dev"][..],
+        &["config", "user.name", "WS Test"][..],
+    ] {
+        assert!(
+            std::process::Command::new("git")
+                .args(args)
+                .current_dir(&repo)
+                .status()?
+                .success()
+        );
+    }
+    std::fs::write(repo.join("a.txt"), "one\n")?;
+    for args in [
+        ["add", "a.txt"].as_slice(),
+        &["commit", "--quiet", "-m", "init"][..],
+    ] {
+        assert!(
+            std::process::Command::new("git")
+                .args(args)
+                .current_dir(&repo)
+                .status()?
+                .success()
+        );
+    }
+    std::fs::write(repo.join("a.txt"), "one\ntwo\n")?;
+    let repo_cwd = repo.to_str().unwrap().to_string();
+
+    send_json(
+        &mut socket,
+        json!({"_tag": "Request", "id": 20, "tag": "vcs.refreshStatus", "payload": {"cwd": repo_cwd}, "headers": []}),
+    )
+    .await?;
+    let reply = recv_json(&mut socket).await?;
+    assert_eq!(reply["exit"]["_tag"], "Success", "{reply}");
+    assert_eq!(reply["exit"]["value"]["isRepo"], true);
+    assert_eq!(reply["exit"]["value"]["refName"], "main");
+    assert_eq!(reply["exit"]["value"]["hasWorkingTreeChanges"], true);
+    assert_eq!(reply["exit"]["value"]["pr"], Value::Null);
+
+    send_json(
+        &mut socket,
+        json!({"_tag": "Request", "id": 21, "tag": "vcs.listRefs", "payload": {"cwd": repo_cwd}, "headers": []}),
+    )
+    .await?;
+    let reply = recv_json(&mut socket).await?;
+    assert_eq!(reply["exit"]["_tag"], "Success", "{reply}");
+    let refs = reply["exit"]["value"]["refs"].as_array().expect("refs");
+    assert!(refs.iter().any(|r| r["name"] == "main" && r["current"] == true));
+    assert_eq!(reply["exit"]["value"]["isRepo"], true);
+
+    // Pull with no remote configured is an honest defect.
+    send_json(
+        &mut socket,
+        json!({"_tag": "Request", "id": 22, "tag": "vcs.pull", "payload": {"cwd": repo_cwd}, "headers": []}),
+    )
+    .await?;
+    let reply = recv_json(&mut socket).await?;
+    assert_eq!(reply["exit"]["_tag"], "Failure", "{reply}");
+
+    send_json(
+        &mut socket,
+        json!({"_tag": "Request", "id": 23, "tag": "terminal.open", "payload": {"threadId": thread.id.to_string(), "terminalId": "term-1", "cwd": repo_cwd}, "headers": []}),
+    )
+    .await?;
+    let reply = recv_json(&mut socket).await?;
+    assert_eq!(reply["exit"]["_tag"], "Success", "{reply}");
+    assert_eq!(reply["exit"]["value"]["terminalId"], "term-1");
+    assert_eq!(reply["exit"]["value"]["status"], "running");
+
+    send_json(
+        &mut socket,
+        json!({"_tag": "Request", "id": 24, "tag": "terminal.attach", "payload": {"threadId": thread.id.to_string(), "terminalId": "term-1"}, "headers": []}),
+    )
+    .await?;
+    let frame = recv_json(&mut socket).await?;
+    assert_eq!(frame["_tag"], "Chunk");
+    assert_eq!(frame["values"][0]["type"], "snapshot");
+
+    send_json(
+        &mut socket,
+        json!({"_tag": "Request", "id": 25, "tag": "terminal.write", "payload": {"threadId": thread.id.to_string(), "terminalId": "term-1", "data": "echo ws-hello\n"}, "headers": []}),
+    )
+    .await?;
+    // Attach output may land before the write Exit; collect both.
+    let mut output = String::new();
+    let mut wrote = false;
+    for _ in 0..20 {
+        let frame = recv_json(&mut socket).await?;
+        if frame.get("requestId") == Some(&json!(25)) {
+            assert_eq!(frame["exit"]["_tag"], "Success", "{frame}");
+            wrote = true;
+        }
+        if frame["requestId"] == 24 && frame["values"][0]["type"] == "output" {
+            output.push_str(frame["values"][0]["data"].as_str().unwrap_or_default());
+        }
+        if wrote && output.contains("ws-hello") {
+            break;
+        }
+    }
+    assert!(wrote, "terminal.write must answer");
+    assert!(output.contains("ws-hello"), "terminal output was: {output:?}");
+
+    send_json(
+        &mut socket,
+        json!({"_tag": "Request", "id": 26, "tag": "terminal.resize", "payload": {"threadId": thread.id.to_string(), "terminalId": "term-1", "cols": 100, "rows": 30}, "headers": []}),
+    )
+    .await?;
+    let mut resized = false;
+    for _ in 0..10 {
+        let frame = recv_json(&mut socket).await?;
+        if frame.get("requestId") == Some(&json!(26)) {
+            assert_eq!(frame["exit"]["_tag"], "Success", "{frame}");
+            resized = true;
+            break;
+        }
+    }
+    assert!(resized, "terminal.resize must answer");
+
+    send_json(
+        &mut socket,
+        json!({"_tag": "Request", "id": 27, "tag": "terminal.clear", "payload": {"threadId": thread.id.to_string(), "terminalId": "term-1"}, "headers": []}),
+    )
+    .await?;
+    let mut cleared = false;
+    for _ in 0..10 {
+        let frame = recv_json(&mut socket).await?;
+        if frame.get("requestId") == Some(&json!(27)) {
+            assert_eq!(frame["exit"]["_tag"], "Success", "{frame}");
+            cleared = true;
+            break;
+        }
+    }
+    assert!(cleared, "terminal.clear must answer");
+
+    send_json(&mut socket, json!({"_tag": "Interrupt", "requestId": 24})).await?;
+    send_json(
+        &mut socket,
+        json!({"_tag": "Request", "id": 28, "tag": "terminal.close", "payload": {"threadId": thread.id.to_string()}, "headers": []}),
+    )
+    .await?;
+    // Interrupt may race a queued attach Exit; drain until id 28 answers.
+    let mut closed = false;
+    for _ in 0..6 {
+        let reply = recv_json(&mut socket).await?;
+        if reply.get("requestId") == Some(&json!(28)) {
+            assert_eq!(reply["exit"]["_tag"], "Success", "{reply}");
+            closed = true;
+            break;
+        }
+    }
+    assert!(closed, "terminal.close must answer");
+
+    // Observe on a closed terminal is a terminal defect Exit.
+    send_json(
+        &mut socket,
+        json!({"_tag": "Request", "id": 29, "tag": "terminal.observe", "payload": {"threadId": thread.id.to_string(), "terminalId": "term-1"}, "headers": []}),
+    )
+    .await?;
+    let reply = recv_json(&mut socket).await?;
+    assert_eq!(reply["exit"]["_tag"], "Failure", "{reply}");
+
     drop(socket);
     serve.abort();
     Ok(())

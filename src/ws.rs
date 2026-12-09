@@ -44,16 +44,26 @@ use crate::{
     },
 };
 
-const READ_METHODS: [&str; 9] = [
+const READ_METHODS: [&str; 12] = [
     "server.probe",
     "server.refreshProviders",
     "tools.list",
     "projects.listEntries",
     "projects.readFile",
     "projects.searchContents",
+    "vcs.refreshStatus",
+    "vcs.listRefs",
+    "terminal.observe",
     "orchestration.getThreadProjection",
     "orchestration.subscribeThread",
     "orchestration.subscribeShell",
+];
+
+const STREAM_METHODS: [&str; 4] = [
+    "orchestration.subscribeThread",
+    "orchestration.subscribeShell",
+    "terminal.attach",
+    "terminal.observe",
 ];
 
 pub(crate) async fn upgrade(
@@ -202,7 +212,7 @@ async fn dispatch(
 
     let silent = is_notification;
     match tag.as_str() {
-        "orchestration.subscribeThread" | "orchestration.subscribeShell" => {
+        _ if STREAM_METHODS.contains(&tag.as_str()) => {
             if discard {
                 if !silent {
                     let _ = tx.send(exit_success(&id, Value::Null)).await;
@@ -232,6 +242,14 @@ async fn dispatch(
         | "projects.readFile"
         | "projects.writeFile"
         | "projects.searchContents"
+        | "vcs.refreshStatus"
+        | "vcs.listRefs"
+        | "vcs.pull"
+        | "terminal.open"
+        | "terminal.write"
+        | "terminal.resize"
+        | "terminal.clear"
+        | "terminal.close"
         | "orchestration.getThreadProjection"
         | "orchestration.launchThread"
         | "orchestration.dispatchCommand" => {
@@ -296,6 +314,14 @@ async fn handle_unary(
         "projects.readFile" => projects_read_file(payload).await,
         "projects.writeFile" => projects_write_file(payload).await,
         "projects.searchContents" => projects_search_contents(payload).await,
+        "vcs.refreshStatus" => vcs_refresh_status(payload).await,
+        "vcs.listRefs" => vcs_list_refs(payload).await,
+        "vcs.pull" => vcs_pull(payload).await,
+        "terminal.open" => terminal_open(app, payload).await,
+        "terminal.write" => terminal_write(app, payload).await,
+        "terminal.resize" => terminal_resize(app, payload).await,
+        "terminal.clear" => terminal_clear(app, payload).await,
+        "terminal.close" => terminal_close(app, payload).await,
         _ => Err(format!("Unknown request tag: {tag}")),
     }
 }
@@ -313,6 +339,9 @@ async fn stream_loop(
     id: &Value,
     tx: &mpsc::Sender<String>,
 ) -> Result<(), String> {
+    if tag.starts_with("terminal.") {
+        return terminal_stream(app, tag, payload, id, tx).await;
+    }
     let thread_id = if tag == "orchestration.subscribeThread" {
         Some(
             parse_id(payload.get("threadId"))
@@ -553,6 +582,307 @@ async fn projects_search_contents(payload: &Value) -> Result<Value, String> {
             json!("regex search is not supported; literal search used");
     }
     Ok(result)
+}
+
+fn now_iso() -> String {
+    let now = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0, |d| d.as_secs() as i64);
+    iso_utc(now)
+}
+
+fn terminal_thread_id(payload: &Value) -> Result<(i64, String), String> {
+    let thread_id =
+        parse_id(payload.get("threadId")).ok_or_else(|| "threadId required".to_string())?;
+    let terminal_id = payload
+        .get("terminalId")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|id| !id.is_empty())
+        .unwrap_or("default")
+        .to_string();
+    Ok((thread_id, terminal_id))
+}
+
+fn terminal_cwd(app: &App, thread_id: i64, payload: &Value) -> String {
+    if let Some(cwd) = payload
+        .get("cwd")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|cwd| !cwd.is_empty())
+    {
+        return cwd.to_string();
+    }
+    app.store
+        .thread(thread_id)
+        .ok()
+        .flatten()
+        .map(|thread| thread.cwd)
+        .unwrap_or_else(|| ".".to_string())
+}
+
+fn terminal_snapshot_value(
+    thread_id: i64,
+    terminal_id: &str,
+    cwd: &str,
+    snapshot: &crate::pty::TerminalSnapshot,
+) -> Value {
+    json!({
+        "threadId": thread_id.to_string(),
+        "terminalId": terminal_id,
+        "cwd": if cwd.is_empty() { "." } else { cwd },
+        "worktreePath": null,
+        "status": if snapshot.running { "running" } else { "exited" },
+        "pid": null,
+        "history": snapshot.text,
+        "exitCode": null,
+        "exitSignal": null,
+        "label": "Terminal",
+        "updatedAt": now_iso(),
+    })
+}
+
+fn terminal_size(payload: &Value) -> Option<(u16, u16)> {
+    let cols = payload.get("cols").and_then(Value::as_u64)?;
+    let rows = payload.get("rows").and_then(Value::as_u64)?;
+    Some((cols.clamp(1, 1000) as u16, rows.clamp(1, 500) as u16))
+}
+
+async fn terminal_open(app: &App, payload: &Value) -> Result<Value, String> {
+    let (thread_id, terminal_id) = terminal_thread_id(payload)?;
+    let cwd = payload_str(payload, "cwd")?.to_string();
+    app.terminals
+        .open(thread_id, std::path::PathBuf::from(&cwd))
+        .await
+        .map_err(|error| format!("{error:#}"))?;
+    if let Some((cols, rows)) = terminal_size(payload) {
+        let _ = app.terminals.resize(thread_id, rows, cols).await;
+    }
+    let snapshot = app
+        .terminals
+        .snapshot(thread_id)
+        .await
+        .ok_or_else(|| "terminal not open".to_string())?;
+    Ok(terminal_snapshot_value(thread_id, &terminal_id, &cwd, &snapshot))
+}
+
+async fn terminal_write(app: &App, payload: &Value) -> Result<Value, String> {
+    let (thread_id, _terminal_id) = terminal_thread_id(payload)?;
+    let data = payload
+        .get("data")
+        .and_then(Value::as_str)
+        .ok_or_else(|| "data required".to_string())?;
+    app.terminals
+        .write(thread_id, data.as_bytes().to_vec())
+        .await
+        .map_err(|error| format!("{error:#}"))?;
+    Ok(Value::Null)
+}
+
+async fn terminal_resize(app: &App, payload: &Value) -> Result<Value, String> {
+    let (thread_id, _terminal_id) = terminal_thread_id(payload)?;
+    let (cols, rows) = terminal_size(payload).ok_or_else(|| "cols and rows required".to_string())?;
+    app.terminals
+        .resize(thread_id, rows, cols)
+        .await
+        .map_err(|error| format!("{error:#}"))?;
+    Ok(Value::Null)
+}
+
+async fn terminal_clear(app: &App, payload: &Value) -> Result<Value, String> {
+    let (thread_id, _terminal_id) = terminal_thread_id(payload)?;
+    app.terminals
+        .clear(thread_id)
+        .await
+        .map_err(|error| format!("{error:#}"))?;
+    Ok(Value::Null)
+}
+
+async fn terminal_close(app: &App, payload: &Value) -> Result<Value, String> {
+    let (thread_id, _terminal_id) = terminal_thread_id(payload)?;
+    app.terminals
+        .close(thread_id)
+        .await
+        .map_err(|error| format!("{error:#}"))?;
+    Ok(Value::Null)
+}
+
+async fn terminal_stream(
+    app: &App,
+    tag: &str,
+    payload: &Value,
+    id: &Value,
+    tx: &mpsc::Sender<String>,
+) -> Result<(), String> {
+    let (thread_id, terminal_id) = terminal_thread_id(payload)?;
+    if tag == "terminal.attach" && app.terminals.snapshot(thread_id).await.is_none() {
+        let cwd = terminal_cwd(app, thread_id, payload);
+        app.terminals
+            .open(thread_id, std::path::PathBuf::from(&cwd))
+            .await
+            .map_err(|error| format!("{error:#}"))?;
+    }
+    let cwd = terminal_cwd(app, thread_id, payload);
+    let (snapshot, mut receiver) = app
+        .terminals
+        .subscribe(thread_id)
+        .await
+        .map_err(|error| format!("{error:#}"))?;
+    let snapshot_event = json!({
+        "type": "snapshot",
+        "snapshot": terminal_snapshot_value(thread_id, &terminal_id, &cwd, &snapshot),
+    });
+    tx.send(chunk_frame(id, vec![snapshot_event]))
+        .await
+        .map_err(|_| "connection closed".to_string())?;
+    loop {
+        tokio::select! {
+            _ = app.shutdown.cancelled() => return Ok(()),
+            chunk = receiver.recv() => {
+                match chunk {
+                    Ok(bytes) => {
+                        let event = json!({
+                            "type": "output",
+                            "threadId": thread_id.to_string(),
+                            "terminalId": terminal_id,
+                            "data": String::from_utf8_lossy(&bytes).into_owned(),
+                        });
+                        tx.send(chunk_frame(id, vec![event]))
+                            .await
+                            .map_err(|_| "connection closed".to_string())?;
+                    }
+                    Err(broadcast::error::RecvError::Lagged(_)) => {
+                        let Some(fresh) = app.terminals.snapshot(thread_id).await else {
+                            return Ok(());
+                        };
+                        let event = json!({
+                            "type": "snapshot",
+                            "snapshot": terminal_snapshot_value(thread_id, &terminal_id, &cwd, &fresh),
+                        });
+                        tx.send(chunk_frame(id, vec![event]))
+                            .await
+                            .map_err(|_| "connection closed".to_string())?;
+                    }
+                    Err(broadcast::error::RecvError::Closed) => return Ok(()),
+                }
+            }
+        }
+    }
+}
+
+async fn vcs_refresh_status(payload: &Value) -> Result<Value, String> {
+    let cwd = payload_str(payload, "cwd")?;
+    if payload.get("omitResult") == Some(&Value::Bool(true)) {
+        return Ok(json!({ "omitted": true }));
+    }
+    let detail = crate::workspace::status_detail(std::path::Path::new(cwd))
+        .await
+        .map_err(|error| format!("{error:#}"))?;
+    let files: Vec<Value> = detail
+        .files
+        .iter()
+        .map(|(path, insertions, deletions)| {
+            json!({ "path": path, "insertions": insertions, "deletions": deletions })
+        })
+        .collect();
+    Ok(json!({
+        "isRepo": detail.is_repo,
+        "hasPrimaryRemote": detail.has_primary_remote,
+        "isDefaultRef": detail.is_default_ref,
+        "refName": detail.ref_name,
+        "hasWorkingTreeChanges": !detail.files.is_empty(),
+        "workingTree": {
+            "files": files,
+            "insertions": detail.insertions,
+            "deletions": detail.deletions,
+        },
+        "hasUpstream": detail.has_upstream,
+        "aheadCount": detail.ahead,
+        "behindCount": detail.behind,
+        "pr": null,
+    }))
+}
+
+async fn vcs_list_refs(payload: &Value) -> Result<Value, String> {
+    let cwd = payload_str(payload, "cwd")?;
+    let root = std::path::Path::new(cwd);
+    let detail = crate::workspace::status_detail(root)
+        .await
+        .map_err(|error| format!("{error:#}"))?;
+    if !detail.is_repo {
+        return Ok(json!({
+            "refs": [],
+            "isRepo": false,
+            "hasPrimaryRemote": false,
+            "nextCursor": null,
+            "totalCount": 0,
+        }));
+    }
+    let kind = payload.get("refKind").and_then(Value::as_str).unwrap_or("all");
+    let include_remote = kind != "local"
+        || payload.get("includeMatchingRemoteRefs") == Some(&Value::Bool(true));
+    let query = payload
+        .get("query")
+        .and_then(Value::as_str)
+        .unwrap_or("")
+        .trim()
+        .to_lowercase();
+    let mut refs = crate::workspace::list_refs(root, include_remote)
+        .await
+        .map_err(|error| format!("{error:#}"))?;
+    if !query.is_empty() {
+        refs.retain(|r| r.name.to_lowercase().contains(&query));
+    }
+    let total = refs.len() as u64;
+    let cursor = payload
+        .get("cursor")
+        .and_then(Value::as_u64)
+        .unwrap_or(0) as usize;
+    let limit = payload
+        .get("limit")
+        .and_then(Value::as_u64)
+        .unwrap_or(100)
+        .clamp(1, 500) as usize;
+    let page: Vec<Value> = refs
+        .into_iter()
+        .skip(cursor)
+        .take(limit)
+        .map(|r| {
+            json!({
+                "name": r.name,
+                "isRemote": r.is_remote,
+                "remoteName": r.remote_name,
+                "current": r.current,
+                "isDefault": r.is_default,
+                "worktreePath": r.worktree_path,
+            })
+        })
+        .collect();
+    let consumed = cursor + page.len();
+    let next_cursor = if (consumed as u64) < total {
+        json!(consumed as u64)
+    } else {
+        Value::Null
+    };
+    Ok(json!({
+        "refs": page,
+        "isRepo": true,
+        "hasPrimaryRemote": detail.has_primary_remote,
+        "nextCursor": next_cursor,
+        "totalCount": total,
+    }))
+}
+
+async fn vcs_pull(payload: &Value) -> Result<Value, String> {
+    let cwd = payload_str(payload, "cwd")?;
+    let outcome = crate::workspace::pull(std::path::Path::new(cwd))
+        .await
+        .map_err(|error| format!("{error:#}"))?;
+    Ok(json!({
+        "status": outcome.status,
+        "refName": outcome.ref_name,
+        "upstreamRef": outcome.upstream_ref,
+    }))
 }
 
 fn selection_parts(selection: &Value) -> (String, Option<String>) {

@@ -10427,3 +10427,103 @@ async fn thread_composer_has_an_inline_provider_model_picker() -> Result<()> {
     assert!(page.contains(">codex<") || page.contains("Codex"), "{page}");
     Ok(())
 }
+
+#[tokio::test]
+async fn workspace_media_previews_stream_bytes_and_reject_escapes() -> Result<()> {
+    let directory = tempfile::tempdir()?;
+    std::fs::write(directory.path().join("pixel.png"), b"\x89PNG\r\n\x1a\nfixture")?;
+    std::fs::write(directory.path().join("doc.pdf"), b"%PDF-1.4 fixture")?;
+    std::fs::write(directory.path().join("notes.txt"), b"plain text")?;
+    let store = Store::open(Path::new(":memory:"))?;
+    let project = store.add_project(directory.path().to_str().unwrap(), "Media")?;
+    let thread = store.add_thread(
+        project.id,
+        &project.path,
+        &workbench::store::ThreadSettings {
+            title: "Media thread".into(),
+            provider: "codex".into(),
+            model: None,
+            writable: true,
+        },
+    )?;
+    let router = Server::new(store, directory.path().join("worktrees"), None, None)?.router();
+
+    let page = text(
+        get(
+            &router,
+            &format!("/thread/{}/files?path=pixel.png&file=true", thread.id),
+        )
+        .await?,
+    )
+    .await?;
+    assert!(page.contains("workspace-media"), "{page}");
+    assert!(page.contains("/thread/"), "{page}");
+    assert!(page.contains("pixel.png"), "{page}");
+
+    let page = text(
+        get(
+            &router,
+            &format!("/thread/{}/files?path=doc.pdf&file=true", thread.id),
+        )
+        .await?,
+    )
+    .await?;
+    assert!(page.contains("workspace-pdf"), "{page}");
+
+    let response = get(
+        &router,
+        &format!("/thread/{}/file?path=pixel.png", thread.id),
+    )
+    .await?;
+    assert_eq!(response.status(), StatusCode::OK);
+    assert_eq!(
+        response.headers().get(header::CONTENT_TYPE).unwrap(),
+        "image/png"
+    );
+    assert_eq!(
+        response.headers().get(header::X_CONTENT_TYPE_OPTIONS).unwrap(),
+        "nosniff"
+    );
+    assert_eq!(
+        to_bytes(response.into_body(), 1024).await?,
+        b"\x89PNG\r\n\x1a\nfixture".as_slice()
+    );
+
+    let response = get(
+        &router,
+        &format!("/thread/{}/file?path=doc.pdf", thread.id),
+    )
+    .await?;
+    assert_eq!(
+        response.headers().get(header::CONTENT_TYPE).unwrap(),
+        "application/pdf"
+    );
+
+    // Text files keep the editor path, and non-previewable/traversal paths
+    // are refused.
+    let page = text(
+        get(
+            &router,
+            &format!("/thread/{}/files?path=notes.txt&file=true", thread.id),
+        )
+        .await?,
+    )
+    .await?;
+    assert!(page.contains("plain text"), "{page}");
+    assert!(!page.contains("workspace-media"), "{page}");
+
+    let response = get(
+        &router,
+        &format!("/thread/{}/file?path=notes.txt", thread.id),
+    )
+    .await?;
+    assert_eq!(response.status(), StatusCode::BAD_REQUEST);
+
+    let response = get(
+        &router,
+        &format!("/thread/{}/file?path=../pixel.png", thread.id),
+    )
+    .await?;
+    assert!(response.status().is_client_error(), "{response:?}");
+    Ok(())
+}

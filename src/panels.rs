@@ -48,6 +48,7 @@ pub(crate) fn routes() -> Router<App> {
                 .post(save_file_form)
                 .layer(DefaultBodyLimit::max(4 * 1024 * 1024)),
         )
+        .route("/thread/{id}/file", get(file_bytes))
         .route(
             "/thread/{id}/schedules",
             get(schedules_panel).post(schedule_form),
@@ -495,6 +496,17 @@ async fn files_panel(
         )
         .unwrap();
     }
+    if selection.file
+        && let Some(preview) = media_preview_html(id, &selection.path)
+    {
+        body.push_str(&preview);
+        return Ok(Html(panel(
+            locale,
+            &tr(locale, "files"),
+            &thread,
+            &body,
+        )));
+    }
     match file_content(&thread, &selection).await {
         Ok(FileContent::Directory { entries }) if entries.is_empty() => {
             write!(body, "<p>{}</p>", tr(locale, "folder_empty")).unwrap();
@@ -540,6 +552,85 @@ async fn files_panel(
         Err(error) => write!(body, "<p role=\"alert\">{}</p>", escape(error.message())).unwrap(),
     }
     Ok(Html(panel(locale, &tr(locale, "files"), &thread, &body)))
+}
+
+/// Raw bytes for a previewable workspace file (PDF, image, audio, video).
+/// The path is resolved inside the thread's checkout, the size is capped,
+/// and the browser is told not to sniff a different type.
+async fn file_bytes(
+    State(app): State<App>,
+    RoutePath(id): RoutePath<i64>,
+    Query(selection): Query<FileSelection>,
+) -> PanelResult<Response> {
+    const MAX_MEDIA_BYTES: u64 = 64 * 1024 * 1024;
+    let thread = app.thread(id)?;
+    let mime = media_mime(&selection.path)
+        .ok_or_else(|| ApiError::bad("That file type is not previewable"))?;
+    let path = workspace::resolve_existing_within(Path::new(&thread.cwd), &selection.path)
+        .await
+        .map_err(ApiError::operation)?;
+    let metadata = tokio::fs::metadata(&path)
+        .await
+        .map_err(|error| ApiError::operation(anyhow::Error::from(error)))?;
+    if !metadata.is_file() {
+        return Err(ApiError::bad("Only files can be previewed"));
+    }
+    if metadata.len() > MAX_MEDIA_BYTES {
+        return Err(ApiError::bad("File is too large to preview (limit 64 MiB)"));
+    }
+    let bytes = tokio::fs::read(&path)
+        .await
+        .map_err(|error| ApiError::operation(anyhow::Error::from(error)))?;
+    Ok((
+        [
+            (header::CONTENT_TYPE, mime),
+            (header::X_CONTENT_TYPE_OPTIONS, "nosniff"),
+            (header::CACHE_CONTROL, "no-store"),
+        ],
+        bytes,
+    )
+        .into_response())
+}
+
+fn media_mime(path: &str) -> Option<&'static str> {
+    let extension = Path::new(path)
+        .extension()
+        .and_then(|extension| extension.to_str())?
+        .to_ascii_lowercase();
+    Some(match extension.as_str() {
+        "pdf" => "application/pdf",
+        "png" => "image/png",
+        "jpg" | "jpeg" => "image/jpeg",
+        "gif" => "image/gif",
+        "webp" => "image/webp",
+        "avif" => "image/avif",
+        "bmp" => "image/bmp",
+        "svg" => "image/svg+xml",
+        "mp3" => "audio/mpeg",
+        "wav" => "audio/wav",
+        "ogg" | "oga" => "audio/ogg",
+        "m4a" => "audio/mp4",
+        "flac" => "audio/flac",
+        "mp4" | "m4v" => "video/mp4",
+        "webm" => "video/webm",
+        "mov" => "video/quicktime",
+        _ => return None,
+    })
+}
+
+fn media_preview_html(id: i64, path: &str) -> Option<String> {
+    let mime = media_mime(path)?;
+    let src = escape(&path_url(&format!("/thread/{id}/file"), path, None));
+    let alt = escape(path);
+    Some(if mime.starts_with("image/") {
+        format!(r#"<figure class="workspace-preview"><img class="workspace-media" src="{src}" alt="{alt}"><figcaption><code>{alt}</code></figcaption></figure>"#)
+    } else if mime.starts_with("audio/") {
+        format!(r#"<figure class="workspace-preview"><audio controls src="{src}"></audio><figcaption><code>{alt}</code></figcaption></figure>"#)
+    } else if mime.starts_with("video/") {
+        format!(r#"<figure class="workspace-preview"><video controls src="{src}"></video><figcaption><code>{alt}</code></figcaption></figure>"#)
+    } else {
+        format!(r#"<iframe class="workspace-media workspace-pdf" src="{src}" title="{alt}"></iframe>"#)
+    })
 }
 
 fn file_link(id: i64, path: &str, file: bool) -> String {

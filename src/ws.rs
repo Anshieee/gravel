@@ -2631,7 +2631,7 @@ fn scheduled_task_value(
         "threadId": schedule.thread_id.to_string(),
         "workspaceStrategy": { "type": "root" },
         "modelSelection": crate::server::model_selection(&thread),
-        "runtimeMode": if thread.writable { "auto-accept-edits" } else { "approval-required" },
+        "runtimeMode": crate::server::thread_runtime_mode(&thread),
         "interactionMode": "default",
         "createdBy": "user",
         "creationSource": "web",
@@ -3409,23 +3409,9 @@ async fn clone_repository(payload: &Value) -> Result<Value, String> {
 }
 
 async fn projects_ensure_scratch(app: &App) -> Result<Value, String> {
-    let base = data_base(app);
-    let dir = base.join("scratch");
-    tokio::fs::create_dir_all(&dir)
+    let project = crate::draft_workspace::ensure_scratch(app)
         .await
-        .map_err(|error| error.to_string())?;
-    let dir_str = dir.to_string_lossy().into_owned();
-    let projects = app
-        .store
-        .projects()
-        .map_err(|error| error.to_string())?;
-    if let Some(existing) = projects.iter().find(|p| p.path == dir_str) {
-        return Ok(json!({ "projectId": existing.id.to_string() }));
-    }
-    let project = app
-        .store
-        .add_project(&dir_str, "Scratch")
-        .map_err(|error| error.to_string())?;
+        .map_err(|error| error.message().to_string())?;
     Ok(json!({ "projectId": project.id.to_string() }))
 }
 
@@ -3981,7 +3967,7 @@ async fn server_update_settings(app: &App, payload: &Value) -> Result<Value, Str
     merged_server_settings(app)
 }
 
-fn data_base(app: &App) -> std::path::PathBuf {
+pub(crate) fn data_base(app: &App) -> std::path::PathBuf {
     app.worktrees
         .parent()
         .filter(|p| !p.as_os_str().is_empty())
@@ -3997,7 +3983,7 @@ fn server_config_value(app: &App) -> Result<Value, String> {
         .unwrap_or_else(|_| ".".to_string());
     let base = data_base(app);
     Ok(json!({
-        "environment": crate::auth::environment_descriptor_value(),
+        "environment": crate::auth::environment_descriptor_value(&app.store),
         "auth": crate::auth::auth_descriptor_value(&app.auth),
         "cwd": cwd,
         "keybindingsConfigPath": format!("{cwd}/keybindings.json"),
@@ -4714,7 +4700,7 @@ async fn server_lifecycle_stream(
         "sequence": 0,
         "type": "welcome",
         "payload": {
-            "environment": crate::auth::environment_descriptor_value(),
+            "environment": crate::auth::environment_descriptor_value(&app.store),
             "cwd": cwd,
             "projectName": "Workbench",
             "bootstrapStatus": "complete",
@@ -4726,7 +4712,7 @@ async fn server_lifecycle_stream(
         "type": "ready",
         "payload": {
             "at": now_iso(),
-            "environment": crate::auth::environment_descriptor_value(),
+            "environment": crate::auth::environment_descriptor_value(&app.store),
         },
     });
     tx.send(chunk_frame(id, vec![welcome, ready]))
@@ -5236,7 +5222,7 @@ const EDITOR_IDS: [&str; 22] = [
     "file-manager", "devin",
 ];
 
-fn available_editor_ids() -> Vec<Value> {
+pub(crate) fn available_editor_ids() -> Vec<&'static str> {
     EDITOR_IDS
         .iter()
         .filter(|id| {
@@ -5245,11 +5231,11 @@ fn available_editor_ids() -> Vec<Value> {
             };
             commands.iter().any(|cmd| path_executable(cmd))
         })
-        .map(|id| json!(id))
+        .copied()
         .collect()
 }
 
-async fn open_in_editor(payload: &Value) -> Result<Value, String> {
+pub(crate) async fn open_in_editor(payload: &Value) -> Result<Value, String> {
     let cwd = payload
         .get("cwd")
         .and_then(Value::as_str)
@@ -5641,7 +5627,7 @@ async fn get_npm_release(payload: &Value) -> Result<Value, String> {
 }
 
 fn prepare_triage(app: &App, payload: &Value) -> Result<Value, String> {
-    let descriptor = crate::auth::environment_descriptor_value();
+    let descriptor = crate::auth::environment_descriptor_value(&app.store);
     let platform = &descriptor["platform"];
     let providers: Vec<String> = crate::provider::providers()
         .iter()

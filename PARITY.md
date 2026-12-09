@@ -32,10 +32,13 @@ PKCE, approval page) — token↔device-session mapping is the documented gap.
 Mid-flight when handed off: nothing half-applied; tree builds and tests pass.
 Known flake fixed: scheduledTasks.subscribe immediate-tick duplicate chunk.
 
-Build notes for the next driver: this box has no `cc` — use
-`export PATH="$HOME/zigwork/bin:$HOME/.cargo/bin:$PATH" CC=cc CARGO_INCREMENTAL=0`.
-Disk filled once (target/ hit 100%): `cargo clean` recovered 9.9GiB; keep an
-eye on `df -h /`. Snap chromium screenshots must target `$HOME/*.png`.
+Build with `PATH=/tmp/workbench-toolchain:/home/t3code/.cargo/bin:/usr/local/bin:/usr/bin:/bin`
+and `CARGO_INCREMENTAL=0`. Use the project `target/` for builds from the main
+checkout. Set `CARGO_TARGET_DIR=/home/t3code/cargo-target` when building inside a
+git worktree. Check `df -h /` before a large build and keep at least 3 GB free.
+Clear Cargo incremental data and task scratch files first. After integrating
+and verifying a worktree batch, clean any checkout-local Cargo artifacts and
+remove the worktree. Docker images and containers belong to the host services.
 
 Next three batches I would have run, in order:
 1. §5f PR write depth + §5g subscriptions: pullRequests
@@ -141,6 +144,16 @@ hierarchy (wired 2026-12-09; see §1b).
 | `pair.tsx` | `GET /pair` `src/auth.rs` `pair_page`/`render_pair` | Partial | Token pairing only; upstream pairing surface larger. Visual check 2026-12-09 vs real T3 pair screen at `127.0.0.1:3773` (card/header/alert/info-box match); no-token hosts now render the card with an explanation instead of raw JSON |
 | `guest.tsx` | — | Pending | No guest-share screen/route in Rust |
 | `__root.tsx` | `src/web.rs` HTML head/skip-link (`web.rs:936`) | Partial | Root shell only; no SPA providers/themes/i18n |
+
+### 1a. Web workspace details
+
+| Upstream component | Rust counterpart | Status | Evidence / gap |
+|---|---|---|---|
+| `Sidebar.tsx`, `__root.tsx` (workspace wordmark and document title) | `web::sidebar`, `web::render` | Exercised | 2026-12-09 headless Chromium at 1440×900 verified the T3 Code sidebar and document title against the running 0.1.15 reference at port 3773. |
+| `SidebarThreadRow.tsx`, `SidebarSectionHeader` (thread metadata and shelves) | `web::sidebar_thread`, `Store::sidebar_thread_state`, `POST /thread/{id}/settle` | Partial | 2026-12-09 Chromium scratch run checked project badges, environment labels, provider avatars, Done/Limited/Working states, and confirmed a thread moved into the collapsible Settled shelf. Limits are inferred from provider error text. Per-instance avatars, unread status, snooze, and drag ordering are pending. |
+| `OpenInPicker.tsx`, `ProjectScriptsControl.tsx`, `GitActionsControl.tsx` (draft workspace inspector) | `web::draft_inspector`, `draft_workspace::routes`, `workspace::status_detail` | Partial | 2026-12-09 Chromium scratch run verified the editor fixture, project script creation, local branch switching, diff and numstat, and the GitHub publish form against a fixture CLI. Script execution, SSH editors, and other publishing providers are pending. |
+| `ComposerPermissionsSection.tsx`, `GitActionsControl.tsx` (draft composer context) | `web::draft_view`, `assets/workbench-composer.js`, `draft_form` | Partial | 2026-12-09 Chromium at 1440×900 and 390×844 verified the checkout, Git ref, permissions, and active model display. Scratch submission verified the Codex CLI Full access arguments. The provider catalog, reasoning controls, and other providers' Full access modes are pending. |
+| `DraftHeroHeadline.tsx` (start without a project) | `GET /?scratch=true`, `draft_form`, `draft_workspace::ensure_scratch` | Partial | 2026-12-09 Chromium followed the heading action and sent a prompt to an isolated scratch directory. Scratch uses an internal project record and the browser draft lifecycle remains pending. |
 
 ### 1b. Settings screens — `_chat.settings.*.tsx` → Rust `/settings/*`
 

@@ -82,7 +82,7 @@ impl Connection {
         };
         connection.map_err(tracker_error)?.ok_or_else(|| {
             ApiError::conflict(format!(
-                "Configure the {} connection on the Workbench host",
+                "Configure the {} connection on the T3 Code host",
                 kind_label(kind)
             ))
         })

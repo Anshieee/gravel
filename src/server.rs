@@ -132,6 +132,15 @@ impl Server {
             .route("/", get(index))
             .route("/healthz", get(|| async { "ok" }))
             .route(
+                "/workbench-composer.js",
+                get(|| async {
+                    (
+                        [(header::CONTENT_TYPE, "text/javascript; charset=utf-8")],
+                        include_str!("../assets/workbench-composer.js"),
+                    )
+                }),
+            )
+            .route(
                 "/workbench.css",
                 get(|| async {
                     (
@@ -162,6 +171,7 @@ impl Server {
             .route("/project", post(project_form))
             .route("/thread", post(thread_form))
             .route("/thread/draft", post(draft_form))
+            .merge(crate::draft_workspace::routes())
             .route("/thread/{id}/settings", post(settings_form))
             .route("/thread/{id}/send", post(send_form))
             .route("/thread/{id}/delegate", post(delegate_form))
@@ -174,6 +184,7 @@ impl Server {
             .route("/thread/{id}/approval", post(approval_form))
             .route("/thread/{id}/archive", post(archive_form))
             .route("/thread/{id}/pin", post(pin_form))
+            .route("/thread/{id}/settle", post(settle_form))
             .route("/thread/{id}/export", get(export_thread))
             .route("/thread/{id}/restore", post(restore_form))
             .route("/transcript/{id}", get(transcript))
@@ -368,6 +379,14 @@ impl App {
     }
 
     pub(crate) async fn add_thread(&self, form: NewThread) -> WebResult<Thread> {
+        self.add_thread_with_access(form, false).await
+    }
+
+    async fn add_thread_with_access(
+        &self,
+        form: NewThread,
+        full_access: bool,
+    ) -> WebResult<Thread> {
         let project = self
             .store
             .project(form.project_id)?
@@ -377,7 +396,13 @@ impl App {
             None => project.path,
             Some(branch) => self.worktree(&project, &branch).await?,
         };
-        Ok(self.store.add_thread(project.id, &cwd, &settings)?)
+        if full_access {
+            Ok(self
+                .store
+                .add_full_access_thread(project.id, &cwd, &settings)?)
+        } else {
+            Ok(self.store.add_thread(project.id, &cwd, &settings)?)
+        }
     }
 
     pub(crate) async fn worktree(&self, project: &Project, branch: &str) -> WebResult<String> {
@@ -817,6 +842,7 @@ fn run_request(thread: Thread, snapshot: &Snapshot, prompt: &str) -> RunRequest 
         },
         session_id: thread.session_id,
         writable: thread.writable,
+        full_access: thread.full_access,
     }
 }
 
@@ -960,12 +986,19 @@ struct Pin {
 }
 
 #[derive(Deserialize)]
+struct Settle {
+    settled: bool,
+}
+
+#[derive(Deserialize)]
 struct Selection {
     thread: Option<i64>,
     project: Option<i64>,
     inspector: Option<bool>,
     #[serde(default)]
     archived: bool,
+    #[serde(default)]
+    scratch: bool,
 }
 
 #[derive(Serialize)]
@@ -987,6 +1020,27 @@ async fn index(
         .store
         .threads(query.archived || selected.as_ref().is_some_and(|s| s.thread.archived))?;
     let providers = provider::providers();
+    let (settled_threads, limited_threads) = app.store.sidebar_thread_state()?;
+    let environment_label = auth::environment_label(&app.store);
+    let settings = app
+        .store
+        .server_settings_json()?
+        .and_then(|settings| serde_json::from_str::<serde_json::Value>(&settings).ok());
+    let default_runtime_mode = settings
+        .as_ref()
+        .and_then(|settings| settings["defaultRuntimeMode"].as_str());
+    let draft_project = if query.scratch || selected.is_some() {
+        None
+    } else {
+        query
+            .project
+            .and_then(|id| projects.iter().find(|project| project.id == id))
+            .or_else(|| projects.first())
+    };
+    let draft_workspace = match draft_project {
+        Some(project) => Some(crate::draft_workspace::DraftWorkspace::load(&app, project).await?),
+        None => None,
+    };
     let page = web::Page {
         projects: &projects,
         threads: &threads,
@@ -1005,12 +1059,19 @@ async fn index(
             .as_ref()
             .map_or(&[], |snapshot| snapshot.issues.as_slice()),
         providers: &providers,
+        environment_label: &environment_label,
+        settled_threads: &settled_threads,
+        limited_threads: &limited_threads,
+        draft_project,
+        draft_workspace: draft_workspace.as_ref(),
+        scratch: query.scratch,
+        default_runtime_mode,
         notice: None,
         signed_in: app.auth.requires_token(),
         can_operate: principal.operates(),
         can_manage_access: app.auth.requires_token() && principal.administers(),
-        project_id: query.project,
         inspector: query.inspector.unwrap_or(true),
+        inspector_explicit: query.inspector.is_some(),
         appearance: crate::settings_ui::theme_from_headers(&headers).as_str(),
     };
     Ok(Html(web::render(page)))
@@ -1052,6 +1113,22 @@ async fn approval_form(
     thread_response(id, app.decide(id, form))
 }
 
+async fn settle_form(
+    State(app): State<App>,
+    RoutePath(id): RoutePath<i64>,
+    Form(form): Form<Settle>,
+) -> Response {
+    let result = (|| {
+        app.thread(id)?;
+        if !app.store.set_thread_settled(id, form.settled)? {
+            return Err(ApiError::conflict("Only inactive threads can be settled"));
+        }
+        let _ = app.updates.send(id);
+        Ok(())
+    })();
+    thread_response(id, result)
+}
+
 async fn approval_json(
     State(app): State<App>,
     RoutePath(id): RoutePath<i64>,
@@ -1084,9 +1161,8 @@ async fn draft_form(State(app): State<App>, request: Request) -> Response {
                 .find(|(key, _)| key == name)
                 .map(|(_, value)| value)
         };
-        let project_id = field("project_id")
-            .and_then(|value| value.parse().ok())
-            .ok_or_else(|| ApiError::bad("Choose a project for this thread"))?;
+        let project_id = field("project_id").and_then(|value| value.parse().ok());
+        let scratch = field("scratch").is_some_and(|value| value == "true");
         let provider = field("provider").cloned().unwrap_or_else(|| "codex".into());
         check_available(&provider)?;
         let title: String = input
@@ -1100,18 +1176,38 @@ async fn draft_form(State(app): State<App>, request: Request) -> Response {
             .chars()
             .take(120)
             .collect();
+        let runtime_mode = field("runtime_mode").map(String::as_str);
+        let full_access = runtime_mode == Some("full-access");
+        if full_access && !provider::supports_full_access(&provider) {
+            return Err(ApiError::bad(
+                "Full access is unavailable for this provider",
+            ));
+        }
+        let writable = match runtime_mode {
+            Some("approval-required") => false,
+            Some("auto-accept-edits" | "full-access") => true,
+            None => field("writable").is_some_and(|value| value == "true"),
+            _ => return Err(ApiError::bad("Select a supported permissions mode")),
+        };
+        let branch = field("branch").cloned();
+        let model = field("model").cloned();
+        let prompt = input.into_prompt()?;
+        validate_prompt(&prompt)?;
         let form = NewThread {
-            project_id,
-            branch: field("branch").cloned(),
+            project_id: match (scratch, project_id) {
+                (true, None) => crate::draft_workspace::ensure_scratch(&app).await?.id,
+                (false, Some(id)) => id,
+                _ => return Err(ApiError::bad("Choose a project or start without one")),
+            },
+            branch,
             settings: Settings {
                 title,
                 provider,
-                model: field("model").cloned(),
-                writable: field("writable").is_some_and(|value| value == "true"),
+                model,
+                writable,
             },
         };
-        let prompt = input.into_prompt()?;
-        let thread = app.add_thread(form).await?;
+        let thread = app.add_thread_with_access(form, full_access).await?;
         app.send(thread.id, prompt).await?;
         Ok(thread_url(thread.id))
     }
@@ -1707,6 +1803,16 @@ pub(crate) fn model_selection(thread: &Thread) -> serde_json::Value {
     selection
 }
 
+pub(crate) fn thread_runtime_mode(thread: &Thread) -> &'static str {
+    if thread.full_access {
+        "full-access"
+    } else if thread.writable {
+        "auto-accept-edits"
+    } else {
+        "approval-required"
+    }
+}
+
 fn app_thread(
     thread: &Thread,
     parent_id: Option<i64>,
@@ -1727,7 +1833,7 @@ fn app_thread(
         "title": thread_title(thread),
         "providerInstanceId": thread.provider,
         "modelSelection": selection,
-        "runtimeMode": if thread.writable { "auto-accept-edits" } else { "approval-required" },
+        "runtimeMode": thread_runtime_mode(thread),
         "interactionMode": "default",
         "branch": null,
         "worktreePath": worktree_path,
@@ -2168,7 +2274,7 @@ fn thread_response<T>(id: i64, result: WebResult<T>) -> Response {
     form_response(result.map(|_| target.clone()), &target)
 }
 
-fn form_response(result: WebResult<String>, back: &str) -> Response {
+pub(crate) fn form_response(result: WebResult<String>, back: &str) -> Response {
     match result {
         Ok(url) => Redirect::to(&url).into_response(),
         Err(ApiError(status, reason)) => {
@@ -2178,7 +2284,7 @@ fn form_response(result: WebResult<String>, back: &str) -> Response {
     }
 }
 
-fn validate_label<'a>(text: &'a str, max: usize, label: &str) -> WebResult<&'a str> {
+pub(crate) fn validate_label<'a>(text: &'a str, max: usize, label: &str) -> WebResult<&'a str> {
     let text = text.trim();
     if text.is_empty() || text.len() > max || text.chars().any(char::is_control) {
         return Err(ApiError::bad(format!(

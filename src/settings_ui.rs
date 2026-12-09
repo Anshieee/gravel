@@ -380,7 +380,7 @@ fn render_shell(
 <html lang="en" data-appearance-mode="{mode}">
 <head><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1">
 <meta name="color-scheme" content="light dark">
-<title>{label} · Settings · Workbench</title><link rel="stylesheet" href="/workbench.css"></head>
+<title>{label} · Settings · T3 Code</title><link rel="stylesheet" href="/workbench.css"></head>
 <body><a class="skip-link" href="#settings-content">Skip to settings content</a>
 <div class="settings-shell">
 <aside class="settings-sidebar">{nav}{sign_out}</aside>

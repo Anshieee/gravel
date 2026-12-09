@@ -1947,6 +1947,7 @@ mod tests {
             prompt: "hello".to_string(),
             session_id: None,
             writable: false,
+            full_access: false,
         }
     }
 
@@ -2702,6 +2703,7 @@ for raw in sys.stdin:
             prompt: "Do the thing".to_string(),
             session_id: session_id.map(str::to_string),
             writable,
+            full_access: false,
         };
         let (tx, mut rx) = mpsc::channel::<AgentEvent>(256);
         let collector = tokio::spawn(async move {

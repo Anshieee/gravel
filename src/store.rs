@@ -21,6 +21,12 @@ pub struct Project {
     pub path: String,
 }
 
+pub(crate) struct ProjectScript {
+    pub id: i64,
+    pub name: String,
+    pub command: String,
+}
+
 #[derive(Debug, Clone, Serialize)]
 pub struct Thread {
     pub id: i64,
@@ -30,6 +36,8 @@ pub struct Thread {
     pub model: Option<String>,
     pub status: String,
     pub writable: bool,
+    #[serde(skip)]
+    pub(crate) full_access: bool,
     pub cwd: String,
     pub archived: bool,
     pub pinned: bool,
@@ -181,6 +189,13 @@ impl Store {
                 session_id TEXT,
                 updated_at INTEGER NOT NULL
             );
+            CREATE TABLE IF NOT EXISTS project_scripts (
+                id INTEGER PRIMARY KEY,
+                project_id INTEGER NOT NULL REFERENCES projects(id) ON DELETE CASCADE,
+                name TEXT NOT NULL,
+                command TEXT NOT NULL,
+                UNIQUE(project_id, name)
+            );
             CREATE TABLE IF NOT EXISTS messages (
                 id INTEGER PRIMARY KEY,
                 thread_id INTEGER NOT NULL REFERENCES threads(id),
@@ -189,6 +204,9 @@ impl Store {
                 created_at INTEGER NOT NULL
             );
             CREATE TABLE IF NOT EXISTS thread_pins (
+                thread_id INTEGER PRIMARY KEY REFERENCES threads(id)
+            );
+            CREATE TABLE IF NOT EXISTS thread_settlements (
                 thread_id INTEGER PRIMARY KEY REFERENCES threads(id)
             );
             CREATE TABLE IF NOT EXISTS imported_t3_threads (
@@ -438,6 +456,113 @@ impl Store {
         })
     }
 
+    pub(crate) fn project_scripts(&self, project_id: i64) -> Result<Vec<ProjectScript>> {
+        self.query(|conn| {
+            let mut stmt = conn.prepare(
+                "SELECT id, name, command FROM project_scripts WHERE project_id = ?1 ORDER BY id",
+            )?;
+            Ok(stmt
+                .query_map([project_id], |row| {
+                    Ok(ProjectScript {
+                        id: row.get(0)?,
+                        name: row.get(1)?,
+                        command: row.get(2)?,
+                    })
+                })?
+                .collect::<rusqlite::Result<_>>()?)
+        })
+    }
+
+    pub(crate) fn add_project_script(
+        &self,
+        project_id: i64,
+        name: &str,
+        command: &str,
+    ) -> Result<bool> {
+        self.query(|conn| {
+            Ok(conn.execute(
+                "INSERT INTO project_scripts (project_id, name, command) VALUES (?1, ?2, ?3)
+                 ON CONFLICT(project_id, name) DO NOTHING",
+                params![project_id, name, command],
+            )? == 1)
+        })
+    }
+
+    pub(crate) fn delete_project_script(&self, project_id: i64, id: i64) -> Result<()> {
+        self.query(|conn| {
+            conn.execute(
+                "DELETE FROM project_scripts WHERE project_id = ?1 AND id = ?2",
+                params![project_id, id],
+            )?;
+            Ok(())
+        })
+    }
+
+    pub(crate) fn sidebar_thread_state(
+        &self,
+    ) -> Result<(
+        std::collections::HashSet<i64>,
+        std::collections::HashSet<i64>,
+    )> {
+        self.query(|conn| {
+            let settled = conn
+                .prepare("SELECT thread_id FROM thread_settlements")?
+                .query_map([], |row| row.get(0))?
+                .collect::<rusqlite::Result<_>>()?;
+            let limited = conn
+                .prepare(
+                    "SELECT t.id, m.text FROM threads t
+                    JOIN messages m ON m.id = (
+                        SELECT id FROM messages WHERE thread_id = t.id ORDER BY id DESC LIMIT 1
+                    )
+                    WHERE t.status = 'failed' AND m.role = 'status'",
+                )?
+                .query_map([], |row| Ok((row.get(0)?, row.get::<_, String>(1)?)))?
+                .collect::<rusqlite::Result<Vec<_>>>()?
+                .into_iter()
+                .filter_map(|(id, text)| {
+                    let text = text.to_ascii_lowercase();
+                    [
+                        "rate limit",
+                        "usage limit",
+                        "quota exceeded",
+                        "exceeded your current quota",
+                        "too many requests",
+                        "insufficient_quota",
+                    ]
+                    .iter()
+                    .any(|phrase| text.contains(phrase))
+                    .then_some(id)
+                })
+                .collect();
+            Ok((settled, limited))
+        })
+    }
+
+    pub(crate) fn set_thread_settled(&self, id: i64, settled: bool) -> Result<bool> {
+        self.query(|conn| {
+            let tx = conn.transaction()?;
+            let eligible = tx.query_row(
+                "SELECT EXISTS(SELECT 1 FROM threads WHERE id = ?1 AND NOT archived AND status != 'running')",
+                [id],
+                |row| row.get::<_, bool>(0),
+            )?;
+            if !eligible {
+                return Ok(false);
+            }
+            if settled {
+                tx.execute(
+                    "INSERT OR IGNORE INTO thread_settlements (thread_id) VALUES (?1)",
+                    [id],
+                )?;
+            } else {
+                tx.execute("DELETE FROM thread_settlements WHERE thread_id = ?1", [id])?;
+            }
+            tx.commit()?;
+            Ok(true)
+        })
+    }
+
     pub fn thread(&self, id: i64) -> Result<Option<Thread>> {
         self.query(|conn| thread_from(conn, id))
     }
@@ -544,7 +669,16 @@ impl Store {
         cwd: &str,
         settings: &ThreadSettings,
     ) -> Result<Thread> {
-        self.add_related_thread(project_id, cwd, settings, None)
+        self.insert_thread(project_id, cwd, settings, None, false)
+    }
+
+    pub(crate) fn add_full_access_thread(
+        &self,
+        project_id: i64,
+        cwd: &str,
+        settings: &ThreadSettings,
+    ) -> Result<Thread> {
+        self.insert_thread(project_id, cwd, settings, None, true)
     }
 
     pub fn add_related_thread(
@@ -553,6 +687,17 @@ impl Store {
         cwd: &str,
         settings: &ThreadSettings,
         parent_id: Option<i64>,
+    ) -> Result<Thread> {
+        self.insert_thread(project_id, cwd, settings, parent_id, false)
+    }
+
+    fn insert_thread(
+        &self,
+        project_id: i64,
+        cwd: &str,
+        settings: &ThreadSettings,
+        parent_id: Option<i64>,
+        full_access: bool,
     ) -> Result<Thread> {
         self.query(|conn| {
             let tx = conn.transaction()?;
@@ -564,7 +709,7 @@ impl Store {
                     settings.title,
                     settings.provider,
                     settings.model,
-                    settings.writable,
+                    if full_access { 2 } else { i64::from(settings.writable) },
                     cwd,
                     timestamp(),
                 ],
@@ -586,9 +731,10 @@ impl Store {
         self.query(|conn| {
             Ok(conn.execute(
                 "UPDATE threads SET title = ?1,
-                    session_id = CASE WHEN provider IS NOT ?2 OR model IS NOT ?3 OR writable IS NOT ?4
+                    session_id = CASE WHEN provider IS NOT ?2 OR model IS NOT ?3 OR (writable != 0) IS NOT ?4
                         THEN NULL ELSE session_id END,
-                    provider = ?2, model = ?3, writable = ?4, updated_at = ?5
+                    writable = CASE WHEN writable = 2 AND provider = ?2 AND ?4 THEN 2 ELSE ?4 END,
+                    provider = ?2, model = ?3, updated_at = ?5
                 WHERE id = ?6 AND status != 'running'",
                 params![
                     settings.title,
@@ -1246,6 +1392,10 @@ fn start_run(tx: &Transaction<'_>, thread_id: i64, prompt: &str) -> Result<Optio
         return Ok(None);
     }
     let thread = thread_from(tx, thread_id)?.context("Active thread disappeared")?;
+    tx.execute(
+        "DELETE FROM thread_settlements WHERE thread_id = ?1",
+        [thread_id],
+    )?;
     insert_message(tx, thread_id, "user", prompt)?;
     tx.execute(
         "INSERT INTO runs (thread_id, status, started_at) VALUES (?1, 'running', ?2)",
@@ -1300,6 +1450,7 @@ fn upsert_project(conn: &Connection, path: &str, name: &str) -> Result<(Project,
 }
 
 fn thread_row(row: &Row<'_>) -> rusqlite::Result<Thread> {
+    let access: i64 = row.get(6)?;
     Ok(Thread {
         id: row.get(0)?,
         project_id: row.get(1)?,
@@ -1307,7 +1458,8 @@ fn thread_row(row: &Row<'_>) -> rusqlite::Result<Thread> {
         provider: row.get(3)?,
         model: row.get(4)?,
         status: row.get(5)?,
-        writable: row.get(6)?,
+        writable: access != 0,
+        full_access: access == 2,
         cwd: row.get(7)?,
         archived: row.get(8)?,
         session_id: row.get(9)?,

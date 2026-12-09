@@ -4445,6 +4445,7 @@ mod tests {
             prompt: prompt.to_string(),
             session_id: None,
             writable: false,
+            full_access: false,
         }
     }
 

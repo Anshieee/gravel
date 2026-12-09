@@ -33,7 +33,7 @@
 //! `approvalsReviewer: "user"`, and a sandbox of `read-only` when
 //! `RunRequest::writable` is false or `workspace-write` when it is true
 //! (turns use the equivalent `readOnly` / `workspaceWrite` sandbox policy).
-//! `danger-full-access` is never requested.
+//! Explicit full-access requests use the unrestricted Codex sandbox.
 //!
 //! The only server→client requests forwarded to the authenticated user are
 //! the v2 command and file-change approval requests
@@ -267,23 +267,46 @@ fn build_initialize_params() -> Value {
     })
 }
 
-fn sandbox_mode(writable: bool) -> &'static str {
-    if writable {
+fn sandbox_mode(writable: bool, full_access: bool) -> &'static str {
+    if full_access {
+        "danger-full-access"
+    } else if writable {
         "workspace-write"
     } else {
         "read-only"
     }
 }
 
-fn sandbox_policy_value(writable: bool) -> Value {
-    if writable {
+fn sandbox_policy_value(writable: bool, full_access: bool) -> Value {
+    if full_access {
+        json!({ "type": "dangerFullAccess" })
+    } else if writable {
         json!({ "type": "workspaceWrite" })
     } else {
         json!({ "type": "readOnly" })
     }
 }
 
-fn build_thread_start_params(cwd: &Path, model: Option<&str>, writable: bool) -> Value {
+fn approval_policy(full_access: bool) -> Value {
+    if full_access {
+        json!({ "granular": {
+            "mcp_elicitations": true,
+            "request_permissions": false,
+            "rules": false,
+            "sandbox_approval": false,
+            "skill_approval": false,
+        }})
+    } else {
+        json!("on-request")
+    }
+}
+
+fn build_thread_start_params(
+    cwd: &Path,
+    model: Option<&str>,
+    writable: bool,
+    full_access: bool,
+) -> Value {
     let mut params = Map::new();
     params.insert(
         "cwd".to_string(),
@@ -292,17 +315,14 @@ fn build_thread_start_params(cwd: &Path, model: Option<&str>, writable: bool) ->
     if let Some(model) = model {
         params.insert("model".to_string(), Value::String(model.to_string()));
     }
-    params.insert(
-        "approvalPolicy".to_string(),
-        Value::String("on-request".to_string()),
-    );
+    params.insert("approvalPolicy".to_string(), approval_policy(full_access));
     params.insert(
         "approvalsReviewer".to_string(),
         Value::String("user".to_string()),
     );
     params.insert(
         "sandbox".to_string(),
-        Value::String(sandbox_mode(writable).to_string()),
+        Value::String(sandbox_mode(writable, full_access).to_string()),
     );
     Value::Object(params)
 }
@@ -312,6 +332,7 @@ fn build_thread_resume_params(
     cwd: &Path,
     model: Option<&str>,
     writable: bool,
+    full_access: bool,
 ) -> Value {
     let mut params = Map::new();
     params.insert("threadId".to_string(), Value::String(thread_id.to_string()));
@@ -324,17 +345,14 @@ fn build_thread_resume_params(
     if let Some(model) = model {
         params.insert("model".to_string(), Value::String(model.to_string()));
     }
-    params.insert(
-        "approvalPolicy".to_string(),
-        Value::String("on-request".to_string()),
-    );
+    params.insert("approvalPolicy".to_string(), approval_policy(full_access));
     params.insert(
         "approvalsReviewer".to_string(),
         Value::String("user".to_string()),
     );
     params.insert(
         "sandbox".to_string(),
-        Value::String(sandbox_mode(writable).to_string()),
+        Value::String(sandbox_mode(writable, full_access).to_string()),
     );
     Value::Object(params)
 }
@@ -345,6 +363,7 @@ fn build_turn_start_params(
     prompt: &str,
     model: Option<&str>,
     writable: bool,
+    full_access: bool,
 ) -> Value {
     let mut params = Map::new();
     params.insert("threadId".to_string(), Value::String(thread_id.to_string()));
@@ -359,15 +378,15 @@ fn build_turn_start_params(
     if let Some(model) = model {
         params.insert("model".to_string(), Value::String(model.to_string()));
     }
-    params.insert(
-        "approvalPolicy".to_string(),
-        Value::String("on-request".to_string()),
-    );
+    params.insert("approvalPolicy".to_string(), approval_policy(full_access));
     params.insert(
         "approvalsReviewer".to_string(),
         Value::String("user".to_string()),
     );
-    params.insert("sandboxPolicy".to_string(), sandbox_policy_value(writable));
+    params.insert(
+        "sandboxPolicy".to_string(),
+        sandbox_policy_value(writable, full_access),
+    );
     Value::Object(params)
 }
 
@@ -1720,6 +1739,7 @@ async fn run_inner(
     };
     let prompt = request.prompt.clone();
     let writable = request.writable;
+    let full_access = request.full_access;
 
     tracing::info!(
         provider = "codex-app",
@@ -2000,12 +2020,12 @@ async fn run_inner(
                                 let (method, params, pending_kind) = match session_id.as_deref() {
                                     Some(existing) => (
                                         "thread/resume",
-                                        build_thread_resume_params(existing, &cwd, model.as_deref(), writable),
+                                        build_thread_resume_params(existing, &cwd, model.as_deref(), writable, full_access),
                                         PendingKind::ThreadResume,
                                     ),
                                     None => (
                                         "thread/start",
-                                        build_thread_start_params(&cwd, model.as_deref(), writable),
+                                        build_thread_start_params(&cwd, model.as_deref(), writable, full_access),
                                         PendingKind::ThreadStart,
                                     ),
                                 };
@@ -2074,6 +2094,7 @@ async fn run_inner(
                                             &prompt,
                                             model.as_deref(),
                                             writable,
+                                            full_access,
                                         ),
                                     ),
                                 ) {
@@ -2406,6 +2427,7 @@ mod tests {
             prompt: prompt.to_string(),
             session_id: None,
             writable: false,
+            full_access: false,
         }
     }
 
@@ -2462,7 +2484,7 @@ mod tests {
     fn thread_and_turn_params_use_on_request_and_never_full_access() {
         let cwd = Path::new("/work/proj");
         for writable in [false, true] {
-            let start = build_thread_start_params(cwd, Some("gpt-test"), writable);
+            let start = build_thread_start_params(cwd, Some("gpt-test"), writable, false);
             assert_eq!(start["cwd"], "/work/proj");
             assert_eq!(start["model"], "gpt-test");
             assert_eq!(start["approvalPolicy"], "on-request");
@@ -2476,14 +2498,14 @@ mod tests {
                 }
             );
 
-            let resume = build_thread_resume_params("t-1", cwd, None, writable);
+            let resume = build_thread_resume_params("t-1", cwd, None, writable, false);
             assert_eq!(resume["threadId"], "t-1");
             assert_eq!(resume["excludeTurns"], true);
             assert_eq!(resume["approvalPolicy"], "on-request");
             assert_eq!(resume["approvalsReviewer"], "user");
             assert!(resume.get("model").is_none());
 
-            let turn = build_turn_start_params("t-1", cwd, "hello\nworld", None, writable);
+            let turn = build_turn_start_params("t-1", cwd, "hello\nworld", None, writable, false);
             assert_eq!(turn["threadId"], "t-1");
             assert_eq!(turn["input"][0]["type"], "text");
             assert_eq!(turn["input"][0]["text"], "hello\nworld");
@@ -3130,6 +3152,7 @@ for raw in sys.stdin:
             prompt: "Do the thing".to_string(),
             session_id: session_id.map(str::to_string),
             writable,
+            full_access: false,
         };
         let (tx, mut rx) = mpsc::channel::<AgentEvent>(256);
         let (dec_tx, dec_rx) = mpsc::channel::<ApprovalDecision>(16);
@@ -3341,6 +3364,7 @@ for raw in sys.stdin:
             prompt: "Do the thing".to_string(),
             session_id: None,
             writable: false,
+            full_access: false,
         };
         let (tx, mut rx) = mpsc::channel::<AgentEvent>(256);
         let (_dec_tx, dec_rx) = mpsc::channel::<ApprovalDecision>(16);

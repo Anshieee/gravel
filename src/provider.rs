@@ -28,8 +28,8 @@
 //! # Permissions (`RunRequest::writable`)
 //!
 //! * Codex: `--sandbox read-only` when not writable, `workspace-write` when
-//!   writable. Neither `--dangerously-bypass-approvals-and-sandbox` nor the
-//!   `danger-full-access` sandbox is ever passed. On resume, Codex carries
+//!   writable. An explicit full-access selection uses the
+//!   `danger-full-access` sandbox. On resume, Codex carries
 //!   over the original session's sandbox policy (`exec resume` has no
 //!   sandbox flag), so `writable` does not change a resumed Codex session.
 //! * Claude Code: `--permission-mode dontAsk` when not writable (anything
@@ -141,6 +141,12 @@ pub struct RunRequest {
     /// Whether the agent may modify the workspace. See the module docs for
     /// the per-provider permission mapping.
     pub writable: bool,
+    /// Explicitly request an unrestricted runtime for a supporting provider.
+    pub full_access: bool,
+}
+
+pub(crate) fn supports_full_access(provider: &str) -> bool {
+    matches!(provider, "codex" | "codex-app")
 }
 
 /// One streamed event from a provider run.
@@ -218,6 +224,10 @@ pub async fn run(
     events: Sender<AgentEvent>,
     cancel: CancellationToken,
 ) -> Result<()> {
+    anyhow::ensure!(
+        !request.full_access || request.provider == "codex",
+        "Full access is unavailable for this provider"
+    );
     if request.provider == "acp" {
         return crate::acp::run(request, events, cancel).await;
     }
@@ -290,6 +300,14 @@ async fn run_with_program(
         session_id.as_deref(),
         request.writable,
     );
+    if request.full_access {
+        if let Some(index) = built.args.iter().position(|arg| arg == "--sandbox") {
+            built.args[index + 1] = "danger-full-access".into();
+        }
+        built
+            .args
+            .splice(0..0, ["--ask-for-approval".into(), "never".into()]);
+    }
     let prompt_on_stdin = kind == ProviderKind::Codex;
     if prompt_on_stdin {
         *built
@@ -1472,6 +1490,7 @@ mod tests {
             prompt: prompt.to_string(),
             session_id: None,
             writable: false,
+            full_access: false,
         }
     }
 

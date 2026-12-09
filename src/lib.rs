@@ -5,6 +5,7 @@ mod browser;
 mod codex_app;
 mod cursor;
 mod devices;
+mod draft_workspace;
 pub(crate) mod extra_forges;
 mod extra_providers;
 mod forge;

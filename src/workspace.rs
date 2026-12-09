@@ -328,6 +328,7 @@ pub(crate) async fn status_detail(cwd: &Path) -> Result<StatusDetail> {
     let mut paths: Vec<String> = Vec::new();
     for line in porcelain.lines() {
         if let Some(header) = line.strip_prefix("## ") {
+            let header = header.strip_prefix("No commits yet on ").unwrap_or(header);
             let head = header.split(' ').next().unwrap_or_default();
             let branch = head.split("...").next().unwrap_or_default();
             if !branch.is_empty() && branch != "HEAD" {
@@ -358,6 +359,8 @@ pub(crate) async fn status_detail(cwd: &Path) -> Result<StatusDetail> {
         &[
             "diff".to_string(),
             "--numstat".to_string(),
+            "--no-ext-diff".to_string(),
+            "--no-textconv".to_string(),
             "HEAD".to_string(),
         ],
         GIT_TIMEOUT,

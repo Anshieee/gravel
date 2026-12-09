@@ -7,7 +7,7 @@ use std::{
 use anyhow::{Result, ensure};
 use axum::{
     Extension, Form, Json, Router,
-    extract::{FromRef, Path, Query, Request, State},
+    extract::{Path, Query, Request, State},
     http::{
         HeaderMap, HeaderName, HeaderValue, Method, StatusCode, Uri, header, uri::Authority,
     },
@@ -291,6 +291,7 @@ pub(crate) async fn guard(State(auth): State<Auth>, mut req: Request, next: Next
     };
 
     let path = req.uri().path();
+    let workspace_shell = path == "/";
     if !matches!(*req.method(), Method::GET | Method::HEAD | Method::OPTIONS) || path == "/mcp" {
         let origin_ok = match req.headers().get(header::ORIGIN) {
             Some(value) => value
@@ -301,33 +302,35 @@ pub(crate) async fn guard(State(auth): State<Auth>, mut req: Request, next: Next
         if !origin_ok {
             return (
                 StatusCode::FORBIDDEN,
-                "Use the Workbench origin to submit requests",
+                "Use the T3 Code origin to submit requests",
             )
                 .into_response();
         }
     }
 
-    let public = path.starts_with("/api/hooks/") || matches!(
-        path,
-        "/healthz"
-            | "/login"
-            | "/workbench.css"
-            | "/inter-variable.woff2"
-            | "/pair"
-            | "/api/v1/auth/pair/redeem"
-            | "/.well-known/t3/environment"
-            | "/api/auth/session"
-            | "/api/auth/browser-session"
-            | "/oauth/mcp/register"
-            | "/oauth/mcp/authorize"
-            | "/oauth/mcp/token"
-            | "/oauth/mcp/revoke"
-            | "/connect-agent"
-            | "/connect-agent/decision"
-            | "/.well-known/oauth-protected-resource"
-            | "/.well-known/oauth-protected-resource/mcp"
-            | "/.well-known/oauth-authorization-server"
-    );
+    let public = path.starts_with("/api/hooks/")
+        || matches!(
+            path,
+            "/healthz"
+                | "/login"
+                | "/workbench.css"
+                | "/workbench-composer.js"
+                | "/inter-variable.woff2"
+                | "/pair"
+                | "/api/v1/auth/pair/redeem"
+                | "/.well-known/t3/environment"
+                | "/api/auth/session"
+                | "/api/auth/browser-session"
+                | "/oauth/mcp/register"
+                | "/oauth/mcp/authorize"
+                | "/oauth/mcp/token"
+                | "/oauth/mcp/revoke"
+                | "/connect-agent"
+                | "/connect-agent/decision"
+                | "/.well-known/oauth-protected-resource"
+                | "/.well-known/oauth-protected-resource/mcp"
+                | "/.well-known/oauth-authorization-server"
+        );
     let mut refresh_cookie = None;
     let mut session_info = SessionInfo {
         authenticated: true,
@@ -441,12 +444,18 @@ pub(crate) async fn guard(State(auth): State<Auth>, mut req: Request, next: Next
     }
     for (name, value) in [
         ("x-content-type-options", "nosniff"),
-        ("referrer-policy", "no-referrer"),
+        // Chromium sends an opaque Origin on form navigation under no-referrer.
+        // Keep the Origin check strict while withholding referrers off-origin.
+        ("referrer-policy", "same-origin"),
         ("cache-control", "no-store"),
         ("x-frame-options", "SAMEORIGIN"),
         (
             "content-security-policy",
-            "default-src 'none'; style-src 'self'; font-src 'self'; img-src 'self'; frame-src 'self'; frame-ancestors 'self'; form-action 'self'; base-uri 'none'",
+            if workspace_shell {
+                "default-src 'none'; script-src 'self'; style-src 'self'; font-src 'self'; img-src 'self'; frame-src 'self'; frame-ancestors 'self'; form-action 'self'; base-uri 'none'"
+            } else {
+                "default-src 'none'; style-src 'self'; font-src 'self'; img-src 'self'; frame-src 'self'; frame-ancestors 'self'; form-action 'self'; base-uri 'none'"
+            },
         ),
     ] {
         headers
@@ -505,11 +514,7 @@ fn read_only_route(method: &Method, path: &str) -> bool {
     }
 }
 
-pub(crate) fn routes<S>() -> Router<S>
-where
-    S: Clone + Send + Sync + 'static,
-    Auth: FromRef<S>,
-{
+pub(crate) fn routes() -> Router<crate::server::App> {
     Router::new()
         .route("/.well-known/t3/environment", get(environment_descriptor))
         .route(
@@ -624,18 +629,31 @@ fn platform_arch() -> &'static str {
 /// (`GET /.well-known/t3/environment`, success
 /// `ExecutionEnvironmentDescriptor`). Single-environment host: id `local`,
 /// no optional capabilities claimed.
-pub(crate) fn environment_descriptor_value() -> Value {
+pub(crate) fn environment_descriptor_value(store: &Store) -> Value {
     json!({
         "environmentId": "local",
-        "label": "Workbench",
+        "label": environment_label(store),
         "platform": { "os": platform_os(), "arch": platform_arch() },
         "serverVersion": env!("CARGO_PKG_VERSION"),
         "capabilities": {},
     })
 }
 
-async fn environment_descriptor() -> Json<Value> {
-    Json(environment_descriptor_value())
+pub(crate) fn environment_label(store: &Store) -> String {
+    std::env::var("WORKBENCH_ENVIRONMENT_LABEL")
+        .ok()
+        .or_else(|| {
+            let settings = store.server_settings_json().ok().flatten()?;
+            let settings: Value = serde_json::from_str(&settings).ok()?;
+            settings["environmentName"].as_str().map(str::to_owned)
+        })
+        .map(|label| label.trim().to_owned())
+        .filter(|label| !label.is_empty() && !label.chars().any(char::is_control))
+        .unwrap_or_else(|| "Local".into())
+}
+
+async fn environment_descriptor(State(app): State<crate::server::App>) -> Json<Value> {
+    Json(environment_descriptor_value(&app.store))
 }
 
 /// Upstream `ServerAuthDescriptor` for this host's auth configuration.
@@ -747,7 +765,7 @@ fn protected_resource_value(auth: &Auth, headers: &HeaderMap, suffix: &str) -> V
         "authorization_servers": [origin],
         "scopes_supported": ALL_ENVIRONMENT_SCOPES,
         "bearer_methods_supported": ["header"],
-        "resource_name": "Workbench",
+        "resource_name": "T3 Code",
     })
 }
 
@@ -1363,7 +1381,7 @@ fn approval_page_html(
         })
         .collect::<String>();
     format!(
-        "<!doctype html><html lang=\"en\"><head><meta charset=\"utf-8\"><title>Approve sign-in</title><link rel=\"stylesheet\" href=\"/workbench.css\"></head><body><main class=\"auth-shell\"><section class=\"auth-card\"><div class=\"auth-header\"><span class=\"auth-brand\"><strong>Work</strong><span>bench</span></span></div><h1>Approve sign-in</h1><p class=\"auth-description\">{} wants to connect this environment. It will return to <code>{}</code>. This environment is <code>{}</code>.</p><form class=\"auth-form stacked-form\" method=\"post\" action=\"/connect-agent/decision\">{hidden}<input type=\"hidden\" name=\"csrfToken\" value=\"{csrf}\"><div class=\"auth-field field\"><label class=\"auth-label\" for=\"access\">Access level</label><select id=\"access\" name=\"access\">{options}</select></div><div class=\"auth-field field\"><label class=\"auth-label\" for=\"pairing_code\">Pairing code (for a higher level)</label><input id=\"pairing_code\" name=\"pairing_code\" type=\"text\" autocomplete=\"off\" placeholder=\"Optional\"></div><div class=\"auth-actions\"><button class=\"btn btn-primary auth-button\" type=\"submit\">Approve</button><button class=\"btn auth-button\" type=\"submit\" name=\"decision\" value=\"deny\">Deny</button></div></form></section></main></body></html>",
+        "<!doctype html><html lang=\"en\"><head><meta charset=\"utf-8\"><title>Approve sign-in</title><link rel=\"stylesheet\" href=\"/workbench.css\"></head><body><main class=\"auth-shell\"><section class=\"auth-card\"><div class=\"auth-header\"><span class=\"auth-brand\"><strong>T3</strong> <span>Code</span></span></div><h1>Approve sign-in</h1><p class=\"auth-description\">{} wants to connect this environment. It will return to <code>{}</code>. This environment is <code>{}</code>.</p><form class=\"auth-form stacked-form\" method=\"post\" action=\"/connect-agent/decision\">{hidden}<input type=\"hidden\" name=\"csrfToken\" value=\"{csrf}\"><div class=\"auth-field field\"><label class=\"auth-label\" for=\"access\">Access level</label><select id=\"access\" name=\"access\">{options}</select></div><div class=\"auth-field field\"><label class=\"auth-label\" for=\"pairing_code\">Pairing code (for a higher level)</label><input id=\"pairing_code\" name=\"pairing_code\" type=\"text\" autocomplete=\"off\" placeholder=\"Optional\"></div><div class=\"auth-actions\"><button class=\"btn btn-primary auth-button\" type=\"submit\">Approve</button><button class=\"btn auth-button\" type=\"submit\" name=\"decision\" value=\"deny\">Deny</button></div></form></section></main></body></html>",
         esc(&validated.client_name),
         esc(&host_of(&validated.redirect_uri)),
         esc(&host_of(issuer)),
@@ -1665,10 +1683,10 @@ fn render_login(error: Option<&str>) -> String {
         r#"<!DOCTYPE html>
 <html lang="en">
 <head><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1">
-<title>Sign in · Workbench</title><link rel="stylesheet" href="/workbench.css"></head>
+<title>Sign in · T3 Code</title><link rel="stylesheet" href="/workbench.css"></head>
 <body><main class="auth-shell"><section class="auth-card dialog-glass">
-<div class="auth-header standalone-page-header"><span class="auth-brand" role="img" aria-label="Workbench"><strong class="auth-wordmark">Work</strong><span class="auth-brand-name">bench</span></span><span class="auth-context"><a class="auth-context-link" href="/pair">Pair a device</a></span></div>
-<h1 class="auth-title">Sign in to Workbench</h1>
+<div class="auth-header standalone-page-header"><span class="auth-brand" role="img" aria-label="T3 Code"><strong class="auth-wordmark">T3</strong> <span class="auth-brand-name">Code</span></span><span class="auth-context"><a class="auth-context-link" href="/pair">Pair a device</a></span></div>
+<h1 class="auth-title">Sign in to T3 Code</h1>
 <p class="auth-description">Enter the host access token to start a session with this environment.</p>
 <form class="auth-form stacked-form" method="post" action="/login">
 <div class="auth-field field">
@@ -1740,9 +1758,9 @@ fn render_pair(error: Option<&str>) -> String {
     format!(
         r#"<!doctype html>
 <html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1">
-<title>Pair with this environment · Workbench</title><link rel="stylesheet" href="/workbench.css"></head>
+<title>Pair with this environment · T3 Code</title><link rel="stylesheet" href="/workbench.css"></head>
 <body><main class="auth-shell"><section class="auth-card dialog-glass">
-<div class="auth-header standalone-page-header"><span class="auth-brand" role="img" aria-label="Workbench"><strong class="auth-wordmark">Work</strong><span class="auth-brand-name">bench</span></span><span class="auth-context"><a class="auth-context-link" href="/login">Sign in with an access token</a></span></div>
+<div class="auth-header standalone-page-header"><span class="auth-brand" role="img" aria-label="T3 Code"><strong class="auth-wordmark">T3</strong> <span class="auth-brand-name">Code</span></span><span class="auth-context"><a class="auth-context-link" href="/login">Sign in with an access token</a></span></div>
 <h1 class="auth-title">Pair with this environment</h1>
 <p class="auth-description">Enter a pairing token to start a session with this environment.</p>
 <form class="auth-form stacked-form" method="post" action="/pair">
@@ -1769,7 +1787,7 @@ async fn pair_page(State(auth): State<Auth>) -> Result<impl IntoResponse, ApiErr
         return Ok((
             StatusCode::FORBIDDEN,
             Html(render_pair(Some(
-                "This host does not require token sign-in, so there is nothing to pair. Open Workbench to continue.",
+                "This host does not require token sign-in, so there is nothing to pair. Open T3 Code to continue.",
             ))),
         )
             .into_response());
@@ -1913,7 +1931,7 @@ fn render_access(auth: &Auth, invite: Option<&PairingCredential>) -> Result<Stri
     let mut html = String::from(
         r#"<!doctype html>
 <html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1">
-<title>Device access · Workbench</title><link rel="stylesheet" href="/workbench.css"></head>
+<title>Device access · T3 Code</title><link rel="stylesheet" href="/workbench.css"></head>
 <body><main class="workspace-panel"><p><a href="/">Workspace</a></p><h1>Device access</h1>
 <section class="panel"><h2>Pair a device</h2>
 <form class="stacked-form" action="/access/pairings" method="post">

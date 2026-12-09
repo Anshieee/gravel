@@ -151,7 +151,11 @@ async fn environment_descriptor_and_auth_session_match_upstream_contract() -> Re
     assert_eq!(response.status(), StatusCode::OK);
     let descriptor: Value = serde_json::from_str(&text(response).await?)?;
     assert_eq!(descriptor["environmentId"], "local");
-    assert_eq!(descriptor["label"], "Workbench");
+    assert!(
+        descriptor["label"]
+            .as_str()
+            .is_some_and(|label| !label.is_empty())
+    );
     assert_eq!(descriptor["serverVersion"], env!("CARGO_PKG_VERSION"));
     assert_eq!(descriptor["capabilities"], json!({}));
     assert!(
@@ -2536,7 +2540,11 @@ async fn websocket_rpc_probe_projection_subscribe_and_launch() -> Result<()> {
     let reply = recv_json(&mut socket).await?;
     assert_eq!(reply["exit"]["_tag"], "Success", "{reply}");
     let config = &reply["exit"]["value"];
-    assert_eq!(config["environment"]["label"], "Workbench");
+    assert!(
+        config["environment"]["label"]
+            .as_str()
+            .is_some_and(|label| !label.is_empty())
+    );
     assert_eq!(config["auth"]["policy"], "unsafe-no-auth");
     assert!(config["providers"]
         .as_array()

@@ -650,7 +650,7 @@ fn render_recording(recording: &Recording) -> String {
         html,
         r#"<!doctype html><html lang="en"><head><meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
-<title>Workbench preview recording</title><style>
+<title>T3 Code preview recording</title><style>
 body{{margin:1rem;background:#161616;color:#fff;font:1rem system-ui}}
 .stage{{width:min(100%,{width}px);aspect-ratio:{width}/{height};overflow:hidden}}
 .track{{animation:playback {duration}ms step-end infinite}}
@@ -1700,7 +1700,7 @@ async fn usage_panel(State(app): State<App>) -> PanelResult<Html<String>> {
         r#"<nav aria-label="Workspace"><a href="/">Threads</a> <a href="/pull-requests">Pull requests</a> <a href="/issues">Issues</a></nav>
 <h1>Usage</h1><section class="panel workspace-output"><h2>Workspace</h2><ul>
 <li>{} {}</li><li>{} active {} ({} running)</li><li>{} archived {}</li><li>{} recorded {}</li></ul>
-<p class="form-hint">Token usage, pricing, limits, and reset credits are reported by each provider. Workbench records thread and message counts locally; it does not estimate provider billing.</p></section>"#,
+<p class="form-hint">Token usage, pricing, limits, and reset credits are reported by each provider. T3 Code records thread and message counts locally; it does not estimate provider billing.</p></section>"#,
         projects.len(),
         plural(projects.len(), "project", "projects"),
         active.len(),
@@ -1766,7 +1766,7 @@ pub(crate) fn error_panel(reason: &str, back: &str) -> String {
     document(
         "Request failed",
         &format!(
-            r#"<h1>Request failed</h1><p role="alert">{}</p><p><a href="{}">Back to Workbench</a></p>"#,
+            r#"<h1>Request failed</h1><p role="alert">{}</p><p><a href="{}">Back to T3 Code</a></p>"#,
             escape(reason),
             escape(back)
         ),
@@ -1781,7 +1781,7 @@ fn document_with_head(title: &str, head: &str, body: &str) -> String {
     format!(
         r#"<!doctype html>
 <html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1">
-<title>{title} · Workbench</title><link rel="stylesheet" href="/workbench.css">{head}</head>
+<title>{title} · T3 Code</title><link rel="stylesheet" href="/workbench.css">{head}</head>
 <body><main class="workspace-panel">{body}</main></body></html>"#
     )
 }

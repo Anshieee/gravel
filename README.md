@@ -118,6 +118,10 @@ Connect to `http://127.0.0.1:8787` while SSH is running. If the workstation must
 
 The stateless MCP endpoint is available at `/mcp` and can list providers, projects, and threads or read a transcript. Start the server with `--mcp-delegation` to enable the authenticated `delegate_task` tool. Thread events are available as a server-sent event stream at `/api/v1/threads/{id}/events`.
 
+## Agent notifications
+
+A device can opt in to agent alerts (approval needed, run completed or failed) by registering itself with `POST /api/v1/agent-awareness/devices` (authenticated; read-only paired devices may register their own opt-in). Registration is off until a device registers, and each device chooses which alert kinds it wants. Alerts are delivered, in order, to the device's `endpointUrl` webhook if it supplied one, else to the operator-configured `WORKBENCH_AGENT_AWARENESS_WEBHOOK_URL` (with `WORKBENCH_AGENT_AWARENESS_WEBHOOK_TOKEN` sent as a bearer token when set) — any HTTPS push bridge can sit behind that URL — else to a persisted local inbox the mobile client's **Notifications** screen polls (`GET /api/v1/agent-awareness/deliveries`, with the live aggregate at `GET /api/v1/agent-awareness/activity`). This build has no APNs/FCM provisioning, iOS Live Activities, or T3 Connect relay enrolment: push tokens recorded at registration are stored but not used to push, which delivery records report honestly as `push_token_registered_provider_not_configured`.
+
 ## Verification and scope
 
 ```sh

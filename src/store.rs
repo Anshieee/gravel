@@ -509,7 +509,48 @@ impl Store {
                 next_at TEXT,
                 state_json TEXT NOT NULL DEFAULT '{}',
                 updated_at TEXT NOT NULL
-            );",
+            );
+            CREATE TABLE IF NOT EXISTS agent_awareness_devices (
+                device_id TEXT PRIMARY KEY,
+                label TEXT NOT NULL,
+                platform TEXT NOT NULL,
+                ios_major_version INTEGER,
+                android_api_level INTEGER,
+                app_version TEXT,
+                bundle_id TEXT,
+                aps_environment TEXT,
+                push_token TEXT,
+                push_to_start_token TEXT,
+                activity_push_token TEXT,
+                endpoint_url TEXT,
+                notifications_enabled INTEGER NOT NULL,
+                notify_on_approval INTEGER NOT NULL,
+                notify_on_input INTEGER NOT NULL,
+                notify_on_completion INTEGER NOT NULL,
+                notify_on_failure INTEGER NOT NULL,
+                live_activities_enabled INTEGER NOT NULL,
+                created_at INTEGER NOT NULL,
+                updated_at INTEGER NOT NULL
+            );
+            CREATE TABLE IF NOT EXISTS agent_awareness_deliveries (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                device_id TEXT NOT NULL,
+                thread_id INTEGER NOT NULL REFERENCES threads(id),
+                phase TEXT NOT NULL,
+                headline TEXT NOT NULL,
+                detail TEXT,
+                deep_link TEXT NOT NULL,
+                channel TEXT NOT NULL,
+                status TEXT NOT NULL,
+                provider_detail TEXT,
+                http_status INTEGER,
+                error TEXT,
+                dedupe_key TEXT NOT NULL,
+                created_at INTEGER NOT NULL,
+                UNIQUE(device_id, dedupe_key, channel)
+            );
+            CREATE INDEX IF NOT EXISTS agent_awareness_deliveries_device
+                ON agent_awareness_deliveries(device_id, id DESC);",
         )?;
         tx.commit()?;
         // Older databases: schedules gained webhook_token after creation.

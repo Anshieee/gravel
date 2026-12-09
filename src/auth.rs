@@ -660,6 +660,19 @@ fn read_only_route(method: &Method, path: &str) -> bool {
     ) {
         return true;
     }
+    // Agent-awareness registration is a read-only device's own opt-in to
+    // receive alerts (its deliveries/activity reads are GETs below); it
+    // grants no operating power over threads.
+    if path == "/api/v1/agent-awareness/devices"
+        || path.starts_with("/api/v1/agent-awareness/devices/")
+    {
+        return true;
+    }
+    if matches!(*method, Method::GET | Method::HEAD)
+        && path.starts_with("/api/v1/agent-awareness/")
+    {
+        return true;
+    }
     if !matches!(*method, Method::GET | Method::HEAD) {
         return false;
     }

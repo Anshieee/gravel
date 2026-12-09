@@ -1925,6 +1925,375 @@ pub async fn fetch_host_resources(
         .map_err(|e| api_err(format!("Server returned host resources in an unexpected shape: {e}")))
 }
 
+// ---------------------------------------------------------------------------
+// Agent awareness (local registration/delivery consumer)
+//
+// Upstream spec: `apps/mobile/src/features/agent-awareness/*` +
+// `packages/contracts/src/relay.ts`. This client has no APNs/FCM
+// provisioning, no iOS ActivityKit extension and no T3 Connect/DPoP
+// enrolment, so it registers as the local `web` platform and consumes
+// the server's persisted inbox (`GET /agent-awareness/deliveries`)
+// instead of OS push. The deep-link helpers are a direct port of
+// upstream `notificationPayload.ts`.
+// ---------------------------------------------------------------------------
+
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct AgentAwarenessPreferences {
+    pub live_activities_enabled: bool,
+    pub notifications_enabled: bool,
+    pub notify_on_approval: bool,
+    pub notify_on_input: bool,
+    pub notify_on_completion: bool,
+    pub notify_on_failure: bool,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct AwarenessNotificationPrefs {
+    pub enabled: bool,
+    pub notify_on_approval: bool,
+    pub notify_on_input: bool,
+    pub notify_on_completion: bool,
+    pub notify_on_failure: bool,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct AwarenessLivePrefs {
+    pub enabled: bool,
+}
+
+/// `RelayClientDeviceRecord` local edition returned by the server
+/// (push tokens are never echoed; only presence flags).
+#[derive(Debug, Clone, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct AwarenessDeviceRecord {
+    pub device_id: String,
+    pub label: String,
+    pub platform: String,
+    #[serde(default, deserialize_with = "null_or_i64")]
+    pub ios_major_version: Option<i64>,
+    #[serde(default, deserialize_with = "null_or_i64")]
+    pub android_api_level: Option<i64>,
+    #[serde(default)]
+    pub app_version: Option<String>,
+    #[serde(default)]
+    pub has_push_token: bool,
+    #[serde(default)]
+    pub endpoint_url: Option<String>,
+    pub notifications: AwarenessNotificationPrefs,
+    pub live_activities: AwarenessLivePrefs,
+    #[serde(default)]
+    pub created_at: String,
+    #[serde(default)]
+    pub updated_at: String,
+}
+
+fn null_or_i64<'de, D>(deserializer: D) -> Result<Option<i64>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    Ok(Option::<i64>::deserialize(deserializer)?)
+}
+
+/// One persisted agent-awareness alert for a registered device.
+#[derive(Debug, Clone, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct AwarenessDeliveryView {
+    pub id: i64,
+    pub device_id: String,
+    pub thread_id: String,
+    pub phase: String,
+    pub headline: String,
+    #[serde(default)]
+    pub detail: Option<String>,
+    pub deep_link: String,
+    pub channel: String,
+    pub status: String,
+    #[serde(default)]
+    pub provider_detail: Option<String>,
+    #[serde(default)]
+    pub http_status: Option<i64>,
+    #[serde(default)]
+    pub error: Option<String>,
+    #[serde(default)]
+    pub created_at: String,
+}
+
+/// One row of `RelayAgentActivityAggregateState`.
+#[derive(Debug, Clone, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct AgentActivityRowView {
+    pub environment_id: String,
+    pub thread_id: String,
+    pub project_title: String,
+    pub thread_title: String,
+    pub model_title: String,
+    pub phase: String,
+    #[serde(default)]
+    pub status: String,
+    #[serde(default)]
+    pub updated_at: String,
+    pub deep_link: String,
+}
+
+/// `RelayAgentActivityAggregateState` local edition.
+#[derive(Debug, Clone, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct AgentActivityAggregateView {
+    pub title: String,
+    pub subtitle: String,
+    pub active_count: i64,
+    #[serde(default)]
+    pub updated_at: String,
+    #[serde(default)]
+    pub activities: Vec<AgentActivityRowView>,
+}
+
+#[derive(Debug, Deserialize)]
+struct DevicesResponse {
+    devices: Vec<AwarenessDeviceRecord>,
+}
+
+#[derive(Debug, Deserialize)]
+struct DeliveriesResponse {
+    deliveries: Vec<AwarenessDeliveryView>,
+}
+
+#[derive(Debug, Deserialize)]
+struct ActivityResponse {
+    aggregate: Option<AgentActivityAggregateView>,
+}
+
+/// Stable per-server device id for this client. Upstream persists a
+/// random device id in secure storage; this eframe client has no
+/// device-key store, so the id is derived deterministically from the
+/// server origin (same install + same server re-register the same row).
+pub fn agent_awareness_device_id(origin: &Url) -> String {
+    use std::hash::{Hash, Hasher};
+    let mut hasher = std::collections::hash_map::DefaultHasher::new();
+    origin.as_str().hash(&mut hasher);
+    format!("eframe-mobile-{:016x}", hasher.finish())
+}
+
+/// Registration body for this device: the relay-shaped request with the
+/// local `web` platform. Live Activities stay off (no ActivityKit
+/// surface exists in this client); every alert kind is opted in, and
+/// the user can turn the whole registration off by unregistering.
+pub fn build_agent_awareness_registration(
+    device_id: &str,
+    label: &str,
+    endpoint_url: Option<&str>,
+) -> Value {
+    serde_json::json!({
+        "deviceId": device_id,
+        "label": label,
+        "platform": "web",
+        "appVersion": env!("CARGO_PKG_VERSION"),
+        "endpointUrl": endpoint_url,
+        "preferences": {
+            "liveActivitiesEnabled": false,
+            "notificationsEnabled": true,
+            "notifyOnApproval": true,
+            "notifyOnInput": true,
+            "notifyOnCompletion": true,
+            "notifyOnFailure": true
+        }
+    })
+}
+
+/// `POST /agent-awareness/devices` — opt this device in.
+pub async fn register_agent_awareness_device(
+    client: &Client,
+    origin: &Url,
+    token: Option<&str>,
+    registration: &Value,
+) -> Result<AwarenessDeviceRecord, ApiError> {
+    request_json(
+        client,
+        Method::POST,
+        origin,
+        token,
+        "/agent-awareness/devices",
+        Some(registration.clone()),
+    )
+    .await
+}
+
+/// `GET /agent-awareness/devices` — registered devices on this server.
+pub async fn fetch_agent_awareness_devices(
+    client: &Client,
+    origin: &Url,
+    token: Option<&str>,
+) -> Result<Vec<AwarenessDeviceRecord>, ApiError> {
+    let response: DevicesResponse = request_json(
+        client,
+        Method::GET,
+        origin,
+        token,
+        "/agent-awareness/devices",
+        None,
+    )
+    .await?;
+    Ok(response.devices)
+}
+
+/// `DELETE /agent-awareness/devices/{id}` — opt this device out.
+pub async fn unregister_agent_awareness_device(
+    client: &Client,
+    origin: &Url,
+    token: Option<&str>,
+    device_id: &str,
+) -> Result<bool, ApiError> {
+    if device_id.is_empty() || device_id.contains('/') {
+        return Err(api_err("device id is empty or contains a path separator"));
+    }
+    let bytes = request_bytes(
+        client,
+        Method::DELETE,
+        origin,
+        token,
+        &format!("/agent-awareness/devices/{device_id}"),
+        None,
+    )
+    .await?;
+    let value: Value = serde_json::from_slice(&bytes)
+        .map_err(|e| api_err(format!("Server returned an unreadable unregister reply: {e}")))?;
+    Ok(value.get("ok").and_then(Value::as_bool).unwrap_or(false))
+}
+
+/// `GET /agent-awareness/deliveries?limit={n}` — the persisted inbox
+/// this client consumes in place of OS push.
+pub async fn fetch_agent_awareness_deliveries(
+    client: &Client,
+    origin: &Url,
+    token: Option<&str>,
+    limit: usize,
+) -> Result<Vec<AwarenessDeliveryView>, ApiError> {
+    let limit = limit.clamp(1, 200);
+    let response: DeliveriesResponse = request_json(
+        client,
+        Method::GET,
+        origin,
+        token,
+        &format!("/agent-awareness/deliveries?limit={limit}"),
+        None,
+    )
+    .await?;
+    Ok(response.deliveries)
+}
+
+/// `GET /agent-awareness/activity` — current aggregate agent activity.
+pub async fn fetch_agent_awareness_activity(
+    client: &Client,
+    origin: &Url,
+    token: Option<&str>,
+) -> Result<Option<AgentActivityAggregateView>, ApiError> {
+    let response: ActivityResponse = request_json(
+        client,
+        Method::GET,
+        origin,
+        token,
+        "/agent-awareness/activity",
+        None,
+    )
+    .await?;
+    Ok(response.aggregate)
+}
+
+// --- notification deep links (port of upstream notificationPayload.ts) ---
+
+fn percent_encode_component(value: &str) -> String {
+    let mut out = String::with_capacity(value.len());
+    for byte in value.bytes() {
+        match byte {
+            b'A'..=b'Z' | b'a'..=b'z' | b'0'..=b'9' | b'-' | b'_' | b'.' | b'~' => {
+                out.push(byte as char)
+            }
+            _ => out.push_str(&format!("%{byte:02X}")),
+        }
+    }
+    out
+}
+
+fn percent_decode(value: &str) -> Option<String> {
+    let bytes = value.as_bytes();
+    let mut out: Vec<u8> = Vec::with_capacity(bytes.len());
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i] == b'%' {
+            let hex = value.get(i + 1..i + 3)?;
+            let byte = u8::from_str_radix(hex, 16).ok()?;
+            out.push(byte);
+            i += 3;
+        } else {
+            out.push(bytes[i]);
+            i += 1;
+        }
+    }
+    String::from_utf8(out).ok()
+}
+
+/// `/threads/{environmentId}/{threadId}` with both segments encoded, or
+/// `None` for an empty id (upstream `encodeThreadDeepLink`).
+pub fn encode_thread_deep_link(environment_id: &str, thread_id: &str) -> Option<String> {
+    if environment_id.is_empty() || thread_id.is_empty() {
+        return None;
+    }
+    Some(format!(
+        "/threads/{}/{}",
+        percent_encode_component(environment_id),
+        percent_encode_component(thread_id)
+    ))
+}
+
+/// Validate + normalize an explicit deep link (upstream
+/// `normalizeThreadDeepLink`): only `/threads/{env}/{thread}` paths
+/// survive; external, query-bearing, or padded values are rejected.
+pub fn normalize_thread_deep_link(value: &str) -> Option<String> {
+    if value.trim() != value || value.starts_with("//") || value.contains('?') || value.contains('#')
+    {
+        return None;
+    }
+    let parts: Vec<&str> = value.split('/').collect();
+    if parts.len() != 4 || !parts[0].is_empty() || parts[1] != "threads" {
+        return None;
+    }
+    encode_thread_deep_link(&percent_decode(parts[2])?, &percent_decode(parts[3])?)
+}
+
+/// Extract the thread deep link from notification payload `data`
+/// (upstream `extractAgentNotificationDeepLink` on the response's data).
+pub fn extract_agent_notification_deep_link(data: &Value) -> Option<String> {
+    if let Some(deep_link) = data.get("deepLink").and_then(Value::as_str)
+        && let Some(normalized) = normalize_thread_deep_link(deep_link)
+    {
+        return Some(normalized);
+    }
+    let environment_id = data.get("environmentId").and_then(Value::as_str)?;
+    let thread_id = data.get("threadId").and_then(Value::as_str)?;
+    encode_thread_deep_link(environment_id, thread_id)
+}
+
+/// The local thread id a deep link points at, when it parses numeric
+/// (this single-environment client only resolves its own threads).
+pub fn thread_id_from_deep_link(deep_link: &str) -> Option<i64> {
+    let normalized = normalize_thread_deep_link(deep_link)?;
+    let thread_segment = normalized.rsplit('/').next()?;
+    percent_decode(thread_segment)?.parse().ok()
+}
+
+/// The thread deep link for a workspace pathname, if one is on screen
+/// (upstream `threadDeepLinkOnScreen`).
+pub fn thread_deep_link_on_screen(pathname: &str) -> Option<String> {
+    let rest = pathname.strip_prefix("/threads/")?;
+    let mut segments = rest.split('/');
+    let environment_id = segments.next().filter(|s| !s.is_empty())?;
+    let thread_id = segments.next().filter(|s| !s.is_empty())?;
+    Some(format!("/threads/{environment_id}/{thread_id}"))
+}
+
 /// Current branch from `git status --porcelain=v1 --branch` text (the first
 /// `## …` header): `## main...origin/main [ahead 1]` → `main`;
 /// `## No commits yet on main` → `main`; detached HEAD → `None`.
@@ -5271,5 +5640,79 @@ mod tests {
             (1, 1, vec![10, 20, 30, 128])
         );
         assert!(decode_png_rgba(b"not png").is_err());
+    }
+
+    #[test]
+    fn notification_deep_links_match_upstream_payload_rules() {
+        // Explicit deep links win (upstream notificationPayload.test.ts).
+        let data = serde_json::json!({
+            "deepLink": "/threads/env/thread",
+            "environmentId": "ignored",
+            "threadId": "ignored"
+        });
+        assert_eq!(
+            extract_agent_notification_deep_link(&data).as_deref(),
+            Some("/threads/env/thread")
+        );
+        // Fallback encodes both ids.
+        let data = serde_json::json!({ "environmentId": "env 1", "threadId": "thread/2" });
+        assert_eq!(
+            extract_agent_notification_deep_link(&data).as_deref(),
+            Some("/threads/env%201/thread%2F2")
+        );
+        // Malformed/external links are ignored.
+        for bad in [
+            "https://example.com",
+            "/settings",
+            "//example.com",
+            "/threads/env/thread?x=1",
+            " /threads/env/thread",
+            "/threads/env",
+            "/threads//thread",
+        ] {
+            let data = serde_json::json!({ "deepLink": bad });
+            assert_eq!(extract_agent_notification_deep_link(&data), None, "{bad}");
+        }
+        assert_eq!(
+            extract_agent_notification_deep_link(&serde_json::json!({})),
+            None
+        );
+        // Numeric thread ids resolve for this single-environment client.
+        assert_eq!(thread_id_from_deep_link("/threads/local/42"), Some(42));
+        assert_eq!(thread_id_from_deep_link("/threads/local/abc"), None);
+        assert_eq!(
+            thread_deep_link_on_screen("/threads/local/42/files"),
+            Some("/threads/local/42".into())
+        );
+        assert_eq!(thread_deep_link_on_screen("/settings"), None);
+    }
+
+    #[test]
+    fn agent_awareness_registration_shape_and_device_id_are_stable() {
+        let origin: Url = "http://127.0.0.1:7878".parse().unwrap();
+        let device_id = agent_awareness_device_id(&origin);
+        assert!(device_id.starts_with("eframe-mobile-"));
+        assert_eq!(device_id, agent_awareness_device_id(&origin));
+        let other: Url = "http://127.0.0.1:7879".parse().unwrap();
+        assert_ne!(device_id, agent_awareness_device_id(&other));
+
+        let body = build_agent_awareness_registration(&device_id, "Workbench mobile", None);
+        assert_eq!(body["platform"], "web");
+        assert_eq!(body["deviceId"], device_id);
+        assert_eq!(body["preferences"]["notificationsEnabled"], true);
+        assert_eq!(body["preferences"]["notifyOnApproval"], true);
+        assert_eq!(body["preferences"]["notifyOnCompletion"], true);
+        // No ActivityKit surface exists here, so Live Activities stay off.
+        assert_eq!(body["preferences"]["liveActivitiesEnabled"], false);
+        assert!(body["endpointUrl"].is_null());
+
+        // The server record shape parses (presence flags, no tokens).
+        let record: AwarenessDeviceRecord = serde_json::from_str(
+            r#"{"deviceId":"d1","label":"Phone","platform":"web","iosMajorVersion":null,"androidApiLevel":null,"appVersion":"0.1.0","hasPushToken":true,"endpointUrl":null,"notifications":{"enabled":true,"notifyOnApproval":true,"notifyOnInput":false,"notifyOnCompletion":true,"notifyOnFailure":true},"liveActivities":{"enabled":false},"createdAt":"2026-01-01T00:00:00Z","updatedAt":"2026-01-01T00:00:00Z"}"#,
+        )
+        .unwrap();
+        assert!(record.has_push_token);
+        assert!(record.notifications.enabled);
+        assert!(!record.notifications.notify_on_input);
     }
 }

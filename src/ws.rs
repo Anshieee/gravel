@@ -100,6 +100,14 @@ const READ_METHODS: &[&str] = &[
     "pullRequests.checks",
     "pullRequests.summary",
     "pullRequests.listStats",
+    "pullRequests.preview",
+    "pullRequests.routing",
+    "pullRequests.routingIdentity",
+    "pullRequests.stack",
+    "pullRequests.changeBreakdown",
+    "pullRequests.filesViewed",
+    "pullRequests.reviewerCandidates",
+    "pullRequests.labelCandidates",
     "issues.list",
     "issues.detail",
     "issues.comments",
@@ -439,6 +447,15 @@ async fn dispatch(
         | "pullRequests.checks"
         | "pullRequests.summary"
         | "pullRequests.listStats"
+        | "pullRequests.preview"
+        | "pullRequests.routing"
+        | "pullRequests.routingIdentity"
+        | "pullRequests.stack"
+        | "pullRequests.changeBreakdown"
+        | "pullRequests.filesViewed"
+        | "pullRequests.setFilesViewed"
+        | "pullRequests.reviewerCandidates"
+        | "pullRequests.labelCandidates"
         | "issues.list"
         | "issues.detail"
         | "issues.comments"
@@ -636,6 +653,15 @@ async fn handle_unary(
         "pullRequests.checks" => pull_requests_checks(app, payload).await,
         "pullRequests.summary" => pull_requests_summary(app, payload).await,
         "pullRequests.listStats" => pull_requests_list_stats(app, payload).await,
+        "pullRequests.preview" => pull_requests_preview(app, payload).await,
+        "pullRequests.routing" => pull_requests_routing(app, payload).await,
+        "pullRequests.routingIdentity" => pull_requests_routing_identity(app, payload).await,
+        "pullRequests.stack" => pull_requests_stack(app, payload).await,
+        "pullRequests.changeBreakdown" => pull_requests_change_breakdown(app, payload).await,
+        "pullRequests.filesViewed" => pull_requests_files_viewed(app, payload).await,
+        "pullRequests.setFilesViewed" => pull_requests_set_files_viewed(app, payload).await,
+        "pullRequests.reviewerCandidates" => pull_requests_reviewer_candidates(app, payload).await,
+        "pullRequests.labelCandidates" => pull_requests_label_candidates(app, payload).await,
         "issues.list" => issues_list(app, payload),
         "issues.detail" => issues_detail(app, payload).await,
         "issues.comments" => issues_comments(payload).await,
@@ -4730,7 +4756,23 @@ fn checks_state_from_counts(summary: &crate::forge::CheckSummary) -> Option<&'st
     }
 }
 
-async fn pull_requests_summary(app: &App, payload: &Value) -> Result<Value, String> {
+struct ResolvedRef {
+    project: crate::store::Project,
+    identity: ForgeIdentity,
+    repository: String,
+    number: i64,
+}
+
+/// Resolve a `PullRequestRef` payload against the selected project.
+/// Upstream `requireProject` (PullRequestService.ts) resolves the ref
+/// against the selected project's repositories: a repository or host
+/// that the selected project is not on is a `resolveRepository`
+/// operation error there. We keep that defect for the selected project
+/// and do not implement upstream's cross-project / public-host routing
+/// to a different project. `allowStale` and `expectedAccountId` have no
+/// counterpart here (no read cache, no credential routing) and are
+/// ignored.
+async fn resolve_ref(app: &App, payload: &Value) -> Result<ResolvedRef, String> {
     let project_id =
         parse_id(payload.get("projectId")).ok_or_else(|| "projectId required".to_string())?;
     let number = payload
@@ -4759,14 +4801,6 @@ async fn pull_requests_summary(app: &App, payload: &Value) -> Result<Value, Stri
         .ok_or_else(|| "Project not found".to_string())?;
     let cwd = std::path::Path::new(&project.path);
     let identity = forge_identity(cwd).await?;
-    // Upstream `requireProject` (PullRequestService.ts) resolves the ref
-    // against the selected project's repositories: a repository or host
-    // that the selected project is not on is a `resolveRepository`
-    // operation error there. We keep that defect for the selected project
-    // and do not implement upstream's cross-project / public-host routing
-    // to a different project. `allowStale` and `expectedAccountId` have no
-    // counterpart here (no read cache, no credential routing) and are
-    // ignored.
     if !identity.repository.is_empty() && !identity.repository.eq_ignore_ascii_case(&repository) {
         return Err("The change request does not belong to the selected project.".to_string());
     }
@@ -4776,11 +4810,30 @@ async fn pull_requests_summary(app: &App, payload: &Value) -> Result<Value, Stri
     {
         return Err("The change request does not belong to the selected project.".to_string());
     }
-    let output_repository = if identity.repository.is_empty() {
-        repository
-    } else {
-        identity.repository
-    };
+    let output_repository =
+        if identity.repository.is_empty() { repository } else { identity.repository.clone() };
+    Ok(ResolvedRef {
+        project,
+        identity,
+        repository: output_repository,
+        number,
+    })
+}
+
+fn require_github_identity(identity: &ForgeIdentity) -> Result<(), String> {
+    if identity.kind != "github" {
+        return Err(format!("unsupported provider for this action: {}", identity.kind));
+    }
+    Ok(())
+}
+
+async fn pull_requests_summary(app: &App, payload: &Value) -> Result<Value, String> {
+    let resolved = resolve_ref(app, payload).await?;
+    let project = resolved.project;
+    let cwd = std::path::Path::new(&project.path);
+    let number = resolved.number;
+    let output_repository = resolved.repository.clone();
+    let identity = &resolved.identity;
     if identity.kind == "github" {
         // Real driver read: one `gh pr view` for any state (open, closed,
         // or merged), carrying the line counts listings omit.
@@ -4865,6 +4918,297 @@ async fn pull_requests_summary(app: &App, payload: &Value) -> Result<Value, Stri
         value["checksState"] = json!(checks_state);
     }
     Ok(value)
+}
+
+fn pr_summary_author_value(author: &Option<crate::forge::PrSummaryAuthor>) -> Value {
+    match author {
+        Some(author) => json!({
+            "login": author.login,
+            "name": author.name,
+            "avatarUrl": author.avatar_url,
+        }),
+        None => Value::Null,
+    }
+}
+
+async fn pull_requests_preview(app: &App, payload: &Value) -> Result<Value, String> {
+    let resolved = resolve_ref(app, payload).await?;
+    let project = &resolved.project;
+    // Upstream `previewUncached` maps the host read through
+    // `previewFields`, which keeps only the preview subset (no
+    // updatedAt/observedAt, no counts).
+    if resolved.identity.kind == "github" {
+        let preview = crate::forge::pr_preview(
+            std::path::Path::new(&project.path),
+            resolved.number,
+        )
+        .await
+        .map_err(|error| format!("{error:#}"))?;
+        return Ok(json!({
+            "projectId": project.id.to_string(),
+            "repository": resolved.repository,
+            "number": preview.number,
+            "title": preview.title,
+            "url": preview.url,
+            "author": pr_summary_author_value(&preview.author),
+            "state": preview.state,
+            "isDraft": preview.is_draft,
+            "createdAt": preview.created_at.unwrap_or_else(|| iso_utc(0)),
+        }));
+    }
+    let (_project, list, pr) = find_pr(app, payload).await?;
+    let author = match &pr.author {
+        Some(author) => json!({
+            "login": author.login,
+            "name": author.name,
+            "avatarUrl": Value::Null,
+        }),
+        None => Value::Null,
+    };
+    Ok(json!({
+        "projectId": project.id.to_string(),
+        "repository": list.repository,
+        "number": pr.number,
+        "title": pr.title,
+        "url": pr.url,
+        "author": author,
+        "state": pr_state(&pr.state),
+        "isDraft": pr.is_draft,
+        "createdAt": pr.created_at.clone().unwrap_or_else(|| iso_utc(0)),
+    }))
+}
+
+async fn pull_requests_routing_identity(app: &App, payload: &Value) -> Result<Value, String> {
+    let host = payload
+        .get("host")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|text| !text.is_empty())
+        .ok_or_else(|| "host required".to_string())?
+        .to_string();
+    // Upstream finds a project on the host whose provider can report a
+    // routing identity; none for GitHub here means provider-unsupported.
+    for project in app.store.projects().map_err(|error| error.to_string())? {
+        let identity = forge_identity(std::path::Path::new(&project.path)).await?;
+        if identity.kind != "github" || !identity.host.eq_ignore_ascii_case(&host) {
+            continue;
+        }
+        let (account_id, viewer) = crate::forge::pr_routing_identity(
+            std::path::Path::new(&project.path),
+            &identity.host,
+        )
+        .await
+        .map_err(|error| format!("{error:#}"))?;
+        return Ok(json!({
+            "accountId": account_id,
+            "host": identity.host,
+            "provider": "github",
+            "viewer": viewer,
+        }));
+    }
+    Err(format!(
+        "provider-unsupported: no GitHub project is available on host {host}"
+    ))
+}
+
+async fn pull_requests_routing(app: &App, payload: &Value) -> Result<Value, String> {
+    let resolved = resolve_ref(app, payload).await?;
+    require_github_identity(&resolved.identity)?;
+    let project = &resolved.project;
+    let (account_id, viewer) = crate::forge::pr_routing_identity(
+        std::path::Path::new(&project.path),
+        &resolved.identity.host,
+    )
+    .await
+    .map_err(|error| format!("{error:#}"))?;
+    if viewer.trim().is_empty() || account_id.trim().is_empty() {
+        return Err("routeIdentity: GitHub reported an empty viewer".to_string());
+    }
+    let title = if project.name.trim().is_empty() {
+        project.path.clone()
+    } else {
+        project.name.clone()
+    };
+    Ok(json!({
+        "accountId": account_id,
+        "host": resolved.identity.host.clone(),
+        "provider": "github",
+        "viewer": viewer,
+        "projectTitle": title,
+        "workspaceRoot": project.path.clone(),
+    }))
+}
+
+async fn pull_requests_stack(app: &App, payload: &Value) -> Result<Value, String> {
+    let resolved = resolve_ref(app, payload).await?;
+    // Upstream reads stacks only on github.com and only when the provider
+    // implements them; everywhere else the method answers null.
+    if resolved.identity.kind != "github"
+        || !resolved.identity.host.eq_ignore_ascii_case("github.com")
+    {
+        return Ok(Value::Null);
+    }
+    let stack = crate::forge::pr_stack(
+        std::path::Path::new(&resolved.project.path),
+        &resolved.repository,
+        resolved.number,
+    )
+    .await
+    .map_err(|error| format!("{error:#}"))?;
+    match stack {
+        Some(stack) => Ok(serde_json::to_value(&stack).map_err(|error| error.to_string())?),
+        None => Ok(Value::Null),
+    }
+}
+
+async fn pull_requests_change_breakdown(app: &App, payload: &Value) -> Result<Value, String> {
+    let resolved = resolve_ref(app, payload).await?;
+    if resolved.identity.kind != "github" {
+        return Ok(Value::Null);
+    }
+    let stats = crate::forge::pr_file_stats(
+        std::path::Path::new(&resolved.project.path),
+        &resolved.repository,
+        resolved.number,
+    )
+    .await
+    .map_err(|error| format!("{error:#}"))?;
+    let Some(files) = stats else {
+        return Ok(Value::Null);
+    };
+    let buckets = crate::forge::summarize_changed_files(&files);
+    let mut value = serde_json::Map::new();
+    for (name, additions, deletions) in buckets {
+        value.insert(
+            name.to_string(),
+            json!({ "additions": additions, "deletions": deletions }),
+        );
+    }
+    Ok(Value::Object(value))
+}
+
+const PR_VIEWED_UNSUPPORTED: &str = "This host does not track which files a reader has seen.";
+
+async fn pull_requests_files_viewed(app: &App, payload: &Value) -> Result<Value, String> {
+    let resolved = resolve_ref(app, payload).await?;
+    if resolved.identity.kind != "github" {
+        return Err(PR_VIEWED_UNSUPPORTED.to_string());
+    }
+    let (files, truncated) = crate::forge::pr_files_viewed(
+        std::path::Path::new(&resolved.project.path),
+        &resolved.repository,
+        resolved.number,
+    )
+    .await
+    .map_err(|error| format!("{error:#}"))?;
+    Ok(json!({
+        "files": files
+            .iter()
+            .map(|(path, state)| json!({ "path": path, "state": state }))
+            .collect::<Vec<_>>(),
+        "truncated": truncated,
+    }))
+}
+
+async fn pull_requests_set_files_viewed(app: &App, payload: &Value) -> Result<Value, String> {
+    let resolved = resolve_ref(app, payload).await?;
+    if resolved.identity.kind != "github" {
+        return Err(PR_VIEWED_UNSUPPORTED.to_string());
+    }
+    let items = payload
+        .get("files")
+        .and_then(Value::as_array)
+        .ok_or_else(|| "files required".to_string())?;
+    if items.len() > 500 {
+        return Err("files exceeds the 500-file limit".to_string());
+    }
+    let mut files: Vec<(String, bool)> = Vec::new();
+    for item in items {
+        let path = item
+            .get("path")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|text| !text.is_empty())
+            .ok_or_else(|| "file path required".to_string())?
+            .to_string();
+        if path.encode_utf16().count() > 4096 {
+            return Err("file path exceeds 4096 characters".to_string());
+        }
+        let viewed = item
+            .get("viewed")
+            .and_then(Value::as_bool)
+            .ok_or_else(|| "viewed required".to_string())?;
+        files.push((path, viewed));
+    }
+    crate::forge::pr_set_files_viewed(
+        std::path::Path::new(&resolved.project.path),
+        &resolved.repository,
+        resolved.number,
+        &files,
+    )
+    .await
+    .map_err(|error| format!("{error:#}"))?;
+    Ok(Value::Null)
+}
+
+async fn pull_requests_reviewer_candidates(app: &App, payload: &Value) -> Result<Value, String> {
+    let resolved = resolve_ref(app, payload).await?;
+    require_github_identity(&resolved.identity)?;
+    let query = payload
+        .get("query")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|text| !text.is_empty());
+    if let Some(query) = query
+        && query.encode_utf16().count() > 100
+    {
+        return Err("query exceeds 100 characters".to_string());
+    }
+    let (candidates, truncated) = crate::forge::pr_reviewer_candidates(
+        std::path::Path::new(&resolved.project.path),
+        &resolved.repository,
+        resolved.number,
+        query,
+    )
+    .await
+    .map_err(|error| format!("{error:#}"))?;
+    Ok(json!({
+        "candidates": candidates
+            .iter()
+            .map(|candidate| json!({
+                "id": candidate.id,
+                "kind": candidate.kind,
+                "login": candidate.login,
+                "name": candidate.name,
+                "avatarUrl": candidate.avatar_url,
+                "isRequested": candidate.is_requested,
+            }))
+            .collect::<Vec<_>>(),
+        "truncated": truncated,
+    }))
+}
+
+async fn pull_requests_label_candidates(app: &App, payload: &Value) -> Result<Value, String> {
+    let resolved = resolve_ref(app, payload).await?;
+    require_github_identity(&resolved.identity)?;
+    let (candidates, truncated) = crate::forge::pr_label_candidates(
+        std::path::Path::new(&resolved.project.path),
+        resolved.number,
+    )
+    .await
+    .map_err(|error| format!("{error:#}"))?;
+    Ok(json!({
+        "candidates": candidates
+            .iter()
+            .map(|candidate| json!({
+                "name": candidate.name,
+                "color": candidate.color,
+                "description": candidate.description,
+                "isApplied": candidate.is_applied,
+            }))
+            .collect::<Vec<_>>(),
+        "truncated": truncated,
+    }))
 }
 
 async fn pull_requests_list_stats(app: &App, payload: &Value) -> Result<Value, String> {

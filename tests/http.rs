@@ -4328,3 +4328,294 @@ async fn acp_registry_search_over_websocket_and_settings_dialog() -> Result<()> 
     index_server.abort();
     Ok(())
 }
+
+/// `pullRequests.preview/routing/stacking/changeBreakdown/filesViewed/
+/// reviewerCandidates/labelCandidates` over a real websocket with `gh`
+/// replaced by a fixture script (`WORKBENCH_GH_BIN`): `pr view` answers
+/// summaries, `api graphql` answers file-stats/viewed/node-id/reviewer
+/// reads and captures mutation inputs, `api` answers routing identity and
+/// stacks, `label list` answers label candidates. No real forge is
+/// touched; unhandled commands fail like a missing `gh` would.
+#[cfg(unix)]
+#[tokio::test]
+async fn pull_requests_read_depth_over_websocket_with_fixture_gh() -> Result<()> {
+    use futures_util::{SinkExt as _, StreamExt as _};
+    use std::os::unix::fs::PermissionsExt as _;
+
+    let directory = tempfile::tempdir()?;
+    for arguments in [
+        ["init", "--quiet"].as_slice(),
+        &["remote", "add", "origin", "https://github.com/example/repo.git"],
+    ] {
+        anyhow::ensure!(
+            std::process::Command::new("git")
+                .args(arguments)
+                .current_dir(directory.path())
+                .status()?
+                .success(),
+            "could not prepare test Git repository"
+        );
+    }
+    let capture_dir = directory.path().join("capture");
+    std::fs::create_dir_all(&capture_dir)?;
+    let fixture = directory.path().join("fixture-gh");
+    std::fs::write(
+        &fixture,
+        format!(
+            r#"#!/bin/sh
+for a in "$@"; do
+  case "$a" in --input=*) f=${{a#--input=}}; cp "$f" "{cap}/last-input.json" 2>/dev/null || true ;; esac
+done
+case "$1" in
+  api)
+    case "$2" in
+      user) printf '{{"id":12345,"login":"octocat"}}\n'; exit 0 ;;
+      graphql)
+        q=$(cat "$f")
+        case "$q" in
+          *markFileAsViewed*) printf '{{"data":{{}}}}\n'; exit 0 ;;
+          *PullRequestNodeId*) printf '{{"data":{{"repository":{{"pullRequest":{{"id":"PR_node42"}}}}}}}}\n'; exit 0 ;;
+          *"additions deletions"*) printf '{{"data":{{"repository":{{"pullRequest":{{"files":{{"pageInfo":{{"hasNextPage":false,"endCursor":null}},"nodes":[{{"path":"src/main.rs","additions":10,"deletions":2}},{{"path":"src/main.test.ts","additions":5,"deletions":1}},{{"path":"__fixtures__/seed.json","additions":3,"deletions":0}},{{"path":"package-lock.json","additions":100,"deletions":0}},{{"path":"README.md","additions":7,"deletions":3}},{{"path":"MockClock.ts","additions":4,"deletions":4}}]}}}}}}}}}}\n'; exit 0 ;;
+          *viewerViewedState*) printf '{{"data":{{"repository":{{"pullRequest":{{"files":{{"pageInfo":{{"hasNextPage":false,"endCursor":null}},"nodes":[{{"path":"src/main.rs","viewerViewedState":"VIEWED"}},{{"path":"README.md","viewerViewedState":"UNVIEWED"}},{{"path":"src/old.rs","viewerViewedState":"DISMISSED"}}]}}}}}}}}}}\n'; exit 0 ;;
+          *ReviewerCandidates*) printf '{{"data":{{"repository":{{"assignableUsers":{{"pageInfo":{{"hasNextPage":false}},"nodes":[{{"login":"octocat","name":"The Octocat","avatarUrl":null}},{{"login":"hubot","name":null,"avatarUrl":"https://avatars.example/hubot.png"}}]}},"pullRequest":{{"author":{{"login":"octocat"}},"reviewRequests":{{"nodes":[{{"requestedReviewer":{{"combinedSlug":"example/platform","slug":"platform","teamName":"Platform","teamAvatarUrl":null}}}},{{"requestedReviewer":{{"login":"mona","name":"Mona","avatarUrl":null}}}}]}}}}}}}}}}\n'; exit 0 ;;
+        esac
+        echo "fixture gh: unhandled graphql" >&2; exit 1 ;;
+      "repos/example/repo/stacks?pull_request=42") printf '[{{"number":9,"html_url":"https://github.com/example/repo/stacks/9","base":"main","pull_requests":[]}}]\n'; exit 0 ;;
+      "repos/example/repo/stacks/9") printf '{{"id":9,"number":9,"html_url":"https://github.com/example/repo/stacks/9","base":{{"ref":"main"}},"pull_requests":[{{"number":42,"title":"Fix the frobnicate","draft":false,"state":"open","merged_at":null,"head":{{"ref":"fix/frob","sha":"abc123def456"}}}},{{"number":43,"title":"Follow-up","draft":true,"state":"open","merged_at":null,"head":{{"ref":"follow-up","sha":"def999"}}}}]}}\n'; exit 0 ;;
+      "repos/example/repo/stacks?pull_request=7") echo "gh: Not Found (HTTP 404)" >&2; exit 1 ;;
+    esac ;;
+  pr)
+    if [ "$2" = "view" ]; then
+      case "$3" in
+        42) cat <<'JSON'
+{{"number": 42, "title": "Fix the frobnicate", "url": "https://github.com/example/repo/pull/42", "state": "OPEN", "isDraft": false, "author": {{"login": "octocat", "name": "The Octocat", "avatarUrl": "https://avatars.example/octocat.png"}}, "headRefName": "fix/frob", "baseRefName": "main", "headRefOid": "abc123def456", "additions": 120, "deletions": 30, "changedFiles": 4, "reviewDecision": "REVIEW_REQUIRED", "mergeable": "MERGEABLE", "statusCheckRollup": [], "createdAt": "2026-12-01T10:00:00Z", "updatedAt": "2026-12-02T11:00:00Z", "closedAt": null, "mergedAt": null, "labels": [{{"name": "bug"}}, {{"name": "applied-missing"}}]}}
+JSON
+          exit 0 ;;
+        7) cat <<'JSON'
+{{"number": 7, "title": "Merged cleanup", "url": "https://github.com/example/repo/pull/7", "state": "CLOSED", "isDraft": false, "author": {{"login": "hubot"}}, "headRefName": "cleanup", "baseRefName": "main", "additions": 5, "deletions": 2, "changedFiles": 1, "statusCheckRollup": [], "createdAt": "2026-11-01T10:00:00Z", "updatedAt": "2026-12-03T10:00:00Z", "mergedAt": "2026-12-03T10:00:00Z", "labels": []}}
+JSON
+          exit 0 ;;
+      esac
+    fi ;;
+  label)
+    printf '[{{"name":"bug","description":"Something broke","color":"d73a4a"}},{{"name":"enhancement","description":null,"color":"a2eeef"}}]\n'; exit 0 ;;
+esac
+echo "fixture gh: unsupported command: $*" >&2
+exit 1
+"#,
+            cap = capture_dir.display(),
+        ),
+    )?;
+    let mut perms = std::fs::metadata(&fixture)?.permissions();
+    perms.set_mode(0o755);
+    std::fs::set_permissions(&fixture, perms)?;
+    let _gh_guard = GhBinGuard::set(&fixture);
+
+    let store = Store::open(Path::new(":memory:"))?;
+    let project = store.add_project(directory.path().to_str().unwrap(), "Demo")?;
+    let server = Server::new(
+        store.clone(),
+        directory.path().join("worktrees"),
+        None,
+        None,
+    )?;
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
+    let addr = listener.local_addr()?;
+    let serve_router = server.router();
+    let serve = tokio::spawn(async move {
+        let _ = axum::serve(listener, serve_router).await;
+    });
+    let (mut socket, _) =
+        tokio_tungstenite::connect_async(format!("ws://{addr}/ws?orchestrationProtocol=2")).await?;
+    type ClientSocket = tokio_tungstenite::WebSocketStream<
+        tokio_tungstenite::MaybeTlsStream<tokio::net::TcpStream>,
+    >;
+    async fn recv_json(socket: &mut ClientSocket) -> Result<Value> {
+        let message = tokio::time::timeout(Duration::from_secs(10), socket.next())
+            .await?
+            .expect("frame")?;
+        Ok(serde_json::from_str(&message.into_text()?)?)
+    }
+    async fn send_json(socket: &mut ClientSocket, value: Value) -> Result<()> {
+        socket
+            .send(tokio_tungstenite::tungstenite::Message::Text(
+                value.to_string().into(),
+            ))
+            .await?;
+        Ok(())
+    }
+    async fn request(
+        socket: &mut ClientSocket,
+        id: i64,
+        tag: &str,
+        payload: Value,
+    ) -> Result<Value> {
+        send_json(
+            socket,
+            json!({"_tag": "Request", "id": id, "tag": tag, "payload": payload, "headers": []}),
+        )
+        .await?;
+        recv_json(socket).await
+    }
+
+    let reference = |number: i64| {
+        json!({
+            "projectId": project.id.to_string(),
+            "repository": "example/repo",
+            "number": number,
+        })
+    };
+
+    // preview: subset only, no updatedAt/observedAt.
+    let reply = request(&mut socket, 1, "pullRequests.preview", reference(42)).await?;
+    assert_eq!(reply["exit"]["_tag"], "Success", "{reply}");
+    let preview = &reply["exit"]["value"];
+    assert_eq!(preview["number"], 42);
+    assert_eq!(preview["title"], "Fix the frobnicate");
+    assert_eq!(preview["state"], "open");
+    assert_eq!(preview["createdAt"], "2026-12-01T10:00:00Z");
+    assert_eq!(preview["author"]["login"], "octocat");
+    assert!(preview.get("updatedAt").is_none(), "{preview}");
+    assert!(preview.get("observedAt").is_none(), "{preview}");
+
+    // A reference for another repository is refused for this project.
+    let mut wrong = reference(42);
+    wrong["repository"] = json!("example/other");
+    let reply = request(&mut socket, 2, "pullRequests.preview", wrong).await?;
+    assert_eq!(reply["exit"]["_tag"], "Failure", "{reply}");
+    assert!(
+        reply["exit"]["cause"][0]["defect"]
+            .as_str()
+            .unwrap()
+            .contains("does not belong to the selected project"),
+        "{reply}"
+    );
+
+    // routing identity by host, and routing for a full reference.
+    let reply = request(
+        &mut socket,
+        3,
+        "pullRequests.routingIdentity",
+        json!({ "host": "github.com" }),
+    )
+    .await?;
+    assert_eq!(reply["exit"]["_tag"], "Success", "{reply}");
+    assert_eq!(reply["exit"]["value"]["accountId"], "12345");
+    assert_eq!(reply["exit"]["value"]["viewer"], "octocat");
+    assert_eq!(reply["exit"]["value"]["provider"], "github");
+    let reply = request(
+        &mut socket,
+        4,
+        "pullRequests.routingIdentity",
+        json!({ "host": "nope.example" }),
+    )
+    .await?;
+    assert_eq!(reply["exit"]["_tag"], "Failure", "{reply}");
+    assert!(
+        reply["exit"]["cause"][0]["defect"]
+            .as_str()
+            .unwrap()
+            .contains("provider-unsupported"),
+        "{reply}"
+    );
+    let reply = request(&mut socket, 5, "pullRequests.routing", reference(42)).await?;
+    assert_eq!(reply["exit"]["_tag"], "Success", "{reply}");
+    assert_eq!(reply["exit"]["value"]["projectTitle"], "Demo");
+    assert_eq!(
+        reply["exit"]["value"]["workspaceRoot"],
+        directory.path().to_str().unwrap()
+    );
+
+    // stack: layers from the detail read; a 404 host answers null.
+    let reply = request(&mut socket, 6, "pullRequests.stack", reference(42)).await?;
+    assert_eq!(reply["exit"]["_tag"], "Success", "{reply}");
+    let stack = &reply["exit"]["value"];
+    assert_eq!(stack["number"], 9);
+    assert_eq!(stack["base"], "main");
+    assert_eq!(stack["layers"][0]["number"], 42);
+    assert_eq!(stack["layers"][0]["headSha"], "abc123def456");
+    assert_eq!(stack["layers"][1]["isDraft"], true);
+    let reply = request(&mut socket, 7, "pullRequests.stack", reference(7)).await?;
+    assert_eq!(reply["exit"]["_tag"], "Success", "{reply}");
+    assert_eq!(reply["exit"]["value"], Value::Null);
+
+    // change breakdown from the paged file-stats read.
+    let reply = request(&mut socket, 8, "pullRequests.changeBreakdown", reference(42)).await?;
+    assert_eq!(reply["exit"]["_tag"], "Success", "{reply}");
+    let breakdown = &reply["exit"]["value"];
+    assert_eq!(breakdown["code"], json!({ "additions": 10, "deletions": 2 }));
+    assert_eq!(breakdown["tests"], json!({ "additions": 5, "deletions": 1 }));
+    assert_eq!(breakdown["mocks"], json!({ "additions": 7, "deletions": 4 }));
+    assert_eq!(breakdown["generated"], json!({ "additions": 100, "deletions": 0 }));
+    assert_eq!(breakdown["docs"], json!({ "additions": 7, "deletions": 3 }));
+
+    // files viewed read + write (write captures its GraphQL document).
+    let reply = request(&mut socket, 9, "pullRequests.filesViewed", reference(42)).await?;
+    assert_eq!(reply["exit"]["_tag"], "Success", "{reply}");
+    let files = reply["exit"]["value"]["files"].as_array().unwrap();
+    assert_eq!(files.len(), 3, "{reply}");
+    assert_eq!(files[0], json!({ "path": "src/main.rs", "state": "viewed" }));
+    assert_eq!(files[1], json!({ "path": "README.md", "state": "unviewed" }));
+    assert_eq!(files[2], json!({ "path": "src/old.rs", "state": "dismissed" }));
+    assert_eq!(reply["exit"]["value"]["truncated"], false);
+    let mut set_payload = reference(42);
+    set_payload["files"] = json!([
+        { "path": "src/main.rs", "viewed": true },
+        { "path": "README.md", "viewed": false },
+    ]);
+    let reply = request(&mut socket, 10, "pullRequests.setFilesViewed", set_payload).await?;
+    assert_eq!(reply["exit"]["_tag"], "Success", "{reply}");
+    let captured = std::fs::read_to_string(capture_dir.join("last-input.json"))?;
+    assert!(captured.contains("markFileAsViewed"), "{captured}");
+    assert!(captured.contains("PR_node42"), "{captured}");
+    assert!(captured.contains("src/main.rs"), "{captured}");
+
+    // reviewer candidates: requested team + user first, author excluded,
+    // assignable hubot added; a query narrows to host matches.
+    let reply = request(&mut socket, 11, "pullRequests.reviewerCandidates", reference(42)).await?;
+    assert_eq!(reply["exit"]["_tag"], "Success", "{reply}");
+    let candidates = reply["exit"]["value"]["candidates"].as_array().unwrap();
+    let rendered: Vec<String> = candidates
+        .iter()
+        .map(|c| {
+            format!(
+                "{}:{}:{}",
+                c["kind"].as_str().unwrap(),
+                c["id"].as_str().unwrap(),
+                c["isRequested"]
+            )
+        })
+        .collect();
+    assert_eq!(
+        rendered,
+        ["team:platform:true", "user:mona:true", "user:hubot:false"],
+        "{reply}"
+    );
+    assert_eq!(candidates[0]["login"], "example/platform");
+    let mut queried = reference(42);
+    queried["query"] = json!("hub");
+    let reply = request(&mut socket, 12, "pullRequests.reviewerCandidates", queried).await?;
+    assert_eq!(reply["exit"]["_tag"], "Success", "{reply}");
+    let candidates = reply["exit"]["value"]["candidates"].as_array().unwrap();
+    assert_eq!(candidates.len(), 1, "{reply}");
+    assert_eq!(candidates[0]["id"], "hubot");
+
+    // label candidates: applied-but-missing label first, repo labels after.
+    let reply = request(&mut socket, 13, "pullRequests.labelCandidates", reference(42)).await?;
+    assert_eq!(reply["exit"]["_tag"], "Success", "{reply}");
+    let candidates = reply["exit"]["value"]["candidates"].as_array().unwrap();
+    assert_eq!(candidates.len(), 3, "{reply}");
+    assert_eq!(
+        candidates[0],
+        json!({ "name": "applied-missing", "color": null, "description": null, "isApplied": true })
+    );
+    assert_eq!(candidates[1]["name"], "bug");
+    assert_eq!(candidates[1]["color"], "d73a4a");
+    assert_eq!(candidates[1]["isApplied"], true);
+    assert_eq!(candidates[2]["name"], "enhancement");
+    assert_eq!(candidates[2]["isApplied"], false);
+
+    drop(socket);
+    serve.abort();
+    Ok(())
+}

@@ -72,7 +72,7 @@ const PR_FIELDS: &str = "number,title,url,state,isDraft,author,createdAt,updated
 /// upstream commits-rollup state) and `headRefOid` (the summary contract's
 /// optional `headSha`). Stack fields are not requested: `gh` exposes no
 /// stack membership, and upstream only reads them on github.com.
-const PR_VIEW_FIELDS: &str = "number,title,url,state,isDraft,headRefName,baseRefName,author,additions,deletions,changedFiles,reviewDecision,mergeable,statusCheckRollup,updatedAt,closedAt,mergedAt,headRefOid";
+const PR_VIEW_FIELDS: &str = "number,title,url,state,isDraft,headRefName,baseRefName,author,additions,deletions,changedFiles,reviewDecision,mergeable,statusCheckRollup,createdAt,updatedAt,closedAt,mergedAt,headRefOid";
 /// Fields for `gh pr view` line-stat reads, mirroring the upstream
 /// `PullRequestStats` GraphQL selection (additions/deletions only). GitHub
 /// listings omit counts because they cost a separate read upstream; the
@@ -184,6 +184,8 @@ pub struct PrSummary {
     pub closed_at: Option<String>,
     #[serde(default)]
     pub merged_at: Option<String>,
+    #[serde(default)]
+    pub created_at: Option<String>,
     pub updated_at: String,
     #[serde(default)]
     pub author: Option<PrSummaryAuthor>,
@@ -387,6 +389,926 @@ pub(crate) async fn pr_request_reviewers(
     run_gh(cwd, &gh_program(), "gh pr edit", &args, CREATE_TIMEOUT, MAX_CREATE_OUTPUT_BYTES)
         .await?;
     Ok(())
+}
+
+/// Run one GraphQL operation through `gh api graphql`, returning the
+/// decoded JSON envelope's `data` value (or the whole envelope when `gh`
+/// reports no `data` key, as older versions do not wrap it).
+pub(crate) async fn gh_api_graphql(
+    cwd: &Path,
+    query: &str,
+    variables: serde_json::Value,
+) -> Result<serde_json::Value> {
+    use std::io::Write;
+    let body = serde_json::json!({ "query": query, "variables": variables });
+    let mut file = tempfile::NamedTempFile::new()?;
+    file.write_all(body.to_string().as_bytes())?;
+    let raw = run_gh(
+        cwd,
+        &gh_program(),
+        "gh api graphql",
+        &[
+            "api".to_string(),
+            "graphql".to_string(),
+            format!("--input={}", file.path().to_string_lossy()),
+        ],
+        LIST_TIMEOUT,
+        MAX_LIST_OUTPUT_BYTES,
+    )
+    .await?;
+    ensure_not_truncated("gh api graphql", &raw, MAX_LIST_OUTPUT_BYTES)?;
+    let value: serde_json::Value = serde_json::from_slice(&raw.stdout)
+        .context("GitHub CLI returned non-JSON GraphQL output")?;
+    Ok(value.get("data").cloned().unwrap_or(value))
+}
+
+/// Run one REST call through `gh api`, returning the decoded JSON body.
+/// `body`, when given, is sent as the request payload via a temp file.
+pub(crate) async fn gh_api(
+    cwd: &Path,
+    method: &str,
+    path: &str,
+    body: Option<&serde_json::Value>,
+) -> Result<serde_json::Value> {
+    use std::io::Write;
+    let mut file = None;
+    let mut args = vec![
+        "api".to_string(),
+        path.to_string(),
+        "-X".to_string(),
+        method.to_string(),
+    ];
+    if let Some(body) = body {
+        let mut temp = tempfile::NamedTempFile::new()?;
+        temp.write_all(body.to_string().as_bytes())?;
+        args.push(format!("--input={}", temp.path().to_string_lossy()));
+        file = Some(temp);
+    }
+    let raw = run_gh(
+        cwd,
+        &gh_program(),
+        "gh api",
+        &args,
+        LIST_TIMEOUT,
+        MAX_LIST_OUTPUT_BYTES,
+    )
+    .await?;
+    let _ = &file;
+    ensure_not_truncated("gh api", &raw, MAX_LIST_OUTPUT_BYTES)?;
+    if raw.stdout.iter().all(|b| b.is_ascii_whitespace()) {
+        return Ok(serde_json::Value::Null);
+    }
+    serde_json::from_slice(&raw.stdout).context("GitHub CLI returned non-JSON API output")
+}
+
+/// The signed-in account on `host` as `(accountId, login)`, via `gh api user`.
+pub(crate) async fn pr_routing_identity(cwd: &Path, host: &str) -> Result<(String, String)> {
+    let mut args = vec!["api".to_string(), "user".to_string()];
+    if !host.trim().is_empty() {
+        args.push(format!("--hostname={}", host.trim()));
+    }
+    let raw = run_gh(cwd, &gh_program(), "gh api user", &args, LIST_TIMEOUT, MAX_LIST_OUTPUT_BYTES)
+        .await?;
+    ensure_not_truncated("gh api user", &raw, MAX_LIST_OUTPUT_BYTES)?;
+    let value: serde_json::Value =
+        serde_json::from_slice(&raw.stdout).context("GitHub CLI returned non-JSON user output")?;
+    let login = value
+        .get("login")
+        .and_then(serde_json::Value::as_str)
+        .map(str::trim)
+        .filter(|text| !text.is_empty())
+        .ok_or_else(|| anyhow::anyhow!("GitHub CLI user output has no login"))?
+        .to_string();
+    let account_id = match value.get("id") {
+        Some(serde_json::Value::Number(number)) => number.to_string(),
+        Some(serde_json::Value::String(text)) if !text.trim().is_empty() => text.trim().to_string(),
+        _ => bail!("GitHub CLI user output has no account id"),
+    };
+    Ok((account_id, login))
+}
+
+/// Preview read for one pull request: the summary read plus its creation
+/// time, which the preview contract requires.
+pub(crate) async fn pr_preview(cwd: &Path, number: i64) -> Result<PrSummary> {
+    let summary = pr_summary(cwd, number).await?;
+    anyhow::ensure!(
+        summary.created_at.is_some(),
+        "GitHub CLI returned no createdAt for pull request {number}"
+    );
+    Ok(summary)
+}
+
+/// One changed file's line counts.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct PrFileStat {
+    pub path: String,
+    pub additions: i64,
+    pub deletions: i64,
+}
+
+fn split_repository(repository: &str) -> Result<(String, String)> {
+    let (owner, name) = repository
+        .split_once('/')
+        .ok_or_else(|| anyhow::anyhow!("repository must be in owner/name form"))?;
+    anyhow::ensure!(
+        !owner.trim().is_empty() && !name.trim().is_empty() && !name.contains('/'),
+        "repository must be in owner/name form"
+    );
+    Ok((owner.trim().to_string(), name.trim().to_string()))
+}
+
+const PR_FILES_MAX_PAGES: usize = 5;
+
+async fn pr_files_pages(
+    cwd: &Path,
+    repository: &str,
+    number: i64,
+    selection: &str,
+) -> Result<(Vec<serde_json::Value>, bool)> {
+    let (owner, name) = split_repository(repository)?;
+    let query = format!(
+        "query PullRequestFiles($owner: String!, $name: String!, $number: Int!, $after: String) \
+         {{ repository(owner: $owner, name: $name) {{ pullRequest(number: $number) \
+         {{ files(first: 100, after: $after) {{ pageInfo {{ hasNextPage endCursor }} \
+         nodes {{ {selection} }} }} }} }} }}"
+    );
+    let mut nodes = Vec::new();
+    let mut cursor: Option<String> = None;
+    for _ in 0..PR_FILES_MAX_PAGES {
+        let mut variables = serde_json::json!({
+            "owner": owner, "name": name, "number": number,
+        });
+        if let Some(cursor) = &cursor {
+            variables["after"] = serde_json::json!(cursor);
+        }
+        let data = gh_api_graphql(cwd, &query, variables).await?;
+        let files = data
+            .get("repository")
+            .and_then(|repo| repo.get("pullRequest"))
+            .and_then(|pr| pr.get("files"))
+            .ok_or_else(|| anyhow::anyhow!("GitHub GraphQL returned no pull request files"))?
+            .clone();
+        if let Some(items) = files.get("nodes").and_then(serde_json::Value::as_array) {
+            nodes.extend(items.iter().cloned());
+        }
+        let has_next = files
+            .get("pageInfo")
+            .and_then(|info| info.get("hasNextPage"))
+            .and_then(serde_json::Value::as_bool)
+            .unwrap_or(false);
+        if !has_next {
+            return Ok((nodes, false));
+        }
+        cursor = files
+            .get("pageInfo")
+            .and_then(|info| info.get("endCursor"))
+            .and_then(serde_json::Value::as_str)
+            .map(str::to_string);
+        if cursor.is_none() {
+            return Ok((nodes, true));
+        }
+    }
+    Ok((nodes, true))
+}
+
+/// Per-file line counts for a pull request, or `None` when the file list
+/// exceeds the five-page read upstream caps (a partial split would be
+/// misleading, so upstream reports no breakdown then).
+pub(crate) async fn pr_file_stats(
+    cwd: &Path,
+    repository: &str,
+    number: i64,
+) -> Result<Option<Vec<PrFileStat>>> {
+    let (nodes, truncated) =
+        pr_files_pages(cwd, repository, number, "path additions deletions").await?;
+    if truncated {
+        return Ok(None);
+    }
+    let mut stats = Vec::new();
+    for node in &nodes {
+        let path = node.get("path").and_then(serde_json::Value::as_str).unwrap_or("");
+        if path.is_empty() {
+            continue;
+        }
+        stats.push(PrFileStat {
+            path: path.to_string(),
+            additions: node
+                .get("additions")
+                .and_then(serde_json::Value::as_i64)
+                .unwrap_or_default()
+                .max(0),
+            deletions: node
+                .get("deletions")
+                .and_then(serde_json::Value::as_i64)
+                .unwrap_or_default()
+                .max(0),
+        });
+    }
+    Ok(Some(stats))
+}
+
+/// Which files the signed-in account has marked viewed on a pull request,
+/// as `(path, state)` pairs with upstream's state vocabulary, plus whether
+/// the read was truncated at the page cap.
+pub(crate) async fn pr_files_viewed(
+    cwd: &Path,
+    repository: &str,
+    number: i64,
+) -> Result<(Vec<(String, String)>, bool)> {
+    let (nodes, truncated) =
+        pr_files_pages(cwd, repository, number, "path viewerViewedState").await?;
+    let mut files = Vec::new();
+    for node in &nodes {
+        let path = node.get("path").and_then(serde_json::Value::as_str).unwrap_or("");
+        if path.is_empty() {
+            continue;
+        }
+        let raw = node
+            .get("viewerViewedState")
+            .and_then(serde_json::Value::as_str)
+            .unwrap_or_default()
+            .trim()
+            .to_ascii_uppercase();
+        let state = match raw.as_str() {
+            "VIEWED" => "viewed",
+            "DISMISSED" => "dismissed",
+            _ => "unviewed",
+        };
+        files.push((path.to_string(), state.to_string()));
+    }
+    Ok((files, truncated))
+}
+
+/// Mark files viewed/unviewed on a pull request (host store). `files` is
+/// `(path, viewed)`; a repeated path keeps its last mark, upstream-style.
+pub(crate) async fn pr_set_files_viewed(
+    cwd: &Path,
+    repository: &str,
+    number: i64,
+    files: &[(String, bool)],
+) -> Result<()> {
+    if files.is_empty() {
+        return Ok(());
+    }
+    let (owner, name) = split_repository(repository)?;
+    let node_data = gh_api_graphql(
+        cwd,
+        "query PullRequestNodeId($owner: String!, $name: String!, $number: Int!) \
+         { repository(owner: $owner, name: $name) { pullRequest(number: $number) { id } } }",
+        serde_json::json!({"owner": owner, "name": name, "number": number}),
+    )
+    .await?;
+    let node_id = node_data
+        .get("repository")
+        .and_then(|repo| repo.get("pullRequest"))
+        .and_then(|pr| pr.get("id"))
+        .and_then(serde_json::Value::as_str)
+        .filter(|text| !text.trim().is_empty())
+        .ok_or_else(|| anyhow::anyhow!("GitHub GraphQL returned no pull request node id"))?
+        .to_string();
+    // Last toggle wins per path, first-seen order kept.
+    let mut order: Vec<String> = Vec::new();
+    let mut marks: std::collections::HashMap<String, bool> = std::collections::HashMap::new();
+    for (path, viewed) in files {
+        if !marks.contains_key(path) {
+            order.push(path.clone());
+        }
+        marks.insert(path.clone(), *viewed);
+    }
+    let mut mutation = String::from("mutation SetFilesViewed($pullRequestId: ID!");
+    for index in 0..order.len() {
+        mutation.push_str(&format!(", $path{index}: String!, $viewed{index}: Boolean!"));
+    }
+    mutation.push_str(") { ");
+    let mut variables = serde_json::json!({ "pullRequestId": node_id });
+    for (index, path) in order.iter().enumerate() {
+        mutation.push_str(&format!(
+            "f{index}: markFileAsViewed(input: {{ pullRequestId: $pullRequestId, path: $path{index} }}) @include(if: $viewed{index}) {{ clientMutationId }} \
+             u{index}: unmarkFileAsViewed(input: {{ pullRequestId: $pullRequestId, path: $path{index} }}) @skip(if: $viewed{index}) {{ clientMutationId }} "
+        ));
+        variables[format!("path{index}")] = serde_json::json!(path);
+        variables[format!("viewed{index}")] = serde_json::json!(marks[path]);
+    }
+    mutation.push('}');
+    gh_api_graphql(cwd, &mutation, variables).await?;
+    Ok(())
+}
+
+/// One layer of a GitHub stack (see `pr_stack`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub(crate) struct PrStackLayer {
+    pub number: i64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub title: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub is_draft: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub head_sha: Option<String>,
+    pub head_branch: String,
+    pub state: String,
+}
+
+/// A GitHub stack containing one pull request.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub(crate) struct PrStack {
+    pub id: String,
+    pub number: i64,
+    pub url: String,
+    pub base: String,
+    pub layers: Vec<PrStackLayer>,
+}
+
+fn stack_layers(value: &serde_json::Value) -> Vec<PrStackLayer> {
+    let mut layers = Vec::new();
+    if let Some(items) = value.get("pull_requests").and_then(serde_json::Value::as_array) {
+        for item in items {
+            let Some(number) = item.get("number").and_then(serde_json::Value::as_i64) else {
+                continue;
+            };
+            let head_branch = item
+                .get("head")
+                .and_then(|head| head.get("ref"))
+                .and_then(serde_json::Value::as_str)
+                .unwrap_or_default()
+                .trim()
+                .to_string();
+            let head_sha = item
+                .get("head")
+                .and_then(|head| head.get("sha"))
+                .and_then(serde_json::Value::as_str)
+                .map(str::trim)
+                .filter(|text| !text.is_empty())
+                .map(str::to_string);
+            layers.push(PrStackLayer {
+                number,
+                title: item
+                    .get("title")
+                    .and_then(serde_json::Value::as_str)
+                    .map(str::to_string),
+                is_draft: item.get("draft").and_then(serde_json::Value::as_bool),
+                head_sha,
+                head_branch,
+                state: summary_state(
+                    item.get("state").and_then(serde_json::Value::as_str),
+                    item.get("merged_at").and_then(serde_json::Value::as_str),
+                )
+                .to_string(),
+            });
+        }
+    }
+    layers
+}
+
+fn parse_stack(value: &serde_json::Value, fallback: &PrStackLayer) -> PrStack {
+    let id = value
+        .get("id")
+        .and_then(serde_json::Value::as_i64)
+        .map(|n| n.to_string())
+        .or_else(|| value.get("node_id").and_then(serde_json::Value::as_str).map(str::to_string))
+        .or_else(|| value.get("id").and_then(serde_json::Value::as_str).map(str::to_string))
+        .unwrap_or_default();
+    let number = value
+        .get("number")
+        .and_then(serde_json::Value::as_i64)
+        .unwrap_or(fallback.number);
+    let url = value
+        .get("html_url")
+        .and_then(serde_json::Value::as_str)
+        .unwrap_or_default()
+        .to_string();
+    let base = match value.get("base") {
+        Some(serde_json::Value::String(text)) => text.clone(),
+        Some(object) => object
+            .get("ref")
+            .and_then(serde_json::Value::as_str)
+            .unwrap_or_default()
+            .to_string(),
+        None => String::new(),
+    };
+    let mut layers = stack_layers(value);
+    if layers.is_empty() {
+        layers.push(fallback.clone());
+    }
+    PrStack { id, number, url, base, layers }
+}
+
+/// The GitHub stack containing pull request `number`, via the stacks REST
+/// endpoints. `None` when the host reports no stack (including a 404,
+/// which is how hosts without stacks answer — upstream maps that to null
+/// too), so callers can distinguish "no stack" from a read failure only
+/// for non-404 errors, which surface as errors.
+pub(crate) async fn pr_stack(cwd: &Path, repository: &str, number: i64) -> Result<Option<PrStack>> {
+    let path = format!("repos/{repository}/stacks?pull_request={number}");
+    let listed = match gh_api(cwd, "GET", &path, None).await {
+        Ok(value) => value,
+        Err(error) if format!("{error:#}").contains("404") => return Ok(None),
+        Err(error) => return Err(error),
+    };
+    let Some(items) = listed.as_array() else {
+        return Ok(None);
+    };
+    let Some(first) = items.first() else {
+        return Ok(None);
+    };
+    let stack_number = first
+        .get("number")
+        .and_then(serde_json::Value::as_i64)
+        .unwrap_or(number);
+    let fallback = PrStackLayer {
+        number,
+        title: None,
+        is_draft: None,
+        head_sha: None,
+        head_branch: String::new(),
+        state: "open".to_string(),
+    };
+    // The detail read carries the layers; fall back to the list row.
+    let detail_path = format!("repos/{repository}/stacks/{stack_number}");
+    let detail = match gh_api(cwd, "GET", &detail_path, None).await {
+        Ok(value) => value,
+        Err(error) if format!("{error:#}").contains("404") => first.clone(),
+        Err(error) => return Err(error),
+    };
+    Ok(Some(parse_stack(&detail, &fallback)))
+}
+
+/// One reviewer the signed-in account can request (or un-request).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub(crate) struct ReviewerCandidate {
+    pub id: String,
+    pub kind: String,
+    pub login: String,
+    pub name: Option<String>,
+    pub avatar_url: Option<String>,
+    pub is_requested: bool,
+}
+
+fn trimmed_json(value: Option<&serde_json::Value>) -> Option<String> {
+    value
+        .and_then(serde_json::Value::as_str)
+        .map(str::trim)
+        .filter(|text| !text.is_empty())
+        .map(str::to_string)
+}
+
+/// Reviewer candidates for a pull request, porting upstream's
+/// `toReviewerCandidates`: requested reviewers (users and teams) stay
+/// removable even when not assignable, the author is excluded, and a
+/// text query filters to host-matched assignable users.
+pub(crate) async fn pr_reviewer_candidates(
+    cwd: &Path,
+    repository: &str,
+    number: i64,
+    query: Option<&str>,
+) -> Result<(Vec<ReviewerCandidate>, bool)> {
+    let (owner, name) = split_repository(repository)?;
+    let data = gh_api_graphql(
+        cwd,
+        "query ReviewerCandidates($owner: String!, $name: String!, $number: Int!, $query: String) \
+         { repository(owner: $owner, name: $name) { \
+         assignableUsers(first: 100, query: $query) { pageInfo { hasNextPage } nodes { login name avatarUrl } } \
+         pullRequest(number: $number) { author { login } \
+         reviewRequests(first: 100) { nodes { requestedReviewer { \
+         ... on User { login name avatarUrl } \
+         ... on Team { slug combinedSlug teamName: name teamAvatarUrl: avatarUrl } \
+         ... on Bot { login avatarUrl } } } } } } }",
+        serde_json::json!({"owner": owner, "name": name, "number": number, "query": query}),
+    )
+    .await?;
+    let repo = data
+        .get("repository")
+        .ok_or_else(|| anyhow::anyhow!("GitHub GraphQL returned no repository"))?;
+    let pr = repo.get("pullRequest");
+    let author = pr
+        .and_then(|pr| pr.get("author"))
+        .and_then(|author| author.get("login"))
+        .and_then(serde_json::Value::as_str)
+        .map(str::trim)
+        .filter(|text| !text.is_empty())
+        .map(str::to_string);
+    let mut candidates: Vec<ReviewerCandidate> = Vec::new();
+    let mut seen: std::collections::HashSet<String> = std::collections::HashSet::new();
+    if let Some(requests) = pr
+        .and_then(|pr| pr.get("reviewRequests"))
+        .and_then(|requests| requests.get("nodes"))
+        .and_then(serde_json::Value::as_array)
+    {
+        for request in requests {
+            let Some(raw) = request.get("requestedReviewer") else {
+                continue;
+            };
+            if raw.is_null() {
+                continue;
+            }
+            let slug = trimmed_json(raw.get("slug"));
+            let id = slug
+                .clone()
+                .or_else(|| trimmed_json(raw.get("login")));
+            let Some(id) = id else { continue };
+            let kind = if slug.is_some() { "team" } else { "user" };
+            let login = if slug.is_some() {
+                trimmed_json(raw.get("combinedSlug")).unwrap_or_else(|| id.clone())
+            } else {
+                id.clone()
+            };
+            let name_value = if slug.is_some() {
+                raw.get("teamName")
+            } else {
+                raw.get("name")
+            };
+            let avatar_value = if slug.is_some() {
+                raw.get("teamAvatarUrl")
+            } else {
+                raw.get("avatarUrl")
+            };
+            seen.insert(format!("{kind} {id}"));
+            candidates.push(ReviewerCandidate {
+                id,
+                kind: kind.to_string(),
+                login,
+                name: trimmed_json(name_value),
+                avatar_url: trimmed_json(avatar_value),
+                is_requested: true,
+            });
+        }
+    }
+    let mut host_matches: std::collections::HashSet<String> = std::collections::HashSet::new();
+    let truncated = repo
+        .get("assignableUsers")
+        .and_then(|users| users.get("pageInfo"))
+        .and_then(|info| info.get("hasNextPage"))
+        .and_then(serde_json::Value::as_bool)
+        .unwrap_or(false);
+    if let Some(users) = repo
+        .get("assignableUsers")
+        .and_then(|users| users.get("nodes"))
+        .and_then(serde_json::Value::as_array)
+    {
+        for user in users {
+            let Some(login) = trimmed_json(user.get("login")) else {
+                continue;
+            };
+            host_matches.insert(login.clone());
+            if author.as_deref() == Some(login.as_str()) || seen.contains(&format!("user {login}")) {
+                continue;
+            }
+            seen.insert(format!("user {login}"));
+            candidates.push(ReviewerCandidate {
+                id: login.clone(),
+                kind: "user".to_string(),
+                login,
+                name: trimmed_json(user.get("name")),
+                avatar_url: trimmed_json(user.get("avatarUrl")),
+                is_requested: false,
+            });
+        }
+    }
+    let query_active = query.is_some_and(|text| !text.trim().is_empty());
+    if query_active {
+        candidates.retain(|candidate| {
+            candidate.kind == "user" && host_matches.contains(&candidate.id)
+        });
+    }
+    Ok((candidates, truncated))
+}
+
+/// One label a pull request can carry (candidate listing shape).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub(crate) struct LabelCandidate {
+    pub name: String,
+    pub color: Option<String>,
+    pub description: Option<String>,
+    pub is_applied: bool,
+}
+
+/// Labels that can be applied to a pull request, porting upstream's
+/// `toLabelCandidates`: labels already applied but missing from the
+/// repository page come first (so they stay removable), then the
+/// repository's labels with applied marks. `truncated` is approximated:
+/// `gh label list --limit 100` reports whether the page was full, where
+/// upstream reads `pageInfo.hasNextPage` from its GraphQL page.
+pub(crate) async fn pr_label_candidates(
+    cwd: &Path,
+    number: i64,
+) -> Result<(Vec<LabelCandidate>, bool)> {
+    let raw = run_gh(
+        cwd,
+        &gh_program(),
+        "gh label list",
+        &[
+            "label".to_string(),
+            "list".to_string(),
+            "--json=name,description,color".to_string(),
+            "--limit=100".to_string(),
+        ],
+        LIST_TIMEOUT,
+        MAX_LIST_OUTPUT_BYTES,
+    )
+    .await?;
+    ensure_not_truncated("gh label list", &raw, MAX_LIST_OUTPUT_BYTES)?;
+    let labels: Vec<serde_json::Value> = serde_json::from_slice(&raw.stdout)
+        .context("GitHub CLI returned non-JSON label output")?;
+    let truncated = labels.len() >= 100;
+    // Applied labels come from the pull request itself.
+    let view = run_gh(
+        cwd,
+        &gh_program(),
+        "gh pr view",
+        &pr_view_args(number, "labels")?,
+        LIST_TIMEOUT,
+        MAX_LIST_OUTPUT_BYTES,
+    )
+    .await?;
+    ensure_not_truncated("gh pr view", &view, MAX_LIST_OUTPUT_BYTES)?;
+    let view_value: serde_json::Value =
+        serde_json::from_slice(&view.stdout).context("GitHub CLI returned non-JSON PR output")?;
+    let mut applied: Vec<String> = Vec::new();
+    if let Some(items) = view_value.get("labels").and_then(serde_json::Value::as_array) {
+        for item in items {
+            if let Some(name) = trimmed_json(item.get("name"))
+                && !applied.contains(&name)
+            {
+                applied.push(name);
+            }
+        }
+    }
+    let mut candidates: Vec<LabelCandidate> = Vec::new();
+    let mut known: std::collections::HashSet<String> = std::collections::HashSet::new();
+    for label in &labels {
+        let Some(name) = trimmed_json(label.get("name")) else {
+            continue;
+        };
+        known.insert(name.clone());
+        candidates.push(LabelCandidate {
+            is_applied: applied.contains(&name),
+            name,
+            color: trimmed_json(label.get("color")),
+            description: trimmed_json(label.get("description")),
+        });
+    }
+    let missing: Vec<LabelCandidate> = applied
+        .iter()
+        .filter(|name| !known.contains(name.as_str()))
+        .map(|name| LabelCandidate {
+            name: name.clone(),
+            color: None,
+            description: None,
+            is_applied: true,
+        })
+        .collect();
+    let mut merged = missing;
+    merged.extend(candidates);
+    Ok((merged, truncated))
+}
+
+/// Classify a changed file by path alone, porting upstream's
+/// `classifyChangedFile` (packages/shared/src/changedFileKind.ts) without
+/// a regex engine: each upstream pattern is spelled out below. The order
+/// matters — generated beats mocks beats tests beats docs beats code.
+pub(crate) fn classify_changed_file(path: &str) -> &'static str {
+    let mut segments = path.split('/');
+    let name = segments.next_back().unwrap_or("");
+    let dirs: Vec<String> = segments.map(|s| s.to_lowercase()).collect();
+    let in_dir = |set: &[&str]| dirs.iter().any(|dir| set.contains(&dir.as_str()));
+    let lower = name.to_lowercase();
+    const GENERATED_FILES: &[&str] = &[
+        ".terraform.lock.hcl",
+        "bun.lock",
+        "bun.lockb",
+        "cargo.lock",
+        "composer.lock",
+        "deno.lock",
+        "flake.lock",
+        "gemfile.lock",
+        "go.sum",
+        "gradle.lockfile",
+        "mix.lock",
+        "npm-shrinkwrap.json",
+        "package-lock.json",
+        "package.resolved",
+        "packages.lock.json",
+        "pdm.lock",
+        "pipfile.lock",
+        "pnpm-lock.yaml",
+        "podfile.lock",
+        "poetry.lock",
+        "pubspec.lock",
+        "uv.lock",
+        "yarn.lock",
+    ];
+    if GENERATED_FILES.contains(&lower.as_str())
+        || generated_name(&lower)
+        || in_dir(&["__generated__", "_generated", "generated"])
+    {
+        return "generated";
+    }
+    if mock_name(&lower) || mock_prefix(name) || in_dir(MOCK_DIRS) {
+        return "mocks";
+    }
+    if test_name(&lower) || class_test_name(name) || in_dir(TEST_DIRS) {
+        return "tests";
+    }
+    if docs_name(&lower) && !not_docs_name(name, &lower) {
+        return "docs";
+    }
+    "code"
+}
+
+const MOCK_DIRS: &[&str] = &[
+    "__fixtures__",
+    "__mocks__",
+    "__snapshots__",
+    "fakes",
+    "fixture",
+    "fixtures",
+    "mock",
+    "mocks",
+    "stubs",
+    "testdata",
+];
+const TEST_DIRS: &[&str] = &[
+    "__tests__", "cypress", "e2e", "evals", "spec", "specs", "test", "tests",
+];
+
+fn generated_name(lower: &str) -> bool {
+    // /\.generated\.|\.gen\.|\.g\.dart$|\.pb\.go$|_pb2(_grpc)?\.py$|
+    // _pb\.(js|ts|d\.ts)$|\.pb\.(cc|h)$|\.min\.(js|css)$|
+    // \.([cm]?js|jsx|d\.[cm]?ts|css)\.map$/i
+    if lower.contains(".generated.") || lower.contains(".gen.") {
+        return true;
+    }
+    for suffix in [
+        ".g.dart",
+        ".pb.go",
+        "_pb.js",
+        "_pb.ts",
+        "_pb.d.ts",
+        ".pb.cc",
+        ".pb.h",
+        ".min.js",
+        ".min.css",
+    ] {
+        if lower.ends_with(suffix) {
+            return true;
+        }
+    }
+    if let Some(stem) = lower.strip_suffix(".py")
+        && (stem.ends_with("_pb2") || stem.ends_with("_pb2_grpc"))
+    {
+        return true;
+    }
+    if let Some(stem) = lower.strip_suffix(".map") {
+        for suffix in [
+            ".js", ".mjs", ".cjs", ".jsx", ".ts", ".mts", ".cts", ".tsx", ".css",
+        ] {
+            if stem.ends_with(suffix) {
+                return true;
+            }
+        }
+    }
+    false
+}
+
+fn mock_name(lower: &str) -> bool {
+    // /\.snap$|\.(mocks?|fixtures?|stubs?|fakes?)\.[^.]+$/i
+    if lower.ends_with(".snap") {
+        return true;
+    }
+    let Some((stem, ext)) = lower.rsplit_once('.') else {
+        return false;
+    };
+    !ext.is_empty()
+        && ["mock", "mocks", "fixture", "fixtures", "stub", "stubs", "fake", "fakes"]
+            .iter()
+            .any(|keyword| stem.ends_with(&format!(".{keyword}")))
+}
+
+fn mock_prefix(name: &str) -> bool {
+    // /^([Mm]ocks?|[Ff]ixtures?|[Ss]tubs?|[Ff]akes?)([-_.A-Z]|$)/ — the
+    // tail after the first letter stays lowercase in the regex.
+    for word in ["mock", "mocks", "fixture", "fixtures", "stub", "stubs", "fake", "fakes"] {
+        for variant in [word.to_string(), capitalized(word)] {
+            if let Some(rest) = name.strip_prefix(&variant) {
+                let next = rest.chars().next();
+                if next.is_none()
+                    || matches!(next, Some(c) if matches!(c, '-' | '_' | '.') || c.is_ascii_uppercase())
+                {
+                    return true;
+                }
+            }
+        }
+    }
+    false
+}
+
+fn capitalized(word: &str) -> String {
+    let mut chars = word.chars();
+    match chars.next() {
+        Some(first) => first.to_ascii_uppercase().to_string() + chars.as_str(),
+        None => String::new(),
+    }
+}
+
+const SCRIPT_EXTS: &[&str] = &[
+    "ts", "tsx", "js", "jsx", "mts", "mtsx", "mjs", "mjsx", "cts", "ctsx", "cjs", "cjsx",
+];
+
+fn test_name(lower: &str) -> bool {
+    // /(\.(test|spec|e2e|eval|stories)\.[^.]+$|
+    //   \.(test|spec)-d\.[cm]?[jt]sx?$|\.cy\.[cm]?[jt]sx?$|
+    //   _(tests?|spec)\.[^.]+$|^test_.+\.py$|^tests\.py$|
+    //   ^conftest\.py$|^(vitest|jest)\.setup\.[^.]+$)/i
+    if lower == "tests.py" || lower == "conftest.py" {
+        return true;
+    }
+    if lower.starts_with("test_") && lower.ends_with(".py") && lower.len() > "test_.py".len() {
+        return true;
+    }
+    let Some((_, ext)) = lower.rsplit_once('.') else {
+        return false;
+    };
+    if SCRIPT_EXTS.contains(&ext) {
+        for marker in [".test-d.", ".spec-d.", ".cy."] {
+            if lower.contains(marker) {
+                return true;
+            }
+        }
+    }
+    // \.(test|spec|e2e|eval|stories)\.[^.]+$ and _(tests?|spec)\.[^.]+$
+    let stem = &lower[..lower.len() - ext.len() - 1];
+    if !ext.is_empty()
+        && (["test", "spec", "e2e", "eval", "stories"]
+            .iter()
+            .any(|keyword| stem.ends_with(&format!(".{keyword}")))
+            || ["test", "tests", "spec"]
+                .iter()
+                .any(|keyword| stem.ends_with(&format!("_{keyword}"))))
+    {
+        return true;
+    }
+    // (vitest|jest).setup.<ext>
+    stem.ends_with("vitest.setup") || stem.ends_with("jest.setup")
+}
+
+fn class_test_name(name: &str) -> bool {
+    // /(Tests?|Spec)\.(java|kt|kts|scala|groovy|cs|php|swift|m)$/ (case-sensitive)
+    let Some((stem, ext)) = name.rsplit_once('.') else {
+        return false;
+    };
+    matches!(
+        ext,
+        "java" | "kt" | "kts" | "scala" | "groovy" | "cs" | "php" | "swift" | "m"
+    ) && (stem.ends_with("Test") || stem.ends_with("Tests") || stem.ends_with("Spec"))
+}
+
+fn docs_name(lower: &str) -> bool {
+    [".md", ".mdx", ".markdown", ".rst", ".adoc", ".txt"]
+        .iter()
+        .any(|suffix| lower.ends_with(suffix))
+}
+
+fn not_docs_name(name: &str, lower: &str) -> bool {
+    // /^(requirements.*|constraints.*|CMakeLists|robots|llms)\.txt$/i —
+    // note CMakeLists keeps its case because the alternation carries no
+    // override; upstream applies /i to the whole pattern, so it matches
+    // any case. We follow the regex as written.
+    if name == "CMakeLists.txt" {
+        return true;
+    }
+    for prefix in ["requirements", "constraints"] {
+        if lower.starts_with(prefix) && lower.ends_with(".txt") {
+            return true;
+        }
+    }
+    lower == "robots.txt" || lower == "llms.txt"
+}
+
+/// Sum per-file line counts into the change-breakdown buckets, in
+/// `code, tests, mocks, generated, docs` order.
+pub(crate) fn summarize_changed_files(
+    files: &[PrFileStat],
+) -> [(&'static str, i64, i64); 5] {
+    let mut buckets: [(&'static str, i64, i64); 5] = [
+        ("code", 0, 0),
+        ("tests", 0, 0),
+        ("mocks", 0, 0),
+        ("generated", 0, 0),
+        ("docs", 0, 0),
+    ];
+    for file in files {
+        let kind = classify_changed_file(&file.path);
+        let bucket = buckets
+            .iter_mut()
+            .find(|(name, _, _)| *name == kind)
+            .expect("classifier returns a known bucket");
+        bucket.1 += file.additions.max(0);
+        bucket.2 += file.deletions.max(0);
+    }
+    buckets
 }
 
 pub(crate) async fn create_issue(cwd: &Path, title: &str, body: &str) -> Result<String> {
@@ -858,6 +1780,8 @@ struct RawPrView {
     status_check_rollup: Option<Vec<RawCheck>>,
     #[serde(default, rename = "updatedAt")]
     updated_at: Option<String>,
+    #[serde(default, rename = "createdAt")]
+    created_at: Option<String>,
     #[serde(default, rename = "closedAt")]
     closed_at: Option<String>,
     #[serde(default, rename = "mergedAt")]
@@ -909,6 +1833,7 @@ fn parse_pr_summary(stdout: &[u8]) -> Result<PrSummary> {
         base_ref_name,
         closed_at: trimmed_nonempty(raw.closed_at),
         merged_at,
+        created_at: trimmed_nonempty(raw.created_at),
         updated_at,
         author: raw.author.and_then(pr_summary_author),
         additions: raw.additions.unwrap_or_default().max(0),
@@ -2106,6 +3031,60 @@ mod tests {
         "closedAt": null,
         "mergedAt": null
     }"#;
+
+    #[test]
+    fn classify_changed_file_matches_upstream_buckets() {
+        let cases = [
+            // (path, bucket) — mirrors packages/shared/src/changedFileKind.ts
+            ("src/main.rs", "code"),
+            ("src/main.ts", "code"),
+            ("src/main.test.ts", "tests"),
+            ("src/main.spec.tsx", "tests"),
+            ("src/foo_tests.rs", "tests"),
+            ("src/test_widget.py", "tests"),
+            ("tests.py", "tests"),
+            ("conftest.py", "tests"),
+            ("src/WidgetTest.java", "tests"),
+            ("src/WidgetTests.kt", "tests"),
+            ("__tests__/run.ts", "tests"),
+            ("cypress/e2e/login.ts", "tests"),
+            ("src/main.mock.ts", "mocks"),
+            ("src/__fixtures__/seed.json", "mocks"),
+            ("__mocks__/fs.ts", "mocks"),
+            ("MockClock.ts", "mocks"),
+            ("Mockup.ts", "code"),
+            ("src/snapshot.snap", "mocks"),
+            ("package-lock.json", "generated"),
+            ("Cargo.lock", "generated"),
+            ("src/generated/client.ts", "generated"),
+            ("src/api.pb.go", "generated"),
+            ("src/bundle.min.js", "generated"),
+            ("docs/guide.md", "docs"),
+            ("README.md", "docs"),
+            ("notes.txt", "docs"),
+            ("requirements.txt", "code"),
+            ("robots.txt", "code"),
+            ("CMakeLists.txt", "code"),
+        ];
+        for (path, expected) in cases {
+            assert_eq!(classify_changed_file(path), expected, "{path}");
+        }
+        let files = vec![
+            PrFileStat { path: "src/main.rs".into(), additions: 10, deletions: 2 },
+            PrFileStat { path: "src/main.test.ts".into(), additions: 5, deletions: 1 },
+            PrFileStat { path: "README.md".into(), additions: 7, deletions: 3 },
+        ];
+        assert_eq!(
+            summarize_changed_files(&files),
+            [
+                ("code", 10, 2),
+                ("tests", 5, 1),
+                ("mocks", 0, 0),
+                ("generated", 0, 0),
+                ("docs", 7, 3),
+            ]
+        );
+    }
 
     #[test]
     fn parse_pr_summary_reads_upstream_fields() {

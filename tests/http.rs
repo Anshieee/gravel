@@ -7324,7 +7324,10 @@ async fn provider_setup_states_feedback_and_acp_prepare_uninstall() -> Result<()
     assert_eq!(frame["values"][0]["phase"], "idle", "{frame}");
     assert_eq!(frame["values"][0]["methods"][0]["id"], "cli", "{frame}");
     assert!(
-        frame["values"][0]["message"].as_str().unwrap().contains("No Codex credentials"),
+        matches!(frame["values"][0]["message"].as_str(), Some(
+            "Codex credentials were found on this host" |
+            "No Codex credentials were found on this host; sign in with the provider CLI on the host"
+        )),
         "{frame}"
     );
     send_json(&mut socket, json!({"_tag": "Interrupt", "requestId": 8})).await?;

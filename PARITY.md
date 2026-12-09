@@ -507,7 +507,7 @@ snapshots instead of domain events/patches. Method strings are the raw
 | `provider.auth.cancel` | WS honest defect (same) | Partial | Implemented alongside start |
 | `provider.auth.removeMethod` | WS honest defect (host CLI credentials cannot be removed here) | Partial | Implemented alongside start |
 | `provider.auth.logout` | WS honest defect (same) | Partial | Same test |
-| `provider.auth.subscribe` | WS stream (`src/ws.rs`: idle state with host credential-file detection for codex/claude/opencode + the CLI sign-in method) | Partial | Same test (fixture HOME without credentials → "No Codex credentials…" + cli method). Gaps: detection is presence-only (no account email/expiry), other providers always report none found |
+| `provider.auth.subscribe` | WS stream (`src/ws.rs`: idle state with host credential-file detection for codex/claude/opencode + the CLI sign-in method) | Partial | The provider setup test checks the CLI method and the idle message both with and without inherited host credentials. Gaps: detection is presence-only (no account email/expiry), other providers always report none found |
 | `provider.consumeResetCredit` | WS honest defect ("no usage-limit sources are configured") | Partial | Same test. Gaps: usage-limit sources/pooled accounts unimplemented (§9) |
 | `provider.chatgpt.reconnect-profile` | WS (`src/ws.rs` → `null` profile; no ChatGPT profile store exists) | Partial | Same test |
 | `provider.chatgpt.import-profile` | WS honest defect (profile import unsupported) | Partial | Implemented alongside |

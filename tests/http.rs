@@ -8131,3 +8131,386 @@ async fn cursor_origin_pull_requests_over_websocket_with_loopback_fixture() -> R
     );
     Ok(())
 }
+
+#[tokio::test]
+async fn agent_awareness_registration_requires_auth_and_round_trips() -> Result<()> {
+    let directory = tempfile::tempdir()?;
+    let token = "aa".repeat(32);
+    let app = app(&directory, None, Some(token.clone()))?;
+    let registration = |overrides: Value| {
+        let mut base = json!({
+            "deviceId": "fixture-web-1",
+            "label": "Fixture browser",
+            "platform": "web",
+            "preferences": {
+                "liveActivitiesEnabled": false,
+                "notificationsEnabled": true,
+                "notifyOnApproval": true,
+                "notifyOnInput": true,
+                "notifyOnCompletion": true,
+                "notifyOnFailure": true
+            }
+        });
+        if let Some(object) = overrides.as_object() {
+            for (key, value) in object {
+                base[key] = value.clone();
+            }
+        }
+        base
+    };
+
+    // Unauthenticated registration is refused before it can opt in.
+    let denied = auth_request(
+        &app,
+        Method::POST,
+        "/api/v1/agent-awareness/devices",
+        None,
+        Some(registration(json!({}))),
+    )
+    .await?;
+    assert_eq!(denied.status(), StatusCode::UNAUTHORIZED);
+
+    // Relay-shaped validation: iOS without a major version is a 400.
+    let invalid = auth_request(
+        &app,
+        Method::POST,
+        "/api/v1/agent-awareness/devices",
+        Some(&token),
+        Some(registration(json!({"platform": "ios"}))),
+    )
+    .await?;
+    assert_eq!(invalid.status(), StatusCode::BAD_REQUEST);
+
+    // Registration round-trips; push tokens are write-only (presence
+    // flag only, never echoed back).
+    let created = auth_request(
+        &app,
+        Method::POST,
+        "/api/v1/agent-awareness/devices",
+        Some(&token),
+        Some(registration(json!({
+            "platform": "ios",
+            "iosMajorVersion": 18,
+            "pushToken": "fixture-apns-token",
+            "pushToStartToken": "fixture-push-to-start"
+        }))),
+    )
+    .await?;
+    assert_eq!(created.status(), StatusCode::OK);
+    let record: Value = serde_json::from_str(&text(created).await?)?;
+    assert_eq!(record["deviceId"], "fixture-web-1");
+    assert_eq!(record["hasPushToken"], true);
+    assert_eq!(record["hasPushToStartToken"], true);
+    assert!(record.get("pushToken").is_none(), "{record}");
+    assert_eq!(record["notifications"]["notifyOnApproval"], true);
+
+    let listed = auth_request(
+        &app,
+        Method::GET,
+        "/api/v1/agent-awareness/devices",
+        Some(&token),
+        None,
+    )
+    .await?;
+    let listed: Value = serde_json::from_str(&text(listed).await?)?;
+    assert_eq!(listed["devices"].as_array().unwrap().len(), 1);
+
+    // Live Activity tokens attach to registered devices only.
+    let activity = auth_request(
+        &app,
+        Method::POST,
+        "/api/v1/agent-awareness/devices/fixture-web-1/live-activity",
+        Some(&token),
+        Some(json!({
+            "deviceId": "fixture-web-1",
+            "activityPushToken": "fixture-activity-token"
+        })),
+    )
+    .await?;
+    assert_eq!(activity.status(), StatusCode::OK);
+    let unknown = auth_request(
+        &app,
+        Method::POST,
+        "/api/v1/agent-awareness/devices/nope/live-activity",
+        Some(&token),
+        Some(json!({
+            "deviceId": "nope",
+            "activityPushToken": "fixture-activity-token"
+        })),
+    )
+    .await?;
+    assert_eq!(unknown.status(), StatusCode::NOT_FOUND);
+
+    // Activity snapshot + (empty) deliveries views.
+    let snapshot = auth_request(
+        &app,
+        Method::GET,
+        "/api/v1/agent-awareness/activity",
+        Some(&token),
+        None,
+    )
+    .await?;
+    let snapshot: Value = serde_json::from_str(&text(snapshot).await?)?;
+    assert_eq!(snapshot["aggregate"]["title"], "T3 Code");
+    assert!(snapshot["aggregate"]["activities"].as_array().is_some());
+    let deliveries = auth_request(
+        &app,
+        Method::GET,
+        "/api/v1/agent-awareness/deliveries",
+        Some(&token),
+        None,
+    )
+    .await?;
+    let deliveries: Value = serde_json::from_str(&text(deliveries).await?)?;
+    assert_eq!(deliveries["deliveries"].as_array().unwrap().len(), 0);
+
+    // Unregister removes the opt-in.
+    let removed = auth_request(
+        &app,
+        Method::DELETE,
+        "/api/v1/agent-awareness/devices/fixture-web-1",
+        Some(&token),
+        None,
+    )
+    .await?;
+    assert_eq!(removed.status(), StatusCode::OK);
+    let removed: Value = serde_json::from_str(&text(removed).await?)?;
+    assert_eq!(removed["ok"], true);
+    let listed = auth_request(
+        &app,
+        Method::GET,
+        "/api/v1/agent-awareness/devices",
+        Some(&token),
+        None,
+    )
+    .await?;
+    let listed: Value = serde_json::from_str(&text(listed).await?)?;
+    assert_eq!(listed["devices"].as_array().unwrap().len(), 0);
+    Ok(())
+}
+
+#[tokio::test]
+async fn agent_awareness_completion_delivers_to_loopback_webhook_fixture() -> Result<()> {
+    use std::sync::{Arc, Mutex};
+
+    use tokio::{
+        io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader},
+        process::Command,
+    };
+
+    /// Read one HTTP request (headers + Content-Length body) off a socket.
+    async fn read_request(socket: &mut tokio::net::TcpStream) -> Option<String> {
+        let mut buf: Vec<u8> = Vec::new();
+        let mut chunk = [0u8; 4096];
+        loop {
+            let n = tokio::time::timeout(Duration::from_secs(5), socket.read(&mut chunk))
+                .await
+                .ok()?
+                .ok()?;
+            if n == 0 {
+                break;
+            }
+            buf.extend_from_slice(&chunk[..n]);
+            let text = String::from_utf8_lossy(&buf);
+            if let Some(pos) = text.find("\r\n\r\n") {
+                let length: usize = text[..pos]
+                    .lines()
+                    .filter_map(|line| {
+                        let (name, value) = line.split_once(':')?;
+                        name.eq_ignore_ascii_case("content-length")
+                            .then(|| value.trim().parse().ok())
+                            .flatten()
+                    })
+                    .next()
+                    .unwrap_or(0);
+                if buf.len() >= pos + 4 + length {
+                    break;
+                }
+            }
+            if buf.len() > 65_536 {
+                break;
+            }
+        }
+        (!buf.is_empty()).then(|| String::from_utf8_lossy(&buf).into_owned())
+    }
+
+    let dir = tempfile::tempdir()?;
+    let bin = dir.path().join("fake-codex");
+    std::fs::write(
+        &bin,
+        r#"#!/bin/sh
+cat >/dev/null
+echo '{"type":"thread.started","thread_id":"fixture-session"}'
+printf '%s\n' '{"type":"item.completed","item":{"type":"agent_message","text":"Done"}}'
+echo '{"type":"turn.completed"}'
+"#,
+    )?;
+    {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(&bin, std::fs::Permissions::from_mode(0o700))?;
+    }
+
+    // Loopback webhook fixture: captures every POST body, replies 200.
+    // No live external notification is ever sent by this test.
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
+    let hook_port = listener.local_addr()?.port();
+    let captured: Arc<Mutex<Vec<String>>> = Arc::new(Mutex::new(Vec::new()));
+    let captured_thread = captured.clone();
+    tokio::spawn(async move {
+        loop {
+            let Ok((mut socket, _)) = listener.accept().await else {
+                break;
+            };
+            let captured = captured_thread.clone();
+            tokio::spawn(async move {
+                if let Some(request) = read_request(&mut socket).await {
+                    captured.lock().unwrap().push(request);
+                }
+                let _ = socket
+                    .write_all(
+                        b"HTTP/1.1 200 OK\r\ncontent-length: 2\r\nconnection: close\r\n\r\nok",
+                    )
+                    .await;
+            });
+        }
+    });
+
+    let mut server = Command::new(env!("CARGO_BIN_EXE_workbench"))
+        .arg("--data-dir")
+        .arg(dir.path().join("data"))
+        .args(["serve", "--listen", "127.0.0.1:0"])
+        .env("T3_CODEX_BIN", &bin)
+        .kill_on_drop(true)
+        .stdout(std::process::Stdio::piped())
+        .spawn()?;
+    let mut out = BufReader::new(server.stdout.take().unwrap()).lines();
+    let banner = tokio::time::timeout(Duration::from_secs(10), out.next_line())
+        .await??
+        .unwrap();
+    let url = banner.split_ascii_whitespace().last().unwrap().to_owned();
+    let base = format!("{url}/api/v1");
+    let client = reqwest::Client::new();
+    let project: Value = client
+        .post(format!("{base}/projects"))
+        .json(&json!({"path": dir.path()}))
+        .send()
+        .await?
+        .error_for_status()?
+        .json()
+        .await?;
+    let thread: Value = client
+        .post(format!("{base}/threads"))
+        .json(&json!({"project_id": project["id"], "title": "Notify me", "provider": "codex"}))
+        .send()
+        .await?
+        .error_for_status()?
+        .json()
+        .await?;
+    let thread_id = thread["id"].as_i64().unwrap();
+
+    let preferences = |notify_on_completion: bool| {
+        json!({
+            "liveActivitiesEnabled": false,
+            "notificationsEnabled": true,
+            "notifyOnApproval": true,
+            "notifyOnInput": true,
+            "notifyOnCompletion": notify_on_completion,
+            "notifyOnFailure": true
+        })
+    };
+    for registration in [
+        json!({
+            "deviceId": "hook-device",
+            "label": "Webhook fixture",
+            "platform": "web",
+            "endpointUrl": format!("http://127.0.0.1:{hook_port}/hook"),
+            "preferences": preferences(true)
+        }),
+        json!({
+            "deviceId": "inbox-device",
+            "label": "Inbox fixture",
+            "platform": "web",
+            "preferences": preferences(true)
+        }),
+        json!({
+            "deviceId": "opted-out-device",
+            "label": "Opted out",
+            "platform": "web",
+            "preferences": preferences(false)
+        }),
+    ] {
+        client
+            .post(format!("{base}/agent-awareness/devices"))
+            .json(&registration)
+            .send()
+            .await?
+            .error_for_status()?;
+    }
+
+    client
+        .post(format!("{base}/threads/{thread_id}/send"))
+        .json(&json!({"prompt": "Finish the fixture task"}))
+        .send()
+        .await?
+        .error_for_status()?;
+
+    // Poll deliveries until the completion alert lands for both opted-in
+    // devices (the run itself is driven by the fake codex CLI above).
+    let deliveries: Value = tokio::time::timeout(Duration::from_secs(15), async {
+        loop {
+            let snapshot: Value = client
+                .get(format!("{base}/agent-awareness/deliveries"))
+                .send()
+                .await?
+                .error_for_status()?
+                .json()
+                .await?;
+            let rows = snapshot["deliveries"].as_array().cloned().unwrap_or_default();
+            if rows.iter().filter(|row| row["phase"] == "completed").count() >= 2 {
+                return Ok::<_, anyhow::Error>(snapshot);
+            }
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+    })
+    .await??;
+    let rows = deliveries["deliveries"].as_array().unwrap();
+    let for_device = |device_id: &str| {
+        rows.iter()
+            .find(|row| row["deviceId"] == device_id && row["phase"] == "completed")
+            .cloned()
+    };
+    let hooked = for_device("hook-device").expect("webhook device delivered");
+    assert_eq!(hooked["channel"], "webhook");
+    assert_eq!(hooked["status"], "delivered");
+    assert_eq!(hooked["headline"], "Agent finished");
+    let inbox = for_device("inbox-device").expect("inbox device delivered");
+    assert_eq!(inbox["channel"], "inbox");
+    assert_eq!(inbox["providerDetail"], "local_inbox");
+    assert!(for_device("opted-out-device").is_none(), "{deliveries}");
+
+    // The fixture received the relay-shaped push payload exactly once.
+    tokio::time::sleep(Duration::from_millis(200)).await;
+    let requests = captured.lock().unwrap().clone();
+    assert_eq!(requests.len(), 1, "{requests:?}");
+    let body = requests[0].split("\r\n\r\n").nth(1).unwrap_or_default();
+    let payload: Value = serde_json::from_str(body)?;
+    assert_eq!(payload["phase"], "completed");
+    assert_eq!(payload["headline"], "Agent finished");
+    assert_eq!(payload["threadTitle"], "Notify me");
+    assert_eq!(payload["data"]["threadId"], thread_id.to_string());
+    assert_eq!(
+        payload["data"]["deepLink"],
+        format!("/threads/local/{thread_id}")
+    );
+
+    // Activity snapshot no longer reports the thread as working.
+    let activity: Value = client
+        .get(format!("{base}/agent-awareness/activity"))
+        .send()
+        .await?
+        .error_for_status()?
+        .json()
+        .await?;
+    assert_eq!(activity["aggregate"]["activeCount"], 0, "{activity}");
+    Ok(())
+}

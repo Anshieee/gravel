@@ -280,6 +280,7 @@ impl Server {
             .merge(crate::guest::routes())
             .merge(crate::voice::routes())
             .merge(crate::workflows::routes())
+            .merge(crate::agent_awareness::routes())
             .layer(DefaultBodyLimit::max(2 * 1024 * 1024))
             .layer(middleware::from_fn_with_state(
                 self.app.auth.clone(),
@@ -696,6 +697,33 @@ impl App {
                 tracing::error!(%error, thread = id, run = run_id, "Could not save run outcome");
             }
             let _ = self.updates.send(id);
+            if saved.is_ok() {
+                // Agent-awareness alerts: real run outcomes are the
+                // completion/failure events (cancelled/interrupted runs
+                // project to no phase upstream, so they stay silent).
+                let outcome = match status {
+                    "completed" => Some((
+                        crate::agent_awareness::Phase::Completed,
+                        format!("run:{run_id}:completed"),
+                    )),
+                    "failed" => Some((
+                        crate::agent_awareness::Phase::Failed,
+                        format!("run:{run_id}:failed"),
+                    )),
+                    _ => None,
+                };
+                if let Some((phase, dedupe_key)) = outcome {
+                    crate::agent_awareness::spawn_notification(
+                        self.store.clone(),
+                        crate::agent_awareness::NotifyEvent {
+                            thread_id: id,
+                            phase,
+                            dedupe_key,
+                            approval_title: None,
+                        },
+                    );
+                }
+            }
             if saved.is_ok()
                 && status == "completed"
                 && !token.is_cancelled()
@@ -831,19 +859,46 @@ impl App {
     }
 
     fn record_approval(&self, id: i64, request: ApprovalRequest) -> Result<()> {
-        let mut state = self
-            .approvals
-            .lock()
-            .map_err(|_| anyhow::anyhow!("Approval state lock poisoned"))?;
-        let inbox = state
-            .get_mut(&id)
-            .context("Provider approval receiver is missing")?;
-        anyhow::ensure!(
-            inbox.requests.len() < 32,
-            "Too many pending approval requests"
-        );
-        inbox.requests.insert(request.request_id.clone(), request);
+        let event;
+        {
+            let mut state = self
+                .approvals
+                .lock()
+                .map_err(|_| anyhow::anyhow!("Approval state lock poisoned"))?;
+            let inbox = state
+                .get_mut(&id)
+                .context("Provider approval receiver is missing")?;
+            anyhow::ensure!(
+                inbox.requests.len() < 32,
+                "Too many pending approval requests"
+            );
+            event = crate::agent_awareness::NotifyEvent {
+                thread_id: id,
+                phase: crate::agent_awareness::Phase::WaitingForApproval,
+                dedupe_key: format!("approval:{}:{}", inbox.run_id, request.request_id),
+                approval_title: Some(request.title.clone()),
+            };
+            inbox.requests.insert(request.request_id.clone(), request);
+        }
+        crate::agent_awareness::spawn_notification(self.store.clone(), event);
         Ok(())
+    }
+
+    /// First pending approval title per thread (agent-awareness snapshot).
+    pub(crate) fn pending_approval_titles(&self) -> HashMap<i64, String> {
+        match self.approvals.lock() {
+            Ok(state) => state
+                .iter()
+                .filter_map(|(id, inbox)| {
+                    inbox
+                        .requests
+                        .values()
+                        .next()
+                        .map(|request| (*id, request.title.clone()))
+                })
+                .collect(),
+            Err(_) => HashMap::new(),
+        }
     }
 }
 
@@ -2597,6 +2652,86 @@ mod tests {
             )
             .unwrap();
         assert_eq!(receiver.recv().await.unwrap().request_id, "item-5");
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn recorded_approval_alerts_opted_in_devices_once() -> Result<()> {
+        let store = Store::open(Path::new(":memory:"))?;
+        let project = store.add_project("/repo", "Repo")?;
+        let thread = store.add_thread(
+            project.id,
+            "/repo",
+            &ThreadSettings {
+                title: "Review".into(),
+                provider: "codex-app".into(),
+                model: None,
+                writable: true,
+            },
+        )?;
+        let register = |device_id: &str, notify_on_approval: bool| {
+            serde_json::from_value::<crate::agent_awareness::DeviceRegistrationRequest>(json!({
+                "deviceId": device_id,
+                "label": "Fixture",
+                "platform": "web",
+                "preferences": {
+                    "liveActivitiesEnabled": false,
+                    "notificationsEnabled": true,
+                    "notifyOnApproval": notify_on_approval,
+                    "notifyOnInput": true,
+                    "notifyOnCompletion": true,
+                    "notifyOnFailure": true
+                }
+            }))
+            .expect("fixture registration parses")
+        };
+        store.awareness_upsert_device(&register("phone-1", true))?;
+        store.awareness_upsert_device(&register("phone-quiet", false))?;
+        let server = Server::new(store.clone(), PathBuf::new(), None, None)?;
+        let (sender, _receiver) = mpsc::channel(1);
+        server.app.approvals.lock().unwrap().insert(
+            thread.id,
+            ApprovalInbox {
+                run_id: 21,
+                sender,
+                requests: BTreeMap::new(),
+            },
+        );
+        server.app.record_approval(
+            thread.id,
+            ApprovalRequest {
+                request_id: "item-9".into(),
+                title: "Run cargo test".into(),
+                details: "Shell command".into(),
+            },
+        )?;
+        // Delivery is dispatched on a spawned task; poll the persisted
+        // deliveries until the opted-in device's row lands.
+        let deadline = std::time::Instant::now() + Duration::from_secs(5);
+        loop {
+            let deliveries = store.awareness_deliveries(10)?;
+            if !deliveries.is_empty() {
+                assert_eq!(deliveries.len(), 1, "{deliveries:?}");
+                assert_eq!(deliveries[0].device_id, "phone-1");
+                assert_eq!(deliveries[0].phase, "waiting_for_approval");
+                assert_eq!(deliveries[0].detail.as_deref(), Some("Run cargo test"));
+                assert_eq!(deliveries[0].channel, "inbox");
+                break;
+            }
+            assert!(std::time::Instant::now() < deadline, "approval delivery never landed");
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        // The same request re-emitted must not alert a second time.
+        server.app.record_approval(
+            thread.id,
+            ApprovalRequest {
+                request_id: "item-9".into(),
+                title: "Run cargo test".into(),
+                details: "Shell command".into(),
+            },
+        )?;
+        tokio::time::sleep(Duration::from_millis(300)).await;
+        assert_eq!(store.awareness_deliveries(10)?.len(), 1);
         Ok(())
     }
 }

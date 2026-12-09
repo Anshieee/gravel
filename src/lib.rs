@@ -1,5 +1,6 @@
 mod acp;
 mod acp_registry;
+mod agent_awareness;
 mod assets;
 mod attachments;
 mod auth;

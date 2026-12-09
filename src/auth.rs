@@ -42,6 +42,7 @@ pub(crate) struct Principal {
 pub(crate) struct SessionInfo {
     pub authenticated: bool,
     pub via_cookie: bool,
+    pub via_dpop: bool,
 }
 
 impl Principal {
@@ -273,6 +274,22 @@ impl Auth {
     }
 }
 
+/// RFC 9449 challenge for a missing, invalid, or replayed DPoP proof.
+fn dpop_unauthorized() -> Response {
+    (
+        StatusCode::UNAUTHORIZED,
+        [
+            (
+                header::WWW_AUTHENTICATE,
+                HeaderValue::from_static("DPoP algs=\"ES256\""),
+            ),
+            (header::CONTENT_TYPE, HeaderValue::from_static("text/plain; charset=utf-8")),
+        ],
+        "A valid DPoP proof is required",
+    )
+        .into_response()
+}
+
 fn ticket_from_query(query: Option<&str>) -> Option<String> {
     query?.split('&').find_map(|pair| {
         let (name, value) = pair.split_once('=')?;
@@ -356,6 +373,7 @@ pub(crate) async fn guard(State(auth): State<Auth>, mut req: Request, next: Next
     let mut session_info = SessionInfo {
         authenticated: true,
         via_cookie: false,
+        via_dpop: false,
     };
     let principal = if auth.requires_token() && !public {
         let cookie = req
@@ -378,31 +396,90 @@ pub(crate) async fn guard(State(auth): State<Auth>, mut req: Request, next: Next
             _ => "",
         };
         let ticket = (!ticket_use.is_empty()).then(|| ticket_from_query(req.uri().query())).flatten();
-        let credential = match authorization {
-            Some(value) => value
-                .to_str()
-                .ok()
-                .and_then(|value| value.strip_prefix("Bearer ")),
-            None => cookie,
+        let bearer = authorization
+            .and_then(|value| value.to_str().ok())
+            .and_then(|value| value.strip_prefix("Bearer "));
+        let dpop_token = authorization
+            .and_then(|value| value.to_str().ok())
+            .and_then(crate::dpop::authorization_token);
+        let (credential, source) = match (bearer, dpop_token) {
+            (Some(token), _) => (Some(token), "bearer"),
+            (None, Some(token)) => (Some(token), "dpop"),
+            (None, None) => (cookie, "cookie"),
         };
         let via_ticket = authorization.is_none() && credential.is_none() && ticket.is_some();
         let principal = if via_ticket {
             auth.consume_ticket(ticket.as_deref().expect("checked"), ticket_use)
         } else {
-            match credential
-                .map(|candidate| auth.resolve(candidate))
-            .transpose()
-        {
-            Ok(principal) => principal.flatten(),
-            Err(error) => {
-                tracing::error!(%error, "Device authentication failed");
-                return (
-                    StatusCode::INTERNAL_SERVER_ERROR,
-                    "Could not validate device session",
-                )
-                    .into_response();
+            let resolved = match credential.map(|candidate| auth.resolve(candidate)).transpose() {
+                Ok(principal) => principal.flatten(),
+                Err(error) => {
+                    tracing::error!(%error, "Device authentication failed");
+                    return (
+                        StatusCode::INTERNAL_SERVER_ERROR,
+                        "Could not validate device session",
+                    )
+                        .into_response();
+                }
+            };
+            let Some(principal) = resolved else {
+                if path == "/mcp"
+                    || path.starts_with("/api/")
+                    || !matches!(*req.method(), Method::GET | Method::HEAD)
+                {
+                    return (StatusCode::UNAUTHORIZED, "Access token required").into_response();
+                }
+                return Redirect::to("/login").into_response();
+            };
+            if let Some(bound) = principal
+                .device
+                .as_ref()
+                .and_then(DeviceSession::proof_key_thumbprint)
+            {
+                if source != "dpop" {
+                    return dpop_unauthorized();
+                }
+                let target = format!(
+                    "{}{}",
+                    request_origin(&auth, req.headers()),
+                    req.uri().path()
+                );
+                let Some(proof) = crate::dpop::verify(
+                    req.headers(),
+                    req.method().as_str(),
+                    &target,
+                    Auth::now_unix(),
+                    Some(bound),
+                    credential,
+                ) else {
+                    return dpop_unauthorized();
+                };
+                match auth.store.consume_dpop_replay(&proof.replay_key, proof.expires_at) {
+                    Ok(true) => {}
+                    Ok(false) => return dpop_unauthorized(),
+                    Err(error) => {
+                        tracing::error!(%error, "Could not record DPoP proof");
+                        return (
+                            StatusCode::INTERNAL_SERVER_ERROR,
+                            "Could not validate device session",
+                        )
+                            .into_response();
+                    }
+                }
+            } else if source == "dpop" {
+                return dpop_unauthorized();
             }
+            session_info.via_cookie = authorization.is_none() && cookie.is_some();
+            session_info.via_dpop = source == "dpop";
+            if authorization.is_none()
+                && principal
+                    .device
+                    .as_ref()
+                    .is_some_and(|device| device.refreshed)
+            {
+                refresh_cookie = cookie.map(|token| auth.cookie(token, SESSION_SECONDS));
             }
+            Some(principal)
         };
         let Some(principal) = principal else {
             if path == "/mcp"
@@ -413,10 +490,6 @@ pub(crate) async fn guard(State(auth): State<Auth>, mut req: Request, next: Next
             }
             return Redirect::to("/login").into_response();
         };
-        session_info.via_cookie = authorization.is_none() && cookie.is_some();
-        if authorization.is_none() && principal.device.is_some_and(|device| device.refreshed) {
-            refresh_cookie = cookie.map(|token| auth.cookie(token, SESSION_SECONDS));
-        }
         principal
     } else if auth.requires_token() {
         // Public path on a token host: resolve any credential provided so
@@ -433,18 +506,54 @@ pub(crate) async fn guard(State(auth): State<Auth>, mut req: Request, next: Next
                 })
             });
         let authorization = req.headers().get(header::AUTHORIZATION);
-        let credential = match authorization {
-            Some(value) => value
-                .to_str()
-                .ok()
-                .and_then(|value| value.strip_prefix("Bearer ")),
-            None => cookie,
+        let bearer = authorization
+            .and_then(|value| value.to_str().ok())
+            .and_then(|value| value.strip_prefix("Bearer "));
+        let dpop_token = authorization
+            .and_then(|value| value.to_str().ok())
+            .and_then(crate::dpop::authorization_token);
+        let (credential, source) = match (bearer, dpop_token) {
+            (Some(token), _) => (Some(token), "bearer"),
+            (None, Some(token)) => (Some(token), "dpop"),
+            (None, None) => (cookie, "cookie"),
         };
-        let resolved = credential
+        let mut resolved = credential
             .and_then(|candidate| auth.resolve(candidate).ok())
             .flatten();
+        if let Some(principal) = resolved.as_ref()
+            && let Some(bound) = principal
+                .device
+                .as_ref()
+                .and_then(DeviceSession::proof_key_thumbprint)
+        {
+            let target = format!(
+                "{}{}",
+                request_origin(&auth, req.headers()),
+                req.uri().path()
+            );
+            let valid = source == "dpop"
+                && crate::dpop::verify(
+                    req.headers(),
+                    req.method().as_str(),
+                    &target,
+                    Auth::now_unix(),
+                    Some(bound),
+                    credential,
+                )
+                .is_some_and(|proof| {
+                    auth.store
+                        .consume_dpop_replay(&proof.replay_key, proof.expires_at)
+                        .unwrap_or(false)
+                });
+            if !valid {
+                resolved = None;
+            }
+        } else if source == "dpop" {
+            resolved = None;
+        }
         session_info.authenticated = resolved.is_some();
         session_info.via_cookie = authorization.is_none() && resolved.is_some();
+        session_info.via_dpop = source == "dpop" && resolved.is_some();
         resolved.unwrap_or(Principal::ADMIN)
     } else {
         Principal::ADMIN
@@ -747,7 +856,11 @@ pub(crate) fn auth_descriptor_value(auth: &Auth) -> Value {
         "policy": policy,
         "bootstrapMethods": if auth.requires_token() { json!(["one-time-token"]) } else { json!([]) },
         "sessionMethods": if auth.requires_token() {
-            json!(["browser-session-cookie", "bearer-access-token"])
+            json!([
+                "browser-session-cookie",
+                "bearer-access-token",
+                "dpop-access-token"
+            ])
         } else {
             json!([])
         },
@@ -772,7 +885,9 @@ async fn auth_session(
         body["scopes"] = json!(scopes);
         body["permissions"] = json!(scopes);
         if auth.requires_token() {
-            body["sessionMethod"] = json!(if info.via_cookie {
+            body["sessionMethod"] = json!(if info.via_dpop {
+                "dpop-access-token"
+            } else if info.via_cookie {
                 "browser-session-cookie"
             } else {
                 "bearer-access-token"
@@ -1444,10 +1559,12 @@ struct TokenExchangeForm {
 /// Upstream `auth.post token` (`POST /oauth/token`): RFC 8693-style
 /// token exchange. The subject token is our host token (bootstrap) or
 /// an existing device session token (renewal); either mints a fresh
-/// device session at the same access level. There is no DPoP, so
-/// renewal is bearer-only here (documented gap).
+/// device session at the same access level. A request carrying a DPoP
+/// proof binds the new session to that key; renewing an access token
+/// requires a proof from the key the session is bound to.
 async fn oauth_token_exchange(
     State(auth): State<Auth>,
+    headers: HeaderMap,
     Form(form): Form<TokenExchangeForm>,
 ) -> Response {
     let token_error = |status: StatusCode, error: &str, description: &str| {
@@ -1484,11 +1601,78 @@ async fn oauth_token_exchange(
         );
     }
     let subject = form.subject_token.trim();
-    let (access, default_label) = if auth.authenticates(subject) {
-        (Access::Admin, "Token exchange")
+    let renewal = form.subject_token_type.trim() == ACCESS_TOKEN_TYPE;
+    let target = format!("{}/oauth/token", request_origin(&auth, &headers));
+    let proof = if headers.contains_key("dpop") {
+        match crate::dpop::verify(
+            &headers,
+            "POST",
+            &target,
+            Auth::now_unix(),
+            None,
+            None,
+        ) {
+            Some(proof) => Some(proof),
+            None => {
+                let mut response = token_error(
+                    StatusCode::UNAUTHORIZED,
+                    "invalid_credential",
+                    "DPoP proof is invalid",
+                );
+                response.headers_mut().insert(
+                    header::WWW_AUTHENTICATE,
+                    HeaderValue::from_static("DPoP algs=\"ES256\""),
+                );
+                return response;
+            }
+        }
+    } else {
+        None
+    };
+    if renewal && proof.is_none() {
+        let mut response = token_error(
+            StatusCode::UNAUTHORIZED,
+            "invalid_credential",
+            "access token renewal requires a DPoP proof",
+        );
+        response.headers_mut().insert(
+            header::WWW_AUTHENTICATE,
+            HeaderValue::from_static("DPoP algs=\"ES256\""),
+        );
+        return response;
+    }
+    if renewal && form.scope.as_deref().map(str::trim).is_some_and(|s| !s.is_empty()) {
+        return token_error(
+            StatusCode::BAD_REQUEST,
+            "invalid_scope",
+            "renewal keeps the subject token's scopes",
+        );
+    }
+    let (access, default_label, bound) = if auth.authenticates(subject) {
+        (Access::Admin, "Token exchange", proof.as_ref().map(|p| p.thumbprint.clone()))
     } else {
         match auth.devices.authenticate(subject) {
-            Ok(Some(session)) => (session.access, "Token renewal"),
+            Ok(Some(session)) => {
+                if renewal
+                    && session.proof_key_thumbprint()
+                        != proof.as_ref().map(|p| p.thumbprint.as_str())
+                {
+                    return token_error(
+                        StatusCode::UNAUTHORIZED,
+                        "invalid_grant",
+                        "DPoP proof key does not match the subject token",
+                    );
+                }
+                let bound = if renewal {
+                    session.proof_key_thumbprint().map(str::to_string)
+                } else {
+                    proof
+                        .as_ref()
+                        .map(|p| p.thumbprint.clone())
+                        .or_else(|| session.proof_key_thumbprint().map(str::to_string))
+                };
+                (session.access, "Token renewal", bound)
+            }
             Ok(None) => {
                 return token_error(
                     StatusCode::UNAUTHORIZED,
@@ -1499,8 +1683,31 @@ async fn oauth_token_exchange(
             Err(error) => return ApiError::from(error).into_response(),
         }
     };
+    if renewal {
+        if let Some(proof) = &proof {
+            match auth
+                .store
+                .consume_dpop_replay(&proof.replay_key, proof.expires_at)
+            {
+                Ok(true) => {}
+                Ok(false) => {
+                    return token_error(
+                        StatusCode::UNAUTHORIZED,
+                        "invalid_credential",
+                        "DPoP proof replayed",
+                    );
+                }
+                Err(error) => return ApiError::from(error).into_response(),
+            }
+        }
+    }
     let granted_scopes = scopes_for(access);
-    let scope_text = match form.scope.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+    let scope_text = match form
+        .scope
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty() && !renewal)
+    {
         Some(requested) => {
             for scope in requested.split_whitespace() {
                 if !granted_scopes.contains(&scope) {
@@ -1521,7 +1728,10 @@ async fn oauth_token_exchange(
         .map(str::trim)
         .filter(|text| !text.is_empty())
         .unwrap_or(default_label);
-    let session = match auth.devices.create_session(label, access) {
+    let session = match auth
+        .devices
+        .create_session_bound(label, access, bound.as_deref())
+    {
         Ok(session) => session,
         Err(error) => return ApiError::from(error).into_response(),
     };
@@ -1529,7 +1739,7 @@ async fn oauth_token_exchange(
         Json(json!({
             "access_token": session.token,
             "issued_token_type": ACCESS_TOKEN_TYPE,
-            "token_type": "Bearer",
+            "token_type": if bound.is_some() { "DPoP" } else { "Bearer" },
             "expires_in": SESSION_SECONDS,
             "scope": scope_text,
         }))

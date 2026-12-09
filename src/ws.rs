@@ -4678,6 +4678,16 @@ fn parse_origin(origin: &str) -> (String, String) {
 }
 
 async fn list_forge_prs(cwd: &std::path::Path) -> Result<ForgeList, String> {
+    // A project that is not a checkout (or has no remote) has no forge to
+    // list pull requests from. Check before running any driver so a fake
+    // `gh` in a test environment cannot invent rows for an unrelated
+    // directory, and so the caller gets a real per-project error.
+    let remotes = crate::workspace::remote_names(cwd)
+        .await
+        .map_err(|error| format!("{error:#}"))?;
+    if remotes.is_empty() {
+        return Err("the checkout has no git remote".to_string());
+    }
     if let Some(repo) = crate::extra_forges::detect(cwd)
         .await
         .map_err(|error| format!("{error:#}"))?

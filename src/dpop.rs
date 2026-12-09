@@ -62,6 +62,7 @@ pub(crate) fn verify(
     method: &str,
     target: &str,
     now: i64,
+    expected_thumbprint: Option<&str>,
     expected_token: Option<&str>,
 ) -> Option<Proof> {
     let mut proofs = headers.get_all("dpop").iter();
@@ -127,6 +128,11 @@ pub(crate) fn verify(
         r#"{{"crv":"P-256","kty":"EC","x":"{}","y":"{}"}}"#,
         header.jwk.x, header.jwk.y
     ));
+    if let Some(expected) = expected_thumbprint
+        && !bool::from(thumbprint.as_bytes().ct_eq(expected.as_bytes()))
+    {
+        return None;
+    }
     let replay_key = hash(&format!("{thumbprint}:{}", claims.jti));
     Some(Proof {
         thumbprint,

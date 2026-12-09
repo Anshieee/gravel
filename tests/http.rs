@@ -83,6 +83,89 @@ async fn auth_request(
     Ok(app.clone().oneshot(request.body(body)?).await?)
 }
 
+/// RFC 9449 test client: holds an ES256 key and builds `DPoP` proof JWTs
+/// (fixed header `dpop+jwt`, public JWK, method/URL/iat/jti claims).
+struct DpopSigner {
+    key: ring::signature::EcdsaKeyPair,
+    x: String,
+    y: String,
+    counter: std::cell::Cell<u64>,
+}
+
+impl DpopSigner {
+    fn new() -> Self {
+        use base64::Engine as _;
+        use ring::signature::{ECDSA_P256_SHA256_FIXED_SIGNING, EcdsaKeyPair, KeyPair};
+        let rng = ring::rand::SystemRandom::new();
+        let pkcs8 = EcdsaKeyPair::generate_pkcs8(&ECDSA_P256_SHA256_FIXED_SIGNING, &rng)
+            .expect("generate key");
+        let key = EcdsaKeyPair::from_pkcs8(
+            &ECDSA_P256_SHA256_FIXED_SIGNING,
+            pkcs8.as_ref(),
+            &rng,
+        )
+        .expect("load key");
+        let public = key.public_key().as_ref().to_vec();
+        assert_eq!(public.len(), 65);
+        let encode = |bytes: &[u8]| base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(bytes);
+        Self {
+            key,
+            x: encode(&public[1..33]),
+            y: encode(&public[33..]),
+            counter: std::cell::Cell::new(0),
+        }
+    }
+
+    fn proof(&self, method: &str, url: &str, access_token: Option<&str>) -> String {
+        use base64::Engine as _;
+        let engine = base64::engine::general_purpose::URL_SAFE_NO_PAD;
+        let (x, y) = (&self.x, &self.y);
+        let header = serde_json::json!({
+            "typ": "dpop+jwt",
+            "alg": "ES256",
+            "jwk": {"kty": "EC", "crv": "P-256", "x": x, "y": y},
+        });
+        let jti = format!(
+            "proof-{}-{}",
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos(),
+            self.counter.get()
+        );
+        self.counter.set(self.counter.get() + 1);
+        let mut claims = serde_json::json!({
+            "jti": jti,
+            "htm": method,
+            "htu": url,
+            "iat": now_epoch_seconds(),
+        });
+        if let Some(token) = access_token {
+            claims["ath"] = json!(
+                engine.encode(ring::digest::digest(&ring::digest::SHA256, token.as_bytes()).as_ref())
+            );
+        }
+        let message = format!(
+            "{}.{}",
+            engine.encode(header.to_string().as_bytes()),
+            engine.encode(claims.to_string().as_bytes())
+        );
+        let signature = self
+            .key
+            .sign(&ring::rand::SystemRandom::new(), message.as_bytes())
+            .expect("sign proof");
+        format!("{message}.{}", engine.encode(signature.as_ref()))
+    }
+
+}
+
+fn now_epoch_seconds() -> u64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap()
+        .as_secs()
+}
+
 #[tokio::test]
 async fn source_control_detects_the_current_repository_and_blocks_archived_writes() -> Result<()> {
     let directory = tempfile::tempdir()?;
@@ -198,7 +281,11 @@ async fn environment_descriptor_and_auth_session_match_upstream_contract() -> Re
         assert_eq!(session["auth"]["bootstrapMethods"], json!(["one-time-token"]));
         assert_eq!(
             session["auth"]["sessionMethods"],
-            json!(["browser-session-cookie", "bearer-access-token"])
+            json!([
+                "browser-session-cookie",
+                "bearer-access-token",
+                "dpop-access-token"
+            ])
         );
         assert!(session.get("scopes").is_none());
     }
@@ -6719,6 +6806,7 @@ async fn oauth_token_exchange_and_connect_endpoints() -> Result<()> {
         path: &'static str,
         body: String,
         token: Option<&'static str>,
+        dpop: Option<&str>,
     ) -> Result<Response> {
         let mut request = Request::post(path)
             .header(header::HOST, "127.0.0.1:7878")
@@ -6726,6 +6814,9 @@ async fn oauth_token_exchange_and_connect_endpoints() -> Result<()> {
             .header(header::CONTENT_TYPE, "application/x-www-form-urlencoded");
         if let Some(token) = token {
             request = request.header(header::AUTHORIZATION, format!("Bearer {token}"));
+        }
+        if let Some(dpop) = dpop {
+            request = request.header("dpop", dpop);
         }
         Ok(router.clone().oneshot(request.body(Body::from(body))?).await?)
     }
@@ -6741,7 +6832,7 @@ async fn oauth_token_exchange_and_connect_endpoints() -> Result<()> {
         if let Some(scope) = scope {
             body.push_str(&format!("&scope={scope}"));
         }
-        form_post(router.clone(), "/oauth/token", body, None)
+        form_post(router.clone(), "/oauth/token", body, None, None)
     };
     let response = exchange(&host_token, None).await?;
     assert_eq!(response.status(), StatusCode::OK, "{response:?}");
@@ -6763,20 +6854,143 @@ async fn oauth_token_exchange_and_connect_endpoints() -> Result<()> {
     .await?;
     assert_eq!(response.status(), StatusCode::OK, "{response:?}");
 
-    // Renewal from the device token, narrowed to one scope.
-    let body = format!(
-        "grant_type=urn%3Aietf%3Aparams%3Aoauth%3Agrant-type%3Atoken-exchange\
-         &subject_token={access_token}\
-         &subject_token_type=urn%3Aietf%3Aparams%3Aoauth%3Atoken-type%3Aaccess_token\
-         &requested_token_type=urn%3Aietf%3Aparams%3Aoauth%3Atoken-type%3Aaccess_token\
-         &scope=orchestration%3Aread"
+    // A bearer access token cannot renew itself without a DPoP proof.
+    let renewal_body = |subject: &str| {
+        format!(
+            "grant_type=urn%3Aietf%3Aparams%3Aoauth%3Agrant-type%3Atoken-exchange\
+             &subject_token={subject}\
+             &subject_token_type=urn%3Aietf%3Aparams%3Aoauth%3Atoken-type%3Aaccess_token\
+             &requested_token_type=urn%3Aietf%3Aparams%3Aoauth%3Atoken-type%3Aaccess_token"
+        )
+    };
+    let response = form_post(
+        router.clone(),
+        "/oauth/token",
+        renewal_body(&access_token),
+        None,
+        None,
+    )
+    .await?;
+    assert_eq!(response.status(), StatusCode::UNAUTHORIZED, "{response:?}");
+    assert_eq!(
+        response.headers().get(header::WWW_AUTHENTICATE).unwrap(),
+        "DPoP algs=\"ES256\""
     );
-    let response = form_post(router.clone(), "/oauth/token", body, None).await?;
+
+    // Bootstrap with a proof binds the issued token to that key.
+    let signer = DpopSigner::new();
+    let someone_else = DpopSigner::new();
+    let token_url = "http://127.0.0.1:7878/oauth/token";
+    let bootstrap_body = format!(
+        "grant_type=urn%3Aietf%3Aparams%3Aoauth%3Agrant-type%3Atoken-exchange\
+         &subject_token={host_token}\
+         &subject_token_type=urn%3At3%3Aparams%3Aoauth%3Atoken-type%3Aenvironment-bootstrap\
+         &requested_token_type=urn%3Aietf%3Aparams%3Aoauth%3Atoken-type%3Aaccess_token"
+    );
+    let response = form_post(
+        router.clone(),
+        "/oauth/token",
+        bootstrap_body.clone(),
+        None,
+        Some(&signer.proof("POST", token_url, None)),
+    )
+    .await?;
+    assert_eq!(response.status(), StatusCode::OK, "{response:?}");
+    let bound: Value = serde_json::from_str(&text(response).await?)?;
+    assert_eq!(bound["token_type"], "DPoP", "{bound}");
+    let bound_token = bound["access_token"].as_str().unwrap().to_string();
+
+    // A proof-bound token with a plain bearer header is refused.
+    let response = auth_request(
+        &router,
+        Method::GET,
+        "/api/v1/threads",
+        Some(&bound_token),
+        None,
+    )
+    .await?;
+    assert_eq!(response.status(), StatusCode::UNAUTHORIZED, "{response:?}");
+
+    // The matching key authenticates; a proof signed by another key does not.
+    let threads_url = "http://127.0.0.1:7878/api/v1/threads";
+    let dpop_get = |proof: String| {
+        Request::get("/api/v1/threads")
+            .header(header::HOST, "127.0.0.1:7878")
+            .header(header::AUTHORIZATION, format!("DPoP {bound_token}"))
+            .header("dpop", proof)
+            .body(Body::empty())
+            .unwrap()
+    };
+    let response = router
+        .clone()
+        .oneshot(dpop_get(someone_else.proof("GET", threads_url, Some(&bound_token))))
+        .await?;
+    assert_eq!(response.status(), StatusCode::UNAUTHORIZED, "{response:?}");
+    let proof = signer.proof("GET", threads_url, Some(&bound_token));
+    let response = router.clone().oneshot(dpop_get(proof.clone())).await?;
+    assert_eq!(response.status(), StatusCode::OK, "{response:?}");
+    // Each proof is single-use.
+    let response = router.clone().oneshot(dpop_get(proof)).await?;
+    assert_eq!(response.status(), StatusCode::UNAUTHORIZED, "{response:?}");
+
+    // Renewal from a proof-bound token: requires the same key, keeps scopes.
+    let response = form_post(
+        router.clone(),
+        "/oauth/token",
+        renewal_body(&bound_token),
+        None,
+        None,
+    )
+    .await?;
+    assert_eq!(response.status(), StatusCode::UNAUTHORIZED, "{response:?}");
+    let response = form_post(
+        router.clone(),
+        "/oauth/token",
+        renewal_body(&bound_token),
+        None,
+        Some(&someone_else.proof("POST", token_url, None)),
+    )
+    .await?;
+    assert_eq!(response.status(), StatusCode::UNAUTHORIZED, "{response:?}");
+    let response = form_post(
+        router.clone(),
+        "/oauth/token",
+        renewal_body(&bound_token),
+        None,
+        Some(&signer.proof("POST", token_url, None)),
+    )
+    .await?;
     assert_eq!(response.status(), StatusCode::OK, "{response:?}");
     let renewed: Value = serde_json::from_str(&text(response).await?)?;
-    assert_eq!(renewed["scope"], "orchestration:read");
+    assert_eq!(renewed["token_type"], "DPoP");
+    assert_eq!(renewed["scope"], bound["scope"]);
+    let renewed_token = renewed["access_token"].as_str().unwrap().to_string();
+    let response = router
+        .clone()
+        .oneshot(
+            Request::get("/api/v1/threads")
+                .header(header::HOST, "127.0.0.1:7878")
+                .header(header::AUTHORIZATION, format!("DPoP {renewed_token}"))
+                .header("dpop", signer.proof("GET", threads_url, Some(&renewed_token)))
+                .body(Body::empty())?,
+        )
+        .await?;
+    assert_eq!(response.status(), StatusCode::OK, "{response:?}");
 
-    // Bad subject and over-broad scope are refused.
+    // Renewal cannot narrow scope, and bad subjects/over-broad bootstrap
+    // scopes are refused.
+    let response = form_post(
+        router.clone(),
+        "/oauth/token",
+        format!(
+            "{}&scope=orchestration%3Aread",
+            renewal_body(&bound_token)
+        ),
+        None,
+        Some(&signer.proof("POST", token_url, None)),
+    )
+    .await?;
+    assert_eq!(response.status(), StatusCode::BAD_REQUEST, "{response:?}");
     let response = exchange("wrong-token", None).await?;
     assert_eq!(response.status(), StatusCode::UNAUTHORIZED, "{response:?}");
     let response = exchange(&host_token, Some("bogus%3Ascope")).await?;

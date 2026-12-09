@@ -13,6 +13,7 @@ pub mod desktop_local;
 mod diagnostics;
 mod device_host;
 mod devices;
+mod dpop;
 mod draft_workspace;
 pub(crate) mod extra_forges;
 mod extra_providers;

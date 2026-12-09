@@ -60,6 +60,27 @@ pub(crate) struct DeviceSession {
     pub id: i64,
     pub access: Access,
     pub refreshed: bool,
+    /// Base64url RFC 9449 JWK thumbprint this session's token is bound to,
+    /// when it is a DPoP access token rather than a plain bearer/cookie
+    /// session. A SHA-256 thumbprint is always 43 unpadded base64url bytes;
+    /// keeping the fixed array makes `Principal` copyable.
+    pub proof_key: Option<[u8; 43]>,
+}
+
+impl DeviceSession {
+    /// The stored thumbprint as text, for comparing with a verified proof.
+    pub(crate) fn proof_key_thumbprint(&self) -> Option<&str> {
+        std::str::from_utf8(self.proof_key.as_ref()?).ok()
+    }
+}
+
+fn proof_key_bytes(value: &str) -> Option<[u8; 43]> {
+    let bytes = value.as_bytes();
+    let array: [u8; 43] = bytes.try_into().ok()?;
+    array
+        .iter()
+        .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'_'))
+        .then_some(array)
 }
 
 #[derive(Serialize)]
@@ -165,7 +186,7 @@ impl Devices {
                 return Ok(None);
             }
             tx.execute("DELETE FROM device_pairings WHERE id = ?1", [id])?;
-            let session = register(&tx, &token, &label, access, now)?;
+            let session = register(&tx, &token, &label, access, now, None)?;
             tx.commit()?;
             Ok(Some(SessionCredential {
                 token,
@@ -180,10 +201,20 @@ impl Devices {
         label: &str,
         access: Access,
     ) -> Result<SessionCredential> {
+        self.create_session_bound(label, access, None)
+    }
+
+    /// Creates a session, optionally bound to a DPoP proof key.
+    pub(crate) fn create_session_bound(
+        &self,
+        label: &str,
+        access: Access,
+        proof_key_thumbprint: Option<&str>,
+    ) -> Result<SessionCredential> {
         let token = session_token()?;
-        let session = self
-            .store
-            .query(|conn| register(conn, &token, label, access, now()))?;
+        let session = self.store.query(|conn| {
+            register(conn, &token, label, access, now(), proof_key_thumbprint)
+        })?;
         Ok(SessionCredential {
             token,
             id: session.id,
@@ -203,8 +234,9 @@ impl Devices {
 
     pub(crate) fn administrator_cookie(&self) -> Result<String> {
         let token = session_token()?;
-        self.store
-            .query(|conn| register(conn, &token, "Browser session", Access::Admin, now()))?;
+        self.store.query(|conn| {
+            register(conn, &token, "Browser session", Access::Admin, now(), None)
+        })?;
         Ok(token)
     }
 
@@ -215,15 +247,15 @@ impl Devices {
         let now = now();
         let cutoff = now - SESSION_SECONDS;
         self.store.query(|conn| {
-            let entry: Option<(i64, String, i64)> = conn
+            let entry: Option<(i64, String, i64, Option<String>)> = conn
                 .query_row(
-                    "SELECT id, access, last_seen_at FROM device_sessions
+                    "SELECT id, access, last_seen_at, proof_key_thumbprint FROM device_sessions
                      WHERE digest = ?1 AND last_seen_at > ?2",
                     params![token_digest.as_ref(), cutoff],
-                    |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
+                    |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?)),
                 )
                 .optional()?;
-            let Some((id, access, last_seen)) = entry else {
+            let Some((id, access, last_seen, proof_key_thumbprint)) = entry else {
                 return Ok(None);
             };
             let refreshed = now - last_seen >= TOUCH_SECONDS;
@@ -237,6 +269,7 @@ impl Devices {
                 id,
                 access: Access::parse(&access)?,
                 refreshed,
+                proof_key: proof_key_thumbprint.as_deref().and_then(proof_key_bytes),
             }))
         })
     }
@@ -350,18 +383,21 @@ fn register(
     label: &str,
     access: Access,
     now: i64,
+    proof_key_thumbprint: Option<&str>,
 ) -> Result<DeviceSession> {
     conn.execute(
         "DELETE FROM device_sessions WHERE last_seen_at <= ?1",
         [now - SESSION_SECONDS],
     )?;
     conn.execute(
-        "INSERT INTO device_sessions (digest, label, access, created_at, last_seen_at)
-         VALUES (?1, ?2, ?3, ?4, ?4)",
+        "INSERT INTO device_sessions
+            (digest, label, access, proof_key_thumbprint, created_at, last_seen_at)
+         VALUES (?1, ?2, ?3, ?4, ?5, ?5)",
         params![
             digest(&SHA256, token.as_bytes()).as_ref(),
             label,
             access.as_str(),
+            proof_key_thumbprint,
             now
         ],
     )?;
@@ -369,6 +405,7 @@ fn register(
         id: conn.last_insert_rowid(),
         access,
         refreshed: false,
+        proof_key: proof_key_thumbprint.and_then(proof_key_bytes),
     })
 }
 

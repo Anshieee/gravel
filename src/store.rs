@@ -383,8 +383,13 @@ impl Store {
                 digest BLOB NOT NULL UNIQUE,
                 label TEXT NOT NULL,
                 access TEXT NOT NULL CHECK (access IN ('read-only', 'operator', 'admin')),
+                proof_key_thumbprint TEXT,
                 created_at INTEGER NOT NULL,
                 last_seen_at INTEGER NOT NULL
+            );
+            CREATE TABLE IF NOT EXISTS dpop_replays (
+                replay_key TEXT PRIMARY KEY,
+                expires_at INTEGER NOT NULL
             );",
         )?;
         tx.commit()?;
@@ -398,6 +403,20 @@ impl Store {
         };
         if !has_webhook_token {
             conn.execute("ALTER TABLE schedules ADD COLUMN webhook_token TEXT", [])?;
+        }
+        // Older databases: device sessions gained a DPoP proof-key binding.
+        let has_proof_key = {
+            let mut stmt = conn.prepare("PRAGMA table_info(device_sessions)")?;
+            let cols = stmt
+                .query_map([], |row| row.get::<_, String>(1))?
+                .collect::<rusqlite::Result<Vec<_>>>()?;
+            cols.iter().any(|col| col == "proof_key_thumbprint")
+        };
+        if !has_proof_key {
+            conn.execute(
+                "ALTER TABLE device_sessions ADD COLUMN proof_key_thumbprint TEXT",
+                [],
+            )?;
         }
         Ok(Self(Arc::new(Mutex::new(conn))))
     }
@@ -1578,6 +1597,19 @@ impl Store {
             tx.execute("UPDATE oauth_codes SET used = 1 WHERE code = ?1", [code])?;
             tx.commit()?;
             Ok(found)
+        })
+    }
+
+    /// Records a verified DPoP proof `jti` until its acceptance window ends.
+    /// Returns false when the same proof was already consumed (a replay).
+    pub(crate) fn consume_dpop_replay(&self, replay_key: &str, expires_at: i64) -> Result<bool> {
+        self.query(|conn| {
+            let now = timestamp() / 1000;
+            conn.execute("DELETE FROM dpop_replays WHERE expires_at <= ?1", [now])?;
+            Ok(conn.execute(
+                "INSERT OR IGNORE INTO dpop_replays (replay_key, expires_at) VALUES (?1, ?2)",
+                params![replay_key, expires_at],
+            )? != 0)
         })
     }
 

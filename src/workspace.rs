@@ -562,6 +562,147 @@ pub(crate) async fn pull(cwd: &Path) -> Result<PullOutcome> {
     })
 }
 
+pub(crate) async fn create_ref(cwd: &Path, name: &str, switch: bool) -> Result<()> {
+    run_git_text(
+        cwd,
+        "git branch",
+        &["branch".to_string(), name.to_string()],
+        GIT_TIMEOUT,
+    )
+    .await?;
+    if switch {
+        run_git_text(
+            cwd,
+            "git checkout",
+            &["checkout".to_string(), name.to_string()],
+            GIT_TIMEOUT,
+        )
+        .await?;
+    }
+    Ok(())
+}
+
+pub(crate) async fn switch_ref(cwd: &Path, name: &str) -> Result<Option<String>> {
+    run_git_text(
+        cwd,
+        "git checkout",
+        &["checkout".to_string(), name.to_string()],
+        GIT_TIMEOUT,
+    )
+    .await?;
+    let current = run_git_text(
+        cwd,
+        "git branch",
+        &["branch".to_string(), "--show-current".to_string()],
+        GIT_TIMEOUT,
+    )
+    .await?
+    .stdout
+    .trim()
+    .to_string();
+    Ok((!current.is_empty()).then_some(current))
+}
+
+pub(crate) async fn init_repo(cwd: &Path) -> Result<()> {
+    tokio::fs::create_dir_all(cwd)
+        .await
+        .context("creating repository directory")?;
+    run_git_text(
+        cwd,
+        "git init",
+        &["init".to_string(), "--quiet".to_string()],
+        GIT_TIMEOUT,
+    )
+    .await?;
+    Ok(())
+}
+
+pub(crate) async fn remove_worktree(cwd: &Path, path: &str, force: bool) -> Result<()> {
+    let mut args = vec!["worktree".to_string(), "remove".to_string()];
+    if force {
+        args.push("--force".to_string());
+    }
+    args.push(path.to_string());
+    run_git_text(cwd, "git worktree remove", &args, GIT_TIMEOUT).await?;
+    Ok(())
+}
+
+pub(crate) async fn remote_origin(cwd: &Path) -> Result<String> {
+    let out = run_git_text(
+        cwd,
+        "git remote get-url",
+        &["remote".to_string(), "get-url".to_string(), "origin".to_string()],
+        GIT_TIMEOUT,
+    )
+    .await?;
+    Ok(out.stdout.trim().to_string())
+}
+
+pub(crate) struct BranchCommit {
+    pub sha: String,
+    pub subject: String,
+    pub committed_at: String,
+}
+
+pub(crate) async fn branch_commits(cwd: &Path, base: Option<&str>) -> Result<Vec<BranchCommit>> {
+    let range = match base {
+        Some(base) if !base.is_empty() => format!("{base}..HEAD"),
+        _ => "HEAD".to_string(),
+    };
+    let out = run_git_text(
+        cwd,
+        "git log",
+        &[
+            "log".to_string(),
+            "--format=%H%x00%s%x00%cI".to_string(),
+            "-n".to_string(),
+            "100".to_string(),
+            range,
+        ],
+        GIT_TIMEOUT,
+    )
+    .await?;
+    let mut commits = Vec::new();
+    for line in out.stdout.lines() {
+        let mut fields = line.split('\0');
+        let (Some(sha), Some(subject), Some(committed_at)) =
+            (fields.next(), fields.next(), fields.next())
+        else {
+            continue;
+        };
+        commits.push(BranchCommit {
+            sha: sha.to_string(),
+            subject: subject.to_string(),
+            committed_at: committed_at.to_string(),
+        });
+    }
+    Ok(commits)
+}
+
+/// Untracked files git ignores (one relative path per line).
+pub(crate) async fn ignored_files(cwd: &Path) -> Result<Vec<String>> {
+    let out = run_git_text(
+        cwd,
+        "git ls-files ignored",
+        &[
+            "ls-files".to_string(),
+            "--others".to_string(),
+            "--ignored".to_string(),
+            "--exclude-standard".to_string(),
+            "-z".to_string(),
+        ],
+        GIT_TIMEOUT,
+    )
+    .await?;
+    Ok(out
+        .stdout
+        .split('\0')
+        .map(str::trim)
+        .filter(|path| !path.is_empty())
+        .map(str::to_string)
+        .collect())
+}
+
 struct GitText {
     stdout: String,
     stderr: String,

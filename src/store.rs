@@ -295,6 +295,66 @@ impl Store {
         })
     }
 
+    pub fn update_project(
+        &self,
+        id: i64,
+        name: Option<&str>,
+        path: Option<&str>,
+    ) -> Result<Option<Project>> {
+        self.query(|conn| {
+            conn.execute(
+                "UPDATE projects SET name = COALESCE(?2, name), path = COALESCE(?3, path) WHERE id = ?1",
+                rusqlite::params![id, name, path],
+            )?;
+            let found = conn.query_row(
+                "SELECT id, name, path FROM projects WHERE id = ?1",
+                [id],
+                |row| {
+                    Ok(Project {
+                        id: row.get(0)?,
+                        name: row.get(1)?,
+                        path: row.get(2)?,
+                    })
+                },
+            );
+            match found {
+                Ok(project) => Ok(Some(project)),
+                Err(rusqlite::Error::QueryReturnedNoRows) => Ok(None),
+                Err(error) => Err(error.into()),
+            }
+        })
+    }
+
+    /// Delete a project with no threads; returns the deleted row.
+    pub fn delete_project(&self, id: i64) -> Result<Option<Project>> {
+        self.query(|conn| {
+            let threads: i64 = conn.query_row(
+                "SELECT COUNT(*) FROM threads WHERE project_id = ?1",
+                [id],
+                |row| row.get(0),
+            )?;
+            anyhow::ensure!(threads == 0, "project still has threads");
+            let project = conn.query_row(
+                "SELECT id, name, path FROM projects WHERE id = ?1",
+                [id],
+                |row| {
+                    Ok(Project {
+                        id: row.get(0)?,
+                        name: row.get(1)?,
+                        path: row.get(2)?,
+                    })
+                },
+            );
+            let project = match project {
+                Ok(project) => project,
+                Err(rusqlite::Error::QueryReturnedNoRows) => return Ok(None),
+                Err(error) => return Err(error.into()),
+            };
+            conn.execute("DELETE FROM projects WHERE id = ?1", [id])?;
+            Ok(Some(project))
+        })
+    }
+
     pub fn add_project(&self, path: &str, name: &str) -> Result<Project> {
         self.query(|conn| upsert_project(conn, path, name).map(|(project, _)| project))
     }

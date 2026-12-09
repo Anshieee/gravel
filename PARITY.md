@@ -256,7 +256,7 @@ means behaviour, not path equality — but the upstream path is the spec.
 | `orchestration.get threadBoundedSnapshot` `GET /api/orchestration/threads/:threadId/bounded` | `GET /api/orchestration/threads/{thread_id}/bounded` `orchestration_thread_bounded` (`src/server.rs`) | Partial | Same test (latest-50 window, `historyCursor`/`hasMoreHistory`). Gaps: `deferWork`/`deferTurns`/compaction query options ignored (no deferred-work model), `idTable` wire compaction omitted |
 | `orchestration.get threadHistoryPage` `GET /api/orchestration/threads/:threadId/history` | `GET /api/orchestration/threads/{thread_id}/history` `orchestration_thread_history` (`src/server.rs`) | Partial | Same test (cursor paging to first message, missing cursor 400). Gaps: cursor is a message id (upstream opaque), `view`/`detach`/deferred-turn semantics not implemented |
 | `projects.get snapshot` `GET /api/projects` | `GET /api/v1/projects` | Unverified | `tests/http.rs browser_forms_round_trip_to_json_and_escape_workspace_content` |
-| `projects.post mutate` `POST /api/projects/mutate` | `POST /api/v1/projects`, `POST /project` | Partial | Create only; upstream mutate (update/delete/reorder) larger |
+| `projects.post mutate` `POST /api/projects/mutate` | WS `projects.mutate` (`src/ws.rs` create/update/title+root/delete); `POST /api/v1/projects`, `POST /project` | Partial | WS mutate exercised 2026-12-09 over a real websocket (create/update/delete). HTTP mutate path still create-only; update payloads beyond title/workspaceRoot are defects; force-delete with threads unsupported |
 | `pullRequests.post diff` `POST /api/pull-requests/diff` | `GET /api/v1/threads/{id}/runs/{run_id}/diff` `src/panels.rs:96` | Partial | Run-diff only; no PR diff endpoint |
 
 ### 4c. voice HTTP group (`EnvironmentVoiceHttpApi`, ~35 endpoints) — all Pending
@@ -334,14 +334,14 @@ snapshots instead of domain events/patches. Method strings are the raw
 | WS method | Rust analogue | Status |
 |---|---|---|
 | `projects.listEntries` | WS `projects.listEntries` (`src/ws.rs` → `workspace::list`, any cwd); also `GET /api/v1/threads/{id}/files` | Partial | Exercised 2026-12-09 over a real websocket (file+directory kinds). Gap: oversized directories error instead of upstream `truncated:true`; no gitignore filtering/`ignored` flags |
-| `projects.listIgnoredFiles` | — | Pending |
+| `projects.listIgnoredFiles` | WS `projects.listIgnoredFiles` (`src/ws.rs` → `git ls-files --others --ignored --exclude-standard`, query filter, 500 cap) | Partial | Exercised 2026-12-09 over a real websocket (ignored.log found). Gaps: wholly-ignored folders are included (upstream excludes them), byteLength via stat |
 | `projects.readFile` | WS `projects.readFile` (`src/ws.rs` → `workspace::read`, incl. `allowMissing`); also files panel | Partial | Exercised 2026-12-09 over a real websocket (hit + allowMissing miss). Gaps: oversized files error instead of `truncated:true`; `readOnly` symlink-escape flag not computed (escapes are refused outright) |
 | `projects.searchContents` | WS `projects.searchContents` (`src/ws.rs` recursive literal walk); also `GET /api/v1/search` (thread messages) | Partial | Exercised 2026-12-09 (match path/line/ranges). Gaps: no regex engine (`useRegex` → `regexFallbackError` + literal), walk capped at 1000 files, ranges are byte offsets, no gitignore pruning |
-| `projects.searchEntries` | — | Pending |
+| `projects.searchEntries` | WS `projects.searchEntries` (`src/ws.rs` bounded walk, substring+kind filter) | Partial | Exercised 2026-12-09. Gaps: substring match only (no fuzzy scoring), walk capped at 2000 seen entries |
 | `projects.writeFile` | WS `projects.writeFile` (`src/ws.rs` → `workspace::write_new`, unconditional temp+rename, parent must exist); also `POST /api/v1/threads/{id}/files` (revision-checked) | Partial | Exercised 2026-12-09 over a real websocket (creates new file). Gaps: no revision precondition, parent dirs are not created |
-| `projects.mutate` | `POST /api/v1/projects` | Partial |
+| `projects.mutate` | WS `projects.mutate` (`src/ws.rs`: create/update(title+root)/delete via new store methods); `POST /api/v1/projects` | Partial | Exercised 2026-12-09 over a real websocket (create→update→delete). Gaps: other update fields are defects, force-delete with threads unsupported, client projectId ignored, timestamps epoch |
 | `projects.ensureScratch` | — | Pending |
-| `projects.createNew` | `POST /api/v1/projects` | Partial |
+| `projects.createNew` | WS `projects.createNew` (`src/ws.rs`: slug dir under `<data>/new-projects/`, git init + seed commit, register project) | Partial | Exercised 2026-12-09 over a real websocket (README seeded on disk). Gaps: folder location is our choice (upstream picker-driven), no template/remote options |
 | `projects.createFromThread` | — | Pending |
 | `threads.moveWorkspace` | — | Pending |
 | `shell.openInEditor` | — | Pending |
@@ -394,15 +394,15 @@ snapshots instead of domain events/patches. Method strings are the raw
 | `vcs.pull` | WS `vcs.pull` (`src/ws.rs` → `workspace::pull`, ff-only); git panel actions | Partial | Exercised 2026-12-09 over a real websocket against a local git repo (no-remote pull is an honest defect). Gaps: no upstream divergence handling beyond ff-only, no PR linkage |
 | `vcs.refreshStatus` | WS `vcs.refreshStatus` (`src/ws.rs` → `workspace::status_detail`: porcelain + numstat + ahead/behind); `GET /api/v1/threads/{id}/git` | Partial | Exercised 2026-12-09 (isRepo/refName/working-tree changes on a dirty repo). Gaps: `pr` always null (no forge lookup in status), `sourceControlProvider` omitted, `omitResult` returns `{omitted:true}` without refsDigest |
 | `vcs.listRefs` | WS `vcs.listRefs` (`src/ws.rs` → `workspace::list_refs`: for-each-ref + worktree map, query/cursor/limit); git panel | Partial | Exercised 2026-12-09 (current branch flagged). Gaps: remote refs only when requested, no fetch/refresh of remotes |
-| `vcs.createWorktree` | thread branch→worktree (`README.md:14`, `src/workspace.rs`) | Partial |
-| `vcs.removeWorktree` | — | Pending |
-| `vcs.createRef` | — | Pending |
-| `vcs.switchRef` | — | Pending |
-| `vcs.init` | — | Pending |
+| `vcs.createWorktree` | WS `vcs.createWorktree` (`src/ws.rs` → `workspace::worktree` under managed worktrees dir); thread branch→worktree | Partial | Wired 2026-12-09 (same code path as thread worktrees, exercised there); not separately websocket-exercised. Gaps: `baseRefName` ignored, multi-repo not supported |
+| `vcs.removeWorktree` | WS `vcs.removeWorktree` (`src/ws.rs` → `git worktree remove [--force]`) | Partial | Wired 2026-12-09; not separately websocket-exercised |
+| `vcs.createRef` | WS `vcs.createRef` (`src/ws.rs` → `git branch` [+checkout]) | Partial | Exercised 2026-12-09 over a real websocket (create+switch). Gap: no start-point argument (always HEAD) |
+| `vcs.switchRef` | WS `vcs.switchRef` (`src/ws.rs` → `git checkout`) | Partial | Exercised 2026-12-09 over a real websocket (switch back to main). Gap: dirty-tree conflicts surface as raw git defects |
+| `vcs.init` | WS `vcs.init` (`src/ws.rs` → `git init` in cwd, creating it) | Partial | Wired 2026-12-09; jj/unknown kinds other than git are defects. Not separately websocket-exercised (createNew covers initRepo) |
 | `git.runStackedAction` | — | Pending |
 | `git.resolvePullRequest` | — | Pending |
 | `git.preparePullRequestThread` | forge "create review" (push-gated, `src/forge.rs`) | Partial |
-| `review.getBranchCommits` | — | Pending |
+| `review.getBranchCommits` | WS `review.getBranchCommits` (`src/ws.rs` → `git log` range, 100 cap) | Partial | Exercised 2026-12-09 over a real websocket. Gap: no baseRef default-branch detection (HEAD when absent) |
 | `review.getDiffPreview` | run-diff panel (`/thread/{id}/runs/{run_id}/diff`) | Partial |
 | `review.getDiffFileContents` | files panel | Partial |
 | `terminal.open` | WS `terminal.open` (`src/ws.rs` → `pty::Terminals::open`); also `POST /api/v1/threads/{id}/terminal/session {operation:open}` | Partial | Exercised 2026-12-09 over a real websocket + PTY shell. Gaps: one terminal per thread (upstream client-chosen terminalIds per thread), `pid`/exit codes null, env overrides ignored |
@@ -438,11 +438,11 @@ snapshots instead of domain events/patches. Method strings are the raw
 | `server.getNpmRelease` | — | Pending |
 | `server.updateServer` / `server.updateServerWithProgress` / `server.commitDesktopUpdate` | — | Pending |
 | `tools.list` | WS `tools.list` (`src/ws.rs` → empty `mcpServers`/`skills`); `/mcp` tool list (stateless subset, `src/mcp.rs`) | Partial | Exercised 2026-12-09 over a real websocket. Gap: agent-config MCP server + skill discovery not implemented (empty lists are truthful for our config surface, which has neither) |
-| `tools.agentMcpServers` | — | Pending |
+| `tools.agentMcpServers` | WS `tools.agentMcpServers` (`src/ws.rs` → empty list) | Partial | Exercised 2026-12-09. Gap: agent-config MCP discovery not implemented (empty is truthful for our config surface) |
 | `server.upsertKeybinding` / `server.removeKeybinding` | — (settings page pending) | Pending |
 | `server.runStorageCleanup` / `server.getStorageCleanupReport` / `server.getDatabaseStorage` / `server.reclaimDatabaseSpace` | — | Pending |
 | `server.getSettings` / `server.updateSettings` | env vars + token file only | Partial |
-| `server.discoverSourceControl` | forge detect (`GET /api/v1/threads/{id}/forge`, `src/panels.rs:104`) | Partial |
+| `server.discoverSourceControl` | WS `server.discoverSourceControl` (`src/ws.rs`: git/gh PATH probe + our five forge kinds with env-token hints); forge detect (`GET /api/v1/threads/{id}/forge`) | Partial | Exercised 2026-12-09 over a real websocket. Gaps: auth always `unknown` (no per-host probing), no jj/cursor-origin/gitcafe/tanstack entries, versions null |
 | `server.checkSecretSource` | — | Pending |
 | `server.searchAcpRegistry`, `server.prepareAcpRegistryAgent`, `server.uninstallAcpRegistryManagedBinary`, `server.acceptAcpRegistryUrlAuth`, `server.listAcpRegistrySessions`, `server.importAcpRegistrySession`, `server.deleteAcpRegistrySession`, `server.listAcpRegistryProviders`, `server.setAcpRegistryProvider`, `server.disableAcpRegistryProvider`, `server.logoutAcpRegistry` | generic ACP via `WORKBENCH_ACP_COMMAND` (`src/acp.rs`) | Partial (one row per method when upgraded; registry/catalogue itself Pending) |
 | `server.getTraceDiagnostics` / `server.getProcessDiagnostics` / `server.getHostResources` / `server.getProcessResourceHistory` / `server.getResourceTelemetryHistory` / `server.retryResourceTelemetry` / `server.checkOtlpEndpoint` | — | Pending |
@@ -450,8 +450,8 @@ snapshots instead of domain events/patches. Method strings are the raw
 | `server.prepareTriage` | — | Pending |
 | `server.signalProcess` | — | Pending |
 | `server.reportClientActivity` | — | Pending |
-| `server.getUsageSummary` | — (token-count status lines only, §9) | Pending |
-| `server.refreshUsageRates` | — | Pending |
+| `server.getUsageSummary` | WS `server.getUsageSummary` (`src/ws.rs`: contractVersion 6, empty buckets/sources, pricing unavailable) | Partial | Exercised 2026-12-09 over a real websocket. Gaps: we record no token usage, so no buckets/pricing/limits parity (see §9); day-window validated as YYYY-MM-DD only |
+| `server.refreshUsageRates` | WS `server.refreshUsageRates` (`src/ws.rs` → unavailable pricing object) | Partial | Exercised via usage_pricing_value (same test). Gap: no rate fetching exists to refresh |
 
 ### 5e. peer links / handoff / workflows / scheduled tasks / secrets / guest / cloud
 
@@ -510,7 +510,7 @@ Rust analogues: forge panels + `/api/v1/threads/{id}/forge*`
 | `issueTrackers.list` | `GET /api/v1/issue-trackers` | Unverified (`tests/http.rs issue_tracker_catalogue_and_panel_are_available_without_a_network_probe`) |
 | `issueTrackers.connect` | env-token configuration (no connect flow) | Partial |
 | `issueTrackers.bindProject` | issue↔thread link (project binding differs) | Partial |
-| `sourceControl.lookupRepository` | forge detect from remote | Partial |
+| `sourceControl.lookupRepository` | WS `sourceControl.lookupRepository` (`src/ws.rs`: cwd forge detect/origin parse, else provider-host construction) | Partial | Exercised 2026-12-09 (github owner/repo construction). Gaps: no live host verification, azure sshUrl is approximate, provider payload wins over detected kind only on the fallback path |
 | `sourceControl.cloneRepository` | — (`git clone` not exposed) | Pending |
 | `sourceControl.publishRepository` | — | Pending |
 | `sourceControl.signInStart` / `sourceControl.signInWait` / `sourceControl.signInCancel` | `gh` auth on host (GitHub only) | Partial |

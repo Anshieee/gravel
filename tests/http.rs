@@ -1984,6 +1984,158 @@ async fn websocket_rpc_probe_projection_subscribe_and_launch() -> Result<()> {
         .iter()
         .any(|t| t["id"] == json!(thread.id.to_string())));
 
+    // Discovery / usage / lookup (no network, no bindings).
+    send_json(
+        &mut socket,
+        json!({"_tag": "Request", "id": 47, "tag": "server.discoverSourceControl", "payload": {}, "headers": []}),
+    )
+    .await?;
+    let reply = recv_json(&mut socket).await?;
+    assert_eq!(reply["exit"]["_tag"], "Success", "{reply}");
+    assert_eq!(
+        reply["exit"]["value"]["versionControlSystems"][0]["kind"],
+        "git"
+    );
+    assert_eq!(
+        reply["exit"]["value"]["versionControlSystems"][0]["status"],
+        "available"
+    );
+    assert!(reply["exit"]["value"]["sourceControlProviders"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .any(|p| p["kind"] == "github"));
+
+    send_json(
+        &mut socket,
+        json!({"_tag": "Request", "id": 48, "tag": "server.getUsageSummary", "payload": {"sinceDay": "2026-01-01", "untilDay": "2026-12-31", "timeZone": "UTC"}, "headers": []}),
+    )
+    .await?;
+    let reply = recv_json(&mut socket).await?;
+    assert_eq!(reply["exit"]["value"]["contractVersion"], 6);
+    assert_eq!(reply["exit"]["value"]["buckets"], json!([]));
+    assert_eq!(reply["exit"]["value"]["pricing"]["status"], "unavailable");
+
+    send_json(
+        &mut socket,
+        json!({"_tag": "Request", "id": 49, "tag": "tools.agentMcpServers", "payload": {}, "headers": []}),
+    )
+    .await?;
+    let reply = recv_json(&mut socket).await?;
+    assert_eq!(reply["exit"]["value"], json!({ "servers": [] }));
+
+    send_json(
+        &mut socket,
+        json!({"_tag": "Request", "id": 50, "tag": "sourceControl.lookupRepository", "payload": {"provider": "github", "repository": "pingdotgg/t3code"}, "headers": []}),
+    )
+    .await?;
+    let reply = recv_json(&mut socket).await?;
+    assert_eq!(reply["exit"]["value"]["url"], "https://github.com/pingdotgg/t3code");
+    assert_eq!(reply["exit"]["value"]["sshUrl"], "git@github.com:pingdotgg/t3code.git");
+
+    // VCS ref lifecycle + branch commits on the repo.
+    send_json(
+        &mut socket,
+        json!({"_tag": "Request", "id": 51, "tag": "vcs.createRef", "payload": {"cwd": repo_cwd, "refName": "ws-test-branch", "switchRef": true}, "headers": []}),
+    )
+    .await?;
+    let reply = recv_json(&mut socket).await?;
+    assert_eq!(reply["exit"]["value"]["refName"], "ws-test-branch", "{reply}");
+
+    send_json(
+        &mut socket,
+        json!({"_tag": "Request", "id": 52, "tag": "review.getBranchCommits", "payload": {"cwd": repo_cwd}, "headers": []}),
+    )
+    .await?;
+    let reply = recv_json(&mut socket).await?;
+    assert_eq!(reply["exit"]["_tag"], "Success", "{reply}");
+    assert_eq!(reply["exit"]["value"]["commits"][0]["subject"], "init");
+
+    send_json(
+        &mut socket,
+        json!({"_tag": "Request", "id": 53, "tag": "vcs.switchRef", "payload": {"cwd": repo_cwd, "refName": "main"}, "headers": []}),
+    )
+    .await?;
+    let reply = recv_json(&mut socket).await?;
+    assert_eq!(reply["exit"]["value"]["refName"], "main", "{reply}");
+
+    // projects.searchEntries + listIgnoredFiles.
+    send_json(
+        &mut socket,
+        json!({"_tag": "Request", "id": 54, "tag": "projects.searchEntries", "payload": {"cwd": repo_cwd, "query": "a.txt"}, "headers": []}),
+    )
+    .await?;
+    let reply = recv_json(&mut socket).await?;
+    assert!(reply["exit"]["value"]["entries"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .any(|e| e["path"] == "a.txt"), "{reply}");
+
+    std::fs::write(repo.join(".gitignore"), "ignored.log\n")?;
+    std::fs::write(repo.join("ignored.log"), "junk\n")?;
+    send_json(
+        &mut socket,
+        json!({"_tag": "Request", "id": 55, "tag": "projects.listIgnoredFiles", "payload": {"cwd": repo_cwd}, "headers": []}),
+    )
+    .await?;
+    let reply = recv_json(&mut socket).await?;
+    assert!(reply["exit"]["value"]["files"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .any(|f| f["path"] == "ignored.log"), "{reply}");
+
+    // projects.mutate create/update/delete + createNew.
+    let mutate_root = directory.path().join("mutate-proj");
+    send_json(
+        &mut socket,
+        json!({"_tag": "Request", "id": 56, "tag": "projects.mutate", "payload": {
+            "type": "project.create", "commandId": "pm-1", "projectId": "client-id",
+            "title": "Mutated", "workspaceRoot": mutate_root.to_str().unwrap(),
+            "createWorkspaceRootIfMissing": true
+        }, "headers": []}),
+    )
+    .await?;
+    let reply = recv_json(&mut socket).await?;
+    assert_eq!(reply["exit"]["_tag"], "Success", "{reply}");
+    assert_eq!(reply["exit"]["value"]["title"], "Mutated");
+    let mutated_id = reply["exit"]["value"]["id"].as_str().unwrap().to_string();
+
+    send_json(
+        &mut socket,
+        json!({"_tag": "Request", "id": 57, "tag": "projects.mutate", "payload": {
+            "type": "project.update", "commandId": "pm-2", "projectId": mutated_id,
+            "title": "Renamed Project"
+        }, "headers": []}),
+    )
+    .await?;
+    let reply = recv_json(&mut socket).await?;
+    assert_eq!(reply["exit"]["value"]["title"], "Renamed Project", "{reply}");
+
+    send_json(
+        &mut socket,
+        json!({"_tag": "Request", "id": 58, "tag": "projects.createNew", "payload": {"name": "Fresh WS Project"}, "headers": []}),
+    )
+    .await?;
+    let reply = recv_json(&mut socket).await?;
+    assert_eq!(reply["exit"]["_tag"], "Success", "{reply}");
+    let fresh_root = reply["exit"]["value"]["workspaceRoot"].as_str().unwrap().to_string();
+    assert!(std::path::Path::new(&fresh_root).join("README.md").exists());
+
+    send_json(
+        &mut socket,
+        json!({"_tag": "Request", "id": 59, "tag": "projects.mutate", "payload": {
+            "type": "project.delete", "commandId": "pm-3", "projectId": mutated_id
+        }, "headers": []}),
+    )
+    .await?;
+    let reply = recv_json(&mut socket).await?;
+    assert_eq!(reply["exit"]["_tag"], "Success", "{reply}");
+    assert!(store
+        .project(mutated_id.parse().unwrap())?
+        .is_none());
+
     drop(socket);
     serve.abort();
     Ok(())

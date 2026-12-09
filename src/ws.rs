@@ -44,7 +44,7 @@ use crate::{
     },
 };
 
-const READ_METHODS: [&str; 30] = [
+const READ_METHODS: [&str; 38] = [
     "server.probe",
     "server.refreshProviders",
     "tools.list",
@@ -55,6 +55,14 @@ const READ_METHODS: [&str; 30] = [
     "vcs.listRefs",
     "terminal.observe",
     "subscribeVcsStatus",
+    "server.discoverSourceControl",
+    "server.getUsageSummary",
+    "server.refreshUsageRates",
+    "tools.agentMcpServers",
+    "sourceControl.lookupRepository",
+    "review.getBranchCommits",
+    "projects.searchEntries",
+    "projects.listIgnoredFiles",
     "issues.list",
     "issues.detail",
     "issues.comments",
@@ -264,6 +272,21 @@ async fn dispatch(
         | "vcs.refreshStatus"
         | "vcs.listRefs"
         | "vcs.pull"
+        | "vcs.createWorktree"
+        | "vcs.removeWorktree"
+        | "vcs.createRef"
+        | "vcs.switchRef"
+        | "vcs.init"
+        | "review.getBranchCommits"
+        | "server.discoverSourceControl"
+        | "server.getUsageSummary"
+        | "server.refreshUsageRates"
+        | "tools.agentMcpServers"
+        | "sourceControl.lookupRepository"
+        | "projects.searchEntries"
+        | "projects.listIgnoredFiles"
+        | "projects.mutate"
+        | "projects.createNew"
         | "terminal.open"
         | "terminal.write"
         | "terminal.resize"
@@ -360,6 +383,21 @@ async fn handle_unary(
         "vcs.refreshStatus" => vcs_refresh_status(payload).await,
         "vcs.listRefs" => vcs_list_refs(payload).await,
         "vcs.pull" => vcs_pull(payload).await,
+        "vcs.createRef" => vcs_create_ref(payload).await,
+        "vcs.switchRef" => vcs_switch_ref(payload).await,
+        "vcs.init" => vcs_init(payload).await,
+        "vcs.createWorktree" => vcs_create_worktree(app, payload).await,
+        "vcs.removeWorktree" => vcs_remove_worktree(payload).await,
+        "review.getBranchCommits" => review_branch_commits(payload).await,
+        "server.discoverSourceControl" => Ok(discover_source_control()),
+        "server.getUsageSummary" => usage_summary(payload),
+        "server.refreshUsageRates" => Ok(usage_pricing_value()),
+        "tools.agentMcpServers" => Ok(json!({ "servers": [] })),
+        "sourceControl.lookupRepository" => lookup_repository(payload).await,
+        "projects.searchEntries" => projects_search_entries(payload).await,
+        "projects.listIgnoredFiles" => projects_list_ignored_files(payload).await,
+        "projects.mutate" => projects_mutate(app, payload).await,
+        "projects.createNew" => projects_create_new(app, payload).await,
         "terminal.open" => terminal_open(app, payload).await,
         "terminal.write" => terminal_write(app, payload).await,
         "terminal.resize" => terminal_resize(app, payload).await,
@@ -1832,6 +1870,528 @@ fn issues_linked_threads(app: &App, payload: &Value) -> Result<Value, String> {
         }
     }
     Ok(json!({ "threads": threads }))
+}
+
+fn path_executable(name: &str) -> bool {
+    let Some(path_var) = std::env::var_os("PATH") else {
+        return false;
+    };
+    std::env::split_paths(&path_var).any(|dir| {
+        let candidate = dir.join(name);
+        let Ok(meta) = std::fs::metadata(&candidate) else {
+            return false;
+        };
+        if !meta.is_file() {
+            return false;
+        }
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            meta.permissions().mode() & 0o111 != 0
+        }
+        #[cfg(not(unix))]
+        {
+            true
+        }
+    })
+}
+
+fn discover_source_control() -> Value {
+    let git_available = path_executable("git");
+    let gh_available = path_executable("gh");
+    let provider_item = |kind: &str,
+                         label: &str,
+                         executable: Option<&str>,
+                         available: bool,
+                         install_hint: &str|
+     -> Value {
+        let mut item = json!({
+            "kind": kind,
+            "label": label,
+            "status": if available { "available" } else { "missing" },
+            "version": null,
+            "installHint": install_hint,
+            "detail": null,
+            "auth": { "status": "unknown", "account": null, "host": null, "detail": null },
+        });
+        if let Some(executable) = executable {
+            item["executable"] = json!(executable);
+        }
+        item
+    };
+    json!({
+        "versionControlSystems": [{
+            "kind": "git",
+            "implemented": true,
+            "label": "Git",
+            "executable": "git",
+            "status": if git_available { "available" } else { "missing" },
+            "version": null,
+            "installHint": "Install Git and make sure `git` is on PATH.",
+            "detail": null,
+        }],
+        "sourceControlProviders": [
+            provider_item("github", "GitHub", Some("gh"), gh_available,
+                "Install the GitHub CLI (gh) and run `gh auth login`."),
+            provider_item("gitlab", "GitLab", None, true,
+                "Set WORKBENCH_GITLAB_TOKEN (or a host-scoped variant) on the host."),
+            provider_item("forgejo", "Forgejo", None, true,
+                "Set WORKBENCH_FORGEJO_TOKEN (or a host-scoped variant) on the host."),
+            provider_item("bitbucket", "Bitbucket", None, true,
+                "Set WORKBENCH_BITBUCKET_TOKEN (or a host-scoped variant) on the host."),
+            provider_item("azure-devops", "Azure DevOps", None, true,
+                "Set AZURE_DEVOPS_PAT (or a host-scoped variant) on the host."),
+        ],
+    })
+}
+
+fn usage_pricing_value() -> Value {
+    json!({
+        "status": "unavailable",
+        "source": "none",
+        "fetchedAt": null,
+        "knownModels": 0,
+    })
+}
+
+fn usage_summary(payload: &Value) -> Result<Value, String> {
+    let day_ok = |field: &str| -> Result<String, String> {
+        let raw = payload_str(payload, field)?;
+        let valid = raw.len() == 10
+            && raw.bytes().enumerate().all(|(i, b)| {
+                if i == 4 || i == 7 {
+                    b == b'-'
+                } else {
+                    b.is_ascii_digit()
+                }
+            });
+        if valid {
+            Ok(raw.to_string())
+        } else {
+            Err(format!("{field} must be a YYYY-MM-DD day"))
+        }
+    };
+    let since = day_ok("sinceDay")?;
+    let until = day_ok("untilDay")?;
+    let time_zone = payload
+        .get("timeZone")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|tz| !tz.is_empty())
+        .unwrap_or("UTC")
+        .to_string();
+    Ok(json!({
+        "contractVersion": 6,
+        "readAt": now_iso(),
+        "timeZone": time_zone,
+        "sinceDay": since,
+        "untilDay": until,
+        "buckets": [],
+        "sources": [],
+        "pricing": usage_pricing_value(),
+        "scanDurationMs": 0,
+    }))
+}
+
+async fn lookup_repository(payload: &Value) -> Result<Value, String> {
+    let provider = payload_str(payload, "provider")?.to_string();
+    let repository = payload_str(payload, "repository")?.to_string();
+    if !repository.contains('/') {
+        return Err("repository must be owner/name".to_string());
+    }
+    if let Some(cwd) = payload
+        .get("cwd")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|cwd| !cwd.is_empty())
+    {
+        let root = std::path::Path::new(cwd);
+        if let Some(repo) = crate::extra_forges::detect(root)
+            .await
+            .map_err(|error| format!("{error:#}"))?
+        {
+            let kind = match repo.kind {
+                crate::extra_forges::ForgeKind::Gitlab => "gitlab",
+                crate::extra_forges::ForgeKind::Forgejo => "forgejo",
+            };
+            return Ok(json!({
+                "provider": kind,
+                "nameWithOwner": repo.repository,
+                "url": repo.base_url,
+                "sshUrl": format!("git@{}:{}.git", repo.host, repo.repository),
+            }));
+        }
+        if let Some(repo) = crate::more_forges::detect(root)
+            .await
+            .map_err(|error| format!("{error:#}"))?
+        {
+            let kind = match repo.kind {
+                crate::more_forges::ForgeKind::BitbucketCloud => "bitbucket",
+                crate::more_forges::ForgeKind::AzureDevOpsServices => "azure-devops",
+            };
+            return Ok(json!({
+                "provider": kind,
+                "nameWithOwner": repo.repository,
+                "url": repo.base_url,
+                "sshUrl": format!("git@{}:{}.git", repo.host, repo.repository),
+            }));
+        }
+        if let Ok(origin) = crate::workspace::remote_origin(root).await
+            && !origin.is_empty()
+        {
+            let trimmed = origin.trim().trim_end_matches(".git");
+            let name_with_owner = trimmed
+                .rsplit_once(':')
+                .map_or(trimmed, |(_, rest)| rest)
+                .trim_start_matches('/')
+                .to_string();
+            let host = trimmed
+                .strip_prefix("https://")
+                .or_else(|| trimmed.strip_prefix("http://"))
+                .and_then(|rest| rest.split('/').next())
+                .unwrap_or("github.com");
+            return Ok(json!({
+                "provider": provider,
+                "nameWithOwner": name_with_owner,
+                "url": format!("https://{host}/{repository}"),
+                "sshUrl": format!("git@{host}:{repository}.git"),
+            }));
+        }
+    }
+    let host = match provider.as_str() {
+        "gitlab" => "gitlab.com",
+        "bitbucket" => "bitbucket.org",
+        "azure-devops" => "dev.azure.com",
+        "forgejo" => "codeberg.org",
+        _ => "github.com",
+    };
+    Ok(json!({
+        "provider": provider,
+        "nameWithOwner": repository,
+        "url": format!("https://{host}/{repository}"),
+        "sshUrl": format!("git@{host}:{repository}.git"),
+    }))
+}
+
+async fn vcs_create_ref(payload: &Value) -> Result<Value, String> {
+    let cwd = payload_str(payload, "cwd")?;
+    let ref_name = payload_str(payload, "refName")?.to_string();
+    let switch = payload.get("switchRef") == Some(&Value::Bool(true));
+    crate::workspace::create_ref(std::path::Path::new(cwd), &ref_name, switch)
+        .await
+        .map_err(|error| format!("{error:#}"))?;
+    Ok(json!({ "refName": ref_name }))
+}
+
+async fn vcs_switch_ref(payload: &Value) -> Result<Value, String> {
+    let cwd = payload_str(payload, "cwd")?;
+    let ref_name = payload_str(payload, "refName")?;
+    let current = crate::workspace::switch_ref(std::path::Path::new(cwd), ref_name)
+        .await
+        .map_err(|error| format!("{error:#}"))?;
+    Ok(json!({ "refName": current }))
+}
+
+async fn vcs_init(payload: &Value) -> Result<Value, String> {
+    let cwd = payload_str(payload, "cwd")?;
+    if let Some(kind) = payload.get("kind").and_then(Value::as_str) {
+        if kind != "git" && kind != "unknown" {
+            return Err(format!("unsupported vcs kind: {kind}"));
+        }
+    }
+    crate::workspace::init_repo(std::path::Path::new(cwd))
+        .await
+        .map_err(|error| format!("{error:#}"))?;
+    Ok(Value::Null)
+}
+
+async fn vcs_create_worktree(app: &App, payload: &Value) -> Result<Value, String> {
+    let cwd = payload_str(payload, "cwd")?.to_string();
+    let branch = payload
+        .get("newRefName")
+        .and_then(Value::as_str)
+        .or_else(|| payload.get("refName").and_then(Value::as_str))
+        .map(str::trim)
+        .filter(|name| !name.is_empty())
+        .ok_or_else(|| "refName required".to_string())?
+        .to_string();
+    let project_dir = app
+        .store
+        .projects()
+        .map_err(|error| error.to_string())?
+        .into_iter()
+        .find(|project| project.path == cwd)
+        .map(|project| project.id.to_string())
+        .unwrap_or_else(|| "misc".to_string());
+    let destination = app
+        .worktrees
+        .join(&project_dir)
+        .join(crate::server::random_hex::<16>().map_err(|e| e.to_string())?);
+    tokio::fs::create_dir_all(destination.parent().expect("worktrees parent"))
+        .await
+        .map_err(|error| error.to_string())?;
+    crate::workspace::worktree(
+        std::path::Path::new(&cwd),
+        &destination,
+        &branch,
+    )
+    .await
+    .map_err(|error| format!("{error:#}"))?;
+    Ok(json!({
+        "worktree": {
+            "path": destination.to_string_lossy(),
+            "refName": branch,
+        }
+    }))
+}
+
+async fn vcs_remove_worktree(payload: &Value) -> Result<Value, String> {
+    let cwd = payload_str(payload, "cwd")?;
+    let path = payload_str(payload, "path")?;
+    let force = payload.get("force") == Some(&Value::Bool(true));
+    crate::workspace::remove_worktree(std::path::Path::new(cwd), path, force)
+        .await
+        .map_err(|error| format!("{error:#}"))?;
+    Ok(Value::Null)
+}
+
+async fn review_branch_commits(payload: &Value) -> Result<Value, String> {
+    let cwd = payload_str(payload, "cwd")?;
+    let base = payload.get("baseRef").and_then(Value::as_str);
+    let commits = crate::workspace::branch_commits(std::path::Path::new(cwd), base)
+        .await
+        .map_err(|error| format!("{error:#}"))?;
+    let truncated = commits.len() >= 100;
+    let commits: Vec<Value> = commits
+        .iter()
+        .map(|c| {
+            json!({
+                "sha": c.sha,
+                "subject": c.subject,
+                "committedAt": c.committed_at,
+            })
+        })
+        .collect();
+    Ok(json!({ "commits": commits, "truncated": truncated }))
+}
+
+async fn projects_search_entries(payload: &Value) -> Result<Value, String> {
+    let cwd = payload_str(payload, "cwd")?.to_string();
+    let query = payload
+        .get("query")
+        .and_then(Value::as_str)
+        .unwrap_or("")
+        .trim()
+        .to_lowercase();
+    let limit = payload
+        .get("limit")
+        .and_then(Value::as_u64)
+        .unwrap_or(100)
+        .clamp(1, 500) as usize;
+    let kind_filter = payload.get("kind").and_then(Value::as_str).map(str::to_string);
+    let root = std::path::Path::new(&cwd);
+    let mut entries: Vec<Value> = Vec::new();
+    let mut truncated = false;
+    let mut stack: Vec<String> = vec![String::new()];
+    let mut seen = 0usize;
+    'outer: while let Some(dir) = stack.pop() {
+        let listed = match crate::workspace::list(root, &dir).await {
+            Ok(listed) => listed,
+            Err(_) => continue,
+        };
+        for entry in listed {
+            seen += 1;
+            if seen > 2000 {
+                truncated = true;
+                break 'outer;
+            }
+            let kind = if entry.directory { "directory" } else { "file" };
+            if kind_filter.as_deref() == Some(kind) || kind_filter.is_none() {
+                let matches = query.is_empty()
+                    || entry.path.to_lowercase().contains(&query);
+                if matches {
+                    entries.push(json!({ "path": entry.path, "kind": kind }));
+                    if entries.len() >= limit {
+                        truncated = true;
+                        break 'outer;
+                    }
+                }
+            }
+            if entry.directory {
+                stack.push(entry.path);
+            }
+        }
+    }
+    Ok(json!({ "entries": entries, "truncated": truncated }))
+}
+
+async fn projects_list_ignored_files(payload: &Value) -> Result<Value, String> {
+    let cwd = payload_str(payload, "cwd")?.to_string();
+    let query = payload
+        .get("query")
+        .and_then(Value::as_str)
+        .unwrap_or("")
+        .trim()
+        .to_lowercase();
+    let root = std::path::Path::new(&cwd);
+    let mut files = crate::workspace::ignored_files(root)
+        .await
+        .map_err(|error| format!("{error:#}"))?;
+    if !query.is_empty() {
+        files.retain(|path| path.to_lowercase().contains(&query));
+    }
+    let truncated = files.len() > 500;
+    files.truncate(500);
+    let mut out = Vec::new();
+    for path in files {
+        let byte_length = tokio::fs::metadata(root.join(&path))
+            .await
+            .map(|meta| meta.len())
+            .unwrap_or(0);
+        out.push(json!({ "path": path, "byteLength": byte_length }));
+    }
+    Ok(json!({ "files": out, "truncated": truncated }))
+}
+
+fn project_value(project: &crate::store::Project) -> Value {
+    json!({
+        "id": project.id.to_string(),
+        "title": if project.name.trim().is_empty() { project.path.clone() } else { project.name.clone() },
+        "workspaceRoot": project.path,
+        "defaultModelSelection": null,
+        "scripts": [],
+        "createdAt": iso_utc(0),
+        "updatedAt": iso_utc(0),
+        "deletedAt": null,
+    })
+}
+
+async fn projects_mutate(app: &App, payload: &Value) -> Result<Value, String> {
+    match payload.get("type").and_then(Value::as_str).unwrap_or("") {
+        "project.create" => {
+            let title = payload_str(payload, "title")?.to_string();
+            let workspace_root = payload_str(payload, "workspaceRoot")?.to_string();
+            let path = std::path::Path::new(&workspace_root);
+            if !path.exists() {
+                if payload.get("createWorkspaceRootIfMissing") == Some(&Value::Bool(true)) {
+                    tokio::fs::create_dir_all(path)
+                        .await
+                        .map_err(|error| error.to_string())?;
+                } else {
+                    return Err(format!("workspace root does not exist: {workspace_root}"));
+                }
+            }
+            let canonical = tokio::fs::canonicalize(path)
+                .await
+                .map_err(|error| error.to_string())?;
+            if !canonical.is_dir() {
+                return Err("workspaceRoot must be a directory".to_string());
+            }
+            let project = app
+                .store
+                .add_project(
+                    canonical.to_str().ok_or("workspaceRoot must be UTF-8")?,
+                    &title,
+                )
+                .map_err(|error| error.to_string())?;
+            Ok(project_value(&project))
+        }
+        "project.update" => {
+            for field in payload.as_object().map(|o| o.keys().collect::<Vec<_>>()).unwrap_or_default() {
+                if !matches!(
+                    field.as_str(),
+                    "type" | "commandId" | "projectId" | "title" | "workspaceRoot"
+                ) && payload.get(field.as_str()).is_some_and(|v| !v.is_null())
+                {
+                    return Err(format!("unsupported project.update field: {field}"));
+                }
+            }
+            let id = parse_id(payload.get("projectId"))
+                .ok_or_else(|| "projectId required".to_string())?;
+            let title = payload.get("title").and_then(Value::as_str).map(str::trim);
+            let root = payload
+                .get("workspaceRoot")
+                .and_then(Value::as_str)
+                .map(str::trim);
+            let updated = app
+                .store
+                .update_project(id, title, root)
+                .map_err(|error| error.to_string())?
+                .ok_or_else(|| "Project not found".to_string())?;
+            Ok(project_value(&updated))
+        }
+        "project.delete" => {
+            let id = parse_id(payload.get("projectId"))
+                .ok_or_else(|| "projectId required".to_string())?;
+            let force = payload.get("force") == Some(&Value::Bool(true));
+            match app.store.delete_project(id) {
+                Ok(Some(project)) => Ok(project_value(&project)),
+                Ok(None) => Err("Project not found".to_string()),
+                Err(error) => {
+                    let message = format!("{error:#}");
+                    if message.contains("still has threads") && force {
+                        Err("force delete of a project with threads is not supported".to_string())
+                    } else {
+                        Err(message)
+                    }
+                }
+            }
+        }
+        other => Err(format!("unsupported mutation: {other}")),
+    }
+}
+
+async fn projects_create_new(app: &App, payload: &Value) -> Result<Value, String> {
+    let name = payload_str(payload, "name")?.to_string();
+    let slug: String = name
+        .to_lowercase()
+        .chars()
+        .map(|c| if c.is_ascii_alphanumeric() { c } else { '-' })
+        .collect();
+    let slug = slug.trim_matches('-').to_string();
+    let slug = if slug.is_empty() { "project".to_string() } else { slug };
+    let base = app
+        .worktrees
+        .parent()
+        .filter(|p| !p.as_os_str().is_empty())
+        .map(std::path::Path::to_path_buf)
+        .unwrap_or_else(|| {
+            std::env::current_dir().unwrap_or_else(|_| std::path::PathBuf::from("."))
+        });
+    let suffix = crate::server::random_hex::<4>().map_err(|e| e.to_string())?;
+    let dir = base.join("new-projects").join(format!("{slug}-{suffix}"));
+    crate::workspace::init_repo(&dir)
+        .await
+        .map_err(|error| format!("{error:#}"))?;
+    let mut commit_error: Option<String> = None;
+    let seed = async {
+        tokio::fs::write(dir.join("README.md"), format!("# {name}\n"))
+            .await
+            .map_err(|error| error.to_string())?;
+        crate::workspace::stage(&dir, "README.md")
+            .await
+            .map_err(|error| format!("{error:#}"))?;
+        crate::workspace::commit(&dir, "Initial commit")
+            .await
+            .map_err(|error| format!("{error:#}"))?;
+        Ok::<(), String>(())
+    };
+    if let Err(error) = seed.await {
+        commit_error = Some(error);
+    }
+    let dir_str = dir.to_string_lossy().into_owned();
+    let project = app
+        .store
+        .add_project(&dir_str, &name)
+        .map_err(|error| error.to_string())?;
+    let mut result = json!({
+        "projectId": project.id.to_string(),
+        "workspaceRoot": dir_str,
+    });
+    if let Some(message) = commit_error {
+        result["commitError"] = json!(message);
+    }
+    Ok(result)
 }
 
 fn selection_parts(selection: &Value) -> (String, Option<String>) {

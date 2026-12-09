@@ -271,10 +271,10 @@ Rust server.
 | `ipc/methods/snapShot.ts`, `snapShot/*` | — | Pending | No SnapShots |
 | `ipc/methods/appleSpeech.ts`, `speech/*` | — | Pending | No speech |
 | `ipc/methods/fileDrag.ts`, `webLinks.ts`, `appActivation.ts`, `cliCommand.ts`, `legacyLocalStorage.ts`, `serverExposure.ts` | — |Pending | No drag/deep-link/CLI-shim/exposure equivalents found (notificationBadge: see window row above) |
-| `window/DesktopApplicationMenu.ts`, `AltMenuTap.ts`, `QuitHold.ts`, spellchecker | — | Pending | No native menus |
+| `window/DesktopApplicationMenu.ts`, `AltMenuTap.ts`, `QuitHold.ts`, spellchecker | eframe File/View menu with fullscreen and Quit (`src/bin/workbench-desktop.rs`) | Partial | Opened the File menu and used Quit in the Linux AppImage on 2026-12-09. System-native menu integration, Alt menu behavior, quit hold, and spellcheck are pending. |
 | `preview/BrowserImport/*`, `browserImport.ts` contract | — | Pending | No browser-profile import |
 | `gnome-extension/` (`captureService.js` etc.) | — | Pending | No GNOME extension |
-| `resources/` packaging (dmg/AppImage/nsis), `scripts/` build | `scripts/package-desktop.sh` packages both Rust executables for Linux AppImage and Debian, macOS DMG, and Windows NSIS | Partial | 2026-12-09 built Linux aarch64 AppImage and arm64 Debian package from existing binaries, extracted both, and ran the packaged executables. Desktop launchers request the sibling managed server. The macOS builder requires macOS with Xcode tools. This Linux host has no configured NSIS compiler or Windows runtime for an installer run. Platform signing, notarization, updater metadata and installed GUI verification are pending. |
+| `resources/` packaging (dmg/AppImage/nsis), `scripts/` build | `scripts/package-desktop.sh` packages both Rust executables for Linux AppImage and Debian, macOS DMG, and Windows NSIS | Partial | 2026-12-09 built and extracted Linux aarch64 AppImage and arm64 Debian packages and ran their executables. The AppImage opened under X11 and connected to its bundled managed server. The NSIS compiler produced an installer with a fixture payload. Real Windows build/install and macOS DMG verification need the respective platform tools. Platform signing, notarization and updater metadata are pending. |
 
 Desktop screens/behaviour in Rust (for reference, all Unverified until run):
 thread list + chat (`WorkspaceTab::Chat`), Git panel, Files panel, Terminal

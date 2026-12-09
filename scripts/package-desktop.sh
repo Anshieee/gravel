@@ -99,7 +99,7 @@ Architecture: $deb_arch
 Maintainer: Workbench
 Section: devel
 Priority: optional
-Depends: libc6, libgcc-s1, libgl1, libegl1, libx11-6, libxkbcommon0
+Depends: libc6, libgcc-s1, libgl1, libegl1, libx11-6, libxkbcommon0, libxkbcommon-x11-0
 Description: Local workspace for coding agents
  Desktop client and workspace server for the Workbench Rust rebuild.
 CONTROL

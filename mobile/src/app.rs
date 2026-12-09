@@ -3959,7 +3959,7 @@ impl MobileApp {
             .id_salt("connection")
             .auto_shrink([false, false])
             .show(ui, |ui| {
-                ui.heading("Workbench");
+                ui.heading("T3 Code");
                 ui.label(
                     "Drive your host computer’s agents from this device. \
                      Create a pairing code (or copy the access token) in the \
@@ -4120,12 +4120,12 @@ impl MobileApp {
 
                 ui.add_space(12.0);
                 ui.small(
-                    "This client talks only to the Workbench HTTP/WS API on \
+                    "This client talks to the T3 Code API on \
                      your host. It does not run agents locally. Projects can \
-                     be added here via “＋ Add project” on the Projects \
+                     be added here via “+ Add project” on the Projects \
                      screen (a local host folder, a new project, or a git \
                      clone — all created on the host), and tasks via \
-                     “＋ New task”.",
+                     “+ New task”.",
                 );
             });
     }
@@ -4151,11 +4151,11 @@ impl MobileApp {
             self.screen = Screen::Threads(None);
         }
         ui.add_space(6.0);
-        if big_button(ui, "＋ New task", true) {
+        if big_button(ui, "+ New task", true) {
             self.open_new_task(None);
         }
         ui.add_space(6.0);
-        if big_button(ui, "＋ Add project", true) {
+        if big_button(ui, "+ Add project", true) {
             self.open_add_project(Screen::Projects);
         }
         ui.add_space(6.0);
@@ -4168,7 +4168,7 @@ impl MobileApp {
         let projects = self.projects.clone();
         if projects.is_empty() {
             ui.label(
-                "No projects on this server yet. Tap “＋ Add project” above to \
+                "No projects on this server yet. Tap “+ Add project” above to \
                  add a local folder, start a new project, or clone one on \
                  the host — or add one from the host app, then Refresh.",
             );
@@ -4236,8 +4236,8 @@ impl MobileApp {
         if big_button(
             ui,
             match filter {
-                Some(_) => "＋ New task in this project",
-                None => "＋ New task",
+                Some(_) => "+ New task in this project",
+                None => "+ New task",
             },
             true,
         ) {
@@ -4739,7 +4739,7 @@ impl MobileApp {
             "Cross-environment selection is not supported: this client is \
              connected to one server at a time (see Environment).",
         );
-        if big_button(ui, "＋ Add project", true) {
+        if big_button(ui, "+ Add project", true) {
             self.open_add_project(Screen::NewTaskProjects);
             return;
         }

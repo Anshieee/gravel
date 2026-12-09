@@ -442,7 +442,7 @@ async fn request_bytes(
     }
     let response = request.send().await.map_err(|e| {
         api_err(format!(
-            "Could not reach the Workbench server at {origin}: {e}"
+            "Could not reach the T3 Code server at {origin}: {e}"
         ))
     })?;
     let (status, bytes) = read_body_capped(response).await?;
@@ -2837,9 +2837,12 @@ pub fn mobile_runtime() -> Result<tokio::runtime::Runtime, String> {
 // ---------------------------------------------------------------------------
 
 fn mobile_options() -> eframe::NativeOptions {
+    let icon = eframe::icon_data::from_png_bytes(include_bytes!("../../assets/t3-code-icon.png"))
+        .expect("bundled T3 Code icon");
     eframe::NativeOptions {
         viewport: eframe::egui::ViewportBuilder::default()
-            .with_title("Workbench")
+            .with_title("T3 Code")
+            .with_icon(icon)
             .with_app_id("workbench-mobile"),
         ..Default::default()
     }
@@ -2874,7 +2877,7 @@ pub fn run_desktop() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
         .with_inner_size(eframe::egui::Vec2::new(430.0, 860.0))
         .with_min_inner_size(eframe::egui::Vec2::new(360.0, 560.0));
     eframe::run_native(
-        "Workbench",
+        "T3 Code",
         options,
         Box::new(move |cc| build_app(cc, config.clone())),
     )
@@ -2894,12 +2897,12 @@ pub fn android_main(app: winit::platform::android::activity::AndroidApp) {
     let mut options = mobile_options();
     options.android_app = Some(app);
     if let Err(error) = eframe::run_native(
-        "Workbench",
+        "T3 Code",
         options,
         Box::new(move |cc| build_app(cc, config.clone())),
     ) {
         // No UI to report into yet; a panic surfaces in logcat.
-        panic!("Workbench mobile failed to start: {error}");
+        panic!("T3 Code mobile failed to start: {error}");
     }
 }
 
@@ -2912,11 +2915,11 @@ pub fn android_main(app: winit::platform::android::activity::AndroidApp) {
 pub fn workbench_ios_main() {
     let config = MobileConfig::from_env(None).session_dir_or_default();
     if let Err(error) = eframe::run_native(
-        "Workbench",
+        "T3 Code",
         mobile_options(),
         Box::new(move |cc| build_app(cc, config.clone())),
     ) {
-        panic!("Workbench mobile failed to start: {error}");
+        panic!("T3 Code mobile failed to start: {error}");
     }
 }
 

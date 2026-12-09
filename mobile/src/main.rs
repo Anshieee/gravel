@@ -12,7 +12,7 @@ fn main() {
     let args: Vec<String> = std::env::args().skip(1).collect();
     if args.iter().any(|a| a == "--help" || a == "-h") {
         println!(
-            "workbench-mobile — touch-first Workbench client\n\
+            "workbench-mobile — T3 Code mobile client\n\
              \n\
              Usage:\n\
              \x20 workbench-mobile              open the mobile UI (phone-sized window)\n\

@@ -87,7 +87,7 @@ const MAX_FILE_SAVE_BYTES: usize = 4 * 1024 * 1024;
 #[command(
     name = "workbench-desktop",
     version,
-    about = "Native desktop client for the Workbench server"
+    about = "T3 Code desktop client"
 )]
 struct Cli {
     /// Workbench server URL. Plain HTTP is only allowed for loopback;
@@ -139,16 +139,19 @@ fn main() -> Result<()> {
     let url = cli.url;
     let server_bin = cli.server_bin;
     let managed_local = cli.managed_local;
+    let icon = eframe::icon_data::from_png_bytes(include_bytes!("../../assets/t3-code-icon.png"))
+        .context("Could not load the T3 Code icon")?;
     let options = eframe::NativeOptions {
         viewport: egui::ViewportBuilder::default()
-            .with_title("Workbench")
+            .with_title("T3 Code")
+            .with_icon(icon)
             .with_app_id("workbench-desktop")
             .with_inner_size(egui::Vec2::new(1280.0, 800.0))
             .with_min_inner_size(egui::Vec2::new(720.0, 480.0)),
         ..Default::default()
     };
     eframe::run_native(
-        "Workbench",
+        "T3 Code",
         options,
         Box::new(move |_cc| {
             Ok(Box::new(DesktopApp::new(
@@ -1114,7 +1117,7 @@ async fn send_request_multi(
     request
         .send()
         .await
-        .with_context(|| format!("Could not reach the Workbench server at {origin}"))
+        .with_context(|| format!("Could not reach the T3 Code server at {origin}"))
 }
 
 /// Human-readable detail for a non-success response: the server's JSON
@@ -3380,8 +3383,7 @@ impl DesktopApp {
 
     fn ui_top_bar(&mut self, ui: &mut egui::Ui, ctx: &egui::Context) {
         ui.horizontal_wrapped(|ui| {
-            ui.heading("Workbench");
-            ui.label("desktop client");
+            ui.heading("T3 Code");
             if self.busy("connect") {
                 ui.spinner();
                 ui.label("connecting…");

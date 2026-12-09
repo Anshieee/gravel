@@ -2374,6 +2374,89 @@ async fn websocket_rpc_probe_projection_subscribe_and_launch() -> Result<()> {
     assert_eq!(reply["exit"]["value"]["cwd"], clone_dest.to_str().unwrap());
     assert!(clone_dest.join("a.txt").exists());
 
+    // ensureScratch is idempotent; createFromThread reuses the cwd project.
+    send_json(
+        &mut socket,
+        json!({"_tag": "Request", "id": 80, "tag": "projects.ensureScratch", "payload": {}, "headers": []}),
+    )
+    .await?;
+    let reply = recv_json(&mut socket).await?;
+    assert_eq!(reply["exit"]["_tag"], "Success", "{reply}");
+    let scratch_id = reply["exit"]["value"]["projectId"].as_str().unwrap().to_string();
+    send_json(
+        &mut socket,
+        json!({"_tag": "Request", "id": 81, "tag": "projects.ensureScratch", "payload": {}, "headers": []}),
+    )
+    .await?;
+    let reply = recv_json(&mut socket).await?;
+    assert_eq!(reply["exit"]["value"]["projectId"], scratch_id);
+
+    send_json(
+        &mut socket,
+        json!({"_tag": "Request", "id": 82, "tag": "projects.createFromThread", "payload": {"threadId": launched_id.clone()}, "headers": []}),
+    )
+    .await?;
+    let reply = recv_json(&mut socket).await?;
+    assert_eq!(reply["exit"]["value"]["projectId"], project.id.to_string(), "{reply}");
+
+    // Native child work lists delegate children with their steps.
+    let child = store.add_related_thread(
+        project.id,
+        &project.path,
+        &workbench::store::ThreadSettings {
+            title: "Child task".into(),
+            provider: "codex".into(),
+            model: None,
+            writable: false,
+        },
+        Some(thread.id),
+    )?;
+    store.add_message(child.id, "user", "child prompt")?;
+    store.add_message(child.id, "assistant", "child answer")?;
+    send_json(
+        &mut socket,
+        json!({"_tag": "Request", "id": 83, "tag": "orchestration.getNativeChildWork", "payload": {"threadId": thread.id.to_string()}, "headers": []}),
+    )
+    .await?;
+    let reply = recv_json(&mut socket).await?;
+    assert_eq!(reply["exit"]["_tag"], "Success", "{reply}");
+    let children = reply["exit"]["value"]["children"].as_array().expect("children");
+    assert_eq!(children.len(), 1);
+    assert_eq!(children[0]["prompt"], "child prompt");
+    assert_eq!(children[0]["steps"][1]["text"], "child answer");
+
+    // Command output stream: replace frame from the item's message.
+    send_json(
+        &mut socket,
+        json!({"_tag": "Request", "id": 84, "tag": "orchestration.subscribeCommandOutput", "payload": {"threadId": thread.id.to_string(), "itemId": first_message_id.to_string()}, "headers": []}),
+    )
+    .await?;
+    let frame = recv_json(&mut socket).await?;
+    assert_eq!(frame["_tag"], "Chunk");
+    assert_eq!(frame["values"][0]["kind"], "replace");
+    assert_eq!(frame["values"][0]["text"], "hello ws");
+    send_json(&mut socket, json!({"_tag": "Interrupt", "requestId": 84})).await?;
+
+    // Workflows: no engine, so counts/snapshot streams are honestly empty.
+    send_json(
+        &mut socket,
+        json!({"_tag": "Request", "id": 85, "tag": "workflows.counts", "payload": {}, "headers": []}),
+    )
+    .await?;
+    let frame = recv_json(&mut socket).await?;
+    assert_eq!(frame["_tag"], "Chunk");
+    assert_eq!(frame["values"][0], json!({ "needsYou": 0, "active": 0, "total": 0 }));
+    send_json(&mut socket, json!({"_tag": "Interrupt", "requestId": 85})).await?;
+
+    send_json(
+        &mut socket,
+        json!({"_tag": "Request", "id": 86, "tag": "workflows.subscribe", "payload": {}, "headers": []}),
+    )
+    .await?;
+    let frame = recv_json(&mut socket).await?;
+    assert_eq!(frame["values"][0]["runs"], json!([]));
+    send_json(&mut socket, json!({"_tag": "Interrupt", "requestId": 86})).await?;
+
     drop(socket);
     serve.abort();
     Ok(())

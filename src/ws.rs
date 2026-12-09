@@ -44,7 +44,7 @@ use crate::{
     },
 };
 
-const READ_METHODS: [&str; 50] = [
+const READ_METHODS: [&str; 54] = [
     "server.probe",
     "server.refreshProviders",
     "tools.list",
@@ -83,6 +83,10 @@ const READ_METHODS: [&str; 50] = [
     "issues.linkedThreads",
     "orchestration.getTurnDiff",
     "orchestration.getFullThreadDiff",
+    "orchestration.getNativeChildWork",
+    "orchestration.subscribeCommandOutput",
+    "workflows.counts",
+    "workflows.subscribe",
     "orchestration.getThreadProjection",
     "orchestration.getThreadTitles",
     "orchestration.getThreadLinkMetadata",
@@ -97,7 +101,7 @@ const READ_METHODS: [&str; 50] = [
     "orchestration.subscribeShell",
 ];
 
-const STREAM_METHODS: [&str; 7] = [
+const STREAM_METHODS: [&str; 10] = [
     "orchestration.subscribeThread",
     "orchestration.subscribeShell",
     "terminal.attach",
@@ -105,6 +109,9 @@ const STREAM_METHODS: [&str; 7] = [
     "subscribeVcsStatus",
     "subscribeTerminalMetadata",
     "scheduledTasks.subscribe",
+    "orchestration.subscribeCommandOutput",
+    "workflows.subscribe",
+    "workflows.counts",
 ];
 
 pub(crate) async fn upgrade(
@@ -307,6 +314,12 @@ async fn dispatch(
         | "sourceControl.lookupRepository"
         | "projects.searchEntries"
         | "projects.listIgnoredFiles"
+        | "projects.ensureScratch"
+        | "projects.createFromThread"
+        | "orchestration.getNativeChildWork"
+        | "orchestration.subscribeCommandOutput"
+        | "workflows.counts"
+        | "workflows.subscribe"
         | "projects.mutate"
         | "projects.createNew"
         | "terminal.open"
@@ -440,6 +453,9 @@ async fn handle_unary(
         "projects.listIgnoredFiles" => projects_list_ignored_files(payload).await,
         "projects.mutate" => projects_mutate(app, payload).await,
         "projects.createNew" => projects_create_new(app, payload).await,
+        "projects.ensureScratch" => projects_ensure_scratch(app).await,
+        "projects.createFromThread" => projects_create_from_thread(app, payload).await,
+        "orchestration.getNativeChildWork" => native_child_work(app, principal, payload).await,
         "terminal.open" => terminal_open(app, payload).await,
         "terminal.write" => terminal_write(app, payload).await,
         "terminal.resize" => terminal_resize(app, payload).await,
@@ -508,6 +524,12 @@ async fn stream_loop(
     }
     if tag == "scheduledTasks.subscribe" {
         return scheduled_tasks_stream(app, id, tx).await;
+    }
+    if tag == "orchestration.subscribeCommandOutput" {
+        return command_output_stream(app, principal, payload, id, tx).await;
+    }
+    if tag == "workflows.subscribe" || tag == "workflows.counts" {
+        return workflows_stream(app, tag, id, tx).await;
     }
     let thread_id = if tag == "orchestration.subscribeThread" {
         Some(
@@ -3226,6 +3248,216 @@ async fn clone_repository(payload: &Value) -> Result<Value, String> {
         "remoteUrl": remote_url,
         "repository": null,
     }))
+}
+
+async fn projects_ensure_scratch(app: &App) -> Result<Value, String> {
+    let base = app
+        .worktrees
+        .parent()
+        .filter(|p| !p.as_os_str().is_empty())
+        .map(std::path::Path::to_path_buf)
+        .unwrap_or_else(|| {
+            std::env::current_dir().unwrap_or_else(|_| std::path::PathBuf::from("."))
+        });
+    let dir = base.join("scratch");
+    tokio::fs::create_dir_all(&dir)
+        .await
+        .map_err(|error| error.to_string())?;
+    let dir_str = dir.to_string_lossy().into_owned();
+    let projects = app
+        .store
+        .projects()
+        .map_err(|error| error.to_string())?;
+    if let Some(existing) = projects.iter().find(|p| p.path == dir_str) {
+        return Ok(json!({ "projectId": existing.id.to_string() }));
+    }
+    let project = app
+        .store
+        .add_project(&dir_str, "Scratch")
+        .map_err(|error| error.to_string())?;
+    Ok(json!({ "projectId": project.id.to_string() }))
+}
+
+async fn projects_create_from_thread(app: &App, payload: &Value) -> Result<Value, String> {
+    let thread_id = parse_id(payload.get("threadId"))
+        .ok_or_else(|| "threadId required".to_string())?;
+    let thread = app
+        .store
+        .thread(thread_id)
+        .map_err(|error| error.to_string())?
+        .ok_or_else(|| "Thread not found".to_string())?;
+    let projects = app
+        .store
+        .projects()
+        .map_err(|error| error.to_string())?;
+    if let Some(existing) = projects.iter().find(|p| p.path == thread.cwd) {
+        return Ok(json!({ "projectId": existing.id.to_string() }));
+    }
+    let canonical = tokio::fs::canonicalize(&thread.cwd)
+        .await
+        .map_err(|error| error.to_string())?;
+    let canonical = canonical
+        .to_str()
+        .ok_or_else(|| "thread cwd must be UTF-8".to_string())?
+        .to_string();
+    if let Some(existing) = projects.iter().find(|p| p.path == canonical) {
+        return Ok(json!({ "projectId": existing.id.to_string() }));
+    }
+    let name = thread_title(&thread).to_string();
+    let project = app
+        .store
+        .add_project(&canonical, &name)
+        .map_err(|error| error.to_string())?;
+    Ok(json!({ "projectId": project.id.to_string() }))
+}
+
+async fn native_child_work(
+    app: &App,
+    principal: Principal,
+    payload: &Value,
+) -> Result<Value, String> {
+    let thread_id = parse_id(payload.get("threadId"))
+        .ok_or_else(|| "threadId required".to_string())?;
+    let snapshot = view_snapshot(app, thread_id, principal)
+        .map_err(|error| error.message().to_string())?;
+    let mut children = Vec::new();
+    for child_id in &snapshot.children {
+        let Ok(child_snapshot) = view_snapshot(app, *child_id, principal) else {
+            continue;
+        };
+        let child = &child_snapshot.thread;
+        let prompt = child_snapshot
+            .messages
+            .iter()
+            .find(|m| m.role == "user")
+            .map(|m| m.text.clone())
+            .unwrap_or_default();
+        let total = child_snapshot.messages.len();
+        let skip = total.saturating_sub(50);
+        let steps: Vec<Value> = child_snapshot
+            .messages
+            .iter()
+            .skip(skip)
+            .enumerate()
+            .map(|(offset, message)| {
+                json!({
+                    "index": skip + offset,
+                    "type": message.role,
+                    "status": null,
+                    "text": message.text,
+                    "toolCalls": [],
+                })
+            })
+            .collect();
+        children.push(json!({
+            "conversationId": child.session_id.clone().unwrap_or_else(|| child.id.to_string()),
+            "role": child.provider,
+            "prompt": prompt,
+            "steps": steps,
+            "truncated": skip > 0,
+        }));
+    }
+    Ok(json!({ "children": children }))
+}
+
+async fn command_output_stream(
+    app: &App,
+    principal: Principal,
+    payload: &Value,
+    id: &Value,
+    tx: &mpsc::Sender<String>,
+) -> Result<(), String> {
+    let thread_id = parse_id(payload.get("threadId"))
+        .ok_or_else(|| "threadId required".to_string())?;
+    let item_id =
+        parse_id(payload.get("itemId")).ok_or_else(|| "itemId required".to_string())?;
+    let snapshot = view_snapshot(app, thread_id, principal)
+        .map_err(|error| error.message().to_string())?;
+    let Some(start) = snapshot.messages.iter().position(|m| m.id == item_id) else {
+        return Err("turn item not found".to_string());
+    };
+    let running = |app: &App| {
+        app.store
+            .thread(thread_id)
+            .ok()
+            .flatten()
+            .is_some_and(|t| t.status == "running")
+    };
+    let initial_text = snapshot.messages[start].text.clone();
+    let frame = json!({
+        "kind": "replace",
+        "text": initial_text,
+        "truncated": false,
+        "running": running(app),
+    });
+    tx.send(chunk_frame(id, vec![frame]))
+        .await
+        .map_err(|_| "connection closed".to_string())?;
+    let mut seen = start + 1;
+    let mut updates = app.updates.subscribe();
+    loop {
+        tokio::select! {
+            _ = app.shutdown.cancelled() => return Ok(()),
+            update = updates.recv() => {
+                match update {
+                    Ok(updated) if updated != thread_id => continue,
+                    Ok(_) | Err(broadcast::error::RecvError::Lagged(_)) => {}
+                    Err(broadcast::error::RecvError::Closed) => return Ok(()),
+                }
+                let Ok(snapshot) = view_snapshot(app, thread_id, principal) else {
+                    return Ok(());
+                };
+                if snapshot.messages.len() > seen {
+                    let text: Vec<&str> = snapshot.messages[seen..]
+                        .iter()
+                        .map(|m| m.text.as_str())
+                        .collect();
+                    seen = snapshot.messages.len();
+                    if !text.is_empty() {
+                        let frame = json!({
+                            "kind": "append",
+                            "text": text.join("\n"),
+                            "truncated": false,
+                            "running": running(app),
+                        });
+                        tx.send(chunk_frame(id, vec![frame]))
+                            .await
+                            .map_err(|_| "connection closed".to_string())?;
+                    }
+                }
+            }
+        }
+    }
+}
+
+async fn workflows_stream(
+    app: &App,
+    tag: &str,
+    id: &Value,
+    tx: &mpsc::Sender<String>,
+) -> Result<(), String> {
+    // No workflow engine exists, so the honest stream is one empty
+    // snapshot/counts frame held open until interrupt/disconnect.
+    let first = if tag == "workflows.counts" {
+        json!({ "needsYou": 0, "active": 0, "total": 0 })
+    } else {
+        json!({ "workflows": [], "runs": [], "questions": [] })
+    };
+    tx.send(chunk_frame(id, vec![first]))
+        .await
+        .map_err(|_| "connection closed".to_string())?;
+    let mut updates = app.updates.subscribe();
+    loop {
+        tokio::select! {
+            _ = app.shutdown.cancelled() => return Ok(()),
+            update = updates.recv() => {
+                match update {
+                    Ok(_) | Err(broadcast::error::RecvError::Lagged(_)) => continue,
+                    Err(broadcast::error::RecvError::Closed) => return Ok(()),
+                }
+            }
+        }
+    }
 }
 
 fn selection_parts(selection: &Value) -> (String, Option<String>) {

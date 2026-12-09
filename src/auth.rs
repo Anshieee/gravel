@@ -207,9 +207,19 @@ impl Auth {
     }
 
     /// Consume a ticket for `required_use` ("rpc" for /ws). Tickets minted
-    /// at the bare path (empty use) validate for either use upstream.
-    pub(crate) fn consume_ticket(&self, ticket: &str, required_use: &str) -> Option<Principal> {
-        let (mut principal, use_, expires) = self.tickets.lock().ok()?.remove(ticket)?;
+    /// at the bare path (empty use) validate for either use upstream. An
+    /// rpc ticket for a DPoP-bound session also requires the proof passed in
+    /// the upgrade query (`?dpop=`); media tickets stay unbound because an
+    /// `<img>`/EventSource cannot carry a fresh proof per request.
+    pub(crate) fn consume_ticket(
+        &self,
+        ticket: &str,
+        required_use: &str,
+        proof: Option<&str>,
+        target: &str,
+    ) -> Option<Principal> {
+        let mut tickets = self.tickets.lock().ok()?;
+        let (mut principal, use_, expires) = tickets.get(ticket)?.clone();
         if expires <= Self::now_unix() {
             return None;
         }
@@ -220,8 +230,30 @@ impl Auth {
             if !self.devices.is_session_active(device.id) {
                 return None;
             }
+            if required_use == "rpc"
+                && let Some(bound) = device.proof_key_thumbprint()
+            {
+                let mut headers = HeaderMap::new();
+                headers.insert("dpop", HeaderValue::from_str(proof?).ok()?);
+                let proof = crate::dpop::verify(
+                    &headers,
+                    "GET",
+                    target,
+                    Self::now_unix(),
+                    Some(bound),
+                    Some(ticket),
+                )?;
+                if !self
+                    .store
+                    .consume_dpop_replay(&proof.replay_key, proof.expires_at)
+                    .ok()?
+                {
+                    return None;
+                }
+            }
             device.refreshed = false;
         }
+        tickets.remove(ticket);
         Some(principal)
     }
 
@@ -294,6 +326,15 @@ fn ticket_from_query(query: Option<&str>) -> Option<String> {
     query?.split('&').find_map(|pair| {
         let (name, value) = pair.split_once('=')?;
         (name == "ticket" && !value.is_empty()).then(|| value.to_string())
+    })
+}
+
+/// DPoP proof for a WebSocket upgrade. JWTs are URL-safe, so the raw query
+/// value needs no percent-decoding.
+fn ticket_proof_from_query(query: Option<&str>) -> Option<String> {
+    query?.split('&').find_map(|pair| {
+        let (name, value) = pair.split_once('=')?;
+        (name == "dpop" && !value.is_empty()).then(|| value.to_string())
     })
 }
 
@@ -409,7 +450,17 @@ pub(crate) async fn guard(State(auth): State<Auth>, mut req: Request, next: Next
         };
         let via_ticket = authorization.is_none() && credential.is_none() && ticket.is_some();
         let principal = if via_ticket {
-            auth.consume_ticket(ticket.as_deref().expect("checked"), ticket_use)
+            let target = format!(
+                "{}{}",
+                request_origin(&auth, req.headers()),
+                req.uri().path()
+            );
+            auth.consume_ticket(
+                ticket.as_deref().expect("checked"),
+                ticket_use,
+                ticket_proof_from_query(req.uri().query()).as_deref(),
+                &target,
+            )
         } else {
             let resolved = match credential.map(|candidate| auth.resolve(candidate)).transpose() {
                 Ok(principal) => principal.flatten(),

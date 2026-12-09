@@ -10,13 +10,16 @@ proof-bound token issuance in `POST /oauth/token`, Bearer refusal for
 bound tokens, matching-key renewal, persisted `jti` replay marks, and
 `dpop-access-token` in the auth descriptor/session (`Store` gained a
 `dpop_replays` table and `device_sessions.proof_key_thumbprint`, with
-migrations). Fixed a real parallel-test flake: forge PR listing now
-returns a per-project error for a directory with no git remote instead
-of letting a concurrently-installed fake `gh` invent rows. `cargo test`
-green (unit + 36 http), mobile 45+8 and `--features desktop` 8 green.
-Next Pending subsystems remain hosted Connect/Clerk, WS-ticket DPoP
-binding, interactive browser/device depth, Cursor Origin/TanStack
-follow-through, Electron packaging, workflow engine, push notifications.
+migrations). RPC WebSocket tickets for proof-bound sessions now require
+a fresh single-use `?dpop=` proof on upgrade (media tickets stay
+unbound, as upstream). Fixed a real parallel-test flake: forge PR
+listing now returns a per-project error for a directory with no git
+remote instead of letting a concurrently-installed fake `gh` invent
+rows. `cargo test` green (unit + 36 http), mobile 45+8 and
+`--features desktop` 8 green. Next Pending subsystems remain hosted
+Connect/Clerk, interactive browser/device depth, Cursor
+Origin/TanStack follow-through, Electron packaging, workflow engine,
+push notifications.
 
 Interactive Browser now runs as a thread surface with isolated Chromium tabs,
 navigation, streamed input, and resize/close. Verified on a scratch host against
@@ -374,8 +377,8 @@ means behaviour, not path equality — but the upstream path is the spec.
 | `auth.post browserSession` `POST /api/auth/browser-session` | `POST /api/auth/browser-session` (`src/auth.rs`: credential → session cookie + `AuthBrowserSessionResult` JSON); form `POST /login` | Partial | Exercised 2026-12-09 by `tests/http.rs browser_session_and_websocket_tickets`. Gaps: no DPoP proof, error shape is our `{error}` not upstream tagged errors |
 | `auth.post token` `POST /oauth/token` | `POST /oauth/token` (`src/auth.rs` `oauth_token_exchange`: RFC 8693 token-exchange form, host-token bootstrap or device-token renewal → fresh device session; `src/dpop.rs` verifies ES256 proofs, `dp`+`iat`/`htm`/`htu`/`ath`, 300 s window and persisted `jti` replay marks) | Partial | Exercised 2026-12-09 by `tests/http.rs oauth_token_exchange_and_connect_endpoints`: bootstrap with a proof binds the session (`token_type: DPoP`), that token refuses plain Bearer and a proof from another key, the matching key authenticates (and each proof is single-use), renewal without a proof/wrong key is 401 with `WWW-Authenticate: DPoP algs="ES256"`, matching-key renewal succeeds and keeps scopes, requesting a scope on renewal is 400, invalid subject 401, over-broad bootstrap scope 400. Gaps: typed exchange error bodies not reproduced; WS ticket binding (below) not yet DPoP-bound |
 | `auth/dpop.ts` (RFC 9449 proof verification + replay markers) | `src/dpop.rs` (`verify`: single `DPoP` header, `typ=dpop+jwt`/`alg=ES256`/P-256 JWK without private `d`, 300 s iat window, `htm`/`htu` (query/fragment ignored)/`ath`, signature; `Proof { thumbprint, replay_key, expires_at }`); `Auth` guard binds proof-bound sessions, `Store::consume_dpop_replay` records `jti` digests in `dpop_replays` | Partial | Exercised 2026-12-09 by `oauth_token_exchange_and_connect_endpoints` (valid/wrong-key/replayed proofs, Bearer refusal for a bound token, 401 challenge). Gaps: `crit`/`jku` only refused, no key-trust/Connect approval list, replay rows are only pruned on insert (no size cap), WebSocket upgrade proofs not accepted from the `?dpop=` query |
-| `auth.post webSocketTicket` `POST /api/auth/websocket-ticket` | `POST /api/auth/websocket-ticket` (`src/auth.rs`: single-use 5-min tickets, bare-path = any use); `/ws` accepts `?ticket=` in guard | Partial | Exercised 2026-12-09 over a real websocket (probe via ticket; reuse refused). Gaps: no DPoP binding on the ticket (a proof-bound session can mint a bearer-style ticket), server-restart loses tickets (in-memory) |
-| `auth.post webSocketTicketFor` `POST /api/auth/websocket-ticket/:use` | `POST /api/auth/websocket-ticket/{use}` (`rpc` or `media`); `/ws` and `/api/preview-stream/ws` consume their corresponding ticket and keep the minting session identity | Partial | `browser_session_and_websocket_tickets` covers wrong-use refusal, media upgrade with a read-only device ticket, cross-origin refusal, and invalidation after device revocation. DPoP-bound media tickets are pending. |
+| `auth.post webSocketTicket` `POST /api/auth/websocket-ticket` | `POST /api/auth/websocket-ticket` (`src/auth.rs`: single-use 5-min tickets, bare-path = any use); `/ws` accepts `?ticket=` + `?dpop=` in guard | Partial | Exercised 2026-12-09 over a real websocket (probe via ticket; reuse refused). A DPoP-bound session's rpc ticket now requires a fresh proof on upgrade (`ath` hashes the ticket, replay mark persisted, ticket kept on a failed proof and removed only on success); minting that ticket already required a proof for the mint request. Gaps: media tickets deliberately stay unbound (upstream parity), server-restart loses tickets (in-memory) |
+| `auth.post webSocketTicketFor` `POST /api/auth/websocket-ticket/:use` | `POST /api/auth/websocket-ticket/{use}` (`rpc` or `media`); `/ws` and `/api/preview-stream/ws` consume their corresponding ticket and keep the minting session identity | Partial | `browser_session_and_websocket_tickets` covers wrong-use refusal, media upgrade with a read-only device ticket, cross-origin refusal, and invalidation after device revocation, plus a DPoP-bound rpc ticket refusing a missing/wrong-key proof and accepting the matching single-use proof. Media tickets stay unbound by design (upstream only binds `rpc`). |
 | `auth.post pairingCredential` `POST /api/auth/pairing-token` | `POST /api/auth/pairing-token` (`src/auth.rs`: access/scopes → two device grants, capped at caller level, DPoP/peer-link refused) | Partial | Exercised 2026-12-09 by `browser_session_and_websocket_tickets` (mint → redeem round-trip). Gaps: runtime-mode access levels collapse to operator, no DPoP binding, purpose peer-link refused, credential is our pairing code not upstream's format |
 | `auth.post revokePairingLink` `POST /api/auth/pairing-links/revoke` | `POST /api/auth/pairing-links/revoke` (`src/auth.rs`, admin-only, `{revoked}`); also `POST /api/v1/auth/pairings/{id}/revoke` | Partial | Exercised 2026-12-09 (revoke → redeem refused). Gaps: ids are our numeric ids as strings |
 | `auth.post revokeClient` `POST /api/auth/clients/revoke` | `POST /api/auth/clients/revoke` (`src/auth.rs`, admin-only); also `POST /api/v1/auth/devices/{id}/revoke` | Partial | Exercised 2026-12-09 (already-revoked via revoke-others → `{revoked:false}`) |

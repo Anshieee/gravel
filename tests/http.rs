@@ -3644,6 +3644,82 @@ async fn browser_session_and_websocket_tickets() -> Result<()> {
     .await;
     assert!(reused.is_err(), "reused ticket must not upgrade");
 
+    // A DPoP-bound session's rpc ticket is itself proof-bound: minting it
+    // needs a proof for the mint request, and upgrading needs a fresh proof
+    // whose `ath` hashes the ticket.
+    let signer = DpopSigner::new();
+    let token_url = "http://127.0.0.1:7878/oauth/token";
+    let bootstrap = format!(
+        "grant_type=urn%3Aietf%3Aparams%3Aoauth%3Agrant-type%3Atoken-exchange\
+         &subject_token={token}\
+         &subject_token_type=urn%3At3%3Aparams%3Aoauth%3Atoken-type%3Aenvironment-bootstrap\
+         &requested_token_type=urn%3Aietf%3Aparams%3Aoauth%3Atoken-type%3Aaccess_token"
+    );
+    let response = secured
+        .clone()
+        .oneshot(
+            Request::post("/oauth/token")
+                .header(header::HOST, "127.0.0.1:7878")
+                .header(header::ORIGIN, "http://127.0.0.1:7878")
+                .header(header::CONTENT_TYPE, "application/x-www-form-urlencoded")
+                .header("dpop", signer.proof("POST", token_url, None))
+                .body(Body::from(bootstrap))?,
+        )
+        .await?;
+    assert_eq!(response.status(), StatusCode::OK);
+    let bound: Value = serde_json::from_str(&text(response).await?)?;
+    let bound_token = bound["access_token"].as_str().unwrap().to_string();
+
+    let mint_url = "http://127.0.0.1:7878/api/auth/websocket-ticket";
+    let mint = |proof: Option<String>| {
+        let mut request = Request::post("/api/auth/websocket-ticket")
+            .header(header::HOST, "127.0.0.1:7878")
+            .header(header::ORIGIN, "http://127.0.0.1:7878")
+            .header(header::AUTHORIZATION, format!("DPoP {bound_token}"));
+        if let Some(proof) = proof {
+            request = request.header("dpop", proof);
+        }
+        request.body(Body::empty()).unwrap()
+    };
+    let response = secured.clone().oneshot(mint(None)).await?;
+    assert_eq!(response.status(), StatusCode::UNAUTHORIZED);
+    let response = secured
+        .clone()
+        .oneshot(mint(Some(signer.proof("POST", mint_url, Some(&bound_token)))))
+        .await?;
+    assert_eq!(response.status(), StatusCode::OK, "{response:?}");
+    let minted: Value = serde_json::from_str(&text(response).await?)?;
+    let bound_ticket = minted["ticket"].as_str().unwrap().to_string();
+
+    let ws_url = format!("http://{addr}/ws");
+    let upgrade = |dpop: Option<&str>| {
+        let path = match dpop {
+            Some(proof) => format!(
+                "ws://{addr}/ws?orchestrationProtocol=2&ticket={bound_ticket}&dpop={proof}"
+            ),
+            None => format!("ws://{addr}/ws?orchestrationProtocol=2&ticket={bound_ticket}"),
+        };
+        tokio_tungstenite::connect_async(path)
+    };
+    let refused = upgrade(None).await;
+    assert!(refused.is_err(), "bound ticket without proof must fail");
+    let wrong_key = DpopSigner::new();
+    let refused = upgrade(Some(&wrong_key.proof("GET", &ws_url, Some(&bound_ticket)))).await;
+    assert!(refused.is_err(), "bound ticket with another key must fail");
+    let proof = signer.proof("GET", &ws_url, Some(&bound_ticket));
+    let (mut bound_socket, _) = upgrade(Some(&proof)).await?;
+    bound_socket
+        .send(tokio_tungstenite::tungstenite::Message::Text(
+            json!({"_tag": "Request", "id": 2, "tag": "server.probe", "payload": {}, "headers": []})
+                .to_string()
+                .into(),
+        ))
+        .await?;
+    let frame = bound_socket.next().await.expect("frame")?;
+    let reply: Value = serde_json::from_str(&frame.into_text()?)?;
+    assert_eq!(reply["exit"]["_tag"], "Success", "{reply}");
+    drop(bound_socket);
+
     // A media ticket does not validate for rpc.
     let response = auth_request(
         &secured,

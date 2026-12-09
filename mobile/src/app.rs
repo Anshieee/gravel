@@ -28,12 +28,14 @@ use reqwest::{Client, Url};
 
 use crate::{
     AddedProject, ApiError, BranchDestination, BrowseEntry, CommentsPageView, CreatedNewProject,
-    HostResourcesView, ProcessDiagnosticsView,
+    DeviceListingView, HostResourcesView, ProcessDiagnosticsView,
     CreatedTask, FileEntryView, ForgeInfoView, IssueCommentView, IssueDetailView, IssuePageView,
     IssueSummaryView, ListsData, MobileConfig, NewThreadRequest, PairResponse, Project,
     ProjectBranches, ProviderInfo, PullRequestView, RepositoryLookup, ServerConfigSummary,
     SessionStore, Snapshot, SourceProviderInfo, TerminalCommand, TerminalSessionView, Thread, ThreadFilesView,
     ThreadGitView, TrackerAvailability, TrackerProbe, WorkflowDefinitionsView,
+    close_device, decode_png_rgba, device_action, device_screenshot, fetch_devices, key_payload,
+    open_device, tap_payload, text_payload,
     access_allows_mutation, add_local_project, browse_directory_path, browse_filter_for_path,
     build_new_thread_request, cancel_thread, clean_issue_scope, clean_new_project_name,
     clone_and_register_project, clone_destination_path, create_new_project, create_task,
@@ -99,6 +101,7 @@ enum Screen {
     ThreadFiles(i64),
     ThreadTerminal(i64),
     ThreadPullRequests(i64),
+    ThreadDevices(i64),
     Diagnostics,
 }
 
@@ -306,6 +309,41 @@ enum Command {
         thread_id: i64,
         generation: u64,
     },
+    Devices {
+        origin: Url,
+        token: Option<String>,
+        generation: u64,
+    },
+    DeviceOpen {
+        origin: Url,
+        token: Option<String>,
+        thread_id: i64,
+        device_id: String,
+        platform: String,
+        generation: u64,
+    },
+    DeviceClose {
+        origin: Url,
+        token: Option<String>,
+        thread_id: i64,
+        device_id: Option<String>,
+        generation: u64,
+    },
+    DeviceAction {
+        origin: Url,
+        token: Option<String>,
+        thread_id: i64,
+        device_id: String,
+        action: serde_json::Value,
+        generation: u64,
+    },
+    DeviceFrame {
+        origin: Url,
+        token: Option<String>,
+        thread_id: i64,
+        device_id: String,
+        generation: u64,
+    },
     ServerConfig {
         origin: Url,
         token: Option<String>,
@@ -479,6 +517,27 @@ enum Msg {
         generation: u64,
         forge: Option<ForgeInfoView>,
         result: Result<Vec<PullRequestView>, ApiError>,
+    },
+    Devices {
+        generation: u64,
+        result: Result<DeviceListingView, ApiError>,
+    },
+    DeviceSession {
+        thread_id: i64,
+        generation: u64,
+        notice: String,
+        result: Result<serde_json::Value, ApiError>,
+    },
+    DeviceAction {
+        thread_id: i64,
+        generation: u64,
+        result: Result<serde_json::Value, ApiError>,
+    },
+    DeviceFrame {
+        thread_id: i64,
+        device_id: String,
+        generation: u64,
+        result: Result<(usize, usize, Vec<u8>), ApiError>,
     },
     ServerConfig {
         generation: u64,
@@ -959,6 +1018,105 @@ fn spawn_command(
                     result,
                 }
             }
+            Command::Devices {
+                origin,
+                token,
+                generation,
+            } => {
+                let result = fetch_devices(&origin, token.as_deref()).await;
+                Msg::Devices { generation, result }
+            }
+            Command::DeviceOpen {
+                origin,
+                token,
+                thread_id,
+                device_id,
+                platform,
+                generation,
+            } => {
+                let result = open_device(
+                    &origin,
+                    token.as_deref(),
+                    thread_id,
+                    &device_id,
+                    &platform,
+                )
+                .await;
+                Msg::DeviceSession {
+                    thread_id,
+                    generation,
+                    notice: format!("Opened {device_id}."),
+                    result,
+                }
+            }
+            Command::DeviceClose {
+                origin,
+                token,
+                thread_id,
+                device_id,
+                generation,
+            } => {
+                let result = close_device(
+                    &origin,
+                    token.as_deref(),
+                    thread_id,
+                    device_id.as_deref(),
+                )
+                .await;
+                Msg::DeviceSession {
+                    thread_id,
+                    generation,
+                    notice: "Disconnected the device.".into(),
+                    result,
+                }
+            }
+            Command::DeviceAction {
+                origin,
+                token,
+                thread_id,
+                device_id,
+                action,
+                generation,
+            } => {
+                let result = device_action(
+                    &origin,
+                    token.as_deref(),
+                    thread_id,
+                    &device_id,
+                    action,
+                )
+                .await;
+                Msg::DeviceAction {
+                    thread_id,
+                    generation,
+                    result,
+                }
+            }
+            Command::DeviceFrame {
+                origin,
+                token,
+                thread_id,
+                device_id,
+                generation,
+            } => {
+                let result = match device_screenshot(
+                    &client,
+                    &origin,
+                    token.as_deref(),
+                    &device_id,
+                )
+                .await
+                {
+                    Ok(bytes) => decode_png_rgba(&bytes),
+                    Err(error) => Err(error),
+                };
+                Msg::DeviceFrame {
+                    thread_id,
+                    device_id,
+                    generation,
+                    result,
+                }
+            }
             Command::ServerConfig {
                 origin,
                 token,
@@ -1136,6 +1294,17 @@ pub struct MobileApp {
     pr_items: Vec<PullRequestView>,
     pr_error: Option<String>,
     pr_loaded_for: Option<i64>,
+    // Devices: host listing/sessions, the selected open device, its live
+    // texture and the typed-text field for `device.action`.
+    devices: Option<DeviceListingView>,
+    devices_error: Option<String>,
+    device_for: Option<i64>,
+    device_selected: Option<String>,
+    device_frame: Option<egui::TextureHandle>,
+    device_frame_at: Option<Instant>,
+    device_frame_error: Option<String>,
+    last_devices_at: Option<Instant>,
+    device_text: String,
     workflow_definitions: Option<WorkflowDefinitionsView>,
     workflows_loaded: bool,
     workflows_error: Option<String>,
@@ -1290,6 +1459,15 @@ impl MobileApp {
             pr_items: Vec::new(),
             pr_error: None,
             pr_loaded_for: None,
+            devices: None,
+            devices_error: None,
+            device_for: None,
+            device_selected: None,
+            device_frame: None,
+            device_frame_at: None,
+            device_frame_error: None,
+            last_devices_at: None,
+            device_text: String::new(),
             workflow_definitions: None,
             workflows_loaded: false,
             workflows_error: None,
@@ -1748,6 +1926,7 @@ impl MobileApp {
         self.pr_items.clear();
         self.pr_error = None;
         self.pr_loaded_for = None;
+        self.reset_devices_state();
         self.workflow_definitions = None;
         self.workflows_loaded = false;
         self.workflows_error = None;
@@ -1846,6 +2025,99 @@ impl MobileApp {
         self.terminal_loaded_for = None;
         self.terminal_error = None;
         self.last_terminal_at = None;
+    }
+
+    fn reset_devices_state(&mut self) {
+        self.devices = None;
+        self.devices_error = None;
+        self.device_for = None;
+        self.device_selected = None;
+        self.device_frame = None;
+        self.device_frame_at = None;
+        self.device_frame_error = None;
+        self.last_devices_at = None;
+        self.device_text.clear();
+    }
+
+    /// Enter the Devices screen for a thread (upstream opens the device
+    /// panel from the thread header). `device.list` never boots anything.
+    fn open_devices(&mut self, thread_id: i64) {
+        if self.device_for != Some(thread_id) {
+            self.reset_devices_state();
+        }
+        self.device_for = Some(thread_id);
+        self.screen = Screen::ThreadDevices(thread_id);
+        self.error = None;
+        self.notice = None;
+        self.refresh_devices();
+    }
+
+    fn refresh_devices(&mut self) {
+        if self.busy("devices") || !self.ready() {
+            return;
+        }
+        self.pending.insert("devices".into());
+        self.last_devices_at = Some(Instant::now());
+        self.spawn(Command::Devices {
+            origin: self.origin.clone().expect("ready implies origin"),
+            token: self.token.clone(),
+            generation: self.generation,
+        });
+    }
+
+    fn begin_device(&mut self, device_id: String, platform: String) {
+        let Some(thread_id) = self.device_for else {
+            return;
+        };
+        if self.busy("device-session") || self.read_only() || !self.ready() {
+            return;
+        }
+        self.pending.insert("device-session".into());
+        self.spawn(Command::DeviceOpen {
+            origin: self.origin.clone().expect("ready implies origin"),
+            token: self.token.clone(),
+            thread_id,
+            device_id,
+            platform,
+            generation: self.generation,
+        });
+    }
+
+    fn end_device(&mut self, device_id: Option<String>) {
+        let Some(thread_id) = self.device_for else {
+            return;
+        };
+        if self.busy("device-session") || self.read_only() || !self.ready() {
+            return;
+        }
+        self.pending.insert("device-session".into());
+        self.spawn(Command::DeviceClose {
+            origin: self.origin.clone().expect("ready implies origin"),
+            token: self.token.clone(),
+            thread_id,
+            device_id,
+            generation: self.generation,
+        });
+    }
+
+    fn send_device_action(&mut self, action: serde_json::Value) {
+        let (Some(thread_id), Some(device_id)) =
+            (self.device_for, self.device_selected.clone())
+        else {
+            return;
+        };
+        if self.busy("device-action") || self.read_only() || !self.ready() {
+            return;
+        }
+        self.pending.insert("device-action".into());
+        self.spawn(Command::DeviceAction {
+            origin: self.origin.clone().expect("ready implies origin"),
+            token: self.token.clone(),
+            thread_id,
+            device_id,
+            action,
+            generation: self.generation,
+        });
     }
 
     /// Whether this thread is archived (host refuses terminal operations
@@ -4610,6 +4882,114 @@ impl MobileApp {
                         }
                     }
                 }
+                Msg::Devices { generation, result } => {
+                    self.pending.remove("devices");
+                    if generation != self.generation {
+                        continue;
+                    }
+                    match result {
+                        Ok(listing) => {
+                            self.devices = Some(listing);
+                            self.devices_error = None;
+                        }
+                        Err(error) => {
+                            self.devices_error = Some(error.message.clone());
+                            if error.unauthorized {
+                                self.on_unauthorized(error);
+                            }
+                        }
+                    }
+                }
+                Msg::DeviceSession {
+                    thread_id,
+                    generation,
+                    notice,
+                    result,
+                } => {
+                    self.pending.remove("device-session");
+                    if generation != self.generation || self.device_for != Some(thread_id) {
+                        continue;
+                    }
+                    match result {
+                        Ok(_) => {
+                            self.notice = Some(notice);
+                            self.devices_error = None;
+                            if let (Some(origin), Some(token)) =
+                                (self.origin.clone(), self.token.clone())
+                            {
+                                self.pending.insert("devices".into());
+                                self.spawn(Command::Devices {
+                                    origin,
+                                    token: Some(token),
+                                    generation: self.generation,
+                                });
+                            }
+                        }
+                        Err(error) => {
+                            self.devices_error = Some(error.message.clone());
+                            if error.unauthorized {
+                                self.on_unauthorized(error);
+                            }
+                        }
+                    }
+                }
+                Msg::DeviceAction {
+                    thread_id,
+                    generation,
+                    result,
+                } => {
+                    self.pending.remove("device-action");
+                    if generation != self.generation || self.device_for != Some(thread_id) {
+                        continue;
+                    }
+                    match result {
+                        Ok(_) => {
+                            self.devices_error = None;
+                            self.device_frame_at = None;
+                        }
+                        Err(error) => {
+                            self.devices_error = Some(error.message.clone());
+                            if error.unauthorized {
+                                self.on_unauthorized(error);
+                            }
+                        }
+                    }
+                }
+                Msg::DeviceFrame {
+                    thread_id,
+                    device_id,
+                    generation,
+                    result,
+                } => {
+                    self.pending.remove("device-frame");
+                    if generation != self.generation
+                        || self.device_for != Some(thread_id)
+                        || self.device_selected.as_deref() != Some(device_id.as_str())
+                    {
+                        continue;
+                    }
+                    self.device_frame_at = Some(Instant::now());
+                    match result {
+                        Ok((width, height, rgba)) => {
+                            let image = egui::ColorImage::from_rgba_unmultiplied(
+                                [width, height],
+                                &rgba,
+                            );
+                            self.device_frame = Some(self.ctx.load_texture(
+                                format!("device-{device_id}-{}", self.generation),
+                                image,
+                                egui::TextureOptions::LINEAR,
+                            ));
+                            self.device_frame_error = None;
+                        }
+                        Err(error) => {
+                            self.device_frame_error = Some(error.message.clone());
+                            if error.unauthorized {
+                                self.on_unauthorized(error);
+                            }
+                        }
+                    }
+                }
                 Msg::ServerConfig { generation, result } => {
                     self.pending.remove("server-config");
                     if generation != self.generation {
@@ -4710,6 +5090,17 @@ impl MobileApp {
                     .is_none_or(|last| last.elapsed() >= POLL_THREADS);
                 if threads_due {
                     self.fetch_threads();
+                }
+            }
+            Screen::ThreadDevices(thread_id) => {
+                // Re-list on the idle cadence so sessions opened/closed on
+                // another client show up; frames refresh from the UI.
+                if self.device_for == Some(thread_id)
+                    && self
+                        .last_devices_at
+                        .is_none_or(|at| at.elapsed() >= POLL_IDLE)
+                {
+                    self.refresh_devices();
                 }
             }
             Screen::ThreadTerminal(thread_id) => {
@@ -4907,6 +5298,7 @@ impl eframe::App for MobileApp {
                 Screen::ThreadPullRequests(thread_id) => {
                     self.show_thread_pull_requests(ui, thread_id)
                 }
+                Screen::ThreadDevices(thread_id) => self.show_thread_devices(ui, thread_id),
                 Screen::Diagnostics => self.show_diagnostics(ui),
             }
         });
@@ -5404,6 +5796,7 @@ impl MobileApp {
                 ("Files", Screen::ThreadFiles(thread_id)),
                 ("Terminal", Screen::ThreadTerminal(thread_id)),
                 ("Pull requests", Screen::ThreadPullRequests(thread_id)),
+                ("Devices", Screen::ThreadDevices(thread_id)),
             ] {
                 if ui
                     .add(egui::Button::new(label).min_size(egui::vec2(110.0, 48.0)))
@@ -5417,6 +5810,8 @@ impl MobileApp {
         if let Some(target) = aux_target {
             if target == Screen::ThreadTerminal(thread_id) {
                 self.open_terminal(thread_id);
+            } else if target == Screen::ThreadDevices(thread_id) {
+                self.open_devices(thread_id);
             } else {
                 self.error = None;
                 self.notice = None;
@@ -6210,6 +6605,190 @@ impl MobileApp {
                     ui.separator();
                 }
             });
+    }
+
+    fn show_thread_devices(&mut self, ui: &mut egui::Ui, thread_id: i64) {
+        let (back, refresh) = self.top_bar(
+            ui,
+            Some(&format!("‹ {}", self.tr("thread"))),
+            "Devices",
+            true,
+        );
+        if back {
+            self.screen = Screen::Thread(thread_id);
+            return;
+        }
+        if refresh {
+            self.refresh_devices();
+        }
+        if self.devices.is_none() && self.devices_error.is_none() && !self.busy("devices") {
+            self.refresh_devices();
+        }
+        if self.busy("devices") && self.devices.is_none() {
+            ui.horizontal(|ui| {
+                ui.spinner();
+                ui.label("Looking for devices…");
+            });
+        }
+        let listing = self.devices.clone().unwrap_or_default();
+        if !listing.host_status.is_empty() && listing.host_status != "ready" {
+            ui.small(format!("Local device host: {}", listing.host_status));
+        }
+        if let Some(detail) = &listing.host_status_detail {
+            ui.small(detail);
+        }
+        if self.read_only() {
+            ui.colored_label(
+                Color32::from_rgb(230, 170, 60),
+                "Read-only session — opening devices and sending input are disabled here (the host enforces this too).",
+            );
+        }
+        if let Some(error) = &self.devices_error {
+            ui.colored_label(Color32::from_rgb(230, 90, 70), RichText::new(error).size(17.0));
+            if big_button(ui, "Retry", true) {
+                self.devices_error = None;
+                self.refresh_devices();
+            }
+        }
+
+        let session = listing
+            .sessions
+            .iter()
+            .find(|session| session.thread_id == thread_id.to_string())
+            .cloned();
+        if let Some(session) = &session {
+            if self.device_selected.as_deref() != Some(session.device_id.as_str()) {
+                self.device_selected = Some(session.device_id.clone());
+            }
+        }
+        if self.device_selected.is_none() {
+            self.device_frame = None;
+        } else if self.device_frame_at.is_none_or(|at| at.elapsed() >= Duration::from_secs(1))
+            && !self.busy("device-frame")
+        {
+            if let (Some(origin), Some(device_id)) =
+                (self.origin.clone(), self.device_selected.clone())
+            {
+                self.pending.insert("device-frame".into());
+                self.spawn(Command::DeviceFrame {
+                    origin,
+                    token: self.token.clone(),
+                    thread_id,
+                    device_id,
+                    generation: self.generation,
+                });
+            }
+        }
+
+        if let Some(session) = &session {
+            ui.add_space(4.0);
+            ui.strong(format!("{} live", session.device_id));
+            ui.small(format!("{} · opened {}", session.platform, session.opened_at));
+            ui.horizontal(|ui| {
+                if big_button(ui, "Home", !self.read_only()) {
+                    self.send_device_action(key_payload("home"));
+                }
+                if big_button(ui, "Back", !self.read_only()) {
+                    self.send_device_action(key_payload("back"));
+                }
+                if big_button(ui, "Recents", !self.read_only()) {
+                    self.send_device_action(key_payload("recents"));
+                }
+                if big_button(ui, "Disconnect", !self.read_only()) {
+                    self.end_device(Some(session.device_id.clone()));
+                }
+            });
+            if let Some(texture) = &self.device_frame {
+                let available = ui.available_width().max(120.0);
+                let size = texture.size_vec2();
+                let scale = (available / size.x).min(1.0);
+                let shown = size * scale;
+                let response = ui.add(
+                    egui::Image::new((texture.id(), shown))
+                        .sense(egui::Sense::click()),
+                );
+                if response.clicked()
+                    && !self.read_only()
+                    && let Some(pos) = response.interact_pointer_pos()
+                {
+                    let rect = response.rect;
+                    let x = ((pos.x - rect.left()) / rect.width().max(1.0) * size.x) as u32;
+                    let y = ((pos.y - rect.top()) / rect.height().max(1.0) * size.y) as u32;
+                    self.send_device_action(tap_payload(x, y));
+                }
+            } else if self.busy("device-frame") {
+                ui.horizontal(|ui| {
+                    ui.spinner();
+                    ui.label("Loading the device screen…");
+                });
+            }
+            if let Some(error) = &self.device_frame_error {
+                ui.colored_label(Color32::from_rgb(230, 90, 70), error);
+            }
+            ui.add_space(4.0);
+            ui.horizontal(|ui| {
+                let response = ui.add(
+                    egui::TextEdit::singleline(&mut self.device_text)
+                        .hint_text("Send text")
+                        .desired_width(ui.available_width() - 96.0),
+                );
+                let send = response.lost_focus()
+                    && ui.input(|input| input.key_pressed(egui::Key::Enter));
+                if (send || big_button(ui, "Send", !self.read_only()))
+                    && !self.read_only()
+                {
+                    let text = self.device_text.trim().to_string();
+                    if !text.is_empty() {
+                        self.send_device_action(text_payload(&text));
+                        self.device_text.clear();
+                    }
+                }
+            });
+            ui.add_space(8.0);
+            ui.separator();
+        }
+
+        let selected = self.device_selected.clone();
+        egui::ScrollArea::vertical()
+            .id_salt("thread-devices")
+            .auto_shrink([false, false])
+            .show(ui, |ui| {
+                for device in &listing.devices {
+                    let open = session.as_ref().is_some_and(|s| s.device_id == device.id);
+                    ui.strong(format!(
+                        "{} · {}",
+                        device.name,
+                        if device.booted { "booted" } else { "not booted" }
+                    ));
+                    ui.small(format!(
+                        "{} · {} {} · {}",
+                        device.id,
+                        device.platform,
+                        device.version,
+                        if device.physical { "physical" } else { "emulator" }
+                    ));
+                    let read_only = self.read_only();
+                    if big_button(ui, if open { "Connected" } else { "Open" }, !read_only && !open) {
+                        self.device_selected = Some(device.id.clone());
+                        self.device_frame = None;
+                        self.device_frame_at = None;
+                        self.begin_device(device.id.clone(), device.platform.clone());
+                    }
+                    ui.separator();
+                }
+                if listing.devices.is_empty() {
+                    ui.label("No Android devices or emulators found on the host.");
+                    ui.small(
+                        "Start an emulator or connect a phone with USB debugging on the host, then refresh.",
+                    );
+                }
+            });
+        let _ = selected;
+        if !session.is_some()
+            && let Some(error) = &self.device_frame_error
+        {
+            ui.colored_label(Color32::from_rgb(230, 90, 70), error);
+        }
     }
 
     fn show_diagnostics(&mut self, ui: &mut egui::Ui) {

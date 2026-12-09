@@ -1499,6 +1499,249 @@ pub async fn fetch_thread_pull_requests(
     .await
 }
 
+/// One device row from `device.list`.
+#[derive(Debug, Clone, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct DeviceView {
+    #[serde(default)]
+    pub host_id: String,
+    #[serde(default)]
+    pub id: String,
+    #[serde(default)]
+    pub platform: String,
+    #[serde(default)]
+    pub name: String,
+    #[serde(default)]
+    pub version: String,
+    #[serde(default)]
+    pub booted: bool,
+    #[serde(default)]
+    pub physical: bool,
+}
+
+/// One open thread↔device session from `device.list`.
+#[derive(Debug, Clone, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct DeviceSessionView {
+    #[serde(default)]
+    pub thread_id: String,
+    #[serde(default)]
+    pub device_id: String,
+    #[serde(default)]
+    pub platform: String,
+    #[serde(default)]
+    pub opened_at: String,
+}
+
+#[derive(Debug, Clone, Deserialize, Default)]
+#[serde(rename_all = "camelCase")]
+pub struct DeviceListingView {
+    #[serde(default)]
+    pub host_status: String,
+    #[serde(default)]
+    pub host_status_detail: Option<String>,
+    #[serde(default)]
+    pub devices: Vec<DeviceView>,
+    #[serde(default)]
+    pub sessions: Vec<DeviceSessionView>,
+    #[serde(default)]
+    pub hub_base_path: Option<String>,
+}
+
+/// `device.list` over the WS RPC transport. Never boots anything; the
+/// server discovers adb devices and reports its host status honestly.
+pub async fn fetch_devices(
+    origin: &Url,
+    token: Option<&str>,
+) -> Result<DeviceListingView, ApiError> {
+    let value = ws_rpc_call(
+        origin,
+        token,
+        "device.list",
+        serde_json::json!({}),
+        WS_OVERALL_TIMEOUT,
+    )
+    .await?;
+    serde_json::from_value(value)
+        .map_err(|e| api_err(format!("Server returned devices in an unexpected shape: {e}")))
+}
+
+pub async fn open_device(
+    origin: &Url,
+    token: Option<&str>,
+    thread_id: i64,
+    device_id: &str,
+    platform: &str,
+) -> Result<Value, ApiError> {
+    ws_rpc_call(
+        origin,
+        token,
+        "device.open",
+        serde_json::json!({
+            "threadId": thread_id.to_string(),
+            "deviceId": device_id,
+            "platform": platform,
+            "boot": true,
+        }),
+        WS_OVERALL_TIMEOUT,
+    )
+    .await
+}
+
+pub async fn close_device(
+    origin: &Url,
+    token: Option<&str>,
+    thread_id: i64,
+    device_id: Option<&str>,
+) -> Result<Value, ApiError> {
+    ws_rpc_call(
+        origin,
+        token,
+        "device.close",
+        serde_json::json!({
+            "threadId": thread_id.to_string(),
+            "deviceId": device_id,
+        }),
+        WS_OVERALL_TIMEOUT,
+    )
+    .await
+}
+
+/// Send one `device.action` (tap/swipe/key/text/...) for an open session.
+pub async fn device_action(
+    origin: &Url,
+    token: Option<&str>,
+    thread_id: i64,
+    device_id: &str,
+    action: Value,
+) -> Result<Value, ApiError> {
+    let mut payload = action;
+    if let Some(object) = payload.as_object_mut() {
+        object.insert("threadId".into(), serde_json::json!(thread_id.to_string()));
+        object.insert("deviceId".into(), serde_json::json!(device_id));
+    }
+    ws_rpc_call(
+        origin,
+        token,
+        "device.action",
+        payload,
+        WS_OVERALL_TIMEOUT,
+    )
+    .await
+}
+
+/// Fetch one PNG frame of an open device. Bearer clients mint a single-use
+/// media ticket, because `<img>`-style media requests cannot carry headers.
+pub async fn device_screenshot(
+    client: &Client,
+    origin: &Url,
+    token: Option<&str>,
+    device_id: &str,
+) -> Result<Vec<u8>, ApiError> {
+    let mut url = origin.clone();
+    url.set_path(&format!("/api/v1/devices/{device_id}/screenshot"));
+    if let Some(token) = token {
+        let mut ticket_url = origin.clone();
+        ticket_url.set_path("/api/auth/websocket-ticket/media");
+        let response = client
+            .post(ticket_url)
+            .bearer_auth(token)
+            .send()
+            .await
+            .map_err(|e| api_err(format!("Could not mint a media ticket: {e}")))?;
+        let (status, bytes) = read_body_capped(response).await?;
+        if !status.is_success() {
+            return Err(server_error_detail(status, &bytes));
+        }
+        let body: Value = serde_json::from_slice(&bytes)
+            .map_err(|e| api_err(format!("Media ticket response was not JSON: {e}")))?;
+        let ticket = body
+            .get("ticket")
+            .and_then(Value::as_str)
+            .ok_or_else(|| api_err("The server returned no media ticket."))?;
+        url.set_query(Some(&format!("ticket={ticket}")));
+    }
+    let response = client
+        .get(url)
+        .send()
+        .await
+        .map_err(|e| api_err(format!("Could not fetch the device screen: {e}")))?;
+    let (status, bytes) = read_body_capped(response).await?;
+    if !status.is_success() {
+        return Err(server_error_detail(status, &bytes));
+    }
+    if !bytes.starts_with(b"\x89PNG\r\n\x1a\n") {
+        return Err(api_err("The device screen was not a PNG image."));
+    }
+    Ok(bytes)
+}
+
+/// Decode a PNG frame into dimensions + RGBA8 for egui textures.
+pub fn decode_png_rgba(bytes: &[u8]) -> Result<(usize, usize, Vec<u8>), ApiError> {
+    let decoder = png::Decoder::new(std::io::Cursor::new(bytes));
+    let mut reader = decoder
+        .read_info()
+        .map_err(|e| api_err(format!("Device frame is not a readable PNG: {e}")))?;
+    let buffer_size = reader
+        .output_buffer_size()
+        .ok_or_else(|| api_err("Device frame is too large to decode."))?;
+    let mut buffer = vec![0; buffer_size];
+    let info = reader
+        .next_frame(&mut buffer)
+        .map_err(|e| api_err(format!("Device frame PNG is corrupt: {e}")))?;
+    let width = info.width as usize;
+    let height = info.height as usize;
+    let pixels = &buffer[..info.buffer_size()];
+    let mut rgba = Vec::with_capacity(width * height * 4);
+    match info.color_type {
+        png::ColorType::Rgba => rgba.extend_from_slice(pixels),
+        png::ColorType::Rgb => {
+            for pixel in pixels.chunks_exact(3) {
+                rgba.extend_from_slice(&[pixel[0], pixel[1], pixel[2], 255]);
+            }
+        }
+        png::ColorType::Grayscale => {
+            for value in pixels {
+                rgba.extend_from_slice(&[*value, *value, *value, 255]);
+            }
+        }
+        png::ColorType::GrayscaleAlpha => {
+            for pixel in pixels.chunks_exact(2) {
+                rgba.extend_from_slice(&[pixel[0], pixel[0], pixel[0], pixel[1]]);
+            }
+        }
+        png::ColorType::Indexed => {
+            return Err(api_err(
+                "Device frame uses an indexed PNG palette, which is not supported yet.",
+            ));
+        }
+    }
+    Ok((width, height, rgba))
+}
+
+/// Tap at device pixel coordinates (the server forwards to adb).
+pub fn tap_payload(x: u32, y: u32) -> Value {
+    serde_json::json!({ "type": "tap", "x": x, "y": y })
+}
+
+/// Swipe between two device pixel coordinates.
+pub fn swipe_payload(x1: u32, y1: u32, x2: u32, y2: u32, duration_ms: u64) -> Value {
+    serde_json::json!({
+        "type": "swipe", "x1": x1, "y1": y1, "x2": x2, "y2": y2,
+        "durationMs": duration_ms,
+    })
+}
+
+/// Android navigation key (`home`, `back`, `recents`, ...).
+pub fn key_payload(key: &str) -> Value {
+    serde_json::json!({ "type": "key", "key": key })
+}
+
+/// Type text into the focused field.
+pub fn text_payload(text: &str) -> Value {
+    serde_json::json!({ "type": "text", "text": text })
+}
+
 /// Minimal server-config summary for the mobile Settings screen,
 /// parsed from the `server.getConfig` payload.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -3630,6 +3873,7 @@ pub fn workbench_ios_main() {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use serde_json::json;
 
     #[test]
     fn url_rules() {
@@ -4976,5 +5220,56 @@ mod tests {
         assert_eq!(detail.linked_pull_requests[0].number, 9);
         assert!(detail.linked_pull_requests[0].closes_issue);
         assert_eq!(detail.reactions[0].content, "heart");
+    }
+
+    #[test]
+    fn device_listing_and_input_payloads_match_the_host_contract() {
+        let listing: DeviceListingView = serde_json::from_str(
+            r#"{"hostStatus":"ready","devices":[{"hostId":"local","id":"emulator-5554","platform":"android","name":"Pixel 8","version":"15","booted":true,"physical":false}],"sessions":[{"threadId":"7","deviceId":"emulator-5554","platform":"android","openedAt":"2026-12-09T00:00:00Z"}],"hubBasePath":"/api/v1/devices"}"#,
+        )
+        .unwrap();
+        assert_eq!(listing.host_status, "ready");
+        assert_eq!(listing.devices[0].id, "emulator-5554");
+        assert!(listing.devices[0].booted);
+        assert!(!listing.devices[0].physical);
+        assert_eq!(listing.sessions[0].thread_id, "7");
+
+        assert_eq!(tap_payload(12, 34), json!({"type":"tap","x":12,"y":34}));
+        assert_eq!(
+            swipe_payload(1, 2, 3, 4, 250),
+            json!({"type":"swipe","x1":1,"y1":2,"x2":3,"y2":4,"durationMs":250})
+        );
+        assert_eq!(key_payload("home"), json!({"type":"key","key":"home"}));
+        assert_eq!(text_payload("hi"), json!({"type":"text","text":"hi"}));
+    }
+
+    #[test]
+    fn png_frames_decode_to_rgba_for_the_texture() {
+        // 2x1 RGB PNG (red, green).
+        let mut bytes = Vec::new();
+        {
+            let mut encoder = png::Encoder::new(&mut bytes, 2, 1);
+            encoder.set_color(png::ColorType::Rgb);
+            encoder.set_depth(png::BitDepth::Eight);
+            let mut writer = encoder.write_header().unwrap();
+            writer.write_image_data(&[255, 0, 0, 0, 255, 0]).unwrap();
+        }
+        let (width, height, rgba) = decode_png_rgba(&bytes).unwrap();
+        assert_eq!((width, height), (2, 1));
+        assert_eq!(rgba, vec![255, 0, 0, 255, 0, 255, 0, 255]);
+
+        let mut rgba_bytes = Vec::new();
+        {
+            let mut encoder = png::Encoder::new(&mut rgba_bytes, 1, 1);
+            encoder.set_color(png::ColorType::Rgba);
+            encoder.set_depth(png::BitDepth::Eight);
+            let mut writer = encoder.write_header().unwrap();
+            writer.write_image_data(&[10, 20, 30, 128]).unwrap();
+        }
+        assert_eq!(
+            decode_png_rgba(&rgba_bytes).unwrap(),
+            (1, 1, vec![10, 20, 30, 128])
+        );
+        assert!(decode_png_rgba(b"not png").is_err());
     }
 }

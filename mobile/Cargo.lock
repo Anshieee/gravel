@@ -3643,6 +3643,7 @@ dependencies = [
  "directories",
  "eframe",
  "futures-util",
+ "png",
  "reqwest",
  "serde",
  "serde_json",

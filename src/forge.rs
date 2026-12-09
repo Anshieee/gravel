@@ -1,0 +1,1919 @@
+//! Explicit, authenticated GitHub issue / pull-request operations through
+//! the installed GitHub CLI (`gh`).
+//!
+//! Safety model:
+//! - This module is only ever invoked at a user's explicit request (for
+//!   example from a UI action). Nothing here runs automatically, polls, or
+//!   touches the network except through the single `gh` invocation the
+//!   caller asked for.
+//! - `gh` (and `git`, for local head resolution) is executed directly with
+//!   an argument vector — never through a shell — with stdin closed and
+//!   prompts disabled (`GH_PROMPT_DISABLED=1`, `GIT_TERMINAL_PROMPT=0`), so
+//!   `gh` cannot block waiting for input or open an editor.
+//! - The repository is always the one for the caller-supplied working
+//!   directory: commands run with that `cwd` and the ambient `GH_REPO`
+//!   override is removed, so a stray environment variable cannot silently
+//!   retarget operations at another repository.
+//! - Listing is read-only. Pull-request creation is the only mutating
+//!   operation, and it never pushes, commits, or merges: the current
+//!   branch must already be known on a remote (via its configured upstream
+//!   or an existing remote-tracking ref) and that remote head is passed to
+//!   `gh pr create --head=...` explicitly. If no remote head is known, the
+//!   call fails before `gh` is run, with an explanation.
+//! - Every subprocess run is bounded by a timeout and a per-stream output
+//!   cap; on timeout the child (and its process group, on Unix) is killed.
+//!   Truncated list output is refused rather than parsed partially.
+//! - Credentials are never read, passed, or logged by this module: `gh`
+//!   uses its own configuration / token environment inherited from the
+//!   process environment. Bodies, titles, and subprocess output are not
+//!   written to logs, and error snippets are scrubbed of token-shaped
+//!   substrings before being returned.
+//!
+//! The `gh` / `git` programs default to `gh` / `git` on `PATH`. They can be
+//! overridden with the `WORKBENCH_GH_BIN` / `WORKBENCH_GIT_BIN` environment
+//! variables, which exist primarily so tests can substitute isolated fake
+//! binaries; production callers should not set them.
+
+use anyhow::{Context, Result, bail};
+use serde::{Deserialize, Serialize};
+use std::path::{Path, PathBuf};
+use std::process::ExitStatus;
+use std::time::Duration;
+use tokio::io::{AsyncRead, AsyncReadExt};
+use tokio::process::{Child, Command};
+use tokio::sync::oneshot;
+
+/// Maximum number of issues / pull requests requested in one listing.
+pub(crate) const LIST_LIMIT: u32 = 50;
+/// Timeout for a single `gh` listing call.
+pub(crate) const LIST_TIMEOUT: Duration = Duration::from_secs(30);
+/// Timeout for `gh pr create`.
+pub(crate) const CREATE_TIMEOUT: Duration = Duration::from_secs(60);
+/// Timeout for the local `git` queries used to resolve the remote head.
+pub(crate) const GIT_TIMEOUT: Duration = Duration::from_secs(10);
+/// Maximum bytes captured per stream from a listing call.
+pub(crate) const MAX_LIST_OUTPUT_BYTES: usize = 1_048_576;
+/// Maximum bytes captured per stream from `gh pr create`.
+pub(crate) const MAX_CREATE_OUTPUT_BYTES: usize = 262_144;
+/// Maximum bytes captured per stream from local `git` queries.
+pub(crate) const MAX_GIT_OUTPUT_BYTES: usize = 65_536;
+/// Maximum accepted pull-request body size (bytes).
+pub(crate) const MAX_BODY_BYTES: usize = 100_000;
+/// Maximum accepted pull-request title length (chars).
+pub(crate) const MAX_TITLE_CHARS: usize = 1_000;
+
+const PR_FIELDS: &str = "number,title,url,state,isDraft,author,createdAt,updatedAt,headRefName,baseRefName,labels,mergeable,reviewDecision,statusCheckRollup,body";
+const ISSUE_FIELDS: &str =
+    "number,title,url,state,author,createdAt,updatedAt,labels,assignees,body";
+
+// ---------------------------------------------------------------------------
+// Public data types (shapes returned by `gh ... --json`, normalised)
+// ---------------------------------------------------------------------------
+
+/// A GitHub user as reported by `gh` (login plus optional display name).
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Author {
+    pub login: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub name: Option<String>,
+}
+
+/// Aggregate roll-up of a pull request's status checks.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CheckSummary {
+    /// Total number of checks in the roll-up.
+    pub total: usize,
+    /// Checks that succeeded.
+    pub passed: usize,
+    /// Checks that failed.
+    pub failed: usize,
+    /// Checks still running / queued.
+    pub pending: usize,
+    /// Checks that were skipped.
+    pub skipped: usize,
+    /// Checks in a state this module does not classify.
+    pub other: usize,
+    /// Human-readable summary, e.g. `"3 passed, 1 failed, 1 pending"`.
+    pub summary: String,
+}
+
+/// One open pull request in the repository at the requested directory.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct PullRequest {
+    pub number: i64,
+    pub title: String,
+    pub url: String,
+    /// `"OPEN"` / `"CLOSED"` / `"MERGED"` as reported by `gh`.
+    #[serde(default)]
+    pub state: String,
+    /// Whether the pull request is a draft.
+    #[serde(default)]
+    pub is_draft: bool,
+    #[serde(default)]
+    pub author: Option<Author>,
+    /// ISO-8601 timestamps as reported by `gh`.
+    #[serde(default)]
+    pub created_at: Option<String>,
+    #[serde(default)]
+    pub updated_at: Option<String>,
+    #[serde(default)]
+    pub head_ref_name: Option<String>,
+    #[serde(default)]
+    pub base_ref_name: Option<String>,
+    /// Label names (not full label objects).
+    #[serde(default)]
+    pub labels: Vec<String>,
+    /// `"MERGEABLE"` / `"CONFLICTING"` / `"UNKNOWN"` as reported by `gh`.
+    #[serde(default)]
+    pub mergeable: Option<String>,
+    /// `"APPROVED"` / `"CHANGES_REQUESTED"` / `"REVIEW_REQUIRED"` / …
+    #[serde(default)]
+    pub review_decision: Option<String>,
+    /// Roll-up of status checks, when `gh` reported any.
+    #[serde(default)]
+    pub check_summary: Option<CheckSummary>,
+    #[serde(default)]
+    pub body: Option<String>,
+}
+
+/// One open issue in the repository at the requested directory.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct Issue {
+    pub number: i64,
+    pub title: String,
+    pub url: String,
+    /// `"OPEN"` / `"CLOSED"` as reported by `gh`.
+    #[serde(default)]
+    pub state: String,
+    #[serde(default)]
+    pub author: Option<Author>,
+    /// ISO-8601 timestamps as reported by `gh`.
+    #[serde(default)]
+    pub created_at: Option<String>,
+    #[serde(default)]
+    pub updated_at: Option<String>,
+    /// Label names (not full label objects).
+    #[serde(default)]
+    pub labels: Vec<String>,
+    /// Assignee logins.
+    #[serde(default)]
+    pub assignees: Vec<String>,
+    #[serde(default)]
+    pub body: Option<String>,
+}
+
+// ---------------------------------------------------------------------------
+// Public API
+// ---------------------------------------------------------------------------
+
+/// List open pull requests for the GitHub repository that the checkout at
+/// `cwd` belongs to, via the authenticated `gh` CLI.
+pub(crate) async fn pull_requests(cwd: &Path) -> anyhow::Result<Vec<PullRequest>> {
+    pull_requests_with_program(cwd, &gh_program()).await
+}
+
+/// List open issues for the GitHub repository that the checkout at `cwd`
+/// belongs to, via the authenticated `gh` CLI.
+pub(crate) async fn issues(cwd: &Path) -> anyhow::Result<Vec<Issue>> {
+    issues_with_program(cwd, &gh_program()).await
+}
+
+pub(crate) async fn create_issue(cwd: &Path, title: &str, body: &str) -> Result<String> {
+    use std::io::Write;
+
+    let (title, body, _) = validate_create_inputs(title, body, None)?;
+    let mut description = tempfile::NamedTempFile::new()?;
+    description.write_all(body.as_bytes())?;
+    let raw = run_gh(
+        cwd,
+        &gh_program(),
+        "gh issue create",
+        &[
+            "issue".into(),
+            "create".into(),
+            format!("--title={title}"),
+            format!("--body-file={}", description.path().to_string_lossy()),
+        ],
+        CREATE_TIMEOUT,
+        MAX_CREATE_OUTPUT_BYTES,
+    )
+    .await?;
+    extract_gh_item_url(&String::from_utf8_lossy(&raw.stdout), "issues")
+        .context("GitHub reported success without an issue URL")
+}
+
+/// Create a pull request from the branch currently checked out at `cwd`.
+///
+/// The current branch must already exist on a remote (known via its
+/// configured upstream or a remote-tracking ref); that remote head is
+/// passed explicitly to `gh pr create --head=...`. This function never
+/// pushes, commits, or otherwise mutates the local repository, and it
+/// fails with an explanation — before running `gh` — when no remote head
+/// is known. `base`, when given, names the base branch; otherwise the
+/// repository default branch is used by `gh`. Returns the created pull
+/// request URL as printed by `gh`.
+pub(crate) async fn create_pull_request(
+    cwd: &Path,
+    title: &str,
+    body: &str,
+    base: Option<&str>,
+    draft: bool,
+) -> anyhow::Result<String> {
+    create_pull_request_with_programs(cwd, &gh_program(), &git_program(), title, body, base, draft)
+        .await
+}
+
+// ---------------------------------------------------------------------------
+// Program resolution (PATH lookup, with a test override)
+// ---------------------------------------------------------------------------
+
+fn env_program(var: &str, fallback: &str) -> PathBuf {
+    match std::env::var_os(var) {
+        Some(value) if !value.is_empty() => PathBuf::from(value),
+        _ => PathBuf::from(fallback),
+    }
+}
+
+fn gh_program() -> PathBuf {
+    env_program("WORKBENCH_GH_BIN", "gh")
+}
+
+fn git_program() -> PathBuf {
+    env_program("WORKBENCH_GIT_BIN", "git")
+}
+
+// ---------------------------------------------------------------------------
+// Listing
+// ---------------------------------------------------------------------------
+
+async fn pull_requests_with_program(cwd: &Path, gh: &Path) -> anyhow::Result<Vec<PullRequest>> {
+    let raw = run_gh(
+        cwd,
+        gh,
+        "gh pr list",
+        &pull_request_list_args(),
+        LIST_TIMEOUT,
+        MAX_LIST_OUTPUT_BYTES,
+    )
+    .await?;
+    ensure_not_truncated("gh pr list", &raw, MAX_LIST_OUTPUT_BYTES)?;
+    let items = parse_pull_requests(&raw.stdout)?;
+    tracing::debug!(count = items.len(), "parsed pull request list");
+    Ok(items)
+}
+
+async fn issues_with_program(cwd: &Path, gh: &Path) -> anyhow::Result<Vec<Issue>> {
+    let raw = run_gh(
+        cwd,
+        gh,
+        "gh issue list",
+        &issue_list_args(),
+        LIST_TIMEOUT,
+        MAX_LIST_OUTPUT_BYTES,
+    )
+    .await?;
+    ensure_not_truncated("gh issue list", &raw, MAX_LIST_OUTPUT_BYTES)?;
+    let items = parse_issues(&raw.stdout)?;
+    tracing::debug!(count = items.len(), "parsed issue list");
+    Ok(items)
+}
+
+fn pull_request_list_args() -> Vec<String> {
+    vec![
+        "pr".to_string(),
+        "list".to_string(),
+        "--state=open".to_string(),
+        format!("--limit={LIST_LIMIT}"),
+        format!("--json={PR_FIELDS}"),
+    ]
+}
+
+fn issue_list_args() -> Vec<String> {
+    vec![
+        "issue".to_string(),
+        "list".to_string(),
+        "--state=open".to_string(),
+        format!("--limit={LIST_LIMIT}"),
+        format!("--json={ISSUE_FIELDS}"),
+    ]
+}
+
+/// Run `gh` with `args` in `cwd`; map its failures to actionable errors.
+async fn run_gh(
+    cwd: &Path,
+    program: &Path,
+    label: &str,
+    args: &[String],
+    timeout_duration: Duration,
+    max_per_stream: usize,
+) -> Result<RawOutput> {
+    ensure_dir(cwd).await?;
+    tracing::debug!(op = label, cwd = %cwd.display(), "running GitHub CLI");
+    let mut cmd = gh_command(cwd, program);
+    cmd.args(args.iter());
+    let raw = run_bounded(
+        cmd,
+        label,
+        "GitHub CLI (`gh`) was not found; install the GitHub CLI and run \
+         `gh auth login` (or set `GH_TOKEN`), then try again",
+        timeout_duration,
+        max_per_stream,
+    )
+    .await?;
+    if !raw.status.success() {
+        return Err(gh_failure(label, &raw));
+    }
+    Ok(raw)
+}
+
+fn gh_command(cwd: &Path, program: &Path) -> Command {
+    let mut cmd = Command::new(program);
+    cmd.current_dir(cwd)
+        .stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::piped())
+        // Never prompt (and disable the update notifier, which would only
+        // add noise / latency to stderr).
+        .env("GH_PROMPT_DISABLED", "1")
+        .env("GH_NO_UPDATE_NOTIFIER", "1")
+        .env("GIT_TERMINAL_PROMPT", "0")
+        // The repository must come from `cwd`, not the ambient environment.
+        .env_remove("GH_REPO")
+        .env_remove("GIT_DIR")
+        .env_remove("GIT_WORK_TREE");
+    #[cfg(unix)]
+    cmd.process_group(0);
+    cmd
+}
+
+fn ensure_not_truncated(label: &str, raw: &RawOutput, cap: usize) -> Result<()> {
+    if raw.truncated {
+        bail!(
+            "{label} output exceeded the {cap}-byte limit and was truncated; \
+             refusing to parse partial output"
+        );
+    }
+    Ok(())
+}
+
+// ---------------------------------------------------------------------------
+// Pull-request creation
+// ---------------------------------------------------------------------------
+
+async fn create_pull_request_with_programs(
+    cwd: &Path,
+    gh: &Path,
+    git: &Path,
+    title: &str,
+    body: &str,
+    base: Option<&str>,
+    draft: bool,
+) -> anyhow::Result<String> {
+    // Validate everything caller-controlled before touching any process.
+    let (title, body, base) = validate_create_inputs(title, body, base)?;
+    ensure_dir(cwd).await?;
+
+    // The head must be a branch already known on a remote; gh is never
+    // given the chance to prompt for, or perform, a push.
+    let head = resolve_remote_head(cwd, git).await?;
+
+    let args = pull_request_create_args(&title, &body, base.as_deref(), &head, draft);
+    let raw = run_gh(
+        cwd,
+        gh,
+        "gh pr create",
+        &args,
+        CREATE_TIMEOUT,
+        MAX_CREATE_OUTPUT_BYTES,
+    )
+    .await?;
+
+    match extract_pull_request_url(&String::from_utf8_lossy(&raw.stdout)) {
+        Some(url) => Ok(url),
+        None => {
+            let snippet = snippet(&redact_secrets(&String::from_utf8_lossy(&raw.stdout)), 500);
+            if raw.truncated {
+                bail!(
+                    "gh pr create reported success but its output exceeded the \
+                     {MAX_CREATE_OUTPUT_BYTES}-byte limit and contained no pull \
+                     request URL; refusing to guess the created URL"
+                );
+            }
+            bail!(
+                "gh pr create reported success but its output did not contain a \
+                 pull request URL; refusing to guess the created URL (output: \
+                 {})",
+                snippet.trim()
+            )
+        }
+    }
+}
+
+fn pull_request_create_args(
+    title: &str,
+    body: &str,
+    base: Option<&str>,
+    head: &str,
+    draft: bool,
+) -> Vec<String> {
+    // `--flag=value` form everywhere: values are single argv tokens, so
+    // titles/bodies beginning with `-` or containing spaces cannot be
+    // reinterpreted as flags, and no shell is involved at any point.
+    let mut args = vec![
+        "pr".to_string(),
+        "create".to_string(),
+        format!("--title={title}"),
+        format!("--body={body}"),
+        format!("--head={head}"),
+    ];
+    if let Some(base) = base {
+        args.push(format!("--base={base}"));
+    }
+    if draft {
+        args.push("--draft".to_string());
+    }
+    args
+}
+
+/// Extract the pull-request URL from `gh pr create` stdout: the first
+/// whitespace-delimited token that looks like an `https://` URL containing
+/// `/pull/`.
+fn extract_pull_request_url(stdout: &str) -> Option<String> {
+    extract_gh_item_url(stdout, "pull")
+}
+
+fn extract_gh_item_url(stdout: &str, item: &str) -> Option<String> {
+    stdout.split_whitespace().find_map(|token| {
+        let token = token.trim_end_matches(['.', ',', ';']);
+        let url = reqwest::Url::parse(token).ok()?;
+        let mut parts = url.path_segments()?.rev();
+        let number = parts.next()?.parse::<u64>().ok()?;
+        if url.scheme() == "https"
+            && url.has_host()
+            && url.username().is_empty()
+            && url.password().is_none()
+            && url.query().is_none()
+            && url.fragment().is_none()
+            && number > 0
+            && parts.next() == Some(item)
+        {
+            Some(url.to_string())
+        } else {
+            None
+        }
+    })
+}
+
+// ---------------------------------------------------------------------------
+// JSON parsing of `gh --json` output
+// ---------------------------------------------------------------------------
+
+#[derive(Debug, Deserialize)]
+struct RawAuthor {
+    #[serde(default)]
+    login: Option<String>,
+    #[serde(default)]
+    name: Option<String>,
+}
+
+#[derive(Debug, Deserialize)]
+struct RawLabel {
+    #[serde(default)]
+    name: Option<String>,
+}
+
+#[derive(Debug, Deserialize)]
+struct RawCheck {
+    #[serde(default, rename = "__typename")]
+    typename: Option<String>,
+    #[serde(default)]
+    status: Option<String>,
+    #[serde(default)]
+    conclusion: Option<String>,
+    #[serde(default)]
+    state: Option<String>,
+}
+
+#[derive(Debug, Deserialize)]
+struct RawPullRequest {
+    number: i64,
+    title: String,
+    url: String,
+    #[serde(default)]
+    state: Option<String>,
+    #[serde(default, rename = "isDraft")]
+    is_draft: bool,
+    #[serde(default)]
+    author: Option<RawAuthor>,
+    #[serde(default, rename = "createdAt")]
+    created_at: Option<String>,
+    #[serde(default, rename = "updatedAt")]
+    updated_at: Option<String>,
+    #[serde(default, rename = "headRefName")]
+    head_ref_name: Option<String>,
+    #[serde(default, rename = "baseRefName")]
+    base_ref_name: Option<String>,
+    #[serde(default)]
+    labels: Option<Vec<RawLabel>>,
+    #[serde(default)]
+    mergeable: Option<String>,
+    #[serde(default, rename = "reviewDecision")]
+    review_decision: Option<String>,
+    #[serde(default, rename = "statusCheckRollup")]
+    status_check_rollup: Option<Vec<RawCheck>>,
+    #[serde(default)]
+    body: Option<String>,
+}
+
+#[derive(Debug, Deserialize)]
+struct RawIssue {
+    number: i64,
+    title: String,
+    url: String,
+    #[serde(default)]
+    state: Option<String>,
+    #[serde(default)]
+    author: Option<RawAuthor>,
+    #[serde(default, rename = "createdAt")]
+    created_at: Option<String>,
+    #[serde(default, rename = "updatedAt")]
+    updated_at: Option<String>,
+    #[serde(default)]
+    labels: Option<Vec<RawLabel>>,
+    #[serde(default)]
+    assignees: Option<Vec<RawAuthor>>,
+    #[serde(default)]
+    body: Option<String>,
+}
+
+fn parse_pull_requests(stdout: &[u8]) -> Result<Vec<PullRequest>> {
+    if stdout.iter().all(|b| b.is_ascii_whitespace()) {
+        bail!("GitHub CLI returned no pull request output (expected a JSON array)");
+    }
+    let raw: Vec<RawPullRequest> = serde_json::from_slice(stdout).context(
+        "GitHub CLI returned unexpected pull request output (expected a JSON array \
+         with number, title, and url for each pull request)",
+    )?;
+    Ok(raw.into_iter().map(PullRequest::from).collect())
+}
+
+fn parse_issues(stdout: &[u8]) -> Result<Vec<Issue>> {
+    if stdout.iter().all(|b| b.is_ascii_whitespace()) {
+        bail!("GitHub CLI returned no issue output (expected a JSON array)");
+    }
+    let raw: Vec<RawIssue> = serde_json::from_slice(stdout).context(
+        "GitHub CLI returned unexpected issue output (expected a JSON array \
+         with number, title, and url for each issue)",
+    )?;
+    Ok(raw.into_iter().map(Issue::from).collect())
+}
+
+impl From<RawAuthor> for Option<Author> {
+    fn from(raw: RawAuthor) -> Self {
+        let login = raw.login.unwrap_or_default();
+        let name = raw.name.filter(|n| !n.is_empty());
+        if login.is_empty() && name.is_none() {
+            None
+        } else {
+            Some(Author { login, name })
+        }
+    }
+}
+
+fn label_names(labels: Option<Vec<RawLabel>>) -> Vec<String> {
+    labels
+        .unwrap_or_default()
+        .into_iter()
+        .filter_map(|label| label.name.filter(|n| !n.is_empty()))
+        .collect()
+}
+
+impl From<RawPullRequest> for PullRequest {
+    fn from(raw: RawPullRequest) -> Self {
+        PullRequest {
+            number: raw.number,
+            title: raw.title,
+            url: raw.url,
+            state: raw
+                .state
+                .filter(|s| !s.is_empty())
+                .unwrap_or_else(|| "UNKNOWN".to_string()),
+            is_draft: raw.is_draft,
+            author: raw.author.and_then(Option::<Author>::from),
+            created_at: raw.created_at,
+            updated_at: raw.updated_at,
+            head_ref_name: raw.head_ref_name,
+            base_ref_name: raw.base_ref_name,
+            labels: label_names(raw.labels),
+            mergeable: raw.mergeable,
+            review_decision: raw.review_decision,
+            check_summary: summarize_checks(raw.status_check_rollup.as_deref().unwrap_or(&[])),
+            body: raw.body,
+        }
+    }
+}
+
+impl From<RawIssue> for Issue {
+    fn from(raw: RawIssue) -> Self {
+        let assignees = raw
+            .assignees
+            .unwrap_or_default()
+            .into_iter()
+            .filter_map(|a| a.login.filter(|l| !l.is_empty()))
+            .collect();
+        Issue {
+            number: raw.number,
+            title: raw.title,
+            url: raw.url,
+            state: raw
+                .state
+                .filter(|s| !s.is_empty())
+                .unwrap_or_else(|| "UNKNOWN".to_string()),
+            author: raw.author.and_then(Option::<Author>::from),
+            created_at: raw.created_at,
+            updated_at: raw.updated_at,
+            labels: label_names(raw.labels),
+            assignees,
+            body: raw.body,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum CheckCategory {
+    Passed,
+    Failed,
+    Pending,
+    Skipped,
+    Other,
+}
+
+fn classify_check_run(status: Option<&str>, conclusion: Option<&str>) -> CheckCategory {
+    let status = status.unwrap_or_default().to_ascii_uppercase();
+    match status.as_str() {
+        "COMPLETED" => match conclusion.unwrap_or_default().to_ascii_uppercase().as_str() {
+            "SUCCESS" | "NEUTRAL" => CheckCategory::Passed,
+            "SKIPPED" => CheckCategory::Skipped,
+            "FAILURE" | "TIMED_OUT" | "STARTUP_FAILURE" | "CANCELLED" | "CANCELED"
+            | "ACTION_REQUIRED" | "STALE" => CheckCategory::Failed,
+            _ => CheckCategory::Other,
+        },
+        "IN_PROGRESS" | "QUEUED" | "WAITING" | "PENDING" | "REQUESTED" | "STARTED" => {
+            CheckCategory::Pending
+        }
+        _ => CheckCategory::Other,
+    }
+}
+
+fn classify_status_context(state: Option<&str>) -> CheckCategory {
+    match state.unwrap_or_default().to_ascii_uppercase().as_str() {
+        "SUCCESS" => CheckCategory::Passed,
+        "FAILURE" | "ERROR" => CheckCategory::Failed,
+        "PENDING" | "EXPECTED" => CheckCategory::Pending,
+        _ => CheckCategory::Other,
+    }
+}
+
+fn summarize_checks(checks: &[RawCheck]) -> Option<CheckSummary> {
+    if checks.is_empty() {
+        return None;
+    }
+    let mut summary = CheckSummary {
+        total: checks.len(),
+        ..CheckSummary::default()
+    };
+    for check in checks {
+        let category = match check.typename.as_deref() {
+            Some("StatusContext") => classify_status_context(check.state.as_deref()),
+            Some("CheckRun") => {
+                classify_check_run(check.status.as_deref(), check.conclusion.as_deref())
+            }
+            // Unknown/absent typename: infer from whichever fields exist.
+            _ if check.status.is_some() => {
+                classify_check_run(check.status.as_deref(), check.conclusion.as_deref())
+            }
+            _ if check.state.is_some() => classify_status_context(check.state.as_deref()),
+            _ => CheckCategory::Other,
+        };
+        match category {
+            CheckCategory::Passed => summary.passed += 1,
+            CheckCategory::Failed => summary.failed += 1,
+            CheckCategory::Pending => summary.pending += 1,
+            CheckCategory::Skipped => summary.skipped += 1,
+            CheckCategory::Other => summary.other += 1,
+        }
+    }
+    let mut parts = Vec::new();
+    if summary.passed > 0 {
+        parts.push(format!("{} passed", summary.passed));
+    }
+    if summary.failed > 0 {
+        parts.push(format!("{} failed", summary.failed));
+    }
+    if summary.pending > 0 {
+        parts.push(format!("{} pending", summary.pending));
+    }
+    if summary.skipped > 0 {
+        parts.push(format!("{} skipped", summary.skipped));
+    }
+    if summary.other > 0 {
+        parts.push(format!("{} other", summary.other));
+    }
+    summary.summary = if parts.is_empty() {
+        "no checks".to_string()
+    } else {
+        parts.join(", ")
+    };
+    Some(summary)
+}
+
+// ---------------------------------------------------------------------------
+// Resolving a known remote head for `gh pr create --head=...`
+// ---------------------------------------------------------------------------
+
+/// Determine the branch that should be passed as `--head`: the remote
+/// branch this checkout tracks (its configured upstream, verified against
+/// the local remote-tracking refs), or — failing that — the current branch
+/// if any remote-tracking ref for it exists locally. Fails, without
+/// running `gh`, when neither is known; this module never pushes.
+async fn resolve_remote_head(cwd: &Path, git: &Path) -> Result<String> {
+    let branch = current_branch(cwd, git).await?;
+    if let Some(head) = upstream_remote_head(cwd, git, &branch).await {
+        return Ok(head);
+    }
+    let known = remote_tracking_branches(cwd, git).await?;
+    if known.iter().any(|candidate| candidate == &branch) {
+        return Ok(branch);
+    }
+    bail!(
+        "branch {branch:?} is not known on any remote (no configured upstream and \
+         no remote-tracking ref for it); push it first, e.g. `git push -u origin \
+         {branch}`, then try again — this tool does not push, and no pull \
+         request was created"
+    )
+}
+
+async fn current_branch(cwd: &Path, git: &Path) -> Result<String> {
+    let raw = run_git_raw(
+        cwd,
+        git,
+        "git symbolic-ref",
+        &[
+            "symbolic-ref".to_string(),
+            "--quiet".to_string(),
+            "--short".to_string(),
+            "HEAD".to_string(),
+        ],
+    )
+    .await?;
+    if !raw.status.success() {
+        let stderr = String::from_utf8_lossy(&raw.stderr);
+        if stderr.contains("not a git repository") {
+            bail!(
+                "working directory is not inside a git repository: {}",
+                cwd.display()
+            );
+        }
+        bail!(
+            "could not determine the current branch in {} (detached HEAD or \
+             unborn branch); check out a branch that exists on a remote before \
+             creating a pull request — nothing was created or pushed",
+            cwd.display()
+        );
+    }
+    let branch = String::from_utf8_lossy(&raw.stdout).trim().to_string();
+    if branch.is_empty() {
+        bail!(
+            "could not determine the current branch in {} (detached HEAD); \
+             check out a branch that exists on a remote before creating a \
+             pull request — nothing was created or pushed",
+            cwd.display()
+        );
+    }
+    validate_branch_name(&branch)?;
+    Ok(branch)
+}
+
+/// The remote branch `<branch>@{upstream}` points at, if that upstream is
+/// configured *and* its remote-tracking ref exists locally.
+async fn upstream_remote_head(cwd: &Path, git: &Path, branch: &str) -> Option<String> {
+    let upstream_rev = format!("{branch}@{{upstream}}");
+    let raw = run_git_raw(
+        cwd,
+        git,
+        "git rev-parse",
+        &[
+            "rev-parse".to_string(),
+            "--abbrev-ref".to_string(),
+            "--symbolic-full-name".to_string(),
+            upstream_rev,
+        ],
+    )
+    .await
+    .ok()?;
+    if !raw.status.success() {
+        return None;
+    }
+    // e.g. "origin/feature/x" — remote names contain no `/`, so the first
+    // component is the remote and the remainder is the branch name.
+    let upstream = String::from_utf8_lossy(&raw.stdout).trim().to_string();
+    let (_, remote_branch) = upstream.split_once('/')?;
+    if remote_branch.is_empty() || validate_branch_name(remote_branch).is_err() {
+        return None;
+    }
+    let refname = format!("refs/remotes/{upstream}");
+    let verified = run_git_raw(
+        cwd,
+        git,
+        "git show-ref",
+        &[
+            "show-ref".to_string(),
+            "--verify".to_string(),
+            "--quiet".to_string(),
+            refname,
+        ],
+    )
+    .await
+    .ok()?;
+    if verified.status.success() {
+        Some(remote_branch.to_string())
+    } else {
+        None
+    }
+}
+
+/// Branch names (the part after `refs/remotes/<remote>/`) that have a
+/// local remote-tracking ref.
+async fn remote_tracking_branches(cwd: &Path, git: &Path) -> Result<Vec<String>> {
+    let raw = run_git_raw(
+        cwd,
+        git,
+        "git for-each-ref",
+        &[
+            "for-each-ref".to_string(),
+            "--format=%(refname)".to_string(),
+            "refs/remotes/".to_string(),
+        ],
+    )
+    .await?;
+    if !raw.status.success() {
+        return Ok(Vec::new());
+    }
+    let stdout = String::from_utf8_lossy(&raw.stdout);
+    Ok(stdout
+        .lines()
+        .filter_map(|line| {
+            let rest = line.trim().strip_prefix("refs/remotes/")?;
+            let (_, branch) = rest.split_once('/')?;
+            if branch.is_empty() {
+                None
+            } else {
+                Some(branch.to_string())
+            }
+        })
+        .collect())
+}
+
+async fn run_git_raw(
+    cwd: &Path,
+    program: &Path,
+    label: &str,
+    args: &[String],
+) -> Result<RawOutput> {
+    ensure_dir(cwd).await?;
+    let mut cmd = git_command(cwd, program);
+    cmd.args(args.iter());
+    run_bounded(
+        cmd,
+        label,
+        "`git` was not found; install git and try again",
+        GIT_TIMEOUT,
+        MAX_GIT_OUTPUT_BYTES,
+    )
+    .await
+}
+
+fn git_command(cwd: &Path, program: &Path) -> Command {
+    #[cfg(unix)]
+    let hooks_path = "/dev/null";
+    #[cfg(not(unix))]
+    let hooks_path = "NUL";
+    let mut cmd = Command::new(program);
+    cmd.arg("--no-pager")
+        .current_dir(cwd)
+        .stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::piped())
+        .env("GIT_TERMINAL_PROMPT", "0")
+        .env("GIT_PAGER", "cat")
+        .env("PAGER", "cat")
+        .env_remove("GIT_DIR")
+        .env_remove("GIT_WORK_TREE");
+    for override_arg in [
+        "core.pager=cat".to_string(),
+        "color.ui=never".to_string(),
+        "core.fsmonitor=".to_string(),
+        format!("core.hooksPath={hooks_path}"),
+        "protocol.ext.allow=never".to_string(),
+    ] {
+        cmd.arg("-c").arg(override_arg);
+    }
+    #[cfg(unix)]
+    cmd.process_group(0);
+    cmd
+}
+
+// ---------------------------------------------------------------------------
+// Input validation
+// ---------------------------------------------------------------------------
+
+fn validate_create_inputs(
+    title: &str,
+    body: &str,
+    base: Option<&str>,
+) -> Result<(String, String, Option<String>)> {
+    let title = title.trim();
+    if title.is_empty() {
+        bail!("pull request title must not be empty");
+    }
+    if title.chars().any(|c| c.is_control()) {
+        bail!("pull request title must not contain control characters (including newlines)");
+    }
+    if title.chars().count() > MAX_TITLE_CHARS {
+        bail!("pull request title is too long (limit {MAX_TITLE_CHARS} characters)");
+    }
+    if body.contains('\0') {
+        bail!("pull request body must not contain NUL bytes");
+    }
+    if body.len() > MAX_BODY_BYTES {
+        bail!(
+            "pull request body is too large ({} bytes, limit {MAX_BODY_BYTES})",
+            body.len()
+        );
+    }
+    let base = match base {
+        Some(base) => {
+            let base = base.trim();
+            validate_branch_name(base).with_context(|| format!("invalid base branch {base:?}"))?;
+            Some(base.to_string())
+        }
+        None => None,
+    };
+    Ok((title.to_string(), body.to_string(), base))
+}
+
+fn validate_branch_name(branch: &str) -> Result<()> {
+    let invalid = |reason: &str| anyhow::anyhow!("invalid branch name {branch:?}: {reason}");
+    if branch.is_empty() {
+        return Err(invalid("must not be empty"));
+    }
+    if branch != branch.trim() {
+        return Err(invalid("must not have surrounding whitespace"));
+    }
+    if branch.starts_with('-') {
+        return Err(invalid("must not start with '-'"));
+    }
+    if branch.starts_with('/') || branch.starts_with('.') {
+        return Err(invalid("must not start with '/' or '.'"));
+    }
+    if branch.ends_with('/') || branch.ends_with('.') || branch.ends_with(".lock") {
+        return Err(invalid("must not end with '/', '.', or '.lock'"));
+    }
+    if branch == "@" || branch.contains("..") || branch.contains("//") || branch.contains("@{") {
+        return Err(invalid("contains a forbidden sequence"));
+    }
+    for ch in branch.chars() {
+        if ch.is_control() || matches!(ch, ' ' | '~' | '^' | ':' | '?' | '*' | '[' | '\\') {
+            return Err(invalid("contains a forbidden character"));
+        }
+    }
+    for component in branch.split('/') {
+        if component.starts_with('.') || component.ends_with(".lock") {
+            return Err(invalid("a component starts with '.' or ends with '.lock'"));
+        }
+    }
+    Ok(())
+}
+
+// ---------------------------------------------------------------------------
+// Error classification and secret scrubbing
+// ---------------------------------------------------------------------------
+
+const AUTH_MARKERS: &[&str] = &[
+    "not logged in",
+    "you are not logged",
+    "failed to log in",
+    "gh auth login",
+    "authentication failed",
+    "failed to authenticate",
+    "bad credentials",
+    "requires authentication",
+    "unauthorized",
+    "http 401",
+    "status: 401",
+    "http 403",
+    "resource not accessible",
+];
+
+const REPO_MARKERS: &[&str] = &[
+    "could not resolve to a repository",
+    "failed to determine base repo",
+    "no default remote",
+    "not a git repository",
+];
+
+fn gh_failure(label: &str, raw: &RawOutput) -> anyhow::Error {
+    let stderr = String::from_utf8_lossy(&raw.stderr).into_owned();
+    let snippet = snippet(&redact_secrets(stderr.trim()), 2_000);
+    let snippet = snippet.trim();
+    let lower = snippet.to_lowercase();
+    if AUTH_MARKERS.iter().any(|marker| lower.contains(marker)) {
+        anyhow::anyhow!(
+            "{label} failed: the GitHub CLI is not authenticated, or the \
+             credential was rejected / lacks permission; run `gh auth login` \
+             (or set `GH_TOKEN`) and try again. gh said: {snippet}"
+        )
+    } else if REPO_MARKERS.iter().any(|marker| lower.contains(marker)) {
+        anyhow::anyhow!(
+            "{label} failed: could not determine the GitHub repository for \
+             this directory; run it from a checkout with a GitHub remote. \
+             gh said: {snippet}"
+        )
+    } else if snippet.is_empty() {
+        anyhow::anyhow!(
+            "{label} failed with {} and produced no error output",
+            raw.status
+        )
+    } else {
+        anyhow::anyhow!("{label} failed with {}: {snippet}", raw.status)
+    }
+}
+
+/// Replace token-shaped substrings (GitHub token prefixes, `Authorization:`
+/// credentials, `GH_TOKEN=`-style assignments) with `[redacted]` so error
+/// messages can never leak a credential that `gh` echoed.
+fn redact_secrets(text: &str) -> String {
+    let chars: Vec<char> = text.chars().collect();
+    let mut out = String::with_capacity(text.len());
+    let mut i = 0;
+    while i < chars.len() {
+        if starts_with_ignore_case(&chars, i, "authorization:") {
+            out.extend(&chars[i..i + "authorization:".len()]);
+            i += "authorization:".len();
+            // Copy spaces and the auth scheme (e.g. "Bearer"), then redact
+            // the credential itself up to whitespace / end of line.
+            while i < chars.len() && chars[i] == ' ' {
+                out.push(' ');
+                i += 1;
+            }
+            while i < chars.len() && !chars[i].is_whitespace() {
+                out.push(chars[i]);
+                i += 1;
+            }
+            while i < chars.len() && chars[i] == ' ' {
+                out.push(' ');
+                i += 1;
+            }
+            while i < chars.len() && !chars[i].is_whitespace() {
+                i += 1;
+            }
+            out.push_str("[redacted]");
+            continue;
+        }
+        if let Some(prefix_len) = token_prefix_len(&chars, i) {
+            i += prefix_len;
+            while i < chars.len() && (chars[i].is_ascii_alphanumeric() || chars[i] == '_') {
+                i += 1;
+            }
+            out.push_str("[redacted]");
+            continue;
+        }
+        if let Some(key_len) = token_assignment_len(&chars, i) {
+            out.extend(&chars[i..i + key_len]);
+            i += key_len;
+            while i < chars.len() && !chars[i].is_whitespace() {
+                i += 1;
+            }
+            out.push_str("[redacted]");
+            continue;
+        }
+        out.push(chars[i]);
+        i += 1;
+    }
+    out
+}
+
+fn starts_with_ignore_case(chars: &[char], start: usize, prefix: &str) -> bool {
+    let prefix_chars: Vec<char> = prefix.chars().collect();
+    if start + prefix_chars.len() > chars.len() {
+        return false;
+    }
+    chars[start..start + prefix_chars.len()]
+        .iter()
+        .zip(prefix_chars.iter())
+        .all(|(a, b)| a.eq_ignore_ascii_case(b))
+}
+
+const TOKEN_PREFIXES: &[&str] = &["github_pat_", "ghp_", "gho_", "ghu_", "ghs_", "ghr_"];
+
+fn token_prefix_len(chars: &[char], start: usize) -> Option<usize> {
+    for prefix in TOKEN_PREFIXES {
+        let prefix_chars: Vec<char> = prefix.chars().collect();
+        if start + prefix_chars.len() <= chars.len()
+            && chars[start..start + prefix_chars.len()] == prefix_chars[..]
+        {
+            return Some(prefix_chars.len());
+        }
+    }
+    None
+}
+
+const TOKEN_ASSIGNMENTS: &[&str] = &["GH_TOKEN=", "GITHUB_TOKEN=", "GH_ENTERPRISE_TOKEN="];
+
+fn token_assignment_len(chars: &[char], start: usize) -> Option<usize> {
+    for assignment in TOKEN_ASSIGNMENTS {
+        let needle: Vec<char> = assignment.chars().collect();
+        if start + needle.len() <= chars.len() && chars[start..start + needle.len()] == needle[..] {
+            return Some(needle.len());
+        }
+    }
+    None
+}
+
+// ---------------------------------------------------------------------------
+// Bounded process execution
+// ---------------------------------------------------------------------------
+
+#[derive(Debug)]
+struct RawOutput {
+    stdout: Vec<u8>,
+    stderr: Vec<u8>,
+    truncated: bool,
+    status: ExitStatus,
+}
+
+/// Run `cmd`, draining stdout/stderr concurrently into buffers capped at
+/// `max_per_stream` bytes (excess is drained and discarded, flagged via
+/// `truncated`). On timeout the child (and, on Unix, its whole process
+/// group) is killed and reaped.
+async fn run_bounded(
+    mut cmd: Command,
+    label: &str,
+    not_found_hint: &str,
+    timeout_duration: Duration,
+    max_per_stream: usize,
+) -> Result<RawOutput> {
+    let mut child: Child = match cmd.spawn() {
+        Ok(child) => child,
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
+            bail!("{label} could not start: {not_found_hint}");
+        }
+        Err(err) => {
+            return Err(err).with_context(|| format!("failed to start {label}"));
+        }
+    };
+    let stdout_pipe = child.stdout.take().context("child stdout was not piped")?;
+    let stderr_pipe = child.stderr.take().context("child stderr was not piped")?;
+
+    let (out_tx, out_rx) = oneshot::channel();
+    let (err_tx, err_rx) = oneshot::channel();
+    let out_handle = tokio::spawn(drain_capped(stdout_pipe, max_per_stream, out_tx));
+    let err_handle = tokio::spawn(drain_capped(stderr_pipe, max_per_stream, err_tx));
+
+    let collect = async {
+        let (out_res, err_res, wait_res) = tokio::join!(out_rx, err_rx, child.wait());
+        (out_res, err_res, wait_res)
+    };
+    let (out_res, err_res, wait_res) = match tokio::time::timeout(timeout_duration, collect).await {
+        Ok(joined) => joined,
+        Err(_) => {
+            kill_process_group(child.id());
+            // Child::kill sends SIGKILL on Unix; wait() reaps the child.
+            let _ = child.kill().await;
+            let _ = child.wait().await;
+            out_handle.abort();
+            err_handle.abort();
+            bail!("{label} timed out after {timeout_duration:?}");
+        }
+    };
+
+    let status = wait_res.context("failed waiting for child process")?;
+    let (stdout, stdout_truncated) = out_res.context("stdout reader terminated unexpectedly")?;
+    let (stderr, stderr_truncated) = err_res.context("stderr reader terminated unexpectedly")?;
+    Ok(RawOutput {
+        stdout,
+        stderr,
+        truncated: stdout_truncated || stderr_truncated,
+        status,
+    })
+}
+
+async fn drain_capped<R>(mut reader: R, cap: usize, tx: oneshot::Sender<(Vec<u8>, bool)>)
+where
+    R: AsyncRead + Unpin + Send + 'static,
+{
+    let mut buf: Vec<u8> = Vec::new();
+    let mut truncated = false;
+    let mut chunk = [0u8; 8_192];
+    loop {
+        match reader.read(&mut chunk).await {
+            Ok(0) => break,
+            Ok(n) => {
+                let slice = &chunk[..n];
+                if buf.len() < cap {
+                    let take = std::cmp::min(cap - buf.len(), n);
+                    buf.extend_from_slice(&slice[..take]);
+                    if take < n {
+                        truncated = true;
+                    }
+                } else {
+                    truncated = true;
+                }
+            }
+            Err(_) => break,
+        }
+    }
+    let _ = tx.send((buf, truncated));
+}
+
+fn kill_process_group(pid: Option<u32>) {
+    #[cfg(unix)]
+    {
+        if let Some(pid) = pid
+            && pid > 1
+        {
+            // SAFETY: `pid` is our child's pid; `-pid` targets its
+            // process group (it was made a group leader via
+            // `process_group(0)`). A stale pid can only cause ESRCH.
+            unsafe {
+                libc::kill(-(pid as libc::pid_t), libc::SIGKILL);
+            }
+        }
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = pid;
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Small helpers
+// ---------------------------------------------------------------------------
+
+async fn ensure_dir(cwd: &Path) -> Result<()> {
+    let metadata = tokio::fs::metadata(cwd)
+        .await
+        .with_context(|| format!("working directory does not exist: {}", cwd.display()))?;
+    if !metadata.is_dir() {
+        bail!("working directory is not a directory: {}", cwd.display());
+    }
+    Ok(())
+}
+
+fn snippet(text: &str, max_chars: usize) -> String {
+    text.chars().take(max_chars).collect()
+}
+
+// ---------------------------------------------------------------------------
+// Tests
+// ---------------------------------------------------------------------------
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const PR_JSON: &str = r#"[
+      {
+        "number": 42,
+        "title": "Fix the frobnicate",
+        "url": "https://github.com/example/repo/pull/42",
+        "state": "OPEN",
+        "isDraft": true,
+        "author": {"login": "octocat", "name": "The Octocat"},
+        "createdAt": "2026-12-01T10:00:00Z",
+        "updatedAt": "2026-12-02T11:00:00Z",
+        "headRefName": "fix/frob",
+        "baseRefName": "main",
+        "labels": [{"name": "bug"}, {"name": "priority: high"}],
+        "mergeable": "MERGEABLE",
+        "reviewDecision": "APPROVED",
+        "statusCheckRollup": [
+          {"__typename": "CheckRun", "name": "test", "status": "COMPLETED", "conclusion": "SUCCESS"},
+          {"__typename": "CheckRun", "name": "lint", "status": "COMPLETED", "conclusion": "FAILURE"},
+          {"__typename": "CheckRun", "name": "build", "status": "IN_PROGRESS", "conclusion": ""},
+          {"__typename": "StatusContext", "context": "ci/external", "state": "SUCCESS"},
+          {"__typename": "StatusContext", "context": "ci/slow", "state": "PENDING"}
+        ],
+        "body": "details here"
+      },
+      {
+        "number": 7,
+        "title": "Second PR",
+        "url": "https://github.com/example/repo/pull/7",
+        "state": "OPEN",
+        "isDraft": false,
+        "author": null,
+        "labels": [],
+        "statusCheckRollup": []
+      }
+    ]"#;
+
+    const ISSUE_JSON: &str = r#"[
+      {
+        "number": 3,
+        "title": "Something is broken",
+        "url": "https://github.com/example/repo/issues/3",
+        "state": "OPEN",
+        "author": {"login": "hubot"},
+        "createdAt": "2026-11-01T09:00:00Z",
+        "updatedAt": "2026-11-02T09:00:00Z",
+        "labels": [{"name": "bug"}],
+        "assignees": [{"login": "octocat"}, {"login": "monalisa"}],
+        "body": "it broke"
+      }
+    ]"#;
+
+    #[test]
+    fn pull_request_list_args_are_read_only_and_bounded() {
+        let args = pull_request_list_args();
+        assert_eq!(
+            args,
+            vec![
+                "pr".to_string(),
+                "list".to_string(),
+                "--state=open".to_string(),
+                format!("--limit={LIST_LIMIT}"),
+                format!("--json={PR_FIELDS}"),
+            ]
+        );
+        assert!(
+            args.iter().all(|a| !a.starts_with("--repo")),
+            "repo must come from cwd, not argv: {args:?}"
+        );
+    }
+
+    #[test]
+    fn issue_list_args_are_read_only_and_bounded() {
+        let args = issue_list_args();
+        assert_eq!(args[..2], ["issue".to_string(), "list".to_string()]);
+        assert!(args.iter().any(|a| a == "--state=open"));
+        assert!(args.iter().any(|a| *a == format!("--limit={LIST_LIMIT}")));
+        assert!(args.iter().any(|a| *a == format!("--json={ISSUE_FIELDS}")));
+    }
+
+    #[test]
+    fn create_args_pass_values_as_single_equals_tokens() {
+        let args = pull_request_create_args(
+            "Title with spaces",
+            "Body\nwith lines",
+            Some("main"),
+            "feature/x",
+            true,
+        );
+        assert_eq!(
+            args,
+            vec![
+                "pr".to_string(),
+                "create".to_string(),
+                "--title=Title with spaces".to_string(),
+                "--body=Body\nwith lines".to_string(),
+                "--head=feature/x".to_string(),
+                "--base=main".to_string(),
+                "--draft".to_string(),
+            ]
+        );
+        // Nothing that could push, prompt, open a browser, or auto-merge.
+        for forbidden in [
+            "--fill",
+            "--fill-verbose",
+            "--web",
+            "--auto",
+            "--push",
+            "--editor",
+        ] {
+            assert!(
+                !args
+                    .iter()
+                    .any(|a| a == forbidden || a.starts_with(&format!("{forbidden}=")))
+            );
+        }
+    }
+
+    #[test]
+    fn create_args_omit_optional_flags() {
+        let args = pull_request_create_args("t", "", None, "feature/x", false);
+        assert!(!args.iter().any(|a| a.starts_with("--base")));
+        assert!(!args.iter().any(|a| a == "--draft"));
+        assert!(args.iter().any(|a| a == "--body="));
+        assert!(args.iter().any(|a| a == "--head=feature/x"));
+    }
+
+    #[test]
+    fn parse_pull_requests_reads_fields_and_check_summary() {
+        let prs = parse_pull_requests(PR_JSON.as_bytes()).expect("parse");
+        assert_eq!(prs.len(), 2);
+
+        let first = &prs[0];
+        assert_eq!(first.number, 42);
+        assert_eq!(first.title, "Fix the frobnicate");
+        assert_eq!(first.url, "https://github.com/example/repo/pull/42");
+        assert_eq!(first.state, "OPEN");
+        assert!(first.is_draft);
+        let author = first.author.as_ref().expect("author");
+        assert_eq!(author.login, "octocat");
+        assert_eq!(author.name.as_deref(), Some("The Octocat"));
+        assert_eq!(
+            first.labels,
+            vec!["bug".to_string(), "priority: high".to_string()]
+        );
+        assert_eq!(first.head_ref_name.as_deref(), Some("fix/frob"));
+        assert_eq!(first.base_ref_name.as_deref(), Some("main"));
+        assert_eq!(first.mergeable.as_deref(), Some("MERGEABLE"));
+        assert_eq!(first.review_decision.as_deref(), Some("APPROVED"));
+
+        let summary = first.check_summary.as_ref().expect("check summary");
+        assert_eq!(summary.total, 5);
+        assert_eq!(summary.passed, 2);
+        assert_eq!(summary.failed, 1);
+        assert_eq!(summary.pending, 2);
+        assert_eq!(summary.skipped, 0);
+        assert_eq!(summary.summary, "2 passed, 1 failed, 2 pending");
+
+        let second = &prs[1];
+        assert_eq!(second.number, 7);
+        assert!(second.author.is_none());
+        assert!(
+            second.check_summary.is_none(),
+            "empty roll-up has no summary"
+        );
+        assert_eq!(second.state, "OPEN");
+    }
+
+    #[test]
+    fn parse_issues_reads_fields() {
+        let issues = parse_issues(ISSUE_JSON.as_bytes()).expect("parse");
+        assert_eq!(issues.len(), 1);
+        let issue = &issues[0];
+        assert_eq!(issue.number, 3);
+        assert_eq!(issue.title, "Something is broken");
+        assert_eq!(issue.url, "https://github.com/example/repo/issues/3");
+        assert_eq!(issue.author.as_ref().expect("author").login, "hubot");
+        assert_eq!(issue.labels, vec!["bug".to_string()]);
+        assert_eq!(
+            issue.assignees,
+            vec!["octocat".to_string(), "monalisa".to_string()]
+        );
+        assert_eq!(issue.body.as_deref(), Some("it broke"));
+    }
+
+    #[test]
+    fn parse_rejects_malformed_output() {
+        for bad in [
+            "not json at all",
+            "",
+            "   \n",
+            "{}",
+            "[{\"number\": 1, \"title\": \"x\"}]", // missing url
+            "[{\"number\": \"1\", \"title\": \"x\", \"url\": \"u\"}]", // wrong type
+            "[{\"number\": 1, \"title\": \"x\", \"url\": \"u\"}", // truncated
+        ] {
+            let err = parse_pull_requests(bad.as_bytes()).expect_err("must reject");
+            assert!(
+                format!("{err:#}").contains("unexpected pull request output")
+                    || format!("{err:#}").contains("no pull request output"),
+                "unexpected error for {bad:?}: {err:#}"
+            );
+            let err = parse_issues(bad.as_bytes()).expect_err("must reject");
+            assert!(
+                format!("{err:#}").contains("unexpected issue output")
+                    || format!("{err:#}").contains("no issue output"),
+                "unexpected error for {bad:?}: {err:#}"
+            );
+        }
+        // An empty array is a valid, empty listing.
+        assert!(parse_pull_requests(b"[]").expect("empty ok").is_empty());
+        assert!(parse_issues(b"[]").expect("empty ok").is_empty());
+    }
+
+    #[test]
+    fn public_types_round_trip_through_serde() {
+        let prs = parse_pull_requests(PR_JSON.as_bytes()).expect("parse");
+        let encoded = serde_json::to_string(&prs).expect("encode");
+        let decoded: Vec<PullRequest> = serde_json::from_str(&encoded).expect("decode");
+        assert_eq!(decoded, prs);
+        assert!(
+            encoded.contains("\"isDraft\":true"),
+            "camelCase field names: {encoded}"
+        );
+        assert!(
+            encoded.contains("\"checkSummary\""),
+            "camelCase field names: {encoded}"
+        );
+    }
+
+    #[test]
+    fn extract_url_finds_pull_url_among_chatter() {
+        let stdout = "Creating pull request for feature/x into main in example/repo\n\
+                      https://github.com/example/repo/pull/99 \n";
+        assert_eq!(
+            extract_pull_request_url(stdout).as_deref(),
+            Some("https://github.com/example/repo/pull/99")
+        );
+        assert_eq!(extract_pull_request_url("no url here"), None);
+        assert_eq!(
+            extract_pull_request_url("see https://github.com/example/repo/issues/3"),
+            None
+        );
+    }
+
+    #[test]
+    fn redact_secrets_scrubs_tokens() {
+        let dirty = "failed with GH_TOKEN=supersecretvalue and ghp_1234567890abcdef \
+                     Authorization: Bearer abcdef0123456789 \
+                     github_pat_11ABCDEFG0abcDEF1234 rest";
+        let clean = redact_secrets(dirty);
+        assert!(!clean.contains("supersecretvalue"), "{clean}");
+        assert!(!clean.contains("ghp_1234"), "{clean}");
+        assert!(!clean.contains("abcdef0123456789"), "{clean}");
+        assert!(!clean.contains("github_pat_"), "{clean}");
+        assert!(clean.contains("[redacted]"), "{clean}");
+        // Ordinary text is preserved.
+        assert_eq!(redact_secrets("plain error text"), "plain error text");
+    }
+
+    #[test]
+    fn validate_create_inputs_rejects_bad_title_and_base() {
+        assert!(validate_create_inputs("  ", "", None).is_err());
+        assert!(validate_create_inputs("line\nbreak", "", None).is_err());
+        assert!(validate_create_inputs("ok", "body\0nul", None).is_err());
+        assert!(validate_create_inputs("ok", "", Some("")).is_err());
+        assert!(validate_create_inputs("ok", "", Some("-leading-dash")).is_err());
+        assert!(validate_create_inputs("ok", "", Some("bad..name")).is_err());
+        assert!(validate_create_inputs("ok", "", Some("has space")).is_err());
+
+        let (title, body, base) =
+            validate_create_inputs("  Trimmed title  ", "b", Some(" main ")).expect("valid");
+        assert_eq!(title, "Trimmed title");
+        assert_eq!(body, "b");
+        assert_eq!(base.as_deref(), Some("main"));
+    }
+
+    #[test]
+    fn branch_name_validation_covers_git_rules() {
+        for ok in ["main", "feature/x", "release-1.2", "user/fix_bug"] {
+            assert!(validate_branch_name(ok).is_ok(), "{ok}");
+        }
+        for bad in [
+            "", "-x", "/x", ".x", "x/", "x.", "x.lock", "..", "a//b", "a@{b}", "a b", "a~b", "a:b",
+        ] {
+            assert!(validate_branch_name(bad).is_err(), "{bad}");
+        }
+    }
+
+    // -- Fake-binary integration tests (Unix only: fakes are shell scripts) --
+
+    #[cfg(unix)]
+    fn write_script(dir: &Path, name: &str, body: &str) -> PathBuf {
+        use std::os::unix::fs::PermissionsExt;
+        let path = dir.join(name);
+        std::fs::write(&path, body).expect("write fake script");
+        let mut perms = std::fs::metadata(&path).expect("stat fake").permissions();
+        perms.set_mode(0o755);
+        std::fs::set_permissions(&path, perms).expect("chmod fake");
+        path
+    }
+
+    /// Write a fake `gh`-style program that records its argv (one per line)
+    /// to `gh-args.txt`, then prints the given streams and exits with the
+    /// given code. Returns the program path.
+    #[cfg(unix)]
+    fn write_fake_program(dir: &Path, stdout: &str, stderr: &str, exit_code: i32) -> PathBuf {
+        std::fs::write(dir.join("fake-stdout.txt"), stdout).expect("write stdout fixture");
+        std::fs::write(dir.join("fake-stderr.txt"), stderr).expect("write stderr fixture");
+        let args_file = dir.join("gh-args.txt");
+        let body = format!(
+            "#!/bin/sh\n\
+             for a in \"$@\"; do printf '%s\\n' \"$a\"; done > '{}'\n\
+             cat '{}'\n\
+             cat '{}' >&2\n\
+             exit {}\n",
+            args_file.display(),
+            dir.join("fake-stdout.txt").display(),
+            dir.join("fake-stderr.txt").display(),
+            exit_code,
+        );
+        write_script(dir, "fake-gh", &body)
+    }
+
+    #[cfg(unix)]
+    fn read_recorded_args(dir: &Path) -> Vec<String> {
+        std::fs::read_to_string(dir.join("gh-args.txt"))
+            .expect("fake program should have recorded its argv")
+            .lines()
+            .map(str::to_string)
+            .collect()
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn pull_requests_via_fake_gh() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let fake = write_fake_program(dir.path(), PR_JSON, "", 0);
+
+        let prs = pull_requests_with_program(dir.path(), &fake)
+            .await
+            .expect("list prs");
+        assert_eq!(prs.len(), 2);
+        assert_eq!(prs[0].number, 42);
+
+        let args = read_recorded_args(dir.path());
+        assert_eq!(args[..2], ["pr".to_string(), "list".to_string()]);
+        assert!(args.iter().any(|a| a.starts_with("--json=")), "{args:?}");
+        assert!(
+            args.iter().any(|a| *a == format!("--limit={LIST_LIMIT}")),
+            "{args:?}"
+        );
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn issues_via_fake_gh() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let fake = write_fake_program(dir.path(), ISSUE_JSON, "", 0);
+
+        let issues = issues_with_program(dir.path(), &fake)
+            .await
+            .expect("list issues");
+        assert_eq!(issues.len(), 1);
+        assert_eq!(issues[0].number, 3);
+
+        let args = read_recorded_args(dir.path());
+        assert_eq!(args[..2], ["issue".to_string(), "list".to_string()]);
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn auth_failure_error_tells_user_to_log_in() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let fake = write_fake_program(
+            dir.path(),
+            "",
+            "You are not logged into any GitHub hosts. To log in, run: gh auth login\n",
+            1,
+        );
+
+        let err = pull_requests_with_program(dir.path(), &fake)
+            .await
+            .expect_err("auth failure");
+        let message = format!("{err:#}");
+        assert!(
+            message.contains("gh auth login"),
+            "clear auth guidance: {message}"
+        );
+        assert!(message.contains("not authenticated"), "{message}");
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn malformed_gh_output_is_clear_error_not_panic() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let fake = write_fake_program(dir.path(), "this is not json", "", 0);
+
+        let err = issues_with_program(dir.path(), &fake)
+            .await
+            .expect_err("malformed output");
+        assert!(
+            format!("{err:#}").contains("unexpected issue output"),
+            "{err:#}"
+        );
+    }
+
+    #[tokio::test]
+    async fn missing_gh_binary_error_is_clear() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let missing = dir.path().join("definitely-not-gh");
+        let err = pull_requests_with_program(dir.path(), &missing)
+            .await
+            .expect_err("missing gh");
+        let message = format!("{err:#}");
+        assert!(message.contains("not found"), "{message}");
+        assert!(message.contains("gh auth login"), "{message}");
+    }
+
+    #[cfg(unix)]
+    fn run_setup_git(dir: &Path, args: &[&str]) {
+        let output = std::process::Command::new("git")
+            .args(args)
+            .current_dir(dir)
+            .stdin(std::process::Stdio::null())
+            .output()
+            .expect("failed to run git for test setup");
+        assert!(
+            output.status.success(),
+            "git {args:?} failed: {}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+    }
+
+    /// Temp repo on branch `feature/test` with one commit. When
+    /// `with_upstream` is set, the branch tracks `origin/feature/test` and
+    /// the remote-tracking ref exists; otherwise only the ref exists.
+    #[cfg(unix)]
+    fn make_repo_with_remote_head(with_upstream: bool) -> (tempfile::TempDir, String) {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let path = dir.path();
+        run_setup_git(path, &["init", "-q", "-b", "main"]);
+        run_setup_git(path, &["config", "user.email", "test@example.com"]);
+        run_setup_git(path, &["config", "user.name", "Tester"]);
+        run_setup_git(path, &["config", "commit.gpgsign", "false"]);
+        run_setup_git(path, &["config", "core.hooksPath", "/dev/null"]);
+        std::fs::write(path.join("tracked.txt"), "hello\n").unwrap();
+        run_setup_git(path, &["add", "--", "tracked.txt"]);
+        run_setup_git(path, &["commit", "-q", "-m", "initial commit"]);
+        run_setup_git(path, &["checkout", "-q", "-b", "feature/test"]);
+        run_setup_git(
+            path,
+            &["update-ref", "refs/remotes/origin/feature/test", "HEAD"],
+        );
+        if with_upstream {
+            run_setup_git(
+                path,
+                &[
+                    "remote",
+                    "add",
+                    "origin",
+                    "https://github.com/example/repo.git",
+                ],
+            );
+            run_setup_git(path, &["config", "branch.feature/test.remote", "origin"]);
+            run_setup_git(
+                path,
+                &[
+                    "config",
+                    "branch.feature/test.merge",
+                    "refs/heads/feature/test",
+                ],
+            );
+        }
+        let branch = "feature/test".to_string();
+        (dir, branch)
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn create_pr_passes_known_remote_head_and_never_pushes() {
+        for with_upstream in [true, false] {
+            let (dir, _branch) = make_repo_with_remote_head(with_upstream);
+            let fake = write_fake_program(
+                dir.path(),
+                "https://github.com/example/repo/pull/123\n",
+                "",
+                0,
+            );
+
+            let url = create_pull_request_with_programs(
+                dir.path(),
+                &fake,
+                Path::new("git"),
+                "My PR title",
+                "My PR body",
+                Some("main"),
+                true,
+            )
+            .await
+            .expect("create pr");
+
+            assert_eq!(url, "https://github.com/example/repo/pull/123");
+            let args = read_recorded_args(dir.path());
+            assert_eq!(
+                args[..2],
+                ["pr".to_string(), "create".to_string()],
+                "{args:?}"
+            );
+            assert!(
+                args.iter().any(|a| a == "--head=feature/test"),
+                "explicit remote head: {args:?}"
+            );
+            assert!(args.iter().any(|a| a == "--base=main"), "{args:?}");
+            assert!(args.iter().any(|a| a == "--draft"), "{args:?}");
+            assert!(args.iter().any(|a| a == "--title=My PR title"), "{args:?}");
+            assert!(args.iter().any(|a| a == "--body=My PR body"), "{args:?}");
+            assert!(
+                !args.iter().any(|a| a.contains("push")),
+                "must never push: {args:?}"
+            );
+        }
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn create_pr_without_remote_head_fails_before_gh_runs() {
+        // Repo with a commit on `main` but no remote / upstream / tracking ref.
+        let dir = tempfile::tempdir().expect("tempdir");
+        let path = dir.path();
+        run_setup_git(path, &["init", "-q", "-b", "main"]);
+        run_setup_git(path, &["config", "user.email", "test@example.com"]);
+        run_setup_git(path, &["config", "user.name", "Tester"]);
+        run_setup_git(path, &["config", "commit.gpgsign", "false"]);
+        run_setup_git(path, &["config", "core.hooksPath", "/dev/null"]);
+        std::fs::write(path.join("tracked.txt"), "hello\n").unwrap();
+        run_setup_git(path, &["add", "--", "tracked.txt"]);
+        run_setup_git(path, &["commit", "-q", "-m", "initial commit"]);
+
+        let fake = write_fake_program(dir.path(), "https://unused.example/pull/1\n", "", 0);
+        let err = create_pull_request_with_programs(
+            path,
+            &fake,
+            Path::new("git"),
+            "Title",
+            "Body",
+            None,
+            false,
+        )
+        .await
+        .expect_err("no remote head");
+        let message = format!("{err:#}");
+        assert!(message.contains("not known on any remote"), "{message}");
+        assert!(message.contains("does not push"), "{message}");
+        assert!(
+            !dir.path().join("gh-args.txt").exists(),
+            "gh must not be invoked when the remote head is unknown"
+        );
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn create_pr_validates_inputs_before_any_process() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        // Even with a nonexistent gh binary and a non-repo directory, the
+        // validation error must win: nothing is spawned for bad input.
+        let missing = dir.path().join("not-gh");
+        let err = create_pull_request_with_programs(
+            dir.path(),
+            &missing,
+            &missing,
+            "   ",
+            "body",
+            None,
+            false,
+        )
+        .await
+        .expect_err("empty title");
+        assert!(
+            format!("{err:#}").contains("title must not be empty"),
+            "{err:#}"
+        );
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn bounded_runner_enforces_timeout() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let sleeper = write_script(dir.path(), "sleeper", "#!/bin/sh\nsleep 5\n");
+        let mut cmd = Command::new(&sleeper);
+        cmd.stdin(std::process::Stdio::null())
+            .stdout(std::process::Stdio::piped())
+            .stderr(std::process::Stdio::piped());
+        #[cfg(unix)]
+        cmd.process_group(0);
+
+        let err = run_bounded(
+            cmd,
+            "sleeper",
+            "sleeper not found",
+            Duration::from_millis(250),
+            1024,
+        )
+        .await
+        .expect_err("must time out");
+        assert!(format!("{err:#}").contains("timed out"), "{err:#}");
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn bounded_runner_caps_output_and_marks_truncation() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let noisy = write_fake_program(dir.path(), &"x".repeat(10_000), "", 0);
+        let mut cmd = Command::new(&noisy);
+        cmd.stdin(std::process::Stdio::null())
+            .stdout(std::process::Stdio::piped())
+            .stderr(std::process::Stdio::piped());
+        #[cfg(unix)]
+        cmd.process_group(0);
+
+        let raw = run_bounded(
+            cmd,
+            "noisy",
+            "noisy not found",
+            Duration::from_secs(5),
+            1024,
+        )
+        .await
+        .expect("run");
+        assert!(raw.status.success());
+        assert!(raw.truncated);
+        assert_eq!(raw.stdout.len(), 1024);
+    }
+}

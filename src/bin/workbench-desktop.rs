@@ -1,0 +1,4763 @@
+//! Native desktop client for the Workbench server.
+//!
+//! A distinct `eframe`/`egui` front end for the same server the web UI and
+//! the `workbench` CLI talk to. It speaks only the server's JSON HTTP API
+//! (`/api/v1/...`) through `reqwest`; it never spawns provider processes and
+//! never touches the database directly.
+//!
+//! # Concurrency model
+//!
+//! The egui event loop only renders widgets and collects intents. Every
+//! network operation runs as a Tokio task on a dedicated multi-thread
+//! runtime owned by the app: the UI thread never blocks on the network.
+//! Tasks send results back through a channel and call
+//! [`egui::Context::request_repaint`], so completions are picked up on the
+//! next frame. Requests are single-flight per kind (polling included) via a
+//! pending-key set, so a slow server cannot pile up duplicate work.
+//!
+//! Transcript updates use polling of `GET /threads/{id}` (the server also
+//! offers an SSE stream at `/threads/{id}/events`, but polling reconnects
+//! trivially after errors and matches the web transcript's refresh model).
+//!
+//! Besides the transcript, each thread has workspace tabs backed by the
+//! server's JSON APIs: Git status/diff with explicit stage/commit/push,
+//! file browse/read/save with revision checks, an interactive terminal
+//! (open/input/interrupt/close plus one-off commands), and source-control
+//! issue/pull-request listing and creation through the generic `/forge`
+//! routes. Remote mutations (push, forge creation) require an explicit
+//! confirmation checkbox in the UI; nothing runs automatically on load
+//! beyond read-only status/list fetches for the visible tab.
+//!
+//! # Connection and security defaults
+//!
+//! * Server URL comes from `--url` / `WORKBENCH_URL`
+//!   (default `http://127.0.0.1:7878`) and stays editable in the top bar.
+//! * The bearer token comes from, in order: the password field in the top
+//!   bar (kept in memory only, never persisted), then a token file from
+//!   `--token-file` / `WORKBENCH_TOKEN_FILE`, then the default
+//!   `<data-local-dir>/Workbench/access-token` used by the CLI. A missing
+//!   token file simply means "no token", which is correct for an
+//!   unauthenticated loopback server; a protected server answers 401 and
+//!   the UI says so.
+//! * URL validation mirrors the CLI: credentials in the URL are rejected,
+//!   plain HTTP is accepted only for loopback hosts, everything else must
+//!   be HTTPS. Redirects are never followed (so a token cannot leak to a
+//!   redirect target), request/response sizes are bounded in the UI layer,
+//!   and tokens containing whitespace/control/non-ASCII characters are
+//!   rejected before any request is sent.
+//! * No `Origin` header is sent, matching the CLI; the server's CSRF guard
+//!   accepts header-less non-browser requests.
+
+use std::{
+    collections::HashSet,
+    path::{Path, PathBuf},
+    sync::mpsc::{Receiver, Sender, channel},
+    time::{Duration, Instant},
+};
+
+use anyhow::{Context as _, Result, bail, ensure};
+use clap::Parser;
+use eframe::egui::{self, Color32, RichText};
+use reqwest::{Client, Method, Url};
+use serde::Deserialize;
+
+const DEFAULT_URL: &str = "http://127.0.0.1:7878";
+/// Mirrors the server's prompt size limit (`MAX_PROMPT` in `server.rs`).
+const MAX_PROMPT_BYTES: usize = 60_000;
+/// Upper bound on a single API response body the desktop will parse.
+const MAX_RESPONSE_BYTES: usize = 16 * 1024 * 1024;
+const POLL_RUNNING: Duration = Duration::from_secs(2);
+const POLL_IDLE: Duration = Duration::from_secs(5);
+const POLL_THREADS: Duration = Duration::from_secs(10);
+const POLL_TERMINAL: Duration = Duration::from_secs(2);
+/// Mirrors the server's terminal input/command limits in `panels.rs`.
+const MAX_TERMINAL_INPUT_BYTES: usize = 16_384;
+/// Mirrors the files route body limit in `panels.rs` (4 MiB).
+const MAX_FILE_SAVE_BYTES: usize = 4 * 1024 * 1024;
+
+#[derive(Parser)]
+#[command(
+    name = "workbench-desktop",
+    version,
+    about = "Native desktop client for the Workbench server"
+)]
+struct Cli {
+    /// Workbench server URL. Plain HTTP is only allowed for loopback;
+    /// remote servers must use HTTPS.
+    #[arg(long, env = "WORKBENCH_URL", default_value = DEFAULT_URL)]
+    url: String,
+    /// File containing the bearer access token (first line, trimmed).
+    #[arg(long, env = "WORKBENCH_TOKEN_FILE")]
+    token_file: Option<PathBuf>,
+}
+
+fn main() -> Result<()> {
+    let cli = Cli::parse();
+    let token_path = cli
+        .token_file
+        .filter(|path| !path.as_os_str().is_empty())
+        .map(|path| path.display().to_string())
+        .unwrap_or_else(default_token_path);
+
+    let runtime = tokio::runtime::Builder::new_multi_thread()
+        .enable_all()
+        .build()
+        .context("Could not start the background network runtime")?;
+    let handle = runtime.handle().clone();
+
+    let client = Client::builder()
+        .timeout(Duration::from_secs(30))
+        .connect_timeout(Duration::from_secs(10))
+        .redirect(reqwest::redirect::Policy::none())
+        .user_agent("workbench-desktop/0.1")
+        .build()
+        .context("Could not build the HTTP client")?;
+
+    let url = cli.url;
+    let options = eframe::NativeOptions {
+        viewport: egui::ViewportBuilder::default()
+            .with_title("Workbench")
+            .with_app_id("workbench-desktop")
+            .with_inner_size(egui::Vec2::new(1280.0, 800.0))
+            .with_min_inner_size(egui::Vec2::new(720.0, 480.0)),
+        ..Default::default()
+    };
+    eframe::run_native(
+        "Workbench",
+        options,
+        Box::new(move |_cc| {
+            Ok(Box::new(DesktopApp::new(
+                runtime, handle, client, url, token_path,
+            )))
+        }),
+    )
+    .map_err(|error| anyhow::anyhow!("{error}"))?;
+    Ok(())
+}
+
+/// Same default token location as the `workbench` CLI.
+fn default_token_path() -> String {
+    directories::ProjectDirs::from("", "", "Workbench")
+        .map(|dirs| dirs.data_local_dir().join("access-token"))
+        .map(|path| path.display().to_string())
+        .unwrap_or_default()
+}
+
+// ---------------------------------------------------------------------------
+// API data types (mirror the server's JSON; see `store.rs` / `provider.rs`)
+// ---------------------------------------------------------------------------
+
+#[derive(Debug, Clone, Deserialize)]
+#[allow(dead_code)]
+struct Project {
+    id: i64,
+    name: String,
+    path: String,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+#[allow(dead_code)]
+struct Thread {
+    id: i64,
+    project_id: i64,
+    title: String,
+    provider: String,
+    model: Option<String>,
+    status: String,
+    writable: bool,
+    cwd: String,
+    archived: bool,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+#[allow(dead_code)]
+struct Message {
+    id: i64,
+    thread_id: i64,
+    role: String,
+    text: String,
+    created_at: i64,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+#[allow(dead_code)]
+struct Run {
+    id: i64,
+    thread_id: i64,
+    status: String,
+    started_at: i64,
+    ended_at: Option<i64>,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+#[allow(dead_code)]
+struct QueuedPrompt {
+    id: i64,
+    prompt: String,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+struct Snapshot {
+    thread: Thread,
+    messages: Vec<Message>,
+    runs: Vec<Run>,
+    queue: Vec<QueuedPrompt>,
+    #[serde(default)]
+    approvals: Vec<PendingApproval>,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+struct PendingApproval {
+    request_id: String,
+    title: String,
+    details: String,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+struct ProviderInfo {
+    id: String,
+    label: String,
+    #[allow(dead_code)]
+    command: String,
+    available: bool,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+#[allow(dead_code)]
+struct AcceptedRun {
+    thread_id: i64,
+    run_id: Option<i64>,
+    queued_id: Option<i64>,
+}
+
+struct ListsData {
+    providers: Vec<ProviderInfo>,
+    projects: Vec<Project>,
+    threads: Vec<Thread>,
+}
+
+// -- Workspace tools data (Git / Files / Terminal / Source control) --------
+// These mirror the JSON shapes in `panels.rs` (`GitView`, untagged
+// `FileContent`, `Output`, the generic `/forge` routes, and the terminal
+// session snapshot from `pty.rs`, whose `text` still contains ANSI escapes).
+
+#[derive(Debug, Clone, Deserialize)]
+struct GitView {
+    status: String,
+    diff: String,
+    log: String,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+struct OutputData {
+    output: String,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+struct FileEntryData {
+    name: String,
+    path: String,
+    #[allow(dead_code)]
+    directory: bool,
+}
+
+/// Mirrors the server's untagged `FileContent`: a directory listing carries
+/// `entries`, a file carries `text` + `revision`.
+#[derive(Debug, Clone, Deserialize)]
+#[serde(untagged)]
+enum FileContentData {
+    Directory { entries: Vec<FileEntryData> },
+    File { text: String, revision: String },
+}
+
+#[derive(Debug, Clone, Deserialize)]
+struct TerminalSnapshotData {
+    text: String,
+    running: bool,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+struct ForgeInfo {
+    kind: String,
+    #[serde(default)]
+    host: Option<String>,
+    #[serde(default)]
+    repository: Option<String>,
+}
+
+impl ForgeInfo {
+    fn label(&self) -> &'static str {
+        match self.kind.as_str() {
+            "gitlab" => "GitLab",
+            "forgejo" => "Forgejo",
+            _ => "GitHub",
+        }
+    }
+
+    fn is_merge_request(&self) -> bool {
+        self.kind == "gitlab"
+    }
+}
+
+#[derive(Debug, Clone, Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct ForgeReview {
+    number: i64,
+    title: String,
+    url: String,
+    #[serde(default)]
+    state: String,
+    #[serde(default)]
+    is_draft: bool,
+    #[serde(default)]
+    head_ref_name: Option<String>,
+    #[serde(default)]
+    base_ref_name: Option<String>,
+    #[serde(default)]
+    labels: Vec<String>,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct ForgeIssue {
+    number: i64,
+    title: String,
+    url: String,
+    #[serde(default)]
+    state: String,
+    #[serde(default)]
+    labels: Vec<String>,
+    #[serde(default)]
+    assignees: Vec<String>,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+struct CreatedForgeItem {
+    url: String,
+}
+
+/// Forge details plus per-section list results: a repository whose forge
+/// is unreachable should still show its info and the per-section error.
+struct ForgeData {
+    info: ForgeInfo,
+    reviews: std::result::Result<Vec<ForgeReview>, String>,
+    issues: std::result::Result<Vec<ForgeIssue>, String>,
+}
+
+/// Which workspace view the central panel shows for the selected thread.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+enum WorkspaceTab {
+    #[default]
+    Chat,
+    Git,
+    Files,
+    Terminal,
+    SourceControl,
+}
+
+impl WorkspaceTab {
+    fn label(self) -> &'static str {
+        match self {
+            WorkspaceTab::Chat => "Chat",
+            WorkspaceTab::Git => "Git",
+            WorkspaceTab::Files => "Files",
+            WorkspaceTab::Terminal => "Terminal",
+            WorkspaceTab::SourceControl => "Source control",
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Connection configuration: URL and token handling
+// ---------------------------------------------------------------------------
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum TokenSource {
+    /// No connection attempt has resolved a token yet.
+    Unresolved,
+    /// Resolved and the server is expected to need no token.
+    None,
+    /// Read from the token file.
+    File,
+    /// Typed into the password field this session (memory only).
+    Entered,
+}
+
+impl TokenSource {
+    fn describe(self) -> &'static str {
+        match self {
+            TokenSource::Unresolved => "Token: not loaded yet",
+            TokenSource::None => {
+                "Token: none (unauthenticated server). For a protected server, \
+                 set WORKBENCH_TOKEN_FILE or enter a token, then Connect."
+            }
+            TokenSource::File => "Token: loaded from the token file (memory only)",
+            TokenSource::Entered => "Token: entered in this session (memory only)",
+        }
+    }
+}
+
+/// Validate and normalize a server URL to its origin. Mirrors the CLI's
+/// rules in `main.rs`: no embedded credentials, HTTPS everywhere except
+/// plain HTTP to a loopback host.
+fn forge_link(ui: &mut egui::Ui, raw_url: &str, label: String) {
+    if Url::parse(raw_url).is_ok_and(|url| {
+        url.scheme() == "https"
+            && url.has_host()
+            && url.username().is_empty()
+            && url.password().is_none()
+    }) {
+        ui.hyperlink_to(label, raw_url);
+    } else {
+        ui.label(label);
+    }
+}
+
+fn validate_server_url(raw: &str) -> std::result::Result<Url, String> {
+    let raw = raw.trim();
+    if raw.is_empty() {
+        return Err(
+            "Server URL is empty. Enter e.g. http://127.0.0.1:7878 or https://your-server.example"
+                .into(),
+        );
+    }
+    let mut url =
+        Url::parse(raw).map_err(|error| format!("Invalid server URL {raw:?}: {error}"))?;
+    if !url.username().is_empty() || url.password().is_some() {
+        return Err(
+            "Server URL cannot contain credentials. Use the token field or token file instead."
+                .into(),
+        );
+    }
+    let host = url.host_str().unwrap_or_default();
+    if host.is_empty() {
+        return Err("Server URL must contain a host.".into());
+    }
+    let loopback = workbench::server::local_url(&url);
+    match url.scheme() {
+        "https" => {}
+        "http" if loopback => {}
+        "http" => {
+            return Err(
+                "Remote server URLs must use HTTPS. Plain HTTP is only allowed for \
+                 loopback hosts (localhost, 127.0.0.0/8, ::1)."
+                    .into(),
+            );
+        }
+        other => {
+            return Err(format!(
+                "Unsupported server URL scheme {other:?}; use http (loopback only) or https."
+            ));
+        }
+    }
+    url.set_path("/");
+    url.set_query(None);
+    url.set_fragment(None);
+    Ok(url)
+}
+
+/// Trim a token and reject anything that cannot safely appear in an
+/// `Authorization: Bearer …` header (whitespace, controls, non-ASCII).
+fn clean_token(raw: &str) -> std::result::Result<String, String> {
+    let token = raw.trim();
+    if token.is_empty() {
+        return Err("Access token is empty.".into());
+    }
+    if !token.bytes().all(|byte| byte.is_ascii_graphic()) {
+        return Err("Access token contains whitespace, control, or non-ASCII characters.".into());
+    }
+    Ok(token.to_owned())
+}
+
+fn expand_tilde(path: &str) -> PathBuf {
+    let path = path.trim();
+    if let Some(rest) = path.strip_prefix("~/")
+        && let Some(home) = std::env::var_os("HOME")
+    {
+        return PathBuf::from(home).join(rest);
+    }
+    PathBuf::from(path)
+}
+
+/// Resolve the effective bearer token for a fresh connection. A typed
+/// token wins; otherwise the token file is read. A missing file yields
+/// `None` (unauthenticated loopback servers need no token).
+async fn resolve_token(
+    typed: &str,
+    token_path: &str,
+) -> std::result::Result<(Option<String>, TokenSource), String> {
+    if !typed.trim().is_empty() {
+        return clean_token(typed).map(|token| (Some(token), TokenSource::Entered));
+    }
+    if token_path.trim().is_empty() {
+        return Ok((None, TokenSource::None));
+    }
+    let path = expand_tilde(token_path);
+    match tokio::fs::read_to_string(&path).await {
+        Ok(contents) => {
+            if contents.trim().is_empty() {
+                Ok((None, TokenSource::None))
+            } else {
+                clean_token(&contents).map(|token| (Some(token), TokenSource::File))
+            }
+        }
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok((None, TokenSource::None)),
+        Err(error) => Err(format!(
+            "Could not read access token file {}: {error}",
+            path.display()
+        )),
+    }
+}
+
+fn nonempty(value: &str) -> Option<String> {
+    let value = value.trim();
+    (!value.is_empty()).then(|| value.to_owned())
+}
+
+/// Mirror the server's model validation so mistakes are reported locally
+/// instead of as a round-trip error (the server still validates).
+fn validated_model(value: &str) -> std::result::Result<Option<String>, String> {
+    let Some(model) = nonempty(value) else {
+        return Ok(None);
+    };
+    if model.len() > 256
+        || model.starts_with('-')
+        || model.chars().any(|c| c.is_whitespace() || c.is_control())
+    {
+        return Err(
+            "Model must be 1-256 bytes with no whitespace and must not start with '-'.".into(),
+        );
+    }
+    Ok(Some(model))
+}
+
+/// Make a user-entered project path absolute against the desktop client's
+/// working directory (the server canonicalizes what it receives, so a
+/// relative path must be resolved on this machine, like the CLI does).
+fn absolutize(path: &str) -> std::result::Result<String, String> {
+    let path = Path::new(path.trim());
+    let absolute = if path.is_relative() {
+        std::env::current_dir()
+            .map_err(|error| format!("Could not determine the current directory: {error}"))?
+            .join(path)
+    } else {
+        path.to_path_buf()
+    };
+    Ok(absolute.display().to_string())
+}
+
+// ---------------------------------------------------------------------------
+// Background transport: commands in, messages out
+// ---------------------------------------------------------------------------
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum MutationKind {
+    AddProject,
+    AddThread,
+    Send,
+    Cancel,
+    Archive,
+    Restore,
+    Settings,
+    QueueStart,
+    QueueRemove,
+    Approval,
+}
+
+impl MutationKind {
+    fn key(self) -> &'static str {
+        match self {
+            MutationKind::AddProject => "add_project",
+            MutationKind::AddThread => "add_thread",
+            MutationKind::Send => "send",
+            MutationKind::Cancel => "cancel",
+            MutationKind::Archive | MutationKind::Restore => "archive",
+            MutationKind::Settings => "settings",
+            MutationKind::QueueStart => "queue_start",
+            MutationKind::QueueRemove => "queue_remove",
+            MutationKind::Approval => "approval",
+        }
+    }
+}
+
+/// One mutation request. Fields not relevant to a kind stay at their
+/// defaults; [`MutationSpec::new`] keeps call sites terse.
+#[derive(Clone)]
+struct MutationSpec {
+    kind: MutationKind,
+    thread_id: Option<i64>,
+    prompt: Option<String>,
+    archived: bool,
+    queue_prompt_id: Option<i64>,
+    approval: Option<workbench::provider::ApprovalDecision>,
+    project_path: String,
+    project_name: Option<String>,
+    thread_project: i64,
+    title: String,
+    provider: String,
+    model: Option<String>,
+    writable: bool,
+    branch: Option<String>,
+}
+
+impl MutationSpec {
+    fn new(kind: MutationKind) -> Self {
+        Self {
+            kind,
+            thread_id: None,
+            prompt: None,
+            archived: false,
+            queue_prompt_id: None,
+            approval: None,
+            project_path: String::new(),
+            project_name: None,
+            thread_project: 0,
+            title: String::new(),
+            provider: String::new(),
+            model: None,
+            writable: false,
+            branch: None,
+        }
+    }
+}
+
+/// One write operation against a thread's workspace. Grouped kinds share a
+/// single-flight pending key so related requests cannot race each other.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum WorkspaceKind {
+    GitStage,
+    GitCommit,
+    GitPush,
+    FileSave,
+    TerminalOpen,
+    TerminalInput,
+    TerminalInterrupt,
+    TerminalClose,
+    TerminalCommand,
+    ForgeCreateReview,
+    ForgeCreateIssue,
+}
+
+impl WorkspaceKind {
+    fn key(self) -> &'static str {
+        match self {
+            WorkspaceKind::GitStage | WorkspaceKind::GitCommit | WorkspaceKind::GitPush => {
+                "git_action"
+            }
+            WorkspaceKind::FileSave => "file_save",
+            WorkspaceKind::TerminalOpen
+            | WorkspaceKind::TerminalInput
+            | WorkspaceKind::TerminalInterrupt
+            | WorkspaceKind::TerminalClose => "terminal_session",
+            WorkspaceKind::TerminalCommand => "terminal_command",
+            WorkspaceKind::ForgeCreateReview => "forge_review",
+            WorkspaceKind::ForgeCreateIssue => "forge_issue",
+        }
+    }
+}
+
+/// Parameters for one workspace write. Fields not relevant to a kind stay
+/// at their defaults; [`WorkspaceSpec::new`] keeps call sites terse.
+struct WorkspaceSpec {
+    kind: WorkspaceKind,
+    thread_id: i64,
+    /// Git stage path or commit message.
+    value: String,
+    /// File path for a save.
+    path: String,
+    file_text: String,
+    file_revision: String,
+    /// One line of input for the interactive terminal.
+    terminal_input: String,
+    /// One-off shell command.
+    command: String,
+    forge_title: String,
+    forge_body: String,
+    forge_base: Option<String>,
+    forge_draft: bool,
+}
+
+impl WorkspaceSpec {
+    fn new(kind: WorkspaceKind, thread_id: i64) -> Self {
+        Self {
+            kind,
+            thread_id,
+            value: String::new(),
+            path: String::new(),
+            file_text: String::new(),
+            file_revision: String::new(),
+            terminal_input: String::new(),
+            command: String::new(),
+            forge_title: String::new(),
+            forge_body: String::new(),
+            forge_base: None,
+            forge_draft: false,
+        }
+    }
+}
+
+struct SavedFile {
+    path: String,
+    text: String,
+    revision: String,
+}
+
+struct WorkspaceOutcome {
+    note: String,
+    /// Command output where the server returns one (Git actions, one-off
+    /// terminal commands).
+    output: Option<String>,
+    /// Fresh contents after a file save.
+    saved_file: Option<SavedFile>,
+    /// Terminal snapshot after a session operation (`None` inside means
+    /// the terminal is closed).
+    terminal: Option<Option<TerminalSnapshotData>>,
+    /// URL of a created issue/review.
+    created_url: Option<String>,
+}
+
+struct Outcome {
+    note: String,
+    project_id: Option<i64>,
+    thread_id: Option<i64>,
+}
+
+enum Command {
+    Connect {
+        origin: Url,
+        typed_token: String,
+        token_path: String,
+        archived: bool,
+    },
+    RefreshLists {
+        origin: Url,
+        token: Option<String>,
+        archived: bool,
+    },
+    Threads {
+        origin: Url,
+        token: Option<String>,
+        archived: bool,
+    },
+    Snapshot {
+        origin: Url,
+        token: Option<String>,
+        thread_id: i64,
+    },
+    Mutate {
+        origin: Url,
+        token: Option<String>,
+        spec: Box<MutationSpec>,
+    },
+    GitView {
+        origin: Url,
+        token: Option<String>,
+        thread_id: i64,
+    },
+    FileContent {
+        origin: Url,
+        token: Option<String>,
+        thread_id: i64,
+        path: String,
+        file: bool,
+    },
+    TerminalGet {
+        origin: Url,
+        token: Option<String>,
+        thread_id: i64,
+    },
+    ForgeList {
+        origin: Url,
+        token: Option<String>,
+        thread_id: i64,
+    },
+    WorkspaceMutate {
+        origin: Url,
+        token: Option<String>,
+        spec: Box<WorkspaceSpec>,
+    },
+}
+
+enum Msg {
+    Connect {
+        origin: Url,
+        token: Option<String>,
+        source: TokenSource,
+        result: std::result::Result<ListsData, String>,
+    },
+    Lists(std::result::Result<ListsData, String>),
+    Threads(std::result::Result<Vec<Thread>, String>),
+    Snapshot {
+        thread_id: i64,
+        result: std::result::Result<Snapshot, String>,
+    },
+    Mutation {
+        kind: MutationKind,
+        thread_id: Option<i64>,
+        result: std::result::Result<Outcome, String>,
+    },
+    GitView {
+        thread_id: i64,
+        result: std::result::Result<GitView, String>,
+    },
+    FileContent {
+        thread_id: i64,
+        path: String,
+        result: std::result::Result<FileContentData, String>,
+    },
+    TerminalGet {
+        thread_id: i64,
+        result: std::result::Result<Option<TerminalSnapshotData>, String>,
+    },
+    ForgeList {
+        thread_id: i64,
+        result: std::result::Result<ForgeData, String>,
+    },
+    WorkspaceMutation {
+        kind: WorkspaceKind,
+        thread_id: i64,
+        result: std::result::Result<WorkspaceOutcome, String>,
+    },
+}
+
+/// Run one command on the background runtime and report back. The egui
+/// context is woken so the result is applied on the very next frame.
+fn spawn_command(
+    handle: &tokio::runtime::Handle,
+    client: Client,
+    tx: Sender<Msg>,
+    ctx: egui::Context,
+    command: Command,
+) {
+    handle.spawn(async move {
+        let msg = match command {
+            Command::Connect {
+                origin,
+                typed_token,
+                token_path,
+                archived,
+            } => {
+                let (token, source, result) = match resolve_token(&typed_token, &token_path).await {
+                    Ok((token, source)) => {
+                        let result = get_lists(&client, &origin, token.as_deref(), archived).await;
+                        (token, source, result)
+                    }
+                    Err(error) => (None, TokenSource::None, Err(anyhow::anyhow!(error))),
+                };
+                Msg::Connect {
+                    origin,
+                    token,
+                    source,
+                    result: result.map_err(|error| format!("{error:#}")),
+                }
+            }
+            Command::RefreshLists {
+                origin,
+                token,
+                archived,
+            } => {
+                let result = get_lists(&client, &origin, token.as_deref(), archived).await;
+                Msg::Lists(result.map_err(|error| format!("{error:#}")))
+            }
+            Command::Threads {
+                origin,
+                token,
+                archived,
+            } => {
+                let result = get_threads(&client, &origin, token.as_deref(), archived).await;
+                Msg::Threads(result.map_err(|error| format!("{error:#}")))
+            }
+            Command::Snapshot {
+                origin,
+                token,
+                thread_id,
+            } => {
+                let result = get_snapshot(&client, &origin, token.as_deref(), thread_id).await;
+                Msg::Snapshot {
+                    thread_id,
+                    result: result.map_err(|error| format!("{error:#}")),
+                }
+            }
+            Command::Mutate {
+                origin,
+                token,
+                spec,
+            } => {
+                let kind = spec.kind;
+                let thread_id = spec.thread_id;
+                let result = execute_mutation(&client, &origin, token.as_deref(), *spec).await;
+                Msg::Mutation {
+                    kind,
+                    thread_id,
+                    result: result.map_err(|error| format!("{error:#}")),
+                }
+            }
+            Command::GitView {
+                origin,
+                token,
+                thread_id,
+            } => {
+                let result = get_git_view(&client, &origin, token.as_deref(), thread_id).await;
+                Msg::GitView {
+                    thread_id,
+                    result: result.map_err(|error| format!("{error:#}")),
+                }
+            }
+            Command::FileContent {
+                origin,
+                token,
+                thread_id,
+                path,
+                file,
+            } => {
+                // A manual "open path" asks for a directory first; if that
+                // listing fails, fall back to reading it as a file so a
+                // single field can open either. Directory clicks keep the
+                // original listing error when neither works.
+                let result = if file {
+                    get_file_content(&client, &origin, token.as_deref(), thread_id, &path, true)
+                        .await
+                } else {
+                    match get_file_content(
+                        &client,
+                        &origin,
+                        token.as_deref(),
+                        thread_id,
+                        &path,
+                        false,
+                    )
+                    .await
+                    {
+                        Ok(content) => Ok(content),
+                        Err(directory_error) => {
+                            match get_file_content(
+                                &client,
+                                &origin,
+                                token.as_deref(),
+                                thread_id,
+                                &path,
+                                true,
+                            )
+                            .await
+                            {
+                                Ok(loaded @ FileContentData::File { .. }) => Ok(loaded),
+                                _ => Err(directory_error),
+                            }
+                        }
+                    }
+                };
+                Msg::FileContent {
+                    thread_id,
+                    path,
+                    result: result.map_err(|error| format!("{error:#}")),
+                }
+            }
+            Command::TerminalGet {
+                origin,
+                token,
+                thread_id,
+            } => {
+                let result =
+                    get_terminal_session(&client, &origin, token.as_deref(), thread_id).await;
+                Msg::TerminalGet {
+                    thread_id,
+                    result: result.map_err(|error| format!("{error:#}")),
+                }
+            }
+            Command::ForgeList {
+                origin,
+                token,
+                thread_id,
+            } => {
+                let result = get_forge_data(&client, &origin, token.as_deref(), thread_id).await;
+                Msg::ForgeList {
+                    thread_id,
+                    result: result.map_err(|error| format!("{error:#}")),
+                }
+            }
+            Command::WorkspaceMutate {
+                origin,
+                token,
+                spec,
+            } => {
+                let kind = spec.kind;
+                let thread_id = spec.thread_id;
+                let result =
+                    execute_workspace_mutation(&client, &origin, token.as_deref(), *spec).await;
+                Msg::WorkspaceMutation {
+                    kind,
+                    thread_id,
+                    result: result.map_err(|error| format!("{error:#}")),
+                }
+            }
+        };
+        let _ = tx.send(msg);
+        ctx.request_repaint();
+    });
+}
+
+fn api_url(origin: &Url, route: &str) -> Url {
+    let mut url = origin.clone();
+    url.set_path(&format!("/api/v1{route}"));
+    url.set_query(None);
+    url.set_fragment(None);
+    url
+}
+
+async fn send_request(
+    client: &Client,
+    method: Method,
+    origin: &Url,
+    token: Option<&str>,
+    route: String,
+    query: Option<(&str, String)>,
+    body: Option<serde_json::Value>,
+) -> Result<reqwest::Response> {
+    send_request_multi(
+        client,
+        method,
+        origin,
+        token,
+        route,
+        query.map_or_else(Vec::new, |(name, value)| vec![(name.to_owned(), value)]),
+        body,
+        None,
+    )
+    .await
+}
+
+/// Like [`send_request`] but with several query pairs and an optional
+/// per-request timeout. Long-running workspace operations (a push, a
+/// one-off terminal command, forge calls) need more than the client's
+/// default 30 seconds because the server allows them up to 60-120 seconds.
+#[allow(clippy::too_many_arguments)]
+async fn send_request_multi(
+    client: &Client,
+    method: Method,
+    origin: &Url,
+    token: Option<&str>,
+    route: String,
+    query: Vec<(String, String)>,
+    body: Option<serde_json::Value>,
+    timeout: Option<Duration>,
+) -> Result<reqwest::Response> {
+    let mut request = client.request(method, api_url(origin, &route));
+    for (name, value) in &query {
+        request = request.query(&[(name.as_str(), value.as_str())]);
+    }
+    if let Some(token) = token {
+        request = request.bearer_auth(token);
+    }
+    if let Some(timeout) = timeout {
+        request = request.timeout(timeout);
+    }
+    if let Some(body) = body {
+        request = request.json(&body);
+    }
+    request
+        .send()
+        .await
+        .with_context(|| format!("Could not reach the Workbench server at {origin}"))
+}
+
+/// Human-readable detail for a non-success response: the server's JSON
+/// `{"error": …}` when present, else a bounded excerpt, plus a hint for
+/// the status codes that mean "fix your connection settings".
+fn server_error_detail(status: reqwest::StatusCode, body: &[u8]) -> String {
+    let from_json = serde_json::from_slice::<serde_json::Value>(body)
+        .ok()
+        .and_then(|value| {
+            value
+                .get("error")
+                .and_then(serde_json::Value::as_str)
+                .map(str::to_owned)
+        });
+    let detail = from_json.unwrap_or_else(|| {
+        let text = String::from_utf8_lossy(body);
+        let excerpt: String = text.trim().chars().take(300).collect();
+        if excerpt.is_empty() {
+            "empty response body".to_owned()
+        } else {
+            excerpt
+        }
+    });
+    let mut message = format!("Server returned {status}: {detail}");
+    match status.as_u16() {
+        401 => {
+            message.push_str(" — check the access token (token file or token field), then Connect")
+        }
+        421 => message.push_str(" — the server expects a different host for its public origin"),
+        403 => message.push_str(" — the server rejected the request origin"),
+        _ => {}
+    }
+    message
+}
+
+/// Read a response body with a size cap, turning non-success statuses
+/// into errors that carry the server's message.
+async fn read_body(response: reqwest::Response) -> Result<(reqwest::StatusCode, Vec<u8>)> {
+    let status = response.status();
+    let bytes = response
+        .bytes()
+        .await
+        .context("Could not read the server response")?;
+    ensure!(
+        bytes.len() <= MAX_RESPONSE_BYTES,
+        "Server response is too large ({} bytes; limit is {MAX_RESPONSE_BYTES})",
+        bytes.len()
+    );
+    Ok((status, bytes.to_vec()))
+}
+
+async fn body_json<T: serde::de::DeserializeOwned>(response: reqwest::Response) -> Result<T> {
+    let (status, bytes) = read_body(response).await?;
+    if !status.is_success() {
+        bail!("{}", server_error_detail(status, &bytes));
+    }
+    serde_json::from_slice(&bytes)
+        .with_context(|| format!("Server returned {status} with a body that is not valid JSON"))
+}
+
+async fn body_ok(response: reqwest::Response) -> Result<()> {
+    let (status, bytes) = read_body(response).await?;
+    if !status.is_success() {
+        bail!("{}", server_error_detail(status, &bytes));
+    }
+    Ok(())
+}
+
+async fn get_lists(
+    client: &Client,
+    origin: &Url,
+    token: Option<&str>,
+    archived: bool,
+) -> Result<ListsData> {
+    let providers = async {
+        body_json::<Vec<ProviderInfo>>(
+            send_request(
+                client,
+                Method::GET,
+                origin,
+                token,
+                "/providers".into(),
+                None,
+                None,
+            )
+            .await?,
+        )
+        .await
+    };
+    let projects = async {
+        body_json::<Vec<Project>>(
+            send_request(
+                client,
+                Method::GET,
+                origin,
+                token,
+                "/projects".into(),
+                None,
+                None,
+            )
+            .await?,
+        )
+        .await
+    };
+    let threads = get_threads(client, origin, token, archived);
+    let (providers, projects, threads) = tokio::join!(providers, projects, threads);
+    Ok(ListsData {
+        providers: providers?,
+        projects: projects?,
+        threads: threads?,
+    })
+}
+
+async fn get_threads(
+    client: &Client,
+    origin: &Url,
+    token: Option<&str>,
+    archived: bool,
+) -> Result<Vec<Thread>> {
+    body_json(
+        send_request(
+            client,
+            Method::GET,
+            origin,
+            token,
+            "/threads".into(),
+            Some(("archived", archived.to_string())),
+            None,
+        )
+        .await?,
+    )
+    .await
+}
+
+async fn get_snapshot(
+    client: &Client,
+    origin: &Url,
+    token: Option<&str>,
+    thread_id: i64,
+) -> Result<Snapshot> {
+    body_json(
+        send_request(
+            client,
+            Method::GET,
+            origin,
+            token,
+            format!("/threads/{thread_id}"),
+            None,
+            None,
+        )
+        .await?,
+    )
+    .await
+}
+
+async fn get_git_view(
+    client: &Client,
+    origin: &Url,
+    token: Option<&str>,
+    thread_id: i64,
+) -> Result<GitView> {
+    body_json(
+        send_request_multi(
+            client,
+            Method::GET,
+            origin,
+            token,
+            format!("/threads/{thread_id}/git"),
+            Vec::new(),
+            None,
+            Some(Duration::from_secs(60)),
+        )
+        .await?,
+    )
+    .await
+}
+
+async fn get_file_content(
+    client: &Client,
+    origin: &Url,
+    token: Option<&str>,
+    thread_id: i64,
+    path: &str,
+    file: bool,
+) -> Result<FileContentData> {
+    body_json(
+        send_request_multi(
+            client,
+            Method::GET,
+            origin,
+            token,
+            format!("/threads/{thread_id}/files"),
+            vec![
+                ("path".to_owned(), path.to_owned()),
+                ("file".to_owned(), file.to_string()),
+            ],
+            None,
+            None,
+        )
+        .await?,
+    )
+    .await
+}
+
+async fn get_terminal_session(
+    client: &Client,
+    origin: &Url,
+    token: Option<&str>,
+    thread_id: i64,
+) -> Result<Option<TerminalSnapshotData>> {
+    body_json(
+        send_request(
+            client,
+            Method::GET,
+            origin,
+            token,
+            format!("/threads/{thread_id}/terminal/session"),
+            None,
+            None,
+        )
+        .await?,
+    )
+    .await
+}
+
+async fn get_forge_data(
+    client: &Client,
+    origin: &Url,
+    token: Option<&str>,
+    thread_id: i64,
+) -> Result<ForgeData> {
+    let info: ForgeInfo = body_json(
+        send_request(
+            client,
+            Method::GET,
+            origin,
+            token,
+            format!("/threads/{thread_id}/forge"),
+            None,
+            None,
+        )
+        .await?,
+    )
+    .await?;
+    let reviews = async {
+        body_json::<Vec<ForgeReview>>(
+            send_request_multi(
+                client,
+                Method::GET,
+                origin,
+                token,
+                format!("/threads/{thread_id}/forge/pull-requests"),
+                Vec::new(),
+                None,
+                Some(Duration::from_secs(90)),
+            )
+            .await?,
+        )
+        .await
+    };
+    let issues = async {
+        body_json::<Vec<ForgeIssue>>(
+            send_request_multi(
+                client,
+                Method::GET,
+                origin,
+                token,
+                format!("/threads/{thread_id}/forge/issues"),
+                Vec::new(),
+                None,
+                Some(Duration::from_secs(90)),
+            )
+            .await?,
+        )
+        .await
+    };
+    let (reviews, issues) = tokio::join!(reviews, issues);
+    Ok(ForgeData {
+        info,
+        reviews: reviews.map_err(|error| format!("{error:#}")),
+        issues: issues.map_err(|error| format!("{error:#}")),
+    })
+}
+
+async fn execute_workspace_mutation(
+    client: &Client,
+    origin: &Url,
+    token: Option<&str>,
+    spec: WorkspaceSpec,
+) -> Result<WorkspaceOutcome> {
+    let id = spec.thread_id;
+    let bare = |note: &str| WorkspaceOutcome {
+        note: note.to_owned(),
+        output: None,
+        saved_file: None,
+        terminal: None,
+        created_url: None,
+    };
+    let with_output = |note: &str, output: String| {
+        let mut outcome = bare(note);
+        outcome.output = Some(output);
+        outcome
+    };
+    match spec.kind {
+        WorkspaceKind::GitStage => {
+            let out: OutputData = body_json(
+                send_request_multi(
+                    client,
+                    Method::POST,
+                    origin,
+                    token,
+                    format!("/threads/{id}/git"),
+                    Vec::new(),
+                    Some(serde_json::json!({ "operation": "stage", "value": spec.value })),
+                    None,
+                )
+                .await?,
+            )
+            .await?;
+            Ok(with_output("Path staged", out.output))
+        }
+        WorkspaceKind::GitCommit => {
+            let out: OutputData = body_json(
+                send_request_multi(
+                    client,
+                    Method::POST,
+                    origin,
+                    token,
+                    format!("/threads/{id}/git"),
+                    Vec::new(),
+                    Some(serde_json::json!({ "operation": "commit", "value": spec.value })),
+                    None,
+                )
+                .await?,
+            )
+            .await?;
+            Ok(with_output("Staged changes committed", out.output))
+        }
+        WorkspaceKind::GitPush => {
+            // The server's push timeout is 120s; wait a little longer here.
+            let out: OutputData = body_json(
+                send_request_multi(
+                    client,
+                    Method::POST,
+                    origin,
+                    token,
+                    format!("/threads/{id}/git"),
+                    Vec::new(),
+                    Some(serde_json::json!({ "operation": "push" })),
+                    Some(Duration::from_secs(150)),
+                )
+                .await?,
+            )
+            .await?;
+            Ok(with_output("Branch pushed", out.output))
+        }
+        WorkspaceKind::FileSave => {
+            let content: FileContentData = body_json(
+                send_request_multi(
+                    client,
+                    Method::POST,
+                    origin,
+                    token,
+                    format!("/threads/{id}/files"),
+                    Vec::new(),
+                    Some(serde_json::json!({
+                        "path": spec.path,
+                        "text": spec.file_text,
+                        "revision": spec.file_revision,
+                    })),
+                    None,
+                )
+                .await?,
+            )
+            .await?;
+            match content {
+                FileContentData::File { text, revision } => Ok(WorkspaceOutcome {
+                    note: format!("Saved {}", spec.path),
+                    output: None,
+                    saved_file: Some(SavedFile {
+                        path: spec.path,
+                        text,
+                        revision,
+                    }),
+                    terminal: None,
+                    created_url: None,
+                }),
+                FileContentData::Directory { .. } => {
+                    bail!("Server returned a directory listing instead of the saved file")
+                }
+            }
+        }
+        WorkspaceKind::TerminalOpen
+        | WorkspaceKind::TerminalInput
+        | WorkspaceKind::TerminalInterrupt
+        | WorkspaceKind::TerminalClose => {
+            let (operation, note) = match spec.kind {
+                WorkspaceKind::TerminalOpen => ("open", "Terminal opened"),
+                WorkspaceKind::TerminalInput => ("input", "Input sent to terminal"),
+                WorkspaceKind::TerminalInterrupt => ("interrupt", "Interrupt sent"),
+                _ => ("close", "Terminal closed"),
+            };
+            let mut body = serde_json::json!({ "operation": operation });
+            if spec.kind == WorkspaceKind::TerminalInput {
+                // The server appends the newline if one is missing.
+                body["input"] = serde_json::json!(spec.terminal_input);
+            }
+            let snapshot: Option<TerminalSnapshotData> = body_json(
+                send_request_multi(
+                    client,
+                    Method::POST,
+                    origin,
+                    token,
+                    format!("/threads/{id}/terminal/session"),
+                    Vec::new(),
+                    Some(body),
+                    None,
+                )
+                .await?,
+            )
+            .await?;
+            Ok(WorkspaceOutcome {
+                note: note.to_owned(),
+                output: None,
+                saved_file: None,
+                terminal: Some(snapshot),
+                created_url: None,
+            })
+        }
+        WorkspaceKind::TerminalCommand => {
+            // The server's one-off command timeout is 60s.
+            let out: OutputData = body_json(
+                send_request_multi(
+                    client,
+                    Method::POST,
+                    origin,
+                    token,
+                    format!("/threads/{id}/terminal"),
+                    Vec::new(),
+                    Some(serde_json::json!({ "command": spec.command })),
+                    Some(Duration::from_secs(75)),
+                )
+                .await?,
+            )
+            .await?;
+            Ok(with_output("One-off command finished", out.output))
+        }
+        WorkspaceKind::ForgeCreateReview => {
+            let created: CreatedForgeItem = body_json(
+                send_request_multi(
+                    client,
+                    Method::POST,
+                    origin,
+                    token,
+                    format!("/threads/{id}/forge/pull-requests"),
+                    Vec::new(),
+                    Some(serde_json::json!({
+                        "title": spec.forge_title,
+                        "body": spec.forge_body,
+                        "base": spec.forge_base,
+                        "draft": spec.forge_draft,
+                    })),
+                    Some(Duration::from_secs(90)),
+                )
+                .await?,
+            )
+            .await?;
+            Ok(WorkspaceOutcome {
+                note: "Pull/merge request created".to_owned(),
+                output: None,
+                saved_file: None,
+                terminal: None,
+                created_url: Some(created.url),
+            })
+        }
+        WorkspaceKind::ForgeCreateIssue => {
+            let created: CreatedForgeItem = body_json(
+                send_request_multi(
+                    client,
+                    Method::POST,
+                    origin,
+                    token,
+                    format!("/threads/{id}/forge/issues"),
+                    Vec::new(),
+                    Some(serde_json::json!({
+                        "title": spec.forge_title,
+                        "body": spec.forge_body,
+                    })),
+                    Some(Duration::from_secs(90)),
+                )
+                .await?,
+            )
+            .await?;
+            Ok(WorkspaceOutcome {
+                note: "Issue created".to_owned(),
+                output: None,
+                saved_file: None,
+                terminal: None,
+                created_url: Some(created.url),
+            })
+        }
+    }
+}
+
+async fn execute_mutation(
+    client: &Client,
+    origin: &Url,
+    token: Option<&str>,
+    spec: MutationSpec,
+) -> Result<Outcome> {
+    let thread_id = |spec: &MutationSpec| -> Result<i64> {
+        spec.thread_id
+            .context("Internal error: mutation is missing its thread id")
+    };
+    match spec.kind {
+        MutationKind::AddProject => {
+            let body = serde_json::json!({
+                "path": spec.project_path,
+                "name": spec.project_name,
+            });
+            let project: Project = body_json(
+                send_request(
+                    client,
+                    Method::POST,
+                    origin,
+                    token,
+                    "/projects".into(),
+                    None,
+                    Some(body),
+                )
+                .await?,
+            )
+            .await?;
+            Ok(Outcome {
+                note: format!("Project added: {}", project.name),
+                project_id: Some(project.id),
+                thread_id: None,
+            })
+        }
+        MutationKind::AddThread => {
+            let body = serde_json::json!({
+                "project_id": spec.thread_project,
+                "title": spec.title,
+                "provider": spec.provider,
+                "model": spec.model,
+                "writable": spec.writable,
+                "branch": spec.branch,
+            });
+            let thread: Thread = body_json(
+                send_request(
+                    client,
+                    Method::POST,
+                    origin,
+                    token,
+                    "/threads".into(),
+                    None,
+                    Some(body),
+                )
+                .await?,
+            )
+            .await?;
+            Ok(Outcome {
+                note: format!("Thread created: {}", thread.title),
+                project_id: None,
+                thread_id: Some(thread.id),
+            })
+        }
+        MutationKind::Send => {
+            let id = thread_id(&spec)?;
+            let prompt = spec.prompt.context("Internal error: prompt is missing")?;
+            let body = serde_json::json!({ "prompt": prompt });
+            let accepted: AcceptedRun = body_json(
+                send_request(
+                    client,
+                    Method::POST,
+                    origin,
+                    token,
+                    format!("/threads/{id}/send"),
+                    None,
+                    Some(body),
+                )
+                .await?,
+            )
+            .await?;
+            let note = match (accepted.queued_id, accepted.run_id) {
+                (Some(queued), _) => format!("Prompt queued (#{queued})"),
+                (None, Some(run)) => format!("Prompt sent (run #{run})"),
+                (None, None) => "Prompt accepted".to_owned(),
+            };
+            Ok(Outcome {
+                note,
+                project_id: None,
+                thread_id: Some(accepted.thread_id),
+            })
+        }
+        MutationKind::Cancel => {
+            let id = thread_id(&spec)?;
+            body_ok(
+                send_request(
+                    client,
+                    Method::POST,
+                    origin,
+                    token,
+                    format!("/threads/{id}/cancel"),
+                    None,
+                    None,
+                )
+                .await?,
+            )
+            .await?;
+            Ok(Outcome {
+                note: "Cancel requested".into(),
+                project_id: None,
+                thread_id: Some(id),
+            })
+        }
+        MutationKind::Archive | MutationKind::Restore => {
+            let id = thread_id(&spec)?;
+            let body = serde_json::json!({ "archived": spec.archived });
+            let thread: Thread = body_json(
+                send_request(
+                    client,
+                    Method::POST,
+                    origin,
+                    token,
+                    format!("/threads/{id}/archive"),
+                    None,
+                    Some(body),
+                )
+                .await?,
+            )
+            .await?;
+            Ok(Outcome {
+                note: if thread.archived {
+                    "Thread archived".into()
+                } else {
+                    "Thread restored".into()
+                },
+                project_id: None,
+                thread_id: Some(thread.id),
+            })
+        }
+        MutationKind::Settings => {
+            let id = thread_id(&spec)?;
+            let body = serde_json::json!({
+                "title": spec.title,
+                "provider": spec.provider,
+                "model": spec.model,
+                "writable": spec.writable,
+            });
+            let _: Thread = body_json(
+                send_request(
+                    client,
+                    Method::POST,
+                    origin,
+                    token,
+                    format!("/threads/{id}"),
+                    None,
+                    Some(body),
+                )
+                .await?,
+            )
+            .await?;
+            Ok(Outcome {
+                note: "Settings saved".into(),
+                project_id: None,
+                thread_id: Some(id),
+            })
+        }
+        MutationKind::QueueStart => {
+            let id = thread_id(&spec)?;
+            let accepted: AcceptedRun = body_json(
+                send_request(
+                    client,
+                    Method::POST,
+                    origin,
+                    token,
+                    format!("/threads/{id}/queue/start"),
+                    None,
+                    None,
+                )
+                .await?,
+            )
+            .await?;
+            let note = match accepted.run_id {
+                Some(run) => format!("Queued prompt started (run #{run})"),
+                None => "Queued prompt started".into(),
+            };
+            Ok(Outcome {
+                note,
+                project_id: None,
+                thread_id: Some(accepted.thread_id),
+            })
+        }
+        MutationKind::QueueRemove => {
+            let id = thread_id(&spec)?;
+            let prompt_id = spec
+                .queue_prompt_id
+                .context("Internal error: queued prompt id is missing")?;
+            body_ok(
+                send_request(
+                    client,
+                    Method::POST,
+                    origin,
+                    token,
+                    format!("/threads/{id}/queue/{prompt_id}/remove"),
+                    None,
+                    None,
+                )
+                .await?,
+            )
+            .await?;
+            Ok(Outcome {
+                note: "Queued prompt removed".into(),
+                project_id: None,
+                thread_id: Some(id),
+            })
+        }
+        MutationKind::Approval => {
+            let id = thread_id(&spec)?;
+            let decision = spec.approval.context("Approval decision is missing")?;
+            let note = if decision.approved {
+                "Approval sent"
+            } else {
+                "Declined operation"
+            };
+            body_ok(
+                send_request(
+                    client,
+                    Method::POST,
+                    origin,
+                    token,
+                    format!("/threads/{id}/approval"),
+                    None,
+                    Some(serde_json::json!(decision)),
+                )
+                .await?,
+            )
+            .await?;
+            Ok(Outcome {
+                note: note.into(),
+                project_id: None,
+                thread_id: Some(id),
+            })
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// The egui application
+// ---------------------------------------------------------------------------
+
+struct DesktopApp {
+    /// Kept alive for the app's lifetime; dropping it aborts background tasks.
+    _runtime: tokio::runtime::Runtime,
+    handle: tokio::runtime::Handle,
+    client: Client,
+    tx: Sender<Msg>,
+    rx: Receiver<Msg>,
+
+    // Connection form and resolved connection state.
+    server_url: String,
+    token_path: String,
+    typed_token: String,
+    origin: Option<Url>,
+    token: Option<String>,
+    token_source: TokenSource,
+    connected: bool,
+    started: bool,
+    pending: HashSet<&'static str>,
+    error: Option<String>,
+    notice: Option<String>,
+
+    // Server data.
+    providers: Vec<ProviderInfo>,
+    projects: Vec<Project>,
+    threads: Vec<Thread>,
+    show_archived: bool,
+    selected_thread: Option<i64>,
+    snapshot: Option<Snapshot>,
+    last_snapshot_at: Option<Instant>,
+    last_threads_at: Option<Instant>,
+
+    // Forms.
+    new_project_path: String,
+    new_project_name: String,
+    new_thread_project: Option<i64>,
+    new_thread_title: String,
+    new_thread_provider: String,
+    new_thread_model: String,
+    new_thread_writable: bool,
+    new_thread_branch: String,
+    settings_title: String,
+    settings_provider: String,
+    settings_model: String,
+    settings_writable: bool,
+    composer: String,
+    pending_send_text: Option<String>,
+    composer_focus: bool,
+
+    // Workspace tools (Git / Files / Terminal / Source control). Per-panel
+    // data is meaningful only for its `*_thread` marker; responses for a
+    // thread that is no longer selected are dropped in `drain_messages`,
+    // and `select_thread` clears all of this via `reset_workspace_data`.
+    workspace_tab: WorkspaceTab,
+
+    // Git
+    git_view: Option<GitView>,
+    git_thread: Option<i64>,
+    git_stage_path: String,
+    git_commit_message: String,
+    git_output: Option<String>,
+
+    // Files
+    files_path: String,
+    files_entries: Vec<FileEntryData>,
+    files_loaded_thread: Option<i64>,
+    files_goto: String,
+    files_message: Option<String>,
+    current_file_path: Option<String>,
+    current_file_text: String,
+    current_file_loaded_text: String,
+    current_file_revision: String,
+
+    // Terminal
+    terminal_session: Option<TerminalSnapshotData>,
+    terminal_loaded_thread: Option<i64>,
+    terminal_display_text: String,
+    terminal_input: String,
+    terminal_command: String,
+    terminal_command_output: Option<String>,
+    last_terminal_at: Option<Instant>,
+
+    // Source control (generic `/forge` routes)
+    forge_info: Option<ForgeInfo>,
+    forge_reviews: Vec<ForgeReview>,
+    forge_issues: Vec<ForgeIssue>,
+    forge_reviews_error: Option<String>,
+    forge_issues_error: Option<String>,
+    forge_loaded_thread: Option<i64>,
+    forge_review_title: String,
+    forge_review_body: String,
+    forge_review_base: String,
+    forge_review_draft: bool,
+    forge_issue_title: String,
+    forge_issue_body: String,
+    forge_created_url: Option<String>,
+}
+
+impl DesktopApp {
+    fn new(
+        runtime: tokio::runtime::Runtime,
+        handle: tokio::runtime::Handle,
+        client: Client,
+        server_url: String,
+        token_path: String,
+    ) -> Self {
+        let (tx, rx) = channel();
+        Self {
+            _runtime: runtime,
+            handle,
+            client,
+            tx,
+            rx,
+            server_url,
+            token_path,
+            typed_token: String::new(),
+            origin: None,
+            token: None,
+            token_source: TokenSource::Unresolved,
+            connected: false,
+            started: false,
+            pending: HashSet::new(),
+            error: None,
+            notice: None,
+            providers: Vec::new(),
+            projects: Vec::new(),
+            threads: Vec::new(),
+            show_archived: false,
+            selected_thread: None,
+            snapshot: None,
+            last_snapshot_at: None,
+            last_threads_at: None,
+            new_project_path: String::new(),
+            new_project_name: String::new(),
+            new_thread_project: None,
+            new_thread_title: String::new(),
+            new_thread_provider: "codex".into(),
+            new_thread_model: String::new(),
+            new_thread_writable: false,
+            new_thread_branch: String::new(),
+            settings_title: String::new(),
+            settings_provider: String::new(),
+            settings_model: String::new(),
+            settings_writable: false,
+            composer: String::new(),
+            pending_send_text: None,
+            composer_focus: false,
+            workspace_tab: WorkspaceTab::Chat,
+            git_view: None,
+            git_thread: None,
+            git_stage_path: String::new(),
+            git_commit_message: String::new(),
+            git_output: None,
+            files_path: ".".to_owned(),
+            files_entries: Vec::new(),
+            files_loaded_thread: None,
+            files_goto: String::new(),
+            files_message: None,
+            current_file_path: None,
+            current_file_text: String::new(),
+            current_file_loaded_text: String::new(),
+            current_file_revision: String::new(),
+            terminal_session: None,
+            terminal_loaded_thread: None,
+            terminal_display_text: String::new(),
+            terminal_input: String::new(),
+            terminal_command: String::new(),
+            terminal_command_output: None,
+            last_terminal_at: None,
+            forge_info: None,
+            forge_reviews: Vec::new(),
+            forge_issues: Vec::new(),
+            forge_reviews_error: None,
+            forge_issues_error: None,
+            forge_loaded_thread: None,
+            forge_review_title: String::new(),
+            forge_review_body: String::new(),
+            forge_review_base: String::new(),
+            forge_review_draft: false,
+            forge_issue_title: String::new(),
+            forge_issue_body: String::new(),
+            forge_created_url: None,
+        }
+    }
+
+    fn busy(&self, key: &'static str) -> bool {
+        self.pending.contains(key)
+    }
+
+    /// Requests may be issued once a URL has been validated and a token
+    /// resolution attempt has completed.
+    fn ready(&self) -> bool {
+        self.origin.is_some()
+            && self.token_source != TokenSource::Unresolved
+            && !self.busy("connect")
+    }
+
+    fn set_error(&mut self, message: impl Into<String>) {
+        self.error = Some(message.into());
+        self.notice = None;
+    }
+
+    fn spawn(&self, ctx: &egui::Context, command: Command) {
+        spawn_command(
+            &self.handle,
+            self.client.clone(),
+            self.tx.clone(),
+            ctx.clone(),
+            command,
+        );
+    }
+
+    /// Validate the URL shown in the top bar and (re)connect: resolve the
+    /// token, then fetch providers, projects, and threads.
+    fn connect(&mut self, ctx: &egui::Context) {
+        if self.busy("connect") {
+            return;
+        }
+        match validate_server_url(&self.server_url) {
+            Err(message) => {
+                self.connected = false;
+                self.set_error(message);
+            }
+            Ok(origin) => {
+                self.origin = Some(origin.clone());
+                self.token = None;
+                self.token_source = TokenSource::Unresolved;
+                self.connected = false;
+                self.error = None;
+                self.notice = None;
+                self.pending.insert("connect");
+                self.spawn(
+                    ctx,
+                    Command::Connect {
+                        origin,
+                        typed_token: self.typed_token.clone(),
+                        token_path: self.token_path.clone(),
+                        archived: self.show_archived,
+                    },
+                );
+            }
+        }
+    }
+
+    fn refresh_lists(&mut self, ctx: &egui::Context) {
+        if self.busy("connect") || self.busy("lists") {
+            return;
+        }
+        if self.origin.is_none() {
+            self.connect(ctx);
+            return;
+        }
+        if self.token_source == TokenSource::Unresolved {
+            return;
+        }
+        let Some(origin) = self.origin.clone() else {
+            return;
+        };
+        self.pending.insert("lists");
+        self.spawn(
+            ctx,
+            Command::RefreshLists {
+                origin,
+                token: self.token.clone(),
+                archived: self.show_archived,
+            },
+        );
+    }
+
+    fn fetch_threads(&mut self, ctx: &egui::Context) {
+        if self.busy("threads") || self.busy("connect") || self.busy("lists") {
+            return;
+        }
+        if !self.ready() {
+            return;
+        }
+        let Some(origin) = self.origin.clone() else {
+            return;
+        };
+        self.pending.insert("threads");
+        self.last_threads_at = Some(Instant::now());
+        self.spawn(
+            ctx,
+            Command::Threads {
+                origin,
+                token: self.token.clone(),
+                archived: self.show_archived,
+            },
+        );
+    }
+
+    fn fetch_snapshot(&mut self, ctx: &egui::Context, thread_id: i64) {
+        if self.busy("snapshot") || !self.ready() {
+            return;
+        }
+        let Some(origin) = self.origin.clone() else {
+            return;
+        };
+        self.pending.insert("snapshot");
+        self.last_snapshot_at = Some(Instant::now());
+        self.spawn(
+            ctx,
+            Command::Snapshot {
+                origin,
+                token: self.token.clone(),
+                thread_id,
+            },
+        );
+    }
+
+    fn mutate(&mut self, ctx: &egui::Context, spec: MutationSpec) {
+        let key = spec.kind.key();
+        if self.busy(key) {
+            return;
+        }
+        if !self.ready() {
+            self.set_error("Not connected. Fix the server URL/token above and click Connect.");
+            return;
+        }
+        let Some(origin) = self.origin.clone() else {
+            return;
+        };
+        self.pending.insert(key);
+        self.spawn(
+            ctx,
+            Command::Mutate {
+                origin,
+                token: self.token.clone(),
+                spec: Box::new(spec),
+            },
+        );
+    }
+
+    fn fetch_git(&mut self, ctx: &egui::Context, thread_id: i64) {
+        if self.busy("git_view") || !self.ready() {
+            return;
+        }
+        let Some(origin) = self.origin.clone() else {
+            return;
+        };
+        self.pending.insert("git_view");
+        self.spawn(
+            ctx,
+            Command::GitView {
+                origin,
+                token: self.token.clone(),
+                thread_id,
+            },
+        );
+    }
+
+    fn fetch_files(&mut self, ctx: &egui::Context, thread_id: i64, path: String, file: bool) {
+        if self.busy("files") || !self.ready() {
+            return;
+        }
+        let Some(origin) = self.origin.clone() else {
+            return;
+        };
+        self.pending.insert("files");
+        self.spawn(
+            ctx,
+            Command::FileContent {
+                origin,
+                token: self.token.clone(),
+                thread_id,
+                path,
+                file,
+            },
+        );
+    }
+
+    fn fetch_terminal(&mut self, ctx: &egui::Context, thread_id: i64) {
+        if self.busy("terminal_get") || !self.ready() {
+            return;
+        }
+        let Some(origin) = self.origin.clone() else {
+            return;
+        };
+        self.pending.insert("terminal_get");
+        self.spawn(
+            ctx,
+            Command::TerminalGet {
+                origin,
+                token: self.token.clone(),
+                thread_id,
+            },
+        );
+    }
+
+    fn fetch_forge(&mut self, ctx: &egui::Context, thread_id: i64) {
+        if self.busy("forge_list") || !self.ready() {
+            return;
+        }
+        let Some(origin) = self.origin.clone() else {
+            return;
+        };
+        self.pending.insert("forge_list");
+        self.spawn(
+            ctx,
+            Command::ForgeList {
+                origin,
+                token: self.token.clone(),
+                thread_id,
+            },
+        );
+    }
+
+    fn workspace_mutate(&mut self, ctx: &egui::Context, spec: WorkspaceSpec) {
+        let key = spec.kind.key();
+        if self.busy(key) {
+            return;
+        }
+        if !self.ready() {
+            self.set_error("Not connected. Fix the server URL/token above and click Connect.");
+            return;
+        }
+        let Some(origin) = self.origin.clone() else {
+            return;
+        };
+        self.pending.insert(key);
+        self.spawn(
+            ctx,
+            Command::WorkspaceMutate {
+                origin,
+                token: self.token.clone(),
+                spec: Box::new(spec),
+            },
+        );
+    }
+
+    fn apply_terminal_snapshot(&mut self, snapshot: Option<TerminalSnapshotData>) {
+        self.terminal_display_text = snapshot
+            .as_ref()
+            .map_or_else(String::new, |session| strip_ansi(&session.text));
+        self.terminal_session = snapshot;
+    }
+
+    /// Clear every workspace panel's data and forms (but keep the chosen
+    /// tab). Called when the selected thread or the server changes so one
+    /// thread's Git/Files/Terminal state can never leak into another's.
+    fn reset_workspace_data(&mut self) {
+        self.git_view = None;
+        self.git_thread = None;
+        self.git_stage_path.clear();
+        self.git_commit_message.clear();
+        self.git_output = None;
+        self.files_path = ".".to_owned();
+        self.files_entries.clear();
+        self.files_loaded_thread = None;
+        self.files_goto.clear();
+        self.files_message = None;
+        self.current_file_path = None;
+        self.current_file_text.clear();
+        self.current_file_loaded_text.clear();
+        self.current_file_revision.clear();
+        self.terminal_session = None;
+        self.terminal_loaded_thread = None;
+        self.terminal_display_text.clear();
+        self.terminal_input.clear();
+        self.terminal_command.clear();
+        self.terminal_command_output = None;
+        self.last_terminal_at = None;
+        self.forge_info = None;
+        self.forge_reviews.clear();
+        self.forge_issues.clear();
+        self.forge_reviews_error = None;
+        self.forge_issues_error = None;
+        self.forge_loaded_thread = None;
+        self.forge_review_title.clear();
+        self.forge_review_body.clear();
+        self.forge_review_base.clear();
+        self.forge_review_draft = false;
+        self.forge_issue_title.clear();
+        self.forge_issue_body.clear();
+        self.forge_created_url = None;
+    }
+
+    /// Load the visible workspace tab's data for a thread once. Called on
+    /// tab switches and thread selection, never per frame, so a failing
+    /// load does not turn into a retry loop (panels have Refresh buttons).
+    fn ensure_workspace_loaded(&mut self, ctx: &egui::Context, thread_id: i64) {
+        match self.workspace_tab {
+            WorkspaceTab::Chat => {}
+            WorkspaceTab::Git if self.git_thread != Some(thread_id) => {
+                self.fetch_git(ctx, thread_id);
+            }
+            WorkspaceTab::Files if self.files_loaded_thread != Some(thread_id) => {
+                let path = self.files_path.clone();
+                self.fetch_files(ctx, thread_id, path, false);
+            }
+            WorkspaceTab::Terminal if self.terminal_loaded_thread != Some(thread_id) => {
+                self.fetch_terminal(ctx, thread_id);
+            }
+            WorkspaceTab::SourceControl if self.forge_loaded_thread != Some(thread_id) => {
+                self.fetch_forge(ctx, thread_id);
+            }
+            _ => {}
+        }
+    }
+
+    fn select_thread(&mut self, ctx: &egui::Context, thread_id: i64) {
+        if self.selected_thread == Some(thread_id) {
+            return;
+        }
+        self.selected_thread = Some(thread_id);
+        self.snapshot = None;
+        self.last_snapshot_at = None;
+        // A draft written for one thread must never be sent to another.
+        self.composer.clear();
+        self.pending_send_text = None;
+        self.composer_focus = true;
+        self.reset_workspace_data();
+        // Seed the settings form from the list entry; later snapshot polls
+        // deliberately do not overwrite in-progress edits.
+        if let Some(thread) = self.threads.iter().find(|thread| thread.id == thread_id) {
+            self.settings_title = thread.title.clone();
+            self.settings_provider = thread.provider.clone();
+            self.settings_model = thread.model.clone().unwrap_or_default();
+            self.settings_writable = thread.writable;
+        }
+        self.fetch_snapshot(ctx, thread_id);
+        self.ensure_workspace_loaded(ctx, thread_id);
+    }
+
+    fn apply_lists(&mut self, data: ListsData) {
+        self.providers = data.providers;
+        self.projects = data.projects;
+        self.threads = data.threads;
+        // Keep form defaults pointing at things that still exist.
+        if !self
+            .providers
+            .iter()
+            .any(|provider| provider.id == self.new_thread_provider && provider.available)
+            && let Some(provider) = self.providers.iter().find(|provider| provider.available)
+        {
+            self.new_thread_provider = provider.id.clone();
+        }
+        let project_exists = self
+            .new_thread_project
+            .is_some_and(|id| self.projects.iter().any(|project| project.id == id));
+        if !project_exists {
+            self.new_thread_project = self.projects.first().map(|project| project.id);
+        }
+    }
+
+    fn after_lists_loaded(&mut self, ctx: &egui::Context) {
+        if self.selected_thread.is_none()
+            && let Some(first) = self.threads.first().map(|thread| thread.id)
+        {
+            self.select_thread(ctx, first);
+        }
+    }
+
+    fn drain_messages(&mut self, ctx: &egui::Context) {
+        while let Ok(msg) = self.rx.try_recv() {
+            match msg {
+                Msg::Connect {
+                    origin,
+                    token,
+                    source,
+                    result,
+                } => {
+                    self.pending.remove("connect");
+                    self.origin = Some(origin.clone());
+                    self.token = token;
+                    self.token_source = source;
+                    match result {
+                        Ok(data) => {
+                            self.connected = true;
+                            self.error = None;
+                            self.notice = Some(format!("Connected to {origin}"));
+                            // A (re)connect may point at a different server:
+                            // workspace panels must not show the old one's data.
+                            self.reset_workspace_data();
+                            self.apply_lists(data);
+                            self.after_lists_loaded(ctx);
+                            if let Some(thread_id) = self.selected_thread {
+                                self.ensure_workspace_loaded(ctx, thread_id);
+                            }
+                        }
+                        Err(message) => {
+                            self.connected = false;
+                            self.set_error(message);
+                        }
+                    }
+                }
+                Msg::Lists(result) => {
+                    self.pending.remove("lists");
+                    match result {
+                        Ok(data) => {
+                            self.connected = true;
+                            self.error = None;
+                            self.notice = Some("Server data refreshed".into());
+                            self.apply_lists(data);
+                            self.after_lists_loaded(ctx);
+                        }
+                        Err(message) => self.set_error(message),
+                    }
+                }
+                Msg::Threads(result) => {
+                    self.pending.remove("threads");
+                    self.last_threads_at = Some(Instant::now());
+                    match result {
+                        Ok(threads) => self.threads = threads,
+                        Err(message) => self.set_error(message),
+                    }
+                }
+                Msg::Snapshot { thread_id, result } => {
+                    self.pending.remove("snapshot");
+                    if self.selected_thread != Some(thread_id) {
+                        continue;
+                    }
+                    match result {
+                        Ok(snapshot) => {
+                            if let Some(entry) = self
+                                .threads
+                                .iter_mut()
+                                .find(|thread| thread.id == snapshot.thread.id)
+                            {
+                                *entry = snapshot.thread.clone();
+                            }
+                            self.snapshot = Some(snapshot);
+                            self.last_snapshot_at = Some(Instant::now());
+                        }
+                        Err(message) => self.set_error(message),
+                    }
+                }
+                Msg::GitView { thread_id, result } => {
+                    self.pending.remove("git_view");
+                    if self.selected_thread != Some(thread_id) {
+                        continue;
+                    }
+                    match result {
+                        Ok(view) => {
+                            self.git_view = Some(view);
+                            self.git_thread = Some(thread_id);
+                        }
+                        Err(message) => self.set_error(message),
+                    }
+                }
+                Msg::FileContent {
+                    thread_id,
+                    path,
+                    result,
+                } => {
+                    self.pending.remove("files");
+                    if self.selected_thread != Some(thread_id) {
+                        continue;
+                    }
+                    match result {
+                        Ok(FileContentData::Directory { entries }) => {
+                            self.files_path = path;
+                            self.files_entries = entries;
+                            self.files_loaded_thread = Some(thread_id);
+                        }
+                        Ok(FileContentData::File { text, revision }) => {
+                            self.current_file_path = Some(path);
+                            self.current_file_text.clone_from(&text);
+                            self.current_file_loaded_text = text;
+                            self.current_file_revision = revision;
+                            self.files_message = None;
+                        }
+                        Err(message) => self.set_error(message),
+                    }
+                }
+                Msg::TerminalGet { thread_id, result } => {
+                    self.pending.remove("terminal_get");
+                    self.last_terminal_at = Some(Instant::now());
+                    if self.selected_thread != Some(thread_id) {
+                        continue;
+                    }
+                    match result {
+                        Ok(snapshot) => {
+                            self.apply_terminal_snapshot(snapshot);
+                            self.terminal_loaded_thread = Some(thread_id);
+                        }
+                        Err(message) => self.set_error(message),
+                    }
+                }
+                Msg::ForgeList { thread_id, result } => {
+                    self.pending.remove("forge_list");
+                    if self.selected_thread != Some(thread_id) {
+                        continue;
+                    }
+                    match result {
+                        Ok(data) => {
+                            self.forge_info = Some(data.info);
+                            match data.reviews {
+                                Ok(reviews) => {
+                                    self.forge_reviews = reviews;
+                                    self.forge_reviews_error = None;
+                                }
+                                Err(message) => self.forge_reviews_error = Some(message),
+                            }
+                            match data.issues {
+                                Ok(issues) => {
+                                    self.forge_issues = issues;
+                                    self.forge_issues_error = None;
+                                }
+                                Err(message) => self.forge_issues_error = Some(message),
+                            }
+                            self.forge_loaded_thread = Some(thread_id);
+                        }
+                        Err(message) => self.set_error(message),
+                    }
+                }
+                Msg::WorkspaceMutation {
+                    kind,
+                    thread_id,
+                    result,
+                } => {
+                    self.pending.remove(kind.key());
+                    if self.selected_thread != Some(thread_id) {
+                        continue;
+                    }
+                    match result {
+                        Ok(outcome) => {
+                            self.error = None;
+                            self.notice = Some(outcome.note.clone());
+                            match kind {
+                                WorkspaceKind::GitStage => {
+                                    self.git_stage_path.clear();
+                                    self.git_output = Some(
+                                        outcome
+                                            .output
+                                            .clone()
+                                            .unwrap_or_else(|| outcome.note.clone()),
+                                    );
+                                    self.fetch_git(ctx, thread_id);
+                                }
+                                WorkspaceKind::GitCommit => {
+                                    self.git_commit_message.clear();
+                                    self.git_output = Some(
+                                        outcome
+                                            .output
+                                            .clone()
+                                            .unwrap_or_else(|| outcome.note.clone()),
+                                    );
+                                    self.fetch_git(ctx, thread_id);
+                                }
+                                WorkspaceKind::GitPush => {
+                                    self.git_output = Some(
+                                        outcome
+                                            .output
+                                            .clone()
+                                            .unwrap_or_else(|| outcome.note.clone()),
+                                    );
+                                    self.fetch_git(ctx, thread_id);
+                                }
+                                WorkspaceKind::FileSave => {
+                                    if let Some(saved) = outcome.saved_file {
+                                        self.current_file_path = Some(saved.path.clone());
+                                        self.current_file_text.clone_from(&saved.text);
+                                        self.current_file_loaded_text = saved.text;
+                                        self.current_file_revision = saved.revision;
+                                        self.files_message = Some(format!("Saved {}", saved.path));
+                                    }
+                                }
+                                WorkspaceKind::TerminalOpen
+                                | WorkspaceKind::TerminalInput
+                                | WorkspaceKind::TerminalInterrupt
+                                | WorkspaceKind::TerminalClose => {
+                                    if let Some(snapshot) = outcome.terminal {
+                                        self.apply_terminal_snapshot(snapshot);
+                                    }
+                                    if kind == WorkspaceKind::TerminalInput {
+                                        self.terminal_input.clear();
+                                    }
+                                    self.terminal_loaded_thread = Some(thread_id);
+                                    self.last_terminal_at = Some(Instant::now());
+                                }
+                                WorkspaceKind::TerminalCommand => {
+                                    self.terminal_command_output = outcome.output.clone();
+                                }
+                                WorkspaceKind::ForgeCreateReview => {
+                                    self.forge_review_title.clear();
+                                    self.forge_review_body.clear();
+                                    self.forge_review_base.clear();
+                                    self.forge_review_draft = false;
+                                    self.forge_created_url = outcome.created_url.clone();
+                                    self.fetch_forge(ctx, thread_id);
+                                }
+                                WorkspaceKind::ForgeCreateIssue => {
+                                    self.forge_issue_title.clear();
+                                    self.forge_issue_body.clear();
+                                    self.forge_created_url = outcome.created_url.clone();
+                                    self.fetch_forge(ctx, thread_id);
+                                }
+                            }
+                        }
+                        Err(message) => self.set_error(message),
+                    }
+                }
+                Msg::Mutation {
+                    kind,
+                    thread_id,
+                    result,
+                } => {
+                    self.pending.remove(kind.key());
+                    match result {
+                        Ok(outcome) => {
+                            self.error = None;
+                            self.notice = Some(outcome.note.clone());
+                            match kind {
+                                MutationKind::AddProject => {
+                                    self.new_project_path.clear();
+                                    self.new_project_name.clear();
+                                    if let Some(project_id) = outcome.project_id {
+                                        self.new_thread_project = Some(project_id);
+                                    }
+                                    self.refresh_lists(ctx);
+                                }
+                                MutationKind::AddThread => {
+                                    self.new_thread_title.clear();
+                                    self.new_thread_model.clear();
+                                    self.new_thread_branch.clear();
+                                    self.fetch_threads(ctx);
+                                    if let Some(new_id) = outcome.thread_id {
+                                        self.select_thread(ctx, new_id);
+                                    }
+                                }
+                                MutationKind::Send => {
+                                    if self.pending_send_text.as_deref()
+                                        == Some(self.composer.as_str())
+                                    {
+                                        self.composer.clear();
+                                    }
+                                    self.pending_send_text = None;
+                                    self.refresh_after_mutation(ctx, thread_id);
+                                }
+                                _ => self.refresh_after_mutation(ctx, thread_id),
+                            }
+                        }
+                        Err(message) => {
+                            if kind == MutationKind::Send {
+                                // Keep the draft so it can be retried.
+                                self.pending_send_text = None;
+                            }
+                            self.set_error(message);
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    fn refresh_after_mutation(&mut self, ctx: &egui::Context, thread_id: Option<i64>) {
+        if let Some(id) = thread_id.filter(|id| Some(*id) == self.selected_thread) {
+            self.fetch_snapshot(ctx, id);
+        }
+        self.fetch_threads(ctx);
+    }
+
+    /// Poll the selected thread's snapshot (fast while running) and the
+    /// thread list (slower), single-flighted by the pending set.
+    fn maybe_poll(&mut self, ctx: &egui::Context) {
+        let Some(thread_id) = self.selected_thread else {
+            return;
+        };
+        if !self.ready() || self.busy("snapshot") {
+            return;
+        }
+        let interval = self
+            .snapshot
+            .as_ref()
+            .filter(|snapshot| snapshot.thread.id == thread_id)
+            .map_or(Duration::ZERO, |snapshot| {
+                if snapshot.thread.status == "running" || !snapshot.queue.is_empty() {
+                    POLL_RUNNING
+                } else {
+                    POLL_IDLE
+                }
+            });
+        let due = self
+            .last_snapshot_at
+            .is_none_or(|last| last.elapsed() >= interval);
+        if due {
+            self.fetch_snapshot(ctx, thread_id);
+        }
+        let threads_due = self
+            .last_threads_at
+            .is_none_or(|last| last.elapsed() >= POLL_THREADS);
+        if threads_due {
+            self.fetch_threads(ctx);
+        }
+        // While the Terminal tab is showing a live session, poll its
+        // output. (The server also offers an SSE stream at
+        // `/terminal/events`, but polling matches the transcript model and
+        // reconnects trivially after errors.)
+        let terminal_running = self.workspace_tab == WorkspaceTab::Terminal
+            && self
+                .terminal_session
+                .as_ref()
+                .is_some_and(|session| session.running);
+        if terminal_running && !self.busy("terminal_get") {
+            let due = self
+                .last_terminal_at
+                .is_none_or(|last| last.elapsed() >= POLL_TERMINAL);
+            if due {
+                self.fetch_terminal(ctx, thread_id);
+            }
+        }
+    }
+
+    fn project_name(&self, project_id: i64) -> String {
+        self.projects
+            .iter()
+            .find(|project| project.id == project_id)
+            .map_or_else(
+                || format!("Project #{project_id}"),
+                |project| {
+                    if project.name.trim().is_empty() {
+                        project.path.clone()
+                    } else {
+                        project.name.clone()
+                    }
+                },
+            )
+    }
+
+    fn provider_available(&self, provider_id: &str) -> bool {
+        self.providers
+            .iter()
+            .any(|provider| provider.id == provider_id && provider.available)
+    }
+
+    // -- Form submissions (shared by buttons and Enter keys) --------------
+
+    fn try_add_project(&mut self, ctx: &egui::Context) {
+        let entered = self.new_project_path.trim();
+        if entered.is_empty() {
+            self.set_error("Enter a project directory path first.");
+            return;
+        }
+        let path = if self
+            .origin
+            .as_ref()
+            .is_some_and(workbench::server::local_url)
+        {
+            match absolutize(entered) {
+                Ok(path) => path,
+                Err(error) => {
+                    self.set_error(error);
+                    return;
+                }
+            }
+        } else {
+            entered.to_owned()
+        };
+        let mut spec = MutationSpec::new(MutationKind::AddProject);
+        spec.project_path = path;
+        spec.project_name = nonempty(&self.new_project_name);
+        self.mutate(ctx, spec);
+    }
+
+    fn try_create_thread(&mut self, ctx: &egui::Context) {
+        let Some(project_id) = self.new_thread_project else {
+            self.set_error("Add or select a project before creating a thread.");
+            return;
+        };
+        let title = self.new_thread_title.trim();
+        if title.is_empty() || title.len() > 240 || title.chars().any(char::is_control) {
+            self.set_error("Thread title must contain 1 to 240 bytes of text on one line.");
+            return;
+        }
+        if !self.provider_available(&self.new_thread_provider) {
+            self.set_error("Select an available provider (connect to the server first).");
+            return;
+        }
+        let model = match validated_model(&self.new_thread_model) {
+            Ok(model) => model,
+            Err(message) => {
+                self.set_error(message);
+                return;
+            }
+        };
+        let branch = nonempty(&self.new_thread_branch);
+        if branch
+            .as_deref()
+            .is_some_and(|branch| branch.len() > 240 || branch.chars().any(char::is_control))
+        {
+            self.set_error("Branch must contain 1 to 240 bytes of text on one line.");
+            return;
+        }
+        let mut spec = MutationSpec::new(MutationKind::AddThread);
+        spec.thread_project = project_id;
+        spec.title = title.to_owned();
+        spec.provider = self.new_thread_provider.clone();
+        spec.model = model;
+        spec.writable = self.new_thread_writable;
+        spec.branch = branch;
+        self.mutate(ctx, spec);
+    }
+
+    fn try_save_settings(&mut self, ctx: &egui::Context) {
+        let Some(thread_id) = self.selected_thread else {
+            return;
+        };
+        let title = self.settings_title.trim();
+        if title.is_empty() || title.len() > 240 || title.chars().any(char::is_control) {
+            self.set_error("Thread title must contain 1 to 240 bytes of text on one line.");
+            return;
+        }
+        if self.settings_provider.trim().is_empty() {
+            self.set_error("Select a provider.");
+            return;
+        }
+        let model = match validated_model(&self.settings_model) {
+            Ok(model) => model,
+            Err(message) => {
+                self.set_error(message);
+                return;
+            }
+        };
+        let mut spec = MutationSpec::new(MutationKind::Settings);
+        spec.thread_id = Some(thread_id);
+        spec.title = title.to_owned();
+        spec.provider = self.settings_provider.clone();
+        spec.model = model;
+        spec.writable = self.settings_writable;
+        self.mutate(ctx, spec);
+    }
+
+    fn try_send_composer(&mut self, ctx: &egui::Context) {
+        let Some(thread_id) = self.selected_thread else {
+            return;
+        };
+        let prompt = self.composer.clone();
+        if prompt.trim().is_empty() {
+            self.set_error("Write a prompt first.");
+            return;
+        }
+        if prompt.len() > MAX_PROMPT_BYTES || prompt.contains('\0') {
+            self.set_error(format!(
+                "Prompt must contain 1 to {MAX_PROMPT_BYTES} bytes of text without NUL bytes."
+            ));
+            return;
+        }
+        self.pending_send_text = Some(prompt.clone());
+        let mut spec = MutationSpec::new(MutationKind::Send);
+        spec.thread_id = Some(thread_id);
+        spec.prompt = Some(prompt);
+        self.mutate(ctx, spec);
+    }
+
+    fn try_git_stage(&mut self, ctx: &egui::Context) {
+        let Some(thread_id) = self.selected_thread else {
+            return;
+        };
+        let path = self.git_stage_path.trim();
+        if path.is_empty() || path.len() > 4096 || path.contains('\0') {
+            self.set_error("Enter a workspace-relative path to stage (1 to 4096 bytes, no NUL).");
+            return;
+        }
+        let mut spec = WorkspaceSpec::new(WorkspaceKind::GitStage, thread_id);
+        spec.value = path.to_owned();
+        self.workspace_mutate(ctx, spec);
+    }
+
+    fn try_git_commit(&mut self, ctx: &egui::Context) {
+        let Some(thread_id) = self.selected_thread else {
+            return;
+        };
+        let message = self.git_commit_message.trim();
+        if message.is_empty() || message.len() > 16_384 || message.contains('\0') {
+            self.set_error("Enter a commit message for the staged changes (no NUL).");
+            return;
+        }
+        let mut spec = WorkspaceSpec::new(WorkspaceKind::GitCommit, thread_id);
+        spec.value = message.to_owned();
+        self.workspace_mutate(ctx, spec);
+    }
+
+    fn try_git_push(&mut self, ctx: &egui::Context) {
+        let Some(thread_id) = self.selected_thread else {
+            return;
+        };
+        let spec = WorkspaceSpec::new(WorkspaceKind::GitPush, thread_id);
+        self.workspace_mutate(ctx, spec);
+    }
+
+    fn try_files_goto(&mut self, ctx: &egui::Context, thread_id: i64) {
+        let path = self.files_goto.trim();
+        if path.is_empty() || path.len() > 4096 || path.contains('\0') {
+            self.set_error("Enter a workspace-relative path to open (1 to 4096 bytes, no NUL).");
+            return;
+        }
+        // Ask for a directory; the background fetch falls back to reading
+        // a file when the path turns out to be one.
+        self.fetch_files(ctx, thread_id, path.to_owned(), false);
+    }
+
+    fn try_save_current_file(&mut self, ctx: &egui::Context) {
+        let Some(thread_id) = self.selected_thread else {
+            return;
+        };
+        let Some(path) = self.current_file_path.clone() else {
+            self.set_error("Open a file before saving.");
+            return;
+        };
+        if self.current_file_text.len() > MAX_FILE_SAVE_BYTES {
+            self.set_error(format!(
+                "File is {} bytes; the server accepts at most {MAX_FILE_SAVE_BYTES} bytes per save.",
+                self.current_file_text.len()
+            ));
+            return;
+        }
+        let mut spec = WorkspaceSpec::new(WorkspaceKind::FileSave, thread_id);
+        spec.path = path;
+        spec.file_text = self.current_file_text.clone();
+        spec.file_revision = self.current_file_revision.clone();
+        self.workspace_mutate(ctx, spec);
+    }
+
+    fn try_terminal_open(&mut self, ctx: &egui::Context) {
+        let Some(thread_id) = self.selected_thread else {
+            return;
+        };
+        let spec = WorkspaceSpec::new(WorkspaceKind::TerminalOpen, thread_id);
+        self.workspace_mutate(ctx, spec);
+    }
+
+    fn try_terminal_input(&mut self, ctx: &egui::Context) {
+        let Some(thread_id) = self.selected_thread else {
+            return;
+        };
+        if self.terminal_input.len() > MAX_TERMINAL_INPUT_BYTES
+            || self.terminal_input.contains('\0')
+        {
+            self.set_error(format!(
+                "Terminal input must contain at most {MAX_TERMINAL_INPUT_BYTES} bytes without NUL bytes."
+            ));
+            return;
+        }
+        let mut spec = WorkspaceSpec::new(WorkspaceKind::TerminalInput, thread_id);
+        spec.terminal_input.clone_from(&self.terminal_input);
+        self.workspace_mutate(ctx, spec);
+    }
+
+    fn try_terminal_interrupt(&mut self, ctx: &egui::Context) {
+        let Some(thread_id) = self.selected_thread else {
+            return;
+        };
+        let spec = WorkspaceSpec::new(WorkspaceKind::TerminalInterrupt, thread_id);
+        self.workspace_mutate(ctx, spec);
+    }
+
+    fn try_terminal_close(&mut self, ctx: &egui::Context) {
+        let Some(thread_id) = self.selected_thread else {
+            return;
+        };
+        let spec = WorkspaceSpec::new(WorkspaceKind::TerminalClose, thread_id);
+        self.workspace_mutate(ctx, spec);
+    }
+
+    fn try_terminal_command(&mut self, ctx: &egui::Context) {
+        let Some(thread_id) = self.selected_thread else {
+            return;
+        };
+        let command = self.terminal_command.trim();
+        if command.is_empty()
+            || self.terminal_command.len() > MAX_TERMINAL_INPUT_BYTES
+            || self.terminal_command.contains('\0')
+        {
+            self.set_error(format!(
+                "Command must contain 1 to {MAX_TERMINAL_INPUT_BYTES} bytes of text without NUL bytes."
+            ));
+            return;
+        }
+        let mut spec = WorkspaceSpec::new(WorkspaceKind::TerminalCommand, thread_id);
+        // Send the command as typed (the server runs it through the shell).
+        spec.command.clone_from(&self.terminal_command);
+        self.workspace_mutate(ctx, spec);
+    }
+
+    fn try_forge_create_review(&mut self, ctx: &egui::Context) {
+        let Some(thread_id) = self.selected_thread else {
+            return;
+        };
+        let title = self.forge_review_title.trim();
+        if title.is_empty()
+            || title.len() > 1000
+            || title.chars().any(|c| c.is_control())
+            || self.forge_review_body.len() > 60_000
+            || self.forge_review_body.contains('\0')
+        {
+            self.set_error(
+                "Enter a one-line review title (up to 1000 bytes) and a body without NUL bytes.",
+            );
+            return;
+        }
+        let mut spec = WorkspaceSpec::new(WorkspaceKind::ForgeCreateReview, thread_id);
+        spec.forge_title = title.to_owned();
+        spec.forge_body.clone_from(&self.forge_review_body);
+        spec.forge_base = nonempty(&self.forge_review_base);
+        spec.forge_draft = self.forge_review_draft;
+        self.workspace_mutate(ctx, spec);
+    }
+
+    fn try_forge_create_issue(&mut self, ctx: &egui::Context) {
+        let Some(thread_id) = self.selected_thread else {
+            return;
+        };
+        let title = self.forge_issue_title.trim();
+        if title.is_empty()
+            || title.len() > 1000
+            || title.chars().any(|c| c.is_control())
+            || self.forge_issue_body.len() > 60_000
+            || self.forge_issue_body.contains('\0')
+        {
+            self.set_error(
+                "Enter a one-line issue title (up to 1000 bytes) and a body without NUL bytes.",
+            );
+            return;
+        }
+        let mut spec = WorkspaceSpec::new(WorkspaceKind::ForgeCreateIssue, thread_id);
+        spec.forge_title = title.to_owned();
+        spec.forge_body.clone_from(&self.forge_issue_body);
+        self.workspace_mutate(ctx, spec);
+    }
+
+    // -- Panels ------------------------------------------------------------
+
+    fn ui_top_bar(&mut self, ui: &mut egui::Ui, ctx: &egui::Context) {
+        ui.horizontal_wrapped(|ui| {
+            ui.heading("Workbench");
+            ui.label("desktop client");
+            if self.busy("connect") {
+                ui.spinner();
+                ui.label("connecting…");
+            } else if self.busy("lists") {
+                ui.spinner();
+                ui.label("refreshing lists…");
+            }
+            let status = if self.connected {
+                match &self.origin {
+                    Some(origin) => (format!("Connected to {origin}"), status_color("completed")),
+                    None => ("Connected".to_owned(), status_color("completed")),
+                }
+            } else if self.origin.is_some() && self.token_source != TokenSource::Unresolved {
+                (
+                    "Not connected — see below".to_owned(),
+                    status_color("failed"),
+                )
+            } else {
+                ("Not connected".to_owned(), status_color("failed"))
+            };
+            ui.colored_label(status.1, status.0);
+            if ui
+                .add_enabled(
+                    !self.busy("connect") && !self.busy("lists"),
+                    egui::Button::new("Refresh"),
+                )
+                .clicked()
+            {
+                self.refresh_lists(ctx);
+            }
+            if ui
+                .checkbox(&mut self.show_archived, "Show archived threads")
+                .changed()
+            {
+                self.fetch_threads(ctx);
+            }
+        });
+
+        ui.horizontal_wrapped(|ui| {
+            ui.label("Server");
+            let url_response = ui.add(
+                egui::TextEdit::singleline(&mut self.server_url)
+                    .hint_text(DEFAULT_URL)
+                    .desired_width(300.0),
+            );
+            if enter_pressed(ui, &url_response) {
+                self.connect(ctx);
+            }
+            ui.label("Token file");
+            let path_response = ui.add(
+                egui::TextEdit::singleline(&mut self.token_path)
+                    .hint_text("/path/to/access-token")
+                    .desired_width(250.0),
+            );
+            if enter_pressed(ui, &path_response) {
+                self.connect(ctx);
+            }
+            ui.label("Token");
+            let token_response = ui.add(
+                egui::TextEdit::singleline(&mut self.typed_token)
+                    .password(true)
+                    .hint_text("optional, this session only")
+                    .desired_width(200.0),
+            );
+            if enter_pressed(ui, &token_response) {
+                self.connect(ctx);
+            }
+            if ui
+                .add_enabled(!self.busy("connect"), egui::Button::new("Connect"))
+                .clicked()
+            {
+                self.connect(ctx);
+            }
+        });
+
+        ui.horizontal_wrapped(|ui| {
+            ui.label(self.token_source.describe());
+        });
+        ui.horizontal_wrapped(|ui| {
+            ui.label(
+                "Connect applies the URL and token above. Remote servers must use HTTPS; \
+                 credentials in the URL are rejected and redirects are not followed.",
+            );
+        });
+
+        let error = self.error.clone();
+        if let Some(error) = error {
+            ui.horizontal_wrapped(|ui| {
+                ui.colored_label(Color32::from_rgb(220, 38, 38), format!("Error: {error}"));
+                if ui.button("Dismiss").clicked() {
+                    self.error = None;
+                }
+            });
+        } else if let Some(notice) = self.notice.clone() {
+            ui.horizontal_wrapped(|ui| {
+                ui.colored_label(Color32::from_rgb(22, 163, 74), notice);
+            });
+        }
+    }
+
+    fn ui_sidebar(&mut self, ui: &mut egui::Ui, ctx: &egui::Context) {
+        egui::ScrollArea::vertical()
+            .id_salt("sidebar_scroll")
+            .auto_shrink([false, false])
+            .show(ui, |ui| {
+                // -- Projects ---------------------------------------------
+                ui.label(RichText::new("Projects").strong());
+                ui.label(format!("{} registered", self.projects.len()));
+                if self.projects.is_empty() {
+                    ui.label("No projects yet. Add one below.");
+                } else {
+                    let mut clicked_project = None;
+                    for project in &self.projects {
+                        let selected = self.new_thread_project == Some(project.id);
+                        if ui
+                            .selectable_label(selected, project.name.clone())
+                            .clicked()
+                        {
+                            clicked_project = Some(project.id);
+                        }
+                        ui.label(project.path.clone());
+                    }
+                    if let Some(project_id) = clicked_project {
+                        self.new_thread_project = Some(project_id);
+                    }
+                }
+
+                ui.label("Add project");
+                let path_response = ui.add(
+                    egui::TextEdit::singleline(&mut self.new_project_path)
+                        .hint_text("/absolute/path/to/project")
+                        .desired_width(f32::INFINITY),
+                );
+                let path_entered = enter_pressed(ui, &path_response);
+                let name_response = ui.add(
+                    egui::TextEdit::singleline(&mut self.new_project_name)
+                        .hint_text("Name (optional — defaults to the folder name)")
+                        .desired_width(f32::INFINITY),
+                );
+                let name_entered = enter_pressed(ui, &name_response);
+                let can_add = !self.new_project_path.trim().is_empty()
+                    && !self.busy("add_project")
+                    && self.ready();
+                if ui
+                    .add_enabled(can_add, egui::Button::new("Add project"))
+                    .clicked()
+                    || path_entered
+                    || name_entered
+                {
+                    self.try_add_project(ctx);
+                }
+
+                ui.separator();
+
+                // -- Threads ----------------------------------------------
+                ui.label(RichText::new("Threads").strong());
+                ui.label(format!(
+                    "{} {}",
+                    self.threads.len(),
+                    if self.show_archived {
+                        "archived"
+                    } else {
+                        "active"
+                    }
+                ));
+                if self.threads.is_empty() {
+                    ui.label("No threads to show. Create one below.");
+                } else {
+                    let mut clicked_thread = None;
+                    for thread in &self.threads {
+                        let selected = self.selected_thread == Some(thread.id);
+                        let title = if thread.title.trim().is_empty() {
+                            "Untitled thread".to_owned()
+                        } else {
+                            thread.title.clone()
+                        };
+                        if ui
+                            .selectable_label(selected, RichText::new(title).strong())
+                            .clicked()
+                        {
+                            clicked_thread = Some(thread.id);
+                        }
+                        let project = self.project_name(thread.project_id);
+                        let model = thread
+                            .model
+                            .as_deref()
+                            .map(str::trim)
+                            .filter(|model| !model.is_empty())
+                            .map_or(String::new(), |model| format!(" · {model}"));
+                        let access = if thread.writable {
+                            "Writable"
+                        } else {
+                            "Read-only"
+                        };
+                        let archived = if thread.archived { " · Archived" } else { "" };
+                        ui.horizontal_wrapped(|ui| {
+                            ui.label(project);
+                            ui.label(format!("{}{model}", thread.provider));
+                            ui.colored_label(status_color(&thread.status), thread.status.clone());
+                            ui.label(format!("{access}{archived}"));
+                        });
+                    }
+                    if let Some(thread_id) = clicked_thread {
+                        self.select_thread(ctx, thread_id);
+                    }
+                }
+
+                ui.separator();
+
+                // -- New thread --------------------------------------------
+                ui.label(RichText::new("New thread").strong());
+                ui.label("Project");
+                if self.projects.is_empty() {
+                    ui.label("Add a project first.");
+                } else {
+                    let mut clicked_project = None;
+                    for project in &self.projects {
+                        let selected = self.new_thread_project == Some(project.id);
+                        if ui
+                            .selectable_label(selected, project.name.clone())
+                            .clicked()
+                        {
+                            clicked_project = Some(project.id);
+                        }
+                    }
+                    if let Some(project_id) = clicked_project {
+                        self.new_thread_project = Some(project_id);
+                    }
+                }
+
+                ui.label("Title");
+                let title_response = ui.add(
+                    egui::TextEdit::singleline(&mut self.new_thread_title)
+                        .hint_text("Thread title")
+                        .desired_width(f32::INFINITY),
+                );
+                let title_entered = enter_pressed(ui, &title_response);
+
+                ui.label("Provider");
+                if self.providers.is_empty() {
+                    ui.label("Loading providers… (connect to the server first)");
+                } else {
+                    let providers = self.providers.clone();
+                    let mut clicked_provider = None;
+                    for provider in &providers {
+                        let selected = self.new_thread_provider == provider.id;
+                        let text = if provider.available {
+                            format!("{} ({})", provider.label, provider.command)
+                        } else {
+                            format!("{} ({}) (unavailable)", provider.label, provider.command)
+                        };
+                        let response = if provider.available {
+                            ui.selectable_label(selected, text)
+                        } else {
+                            ui.add_enabled(false, egui::Button::selectable(selected, text))
+                        };
+                        if response.clicked() && provider.available {
+                            clicked_provider = Some(provider.id.clone());
+                        }
+                    }
+                    if let Some(provider_id) = clicked_provider {
+                        self.new_thread_provider = provider_id;
+                    }
+                }
+
+                ui.label("Model (optional)");
+                ui.add(
+                    egui::TextEdit::singleline(&mut self.new_thread_model)
+                        .hint_text("Provider default")
+                        .desired_width(f32::INFINITY),
+                );
+                ui.checkbox(&mut self.new_thread_writable, "Writable workspace");
+                ui.label("Branch (optional)");
+                ui.add(
+                    egui::TextEdit::singleline(&mut self.new_thread_branch)
+                        .hint_text("New worktree branch")
+                        .desired_width(f32::INFINITY),
+                );
+                ui.label(
+                    "Leave branch blank to work in the project directory; \
+                     a branch creates a separate worktree.",
+                );
+                let can_create = self.new_thread_project.is_some()
+                    && !self.new_thread_title.trim().is_empty()
+                    && self.provider_available(&self.new_thread_provider)
+                    && !self.busy("add_thread")
+                    && self.ready();
+                if ui
+                    .add_enabled(can_create, egui::Button::new("Create thread"))
+                    .clicked()
+                    || title_entered
+                {
+                    self.try_create_thread(ctx);
+                }
+            });
+    }
+
+    fn ui_settings_editor(&mut self, ui: &mut egui::Ui, running: bool) -> bool {
+        ui.label(RichText::new("Thread settings").strong());
+        ui.horizontal_wrapped(|ui| {
+            ui.label("Title");
+            ui.add(egui::TextEdit::singleline(&mut self.settings_title).desired_width(280.0));
+            ui.label("Model");
+            ui.add(
+                egui::TextEdit::singleline(&mut self.settings_model)
+                    .hint_text("Provider default")
+                    .desired_width(220.0),
+            );
+            ui.checkbox(&mut self.settings_writable, "Writable workspace");
+        });
+        ui.label("Provider");
+        ui.horizontal_wrapped(|ui| {
+            let providers = self.providers.clone();
+            let mut clicked_provider = None;
+            for provider in &providers {
+                let selected = self.settings_provider == provider.id;
+                let text = if provider.available {
+                    provider.label.clone()
+                } else {
+                    format!("{} (unavailable)", provider.label)
+                };
+                let response = if provider.available {
+                    ui.selectable_label(selected, text)
+                } else {
+                    ui.add_enabled(false, egui::Button::selectable(selected, text))
+                };
+                if response.clicked() && provider.available {
+                    clicked_provider = Some(provider.id.clone());
+                }
+            }
+            // Preserve a provider the server no longer lists, instead of
+            // silently switching when saving unrelated settings.
+            if !providers
+                .iter()
+                .any(|provider| provider.id == self.settings_provider)
+                && !self.settings_provider.trim().is_empty()
+            {
+                ui.label(format!("Current: {}", self.settings_provider));
+            }
+            if let Some(provider_id) = clicked_provider {
+                self.settings_provider = provider_id;
+            }
+        });
+        if running {
+            ui.label("Wait for the run to finish before saving settings.");
+        }
+        ui.add_enabled(
+            !running
+                && !self.settings_title.trim().is_empty()
+                && !self.busy("settings")
+                && self.ready(),
+            egui::Button::new("Save settings"),
+        )
+        .clicked()
+    }
+
+    fn ui_central(&mut self, ui: &mut egui::Ui, ctx: &egui::Context) {
+        let Some(selected_id) = self.selected_thread else {
+            ui.vertical_centered(|ui| {
+                ui.add_space(80.0);
+                ui.heading("Select a thread");
+                ui.label(
+                    "Choose a thread in the sidebar to read its transcript and send \
+                     prompts, or create a new thread to get started.",
+                );
+                if self.busy("connect") {
+                    ui.spinner();
+                    ui.label("Connecting to the server…");
+                }
+            });
+            return;
+        };
+
+        let snapshot_thread = self
+            .snapshot
+            .as_ref()
+            .filter(|snapshot| snapshot.thread.id == selected_id)
+            .map(|snapshot| snapshot.thread.clone());
+        let Some(thread) = snapshot_thread else {
+            ui.horizontal(|ui| {
+                ui.spinner();
+                ui.label(format!("Loading thread #{selected_id}…"));
+                if ui.button("Retry").clicked() {
+                    self.fetch_snapshot(ctx, selected_id);
+                }
+            });
+            return;
+        };
+
+        let queue = self
+            .snapshot
+            .as_ref()
+            .filter(|snapshot| snapshot.thread.id == selected_id)
+            .map_or_else(Vec::new, |snapshot| snapshot.queue.clone());
+        let recent_runs: Vec<Run> = self
+            .snapshot
+            .as_ref()
+            .filter(|snapshot| snapshot.thread.id == selected_id)
+            .map_or_else(Vec::new, |snapshot| {
+                snapshot.runs.iter().rev().take(3).cloned().collect()
+            });
+        let running = thread.status == "running";
+
+        let title = if thread.title.trim().is_empty() {
+            "Untitled thread".to_owned()
+        } else {
+            thread.title.clone()
+        };
+        ui.heading(title);
+        let model = thread
+            .model
+            .as_deref()
+            .map(str::trim)
+            .filter(|model| !model.is_empty())
+            .map_or("(default model)".to_owned(), |model| model.to_owned());
+        let access = if thread.writable {
+            "Writable"
+        } else {
+            "Read-only"
+        };
+        let archived = if thread.archived { " · Archived" } else { "" };
+        ui.horizontal_wrapped(|ui| {
+            ui.label(format!("Thread #{}", thread.id));
+            ui.colored_label(status_color(&thread.status), thread.status.clone());
+            ui.label(format!("Project: {}", self.project_name(thread.project_id)));
+            ui.label(format!("Provider: {} ({model})", thread.provider));
+            ui.label(format!("{access}{archived}"));
+        });
+        ui.label(format!("Working directory: {}", thread.cwd));
+
+        ui.horizontal_wrapped(|ui| {
+            for tab in [
+                WorkspaceTab::Chat,
+                WorkspaceTab::Git,
+                WorkspaceTab::Files,
+                WorkspaceTab::Terminal,
+                WorkspaceTab::SourceControl,
+            ] {
+                if ui
+                    .selectable_label(self.workspace_tab == tab, tab.label())
+                    .clicked()
+                    && self.workspace_tab != tab
+                {
+                    self.workspace_tab = tab;
+                    self.ensure_workspace_loaded(ctx, selected_id);
+                }
+            }
+        });
+
+        if self.workspace_tab != WorkspaceTab::Chat {
+            let cwd = thread.cwd.clone();
+            let archived = thread.archived;
+            self.ui_workspace_panel(ui, ctx, selected_id, &cwd, archived, running);
+            return;
+        }
+
+        // Intents collected during rendering, executed at the end so no
+        // borrowing of the snapshot outlives the widgets that read it.
+        let mut cancel_clicked = false;
+        let mut archive_clicked = false;
+        let mut restore_clicked = false;
+        let mut queue_start_clicked = false;
+        let mut refresh_clicked = false;
+        let mut remove_queue_id: Option<i64> = None;
+        let mut approval_decision = None;
+
+        ui.horizontal_wrapped(|ui| {
+            if running {
+                cancel_clicked = ui
+                    .add_enabled(!self.busy("cancel"), egui::Button::new("Cancel run"))
+                    .clicked();
+            }
+            if !queue.is_empty() && !running && !thread.archived {
+                queue_start_clicked = ui
+                    .add_enabled(
+                        !self.busy("queue_start"),
+                        egui::Button::new("Run next queued prompt"),
+                    )
+                    .clicked();
+            }
+            if thread.archived {
+                restore_clicked = ui
+                    .add_enabled(!self.busy("archive"), egui::Button::new("Restore thread"))
+                    .clicked();
+            } else {
+                archive_clicked = ui
+                    .add_enabled(
+                        !running && !self.busy("archive"),
+                        egui::Button::new("Archive thread"),
+                    )
+                    .clicked();
+            }
+            refresh_clicked = ui
+                .add_enabled(
+                    !self.busy("snapshot"),
+                    egui::Button::new("Refresh transcript"),
+                )
+                .clicked();
+            if self.busy("snapshot") {
+                ui.spinner();
+            }
+        });
+        if !thread.archived && running {
+            ui.label("Archiving is available once the run finishes.");
+        }
+
+        ui.separator();
+        let save_settings_clicked = self.ui_settings_editor(ui, running);
+
+        if let Some(snapshot) = self
+            .snapshot
+            .as_ref()
+            .filter(|snapshot| snapshot.thread.id == selected_id)
+        {
+            for approval in &snapshot.approvals {
+                ui.group(|ui| {
+                    ui.label(RichText::new(&approval.title).strong());
+                    ui.label(egui::RichText::new(&approval.details).monospace());
+                    ui.horizontal_wrapped(|ui| {
+                        for (approved, label) in [(true, "Approve once"), (false, "Decline")] {
+                            if ui
+                                .add_enabled(!self.busy("approval"), egui::Button::new(label))
+                                .clicked()
+                            {
+                                approval_decision = Some(workbench::provider::ApprovalDecision {
+                                    request_id: approval.request_id.clone(),
+                                    approved,
+                                });
+                            }
+                        }
+                    });
+                });
+            }
+        }
+
+        if !queue.is_empty() {
+            ui.separator();
+            ui.label(RichText::new(format!("Queued prompts ({})", queue.len())).strong());
+            egui::ScrollArea::vertical()
+                .id_salt("queue_list")
+                .max_height(130.0)
+                .auto_shrink([false, true])
+                .show(ui, |ui| {
+                    for item in &queue {
+                        ui.horizontal_wrapped(|ui| {
+                            let mut preview: String = item.prompt.chars().take(500).collect();
+                            if item.prompt.chars().count() > 500 {
+                                preview.push('…');
+                            }
+                            ui.label(preview);
+                            if ui
+                                .add_enabled(
+                                    !self.busy("queue_remove"),
+                                    egui::Button::new("Remove"),
+                                )
+                                .clicked()
+                            {
+                                remove_queue_id = Some(item.id);
+                            }
+                        });
+                    }
+                });
+            if !running && !thread.archived {
+                ui.label("Queued prompts run automatically after the current run, or start the next one now.");
+            }
+        }
+
+        if !recent_runs.is_empty() {
+            ui.separator();
+            ui.label(RichText::new("Recent runs").strong());
+            for run in &recent_runs {
+                ui.horizontal_wrapped(|ui| {
+                    ui.label(format!("#{}", run.id));
+                    ui.colored_label(status_color(&run.status), run.status.clone());
+                    ui.label(format!("started {}", format_run_time(run.started_at)));
+                    if let Some(ended) = run.ended_at {
+                        ui.label(format!("ended {}", format_run_time(ended)));
+                    }
+                });
+            }
+        }
+
+        ui.separator();
+        ui.horizontal(|ui| {
+            ui.label(RichText::new("Transcript").strong());
+            if running {
+                ui.colored_label(status_color("running"), "Live — polling");
+            }
+            let count = self
+                .snapshot
+                .as_ref()
+                .filter(|snapshot| snapshot.thread.id == selected_id)
+                .map_or(0, |snapshot| snapshot.messages.len());
+            ui.label(format!("{count} messages"));
+        });
+
+        egui::ScrollArea::vertical()
+            .id_salt("transcript")
+            .auto_shrink([false, false])
+            .stick_to_bottom(true)
+            .show(ui, |ui| {
+                let Some(snapshot) = self
+                    .snapshot
+                    .as_ref()
+                    .filter(|snapshot| snapshot.thread.id == selected_id)
+                else {
+                    return;
+                };
+                if snapshot.messages.is_empty() {
+                    ui.label("No messages yet.");
+                    return;
+                }
+                for message in &snapshot.messages {
+                    ui.horizontal_wrapped(|ui| {
+                        ui.colored_label(
+                            role_color(&message.role),
+                            RichText::new(message.role.clone()).strong(),
+                        );
+                        if message.created_at > 0 {
+                            ui.label(format_timestamp(message.created_at));
+                        }
+                    });
+                    if message.role == "tool" || message.role == "status" {
+                        ui.label(RichText::new(message.text.clone()).monospace());
+                    } else {
+                        ui.label(message.text.clone());
+                    }
+                    ui.add_space(6.0);
+                }
+            });
+
+        // Execute this frame's intents.
+        if refresh_clicked {
+            self.fetch_snapshot(ctx, selected_id);
+        }
+        if cancel_clicked {
+            let mut spec = MutationSpec::new(MutationKind::Cancel);
+            spec.thread_id = Some(selected_id);
+            self.mutate(ctx, spec);
+        }
+        if archive_clicked || restore_clicked {
+            let mut spec = MutationSpec::new(if archive_clicked {
+                MutationKind::Archive
+            } else {
+                MutationKind::Restore
+            });
+            spec.thread_id = Some(selected_id);
+            spec.archived = restore_clicked;
+            self.mutate(ctx, spec);
+        }
+        if queue_start_clicked {
+            let mut spec = MutationSpec::new(MutationKind::QueueStart);
+            spec.thread_id = Some(selected_id);
+            self.mutate(ctx, spec);
+        }
+        if let Some(prompt_id) = remove_queue_id {
+            let mut spec = MutationSpec::new(MutationKind::QueueRemove);
+            spec.thread_id = Some(selected_id);
+            spec.queue_prompt_id = Some(prompt_id);
+            self.mutate(ctx, spec);
+        }
+        if save_settings_clicked {
+            self.try_save_settings(ctx);
+        }
+        if let Some(decision) = approval_decision {
+            let mut spec = MutationSpec::new(MutationKind::Approval);
+            spec.thread_id = Some(selected_id);
+            spec.approval = Some(decision);
+            self.mutate(ctx, spec);
+        }
+    }
+
+    fn ui_workspace_panel(
+        &mut self,
+        ui: &mut egui::Ui,
+        ctx: &egui::Context,
+        thread_id: i64,
+        cwd: &str,
+        archived: bool,
+        running: bool,
+    ) {
+        match self.workspace_tab {
+            WorkspaceTab::Chat => {}
+            WorkspaceTab::Git => {
+                egui::ScrollArea::vertical()
+                    .id_salt("git_tab_scroll")
+                    .auto_shrink([false, false])
+                    .show(ui, |ui| {
+                        self.ui_git_panel(ui, ctx, thread_id, cwd, archived, running);
+                    });
+            }
+            WorkspaceTab::Files => {
+                egui::ScrollArea::vertical()
+                    .id_salt("files_tab_scroll")
+                    .auto_shrink([false, false])
+                    .show(ui, |ui| {
+                        self.ui_files_panel(ui, ctx, thread_id, cwd, archived);
+                    });
+            }
+            WorkspaceTab::Terminal => {
+                self.ui_terminal_panel(ui, ctx, thread_id, cwd, archived);
+            }
+            WorkspaceTab::SourceControl => {
+                egui::ScrollArea::vertical()
+                    .id_salt("source_control_tab_scroll")
+                    .auto_shrink([false, false])
+                    .show(ui, |ui| {
+                        self.ui_source_control_panel(ui, ctx, thread_id, cwd, archived, running);
+                    });
+            }
+        }
+    }
+
+    fn ui_git_panel(
+        &mut self,
+        ui: &mut egui::Ui,
+        ctx: &egui::Context,
+        thread_id: i64,
+        cwd: &str,
+        archived: bool,
+        running: bool,
+    ) {
+        ui.label(RichText::new("Git").strong());
+        ui.label(format!("Working directory: {cwd}"));
+        ui.horizontal_wrapped(|ui| {
+            if ui
+                .add_enabled(
+                    self.ready() && !self.busy("git_view"),
+                    egui::Button::new("Refresh Git status"),
+                )
+                .clicked()
+            {
+                self.fetch_git(ctx, thread_id);
+            }
+            if self.busy("git_view") {
+                ui.spinner();
+                ui.label("loading Git data…");
+            }
+            if self.busy("git_action") {
+                ui.spinner();
+                ui.label("Git action running…");
+            }
+        });
+        if archived {
+            ui.label("This thread is archived. Restore it before staging, committing, or pushing.");
+        } else if running {
+            ui.label("Wait for the current run to finish before staging, committing, or pushing.");
+        }
+        if let Some(output) = self.git_output.clone() {
+            ui_code_block(
+                ui,
+                "git_action_output",
+                "Last Git action output",
+                &output,
+                120.0,
+            );
+        }
+        let Some(view) = self.git_view.clone() else {
+            if self.git_thread == Some(thread_id) {
+                ui.label("Git data could not be loaded. See the error above, then retry.");
+            } else {
+                ui.label("No Git data loaded yet.");
+            }
+            if ui
+                .add_enabled(
+                    self.ready() && !self.busy("git_view"),
+                    egui::Button::new("Load Git status"),
+                )
+                .clicked()
+            {
+                self.fetch_git(ctx, thread_id);
+            }
+            return;
+        };
+
+        ui_code_block(ui, "git_status", "Working tree status", &view.status, 180.0);
+
+        let actions_disabled = archived || running || !self.ready();
+        ui.separator();
+        ui.label(RichText::new("Stage, commit, push").strong());
+
+        ui.label("Stage path");
+        let stage_response = ui.add_enabled(
+            !actions_disabled,
+            egui::TextEdit::singleline(&mut self.git_stage_path)
+                .hint_text("src/lib.rs")
+                .desired_width(360.0),
+        );
+        let stage_entered = enter_pressed(ui, &stage_response);
+        let stage_clicked = ui
+            .add_enabled(
+                !actions_disabled
+                    && !self.git_stage_path.trim().is_empty()
+                    && !self.busy("git_action"),
+                egui::Button::new("Stage path"),
+            )
+            .clicked();
+        if stage_clicked || (stage_entered && !actions_disabled) {
+            self.try_git_stage(ctx);
+        }
+
+        ui.label("Commit message (staged changes only)");
+        ui.add_enabled(
+            !actions_disabled,
+            egui::TextEdit::multiline(&mut self.git_commit_message)
+                .hint_text("Describe the staged changes")
+                .desired_rows(2)
+                .desired_width(520.0),
+        );
+        if ui
+            .add_enabled(
+                !actions_disabled
+                    && !self.git_commit_message.trim().is_empty()
+                    && !self.busy("git_action"),
+                egui::Button::new("Commit staged changes"),
+            )
+            .clicked()
+        {
+            self.try_git_commit(ctx);
+        }
+
+        if ui
+            .add_enabled(
+                !actions_disabled && !self.busy("git_action"),
+                egui::Button::new("Push branch"),
+            )
+            .clicked()
+        {
+            self.try_git_push(ctx);
+        }
+
+        ui_code_block(ui, "git_diff", "Diff", &view.diff, 260.0);
+        ui_code_block(ui, "git_log", "Recent commits", &view.log, 140.0);
+    }
+
+    fn ui_files_panel(
+        &mut self,
+        ui: &mut egui::Ui,
+        ctx: &egui::Context,
+        thread_id: i64,
+        cwd: &str,
+        archived: bool,
+    ) {
+        ui.label(RichText::new("Files").strong());
+        ui.label(format!("Working directory: {cwd}"));
+        let dirty = self.current_file_path.is_some()
+            && self.current_file_text != self.current_file_loaded_text;
+        ui.horizontal_wrapped(|ui| {
+            if ui
+                .add_enabled(
+                    self.ready() && !self.busy("files"),
+                    egui::Button::new("Refresh listing"),
+                )
+                .clicked()
+            {
+                let path = self.files_path.clone();
+                self.fetch_files(ctx, thread_id, path, false);
+            }
+            if self.busy("files") {
+                ui.spinner();
+                ui.label("loading…");
+            }
+        });
+
+        ui.label(RichText::new(format!("Directory: {}", self.files_path)).monospace());
+        ui.horizontal_wrapped(|ui| {
+            match parent_path(&self.files_path) {
+                Some(parent) => {
+                    if ui
+                        .add_enabled(
+                            !dirty && self.ready() && !self.busy("files"),
+                            egui::Button::new("Up to parent folder"),
+                        )
+                        .clicked()
+                    {
+                        self.fetch_files(ctx, thread_id, parent, false);
+                    }
+                }
+                None => {
+                    ui.label("Workspace root");
+                }
+            }
+            let goto_response = ui.add(
+                egui::TextEdit::singleline(&mut self.files_goto)
+                    .hint_text("Open path, e.g. src/lib.rs")
+                    .desired_width(320.0),
+            );
+            let goto_entered = enter_pressed(ui, &goto_response);
+            let goto_clicked = ui
+                .add_enabled(
+                    !dirty
+                        && self.ready()
+                        && !self.busy("files")
+                        && !self.files_goto.trim().is_empty(),
+                    egui::Button::new("Open path"),
+                )
+                .clicked();
+            if goto_clicked || (goto_entered && !dirty) {
+                self.try_files_goto(ctx, thread_id);
+            }
+        });
+        if dirty && let Some(path) = self.current_file_path.clone() {
+            ui.colored_label(
+                Color32::from_rgb(217, 119, 6),
+                format!("Unsaved changes in {path} — Save or Reload before opening another file."),
+            );
+        }
+
+        let entries = self.files_entries.clone();
+        ui.label(RichText::new(format!("Entries ({})", entries.len())).strong());
+        if entries.is_empty() && self.files_loaded_thread == Some(thread_id) {
+            ui.label("This folder is empty.");
+        }
+        let mut clicked_entry: Option<(String, bool)> = None;
+        egui::ScrollArea::vertical()
+            .id_salt("files_entries")
+            .max_height(210.0)
+            .auto_shrink([false, true])
+            .show(ui, |ui| {
+                for entry in &entries {
+                    let label = if entry.directory {
+                        format!("{}/", entry.name)
+                    } else {
+                        entry.name.clone()
+                    };
+                    if ui
+                        .add_enabled(!dirty && self.ready(), egui::Button::new(label))
+                        .clicked()
+                    {
+                        clicked_entry = Some((entry.path.clone(), entry.directory));
+                    }
+                }
+            });
+        if let Some((path, is_directory)) = clicked_entry {
+            self.fetch_files(ctx, thread_id, path, !is_directory);
+        }
+
+        ui.separator();
+        match self.current_file_path.clone() {
+            Some(path) => {
+                ui.horizontal_wrapped(|ui| {
+                    ui.label(RichText::new(path.clone()).strong());
+                    if dirty {
+                        ui.colored_label(Color32::from_rgb(217, 119, 6), "unsaved changes");
+                    }
+                    let save_clicked = ui
+                        .add_enabled(
+                            !archived
+                                && dirty
+                                && self.ready()
+                                && !self.busy("file_save")
+                                && self.current_file_text.len() <= MAX_FILE_SAVE_BYTES,
+                            egui::Button::new("Save file"),
+                        )
+                        .clicked();
+                    let reload_label = if dirty {
+                        "Reload (discard changes)"
+                    } else {
+                        "Reload"
+                    };
+                    let reload_clicked = ui
+                        .add_enabled(
+                            self.ready() && !self.busy("files"),
+                            egui::Button::new(reload_label),
+                        )
+                        .clicked();
+                    if save_clicked {
+                        self.try_save_current_file(ctx);
+                    }
+                    if reload_clicked {
+                        self.fetch_files(ctx, thread_id, path.clone(), true);
+                    }
+                    if self.busy("file_save") {
+                        ui.spinner();
+                    }
+                });
+                if archived {
+                    ui.label("This thread is archived. Restore it to edit and save files.");
+                }
+                ui.add_enabled(
+                    !archived,
+                    egui::TextEdit::multiline(&mut self.current_file_text)
+                        .desired_rows(12)
+                        .desired_width(f32::INFINITY)
+                        .font(egui::FontId::monospace(13.0)),
+                );
+                let bytes = self.current_file_text.len();
+                if bytes > MAX_FILE_SAVE_BYTES {
+                    ui.colored_label(
+                        Color32::from_rgb(220, 38, 38),
+                        format!("{bytes} bytes — over the {MAX_FILE_SAVE_BYTES}-byte save limit."),
+                    );
+                } else {
+                    ui.label(format!("{bytes} bytes"));
+                }
+                if let Some(message) = self.files_message.clone() {
+                    ui.colored_label(Color32::from_rgb(22, 163, 74), message);
+                }
+            }
+            None => {
+                ui.label(
+                    "Select a file above to read and edit it. Paths stay inside the \
+                     workspace, and saving checks that the file has not changed \
+                     since it was opened.",
+                );
+            }
+        }
+    }
+
+    fn ui_terminal_panel(
+        &mut self,
+        ui: &mut egui::Ui,
+        ctx: &egui::Context,
+        thread_id: i64,
+        cwd: &str,
+        archived: bool,
+    ) {
+        ui.label(RichText::new("Terminal").strong());
+        ui.label(format!("Working directory: {cwd}"));
+
+        let session = self.terminal_session.clone();
+        let running = session.as_ref().is_some_and(|shell| shell.running);
+        let has_session = session.is_some();
+
+        ui.horizontal_wrapped(|ui| {
+            if running {
+                ui.colored_label(status_color("running"), "Running");
+            } else if has_session {
+                ui.colored_label(
+                    Color32::from_rgb(217, 119, 6),
+                    "Shell exited — output retained",
+                );
+            } else {
+                ui.label("No terminal session open");
+            }
+            if self.busy("terminal_get") {
+                ui.spinner();
+                ui.label("loading output…");
+            }
+            if self.busy("terminal_session") {
+                ui.spinner();
+                ui.label("working…");
+            }
+        });
+
+        ui.horizontal_wrapped(|ui| {
+            if !running {
+                let label = if has_session {
+                    "Open new terminal"
+                } else {
+                    "Open terminal"
+                };
+                if ui
+                    .add_enabled(
+                        !archived && self.ready() && !self.busy("terminal_session"),
+                        egui::Button::new(label),
+                    )
+                    .clicked()
+                {
+                    self.try_terminal_open(ctx);
+                }
+            }
+            if has_session {
+                if ui
+                    .add_enabled(
+                        self.ready() && !self.busy("terminal_get"),
+                        egui::Button::new("Refresh output"),
+                    )
+                    .clicked()
+                {
+                    self.fetch_terminal(ctx, thread_id);
+                }
+                if ui
+                    .add_enabled(
+                        self.ready() && !self.busy("terminal_session"),
+                        egui::Button::new("Close terminal"),
+                    )
+                    .clicked()
+                {
+                    self.try_terminal_close(ctx);
+                }
+            }
+        });
+        if has_session && !running {
+            ui.label("Opening a new terminal discards the exited session's output.");
+        }
+        if archived {
+            ui.label("This thread is archived. Restore it to open or use a terminal (closing still works).");
+        }
+
+        ui.label(RichText::new("Terminal output").strong());
+        if has_session {
+            let text = self.terminal_display_text.clone();
+            egui::ScrollArea::vertical()
+                .id_salt("terminal_output")
+                .max_height(320.0)
+                .auto_shrink([false, true])
+                .stick_to_bottom(true)
+                .show(ui, |ui| {
+                    if text.trim().is_empty() {
+                        ui.label("No output yet.");
+                    } else {
+                        ui.label(RichText::new(text).monospace());
+                    }
+                });
+            ui.label("ANSI escape sequences are stripped for display. Output refreshes automatically while the shell is running.");
+        } else if self.terminal_loaded_thread == Some(thread_id) {
+            ui.label("Terminal closed. Open a terminal to start a fresh shell.");
+        } else {
+            ui.label("No terminal session loaded yet.");
+        }
+
+        if running && !archived {
+            ui.horizontal_wrapped(|ui| {
+                let input_response = ui.add(
+                    egui::TextEdit::singleline(&mut self.terminal_input)
+                        .hint_text("Command for the shell (Enter sends)")
+                        .desired_width(420.0),
+                );
+                let input_entered = enter_pressed(ui, &input_response);
+                let send_clicked = ui
+                    .add_enabled(
+                        self.ready()
+                            && !self.busy("terminal_session")
+                            && !self.terminal_input.is_empty(),
+                        egui::Button::new("Send input"),
+                    )
+                    .clicked();
+                if send_clicked || input_entered {
+                    self.try_terminal_input(ctx);
+                }
+                if ui
+                    .add_enabled(
+                        self.ready() && !self.busy("terminal_session"),
+                        egui::Button::new("Interrupt (Ctrl+C)"),
+                    )
+                    .clicked()
+                {
+                    self.try_terminal_interrupt(ctx);
+                }
+            });
+        } else if running {
+            ui.label("Restore the thread to send input to the terminal.");
+        }
+
+        ui.separator();
+        ui.label(RichText::new("One-off command").strong());
+        ui.label(
+            "Runs through the shell in the workspace with stdin closed (server timeout 60 \
+             seconds). Only run commands you enter here.",
+        );
+        ui.add_enabled(
+            !archived,
+            egui::TextEdit::multiline(&mut self.terminal_command)
+                .hint_text("e.g. cargo test --quiet")
+                .desired_rows(3)
+                .desired_width(f32::INFINITY),
+        );
+        ui.horizontal_wrapped(|ui| {
+            if ui
+                .add_enabled(
+                    !archived
+                        && self.ready()
+                        && !self.busy("terminal_command")
+                        && !self.terminal_command.trim().is_empty(),
+                    egui::Button::new("Run one-off command"),
+                )
+                .clicked()
+            {
+                self.try_terminal_command(ctx);
+            }
+            if self.busy("terminal_command") {
+                ui.spinner();
+                ui.label("running…");
+            }
+        });
+        if let Some(output) = self.terminal_command_output.clone() {
+            ui_code_block(
+                ui,
+                "terminal_command_output",
+                "One-off output",
+                &output,
+                220.0,
+            );
+        }
+    }
+
+    fn ui_source_control_panel(
+        &mut self,
+        ui: &mut egui::Ui,
+        ctx: &egui::Context,
+        thread_id: i64,
+        cwd: &str,
+        archived: bool,
+        running: bool,
+    ) {
+        ui.label(RichText::new("Source control").strong());
+        ui.label(format!("Working directory: {cwd}"));
+        ui.label(
+            "Issue and pull/merge request lists and creation use the server's generic \
+            forge routes (GitHub, or a detected GitLab/Forgejo remote).",
+        );
+        ui.horizontal_wrapped(|ui| {
+            if ui
+                .add_enabled(
+                    self.ready() && !self.busy("forge_list"),
+                    egui::Button::new("Refresh lists"),
+                )
+                .clicked()
+            {
+                self.fetch_forge(ctx, thread_id);
+            }
+            if self.busy("forge_list") {
+                ui.spinner();
+                ui.label("loading from the forge…");
+            }
+        });
+        if let Some(created) = self.forge_created_url.clone() {
+            forge_link(ui, &created, "Open created item".into());
+        }
+
+        let Some(info) = self.forge_info.clone() else {
+            ui.label("Forge details not loaded yet. Click Refresh lists.");
+            return;
+        };
+        let item_label = if info.is_merge_request() {
+            "merge request"
+        } else {
+            "pull request"
+        };
+        let items_label = if info.is_merge_request() {
+            "Merge requests"
+        } else {
+            "Pull requests"
+        };
+        let mut forge_line = info.label().to_owned();
+        if let Some(host) = &info.host {
+            forge_line.push_str(&format!(" · {host}"));
+        }
+        if let Some(repository) = &info.repository {
+            forge_line.push_str(&format!(" · {repository}"));
+        }
+        ui.label(format!("Forge: {forge_line}"));
+
+        ui.label(RichText::new(items_label).strong());
+        if let Some(error) = self.forge_reviews_error.clone() {
+            ui.colored_label(
+                Color32::from_rgb(220, 38, 38),
+                format!("Could not list {items_label}: {error}"),
+            );
+        } else if self.forge_loaded_thread == Some(thread_id) {
+            if self.forge_reviews.is_empty() {
+                ui.label(format!("No open {item_label}s."));
+            }
+            for review in &self.forge_reviews {
+                ui.vertical(|ui| {
+                    forge_link(
+                        ui,
+                        &review.url,
+                        format!("#{} {}", review.number, review.title),
+                    );
+                    let mut parts: Vec<String> = Vec::new();
+                    if !review.state.trim().is_empty() {
+                        parts.push(review.state.clone());
+                    }
+                    if review.is_draft {
+                        parts.push("draft".to_owned());
+                    }
+                    if let (Some(head), Some(base)) = (&review.head_ref_name, &review.base_ref_name)
+                    {
+                        parts.push(format!("{head} → {base}"));
+                    }
+                    if !review.labels.is_empty() {
+                        parts.push(review.labels.join(", "));
+                    }
+                    if !parts.is_empty() {
+                        ui.label(parts.join(" · "));
+                    }
+                });
+            }
+        } else {
+            ui.label("Not loaded yet — click Refresh lists.");
+        }
+
+        ui.label(RichText::new("Issues").strong());
+        if let Some(error) = self.forge_issues_error.clone() {
+            ui.colored_label(
+                Color32::from_rgb(220, 38, 38),
+                format!("Could not list issues: {error}"),
+            );
+        } else if self.forge_loaded_thread == Some(thread_id) {
+            if self.forge_issues.is_empty() {
+                ui.label("No open issues.");
+            }
+            for issue in &self.forge_issues {
+                ui.vertical(|ui| {
+                    forge_link(ui, &issue.url, format!("#{} {}", issue.number, issue.title));
+                    let mut parts: Vec<String> = Vec::new();
+                    if !issue.state.trim().is_empty() {
+                        parts.push(issue.state.clone());
+                    }
+                    if !issue.labels.is_empty() {
+                        parts.push(issue.labels.join(", "));
+                    }
+                    if !issue.assignees.is_empty() {
+                        parts.push(format!("assignees: {}", issue.assignees.join(", ")));
+                    }
+                    if !parts.is_empty() {
+                        ui.label(parts.join(" · "));
+                    }
+                });
+            }
+        } else {
+            ui.label("Not loaded yet — click Refresh lists.");
+        }
+
+        ui.separator();
+        if archived || running {
+            ui.label(
+                "Creating an issue or review requires an active thread with no run in \
+                 progress. Restore/finish first, then come back here.",
+            );
+            return;
+        }
+
+        ui.label(RichText::new(format!("Create a {item_label}")).strong());
+        ui.label("Push the topic branch first (see the Git tab).");
+        ui.label("Title");
+        ui.add(
+            egui::TextEdit::singleline(&mut self.forge_review_title).desired_width(f32::INFINITY),
+        );
+        ui.label("Description");
+        ui.add(
+            egui::TextEdit::multiline(&mut self.forge_review_body)
+                .desired_rows(4)
+                .desired_width(f32::INFINITY),
+        );
+        ui.label("Base branch (optional — repository default)");
+        ui.add(egui::TextEdit::singleline(&mut self.forge_review_base).desired_width(280.0));
+        ui.checkbox(&mut self.forge_review_draft, "Draft");
+        ui.horizontal_wrapped(|ui| {
+            if ui
+                .add_enabled(
+                    !self.forge_review_title.trim().is_empty()
+                        && self.ready()
+                        && !self.busy("forge_review"),
+                    egui::Button::new(format!("Create {item_label}")),
+                )
+                .clicked()
+            {
+                self.try_forge_create_review(ctx);
+            }
+            if self.busy("forge_review") {
+                ui.spinner();
+                ui.label("creating…");
+            }
+        });
+
+        ui.separator();
+        ui.label(RichText::new("Create an issue").strong());
+        ui.label("Title");
+        ui.add(
+            egui::TextEdit::singleline(&mut self.forge_issue_title).desired_width(f32::INFINITY),
+        );
+        ui.label("Description");
+        ui.add(
+            egui::TextEdit::multiline(&mut self.forge_issue_body)
+                .desired_rows(4)
+                .desired_width(f32::INFINITY),
+        );
+        ui.horizontal_wrapped(|ui| {
+            if ui
+                .add_enabled(
+                    !self.forge_issue_title.trim().is_empty()
+                        && self.ready()
+                        && !self.busy("forge_issue"),
+                    egui::Button::new("Create issue"),
+                )
+                .clicked()
+            {
+                self.try_forge_create_issue(ctx);
+            }
+            if self.busy("forge_issue") {
+                ui.spinner();
+                ui.label("creating…");
+            }
+        });
+    }
+
+    fn ui_composer(&mut self, ui: &mut egui::Ui, ctx: &egui::Context) {
+        let Some(selected_id) = self.selected_thread else {
+            return;
+        };
+        let snapshot_thread = self
+            .snapshot
+            .as_ref()
+            .filter(|snapshot| snapshot.thread.id == selected_id)
+            .map(|snapshot| snapshot.thread.clone());
+        let Some(thread) = snapshot_thread else {
+            ui.label("Loading thread…");
+            return;
+        };
+
+        let busy = thread.status == "running"
+            || self
+                .snapshot
+                .as_ref()
+                .filter(|snapshot| snapshot.thread.id == selected_id)
+                .is_some_and(|snapshot| !snapshot.queue.is_empty());
+        let action = if busy { "Queue prompt" } else { "Send prompt" };
+        ui.label(
+            RichText::new(format!(
+                "Composer — sent to {} ({action} with Ctrl+Enter)",
+                thread.provider
+            ))
+            .strong(),
+        );
+        if thread.archived {
+            ui.label("This thread is archived. Restore it to send new prompts.");
+        }
+
+        let edit_response = ui.add_enabled(
+            !thread.archived,
+            egui::TextEdit::multiline(&mut self.composer)
+                .hint_text("Message the agent…")
+                .desired_rows(4)
+                .desired_width(f32::INFINITY),
+        );
+        if self.composer_focus {
+            edit_response.request_focus();
+            self.composer_focus = false;
+        }
+
+        let byte_count = self.composer.len();
+        let too_long = byte_count > MAX_PROMPT_BYTES;
+        let has_nul = self.composer.contains('\0');
+        let empty = self.composer.trim().is_empty();
+        let can_send = !thread.archived
+            && !empty
+            && !too_long
+            && !has_nul
+            && !self.busy("send")
+            && self.ready();
+        ui.horizontal_wrapped(|ui| {
+            if ui
+                .add_enabled(can_send, egui::Button::new(action))
+                .clicked()
+            {
+                self.try_send_composer(ctx);
+            }
+            if self.busy("send") {
+                ui.spinner();
+                ui.label("sending…");
+            }
+            ui.label(format!("{byte_count} / {MAX_PROMPT_BYTES} bytes"));
+            if too_long {
+                ui.colored_label(
+                    Color32::from_rgb(220, 38, 38),
+                    "Prompt is over the server's size limit.",
+                );
+            } else if has_nul {
+                ui.colored_label(
+                    Color32::from_rgb(220, 38, 38),
+                    "Prompt contains a NUL byte.",
+                );
+            }
+        });
+
+        let ctrl_enter = edit_response.has_focus()
+            && ctx.input(|input| {
+                input.key_pressed(egui::Key::Enter)
+                    && (input.modifiers.ctrl || input.modifiers.command)
+            });
+        if ctrl_enter && can_send {
+            self.try_send_composer(ctx);
+        }
+    }
+}
+
+impl eframe::App for DesktopApp {
+    fn update(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
+        if !self.started {
+            self.started = true;
+            self.connect(ctx);
+        }
+        self.drain_messages(ctx);
+        self.maybe_poll(ctx);
+
+        egui::TopBottomPanel::top("top_bar").show(ctx, |ui| {
+            self.ui_top_bar(ui, ctx);
+        });
+        egui::SidePanel::left("sidebar")
+            .default_width(320.0)
+            .min_width(240.0)
+            .max_width(480.0)
+            .resizable(true)
+            .show(ctx, |ui| {
+                self.ui_sidebar(ui, ctx);
+            });
+        if self.selected_thread.is_some() && self.workspace_tab == WorkspaceTab::Chat {
+            egui::TopBottomPanel::bottom("composer_panel").show(ctx, |ui| {
+                self.ui_composer(ui, ctx);
+            });
+        }
+        egui::CentralPanel::default().show(ctx, |ui| {
+            self.ui_central(ui, ctx);
+        });
+
+        if self.selected_thread.is_some() || !self.pending.is_empty() {
+            ctx.request_repaint_after(Duration::from_millis(500));
+        }
+    }
+}
+
+/// Read-only monospace block with its own bounded scroll area, for Git
+/// status/diff/log and command output.
+fn ui_code_block(ui: &mut egui::Ui, salt: &str, title: &str, text: &str, max_height: f32) {
+    ui.label(RichText::new(title).strong());
+    if text.trim().is_empty() {
+        ui.label("No output.");
+        return;
+    }
+    egui::ScrollArea::vertical()
+        .id_salt(salt)
+        .max_height(max_height)
+        .auto_shrink([false, true])
+        .show(ui, |ui| {
+            ui.label(RichText::new(text).monospace());
+        });
+}
+
+/// Strip ANSI/VT escape sequences (CSI, OSC, and other escapes) from
+/// terminal scrollback for display, and normalize CR/CRLF line endings to
+/// LF. Deliberately small: the desktop only renders the result as text.
+fn strip_ansi(text: &str) -> String {
+    let mut out = String::with_capacity(text.len());
+    let mut chars = text.chars().peekable();
+    while let Some(c) = chars.next() {
+        match c {
+            '\u{1b}' => match chars.next() {
+                // CSI: ESC [ ... final byte (0x40..=0x7e).
+                Some('[') => {
+                    for next in chars.by_ref() {
+                        if ('\u{40}'..='\u{7e}').contains(&next) {
+                            break;
+                        }
+                    }
+                }
+                // OSC: ESC ] ... terminated by BEL or ST (ESC \).
+                Some(']') => {
+                    let mut previous = '\0';
+                    for next in chars.by_ref() {
+                        if next == '\u{07}' || (previous == '\u{1b}' && next == '\\') {
+                            break;
+                        }
+                        previous = next;
+                    }
+                }
+                // Any other escape: swallow its single following character.
+                _ => {}
+            },
+            '\r' => {
+                if chars.peek() == Some(&'\n') {
+                    chars.next();
+                }
+                out.push('\n');
+            }
+            c => out.push(c),
+        }
+    }
+    out
+}
+
+/// Parent of a workspace-relative directory path, with `"."` as the root.
+/// Returns `None` at (or above) the root.
+fn parent_path(path: &str) -> Option<String> {
+    let trimmed = path.trim_end_matches('/');
+    if trimmed.is_empty() || trimmed == "." {
+        return None;
+    }
+    match trimmed.rsplit_once('/') {
+        Some((parent, _)) if !parent.is_empty() => Some(parent.to_owned()),
+        _ => Some(".".to_owned()),
+    }
+}
+
+/// Enter was pressed while a single-line field had focus (egui moves focus
+/// out of single-line edits on Enter, which is the signal used here).
+fn enter_pressed(ui: &egui::Ui, response: &egui::Response) -> bool {
+    response.lost_focus() && ui.ctx().input(|input| input.key_pressed(egui::Key::Enter))
+}
+
+fn status_color(status: &str) -> Color32 {
+    match status.trim().to_ascii_lowercase().as_str() {
+        "running" | "active" | "streaming" | "working" | "busy" | "generating" | "queued"
+        | "pending" | "processing" => Color32::from_rgb(22, 163, 74),
+        "completed" | "complete" | "done" | "success" | "succeeded" | "ok" => {
+            Color32::from_rgb(22, 163, 74)
+        }
+        "failed" | "error" | "errored" => Color32::from_rgb(220, 38, 38),
+        "cancelled" | "canceled" | "interrupted" => Color32::from_rgb(217, 119, 6),
+        _ => Color32::from_rgb(100, 116, 139),
+    }
+}
+
+fn role_color(role: &str) -> Color32 {
+    match role.trim().to_ascii_lowercase().as_str() {
+        "user" => Color32::from_rgb(37, 99, 235),
+        "assistant" => Color32::from_rgb(22, 163, 74),
+        "tool" => Color32::from_rgb(217, 119, 6),
+        "error" => Color32::from_rgb(220, 38, 38),
+        _ => Color32::from_rgb(100, 116, 139),
+    }
+}
+
+/// Format a Unix timestamp in seconds as `YYYY-MM-DD HH:MM:SS UTC` without
+/// external crates (civil-from-days algorithm, as in the web UI).
+fn format_timestamp(ts: i64) -> String {
+    let days = ts.div_euclid(86_400);
+    let secs = ts.rem_euclid(86_400);
+    let (hour, minute, second) = (secs / 3600, (secs % 3600) / 60, secs % 60);
+
+    let z = days + 719_468;
+    let era = z.div_euclid(146_097);
+    let doe = z.rem_euclid(146_097);
+    let yoe = (doe - doe / 1460 + doe / 36_524 - doe / 146_096) / 365;
+    let mut year = yoe + era * 400;
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+    let mp = (5 * doy + 2) / 153;
+    let day = doy - (153 * mp + 2) / 5 + 1;
+    let month = if mp < 10 { mp + 3 } else { mp - 9 };
+    if month <= 2 {
+        year += 1;
+    }
+    format!("{year:04}-{month:02}-{day:02} {hour:02}:{minute:02}:{second:02} UTC")
+}
+
+/// Run timestamps from the API are milliseconds (`store::timestamp`);
+/// message timestamps are seconds. Normalize before formatting.
+fn format_run_time(value: i64) -> String {
+    let seconds = if value > 10_000_000_000 {
+        value / 1000
+    } else {
+        value
+    };
+    format_timestamp(seconds)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn server_url_rules_mirror_the_cli() {
+        let loopback = validate_server_url("http://127.0.0.1:7878").unwrap();
+        assert_eq!(loopback.as_str(), "http://127.0.0.1:7878/");
+        assert!(validate_server_url("http://localhost:7878").is_ok());
+        assert!(validate_server_url("http://[::1]:7878").is_ok());
+        assert!(validate_server_url("https://workbench.example").is_ok());
+        assert!(validate_server_url("http://workbench.example").is_err());
+        assert!(validate_server_url("http://127.0.0.1:7878@evil.example").is_err());
+        assert!(validate_server_url("ftp://127.0.0.1:7878").is_err());
+        assert!(validate_server_url("").is_err());
+        assert!(validate_server_url("not a url").is_err());
+        // Path/query/fragment are dropped: the client always uses origin +
+        // /api/v1/…, exactly like the CLI's absolute joins.
+        let with_path = validate_server_url("https://example.com/some/path?x=1#frag").unwrap();
+        assert_eq!(with_path.as_str(), "https://example.com/");
+    }
+
+    #[test]
+    fn tokens_must_be_header_safe() {
+        assert_eq!(clean_token("  abc123\n").unwrap(), "abc123");
+        assert!(clean_token("").is_err());
+        assert!(clean_token("has space").is_err());
+        assert!(clean_token("tab\ttoken").is_err());
+        assert!(clean_token("café").is_err());
+    }
+
+    #[test]
+    fn timestamp_formatting_matches_web_ui() {
+        assert_eq!(format_timestamp(1_700_000_000), "2023-11-14 22:13:20 UTC");
+        assert_eq!(format_timestamp(0), "1970-01-01 00:00:00 UTC");
+        assert_eq!(
+            format_run_time(1_700_000_000_123),
+            "2023-11-14 22:13:20 UTC"
+        );
+    }
+
+    #[test]
+    fn model_validation_mirrors_server() {
+        assert_eq!(validated_model("  ").unwrap(), None);
+        assert_eq!(validated_model("gpt-5").unwrap(), Some("gpt-5".to_owned()));
+        assert!(validated_model("-flag").is_err());
+        assert!(validated_model("two words").is_err());
+    }
+
+    #[test]
+    fn ansi_stripping_keeps_plain_text() {
+        assert_eq!(strip_ansi("\u{1b}[31mred\u{1b}[0m plain"), "red plain");
+        assert_eq!(strip_ansi("a\r\nb\rc"), "a\nb\nc");
+        assert_eq!(
+            strip_ansi("\u{1b}]8;;https://example.com\u{07}link\u{1b}]8;;\u{07}"),
+            "link"
+        );
+        assert_eq!(strip_ansi("no escapes"), "no escapes");
+    }
+
+    #[test]
+    fn parent_paths_stop_at_workspace_root() {
+        assert_eq!(parent_path("."), None);
+        assert_eq!(parent_path(""), None);
+        assert_eq!(parent_path("src"), Some(".".to_owned()));
+        assert_eq!(parent_path("src/lib.rs"), Some("src".to_owned()));
+        assert_eq!(parent_path("src/lib/"), Some("src".to_owned()));
+    }
+
+    #[test]
+    fn absolutize_keeps_absolute_paths() {
+        assert_eq!(
+            absolutize("/tmp/project").unwrap(),
+            Path::new("/tmp/project").display().to_string()
+        );
+    }
+}

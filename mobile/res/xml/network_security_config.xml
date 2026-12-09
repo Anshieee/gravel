@@ -1,0 +1,15 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!--
+  Cleartext HTTP is denied by default (base-config). The only exception
+  is loopback, matching the app's own rule (HTTPS everywhere else):
+  http://127.0.0.1 / http://localhost reached via `adb reverse`, an SSH
+  tunnel, or a host running on this phone. The Rust client enforces the
+  same policy independently; this file keeps the platform consistent.
+-->
+<network-security-config>
+    <base-config cleartextTrafficPermitted="false" />
+    <domain-config cleartextTrafficPermitted="true">
+        <domain includeSubdomains="false">127.0.0.1</domain>
+        <domain includeSubdomains="false">localhost</domain>
+    </domain-config>
+</network-security-config>

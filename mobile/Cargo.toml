@@ -1,0 +1,56 @@
+[package]
+name = "workbench-mobile"
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.89"
+description = "Touch-first native Workbench client for Android, iOS (entry path), and host verification"
+publish = false
+
+# The library is the portable app. It is built as:
+# * a cdylib for Android (`NativeActivity` loads it; see AndroidManifest.xml),
+# * an rlib for the host binary, tests, and the iOS Rust binary entry
+#   (`src/main.rs` calls `workbench_ios_main`; no staticlib/ObjC glue).
+# The library name must match `android.app.lib_name` in AndroidManifest.xml.
+[lib]
+name = "workbench_mobile"
+crate-type = ["cdylib", "rlib"]
+
+[[bin]]
+name = "workbench-mobile"
+path = "src/main.rs"
+
+[features]
+default = []
+
+# Host desktop (Linux/macOS/Windows): eframe glow with Wayland/X11 where
+# applicable. This is the "host harness" used to compile and smoke-run the
+# exact same portable UI on a development machine.
+[target.'cfg(all(not(target_os = "android"), not(target_os = "ios"), not(target_arch = "wasm32")))'.dependencies]
+eframe = { version = "0.33.3", default-features = false, features = ["default_fonts", "glow", "wayland", "x11"] }
+
+# Android: NativeActivity glue via winit/egui-winit. No Java/Kotlin code and
+# no GameActivity/Maven dependency is involved.
+[target.'cfg(target_os = "android")'.dependencies]
+eframe = { version = "0.33.3", default-features = false, features = ["default_fonts", "glow", "android-native-activity"] }
+winit = { version = "0.30.13", default-features = false, features = ["android-native-activity"] }
+
+# iOS: eframe glow; the Rust binary entry point is `workbench_ios_main`
+# (see src/lib.rs / src/main.rs). Packaging a .app still requires a Mac
+# with the Apple SDKs (see README.md).
+[target.'cfg(target_os = "ios")'.dependencies]
+eframe = { version = "0.33.3", default-features = false, features = ["default_fonts", "glow"] }
+
+[dependencies]
+reqwest = { version = "0.12", default-features = false, features = ["json", "rustls-tls"] }
+serde = { version = "1.0", features = ["derive"] }
+serde_json = "1.0"
+tokio = { version = "1.45", features = ["full"] }
+
+# App-private session storage location on host/iOS. Android passes its
+# internal-data path from `AndroidApp` instead (see src/lib.rs).
+[target.'cfg(not(target_os = "android"))'.dependencies]
+directories = "6.0"
+
+[profile.release]
+lto = "thin"
+strip = "debuginfo"

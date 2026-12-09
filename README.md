@@ -1,0 +1,115 @@
+# Workbench
+
+Workbench is an unofficial Rust implementation of the coding-agent workspace in [Theo Browne's T3 Code](https://github.com/pingdotgg/t3code). A Rust server owns the provider processes, SQLite database, Git worktrees, and terminals. It serves a responsive browser interface and an API used by the CLI and native desktop client.
+
+## Run locally
+
+Install Rust 1.89 or newer, a system C compiler, and any provider CLI you want to use. Git is required for worktrees and source-control operations.
+
+```sh
+cargo run --locked -- doctor
+cargo run --locked -- serve
+```
+
+Open `http://127.0.0.1:7878`. Register a project, choose a provider, and start a thread. Enter a branch name to put that thread in a separate Git worktree.
+
+The CLI supports the same project, thread, prompt and run state as the browser.
+
+```sh
+workbench add-project /path/to/project
+workbench new-thread 1 "Review the build" --provider codex
+workbench send 1 "Summarize how this project is built."
+workbench show 1
+```
+
+The native desktop client runs alongside the server.
+
+```sh
+cargo run --locked --features desktop --bin workbench-desktop
+```
+
+The touch-first native client uses the same server and can sign in with a pairing code. The [mobile build instructions](mobile/README.md) cover running the client on a development machine and packaging it for Android and iOS. The mobile client currently covers projects, threads, prompts, cancellation, and approval decisions.
+
+Set `WORKBENCH_URL` and `WORKBENCH_TOKEN_FILE` when connecting to a different authenticated server. The default data directory follows the operating system's application-data convention. Set `WORKBENCH_DATA_DIR` to choose a directory.
+
+To bring over projects and transcripts from an existing T3 Code SQLite backup, import it while the Workbench server is stopped.
+
+```sh
+workbench import-t3 /path/to/statev2.sqlite
+```
+
+Workbench reads the source database in read-only mode. Imported threads start a fresh provider session on their next turn and carry recent transcript context into that session.
+
+## Providers and delegation
+
+- Codex, Claude Code, OpenCode, Pi, Kiro, Muse Code, and fx use their locally installed CLIs and account configuration. `workbench doctor` checks which executables are available.
+- Select **Codex with approvals** for streaming turns with one-time command and patch decisions in the browser or desktop client.
+- Set `WORKBENCH_ACP_COMMAND` to an ACP v1 executable and, optionally, `WORKBENCH_ACP_ARGS` to a JSON array of arguments. ACP v1 agents choose their model through their own configuration.
+- OpenCode delegation defaults to `opencode/muse-ember-1.1-free`. A delegation has its own transcript, provider session, and link back to the parent. Choose a worktree branch when a child needs an independent checkout.
+- Codex uses its read-only or workspace-write sandbox. The other adapters use their provider's permission controls. Provider access and login stay on the host.
+- Prompts queued behind a successful turn start in order. A cancelled or failed turn leaves queued prompts available to resume or remove. Schedules run on the host and persist across restarts.
+
+Use the Git panel to inspect the working tree, view the diffs captured around a run, and stage, commit, or push changes. The Source control panel detects the checkout's forge and can list and create issues and pull or merge requests. Push the topic branch before creating a review. GitHub uses an authenticated `gh` installation on the host. GitLab and Forgejo use personal access tokens and return up to 50 open items per list.
+
+- Set `GITLAB_TOKEN` for gitlab.com or `CODEBERG_TOKEN` for codeberg.org. For a self-hosted instance, use `WORKBENCH_GITLAB_TOKEN__GITLAB_EXAMPLE_COM` or `WORKBENCH_FORGEJO_TOKEN__FORGEJO_EXAMPLE_COM`, substituting your host in uppercase and replacing punctuation with underscores. Include the port if the host has one.
+- If a self-hosted forge uses a custom domain, add it to `WORKBENCH_GITLAB_HOSTS` or `WORKBENCH_FORGEJO_HOSTS`. Set `WORKBENCH_GITLAB_BASE_URL` or `WORKBENCH_FORGEJO_BASE_URL` when its web application uses a path prefix or a different port.
+
+The Files panel opens and edits text files and previews HTML. With Chrome or Chromium installed on the host, the preview can export a PNG or a playable HTML recording of up to 10 seconds. Set `WORKBENCH_BROWSER_BIN` to select the browser executable. Capture uses an isolated profile with network access disabled. The recording replays frames sampled from the HTML and its timers.
+
+~~~sh
+workbench forge 1 reviews
+workbench preview 1 demo.html --out preview.png
+workbench preview 1 demo.html --duration-ms 3000 --out recording.html
+~~~
+
+The Terminal panel runs one-off commands and persistent shell sessions.
+
+Open **Issue trackers** for Linear and Jira. Configure the host with `WORKBENCH_LINEAR_TOKEN` for Linear, or `WORKBENCH_JIRA_BASE_URL`, `WORKBENCH_JIRA_EMAIL`, and `WORKBENCH_JIRA_TOKEN` for Jira Cloud. Browse teams and projects, search and read issues, file new issues, post comments, and link issues to threads. The API under `/api/v1/issue-trackers` also supports pagination, workflow state changes, and issue edits.
+
+~~~sh
+workbench issues list linear ENG --query build
+workbench issues link 1 linear ENG-42
+~~~
+
+## Remote access
+
+Workbench listens on loopback by default. To connect from a phone or another computer, reverse proxy the service through HTTPS and preserve the public Host header.
+
+```sh
+workbench serve --public-origin https://workbench.example.com
+workbench token
+```
+
+Use the token to sign in through the browser or send it as an HTTP bearer token. The server stores its token and SQLite state in the data directory. The HTTPS proxy can run on the same device and forward to the default loopback listener.
+
+From a signed-in administrator session, open **Device access** to issue a one-time pairing code or revoke a device. Codes expire after 10 minutes. Read-only devices can browse threads and transcripts. Operator devices can also send prompts and use workspace tools. Open `/pair` on the device to redeem its code.
+
+For a CLI device, create a code on the host and redeem it on the client. The redeem command reads the code from standard input.
+
+~~~sh
+workbench pair create "My tablet"
+workbench --url https://workbench.example.com pair redeem --out ./tablet-token
+workbench --url https://workbench.example.com --token-file ./tablet-token threads
+~~~
+
+For private SSH access, start the host with `workbench serve --require-token` and open a client tunnel.
+
+~~~sh
+workbench tunnel connect user@workstation --local-port 8787
+~~~
+
+Connect to `http://127.0.0.1:8787` while SSH is running. If the workstation must initiate an outbound connection, use `workbench tunnel publish user@relay --remote-port 8787`. A reverse proxy on the relay can forward from HTTPS to loopback port 8787. Start the workstation server with the proxy's public origin for that setup. The SSH host must already be trusted and configured for key-based login.
+
+The stateless MCP endpoint is available at `/mcp` and can list providers, projects, and threads or read a transcript. Start the server with `--mcp-delegation` to enable the authenticated `delegate_task` tool. Thread events are available as a server-sent event stream at `/api/v1/threads/{id}/events`.
+
+## Verification and scope
+
+```sh
+cargo fmt --all --check
+cargo clippy --locked --all-targets --all-features -- -D warnings
+cargo test --locked --all-features
+```
+
+Provider integration tests use local stubs. Git tests use temporary repositories and a local bare remote. Forge API tests use local HTTP fixtures. Run the optional Chromium fixtures with `cargo test --locked browser::tests -- --ignored`.
+
+Remaining capabilities from the [pinned upstream source](https://github.com/pingdotgg/t3code/tree/2d4fe89052d351bc99153ba25b3adf5bd1ad082e) include hosted account and relay infrastructure, interactive browser sessions, broader approval and session controls, and additional provider, source-control, and issue-tracker integrations.

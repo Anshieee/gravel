@@ -1,0 +1,6 @@
+# Build output belongs in the shared workspace target dir
+# (CARGO_TARGET_DIR=../target relative to the repo root layout, or the
+# checkout's absolute target path). Never build a second target/ here.
+/target/
+*.apk
+*.aab

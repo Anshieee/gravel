@@ -1,0 +1,835 @@
+use std::path::Path;
+use std::time::Duration;
+
+use anyhow::Result;
+use axum::{
+    Router,
+    body::{Body, to_bytes},
+    http::{Method, Request, StatusCode, header},
+    response::Response,
+};
+use serde_json::{Value, json};
+use tempfile::TempDir;
+use tower::ServiceExt;
+use workbench::{server::Server, store::Store};
+
+fn app(dir: &TempDir, origin: Option<&str>, token: Option<String>) -> Result<Router> {
+    let store = Store::open(Path::new(":memory:"))?;
+    Ok(Server::new(store, dir.path().join("worktrees"), origin, token)?.router())
+}
+
+async fn get(app: &Router, path: &str) -> Result<Response> {
+    Ok(app
+        .clone()
+        .oneshot(
+            Request::get(path)
+                .header(header::HOST, "127.0.0.1:7878")
+                .body(Body::empty())?,
+        )
+        .await?)
+}
+
+async fn form(app: &Router, path: &str, body: String) -> Result<Response> {
+    Ok(app
+        .clone()
+        .oneshot(
+            Request::post(path)
+                .header(header::HOST, "127.0.0.1:7878")
+                .header(header::ORIGIN, "http://127.0.0.1:7878")
+                .header(header::CONTENT_TYPE, "application/x-www-form-urlencoded")
+                .body(Body::from(body))?,
+        )
+        .await?)
+}
+
+async fn json_post(app: &Router, path: &str, value: Value) -> Result<Response> {
+    Ok(app
+        .clone()
+        .oneshot(
+            Request::post(path)
+                .header(header::HOST, "127.0.0.1:7878")
+                .header(header::CONTENT_TYPE, "application/json")
+                .body(Body::from(value.to_string()))?,
+        )
+        .await?)
+}
+
+async fn text(response: Response) -> Result<String> {
+    let bytes = to_bytes(response.into_body(), 2 * 1024 * 1024).await?;
+    Ok(String::from_utf8(bytes.to_vec())?)
+}
+
+async fn auth_request(
+    app: &Router,
+    method: Method,
+    path: &str,
+    token: Option<&str>,
+    value: Option<Value>,
+) -> Result<Response> {
+    let mut request = Request::builder()
+        .method(method)
+        .uri(path)
+        .header(header::HOST, "127.0.0.1:7878");
+    if let Some(token) = token {
+        request = request.header(header::AUTHORIZATION, format!("Bearer {token}"));
+    }
+    let body = match value {
+        Some(value) => {
+            request = request.header(header::CONTENT_TYPE, "application/json");
+            Body::from(value.to_string())
+        }
+        None => Body::empty(),
+    };
+    Ok(app.clone().oneshot(request.body(body)?).await?)
+}
+
+#[tokio::test]
+async fn source_control_detects_the_current_repository_and_blocks_archived_writes() -> Result<()> {
+    let directory = tempfile::tempdir()?;
+    for arguments in [
+        ["init", "--quiet"].as_slice(),
+        &[
+            "remote",
+            "add",
+            "origin",
+            "git@gitlab.com:team/tools/project.git",
+        ],
+    ] {
+        anyhow::ensure!(
+            std::process::Command::new("git")
+                .args(arguments)
+                .current_dir(directory.path())
+                .status()?
+                .success(),
+            "could not prepare test Git repository"
+        );
+    }
+    let store = Store::open(Path::new(":memory:"))?;
+    let project = store.add_project(directory.path().to_str().unwrap(), "Demo")?;
+    let thread = store.add_thread(
+        project.id,
+        &project.path,
+        &workbench::store::ThreadSettings {
+            title: "Test source control".into(),
+            provider: "codex".into(),
+            model: None,
+            writable: false,
+        },
+    )?;
+    let router = Server::new(
+        store.clone(),
+        directory.path().join("worktrees"),
+        None,
+        None,
+    )?
+    .router();
+    let path = format!("/api/v1/threads/{}/forge", thread.id);
+    let response = get(&router, &path).await?;
+    assert_eq!(response.status(), StatusCode::OK);
+    assert_eq!(
+        serde_json::from_str::<Value>(&text(response).await?)?,
+        json!({"kind":"gitlab","host":"gitlab.com","repository":"team/tools/project"})
+    );
+    assert!(store.archive(thread.id, true)?);
+    for (route, fields) in [
+        ("issues", json!({"title":"Example issue"})),
+        ("pull-requests", json!({"title":"Example merge request"})),
+    ] {
+        let response = json_post(&router, &format!("{path}/{route}"), fields).await?;
+        assert_eq!(response.status(), StatusCode::CONFLICT);
+    }
+    Ok(())
+}
+
+#[tokio::test]
+async fn device_pairing_narrows_access_persists_and_revokes() -> Result<()> {
+    let directory = tempfile::tempdir()?;
+    let store = Store::open(&directory.path().join("state.sqlite"))?;
+    let project = store.add_project(directory.path().to_str().unwrap(), "Demo")?;
+    let thread = store.add_thread(
+        project.id,
+        &project.path,
+        &workbench::store::ThreadSettings {
+            title: "Test thread".into(),
+            provider: "codex".into(),
+            model: None,
+            writable: false,
+        },
+    )?;
+    let root = "ef".repeat(32);
+    let make_app = || {
+        Server::new(
+            store.clone(),
+            directory.path().join("worktrees"),
+            None,
+            Some(root.clone()),
+        )
+        .map(|server| server.router())
+    };
+    let router = make_app()?;
+
+    let issue = auth_request(
+        &router,
+        Method::POST,
+        "/api/v1/auth/pairings",
+        Some(&root),
+        Some(json!({"label":"Tablet","access":"read-only"})),
+    )
+    .await?;
+    assert_eq!(issue.status(), StatusCode::CREATED);
+    let invite: Value = serde_json::from_str(&text(issue).await?)?;
+    let code = invite["code"].as_str().unwrap();
+    let listed = auth_request(
+        &router,
+        Method::GET,
+        "/api/v1/auth/pairings",
+        Some(&root),
+        None,
+    )
+    .await?;
+    assert!(!text(listed).await?.contains(code));
+
+    let sender = || async {
+        auth_request(
+            &router,
+            Method::POST,
+            "/api/v1/auth/pair/redeem",
+            None,
+            Some(json!({"code": code, "access":"read-only"})),
+        )
+        .await
+    };
+    let broadened = auth_request(
+        &router,
+        Method::POST,
+        "/api/v1/auth/pair/redeem",
+        None,
+        Some(json!({"code": code, "access":"operator"})),
+    )
+    .await?;
+    assert_eq!(broadened.status(), StatusCode::UNAUTHORIZED);
+    let (first, second) = tokio::join!(sender(), sender());
+    let (first, second) = (first?, second?);
+    let paired = if first.status() == StatusCode::CREATED {
+        assert_eq!(second.status(), StatusCode::UNAUTHORIZED);
+        first
+    } else {
+        assert_eq!(first.status(), StatusCode::UNAUTHORIZED);
+        assert_eq!(second.status(), StatusCode::CREATED);
+        second
+    };
+    let paired: Value = serde_json::from_str(&text(paired).await?)?;
+    let device = paired["token"].as_str().unwrap();
+    assert_eq!(paired["access"], "read-only");
+    drop(router);
+    let router = make_app()?;
+
+    let workspace = auth_request(
+        &router,
+        Method::GET,
+        &format!("/?thread={}", thread.id),
+        Some(device),
+        None,
+    )
+    .await?;
+    assert_eq!(workspace.status(), StatusCode::OK);
+    let workspace = text(workspace).await?;
+    assert!(workspace.contains("Test thread"));
+    assert!(!workspace.contains("Send prompt") && !workspace.contains("Device access"));
+    for (method, path) in [
+        (
+            Method::GET,
+            format!("/api/v1/threads/{}/files?path=.", thread.id),
+        ),
+        (Method::POST, format!("/api/v1/threads/{}/send", thread.id)),
+        (Method::GET, "/issues".into()),
+        (Method::GET, "/api/v1/auth/devices".into()),
+        (Method::POST, "/mcp".into()),
+    ] {
+        let denied = auth_request(&router, method, &path, Some(device), None).await?;
+        assert_eq!(denied.status(), StatusCode::FORBIDDEN, "{path}");
+    }
+
+    let stream_path = format!("/api/v1/threads/{}/events", thread.id);
+    let initial_stream =
+        auth_request(&router, Method::GET, &stream_path, Some(device), None).await?;
+    assert_eq!(initial_stream.status(), StatusCode::OK);
+    let revoke_path = format!(
+        "/api/v1/auth/devices/{}/revoke",
+        paired["id"].as_i64().unwrap()
+    );
+    let revocation = auth_request(&router, Method::POST, &revoke_path, Some(&root), None).await?;
+    assert_eq!(revocation.status(), StatusCode::NO_CONTENT);
+    assert!(
+        tokio::time::timeout(Duration::from_secs(2), text(initial_stream))
+            .await??
+            .is_empty()
+    );
+    let expired = auth_request(&router, Method::GET, &stream_path, Some(device), None).await?;
+    assert_eq!(expired.status(), StatusCode::UNAUTHORIZED);
+    Ok(())
+}
+
+#[tokio::test]
+async fn issue_tracker_catalogue_and_panel_are_available_without_a_network_probe() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    let app = app(&dir, None, None)?;
+    let page = get(&app, "/issues").await?;
+    assert_eq!(page.status(), StatusCode::OK);
+    assert!(text(page).await?.contains("Issue trackers"));
+    let catalogue = get(&app, "/api/v1/issue-trackers").await?;
+    assert_eq!(catalogue.status(), StatusCode::OK);
+    let catalogue: Value = serde_json::from_str(&text(catalogue).await?)?;
+    assert_eq!(catalogue[0]["tracker"], "linear");
+    assert_eq!(catalogue[1]["tracker"], "jira");
+    Ok(())
+}
+
+#[tokio::test]
+async fn cli_imports_t3_backup_idempotently() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    let backup = dir.path().join("state.sqlite");
+    let source = rusqlite::Connection::open(&backup)?;
+    source.execute_batch(
+        "CREATE TABLE projection_projects (project_id TEXT PRIMARY KEY, title TEXT, workspace_root TEXT,
+            default_model TEXT, scripts_json TEXT, created_at TEXT, updated_at TEXT, deleted_at TEXT);
+        CREATE TABLE projection_threads (thread_id TEXT PRIMARY KEY, project_id TEXT, title TEXT, model TEXT,
+            branch TEXT, worktree_path TEXT, latest_turn_id TEXT, created_at TEXT, updated_at TEXT, deleted_at TEXT);
+        CREATE TABLE projection_thread_messages (message_id TEXT PRIMARY KEY, thread_id TEXT, turn_id TEXT,
+            role TEXT, text TEXT, is_streaming INTEGER, created_at TEXT, updated_at TEXT);
+        INSERT INTO projection_projects (project_id, title, workspace_root) VALUES
+            ('p1', 'Imported project', '/imported/workspace');
+        INSERT INTO projection_threads (thread_id, project_id, title, model, created_at, updated_at)
+            VALUES ('t1', 'p1', 'Imported conversation', 'gpt-5.4', '1970-01-01T00:00:01Z', '1970-01-01T00:00:12Z');
+        INSERT INTO projection_thread_messages (message_id, thread_id, role, text, is_streaming, created_at, updated_at)
+            VALUES ('m1', 't1', 'user', 'Imported user text', 0, '1970-01-01T00:00:11Z', '1970-01-01T00:00:11Z');"
+    )?;
+    drop(source);
+    let data = dir.path().join("data");
+    for expected in [1, 0] {
+        let output = tokio::process::Command::new(env!("CARGO_BIN_EXE_workbench"))
+            .arg("--data-dir")
+            .arg(&data)
+            .arg("import-t3")
+            .arg(&backup)
+            .output()
+            .await?;
+        assert!(
+            output.status.success(),
+            "{}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        let summary: Value = serde_json::from_slice(&output.stdout)?;
+        assert_eq!(summary["threads"], expected);
+        assert_eq!(summary["messages"], expected);
+    }
+    let store = Store::open(&data.join("workbench.sqlite"))?;
+    let thread = store.threads(false)?.pop().unwrap();
+    let snapshot = store.snapshot(thread.id)?.unwrap();
+    assert_eq!(snapshot.messages[0].text, "Imported user text");
+    assert_eq!(snapshot.messages[0].created_at, 11);
+    assert!(thread.session_id.is_none());
+    Ok(())
+}
+
+#[tokio::test]
+async fn browser_forms_round_trip_to_json_and_escape_workspace_content() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    let repo = dir.path().join("repo & docs");
+    std::fs::create_dir(&repo)?;
+    std::fs::write(
+        repo.join("chart.html"),
+        "<h1>Local chart</h1><script>1+1</script>",
+    )?;
+    std::fs::write(
+        repo.join("A # notes.txt"),
+        "<script>this is a note</script>",
+    )?;
+    let app = app(&dir, None, None)?;
+    let origin = get(&app, "/").await?;
+    assert_eq!(origin.status(), StatusCode::OK);
+
+    let mut url = reqwest::Url::parse("http://localhost")?;
+    url.query_pairs_mut()
+        .append_pair("path", repo.to_str().unwrap())
+        .append_pair("name", "<My Project>");
+    let response = form(&app, "/project", url.query().unwrap().into()).await?;
+    assert_eq!(
+        response.status(),
+        StatusCode::SEE_OTHER,
+        "{}",
+        text(response).await?
+    );
+
+    let response = form(
+        &app,
+        "/thread",
+        "project_id=1&title=Build+Rust&provider=codex&writable=true".into(),
+    )
+    .await?;
+    assert_eq!(
+        response.status(),
+        StatusCode::SEE_OTHER,
+        "{}",
+        text(response).await?
+    );
+    assert_eq!(response.headers()[header::LOCATION], "/?thread=1");
+    let page = text(get(&app, "/?thread=1").await?).await?;
+    assert!(page.contains("&lt;My Project&gt;"));
+    assert!(page.contains("Build Rust"));
+
+    let snapshot: Value =
+        serde_json::from_str(&text(get(&app, "/api/v1/threads/1").await?).await?)?;
+    assert_eq!(snapshot["thread"]["writable"], true);
+    assert!(snapshot["thread"].get("session_id").is_none());
+    let status = get(&app, "/thread/1/files?path=A+%23+notes.txt&file=true").await?;
+    let file_page = text(status).await?;
+    assert!(file_page.contains("&lt;script&gt;this is a note&lt;/script&gt;"));
+    assert!(!file_page.contains("<script>"));
+    let before = get(
+        &app,
+        "/api/v1/threads/1/files?path=A+%23+notes.txt&file=true",
+    )
+    .await?;
+    let before: Value = serde_json::from_str(&text(before).await?)?;
+    let save = json!({
+        "path": "A # notes.txt", "revision": before["revision"], "text": "Edited contents\n"
+    });
+    let saved = json_post(&app, "/api/v1/threads/1/files", save.clone()).await?;
+    assert_eq!(saved.status(), StatusCode::OK, "{}", text(saved).await?);
+    let stale = json_post(&app, "/api/v1/threads/1/files", save).await?;
+    assert_eq!(stale.status(), StatusCode::CONFLICT);
+    assert_eq!(
+        std::fs::read_to_string(repo.join("A # notes.txt"))?,
+        "Edited contents\n"
+    );
+    let traversal = get(&app, "/api/v1/threads/1/files?path=..").await?;
+    assert_eq!(traversal.status(), StatusCode::UNPROCESSABLE_ENTITY);
+    let frame = text(get(&app, "/thread/1/preview?path=chart.html").await?).await?;
+    assert!(frame.contains("sandbox=\"allow-scripts\""));
+    assert!(!frame.contains("allow-same-origin"));
+    let chart = get(&app, "/thread/1/preview-content?path=chart.html").await?;
+    let csp = chart.headers()[header::CONTENT_SECURITY_POLICY].to_str()?;
+    assert!(csp.contains("sandbox allow-scripts") && csp.contains("default-src 'none'"));
+    assert!(text(chart).await?.contains("<h1>Local chart</h1>"));
+
+    let response = form(&app, "/thread/1/archive", String::new()).await?;
+    assert_eq!(response.status(), StatusCode::SEE_OTHER);
+    let archived = text(get(&app, "/?archived=true").await?).await?;
+    assert!(archived.contains("Build Rust"));
+    let hits = text(get(&app, "/api/v1/search?q=build+rust").await?).await?;
+    assert!(hits.contains("Build Rust"));
+    let response = json_post(
+        &app,
+        "/api/v1/threads/1/archive",
+        json!({ "archived": false }),
+    )
+    .await?;
+    assert_eq!(response.status(), StatusCode::OK);
+    let response = json_post(&app, "/api/v1/threads", json!({
+        "project_id": 1, "title": "Created using JSON", "provider": "opencode", "writable": false
+    })).await?;
+    assert_eq!(
+        response.status(),
+        StatusCode::CREATED,
+        "{}",
+        text(response).await?
+    );
+    Ok(())
+}
+
+#[tokio::test]
+async fn mcp_exposes_discovery_and_keeps_delegation_opt_in() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    let app = app(&dir, None, None)?;
+    let response = json_post(
+        &app,
+        "/mcp",
+        json!({
+            "jsonrpc": "2.0", "id": 1, "method": "initialize",
+            "params": {"protocolVersion": "2025-11-25"}
+        }),
+    )
+    .await?;
+    let payload: Value = serde_json::from_str(&text(response).await?)?;
+    assert_eq!(payload["result"]["protocolVersion"], "2025-11-25");
+    let response = json_post(
+        &app,
+        "/mcp",
+        json!({
+            "jsonrpc": "2.0", "id": 2, "method": "tools/list"
+        }),
+    )
+    .await?;
+    let payload = text(response).await?;
+    assert!(payload.contains("read_thread"));
+    assert!(!payload.contains("delegate_task"));
+    let response = json_post(
+        &app,
+        "/mcp",
+        json!({
+            "jsonrpc": "2.0", "id": 3, "method": "tools/call",
+            "params": {"name": "list_projects"}
+        }),
+    )
+    .await?;
+    let payload: Value = serde_json::from_str(&text(response).await?)?;
+    assert_eq!(payload["result"]["content"][0]["text"], "[]");
+    Ok(())
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn terminal_keeps_the_same_shell_between_browser_requests() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    let app = app(&dir, None, None)?;
+    assert_eq!(
+        json_post(&app, "/api/v1/projects", json!({ "path": dir.path() }))
+            .await?
+            .status(),
+        StatusCode::CREATED
+    );
+    assert_eq!(
+        json_post(
+            &app,
+            "/api/v1/threads",
+            json!({
+                "project_id": 1, "title": "Terminal", "provider": "codex"
+            })
+        )
+        .await?
+        .status(),
+        StatusCode::CREATED
+    );
+    let route = "/api/v1/threads/1/terminal/session";
+    assert_eq!(
+        json_post(&app, route, json!({"operation": "open"}))
+            .await?
+            .status(),
+        StatusCode::OK
+    );
+    for input in [
+        "export WORKBENCH_TEST_VALUE=pty",
+        "printf 'SESSION_ACTIVE=%s\\n' \"$WORKBENCH_TEST_VALUE\"",
+    ] {
+        let response =
+            json_post(&app, route, json!({"operation": "input", "input": input})).await?;
+        assert_eq!(
+            response.status(),
+            StatusCode::OK,
+            "{}",
+            text(response).await?
+        );
+    }
+    tokio::time::timeout(Duration::from_secs(5), async {
+        loop {
+            let output = text(get(&app, route).await?).await?;
+            if output.contains("SESSION_ACTIVE=pty") {
+                return Ok::<_, anyhow::Error>(());
+            }
+            tokio::time::sleep(Duration::from_millis(25)).await;
+        }
+    })
+    .await??;
+    let page = text(get(&app, "/thread/1/terminal/output").await?).await?;
+    assert!(page.contains("SESSION_ACTIVE=pty"));
+    let result = json_post(&app, route, json!({"operation": "close"})).await?;
+    assert_eq!(result.status(), StatusCode::OK);
+    assert_eq!(text(result).await?, "null");
+    Ok(())
+}
+
+#[tokio::test]
+async fn remote_api_and_browser_login_require_token_and_correct_origin() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    let token = "ab".repeat(32);
+    let app = app(&dir, Some("https://workbench.example"), Some(token.clone()))?;
+    let missing = app
+        .clone()
+        .oneshot(
+            Request::get("/api/v1/projects")
+                .header(header::HOST, "workbench.example")
+                .body(Body::empty())?,
+        )
+        .await?;
+    assert_eq!(missing.status(), StatusCode::UNAUTHORIZED);
+    let rebinding = app
+        .clone()
+        .oneshot(
+            Request::get("/api/v1/projects")
+                .header(header::HOST, "other.example")
+                .body(Body::empty())?,
+        )
+        .await?;
+    assert_eq!(rebinding.status(), StatusCode::MISDIRECTED_REQUEST);
+    let forged = app
+        .clone()
+        .oneshot(
+            Request::post("/login")
+                .header(header::HOST, "workbench.example")
+                .header(header::ORIGIN, "https://other.example")
+                .header(header::CONTENT_TYPE, "application/x-www-form-urlencoded")
+                .body(Body::from(format!("token={token}")))?,
+        )
+        .await?;
+    assert_eq!(forged.status(), StatusCode::FORBIDDEN);
+    let login = app
+        .clone()
+        .oneshot(
+            Request::post("/login")
+                .header(header::HOST, "workbench.example")
+                .header(header::ORIGIN, "https://workbench.example")
+                .header(header::CONTENT_TYPE, "application/x-www-form-urlencoded")
+                .body(Body::from(format!("token={token}")))?,
+        )
+        .await?;
+    assert_eq!(login.status(), StatusCode::SEE_OTHER);
+    let cookie = login.headers()[header::SET_COOKIE].to_str()?;
+    assert!(!cookie.contains(&token));
+    assert!(
+        cookie.contains("HttpOnly")
+            && cookie.contains("SameSite=Strict")
+            && cookie.contains("Secure")
+    );
+    let page = app
+        .clone()
+        .oneshot(
+            Request::get("/")
+                .header(header::HOST, "workbench.example")
+                .header(header::COOKIE, cookie.split(';').next().unwrap())
+                .body(Body::empty())?,
+        )
+        .await?;
+    assert_eq!(page.status(), StatusCode::OK);
+    let api = app
+        .oneshot(
+            Request::get("/api/v1/projects")
+                .header(header::HOST, "workbench.example")
+                .header(header::AUTHORIZATION, format!("Bearer {token}"))
+                .body(Body::empty())?,
+        )
+        .await?;
+    assert_eq!(api.status(), StatusCode::OK);
+    Ok(())
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn provider_run_streams_and_resumes_through_real_server_and_cli() -> Result<()> {
+    use std::os::unix::fs::PermissionsExt;
+    use tokio::{
+        io::{AsyncBufReadExt, BufReader},
+        process::Command,
+    };
+
+    let dir = tempfile::tempdir()?;
+    let bin = dir.path().join("fake-codex");
+    std::fs::write(
+        &bin,
+        r#"#!/bin/sh
+prompt=$(cat)
+if [ "$prompt" = 'Wait before completing' ]; then
+  while [ ! -f .release-turn ]; do
+    sleep 0.05
+  done
+fi
+echo '{"type":"thread.started","thread_id":"fake-session"}'
+if [ "$2" = "resume" ]; then
+  printf '%s\n' '{"type":"item.completed","item":{"type":"agent_message","text":"Session resumed"}}'
+else
+  printf '%s\n' '{"type":"item.completed","item":{"type":"agent_message","text":"First response"}}'
+fi
+echo '{"type":"turn.completed"}'
+"#,
+    )?;
+    std::fs::set_permissions(&bin, std::fs::Permissions::from_mode(0o700))?;
+    let opencode = dir.path().join("fake-opencode");
+    std::fs::write(
+        &opencode,
+        r#"#!/bin/sh
+if [ "$1" != run ] || [ "$4" != --model ] || [ "$5" != opencode/muse-ember-1.1-free ]; then
+    exit 3
+fi
+printf '%s\n' '{"type":"text","sessionID":"muse-test","part":{"type":"text","text":"Muse delegation finished"}}'
+"#,
+    )?;
+    std::fs::set_permissions(&opencode, std::fs::Permissions::from_mode(0o700))?;
+    let mut server = Command::new(env!("CARGO_BIN_EXE_workbench"))
+        .arg("--data-dir")
+        .arg(dir.path().join("data"))
+        .args(["serve", "--listen", "127.0.0.1:0"])
+        .env("T3_CODEX_BIN", &bin)
+        .env("T3_OPENCODE_BIN", &opencode)
+        .kill_on_drop(true)
+        .stdout(std::process::Stdio::piped())
+        .spawn()?;
+    let mut out = BufReader::new(server.stdout.take().unwrap()).lines();
+    let banner = tokio::time::timeout(Duration::from_secs(10), out.next_line())
+        .await??
+        .unwrap();
+    let url = banner.split_ascii_whitespace().last().unwrap();
+    let base = format!("{url}/api/v1");
+    let client = reqwest::Client::new();
+    let project: Value = client
+        .post(format!("{base}/projects"))
+        .json(&json!({"path": dir.path()}))
+        .send()
+        .await?
+        .error_for_status()?
+        .json()
+        .await?;
+    let thread: Value = client
+        .post(format!("{base}/threads"))
+        .json(&json!({"project_id": project["id"], "title": "Integration", "provider": "codex"}))
+        .send()
+        .await?
+        .error_for_status()?
+        .json()
+        .await?;
+    let resource = format!("{base}/threads/{}", thread["id"]);
+    let mut events = client
+        .get(format!("{resource}/events"))
+        .send()
+        .await?
+        .error_for_status()?;
+
+    for expected in ["First response", "Session resumed"] {
+        client
+            .post(format!("{resource}/send"))
+            .json(&json!({"prompt": "Work on the test repository"}))
+            .send()
+            .await?
+            .error_for_status()?;
+        tokio::time::timeout(Duration::from_secs(10), async {
+            let mut received = String::new();
+            loop {
+                let chunk = events.chunk().await?.expect("Event stream ended");
+                received.push_str(&String::from_utf8_lossy(&chunk));
+                if received.lines().any(|line| {
+                    line.contains(expected) && line.contains("\"status\":\"completed\"")
+                }) {
+                    break;
+                }
+            }
+            Ok::<_, reqwest::Error>(())
+        })
+        .await??;
+    }
+    client
+        .post(format!("{resource}/send"))
+        .json(&json!({"prompt": "Wait before completing"}))
+        .send()
+        .await?
+        .error_for_status()?;
+    let accepted: Value = client
+        .post(format!("{resource}/send"))
+        .json(&json!({"prompt": "Follow-up in queue"}))
+        .send()
+        .await?
+        .error_for_status()?
+        .json()
+        .await?;
+    assert!(accepted["run_id"].is_null());
+    assert!(accepted["queued_id"].is_number());
+    client
+        .post(format!("{resource}/schedules"))
+        .json(&json!({"prompt": "Scheduled follow-up", "delay_seconds": 0}))
+        .send()
+        .await?
+        .error_for_status()?;
+    std::fs::write(dir.path().join(".release-turn"), "")?;
+    tokio::time::timeout(Duration::from_secs(10), async {
+        loop {
+            let snapshot: Value = client
+                .get(&resource)
+                .send()
+                .await?
+                .error_for_status()?
+                .json()
+                .await?;
+            if snapshot["runs"]
+                .as_array()
+                .is_some_and(|runs| runs.len() == 5)
+                && snapshot["thread"]["status"] == "completed"
+            {
+                let prompts: Vec<_> = snapshot["messages"]
+                    .as_array()
+                    .unwrap()
+                    .iter()
+                    .filter(|message| message["role"] == "user")
+                    .map(|message| message["text"].as_str().unwrap())
+                    .collect();
+                assert_eq!(
+                    prompts[2..],
+                    [
+                        "Wait before completing",
+                        "Follow-up in queue",
+                        "Scheduled follow-up"
+                    ]
+                );
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(30)).await;
+        }
+        Ok::<_, reqwest::Error>(())
+    })
+    .await??;
+    let delegation: Value = client
+        .post(format!("{resource}/delegate"))
+        .json(&json!({"title": "Child", "prompt": "A delegated test"}))
+        .send()
+        .await?
+        .error_for_status()?
+        .json()
+        .await?;
+    let child_id = delegation["thread"]["id"].as_i64().unwrap();
+    let child: Value = tokio::time::timeout(Duration::from_secs(10), async {
+        loop {
+            let child: Value = client
+                .get(format!("{base}/threads/{child_id}"))
+                .send()
+                .await?
+                .error_for_status()?
+                .json()
+                .await?;
+            if child["thread"]["status"] != "running" {
+                break Ok::<_, reqwest::Error>(child);
+            }
+            tokio::time::sleep(Duration::from_millis(30)).await;
+        }
+    })
+    .await??;
+    assert_eq!(child["parent_id"], thread["id"]);
+    assert_eq!(child["thread"]["model"], "opencode/muse-ember-1.1-free");
+    assert_eq!(child["thread"]["status"], "completed", "{child}");
+    assert!(
+        child["messages"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|message| message["text"] == "Muse delegation finished")
+    );
+    assert!(dir.path().join("data/workbench.sqlite").exists());
+    let cli = Command::new(env!("CARGO_BIN_EXE_workbench"))
+        .arg("--data-dir")
+        .arg(dir.path().join("data"))
+        .args(["--url", url, "show", &thread["id"].to_string()])
+        .output()
+        .await?;
+    assert!(
+        cli.status.success(),
+        "{}",
+        String::from_utf8_lossy(&cli.stderr)
+    );
+    let output: Value = serde_json::from_slice(&cli.stdout)?;
+    assert_eq!(output["children"][0], child_id);
+    drop(events);
+    let pid = server.id().unwrap().try_into()?;
+    assert_eq!(unsafe { libc::kill(pid, libc::SIGTERM) }, 0);
+    assert!(
+        tokio::time::timeout(Duration::from_secs(10), server.wait())
+            .await??
+            .success()
+    );
+    Ok(())
+}

@@ -1,0 +1,1247 @@
+//! Workspace operations: safe git, bounded file browsing, and explicit
+//! interactive-user terminal execution.
+//!
+//! Safety model:
+//! - Git is invoked directly with terminal prompts disabled. Explicit
+//!   commits and pushes honor the repository's hooks. Pushes can use the
+//!   configured credentials. Snapshot and read operations disable hooks.
+//! - File listing/reading lexically normalises the requested path, then
+//!   canonicalises it and requires the result to stay inside the
+//!   canonicalised workspace root, so `..` traversal and symlinks escaping
+//!   the root are rejected. Symlinks that resolve inside the root are
+//!   allowed. Reads reject non-regular, binary, non-UTF-8, and oversized
+//!   files.
+//! - [`terminal`] runs a user-supplied command through the platform shell.
+//!   It must only be called for commands a user explicitly entered in an
+//!   interactive terminal; never invoke it automatically. Execution is
+//!   bounded by a timeout and per-stream output caps, stdin is closed, and
+//!   on timeout the whole process group is killed (Unix).
+//!
+//! Limitations: output past a cap is drained and discarded (the result is
+//! flagged as truncated); partial output is not returned on timeout;
+//! `diff` falls back to `--cached` when HEAD does not exist yet and never
+//! shows untracked files; non-UTF-8 *directory entry names* are lossy.
+
+use anyhow::{Context, Result, bail};
+use serde::{Deserialize, Serialize};
+use std::path::{Component, Path, PathBuf};
+use std::process::ExitStatus;
+use std::time::Duration;
+use tokio::io::{AsyncRead, AsyncReadExt};
+use tokio::process::{Child, Command};
+use tokio::sync::oneshot;
+
+/// Maximum size of a file returned by [`read`].
+pub const MAX_READ_BYTES: u64 = 1_048_576;
+/// Maximum bytes captured per stream (stdout/stderr) for git commands.
+pub const MAX_GIT_OUTPUT_BYTES: usize = 1_048_576;
+/// Maximum bytes captured per stream for [`terminal`] commands.
+pub const MAX_TERMINAL_OUTPUT_BYTES: usize = 262_144;
+/// Maximum number of entries returned by [`list`].
+pub const MAX_LIST_ENTRIES: usize = 10_000;
+/// Default timeout for [`terminal`]; see [`terminal_with_timeout`].
+pub const DEFAULT_TERMINAL_TIMEOUT: Duration = Duration::from_secs(60);
+
+const GIT_TIMEOUT: Duration = Duration::from_secs(30);
+const PUSH_TIMEOUT: Duration = Duration::from_secs(120);
+
+/// One entry in a directory listing. `path` is relative to the workspace
+/// root, using `/` separators.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Entry {
+    pub name: String,
+    pub path: String,
+    pub directory: bool,
+}
+
+// ---------------------------------------------------------------------------
+// Git operations
+// ---------------------------------------------------------------------------
+
+/// Short git status (`--porcelain=v1 --branch`) for the repository at `cwd`.
+pub async fn status(cwd: &Path) -> Result<String> {
+    let out = run_git_text(
+        cwd,
+        "git status",
+        &[
+            "status".to_string(),
+            "--porcelain=v1".to_string(),
+            "--branch".to_string(),
+        ],
+        GIT_TIMEOUT,
+    )
+    .await?;
+    Ok(finish_text(out))
+}
+
+/// Uncommitted changes versus HEAD (staged plus unstaged). Falls back to
+/// staged changes (`--cached`) when HEAD does not exist yet.
+pub async fn diff(cwd: &Path) -> Result<String> {
+    let head_args = vec![
+        "diff".to_string(),
+        "--no-ext-diff".to_string(),
+        "--no-textconv".to_string(),
+        "HEAD".to_string(),
+    ];
+    match run_git_text(cwd, "git diff", &head_args, GIT_TIMEOUT).await {
+        Ok(out) => Ok(finish_text(out)),
+        Err(head_err) => {
+            let cached_args = vec![
+                "diff".to_string(),
+                "--no-ext-diff".to_string(),
+                "--no-textconv".to_string(),
+                "--cached".to_string(),
+            ];
+            match run_git_text(cwd, "git diff --cached", &cached_args, GIT_TIMEOUT).await {
+                Ok(out) => Ok(finish_text(out)),
+                Err(_) => Err(head_err),
+            }
+        }
+    }
+}
+
+/// Stage a single path (`git add -- <path>`). `path` is relative to `cwd`.
+pub async fn stage(cwd: &Path, path: &str) -> Result<String> {
+    validate_stage_path(path)?;
+    let out = run_git_text(
+        cwd,
+        "git add",
+        &["add".to_string(), "--".to_string(), path.to_string()],
+        GIT_TIMEOUT,
+    )
+    .await?;
+    let text = out.stdout.trim();
+    if text.is_empty() {
+        Ok(format!("staged: {path}"))
+    } else {
+        Ok(finish_text(out))
+    }
+}
+
+/// Commit the currently staged changes with `message`. Fails when nothing
+/// is staged. Never uses `-a`, so unstaged changes are left alone.
+pub async fn commit(cwd: &Path, message: &str) -> Result<String> {
+    if message.contains('\0') {
+        bail!("commit message contains a NUL byte");
+    }
+    let message = message.trim();
+    if message.is_empty() {
+        bail!("commit message must not be empty");
+    }
+    let out = run_git_text(
+        cwd,
+        "git commit",
+        &["commit".to_string(), format!("--message={message}")],
+        GIT_TIMEOUT,
+    )
+    .await?;
+    let text = out.stdout.trim();
+    if text.is_empty() {
+        Ok("committed staged changes".to_string())
+    } else {
+        Ok(finish_text(out))
+    }
+}
+
+/// Push the current branch to its configured upstream. The first push
+/// sets its upstream on `origin` or the repository's only remote.
+/// No force flags are ever used. The returned text combines git's
+/// stdout and stderr (push progress is reported on stderr).
+pub async fn push(cwd: &Path) -> Result<String> {
+    let branch = current_branch(cwd).await?;
+    if branch.is_empty() || branch == "HEAD" {
+        bail!("Check out a local branch before pushing");
+    }
+    let upstream = run_git_text(
+        cwd,
+        "git upstream",
+        &[
+            "for-each-ref".into(),
+            "--format=%(upstream)".into(),
+            format!("refs/heads/{branch}"),
+        ],
+        GIT_TIMEOUT,
+    )
+    .await?
+    .stdout;
+    let args = if upstream.trim().is_empty() {
+        let remotes = run_git_text(cwd, "git remote", &["remote".into()], GIT_TIMEOUT)
+            .await?
+            .stdout;
+        let remotes: Vec<_> = remotes.lines().collect();
+        let remote = match remotes.as_slice() {
+            [remote] => *remote,
+            remotes if remotes.contains(&"origin") => "origin",
+            _ => bail!("Configure an upstream or an origin remote before pushing"),
+        };
+        vec![
+            "push".into(),
+            "--set-upstream".into(),
+            "--".into(),
+            remote.into(),
+            format!("HEAD:refs/heads/{branch}"),
+        ]
+    } else {
+        vec!["push".into()]
+    };
+    let out = run_git_text(cwd, "git push", &args, PUSH_TIMEOUT).await?;
+    let mut parts: Vec<&str> = Vec::new();
+    let stdout = out.stdout.trim();
+    let stderr = out.stderr.trim();
+    if !stdout.is_empty() {
+        parts.push(stdout);
+    }
+    if !stderr.is_empty() {
+        parts.push(stderr);
+    }
+    if parts.is_empty() {
+        Ok(with_truncation_marker(String::new(), out.truncated))
+    } else {
+        Ok(with_truncation_marker(parts.join("\n"), out.truncated))
+    }
+}
+
+/// Create a linked worktree at `destination`. If `branch` already exists it
+/// is checked out; otherwise a new branch with that name is created.
+pub async fn worktree(cwd: &Path, destination: &Path, branch: &str) -> Result<()> {
+    validate_branch_name(branch)?;
+    if destination.as_os_str().is_empty() {
+        bail!("worktree destination must not be empty");
+    }
+    ensure_dir(cwd).await?;
+    let destination = destination.to_string_lossy().into_owned();
+
+    let exists = {
+        let raw = run_git_raw(
+            cwd,
+            "git rev-parse",
+            &[
+                "rev-parse".to_string(),
+                "--verify".to_string(),
+                "--quiet".to_string(),
+                format!("refs/heads/{branch}"),
+            ],
+            GIT_TIMEOUT,
+        )
+        .await?;
+        raw.status.success()
+    };
+
+    let args = if exists {
+        vec![
+            "worktree".to_string(),
+            "add".to_string(),
+            "--".to_string(),
+            destination,
+            branch.to_string(),
+        ]
+    } else {
+        vec![
+            "worktree".to_string(),
+            "add".to_string(),
+            "-b".to_string(),
+            branch.to_string(),
+            "--".to_string(),
+            destination,
+        ]
+    };
+    run_git_text(cwd, "git worktree add", &args, GIT_TIMEOUT).await?;
+    Ok(())
+}
+
+/// Recent commit subjects, newest first (`git log --oneline`).
+pub async fn log(cwd: &Path, limit: usize) -> Result<String> {
+    if limit == 0 || limit > 1_000 {
+        bail!("log limit must be between 1 and 1000, got {limit}");
+    }
+    let out = run_git_text(
+        cwd,
+        "git log",
+        &[
+            "log".to_string(),
+            "--oneline".to_string(),
+            format!("--max-count={limit}"),
+        ],
+        GIT_TIMEOUT,
+    )
+    .await?;
+    Ok(finish_text(out))
+}
+
+/// Name of the currently checked-out branch. Errors on a detached HEAD.
+pub async fn current_branch(cwd: &Path) -> Result<String> {
+    let out = run_git_text(
+        cwd,
+        "git branch",
+        &["branch".to_string(), "--show-current".to_string()],
+        GIT_TIMEOUT,
+    )
+    .await?;
+    let branch = out.stdout.trim().to_string();
+    if branch.is_empty() {
+        bail!("not on a branch (detached HEAD)");
+    }
+    Ok(branch)
+}
+
+struct GitText {
+    stdout: String,
+    stderr: String,
+    truncated: bool,
+}
+
+fn finish_text(out: GitText) -> String {
+    with_truncation_marker(out.stdout.trim_end().to_string(), out.truncated)
+}
+
+fn with_truncation_marker(mut text: String, truncated: bool) -> String {
+    if truncated {
+        if !text.is_empty() && !text.ends_with('\n') {
+            text.push('\n');
+        }
+        text.push_str("[output truncated]");
+    }
+    text
+}
+
+async fn run_git_text(
+    cwd: &Path,
+    label: &str,
+    args: &[String],
+    timeout_duration: Duration,
+) -> Result<GitText> {
+    let raw = run_git_raw(cwd, label, args, timeout_duration).await?;
+    let stdout = String::from_utf8_lossy(&raw.stdout).into_owned();
+    let stderr = String::from_utf8_lossy(&raw.stderr).into_owned();
+    if !raw.status.success() {
+        let detail = snippet(stderr.trim(), 4_000);
+        let detail = if detail.is_empty() {
+            snippet(stdout.trim(), 4_000)
+        } else {
+            detail
+        };
+        if detail.is_empty() {
+            bail!("{label} failed with {status}", status = raw.status);
+        }
+        bail!(
+            "{label} failed with {status}:\n{detail}",
+            status = raw.status
+        );
+    }
+    Ok(GitText {
+        stdout,
+        stderr,
+        truncated: raw.truncated,
+    })
+}
+
+async fn run_git_raw(
+    cwd: &Path,
+    label: &str,
+    args: &[String],
+    timeout_duration: Duration,
+) -> Result<RawProcessOutput> {
+    ensure_dir(cwd).await?;
+    tracing::debug!(op = label, cwd = %cwd.display(), "running git");
+    let mut cmd = git_command(cwd, label);
+    cmd.args(args.iter());
+    run_bounded(cmd, label, timeout_duration, MAX_GIT_OUTPUT_BYTES).await
+}
+
+fn git_command(cwd: &Path, label: &str) -> Command {
+    #[cfg(unix)]
+    let hooks_path = "/dev/null";
+    #[cfg(not(unix))]
+    let hooks_path = "NUL";
+    let mut cmd = Command::new("git");
+    cmd.arg("--no-pager")
+        .arg("--literal-pathspecs")
+        .current_dir(cwd)
+        .stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::piped())
+        .env("GIT_TERMINAL_PROMPT", "0")
+        .env("GIT_PAGER", "cat")
+        .env("PAGER", "cat")
+        // Never let ambient environment redirect git at another repo.
+        .env_remove("GIT_DIR")
+        .env_remove("GIT_WORK_TREE");
+    for override_arg in [
+        "core.pager=cat".to_string(),
+        "color.ui=never".to_string(),
+        "core.fsmonitor=".to_string(),
+        "protocol.ext.allow=never".to_string(),
+    ] {
+        cmd.arg("-c").arg(override_arg);
+    }
+    if !matches!(label, "git commit" | "git push") {
+        cmd.arg("-c").arg(format!("core.hooksPath={hooks_path}"));
+    }
+    if label != "git push" {
+        cmd.args(["-c", "credential.helper="]);
+    }
+    #[cfg(unix)]
+    cmd.process_group(0);
+    cmd
+}
+
+// ---------------------------------------------------------------------------
+// File browsing
+// ---------------------------------------------------------------------------
+
+/// List `relative` (inside `root`); `""` or `"."` lists the root itself.
+/// Directories come first, then alphabetical order.
+pub async fn list(root: &Path, relative: &str) -> Result<Vec<Entry>> {
+    let resolved = resolve_within_root(root, relative).await?;
+    let metadata = tokio::fs::metadata(&resolved.target)
+        .await
+        .with_context(|| format!("cannot stat {}", resolved.target.display()))?;
+    if !metadata.is_dir() {
+        bail!("not a directory: {relative:?}");
+    }
+    let prefix = if resolved.relative.as_os_str().is_empty() {
+        String::new()
+    } else {
+        format!("{}/", path_to_slash(&resolved.relative))
+    };
+
+    let mut read_dir = tokio::fs::read_dir(&resolved.target)
+        .await
+        .with_context(|| format!("cannot read directory {}", resolved.target.display()))?;
+    let mut entries = Vec::new();
+    while let Some(entry) = read_dir
+        .next_entry()
+        .await
+        .context("failed reading directory entry")?
+    {
+        if entries.len() >= MAX_LIST_ENTRIES {
+            bail!("directory listing exceeds {MAX_LIST_ENTRIES} entries");
+        }
+        let name = entry.file_name().to_string_lossy().into_owned();
+        let directory = match entry.metadata().await {
+            Ok(m) => m.is_dir(),
+            Err(_) => tokio::fs::symlink_metadata(entry.path())
+                .await
+                .map(|m| m.file_type().is_dir())
+                .unwrap_or(false),
+        };
+        entries.push(Entry {
+            path: format!("{prefix}{name}"),
+            name,
+            directory,
+        });
+    }
+    entries.sort_by(|a, b| {
+        b.directory
+            .cmp(&a.directory)
+            .then_with(|| a.name.cmp(&b.name))
+    });
+    Ok(entries)
+}
+
+/// Read a UTF-8 text file inside `root`. Rejects paths escaping the root
+/// (including via symlinks), directories, binary/non-UTF-8 content, and
+/// files larger than [`MAX_READ_BYTES`].
+pub async fn read(root: &Path, relative: &str) -> Result<String> {
+    let resolved = resolve_within_root(root, relative).await?;
+    let metadata = tokio::fs::metadata(&resolved.target)
+        .await
+        .with_context(|| format!("cannot stat {}", resolved.target.display()))?;
+    if !metadata.is_file() {
+        bail!("not a regular file: {relative:?}");
+    }
+    if metadata.len() > MAX_READ_BYTES {
+        bail!(
+            "file too large: {} bytes (limit {MAX_READ_BYTES})",
+            metadata.len()
+        );
+    }
+    let file = tokio::fs::File::open(&resolved.target)
+        .await
+        .with_context(|| format!("cannot open {}", resolved.target.display()))?;
+    if let Ok(opened) = file.metadata().await
+        && opened.len() > MAX_READ_BYTES
+    {
+        bail!(
+            "file too large: {} bytes (limit {MAX_READ_BYTES})",
+            opened.len()
+        );
+    }
+    // Re-verify the opened file (not just the path) stays inside the root,
+    // closing the symlink-swap race on Linux.
+    #[cfg(target_os = "linux")]
+    {
+        use std::os::unix::io::AsRawFd;
+        let fd_path = format!("/proc/self/fd/{}", file.as_raw_fd());
+        if let Ok(real) = tokio::fs::canonicalize(fd_path).await
+            && !real.starts_with(&resolved.root)
+        {
+            bail!("path escapes workspace root: {relative:?}");
+        }
+    }
+    let mut buf = Vec::new();
+    file.take(MAX_READ_BYTES + 1)
+        .read_to_end(&mut buf)
+        .await
+        .context("failed reading file")?;
+    if buf.len() as u64 > MAX_READ_BYTES {
+        bail!("file too large (limit {MAX_READ_BYTES} bytes)");
+    }
+    if buf.contains(&0) {
+        bail!("not a text file (contains NUL bytes): {relative:?}");
+    }
+    String::from_utf8(buf).context("file is not valid UTF-8 text".to_string())
+}
+
+pub(crate) fn revision(text: &str) -> String {
+    use std::fmt::Write;
+    let digest = ring::digest::digest(&ring::digest::SHA256, text.as_bytes());
+    let mut revision = String::with_capacity(64);
+    for byte in digest.as_ref() {
+        write!(revision, "{byte:02x}").expect("Writing to a String succeeds");
+    }
+    revision
+}
+
+/// Replace an existing UTF-8 text file if its content still matches a preview.
+/// Returns false for a stale preview.
+pub(crate) async fn save(
+    root: &Path,
+    relative: &str,
+    mut text: String,
+    expected: String,
+    from_form: bool,
+) -> Result<bool> {
+    use std::io::{Read, Write};
+
+    if text.len() as u64 > MAX_READ_BYTES || text.contains('\0') {
+        bail!("Text file exceeds the size limit or contains a NUL byte");
+    }
+    let resolved = resolve_within_root(root, relative).await?;
+    tokio::task::spawn_blocking(move || {
+        let parent = resolved
+            .target
+            .parent()
+            .context("File parent does not exist")?;
+        let name = resolved
+            .target
+            .file_name()
+            .context("Expected a file name")?;
+        #[cfg(target_os = "linux")]
+        let (_dir, anchor) = {
+            use std::os::fd::AsRawFd;
+            let dir = std::fs::File::open(parent).context("Opening the file's directory")?;
+            let anchor = PathBuf::from(format!("/proc/self/fd/{}", dir.as_raw_fd()));
+            if !anchor.canonicalize()?.starts_with(&resolved.root) {
+                bail!("File directory escaped the workspace");
+            }
+            (dir, anchor)
+        };
+        #[cfg(not(target_os = "linux"))]
+        let anchor = parent.to_path_buf();
+        let target = anchor.join(name);
+        let mut options = std::fs::OpenOptions::new();
+        options.read(true);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt;
+            options.custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK);
+        }
+        let current = options
+            .open(&target)
+            .context("Opening workspace file for comparison")?;
+        let metadata = current.metadata()?;
+        if !metadata.is_file() || metadata.len() > MAX_READ_BYTES {
+            bail!("Expected a regular text file within the size limit");
+        }
+        let mut existing = String::new();
+        current
+            .take(MAX_READ_BYTES + 1)
+            .read_to_string(&mut existing)?;
+        if existing.len() as u64 > MAX_READ_BYTES || existing.contains('\0') {
+            bail!("Expected a UTF-8 text file within the size limit");
+        }
+        if revision(&existing) != expected {
+            return Ok(false);
+        }
+        if from_form {
+            text = text.replace("\r\n", "\n");
+            if existing.contains("\r\n") && !existing.replace("\r\n", "").contains('\n') {
+                text = text.replace('\n', "\r\n");
+            }
+        }
+        if text.len() as u64 > MAX_READ_BYTES {
+            bail!("Text file exceeds the size limit");
+        }
+        if text == existing {
+            return Ok(true);
+        }
+        let mut temp = tempfile::NamedTempFile::new_in(&anchor)?;
+        temp.write_all(text.as_bytes())?;
+        temp.as_file().set_permissions(metadata.permissions())?;
+        temp.as_file().sync_all()?;
+        temp.persist(&target).context("Replacing workspace file")?;
+        Ok(true)
+    })
+    .await?
+}
+
+struct ResolvedPath {
+    /// Canonical target path (must exist).
+    target: PathBuf,
+    /// Canonical workspace root.
+    root: PathBuf,
+    /// Lexically normalised requested path, relative to the root.
+    relative: PathBuf,
+}
+
+async fn resolve_within_root(root: &Path, relative: &str) -> Result<ResolvedPath> {
+    if root.as_os_str().is_empty() {
+        bail!("workspace root must not be empty");
+    }
+    let normalised = normalise_relative(relative)?;
+    let canonical_root = tokio::fs::canonicalize(root)
+        .await
+        .with_context(|| format!("workspace root does not exist: {}", root.display()))?;
+    let root_meta = tokio::fs::metadata(&canonical_root)
+        .await
+        .with_context(|| format!("cannot stat workspace root {}", root.display()))?;
+    if !root_meta.is_dir() {
+        bail!("workspace root is not a directory: {}", root.display());
+    }
+    let joined = canonical_root.join(&normalised);
+    let target = tokio::fs::canonicalize(&joined)
+        .await
+        .with_context(|| format!("path not found inside workspace: {relative:?}"))?;
+    if !target.starts_with(&canonical_root) {
+        bail!("path escapes workspace root: {relative:?}");
+    }
+    Ok(ResolvedPath {
+        target,
+        root: canonical_root,
+        relative: normalised,
+    })
+}
+
+fn normalise_relative(relative: &str) -> Result<PathBuf> {
+    if relative.contains('\0') {
+        bail!("path contains a NUL byte");
+    }
+    let path = Path::new(relative);
+    if path.is_absolute() {
+        bail!("absolute paths are not allowed: {relative:?}");
+    }
+    let mut out = PathBuf::new();
+    for component in path.components() {
+        match component {
+            Component::Normal(part) => out.push(part),
+            Component::CurDir => {}
+            Component::ParentDir => {
+                if !out.pop() {
+                    bail!("path escapes workspace root: {relative:?}");
+                }
+            }
+            Component::RootDir | Component::Prefix(_) => {
+                bail!("absolute paths are not allowed: {relative:?}");
+            }
+        }
+    }
+    Ok(out)
+}
+
+fn path_to_slash(path: &Path) -> String {
+    path.components()
+        .map(|c| c.as_os_str().to_string_lossy().into_owned())
+        .collect::<Vec<_>>()
+        .join("/")
+}
+
+// ---------------------------------------------------------------------------
+// Terminal (explicit interactive-user commands only)
+// ---------------------------------------------------------------------------
+
+/// Run a user-typed shell command in `cwd` with the default timeout.
+/// Callers must only invoke this for commands explicitly entered by an
+/// interactive user; never automatically.
+pub async fn terminal(cwd: &Path, command: &str) -> Result<String> {
+    terminal_with_timeout(cwd, command, DEFAULT_TERMINAL_TIMEOUT).await
+}
+
+/// Like [`terminal`] with a caller-chosen timeout.
+pub async fn terminal_with_timeout(
+    cwd: &Path,
+    command: &str,
+    timeout_duration: Duration,
+) -> Result<String> {
+    if command.trim().is_empty() {
+        bail!("command must not be empty");
+    }
+    if timeout_duration.is_zero() {
+        bail!("timeout must not be zero");
+    }
+    ensure_dir(cwd).await?;
+    tracing::debug!(cwd = %cwd.display(), timeout_secs = timeout_duration.as_secs(), "running terminal command");
+    let mut cmd = shell_command(command);
+    cmd.current_dir(cwd)
+        .stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::piped());
+    #[cfg(unix)]
+    cmd.process_group(0);
+
+    let raw = run_bounded(
+        cmd,
+        "terminal command",
+        timeout_duration,
+        MAX_TERMINAL_OUTPUT_BYTES,
+    )
+    .await?;
+    let stdout = String::from_utf8_lossy(&raw.stdout).into_owned();
+    let stderr = String::from_utf8_lossy(&raw.stderr).into_owned();
+    if !raw.status.success() {
+        bail!(
+            "command failed with {status}:\n[stdout]\n{stdout_snippet}\n[stderr]\n{stderr_snippet}",
+            status = raw.status,
+            stdout_snippet = snippet(stdout.trim(), 4_000),
+            stderr_snippet = snippet(stderr.trim(), 4_000),
+        );
+    }
+    let mut combined = stdout;
+    if !stderr.is_empty() {
+        if !combined.is_empty() && !combined.ends_with('\n') {
+            combined.push('\n');
+        }
+        combined.push_str(&stderr);
+    }
+    Ok(with_truncation_marker(combined, raw.truncated))
+}
+
+fn shell_command(command: &str) -> Command {
+    #[cfg(windows)]
+    {
+        let mut cmd = Command::new("cmd");
+        cmd.args(["/C", command]);
+        cmd
+    }
+    #[cfg(not(windows))]
+    {
+        let mut cmd = Command::new("sh");
+        cmd.args(["-c", command]);
+        cmd
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Bounded process execution
+// ---------------------------------------------------------------------------
+
+struct RawProcessOutput {
+    stdout: Vec<u8>,
+    stderr: Vec<u8>,
+    truncated: bool,
+    status: ExitStatus,
+}
+
+/// Run `cmd`, draining stdout/stderr concurrently into buffers capped at
+/// `max_per_stream` bytes (excess is drained and discarded, flagged via
+/// `truncated`). On timeout the child (and, on Unix, its whole process
+/// group) is killed and reaped.
+async fn run_bounded(
+    mut cmd: Command,
+    label: &str,
+    timeout_duration: Duration,
+    max_per_stream: usize,
+) -> Result<RawProcessOutput> {
+    let mut child: Child = cmd
+        .spawn()
+        .with_context(|| format!("failed to start {label}"))?;
+    let stdout_pipe = child.stdout.take().context("child stdout was not piped")?;
+    let stderr_pipe = child.stderr.take().context("child stderr was not piped")?;
+
+    let (out_tx, out_rx) = oneshot::channel();
+    let (err_tx, err_rx) = oneshot::channel();
+    let out_handle = tokio::spawn(drain_capped(stdout_pipe, max_per_stream, out_tx));
+    let err_handle = tokio::spawn(drain_capped(stderr_pipe, max_per_stream, err_tx));
+
+    let collect = async {
+        let (out_res, err_res, wait_res) = tokio::join!(out_rx, err_rx, child.wait());
+        (out_res, err_res, wait_res)
+    };
+    let (out_res, err_res, wait_res) = match tokio::time::timeout(timeout_duration, collect).await {
+        Ok(joined) => joined,
+        Err(_) => {
+            kill_process_group(child.id());
+            // Child::kill sends SIGKILL on Unix; wait() reaps the child.
+            let _ = child.kill().await;
+            let _ = child.wait().await;
+            out_handle.abort();
+            err_handle.abort();
+            bail!("{label} timed out after {timeout_duration:?}");
+        }
+    };
+
+    let status = wait_res.context("failed waiting for child process")?;
+    let (stdout, stdout_truncated) = out_res.context("stdout reader terminated unexpectedly")?;
+    let (stderr, stderr_truncated) = err_res.context("stderr reader terminated unexpectedly")?;
+    Ok(RawProcessOutput {
+        stdout,
+        stderr,
+        truncated: stdout_truncated || stderr_truncated,
+        status,
+    })
+}
+
+async fn drain_capped<R>(mut reader: R, cap: usize, tx: oneshot::Sender<(Vec<u8>, bool)>)
+where
+    R: AsyncRead + Unpin + Send + 'static,
+{
+    let mut buf: Vec<u8> = Vec::new();
+    let mut truncated = false;
+    let mut chunk = [0u8; 8_192];
+    loop {
+        match reader.read(&mut chunk).await {
+            Ok(0) => break,
+            Ok(n) => {
+                let slice = &chunk[..n];
+                if buf.len() < cap {
+                    let take = std::cmp::min(cap - buf.len(), n);
+                    buf.extend_from_slice(&slice[..take]);
+                    if take < n {
+                        truncated = true;
+                    }
+                } else {
+                    truncated = true;
+                }
+            }
+            Err(_) => break,
+        }
+    }
+    let _ = tx.send((buf, truncated));
+}
+
+fn kill_process_group(pid: Option<u32>) {
+    #[cfg(unix)]
+    {
+        if let Some(pid) = pid
+            && pid > 1
+        {
+            // SAFETY: `pid` is our child's pid; `-pid` targets its
+            // process group (it was made a group leader via
+            // `process_group(0)`). A stale pid can only cause ESRCH.
+            unsafe {
+                libc::kill(-(pid as libc::pid_t), libc::SIGKILL);
+            }
+        }
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = pid;
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Validation helpers
+// ---------------------------------------------------------------------------
+
+async fn ensure_dir(cwd: &Path) -> Result<()> {
+    let metadata = tokio::fs::metadata(cwd)
+        .await
+        .with_context(|| format!("working directory does not exist: {}", cwd.display()))?;
+    if !metadata.is_dir() {
+        bail!("working directory is not a directory: {}", cwd.display());
+    }
+    Ok(())
+}
+
+fn validate_stage_path(path: &str) -> Result<()> {
+    if path.is_empty() {
+        bail!("path to stage must not be empty");
+    }
+    if path.contains('\0') {
+        bail!("path contains a NUL byte");
+    }
+    if Path::new(path).is_absolute() {
+        bail!("only relative paths can be staged: {path:?}");
+    }
+    Ok(())
+}
+
+fn validate_branch_name(branch: &str) -> Result<()> {
+    let invalid = |reason: &str| anyhow::anyhow!("invalid branch name {branch:?}: {reason}");
+    if branch.is_empty() {
+        return Err(invalid("must not be empty"));
+    }
+    if branch != branch.trim() {
+        return Err(invalid("must not have surrounding whitespace"));
+    }
+    if branch.starts_with('-') {
+        return Err(invalid("must not start with '-'"));
+    }
+    if branch.starts_with('/') || branch.starts_with('.') {
+        return Err(invalid("must not start with '/' or '.'"));
+    }
+    if branch.ends_with('/') || branch.ends_with('.') || branch.ends_with(".lock") {
+        return Err(invalid("must not end with '/', '.', or '.lock'"));
+    }
+    if branch == "@" || branch.contains("..") || branch.contains("//") || branch.contains("@{") {
+        return Err(invalid("contains a forbidden sequence"));
+    }
+    for ch in branch.chars() {
+        if ch.is_control() || matches!(ch, ' ' | '~' | '^' | ':' | '?' | '*' | '[' | '\\') {
+            return Err(invalid("contains a forbidden character"));
+        }
+    }
+    for component in branch.split('/') {
+        if component.starts_with('.') || component.ends_with(".lock") {
+            return Err(invalid("a component starts with '.' or ends with '.lock'"));
+        }
+    }
+    Ok(())
+}
+
+fn snippet(text: &str, max_chars: usize) -> String {
+    text.chars().take(max_chars).collect()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::process::Command as StdCommand;
+
+    fn run_setup_git(dir: &Path, args: &[&str]) {
+        let output = StdCommand::new("git")
+            .args(args)
+            .current_dir(dir)
+            .stdin(std::process::Stdio::null())
+            .output()
+            .expect("failed to run git for test setup");
+        assert!(
+            output.status.success(),
+            "git {:?} failed: {}",
+            args,
+            String::from_utf8_lossy(&output.stderr)
+        );
+    }
+
+    /// Create a temp repo with one committed file, `tracked.txt`.
+    fn make_repo() -> tempfile::TempDir {
+        let dir = tempfile::tempdir().expect("tempdir");
+        run_setup_git(dir.path(), &["init", "-q", "-b", "main"]);
+        run_setup_git(dir.path(), &["config", "user.email", "test@example.com"]);
+        run_setup_git(dir.path(), &["config", "user.name", "Tester"]);
+        run_setup_git(dir.path(), &["config", "commit.gpgsign", "false"]);
+        run_setup_git(dir.path(), &["config", "core.hooksPath", "/dev/null"]);
+        std::fs::write(dir.path().join("tracked.txt"), "hello\n").unwrap();
+        run_setup_git(dir.path(), &["add", "--", "tracked.txt"]);
+        run_setup_git(dir.path(), &["commit", "-q", "-m", "initial commit"]);
+        dir
+    }
+
+    #[tokio::test]
+    async fn status_diff_stage_commit_flow() {
+        let repo = make_repo();
+        std::fs::write(repo.path().join("tracked.txt"), "hello\nworld\n").unwrap();
+        std::fs::write(repo.path().join("new.txt"), "brand new\n").unwrap();
+
+        let st = status(repo.path()).await.expect("status");
+        assert!(st.contains("tracked.txt"), "status: {st}");
+        assert!(st.contains("new.txt"), "status: {st}");
+        assert!(st.contains("## main"), "status should show branch: {st}");
+
+        let d = diff(repo.path()).await.expect("diff");
+        assert!(d.contains("+world"), "diff: {d}");
+
+        stage(repo.path(), "new.txt").await.expect("stage");
+        let committed = commit(repo.path(), "add new.txt").await.expect("commit");
+        assert!(committed.contains("add new.txt"), "commit: {committed}");
+
+        let st = status(repo.path()).await.expect("status after commit");
+        assert!(!st.contains("new.txt"), "new.txt committed: {st}");
+        assert!(st.contains("tracked.txt"), "tracked still modified: {st}");
+    }
+
+    #[tokio::test]
+    async fn commit_and_stage_reject_invalid_input() {
+        let repo = make_repo();
+        // Nothing staged -> git commit must fail, not commit everything.
+        assert!(commit(repo.path(), "nothing staged").await.is_err());
+        assert!(commit(repo.path(), "   ").await.is_err());
+        assert!(commit(repo.path(), "").await.is_err());
+        assert!(stage(repo.path(), "").await.is_err());
+        assert!(stage(repo.path(), "/etc/passwd").await.is_err());
+        assert!(stage(repo.path(), "does-not-exist.txt").await.is_err());
+        // A path-like option must be treated as a path, not a flag.
+        assert!(stage(repo.path(), "--chmod=+x").await.is_err());
+    }
+
+    #[tokio::test]
+    async fn worktree_creates_new_and_existing_branches() {
+        let repo = make_repo();
+        let holder = tempfile::tempdir().expect("holder");
+
+        let dest_new = holder.path().join("wt-feature");
+        worktree(repo.path(), &dest_new, "feature/test")
+            .await
+            .expect("worktree new branch");
+        assert_eq!(
+            std::fs::read_to_string(dest_new.join("tracked.txt")).unwrap(),
+            "hello\n"
+        );
+        assert_eq!(
+            current_branch(&dest_new).await.expect("branch in worktree"),
+            "feature/test"
+        );
+
+        run_setup_git(repo.path(), &["branch", "side"]);
+        let dest_existing = holder.path().join("wt-side");
+        worktree(repo.path(), &dest_existing, "side")
+            .await
+            .expect("worktree existing branch");
+        assert!(dest_existing.join("tracked.txt").exists());
+
+        assert!(
+            worktree(repo.path(), &holder.path().join("x"), "bad..name")
+                .await
+                .is_err()
+        );
+        assert!(
+            worktree(repo.path(), &holder.path().join("y"), "-evil")
+                .await
+                .is_err()
+        );
+        assert!(
+            worktree(repo.path(), &holder.path().join("z"), "bad name")
+                .await
+                .is_err()
+        );
+    }
+
+    #[tokio::test]
+    async fn push_to_local_bare_remote() {
+        let repo = make_repo();
+        let bare_holder = tempfile::tempdir().expect("bare holder");
+        let bare = bare_holder.path().join("remote.git");
+        run_setup_git(
+            bare_holder.path(),
+            &["init", "-q", "--bare", "-b", "main", bare.to_str().unwrap()],
+        );
+        run_setup_git(
+            repo.path(),
+            &["remote", "add", "origin", bare.to_str().unwrap()],
+        );
+        push(repo.path()).await.expect("first push sets upstream");
+
+        std::fs::write(repo.path().join("tracked.txt"), "second\n").unwrap();
+        stage(repo.path(), "tracked.txt").await.expect("stage");
+        commit(repo.path(), "second change").await.expect("commit");
+
+        let out = push(repo.path()).await.expect("push");
+        assert!(!out.is_empty(), "push should report what it did");
+
+        let head_repo = StdCommand::new("git")
+            .args(["-C", repo.path().to_str().unwrap(), "rev-parse", "HEAD"])
+            .output()
+            .unwrap();
+        let head_bare = StdCommand::new("git")
+            .args(["-C", bare.to_str().unwrap(), "rev-parse", "refs/heads/main"])
+            .output()
+            .unwrap();
+        assert!(head_bare.status.success());
+        assert_eq!(head_repo.stdout, head_bare.stdout);
+    }
+
+    #[tokio::test]
+    async fn log_and_current_branch() {
+        let repo = make_repo();
+        assert_eq!(current_branch(repo.path()).await.expect("branch"), "main");
+        let log_output = log(repo.path(), 5).await.expect("log");
+        assert!(log_output.contains("initial commit"), "log: {log_output}");
+        assert!(log(repo.path(), 0).await.is_err());
+        assert!(log(repo.path(), 10_000).await.is_err());
+    }
+
+    #[tokio::test]
+    async fn list_and_read_basics() {
+        let root = tempfile::tempdir().expect("root");
+        std::fs::write(root.path().join("file.txt"), "content\n").unwrap();
+        std::fs::create_dir(root.path().join("sub")).unwrap();
+        std::fs::write(root.path().join("sub").join("nested.txt"), "nested\n").unwrap();
+
+        let entries = list(root.path(), "").await.expect("list root");
+        assert_eq!(entries.len(), 2);
+        // Directories first.
+        assert_eq!(entries[0].name, "sub");
+        assert!(entries[0].directory);
+        assert_eq!(entries[0].path, "sub");
+        assert_eq!(entries[1].name, "file.txt");
+        assert!(!entries[1].directory);
+        assert_eq!(entries[1].path, "file.txt");
+
+        let sub_entries = list(root.path(), "sub").await.expect("list sub");
+        assert_eq!(sub_entries.len(), 1);
+        assert_eq!(sub_entries[0].path, "sub/nested.txt");
+
+        assert_eq!(
+            read(root.path(), "sub/nested.txt").await.unwrap(),
+            "nested\n"
+        );
+        assert_eq!(
+            read(root.path(), "./sub/../file.txt").await.unwrap(),
+            "content\n"
+        );
+        assert_eq!(read(root.path(), "file.txt").await.unwrap(), "content\n");
+        assert!(list(root.path(), ".").await.expect("list . ").len() == 2);
+        assert!(
+            read(root.path(), "sub").await.is_err(),
+            "reading a directory"
+        );
+        assert!(read(root.path(), "missing.txt").await.is_err());
+        assert!(
+            list(root.path(), "file.txt").await.is_err(),
+            "listing a file"
+        );
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn traversal_and_symlink_escape_are_rejected() {
+        let root = tempfile::tempdir().expect("root");
+        let outside = tempfile::tempdir().expect("outside");
+        std::fs::write(outside.path().join("secret.txt"), "secret\n").unwrap();
+        std::fs::write(root.path().join("inside.txt"), "inside\n").unwrap();
+        std::os::unix::fs::symlink(
+            outside.path().join("secret.txt"),
+            root.path().join("link-secret.txt"),
+        )
+        .unwrap();
+        std::os::unix::fs::symlink(outside.path(), root.path().join("link-dir")).unwrap();
+        std::os::unix::fs::symlink(
+            root.path().join("inside.txt"),
+            root.path().join("link-inside.txt"),
+        )
+        .unwrap();
+
+        assert!(read(root.path(), "../secret.txt").await.is_err());
+        assert!(read(root.path(), "/etc/passwd").await.is_err());
+        assert!(
+            read(root.path(), "link-secret.txt").await.is_err(),
+            "symlink to outside file"
+        );
+        assert!(
+            list(root.path(), "link-dir").await.is_err(),
+            "symlink to outside dir"
+        );
+        assert!(read(root.path(), "link-dir/secret.txt").await.is_err());
+        assert!(list(root.path(), "sub/../../etc").await.is_err());
+
+        // Symlinks resolving inside the root remain usable.
+        assert_eq!(
+            read(root.path(), "link-inside.txt").await.unwrap(),
+            "inside\n"
+        );
+    }
+
+    #[tokio::test]
+    async fn read_rejects_binary_non_utf8_and_large_files() {
+        let root = tempfile::tempdir().expect("root");
+        std::fs::write(root.path().join("binary.bin"), [0u8, 1, 2, 3]).unwrap();
+        assert!(read(root.path(), "binary.bin").await.is_err());
+
+        std::fs::write(root.path().join("bad.txt"), [0xffu8, 0xfe]).unwrap();
+        assert!(read(root.path(), "bad.txt").await.is_err());
+
+        let big = vec![b'a'; (MAX_READ_BYTES + 1) as usize];
+        std::fs::write(root.path().join("big.txt"), big).unwrap();
+        let err = read(root.path(), "big.txt")
+            .await
+            .expect_err("oversized file");
+        assert!(format!("{err}").contains("too large"), "{err}");
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn terminal_echo_stderr_and_failure() {
+        let dir = tempfile::tempdir().expect("dir");
+        assert_eq!(terminal(dir.path(), "echo hello").await.unwrap(), "hello\n");
+        let both = terminal(dir.path(), "echo out; echo err >&2")
+            .await
+            .expect("combined");
+        assert!(both.contains("out") && both.contains("err"), "{both}");
+
+        let err = terminal(dir.path(), "echo oops >&2; exit 3")
+            .await
+            .expect_err("exit 3 must fail");
+        let msg = format!("{err:#}");
+        assert!(msg.contains("oops"), "{msg}");
+        assert!(msg.contains('3'), "{msg}");
+
+        assert!(terminal(dir.path(), "   ").await.is_err());
+        let missing = dir.path().join("missing");
+        assert!(terminal(&missing, "echo hi").await.is_err());
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn terminal_timeout_kills_command() {
+        let dir = tempfile::tempdir().expect("dir");
+        let start = std::time::Instant::now();
+        let err = terminal_with_timeout(dir.path(), "sleep 30", Duration::from_millis(200))
+            .await
+            .expect_err("sleep must time out");
+        assert!(
+            start.elapsed() < Duration::from_secs(5),
+            "took {:?}",
+            start.elapsed()
+        );
+        assert!(format!("{err}").contains("timed out"), "{err}");
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn terminal_output_is_capped_and_flagged() {
+        let dir = tempfile::tempdir().expect("dir");
+        let out = terminal(dir.path(), "head -c 300000 /dev/zero | tr '\\0' 'a'")
+            .await
+            .expect("large output");
+        assert!(out.contains("[output truncated]"));
+        assert!(out.len() < 300_000, "len {}", out.len());
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn run_bounded_caps_streams() {
+        let mut cmd = Command::new("sh");
+        cmd.args(["-c", "head -c 5000 /dev/zero | tr '\\0' 'b'"])
+            .stdin(std::process::Stdio::null())
+            .stdout(std::process::Stdio::piped())
+            .stderr(std::process::Stdio::piped());
+        let raw = run_bounded(cmd, "test", Duration::from_secs(5), 1_000)
+            .await
+            .expect("bounded run");
+        assert_eq!(raw.stdout.len(), 1_000);
+        assert!(raw.truncated);
+        assert!(raw.status.success());
+    }
+
+    #[test]
+    fn branch_name_validation() {
+        for ok in ["main", "feature/x", "release-1.2", "fix_bug"] {
+            assert!(validate_branch_name(ok).is_ok(), "{ok}");
+        }
+        for bad in [
+            "", "-x", "a..b", "a b", "a.lock", ".hidden", "a/", "a.", "@", "a@{1}", "a:b", "a//b",
+        ] {
+            assert!(validate_branch_name(bad).is_err(), "{bad:?}");
+        }
+    }
+
+    #[test]
+    fn normalise_relative_paths() {
+        assert_eq!(normalise_relative("").unwrap(), PathBuf::new());
+        assert_eq!(normalise_relative("./a//b").unwrap(), PathBuf::from("a/b"));
+        assert_eq!(normalise_relative("a/../b").unwrap(), PathBuf::from("b"));
+        assert!(normalise_relative("..").is_err());
+        assert!(normalise_relative("a/../../b").is_err());
+        assert!(normalise_relative("/etc/passwd").is_err());
+    }
+}

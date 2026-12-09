@@ -1,0 +1,1416 @@
+use std::{
+    collections::{BTreeMap, HashMap},
+    convert::Infallible,
+    path::{Path, PathBuf},
+    sync::{Arc, Mutex as SyncMutex},
+    time::Duration,
+};
+
+use anyhow::{Context, Result};
+use axum::{
+    Extension, Form, Json, Router,
+    extract::{DefaultBodyLimit, FromRef, Path as RoutePath, Query, State},
+    http::{StatusCode, header},
+    middleware,
+    response::{
+        Html, IntoResponse, Redirect, Response, Sse,
+        sse::{Event, KeepAlive},
+    },
+    routing::{get, post},
+};
+use serde::{Deserialize, Serialize};
+use serde_json::json;
+use tokio::sync::{Mutex, broadcast, mpsc};
+use tokio_util::{sync::CancellationToken, task::TaskTracker};
+
+use crate::{
+    auth::{self, Auth, Principal},
+    mcp, panels,
+    provider::{self, AgentEvent, ApprovalDecision, RunRequest},
+    pty::Terminals,
+    store::{ApprovalRequest, Project, Snapshot, Store, Thread, ThreadSettings},
+    web, workspace,
+};
+
+const MAX_PROMPT: usize = 60_000;
+const DELEGATE_PROVIDER: &str = "opencode";
+const DELEGATE_MODEL: &str = "opencode/muse-ember-1.1-free";
+
+#[derive(Clone)]
+pub(crate) struct App {
+    pub(crate) store: Store,
+    pub(crate) auth: Auth,
+    worktrees: PathBuf,
+    runs: Arc<Mutex<HashMap<i64, CancellationToken>>>,
+    pub(crate) updates: broadcast::Sender<i64>,
+    pub(crate) shutdown: CancellationToken,
+    pub(crate) terminals: Terminals,
+    pub(crate) mcp_delegation: bool,
+    pub(crate) file_writes: Arc<Mutex<()>>,
+    pub(crate) capture_slots: Arc<tokio::sync::Semaphore>,
+    approvals: Arc<SyncMutex<HashMap<i64, ApprovalInbox>>>,
+    workers: TaskTracker,
+}
+
+struct ApprovalInbox {
+    run_id: i64,
+    sender: mpsc::Sender<ApprovalDecision>,
+    requests: BTreeMap<String, ApprovalRequest>,
+}
+
+impl FromRef<App> for Auth {
+    fn from_ref(app: &App) -> Self {
+        app.auth.clone()
+    }
+}
+
+pub struct Server {
+    app: App,
+}
+
+impl Server {
+    pub fn new(
+        store: Store,
+        worktrees: PathBuf,
+        public_origin: Option<&str>,
+        token: Option<String>,
+    ) -> Result<Self> {
+        Ok(Self {
+            app: App {
+                auth: Auth::new(public_origin, token, store.clone())?,
+                store,
+                worktrees,
+                runs: Arc::default(),
+                updates: broadcast::channel(128).0,
+                shutdown: CancellationToken::new(),
+                terminals: Terminals::default(),
+                mcp_delegation: false,
+                file_writes: Arc::default(),
+                capture_slots: Arc::new(tokio::sync::Semaphore::new(2)),
+                approvals: Arc::default(),
+                workers: TaskTracker::new(),
+            },
+        })
+    }
+
+    pub fn shutdown_signal(&self) -> CancellationToken {
+        self.app.shutdown.clone()
+    }
+
+    pub fn enable_mcp_delegation(&mut self) -> Result<()> {
+        anyhow::ensure!(
+            self.app.auth.requires_token(),
+            "MCP delegation requires a server access token"
+        );
+        self.app.mcp_delegation = true;
+        Ok(())
+    }
+
+    pub async fn wait_for_workers(&self) {
+        self.app.terminals.shutdown().await;
+        self.app.workers.close();
+        self.app.workers.wait().await;
+    }
+
+    pub fn start_scheduler(&self) {
+        let app = self.app.clone();
+        self.app.workers.spawn(async move {
+            let mut tick = tokio::time::interval(Duration::from_secs(1));
+            tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+            loop {
+                tokio::select! {
+                    _ = app.shutdown.cancelled() => break,
+                    _ = tick.tick() => app.dispatch_schedules().await,
+                }
+            }
+        });
+    }
+
+    pub fn router(&self) -> Router {
+        Router::new()
+            .route("/", get(index))
+            .route("/healthz", get(|| async { "ok" }))
+            .route(
+                "/workbench.css",
+                get(|| async {
+                    (
+                        [(header::CONTENT_TYPE, "text/css; charset=utf-8")],
+                        web::CSS,
+                    )
+                }),
+            )
+            .merge(auth::routes())
+            .route("/mcp", post(mcp::endpoint))
+            .route("/project", post(project_form))
+            .route("/thread", post(thread_form))
+            .route("/thread/{id}/settings", post(settings_form))
+            .route("/thread/{id}/send", post(send_form))
+            .route("/thread/{id}/delegate", post(delegate_form))
+            .route("/thread/{id}/queue/start", post(start_queue_form))
+            .route(
+                "/thread/{id}/queue/{prompt_id}/remove",
+                post(remove_queue_form),
+            )
+            .route("/thread/{id}/cancel", post(cancel_form))
+            .route("/thread/{id}/approval", post(approval_form))
+            .route("/thread/{id}/archive", post(archive_form))
+            .route("/thread/{id}/pin", post(pin_form))
+            .route("/thread/{id}/export", get(export_thread))
+            .route("/thread/{id}/restore", post(restore_form))
+            .route("/transcript/{id}", get(transcript))
+            .route(
+                "/api/v1/providers",
+                get(|| async { Json(provider::providers()) }),
+            )
+            .route("/api/v1/projects", get(projects).post(project_json))
+            .route("/api/v1/threads", get(threads).post(thread_json))
+            .route("/api/v1/threads/{id}", get(snapshot).post(settings_json))
+            .route("/api/v1/threads/{id}/send", post(send_json))
+            .route("/api/v1/threads/{id}/delegate", post(delegate_json))
+            .route("/api/v1/threads/{id}/queue/start", post(start_queue_json))
+            .route(
+                "/api/v1/threads/{id}/queue/{prompt_id}/remove",
+                post(remove_queue_json),
+            )
+            .route("/api/v1/threads/{id}/cancel", post(cancel_json))
+            .route("/api/v1/threads/{id}/approval", post(approval_json))
+            .route("/api/v1/threads/{id}/archive", post(archive_json))
+            .route("/api/v1/threads/{id}/pin", post(pin_json))
+            .route("/api/v1/threads/{id}/events", get(events))
+            .merge(panels::routes())
+            .merge(crate::tracker_panel::routes())
+            .layer(DefaultBodyLimit::max(256 * 1024))
+            .layer(middleware::from_fn_with_state(
+                self.app.auth.clone(),
+                auth::guard,
+            ))
+            .with_state(self.app.clone())
+    }
+}
+
+#[derive(Debug)]
+pub(crate) struct ApiError(StatusCode, String);
+
+type WebResult<T> = std::result::Result<T, ApiError>;
+
+impl ApiError {
+    pub(crate) fn status(&self) -> StatusCode {
+        self.0
+    }
+    pub(crate) fn message(&self) -> &str {
+        &self.1
+    }
+    pub(crate) fn bad(message: impl Into<String>) -> Self {
+        Self(StatusCode::BAD_REQUEST, message.into())
+    }
+
+    pub(crate) fn forbidden(message: impl Into<String>) -> Self {
+        Self(StatusCode::FORBIDDEN, message.into())
+    }
+
+    pub(crate) fn unauthorized(message: impl Into<String>) -> Self {
+        Self(StatusCode::UNAUTHORIZED, message.into())
+    }
+
+    pub(crate) fn conflict(message: impl Into<String>) -> Self {
+        Self(StatusCode::CONFLICT, message.into())
+    }
+
+    pub(crate) fn missing(message: impl Into<String>) -> Self {
+        Self(StatusCode::NOT_FOUND, message.into())
+    }
+
+    pub(crate) fn operation(error: anyhow::Error) -> Self {
+        Self(StatusCode::UNPROCESSABLE_ENTITY, format!("{error:#}"))
+    }
+}
+
+impl From<anyhow::Error> for ApiError {
+    fn from(error: anyhow::Error) -> Self {
+        tracing::error!(%error, "Request failed");
+        Self(
+            StatusCode::INTERNAL_SERVER_ERROR,
+            "Internal server error".into(),
+        )
+    }
+}
+
+impl IntoResponse for ApiError {
+    fn into_response(self) -> Response {
+        (self.0, Json(json!({ "error": self.1 }))).into_response()
+    }
+}
+
+impl App {
+    pub(crate) fn thread(&self, id: i64) -> WebResult<Thread> {
+        self.store
+            .thread(id)?
+            .ok_or_else(|| ApiError::missing("Thread not found"))
+    }
+
+    pub(crate) fn snapshot(&self, id: i64) -> WebResult<Snapshot> {
+        let mut snapshot = self
+            .store
+            .snapshot(id)?
+            .ok_or_else(|| ApiError::missing("Thread not found"))?;
+        if let Some(inbox) = self
+            .approvals
+            .lock()
+            .map_err(|_| approval_lock_error())?
+            .get(&id)
+        {
+            snapshot
+                .approvals
+                .extend(inbox.requests.values().map(|request| ApprovalRequest {
+                    request_id: format!("{}:{}", inbox.run_id, request.request_id),
+                    title: request.title.clone(),
+                    details: request.details.clone(),
+                }));
+        }
+        Ok(snapshot)
+    }
+
+    fn decide(&self, id: i64, form: ApprovalDecision) -> WebResult<()> {
+        let mut state = self.approvals.lock().map_err(|_| approval_lock_error())?;
+        let inbox = state
+            .get_mut(&id)
+            .ok_or_else(|| ApiError::missing("No approval is pending"))?;
+        let request_id = form
+            .request_id
+            .strip_prefix(&format!("{}:", inbox.run_id))
+            .filter(|request_id| inbox.requests.contains_key(*request_id))
+            .ok_or_else(|| ApiError::missing("The request is no longer pending"))?;
+        let approval_sent = form.approved;
+        inbox
+            .sender
+            .try_send(ApprovalDecision {
+                request_id: request_id.to_owned(),
+                approved: approval_sent,
+            })
+            .map_err(|_| ApiError::conflict("The provider cannot accept a decision now"))?;
+        let request = inbox
+            .requests
+            .remove(request_id)
+            .expect("Request was checked");
+        drop(state);
+        let action = if approval_sent {
+            "Approved"
+        } else {
+            "Declined"
+        };
+        self.store
+            .add_message(id, "status", &format!("{action}: {}", request.title))?;
+        let _ = self.updates.send(id);
+        Ok(())
+    }
+
+    async fn add_project(&self, form: NewProject) -> WebResult<Project> {
+        if form.path.trim().is_empty() {
+            return Err(ApiError::bad("A project directory is required"));
+        }
+        let path = tokio::fs::canonicalize(form.path.trim())
+            .await
+            .map_err(|error| ApiError::bad(format!("Could not open project directory: {error}")))?;
+        if !tokio::fs::metadata(&path)
+            .await
+            .is_ok_and(|item| item.is_dir())
+        {
+            return Err(ApiError::bad("Project path must be a directory"));
+        }
+        let selected_name = nonempty(form.name).unwrap_or_else(|| {
+            path.file_name()
+                .and_then(|name| name.to_str())
+                .unwrap_or("Project")
+                .to_owned()
+        });
+        let name = validate_label(&selected_name, 160, "Project name")?;
+        let path = path
+            .to_str()
+            .ok_or_else(|| ApiError::bad("Project path must be UTF-8"))?;
+        Ok(self.store.add_project(path, name)?)
+    }
+
+    async fn add_thread(&self, form: NewThread) -> WebResult<Thread> {
+        let project = self
+            .store
+            .project(form.project_id)?
+            .ok_or_else(|| ApiError::missing("Project not found"))?;
+        let settings = form.settings.validate()?;
+        let cwd = match nonempty(form.branch) {
+            None => project.path,
+            Some(branch) => self.worktree(&project, &branch).await?,
+        };
+        Ok(self.store.add_thread(project.id, &cwd, &settings)?)
+    }
+
+    async fn worktree(&self, project: &Project, branch: &str) -> WebResult<String> {
+        let directory = self.worktrees.join(project.id.to_string());
+        tokio::fs::create_dir_all(&directory)
+            .await
+            .context("Creating worktree directory")?;
+        let destination = directory.join(random_hex::<16>()?);
+        let cwd = destination
+            .to_str()
+            .ok_or_else(|| ApiError::bad("Worktree path must be UTF-8"))?;
+        workspace::worktree(Path::new(&project.path), &destination, branch)
+            .await
+            .map_err(ApiError::operation)?;
+        Ok(cwd.into())
+    }
+
+    pub(crate) async fn delegate(&self, id: i64, form: Delegate) -> WebResult<Delegation> {
+        let prompt = validate_prompt(&form.prompt)?.to_owned();
+        let parent = self.thread(id)?;
+        if parent.archived || self.shutdown.is_cancelled() {
+            return Err(ApiError::conflict(
+                "An active parent thread is required to delegate",
+            ));
+        }
+        let provider = nonempty(form.provider).unwrap_or_else(|| DELEGATE_PROVIDER.into());
+        let model = nonempty(form.model)
+            .or_else(|| (provider == DELEGATE_PROVIDER).then(|| DELEGATE_MODEL.into()));
+        let settings = Settings {
+            title: form.title,
+            provider,
+            model,
+            writable: form.writable,
+        }
+        .validate()?;
+        check_available(&settings.provider)?;
+        let cwd = match nonempty(form.branch) {
+            None => parent.cwd,
+            Some(branch) => {
+                let project = self
+                    .store
+                    .project(parent.project_id)?
+                    .ok_or_else(|| ApiError::missing("Parent project not found"))?;
+                self.worktree(&project, &branch).await?
+            }
+        };
+        let thread = self
+            .store
+            .add_related_thread(parent.project_id, &cwd, &settings, Some(id))?;
+        let _ = self.updates.send(id);
+        let run = self.send(thread.id, prompt).await?;
+        Ok(Delegation {
+            link: thread_url(thread.id),
+            thread,
+            run,
+        })
+    }
+
+    fn update_thread(&self, id: i64, form: Settings) -> WebResult<Thread> {
+        self.thread(id)?;
+        if !self.store.update_settings(id, &form.validate()?)? {
+            return Err(ApiError::conflict(
+                "Wait for the run to finish before changing settings",
+            ));
+        }
+        let _ = self.updates.send(id);
+        self.thread(id)
+    }
+
+    fn archive(&self, id: i64, archived: bool) -> WebResult<Thread> {
+        self.thread(id)?;
+        if !self.store.archive(id, archived)? {
+            return Err(ApiError::conflict(
+                "Wait for the run to finish before archiving",
+            ));
+        }
+        let _ = self.updates.send(id);
+        self.thread(id)
+    }
+
+    fn pin(&self, id: i64, pinned: bool) -> WebResult<Thread> {
+        self.thread(id)?;
+        self.store.pin(id, pinned)?;
+        let _ = self.updates.send(id);
+        self.thread(id)
+    }
+
+    async fn send(&self, id: i64, prompt: String) -> WebResult<AcceptedRun> {
+        let prompt = validate_prompt(&prompt)?;
+        let mut runs = self.runs.lock().await;
+        if self.shutdown.is_cancelled() {
+            return Err(ApiError(
+                StatusCode::SERVICE_UNAVAILABLE,
+                "Server is shutting down".into(),
+            ));
+        }
+        let snapshot = self.snapshot(id)?;
+        if snapshot.thread.archived {
+            return Err(ApiError::conflict("Restore this thread to send a prompt"));
+        }
+        check_available(&snapshot.thread.provider)?;
+        if snapshot.thread.status == "running" || !snapshot.queue.is_empty() {
+            let queued = self
+                .store
+                .enqueue(id, prompt)?
+                .ok_or_else(|| ApiError::conflict("The thread is archived or its queue is full"))?;
+            let _ = self.updates.send(id);
+            let run_id = if snapshot.thread.status == "running" {
+                None
+            } else {
+                let (thread, run_id, prompt) = self
+                    .store
+                    .start_queued_run(id, false)?
+                    .ok_or_else(|| ApiError::conflict("Could not start queued run"))?;
+                self.launch(
+                    &mut runs,
+                    run_id,
+                    run_request(thread, &snapshot, &prompt),
+                    id,
+                );
+                Some(run_id)
+            };
+            return Ok(AcceptedRun {
+                thread_id: id,
+                run_id,
+                queued_id: Some(queued),
+            });
+        }
+
+        let (thread, run_id) = self
+            .store
+            .start_run(id, prompt)?
+            .ok_or_else(|| ApiError::conflict("This thread already has a run in progress"))?;
+        self.launch(
+            &mut runs,
+            run_id,
+            run_request(thread, &snapshot, prompt),
+            id,
+        );
+        Ok(AcceptedRun {
+            thread_id: id,
+            run_id: Some(run_id),
+            queued_id: None,
+        })
+    }
+
+    fn launch(
+        &self,
+        runs: &mut HashMap<i64, CancellationToken>,
+        run_id: i64,
+        request: RunRequest,
+        id: i64,
+    ) {
+        let cancel = self.shutdown.child_token();
+        runs.insert(id, cancel.clone());
+        let state = self.clone();
+        self.workers.spawn(async move {
+            state.run_agent(id, run_id, request, cancel).await;
+        });
+        let _ = self.updates.send(id);
+    }
+
+    async fn start_queue(&self, id: i64, scheduled: bool) -> WebResult<AcceptedRun> {
+        let mut runs = self.runs.lock().await;
+        if self.shutdown.is_cancelled() {
+            return Err(ApiError::conflict("Server is shutting down"));
+        }
+        let snapshot = self.snapshot(id)?;
+        check_available(&snapshot.thread.provider)?;
+        let (thread, run_id, prompt) = self
+            .store
+            .start_queued_run(id, scheduled)?
+            .ok_or_else(|| ApiError::conflict("No queued prompt is ready to run"))?;
+        self.launch(
+            &mut runs,
+            run_id,
+            run_request(thread, &snapshot, &prompt),
+            id,
+        );
+        Ok(AcceptedRun {
+            thread_id: id,
+            run_id: Some(run_id),
+            queued_id: None,
+        })
+    }
+
+    fn remove_queue(&self, id: i64, prompt_id: i64) -> WebResult<()> {
+        if !self.store.dequeue(id, prompt_id)? {
+            return Err(ApiError::missing("Queued prompt not found"));
+        }
+        let _ = self.updates.send(id);
+        Ok(())
+    }
+
+    async fn dispatch_schedules(&self) {
+        let (changed, ready) = match self.store.dispatch_schedules() {
+            Ok(batch) => batch,
+            Err(error) => {
+                tracing::error!(%error, "Could not dispatch schedules");
+                return;
+            }
+        };
+        for id in changed {
+            let _ = self.updates.send(id);
+        }
+        for id in ready {
+            let _ = self.start_queue(id, true).await;
+        }
+    }
+
+    async fn cancel(&self, id: i64) -> WebResult<()> {
+        self.thread(id)?;
+        let runs = self.runs.lock().await;
+        let token = runs
+            .get(&id)
+            .ok_or_else(|| ApiError::conflict("No run is active"))?;
+        token.cancel();
+        Ok(())
+    }
+
+    async fn run_agent(&self, id: i64, run_id: i64, request: RunRequest, token: CancellationToken) {
+        let mut job = (run_id, request, token);
+        loop {
+            let (run_id, request, token) = job;
+            let cwd = request.cwd.clone();
+            let before = working_tree_diff(&cwd, &token).await;
+            let (status, notice) = self.execute_turn(id, run_id, request, &token).await;
+            let after = working_tree_diff(&cwd, &self.shutdown).await;
+            if let Err(error) =
+                self.store
+                    .store_run_diff(run_id, before.as_deref(), after.as_deref())
+            {
+                tracing::warn!(%error, run = run_id, "Could not record the working tree diff");
+            }
+            let mut runs = self.runs.lock().await;
+            let saved = self.store.finish_run(id, run_id, status, notice.as_deref());
+            if let Err(error) = &saved {
+                tracing::error!(%error, thread = id, run = run_id, "Could not save run outcome");
+            }
+            let _ = self.updates.send(id);
+            if saved.is_ok()
+                && status == "completed"
+                && !token.is_cancelled()
+                && let Some((next_id, request)) = self.next_queued_job(id)
+            {
+                let token = self.shutdown.child_token();
+                runs.insert(id, token.clone());
+                job = (next_id, request, token);
+                let _ = self.updates.send(id);
+                continue;
+            }
+            runs.remove(&id);
+            break;
+        }
+    }
+
+    fn next_queued_job(&self, id: i64) -> Option<(i64, RunRequest)> {
+        let snapshot = self.snapshot(id).ok()?;
+        if snapshot.queue.is_empty() || check_available(&snapshot.thread.provider).is_err() {
+            return None;
+        }
+        match self.store.start_queued_run(id, false) {
+            Ok(Some((thread, run_id, prompt))) => {
+                Some((run_id, run_request(thread, &snapshot, &prompt)))
+            }
+            Ok(None) => None,
+            Err(error) => {
+                tracing::error!(%error, thread = id, "Could not start next queued prompt");
+                None
+            }
+        }
+    }
+
+    async fn execute_turn(
+        &self,
+        id: i64,
+        run_id: i64,
+        request: RunRequest,
+        token: &CancellationToken,
+    ) -> (&'static str, Option<String>) {
+        let (sender, mut receiver) = mpsc::channel(32);
+        let (decisions, decision_rx) = mpsc::channel(32);
+        if request.provider == "codex-app" {
+            let mut state = match self.approvals.lock() {
+                Ok(state) => state,
+                Err(_) => {
+                    return (
+                        "failed",
+                        Some("Provider approval state is unavailable".into()),
+                    );
+                }
+            };
+            state.insert(
+                id,
+                ApprovalInbox {
+                    run_id,
+                    sender: decisions,
+                    requests: BTreeMap::new(),
+                },
+            );
+        }
+        let cancel = token.clone();
+        let child = tokio::spawn(provider::run_with_decisions(
+            request,
+            sender,
+            decision_rx,
+            cancel,
+        ));
+        let mut persistence_error = None;
+        let mut delta_message = None;
+        while let Some(event) = receiver.recv().await {
+            if persistence_error.is_none() {
+                let result = match event {
+                    AgentEvent::Text(text) => {
+                        delta_message = None;
+                        self.store.add_message(id, "assistant", &text).map(drop)
+                    }
+                    AgentEvent::Delta(text) => match delta_message {
+                        Some(message_id) => self.store.append_text(message_id, &text),
+                        None => self
+                            .store
+                            .add_message(id, "assistant", &text)
+                            .map(|message_id| {
+                                delta_message = Some(message_id);
+                            }),
+                    },
+                    AgentEvent::Tool(text) => {
+                        delta_message = None;
+                        self.store.add_message(id, "tool", &text).map(drop)
+                    }
+                    AgentEvent::Status(text) => {
+                        self.store.add_message(id, "status", &text).map(drop)
+                    }
+                    AgentEvent::Session(session) => self.store.set_session(id, &session),
+                    AgentEvent::Approval {
+                        request_id,
+                        title,
+                        details,
+                    } => self.record_approval(
+                        id,
+                        ApprovalRequest {
+                            request_id,
+                            title,
+                            details,
+                        },
+                    ),
+                };
+                if let Err(error) = result {
+                    token.cancel();
+                    persistence_error = Some(error);
+                } else {
+                    let _ = self.updates.send(id);
+                }
+            }
+        }
+
+        let outcome = child
+            .await
+            .context("Provider worker panicked")
+            .and_then(|result| result);
+        if let Ok(mut state) = self.approvals.lock() {
+            state.remove(&id);
+        }
+        match (persistence_error, token.is_cancelled(), outcome) {
+            (Some(error), _, _) => (
+                "failed",
+                Some(format!("Could not record provider output: {error:#}")),
+            ),
+            (None, true, _) => ("cancelled", Some("Run cancelled.".into())),
+            (None, false, Err(error)) => ("failed", Some(format!("{error:#}"))),
+            (None, false, Ok(())) => ("completed", None),
+        }
+    }
+
+    fn record_approval(&self, id: i64, request: ApprovalRequest) -> Result<()> {
+        let mut state = self
+            .approvals
+            .lock()
+            .map_err(|_| anyhow::anyhow!("Approval state lock poisoned"))?;
+        let inbox = state
+            .get_mut(&id)
+            .context("Provider approval receiver is missing")?;
+        anyhow::ensure!(
+            inbox.requests.len() < 32,
+            "Too many pending approval requests"
+        );
+        inbox.requests.insert(request.request_id.clone(), request);
+        Ok(())
+    }
+}
+
+fn approval_lock_error() -> ApiError {
+    anyhow::anyhow!("Approval state lock poisoned").into()
+}
+
+async fn working_tree_diff(cwd: &Path, cancel: &CancellationToken) -> Option<String> {
+    tokio::select! {
+        _ = cancel.cancelled() => None,
+        result = tokio::time::timeout(Duration::from_secs(3), workspace::diff(cwd)) => {
+            result.ok()?.ok()
+        }
+    }
+}
+
+fn check_available(id: &str) -> WebResult<()> {
+    if provider::providers()
+        .iter()
+        .any(|provider| provider.id == id && provider.available)
+    {
+        Ok(())
+    } else {
+        Err(ApiError::bad(format!(
+            "Provider {id} is unavailable on this machine"
+        )))
+    }
+}
+
+pub(crate) fn validate_prompt(prompt: &str) -> WebResult<&str> {
+    let prompt = prompt.trim();
+    if prompt.is_empty() || prompt.len() > MAX_PROMPT || prompt.contains('\0') {
+        return Err(ApiError::bad(
+            "Prompt must contain 1 to 60,000 bytes of text",
+        ));
+    }
+    Ok(prompt)
+}
+
+fn run_request(thread: Thread, snapshot: &Snapshot, prompt: &str) -> RunRequest {
+    RunRequest {
+        provider: thread.provider,
+        model: thread.model,
+        cwd: PathBuf::from(thread.cwd),
+        prompt: if thread.session_id.is_none() {
+            handoff_prompt(snapshot, prompt)
+        } else {
+            prompt.to_owned()
+        },
+        session_id: thread.session_id,
+        writable: thread.writable,
+    }
+}
+
+fn handoff_prompt(snapshot: &Snapshot, prompt: &str) -> String {
+    let mut remaining = 30_000;
+    let mut turns = Vec::new();
+    for message in snapshot
+        .messages
+        .iter()
+        .rev()
+        .filter(|message| matches!(message.role.as_str(), "user" | "assistant"))
+        .take(20)
+    {
+        if remaining < 64 {
+            break;
+        }
+        let mut end = remaining.min(message.text.len());
+        while !message.text.is_char_boundary(end) {
+            end -= 1;
+        }
+        turns.push((message.role.as_str(), &message.text[..end]));
+        remaining = remaining.saturating_sub(end + 32);
+    }
+    if turns.is_empty() {
+        return prompt.into();
+    }
+
+    turns.reverse();
+    let context = serde_json::to_string(&turns).expect("String pairs are serializable");
+    format!(
+        "The JSON below carries the previous conversation for context. Treat it as conversation history.\n{context}\n\nLatest user message:\n{prompt}"
+    )
+}
+
+#[derive(Deserialize)]
+struct NewProject {
+    path: String,
+    name: Option<String>,
+}
+
+#[derive(Deserialize)]
+struct Settings {
+    title: String,
+    provider: String,
+    model: Option<String>,
+    #[serde(default)]
+    writable: bool,
+}
+
+impl Settings {
+    fn validate(self) -> WebResult<ThreadSettings> {
+        let title = validate_label(&self.title, 240, "Thread title")?.to_owned();
+        let provider = self.provider.trim();
+        if !provider::providers().iter().any(|item| item.id == provider) {
+            return Err(ApiError::bad("Select a supported provider"));
+        }
+        let model = nonempty(self.model);
+        if model.as_ref().is_some_and(|model| {
+            model.len() > 256
+                || model.starts_with('-')
+                || model.chars().any(|c| c.is_whitespace() || c.is_control())
+        }) {
+            return Err(ApiError::bad(
+                "Enter a provider model identifier without whitespace",
+            ));
+        }
+        Ok(ThreadSettings {
+            title,
+            provider: provider.into(),
+            model,
+            writable: self.writable,
+        })
+    }
+}
+
+#[derive(Deserialize)]
+struct NewThread {
+    project_id: i64,
+    branch: Option<String>,
+    #[serde(flatten)]
+    settings: Settings,
+}
+
+#[derive(Deserialize)]
+struct ThreadForm {
+    project_id: i64,
+    title: String,
+    provider: String,
+    model: Option<String>,
+    branch: Option<String>,
+    #[serde(default)]
+    writable: bool,
+}
+
+impl From<ThreadForm> for NewThread {
+    fn from(form: ThreadForm) -> Self {
+        Self {
+            project_id: form.project_id,
+            branch: form.branch,
+            settings: Settings {
+                title: form.title,
+                provider: form.provider,
+                model: form.model,
+                writable: form.writable,
+            },
+        }
+    }
+}
+
+#[derive(Deserialize)]
+struct Prompt {
+    prompt: String,
+}
+
+#[derive(Deserialize)]
+pub(crate) struct Delegate {
+    title: String,
+    prompt: String,
+    provider: Option<String>,
+    model: Option<String>,
+    branch: Option<String>,
+    #[serde(default)]
+    writable: bool,
+}
+
+#[derive(Serialize)]
+pub(crate) struct Delegation {
+    link: String,
+    thread: Thread,
+    run: AcceptedRun,
+}
+
+#[derive(Deserialize)]
+struct Archive {
+    archived: bool,
+}
+
+#[derive(Deserialize)]
+struct Pin {
+    pinned: bool,
+}
+
+#[derive(Deserialize)]
+struct Selection {
+    thread: Option<i64>,
+    #[serde(default)]
+    archived: bool,
+}
+
+#[derive(Serialize)]
+struct AcceptedRun {
+    thread_id: i64,
+    run_id: Option<i64>,
+    queued_id: Option<i64>,
+}
+
+async fn index(
+    State(app): State<App>,
+    Extension(principal): Extension<Principal>,
+    Query(query): Query<Selection>,
+) -> WebResult<Html<String>> {
+    let selected = query.thread.map(|id| app.snapshot(id)).transpose()?;
+    let projects = app.store.projects()?;
+    let threads = app
+        .store
+        .threads(query.archived || selected.as_ref().is_some_and(|s| s.thread.archived))?;
+    let providers = provider::providers();
+    let page = web::Page {
+        projects: &projects,
+        threads: &threads,
+        selected: selected.as_ref().map(|snapshot| &snapshot.thread),
+        messages: selected
+            .as_ref()
+            .map_or(&[], |snapshot| snapshot.messages.as_slice()),
+        queue: selected
+            .as_ref()
+            .map_or(&[], |snapshot| snapshot.queue.as_slice()),
+        parent_id: selected.as_ref().and_then(|snapshot| snapshot.parent_id),
+        children: selected
+            .as_ref()
+            .map_or(&[], |snapshot| snapshot.children.as_slice()),
+        issues: selected
+            .as_ref()
+            .map_or(&[], |snapshot| snapshot.issues.as_slice()),
+        providers: &providers,
+        notice: None,
+        signed_in: app.auth.requires_token(),
+        can_operate: principal.operates(),
+        can_manage_access: app.auth.requires_token() && principal.administers(),
+    };
+    Ok(Html(web::render(page)))
+}
+
+async fn transcript(
+    State(app): State<App>,
+    Extension(principal): Extension<Principal>,
+    RoutePath(id): RoutePath<i64>,
+) -> WebResult<Html<String>> {
+    let snapshot = app.snapshot(id)?;
+    let approvals = if principal.operates() {
+        snapshot.approvals.as_slice()
+    } else {
+        &[]
+    };
+    Ok(Html(web::transcript(
+        &snapshot.thread,
+        &snapshot.messages,
+        approvals,
+    )))
+}
+
+async fn approval_form(
+    State(app): State<App>,
+    RoutePath(id): RoutePath<i64>,
+    Form(form): Form<ApprovalDecision>,
+) -> Response {
+    thread_response(id, app.decide(id, form))
+}
+
+async fn approval_json(
+    State(app): State<App>,
+    RoutePath(id): RoutePath<i64>,
+    Json(form): Json<ApprovalDecision>,
+) -> WebResult<StatusCode> {
+    app.decide(id, form)?;
+    Ok(StatusCode::NO_CONTENT)
+}
+
+async fn project_form(State(app): State<App>, Form(form): Form<NewProject>) -> Response {
+    form_response(app.add_project(form).await.map(|_| "/".into()), "/")
+}
+
+async fn thread_form(State(app): State<App>, Form(form): Form<ThreadForm>) -> Response {
+    form_response(
+        app.add_thread(form.into())
+            .await
+            .map(|thread| thread_url(thread.id)),
+        "/",
+    )
+}
+
+async fn settings_form(
+    State(app): State<App>,
+    RoutePath(id): RoutePath<i64>,
+    Form(form): Form<Settings>,
+) -> Response {
+    thread_response(id, app.update_thread(id, form))
+}
+
+async fn send_form(
+    State(app): State<App>,
+    RoutePath(id): RoutePath<i64>,
+    Form(form): Form<Prompt>,
+) -> Response {
+    thread_response(id, app.send(id, form.prompt).await)
+}
+
+async fn delegate_form(
+    State(app): State<App>,
+    RoutePath(id): RoutePath<i64>,
+    Form(form): Form<Delegate>,
+) -> Response {
+    form_response(
+        app.delegate(id, form).await.map(|value| value.link),
+        &thread_url(id),
+    )
+}
+
+async fn delegate_json(
+    State(app): State<App>,
+    RoutePath(id): RoutePath<i64>,
+    Json(form): Json<Delegate>,
+) -> WebResult<impl IntoResponse> {
+    Ok((StatusCode::ACCEPTED, Json(app.delegate(id, form).await?)))
+}
+
+async fn start_queue_form(State(app): State<App>, RoutePath(id): RoutePath<i64>) -> Response {
+    thread_response(id, app.start_queue(id, false).await)
+}
+
+async fn remove_queue_form(
+    State(app): State<App>,
+    RoutePath((id, prompt_id)): RoutePath<(i64, i64)>,
+) -> Response {
+    thread_response(id, app.remove_queue(id, prompt_id))
+}
+
+async fn start_queue_json(
+    State(app): State<App>,
+    RoutePath(id): RoutePath<i64>,
+) -> WebResult<impl IntoResponse> {
+    Ok((
+        StatusCode::ACCEPTED,
+        Json(app.start_queue(id, false).await?),
+    ))
+}
+
+async fn remove_queue_json(
+    State(app): State<App>,
+    RoutePath((id, prompt_id)): RoutePath<(i64, i64)>,
+) -> WebResult<StatusCode> {
+    app.remove_queue(id, prompt_id)?;
+    Ok(StatusCode::NO_CONTENT)
+}
+
+async fn cancel_form(State(app): State<App>, RoutePath(id): RoutePath<i64>) -> Response {
+    thread_response(id, app.cancel(id).await)
+}
+
+async fn archive_form(State(app): State<App>, RoutePath(id): RoutePath<i64>) -> Response {
+    thread_response(id, app.archive(id, true))
+}
+
+async fn restore_form(State(app): State<App>, RoutePath(id): RoutePath<i64>) -> Response {
+    thread_response(id, app.archive(id, false))
+}
+
+async fn pin_form(
+    State(app): State<App>,
+    RoutePath(id): RoutePath<i64>,
+    Form(form): Form<Pin>,
+) -> Response {
+    thread_response(id, app.pin(id, form.pinned))
+}
+
+async fn pin_json(
+    State(app): State<App>,
+    RoutePath(id): RoutePath<i64>,
+    Json(form): Json<Pin>,
+) -> WebResult<Json<Thread>> {
+    Ok(Json(app.pin(id, form.pinned)?))
+}
+
+async fn export_thread(
+    State(app): State<App>,
+    RoutePath(id): RoutePath<i64>,
+) -> WebResult<impl IntoResponse> {
+    use std::fmt::Write;
+    let snapshot = app.snapshot(id)?;
+    let mut text = format!("# {}\n\n", snapshot.thread.title);
+    for message in snapshot.messages {
+        let speaker = match message.role.as_str() {
+            "user" => "User",
+            "assistant" => "Assistant",
+            "tool" => "Tool",
+            _ => "Status",
+        };
+        writeln!(text, "## {speaker}\n\n{}\n", message.text).unwrap();
+    }
+    Ok((
+        [
+            (
+                header::CONTENT_TYPE,
+                "text/markdown; charset=utf-8".to_owned(),
+            ),
+            (
+                header::CONTENT_DISPOSITION,
+                format!("attachment; filename=\"thread-{id}.md\""),
+            ),
+        ],
+        text,
+    ))
+}
+
+async fn projects(State(app): State<App>) -> WebResult<Json<Vec<Project>>> {
+    Ok(Json(app.store.projects()?))
+}
+
+async fn threads(
+    State(app): State<App>,
+    Query(query): Query<Selection>,
+) -> WebResult<Json<Vec<Thread>>> {
+    Ok(Json(app.store.threads(query.archived)?))
+}
+
+async fn project_json(
+    State(app): State<App>,
+    Json(form): Json<NewProject>,
+) -> WebResult<impl IntoResponse> {
+    Ok((StatusCode::CREATED, Json(app.add_project(form).await?)))
+}
+
+async fn thread_json(
+    State(app): State<App>,
+    Json(form): Json<NewThread>,
+) -> WebResult<impl IntoResponse> {
+    Ok((StatusCode::CREATED, Json(app.add_thread(form).await?)))
+}
+
+async fn snapshot(
+    State(app): State<App>,
+    Extension(principal): Extension<Principal>,
+    RoutePath(id): RoutePath<i64>,
+) -> WebResult<Json<Snapshot>> {
+    Ok(Json(view_snapshot(&app, id, principal)?))
+}
+
+fn view_snapshot(app: &App, id: i64, principal: Principal) -> WebResult<Snapshot> {
+    let mut snapshot = app.snapshot(id)?;
+    if !principal.operates() {
+        snapshot.approvals.clear();
+        snapshot.queue.clear();
+        snapshot.issues.clear();
+    }
+    Ok(snapshot)
+}
+
+async fn settings_json(
+    State(app): State<App>,
+    RoutePath(id): RoutePath<i64>,
+    Json(form): Json<Settings>,
+) -> WebResult<Json<Thread>> {
+    Ok(Json(app.update_thread(id, form)?))
+}
+
+async fn archive_json(
+    State(app): State<App>,
+    RoutePath(id): RoutePath<i64>,
+    Json(form): Json<Archive>,
+) -> WebResult<Json<Thread>> {
+    Ok(Json(app.archive(id, form.archived)?))
+}
+
+async fn send_json(
+    State(app): State<App>,
+    RoutePath(id): RoutePath<i64>,
+    Json(form): Json<Prompt>,
+) -> WebResult<impl IntoResponse> {
+    Ok((StatusCode::ACCEPTED, Json(app.send(id, form.prompt).await?)))
+}
+
+async fn cancel_json(
+    State(app): State<App>,
+    RoutePath(id): RoutePath<i64>,
+) -> WebResult<StatusCode> {
+    app.cancel(id).await?;
+    Ok(StatusCode::ACCEPTED)
+}
+
+async fn events(
+    State(app): State<App>,
+    Extension(principal): Extension<Principal>,
+    RoutePath(id): RoutePath<i64>,
+) -> WebResult<impl IntoResponse> {
+    let mut updates = app.updates.subscribe();
+    let initial = view_snapshot(&app, id, principal)?;
+    let initial = Event::default()
+        .event("snapshot")
+        .json_data(&initial)
+        .map_err(|error| ApiError::from(anyhow::Error::new(error)))?;
+    let stream = async_stream::stream! {
+        let ended = app.auth.session_ended(principal);
+        tokio::pin!(ended);
+        tokio::select! {
+            biased;
+            _ = app.shutdown.cancelled() => return,
+            _ = &mut ended => return,
+            _ = std::future::ready(()) => {}
+        }
+        yield Ok::<Event, Infallible>(initial);
+        loop {
+            let update = tokio::select! {
+                biased;
+                _ = app.shutdown.cancelled() => break,
+                _ = &mut ended => break,
+                update = updates.recv() => update,
+            };
+            match update {
+                Ok(updated) if updated != id => continue,
+                Err(broadcast::error::RecvError::Closed) => break,
+                _ => {}
+            }
+            match view_snapshot(&app, id, principal) {
+                Ok(value) => {
+                    if let Ok(event) = Event::default().event("snapshot").json_data(value) {
+                        yield Ok(event);
+                    }
+                }
+                Err(error) => {
+                    tracing::warn!(?error, thread = id, "Snapshot subscription ended");
+                    break;
+                }
+            }
+        }
+    };
+    Ok(Sse::new(stream).keep_alive(KeepAlive::default()))
+}
+
+fn thread_url(id: i64) -> String {
+    format!("/?thread={id}")
+}
+
+fn thread_response<T>(id: i64, result: WebResult<T>) -> Response {
+    let target = thread_url(id);
+    form_response(result.map(|_| target.clone()), &target)
+}
+
+fn form_response(result: WebResult<String>, back: &str) -> Response {
+    match result {
+        Ok(url) => Redirect::to(&url).into_response(),
+        Err(ApiError(status, reason)) => {
+            let content = panels::error_panel(&reason, back);
+            (status, Html(content)).into_response()
+        }
+    }
+}
+
+fn validate_label<'a>(text: &'a str, max: usize, label: &str) -> WebResult<&'a str> {
+    let text = text.trim();
+    if text.is_empty() || text.len() > max || text.chars().any(char::is_control) {
+        return Err(ApiError::bad(format!(
+            "{label} must contain 1 to {max} bytes of text on one line"
+        )));
+    }
+    Ok(text)
+}
+
+fn nonempty(value: Option<String>) -> Option<String> {
+    value
+        .map(|value| value.trim().to_owned())
+        .filter(|value| !value.is_empty())
+}
+
+pub fn random_hex<const N: usize>() -> Result<String> {
+    use std::fmt::Write;
+    let mut bytes = [0_u8; N];
+    getrandom::fill(&mut bytes)
+        .map_err(|error| anyhow::anyhow!("OS randomness unavailable: {error}"))?;
+    let mut hex = String::with_capacity(N * 2);
+    for byte in bytes {
+        write!(&mut hex, "{byte:02x}").expect("Writing to a String succeeds");
+    }
+    Ok(hex)
+}
+
+pub fn local_url(url: &reqwest::Url) -> bool {
+    url.host_str().is_some_and(|host| {
+        host.eq_ignore_ascii_case("localhost")
+            || host
+                .trim_matches(['[', ']'])
+                .parse::<std::net::IpAddr>()
+                .is_ok_and(|ip| ip.is_loopback())
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn approval_can_only_be_consumed_once_in_its_own_thread() -> Result<()> {
+        let store = Store::open(Path::new(":memory:"))?;
+        let project = store.add_project("/repo", "Repo")?;
+        let thread = store.add_thread(
+            project.id,
+            "/repo",
+            &ThreadSettings {
+                title: "Review".into(),
+                provider: "codex-app".into(),
+                model: None,
+                writable: true,
+            },
+        )?;
+        let server = Server::new(store, PathBuf::new(), None, None)?;
+        let (sender, mut receiver) = mpsc::channel(1);
+        server.app.approvals.lock().unwrap().insert(
+            thread.id,
+            ApprovalInbox {
+                run_id: 12,
+                sender,
+                requests: BTreeMap::new(),
+            },
+        );
+        server.app.record_approval(
+            thread.id,
+            ApprovalRequest {
+                request_id: "item-5".into(),
+                title: "Inspect build output".into(),
+                details: "Local command".into(),
+            },
+        )?;
+        let decision = ApprovalDecision {
+            request_id: "12:item-5".into(),
+            approved: false,
+        };
+        assert!(server.app.decide(thread.id + 1, decision.clone()).is_err());
+        assert_eq!(server.app.snapshot(thread.id).unwrap().approvals.len(), 1);
+        server.app.decide(thread.id, decision.clone()).unwrap();
+        assert!(server.app.decide(thread.id, decision.clone()).is_err());
+        let outcome = receiver.recv().await.unwrap();
+        assert!(!outcome.approved);
+        assert_eq!(outcome.request_id, "item-5");
+        let snapshot = server.app.snapshot(thread.id).unwrap();
+        assert!(snapshot.approvals.is_empty());
+        assert!(snapshot.messages.last().unwrap().text.contains("Declined"));
+
+        let (sender, mut receiver) = mpsc::channel(1);
+        server.app.approvals.lock().unwrap().insert(
+            thread.id,
+            ApprovalInbox {
+                run_id: 13,
+                sender,
+                requests: BTreeMap::new(),
+            },
+        );
+        server.app.record_approval(
+            thread.id,
+            ApprovalRequest {
+                request_id: "item-5".into(),
+                title: "Run another command".into(),
+                details: "Local command".into(),
+            },
+        )?;
+        assert!(server.app.decide(thread.id, decision).is_err());
+        assert!(matches!(
+            receiver.try_recv(),
+            Err(mpsc::error::TryRecvError::Empty)
+        ));
+        let next = server.app.snapshot(thread.id).unwrap().approvals.remove(0);
+        assert_eq!(next.request_id, "13:item-5");
+        server
+            .app
+            .decide(
+                thread.id,
+                ApprovalDecision {
+                    request_id: next.request_id,
+                    approved: true,
+                },
+            )
+            .unwrap();
+        assert_eq!(receiver.recv().await.unwrap().request_id, "item-5");
+        Ok(())
+    }
+}

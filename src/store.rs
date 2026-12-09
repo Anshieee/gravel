@@ -1,0 +1,1081 @@
+use std::{
+    collections::HashMap,
+    path::Path,
+    sync::{Arc, Mutex},
+    time::{Duration, SystemTime, UNIX_EPOCH},
+};
+
+use anyhow::{Context, Result};
+use rusqlite::{Connection, OptionalExtension, Row, Transaction, params};
+use serde::Serialize;
+
+use crate::import_t3::LegacyDb;
+
+#[derive(Clone)]
+pub struct Store(Arc<Mutex<Connection>>);
+
+#[derive(Debug, Clone, Serialize)]
+pub struct Project {
+    pub id: i64,
+    pub name: String,
+    pub path: String,
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct Thread {
+    pub id: i64,
+    pub project_id: i64,
+    pub title: String,
+    pub provider: String,
+    pub model: Option<String>,
+    pub status: String,
+    pub writable: bool,
+    pub cwd: String,
+    pub archived: bool,
+    pub pinned: bool,
+    #[serde(skip)]
+    pub session_id: Option<String>,
+}
+
+#[derive(Clone)]
+pub struct ThreadSettings {
+    pub title: String,
+    pub provider: String,
+    pub model: Option<String>,
+    pub writable: bool,
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct Message {
+    pub id: i64,
+    pub thread_id: i64,
+    pub role: String,
+    pub text: String,
+    pub created_at: i64,
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct Run {
+    pub id: i64,
+    pub thread_id: i64,
+    pub status: String,
+    pub started_at: i64,
+    pub ended_at: Option<i64>,
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct RunDiff {
+    pub run_id: i64,
+    pub before: Option<String>,
+    pub after: Option<String>,
+}
+
+#[derive(Debug, Default, Serialize)]
+pub struct ImportSummary {
+    pub projects: usize,
+    pub threads: usize,
+    pub messages: usize,
+    pub skipped_threads: usize,
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct QueuedPrompt {
+    pub id: i64,
+    pub prompt: String,
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct SearchHit {
+    pub thread_id: i64,
+    pub title: String,
+    pub project: String,
+    pub archived: bool,
+    pub message_id: Option<i64>,
+    pub excerpt: String,
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct Schedule {
+    pub id: i64,
+    pub thread_id: i64,
+    pub prompt: String,
+    pub next_at: i64,
+    pub interval_seconds: Option<i64>,
+    pub enabled: bool,
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct ApprovalRequest {
+    pub request_id: String,
+    pub title: String,
+    pub details: String,
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct ThreadIssue {
+    pub id: i64,
+    pub tracker: String,
+    pub scope: String,
+    pub key: String,
+    pub title: String,
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct Snapshot {
+    pub thread: Thread,
+    pub messages: Vec<Message>,
+    pub runs: Vec<Run>,
+    pub queue: Vec<QueuedPrompt>,
+    pub parent_id: Option<i64>,
+    pub children: Vec<i64>,
+    pub approvals: Vec<ApprovalRequest>,
+    pub issues: Vec<ThreadIssue>,
+}
+
+const THREAD_COLUMNS: &str =
+    "id, project_id, title, provider, model, status, writable, cwd, archived, session_id,
+    EXISTS(SELECT 1 FROM thread_pins WHERE thread_id = threads.id) AS pinned";
+
+impl Store {
+    pub fn open(path: &Path) -> Result<Self> {
+        let mut conn = Connection::open(path)?;
+        conn.busy_timeout(Duration::from_secs(5))?;
+        conn.execute_batch("PRAGMA foreign_keys = ON; PRAGMA journal_mode = WAL;")?;
+        let tx = conn.transaction()?;
+        tx.execute_batch(
+            "CREATE TABLE IF NOT EXISTS projects (
+                id INTEGER PRIMARY KEY,
+                name TEXT NOT NULL,
+                path TEXT NOT NULL UNIQUE
+            );
+            CREATE TABLE IF NOT EXISTS threads (
+                id INTEGER PRIMARY KEY,
+                project_id INTEGER NOT NULL REFERENCES projects(id),
+                title TEXT NOT NULL,
+                provider TEXT NOT NULL,
+                model TEXT,
+                status TEXT NOT NULL DEFAULT 'idle',
+                writable INTEGER NOT NULL DEFAULT 0,
+                cwd TEXT NOT NULL,
+                archived INTEGER NOT NULL DEFAULT 0,
+                session_id TEXT,
+                updated_at INTEGER NOT NULL
+            );
+            CREATE TABLE IF NOT EXISTS messages (
+                id INTEGER PRIMARY KEY,
+                thread_id INTEGER NOT NULL REFERENCES threads(id),
+                role TEXT NOT NULL,
+                text TEXT NOT NULL,
+                created_at INTEGER NOT NULL
+            );
+            CREATE TABLE IF NOT EXISTS thread_pins (
+                thread_id INTEGER PRIMARY KEY REFERENCES threads(id)
+            );
+            CREATE TABLE IF NOT EXISTS imported_t3_threads (
+                original_id TEXT PRIMARY KEY,
+                thread_id INTEGER NOT NULL REFERENCES threads(id)
+            );
+            CREATE INDEX IF NOT EXISTS messages_thread ON messages(thread_id, id);
+            CREATE TABLE IF NOT EXISTS runs (
+                id INTEGER PRIMARY KEY,
+                thread_id INTEGER NOT NULL REFERENCES threads(id),
+                status TEXT NOT NULL,
+                started_at INTEGER NOT NULL,
+                ended_at INTEGER
+            );
+            CREATE INDEX IF NOT EXISTS runs_thread ON runs(thread_id, id);
+            CREATE UNIQUE INDEX IF NOT EXISTS one_active_run ON runs(thread_id)
+                WHERE status = 'running';
+            CREATE TABLE IF NOT EXISTS run_diffs (
+                run_id INTEGER PRIMARY KEY REFERENCES runs(id),
+                before TEXT,
+                after TEXT
+            );
+            CREATE TABLE IF NOT EXISTS prompt_queue (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                thread_id INTEGER NOT NULL REFERENCES threads(id),
+                prompt TEXT NOT NULL
+            );
+            CREATE INDEX IF NOT EXISTS prompt_queue_thread ON prompt_queue(thread_id, id);
+            CREATE TABLE IF NOT EXISTS delegations (
+                child_id INTEGER PRIMARY KEY REFERENCES threads(id),
+                parent_id INTEGER NOT NULL REFERENCES threads(id)
+            );
+            CREATE INDEX IF NOT EXISTS delegation_parent ON delegations(parent_id, child_id);
+            CREATE TABLE IF NOT EXISTS thread_issues (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                thread_id INTEGER NOT NULL REFERENCES threads(id) ON DELETE CASCADE,
+                tracker TEXT NOT NULL CHECK (tracker IN ('linear', 'jira')),
+                scope TEXT NOT NULL,
+                issue_key TEXT NOT NULL,
+                title TEXT NOT NULL,
+                UNIQUE (thread_id, tracker, scope, issue_key)
+            );
+            CREATE TABLE IF NOT EXISTS schedules (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                thread_id INTEGER NOT NULL REFERENCES threads(id),
+                prompt TEXT NOT NULL,
+                next_at INTEGER NOT NULL,
+                interval_seconds INTEGER,
+                enabled INTEGER NOT NULL DEFAULT 1
+            );
+            CREATE INDEX IF NOT EXISTS schedules_due ON schedules(next_at) WHERE enabled;
+            CREATE TABLE IF NOT EXISTS scheduled_dispatches (
+                prompt_id INTEGER PRIMARY KEY REFERENCES prompt_queue(id) ON DELETE CASCADE,
+                schedule_id INTEGER NOT NULL REFERENCES schedules(id)
+            );
+            CREATE TABLE IF NOT EXISTS device_pairings (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                digest BLOB NOT NULL UNIQUE,
+                label TEXT NOT NULL,
+                access TEXT NOT NULL CHECK (access IN ('read-only', 'operator')),
+                expires_at INTEGER NOT NULL
+            );
+            CREATE TABLE IF NOT EXISTS device_sessions (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                digest BLOB NOT NULL UNIQUE,
+                label TEXT NOT NULL,
+                access TEXT NOT NULL CHECK (access IN ('read-only', 'operator', 'admin')),
+                created_at INTEGER NOT NULL,
+                last_seen_at INTEGER NOT NULL
+            );",
+        )?;
+        tx.commit()?;
+        Ok(Self(Arc::new(Mutex::new(conn))))
+    }
+
+    pub(crate) fn query<T>(&self, f: impl FnOnce(&mut Connection) -> Result<T>) -> Result<T> {
+        let mut conn = self
+            .0
+            .lock()
+            .map_err(|_| anyhow::anyhow!("Database lock poisoned"))?;
+        f(&mut conn)
+    }
+
+    pub fn recover_interrupted_runs(&self) -> Result<()> {
+        self.query(|conn| {
+            let tx = conn.transaction()?;
+            tx.execute(
+                "INSERT INTO messages(thread_id, role, text, created_at)
+                SELECT thread_id, 'status', 'Run interrupted by a server restart.', ?1
+                FROM runs WHERE status = 'running'",
+                [timestamp()],
+            )?;
+            tx.execute(
+                "UPDATE runs SET status = 'interrupted', ended_at = ?1 WHERE status = 'running'",
+                [timestamp()],
+            )?;
+            tx.execute(
+                "UPDATE threads SET status = 'interrupted', updated_at = ?1 WHERE status = 'running'",
+                [timestamp()],
+            )?;
+            tx.commit()?;
+            Ok(())
+        })
+    }
+
+    pub fn projects(&self) -> Result<Vec<Project>> {
+        self.query(|conn| {
+            let mut stmt = conn.prepare("SELECT id, name, path FROM projects ORDER BY name, id")?;
+            Ok(stmt
+                .query_map([], project_row)?
+                .collect::<rusqlite::Result<_>>()?)
+        })
+    }
+
+    pub fn project(&self, id: i64) -> Result<Option<Project>> {
+        self.query(|conn| {
+            Ok(conn
+                .query_row(
+                    "SELECT id, name, path FROM projects WHERE id = ?1",
+                    [id],
+                    project_row,
+                )
+                .optional()?)
+        })
+    }
+
+    pub fn add_project(&self, path: &str, name: &str) -> Result<Project> {
+        self.query(|conn| upsert_project(conn, path, name).map(|(project, _)| project))
+    }
+
+    pub fn threads(&self, archived: bool) -> Result<Vec<Thread>> {
+        self.query(|conn| {
+            let mut stmt = conn.prepare(&format!(
+                "SELECT {THREAD_COLUMNS} FROM threads WHERE archived = ?1
+                ORDER BY pinned DESC, updated_at DESC, id DESC",
+            ))?;
+            Ok(stmt
+                .query_map([archived], thread_row)?
+                .collect::<rusqlite::Result<_>>()?)
+        })
+    }
+
+    pub fn thread(&self, id: i64) -> Result<Option<Thread>> {
+        self.query(|conn| thread_from(conn, id))
+    }
+
+    pub fn search(&self, query: &str) -> Result<Vec<SearchHit>> {
+        self.query(|conn| {
+            let mut stmt = conn.prepare(
+                "WITH hits AS (
+                    SELECT t.id, t.title, p.name, t.archived, NULL AS message_id,
+                        '' AS excerpt, t.updated_at
+                    FROM threads t JOIN projects p ON p.id = t.project_id
+                    WHERE instr(lower(t.title), lower(?1)) > 0
+                    UNION ALL
+                    SELECT t.id, t.title, p.name, t.archived, m.id,
+                        substr(m.text, max(1, instr(lower(m.text), lower(?1)) - 45), 180),
+                        t.updated_at
+                    FROM messages m JOIN threads t ON t.id = m.thread_id
+                    JOIN projects p ON p.id = t.project_id
+                    WHERE m.role IN ('user', 'assistant') AND instr(lower(m.text), lower(?1)) > 0
+                )
+                SELECT id, title, name, archived, message_id, excerpt FROM hits
+                ORDER BY updated_at DESC, id DESC, message_id DESC LIMIT 80",
+            )?;
+            let rows = stmt.query_map([query], |row| {
+                Ok(SearchHit {
+                    thread_id: row.get(0)?,
+                    title: row.get(1)?,
+                    project: row.get(2)?,
+                    archived: row.get(3)?,
+                    message_id: row.get(4)?,
+                    excerpt: row.get(5)?,
+                })
+            })?;
+            Ok(rows.collect::<rusqlite::Result<_>>()?)
+        })
+    }
+
+    pub fn import_t3(&self, source: LegacyDb) -> Result<ImportSummary> {
+        self.query(|conn| {
+            let tx = conn.transaction()?;
+            let mut summary = ImportSummary::default();
+            let mut projects = HashMap::new();
+            for project in source.projects {
+                let (registered, created) = upsert_project(&tx, &project.path, &project.title)?;
+                summary.projects += usize::from(created);
+                projects.insert(project.id, registered);
+            }
+            for thread in source.threads {
+                let exists = tx.query_row(
+                    "SELECT 1 FROM imported_t3_threads WHERE original_id = ?1", [&thread.id],
+                    |_| Ok(()),
+                ).optional()?.is_some();
+                if exists {
+                    summary.skipped_threads += 1;
+                    continue;
+                }
+                let cwd = thread.cwd.as_deref().filter(|value| !value.is_empty());
+                let scratch_project;
+                let project = if let Some(project) = projects.get(&thread.project_id) {
+                    project
+                } else if let Some(path) = cwd {
+                    let name = Path::new(path).file_name().and_then(|name| name.to_str()).unwrap_or("Imported workspace");
+                    let (registered, created) = upsert_project(&tx, path, name)?;
+                    summary.projects += usize::from(created);
+                    scratch_project = registered;
+                    &scratch_project
+                } else {
+                    summary.skipped_threads += 1;
+                    continue;
+                };
+                let cwd = cwd.unwrap_or(&project.path);
+                let provider = legacy_provider(&thread.provider);
+                tx.execute(
+                    "INSERT INTO threads (project_id, title, provider, model, cwd, archived, updated_at)
+                    VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)",
+                    params![project.id, thread.title, provider, thread.model, cwd, thread.archived,
+                        thread.updated_at.saturating_mul(1000)],
+                )?;
+                let id = tx.last_insert_rowid();
+                tx.execute(
+                    "INSERT INTO imported_t3_threads (original_id, thread_id) VALUES (?1, ?2)",
+                    params![thread.id, id],
+                )?;
+                if thread.pinned {
+                    tx.execute("INSERT INTO thread_pins (thread_id) VALUES (?1)", [id])?;
+                }
+                for message in thread.messages {
+                    tx.execute(
+                        "INSERT INTO messages (thread_id, role, text, created_at) VALUES (?1, ?2, ?3, ?4)",
+                        params![id, message.role, message.text, message.created_at],
+                    )?;
+                    summary.messages += 1;
+                }
+                summary.threads += 1;
+            }
+            tx.commit()?;
+            Ok(summary)
+        })
+    }
+
+    pub fn add_thread(
+        &self,
+        project_id: i64,
+        cwd: &str,
+        settings: &ThreadSettings,
+    ) -> Result<Thread> {
+        self.add_related_thread(project_id, cwd, settings, None)
+    }
+
+    pub fn add_related_thread(
+        &self,
+        project_id: i64,
+        cwd: &str,
+        settings: &ThreadSettings,
+        parent_id: Option<i64>,
+    ) -> Result<Thread> {
+        self.query(|conn| {
+            let tx = conn.transaction()?;
+            tx.execute(
+                "INSERT INTO threads (project_id, title, provider, model, writable, cwd, updated_at)
+                VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)",
+                params![
+                    project_id,
+                    settings.title,
+                    settings.provider,
+                    settings.model,
+                    settings.writable,
+                    cwd,
+                    timestamp(),
+                ],
+            )?;
+            let child_id = tx.last_insert_rowid();
+            if let Some(parent_id) = parent_id {
+                tx.execute(
+                    "INSERT INTO delegations (child_id, parent_id) VALUES (?1, ?2)",
+                    params![child_id, parent_id],
+                )?;
+            }
+            let thread = thread_from(&tx, child_id)?.context("Created thread disappeared")?;
+            tx.commit()?;
+            Ok(thread)
+        })
+    }
+
+    pub fn update_settings(&self, id: i64, settings: &ThreadSettings) -> Result<bool> {
+        self.query(|conn| {
+            Ok(conn.execute(
+                "UPDATE threads SET title = ?1,
+                    session_id = CASE WHEN provider IS NOT ?2 OR model IS NOT ?3 OR writable IS NOT ?4
+                        THEN NULL ELSE session_id END,
+                    provider = ?2, model = ?3, writable = ?4, updated_at = ?5
+                WHERE id = ?6 AND status != 'running'",
+                params![
+                    settings.title,
+                    settings.provider,
+                    settings.model,
+                    settings.writable,
+                    timestamp(),
+                    id,
+                ],
+            )? == 1)
+        })
+    }
+
+    pub fn archive(&self, id: i64, archived: bool) -> Result<bool> {
+        self.query(|conn| {
+            Ok(conn.execute(
+                "UPDATE threads SET archived = ?1, updated_at = ?2
+                WHERE id = ?3 AND status != 'running'",
+                params![archived, timestamp(), id],
+            )? == 1)
+        })
+    }
+
+    pub fn pin(&self, id: i64, pinned: bool) -> Result<()> {
+        self.query(|conn| {
+            if pinned {
+                conn.execute(
+                    "INSERT OR IGNORE INTO thread_pins (thread_id) VALUES (?1)",
+                    [id],
+                )?;
+            } else {
+                conn.execute("DELETE FROM thread_pins WHERE thread_id = ?1", [id])?;
+            }
+            Ok(())
+        })
+    }
+
+    pub fn snapshot(&self, id: i64) -> Result<Option<Snapshot>> {
+        self.query(|conn| {
+            let Some(thread) = thread_from(conn, id)? else {
+                return Ok(None);
+            };
+            let mut stmt = conn.prepare(
+                "SELECT id, thread_id, role, text, created_at
+                FROM messages WHERE thread_id = ?1 ORDER BY id",
+            )?;
+            let messages = stmt
+                .query_map([id], message_row)?
+                .collect::<rusqlite::Result<_>>()?;
+            let mut stmt = conn.prepare(
+                "SELECT id, thread_id, status, started_at, ended_at
+                FROM runs WHERE thread_id = ?1 ORDER BY id",
+            )?;
+            let runs = stmt
+                .query_map([id], run_row)?
+                .collect::<rusqlite::Result<_>>()?;
+            let mut stmt = conn
+                .prepare("SELECT id, prompt FROM prompt_queue WHERE thread_id = ?1 ORDER BY id")?;
+            let queue = stmt
+                .query_map([id], queued_prompt_row)?
+                .collect::<rusqlite::Result<_>>()?;
+            let parent_id = conn
+                .query_row(
+                    "SELECT parent_id FROM delegations WHERE child_id = ?1",
+                    [id],
+                    |row| row.get(0),
+                )
+                .optional()?;
+            let mut stmt = conn.prepare(
+                "SELECT child_id FROM delegations WHERE parent_id = ?1 ORDER BY child_id",
+            )?;
+            let children = stmt
+                .query_map([id], |row| row.get(0))?
+                .collect::<rusqlite::Result<_>>()?;
+            let mut stmt = conn.prepare(
+                "SELECT id, tracker, scope, issue_key, title FROM thread_issues WHERE thread_id = ?1 ORDER BY id",
+            )?;
+            let issues = stmt.query_map([id], |row| {
+                Ok(ThreadIssue {
+                    id: row.get(0)?, tracker: row.get(1)?, scope: row.get(2)?,
+                    key: row.get(3)?, title: row.get(4)?,
+                })
+            })?.collect::<rusqlite::Result<_>>()?;
+            Ok(Some(Snapshot {
+                thread,
+                messages,
+                runs,
+                queue,
+                parent_id,
+                children,
+                approvals: Vec::new(),
+                issues,
+            }))
+        })
+    }
+
+    pub(crate) fn link_issue(
+        &self,
+        thread_id: i64,
+        tracker: &str,
+        scope: &str,
+        key: &str,
+        title: &str,
+    ) -> Result<bool> {
+        self.query(|conn| Ok(conn.execute(
+            "INSERT INTO thread_issues (thread_id, tracker, scope, issue_key, title)
+             SELECT ?1, ?2, ?3, ?4, ?5
+             WHERE (SELECT COUNT(*) FROM thread_issues WHERE thread_id = ?1) < 100
+                OR EXISTS (SELECT 1 FROM thread_issues
+                           WHERE thread_id = ?1 AND tracker = ?2 AND scope = ?3 AND issue_key = ?4)
+             ON CONFLICT(thread_id, tracker, scope, issue_key) DO UPDATE SET title = excluded.title",
+            params![thread_id, tracker, scope, key, title],
+        )? != 0))
+    }
+
+    pub(crate) fn unlink_issue(&self, thread_id: i64, link_id: i64) -> Result<bool> {
+        self.query(|conn| {
+            Ok(conn.execute(
+                "DELETE FROM thread_issues WHERE thread_id = ?1 AND id = ?2",
+                params![thread_id, link_id],
+            )? != 0)
+        })
+    }
+
+    pub fn start_run(&self, thread_id: i64, prompt: &str) -> Result<Option<(Thread, i64)>> {
+        self.query(|conn| {
+            let tx = conn.transaction()?;
+            let started = start_run(&tx, thread_id, prompt)?;
+            tx.commit()?;
+            Ok(started)
+        })
+    }
+
+    pub fn enqueue(&self, thread_id: i64, prompt: &str) -> Result<Option<i64>> {
+        self.query(|conn| {
+            let inserted = conn.execute(
+                "INSERT INTO prompt_queue (thread_id, prompt)
+                SELECT id, ?2 FROM threads WHERE id = ?1 AND NOT archived
+                    AND (SELECT COUNT(*) FROM prompt_queue WHERE thread_id = ?1) < 20",
+                params![thread_id, prompt],
+            )?;
+            Ok((inserted == 1).then(|| conn.last_insert_rowid()))
+        })
+    }
+
+    pub fn dequeue(&self, thread_id: i64, prompt_id: i64) -> Result<bool> {
+        self.query(|conn| {
+            Ok(conn.execute(
+                "DELETE FROM prompt_queue WHERE thread_id = ?1 AND id = ?2",
+                params![thread_id, prompt_id],
+            )? == 1)
+        })
+    }
+
+    pub fn start_queued_run(
+        &self,
+        thread_id: i64,
+        scheduled: bool,
+    ) -> Result<Option<(Thread, i64, String)>> {
+        self.query(|conn| {
+            let tx = conn.transaction()?;
+            let entry = tx
+                .query_row(
+                    "SELECT id, prompt FROM prompt_queue WHERE id = (
+                        SELECT id FROM prompt_queue WHERE thread_id = ?1 ORDER BY id LIMIT 1
+                    ) AND (NOT ?2 OR id IN (SELECT prompt_id FROM scheduled_dispatches))",
+                    params![thread_id, scheduled],
+                    queued_prompt_row,
+                )
+                .optional()?;
+            let Some(entry) = entry else { return Ok(None) };
+            let Some((thread, run_id)) = start_run(&tx, thread_id, &entry.prompt)? else {
+                return Ok(None);
+            };
+            tx.execute("DELETE FROM prompt_queue WHERE id = ?1", [entry.id])?;
+            tx.commit()?;
+            Ok(Some((thread, run_id, entry.prompt)))
+        })
+    }
+
+    pub fn schedules(&self, thread_id: i64) -> Result<Vec<Schedule>> {
+        self.query(|conn| {
+            let mut stmt = conn.prepare(
+                "SELECT id, thread_id, prompt, next_at, interval_seconds, enabled
+                FROM schedules WHERE thread_id = ?1 ORDER BY enabled DESC, next_at DESC",
+            )?;
+            Ok(stmt
+                .query_map([thread_id], schedule_row)?
+                .collect::<rusqlite::Result<_>>()?)
+        })
+    }
+
+    pub fn add_schedule(
+        &self,
+        thread_id: i64,
+        prompt: &str,
+        delay_seconds: i64,
+        interval_seconds: Option<i64>,
+    ) -> Result<Schedule> {
+        self.query(|conn| {
+            conn.execute(
+                "INSERT INTO schedules (thread_id, prompt, next_at, interval_seconds)
+                VALUES (?1, ?2, ?3, ?4)",
+                params![
+                    thread_id,
+                    prompt,
+                    timestamp() / 1000 + delay_seconds,
+                    interval_seconds
+                ],
+            )?;
+            Ok(conn.query_row(
+                "SELECT id, thread_id, prompt, next_at, interval_seconds, enabled
+                FROM schedules WHERE id = ?1",
+                [conn.last_insert_rowid()],
+                schedule_row,
+            )?)
+        })
+    }
+
+    pub fn disable_schedule(&self, thread_id: i64, id: i64) -> Result<bool> {
+        self.query(|conn| {
+            let tx = conn.transaction()?;
+            let disabled = tx.execute(
+                "UPDATE schedules SET enabled = 0 WHERE thread_id = ?1 AND id = ?2",
+                params![thread_id, id],
+            )? == 1;
+            if disabled {
+                tx.execute(
+                    "DELETE FROM prompt_queue WHERE thread_id = ?1 AND id IN (
+                        SELECT prompt_id FROM scheduled_dispatches WHERE schedule_id = ?2
+                    )",
+                    params![thread_id, id],
+                )?;
+            }
+            tx.commit()?;
+            Ok(disabled)
+        })
+    }
+
+    pub fn dispatch_schedules(&self) -> Result<(Vec<i64>, Vec<i64>)> {
+        self.query(|conn| {
+            let tx = conn.transaction()?;
+            let now = timestamp() / 1000;
+            let due = {
+                let mut stmt = tx.prepare(
+                    "SELECT s.id, s.thread_id, s.prompt, s.next_at, s.interval_seconds, s.enabled
+                    FROM schedules s JOIN threads t ON t.id = s.thread_id
+                    WHERE s.enabled AND s.next_at <= ?1 AND NOT t.archived
+                        AND (SELECT COUNT(*) FROM prompt_queue q WHERE q.thread_id = t.id) < 20
+                        AND NOT EXISTS (SELECT 1 FROM scheduled_dispatches d WHERE d.schedule_id = s.id)
+                    ORDER BY s.next_at, s.id LIMIT 64",
+                )?;
+                stmt.query_map([now], schedule_row)?.collect::<rusqlite::Result<Vec<_>>>()?
+            };
+            let mut changed = Vec::new();
+            for item in due {
+                if tx.execute(
+                    "INSERT INTO prompt_queue (thread_id, prompt)
+                    SELECT ?1, ?2 WHERE (SELECT COUNT(*) FROM prompt_queue WHERE thread_id = ?1) < 20",
+                    params![item.thread_id, item.prompt],
+                )? == 0 {
+                    continue;
+                }
+                tx.execute(
+                    "INSERT INTO scheduled_dispatches (prompt_id, schedule_id) VALUES (?1, ?2)",
+                    params![tx.last_insert_rowid(), item.id],
+                )?;
+                if let Some(interval) = item.interval_seconds.filter(|value| *value > 0) {
+                    let intervals = (now - item.next_at) / interval + 1;
+                    let next = item.next_at.saturating_add(intervals.saturating_mul(interval));
+                    tx.execute("UPDATE schedules SET next_at = ?1 WHERE id = ?2", params![next, item.id])?;
+                } else {
+                    tx.execute("UPDATE schedules SET enabled = 0 WHERE id = ?1", [item.id])?;
+                }
+                changed.push(item.thread_id);
+            }
+            let ready = {
+                let mut stmt = tx.prepare(
+                    "SELECT t.id FROM threads t WHERE NOT t.archived AND t.status != 'running'
+                    AND (SELECT id FROM prompt_queue q WHERE q.thread_id = t.id ORDER BY id LIMIT 1)
+                        IN (SELECT prompt_id FROM scheduled_dispatches)
+                    ORDER BY t.id",
+                )?;
+                stmt.query_map([], |row| row.get(0))?.collect::<rusqlite::Result<_>>()?
+            };
+            tx.commit()?;
+            changed.sort_unstable();
+            changed.dedup();
+            Ok((changed, ready))
+        })
+    }
+
+    pub fn add_message(&self, thread_id: i64, role: &str, text: &str) -> Result<i64> {
+        self.query(|conn| insert_message(conn, thread_id, role, text))
+    }
+
+    pub fn append_text(&self, message_id: i64, text: &str) -> Result<()> {
+        self.query(|conn| {
+            anyhow::ensure!(
+                conn.execute(
+                    "UPDATE messages SET text = text || ?1 WHERE id = ?2 AND role = 'assistant'",
+                    params![text, message_id]
+                )? == 1,
+                "Assistant message has disappeared"
+            );
+            Ok(())
+        })
+    }
+
+    pub fn set_session(&self, thread_id: i64, session_id: &str) -> Result<()> {
+        self.query(|conn| {
+            conn.execute(
+                "UPDATE threads SET session_id = ?1 WHERE id = ?2 AND status = 'running'",
+                params![session_id, thread_id],
+            )?;
+            Ok(())
+        })
+    }
+
+    pub fn finish_run(
+        &self,
+        thread_id: i64,
+        run_id: i64,
+        status: &str,
+        notice: Option<&str>,
+    ) -> Result<()> {
+        self.query(|conn| {
+            let tx = conn.transaction()?;
+            if tx.execute(
+                "UPDATE runs SET status = ?1, ended_at = ?2
+                WHERE id = ?3 AND thread_id = ?4 AND status = 'running'",
+                params![status, timestamp(), run_id, thread_id],
+            )? == 0
+            {
+                return Ok(());
+            }
+            finish_thread(&tx, thread_id, status, notice)?;
+            tx.commit()?;
+            Ok(())
+        })
+    }
+
+    pub fn store_run_diff(
+        &self,
+        run_id: i64,
+        before: Option<&str>,
+        after: Option<&str>,
+    ) -> Result<()> {
+        self.query(|conn| {
+            conn.execute(
+                "INSERT INTO run_diffs (run_id, before, after) VALUES (?1, ?2, ?3)
+                ON CONFLICT(run_id) DO UPDATE SET before = excluded.before, after = excluded.after",
+                params![run_id, before, after],
+            )?;
+            Ok(())
+        })
+    }
+
+    pub fn run_diff(&self, thread_id: i64, run_id: i64) -> Result<Option<RunDiff>> {
+        self.query(|conn| {
+            Ok(conn.query_row(
+                "SELECT r.id, d.before, d.after FROM runs r LEFT JOIN run_diffs d ON r.id = d.run_id
+                WHERE r.thread_id = ?1 AND r.id = ?2",
+                params![thread_id, run_id],
+                |row| Ok(RunDiff { run_id: row.get(0)?, before: row.get(1)?, after: row.get(2)? }),
+            ).optional()?)
+        })
+    }
+}
+
+fn start_run(tx: &Transaction<'_>, thread_id: i64, prompt: &str) -> Result<Option<(Thread, i64)>> {
+    if tx.execute(
+        "UPDATE threads SET status = 'running', updated_at = ?1
+        WHERE id = ?2 AND status != 'running' AND NOT archived",
+        params![timestamp(), thread_id],
+    )? == 0
+    {
+        return Ok(None);
+    }
+    let thread = thread_from(tx, thread_id)?.context("Active thread disappeared")?;
+    insert_message(tx, thread_id, "user", prompt)?;
+    tx.execute(
+        "INSERT INTO runs (thread_id, status, started_at) VALUES (?1, 'running', ?2)",
+        params![thread_id, timestamp()],
+    )?;
+    Ok(Some((thread, tx.last_insert_rowid())))
+}
+
+fn finish_thread(
+    tx: &Transaction<'_>,
+    thread_id: i64,
+    status: &str,
+    notice: Option<&str>,
+) -> Result<()> {
+    if let Some(notice) = notice {
+        insert_message(tx, thread_id, "status", notice)?;
+    }
+    tx.execute(
+        "UPDATE threads SET status = ?1, updated_at = ?2 WHERE id = ?3",
+        params![status, timestamp(), thread_id],
+    )?;
+    Ok(())
+}
+
+fn insert_message(conn: &Connection, thread_id: i64, role: &str, text: &str) -> Result<i64> {
+    conn.execute(
+        "INSERT INTO messages (thread_id, role, text, created_at) VALUES (?1, ?2, ?3, ?4)",
+        params![thread_id, role, text, timestamp() / 1000],
+    )?;
+    Ok(conn.last_insert_rowid())
+}
+
+fn project_row(row: &Row<'_>) -> rusqlite::Result<Project> {
+    Ok(Project {
+        id: row.get(0)?,
+        name: row.get(1)?,
+        path: row.get(2)?,
+    })
+}
+
+fn upsert_project(conn: &Connection, path: &str, name: &str) -> Result<(Project, bool)> {
+    let created = conn.execute(
+        "INSERT INTO projects (path, name) VALUES (?1, ?2) ON CONFLICT(path) DO NOTHING",
+        params![path, name],
+    )? == 1;
+    let project = conn.query_row(
+        "SELECT id, name, path FROM projects WHERE path = ?1",
+        [path],
+        project_row,
+    )?;
+    Ok((project, created))
+}
+
+fn thread_row(row: &Row<'_>) -> rusqlite::Result<Thread> {
+    Ok(Thread {
+        id: row.get(0)?,
+        project_id: row.get(1)?,
+        title: row.get(2)?,
+        provider: row.get(3)?,
+        model: row.get(4)?,
+        status: row.get(5)?,
+        writable: row.get(6)?,
+        cwd: row.get(7)?,
+        archived: row.get(8)?,
+        session_id: row.get(9)?,
+        pinned: row.get(10)?,
+    })
+}
+
+fn thread_from(conn: &Connection, id: i64) -> Result<Option<Thread>> {
+    Ok(conn
+        .query_row(
+            &format!("SELECT {THREAD_COLUMNS} FROM threads WHERE id = ?1"),
+            [id],
+            thread_row,
+        )
+        .optional()?)
+}
+
+fn message_row(row: &Row<'_>) -> rusqlite::Result<Message> {
+    Ok(Message {
+        id: row.get(0)?,
+        thread_id: row.get(1)?,
+        role: row.get(2)?,
+        text: row.get(3)?,
+        created_at: row.get(4)?,
+    })
+}
+
+fn run_row(row: &Row<'_>) -> rusqlite::Result<Run> {
+    Ok(Run {
+        id: row.get(0)?,
+        thread_id: row.get(1)?,
+        status: row.get(2)?,
+        started_at: row.get(3)?,
+        ended_at: row.get(4)?,
+    })
+}
+
+fn queued_prompt_row(row: &Row<'_>) -> rusqlite::Result<QueuedPrompt> {
+    Ok(QueuedPrompt {
+        id: row.get(0)?,
+        prompt: row.get(1)?,
+    })
+}
+
+fn schedule_row(row: &Row<'_>) -> rusqlite::Result<Schedule> {
+    Ok(Schedule {
+        id: row.get(0)?,
+        thread_id: row.get(1)?,
+        prompt: row.get(2)?,
+        next_at: row.get(3)?,
+        interval_seconds: row.get(4)?,
+        enabled: row.get(5)?,
+    })
+}
+
+fn legacy_provider(provider: &str) -> &str {
+    let lower = provider.to_ascii_lowercase();
+    if lower.starts_with("codex") {
+        "codex"
+    } else if lower.starts_with("claude") {
+        "claude"
+    } else if lower.starts_with("opencode") {
+        "opencode"
+    } else {
+        provider
+    }
+}
+
+fn timestamp() -> i64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map_or(0, |duration| {
+            i64::try_from(duration.as_millis()).unwrap_or(i64::MAX)
+        })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn issue_links_are_unique_per_thread_and_can_be_unlinked() -> Result<()> {
+        let store = Store::open(Path::new(":memory:"))?;
+        let project = store.add_project("/repo", "Repo")?;
+        let settings = ThreadSettings {
+            title: "Thread".into(),
+            provider: "codex".into(),
+            model: None,
+            writable: false,
+        };
+        let first = store.add_thread(project.id, "/repo", &settings)?.id;
+        let second = store.add_thread(project.id, "/repo", &settings)?.id;
+        assert!(store.link_issue(first, "linear", "ENG", "ENG-42", "Initial title")?);
+        assert!(store.link_issue(first, "linear", "ENG", "ENG-42", "Updated title")?);
+        let snapshot = store.snapshot(first)?.unwrap();
+        assert_eq!(snapshot.issues.len(), 1);
+        let issue = &snapshot.issues[0];
+        assert_eq!(issue.title, "Updated title");
+        assert!(store.link_issue(second, "jira", "ENG", "ENG-42", "Another issue")?);
+        assert!(!store.unlink_issue(second, issue.id)?);
+        assert!(store.unlink_issue(first, issue.id)?);
+        assert!(store.snapshot(first)?.unwrap().issues.is_empty());
+        assert_eq!(store.snapshot(second)?.unwrap().issues.len(), 1);
+        Ok(())
+    }
+
+    #[test]
+    fn schedules_dispatch_once_and_preserve_queue_order() -> Result<()> {
+        let store = Store::open(Path::new(":memory:"))?;
+        let project = store.add_project("/repo", "Repo")?;
+        let thread = store.add_thread(
+            project.id,
+            "/repo",
+            &ThreadSettings {
+                title: "Thread".into(),
+                provider: "codex".into(),
+                model: None,
+                writable: false,
+            },
+        )?;
+        let id = thread.id;
+        let manual = store.enqueue(id, "Manually queued")?.unwrap();
+        let once = store.add_schedule(id, "Run once", 0, None)?;
+        let repeat = store.add_schedule(id, "Run repeatedly", 0, Some(60))?;
+        let (changed, ready) = store.dispatch_schedules()?;
+        assert_eq!(changed, vec![id]);
+        assert!(ready.is_empty());
+        assert!(store.start_queued_run(id, true)?.is_none());
+        assert!(store.dequeue(id, manual)?);
+        let (changed, ready) = store.dispatch_schedules()?;
+        assert!(changed.is_empty());
+        assert_eq!(ready, vec![id]);
+        let (_, run_id, prompt) = store.start_queued_run(id, true)?.unwrap();
+        assert_eq!(prompt, "Run once");
+        assert!(store.start_queued_run(id, true)?.is_none());
+        store.finish_run(id, run_id, "completed", None)?;
+        assert!(store.disable_schedule(id, repeat.id)?);
+        assert!(store.snapshot(id)?.unwrap().queue.is_empty());
+        assert!(
+            store
+                .schedules(id)?
+                .iter()
+                .any(|item| item.id == once.id && !item.enabled)
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn interrupted_run_recovers_once_and_allows_retry() -> Result<()> {
+        let store = Store::open(Path::new(":memory:"))?;
+        let project = store.add_project("/repo", "Repo")?;
+        let thread = store.add_thread(
+            project.id,
+            "/repo",
+            &ThreadSettings {
+                title: "Thread".into(),
+                provider: "codex".into(),
+                model: None,
+                writable: false,
+            },
+        )?;
+        assert!(store.start_run(thread.id, "First")?.is_some());
+        assert!(store.start_run(thread.id, "Duplicate")?.is_none());
+        assert!(!store.archive(thread.id, true)?);
+        store.recover_interrupted_runs()?;
+        store.recover_interrupted_runs()?;
+        assert!(store.start_run(thread.id, "Second")?.is_some());
+        let snapshot = store.snapshot(thread.id)?.unwrap();
+        assert_eq!(snapshot.runs.len(), 2);
+        assert_eq!(snapshot.runs[0].status, "interrupted");
+        assert_eq!(snapshot.messages.len(), 3);
+        assert_eq!(snapshot.messages[2].text, "Second");
+        Ok(())
+    }
+}

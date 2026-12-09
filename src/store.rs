@@ -558,7 +558,7 @@ impl Store {
         })
     }
 
-    pub(crate) fn link_issue(
+    pub fn link_issue(
         &self,
         thread_id: i64,
         tracker: &str,

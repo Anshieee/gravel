@@ -496,17 +496,17 @@ Rust analogues: forge panels + `/api/v1/threads/{id}/forge*`
 | `pullRequests.invalidate` / `pullRequests.reportState` | — | Pending |
 | `pullRequests.subscribeRefreshes` / `pullRequests.subscribeLinkedThreadRefreshes` | SSE thread events (different scope) | Partial |
 | `pullRequests.reviewerCandidates` / `pullRequests.requestReviewers` / `pullRequests.labelCandidates` / `pullRequests.setLabels` | — | Pending |
-| `issues.list` | `GET /api/v1/issue-trackers/{kind}/scopes/{scope}/issues` | Unverified |
-| `issues.detail` | `GET .../issues/{key}` | Unverified |
-| `issues.comments` | `GET .../issues/{key}/comments` | Unverified |
-| `issues.templates` | — | Pending |
-| `issues.candidates` | `GET .../scopes/{scope}/candidates` | Unverified |
-| `issues.create` | `POST .../issues` (scope create), panel `/issues/create` | Unverified |
-| `issues.comment` | `POST .../issues/{key}/comment` | Unverified |
-| `issues.update` | `POST .../issues/{key}/update` | Unverified |
-| `issues.setState` | `POST .../issues/{key}/state` | Unverified |
-| `issues.react` | `POST .../issues/{key}/reaction` | Unverified |
-| `issues.linkedThreads` | thread issue links (`src/tracker_panel.rs:34`) | Unverified |
+| `issues.list` | WS `issues.list` (`src/ws.rs`: empty listing + per-project "no issue tracker bound" error); `GET /api/v1/issue-trackers/{kind}/scopes/{scope}/issues` | Partial | Exercised 2026-12-09 over a real websocket. Gap: workspace listing needs project→tracker bindings we don't model (env credentials per kind only); no scope discovery in list |
+| `issues.detail` | WS `issues.detail` (`src/ws.rs` → `linear_get_issue`/`jira_get_issue`, + projectId/projectTitle/writable); `GET .../issues/{key}` | Partial | Exercised 2026-12-09 (unconfigured-tracker defect path over websocket; happy path covered by REST fixture tests in `src/issue_tracker.rs`). Gaps: host/project credential resolution ignored, typed IssueRpcError not reproduced |
+| `issues.comments` | WS `issues.comments` (cursor page → tracker drivers); `GET .../issues/{key}/comments` | Partial | Same driver path as detail; cursor paging exercised via fixtures, not live network |
+| `issues.templates` | WS `issues.templates` (`src/ws.rs` → empty list, blankIssuesEnabled true, no tracker probe) | Partial | Exercised 2026-12-09. Gaps: no template fetching from any tracker |
+| `issues.candidates` | WS `issues.candidates` (→ `linear_candidates`/`jira_candidates`); `GET .../scopes/{scope}/candidates` | Partial | Same driver path; not live-network exercised |
+| `issues.create` | WS `issues.create` (→ tracker create drivers); `POST .../issues`, panel `/issues/create` | Partial | Same driver path; not live-network exercised |
+| `issues.comment` | WS `issues.comment` (→ create-comment drivers, audience mapped); `POST .../issues/{key}/comment` | Partial | Same driver path; Void success encoded as null value |
+| `issues.update` | WS `issues.update` (present-fields patch → tracker update drivers); `POST .../issues/{key}/update` | Partial | Same driver path; empty patch is a defect |
+| `issues.setState` | WS `issues.setState` (→ set-state drivers by state name); `POST .../issues/{key}/state` | Partial | Same driver path |
+| `issues.react` | WS `issues.react` (Linear only → `linear_set_reaction`); `POST .../issues/{key}/reaction` | Partial | Same driver path; Jira reacts are a defect (no Jira reaction API in our driver) |
+| `issues.linkedThreads` | WS `issues.linkedThreads` (`src/ws.rs` store scan by tracker/scope/key) | Partial | Exercised 2026-12-09 over a real websocket (store-linked thread found). Gap: `host` payload ignored |
 | `issueTrackers.list` | `GET /api/v1/issue-trackers` | Unverified (`tests/http.rs issue_tracker_catalogue_and_panel_are_available_without_a_network_probe`) |
 | `issueTrackers.connect` | env-token configuration (no connect flow) | Partial |
 | `issueTrackers.bindProject` | issue↔thread link (project binding differs) | Partial |

@@ -44,7 +44,7 @@ use crate::{
     },
 };
 
-const READ_METHODS: [&str; 24] = [
+const READ_METHODS: [&str; 30] = [
     "server.probe",
     "server.refreshProviders",
     "tools.list",
@@ -55,6 +55,12 @@ const READ_METHODS: [&str; 24] = [
     "vcs.listRefs",
     "terminal.observe",
     "subscribeVcsStatus",
+    "issues.list",
+    "issues.detail",
+    "issues.comments",
+    "issues.candidates",
+    "issues.templates",
+    "issues.linkedThreads",
     "orchestration.getTurnDiff",
     "orchestration.getFullThreadDiff",
     "orchestration.getThreadProjection",
@@ -264,6 +270,17 @@ async fn dispatch(
         | "terminal.clear"
         | "terminal.close"
         | "subscribeVcsStatus"
+        | "issues.list"
+        | "issues.detail"
+        | "issues.comments"
+        | "issues.create"
+        | "issues.comment"
+        | "issues.update"
+        | "issues.setState"
+        | "issues.react"
+        | "issues.candidates"
+        | "issues.templates"
+        | "issues.linkedThreads"
         | "orchestration.getTurnDiff"
         | "orchestration.getFullThreadDiff"
         | "orchestration.getThreadTitles"
@@ -364,6 +381,17 @@ async fn handle_unary(
         "orchestration.forceStopThread" => force_stop_thread(app, payload).await,
         "orchestration.getTurnDiff" => turn_diff(app, principal, payload, false).await,
         "orchestration.getFullThreadDiff" => turn_diff(app, principal, payload, true).await,
+        "issues.list" => issues_list(app, payload),
+        "issues.detail" => issues_detail(app, payload).await,
+        "issues.comments" => issues_comments(payload).await,
+        "issues.create" => issues_create(payload).await,
+        "issues.comment" => issues_comment(payload).await,
+        "issues.update" => issues_update(payload).await,
+        "issues.setState" => issues_set_state(payload).await,
+        "issues.react" => issues_react(payload).await,
+        "issues.candidates" => issues_candidates(payload).await,
+        "issues.templates" => Ok(json!({ "templates": [], "blankIssuesEnabled": true })),
+        "issues.linkedThreads" => issues_linked_threads(app, payload),
         _ => Err(format!("Unknown request tag: {tag}")),
     }
 }
@@ -1481,6 +1509,329 @@ async fn turn_diff(
         "toTurnCount": to_raw,
         "diff": diff,
     }))
+}
+
+enum WsTracker {
+    Linear(crate::issue_tracker::LinearConfig),
+    Jira(crate::issue_tracker::JiraConfig),
+}
+
+fn ws_tracker(payload: &Value) -> Result<(crate::issue_tracker::TrackerKind, WsTracker), String> {
+    use crate::issue_tracker::{JiraConfig, LinearConfig, TrackerKind};
+    let kind_raw = payload
+        .get("tracker")
+        .and_then(Value::as_str)
+        .unwrap_or_default()
+        .trim()
+        .to_ascii_lowercase();
+    match kind_raw.as_str() {
+        "linear" => {
+            let config = LinearConfig::from_env()
+                .map_err(|error| error.to_string())?
+                .ok_or_else(|| "Configure the Linear connection on the Workbench host".to_string())?;
+            Ok((TrackerKind::Linear, WsTracker::Linear(config)))
+        }
+        "jira" => {
+            let config = JiraConfig::from_env()
+                .map_err(|error| error.to_string())?
+                .ok_or_else(|| "Configure the Jira connection on the Workbench host".to_string())?;
+            Ok((TrackerKind::Jira, WsTracker::Jira(config)))
+        }
+        other => Err(format!("unsupported tracker kind: {other}")),
+    }
+}
+
+fn payload_strings(payload: &Value, field: &str) -> Vec<String> {
+    payload
+        .get(field)
+        .and_then(Value::as_array)
+        .map(|items| {
+            items
+                .iter()
+                .filter_map(Value::as_str)
+                .map(str::to_string)
+                .collect()
+        })
+        .unwrap_or_default()
+}
+
+fn to_json_value<T: serde::Serialize>(value: &T) -> Result<Value, String> {
+    serde_json::to_value(value).map_err(|error| error.to_string())
+}
+
+/// Workspace-scoped listing needs project→tracker bindings, which this
+/// server does not model (credentials are host-env per kind; scopes are
+/// named per call). With none bound, the honest listing is empty, with
+/// an explanatory per-project error when a project was asked about.
+fn issues_list(app: &App, payload: &Value) -> Result<Value, String> {
+    let mut errors = Vec::new();
+    if let Some(project_id) = parse_id(payload.get("projectId")) {
+        let title = app
+            .store
+            .project(project_id)
+            .ok()
+            .flatten()
+            .map(|project| {
+                if project.name.trim().is_empty() {
+                    project.path.clone()
+                } else {
+                    project.name.clone()
+                }
+            })
+            .unwrap_or_else(|| "Project".to_string());
+        errors.push(json!({
+            "projectId": project_id.to_string(),
+            "projectTitle": title,
+            "message": "no issue tracker is bound to this project",
+        }));
+    }
+    Ok(json!({
+        "viewers": {},
+        "trackers": [],
+        "entries": [],
+        "errors": errors,
+        "nextCursors": {},
+    }))
+}
+
+async fn issues_detail(app: &App, payload: &Value) -> Result<Value, String> {
+    use crate::issue_tracker::{jira_get_issue, linear_get_issue};
+    let project_raw = payload
+        .get("projectId")
+        .and_then(Value::as_str)
+        .unwrap_or_default()
+        .trim()
+        .to_string();
+    if project_raw.is_empty() {
+        return Err("projectId required".to_string());
+    }
+    let key = payload_str(payload, "key")?.to_string();
+    let detail = match ws_tracker(payload)? {
+        (_, WsTracker::Linear(config)) => linear_get_issue(&config, &key)
+            .await
+            .map_err(|error| error.to_string())?,
+        (_, WsTracker::Jira(config)) => jira_get_issue(&config, &key)
+            .await
+            .map_err(|error| error.to_string())?,
+    };
+    let mut value = to_json_value(&detail)?;
+    let title = parse_id(Some(&json!(project_raw.clone())))
+        .and_then(|id| app.store.project(id).ok().flatten())
+        .map(|project| {
+            if project.name.trim().is_empty() {
+                project.path.clone()
+            } else {
+                project.name.clone()
+            }
+        })
+        .unwrap_or_else(|| "Project".to_string());
+    value["projectId"] = json!(project_raw);
+    value["projectTitle"] = json!(title);
+    value["writable"] = json!(true);
+    Ok(value)
+}
+
+async fn issues_comments(payload: &Value) -> Result<Value, String> {
+    use crate::issue_tracker::{jira_list_comments, linear_list_comments};
+    let key = payload_str(payload, "key")?.to_string();
+    let cursor = payload_str(payload, "cursor")?.to_string();
+    let page = match ws_tracker(payload)? {
+        (_, WsTracker::Linear(config)) => linear_list_comments(&config, &key, Some(&cursor))
+            .await
+            .map_err(|error| error.to_string())?,
+        (_, WsTracker::Jira(config)) => jira_list_comments(&config, &key, Some(&cursor))
+            .await
+            .map_err(|error| error.to_string())?,
+    };
+    to_json_value(&page)
+}
+
+async fn issues_create(payload: &Value) -> Result<Value, String> {
+    use crate::issue_tracker::{jira_create_issue, linear_create_issue};
+    let scope = payload_str(payload, "scope")?.to_string();
+    let title = payload_str(payload, "title")?.to_string();
+    let body = payload
+        .get("body")
+        .and_then(Value::as_str)
+        .unwrap_or_default()
+        .to_string();
+    let labels = payload_strings(payload, "labels");
+    let assignees = payload_strings(payload, "assignees");
+    let created = match ws_tracker(payload)? {
+        (_, WsTracker::Linear(config)) => {
+            linear_create_issue(&config, &scope, &title, &body, &labels, &assignees)
+                .await
+                .map_err(|error| error.to_string())?
+        }
+        (_, WsTracker::Jira(config)) => {
+            jira_create_issue(&config, &scope, &title, &body, &labels, &assignees, None)
+                .await
+                .map_err(|error| error.to_string())?
+        }
+    };
+    to_json_value(&created)
+}
+
+async fn issues_comment(payload: &Value) -> Result<Value, String> {
+    use crate::issue_tracker::{CommentAudience, jira_add_comment, linear_create_comment};
+    let scope = payload_str(payload, "scope")?.to_string();
+    let key = payload_str(payload, "key")?.to_string();
+    let body = payload_str(payload, "body")?.to_string();
+    let audience: Option<CommentAudience> = match payload.get("audience") {
+        None | Some(Value::Null) => None,
+        Some(raw) => Some(
+            serde_json::from_value(raw.clone()).map_err(|error| error.to_string())?,
+        ),
+    };
+    match ws_tracker(payload)? {
+        (_, WsTracker::Linear(config)) => linear_create_comment(&config, &scope, &key, &body)
+            .await
+            .map_err(|error| error.to_string())?,
+        (_, WsTracker::Jira(config)) => {
+            jira_add_comment(&config, &scope, &key, &body, audience)
+                .await
+                .map_err(|error| error.to_string())?
+        }
+    };
+    Ok(Value::Null)
+}
+
+async fn issues_update(payload: &Value) -> Result<Value, String> {
+    use crate::issue_tracker::{IssueUpdatePatch, jira_update_issue, linear_update_issue};
+    let scope = payload_str(payload, "scope")?.to_string();
+    let key = payload_str(payload, "key")?.to_string();
+    let optional = |field: &str| {
+        payload
+            .get(field)
+            .and_then(Value::as_str)
+            .map(str::to_string)
+    };
+    let patch = IssueUpdatePatch {
+        title: optional("title"),
+        body: optional("body"),
+        labels: payload.get("labels").is_some().then(|| payload_strings(payload, "labels")),
+        assignees: payload
+            .get("assignees")
+            .is_some()
+            .then(|| payload_strings(payload, "assignees")),
+    };
+    if patch.title.is_none()
+        && patch.body.is_none()
+        && patch.labels.is_none()
+        && patch.assignees.is_none()
+    {
+        return Err("nothing to update".to_string());
+    }
+    match ws_tracker(payload)? {
+        (_, WsTracker::Linear(config)) => linear_update_issue(&config, &scope, &key, &patch)
+            .await
+            .map_err(|error| error.to_string())?,
+        (_, WsTracker::Jira(config)) => jira_update_issue(&config, &scope, &key, &patch)
+            .await
+            .map_err(|error| error.to_string())?,
+    };
+    Ok(Value::Null)
+}
+
+async fn issues_set_state(payload: &Value) -> Result<Value, String> {
+    use crate::issue_tracker::{jira_set_state, linear_set_state};
+    let scope = payload_str(payload, "scope")?.to_string();
+    let key = payload_str(payload, "key")?.to_string();
+    let state = payload_str(payload, "state")?.to_string();
+    match ws_tracker(payload)? {
+        (_, WsTracker::Linear(config)) => linear_set_state(&config, &scope, &key, &state)
+            .await
+            .map_err(|error| error.to_string())?,
+        (_, WsTracker::Jira(config)) => jira_set_state(&config, &scope, &key, &state)
+            .await
+            .map_err(|error| error.to_string())?,
+    };
+    Ok(Value::Null)
+}
+
+async fn issues_react(payload: &Value) -> Result<Value, String> {
+    use crate::issue_tracker::{ReactionContent, linear_set_reaction};
+    let scope = payload_str(payload, "scope")?.to_string();
+    let key = payload_str(payload, "key")?.to_string();
+    let subject_id = payload
+        .get("subjectId")
+        .and_then(Value::as_str)
+        .map(str::to_string);
+    let content: ReactionContent = serde_json::from_value(
+        payload
+            .get("content")
+            .cloned()
+            .ok_or_else(|| "content required".to_string())?,
+    )
+    .map_err(|error| error.to_string())?;
+    let reacted = payload.get("reacted") == Some(&Value::Bool(true));
+    match ws_tracker(payload)? {
+        (_, WsTracker::Linear(config)) => {
+            linear_set_reaction(&config, &scope, &key, subject_id.as_deref(), content, reacted)
+                .await
+                .map_err(|error| error.to_string())?
+        }
+        (_, WsTracker::Jira(_)) => {
+            return Err("unsupported tracker kind: jira".to_string());
+        }
+    };
+    Ok(Value::Null)
+}
+
+async fn issues_candidates(payload: &Value) -> Result<Value, String> {
+    use crate::issue_tracker::{jira_candidates, linear_candidates};
+    let scope = payload_str(payload, "scope")?.to_string();
+    let query = payload
+        .get("query")
+        .and_then(Value::as_str)
+        .map(str::to_string);
+    let candidates = match ws_tracker(payload)? {
+        (_, WsTracker::Linear(config)) => linear_candidates(&config, &scope)
+            .await
+            .map_err(|error| error.to_string())?,
+        (_, WsTracker::Jira(config)) => {
+            jira_candidates(&config, &scope, query.as_deref())
+                .await
+                .map_err(|error| error.to_string())?
+        }
+    };
+    to_json_value(&candidates)
+}
+
+fn issues_linked_threads(app: &App, payload: &Value) -> Result<Value, String> {
+    let tracker = payload
+        .get("tracker")
+        .and_then(Value::as_str)
+        .unwrap_or_default()
+        .trim()
+        .to_ascii_lowercase();
+    let scope = payload_str(payload, "scope")?.to_string();
+    let key = payload_str(payload, "key")?.to_string();
+    let mut threads = Vec::new();
+    for archived in [false, true] {
+        for thread in app
+            .store
+            .threads(archived)
+            .map_err(|error| error.to_string())?
+        {
+            let Ok(Some(snapshot)) = app.store.snapshot(thread.id) else {
+                continue;
+            };
+            if snapshot.issues.iter().any(|issue| {
+                issue.tracker == tracker && issue.scope == scope && issue.key == key
+            }) {
+                let updated = snapshot.messages.last().map_or(0, |m| m.created_at);
+                threads.push(json!({
+                    "id": thread.id.to_string(),
+                    "projectId": thread.project_id.to_string(),
+                    "title": thread_title(&thread),
+                    "archivedAt": if thread.archived { json!(iso_utc(updated)) } else { Value::Null },
+                    "settled": thread.status != "running",
+                }));
+            }
+        }
+    }
+    Ok(json!({ "threads": threads }))
 }
 
 fn selection_parts(selection: &Value) -> (String, Option<String>) {

@@ -1938,6 +1938,52 @@ async fn websocket_rpc_probe_projection_subscribe_and_launch() -> Result<()> {
     assert_eq!(reply["exit"]["value"]["diff"], "+added line");
     assert_eq!(reply["exit"]["value"]["fromTurnCount"], 0);
 
+    // issues.* — no bindings configured on this host: list is honestly
+    // empty with a per-project error; detail fails at connection setup.
+    send_json(
+        &mut socket,
+        json!({"_tag": "Request", "id": 43, "tag": "issues.list", "payload": {"state": "open", "projectId": project.id.to_string()}, "headers": []}),
+    )
+    .await?;
+    let reply = recv_json(&mut socket).await?;
+    assert_eq!(reply["exit"]["_tag"], "Success", "{reply}");
+    assert_eq!(reply["exit"]["value"]["entries"], json!([]));
+    assert!(reply["exit"]["value"]["errors"][0]["message"]
+        .as_str()
+        .unwrap()
+        .contains("no issue tracker is bound"));
+
+    send_json(
+        &mut socket,
+        json!({"_tag": "Request", "id": 44, "tag": "issues.detail", "payload": {"projectId": project.id.to_string(), "tracker": "linear", "scope": "ENG", "key": "ENG-1"}, "headers": []}),
+    )
+    .await?;
+    let reply = recv_json(&mut socket).await?;
+    assert_eq!(reply["exit"]["_tag"], "Failure", "{reply}");
+
+    send_json(
+        &mut socket,
+        json!({"_tag": "Request", "id": 45, "tag": "issues.templates", "payload": {"projectId": project.id.to_string(), "tracker": "linear", "scope": "ENG"}, "headers": []}),
+    )
+    .await?;
+    let reply = recv_json(&mut socket).await?;
+    assert_eq!(reply["exit"]["value"]["templates"], json!([]));
+    assert_eq!(reply["exit"]["value"]["blankIssuesEnabled"], true);
+
+    assert!(store.link_issue(thread.id, "linear", "ENG", "ENG-1", "Linked title")?);
+    send_json(
+        &mut socket,
+        json!({"_tag": "Request", "id": 46, "tag": "issues.linkedThreads", "payload": {"tracker": "linear", "host": "linear.app", "scope": "ENG", "key": "ENG-1"}, "headers": []}),
+    )
+    .await?;
+    let reply = recv_json(&mut socket).await?;
+    assert_eq!(reply["exit"]["_tag"], "Success", "{reply}");
+    assert!(reply["exit"]["value"]["threads"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .any(|t| t["id"] == json!(thread.id.to_string())));
+
     drop(socket);
     serve.abort();
     Ok(())

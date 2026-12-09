@@ -14,10 +14,10 @@ conflicts: kept the DPoP replay table beside the workflow tables, kept
 the newer mobile/i18n rows, and updated the old no-engine test
 (`workflows.answer` on an unopened wait is now the engine's upstream
 silent no-op while `workflows.get` still fails for a missing run).
-`cargo test` green: 367 unit + 41 HTTP (4 new workflow-engine tests),
-mobile 49+8, desktop 8. The next obvious recovered branch is
-`t3/agent-awareness-notification-delivery` (local push/webhook/inbox
-delivery + mobile awareness screen) for the push-notification row.
+The recovered agent-awareness branch is merged on top as well (next
+handoff). Final merged state: `cargo test` green: 374 unit + 43 HTTP
+(4 workflow-engine tests, 2 agent-awareness tests), mobile 51 unit + 9
+behavior, desktop 8.
 
 ## Handoff (2026-12-09, agent-awareness batch)
 
@@ -28,7 +28,8 @@ channels, and a mobile Notifications consumer. Explicitly **not** done:
 native FCM/APNs provisioning, iOS ActivityKit, T3 Connect relay enrollment,
 and any physical-device delivery — see the §3 agent-awareness row. Verified
 with loopback fixtures only (server unit + approval + HTTP incl. a real
-binary run against a fake provider CLI; mobile 37 unit + 9 behavior).
+binary run against a fake provider CLI). After merging with the newer
+tree the mobile suite is 51 unit + 9 behavior.
 
 ## Handoff (2026-12-09, i18n application session)
 
@@ -70,11 +71,12 @@ text through `device.action`. The environment descriptor now carries
 protocol version 2 and an upstream-named capability map reflecting only
 what this host really serves. Added the web command palette
 (Cmd/Ctrl+K, searchable links + fixed actions, Cmd/Ctrl+N) to both
-server-rendered shells. The workflow engine arrived later via the
-recovered branch (see the top handoff). Next Pending subsystems remain
-hosted Connect/Clerk, interactive browser/device depth, Cursor
-Origin/TanStack follow-through, Electron packaging, and push
-notifications (an unmerged agent-awareness branch exists).
+server-rendered shells. The workflow engine and local-first agent
+awareness arrived later via recovered branches (see the top handoffs).
+Next Pending subsystems remain hosted Connect/Clerk, interactive
+browser/device depth, Cursor Origin/TanStack follow-through, and
+Electron packaging; push notifications have a local delivery path but
+no APNs/FCM/relay provisioning.
 
 Interactive Browser now runs as a thread surface with isolated Chromium tabs,
 navigation, streamed input, and resize/close. Verified on a scratch host against

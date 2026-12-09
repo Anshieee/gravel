@@ -1122,3 +1122,94 @@ async fn orchestration_http_transcript_bounded_and_history_page_over_store() -> 
     assert_eq!(snap["projection"]["runs"], json!([]));
     Ok(())
 }
+
+#[tokio::test]
+async fn orchestration_shell_snapshot_lists_threads_projects_and_runs() -> Result<()> {
+    let directory = tempfile::tempdir()?;
+    let store = Store::open(Path::new(":memory:"))?;
+    let project = store.add_project(directory.path().to_str().unwrap(), "Demo")?;
+    let active = store.add_thread(
+        project.id,
+        &project.path,
+        &workbench::store::ThreadSettings {
+            title: "Active thread".into(),
+            provider: "codex".into(),
+            model: None,
+            writable: false,
+        },
+    )?;
+    let archived = store.add_thread(
+        project.id,
+        &project.path,
+        &workbench::store::ThreadSettings {
+            title: "Old thread".into(),
+            provider: "claude".into(),
+            model: Some("claude-sonnet".into()),
+            writable: true,
+        },
+    )?;
+    store.add_message(active.id, "user", "hello shell")?;
+    let (_thread, run_id) = store
+        .start_run(active.id, "go")?
+        .expect("run starts on idle thread");
+    store.add_message(active.id, "assistant", "shell answer")?;
+    store.finish_run(active.id, run_id, "completed", None)?;
+    store.add_message(archived.id, "user", "old question")?;
+    assert!(store.archive(archived.id, true)?);
+
+    let router = Server::new(
+        store,
+        directory.path().join("worktrees"),
+        None,
+        None,
+    )?
+    .router();
+    let request = Request::get("/api/orchestration/shell")
+        .header(header::HOST, "127.0.0.1:7878")
+        .header("x-t3-orchestration-protocol", "2");
+    let response = router
+        .clone()
+        .oneshot(request.body(Body::empty())?)
+        .await?;
+    assert_eq!(response.status(), StatusCode::OK);
+    let shell: Value = serde_json::from_str(&text(response).await?)?;
+    assert_eq!(shell["schemaVersion"], 1);
+    assert!(shell["snapshotSequence"].as_i64().unwrap() > 0);
+    let projects = shell["projects"].as_array().expect("projects");
+    assert_eq!(projects.len(), 1);
+    assert_eq!(projects[0]["id"], project.id.to_string());
+    assert_eq!(projects[0]["title"], "Demo");
+    assert_eq!(projects[0]["workspaceRoot"], project.path);
+    assert_eq!(projects[0]["defaultModelSelection"], Value::Null);
+
+    let threads = shell["threads"].as_array().expect("threads");
+    assert_eq!(threads.len(), 1);
+    let row = &threads[0];
+    assert_eq!(row["id"], active.id.to_string());
+    assert_eq!(row["title"], "Active thread");
+    assert_eq!(row["providerInstanceId"], "codex");
+    assert_eq!(row["runtimeMode"], "approval-required");
+    assert_eq!(row["interactionMode"], "default");
+    // finish_run leaves the thread status at the run's "completed".
+    assert_eq!(row["status"], "completed");
+    assert_eq!(row["latestRunId"], run_id.to_string());
+    assert_eq!(row["activeRunId"], Value::Null);
+    assert!(row["latestRunStartedAt"].as_str().unwrap().ends_with('Z'));
+    assert_eq!(row["latestVisibleMessage"]["text"], "shell answer");
+    assert_eq!(row["latestVisibleMessage"]["role"], "assistant");
+    assert!(row["latestUserMessageAt"].as_str().unwrap().ends_with('Z'));
+    assert_eq!(row["hasActionableProposedPlan"], false);
+    assert!(row["itemCount"].as_i64().unwrap() >= 3);
+    assert_eq!(row["archivedAt"], Value::Null);
+    assert_eq!(row["worktreePath"], Value::Null);
+
+    let archived_rows = shell["archivedThreads"].as_array().expect("archived");
+    assert_eq!(archived_rows.len(), 1);
+    assert_eq!(archived_rows[0]["id"], archived.id.to_string());
+    assert!(archived_rows[0]["archivedAt"].as_str().unwrap().ends_with('Z'));
+
+    // Protocol header still required on the shell route.
+    let response = get(&router, "/api/orchestration/shell").await?;
+    assert_eq!(response.status(), StatusCode::BAD_REQUEST);
+    Ok(())
+}

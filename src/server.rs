@@ -188,6 +188,7 @@ impl Server {
             .route("/api/v1/threads/{id}/archive", post(archive_json))
             .route("/api/v1/threads/{id}/pin", post(pin_json))
             .route("/api/v1/threads/{id}/events", get(events))
+            .route("/api/orchestration/shell", get(orchestration_shell_snapshot))
             .route(
                 "/api/orchestration/threads/{thread_id}",
                 get(orchestration_thread_snapshot),
@@ -1442,13 +1443,7 @@ fn projected_item(item: &serde_json::Value, thread_id: i64, position: usize) -> 
     })
 }
 
-fn app_thread(
-    thread: &Thread,
-    parent_id: Option<i64>,
-    project_path: Option<&str>,
-    created_ts: i64,
-    updated_ts: i64,
-) -> serde_json::Value {
+fn model_selection(thread: &Thread) -> serde_json::Value {
     let (model, variant) = match thread.model.as_deref().map(str::trim) {
         Some(raw) if !raw.is_empty() => {
             let (path, variant) = match raw.split_once('#') {
@@ -1469,6 +1464,17 @@ fn app_thread(
     if let Some(variant) = variant.filter(|value| !value.is_empty()) {
         selection["options"] = json!([{ "id": "reasoningEffort", "value": variant }]);
     }
+    selection
+}
+
+fn app_thread(
+    thread: &Thread,
+    parent_id: Option<i64>,
+    project_path: Option<&str>,
+    created_ts: i64,
+    updated_ts: i64,
+) -> serde_json::Value {
+    let selection = model_selection(thread);
     let worktree_path = match project_path {
         Some(path) if path == thread.cwd => serde_json::Value::Null,
         _ => json!(thread.cwd),
@@ -1678,6 +1684,140 @@ async fn orchestration_thread_history(
         "nextCursor": next_cursor,
         "hasMoreHistory": has_more,
         "messages": projected["messages"].clone(),
+    })))
+}
+
+fn shell_status(status: &str) -> &'static str {
+    match status.trim().to_ascii_lowercase().as_str() {
+        "running" => "running",
+        "queued" | "pending" => "queued",
+        "completed" | "complete" | "done" | "finished" => "completed",
+        "failed" | "error" => "failed",
+        "cancelled" | "canceled" => "cancelled",
+        "interrupted" => "interrupted",
+        _ => "idle",
+    }
+}
+
+fn thread_shell(snapshot: &Snapshot, project_path: Option<&str>) -> serde_json::Value {
+    let thread = &snapshot.thread;
+    let created_ts = snapshot.messages.first().map_or(0, |m| m.created_at);
+    let updated_ts = snapshot.messages.last().map_or(0, |m| m.created_at);
+    let latest_run = snapshot.runs.last();
+    let running = thread.status == "running";
+    let latest_visible = snapshot.messages.last().map(|message| {
+        json!({
+            "id": id_str(message.id),
+            "role": conversation_role(&message.role),
+            "text": message.text,
+            "updatedAt": iso_utc(message.created_at),
+        })
+    });
+    let latest_user_at = snapshot
+        .messages
+        .iter()
+        .rev()
+        .find(|message| conversation_role(&message.role) == "user")
+        .map(|message| json!(iso_utc(message.created_at)));
+    let worktree_path = match project_path {
+        Some(path) if path == thread.cwd => serde_json::Value::Null,
+        _ => json!(thread.cwd),
+    };
+    let mut shell = json!({
+        "createdBy": "user",
+        "creationSource": "web",
+        "id": id_str(thread.id),
+        "projectId": id_str(thread.project_id),
+        "title": thread_title(thread),
+        "providerInstanceId": thread.provider,
+        "modelSelection": model_selection(thread),
+        "runtimeMode": if thread.writable { "auto-accept-edits" } else { "approval-required" },
+        "interactionMode": "default",
+        "branch": null,
+        "worktreePath": worktree_path,
+        "lineage": {
+            "parentThreadId": snapshot.parent_id.map(id_str),
+            "relationshipToParent": snapshot.parent_id.map(|_| "subagent"),
+            "rootThreadId": id_str(thread.id),
+        },
+        "forkedFrom": null,
+        "activeProviderThreadId": thread.session_id,
+        "latestRunId": latest_run.map(|run| id_str(run.id)),
+        "activeRunId": if running { latest_run.map(|run| id_str(run.id)) } else { None },
+        "status": shell_status(&thread.status),
+        "pendingRuntimeRequest": null,
+        "latestVisibleMessage": latest_visible,
+        "latestUserMessageAt": latest_user_at,
+        "hasActionableProposedPlan": false,
+        "itemCount": snapshot.messages.len(),
+        "visibleItemCount": snapshot.messages.len(),
+        "createdAt": iso_utc(created_ts),
+        "updatedAt": iso_utc(updated_ts),
+        "archivedAt": if thread.archived { json!(iso_utc(updated_ts)) } else { serde_json::Value::Null },
+        "settledOverride": null,
+        "settledAt": null,
+        "deletedAt": null,
+    });
+    if let Some(run) = latest_run {
+        shell["latestRunStartedAt"] = json!(iso_utc(run.started_at));
+        if let Some(ended_at) = run.ended_at {
+            shell["latestRunCompletedAt"] = json!(iso_utc(ended_at));
+        }
+    }
+    shell
+}
+
+/// Upstream `orchestration.get shellSnapshot`
+/// (`GET /api/orchestration/shell`, success
+/// `OrchestrationV2ShellHttpSnapshot`). Query options
+/// (`resumeFrom`/compaction/omissions) are accepted and ignored: we have
+/// no socket replay or compact-wire codec, so we always answer a full
+/// snapshot, which the success union allows.
+async fn orchestration_shell_snapshot(
+    State(app): State<App>,
+    Extension(principal): Extension<Principal>,
+    headers: HeaderMap,
+) -> WebResult<Json<serde_json::Value>> {
+    check_protocol_header(&headers)?;
+    let projects = app.store.projects()?;
+    let project_shells: Vec<serde_json::Value> = projects
+        .iter()
+        .map(|project| {
+            let title = if project.name.trim().is_empty() {
+                project.path.as_str()
+            } else {
+                project.name.as_str()
+            };
+            json!({
+                "id": id_str(project.id),
+                "title": title,
+                "workspaceRoot": project.path,
+                "defaultModelSelection": null,
+                "scripts": [],
+                "createdAt": iso_utc(0),
+                "updatedAt": iso_utc(0),
+            })
+        })
+        .collect();
+    let mut sequence = 0i64;
+    let mut collect = |archived: bool| -> WebResult<Vec<serde_json::Value>> {
+        let mut out = Vec::new();
+        for thread in app.store.threads(archived)? {
+            let snapshot = view_snapshot(&app, thread.id, principal)?;
+            sequence = sequence.max(snapshot_sequence(&snapshot));
+            let path = project_path(&app, &snapshot);
+            out.push(thread_shell(&snapshot, path.as_deref()));
+        }
+        Ok(out)
+    };
+    let threads = collect(false)?;
+    let archived_threads = collect(true)?;
+    Ok(Json(json!({
+        "schemaVersion": 1,
+        "snapshotSequence": sequence,
+        "threads": threads,
+        "archivedThreads": archived_threads,
+        "projects": project_shells,
     })))
 }
 

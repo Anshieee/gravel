@@ -1,0 +1,730 @@
+# Workbench parity tracker
+
+One row per upstream screen, endpoint, provider/source-control/issue adapter, and
+behaviour. The spec is upstream T3 Code at commit
+`2d4fe89052d351bc99153ba25b3adf5bd1ad082e` (reference checkout
+`/tmp/t3-rust-upstream-reference`). The product is **Workbench** (this repo).
+Omission is not completion: if upstream has it and there is no row, the row is
+missing, not done. Do not add rows for behaviour upstream does not have.
+
+The initial inventory uses file and symbol inspection of the pinned upstream
+tree and Rust checkpoint `6319fc9`. Each row must retain its evidence and
+remaining gaps as implementation progresses.
+
+## Statuses
+
+| Status | Meaning |
+|---|---|
+| `Exercised` | Verified end to end against upstream behaviour with a named, dated check (test name or browser/CLI run in the Evidence column). The only complete status. |
+| `Unverified` | Rust code exists, but end-to-end parity with upstream was not exercised in this audit. Cite the Rust symbol and any existing test name; upgrade only by running it. |
+| `Partial` | Rust code exists but demonstrably covers only part of the upstream scope (subset, different transport, read-only, unwired file), or upstream scope is larger than the Rust implementation. State the gap in the row. |
+| `Pending` | No Rust counterpart found in this repo. |
+
+Rules for updating: keep raw upstream names (route file, HTTP path, WS method
+string, package name) in the first column so `grep` against upstream finds them;
+keep raw Rust symbols/routes in the second; never upgrade a status without
+naming the check that exercised it; a Rust file that exists on disk but is not
+declared in `src/lib.rs` (or the mobile crate root) is **not** wired — say so.
+
+## Cross-cutting facts that shape many rows
+
+- Upstream web is a React SPA (`apps/web`, TanStack file routes in
+  `apps/web/src/routes/`); Rust web is server-rendered HTML forms
+  (`src/web.rs`, `src/panels.rs`, `src/tracker_panel.rs`, `src/auth.rs`).
+  Display parity is therefore Partial almost everywhere until exercised.
+- Upstream server exposes Effect `HttpApi` groups
+  (`packages/contracts/src/environmentHttp.ts`, mounted via
+  `EnvironmentHttpApi`) plus a WebSocket RPC group at `/ws`
+  (`apps/server/src/ws.ts:4741`, methods `WS_METHODS` +
+  `ORCHESTRATION_V2_WS_METHODS` in `packages/contracts/src/rpc.ts` /
+  `orchestrationV2.ts`). Rust exposes axum routes under `/`, `/api/v1/...`,
+  form POSTs, SSE (`/api/v1/threads/{id}/events`), and `/mcp`
+  (`src/server.rs:129 router()`). There is no `/ws` RPC transport in Rust.
+- Upstream desktop is Electron (`apps/desktop/src/electron/`, IPC in
+  `apps/desktop/src/ipc/`); Rust desktop is an eframe app
+  (`src/bin/workbench-desktop.rs`, feature `desktop`).
+- Upstream mobile is React Native/Expo (`apps/mobile`, routes in
+  `apps/mobile/src/Stack.tsx` + nested workspace stacks) plus
+  `apps/mobile-nitro` native modules; Rust mobile is an eframe app
+  (`mobile/src/app.rs`, `mobile/src/lib.rs`).
+- Unwired-on-disk Rust files at audit time (present, but **no** `mod`
+  declaration in `src/lib.rs` and no merge in `src/server.rs`):
+  `src/settings_ui.rs` (its own header documents the pending root wiring),
+  `src/cursor.rs`, `src/attachments.rs`. Rows below say "unwired" for these.
+
+---
+
+## 1. Web screens — `apps/web/src/routes/*.tsx`
+
+Rust web shell: `src/web.rs` (sidebar/thread list/composer forms),
+`src/panels.rs` (per-thread panels), `src/auth.rs` (login/pair/access),
+`src/tracker_panel.rs` (`/issues`). `src/settings_ui.rs` covers the settings
+hierarchy but is unwired (see §10).
+
+| Upstream route file | Rust counterpart | Status | Evidence / gap |
+|---|---|---|---|
+| `_chat.tsx` (workspace layout) | `GET /` `src/server.rs:131 index`, `src/web.rs` shell | Partial | Server-rendered shell, not the React layout; no drag/split panes verified |
+| `_chat.index.tsx` | `GET /?thread={id}` / `/?project={id}` `src/web.rs` | Partial | Thread list + transcript; upstream home/search/saved-views scope larger |
+| `_chat.$environmentId.$threadId.tsx` | `GET /?thread={id}`, `GET /api/v1/threads/{id}` | Partial | No environment dimension; single-server only |
+| `_chat.draft.$draftId.tsx` | — | Pending | No draft-thread route found |
+| `_chat.new.tsx` | `POST /thread` form, `POST /api/v1/threads` | Unverified | New-thread form exists; upstream composer controls (model/effort/permissions) not at parity |
+| `_chat.issues.tsx` | `GET /issues`, `src/tracker_panel.rs:29 issues` | Partial | Tracker browse/link; upstream issue detail/edit surfaces larger |
+| `_chat.linked.$viaEnvironmentId.$linkedEnvironmentId.$linkedThreadId.tsx` | — (parent/child links in `src/web.rs:626` only) | Pending | Cross-environment linked-thread route absent |
+| `_chat.pull-requests.tsx` | `GET /thread/{id}/source-control`, forge PR lists `src/panels.rs:100` | Partial | Per-thread lists only; no global PR inbox/filters/stacks |
+| `_chat.usage.tsx` | — | Pending | No usage screen; see §9 |
+| `_chat.workflows.tsx` | — | Pending | No workflows screen or engine; see §8 |
+| `projects.$projectKey.tsx` | `GET /?project={id}` `src/web.rs:761` | Partial | Project filter only; no project detail/enrichment page |
+| `threads.$environmentId.$threadId.tsx` | `GET /transcript/{id}` `src/server.rs:160` | Partial | Transcript page; no environment routing |
+| `welcome.tsx` | — (`GET /` when empty) | Pending | No welcome/onboarding screen |
+| `connect.tsx`, `connect-agent.tsx`, `approve-agent.tsx` | `GET /pair`, `src/auth.rs:338 pair_page` (partial analogue) | Partial | Pairing-code redeem exists; Connect/agent-approval flows (Clerk/DPoP) absent |
+| `pair.tsx` | `GET /pair` `src/auth.rs:338` | Partial | Token pairing only; upstream pairing surface larger |
+| `guest.tsx` | — | Pending | No guest-share screen/route in Rust |
+| `__root.tsx` | `src/web.rs` HTML head/skip-link (`web.rs:936`) | Partial | Root shell only; no SPA providers/themes/i18n |
+
+### 1b. Settings screens — `_chat.settings.*.tsx` → Rust `/settings/*`
+
+Rust: `src/settings_ui.rs` `routes()` (`/settings`, `/settings/appearance`,
+`/settings/threads`, `/settings/archived`, `/settings/providers`,
+`/settings/access`, `/settings/about`, catch-all `/settings/{section}` →
+pending notice). **Unwired at audit time** — every row below is Partial at
+best until `mod settings_ui;` + router merge land and are exercised. Real
+controls exist only for Appearance (cookie `workbench_theme`), Threads,
+Archive, Providers (catalog status), Access (link to `/access`), About
+(version); all other sections render a pending notice with no controls
+(`settings_ui.rs:201-247 NAV_GROUPS`).
+
+| Upstream settings file | Rust `/settings/...` | Status | Evidence / gap |
+|---|---|---|---|
+| `_chat.settings.tsx` (layout) | `/settings` `settings_root` | Partial | Unwired; nav groups ported, controls mostly pending |
+| `_chat.settings.general.tsx` | `/settings/general` (pending notice) | Pending | No controls |
+| `_chat.settings.appearance.tsx` | `/settings/appearance` | Partial | Theme cookie only; upstream appearance/theme files absent |
+| `_chat.settings.chat.tsx` | `/settings/chat` (pending) | Pending | No controls |
+| `_chat.settings.diffs.tsx` | `/settings/diffs` (pending) | Pending | No controls |
+| `_chat.settings.keybindings.tsx` | `/settings/keybindings` (pending) | Pending | See §11 shortcuts |
+| `_chat.settings.voice.tsx` | `/settings/voice` (pending) | Pending | See §9 speech |
+| `_chat.settings.snap-shot.tsx` | `/settings/snap-shot` (pending) | Pending | No SnapShots |
+| `_chat.settings.providers.tsx` | `/settings/providers` | Partial | Catalog status from `provider::providers()`; no per-instance setup/auth/install |
+| `_chat.settings.tools.tsx` | `/settings/tools` (pending) | Pending | MCP/tools settings absent (see §7 MCP) |
+| `_chat.settings.threads.tsx` | `/settings/threads` | Partial | Real thread rows; upstream thread-defaults scope larger |
+| `_chat.settings.browser.tsx` | `/settings/browser` (pending) | Pending | Interactive browser settings absent (see §9) |
+| `_chat.settings.devices.tsx` | `/settings/devices` (pending); `/access` page exists separately | Partial | Device list/revoke via `src/auth.rs` `/access`, not this section |
+| `_chat.settings.scheduled-tasks.tsx` | `/settings/scheduled-tasks` (pending) | Pending | Per-thread schedules exist (`src/panels.rs:41`); global scheduled-tasks UI absent |
+| `_chat.settings.projects.tsx` | `/settings/projects` (pending) | Pending | No controls |
+| `_chat.settings.source-control.tsx` | `/settings/source-control` (pending) | Pending | No controls; forge tokens are env-only |
+| `_chat.settings.worktrees.tsx` | `/settings/worktrees` (pending) | Pending | No controls |
+| `_chat.settings.connections.tsx` | `/settings/connections` (pending) | Pending | No environments/connections UI |
+| `_chat.settings.access.tsx` | `/settings/access` → links `/access` | Partial | Pairing/device admin exists at `/access` (`src/auth.rs:339`) |
+| `_chat.settings.secrets.tsx` | `/settings/secrets` (pending) | Pending | See §9 secrets |
+| `_chat.settings.maintenance.tsx` | `/settings/maintenance` (pending) | Pending | No storage cleanup/maintenance UI |
+| `_chat.settings.diagnostics.tsx` | `/settings/diagnostics` (pending) | Pending | No diagnostics page |
+| `_chat.settings.labs.tsx` | `/settings/labs` (pending) | Pending | No feature-flag/lab controls |
+| `_chat.settings.beta.tsx` | `/settings/beta` (pending via catch-all) | Pending | No controls |
+| `_chat.settings.about.tsx` | `/settings/about` | Partial | Version only; upstream about/update/licenses scope larger |
+| `_chat.settings.archived.tsx` | `/settings/archived` | Partial | Real archived rows + restore forms |
+| `_chat.settings.open-source-licenses.tsx` | `/settings/open-source-licenses` (pending) | Pending | No license listing page |
+
+---
+
+## 2. Desktop — `apps/desktop/src/**`
+
+Rust: `src/bin/workbench-desktop.rs` (`DesktopApp`, `WorkspaceTab::{Chat,Git,
+Files,Terminal,SourceControl}` at line 349). Electron, preload, IPC, menus,
+updater, SSH/WSL backends have no Rust equivalents beyond talking HTTP to the
+Rust server.
+
+| Upstream (file / IPC method file) | Rust counterpart | Status | Evidence / gap |
+|---|---|---|---|
+| `electron/ElectronApp.ts`, `boot.ts`, app lifecycle | `workbench-desktop.rs:94 main` | Partial | Native window only; no Electron lifecycle/menu/tray |
+| `ipc/DesktopIpc.ts`, `channels.ts` (`desktop:*` channels) | — (direct HTTP `api_url` `workbench-desktop.rs:999`) | Pending | No IPC bridge; Rust client calls `/api/v1` directly |
+| `ipc/methods/window.ts` (window/fullscreen/popout) | — | Pending | No popout/fullscreen handling found |
+| `ipc/methods/clientSettings.ts`, `settings/` | Appearance cookie page (unwired `settings_ui.rs`) | Partial | No desktop settings store |
+| `ipc/methods/connectionCatalog.ts`, `app/DesktopConnectionCatalogStore.ts` | URL/token config `workbench-desktop.rs:416 validate_server_url` | Partial | Single-server config; no multi-environment catalog |
+| `ipc/methods/localEnvironment.ts`, `backend/*` (managed server pool/recovery) | — (server is separate process) | Pending | Desktop does not spawn/supervise the server |
+| `ipc/methods/sshEnvironment.ts`, `ssh/DesktopSshEnvironment.ts` | `src/tunnel.rs` CLI tunnel only | Partial | SSH forwarding CLI; no SSH environment onboarding |
+| `ipc/methods/wsl.ts`, `wsl/*` | — | Pending | No WSL |
+| `ipc/methods/updates.ts`, `updates/DesktopUpdates.ts`, `ElectronUpdater.ts` | — | Pending | No self-update |
+| `ipc/methods/preview.ts`, `preview/BrowserSession.ts`, `DesktopBrowserHost.ts`, `Manager.ts` | `src/browser.rs` headless capture (see §9) | Partial | Screenshot/recording capture only; no interactive browser session/pick/annotation/passkeys |
+| `ipc/methods/providerAuth.ts`, `app/CodexAuthCallback.ts` | — | Pending | No provider auth flows in desktop |
+| `ipc/methods/snapShot.ts`, `snapShot/*` | — | Pending | No SnapShots |
+| `ipc/methods/appleSpeech.ts`, `speech/*` | — | Pending | No speech |
+| `ipc/methods/fileDrag.ts`, `notificationBadge.ts`, `webLinks.ts`, `appActivation.ts`, `cliCommand.ts`, `legacyLocalStorage.ts`, `serverExposure.ts` | — |Pending | No drag/badge/deep-link/CLI-shim/exposure equivalents found |
+| `window/DesktopApplicationMenu.ts`, `AltMenuTap.ts`, `QuitHold.ts`, spellchecker | — | Pending | No native menus |
+| `preview/BrowserImport/*`, `browserImport.ts` contract | — | Pending | No browser-profile import |
+| `gnome-extension/` (`captureService.js` etc.) | — | Pending | No GNOME extension |
+| `resources/` packaging (dmg/AppImage/nsis), `scripts/` build | Cargo binary only | Pending | No installer packaging in this repo |
+
+Desktop screens/behaviour in Rust (for reference, all Unverified until run):
+thread list + chat (`WorkspaceTab::Chat`), Git panel, Files panel, Terminal
+tab, Source control tab — `workbench-desktop.rs:3721` dispatch. Approval
+decisions surface via `PendingApproval` (`workbench-desktop.rs:210`).
+
+---
+
+## 3. Mobile — `apps/mobile/src/**` + `apps/mobile-nitro`
+
+Rust: `mobile/src/app.rs` `Screen::{Connection,Projects,Threads,Thread}`
+(line 39) and `mobile/src/lib.rs` (`fetch_lists`, `fetch_snapshot`,
+`send_prompt`, `cancel_thread`, `decide_approval`, `redeem_pairing`).
+Upstream route names are from `apps/mobile/src/Stack.tsx`
+(`createNativeStackScreen` registrations) and feature folders under
+`apps/mobile/src/features/`. Everything not in the four Rust screens is
+Pending unless noted.
+
+| Upstream mobile screen/feature | Rust counterpart | Status | Evidence / gap |
+|---|---|---|---|
+| Workspace root / home thread list (`features/home/HomeScreen.tsx`, `WorkspaceRootScreen`) | `Screen::Projects`, `Screen::Threads` | Partial | Plain lists; no saved views/filters/swipe/undo |
+| Thread detail + composer + feed (`features/threads/ThreadDetailScreen.tsx`, `ThreadComposer.tsx`) | `Screen::Thread`, `send_prompt` | Partial | Text prompt/cancel/approval only; no attachments/markdown-rich feed/queue UI parity |
+| New task flow (`NewTaskRouteScreen`, `NewTaskContextPickerScreens`: project/environment/branch/repositories) | — (threads created server-side) | Pending | No new-task pickers |
+| `AddProject*` screens (`features/projects/AddProjectScreen.tsx` etc.) | — | Pending | No add-project flow on mobile |
+| Connections/environments (`ConnectionsRouteScreen`, `ConnectionsNewRouteScreen`, `features/cloud/*`, `features/connection/*`) | `Screen::Connection` + `redeem_pairing` | Partial | URL+token/pair-code only; no Clerk/DPoP/managed relay/link flow |
+| `ConnectOnboardingRouteScreen` (T3 Connect setup) | — | Pending | Hosted account absent |
+| Archived threads (`features/archive/*`) | — | Pending | No archive screen |
+| Files (`features/files/ThreadFilesRouteScreen.tsx`, previews incl. PDF/EPUB/zip/video) | — | Pending | Mobile has no file browser |
+| Diffs (`features/diffs/nativeReviewDiff*`) | — | Pending | No diff review on mobile |
+| Pull requests (`features/pull-requests/*` incl. guide, inline comments, reviewers/labels) | — | Pending | No PR screens |
+| Issues (`features/issues/IssuesScreen.tsx`, detail/edit/assignees/labels) | — | Pending | No issue screens |
+| Terminal (`features/terminal/*`) | — | Pending | No terminal on mobile |
+| Browser/device preview (`features/browser/*`, `features/devices/*`) | — | Pending | No preview/device stream |
+| Usage (`features/usage/UsageRouteScreen.tsx`, limits) | — | Pending | No usage screen |
+| Workflows (`features/workflows/WorkflowsScreen.tsx`, `WorkflowRunRouteScreen`) | — | Pending | No workflow screens |
+| Settings stack (`Settings*` in `Stack.tsx`: Environments, Appearance, Language, Keyboard, Voice(+Models), ScheduledTasks(+pickers), ProviderAccounts, Threads, Worktrees, Labs, Maintenance, Notifications, Navigation, ThreadRows, ClientStorage, Diagnostics, About, Legal, Archive, FollowUp/Chat, Usage(+Account), OpenSourceLicenses, Auth/Waitlist, ProjectGrouping/Projects) | — | Pending | No mobile settings screens |
+| `ComponentCatalogScreen` (dev) | — | Pending | Dev-only upstream screen |
+| Agent awareness: notifications/Live Activities (`features/agent-awareness/*`) | — | Pending | No push/live-activity |
+| Read-aloud (`features/read-aloud/*`), voice input (`features/voice-input/*`) | — | Pending | No audio features |
+| MCP app fullscreen/sign-in (`features/threads/McpAppFullscreenScreen.tsx`, `McpSignInSheet.tsx`) | — | Pending | No MCP apps on mobile |
+| Handoff/guest-share/link cards (`ThreadHandoff*`, `ThreadGuestShare*`, `LinkRequestCard`) | — | Pending | No handoff/guest UI |
+| Hardware keyboard/command palette (`features/keyboard/*`) | — | Pending | See §11 |
+| Diagnostics/crash log (`features/diagnostics/*`, `features/observability/*`) | — | Pending | No diagnostics |
+| `apps/mobile-nitro` native modules (Android/iOS) | `android_main`/`workbench_ios_main` entrypoints `mobile/src/lib.rs:882,902` only | Partial | Entrypoints exist; Nitro-equivalent native modules absent |
+
+---
+
+## 4. Server HTTP API — `packages/contracts/src/environmentHttp.ts` (`EnvironmentHttpApi`)
+
+Rust equivalents are the axum routes in `src/server.rs:129 router()`,
+`src/panels.rs:32 routes()`, `src/tracker_panel.rs:29 routes()`,
+`src/auth.rs:336 routes()`. Paths differ from upstream by design; parity here
+means behaviour, not path equality — but the upstream path is the spec.
+
+### 4a. metadata / auth / MCP OAuth / connect / peer-link / webhooks
+
+| Upstream endpoint (group `name`, method+path) | Rust counterpart | Status | Evidence / gap |
+|---|---|---|---|
+| `metadata.get descriptor` `GET /.well-known/t3/environment` | — | Pending | No well-known descriptor |
+| `auth.get session` `GET /api/auth/session` | cookie/bearer guard `src/auth.rs guard` | Partial | Token auth only; no session/OAuth semantics |
+| `auth.post browserSession` `POST /api/auth/browser-session` | `POST /login` `src/auth.rs:336` | Partial | Form login, not upstream browser-session contract |
+| `auth.post token` `POST /oauth/token` | — | Pending | No OAuth token endpoint |
+| `auth.post webSocketTicket` `POST /api/auth/websocket-ticket` | — | Pending | No WS transport |
+| `auth.post webSocketTicketFor` `POST /api/auth/websocket-ticket/:use` | — | Pending | No WS transport |
+| `auth.post pairingCredential` `POST /api/auth/pairing-token` | `POST /api/v1/auth/pair/redeem` `src/auth.rs:343` | Partial | Pairing redeem exists; different contract |
+| `auth.post revokePairingLink` `POST /api/auth/pairing-links/revoke` | `POST /api/v1/auth/pairings/{id}/revoke` | Unverified | `tests/http.rs device_pairing_narrows_access_persists_and_revokes` |
+| `auth.post revokeClient` `POST /api/auth/clients/revoke` | `POST /api/v1/auth/devices/{id}/revoke` | Unverified | Same test as above |
+| `auth.post approveConnectDevice` `POST /api/auth/connect-devices/approve` | — | Pending | No Connect device approval |
+| `auth.post revokeConnectDevice` `POST /api/auth/connect-devices/revoke` | — | Pending | No Connect devices |
+| `auth.post revokeOtherClients` `POST /api/auth/clients/revoke-others` | — | Pending | No equivalent |
+| `mcpOAuth.get protectedResource` `GET /.well-known/oauth-protected-resource` | — | Pending | No OAuth discovery |
+| `mcpOAuth.get mcpProtectedResource` `GET /.well-known/oauth-protected-resource/mcp` | — | Pending | — |
+| `mcpOAuth.get authorizationServer` `GET /.well-known/oauth-authorization-server` | — | Pending | — |
+| `mcpOAuth.post register` `POST /oauth/mcp/register` | — | Pending | `/mcp` is unauthenticated-discovery + bearer guard; no dynamic registration |
+| `mcpOAuth.get authorize` `GET /oauth/mcp/authorize` | — | Pending | — |
+| `mcpOAuth.post approval` `POST /oauth/mcp/approval` | — | Pending | — |
+| `mcpOAuth.post decision` `POST /oauth/mcp/decision` | — | Pending | — |
+| `mcpOAuth.post token` `POST /oauth/mcp/token` | — | Pending | — |
+| `mcpOAuth.post revoke` `POST /oauth/mcp/revoke` | — | Pending | — |
+| `connect.post linkProof` `POST /api/connect/link-proof` | — | Pending | No hosted linking |
+| `connect.post relayConfig` `POST /api/connect/relay-config` | — | Pending | No relay config |
+| `connect.get linkState` `GET /api/connect/link-state` | — | Pending | — |
+| `connect.post checkReachability` `POST /api/connect/reachability` | — | Pending | — |
+| `connect.post unlink` `POST /api/connect/unlink` | — | Pending | — |
+| `connect.post preferences` `POST /api/connect/preferences` | — | Pending | — |
+| `connect.post liveActivityPreference` `POST /api/connect/live-activity-preference` | — | Pending | — |
+| `connect.post health` `POST /api/t3-connect/health` | `GET /healthz` `src/server.rs:132` (local only) | Partial | Local health only; no T3 Connect health |
+| `connect.post t3MintCredential` `POST /api/t3-connect/mint-credential` | — | Pending | No hosted credential minting |
+| `peerLink.post clientPairing` `POST /api/peer-link/client-pairing` | `POST /pair` redeem (partial analogue) | Partial | Device pairing ≠ peer-link client pairing |
+| `webhooks.*` `POST/PUT/PATCH/GET /api/hooks/:hookId/:token` (`WEBHOOK_PATH`) | — | Pending | Rust schedules are prompt timers only; no webhook ingress (`apps/server/src/scheduledTasks/webhookRoute.ts` absent analogue) |
+
+### 4b. orchestration / projects / pull-requests HTTP
+
+| Upstream endpoint | Rust counterpart | Status | Evidence / gap |
+|---|---|---|---|
+| `orchestration.get shellSnapshot` `GET /api/orchestration/shell` | `GET /api/v1/projects` + `GET /api/v1/threads` | Partial | Different shape; no shell snapshot contract |
+| `orchestration.get threadSnapshot` `GET /api/orchestration/threads/:threadId` | `GET /api/v1/threads/{id}` `src/server.rs:167` | Partial | Snapshot exists; upstream projection/event fields larger |
+| `orchestration.get threadTranscript` `GET /api/orchestration/threads/:threadId/transcript` | `GET /transcript/{id}`, `GET /thread/{id}/export` | Partial | HTML/markdown export; no transcript contract parity |
+| `orchestration.get threadBoundedSnapshot` `GET /api/orchestration/threads/:threadId/bounded` | — | Pending | No bounded-snapshot endpoint |
+| `orchestration.get threadHistoryPage` `GET /api/orchestration/threads/:threadId/history` | — | Pending | No history paging (SSE tail only, `GET .../events`) |
+| `projects.get snapshot` `GET /api/projects` | `GET /api/v1/projects` | Unverified | `tests/http.rs browser_forms_round_trip_to_json_and_escape_workspace_content` |
+| `projects.post mutate` `POST /api/projects/mutate` | `POST /api/v1/projects`, `POST /project` | Partial | Create only; upstream mutate (update/delete/reorder) larger |
+| `pullRequests.post diff` `POST /api/pull-requests/diff` | `GET /api/v1/threads/{id}/runs/{run_id}/diff` `src/panels.rs:96` | Partial | Run-diff only; no PR diff endpoint |
+
+### 4c. voice HTTP group (`EnvironmentVoiceHttpApi`, ~35 endpoints) — all Pending
+
+Rust has no voice/speech server code (no `/api/voice/*` routes in
+`src/server.rs`/`src/panels.rs`). Upstream impl:
+`apps/server/src/speech/*` (`CloudSpeech.ts`, `OpenRouterSignIn.ts`,
+`SpeechModelStore.ts`) and `apps/web/src/speech/`.
+
+| Upstream endpoint | Rust | Status |
+|---|---|---|
+| `GET /api/voice/synthesis/:provider/models` | — | Pending |
+| `POST /api/voice/synthesis/:provider/stream` | — | Pending |
+| `POST /api/voice/synthesis/timings` | — | Pending |
+| `POST /api/voice/synthesis/math` | — | Pending |
+| `POST /api/voice/synthesis/local/prepare` | — | Pending |
+| `POST /api/voice/synthesis/local/models/download` | — | Pending |
+| `POST /api/voice/synthesis/local/models/cancel` | — | Pending |
+| `POST /api/voice/synthesis/local/models/link` | — | Pending |
+| `POST /api/voice/synthesis/local/models/remove` | — | Pending |
+| `GET /api/voice/cloud/keys` | — | Pending |
+| `POST /api/voice/cloud/:provider/key` | — | Pending |
+| `POST /api/voice/cloud/openrouter/sign-in` | — | Pending |
+| `POST /api/voice/cloud/openrouter/sign-in/code` | — | Pending |
+| `POST /api/voice/cloud/openrouter/sign-in/status` | — | Pending |
+| `GET /api/voice/cloud/openrouter/callback` | — | Pending |
+| `GET /api/voice/cloud/openrouter/models` | — | Pending |
+| `POST /api/voice/cloud/:provider/transcribe` | — | Pending |
+| `GET /api/voice/status` | — | Pending |
+| `POST /api/voice/models/prepare` | — | Pending |
+| `POST /api/voice/models/unload` | — | Pending |
+| `GET /api/voice/models` | — | Pending |
+| `POST /api/voice/models/download` | — | Pending |
+| `POST /api/voice/models/select` | — | Pending |
+| `POST /api/voice/models/cancel` | — | Pending |
+| `POST /api/voice/models/remove` | — | Pending |
+| `POST /api/voice/models/link` | — | Pending |
+| `POST /api/voice/acceleration` | — | Pending |
+| `POST /api/voice/model-unload-timeout` | — | Pending |
+| `POST /api/voice/transcribe` | — | Pending |
+| `POST /api/voice/post-process` | — | Pending |
+
+### 4d. Rust-only HTTP surface (no upstream counterpart — keep for Workbench, not parity)
+
+`GET /healthz`, `GET /workbench.css`, form routes (`/project`, `/thread`,
+`/thread/{id}/send|delegate|queue/...|cancel|approval|archive|pin|restore|
+settings`, `/search`), panel routes (`/thread/{id}/files|git|preview*|
+schedules|source-control*|terminal*`), `/access*`, `/issues*` forms,
+`/api/v1/search`, `/api/v1/threads/{id}/events` (SSE),
+`/api/v1/threads/{id}/terminal/events` (SSE), `/api/v1/issue-trackers*`,
+`/mcp` (see §7). Listed here so future parity work doesn't mistake them for
+upstream endpoints.
+
+---
+
+## 5. WebSocket RPC — `WS_METHODS` + `ORCHESTRATION_V2_WS_METHODS` (`/ws`)
+
+Rust has **no** `/ws` RPC transport. Nearest analogues: REST+SSE under
+`/api/v1` (above), MCP `/mcp`, and CLI commands (`src/main.rs`). Rows marked
+Partial have a named REST/SSE/form analogue covering part of the behaviour;
+the RPC contract itself (Effect Rpc schemas in `packages/contracts/src/rpc.ts`)
+is Pending everywhere. Method strings are the raw `WS_METHODS` values
+(`rpc.ts:519`).
+
+### 5a. projects / filesystem / workspace / assets / attachments
+
+| WS method | Rust analogue | Status |
+|---|---|---|
+| `projects.listEntries` | `GET /api/v1/threads/{id}/files` (per-thread only) | Partial |
+| `projects.listIgnoredFiles` | — | Pending |
+| `projects.readFile` | files panel read (`src/panels.rs` files routes) | Partial |
+| `projects.searchContents` | `GET /api/v1/search` (thread search, not contents) | Partial |
+| `projects.searchEntries` | — | Pending |
+| `projects.writeFile` | `POST /api/v1/threads/{id}/files` | Unverified |
+| `projects.mutate` | `POST /api/v1/projects` | Partial |
+| `projects.ensureScratch` | — | Pending |
+| `projects.createNew` | `POST /api/v1/projects` | Partial |
+| `projects.createFromThread` | — | Pending |
+| `threads.moveWorkspace` | — | Pending |
+| `shell.openInEditor` | — | Pending |
+| `filesystem.browse` | — | Pending |
+| `workspace.listFolders` | — | Pending |
+| `workspace.scanFolders` | — | Pending |
+| `workspace.taskFolder` | — | Pending |
+| `workspace.addTaskFolderRepository` | — | Pending |
+| `workspace.layoutCommands` | — | Pending |
+| `workspace.approveLayoutCommands` | — | Pending |
+| `filesystem.getMetadata` | — | Pending |
+| `agentSessions.scan` | `workbench import-t3` (`src/import_t3.rs`, one-shot) | Partial |
+| `agentSessions.import` | `src/import_t3.rs` | Partial |
+| `assets.createUrl` | — | Pending |
+| `assets.persistChatAttachments` | — | Pending |
+| `attachments.createUploadUrl` | — (`src/attachments.rs` text-only, unwired) | Pending |
+| `attachments.delete` | — | Pending |
+
+### 5b. MCP apps / provider auth+install / feedback
+
+| WS method | Rust analogue | Status |
+|---|---|---|
+| `mcpApps.callTool` | — | Pending |
+| `mcpApps.toolInfo` | — | Pending |
+| `mcpApps.readResource` | — | Pending |
+| `mcpApps.updateModelContext` | — | Pending |
+| `provider.uploadFeedback` | — | Pending |
+| `provider.mcpSignIn.start` | — | Pending |
+| `mcpGateway.servers` | `toolsList`-ish via `/mcp` discovery only | Partial |
+| `mcpGateway.serverIcons` | — | Pending |
+| `mcpGateway.signIn.start` / `mcpGateway.signIn.complete` / `mcpGateway.signOut` | — | Pending |
+| `provider.mcpSignIn.complete` | — | Pending |
+| `provider.auth.start` | — (provider login stays in provider CLI, per README) | Pending |
+| `provider.auth.respond` | — | Pending |
+| `provider.auth.complete` | — | Pending |
+| `provider.auth.cancel` | — | Pending |
+| `provider.auth.removeMethod` | — | Pending |
+| `provider.auth.logout` | — | Pending |
+| `provider.auth.subscribe` | — | Pending |
+| `provider.consumeResetCredit` | — | Pending |
+| `provider.chatgpt.reconnect-profile` | — | Pending |
+| `provider.chatgpt.import-profile` | — | Pending |
+| `provider.chatgpt.handoff.subscribe` | — | Pending |
+| `provider.install.start` / `provider.install.cancel` / `provider.install.subscribe` / `provider.install.remove` | `workbench doctor` (detect only, `src/main.rs:341`) | Partial |
+
+### 5c. VCS / git / review / terminal / preview / device
+
+| WS method | Rust analogue | Status |
+|---|---|---|
+| `vcs.pull` | git panel actions (`src/panels.rs` git routes) | Partial |
+| `vcs.refreshStatus` | `GET /api/v1/threads/{id}/git` | Partial |
+| `vcs.listRefs` | git panel | Partial |
+| `vcs.createWorktree` | thread branch→worktree (`README.md:14`, `src/workspace.rs`) | Partial |
+| `vcs.removeWorktree` | — | Pending |
+| `vcs.createRef` | — | Pending |
+| `vcs.switchRef` | — | Pending |
+| `vcs.init` | — | Pending |
+| `git.runStackedAction` | — | Pending |
+| `git.resolvePullRequest` | — | Pending |
+| `git.preparePullRequestThread` | forge "create review" (push-gated, `src/forge.rs`) | Partial |
+| `review.getBranchCommits` | — | Pending |
+| `review.getDiffPreview` | run-diff panel (`/thread/{id}/runs/{run_id}/diff`) | Partial |
+| `review.getDiffFileContents` | files panel | Partial |
+| `terminal.open` | `POST /api/v1/threads/{id}/terminal/session {operation:open}` (`src/panels.rs:113`) | Partial |
+| `terminal.attach` | terminal session reuse | Partial |
+| `terminal.observe` | `GET .../terminal/output` + SSE `terminal/events` | Partial |
+| `terminal.write` | session `{operation:input}` | Partial |
+| `terminal.resize` | session `{operation:resize}` | Partial |
+| `terminal.clear` | — | Pending |
+| `terminal.close` | session `{operation:close}` | Partial |
+| `preview.open` | preview panel (`/thread/{id}/preview`) | Partial |
+| `preview.resize` | — | Pending |
+| `preview.adjust` | — | Pending |
+| `preview.close` | — | Pending |
+| `preview.list` | — | Pending |
+| `preview.clearProfile` | isolated capture profile (`src/browser.rs`) | Partial |
+| `preview.reportProfiles` | — | Pending |
+| `preview.reportStatus` | — | Pending |
+| `preview.stopLocalServer` | — | Pending |
+| `device.configure` | — (Rust "devices" = paired clients, `src/devices.rs`) | Pending |
+| `device.list` | `GET /api/v1/auth/devices` (different meaning) | Partial |
+| `device.testHost`, `device.easAccount`, `device.simlockIdentity` | — | Pending |
+| `device.open`, `device.close`, `device.shutdown`, `device.detail`, `device.action` | — | Pending |
+
+### 5d. server / settings / keybindings / ACP registry / diagnostics / usage
+
+| WS method | Rust analogue | Status |
+|---|---|---|
+| `server.probe` | `GET /healthz` | Partial |
+| `server.getConfig` | — | Pending |
+| `server.refreshProviders` | `GET /api/v1/providers` (`provider::providers()`) | Partial |
+| `server.getProviderRuntimeModeLimits` | — | Pending |
+| `server.updateProvider` | — | Pending |
+| `server.getNpmRelease` | — | Pending |
+| `server.updateServer` / `server.updateServerWithProgress` / `server.commitDesktopUpdate` | — | Pending |
+| `tools.list` | `/mcp` tool list (stateless subset, `src/mcp.rs`) | Partial |
+| `tools.agentMcpServers` | — | Pending |
+| `server.upsertKeybinding` / `server.removeKeybinding` | — (settings page pending) | Pending |
+| `server.runStorageCleanup` / `server.getStorageCleanupReport` / `server.getDatabaseStorage` / `server.reclaimDatabaseSpace` | — | Pending |
+| `server.getSettings` / `server.updateSettings` | env vars + token file only | Partial |
+| `server.discoverSourceControl` | forge detect (`GET /api/v1/threads/{id}/forge`, `src/panels.rs:104`) | Partial |
+| `server.checkSecretSource` | — | Pending |
+| `server.searchAcpRegistry`, `server.prepareAcpRegistryAgent`, `server.uninstallAcpRegistryManagedBinary`, `server.acceptAcpRegistryUrlAuth`, `server.listAcpRegistrySessions`, `server.importAcpRegistrySession`, `server.deleteAcpRegistrySession`, `server.listAcpRegistryProviders`, `server.setAcpRegistryProvider`, `server.disableAcpRegistryProvider`, `server.logoutAcpRegistry` | generic ACP via `WORKBENCH_ACP_COMMAND` (`src/acp.rs`) | Partial (one row per method when upgraded; registry/catalogue itself Pending) |
+| `server.getTraceDiagnostics` / `server.getProcessDiagnostics` / `server.getHostResources` / `server.getProcessResourceHistory` / `server.getResourceTelemetryHistory` / `server.retryResourceTelemetry` / `server.checkOtlpEndpoint` | — | Pending |
+| `server.listTextGeneratorModels` | — | Pending |
+| `server.prepareTriage` | — | Pending |
+| `server.signalProcess` | — | Pending |
+| `server.reportClientActivity` | — | Pending |
+| `server.getUsageSummary` | — (token-count status lines only, §9) | Pending |
+| `server.refreshUsageRates` | — | Pending |
+
+### 5e. peer links / handoff / workflows / scheduled tasks / secrets / guest / cloud
+
+| WS method | Rust analogue | Status |
+|---|---|---|
+| `peerLinks.list` / `peerLinks.names` / `peerLinks.link` / `peerLinks.unlink` / `peerLinks.answerRequest` / `peerLinks.subscribeThread` / `peerLinks.threadHistoryPage` / `peerLinks.threadItem` / `peerLinks.pairClient` / `peerLinks.pairLink` | thread delegate parent/child links (`POST /thread/{id}/delegate`, default model `opencode/muse-ember-1.1-free` per `README.md:48`) | Partial (peer-link protocol itself Pending; one row per method when upgraded) |
+| `threadHandoff.options` / `threadHandoff.start` / `threadHandoff.cancel` / `threadHandoff.adopt` | — | Pending |
+| `workflows.subscribe` / `workflows.counts` / `workflows.get` / `workflows.about` / `workflows.answer` / `workflows.resume` / `workflows.cancel` / `workflows.getDefinition` / `workflows.saveDefinition` / `workflows.deleteDefinition` | — | Pending (no workflow engine in Rust; upstream `apps/server/src/workflows/*`) |
+| `scheduledTasks.subscribe` / `scheduledTasks.upsert` / `scheduledTasks.setEnabled` / `scheduledTasks.delete` / `scheduledTasks.runNow` | per-thread schedules (`src/panels.rs:164 schedules_json`, `src/server.rs start_scheduler`/`dispatch_schedules`) | Partial |
+| `scheduledTasks.rotateWebhookToken` | — | Pending |
+| `scheduledTasks.listWebhookDeliveries` / `scheduledTasks.getWebhookDelivery` | — | Pending |
+| `secrets.answerRequest` | — | Pending |
+| `agentFeedback.answerRequest` | — | Pending |
+| `guestShare.create` | — | Pending |
+| `cloud.getRelayClientStatus` / `cloud.installRelayClient` | SSH tunnel CLI (`src/tunnel.rs`) is the analogue, not a relay client | Partial |
+
+### 5f. pull requests / issues / source-control / project-clone (RPC surface)
+
+Rust analogues: forge panels + `/api/v1/threads/{id}/forge*`
+(`src/panels.rs:99-112`), issue-tracker API (`src/tracker_panel.rs:39-67`).
+
+| WS method | Rust analogue | Status |
+|---|---|---|
+| `pullRequests.list` | forge PR list (per-thread) | Partial |
+| `pullRequests.listStats` | — | Pending |
+| `pullRequests.filterOptions` | — | Pending |
+| `pullRequests.summary` | — | Pending |
+| `pullRequests.routing` / `pullRequests.routingIdentity` | — | Pending |
+| `pullRequests.stack` | — | Pending |
+| `pullRequests.linkedThreads` | — | Pending |
+| `pullRequests.detail` | — | Pending |
+| `pullRequests.preview` | — | Pending |
+| `pullRequests.checks` | GitHub checks parse (`src/forge.rs:645 CheckCategory`) | Partial |
+| `pullRequests.activity` | — | Pending |
+| `pullRequests.reviewGuide` / `pullRequests.generateReviewGuide` | — | Pending |
+| `pullRequests.threadComments` | — | Pending |
+| `pullRequests.diffFileContents` | files/run-diff panels | Partial |
+| `pullRequests.filesViewed` / `pullRequests.setFilesViewed` | — | Pending |
+| `pullRequests.changeBreakdown` | — | Pending |
+| `pullRequests.runAction` | forge create-review/issue actions | Partial |
+| `pullRequests.update` / `pullRequests.comment` / `pullRequests.updateComment` / `pullRequests.submitReview` / `pullRequests.replyToThread` / `pullRequests.setThreadResolution` / `pullRequests.setReaction` | — | Pending |
+| `pullRequests.invalidate` / `pullRequests.reportState` | — | Pending |
+| `pullRequests.subscribeRefreshes` / `pullRequests.subscribeLinkedThreadRefreshes` | SSE thread events (different scope) | Partial |
+| `pullRequests.reviewerCandidates` / `pullRequests.requestReviewers` / `pullRequests.labelCandidates` / `pullRequests.setLabels` | — | Pending |
+| `issues.list` | `GET /api/v1/issue-trackers/{kind}/scopes/{scope}/issues` | Unverified |
+| `issues.detail` | `GET .../issues/{key}` | Unverified |
+| `issues.comments` | `GET .../issues/{key}/comments` | Unverified |
+| `issues.templates` | — | Pending |
+| `issues.candidates` | `GET .../scopes/{scope}/candidates` | Unverified |
+| `issues.create` | `POST .../issues` (scope create), panel `/issues/create` | Unverified |
+| `issues.comment` | `POST .../issues/{key}/comment` | Unverified |
+| `issues.update` | `POST .../issues/{key}/update` | Unverified |
+| `issues.setState` | `POST .../issues/{key}/state` | Unverified |
+| `issues.react` | `POST .../issues/{key}/reaction` | Unverified |
+| `issues.linkedThreads` | thread issue links (`src/tracker_panel.rs:34`) | Unverified |
+| `issueTrackers.list` | `GET /api/v1/issue-trackers` | Unverified (`tests/http.rs issue_tracker_catalogue_and_panel_are_available_without_a_network_probe`) |
+| `issueTrackers.connect` | env-token configuration (no connect flow) | Partial |
+| `issueTrackers.bindProject` | issue↔thread link (project binding differs) | Partial |
+| `sourceControl.lookupRepository` | forge detect from remote | Partial |
+| `sourceControl.cloneRepository` | — (`git clone` not exposed) | Pending |
+| `sourceControl.publishRepository` | — | Pending |
+| `sourceControl.signInStart` / `sourceControl.signInWait` / `sourceControl.signInCancel` | `gh` auth on host (GitHub only) | Partial |
+| `sourceControl.appAccess` | — | Pending |
+| `sourceControl.starred` / `sourceControl.star` | — | Pending |
+| `projectClone.start` / `projectClone.cancel` / `projectClone.retry` | — | Pending |
+| `subscribeProjectClones` | — | Pending |
+
+### 5g. subscriptions
+
+| WS method | Rust analogue | Status |
+|---|---|---|
+| `subscribeVcsStatus` | git panel refresh | Partial |
+| `subscribeVcsBranch` | — | Pending |
+| `vcs.refreshBranch` | git panel | Partial |
+| `subscribeWorktreeSetup` | — | Pending |
+| `worktreeSetup.cancel` | — | Pending |
+| `subscribeTerminalMetadata` | terminal SSE output | Partial |
+| `subscribePreviewEvents` | — | Pending |
+| `subscribeHtmlPreviewTheme` | — | Pending |
+| `subscribeDiscoveredLocalServers` | — | Pending |
+| `subscribeDeviceState` | — (device = paired client here) | Pending |
+| `subscribeServerConfig` | — | Pending |
+| `subscribeServerLifecycle` | — | Pending |
+| `subscribeAuthAccess` | — | Pending |
+| `subscribeResourceTelemetry` | — | Pending |
+
+### 5h. Orchestration v2 (`ORCHESTRATION_V2_WS_METHODS`, `orchestrationV2.ts:4533`)
+
+Rust analogue for the thread lifecycle subset: REST thread CRUD + send/cancel/
+archive/pin + SSE events (`src/server.rs:165-179`). The dispatch-command
+protocol, projections, and subscriptions are Pending.
+
+| WS method | Rust analogue | Status |
+|---|---|---|
+| `orchestration.dispatchCommand` | REST thread actions (different protocol) | Partial |
+| `orchestration.getTurnDiff` | run-diff panel | Partial |
+| `orchestration.getFullThreadDiff` | — | Pending |
+| `orchestration.searchThreads` | `GET /api/v1/search` | Partial |
+| `orchestration.searchThread` | `GET /api/v1/search` | Partial |
+| `orchestration.searchThreadStream` | — | Pending |
+| `orchestration.getArchivedShellSnapshot` | archived threads list | Partial |
+| `orchestration.getThreadFamily` | parent/child links in thread view | Partial |
+| `orchestration.getThreadTitles` | thread list titles | Partial |
+| `orchestration.getThreadLinkMetadata` | — | Pending |
+| `orchestration.getWorktreeThreadIds` | — | Pending |
+| `orchestration.getOlderSettledThreads` | — | Pending |
+| `orchestration.getThreadProjection` | `GET /api/v1/threads/{id}` snapshot | Partial |
+| `orchestration.getWorkflowScript` | — | Pending |
+| `orchestration.getNativeChildWork` | delegate child threads | Partial |
+| `orchestration.stopWorkflow` | — | Pending |
+| `orchestration.forceStopThread` | `POST .../cancel` | Partial |
+| `orchestration.getTurnItem` | transcript messages | Partial |
+| `orchestration.launchThread` | `POST /api/v1/threads` | Partial |
+| `orchestration.subscribeShell` | SSE `GET .../events` (per-thread only) | Partial |
+| `orchestration.subscribeThread` | SSE events | Partial |
+| `orchestration.subscribeCommandOutput` | terminal output/SSE | Partial |
+| `orchestration.subscribePromptSuggestion` | — | Pending |
+
+---
+
+## 6. Provider adapters
+
+Upstream: packages `provider-core`, `provider-acp`, `provider-acp-registry`,
+`provider-cursor`, `provider-fx`, `provider-kiro`, `provider-muse`,
+`provider-opencode`, `provider-pi`, `provider-testing`; server drivers in
+`apps/server/src/provider/Drivers/` (`ClaudeDriver`, `CodexDriver`,
+`AntigravityDriver`, …) and `apps/server/src/orchestration-v2/Adapters/`.
+Rust dispatch: `provider::run` (`src/provider.rs:220`) → `acp` |
+`extra_providers` | CLI subprocess; catalog `provider::providers()`
+(`src/provider.rs:1484` test expects exactly 9 entries).
+
+| Upstream adapter | Rust counterpart | Status | Evidence / gap |
+|---|---|---|---|
+| Codex (`CodexDriver.ts`, `effect-codex-app-server`) | `codex` CLI (`src/provider.rs`) + `codex-app` approvals (`src/codex_app.rs`) | Partial | CLI + app-server approval subset; no managed token broker/profile flows |
+| Claude Code (`ClaudeDriver.ts`) | `claude` CLI (`src/provider.rs`; skills/home/usage drivers absent) | Partial | Basic stream; Claude skills dispatch/usage readers absent |
+| OpenCode (`provider-opencode`) | `opencode` CLI (`src/provider.rs`) | Partial | CLI subset; upstream SDK/provider-config scope larger |
+| Pi (`provider-pi`) | `pi` (`src/extra_providers.rs` `ProviderKind::Pi`) | Unverified | Present in catalog test; not exercised end-to-end here |
+| Kiro (`provider-kiro`) | `kiro`/`kiro-cli` ACP flavour (`src/extra_providers.rs:1049`) | Unverified | Present; not exercised here |
+| Muse (`provider-muse`) | `muse` internal RPC (`src/extra_providers.rs:2596 muse_*`) | Unverified | Present; not exercised here |
+| fx (`provider-fx`) | `fx` ACP flavour (`src/extra_providers.rs:1065`) | Unverified | Present; not exercised here |
+| ACP generic (`provider-acp`, `effect-acp`) | `acp` (`src/acp.rs`, `WORKBENCH_ACP_COMMAND`) | Partial | ACP v1 subset (plan/usage/notices → `Status`, `acp.rs:443`); no registry catalogue |
+| ACP registry (`provider-acp-registry`, `server.*AcpRegistry`) | — | Pending | No registry search/install/session management |
+| Cursor (`provider-cursor`, `@cursor/sdk`) | `src/cursor.rs` CLI adapter (`cursor-agent --print`) | Partial | **Unwired** (not in `src/lib.rs`, not in `providers()`); CLI only, SDK parity explicitly not claimed in file header |
+| Antigravity (`Drivers/AntigravityDriver.ts`, `provider/acp/Antigravity*`) | — | Pending | No Antigravity adapter found |
+| Provider instance/config (`providerInstance.ts`, `providerSetup.ts`, `providerPolicy.ts`, `providerRuntime.ts`, runtime-mode limits) | env/config only; `doctor` presence check | Partial | No instance CRUD, setup, auth, install, or policy surface |
+| Provider usage/limits (`providerUsageLimits.ts`, `Drivers/*Usage.ts`) | token status lines only (`acp.rs:447`, `extra_providers.rs:3274`) | Partial | No limits/reset-credit/quota UI |
+| Attachments to providers (`chatAttachment.ts`) | `src/attachments.rs` text-only staging | Partial | **Unwired**; images explicitly unsupported (`attachments.rs:43` SUPPORTS_IMAGE_ATTACHMENTS=false) |
+| Delegation target default | `opencode/muse-ember-1.1-free` (`README.md:48`) | Unverified | Delegation = child thread with own session; upstream subagent/orchestrator scope larger |
+
+---
+
+## 7. Source-control and issue-tracker adapters
+
+Upstream source-control definitions registry:
+`packages/source-control-definitions/src/registry.ts`
+(`builtInSourceControlDefinitions`: GitHub, CursorOrigin, GitLab, GitCafe,
+TanStackSource, Forgejo, Bitbucket, AzureDevOps). Rust: GitHub
+`src/forge.rs`, GitLab/Forgejo `src/extra_forges.rs` (`ForgeKind`), Bitbucket/
+Azure `src/more_forges.rs`. All Rust forge ops are explicit user actions over
+`GET/POST /api/v1/threads/{id}/forge*` + panels; no polling/merge/push.
+
+| Upstream package / definition kind | Rust counterpart | Status | Evidence / gap |
+|---|---|---|---|
+| `source-control-github` | `gh` CLI (`src/forge.rs:171` list PRs/issues, create) | Partial | List/create only; checks partial (`forge.rs:645`); no review/merge/labels/stacks |
+| `source-control-gitlab` | `src/extra_forges.rs` GitLab REST (PAT env) | Partial | List MRs/issues + create; ≤50 items (`README.md:52`) |
+| `source-control-forgejo` | `src/extra_forges.rs` Forgejo/Codeberg REST | Partial | List PRs/issues + create |
+| `source-control-bitbucket` | `src/more_forges.rs` Bitbucket Cloud REST | Partial | List PRs + create PR; issues explicitly not offered (file header) |
+| `source-control-azure-devops` | `src/more_forges.rs` Azure REST (upstream uses `az` CLI; Rust REST+PAT documented in header) | Partial | List PRs/work items + create (incl. draft) |
+| `source-control-gitcafe` | — | Pending | No GitCafe adapter |
+| `source-control-tanstack-source` | — | Pending | No TanStack Source adapter (upstream: private beta, flag-gated) |
+| `source-control-cursor-origin` | — | Pending | No Cursor Origin adapter |
+| `source-control-core` / `-definitions` / `-testing` | ad-hoc `ForgeKind` enums, no definition registry | Partial | No registry/claim-order semantics (`claimChangeRequestUrlsFirst` etc.) |
+| `issue-tracker-linear` (`@t3tools/issue-tracker-linear`) | `src/issue_tracker.rs` Linear GraphQL | Partial | Scopes/issues/comments/create/update/state/react/link present; connect/bind flows env-only |
+| `issue-tracker-jira` (`@t3tools/issue-tracker-jira`) | `src/issue_tracker.rs` Jira REST | Partial | Same surface as Linear row; `WORKBENCH_JIRA_*` env config |
+| Issue templates/candidates parity (`issues.templates`) | candidates only | Partial | Templates Pending (see §5f) |
+
+Security invariants already coded (Unverified until exercised): host-bound
+tokens, no redirect following, authority-checked URLs, token scrubbing from
+errors (`src/more_forges.rs` header; `src/forge.rs:1054`).
+
+---
+
+## 8. Scheduling, workflows, orchestration behaviours
+
+| Behaviour (upstream source) | Rust counterpart | Status | Evidence / gap |
+|---|---|---|---|
+| Scheduled tasks CRUD/enable/run-now (`apps/server/src/scheduledTasks/ScheduledTaskService.ts`, `contracts/scheduledTask.ts`) | per-thread schedules `src/panels.rs:129 add_schedule`, store `src/store.rs` | Partial | Delay/interval prompts only; no cron/templates/destination-thread model |
+| Scheduler persistence across restart (`Schedule.ts`) | `start_scheduler` + `dispatch_schedules` tick (`src/server.rs:120`) | Unverified | README claims persistence (`README.md:50`); not exercised in this audit |
+| Webhook-triggered tasks (`webhookRoute.ts`, `webhookVerification.ts`, dedupe/filter/template) | — | Pending | No `/api/hooks/*` route (§4a) |
+| Workflows engine/definitions/runs/triggers (`apps/server/src/workflows/*`, `contracts/workflow.ts`) | — | Pending | No engine, store, or UI |
+| Thread queue ordering (`ComposerQueuedEdit`, orchestration queue) | queue start/remove routes (`src/server.rs:149-153`), queued prompts resume/remove (`README.md:50`) | Unverified | Present; upstream queue-edit/held-send scope larger |
+| Approval decisions (one-time command/patch) | `POST .../approval`, Codex approvals (`src/codex_app.rs`), desktop/mobile `PendingApproval` | Partial | Codex-app subset; upstream pending-user-input/secret/feedback cards absent |
+| Handoff between environments/peers (`apps/server/src/peer/handoff/*`) | — | Pending | Delegate is same-server child thread only |
+| Peer links (`apps/server/src/peer/*`, `contracts/peerLink.ts`) | — | Pending | No peer protocol |
+| Child/subagent threads (`OrchestrationV2` lineage, `getNativeChildWork`) | delegate child threads with parent link (`src/web.rs:626`) | Partial | No native-child-work/subagent bar parity |
+| Checkpoints/diffs per turn (`checkpointing/*`, `contracts/checkpointDiff.ts`) | run diff capture (`src/panels.rs:49`, store run diffs) | Partial | No checkpoint restore/rewind surface |
+| Triage (`apps/server/src/triage/*`, `server.prepareTriage`) | — | Pending | No triage |
+| Milestones (`apps/server/src/milestones/*`, `contracts/milestones.ts`) | — | Pending | No milestones |
+| Thread tags/search/title (`threadTags.ts`, `threadSearch.ts`, `threadTitle.ts`) | `/search` (`src/panels.rs:32`), pin/archive | Partial | No tags/title-generation parity |
+| Guest shares (`guest/*`, `guestShare.ts`, `guestStream.ts`) | — | Pending | No guest links/stream |
+| Background work (`contracts/background.ts`, `WorkShimmer`/background-work cards) | run status in transcript | Partial | No background-work model/UI parity |
+
+---
+
+## 9. Browser, preview, devices, speech, usage/billing, secrets, hosted/relay
+
+| Area (upstream source) | Rust counterpart | Status | Evidence / gap |
+|---|---|---|---|
+| Interactive browser sessions (`apps/web/src/browser/*`, `preview/BrowserSession.ts`, CDP relay, pick/annotation, passkeys) | — | Pending | Rust has no interactive browser |
+| Headless HTML preview capture/record (`apps/server/src/htmlRender/*`, `previewCapture.ts`) | `src/browser.rs` Chromium capture + ≤10s recording, `POST .../preview/capture|record` | Partial | Capture/record only; `WORKBENCH_BROWSER_BIN`; upstream preview RPC surface (§5c) mostly Pending. Browser tests are `#[ignore]`d fixtures per `README.md:113` |
+| Local preview servers / discovered servers (`preview.stopLocalServer`, `subscribeDiscoveredLocalServers`) | — | Pending | No local-server discovery/management |
+| Device previews/emulators (`apps/mobile/src/features/devices/*`, `device.*` RPC) | — | Pending | No device streaming (Rust "devices" = paired API clients) |
+| Paired-device access / roles (`contracts/device.ts`, `server/device/*`) | `src/devices.rs`, `src/auth.rs` pairing codes (10-min expiry), read-only vs operator (`README.md:85`) | Partial | CLI/browser pairing only; test `device_pairing_narrows_access_persists_and_revokes` (Unverified) |
+| Hosted account / T3 Connect / Clerk (`apps/web/src/cloud/*`, `components/clerk/*`, `apps/server/src/cloud/*`) | — | Pending | No hosted accounts, sign-in, user profiles, or billing |
+| Managed relay (`contracts/relay*.ts`, `apps/server/src/relay/*`, `cloud/managedRelay*`) | reverse-proxy docs + SSH tunnel (`src/tunnel.rs`, `README.md:95-102`) | Partial | Self-hosted proxy/SSH only; no managed relay/DPoP/enrollment |
+| Always-on service management (`cloud/serviceProtection.ts`, `alwaysOn.ts`, teaser) | — | Pending | No service installer/supervision |
+| Speech-to-text + TTS (`apps/server/src/speech/*`, voice HTTP §4c, `speech.ts`, `readAloud.ts`) | — | Pending | No dictation/read-aloud/models/accelerators |
+| Usage aggregation/pricing/limits (`apps/server/src/usage/*`, `contracts/usage.ts`, `usagePricing.ts`) | token counts as status text (`acp.rs:447`) | Partial | No usage summary, pricing, limits, reset credits, or charts |
+| Usage-limit sources / pooled accounts (`UsageLimitSources.ts`, mobile `UsageLimitsPooled`) | — | Pending | No limit-source endpoints/UI |
+| Secrets: 1Password provider (`secret-provider-onepassword`, `secret-provider-definitions` registry) | env-var tokens only | Partial | No secret-provider registry, resolver, or settings secret values |
+| Secret requests to agent (`secrets.answerRequest`, `SecretRequests.ts`) | — | Pending | No agent secret-request flow |
+| Agent feedback (`agentFeedback.ts`, `provider.uploadFeedback`) | — | Pending | No feedback channel |
+| MCP gateway + toolkits (`apps/server/src/mcp/*` incl. 16 toolkits: attachment, device, environment, feedback, html, issues, message, orchestrator, preview, previewControls, project, pullRequests, theme, thread, toolSearch, workflow, worktree) | stateless `/mcp` (`src/mcp.rs`): list providers/projects/threads, read transcript; `delegate_task` only with `--mcp-delegation` (`README.md:103`) | Partial | No gateway sign-in/icons/apps; orchestrator toolkit subset only. Test `mcp_exposes_discovery_and_keeps_delegation_opt_in` (Unverified) |
+| MCP apps (`mcpApps.*`, `apps/server/src/mcpApps/*`) | — | Pending | No MCP-app hosting |
+| Text generation drivers (`apps/server/src/textGeneration/*`) | — | Pending | No server text-gen (titles/summaries/paraphrase) |
+| Resource telemetry (`resourceTelemetry/*`, native `resource-monitor`) | — | Pending | No host/process telemetry |
+| Observability/tracing/OTLP (`observability/*`, `server.checkOtlpEndpoint`) | `tracing` logs to stderr only | Partial | No traces/diagnostics endpoints |
+| Terminal (Ghostty web terminal `apps/web/src/terminal/ghostty/*`) | PTY sessions (`src/pty.rs`, `src/panels.rs` terminal) | Partial | Server PTY + output polling/SSE; no Ghostty rendering/attach-observe parity. Test `terminal_keeps_the_same_shell_between_browser_requests` (Unverified) |
+| Files/office/media previews (`components/files/office/*`, mobile file previews) | text file open/edit + HTML preview (`src/panels.rs` files) | Partial | No office/PDF/EPUB/media preview parity |
+| Search (global) (`components/search/*`, `threadSearch.ts`, workspace search index) | `GET /search`, `GET /api/v1/search` (thread messages) | Partial | No workspace-contents index parity |
+| Import existing sessions (`agentSessions.scan/import`, `AgentSessionScanner.ts`) | `workbench import-t3 <statev2.sqlite>` (`src/import_t3.rs`) | Partial | SQLite backup import only; no live session scanning. Test `cli_imports_t3_backup_idempotently` (Unverified) |
+
+---
+
+## 10. App shells, i18n, shortcuts, auth/session, updates
+
+| Behaviour (upstream source) | Rust counterpart | Status | Evidence / gap |
+|---|---|---|---|
+| i18n web locales (`apps/web/src/i18n/translations/{de,en,es,fr,ja,ko,pl,pt-BR,ru,sv,zh}.json`, `scripts/i18n-check.ts`) | hardcoded English HTML strings | Pending | No locale files, switching, or plural/format parity |
+| i18n mobile (`apps/mobile/src/i18n/locales.ts`, `translations/`) | hardcoded English | Pending | — |
+| i18n desktop (`apps/desktop/src/i18n/messages.ts`) | hardcoded English | Pending | — |
+| Keyboard shortcuts web (`apps/web/src/shortcuts/{dispatcher,chatRouteCommands,commandPaletteCommands,rightPanelShortcuts}.ts`, `contracts/keybindings.ts`) | form submits; Enter-to-send in desktop (`workbench-desktop.rs:4627 enter_pressed`) | Partial | No shortcut registry, palette, keybinding settings, or dispatcher |
+| Keyboard shortcuts mobile (`features/keyboard/*`) | — | Pending | No hardware-keyboard commands/palette |
+| Server keybindings storage (`server.upsertKeybinding` RPC) | — | Pending | See §5d |
+| Auth: OAuth2/OIDC + DPoP (`auth.ts`, `cloud/dpop.ts`, Clerk shells) | bearer token + cookie login + pairing (`src/auth.rs`) | Partial | Local token model only; no OAuth/DPoP/Clerk |
+| Auth scopes/permissions (`clientRpcPermissions.ts`, environment authorization) | read-only vs operator device roles (`src/auth.rs:256` admin gate) | Partial | Two roles only; no scoped RPC permission matrix |
+| Agent connect/approve (`approve-agent.tsx`, `connect-agent.tsx`, `components/auth/*`) | `/pair` redeem (partial analogue) | Partial | No agent-approval flow |
+| Onboarding (`components/onboarding/*`, `onboarding/*`, `welcome.tsx`) | empty-state home | Pending | No onboarding flow |
+| Managed policy (`contracts/managedPolicy.ts`, `DesktopManagedPolicy.ts`, `policy/managedSettings.ts`) | — | Pending | No managed settings/policy |
+| Desktop/browser/server updates (`updates/*`, `server.updateServer*`, npm release) | — | Pending | No update checks/channels/install |
+| Feedback/diagnostics upload (`feedback/*`, `diagnostics/*`) | — | Pending | No feedback submission |
+| Marketing site (`apps/marketing/*`) | — | Pending | No equivalent in Rust |
+| Docs site (`apps/docs/*`) | `README.md` only | Partial | No docs site |
+
+---
+
+## 11. Rust checkpoint evidence index (what exists, not what passed)
+
+These are the named tests/code paths this audit relied on. None were re-run
+for this draft; upgrade rows to `Exercised` only by running them (or a
+browser/CLI check) and recording date + command in the row.
+
+| Evidence | Location |
+|---|---|
+| HTTP integration tests (auth/pairing, import, forms↔JSON, MCP opt-in, terminal persistence, forge detect, issue catalogue) | `tests/http.rs` (`device_pairing_narrows_access_persists_and_revokes:145`, `cli_imports_t3_backup_idempotently:289`, `browser_forms_round_trip_to_json_and_escape_workspace_content:336`, `mcp_exposes_discovery_and_keeps_delegation_opt_in:442`, `terminal_keeps_the_same_shell_between_browser_requests:483`, `source_control_detects_the_current_repository_and_blocks_archived_writes:87`, `issue_tracker_catalogue_and_panel_are_available_without_a_network_probe:274`) |
+| Provider catalogue contract test (9 providers) | `src/provider.rs:1484 providers_include_native_clis_and_acp` |
+| Forge fixture tests (GitHub/GitLab/Forgejo/Bitbucket/Azure parsers) | `src/forge.rs`, `src/extra_forges.rs`, `src/more_forges.rs` `#[cfg(test)]` modules |
+| Issue-tracker fixture tests (Linear/Jira) | `src/issue_tracker.rs` `#[cfg(test)]` modules |
+| Browser capture tests | `src/browser.rs` tests; Chromium fixtures ignored (`README.md:107-113`) |
+| Web shell assertions (links/routes) | `src/web.rs:1077+` tests |
+| Verification commands (documented, not run here) | `README.md:107-113` (`cargo fmt/clippy/test`) |
+
+## 12. How to make progress measurable
+
+1. Wire the unwired files (`src/settings_ui.rs`, `src/cursor.rs`,
+   `src/attachments.rs`): declare modules, merge routes, add providers()
+   entry for cursor — then upgrade their rows from Partial/Pending to
+   Unverified only after a run.
+2. Split grouped rows when implementing (peerLinks, ACP registry, pullRequests
+   write actions): one row per method before claiming any of them.
+3. The biggest structural gaps, in upstream-spec order: `/ws` RPC transport
+   (§5), hosted/relay/auth (§4a, §9), workflows (§5e/§8), speech (§4c),
+   usage/billing (§9), interactive browser/preview (§5c/§9), i18n (§10),
+   shortcuts (§10), desktop Electron behaviours (§2), mobile beyond four
+   screens (§3).
+4. Never mark `Exercised` from memory: paste the test name or command + date
+   into the Evidence cell and keep the raw upstream identifier in column 1.

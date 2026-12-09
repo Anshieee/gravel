@@ -3156,6 +3156,88 @@ async fn browser_session_and_websocket_tickets() -> Result<()> {
     );
     assert_eq!(body["grant_types_supported"], json!(["authorization_code"]));
 
+    // Pairing credential mint → redeem → revoke lifecycle.
+    let response = auth_request(
+        &secured,
+        Method::POST,
+        "/api/auth/pairing-token",
+        Some(&token),
+        Some(json!({ "label": "Phone", "access": "read-only" })),
+    )
+    .await?;
+    assert_eq!(response.status(), StatusCode::OK);
+    let minted: Value = serde_json::from_str(&text(response).await?)?;
+    let pairing_id = minted["id"].as_str().unwrap().to_string();
+    let pairing_code = minted["credential"].as_str().unwrap().to_string();
+    assert_eq!(minted["access"], "read-only");
+
+    let response = auth_request(
+        &secured,
+        Method::POST,
+        "/api/v1/auth/pair/redeem",
+        None,
+        Some(json!({ "code": pairing_code })),
+    )
+    .await?;
+    assert_eq!(response.status(), StatusCode::CREATED);
+    let paired: Value = serde_json::from_str(&text(response).await?)?;
+    let device_session_id = paired["id"].as_i64().unwrap();
+
+    let response = auth_request(
+        &secured,
+        Method::POST,
+        "/api/auth/clients/revoke-others",
+        Some(&token),
+        None,
+    )
+    .await?;
+    let body: Value = serde_json::from_str(&text(response).await?)?;
+    assert!(body["revokedCount"].as_u64().unwrap() >= 1, "{body}");
+
+    let response = auth_request(
+        &secured,
+        Method::POST,
+        "/api/auth/clients/revoke",
+        Some(&token),
+        Some(json!({ "sessionId": device_session_id.to_string() })),
+    )
+    .await?;
+    let body: Value = serde_json::from_str(&text(response).await?)?;
+    assert_eq!(body["revoked"], false, "{body}");
+
+    // Mint another, revoke the link itself, then redeeming fails.
+    let response = auth_request(
+        &secured,
+        Method::POST,
+        "/api/auth/pairing-token",
+        Some(&token),
+        Some(json!({ "label": "Tablet" })),
+    )
+    .await?;
+    let minted: Value = serde_json::from_str(&text(response).await?)?;
+    let second_id = minted["id"].as_str().unwrap().to_string();
+    let second_code = minted["credential"].as_str().unwrap().to_string();
+    let response = auth_request(
+        &secured,
+        Method::POST,
+        "/api/auth/pairing-links/revoke",
+        Some(&token),
+        Some(json!({ "id": second_id })),
+    )
+    .await?;
+    let body: Value = serde_json::from_str(&text(response).await?)?;
+    assert_eq!(body["revoked"], true, "{body}");
+    let response = auth_request(
+        &secured,
+        Method::POST,
+        "/api/v1/auth/pair/redeem",
+        None,
+        Some(json!({ "code": second_code })),
+    )
+    .await?;
+    assert_eq!(response.status(), StatusCode::UNAUTHORIZED);
+    let _ = pairing_id;
+
     serve.abort();
     Ok(())
 }

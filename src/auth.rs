@@ -488,6 +488,10 @@ where
         )
         .route("/api/auth/session", get(auth_session))
         .route("/api/auth/browser-session", post(browser_session))
+        .route("/api/auth/pairing-token", post(pairing_credential))
+        .route("/api/auth/pairing-links/revoke", post(revoke_pairing_link))
+        .route("/api/auth/clients/revoke", post(revoke_client))
+        .route("/api/auth/clients/revoke-others", post(revoke_other_clients))
         .route("/api/auth/websocket-ticket", post(websocket_ticket_bare))
         .route(
             "/api/auth/websocket-ticket/{use}",
@@ -757,6 +761,146 @@ async fn browser_session(
         auth.cookie(credential, SESSION_SECONDS),
     );
     Ok(response)
+}
+
+#[derive(Deserialize)]
+struct PairingCredentialRequest {
+    label: Option<String>,
+    scopes: Option<Vec<String>>,
+    access: Option<String>,
+    purpose: Option<String>,
+    #[serde(rename = "bindToSessionKey")]
+    bind_to_session_key: Option<bool>,
+}
+
+/// Upstream `auth.post pairingCredential`: mint a one-time pairing code.
+/// Upstream access levels collapse onto our two device grants
+/// (read-only → ReadOnly; any operate-level → Operator), capped at the
+/// caller's own level. DPoP binding and peer-link purpose are refused.
+async fn pairing_credential(
+    State(auth): State<Auth>,
+    Extension(principal): Extension<Principal>,
+    Json(body): Json<PairingCredentialRequest>,
+) -> Result<Json<Value>, ApiError> {
+    if body.bind_to_session_key == Some(true) {
+        return Err(ApiError::bad(
+            "bindToSessionKey requires DPoP, which this host does not offer",
+        ));
+    }
+    if body.purpose.as_deref() == Some("peer-link") {
+        return Err(ApiError::bad("peer-link pairing is not supported"));
+    }
+    let grant = match body.access.as_deref() {
+        Some("read-only") => Grant::ReadOnly,
+        Some("approval-required" | "auto-accept-edits" | "auto" | "full-access") => {
+            Grant::Operator
+        }
+        Some(other) => return Err(ApiError::bad(format!("unknown access: {other}"))),
+        None => match &body.scopes {
+            Some(scopes)
+                if scopes
+                    .iter()
+                    .any(|s| s == "orchestration:operate" || s == "access:write") =>
+            {
+                Grant::Operator
+            }
+            _ => Grant::ReadOnly,
+        },
+    };
+    if matches!(grant, Grant::Operator) && !principal.operates() {
+        return Err(ApiError::forbidden(
+            "cannot mint a pairing credential above your own access",
+        ));
+    }
+    let label = body
+        .label
+        .as_deref()
+        .map(str::trim)
+        .filter(|label| !label.is_empty())
+        .unwrap_or("Device")
+        .to_string();
+    let credential = auth
+        .devices
+        .issue(&label, grant)
+        .map_err(ApiError::from)?;
+    let mut result = json!({
+        "id": credential.pairing.id.to_string(),
+        "credential": credential.code,
+        "expiresAt": crate::server::iso_utc(credential.pairing.expires_at),
+    });
+    if body.label.is_some() {
+        result["label"] = json!(label);
+    }
+    if let Some(access) = &body.access {
+        result["access"] = json!(access);
+    }
+    Ok(Json(result))
+}
+
+#[derive(Deserialize)]
+struct RevokePairingLinkRequest {
+    id: String,
+}
+
+/// Upstream `auth.post revokePairingLink` (admin only).
+async fn revoke_pairing_link(
+    State(auth): State<Auth>,
+    Extension(principal): Extension<Principal>,
+    Json(body): Json<RevokePairingLinkRequest>,
+) -> Result<Json<Value>, ApiError> {
+    if !principal.administers() {
+        return Err(ApiError::forbidden("Administrator access required"));
+    }
+    let id: i64 = body
+        .id
+        .trim()
+        .parse()
+        .map_err(|_| ApiError::bad("unknown pairing link id"))?;
+    let revoked = auth
+        .devices
+        .revoke_pairing(id)
+        .map_err(ApiError::from)?;
+    Ok(Json(json!({ "revoked": revoked })))
+}
+
+#[derive(Deserialize)]
+struct RevokeClientRequest {
+    #[serde(rename = "sessionId")]
+    session_id: String,
+}
+
+/// Upstream `auth.post revokeClient` (admin only).
+async fn revoke_client(
+    State(auth): State<Auth>,
+    Extension(principal): Extension<Principal>,
+    Json(body): Json<RevokeClientRequest>,
+) -> Result<Json<Value>, ApiError> {
+    if !principal.administers() {
+        return Err(ApiError::forbidden("Administrator access required"));
+    }
+    let id: i64 = body
+        .session_id
+        .trim()
+        .parse()
+        .map_err(|_| ApiError::bad("unknown session id"))?;
+    let revoked = auth.devices.revoke(id).map_err(ApiError::from)?;
+    Ok(Json(json!({ "revoked": revoked })))
+}
+
+/// Upstream `auth.post revokeOtherClients`: revoke every other device
+/// session (the host token itself is not a device session).
+async fn revoke_other_clients(
+    State(auth): State<Auth>,
+    Extension(principal): Extension<Principal>,
+) -> Result<Json<Value>, ApiError> {
+    if !principal.administers() {
+        return Err(ApiError::forbidden("Administrator access required"));
+    }
+    let revoked_count = auth
+        .devices
+        .revoke_all_except(principal.device_id())
+        .map_err(ApiError::from)?;
+    Ok(Json(json!({ "revokedCount": revoked_count })))
 }
 
 fn mint_ticket_response(

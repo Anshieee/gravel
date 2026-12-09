@@ -257,6 +257,19 @@ impl Devices {
         })
     }
 
+    pub(crate) fn revoke_all_except(&self, except: Option<i64>) -> Result<u64> {
+        self.store.query(|conn| {
+            let deleted = match except {
+                Some(id) => conn.execute(
+                    "DELETE FROM device_sessions WHERE id != ?1",
+                    [id],
+                )?,
+                None => conn.execute("DELETE FROM device_sessions", [])?,
+            };
+            Ok(deleted as u64)
+        })
+    }
+
     pub(crate) fn revoke_pairing(&self, id: i64) -> Result<bool> {
         self.store
             .query(|conn| Ok(conn.execute("DELETE FROM device_pairings WHERE id = ?1", [id])? != 0))

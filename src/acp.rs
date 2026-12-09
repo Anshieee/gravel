@@ -2683,7 +2683,7 @@ for raw in sys.stdin:
         scenario: &str,
         session_id: Option<&str>,
         writable: bool,
-        cancel_after: Option<Duration>,
+        cancel_on_first_delta: bool,
     ) -> (Result<()>, Vec<AgentEvent>, Vec<Value>, tempfile::TempDir) {
         let dir = tempfile::tempdir().unwrap();
         let workspace = dir.path().join("ws");
@@ -2706,25 +2706,26 @@ for raw in sys.stdin:
             full_access: false,
         };
         let (tx, mut rx) = mpsc::channel::<AgentEvent>(256);
+        let cancel = CancellationToken::new();
+        let trigger = cancel.clone();
         let collector = tokio::spawn(async move {
             let mut events = Vec::new();
             while let Some(event) = rx.recv().await {
+                if cancel_on_first_delta && matches!(event, AgentEvent::Delta(_)) {
+                    trigger.cancel();
+                }
                 events.push(event);
             }
             events
         });
-        let cancel = CancellationToken::new();
-        if let Some(delay) = cancel_after {
-            let trigger = cancel.clone();
-            tokio::spawn(async move {
-                tokio::time::sleep(delay).await;
-                trigger.cancel();
-            });
-        }
-        let run_handle = tokio::spawn(run_with_config(request, tx, cancel, Some(config)));
-        let result = match run_handle.await {
-            Ok(result) => result,
-            Err(join_err) => panic!("ACP run task panicked: {join_err}"),
+        let mut run_handle = tokio::spawn(run_with_config(request, tx, cancel, Some(config)));
+        let result = match tokio::time::timeout(Duration::from_secs(15), &mut run_handle).await {
+            Ok(Ok(result)) => result,
+            Ok(Err(join_err)) => panic!("ACP run task panicked: {join_err}"),
+            Err(_) => {
+                run_handle.abort();
+                panic!("ACP fixture did not finish within 15 seconds");
+            }
         };
         let events = collector.await.unwrap();
         let logs = read_log(&log_path);
@@ -2742,7 +2743,7 @@ for raw in sys.stdin:
     #[cfg(unix)]
     #[tokio::test]
     async fn fake_agent_happy_path_new_session_prompt_and_denied_permission() {
-        let (result, events, logs, dir) = run_fake("happy", None, false, None).await;
+        let (result, events, logs, dir) = run_fake("happy", None, false, false).await;
         result.expect("happy path succeeds");
 
         assert!(
@@ -2808,7 +2809,7 @@ for raw in sys.stdin:
     #[cfg(unix)]
     #[tokio::test]
     async fn fake_agent_load_supported_suppresses_replay_and_prompts() {
-        let (result, events, logs, dir) = run_fake("load", Some("sess-old"), true, None).await;
+        let (result, events, logs, dir) = run_fake("load", Some("sess-old"), true, false).await;
         result.expect("load path succeeds");
 
         assert!(
@@ -2845,7 +2846,7 @@ for raw in sys.stdin:
     #[tokio::test]
     async fn fake_agent_load_unsupported_is_a_clear_error_without_prompting() {
         let (result, _events, logs, _dir) =
-            run_fake("load_unsupported", Some("sess-old"), true, None).await;
+            run_fake("load_unsupported", Some("sess-old"), true, false).await;
         let err = result.expect_err("unsupported load must fail");
         let text = format!("{err:#}");
         assert!(text.contains("does not support session/load"), "{text}");
@@ -2861,7 +2862,7 @@ for raw in sys.stdin:
     #[cfg(unix)]
     #[tokio::test]
     async fn fake_agent_v2_only_is_rejected() {
-        let (result, _events, logs, _dir) = run_fake("v2", None, false, None).await;
+        let (result, _events, logs, _dir) = run_fake("v2", None, false, false).await;
         let err = result.expect_err("protocolVersion 2 must be rejected");
         let text = format!("{err:#}");
         assert!(text.contains("protocolVersion 2"), "{text}");
@@ -2872,8 +2873,7 @@ for raw in sys.stdin:
     #[tokio::test]
     async fn fake_agent_cancel_sends_session_cancel_and_reaps_promptly() {
         let started = std::time::Instant::now();
-        let (result, events, logs, _dir) =
-            run_fake("cancel_hang", None, false, Some(Duration::from_millis(300))).await;
+        let (result, events, logs, _dir) = run_fake("cancel_hang", None, false, true).await;
         result.expect("cancellation is not an error");
         assert!(
             started.elapsed() < Duration::from_secs(15),

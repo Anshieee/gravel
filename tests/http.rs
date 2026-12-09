@@ -4341,6 +4341,7 @@ workflow(
             .contains("was not found"),
         "{reply}"
     );
+    // Answering a wait that is not open is upstream's silent no-op.
     let reply = request(
         &mut socket,
         13,
@@ -4348,7 +4349,8 @@ workflow(
         json!({ "runId": "nope", "name": "q", "choice": "yes" }),
     )
     .await?;
-    assert_eq!(reply["exit"]["_tag"], "Failure", "{reply}");
+    assert_eq!(reply["exit"]["_tag"], "Success", "{reply}");
+    assert_eq!(reply["exit"]["value"], Value::Null, "{reply}");
     let reply = request(
         &mut socket,
         14,
@@ -9408,5 +9410,501 @@ async fn command_palette_asset_is_served_to_workspace_and_settings_shells() -> R
     assert!(script.contains("\"n\""), "{script}");
     assert!(script.contains("New thread"), "{script}");
     assert!(script.contains("/settings/general"), "{script}");
+    Ok(())
+}
+async fn poll_workflow_run(
+    router: &Router,
+    run_id: &str,
+    what: &str,
+    mut done: impl FnMut(&Value) -> bool,
+) -> Result<Value> {
+    let deadline = std::time::Instant::now() + Duration::from_secs(30);
+    loop {
+        let response = get(router, &format!("/api/v1/workflows/runs/{run_id}")).await?;
+        let status = response.status();
+        let body = text(response).await?;
+        anyhow::ensure!(status == StatusCode::OK, "run poll status {status}: {body}");
+        let detail: Value = serde_json::from_str(&body)?;
+        if done(&detail) {
+            return Ok(detail);
+        }
+        anyhow::ensure!(
+            std::time::Instant::now() < deadline,
+            "timed out waiting for {what}; last detail: {body}"
+        );
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+}
+
+fn workflow_test_server(
+    data_dir: &Path,
+    store_path: &Path,
+) -> Result<(Server, Router, Store)> {
+    let store = Store::open(store_path)?;
+    store.set_server_settings_json("{\"workflowsEnabled\":true}")?;
+    let server = Server::new(
+        store.clone(),
+        data_dir.join("worktrees"),
+        None,
+        None,
+    )?;
+    server.start_workflow_engine();
+    let router = server.router();
+    Ok((server, router, store))
+}
+
+#[tokio::test]
+async fn workflow_engine_runs_steps_asks_and_persists_across_restart() -> Result<()> {
+    let directory = tempfile::tempdir()?;
+    let data_dir = directory.path().join("data");
+    let workflows_dir = data_dir.join("workflows");
+    std::fs::create_dir_all(&workflows_dir)?;
+    std::fs::write(
+        workflows_dir.join("release.ts"),
+        r#"const { workflow, step, ask, stop, title } = T3;
+
+workflow(
+  "release",
+  {
+    version: 1,
+    payload: Schema.Struct({ name: Schema.String }),
+    returns: Schema.Struct({ shipped: Schema.String }),
+    asks: { ship: "Ship it?" },
+  },
+  Effect.fn(function* (payload) {
+    yield* title(`Release ${payload.name}`);
+    const notes = yield* step("notes", { returns: Schema.String }, Effect.succeed("3 fixes"));
+    const answer = yield* ask("ship", {
+      title: `Ship ${payload.name}? ${notes}`,
+      choices: ["Ship", "Hold"],
+      kind: "ship",
+    });
+    if (Option.isNone(answer) || answer.value.choice !== "Ship") {
+      return yield* stop("held back");
+    }
+    return { shipped: payload.name };
+  }),
+);
+"#,
+    )?;
+    let db_path = data_dir.join("db.sqlite");
+    let (_server, router, _store) =
+        workflow_test_server(&data_dir, &db_path)?;
+    let response = json_post(
+        &router,
+        "/api/v1/workflows/runs",
+        json!({ "workflow": "release", "input": { "name": "v1" }, "key": "rel-1" }),
+    )
+    .await?;
+    assert_eq!(response.status(), StatusCode::OK, "{:?}", text(response).await?);
+    let started: Value = {
+        // Re-issue is idempotent by key; read the run id from the first call
+        // by listing runs instead of consuming the body twice above.
+        let list = get(&router, "/api/v1/workflows/runs").await?;
+        let body = text(list).await?;
+        serde_json::from_str(&body)?
+    };
+    let run_id = started["runs"][0]["runId"]
+        .as_str()
+        .expect("run id")
+        .to_string();
+
+    // The run reaches the question and waits there.
+    let waiting = poll_workflow_run(&router, &run_id, "waiting question", |detail| {
+        detail["run"]["status"] == "waiting"
+            && detail["questions"]
+                .as_array()
+                .is_some_and(|qs| qs.len() == 1)
+    })
+    .await?;
+    assert_eq!(
+        waiting["questions"][0]["request"]["title"], "Ship v1? 3 fixes",
+        "{waiting}"
+    );
+    assert_eq!(waiting["questions"][0]["kind"], "ship", "{waiting}");
+    assert_eq!(waiting["run"]["title"], "Release v1", "{waiting}");
+
+    // Restart: a fresh server over the same store still sees the open
+    // question (the run record and journal are durable).
+    drop(router);
+    let (_server2, router2, _store2) = workflow_test_server(&data_dir, &db_path)?;
+    let after_restart = get(&router2, &format!("/api/v1/workflows/runs/{run_id}")).await?;
+    let after_restart: Value = serde_json::from_str(&text(after_restart).await?)?;
+    assert_eq!(after_restart["run"]["status"], "waiting", "{after_restart}");
+    assert_eq!(
+        after_restart["questions"].as_array().map(|qs| qs.len()),
+        Some(1),
+        "{after_restart}"
+    );
+
+    // Answering through the restarted server completes the run.
+    let response = json_post(
+        &router2,
+        &format!("/api/v1/workflows/runs/{run_id}/answer"),
+        json!({ "name": "ship", "choice": "Ship" }),
+    )
+    .await?;
+    assert_eq!(response.status(), StatusCode::OK, "{:?}", text(response).await?);
+    let done = poll_workflow_run(&router2, &run_id, "completion", |detail| {
+        detail["run"]["status"] == "completed"
+    })
+    .await?;
+    assert_eq!(done["run"]["result"], json!({ "shipped": "v1" }), "{done}");
+    let steps = done["steps"].as_array().expect("steps");
+    let notes = steps.iter().find(|s| s["name"] == "notes").expect("notes step");
+    assert_eq!(notes["status"], "completed", "{notes}");
+    assert_eq!(notes["result"], "3 fixes", "{notes}");
+    let ship = steps.iter().find(|s| s["name"] == "ship").expect("ship step");
+    assert_eq!(ship["kind"], "ask", "{ship}");
+    assert_eq!(ship["result"]["choice"], "Ship", "{ship}");
+    assert!(
+        ship["result"]["answeredAt"].is_string(),
+        "answer is stamped: {ship}"
+    );
+
+    // The web workspace shows the finished run and its steps.
+    let page = text(get(&router2, &format!("/workflows?run={run_id}")).await?).await?;
+    assert!(page.contains("Release v1"), "{page}");
+    assert!(page.contains("notes"), "{page}");
+    Ok(())
+}
+
+#[tokio::test]
+async fn workflow_engine_pauses_on_step_failure_and_resume_reruns_it() -> Result<()> {
+    let directory = tempfile::tempdir()?;
+    let data_dir = directory.path().join("data");
+    let workflows_dir = data_dir.join("workflows");
+    std::fs::create_dir_all(&workflows_dir)?;
+    std::fs::write(
+        workflows_dir.join("flaky.ts"),
+        r#"const { workflow, step, store } = T3;
+
+const seen = store.entry("flaky/count", Schema.Number);
+
+workflow(
+  "flaky",
+  {
+    version: 1,
+    payload: Schema.Struct({}),
+    returns: Schema.String,
+  },
+  Effect.fn(function* () {
+    return yield* step(
+      "flaky-step",
+      { returns: Schema.String },
+      Effect.gen(function* () {
+        const current = yield* seen.get;
+        const count = Option.getOrUndefined(current) ?? 0;
+        yield* seen.set(count + 1);
+        if (count === 0) return yield* Effect.fail("boom");
+        return "ok-" + count;
+      }),
+    );
+  }),
+);
+"#,
+    )?;
+    let (_server, router, _store) =
+        workflow_test_server(&data_dir, &data_dir.join("db.sqlite"))?;
+    let response = json_post(
+        &router,
+        "/api/v1/workflows/runs",
+        json!({ "workflow": "flaky", "input": {}, "key": "flaky-1" }),
+    )
+    .await?;
+    assert_eq!(response.status(), StatusCode::OK, "{:?}", text(response).await?);
+    let list = get(&router, "/api/v1/workflows/runs").await?;
+    let list: Value = serde_json::from_str(&text(list).await?)?;
+    let run_id = list["runs"][0]["runId"].as_str().expect("run id").to_string();
+
+    let paused = poll_workflow_run(&router, &run_id, "paused run", |detail| {
+        detail["run"]["status"] == "paused"
+    })
+    .await?;
+    assert!(
+        paused["run"]["detail"].as_str().unwrap_or_default().contains("boom"),
+        "{paused}"
+    );
+    let step = paused["steps"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|s| s["name"] == "flaky-step")
+        .expect("flaky step");
+    assert_eq!(step["status"], "failed", "{step}");
+
+    let response = json_post(
+        &router,
+        &format!("/api/v1/workflows/runs/{run_id}/resume"),
+        json!({}),
+    )
+    .await?;
+    assert_eq!(response.status(), StatusCode::OK, "{:?}", text(response).await?);
+    let done = poll_workflow_run(&router, &run_id, "resumed completion", |detail| {
+        detail["run"]["status"] == "completed"
+    })
+    .await?;
+    assert_eq!(done["run"]["result"], "ok-1", "{done}");
+    let step = done["steps"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|s| s["name"] == "flaky-step")
+        .expect("flaky step");
+    assert_eq!(step["attempts"], 2, "{step}");
+    Ok(())
+}
+
+#[tokio::test]
+async fn workflow_engine_cancel_runs_on_end_and_records_it() -> Result<()> {
+    let directory = tempfile::tempdir()?;
+    let data_dir = directory.path().join("data");
+    let workflows_dir = data_dir.join("workflows");
+    std::fs::create_dir_all(&workflows_dir)?;
+    std::fs::write(
+        workflows_dir.join("long-question.ts"),
+        r#"const { workflow, ask, store } = T3;
+
+const ended = store.entry("cancel/ended", Schema.String);
+
+workflow(
+  "long-question",
+  {
+    version: 1,
+    payload: Schema.Struct({}),
+    onEnd: (payload, end) =>
+      Effect.gen(function* () {
+        yield* ended.set(end.outcome);
+      }),
+  },
+  Effect.fn(function* () {
+    yield* ask("q1", { title: "Proceed?", choices: ["yes"] });
+    return "done";
+  }),
+);
+"#,
+    )?;
+    let (_server, router, _store) =
+        workflow_test_server(&data_dir, &data_dir.join("db.sqlite"))?;
+    let response = json_post(
+        &router,
+        "/api/v1/workflows/runs",
+        json!({ "workflow": "long-question", "input": {}, "key": "lq-1" }),
+    )
+    .await?;
+    assert_eq!(response.status(), StatusCode::OK, "{:?}", text(response).await?);
+    let list = get(&router, "/api/v1/workflows/runs").await?;
+    let list: Value = serde_json::from_str(&text(list).await?)?;
+    let run_id = list["runs"][0]["runId"].as_str().expect("run id").to_string();
+    poll_workflow_run(&router, &run_id, "waiting question", |detail| {
+        detail["run"]["status"] == "waiting"
+    })
+    .await?;
+
+    let response = json_post(
+        &router,
+        &format!("/api/v1/workflows/runs/{run_id}/cancel"),
+        json!({ "reason": "changed my mind" }),
+    )
+    .await?;
+    assert_eq!(response.status(), StatusCode::OK, "{:?}", text(response).await?);
+    let done = poll_workflow_run(&router, &run_id, "cancelled run", |detail| {
+        detail["run"]["status"] == "cancelled"
+    })
+    .await?;
+    assert_eq!(done["run"]["detail"], "changed my mind", "{done}");
+    let entries = get(&router, "/api/v1/workflows/store?prefix=cancel/").await?;
+    let entries: Value = serde_json::from_str(&text(entries).await?)?;
+    assert_eq!(
+        entries["entries"],
+        json!([{ "key": "cancel/ended", "value": "cancelled" }]),
+        "{entries}"
+    );
+    Ok(())
+}
+
+#[tokio::test]
+async fn workflow_engine_agent_invoke_and_webhook_trigger() -> Result<()> {
+    #[cfg(unix)]
+    let _lock = EnvLockGuard::acquire();
+    let directory = tempfile::tempdir()?;
+    let project_dir = directory.path().join("proj");
+    std::fs::create_dir_all(&project_dir)?;
+    // Fixture codex: replies with a fixed JSON result to any prompt.
+    let bin = directory.path().join("fake-codex");
+    std::fs::write(
+        &bin,
+        r#"#!/bin/sh
+cat >/dev/null
+echo '{"type":"thread.started","thread_id":"fake-session"}'
+printf '%s\n' '{"type":"item.completed","item":{"type":"agent_message","text":"{\"summary\":\"done\",\"count\":2}"}}'
+echo '{"type":"turn.completed"}'
+"#,
+    )?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(&bin, std::fs::Permissions::from_mode(0o700))?;
+    }
+    // SAFETY: the env lock above serializes every env mutation in this
+    // test binary, and the variable is removed before the guard drops.
+    unsafe { std::env::set_var("T3_CODEX_BIN", &bin) };
+
+    let data_dir = directory.path().join("data");
+    let workflows_dir = data_dir.join("workflows");
+    std::fs::create_dir_all(&workflows_dir)?;
+    let project_path = project_dir.to_string_lossy().into_owned();
+    std::fs::write(
+        workflows_dir.join("main.ts"),
+        format!(
+            r#"const {{ workflow, agent, invoke, stop, webhook, WebhookRequest }} = T3;
+
+const check = workflow(
+  "check",
+  {{
+    version: 1,
+    payload: Schema.Struct({{ where: Schema.String }}),
+    returns: Schema.Struct({{ summary: Schema.String, count: Schema.Number }}),
+  }},
+  Effect.fn(function* (payload) {{
+    const looked = yield* agent("look", {{
+      project: payload.where,
+      brief: "Look at this project.",
+      returns: Schema.Struct({{ summary: Schema.String, count: Schema.Number }}),
+    }});
+    return looked.value;
+  }}),
+);
+
+workflow(
+  "main-wf",
+  {{
+    version: 1,
+    payload: Schema.Struct({{ where: Schema.String }}),
+    returns: Schema.Number,
+  }},
+  Effect.fn(function* (payload) {{
+    const ended = yield* invoke("check", check, {{ where: payload.where }});
+    if (ended.outcome !== "completed") return yield* stop(ended.reason);
+    return ended.value.count;
+  }}),
+);
+
+workflow(
+  "hook-wf",
+  {{
+    version: 1,
+    payload: WebhookRequest,
+    returns: Schema.String,
+    triggers: [webhook("ping")],
+  }},
+  Effect.fn(function* (req) {{
+    const ended = yield* invoke("lenonly", lenonly, {{ body: req.body }});
+    if (ended.outcome !== "completed") return yield* stop(ended.reason);
+    return req.method + ":" + ended.value;
+  }}),
+);
+
+const lenonly = workflow(
+  "lenonly",
+  {{
+    version: 1,
+    payload: Schema.Struct({{ body: Schema.String }}),
+    returns: Schema.Number,
+  }},
+  Effect.fn(function* (payload) {{
+    return payload.body.length;
+  }}),
+);
+"#
+        ),
+    )?;
+    let (_server, router, _store) =
+        workflow_test_server(&data_dir, &data_dir.join("db.sqlite"))?;
+
+    // Manual start: parent invokes the agent-backed child and returns its count.
+    let response = json_post(
+        &router,
+        "/api/v1/workflows/runs",
+        json!({ "workflow": "main-wf", "input": { "where": project_path }, "key": "main-1" }),
+    )
+    .await?;
+    assert_eq!(response.status(), StatusCode::OK, "{:?}", text(response).await?);
+    let list = get(&router, "/api/v1/workflows/runs").await?;
+    let list: Value = serde_json::from_str(&text(list).await?)?;
+    let run_id = list["runs"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|run| run["workflow"] == "main-wf")
+        .expect("main run")["runId"]
+        .as_str()
+        .expect("run id")
+        .to_string();
+    let done = poll_workflow_run(&router, &run_id, "agent invoke completion", |detail| {
+        detail["run"]["status"] == "completed"
+    })
+    .await?;
+    assert_eq!(done["run"]["result"].as_f64(), Some(2.0), "{done}");
+    assert_eq!(
+        done["children"].as_array().map(|c| c.len()),
+        Some(1),
+        "{done}"
+    );
+    assert_eq!(done["children"][0]["status"], "completed", "{done}");
+
+    // Webhook trigger: delivery header dedupes retries into one run.
+    let hooks = get(&router, "/api/v1/workflows/hooks").await?;
+    let hooks: Value = serde_json::from_str(&text(hooks).await?)?;
+    let hook_path = hooks["hooks"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|hook| hook["name"] == "ping")
+        .expect("ping hook")["path"]
+        .as_str()
+        .expect("hook path")
+        .to_string();
+    let first = router
+        .clone()
+        .oneshot(
+            Request::post(hook_path.clone())
+                .header(header::HOST, "127.0.0.1:7878")
+                .header("x-github-delivery", "delivery-1")
+                .body(Body::from("hello"))?,
+        )
+        .await?;
+    assert_eq!(first.status(), StatusCode::ACCEPTED, "{:?}", text(first).await?);
+    let second = router
+        .clone()
+        .oneshot(
+            Request::post(hook_path.clone())
+                .header(header::HOST, "127.0.0.1:7878")
+                .header("x-github-delivery", "delivery-1")
+                .body(Body::from("hello"))?,
+        )
+        .await?;
+    assert_eq!(second.status(), StatusCode::ACCEPTED, "{:?}", text(second).await?);
+    let hook_runs = get(&router, "/api/v1/workflows/runs?status=running").await?;
+    let _ = text(hook_runs).await?;
+    let list = get(&router, "/api/v1/workflows/runs").await?;
+    let list: Value = serde_json::from_str(&text(list).await?)?;
+    let hook_run_id = list["runs"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|run| run["workflow"] == "hook-wf")
+        .expect("hook run")["runId"]
+        .as_str()
+        .expect("run id")
+        .to_string();
+    let done = poll_workflow_run(&router, &hook_run_id, "webhook completion", |detail| {
+        detail["run"]["status"] == "completed"
+    })
+    .await?;
+    assert_eq!(done["run"]["result"], "POST:5", "{done}");
+
+    // SAFETY: see the set_var above; still under the env lock.
+    unsafe { std::env::remove_var("T3_CODEX_BIN") };
     Ok(())
 }

@@ -943,9 +943,9 @@ async fn handle_unary(
         "scheduledTasks.getWebhookDelivery" => scheduled_tasks_get_delivery(app, payload).await,
         "workflows.get" => workflows_get(app, payload),
         "workflows.about" => workflows_about(app, payload),
-        "workflows.answer" | "workflows.resume" | "workflows.cancel" => {
-            workflows_missing_run(app, payload)
-        }
+        "workflows.answer" => workflows_answer(app, &principal, payload).await,
+        "workflows.resume" => workflows_resume(app, payload).await,
+        "workflows.cancel" => workflows_cancel(app, payload).await,
         "workflows.getDefinition" => Ok(crate::workflows::definition_value(app)),
         "workflows.saveDefinition" => workflows_save_definition(app, payload),
         "workflows.deleteDefinition" => workflows_delete_definition(app, payload),
@@ -4110,7 +4110,7 @@ async fn workflows_stream(
     tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
     loop {
         let value = if tag == "workflows.counts" {
-            crate::workflows::counts_value()
+            crate::workflows::counts_value(app)
         } else {
             let app = app.clone();
             tokio::task::spawn_blocking(move || crate::workflows::snapshot_value(&app))
@@ -4138,42 +4138,84 @@ async fn workflows_stream(
 }
 
 fn workflows_get(app: &App, payload: &Value) -> Result<Value, String> {
-    if let Some(message) = crate::workflows::off_or_no_workflows(app) {
-        return Err(message);
+    if !crate::workflows::enabled(app) {
+        return Err(crate::workflows::OFF.to_string());
     }
     let run_id = payload
         .get("runId")
         .and_then(Value::as_str)
         .ok_or_else(|| "runId required".to_string())?;
-    // No engine records runs, so every named run is honestly absent.
-    Err(format!("Workflow run {run_id} was not found."))
+    crate::wf_engine::get_run_value(app, run_id)
 }
 
 fn workflows_about(app: &App, payload: &Value) -> Result<Value, String> {
-    if let Some(message) = crate::workflows::off_or_no_workflows(app) {
-        return Err(message);
+    if !crate::workflows::enabled(app) {
+        return Err(crate::workflows::OFF.to_string());
     }
-    if payload.get("subject").and_then(Value::as_str).is_none()
-        && payload.get("issue").is_none()
-        && payload.get("pullRequest").is_none()
-    {
-        return Err("subject required".to_string());
-    }
-    Ok(json!({ "runs": [], "questions": [] }))
+    crate::wf_engine::about_value(app, payload)
 }
 
-fn workflows_missing_run(app: &App, payload: &Value) -> Result<Value, String> {
-    if let Some(message) = crate::workflows::off_or_no_workflows(app) {
-        return Err(message);
+fn workflows_answered_by(principal: &Principal) -> String {
+    match principal.device_id() {
+        Some(id) => format!("device {id}"),
+        None if principal.administers() => "administrator".to_string(),
+        None => "operator".to_string(),
     }
-    if crate::workflows::defined_count(app) == 0 {
-        return Err(crate::workflows::no_workflows_message().to_string());
+}
+
+async fn workflows_answer(app: &App, principal: &Principal, payload: &Value) -> Result<Value, String> {
+    if !crate::workflows::enabled(app) {
+        return Err(crate::workflows::OFF.to_string());
     }
     let run_id = payload
         .get("runId")
         .and_then(Value::as_str)
         .ok_or_else(|| "runId required".to_string())?;
-    Err(format!("Workflow run {run_id} was not found."))
+    let name = payload
+        .get("name")
+        .and_then(Value::as_str)
+        .ok_or_else(|| "name required".to_string())?;
+    let choice = payload
+        .get("choice")
+        .and_then(Value::as_str)
+        .ok_or_else(|| "choice required".to_string())?;
+    let reason = payload.get("reason").and_then(Value::as_str);
+    crate::wf_engine::answer_run(
+        app,
+        run_id,
+        name,
+        choice,
+        reason,
+        Some(&workflows_answered_by(principal)),
+        None,
+    )
+    .await?;
+    Ok(Value::Null)
+}
+
+async fn workflows_resume(app: &App, payload: &Value) -> Result<Value, String> {
+    if !crate::workflows::enabled(app) {
+        return Err(crate::workflows::OFF.to_string());
+    }
+    let run_id = payload
+        .get("runId")
+        .and_then(Value::as_str)
+        .ok_or_else(|| "runId required".to_string())?;
+    crate::wf_engine::resume_run(app, run_id).await?;
+    Ok(Value::Null)
+}
+
+async fn workflows_cancel(app: &App, payload: &Value) -> Result<Value, String> {
+    if !crate::workflows::enabled(app) {
+        return Err(crate::workflows::OFF.to_string());
+    }
+    let run_id = payload
+        .get("runId")
+        .and_then(Value::as_str)
+        .ok_or_else(|| "runId required".to_string())?;
+    let reason = payload.get("reason").and_then(Value::as_str);
+    crate::wf_engine::cancel_run(app, run_id, reason).await?;
+    Ok(Value::Null)
 }
 
 fn workflows_save_definition(app: &App, payload: &Value) -> Result<Value, String> {

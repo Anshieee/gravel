@@ -130,6 +130,94 @@ enum Command {
         #[command(subcommand)]
         action: Option<ScheduleAction>,
     },
+    /// Start, inspect and drive workflow runs on a running server.
+    Workflow {
+        #[command(subcommand)]
+        action: WorkflowAction,
+    },
+}
+
+#[derive(Subcommand)]
+enum WorkflowAction {
+    /// Start a run: `workflow start <name> --input '<json>' --key <key>`
+    Start {
+        name: String,
+        #[arg(long)]
+        input: Option<String>,
+        #[arg(long)]
+        key: Option<String>,
+        #[arg(long)]
+        version: Option<i64>,
+    },
+    /// List runs: `workflow list [--status paused] [--tag x] [--subject url]`
+    List {
+        #[arg(long)]
+        status: Option<String>,
+        #[arg(long)]
+        tag: Option<String>,
+        #[arg(long)]
+        subject: Option<String>,
+    },
+    /// Show one run with its steps: `workflow show <run>`
+    Show { run: String },
+    /// Resume a paused run.
+    Resume { run: String },
+    /// Cancel a run: `workflow cancel <run> [--reason '<why>']`
+    Cancel {
+        run: String,
+        #[arg(long)]
+        reason: Option<String>,
+    },
+    /// List open questions: `workflow questions [--kind <kind>]`
+    Questions {
+        #[arg(long)]
+        kind: Option<String>,
+    },
+    /// Signal a wait: `workflow signal '<json>' --run <run> --wait <name>`
+    /// or `--workflow <name> --channel <channel>`.
+    Signal {
+        value: String,
+        #[arg(long)]
+        run: Option<String>,
+        #[arg(long)]
+        wait: Option<String>,
+        #[arg(long)]
+        workflow: Option<String>,
+        #[arg(long)]
+        channel: Option<String>,
+        #[arg(long = "id")]
+        signal_id: Option<String>,
+    },
+    /// Withdraw an open question so its `ask` returns None.
+    Withdraw {
+        #[arg(long)]
+        run: String,
+        #[arg(long)]
+        wait: String,
+        #[arg(long)]
+        reason: Option<String>,
+    },
+    /// Print webhook hook paths.
+    Hooks,
+    /// Read and write the shared workflow store.
+    Store {
+        #[command(subcommand)]
+        action: StoreAction,
+    },
+}
+
+#[derive(Subcommand)]
+enum StoreAction {
+    List {
+        prefix: Option<String>,
+    },
+    Set {
+        key: String,
+        value: String,
+    },
+    Delete {
+        key: String,
+    },
 }
 
 #[derive(Args)]
@@ -417,6 +505,7 @@ async fn serve(options: Serve, data_dir: &Path, token_file: &Path) -> Result<()>
         public.unwrap_or_else(|| format!("http://{local}"))
     );
     server.start_scheduler();
+    server.start_workflow_engine();
 
     let shutdown = server.shutdown_signal();
     let result = axum::serve(listener, server.router())
@@ -599,6 +688,134 @@ async fn execute(command: Command, url: &str, token_file: &Path) -> Result<()> {
                 }
             }
         }
+        Command::Workflow { action } => match action {
+            WorkflowAction::Start {
+                name,
+                input,
+                key,
+                version,
+            } => {
+                let input: Value = match &input {
+                    Some(text) => serde_json::from_str(text)
+                        .context("--input must be a JSON value")?,
+                    None => json!({}),
+                };
+                (
+                    Method::POST,
+                    "/workflows/runs".into(),
+                    Some(json!({
+                        "workflow": name, "input": input, "key": key, "version": version,
+                    })),
+                )
+            }
+            WorkflowAction::List {
+                status,
+                tag,
+                subject,
+            } => {
+                let mut route = Url::parse("http://localhost/workflows/runs")?;
+                {
+                    let mut params = route.query_pairs_mut();
+                    if let Some(status) = &status {
+                        params.append_pair("status", status);
+                    }
+                    if let Some(tag) = &tag {
+                        params.append_pair("tag", tag);
+                    }
+                    if let Some(subject) = &subject {
+                        params.append_pair("subject", subject);
+                    }
+                }
+                let query = route
+                    .query()
+                    .map(|query| format!("?{query}"))
+                    .unwrap_or_default();
+                let route = format!("{}{query}", route.path());
+                (Method::GET, route, None)
+            }
+            WorkflowAction::Show { run } => {
+                (Method::GET, format!("/workflows/runs/{run}"), None)
+            }
+            WorkflowAction::Resume { run } => (
+                Method::POST,
+                format!("/workflows/runs/{run}/resume"),
+                Some(json!({})),
+            ),
+            WorkflowAction::Cancel { run, reason } => (
+                Method::POST,
+                format!("/workflows/runs/{run}/cancel"),
+                Some(json!({ "reason": reason })),
+            ),
+            WorkflowAction::Questions { kind } => {
+                let mut route = Url::parse("http://localhost/workflows/questions")?;
+                if let Some(kind) = &kind {
+                    route.query_pairs_mut().append_pair("kind", kind);
+                }
+                let query = route
+                    .query()
+                    .map(|query| format!("?{query}"))
+                    .unwrap_or_default();
+                let route = format!("{}{query}", route.path());
+                (Method::GET, route, None)
+            }
+            WorkflowAction::Signal {
+                value,
+                run,
+                wait,
+                workflow,
+                channel,
+                signal_id,
+            } => {
+                let value: Value = serde_json::from_str(&value)
+                    .context("signal value must be a JSON value")?;
+                (
+                    Method::POST,
+                    "/workflows/signal".into(),
+                    Some(json!({
+                        "value": value, "runId": run, "wait": wait,
+                        "workflow": workflow, "channel": channel, "id": signal_id,
+                    })),
+                )
+            }
+            WorkflowAction::Withdraw {
+                run,
+                wait,
+                reason,
+            } => (
+                Method::POST,
+                format!("/workflows/runs/{run}/withdraw"),
+                Some(json!({ "name": wait, "reason": reason })),
+            ),
+            WorkflowAction::Hooks => (Method::GET, "/workflows/hooks".into(), None),
+            WorkflowAction::Store { action } => match action {
+                StoreAction::List { prefix } => {
+                    let mut route = Url::parse("http://localhost/workflows/store")?;
+                    if let Some(prefix) = &prefix {
+                        route.query_pairs_mut().append_pair("prefix", prefix);
+                    }
+                    let query = route
+                        .query()
+                        .map(|query| format!("?{query}"))
+                        .unwrap_or_default();
+                    let route = format!("{}{query}", route.path());
+                    (Method::GET, route, None)
+                }
+                StoreAction::Set { key, value } => {
+                    let value: Value = serde_json::from_str(&value)
+                        .context("store value must be a JSON value")?;
+                    (
+                        Method::POST,
+                        "/workflows/store/set".into(),
+                        Some(json!({ "key": key, "value": value })),
+                    )
+                }
+                StoreAction::Delete { key } => (
+                    Method::POST,
+                    "/workflows/store/delete".into(),
+                    Some(json!({ "key": key })),
+                ),
+            },
+        },
         Command::Pair { action } => match action {
             PairAction::Create { label, operator } => (
                 Method::POST,

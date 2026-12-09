@@ -650,22 +650,7 @@ pub(crate) async fn pr_set_files_viewed(
     if files.is_empty() {
         return Ok(());
     }
-    let (owner, name) = split_repository(repository)?;
-    let node_data = gh_api_graphql(
-        cwd,
-        "query PullRequestNodeId($owner: String!, $name: String!, $number: Int!) \
-         { repository(owner: $owner, name: $name) { pullRequest(number: $number) { id } } }",
-        serde_json::json!({"owner": owner, "name": name, "number": number}),
-    )
-    .await?;
-    let node_id = node_data
-        .get("repository")
-        .and_then(|repo| repo.get("pullRequest"))
-        .and_then(|pr| pr.get("id"))
-        .and_then(serde_json::Value::as_str)
-        .filter(|text| !text.trim().is_empty())
-        .ok_or_else(|| anyhow::anyhow!("GitHub GraphQL returned no pull request node id"))?
-        .to_string();
+    let node_id = pr_node_id(cwd, repository, number).await?;
     // Last toggle wins per path, first-seen order kept.
     let mut order: Vec<String> = Vec::new();
     let mut marks: std::collections::HashMap<String, bool> = std::collections::HashMap::new();
@@ -691,6 +676,289 @@ pub(crate) async fn pr_set_files_viewed(
     }
     mutation.push('}');
     gh_api_graphql(cwd, &mutation, variables).await?;
+    Ok(())
+}
+
+/// The GraphQL node id of one pull request.
+pub(crate) async fn pr_node_id(cwd: &Path, repository: &str, number: i64) -> Result<String> {
+    let (owner, name) = split_repository(repository)?;
+    let data = gh_api_graphql(
+        cwd,
+        "query PullRequestNodeId($owner: String!, $name: String!, $number: Int!) \
+         { repository(owner: $owner, name: $name) { pullRequest(number: $number) { id } } }",
+        serde_json::json!({"owner": owner, "name": name, "number": number}),
+    )
+    .await?;
+    let node_id = data
+        .get("repository")
+        .and_then(|repo| repo.get("pullRequest"))
+        .and_then(|pr| pr.get("id"))
+        .and_then(serde_json::Value::as_str)
+        .filter(|text| !text.trim().is_empty())
+        .ok_or_else(|| anyhow::anyhow!("GitHub GraphQL returned no pull request node id"))?
+        .to_string();
+    Ok(node_id)
+}
+
+/// Verify a GraphQL subject node hangs on this pull request before a
+/// mutation writes through it (upstream `isSubjectOfPullRequest`): the
+/// subject's own pull-request id must equal this PR's, an issue comment's
+/// issue number must match, and the PR node itself always belongs.
+pub(crate) async fn assert_subject_belongs(
+    cwd: &Path,
+    repository: &str,
+    number: i64,
+    subject_id: &str,
+) -> Result<()> {
+    let (owner, name) = split_repository(repository)?;
+    let data = gh_api_graphql(
+        cwd,
+        "query PullRequestSubject($owner: String!, $name: String!, $number: Int!, $subjectId: ID!) \
+         { repository(owner: $owner, name: $name) { pullRequest(number: $number) { id } } \
+         node(id: $subjectId) { id \
+         ... on PullRequest { number } \
+         ... on PullRequestReviewThread { pullRequest { id } } \
+         ... on PullRequestReviewComment { pullRequest { id } } \
+         ... on PullRequestReview { pullRequest { id } } \
+         ... on IssueComment { issue { number } } } }",
+        serde_json::json!({"owner": owner, "name": name, "number": number, "subjectId": subject_id}),
+    )
+    .await?;
+    let expected_id = data
+        .get("repository")
+        .and_then(|repo| repo.get("pullRequest"))
+        .and_then(|pr| pr.get("id"))
+        .and_then(serde_json::Value::as_str);
+    let Some(node) = data.get("node") else {
+        bail!("subject not found");
+    };
+    if node.is_null() {
+        bail!("subject not found");
+    }
+    let node_id = node.get("id").and_then(serde_json::Value::as_str);
+    if node_id.is_some() && node_id == expected_id {
+        return Ok(());
+    }
+    if let Some(subject_pr) = node
+        .get("pullRequest")
+        .and_then(|pr| pr.get("id"))
+        .and_then(serde_json::Value::as_str)
+    {
+        if Some(subject_pr) == expected_id {
+            return Ok(());
+        }
+        bail!("subject does not belong to this pull request");
+    }
+    if let Some(issue_number) = node
+        .get("issue")
+        .and_then(|issue| issue.get("number"))
+        .and_then(serde_json::Value::as_i64)
+    {
+        if issue_number == number {
+            return Ok(());
+        }
+        bail!("subject does not belong to this pull request");
+    }
+    // A PullRequest node for another number, or a node type we cannot
+    // place on this PR at all.
+    bail!("subject does not belong to this pull request");
+}
+
+/// Rewrite an issue or review comment via its GraphQL mutation, after
+/// the belongs-to-this-PR check.
+pub(crate) async fn pr_update_comment(
+    cwd: &Path,
+    repository: &str,
+    number: i64,
+    comment_id: &str,
+    kind: &str,
+    body: &str,
+) -> Result<()> {
+    assert_subject_belongs(cwd, repository, number, comment_id).await?;
+    let (query, variables) = match kind {
+        "issue-comment" => (
+            "mutation UpdateIssueComment($commentId: ID!, $body: String!) \
+             { updateIssueComment(input: { id: $commentId, body: $body }) { issueComment { id } } }",
+            serde_json::json!({"commentId": comment_id, "body": body}),
+        ),
+        "review-comment" => (
+            "mutation UpdateReviewComment($commentId: ID!, $body: String!) \
+             { updatePullRequestReviewComment(input: { pullRequestReviewCommentId: $commentId, body: $body }) { pullRequestReviewComment { id } } }",
+            serde_json::json!({"commentId": comment_id, "body": body}),
+        ),
+        other => bail!("unsupported comment kind: {other}"),
+    };
+    gh_api_graphql(cwd, query, variables).await?;
+    Ok(())
+}
+
+/// One line position of a review comment draft.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) enum ReviewPosition {
+    Added { new_line: i64 },
+    Deleted { old_line: i64 },
+    Context { old_line: i64, new_line: i64, left: bool },
+}
+
+impl ReviewPosition {
+    fn line_side(&self) -> (i64, &'static str) {
+        match self {
+            ReviewPosition::Added { new_line } => (*new_line, "RIGHT"),
+            ReviewPosition::Deleted { old_line } => (*old_line, "LEFT"),
+            ReviewPosition::Context { old_line, new_line, left } => {
+                if *left { (*old_line, "LEFT") } else { (*new_line, "RIGHT") }
+            }
+        }
+    }
+}
+
+/// One inline comment of a submitted review.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct ReviewCommentDraft {
+    pub path: String,
+    pub position: ReviewPosition,
+    pub start_position: Option<ReviewPosition>,
+    pub body: String,
+}
+
+/// Submit a review via the REST reviews endpoint, porting upstream's
+/// `buildReviewSubmission` (event mapping, position sides, one-line
+/// range collapse).
+pub(crate) async fn pr_submit_review(
+    cwd: &Path,
+    repository: &str,
+    number: i64,
+    verdict: &str,
+    body: &str,
+    comments: &[ReviewCommentDraft],
+    expected_head_sha: Option<&str>,
+) -> Result<()> {
+    let event = match verdict {
+        "comment" => "COMMENT",
+        "approve" => "APPROVE",
+        "request-changes" => "REQUEST_CHANGES",
+        other => bail!("unsupported review verdict: {other}"),
+    };
+    let mut submission = serde_json::json!({
+        "event": event,
+        "body": body,
+        "comments": comments
+            .iter()
+            .map(|comment| {
+                let (line, side) = comment.position.line_side();
+                let mut entry = serde_json::json!({
+                    "path": comment.path,
+                    "line": line,
+                    "side": side,
+                    "body": comment.body,
+                });
+                if let Some(start) = &comment.start_position {
+                    let (start_line, start_side) = start.line_side();
+                    // GitHub refuses a start equal to the end, so a
+                    // one-line range is sent as one line.
+                    if start_line != line || start_side != side {
+                        entry["start_line"] = serde_json::json!(start_line);
+                        entry["start_side"] = serde_json::json!(start_side);
+                    }
+                }
+                entry
+            })
+            .collect::<Vec<_>>(),
+    });
+    if let Some(sha) = expected_head_sha.filter(|text| !text.trim().is_empty()) {
+        submission["commit_id"] = serde_json::json!(sha);
+    }
+    gh_api(
+        cwd,
+        "POST",
+        &format!("repos/{repository}/pulls/{number}/reviews"),
+        Some(&submission),
+    )
+    .await?;
+    Ok(())
+}
+
+/// Reply inside a review thread, after the belongs check.
+pub(crate) async fn pr_reply_to_thread(
+    cwd: &Path,
+    repository: &str,
+    number: i64,
+    thread_id: &str,
+    body: &str,
+) -> Result<()> {
+    assert_subject_belongs(cwd, repository, number, thread_id).await?;
+    gh_api_graphql(
+        cwd,
+        "mutation AddReviewThreadReply($threadId: ID!, $body: String!) \
+         { addPullRequestReviewThreadReply(input: { pullRequestReviewThreadId: $threadId, body: $body }) { comment { id } } }",
+        serde_json::json!({"threadId": thread_id, "body": body}),
+    )
+    .await?;
+    Ok(())
+}
+
+/// Resolve or unresolve a review thread, after the belongs check.
+pub(crate) async fn pr_set_thread_resolution(
+    cwd: &Path,
+    repository: &str,
+    number: i64,
+    thread_id: &str,
+    resolved: bool,
+) -> Result<()> {
+    assert_subject_belongs(cwd, repository, number, thread_id).await?;
+    let query = if resolved {
+        "mutation ResolveReviewThread($threadId: ID!) \
+         { resolveReviewThread(input: { threadId: $threadId }) { thread { isResolved } } }"
+    } else {
+        "mutation UnresolveReviewThread($threadId: ID!) \
+         { unresolveReviewThread(input: { threadId: $threadId }) { thread { isResolved } } }"
+    };
+    gh_api_graphql(cwd, query, serde_json::json!({"threadId": thread_id})).await?;
+    Ok(())
+}
+
+/// Add or remove the viewer's reaction on a pull request (or on a
+/// subject comment/review/thread when `subject_id` is given, after the
+/// belongs check). Content maps through upstream's reaction table.
+pub(crate) async fn pr_set_reaction(
+    cwd: &Path,
+    repository: &str,
+    number: i64,
+    subject_id: Option<&str>,
+    content: &str,
+    reacted: bool,
+) -> Result<()> {
+    let enum_content = match content {
+        "thumbs-up" => "THUMBS_UP",
+        "thumbs-down" => "THUMBS_DOWN",
+        "laugh" => "LAUGH",
+        "hooray" => "HOORAY",
+        "confused" => "CONFUSED",
+        "heart" => "HEART",
+        "rocket" => "ROCKET",
+        "eyes" => "EYES",
+        other => bail!("unsupported reaction content: {other}"),
+    };
+    let subject = match subject_id.filter(|text| !text.trim().is_empty()) {
+        Some(subject) => {
+            assert_subject_belongs(cwd, repository, number, subject).await?;
+            subject.to_string()
+        }
+        None => pr_node_id(cwd, repository, number).await?,
+    };
+    let query = if reacted {
+        "mutation AddReaction($subjectId: ID!, $content: ReactionContent!) \
+         { addReaction(input: { subjectId: $subjectId, content: $content }) { reaction { content } } }"
+    } else {
+        "mutation RemoveReaction($subjectId: ID!, $content: ReactionContent!) \
+         { removeReaction(input: { subjectId: $subjectId, content: $content }) { reaction { content } } }"
+    };
+    gh_api_graphql(
+        cwd,
+        query,
+        serde_json::json!({"subjectId": subject, "content": enum_content}),
+    )
+    .await?;
     Ok(())
 }
 

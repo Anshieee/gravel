@@ -111,6 +111,7 @@ const READ_METHODS: &[&str] = &[
     "pullRequests.linkedThreads",
     "pullRequests.activity",
     "pullRequests.threadComments",
+    "pullRequests.reviewGuide",
     "pullRequests.subscribeRefreshes",
     "pullRequests.subscribeLinkedThreadRefreshes",
     "issues.list",
@@ -468,6 +469,13 @@ async fn dispatch(
         | "pullRequests.linkedThreads"
         | "pullRequests.activity"
         | "pullRequests.threadComments"
+        | "pullRequests.updateComment"
+        | "pullRequests.submitReview"
+        | "pullRequests.replyToThread"
+        | "pullRequests.setThreadResolution"
+        | "pullRequests.setReaction"
+        | "pullRequests.reviewGuide"
+        | "pullRequests.generateReviewGuide"
         | "issues.list"
         | "issues.detail"
         | "issues.comments"
@@ -679,6 +687,17 @@ async fn handle_unary(
         "pullRequests.linkedThreads" => pull_requests_linked_threads(app, payload).await,
         "pullRequests.activity" => pull_requests_activity(app, payload).await,
         "pullRequests.threadComments" => pull_requests_thread_comments(app, payload).await,
+        "pullRequests.updateComment" => pull_requests_update_comment(app, payload).await,
+        "pullRequests.submitReview" => pull_requests_submit_review(app, payload).await,
+        "pullRequests.replyToThread" => pull_requests_reply_to_thread(app, payload).await,
+        "pullRequests.setThreadResolution" => {
+            pull_requests_set_thread_resolution(app, payload).await
+        }
+        "pullRequests.setReaction" => pull_requests_set_reaction(app, payload).await,
+        "pullRequests.reviewGuide" => pull_requests_review_guide(app, payload).await,
+        "pullRequests.generateReviewGuide" => {
+            pull_requests_generate_review_guide(app, payload).await
+        }
         "issues.list" => issues_list(app, payload),
         "issues.detail" => issues_detail(app, payload).await,
         "issues.comments" => issues_comments(payload).await,
@@ -5616,6 +5635,402 @@ async fn pull_requests_linked_refresh_stream(
             }
         }
     }
+}
+
+fn pr_comment_body(payload: &Value) -> Result<String, String> {
+    let body = payload
+        .get("body")
+        .and_then(Value::as_str)
+        .ok_or_else(|| "body required".to_string())?;
+    if body.trim().is_empty() {
+        return Err("body must not be empty".to_string());
+    }
+    if body.encode_utf16().count() > 65_536 {
+        return Err("body exceeds 65536 characters".to_string());
+    }
+    Ok(body.to_string())
+}
+
+fn pr_required_id(payload: &Value, field: &str) -> Result<String, String> {
+    payload
+        .get(field)
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|text| !text.is_empty())
+        .ok_or_else(|| format!("{field} required"))
+        .map(str::to_string)
+}
+
+async fn pull_requests_update_comment(app: &App, payload: &Value) -> Result<Value, String> {
+    let resolved = resolve_ref(app, payload).await?;
+    require_github_identity(&resolved.identity)?;
+    let comment_id = pr_required_id(payload, "commentId")?;
+    let kind = payload
+        .get("kind")
+        .and_then(Value::as_str)
+        .unwrap_or_default()
+        .trim()
+        .to_string();
+    if kind != "issue-comment" && kind != "review-comment" {
+        return Err("kind must be issue-comment or review-comment".to_string());
+    }
+    let body = pr_comment_body(payload)?;
+    crate::forge::pr_update_comment(
+        std::path::Path::new(&resolved.project.path),
+        &resolved.repository,
+        resolved.number,
+        &comment_id,
+        &kind,
+        &body,
+    )
+    .await
+    .map_err(|error| format!("{error:#}"))?;
+    emit_pr_refresh(
+        app,
+        Some(pr_refresh_scope(
+            resolved.project.id,
+            &resolved.identity.host,
+            &resolved.repository,
+            resolved.number,
+        )),
+        "mutation",
+    );
+    Ok(Value::Null)
+}
+
+fn pr_review_position(value: &Value) -> Result<crate::forge::ReviewPosition, String> {
+    let kind = value.get("kind").and_then(Value::as_str).unwrap_or_default().trim();
+    let positive = |field: &str| -> Result<i64, String> {
+        value
+            .get(field)
+            .and_then(Value::as_i64)
+            .filter(|n| *n > 0)
+            .ok_or_else(|| format!("position.{field} must be positive"))
+    };
+    match kind {
+        "added" => Ok(crate::forge::ReviewPosition::Added { new_line: positive("newLine")? }),
+        "deleted" => {
+            Ok(crate::forge::ReviewPosition::Deleted { old_line: positive("oldLine")? })
+        }
+        "context" => {
+            let side = value.get("side").and_then(Value::as_str).unwrap_or_default().trim();
+            if side != "left" && side != "right" {
+                return Err("position.side must be left or right".to_string());
+            }
+            Ok(crate::forge::ReviewPosition::Context {
+                old_line: positive("oldLine")?,
+                new_line: positive("newLine")?,
+                left: side == "left",
+            })
+        }
+        other => Err(format!("unsupported review position kind: {other}")),
+    }
+}
+
+async fn pull_requests_submit_review(app: &App, payload: &Value) -> Result<Value, String> {
+    let resolved = resolve_ref(app, payload).await?;
+    require_github_identity(&resolved.identity)?;
+    let verdict = payload
+        .get("verdict")
+        .and_then(Value::as_str)
+        .unwrap_or_default()
+        .trim()
+        .to_string();
+    if !matches!(verdict.as_str(), "comment" | "approve" | "request-changes") {
+        return Err("verdict must be comment, approve, or request-changes".to_string());
+    }
+    let body = payload.get("body").and_then(Value::as_str).unwrap_or_default().to_string();
+    if body.encode_utf16().count() > 65_536 {
+        return Err("body exceeds 65536 characters".to_string());
+    }
+    let mut comments: Vec<crate::forge::ReviewCommentDraft> = Vec::new();
+    if let Some(items) = payload.get("comments").and_then(Value::as_array) {
+        for item in items {
+            let path = item
+                .get("path")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|text| !text.is_empty())
+                .ok_or_else(|| "comment path required".to_string())?
+                .to_string();
+            let item_body = item
+                .get("body")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|text| !text.is_empty())
+                .ok_or_else(|| "comment body required".to_string())?
+                .to_string();
+            let position = item
+                .get("position")
+                .ok_or_else(|| "comment position required".to_string())?;
+            let start_position = match item.get("startPosition") {
+                None | Some(Value::Null) => None,
+                Some(start) => Some(pr_review_position(start)?),
+            };
+            comments.push(crate::forge::ReviewCommentDraft {
+                path,
+                position: pr_review_position(position)?,
+                start_position,
+                body: item_body,
+            });
+        }
+    }
+    if verdict != "approve" && body.trim().is_empty() && comments.is_empty() {
+        return Err("a non-approve review needs a body or inline comments".to_string());
+    }
+    let expected_head_sha = payload
+        .get("expectedHeadSha")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|text| !text.is_empty())
+        .map(str::to_string);
+    if let Some(expected) = &expected_head_sha {
+        let summary = crate::forge::pr_summary(
+            std::path::Path::new(&resolved.project.path),
+            resolved.number,
+        )
+        .await
+        .map_err(|error| format!("{error:#}"))?;
+        let current = summary.head_sha.as_deref().unwrap_or("unknown");
+        if current != expected {
+            return Err(format!(
+                "The head is now {current}, not {expected}. Review the new commits first."
+            ));
+        }
+    }
+    crate::forge::pr_submit_review(
+        std::path::Path::new(&resolved.project.path),
+        &resolved.repository,
+        resolved.number,
+        &verdict,
+        &body,
+        &comments,
+        expected_head_sha.as_deref(),
+    )
+    .await
+    .map_err(|error| format!("{error:#}"))?;
+    emit_pr_refresh(
+        app,
+        Some(pr_refresh_scope(
+            resolved.project.id,
+            &resolved.identity.host,
+            &resolved.repository,
+            resolved.number,
+        )),
+        "mutation",
+    );
+    Ok(Value::Null)
+}
+
+async fn pull_requests_reply_to_thread(app: &App, payload: &Value) -> Result<Value, String> {
+    let resolved = resolve_ref(app, payload).await?;
+    require_github_identity(&resolved.identity)?;
+    let thread_id = pr_required_id(payload, "threadId")?;
+    let body = pr_comment_body(payload)?;
+    crate::forge::pr_reply_to_thread(
+        std::path::Path::new(&resolved.project.path),
+        &resolved.repository,
+        resolved.number,
+        &thread_id,
+        &body,
+    )
+    .await
+    .map_err(|error| format!("{error:#}"))?;
+    emit_pr_refresh(
+        app,
+        Some(pr_refresh_scope(
+            resolved.project.id,
+            &resolved.identity.host,
+            &resolved.repository,
+            resolved.number,
+        )),
+        "mutation",
+    );
+    Ok(Value::Null)
+}
+
+async fn pull_requests_set_thread_resolution(
+    app: &App,
+    payload: &Value,
+) -> Result<Value, String> {
+    let resolved = resolve_ref(app, payload).await?;
+    require_github_identity(&resolved.identity)?;
+    let thread_id = pr_required_id(payload, "threadId")?;
+    let resolved_flag = payload
+        .get("resolved")
+        .and_then(Value::as_bool)
+        .ok_or_else(|| "resolved required".to_string())?;
+    crate::forge::pr_set_thread_resolution(
+        std::path::Path::new(&resolved.project.path),
+        &resolved.repository,
+        resolved.number,
+        &thread_id,
+        resolved_flag,
+    )
+    .await
+    .map_err(|error| format!("{error:#}"))?;
+    emit_pr_refresh(
+        app,
+        Some(pr_refresh_scope(
+            resolved.project.id,
+            &resolved.identity.host,
+            &resolved.repository,
+            resolved.number,
+        )),
+        "mutation",
+    );
+    Ok(Value::Null)
+}
+
+async fn pull_requests_set_reaction(app: &App, payload: &Value) -> Result<Value, String> {
+    let resolved = resolve_ref(app, payload).await?;
+    require_github_identity(&resolved.identity)?;
+    let content = payload
+        .get("content")
+        .and_then(Value::as_str)
+        .unwrap_or_default()
+        .trim()
+        .to_string();
+    let reacted = payload
+        .get("reacted")
+        .and_then(Value::as_bool)
+        .ok_or_else(|| "reacted required".to_string())?;
+    let subject_id = payload
+        .get("subjectId")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|text| !text.is_empty())
+        .map(str::to_string);
+    crate::forge::pr_set_reaction(
+        std::path::Path::new(&resolved.project.path),
+        &resolved.repository,
+        resolved.number,
+        subject_id.as_deref(),
+        &content,
+        reacted,
+    )
+    .await
+    .map_err(|error| format!("{error:#}"))?;
+    emit_pr_refresh(
+        app,
+        Some(pr_refresh_scope(
+            resolved.project.id,
+            &resolved.identity.host,
+            &resolved.repository,
+            resolved.number,
+        )),
+        "mutation",
+    );
+    Ok(Value::Null)
+}
+
+fn pr_guide_key(identity: &ForgeIdentity, repository: &str, number: i64) -> String {
+    format!("{}|{}|{}", identity.host, repository, number)
+}
+
+async fn pr_guide_stored(app: &App, resolved: &ResolvedRef) -> Result<Value, String> {
+    match app
+        .store
+        .review_guide(&resolved.identity.host, &resolved.repository, resolved.number)
+        .map_err(|error| error.to_string())?
+    {
+        Some((_head_sha, guide_json)) => serde_json::from_str(&guide_json)
+            .map_err(|error| format!("stored review guide is unreadable: {error}")),
+        None => Ok(Value::Null),
+    }
+}
+
+async fn pr_current_head_sha(resolved: &ResolvedRef) -> Result<Option<String>, String> {
+    if resolved.identity.kind != "github" {
+        return Ok(None);
+    }
+    let summary = crate::forge::pr_summary(
+        std::path::Path::new(&resolved.project.path),
+        resolved.number,
+    )
+    .await
+    .map_err(|error| format!("{error:#}"))?;
+    Ok(summary.head_sha)
+}
+
+fn pr_guide_run(app: &App, key: &str) -> Option<Value> {
+    let runs = app.guide_runs.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+    runs.get(key).cloned()
+}
+
+fn pr_guide_result(guide: Value, run: Option<Value>, current_head_sha: Option<String>) -> Value {
+    json!({
+        "guide": guide,
+        "run": run,
+        "currentHeadSha": current_head_sha,
+    })
+}
+
+async fn pull_requests_review_guide(app: &App, payload: &Value) -> Result<Value, String> {
+    let resolved = resolve_ref(app, payload).await?;
+    let guide = pr_guide_stored(app, &resolved).await?;
+    let current = pr_current_head_sha(&resolved).await?;
+    let key = pr_guide_key(&resolved.identity, &resolved.repository, resolved.number);
+    Ok(pr_guide_result(guide, pr_guide_run(app, &key), current))
+}
+
+async fn pull_requests_generate_review_guide(
+    app: &App,
+    payload: &Value,
+) -> Result<Value, String> {
+    let resolved = resolve_ref(app, payload).await?;
+    require_github_identity(&resolved.identity)?;
+    let settings = merged_server_settings(app)?;
+    if settings.get("reviewGuidesEnabled") != Some(&Value::Bool(true)) {
+        return Err(
+            "Review guides are off. Turn them on in Settings → Source control & issues."
+                .to_string(),
+        );
+    }
+    let guide = pr_guide_stored(app, &resolved).await?;
+    let current = pr_current_head_sha(&resolved).await?;
+    let Some(head_sha) = current.clone().filter(|text| !text.trim().is_empty()) else {
+        return Err("This pull request has no head commit to guide a review of.".to_string());
+    };
+    emit_pr_refresh(
+        app,
+        Some(pr_refresh_scope(
+            resolved.project.id,
+            &resolved.identity.host,
+            &resolved.repository,
+            resolved.number,
+        )),
+        "invalidate",
+    );
+    let key = pr_guide_key(&resolved.identity, &resolved.repository, resolved.number);
+    let started_at = iso_utc(now_millis() / 1000);
+    let running = json!({
+        "_tag": "Running",
+        "headSha": head_sha,
+        "startedAt": started_at,
+    });
+    {
+        let mut runs = app.guide_runs.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+        runs.insert(key.clone(), running.clone());
+    }
+    // Stage A: no text-generation backend exists on this server yet, so
+    // the claimed run finishes as a Failed run with an honest detail
+    // instead of a fabricated guide. Upstream shapes this the same way
+    // for generation failures.
+    let runs = app.guide_runs.clone();
+    let failed_key = key.clone();
+    let failed_head = head_sha.clone();
+    tokio::spawn(async move {
+        let failed = json!({
+            "_tag": "Failed",
+            "headSha": failed_head,
+            "failedAt": iso_utc(now_millis() / 1000),
+            "detail": "Review guide generation is not available on this server.",
+        });
+        let mut runs = runs.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+        runs.insert(failed_key, failed);
+    });
+    Ok(pr_guide_result(guide, Some(running), current))
 }
 
 async fn pull_requests_list_stats(app: &App, payload: &Value) -> Result<Value, String> {

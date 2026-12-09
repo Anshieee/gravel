@@ -4935,3 +4935,341 @@ exit 1
     serve.abort();
     Ok(())
 }
+
+/// `pullRequests.updateComment/submitReview/replyToThread/
+/// setThreadResolution/setReaction/reviewGuide/generateReviewGuide`
+/// over a real websocket against a fixture `gh`: GraphQL mutations are
+/// captured via their `--input` files, the review submission via the
+/// REST reviews call, and guide generation runs the honest stage-A
+/// Running→Failed path (no text-generation backend exists yet).
+#[cfg(unix)]
+#[tokio::test]
+async fn pull_requests_mutations_and_review_guide_over_websocket_with_fixture_gh(
+) -> Result<()> {
+    use futures_util::{SinkExt as _, StreamExt as _};
+    use std::os::unix::fs::PermissionsExt as _;
+
+    let directory = tempfile::tempdir()?;
+    for arguments in [
+        ["init", "--quiet"].as_slice(),
+        &["remote", "add", "origin", "https://github.com/example/repo.git"],
+    ] {
+        anyhow::ensure!(
+            std::process::Command::new("git")
+                .args(arguments)
+                .current_dir(directory.path())
+                .status()?
+                .success(),
+            "could not prepare test Git repository"
+        );
+    }
+    let capture_dir = directory.path().join("capture");
+    std::fs::create_dir_all(&capture_dir)?;
+    let fixture = directory.path().join("fixture-gh");
+    std::fs::write(
+        &fixture,
+        format!(
+            r#"#!/bin/sh
+for a in "$@"; do
+  case "$a" in --input=*) f=${{a#--input=}}; cp "$f" "{cap}/last-input.json" 2>/dev/null || true ;; esac
+done
+case "$1" in
+  api)
+    case "$2" in
+      graphql)
+        q=$(cat "$f")
+        case "$q" in
+          *PullRequestSubject*)
+            case "$q" in
+              *PRRT_other*) printf '{{"data":{{"repository":{{"pullRequest":{{"id":"PR_node42"}}}},"node":{{"id":"PRRT_other","pullRequest":{{"id":"PR_other"}}}}}}}}\n' ;;
+              *IC_wrong*) printf '{{"data":{{"repository":{{"pullRequest":{{"id":"PR_node42"}}}},"node":{{"id":"IC_wrong","issue":{{"number":7}}}}}}}}\n' ;;
+              *) printf '{{"data":{{"repository":{{"pullRequest":{{"id":"PR_node42"}}}},"node":{{"id":"subject-1","pullRequest":{{"id":"PR_node42"}}}}}}}}\n' ;;
+            esac
+            exit 0 ;;
+          *PullRequestNodeId*) printf '{{"data":{{"repository":{{"pullRequest":{{"id":"PR_node42"}}}}}}}}\n'; exit 0 ;;
+          *) printf '{{"data":{{}}}}\n'; exit 0 ;;
+        esac ;;
+      "repos/example/repo/pulls/42/reviews") printf '{{"id":555}}\n'; exit 0 ;;
+    esac ;;
+  pr)
+    if [ "$2" = "view" ] && [ "$3" = "42" ]; then
+      cat <<'JSON'
+{{"number": 42, "title": "Fix the frobnicate", "url": "https://github.com/example/repo/pull/42", "state": "OPEN", "isDraft": false, "author": {{"login": "octocat"}}, "headRefName": "fix/frob", "baseRefName": "main", "headRefOid": "abc123def456", "additions": 120, "deletions": 30, "changedFiles": 4, "statusCheckRollup": [], "createdAt": "2026-12-01T10:00:00Z", "updatedAt": "2026-12-02T11:00:00Z", "closedAt": null, "mergedAt": null, "labels": []}}
+JSON
+      exit 0
+    fi ;;
+esac
+echo "fixture gh: unsupported command: $*" >&2
+exit 1
+"#,
+            cap = capture_dir.display(),
+        ),
+    )?;
+    let mut perms = std::fs::metadata(&fixture)?.permissions();
+    perms.set_mode(0o755);
+    std::fs::set_permissions(&fixture, perms)?;
+    let _gh_guard = GhBinGuard::set(&fixture);
+
+    let store = Store::open(Path::new(":memory:"))?;
+    let project = store.add_project(directory.path().to_str().unwrap(), "Demo")?;
+    let server = Server::new(
+        store.clone(),
+        directory.path().join("worktrees"),
+        None,
+        None,
+    )?;
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
+    let addr = listener.local_addr()?;
+    let serve_router = server.router();
+    let serve = tokio::spawn(async move {
+        let _ = axum::serve(listener, serve_router).await;
+    });
+    let (mut socket, _) =
+        tokio_tungstenite::connect_async(format!("ws://{addr}/ws?orchestrationProtocol=2")).await?;
+    type ClientSocket = tokio_tungstenite::WebSocketStream<
+        tokio_tungstenite::MaybeTlsStream<tokio::net::TcpStream>,
+    >;
+    async fn recv_json(socket: &mut ClientSocket) -> Result<Value> {
+        let message = tokio::time::timeout(Duration::from_secs(10), socket.next())
+            .await?
+            .expect("frame")?;
+        Ok(serde_json::from_str(&message.into_text()?)?)
+    }
+    async fn send_json(socket: &mut ClientSocket, value: Value) -> Result<()> {
+        socket
+            .send(tokio_tungstenite::tungstenite::Message::Text(
+                value.to_string().into(),
+            ))
+            .await?;
+        Ok(())
+    }
+    async fn request(
+        socket: &mut ClientSocket,
+        id: i64,
+        tag: &str,
+        payload: Value,
+    ) -> Result<Value> {
+        send_json(
+            socket,
+            json!({"_tag": "Request", "id": id, "tag": tag, "payload": payload, "headers": []}),
+        )
+        .await?;
+        recv_json(socket).await
+    }
+    let last_input = |name: &str| -> Result<String> {
+        std::fs::read_to_string(capture_dir.join("last-input.json"))
+            .map_err(|_| anyhow::anyhow!("no captured input for {name}"))
+    };
+    let reference = |extra: Value| {
+        let mut payload = json!({
+            "projectId": project.id.to_string(),
+            "repository": "example/repo",
+            "number": 42,
+        });
+        payload.as_object_mut().unwrap().extend(extra.as_object().unwrap().clone());
+        payload
+    };
+
+    // updateComment: both kinds route to their own mutation; a subject
+    // from another pull request is refused before any mutation.
+    let reply = request(
+        &mut socket,
+        1,
+        "pullRequests.updateComment",
+        reference(json!({ "commentId": "IC_1", "kind": "issue-comment", "body": "Edited" })),
+    )
+    .await?;
+    assert_eq!(reply["exit"]["_tag"], "Success", "{reply}");
+    assert!(last_input("issue")?.contains("UpdateIssueComment"));
+    let reply = request(
+        &mut socket,
+        2,
+        "pullRequests.updateComment",
+        reference(json!({ "commentId": "RC_1", "kind": "review-comment", "body": "Edited too" })),
+    )
+    .await?;
+    assert_eq!(reply["exit"]["_tag"], "Success", "{reply}");
+    assert!(last_input("review")?.contains("UpdateReviewComment"));
+    let reply = request(
+        &mut socket,
+        3,
+        "pullRequests.updateComment",
+        reference(json!({ "commentId": "IC_wrong", "kind": "issue-comment", "body": "Nope" })),
+    )
+    .await?;
+    assert_eq!(reply["exit"]["_tag"], "Failure", "{reply}");
+    assert!(
+        reply["exit"]["cause"][0]["defect"]
+            .as_str()
+            .unwrap()
+            .contains("does not belong to this pull request"),
+        "{reply}"
+    );
+
+    // submitReview: event/commit mapping, one-line range collapse, and
+    // the pinned-head refusal.
+    let reply = request(
+        &mut socket,
+        4,
+        "pullRequests.submitReview",
+        reference(json!({
+            "verdict": "approve",
+            "body": "Ship it",
+            "expectedHeadSha": "abc123def456",
+            "comments": [
+                { "path": "src/main.rs", "position": { "kind": "added", "newLine": 10 }, "startPosition": { "kind": "added", "newLine": 10 }, "body": "Nice" },
+                { "path": "src/old.rs", "position": { "kind": "context", "oldLine": 3, "newLine": 4, "side": "left" }, "body": "Hmm" }
+            ]
+        })),
+    )
+    .await?;
+    assert_eq!(reply["exit"]["_tag"], "Success", "{reply}");
+    let submission: Value = serde_json::from_str(&last_input("review")?)?;
+    assert_eq!(submission["event"], "APPROVE");
+    assert_eq!(submission["commit_id"], "abc123def456");
+    assert_eq!(submission["comments"][0]["line"], 10);
+    assert_eq!(submission["comments"][0]["side"], "RIGHT");
+    assert!(submission["comments"][0].get("start_line").is_none(), "{submission}");
+    assert_eq!(submission["comments"][1]["line"], 3);
+    assert_eq!(submission["comments"][1]["side"], "LEFT");
+    let reply = request(
+        &mut socket,
+        5,
+        "pullRequests.submitReview",
+        reference(json!({
+            "verdict": "comment", "body": "Stale", "expectedHeadSha": "deadbeef", "comments": []
+        })),
+    )
+    .await?;
+    assert_eq!(reply["exit"]["_tag"], "Failure", "{reply}");
+    assert!(
+        reply["exit"]["cause"][0]["defect"]
+            .as_str()
+            .unwrap()
+            .contains("The head is now abc123def456, not deadbeef"),
+        "{reply}"
+    );
+
+    // reply + resolution mutations.
+    let reply = request(
+        &mut socket,
+        6,
+        "pullRequests.replyToThread",
+        reference(json!({ "threadId": "PRRT_thread1", "body": "Reply text" })),
+    )
+    .await?;
+    assert_eq!(reply["exit"]["_tag"], "Success", "{reply}");
+    assert!(last_input("reply")?.contains("addPullRequestReviewThreadReply"));
+    let reply = request(
+        &mut socket,
+        7,
+        "pullRequests.setThreadResolution",
+        reference(json!({ "threadId": "PRRT_thread1", "resolved": true })),
+    )
+    .await?;
+    assert_eq!(reply["exit"]["_tag"], "Success", "{reply}");
+    assert!(last_input("resolve")?.contains("mutation ResolveReviewThread"));
+    let reply = request(
+        &mut socket,
+        8,
+        "pullRequests.setThreadResolution",
+        reference(json!({ "threadId": "PRRT_thread1", "resolved": false })),
+    )
+    .await?;
+    assert_eq!(reply["exit"]["_tag"], "Success", "{reply}");
+    assert!(last_input("unresolve")?.contains("mutation UnresolveReviewThread"));
+
+    // Reactions: PR subject resolves through the node-id read; an
+    // explicit subject goes through the belongs check first.
+    let reply = request(
+        &mut socket,
+        9,
+        "pullRequests.setReaction",
+        reference(json!({ "content": "thumbs-up", "reacted": true })),
+    )
+    .await?;
+    assert_eq!(reply["exit"]["_tag"], "Success", "{reply}");
+    let captured = last_input("reaction")?;
+    assert!(captured.contains("addReaction"), "{captured}");
+    assert!(captured.contains("THUMBS_UP"), "{captured}");
+    assert!(captured.contains("PR_node42"), "{captured}");
+    let reply = request(
+        &mut socket,
+        10,
+        "pullRequests.setReaction",
+        reference(json!({ "subjectId": "PRRT_thread1", "content": "heart", "reacted": false })),
+    )
+    .await?;
+    assert_eq!(reply["exit"]["_tag"], "Success", "{reply}");
+    let captured = last_input("unreaction")?;
+    assert!(captured.contains("removeReaction"), "{captured}");
+    assert!(captured.contains("HEART"), "{captured}");
+
+    // Review guide stage A: get shows the live head with no guide/run;
+    // generate refuses while guides are off (upstream's exact detail),
+    // then claims a Running run that finishes Failed (no text-gen
+    // backend on this server) without fabricating a guide.
+    let reply = request(&mut socket, 11, "pullRequests.reviewGuide", reference(json!({}))).await?;
+    assert_eq!(reply["exit"]["_tag"], "Success", "{reply}");
+    assert_eq!(reply["exit"]["value"]["guide"], Value::Null);
+    assert_eq!(reply["exit"]["value"]["run"], Value::Null);
+    assert_eq!(reply["exit"]["value"]["currentHeadSha"], "abc123def456");
+    let reply = request(
+        &mut socket,
+        12,
+        "pullRequests.generateReviewGuide",
+        reference(json!({})),
+    )
+    .await?;
+    assert_eq!(reply["exit"]["_tag"], "Failure", "{reply}");
+    assert!(
+        reply["exit"]["cause"][0]["defect"]
+            .as_str()
+            .unwrap()
+            .contains("Review guides are off"),
+        "{reply}"
+    );
+    let reply = request(
+        &mut socket,
+        13,
+        "server.updateSettings",
+        json!({ "patch": { "reviewGuidesEnabled": true } }),
+    )
+    .await?;
+    assert_eq!(reply["exit"]["_tag"], "Success", "{reply}");
+    let reply = request(
+        &mut socket,
+        14,
+        "pullRequests.generateReviewGuide",
+        reference(json!({})),
+    )
+    .await?;
+    assert_eq!(reply["exit"]["_tag"], "Success", "{reply}");
+    assert_eq!(reply["exit"]["value"]["run"]["_tag"], "Running");
+    assert_eq!(reply["exit"]["value"]["run"]["headSha"], "abc123def456");
+    let mut final_run = Value::Null;
+    for id in 15..25 {
+        let reply = request(
+            &mut socket,
+            id,
+            "pullRequests.reviewGuide",
+            reference(json!({})),
+        )
+        .await?;
+        assert_eq!(reply["exit"]["_tag"], "Success", "{reply}");
+        assert_eq!(reply["exit"]["value"]["guide"], Value::Null, "{reply}");
+        final_run = reply["exit"]["value"]["run"].clone();
+        if final_run["_tag"] == "Failed" {
+            break;
+        }
+    }
+    assert_eq!(final_run["_tag"], "Failed", "{final_run}");
+    assert!(
+        final_run["detail"].as_str().unwrap().contains("not available on this server"),
+        "{final_run}"
+    );
+
+    drop(socket);
+    serve.abort();
+    Ok(())
+}

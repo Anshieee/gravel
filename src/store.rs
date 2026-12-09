@@ -257,6 +257,15 @@ impl Store {
                 number INTEGER NOT NULL,
                 UNIQUE (thread_id, host, repository, number)
             );
+            CREATE TABLE IF NOT EXISTS pull_request_review_guides (
+                host TEXT NOT NULL,
+                repository TEXT NOT NULL,
+                number INTEGER NOT NULL,
+                head_sha TEXT NOT NULL,
+                guide_json TEXT NOT NULL,
+                generated_at TEXT NOT NULL,
+                PRIMARY KEY (host, repository, number)
+            );
             CREATE TABLE IF NOT EXISTS schedules (
                 id INTEGER PRIMARY KEY AUTOINCREMENT,
                 thread_id INTEGER NOT NULL REFERENCES threads(id),
@@ -904,6 +913,51 @@ impl Store {
                 .query_map(params![host, repository, number], thread_row)?
                 .collect::<rusqlite::Result<_>>()?;
             Ok(threads)
+        })
+    }
+
+    /// The stored review guide for one pull request, as its JSON text,
+    /// when one was generated for a head commit.
+    pub fn review_guide(
+        &self,
+        host: &str,
+        repository: &str,
+        number: i64,
+    ) -> Result<Option<(String, String)>> {
+        self.query(|conn| {
+            Ok(conn
+                .query_row(
+                    "SELECT head_sha, guide_json FROM pull_request_review_guides
+                     WHERE host = ?1 AND repository = ?2 AND number = ?3",
+                    params![host, repository, number],
+                    |row| Ok((row.get(0)?, row.get(1)?)),
+                )
+                .optional()?)
+        })
+    }
+
+    /// Persist (or replace) the review guide for one pull request.
+    pub fn save_review_guide(
+        &self,
+        host: &str,
+        repository: &str,
+        number: i64,
+        head_sha: &str,
+        guide_json: &str,
+        generated_at: &str,
+    ) -> Result<()> {
+        self.query(|conn| {
+            conn.execute(
+                "INSERT INTO pull_request_review_guides
+                    (host, repository, number, head_sha, guide_json, generated_at)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6)
+                 ON CONFLICT(host, repository, number) DO UPDATE SET
+                    head_sha = excluded.head_sha,
+                    guide_json = excluded.guide_json,
+                    generated_at = excluded.generated_at",
+                params![host, repository, number, head_sha, guide_json, generated_at],
+            )?;
+            Ok(())
         })
     }
 

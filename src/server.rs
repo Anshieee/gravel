@@ -60,6 +60,9 @@ pub(crate) struct App {
     pub(crate) pr_refresh_state: Arc<SyncMutex<PrRefreshState>>,
     /// Linked-thread change counter (`pullRequests.subscribeLinkedThreadRefreshes`).
     pub(crate) pr_linked: tokio::sync::watch::Sender<i64>,
+    /// In-flight review-guide generation runs, keyed by
+    /// `host|repository|number` (`pullRequests.reviewGuide`).
+    pub(crate) guide_runs: Arc<SyncMutex<HashMap<String, serde_json::Value>>>,
 }
 
 /// Refresh-subscription state for pull requests. `stream_id` is minted on
@@ -116,6 +119,7 @@ impl Server {
                 pr_refresh: broadcast::channel(64).0,
                 pr_refresh_state: Arc::default(),
                 pr_linked: tokio::sync::watch::channel(0).0,
+                guide_runs: Arc::default(),
             },
         })
     }

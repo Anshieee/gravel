@@ -871,9 +871,62 @@ pub(crate) fn environment_descriptor_value(store: &Store) -> Value {
     json!({
         "environmentId": "local",
         "label": environment_label(store),
-        "platform": { "os": platform_os(), "arch": platform_arch() },
+        "platform": {
+            "os": platform_os(),
+            "arch": platform_arch(),
+            "machine": "server",
+        },
         "serverVersion": env!("CARGO_PKG_VERSION"),
-        "capabilities": {},
+        "orchestrationProtocolVersion": 2,
+        "capabilities": environment_capabilities_value(),
+    })
+}
+
+/// Capabilities this host really serves, using upstream names so clients
+/// hide or offer features exactly where Workbench supports them. Anything
+/// not implemented stays absent rather than being claimed.
+pub(crate) fn environment_capabilities_value() -> Value {
+    json!({
+        "repositoryIdentity": true,
+        "connectionProbe": true,
+        "accessTokenRenewal": true,
+        "attachmentUploads": true,
+        "fileAttachments": {
+            "maxUploadBytes": crate::attachments::MAX_ATTACHMENT_BYTES,
+        },
+        "pullRequests": true,
+        "pullRequestChecks": true,
+        "issues": true,
+        "vcsBranchStatus": true,
+        "inlineMessageContext": true,
+        "storageCleanup": true,
+        "storageCleanupRun": true,
+        "databaseStorage": true,
+        "otlpEndpointCheck": true,
+        "secretSourceCheck": true,
+        "projectWorktreeCleanup": true,
+        "worktreesDirectory": true,
+        "threadForceStop": true,
+        "environmentThemes": true,
+        "threadPinning": true,
+        "threadPullRequestLinking": true,
+        "threadStop": true,
+        "localServerStop": true,
+        "threadPullRequests": true,
+        "threadPullRequestWatch": true,
+        "pullRequestStackActions": true,
+        "npmReleaseLookup": true,
+        "projectCloneTracking": true,
+        "ignoredFileListing": true,
+        "ignoredFileSearch": true,
+        "environmentName": true,
+        "commandOutputStreaming": true,
+        "serverBrowser": true,
+        "triage": true,
+        "htmlPreviewTheme": true,
+        "linkedThreadRefreshes": true,
+        "agentFeedback": true,
+        "issueLinkedThreads": true,
     })
 }
 

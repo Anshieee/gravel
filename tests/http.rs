@@ -240,7 +240,45 @@ async fn environment_descriptor_and_auth_session_match_upstream_contract() -> Re
             .is_some_and(|label| !label.is_empty())
     );
     assert_eq!(descriptor["serverVersion"], env!("CARGO_PKG_VERSION"));
-    assert_eq!(descriptor["capabilities"], json!({}));
+    assert_eq!(descriptor["orchestrationProtocolVersion"], 2);
+    assert_eq!(descriptor["platform"]["machine"], "server");
+    let capabilities = descriptor["capabilities"].as_object().expect("capabilities");
+    for advertised in [
+        "connectionProbe",
+        "accessTokenRenewal",
+        "attachmentUploads",
+        "pullRequests",
+        "pullRequestChecks",
+        "issues",
+        "vcsBranchStatus",
+        "storageCleanup",
+        "databaseStorage",
+        "otlpEndpointCheck",
+        "threadForceStop",
+        "threadStop",
+        "serverBrowser",
+        "triage",
+    ] {
+        assert_eq!(capabilities[advertised], true, "missing {advertised}");
+    }
+    // Unimplemented subsystems are absent, not claimed.
+    for absent in [
+        "peerLinks",
+        "sideChats",
+        "mcpApps",
+        "serverSelfUpdate",
+        "voiceTranscription",
+        "oneTimeSchedules",
+    ] {
+        assert!(
+            capabilities.get(absent).is_none(),
+            "must not claim {absent}"
+        );
+    }
+    assert_eq!(
+        capabilities["fileAttachments"]["maxUploadBytes"],
+        json!(32 * 1024)
+    );
     assert!(
         ["darwin", "linux", "windows", "unknown"]
             .contains(&descriptor["platform"]["os"].as_str().unwrap_or_default())

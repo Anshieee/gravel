@@ -10397,3 +10397,33 @@ async fn general_notifications_preferences_persist_and_drive_the_client_script()
     assert!(script.contains("workbench_notification_mode"), "{script}");
     Ok(())
 }
+
+#[tokio::test]
+async fn thread_composer_has_an_inline_provider_model_picker() -> Result<()> {
+    let directory = tempfile::tempdir()?;
+    let store = Store::open(Path::new(":memory:"))?;
+    let project = store.add_project(directory.path().to_str().unwrap(), "Demo")?;
+    let thread = store.add_thread(
+        project.id,
+        &project.path,
+        &workbench::store::ThreadSettings {
+            title: "Picker thread".into(),
+            provider: "codex".into(),
+            model: Some("gpt-test".into()),
+            writable: true,
+        },
+    )?;
+    let router = Server::new(store, directory.path().join("worktrees"), None, None)?.router();
+
+    let page = text(get(&router, &format!("/?thread={}", thread.id)).await?).await?;
+    assert!(page.contains("id=\"composer-model-picker\""), "{page}");
+    assert!(page.contains("form=\"composer-settings\""), "{page}");
+    assert!(page.contains("id=\"composer-settings\""), "{page}");
+    assert!(
+        page.contains(&format!("action=\"/thread/{}/settings\"", thread.id)),
+        "{page}"
+    );
+    assert!(page.contains("value=\"gpt-test\""), "{page}");
+    assert!(page.contains(">codex<") || page.contains("Codex"), "{page}");
+    Ok(())
+}

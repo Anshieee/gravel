@@ -528,14 +528,30 @@ fn selected_thread_html(page: &Page<'_>, thread: &Thread) -> String {
         let prompt_label = esc(&tr(page, "prompt"));
         let placeholder = esc(&tr(page, "composer_placeholder"));
         let action_attr = esc(&action);
+        // Inline provider/model picker (upstream composer model picker).
+        // Its controls belong to `composer-settings`, a sibling form emitted
+        // after the composer so forms are never nested.
+        let provider_select =
+            provider_options(page.locale, page.providers, Some(thread.provider.as_str()));
+        let model_input = esc(thread.model.as_deref().unwrap_or_default());
         write!(out, r#"<form id="composer" class="composer-form" method="post" action="/thread/{id}/send" enctype="multipart/form-data">
 <label class="visually-hidden" for="prompt">{prompt_label}</label>
 <textarea id="prompt" name="prompt" rows="2" placeholder="{placeholder}"{disabled}></textarea>
 <div class="composer-toolbar">{}<span class="spacer"></span>
-<a class="model-picker" href="/?thread={id}&amp;inspector=true#thread-settings" title="Change model">{} <span>{provider} {model}</span> <span class="reasoning-label">{reasoning}</span></a>
+<details class="model-picker" id="composer-model-picker"><summary title="Change model">{} <span>{provider} {model}</span> <span class="reasoning-label">{reasoning}</span></summary>
+<div class="picker-fields"><label>{provider_word} <select name="provider" form="composer-settings" required>{provider_select}</select></label>
+<label>{model_word} <input name="model" form="composer-settings" value="{model_input}" placeholder="{provider_default}"></label>
+<button class="btn" type="submit" form="composer-settings">{save}</button></div></details>
 <button class="btn btn-primary send-button" type="submit" aria-label="{action_attr}" title="{action_attr}"{disabled}>{}</button>
-</div></form>"#,
+</div></form>
+<form id="composer-settings" method="post" action="/thread/{id}/settings"><input type="hidden" name="title" value="{title}"><input type="hidden" name="writable" value="{writable}"></form>"#,
             attachment_input(page.locale, "message-attachments", disabled), symbol("provider"), symbol("send"),
+            provider_word = esc(&tr(page, "provider")),
+            model_word = esc(&tr(page, "model")),
+            provider_default = esc(&tr(page, "provider_default")),
+            save = esc(&tr(page, "save")),
+            title = esc(&thread.title),
+            writable = if thread.writable { "true" } else { "" },
         ).unwrap();
         if active {
             let cancel_run_label = esc(&tr(page, "cancel_run"));

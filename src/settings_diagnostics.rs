@@ -1,13 +1,15 @@
 use std::fmt::Write;
 
 use axum::{
-    extract::{Request, State},
+    Extension, Form,
+    extract::{Query, Request, State},
+    http::HeaderMap,
     response::Html,
 };
 
 use crate::{
-    auth,
-    diagnostics::{self, ProcessDiagnostics},
+    auth::{self, Principal},
+    diagnostics::{self, ProcessDiagnostics, ProcessSignal, SignalInput},
     server::{ApiError, App},
     settings_ui::{render_shell, theme_from_headers},
     web::{esc, symbol},
@@ -54,8 +56,73 @@ pub(crate) async fn maintenance_page(
     )))
 }
 
-pub(crate) async fn diagnostics_page(State(app): State<App>, req: Request) -> Html<String> {
-    let theme = theme_from_headers(req.headers());
+pub(crate) async fn diagnostics_page(
+    State(app): State<App>,
+    Extension(principal): Extension<Principal>,
+    headers: HeaderMap,
+) -> Result<Html<String>, ApiError> {
+    require_diagnostics(principal)?;
+    Ok(render_diagnostics(&app, &headers, None).await)
+}
+
+pub(crate) async fn confirm_signal(
+    State(app): State<App>,
+    Extension(principal): Extension<Principal>,
+    Query(input): Query<SignalInput>,
+    headers: HeaderMap,
+) -> Result<Html<String>, ApiError> {
+    require_diagnostics(principal)?;
+    if !matches!(input.signal, ProcessSignal::Kill) || input.pid == 0 {
+        return Err(ApiError::bad("Invalid process signal"));
+    }
+    let content = format!(
+        r#"<section class="settings-group"><div class="settings-row"><div>
+<h2 class="settings-row-title">Send SIGKILL to process {}?</h2>
+<p class="settings-row-description">The process cannot handle this signal.</p></div>
+<form class="diagnostic-signal-actions" method="post" action="/settings/diagnostics/signal#processes">
+{}
+<a class="btn" href="/settings/diagnostics#processes">Cancel</a>
+<button class="btn diagnostic-kill" name="signal" value="SIGKILL">Send SIGKILL</button>
+</form></div></section>"#,
+        input.pid,
+        process_identity_fields(input.pid, input.start_time_ms),
+    );
+    Ok(Html(render_shell(
+        &app,
+        theme_from_headers(&headers),
+        "/settings/diagnostics",
+        "Diagnostics",
+        &content,
+    )))
+}
+
+pub(crate) async fn send_signal(
+    State(app): State<App>,
+    Extension(principal): Extension<Principal>,
+    headers: HeaderMap,
+    Form(input): Form<SignalInput>,
+) -> Result<Html<String>, ApiError> {
+    require_diagnostics(principal)?;
+    if input.pid == 0 {
+        return Err(ApiError::bad("Process ID must be positive"));
+    }
+    let pid = input.pid;
+    let notice = diagnostics::signal(input)
+        .await
+        .map_or_else(|error| error, |()| format!("Signal sent to process {pid}."));
+    Ok(render_diagnostics(&app, &headers, Some(&notice)).await)
+}
+
+fn require_diagnostics(principal: Principal) -> Result<(), ApiError> {
+    if principal.administers() {
+        Ok(())
+    } else {
+        Err(ApiError::forbidden("Administrator access required"))
+    }
+}
+
+async fn render_diagnostics(app: &App, headers: &HeaderMap, notice: Option<&str>) -> Html<String> {
+    let theme = theme_from_headers(headers);
     let snapshot = diagnostics::sample().await;
     let processes = &snapshot.processes;
     let host = &snapshot.host;
@@ -183,7 +250,7 @@ pub(crate) async fn diagnostics_page(State(app): State<App>, req: Request) -> Ht
         "terminal",
         Some("processes"),
         None,
-        &live_processes(processes),
+        &live_processes(processes, notice),
     );
     section(
         &mut content,
@@ -217,7 +284,7 @@ pub(crate) async fn diagnostics_page(State(app): State<App>, req: Request) -> Ht
         ),
     );
     Html(render_shell(
-        &app,
+        app,
         theme,
         "/settings/diagnostics",
         "Diagnostics",
@@ -279,7 +346,7 @@ fn details(values: &[(&str, String)]) -> String {
     rows
 }
 
-fn live_processes(snapshot: &ProcessDiagnostics) -> String {
+fn live_processes(snapshot: &ProcessDiagnostics, notice: Option<&str>) -> String {
     let mut out = format!(
         r#"<div class="diagnostic-grid">{}</div>"#,
         [
@@ -294,21 +361,38 @@ fn live_processes(snapshot: &ProcessDiagnostics) -> String {
         ]
         .concat()
     );
+    if let Some(notice) = notice {
+        write!(out, r#"<p class="diagnostic-notice" role="status">{}</p>"#, esc(notice)).unwrap();
+    }
     if snapshot.processes.is_empty() {
         out.push_str(r#"<p class="diagnostic-notice">No live descendant processes found.</p>"#);
         return out;
     }
     out.push_str(r#"<div class="diagnostic-table"><table><thead><tr>
 <th scope="col">Name</th><th scope="col">CPU</th><th scope="col">Memory</th><th scope="col">Status</th>
-<th scope="col">PID</th><th scope="col">Parent PID</th><th scope="col">Elapsed</th>
-</tr></thead><tbody>"#);
+<th scope="col">PID</th><th scope="col">Parent PID</th><th scope="col">Elapsed</th>"#);
+    if cfg!(target_os = "linux") {
+        out.push_str(r#"<th scope="col">Actions</th>"#);
+    }
+    out.push_str("</tr></thead><tbody>");
     for row in &snapshot.processes {
-        write!(out, r#"<tr><th scope="row">{}</th><td>{}</td><td>{}</td><td>{}</td><td>{}</td><td>{}</td><td>{}</td></tr>"#,
+        write!(out, r#"<tr><th scope="row">{}</th><td>{}</td><td>{}</td><td>{}</td><td>{}</td><td>{}</td><td>{}</td>"#,
             esc(&row.command), percent(Some(row.cpu_percent)), memory(Some(row.rss_bytes)),
             esc(&row.status), row.pid, row.ppid, esc(&row.elapsed)).unwrap();
+        if cfg!(target_os = "linux") {
+            write!(out, r#"<td><form class="diagnostic-signal-actions" method="post" action="/settings/diagnostics/signal#processes">{}
+<button class="btn" title="Send SIGINT" aria-label="Send SIGINT" name="signal" value="SIGINT">INT</button>
+<button class="btn diagnostic-kill" title="Send SIGKILL" aria-label="Send SIGKILL" name="signal" value="SIGKILL" formmethod="get">KILL</button></form></td>"#,
+                process_identity_fields(row.pid, row.start_time_ms)).unwrap();
+        }
+        out.push_str("</tr>");
     }
     out.push_str("</tbody></table></div>");
     out
+}
+
+fn process_identity_fields(pid: u32, start_time_ms: u64) -> String {
+    format!(r#"<input type="hidden" name="pid" value="{pid}"><input type="hidden" name="startTimeMs" value="{start_time_ms}">"#)
 }
 
 fn percent(value: Option<f64>) -> String {

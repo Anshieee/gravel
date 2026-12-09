@@ -59,6 +59,10 @@ pub fn routes() -> Router<App> {
         .route("/settings/about", get(about_page))
         .route("/settings/maintenance", get(settings_diagnostics::maintenance_page))
         .route("/settings/diagnostics", get(settings_diagnostics::diagnostics_page))
+        .route(
+            "/settings/diagnostics/signal",
+            get(settings_diagnostics::confirm_signal).post(settings_diagnostics::send_signal),
+        )
         .route("/settings/{section}", get(pending_page))
 }
 

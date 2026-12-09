@@ -2717,6 +2717,12 @@ async fn websocket_rpc_probe_projection_subscribe_and_launch() -> Result<()> {
     assert_eq!(reply["exit"]["value"]["recordCount"], 0, "{reply}");
     assert_eq!(reply["exit"]["value"]["error"], Value::Null);
 
+    #[cfg(target_os = "linux")]
+    let mut diagnostic_child = tokio::process::Command::new("sleep")
+        .arg("30")
+        .kill_on_drop(true)
+        .spawn()?;
+
     send_json(
         &mut socket,
         json!({"_tag": "Request", "id": 111, "tag": "server.getProcessDiagnostics", "payload": {}, "headers": []}),
@@ -2728,6 +2734,42 @@ async fn websocket_rpc_probe_projection_subscribe_and_launch() -> Result<()> {
     let child_rows = process_diagnostics["processes"].as_array().unwrap();
     assert_eq!(process_diagnostics["processCount"], child_rows.len());
     assert!(child_rows.iter().all(|row| row["pid"] != process_diagnostics["serverPid"]));
+
+    #[cfg(target_os = "linux")]
+    {
+        use std::os::unix::process::ExitStatusExt;
+
+        let pid = diagnostic_child.id().expect("scratch child PID");
+        let start_time_ms = child_rows
+            .iter()
+            .find(|row| row["pid"] == pid)
+            .expect("scratch child in diagnostics")["startTimeMs"]
+            .as_u64()
+            .unwrap();
+        for (target, start, expect_signaled) in [
+            (process_diagnostics["serverPid"].as_u64().unwrap(), 0, false),
+            (u64::from(pid), start_time_ms - 1, false),
+            (u64::from(pid), start_time_ms, true),
+        ] {
+            send_json(
+                &mut socket,
+                json!({"_tag": "Request", "id": "process-signal", "tag": "server.signalProcess", "payload": {
+                    "pid": target, "startTimeMs": start, "signal": "SIGKILL"
+                }, "headers": []}),
+            )
+            .await?;
+            let reply = recv_json(&mut socket).await?;
+            assert_eq!(reply["exit"]["value"]["signaled"], expect_signaled, "{reply}");
+            assert_eq!(reply["exit"]["value"]["message"]["_tag"], if expect_signaled { "None" } else { "Some" });
+            if !expect_signaled {
+                assert!(diagnostic_child.try_wait()?.is_none());
+            }
+        }
+        assert_eq!(
+            tokio::time::timeout(Duration::from_secs(2), diagnostic_child.wait()).await??.signal(),
+            Some(libc::SIGKILL)
+        );
+    }
 
     send_json(
         &mut socket,

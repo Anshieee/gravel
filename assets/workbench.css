@@ -1739,6 +1739,9 @@ body.workspace-app .draft-view .composer-form { min-height: 112px; margin-bottom
 .diagnostic-table table { width: 100%; border-collapse: collapse; min-width: 38rem; text-align: left; font-size: 12px; }
 .diagnostic-table th, .diagnostic-table td { padding: 9px 12px; border-bottom: 1px solid var(--border); }
 .diagnostic-table thead { color: var(--muted-foreground); }
+.diagnostic-signal-actions { display: flex; justify-content: flex-end; gap: 6px; }
+.diagnostic-signal-actions .btn { white-space: nowrap; }
+.diagnostic-signal-actions .diagnostic-kill { color: var(--error-foreground); }
 @media (max-width: 750px) {
   .diagnostic-grid { grid-template-columns: repeat(2, minmax(0, 1fr)); }
   .diagnostic-grid .diagnostic-metric:nth-child(3n) { box-shadow: inset -1px -1px var(--border); }

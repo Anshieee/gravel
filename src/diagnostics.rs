@@ -5,7 +5,7 @@ use std::{
     time::{Duration, Instant, SystemTime, UNIX_EPOCH},
 };
 
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
 
 use crate::server::iso_utc;
 
@@ -42,6 +42,28 @@ pub(crate) struct ProcessDiagnostics {
     pub total_cpu_percent: f64,
     pub processes: Vec<Process>,
     pub error: Option<DiagnosticError>,
+}
+
+#[derive(Clone, Copy, Deserialize, Serialize)]
+pub(crate) enum ProcessSignal {
+    #[serde(rename = "SIGINT")]
+    Interrupt,
+    #[serde(rename = "SIGKILL")]
+    Kill,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub(crate) struct SignalInput {
+    pub pid: u32,
+    pub start_time_ms: u64,
+    pub signal: ProcessSignal,
+}
+
+pub(crate) async fn signal(input: SignalInput) -> Result<(), String> {
+    tokio::task::spawn_blocking(move || platform::signal(std::process::id(), input))
+        .await
+        .map_err(|error| format!("Could not signal the process: {error}"))?
 }
 
 #[derive(Debug, Serialize)]
@@ -154,11 +176,7 @@ fn snapshot_from_samples(
         .values()
         .filter(|row| row.pid != server_pid)
         .map(|row| {
-            let start_time_ms = current
-                .boot_ms
-                .unwrap_or(now)
-                .saturating_add((row.start_ticks as f64 / ticks_per_second * 1_000.0) as u64)
-                .min(now);
+            let start_time_ms = process_start_ms(&current, row).unwrap_or(now);
             Process {
                 pid: row.pid,
                 start_time_ms,
@@ -206,6 +224,11 @@ fn snapshot_from_samples(
     }
 }
 
+fn process_start_ms(sample: &Sample, row: &ProcessSample) -> Option<u64> {
+    let elapsed = u128::from(row.start_ticks) * 1_000 / u128::from(sample.ticks_per_second?);
+    Some(sample.boot_ms?.saturating_add(u64::try_from(elapsed).ok()?))
+}
+
 fn elapsed(seconds: u64) -> String {
     match seconds {
         0..60 => format!("{seconds}s"),
@@ -219,12 +242,60 @@ mod platform {
     use std::{
         collections::{BTreeSet, VecDeque},
         fs,
+        io,
+        os::fd::{AsRawFd, FromRawFd, OwnedFd},
         path::Path,
     };
 
     use super::*;
 
     const MAX_PROCESSES: usize = 2_048;
+
+    pub(super) fn signal(server_pid: u32, input: SignalInput) -> Result<(), String> {
+        let pid = input.pid;
+        if pid == server_pid {
+            return Err("Refusing to signal the T3 server process.".into());
+        }
+        let target = libc::pid_t::try_from(pid)
+            .ok()
+            .filter(|pid| *pid > 1)
+            .ok_or_else(|| "Process ID is out of range.".to_string())?;
+        // Pin the kernel's process identity before verifying the selected
+        // process. If that process exits, sending through this fd fails
+        // even when the numeric PID has already been reused.
+        let raw = unsafe { libc::syscall(libc::SYS_pidfd_open, target, 0_u32) };
+        if raw < 0 {
+            return Err(format!("Could not open process {pid}: {}", io::Error::last_os_error()));
+        }
+        // pidfd_open returned a new descriptor owned by this call.
+        let fd = unsafe { OwnedFd::from_raw_fd(raw as i32) };
+        let current = sample(server_pid);
+        let selected = current.processes.get(&pid).is_some_and(|row| {
+            !matches!(row.status, 'Z' | 'X')
+                && process_start_ms(&current, row) == Some(input.start_time_ms)
+        });
+        if !selected {
+            return Err(format!("Process {pid} no longer matches a live T3 descendant."));
+        }
+        let signal = match input.signal {
+            ProcessSignal::Interrupt => libc::SIGINT,
+            ProcessSignal::Kill => libc::SIGKILL,
+        };
+        // A null siginfo pointer requests the kernel's default metadata.
+        let result = unsafe {
+            libc::syscall(
+                libc::SYS_pidfd_send_signal,
+                fd.as_raw_fd(),
+                signal,
+                std::ptr::null::<libc::siginfo_t>(),
+                0_u32,
+            )
+        };
+        if result < 0 {
+            return Err(format!("Could not signal process {pid}: {}", io::Error::last_os_error()));
+        }
+        Ok(())
+    }
 
     pub(super) fn sample(server_pid: u32) -> Sample {
         // These sysconf keys take no pointers and read static system parameters.
@@ -390,6 +461,10 @@ mod platform {
             }),
             ..Sample::default()
         }
+    }
+
+    pub(super) fn signal(_server_pid: u32, _input: SignalInput) -> Result<(), String> {
+        Err("Process signals are unavailable on this platform.".into())
     }
 }
 

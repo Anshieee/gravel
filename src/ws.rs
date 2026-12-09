@@ -44,7 +44,7 @@ use crate::{
     },
 };
 
-const READ_METHODS: [&str; 81] = [
+const READ_METHODS: &[&str] = &[
     "server.probe",
     "server.refreshProviders",
     "tools.list",
@@ -67,11 +67,7 @@ const READ_METHODS: [&str; 81] = [
     "workspace.scanFolders",
     "workspace.taskFolder",
     "server.getProviderRuntimeModeLimits",
-    "server.getTraceDiagnostics",
-    "server.getProcessDiagnostics",
     "server.getHostResources",
-    "server.getProcessResourceHistory",
-    "server.getResourceTelemetryHistory",
     "server.listTextGeneratorModels",
     "server.getNpmRelease",
     "server.prepareTriage",
@@ -284,7 +280,17 @@ async fn dispatch(
     let is_notification = frame.get("isNotification") == Some(&Value::Bool(true));
     let discard = frame.get("discard") == Some(&Value::Bool(true));
 
-    if !principal.operates() && !READ_METHODS.contains(&tag.as_str()) {
+    let administrator_only = matches!(
+        tag.as_str(),
+        "server.getTraceDiagnostics"
+            | "server.getProcessDiagnostics"
+            | "server.getProcessResourceHistory"
+            | "server.getResourceTelemetryHistory"
+            | "server.signalProcess"
+    );
+    if (administrator_only && !principal.administers())
+        || (!principal.operates() && !READ_METHODS.contains(&tag.as_str()))
+    {
         if !is_notification {
             let _ = tx.send(exit_die(&id, "insufficient scopes")).await;
         }
@@ -340,6 +346,7 @@ async fn dispatch(
         | "server.getProviderRuntimeModeLimits"
         | "server.getTraceDiagnostics"
         | "server.getProcessDiagnostics"
+        | "server.signalProcess"
         | "server.getHostResources"
         | "server.getProcessResourceHistory"
         | "server.getResourceTelemetryHistory"
@@ -523,6 +530,21 @@ async fn handle_unary(
         "server.getTraceDiagnostics" => Ok(trace_diagnostics_value()),
         "server.getProcessDiagnostics" => serde_json::to_value(crate::diagnostics::sample().await.processes)
             .map_err(|error| error.to_string()),
+        "server.signalProcess" => {
+            let input: crate::diagnostics::SignalInput = serde_json::from_value(payload.clone())
+                .map_err(|error| format!("Invalid process signal: {error}"))?;
+            if input.pid == 0 {
+                return Err("pid must be positive".into());
+            }
+            let (pid, signal) = (input.pid, input.signal);
+            let result = crate::diagnostics::signal(input).await;
+            let signaled = result.is_ok();
+            let message = match result {
+                Ok(()) => json!({"_tag": "None"}),
+                Err(message) => json!({"_tag": "Some", "value": message}),
+            };
+            Ok(json!({"pid": pid, "signal": signal, "signaled": signaled, "message": message}))
+        }
         "server.getHostResources" => serde_json::to_value(crate::diagnostics::sample().await.host)
             .map_err(|error| error.to_string()),
         "server.getProcessResourceHistory" => Ok(process_resource_history_value(payload)),

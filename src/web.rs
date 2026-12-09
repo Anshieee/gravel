@@ -780,11 +780,21 @@ fn sidebar(page: &Page<'_>) -> String {
             let css = if selected { " is-selected" } else { "" };
             let status = esc(display_status(&thread.status));
             let status_token = esc(&token(&thread.status));
+            let meta = thread
+                .model
+                .as_deref()
+                .map(str::trim)
+                .filter(|model| !model.is_empty())
+                .map(|model| {
+                    let model = model.rsplit('/').next().unwrap_or(model);
+                    model.split('#').next().unwrap_or(model).to_string()
+                })
+                .unwrap_or_else(|| model_label(page, thread).to_string());
             write!(
                 out,
                 r#"<li><a class="thread-item{css}" href="/?thread={}"{current}>
-<span class="thread-item-title">{}</span><span class="thread-status" data-status="{status_token}" aria-label="{status}" title="{status}"></span></a></li>"#,
-                thread.id, esc(display_title(thread)),
+<span class="thread-item-main"><span class="thread-item-title">{}</span><span class="thread-status" data-status="{status_token}" aria-label="{status}" title="{status}"></span></span><span class="thread-meta">{}</span></a></li>"#,
+                thread.id, esc(display_title(thread)), esc(&meta),
             ).unwrap();
         }
         out.push_str("</ul></section>");
@@ -1082,6 +1092,7 @@ mod tests {
         assert!(html.contains("Saved &lt;ok&gt;"));
         assert!(html.contains("/tmp/demo &amp; co"));
         assert!(html.contains("href=\"/?thread=7\""));
+        assert!(html.contains("class=\"thread-meta\">demo-1</span>"));
         assert!(html.contains("href=\"/pull-requests\""));
         assert!(html.contains("href=\"/usage\""));
         assert!(html.contains("href=\"/issues\""));

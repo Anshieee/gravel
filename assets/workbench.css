@@ -1470,7 +1470,8 @@ body.workspace-app .composer-form { margin-bottom: 0.75rem; }
 .icon-control:hover, .workspace-app .sidebar-actions .icon-control:hover { background: var(--accent); color: var(--foreground); }
 .icon-control::-webkit-details-marker, .draft-project summary::-webkit-details-marker,
 .inspector-row::-webkit-details-marker, .composer-context summary::-webkit-details-marker { display: none; }
-.workspace-app .thread-item { flex-direction: row; align-items: center; min-height: 28px; gap: 8px; }
+.workspace-app .thread-item { min-height: 28px; gap: 1px; }
+.thread-item-main { display: flex; align-items: center; gap: 8px; flex: 1; min-width: 0; width: 100%; }
 .thread-item-title { flex: 1; min-width: 0; }
 .thread-status { display: block; width: 6px; height: 6px; border-radius: 50%; background: currentColor; }
 #sidebar-closed:checked ~ .layout { grid-template-columns: minmax(0, 1fr); }

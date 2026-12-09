@@ -2457,6 +2457,68 @@ async fn websocket_rpc_probe_projection_subscribe_and_launch() -> Result<()> {
     assert_eq!(frame["values"][0]["runs"], json!([]));
     send_json(&mut socket, json!({"_tag": "Interrupt", "requestId": 86})).await?;
 
+    // Server settings: defaults, patch persistence, favorite/hidden commands.
+    send_json(
+        &mut socket,
+        json!({"_tag": "Request", "id": 90, "tag": "server.getSettings", "payload": {}, "headers": []}),
+    )
+    .await?;
+    let reply = recv_json(&mut socket).await?;
+    assert_eq!(reply["exit"]["_tag"], "Success", "{reply}");
+    assert_eq!(reply["exit"]["value"]["enablePreviewTunnel"], true);
+    assert_eq!(reply["exit"]["value"]["defaultRuntimeMode"], "full-access");
+    assert_eq!(reply["exit"]["value"]["environmentName"], "");
+    assert_eq!(
+        reply["exit"]["value"]["storageCleanup"]["worktreeKeepWhen"],
+        "uncommitted-changes"
+    );
+    assert_eq!(
+        reply["exit"]["value"]["textGenerationModelSelection"]["model"],
+        "gpt-6-luna"
+    );
+    assert_eq!(reply["exit"]["value"]["favorites"], Value::Null);
+
+    send_json(
+        &mut socket,
+        json!({"_tag": "Request", "id": 91, "tag": "server.updateSettings", "payload": {"patch": {
+            "environmentName": "My Machine",
+            "defaultAutoPull": true,
+            "setModelFavorites": [{"provider": "codex", "model": "gpt-5-codex", "favorite": true}],
+            "setModelsHidden": [{"provider": "codex", "model": "old-model", "hidden": true}]
+        }}, "headers": []}),
+    )
+    .await?;
+    let reply = recv_json(&mut socket).await?;
+    assert_eq!(reply["exit"]["_tag"], "Success", "{reply}");
+    assert_eq!(reply["exit"]["value"]["environmentName"], "My Machine");
+    assert_eq!(reply["exit"]["value"]["defaultAutoPull"], true);
+    assert_eq!(
+        reply["exit"]["value"]["favorites"],
+        json!([{ "provider": "codex", "model": "gpt-5-codex" }])
+    );
+    assert_eq!(
+        reply["exit"]["value"]["providerModelPreferences"]["codex"]["hiddenModels"],
+        json!(["old-model"])
+    );
+
+    send_json(
+        &mut socket,
+        json!({"_tag": "Request", "id": 92, "tag": "server.getSettings", "payload": {}, "headers": []}),
+    )
+    .await?;
+    let reply = recv_json(&mut socket).await?;
+    assert_eq!(reply["exit"]["value"]["environmentName"], "My Machine");
+
+    send_json(
+        &mut socket,
+        json!({"_tag": "Request", "id": 93, "tag": "server.updateSettings", "payload": {"patch": {
+            "setModelFavorites": [{"provider": "codex", "model": "gpt-5-codex", "favorite": false}]
+        }}, "headers": []}),
+    )
+    .await?;
+    let reply = recv_json(&mut socket).await?;
+    assert_eq!(reply["exit"]["value"]["favorites"], json!([]), "{reply}");
+
     drop(socket);
     serve.abort();
     Ok(())

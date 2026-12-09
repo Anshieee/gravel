@@ -220,6 +220,10 @@ impl Store {
                 enabled INTEGER NOT NULL DEFAULT 1
             );
             CREATE INDEX IF NOT EXISTS schedules_due ON schedules(next_at) WHERE enabled;
+            CREATE TABLE IF NOT EXISTS server_settings (
+                id INTEGER PRIMARY KEY CHECK (id = 1),
+                json TEXT NOT NULL
+            );
             CREATE TABLE IF NOT EXISTS scheduled_dispatches (
                 prompt_id INTEGER PRIMARY KEY REFERENCES prompt_queue(id) ON DELETE CASCADE,
                 schedule_id INTEGER NOT NULL REFERENCES schedules(id)
@@ -814,6 +818,33 @@ impl Store {
             Ok(stmt
                 .query_map([], schedule_row)?
                 .collect::<rusqlite::Result<_>>()?)
+        })
+    }
+
+    /// Sparse stored server settings JSON (only keys a client patch set).
+    pub fn server_settings_json(&self) -> Result<Option<String>> {
+        self.query(|conn| {
+            let found = conn.query_row(
+                "SELECT json FROM server_settings WHERE id = 1",
+                [],
+                |row| row.get::<_, String>(0),
+            );
+            match found {
+                Ok(json) => Ok(Some(json)),
+                Err(rusqlite::Error::QueryReturnedNoRows) => Ok(None),
+                Err(error) => Err(error.into()),
+            }
+        })
+    }
+
+    pub fn set_server_settings_json(&self, json: &str) -> Result<()> {
+        self.query(|conn| {
+            conn.execute(
+                "INSERT INTO server_settings (id, json) VALUES (1, ?1)
+                ON CONFLICT(id) DO UPDATE SET json = excluded.json",
+                [json],
+            )?;
+            Ok(())
         })
     }
 

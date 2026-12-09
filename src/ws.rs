@@ -44,7 +44,7 @@ use crate::{
     },
 };
 
-const READ_METHODS: [&str; 54] = [
+const READ_METHODS: [&str; 55] = [
     "server.probe",
     "server.refreshProviders",
     "tools.list",
@@ -65,6 +65,7 @@ const READ_METHODS: [&str; 54] = [
     "workspace.scanFolders",
     "workspace.taskFolder",
     "server.getProviderRuntimeModeLimits",
+    "server.getSettings",
     "server.checkSecretSource",
     "server.reportClientActivity",
     "server.discoverSourceControl",
@@ -305,6 +306,8 @@ async fn dispatch(
         | "workspace.taskFolder"
         | "workspace.addTaskFolderRepository"
         | "server.getProviderRuntimeModeLimits"
+        | "server.getSettings"
+        | "server.updateSettings"
         | "server.checkSecretSource"
         | "server.reportClientActivity"
         | "sourceControl.cloneRepository"
@@ -441,6 +444,8 @@ async fn handle_unary(
             "multi-repository task folders are not supported".to_string(),
         ),
         "server.getProviderRuntimeModeLimits" => Ok(json!({ "limits": [] })),
+        "server.getSettings" => server_settings_value(app),
+        "server.updateSettings" => server_update_settings(app, payload).await,
         "server.checkSecretSource" => Ok(check_secret_source(payload)),
         "server.reportClientActivity" => Ok(Value::Null),
         "sourceControl.cloneRepository" => clone_repository(payload).await,
@@ -3458,6 +3463,372 @@ async fn workflows_stream(
             }
         }
     }
+}
+
+/// Upstream `DEFAULT_SERVER_SETTINGS` (decoding defaults from
+/// `packages/contracts/src/settings.ts`), minus keys upstream omits on
+/// the wire when null (`defaultThreadEnvMode`, `usageModelFilter`).
+fn default_server_settings() -> serde_json::Map<String, Value> {
+    fn merged(parts: Vec<Value>) -> serde_json::Map<String, Value> {
+        let mut out = serde_json::Map::new();
+        for part in parts {
+            if let Value::Object(map) = part {
+                out.extend(map);
+            }
+        }
+        out
+    }
+    merged(vec![
+        json!({
+            "favorites": null,
+            "providerModelPreferences": null,
+            "worktreeCleanup": null,
+            "storageCleanup": {
+                "worktreeKeepWhen": "uncommitted-changes",
+                "worktreeAfterDays": null,
+                "worktreeSettledAfterDays": null,
+                "worktreeOnMerge": false,
+                "worktreeOnDelete": false,
+                "worktreeUnchanged": false,
+                "browserArtifactsAfterDays": null,
+                "logsAfterDays": null,
+            },
+            "worktreesDirectory": "",
+            "fastWorktreeCheckout": false,
+            "previousWorktreesDirectories": [],
+            "responseStreamingMode": "paragraph",
+            "agentFeedback": { "mode": "off" },
+            "enableProviderUpdateChecks": true,
+            "continueThreadsAfterServerUpdate": true,
+            "keepAwakeWhileAgentsWork": true,
+            "requireConnectDeviceApproval": false,
+            "enableAgentBrowserAccess": true,
+            "enablePreviewTunnel": true,
+            "cloudSpeechCredentials": { "openai": "", "xai": "", "openrouter": "", "elevenlabs": "" },
+            "speechModelId": "handy-computer/parakeet-unified-en-0.6b-gguf",
+            "speechAcceleration": "auto",
+            "speechModelUnloadTimeout": "min_15",
+            "speechProjectCustomWords": [],
+            "speechPostProcessingModelSelection": null,
+            "projectAgentBrowserAccessOverrides": {},
+            "defaultAutoPull": false,
+            "defaultProjectScripts": [],
+            "projectScriptOverrides": {},
+            "projectAutoPullOverrides": {},
+            "defaultModelSelection": null,
+            "fallbackModelSelection": null,
+            "defaultRuntimeMode": "full-access",
+            "projectSettingsOverrides": {},
+            "projectSettingsFolded": false,
+            "providerDisplayNamesMigrated": false,
+        }),
+        json!({
+            "enableAgentDeviceAccess": false,
+            "enableDeviceSupport": false,
+            "deviceOnboardingCompleted": false,
+            "githubStarPromptDismissed": false,
+            "deviceHosts": [],
+            "easDeviceHosts": [],
+            "simlockDeviceHosts": [],
+            "simlockDeviceHostsEnabled": false,
+            "sidebarAutoSettleAfterDays": 7,
+            "compactIdleThreads": false,
+            "snoozeLimitedThreads": false,
+            "autoResumeLimitedThreads": false,
+            "snoozePresets": [
+                { "kind": "after", "minutes": 60 },
+                { "kind": "after", "minutes": 180 },
+                { "kind": "at", "day": "today", "time": "18:00" },
+                { "kind": "at", "day": "tomorrow", "time": "09:00" },
+                { "kind": "at", "day": "monday", "time": "09:00" },
+            ],
+            "hiddenThreadTags": [],
+            "hideTaggedThreads": false,
+            "guestSharingEnabled": false,
+            "linkedEnvironmentsEnabled": false,
+            "threadGroupsEnabled": false,
+            "workflowsEnabled": false,
+            "workflowSkippedRunsKept": 500,
+            "promptSuggestionsEnabled": false,
+            "mcpGatewayEnabled": false,
+            "dismissedMcpSignIns": [],
+            "sidebarAutoSettleKeepPullRequests": false,
+            "sidebarAutoSettleOnMerge": true,
+            "backgroundActivity": { "schemaVersion": 1, "profile": "balanced", "overrides": {} },
+            "automaticGitFetchInterval": 30000,
+            "providerHealthRefreshInterval": 300000,
+            "backgroundActivityProfile": "balanced",
+        }),
+        json!({
+            "defaultTheme": "",
+            "defaultThemeSetAt": "",
+            "defaultAppearance": "",
+            "defaultAppearanceSetAt": "",
+            "environmentIcon": null,
+            "environmentName": "",
+            "newWorktreesStartFromOrigin": true,
+            "worktreeSubmodules": null,
+            "addProjectBaseDirectory": "",
+            "ghqCloneLayout": false,
+            "textGenerationModelSelection": {
+                "instanceId": "codex",
+                "model": "gpt-6-luna",
+                "options": [{ "id": "reasoningEffort", "value": "low" }],
+            },
+            "threadTitleInstructions": "",
+            "branchNamingMode": "static",
+            "branchNamePrefix": "t3",
+            "branchNameInstructions": "",
+            "removeAgentCreditsOnMerge": false,
+            "sourceControlWritingStyle": {},
+            "sourceControlWriterModelSelection": null,
+            "reviewGuidesEnabled": false,
+            "reviewGuideModelSelection": null,
+            "reviewGuideInstructions": "",
+            "pullRequestMergeMethod": null,
+        }),
+        json!({
+            "providerInstances": {},
+            "observability": {},
+            "sourceControlHosts": {},
+            "offeredSourceControlProviders": {},
+            "usageLimitSources": {},
+            "textGenerators": {},
+            "secretProviders": {},
+            "usageHistoryRetentionDays": 92,
+            "usagePriceOverrides": {},
+            "usageModelAliases": {},
+            "mcpServers": {},
+            "disabledSkills": [],
+        }),
+    ])
+}
+
+fn stored_server_settings(app: &App) -> Result<serde_json::Map<String, Value>, String> {
+    match app
+        .store
+        .server_settings_json()
+        .map_err(|error| error.to_string())?
+    {
+        Some(text) => {
+            let parsed: Value =
+                serde_json::from_str(&text).map_err(|error| error.to_string())?;
+            match parsed {
+                Value::Object(map) => Ok(map),
+                _ => Err("stored server settings are not an object".to_string()),
+            }
+        }
+        None => Ok(serde_json::Map::new()),
+    }
+}
+
+fn merged_server_settings(app: &App) -> Result<Value, String> {
+    let mut merged = default_server_settings();
+    for (key, value) in stored_server_settings(app)? {
+        merged.insert(key, value);
+    }
+    Ok(Value::Object(merged))
+}
+
+fn server_settings_value(app: &App) -> Result<Value, String> {
+    merged_server_settings(app)
+}
+
+fn apply_favorite_commands(stored: &mut serde_json::Map<String, Value>, flag: &str, entries: &Value) {
+    let Some(items) = entries.as_array() else {
+        return;
+    };
+    let mut favorites: Vec<Value> = stored
+        .get("favorites")
+        .and_then(Value::as_array)
+        .cloned()
+        .unwrap_or_default();
+    for entry in items {
+        let Some(entry_obj) = entry.as_object() else {
+            continue;
+        };
+        let enabled = entry_obj.get(flag) == Some(&Value::Bool(true));
+        let key_of = |obj: &serde_json::Map<String, Value>| {
+            (
+                obj.get("provider").and_then(Value::as_str).unwrap_or_default().to_string(),
+                obj.get("model").and_then(Value::as_str).unwrap_or_default().to_string(),
+            )
+        };
+        let wanted = (
+            entry_obj.get("provider").and_then(Value::as_str).unwrap_or_default().to_string(),
+            entry_obj.get("model").and_then(Value::as_str).unwrap_or_default().to_string(),
+        );
+        favorites.retain(|fav| fav.as_object().is_none_or(|o| key_of(o) != wanted));
+        if enabled {
+            let mut clean = entry_obj.clone();
+            clean.remove(flag);
+            favorites.push(Value::Object(clean));
+        }
+    }
+    stored.insert("favorites".to_string(), Value::Array(favorites));
+}
+
+fn apply_hidden_commands(stored: &mut serde_json::Map<String, Value>, entries: &Value) {
+    let Some(items) = entries.as_array() else {
+        return;
+    };
+    let mut prefs: serde_json::Map<String, Value> = match stored.get("providerModelPreferences") {
+        Some(Value::Object(map)) => map.clone(),
+        _ => serde_json::Map::new(),
+    };
+    for entry in items {
+        let Some(entry_obj) = entry.as_object() else {
+            continue;
+        };
+        let Some(provider) = entry_obj.get("provider").and_then(Value::as_str) else {
+            continue;
+        };
+        let Some(model) = entry_obj.get("model").and_then(Value::as_str) else {
+            continue;
+        };
+        let hidden = entry_obj.get("hidden") == Some(&Value::Bool(true));
+        let mut record: serde_json::Map<String, Value> = match prefs.get(provider) {
+            Some(Value::Object(map)) => map.clone(),
+            _ => serde_json::Map::new(),
+        };
+        let mut models: Vec<Value> = record
+            .get("hiddenModels")
+            .and_then(Value::as_array)
+            .cloned()
+            .unwrap_or_default();
+        models.retain(|m| m.as_str() != Some(model));
+        if hidden {
+            models.push(json!(model));
+        }
+        record.insert("hiddenModels".to_string(), Value::Array(models));
+        record.entry("modelOrder".to_string()).or_insert(json!([]));
+        prefs.insert(provider.to_string(), Value::Object(record));
+    }
+    stored.insert(
+        "providerModelPreferences".to_string(),
+        Value::Object(prefs),
+    );
+}
+
+fn apply_settings_patch(
+    stored: &mut serde_json::Map<String, Value>,
+    patch: &serde_json::Map<String, Value>,
+) {
+    const NESTED_MERGE: [&str; 6] = [
+        "storageCleanup",
+        "agentFeedback",
+        "cloudSpeechCredentials",
+        "observability",
+        "sourceControlWritingStyle",
+        "backgroundActivity",
+    ];
+    const ENTRY_MERGE: [&str; 10] = [
+        "usageLimitSources",
+        "textGenerators",
+        "secretProviders",
+        "usagePriceOverrides",
+        "usageModelAliases",
+        "mcpServers",
+        "projectSettingsOverrides",
+        "projectAgentBrowserAccessOverrides",
+        "projectScriptOverrides",
+        "projectAutoPullOverrides",
+    ];
+    for (key, value) in patch {
+        match key.as_str() {
+            "setModelFavorites" => apply_favorite_commands(stored, "favorite", value),
+            "setModelsHidden" => apply_hidden_commands(stored, value),
+            "setProviderModelOrder" => {
+                let Some(entry) = value.as_object() else { continue };
+                let Some(provider) = entry.get("provider").and_then(Value::as_str) else {
+                    continue;
+                };
+                let mut prefs: serde_json::Map<String, Value> =
+                    match stored.get("providerModelPreferences") {
+                        Some(Value::Object(map)) => map.clone(),
+                        _ => serde_json::Map::new(),
+                    };
+                let mut record: serde_json::Map<String, Value> =
+                    match prefs.get(provider) {
+                        Some(Value::Object(map)) => map.clone(),
+                        _ => serde_json::Map::new(),
+                    };
+                if let Some(order) = entry.get("modelOrder") {
+                    record.insert("modelOrder".to_string(), order.clone());
+                }
+                record.entry("hiddenModels".to_string()).or_insert(json!([]));
+                prefs.insert(provider.to_string(), Value::Object(record));
+                stored.insert(
+                    "providerModelPreferences".to_string(),
+                    Value::Object(prefs),
+                );
+            }
+            "migrateModelPreferences" => {
+                // Applied only while still unset, per upstream comment.
+                if stored.get("favorites").is_none_or(|v| v.is_null())
+                    && let Some(obj) = value.as_object()
+                {
+                    for field in ["favorites", "providerModelPreferences"] {
+                        if let Some(field_value) = obj.get(field) {
+                            stored.insert(field.to_string(), field_value.clone());
+                        }
+                    }
+                }
+            }
+            key if NESTED_MERGE.contains(&key) => {
+                if let (Some(existing), Some(incoming)) = (
+                    stored.get_mut(key).and_then(Value::as_object_mut),
+                    value.as_object(),
+                ) {
+                    for (inner_key, inner_value) in incoming {
+                        existing.insert(inner_key.clone(), inner_value.clone());
+                    }
+                } else {
+                    stored.insert(key.to_string(), value.clone());
+                }
+            }
+            key if ENTRY_MERGE.contains(&key) => {
+                if let Some(incoming) = value.as_object() {
+                    let mut record: serde_json::Map<String, Value> =
+                        match stored.get(key) {
+                            Some(Value::Object(map)) => map.clone(),
+                            _ => serde_json::Map::new(),
+                        };
+                    for (entry_key, entry_value) in incoming {
+                        if entry_value.is_null() {
+                            record.remove(entry_key);
+                        } else {
+                            record.insert(entry_key.clone(), entry_value.clone());
+                        }
+                    }
+                    stored.insert(key.to_string(), Value::Object(record));
+                }
+            }
+            _ => {
+                stored.insert(key.clone(), value.clone());
+            }
+        }
+    }
+}
+
+async fn server_update_settings(app: &App, payload: &Value) -> Result<Value, String> {
+    if payload
+        .get("providerInstanceMutation")
+        .is_some_and(|v| !v.is_null())
+    {
+        return Err("providerInstanceMutation is not supported".to_string());
+    }
+    let patch = payload
+        .get("patch")
+        .and_then(Value::as_object)
+        .ok_or_else(|| "patch required".to_string())?;
+    let mut stored = stored_server_settings(app)?;
+    apply_settings_patch(&mut stored, patch);
+    let text = serde_json::to_string(&Value::Object(stored)).map_err(|e| e.to_string())?;
+    app.store
+        .set_server_settings_json(&text)
+        .map_err(|error| error.to_string())?;
+    merged_server_settings(app)
 }
 
 fn selection_parts(selection: &Value) -> (String, Option<String>) {

@@ -41,6 +41,7 @@ pub struct Page<'a> {
     pub can_manage_access: bool,
     pub inspector: bool,
     pub inspector_explicit: bool,
+    pub browser: bool,
     pub appearance: &'static str,
     pub timestamp_format: &'static str,
     pub guest_pending: &'a [crate::store::GuestMessage],
@@ -499,7 +500,9 @@ fn selected_thread_html(page: &Page<'_>, thread: &Thread) -> String {
         }
     }
     out.push_str("</div>");
-    if page.inspector {
+    if page.browser {
+        write!(out, r#"<iframe class="workspace-browser" src="/thread/{id}/preview?embed=true" title="Browser"></iframe>"#).unwrap();
+    } else if page.inspector {
         out.push_str(&thread_inspector(page, thread));
     }
     out.push_str("</div></article>");
@@ -767,6 +770,8 @@ pub(crate) fn symbol(name: &str) -> String {
         "drive" => r#"<rect x="3" y="11" width="18" height="9" rx="2"/><path d="m3 12 3-7h12l3 7M7 16h1m3 0h1"/>"#,
         "gauge" => r#"<path d="M4.5 17a8 8 0 1 1 15 0M12 14l4-5"/><circle cx="12" cy="14" r="1"/>"#,
         "refresh" => r#"<path d="M20 11a8 8 0 0 0-13-6L4 8m0-5v5h5m-5 5a8 8 0 0 0 13 6l3-3m0 5v-5h-5"/>"#,
+        "left" => r#"<path d="M20 12H4m7-7-7 7 7 7"/>"#,
+        "right" => r#"<path d="M4 12h16m-7-7 7 7-7 7"/>"#,
         "close" => r#"<path d="m6 6 12 12M18 6 6 18"/>"#,
         "sliders" => r#"<path d="M3 7h4m4 0h10M3 17h10m4 0h4"/><circle cx="9" cy="7" r="2"/><circle cx="15" cy="17" r="2"/>"#,
         "palette" => r#"<path d="M12 3a9 9 0 1 0 0 18h2a1.5 1.5 0 0 0 1-2.6 1.5 1.5 0 0 1 1-2.6h2a3 3 0 0 0 3-3c0-5.5-4.1-9.8-9-9.8Z"/><path d="M7 11h.01M10 7h.01M15 8h.01m3 4h.01"/>"#,
@@ -1030,12 +1035,12 @@ fn thread_header(page: &Page<'_>, project: Option<&Project>, title: &str) -> Str
     if page.selected.is_some() || project.is_some() {
         out.push_str(&icon_link(
             "details",
-            if page.inspector {
+            if page.inspector && !page.browser {
                 "Hide details"
             } else {
                 "Show details"
             },
-            &format!("{context}{separator}inspector={}", !page.inspector),
+            &format!("{context}{separator}inspector={}", !page.inspector || page.browser),
         ));
     }
     if page.selected.is_none() && !page.inspector_explicit && !page.scratch && project.is_some() {
@@ -1043,11 +1048,9 @@ fn thread_header(page: &Page<'_>, project: Option<&Project>, title: &str) -> Str
             esc(&format!("{context}{separator}inspector=true")), symbol("details")).unwrap();
     }
     if let Some(thread) = page.selected.filter(|_| page.can_operate) {
-        out.push_str(&icon_link(
-            "globe",
-            "Browser",
-            &format!("/thread/{}/preview", thread.id),
-        ));
+        let browser_label = if page.browser { "Hide browser" } else { "Browser" };
+        let browser_url = format!("/?thread={}&browser={}", thread.id, !page.browser);
+        out.push_str(&icon_link("globe", browser_label, &browser_url));
         out.push_str(&icon_link(
             "terminal",
             "Terminal",
@@ -1551,6 +1554,7 @@ mod tests {
             can_manage_access: false,
             inspector: true,
             inspector_explicit: false,
+            browser: false,
             appearance: "system",
             timestamp_format: "locale",
             guest_pending: &[],

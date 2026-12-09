@@ -70,9 +70,9 @@ pub(crate) struct Auth {
     token: Option<Arc<str>>,
     pub(crate) devices: Devices,
     store: Store,
-    /// Single-use websocket tickets: ticket -> (access, use, expires_unix).
+    /// Single-use websocket tickets: ticket -> (principal, use, expires_unix).
     csrf_tokens: Arc<Mutex<HashMap<String, (String, i64)>>>,
-    tickets: Arc<Mutex<HashMap<String, (String, String, i64)>>>,
+    tickets: Arc<Mutex<HashMap<String, (Principal, String, i64)>>>,
 }
 
 impl Auth {
@@ -200,7 +200,7 @@ impl Auth {
         }
         tickets.insert(
             ticket.clone(),
-            (principal.access.as_str().to_string(), use_.to_string(), expires),
+            (principal, use_.to_string(), expires),
         );
         Ok((ticket, expires))
     }
@@ -208,23 +208,20 @@ impl Auth {
     /// Consume a ticket for `required_use` ("rpc" for /ws). Tickets minted
     /// at the bare path (empty use) validate for either use upstream.
     pub(crate) fn consume_ticket(&self, ticket: &str, required_use: &str) -> Option<Principal> {
-        let mut tickets = self.tickets.lock().ok()?;
-        let (access, use_, expires) = tickets.remove(ticket)?;
+        let (mut principal, use_, expires) = self.tickets.lock().ok()?.remove(ticket)?;
         if expires <= Self::now_unix() {
             return None;
         }
         if !use_.is_empty() && use_ != required_use {
             return None;
         }
-        let access = match access.as_str() {
-            "operator" => Access::Operator,
-            "read-only" => Access::ReadOnly,
-            _ => Access::Admin,
-        };
-        Some(Principal {
-            access,
-            device: None,
-        })
+        if let Some(device) = &mut principal.device {
+            if !self.devices.is_session_active(device.id) {
+                return None;
+            }
+            device.refreshed = false;
+        }
+        Some(principal)
     }
 
     fn mint_csrf(&self, principal: Principal) -> Result<String, ApiError> {
@@ -300,7 +297,9 @@ pub(crate) async fn guard(State(auth): State<Auth>, mut req: Request, next: Next
 
     let path = req.uri().path();
     let workspace_shell = path == "/" || path.starts_with("/draft/");
-    if !matches!(*req.method(), Method::GET | Method::HEAD | Method::OPTIONS) || path == "/mcp" {
+    if !matches!(*req.method(), Method::GET | Method::HEAD | Method::OPTIONS)
+        || matches!(path, "/mcp" | "/api/preview-stream/ws")
+    {
         let origin_ok = match req.headers().get(header::ORIGIN) {
             Some(value) => value
                 .to_str()
@@ -327,6 +326,7 @@ pub(crate) async fn guard(State(auth): State<Auth>, mut req: Request, next: Next
                 | "/login"
                 | "/workbench.css"
                 | "/workbench-composer.js"
+                | "/workbench-browser.js"
                 | "/inter-variable.woff2"
                 | "/pair"
                 | "/api/v1/auth/pair/redeem"
@@ -364,11 +364,12 @@ pub(crate) async fn guard(State(auth): State<Auth>, mut req: Request, next: Next
                 })
             });
         let authorization = req.headers().get(header::AUTHORIZATION);
-        let ticket = if path == "/ws" {
-            ticket_from_query(req.uri().query())
-        } else {
-            None
+        let ticket_use = match path {
+            "/ws" => "rpc",
+            "/api/preview-stream/ws" => "media",
+            _ => "",
         };
+        let ticket = (!ticket_use.is_empty()).then(|| ticket_from_query(req.uri().query())).flatten();
         let credential = match authorization {
             Some(value) => value
                 .to_str()
@@ -378,7 +379,7 @@ pub(crate) async fn guard(State(auth): State<Auth>, mut req: Request, next: Next
         };
         let via_ticket = authorization.is_none() && credential.is_none() && ticket.is_some();
         let principal = if via_ticket {
-            auth.consume_ticket(ticket.as_deref().expect("checked"), "rpc")
+            auth.consume_ticket(ticket.as_deref().expect("checked"), ticket_use)
         } else {
             match credential
                 .map(|candidate| auth.resolve(candidate))
@@ -482,13 +483,19 @@ pub(crate) async fn guard(State(auth): State<Auth>, mut req: Request, next: Next
 }
 
 fn read_only_route(method: &Method, path: &str) -> bool {
-    if method == Method::POST && matches!(path, "/logout" | "/settings/appearance") {
+    if method == Method::POST && matches!(path,
+        "/logout" | "/settings/appearance" | "/api/auth/websocket-ticket"
+        | "/api/auth/websocket-ticket/rpc" | "/api/auth/websocket-ticket/media"
+    ) {
         return true;
     }
     if !matches!(*method, Method::GET | Method::HEAD) {
         return false;
     }
-    if path.starts_with("/api/orchestration/") || path.starts_with("/draft/") || path == "/ws" {
+    if path.starts_with("/api/orchestration/")
+        || path.starts_with("/draft/")
+        || matches!(path, "/ws" | "/api/preview-stream/ws")
+    {
         return true;
     }
     if path == "/settings" || path.starts_with("/settings/") {

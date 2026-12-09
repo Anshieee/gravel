@@ -23,6 +23,7 @@ mod mcp;
 mod more_forges;
 mod onboarding;
 mod panels;
+mod preview;
 pub mod provider;
 pub(crate) mod pty;
 pub mod server;

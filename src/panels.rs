@@ -508,45 +508,144 @@ fn html_file(path: &str) -> bool {
         })
 }
 
+#[derive(Deserialize)]
+struct PreviewSelection {
+    #[serde(default)]
+    path: String,
+    tab: Option<String>,
+    #[serde(default)]
+    embed: bool,
+}
+
 async fn preview_panel(
     State(app): State<App>,
     RoutePath(id): RoutePath<i64>,
-    Query(selection): Query<FileSelection>,
-) -> PanelResult<Html<String>> {
+    headers: HeaderMap,
+    Query(selection): Query<PreviewSelection>,
+) -> PanelResult<Response> {
     let thread = app.thread(id)?;
     if selection.path.is_empty() {
-        let servers = crate::local_servers::scan(&app, Some(id)).await;
-        let mut body = format!(
-            r#"<section class="preview-local-servers"><header><h2>{}Local servers</h2>
-<a class="icon-control" href="/thread/{id}/preview" aria-label="Refresh local servers" title="Refresh local servers">{}</a>
-</header>"#,
-            crate::web::symbol("globe"),
-            crate::web::symbol("refresh"),
-        );
-        if servers.is_empty() {
-            let message = if cfg!(target_os = "linux") {
-                "Run a development server in this task’s terminal to see its address here."
-            } else {
-                "Local server discovery is unavailable on this environment."
-            };
-            write!(body, "<p>{message}</p>").unwrap();
+        let list = app.previews.list(id);
+        let sessions = list["sessions"].as_array().expect("preview session array");
+        let selected = match selection.tab.as_deref() {
+            Some(tab) => sessions.iter().find(|snapshot| snapshot["tabId"] == tab),
+            None => sessions
+                .iter()
+                .find(|snapshot| snapshot["runtime"] == "server"),
+        };
+        let tab = selected
+            .and_then(|snapshot| snapshot["tabId"].as_str())
+            .unwrap_or("");
+        let url = selected
+            .and_then(|snapshot| snapshot["navStatus"]["url"].as_str())
+            .unwrap_or("");
+        let embed = if selection.embed {
+            "&amp;embed=true"
         } else {
-            body.push_str(r#"<ul aria-label="Local server addresses">"#);
-            for server in servers {
-                write!(
+            ""
+        };
+        let mut body = format!(
+            r#"<section class="live-browser" data-browser="{id}" data-tab="{}">
+<div class="browser-tab-bar"><a class="btn" href="?tab=new{embed}" aria-label="New tab" title="New tab">{}</a>"#,
+            escape(tab),
+            crate::web::symbol("plus")
+        );
+        for snapshot in sessions
+            .iter()
+            .filter(|snapshot| snapshot["runtime"] == "server")
+        {
+            let session = snapshot["tabId"].as_str().unwrap_or("");
+            let title = ["title", "url"]
+                .into_iter()
+                .filter_map(|field| snapshot["navStatus"][field].as_str())
+                .find(|title| !title.is_empty())
+                .unwrap_or("New tab");
+            let current = if session == tab {
+                r#" aria-current="page""#
+            } else {
+                ""
+            };
+            write!(
+                body,
+                r#"<a class="btn browser-tab" href="?tab={}{embed}"{current}>{}</a>"#,
+                escape(session),
+                escape(title)
+            )
+            .unwrap();
+        }
+        body.push_str(r#"</div><div class="browser-toolbar">"#);
+        for (command, label, icon) in [
+            ("back", "Go back", "left"),
+            ("forward", "Go forward", "right"),
+            ("reload", "Reload", "refresh"),
+        ] {
+            write!(body, r#"<button class="icon-control" type="button" data-browser-command="{command}" aria-label="{label}" title="{label}" disabled>{}</button>"#,
+                crate::web::symbol(icon)).unwrap();
+        }
+        write!(body, r#"<form data-browser-address><input name="url" type="text" aria-label="Browser address" placeholder="Search or enter URL" value="{}" required maxlength="2048">
+<button class="visually-hidden" type="submit">Go</button></form>"#, escape(url)).unwrap();
+        if selected.is_some() {
+            write!(body, r#"<select data-browser-size aria-label="Viewport size"><option value="">Fill</option><option>390x844</option><option>768x1024</option><option>1440x900</option></select>
+<button class="btn" type="button" data-browser-command="takeControl" hidden>Take control</button>
+<button class="icon-control" type="button" data-browser-command="close" aria-label="Close tab" title="Close tab">{}</button>"#,
+                crate::web::symbol("close")).unwrap();
+        }
+        body.push_str(r#"</div><p class="browser-status" data-browser-status role="status"></p>"#);
+        if selected.is_some() {
+            body.push_str(r#"<div class="browser-canvas"><img data-browser-frame hidden alt="Interactive browser" tabindex="0" draggable="false"></div>"#);
+        } else {
+            let servers = crate::local_servers::scan(&app, Some(id)).await;
+            write!(body, r#"<section class="preview-local-servers"><header><h2>{}Local servers</h2>
+<a class="icon-control" href="?tab=new{embed}" aria-label="Refresh local servers" title="Refresh local servers">{}</a>
+</header>"#,
+                crate::web::symbol("globe"), crate::web::symbol("refresh")).unwrap();
+            if servers.is_empty() {
+                let message = if cfg!(target_os = "linux") {
+                    "Run a development server in this task’s terminal to see its address here."
+                } else {
+                    "Local server discovery is unavailable on this environment."
+                };
+                write!(body, "<p>{message}</p>").unwrap();
+            } else {
+                body.push_str(r#"<ul aria-label="Local server addresses">"#);
+                for server in servers {
+                    write!(
                     body,
-                    "<li><strong>{}</strong><code>{}</code></li>",
-                    escape(server.process_name.as_deref().unwrap_or("Server")),
+                        r#"<li><button type="button" class="local-server-choice" data-browser-url="{}">{}<span><strong>{}</strong><small>{}</small></span></button></li>"#,
+                    escape(&server.url),
+                        crate::web::symbol("panel"),
+                        escape(server.process_name.as_deref().unwrap_or("Server")),
                     escape(&server.url),
                 )
                 .unwrap();
+                }
+                body.push_str("</ul><p>Select a live local server to open it in this browser tab.</p>");
             }
-            body.push_str("</ul>");
+            write!(
+                body,
+                r#"<a class="btn" href="/thread/{id}/terminal">Open terminal</a></section>"#
+            )
+            .unwrap();
         }
-        write!(body,
-            r#"<a class="btn" href="/thread/{id}/terminal">Open terminal</a></section>"#
-        ).unwrap();
-        return Ok(Html(panel("Browser", &thread, &body)));
+        body.push_str(r#"</section><script src="/workbench-browser.js" defer></script>"#);
+        let html = if selection.embed {
+            document("Browser", &body).replacen(
+                "class=\"workspace-panel\"",
+                "class=\"browser-embedded\"",
+                1,
+            )
+        } else {
+            panel("Browser", &thread, &body)
+        };
+        let appearance = crate::settings_ui::theme_from_headers(&headers).as_str();
+        let html = html.replacen(
+            "<html lang=\"en\">",
+            &format!("<html lang=\"en\" data-appearance-mode=\"{appearance}\">"),
+            1,
+        );
+        return Ok(([(header::CONTENT_SECURITY_POLICY,
+            "default-src 'none'; script-src 'self'; style-src 'self'; font-src 'self'; connect-src 'self'; img-src blob:; frame-ancestors 'self'; form-action 'self'; base-uri 'none'",
+        )], Html(html)).into_response());
     }
     if !html_file(&selection.path) {
         return Err(ApiError::bad("Select an HTML file inside this workspace"));
@@ -570,7 +669,7 @@ async fn preview_panel(
 <button class="btn" type="submit" formaction="/thread/{id}/preview/record">Download recording</button>
 </form></details>"#
     );
-    Ok(Html(panel("HTML preview", &thread, &body)))
+    Ok(Html(panel("HTML preview", &thread, &body)).into_response())
 }
 
 #[derive(Deserialize)]

@@ -3605,6 +3605,30 @@ async fn browser_session_and_websocket_tickets() -> Result<()> {
     assert_eq!(response.status(), StatusCode::CREATED);
     let paired: Value = serde_json::from_str(&text(response).await?)?;
     let device_session_id = paired["id"].as_i64().unwrap();
+    let device_token = paired["token"].as_str().unwrap();
+
+    let response = auth_request(
+        &secured, Method::POST, "/api/auth/websocket-ticket/media", Some(device_token), None,
+    ).await?;
+    assert_eq!(response.status(), StatusCode::OK);
+    let minted: Value = serde_json::from_str(&text(response).await?)?;
+    let media_ticket = minted["ticket"].as_str().unwrap();
+    let stream_url = format!("ws://{addr}/api/preview-stream/ws?threadId=1&tabId=missing&ticket={media_ticket}");
+    {
+        use tokio_tungstenite::tungstenite::client::IntoClientRequest;
+        let mut cross_origin = stream_url.as_str().into_client_request()?;
+        cross_origin.headers_mut().insert(header::ORIGIN, "https://example.test".parse()?);
+        assert!(tokio_tungstenite::connect_async(cross_origin).await.is_err());
+    }
+    let (mut viewer, _) = tokio_tungstenite::connect_async(&stream_url).await?;
+    let closed = viewer.next().await.expect("close frame")?;
+    assert!(matches!(closed, tokio_tungstenite::tungstenite::Message::Close(Some(close))
+        if u16::from(close.code) == 4404));
+    let response = auth_request(
+        &secured, Method::POST, "/api/auth/websocket-ticket/media", Some(device_token), None,
+    ).await?;
+    let minted: Value = serde_json::from_str(&text(response).await?)?;
+    let revoked_ticket = minted["ticket"].as_str().unwrap();
 
     let response = auth_request(
         &secured,
@@ -3616,6 +3640,9 @@ async fn browser_session_and_websocket_tickets() -> Result<()> {
     .await?;
     let body: Value = serde_json::from_str(&text(response).await?)?;
     assert!(body["revokedCount"].as_u64().unwrap() >= 1, "{body}");
+    assert!(tokio_tungstenite::connect_async(format!(
+        "ws://{addr}/api/preview-stream/ws?threadId=1&tabId=missing&ticket={revoked_ticket}"
+    )).await.is_err(), "a revoked device cannot use its pending media ticket");
 
     let response = auth_request(
         &secured,
@@ -5722,7 +5749,7 @@ exit 1
         "{reply}"
     );
 
-    // Preview events subscription holds silently; a following unary works.
+    // Preview events subscription can coexist with unary requests.
     send_json(
         &mut socket,
         json!({"_tag": "Request", "id": 9, "tag": "subscribePreviewEvents", "payload": {}, "headers": []}),
@@ -5730,6 +5757,28 @@ exit 1
     .await?;
     let reply = request(&mut socket, 10, "server.probe", json!({})).await?;
     assert_eq!(reply["exit"]["_tag"], "Success", "{reply}");
+    // The desktop-runtime session exercises the shared registry without an
+    // installed Chromium dependency in the default test suite.
+    send_json(&mut socket, json!({
+        "_tag":"Request", "id":91, "tag":"preview.open", "headers":[],
+        "payload":{"threadId":thread_ref, "url":"localhost:3000", "runtime":"desktop"}
+    })).await?;
+    let first = recv_json(&mut socket).await?;
+    let second = recv_json(&mut socket).await?;
+    let (event, reply) = if first["_tag"] == "Chunk" { (first, second) } else { (second, first) };
+    assert_eq!(event["requestId"], 9, "{event}");
+    assert_eq!(event["values"][0]["type"], "opened", "{event}");
+    let snapshot = &reply["exit"]["value"];
+    assert_eq!(snapshot["navStatus"]["url"], "http://localhost:3000/", "{reply}");
+    assert_eq!(event["values"][0]["snapshot"], *snapshot, "{event}");
+    let tab = snapshot["tabId"].as_str().unwrap();
+    let reply = request(
+        &mut socket,
+        92,
+        "preview.list",
+        json!({"threadId":thread_ref}),
+    ).await?;
+    assert_eq!(reply["exit"]["value"]["sessions"][0]["tabId"], tab, "{reply}");
     interrupt(&mut socket, 9).await?;
 
     // Preview report/resize/adjust/close/stop.
@@ -5737,7 +5786,9 @@ exit 1
         &mut socket,
         11,
         "preview.reportStatus",
-        json!({ "threadId": thread_ref, "tabId": "tab-1", "navStatus": "loading", "canGoBack": true, "canGoForward": false }),
+        json!({ "threadId": thread_ref, "tabId": tab,
+            "navStatus": {"_tag":"Success", "url":"http://localhost:3000/", "title":"Local server"},
+            "canGoBack": true, "canGoForward": false }),
     )
     .await?;
     assert_eq!(reply["exit"]["_tag"], "Success", "{reply}");
@@ -5778,13 +5829,10 @@ exit 1
         &mut socket,
         15,
         "preview.close",
-        json!({ "threadId": thread_ref, "tabId": "tab-1" }),
+        json!({ "threadId": thread_ref, "tabId": tab }),
     )
     .await?;
-    assert!(
-        reply["exit"]["cause"][0]["defect"].as_str().unwrap().contains("No interactive preview session"),
-        "{reply}"
-    );
+    assert_eq!(reply["exit"]["_tag"], "Success", "{reply}");
     let reply = request(
         &mut socket,
         16,

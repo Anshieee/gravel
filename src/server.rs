@@ -51,6 +51,7 @@ pub(crate) struct App {
     pub(crate) mcp_delegation: bool,
     pub(crate) file_writes: Arc<Mutex<()>>,
     pub(crate) capture_slots: Arc<tokio::sync::Semaphore>,
+    pub(crate) previews: crate::preview::Previews,
     approvals: Arc<SyncMutex<HashMap<i64, ApprovalInbox>>>,
     workers: TaskTracker,
     /// Pull-request refresh signals (`pullRequests.subscribeRefreshes`):
@@ -122,6 +123,7 @@ impl Server {
                 mcp_delegation: false,
                 file_writes: Arc::default(),
                 capture_slots: Arc::new(tokio::sync::Semaphore::new(2)),
+                previews: crate::preview::Previews::default(),
                 approvals: Arc::default(),
                 workers: TaskTracker::new(),
                 pr_refresh: broadcast::channel(64).0,
@@ -150,6 +152,7 @@ impl Server {
 
     pub async fn wait_for_workers(&self) {
         self.app.terminals.shutdown().await;
+        self.app.previews.shutdown().await;
         self.app.workers.close();
         self.app.workers.wait().await;
     }
@@ -270,6 +273,7 @@ impl Server {
                 get(orchestration_thread_history),
             )
             .merge(panels::routes())
+            .merge(crate::preview::routes())
             .merge(crate::tracker_panel::routes())
             .merge(crate::settings_ui::routes())
             .merge(crate::assets::routes())
@@ -1045,6 +1049,8 @@ struct Selection {
     project: Option<i64>,
     inspector: Option<bool>,
     #[serde(default)]
+    browser: bool,
+    #[serde(default)]
     archived: bool,
     #[serde(default)]
     scratch: bool,
@@ -1224,6 +1230,7 @@ async fn render_workspace(
         can_manage_access: app.auth.requires_token() && principal.administers(),
         inspector: query.inspector.unwrap_or(true),
         inspector_explicit: query.inspector.is_some(),
+        browser: query.browser && principal.operates(),
         appearance: crate::settings_ui::theme_from_headers(&headers).as_str(),
         timestamp_format: crate::settings_ui::timestamp_format_from_headers(&headers),
         guest_pending: &guest_pending,

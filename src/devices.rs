@@ -315,22 +315,7 @@ impl Devices {
     pub(crate) async fn session_ended(&self, id: i64) {
         let mut changed = self.changed.subscribe();
         loop {
-            let expires = self.store.query(|conn| {
-                conn.query_row(
-                    "SELECT last_seen_at FROM device_sessions WHERE id = ?1",
-                    [id],
-                    |row| row.get::<_, i64>(0),
-                )
-                .optional()
-                .context("Checking active device")
-            });
-            let Ok(Some(last_seen)) = expires else {
-                return;
-            };
-            let remaining = last_seen.saturating_add(SESSION_SECONDS) - now();
-            let Ok(remaining) = u64::try_from(remaining) else {
-                return;
-            };
+            let remaining = self.session_seconds_remaining(id);
             if remaining == 0 {
                 return;
             }
@@ -339,6 +324,23 @@ impl Devices {
                 result = changed.changed() => if result.is_err() { return; },
             }
         }
+    }
+
+    pub(crate) fn is_session_active(&self, id: i64) -> bool {
+        self.session_seconds_remaining(id) > 0
+    }
+
+    fn session_seconds_remaining(&self, id: i64) -> u64 {
+        self.store.query(|conn| {
+            conn.query_row(
+                "SELECT last_seen_at FROM device_sessions WHERE id = ?1",
+                [id],
+                |row| row.get::<_, i64>(0),
+            ).optional().context("Checking active device")
+        }).ok().flatten().map_or(0, |last_seen| {
+            let expires = last_seen.saturating_add(SESSION_SECONDS);
+            u64::try_from(expires.saturating_sub(now())).unwrap_or_default()
+        })
     }
 }
 

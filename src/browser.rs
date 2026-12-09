@@ -537,7 +537,7 @@ fn is_executable(path: &Path) -> bool {
 /// Parent directory for the isolated temp directory. Snap-packaged Chromium
 /// sees a private `/tmp` and cannot access hidden `$HOME` entries, so a
 /// snap binary gets a non-hidden temp directory directly under `$HOME`.
-fn capture_temp_parent(binary: &Path) -> PathBuf {
+pub(crate) fn capture_temp_parent(binary: &Path) -> PathBuf {
     capture_temp_parent_with(
         binary,
         std::env::var_os("HOME")

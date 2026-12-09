@@ -120,7 +120,6 @@ const READ_METHODS: &[&str] = &[
     "git.resolvePullRequest",
     "orchestration.getWorkflowScript",
     "workspace.layoutCommands",
-    "preview.reportStatus",
     "assets.createUrl",
     "subscribePreviewEvents",
     "subscribeHtmlPreviewTheme",
@@ -409,6 +408,7 @@ async fn dispatch(
         | "server.getNpmRelease"
         | "server.prepareTriage"
         | "preview.list"
+        | "preview.open"
         | "preview.clearProfile"
         | "preview.reportProfiles"
         | "subscribeAuthAccess"
@@ -725,13 +725,10 @@ async fn handle_unary(
         "server.listTextGeneratorModels" => list_text_generator_models(payload),
         "server.getNpmRelease" => get_npm_release(payload).await,
         "server.prepareTriage" => prepare_triage(app, payload),
-        "preview.list" => Ok(preview_list_value()),
         "preview.clearProfile" => Ok(Value::Null),
         "preview.reportProfiles" => Ok(Value::Null),
-        "preview.resize" => preview_resize(payload),
-        "preview.adjust" => preview_adjust(payload),
-        "preview.close" => preview_close(payload),
-        "preview.reportStatus" => preview_report_status(payload),
+        "preview.list" | "preview.open" | "preview.resize" | "preview.adjust"
+        | "preview.close" | "preview.reportStatus" => preview_rpc(app, tag, payload).await,
         "preview.stopLocalServer" => preview_stop_local_server(app, payload).await,
         "worktreeSetup.cancel" => worktree_setup_cancel(payload),
         "server.retryResourceTelemetry" => Err(
@@ -1026,7 +1023,19 @@ async fn stream_loop(
         return prompt_suggestion_stream(app, payload, id, tx).await;
     }
     if tag == "subscribePreviewEvents" {
-        return hold_open_stream(app).await;
+        let mut events = app.previews.subscribe();
+        loop {
+            tokio::select! {
+                _ = app.shutdown.cancelled() => return Ok(()),
+                event = events.recv() => match event {
+                    Ok(event) => tx.send(chunk_frame(id, vec![event])).await
+                        .map_err(|_| "connection closed".to_string())?,
+                    Err(broadcast::error::RecvError::Lagged(_)) =>
+                        return Err("Preview event stream fell behind; list tabs to resynchronize".to_string()),
+                    Err(broadcast::error::RecvError::Closed) => return Ok(()),
+                }
+            }
+        }
     }
     if tag == "subscribeHtmlPreviewTheme" {
         return html_preview_theme_stream(app, payload, id, tx).await;
@@ -7494,7 +7503,7 @@ async fn scheduled_tasks_get_delivery(app: &App, payload: &Value) -> Result<Valu
     Ok(json!({ "delivery": value }))
 }
 
-fn server_epoch() -> String {
+pub(crate) fn server_epoch() -> String {
     use std::sync::OnceLock;
     static START: OnceLock<String> = OnceLock::new();
     START
@@ -7818,105 +7827,18 @@ async fn resource_telemetry_stream(
     }
 }
 
-fn preview_report_status(payload: &Value) -> Result<Value, String> {
-    let _thread_id = payload
-        .get("threadId")
-        .and_then(Value::as_str)
-        .map(str::trim)
-        .filter(|text| !text.is_empty())
-        .ok_or_else(|| "threadId required".to_string())?;
-    let _tab_id = payload
-        .get("tabId")
-        .and_then(Value::as_str)
-        .map(str::trim)
-        .filter(|text| !text.is_empty())
-        .ok_or_else(|| "tabId required".to_string())?;
-    let _nav_status = payload
-        .get("navStatus")
-        .and_then(Value::as_str)
-        .map(str::trim)
-        .filter(|text| !text.is_empty())
-        .ok_or_else(|| "navStatus required".to_string())?;
-    for field in ["canGoBack", "canGoForward"] {
-        if payload.get(field).and_then(Value::as_bool).is_none() {
-            return Err(format!("{field} required"));
-        }
-    }
-    // Accepted like preview.reportProfiles: status is client-held; the
-    // server keeps no interactive preview sessions to update.
-    Ok(Value::Null)
-}
-
-fn preview_no_session() -> String {
-    "No interactive preview session is open for this tab on this server".to_string()
-}
-
-fn preview_resize(payload: &Value) -> Result<Value, String> {
-    let _thread_id = payload
-        .get("threadId")
-        .and_then(Value::as_str)
-        .map(str::trim)
-        .filter(|text| !text.is_empty())
-        .ok_or_else(|| "threadId required".to_string())?;
-    let _tab_id = payload
-        .get("tabId")
-        .and_then(Value::as_str)
-        .map(str::trim)
-        .filter(|text| !text.is_empty())
-        .ok_or_else(|| "tabId required".to_string())?;
-    let viewport = payload
-        .get("viewport")
-        .ok_or_else(|| "viewport required".to_string())?;
-    for (field, value) in [
-        ("width", viewport.get("width").and_then(Value::as_i64)),
-        ("height", viewport.get("height").and_then(Value::as_i64)),
-    ] {
-        match value {
-            Some(dim) if (240..3884).contains(&dim) => {}
-            _ => return Err(format!("viewport.{field} must be between 240 and 3840")),
-        }
-    }
-    let width = viewport.get("width").and_then(Value::as_i64).unwrap_or(0);
-    let height = viewport.get("height").and_then(Value::as_i64).unwrap_or(0);
-    if width * height > 3840 * 2160 {
-        return Err(format!(
-            "Viewport area must not exceed {} pixels.",
-            3840 * 2160
-        ));
-    }
-    Err(preview_no_session())
-}
-
-fn preview_adjust(payload: &Value) -> Result<Value, String> {
-    let _thread_id = payload
-        .get("threadId")
-        .and_then(Value::as_str)
-        .map(str::trim)
-        .filter(|text| !text.is_empty())
-        .ok_or_else(|| "threadId required".to_string())?;
-    let _tab_id = payload
-        .get("tabId")
-        .and_then(Value::as_str)
-        .map(str::trim)
-        .filter(|text| !text.is_empty())
-        .ok_or_else(|| "tabId required".to_string())?;
-    if let Some(zoom) = payload.get("zoomFactor")
-        && !zoom.is_null()
-        && zoom.as_f64().is_none_or(|z| z <= 0.0)
-    {
-        return Err("zoomFactor must be positive".to_string());
-    }
-    Err(preview_no_session())
-}
-
-fn preview_close(payload: &Value) -> Result<Value, String> {
-    let _thread_id = payload
-        .get("threadId")
-        .and_then(Value::as_str)
-        .map(str::trim)
-        .filter(|text| !text.is_empty())
-        .ok_or_else(|| "threadId required".to_string())?;
-    Err(preview_no_session())
+async fn preview_rpc(app: &App, tag: &str, payload: &Value) -> Result<Value, String> {
+    let thread = parse_id(payload.get("threadId")).ok_or("threadId required")?;
+    app.thread(thread).map_err(|error| error.message().to_owned())?;
+    match tag {
+        "preview.list" => Ok(app.previews.list(thread)),
+        "preview.open" => app.previews.open(thread, payload).await,
+        "preview.resize" => app.previews.resize(thread, payload).await,
+        "preview.adjust" => app.previews.adjust(thread, payload).await,
+        "preview.close" => app.previews.close(thread, payload).await.map(|_| Value::Null),
+        "preview.reportStatus" => app.previews.report_status(thread, payload).await.map(|_| Value::Null),
+        _ => unreachable!(),
+    }.map_err(|error| format!("{error:#}"))
 }
 
 async fn preview_stop_local_server(app: &App, payload: &Value) -> Result<Value, String> {
@@ -10202,14 +10124,6 @@ fn server_update_provider(payload: &Value) -> Result<Value, String> {
         "Provider update failed for {}: {} is not installed on this host; install `{}` manually",
         provider.id, provider.label, provider.command
     ))
-}
-
-fn preview_list_value() -> Value {
-    json!({
-        "sessions": [],
-        "serverEpoch": server_epoch(),
-        "revision": 0,
-    })
 }
 
 async fn get_npm_release(payload: &Value) -> Result<Value, String> {

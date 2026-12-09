@@ -44,8 +44,13 @@ use crate::{
     },
 };
 
-const READ_METHODS: [&str; 4] = [
+const READ_METHODS: [&str; 9] = [
     "server.probe",
+    "server.refreshProviders",
+    "tools.list",
+    "projects.listEntries",
+    "projects.readFile",
+    "projects.searchContents",
     "orchestration.getThreadProjection",
     "orchestration.subscribeThread",
     "orchestration.subscribeShell",
@@ -221,6 +226,12 @@ async fn dispatch(
             streams.insert(id.to_string(), handle.abort_handle());
         }
         "server.probe"
+        | "server.refreshProviders"
+        | "tools.list"
+        | "projects.listEntries"
+        | "projects.readFile"
+        | "projects.writeFile"
+        | "projects.searchContents"
         | "orchestration.getThreadProjection"
         | "orchestration.launchThread"
         | "orchestration.dispatchCommand" => {
@@ -279,6 +290,12 @@ async fn handle_unary(
         }
         "orchestration.launchThread" => launch_thread(app, principal, payload).await,
         "orchestration.dispatchCommand" => dispatch_command(app, principal, payload).await,
+        "server.refreshProviders" => Ok(refresh_providers_value()),
+        "tools.list" => Ok(json!({ "mcpServers": [], "skills": [] })),
+        "projects.listEntries" => projects_list_entries(payload).await,
+        "projects.readFile" => projects_read_file(payload).await,
+        "projects.writeFile" => projects_write_file(payload).await,
+        "projects.searchContents" => projects_search_contents(payload).await,
         _ => Err(format!("Unknown request tag: {tag}")),
     }
 }
@@ -346,6 +363,196 @@ async fn stream_loop(
             }
         }
     }
+}
+
+fn payload_str<'a>(payload: &'a Value, field: &str) -> Result<&'a str, String> {
+    payload
+        .get(field)
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|value| !value.is_empty())
+        .ok_or_else(|| format!("{field} required"))
+}
+
+/// `server.refreshProviders` success (`{providers: ServerProviders}`).
+/// Model catalogs are not probed (empty `models`); availability is the
+/// catalog `available` flag from `provider::providers()`.
+fn refresh_providers_value() -> Value {
+    let now = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0, |d| d.as_secs() as i64);
+    let providers: Vec<Value> = crate::provider::providers()
+        .iter()
+        .map(|provider| {
+            json!({
+                "instanceId": provider.id,
+                "driver": provider.id,
+                "displayName": provider.label,
+                "enabled": true,
+                "installed": provider.available,
+                "version": null,
+                "status": if provider.available { "ready" } else { "error" },
+                "auth": { "status": "unknown" },
+                "checkedAt": iso_utc(now),
+                "availability": if provider.available { "available" } else { "unavailable" },
+                "models": [],
+            })
+        })
+        .collect();
+    json!({ "providers": providers })
+}
+
+async fn projects_list_entries(payload: &Value) -> Result<Value, String> {
+    let cwd = payload_str(payload, "cwd")?;
+    let directory = payload
+        .get("directoryPath")
+        .and_then(Value::as_str)
+        .unwrap_or("");
+    let entries = crate::workspace::list(std::path::Path::new(cwd), directory)
+        .await
+        .map_err(|error| format!("{error:#}"))?;
+    let entries: Vec<Value> = entries
+        .iter()
+        .map(|entry| {
+            json!({
+                "path": entry.path,
+                "kind": if entry.directory { "directory" } else { "file" },
+            })
+        })
+        .collect();
+    Ok(json!({ "entries": entries, "truncated": false }))
+}
+
+async fn projects_read_file(payload: &Value) -> Result<Value, String> {
+    let cwd = payload_str(payload, "cwd")?;
+    let relative = payload_str(payload, "relativePath")?;
+    let allow_missing = payload.get("allowMissing") == Some(&Value::Bool(true));
+    match crate::workspace::read(std::path::Path::new(cwd), relative).await {
+        Ok(contents) => Ok(json!({
+            "relativePath": relative,
+            "contents": contents,
+            "byteLength": contents.len(),
+            "truncated": false,
+            "exists": true,
+        })),
+        Err(error) if allow_missing => {
+            let _ = error;
+            Ok(json!({
+                "relativePath": relative,
+                "contents": "",
+                "byteLength": 0,
+                "truncated": false,
+                "exists": false,
+            }))
+        }
+        Err(error) => Err(format!("{error:#}")),
+    }
+}
+
+async fn projects_write_file(payload: &Value) -> Result<Value, String> {
+    let cwd = payload_str(payload, "cwd")?;
+    let relative = payload_str(payload, "relativePath")?;
+    let contents = payload
+        .get("contents")
+        .and_then(Value::as_str)
+        .ok_or_else(|| "contents required".to_string())?;
+    crate::workspace::write_new(std::path::Path::new(cwd), relative, contents)
+        .await
+        .map_err(|error| format!("{error:#}"))?;
+    Ok(json!({ "relativePath": relative }))
+}
+
+async fn projects_search_contents(payload: &Value) -> Result<Value, String> {
+    let cwd = payload_str(payload, "cwd")?;
+    let query = payload
+        .get("query")
+        .and_then(Value::as_str)
+        .filter(|q| !q.is_empty())
+        .ok_or_else(|| "query required".to_string())?;
+    let limit = payload
+        .get("limit")
+        .and_then(Value::as_u64)
+        .unwrap_or(100)
+        .clamp(1, 500) as usize;
+    let case_sensitive = payload.get("caseSensitive") == Some(&Value::Bool(true));
+    let whole_word = payload.get("wholeWord") == Some(&Value::Bool(true));
+    let use_regex = payload.get("useRegex") == Some(&Value::Bool(true));
+    let root = std::path::Path::new(cwd);
+    let needle = if case_sensitive {
+        query.to_string()
+    } else {
+        query.to_lowercase()
+    };
+    let is_word = |c: char| c.is_alphanumeric() || c == '_';
+    let mut matches: Vec<Value> = Vec::new();
+    let mut truncated = false;
+    let mut stack: Vec<String> = vec![String::new()];
+    let mut files_seen = 0usize;
+    'outer: while let Some(dir) = stack.pop() {
+        let entries = match crate::workspace::list(root, &dir).await {
+            Ok(entries) => entries,
+            Err(_) => continue,
+        };
+        for entry in entries {
+            if entry.directory {
+                stack.push(entry.path.clone());
+                continue;
+            }
+            files_seen += 1;
+            if files_seen > 1000 {
+                truncated = true;
+                break 'outer;
+            }
+            let Ok(contents) = crate::workspace::read(root, &entry.path).await else {
+                continue;
+            };
+            for (line_index, line) in contents.lines().enumerate() {
+                let haystack = if case_sensitive {
+                    line.to_string()
+                } else {
+                    line.to_lowercase()
+                };
+                let mut ranges = Vec::new();
+                let mut from = 0usize;
+                while let Some(found) = haystack[from..].find(&needle) {
+                    let start = from + found;
+                    let end = start + needle.len();
+                    let before_ok = start == 0
+                        || !haystack[..start].chars().next_back().is_some_and(is_word);
+                    let after_ok = end >= haystack.len()
+                        || !haystack[end..].chars().next().is_some_and(is_word);
+                    if !whole_word || (before_ok && after_ok) {
+                        ranges.push(json!({ "start": start, "end": end }));
+                    }
+                    from = start + needle.len().max(1);
+                    if from > haystack.len() {
+                        break;
+                    }
+                }
+                if !ranges.is_empty() {
+                    matches.push(json!({
+                        "path": entry.path,
+                        "lineNumber": line_index + 1,
+                        "lineContent": line,
+                        "matchRanges": ranges,
+                    }));
+                    if matches.len() >= limit {
+                        truncated = true;
+                        break 'outer;
+                    }
+                }
+            }
+        }
+    }
+    let mut result = json!({
+        "matches": matches,
+        "truncated": truncated,
+    });
+    if use_regex {
+        result["regexFallbackError"] =
+            json!("regex search is not supported; literal search used");
+    }
+    Ok(result)
 }
 
 fn selection_parts(selection: &Value) -> (String, Option<String>) {

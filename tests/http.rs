@@ -1508,6 +1508,97 @@ async fn websocket_rpc_probe_projection_subscribe_and_launch() -> Result<()> {
         .unwrap()
         .contains("unsupported dispatchMode: defer_start"));
 
+    // server.refreshProviders + tools.list
+    send_json(
+        &mut socket,
+        json!({"_tag": "Request", "id": 13, "tag": "server.refreshProviders", "payload": {}, "headers": []}),
+    )
+    .await?;
+    let reply = recv_json(&mut socket).await?;
+    assert_eq!(reply["exit"]["_tag"], "Success", "{reply}");
+    let providers = reply["exit"]["value"]["providers"].as_array().expect("providers");
+    assert!(providers.iter().any(|p| p["instanceId"] == "codex"));
+    assert_eq!(providers[0]["models"], json!([]));
+    assert!(reply["exit"]["value"]["providers"][0]["checkedAt"]
+        .as_str()
+        .unwrap()
+        .ends_with('Z'));
+
+    send_json(
+        &mut socket,
+        json!({"_tag": "Request", "id": 14, "tag": "tools.list", "payload": {}, "headers": []}),
+    )
+    .await?;
+    let reply = recv_json(&mut socket).await?;
+    assert_eq!(reply["exit"]["value"], json!({ "mcpServers": [], "skills": [] }));
+
+    // projects.* over the temp workspace.
+    std::fs::create_dir(directory.path().join("notes"))?;
+    std::fs::write(
+        directory.path().join("notes/todo.txt"),
+        "first line\nfind the needle here\nthird\n",
+    )?;
+    std::fs::write(directory.path().join("top.txt"), "top level\n")?;
+    let cwd = directory.path().to_str().unwrap().to_string();
+
+    send_json(
+        &mut socket,
+        json!({"_tag": "Request", "id": 15, "tag": "projects.listEntries", "payload": {"cwd": cwd}, "headers": []}),
+    )
+    .await?;
+    let reply = recv_json(&mut socket).await?;
+    assert_eq!(reply["exit"]["_tag"], "Success", "{reply}");
+    let entries = reply["exit"]["value"]["entries"].as_array().expect("entries");
+    assert!(entries.iter().any(|e| e["path"] == "top.txt" && e["kind"] == "file"));
+    assert!(entries.iter().any(|e| e["path"] == "notes" && e["kind"] == "directory"));
+
+    send_json(
+        &mut socket,
+        json!({"_tag": "Request", "id": 16, "tag": "projects.readFile", "payload": {"cwd": cwd, "relativePath": "notes/todo.txt"}, "headers": []}),
+    )
+    .await?;
+    let reply = recv_json(&mut socket).await?;
+    assert_eq!(reply["exit"]["_tag"], "Success", "{reply}");
+    assert!(reply["exit"]["value"]["contents"]
+        .as_str()
+        .unwrap()
+        .contains("needle"));
+    assert_eq!(reply["exit"]["value"]["exists"], true);
+
+    send_json(
+        &mut socket,
+        json!({"_tag": "Request", "id": 17, "tag": "projects.writeFile", "payload": {"cwd": cwd, "relativePath": "notes/new.txt", "contents": "written over ws"}, "headers": []}),
+    )
+    .await?;
+    let reply = recv_json(&mut socket).await?;
+    assert_eq!(reply["exit"]["_tag"], "Success", "{reply}");
+    assert_eq!(
+        std::fs::read_to_string(directory.path().join("notes/new.txt"))?,
+        "written over ws"
+    );
+
+    send_json(
+        &mut socket,
+        json!({"_tag": "Request", "id": 18, "tag": "projects.searchContents", "payload": {"cwd": cwd, "query": "needle", "limit": 10, "caseSensitive": true, "wholeWord": false, "useRegex": false}, "headers": []}),
+    )
+    .await?;
+    let reply = recv_json(&mut socket).await?;
+    assert_eq!(reply["exit"]["_tag"], "Success", "{reply}");
+    let matches = reply["exit"]["value"]["matches"].as_array().expect("matches");
+    assert_eq!(matches.len(), 1);
+    assert_eq!(matches[0]["path"], "notes/todo.txt");
+    assert_eq!(matches[0]["lineNumber"], 2);
+    assert_eq!(reply["exit"]["value"]["truncated"], false);
+
+    send_json(
+        &mut socket,
+        json!({"_tag": "Request", "id": 19, "tag": "projects.readFile", "payload": {"cwd": cwd, "relativePath": "notes/missing.txt", "allowMissing": true}, "headers": []}),
+    )
+    .await?;
+    let reply = recv_json(&mut socket).await?;
+    assert_eq!(reply["exit"]["value"]["exists"], false);
+    assert_eq!(reply["exit"]["value"]["contents"], "");
+
     drop(socket);
     serve.abort();
     Ok(())

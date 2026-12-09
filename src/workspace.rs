@@ -586,6 +586,47 @@ pub(crate) async fn save(
     .await?
 }
 
+/// Write `text` to `relative` inside `root`, creating the file if needed
+/// and replacing it unconditionally otherwise. The parent directory must
+/// already exist inside the root; symlink targets are refused.
+pub(crate) async fn write_new(root: &Path, relative: &str, text: &str) -> Result<()> {
+    if text.len() as u64 > MAX_READ_BYTES || text.contains('\0') {
+        bail!("Text file exceeds the size limit or contains a NUL byte");
+    }
+    let normalised = normalise_relative(relative)?;
+    let name = normalised
+        .file_name()
+        .context("Expected a file name")?
+        .to_owned();
+    let parent_relative = normalised.parent().map_or_else(
+        || PathBuf::from("."),
+        |parent| {
+            if parent.as_os_str().is_empty() {
+                PathBuf::from(".")
+            } else {
+                parent.to_path_buf()
+            }
+        },
+    );
+    let parent = resolve_within_root(root, &parent_relative.to_string_lossy()).await?;
+    let target = parent.target.join(&name);
+    if let Ok(meta) = tokio::fs::symlink_metadata(&target).await {
+        if meta.file_type().is_symlink() || meta.is_dir() {
+            bail!("refusing to write through a symlink or directory: {relative:?}");
+        }
+    }
+    let text = text.to_string();
+    tokio::task::spawn_blocking(move || -> Result<()> {
+        use std::io::Write as _;
+        let mut temp = tempfile::NamedTempFile::new_in(&parent.target)?;
+        temp.write_all(text.as_bytes())?;
+        temp.as_file().sync_all()?;
+        temp.persist(&target).context("Writing workspace file")?;
+        Ok(())
+    })
+    .await?
+}
+
 struct ResolvedPath {
     /// Canonical target path (must exist).
     target: PathBuf,

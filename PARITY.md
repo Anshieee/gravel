@@ -333,12 +333,12 @@ snapshots instead of domain events/patches. Method strings are the raw
 
 | WS method | Rust analogue | Status |
 |---|---|---|
-| `projects.listEntries` | `GET /api/v1/threads/{id}/files` (per-thread only) | Partial |
+| `projects.listEntries` | WS `projects.listEntries` (`src/ws.rs` → `workspace::list`, any cwd); also `GET /api/v1/threads/{id}/files` | Partial | Exercised 2026-12-09 over a real websocket (file+directory kinds). Gap: oversized directories error instead of upstream `truncated:true`; no gitignore filtering/`ignored` flags |
 | `projects.listIgnoredFiles` | — | Pending |
-| `projects.readFile` | files panel read (`src/panels.rs` files routes) | Partial |
-| `projects.searchContents` | `GET /api/v1/search` (thread search, not contents) | Partial |
+| `projects.readFile` | WS `projects.readFile` (`src/ws.rs` → `workspace::read`, incl. `allowMissing`); also files panel | Partial | Exercised 2026-12-09 over a real websocket (hit + allowMissing miss). Gaps: oversized files error instead of `truncated:true`; `readOnly` symlink-escape flag not computed (escapes are refused outright) |
+| `projects.searchContents` | WS `projects.searchContents` (`src/ws.rs` recursive literal walk); also `GET /api/v1/search` (thread messages) | Partial | Exercised 2026-12-09 (match path/line/ranges). Gaps: no regex engine (`useRegex` → `regexFallbackError` + literal), walk capped at 1000 files, ranges are byte offsets, no gitignore pruning |
 | `projects.searchEntries` | — | Pending |
-| `projects.writeFile` | `POST /api/v1/threads/{id}/files` | Unverified |
+| `projects.writeFile` | WS `projects.writeFile` (`src/ws.rs` → `workspace::write_new`, unconditional temp+rename, parent must exist); also `POST /api/v1/threads/{id}/files` (revision-checked) | Partial | Exercised 2026-12-09 over a real websocket (creates new file). Gaps: no revision precondition, parent dirs are not created |
 | `projects.mutate` | `POST /api/v1/projects` | Partial |
 | `projects.ensureScratch` | — | Pending |
 | `projects.createNew` | `POST /api/v1/projects` | Partial |
@@ -432,12 +432,12 @@ snapshots instead of domain events/patches. Method strings are the raw
 |---|---|---|
 | `server.probe` | WS `server.probe` (`src/ws.rs`) → `{serverTime}`; also `GET /healthz` | Partial | Exercised 2026-12-09 over a real websocket (`websocket_rpc_probe_projection_subscribe_and_launch`). Gap: typed `EnvironmentAuthorizationError` not reproduced (Die defect instead) |
 | `server.getConfig` | — | Pending |
-| `server.refreshProviders` | `GET /api/v1/providers` (`provider::providers()`) | Partial |
+| `server.refreshProviders` | WS `server.refreshProviders` (`src/ws.rs` → `provider::providers()` mapped to `ServerProvider`); also `GET /api/v1/providers` | Partial | Exercised 2026-12-09 over a real websocket. Gaps: `models: []` (no catalog probing), auth always `unknown`, no per-instance/cwd snapshots (payload options ignored), no config-stream push |
 | `server.getProviderRuntimeModeLimits` | — | Pending |
 | `server.updateProvider` | — | Pending |
 | `server.getNpmRelease` | — | Pending |
 | `server.updateServer` / `server.updateServerWithProgress` / `server.commitDesktopUpdate` | — | Pending |
-| `tools.list` | `/mcp` tool list (stateless subset, `src/mcp.rs`) | Partial |
+| `tools.list` | WS `tools.list` (`src/ws.rs` → empty `mcpServers`/`skills`); `/mcp` tool list (stateless subset, `src/mcp.rs`) | Partial | Exercised 2026-12-09 over a real websocket. Gap: agent-config MCP server + skill discovery not implemented (empty lists are truthful for our config surface, which has neither) |
 | `tools.agentMcpServers` | — | Pending |
 | `server.upsertKeybinding` / `server.removeKeybinding` | — (settings page pending) | Pending |
 | `server.runStorageCleanup` / `server.getStorageCleanupReport` / `server.getDatabaseStorage` / `server.reclaimDatabaseSpace` | — | Pending |

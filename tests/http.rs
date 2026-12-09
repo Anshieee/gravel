@@ -981,3 +981,144 @@ printf '%s\n' '{"type":"text","sessionID":"muse-test","part":{"type":"text","tex
     );
     Ok(())
 }
+
+#[tokio::test]
+async fn orchestration_http_transcript_bounded_and_history_page_over_store() -> Result<()> {
+    let directory = tempfile::tempdir()?;
+    let store = Store::open(Path::new(":memory:"))?;
+    let project = store.add_project(directory.path().to_str().unwrap(), "Demo")?;
+    let thread = store.add_thread(
+        project.id,
+        &project.path,
+        &workbench::store::ThreadSettings {
+            title: "Fix the login bug".into(),
+            provider: "codex".into(),
+            model: Some("openai/gpt-5-codex#high".into()),
+            writable: true,
+        },
+    )?;
+    // 60 user/assistant messages so bounded (50) windows and history pages bite.
+    let mut first_user_id = 0;
+    for index in 0..60 {
+        let (role, text) = if index % 2 == 0 {
+            ("user", format!("question {index}"))
+        } else {
+            ("assistant", format!("answer {index}"))
+        };
+        let id = store.add_message(thread.id, role, &text)?;
+        if index == 0 {
+            first_user_id = id;
+        }
+    }
+    store.add_message(thread.id, "tool", "$ cargo test")?;
+    let router = Server::new(
+        store,
+        directory.path().join("worktrees"),
+        None,
+        None,
+    )?
+    .router();
+
+    async fn orch_get(
+        router: &Router,
+        path: &str,
+        protocol: Option<&str>,
+    ) -> Result<Response> {
+        let mut request = Request::get(path).header(header::HOST, "127.0.0.1:7878");
+        if let Some(value) = protocol {
+            request = request.header("x-t3-orchestration-protocol", value);
+        }
+        Ok(router.clone().oneshot(request.body(Body::empty())?).await?)
+    }
+
+    let tid = thread.id;
+    // Protocol header is required upstream (x-t3-orchestration-protocol: 2).
+    let response = orch_get(&router, &format!("/api/orchestration/threads/{tid}/transcript"), None).await?;
+    assert_eq!(response.status(), StatusCode::BAD_REQUEST);
+
+    // Transcript: projected items for every stored message.
+    let response = orch_get(&router, &format!("/api/orchestration/threads/{tid}/transcript"), Some("2")).await?;
+    assert_eq!(response.status(), StatusCode::OK);
+    let transcript: Value = serde_json::from_str(&text(response).await?)?;
+    assert_eq!(transcript["threadId"], tid.to_string());
+    assert_eq!(transcript["title"], "Fix the login bug");
+    let items = transcript["items"].as_array().expect("items");
+    assert_eq!(items.len(), 61);
+    assert_eq!(items[0]["position"], 0);
+    assert_eq!(items[0]["visibility"], "local");
+    assert_eq!(items[0]["sourceThreadId"], tid.to_string());
+    assert_eq!(items[0]["item"]["type"], "user_message");
+    assert_eq!(items[0]["item"]["text"], "question 0");
+    assert_eq!(items[0]["item"]["inputIntent"], "turn_start");
+    assert_eq!(items[1]["item"]["type"], "assistant_message");
+    assert_eq!(items[60]["item"]["type"], "notification");
+    assert_eq!(items[60]["item"]["source"]["kind"], "system");
+    assert!(transcript["updatedAt"].as_str().unwrap().ends_with('Z'));
+
+    // Bounded: latest 50 of 61, cursor at the oldest included message.
+    let response = orch_get(&router, &format!("/api/orchestration/threads/{tid}/bounded"), Some("2")).await?;
+    assert_eq!(response.status(), StatusCode::OK);
+    let bounded: Value = serde_json::from_str(&text(response).await?)?;
+    assert_eq!(bounded["hasMoreHistory"], true);
+    assert_eq!(bounded["latestLocalTurnOrdinal"], Value::Null);
+    let projection = &bounded["projection"];
+    assert_eq!(projection["messages"].as_array().unwrap().len(), 50);
+    assert_eq!(projection["turnItems"].as_array().unwrap().len(), 50);
+    assert_eq!(projection["visibleTurnItems"].as_array().unwrap().len(), 50);
+    assert_eq!(projection["visibleTurnItems"][0]["position"], 11);
+    assert_eq!(projection["messages"][0]["text"], "answer 11");
+    let cursor = bounded["historyCursor"].as_str().expect("cursor").to_string();
+    // Thread projection mapping: model split + variant option, runtime mode.
+    assert_eq!(projection["thread"]["providerInstanceId"], "codex");
+    assert_eq!(projection["thread"]["modelSelection"]["model"], "gpt-5-codex");
+    assert_eq!(
+        projection["thread"]["modelSelection"]["options"],
+        json!([{ "id": "reasoningEffort", "value": "high" }])
+    );
+    assert_eq!(projection["thread"]["runtimeMode"], "auto-accept-edits");
+    assert_eq!(projection["thread"]["worktreePath"], Value::Null);
+    assert_eq!(projection["thread"]["lineage"]["rootThreadId"], tid.to_string());
+
+    // History: page older than the bounded cursor.
+    let response = orch_get(
+        &router,
+        &format!("/api/orchestration/threads/{tid}/history?cursor={cursor}&limit=5"),
+        Some("2"),
+    )
+    .await?;
+    assert_eq!(response.status(), StatusCode::OK);
+    let page: Value = serde_json::from_str(&text(response).await?)?;
+    assert_eq!(page["hasMoreHistory"], true);
+    let page_items = page["items"].as_array().expect("page items");
+    assert_eq!(page_items.len(), 5);
+    assert_eq!(page_items[0]["position"], 6);
+    assert_eq!(page_items[4]["position"], 10);
+    assert!(page["nextCursor"].as_str().is_some());
+    assert_eq!(page["messages"].as_array().unwrap().len(), 5);
+
+    // Final history page reaches the first message.
+    let response = orch_get(
+        &router,
+        &format!("/api/orchestration/threads/{tid}/history?cursor={}&limit=50", page["nextCursor"].as_str().unwrap()),
+        Some("2"),
+    )
+    .await?;
+    let page: Value = serde_json::from_str(&text(response).await?)?;
+    assert_eq!(page["hasMoreHistory"], false);
+    assert_eq!(page["nextCursor"], Value::Null);
+    assert_eq!(page["items"][0]["item"]["id"], first_user_id.to_string());
+
+    // Missing cursor is a request error upstream; unknown thread is 404.
+    let response = orch_get(&router, &format!("/api/orchestration/threads/{tid}/history"), Some("2")).await?;
+    assert_eq!(response.status(), StatusCode::BAD_REQUEST);
+    let response = orch_get(&router, "/api/orchestration/threads/9999/transcript", Some("2")).await?;
+    assert_eq!(response.status(), StatusCode::NOT_FOUND);
+
+    // Full thread snapshot carries the same projection without a window.
+    let response = orch_get(&router, &format!("/api/orchestration/threads/{tid}"), Some("2")).await?;
+    assert_eq!(response.status(), StatusCode::OK);
+    let snap: Value = serde_json::from_str(&text(response).await?)?;
+    assert_eq!(snap["projection"]["messages"].as_array().unwrap().len(), 61);
+    assert_eq!(snap["projection"]["runs"], json!([]));
+    Ok(())
+}

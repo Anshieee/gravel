@@ -188,6 +188,22 @@ impl Server {
             .route("/api/v1/threads/{id}/archive", post(archive_json))
             .route("/api/v1/threads/{id}/pin", post(pin_json))
             .route("/api/v1/threads/{id}/events", get(events))
+            .route(
+                "/api/orchestration/threads/{thread_id}",
+                get(orchestration_thread_snapshot),
+            )
+            .route(
+                "/api/orchestration/threads/{thread_id}/transcript",
+                get(orchestration_thread_transcript),
+            )
+            .route(
+                "/api/orchestration/threads/{thread_id}/bounded",
+                get(orchestration_thread_bounded),
+            )
+            .route(
+                "/api/orchestration/threads/{thread_id}/history",
+                get(orchestration_thread_history),
+            )
             .merge(panels::routes())
             .merge(crate::tracker_panel::routes())
             .merge(crate::settings_ui::routes())
@@ -1255,6 +1271,414 @@ async fn snapshot(
     RoutePath(id): RoutePath<i64>,
 ) -> WebResult<Json<Snapshot>> {
     Ok(Json(view_snapshot(&app, id, principal)?))
+}
+
+// ---------------------------------------------------------------------------
+// Upstream orchestration HTTP surface (`EnvironmentOrchestrationHttpApi`).
+//
+// Responses use the upstream field names/shapes (`OrchestrationV2*` in
+// `packages/contracts/src/orchestrationV2.ts`) projected from our store:
+// ids are decimal strings of our integer ids, timestamps are ISO-8601 UTC.
+// Honest gaps vs the event-sourced upstream projection: run/attempt/node/
+// subagent/provider-session arrays are empty (our store keeps run rows
+// under `/api/v1` but upstream `OrchestrationV2Run` needs a `userMessageId`
+// we do not store), tool/status messages surface as system notifications,
+// thread created/updated/archived times derive from message timestamps
+// (we store none on the thread row), and `snapshotSequence` is the highest
+// message id. Bounded/history windows page over messages by id cursor.
+// ---------------------------------------------------------------------------
+
+const BOUNDED_WINDOW: usize = 50;
+const HISTORY_MAX_LIMIT: usize = 200;
+
+fn check_protocol_header(headers: &HeaderMap) -> WebResult<()> {
+    match headers
+        .get("x-t3-orchestration-protocol")
+        .and_then(|value| value.to_str().ok())
+    {
+        Some("2") => Ok(()),
+        _ => Err(ApiError::bad(
+            "Missing or unsupported x-t3-orchestration-protocol header (expected 2)",
+        )),
+    }
+}
+
+fn iso_utc(ts: i64) -> String {
+    web::format_timestamp(ts.max(0))
+        .replace(" UTC", "")
+        .replace(' ', "T")
+        + "Z"
+}
+
+fn id_str(id: i64) -> String {
+    id.to_string()
+}
+
+fn thread_title(thread: &Thread) -> &str {
+    if thread.title.trim().is_empty() {
+        "Untitled thread"
+    } else {
+        thread.title.as_str()
+    }
+}
+
+fn conversation_role(role: &str) -> &'static str {
+    match role.trim().to_ascii_lowercase().as_str() {
+        "user" => "user",
+        "assistant" => "assistant",
+        _ => "system",
+    }
+}
+
+fn conversation_message(
+    message: &crate::store::Message,
+    thread_id: i64,
+    streaming: bool,
+) -> serde_json::Value {
+    let (created_by, creation_source) = match message.role.trim().to_ascii_lowercase().as_str() {
+        "user" => ("user", "web"),
+        "assistant" => ("agent", "provider"),
+        _ => ("system", "server"),
+    };
+    let ts = iso_utc(message.created_at);
+    json!({
+        "createdBy": created_by,
+        "creationSource": creation_source,
+        "id": id_str(message.id),
+        "threadId": id_str(thread_id),
+        "runId": null,
+        "nodeId": null,
+        "role": conversation_role(&message.role),
+        "text": message.text,
+        "attachments": [],
+        "streaming": streaming,
+        "createdAt": ts,
+        "updatedAt": ts,
+    })
+}
+
+fn turn_item(
+    message: &crate::store::Message,
+    thread_id: i64,
+    ordinal: usize,
+    streaming: bool,
+) -> serde_json::Value {
+    let ts = iso_utc(message.created_at);
+    let mut item = json!({
+        "id": id_str(message.id),
+        "threadId": id_str(thread_id),
+        "runId": null,
+        "nodeId": null,
+        "providerThreadId": null,
+        "providerTurnId": null,
+        "nativeItemRef": null,
+        "parentItemId": null,
+        "ordinal": ordinal,
+        "status": if streaming { "running" } else { "completed" },
+        "title": null,
+        "startedAt": null,
+        "completedAt": ts,
+        "updatedAt": ts,
+    });
+    match message.role.trim().to_ascii_lowercase().as_str() {
+        "user" => {
+            item["type"] = json!("user_message");
+            item["createdBy"] = json!("user");
+            item["creationSource"] = json!("web");
+            item["messageId"] = json!(id_str(message.id));
+            item["inputIntent"] = json!("turn_start");
+            item["text"] = json!(message.text);
+            item["attachments"] = json!([]);
+        }
+        "assistant" => {
+            item["type"] = json!("assistant_message");
+            item["messageId"] = json!(id_str(message.id));
+            item["text"] = json!(message.text);
+            item["streaming"] = json!(streaming);
+        }
+        "error" => {
+            item["type"] = json!("notification");
+            item["source"] = json!({ "kind": "system" });
+            item["outcome"] = json!("failed");
+            item["summary"] = json!(notification_summary(message));
+            item["detail"] = json!(message.text);
+        }
+        _ => {
+            item["type"] = json!("notification");
+            item["source"] = json!({ "kind": "system" });
+            item["outcome"] = json!("unknown");
+            item["summary"] = json!(notification_summary(message));
+            item["detail"] = json!(message.text);
+        }
+    }
+    item
+}
+
+fn notification_summary(message: &crate::store::Message) -> String {
+    let first = message
+        .text
+        .lines()
+        .map(str::trim)
+        .find(|line| !line.is_empty())
+        .unwrap_or_default();
+    if first.is_empty() {
+        match message.role.trim().to_ascii_lowercase().as_str() {
+            "tool" => "Tool output".to_string(),
+            "error" => "Error".to_string(),
+            _ => "Status update".to_string(),
+        }
+    } else {
+        first.chars().take(200).collect()
+    }
+}
+
+fn projected_item(item: &serde_json::Value, thread_id: i64, position: usize) -> serde_json::Value {
+    json!({
+        "position": position,
+        "visibility": "local",
+        "sourceThreadId": id_str(thread_id),
+        "sourceItemId": item["id"].clone(),
+        "item": item.clone(),
+    })
+}
+
+fn app_thread(
+    thread: &Thread,
+    parent_id: Option<i64>,
+    project_path: Option<&str>,
+    created_ts: i64,
+    updated_ts: i64,
+) -> serde_json::Value {
+    let (model, variant) = match thread.model.as_deref().map(str::trim) {
+        Some(raw) if !raw.is_empty() => {
+            let (path, variant) = match raw.split_once('#') {
+                Some((path, variant)) => (path, Some(variant.to_string())),
+                None => (raw, None),
+            };
+            (
+                path.rsplit('/').next().unwrap_or(path).to_string(),
+                variant,
+            )
+        }
+        _ => ("default".to_string(), None),
+    };
+    let mut selection = json!({
+        "instanceId": thread.provider,
+        "model": if model.is_empty() { "default".to_string() } else { model },
+    });
+    if let Some(variant) = variant.filter(|value| !value.is_empty()) {
+        selection["options"] = json!([{ "id": "reasoningEffort", "value": variant }]);
+    }
+    let worktree_path = match project_path {
+        Some(path) if path == thread.cwd => serde_json::Value::Null,
+        _ => json!(thread.cwd),
+    };
+    json!({
+        "createdBy": "user",
+        "creationSource": "web",
+        "id": id_str(thread.id),
+        "projectId": id_str(thread.project_id),
+        "title": thread_title(thread),
+        "providerInstanceId": thread.provider,
+        "modelSelection": selection,
+        "runtimeMode": if thread.writable { "auto-accept-edits" } else { "approval-required" },
+        "interactionMode": "default",
+        "branch": null,
+        "worktreePath": worktree_path,
+        "activeProviderThreadId": thread.session_id,
+        "lineage": {
+            "parentThreadId": parent_id.map(id_str),
+            "relationshipToParent": parent_id.map(|_| "subagent"),
+            "rootThreadId": id_str(thread.id),
+        },
+        "forkedFrom": null,
+        "createdAt": iso_utc(created_ts),
+        "updatedAt": iso_utc(updated_ts),
+        "archivedAt": if thread.archived { json!(iso_utc(updated_ts)) } else { serde_json::Value::Null },
+        "settledOverride": null,
+        "settledAt": null,
+        "lastVisitedAt": null,
+        "deletedAt": null,
+    })
+}
+
+fn projection(
+    snapshot: &Snapshot,
+    project_path: Option<&str>,
+    range: std::ops::Range<usize>,
+) -> serde_json::Value {
+    let thread = &snapshot.thread;
+    let running = thread.status == "running";
+    let last_index = snapshot.messages.len().saturating_sub(1);
+    let mut messages = Vec::new();
+    let mut turn_items = Vec::new();
+    let mut visible = Vec::new();
+    for (offset, message) in snapshot.messages[range.clone()].iter().enumerate() {
+        let index = range.start + offset;
+        let streaming = running && index == last_index;
+        messages.push(conversation_message(message, thread.id, streaming));
+        let item = turn_item(message, thread.id, index, streaming);
+        visible.push(projected_item(&item, thread.id, index));
+        turn_items.push(item);
+    }
+    let created_ts = snapshot.messages.first().map_or(0, |m| m.created_at);
+    let updated_ts = snapshot.messages.last().map_or(0, |m| m.created_at);
+    json!({
+        "thread": app_thread(thread, snapshot.parent_id, project_path, created_ts, updated_ts),
+        "runs": [],
+        "attempts": [],
+        "nodes": [],
+        "subagents": [],
+        "providerSessions": [],
+        "providerThreads": [],
+        "providerTurns": [],
+        "runtimeRequests": [],
+        "messages": messages,
+        "plans": [],
+        "turnItems": turn_items,
+        "checkpointScopes": [],
+        "checkpoints": [],
+        "contextHandoffs": [],
+        "contextTransfers": [],
+        "visibleTurnItems": visible,
+        "updatedAt": iso_utc(updated_ts),
+    })
+}
+
+fn snapshot_sequence(snapshot: &Snapshot) -> i64 {
+    snapshot.messages.last().map_or(0, |m| m.id)
+}
+
+fn project_path(app: &App, snapshot: &Snapshot) -> Option<String> {
+    app.store
+        .project(snapshot.thread.project_id)
+        .ok()
+        .flatten()
+        .map(|project| project.path)
+}
+
+async fn orchestration_thread_snapshot(
+    State(app): State<App>,
+    Extension(principal): Extension<Principal>,
+    RoutePath(thread_id): RoutePath<i64>,
+    headers: HeaderMap,
+) -> WebResult<Json<serde_json::Value>> {
+    check_protocol_header(&headers)?;
+    let snapshot = view_snapshot(&app, thread_id, principal)?;
+    let path = project_path(&app, &snapshot);
+    let range = 0..snapshot.messages.len();
+    let body = projection(&snapshot, path.as_deref(), range);
+    Ok(Json(json!({
+        "snapshotSequence": snapshot_sequence(&snapshot),
+        "projection": body,
+    })))
+}
+
+async fn orchestration_thread_transcript(
+    State(app): State<App>,
+    Extension(principal): Extension<Principal>,
+    RoutePath(thread_id): RoutePath<i64>,
+    headers: HeaderMap,
+) -> WebResult<Json<serde_json::Value>> {
+    check_protocol_header(&headers)?;
+    let snapshot = view_snapshot(&app, thread_id, principal)?;
+    let running = snapshot.thread.status == "running";
+    let last_index = snapshot.messages.len().saturating_sub(1);
+    let items: Vec<serde_json::Value> = snapshot
+        .messages
+        .iter()
+        .enumerate()
+        .map(|(index, message)| {
+            let item = turn_item(message, thread_id, index, running && index == last_index);
+            projected_item(&item, thread_id, index)
+        })
+        .collect();
+    let updated_ts = snapshot.messages.last().map_or(0, |m| m.created_at);
+    Ok(Json(json!({
+        "threadId": id_str(thread_id),
+        "title": thread_title(&snapshot.thread),
+        "updatedAt": iso_utc(updated_ts),
+        "items": items,
+    })))
+}
+
+async fn orchestration_thread_bounded(
+    State(app): State<App>,
+    Extension(principal): Extension<Principal>,
+    RoutePath(thread_id): RoutePath<i64>,
+    headers: HeaderMap,
+) -> WebResult<Json<serde_json::Value>> {
+    check_protocol_header(&headers)?;
+    let snapshot = view_snapshot(&app, thread_id, principal)?;
+    let path = project_path(&app, &snapshot);
+    let total = snapshot.messages.len();
+    let start = total.saturating_sub(BOUNDED_WINDOW);
+    let has_more = start > 0;
+    let cursor = if has_more {
+        json!(id_str(snapshot.messages[start].id))
+    } else {
+        serde_json::Value::Null
+    };
+    let body = projection(&snapshot, path.as_deref(), start..total);
+    Ok(Json(json!({
+        "snapshotSequence": snapshot_sequence(&snapshot),
+        "projection": body,
+        "historyCursor": cursor,
+        "hasMoreHistory": has_more,
+        "latestLocalTurnOrdinal": null,
+    })))
+}
+
+#[derive(Deserialize)]
+struct HistoryQuery {
+    cursor: Option<String>,
+    limit: Option<usize>,
+}
+
+async fn orchestration_thread_history(
+    State(app): State<App>,
+    Extension(principal): Extension<Principal>,
+    RoutePath(thread_id): RoutePath<i64>,
+    headers: HeaderMap,
+    Query(query): Query<HistoryQuery>,
+) -> WebResult<Json<serde_json::Value>> {
+    check_protocol_header(&headers)?;
+    let cursor_raw = query
+        .cursor
+        .as_deref()
+        .map(str::trim)
+        .filter(|cursor| !cursor.is_empty())
+        .ok_or_else(|| ApiError::bad("history requires a cursor"))?;
+    let cursor_id: i64 = cursor_raw
+        .parse()
+        .map_err(|_| ApiError::bad("history cursor must be a message id"))?;
+    let limit = query
+        .limit
+        .unwrap_or(BOUNDED_WINDOW)
+        .clamp(1, HISTORY_MAX_LIMIT);
+    let snapshot = view_snapshot(&app, thread_id, principal)?;
+    let older_end = snapshot
+        .messages
+        .iter()
+        .position(|message| message.id >= cursor_id)
+        .unwrap_or(snapshot.messages.len());
+    let start = older_end.saturating_sub(limit);
+    let path = project_path(&app, &snapshot);
+    let range = start..older_end;
+    let has_more = start > 0;
+    let next_cursor = if has_more {
+        json!(id_str(snapshot.messages[start].id))
+    } else {
+        serde_json::Value::Null
+    };
+    let projected = projection(&snapshot, path.as_deref(), range.clone());
+    Ok(Json(json!({
+        "snapshotSequence": snapshot_sequence(&snapshot),
+        "items": projected["visibleTurnItems"].clone(),
+        "nextCursor": next_cursor,
+        "hasMoreHistory": has_more,
+        "messages": projected["messages"].clone(),
+    })))
 }
 
 fn view_snapshot(app: &App, id: i64, principal: Principal) -> WebResult<Snapshot> {

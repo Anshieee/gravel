@@ -345,7 +345,7 @@ fn read_only_route(method: &Method, path: &str) -> bool {
     if !matches!(*method, Method::GET | Method::HEAD) {
         return false;
     }
-    if path.starts_with("/api/orchestration/") {
+    if path.starts_with("/api/orchestration/") || path == "/ws" {
         return true;
     }
     if path == "/settings" || path.starts_with("/settings/") {

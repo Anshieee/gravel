@@ -41,7 +41,7 @@ const DELEGATE_MODEL: &str = "opencode/muse-ember-1.1-free";
 pub(crate) struct App {
     pub(crate) store: Store,
     pub(crate) auth: Auth,
-    worktrees: PathBuf,
+    pub(crate) worktrees: PathBuf,
     runs: Arc<Mutex<HashMap<i64, CancellationToken>>>,
     pub(crate) updates: broadcast::Sender<i64>,
     pub(crate) shutdown: CancellationToken,
@@ -151,6 +151,7 @@ impl Server {
             )
             .merge(auth::routes())
             .route("/mcp", post(mcp::endpoint))
+            .route("/ws", get(crate::ws::upgrade))
             .route("/project", post(project_form))
             .route("/thread", post(thread_form))
             .route("/thread/draft", post(draft_form))
@@ -359,7 +360,7 @@ impl App {
         Ok(self.store.add_project(path, name)?)
     }
 
-    async fn add_thread(&self, form: NewThread) -> WebResult<Thread> {
+    pub(crate) async fn add_thread(&self, form: NewThread) -> WebResult<Thread> {
         let project = self
             .store
             .project(form.project_id)?
@@ -372,7 +373,7 @@ impl App {
         Ok(self.store.add_thread(project.id, &cwd, &settings)?)
     }
 
-    async fn worktree(&self, project: &Project, branch: &str) -> WebResult<String> {
+    pub(crate) async fn worktree(&self, project: &Project, branch: &str) -> WebResult<String> {
         let directory = self.worktrees.join(project.id.to_string());
         tokio::fs::create_dir_all(&directory)
             .await
@@ -457,7 +458,7 @@ impl App {
         self.thread(id)
     }
 
-    async fn send(&self, id: i64, prompt: String) -> WebResult<AcceptedRun> {
+    pub(crate) async fn send(&self, id: i64, prompt: String) -> WebResult<AcceptedRun> {
         let prompt = validate_prompt(&prompt)?;
         let mut runs = self.runs.lock().await;
         if self.shutdown.is_cancelled() {
@@ -850,16 +851,16 @@ struct NewProject {
 }
 
 #[derive(Deserialize)]
-struct Settings {
-    title: String,
-    provider: String,
-    model: Option<String>,
+pub(crate) struct Settings {
+    pub(crate) title: String,
+    pub(crate) provider: String,
+    pub(crate) model: Option<String>,
     #[serde(default)]
-    writable: bool,
+    pub(crate) writable: bool,
 }
 
 impl Settings {
-    fn validate(self) -> WebResult<ThreadSettings> {
+    pub(crate) fn validate(self) -> WebResult<ThreadSettings> {
         let title = validate_label(&self.title, 240, "Thread title")?.to_owned();
         let provider = self.provider.trim();
         if !provider::providers().iter().any(|item| item.id == provider) {
@@ -885,11 +886,11 @@ impl Settings {
 }
 
 #[derive(Deserialize)]
-struct NewThread {
-    project_id: i64,
-    branch: Option<String>,
+pub(crate) struct NewThread {
+    pub(crate) project_id: i64,
+    pub(crate) branch: Option<String>,
     #[serde(flatten)]
-    settings: Settings,
+    pub(crate) settings: Settings,
 }
 
 #[derive(Deserialize)]
@@ -961,7 +962,7 @@ struct Selection {
 }
 
 #[derive(Serialize)]
-struct AcceptedRun {
+pub(crate) struct AcceptedRun {
     thread_id: i64,
     run_id: Option<i64>,
     queued_id: Option<i64>,
@@ -1304,7 +1305,7 @@ fn check_protocol_header(headers: &HeaderMap) -> WebResult<()> {
     }
 }
 
-fn iso_utc(ts: i64) -> String {
+pub(crate) fn iso_utc(ts: i64) -> String {
     web::format_timestamp(ts.max(0))
         .replace(" UTC", "")
         .replace(' ', "T")
@@ -1508,7 +1509,7 @@ fn app_thread(
     })
 }
 
-fn projection(
+pub(crate) fn projection(
     snapshot: &Snapshot,
     project_path: Option<&str>,
     range: std::ops::Range<usize>,
@@ -1551,11 +1552,11 @@ fn projection(
     })
 }
 
-fn snapshot_sequence(snapshot: &Snapshot) -> i64 {
+pub(crate) fn snapshot_sequence(snapshot: &Snapshot) -> i64 {
     snapshot.messages.last().map_or(0, |m| m.id)
 }
 
-fn project_path(app: &App, snapshot: &Snapshot) -> Option<String> {
+pub(crate) fn project_path(app: &App, snapshot: &Snapshot) -> Option<String> {
     app.store
         .project(snapshot.thread.project_id)
         .ok()
@@ -1779,6 +1780,13 @@ async fn orchestration_shell_snapshot(
     headers: HeaderMap,
 ) -> WebResult<Json<serde_json::Value>> {
     check_protocol_header(&headers)?;
+    Ok(Json(shell_snapshot_value(&app, principal)?))
+}
+
+pub(crate) fn shell_snapshot_value(
+    app: &App,
+    principal: Principal,
+) -> WebResult<serde_json::Value> {
     let projects = app.store.projects()?;
     let project_shells: Vec<serde_json::Value> = projects
         .iter()
@@ -1812,16 +1820,16 @@ async fn orchestration_shell_snapshot(
     };
     let threads = collect(false)?;
     let archived_threads = collect(true)?;
-    Ok(Json(json!({
+    Ok(json!({
         "schemaVersion": 1,
         "snapshotSequence": sequence,
         "threads": threads,
         "archivedThreads": archived_threads,
         "projects": project_shells,
-    })))
+    }))
 }
 
-fn view_snapshot(app: &App, id: i64, principal: Principal) -> WebResult<Snapshot> {
+pub(crate) fn view_snapshot(app: &App, id: i64, principal: Principal) -> WebResult<Snapshot> {
     let mut snapshot = app.snapshot(id)?;
     if !principal.operates() {
         snapshot.approvals.clear();

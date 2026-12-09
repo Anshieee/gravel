@@ -21,3 +21,4 @@ pub mod store;
 mod tracker_panel;
 mod web;
 pub mod workspace;
+mod ws;

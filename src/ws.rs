@@ -1,0 +1,490 @@
+//! Upstream `/ws` RPC transport.
+//!
+//! Wire protocol (Effect v4 `RpcServer` + `RpcSerialization.layerJson`,
+//! what upstream `apps/server/src/ws.ts` serves): one JSON object per
+//! websocket text frame (a JSON array is a batch). Client requests are
+//! `{"_tag":"Request","id":<string|number>,"tag":"<method>","payload":...,
+//! "headers":[[k,v]],"isNotification":true?,"discard":true?}`; server
+//! replies are `{"_tag":"Exit","requestId":id,"exit":{"_tag":"Success",
+//! "value":...}}` or a `Failure` whose cause is `[{_tag:"Die",defect}]`
+//! (upstream typed errors are not reproduced — defects carry the message),
+//! and stream chunks are `{"_tag":"Chunk","requestId":id,"values":[...]}`.
+//! `Ping` is answered with `Pong`; `Interrupt` aborts a stream; `Ack`
+//! frames are accepted and ignored (we do not gate chunks on acks).
+//!
+//! Implemented methods: `server.probe`,
+//! `orchestration.getThreadProjection`, `orchestration.subscribeThread`
+//! (snapshot chunk, then a fresh snapshot per store update instead of
+//! upstream domain events), `orchestration.subscribeShell` (same
+//! full-snapshot resend simplification), and
+//! `orchestration.launchThread`. Everything else is an
+//! `Unknown request tag` defect, matching upstream behaviour for
+//! unregistered tags.
+
+use std::collections::HashMap;
+
+use axum::{
+    Extension, Json,
+    extract::{
+        FromRequestParts, State,
+        ws::{Message, WebSocket, WebSocketUpgrade},
+    },
+    http::StatusCode,
+    response::{IntoResponse, Response},
+};
+use futures_util::{SinkExt, StreamExt};
+use serde_json::{Value, json};
+use tokio::sync::{broadcast, mpsc};
+
+use crate::{
+    auth::Principal,
+    server::{
+        App, NewThread, Settings, iso_utc, project_path, projection, shell_snapshot_value,
+        snapshot_sequence, view_snapshot,
+    },
+};
+
+const READ_METHODS: [&str; 4] = [
+    "server.probe",
+    "orchestration.getThreadProjection",
+    "orchestration.subscribeThread",
+    "orchestration.subscribeShell",
+];
+
+pub(crate) async fn upgrade(
+    State(app): State<App>,
+    Extension(principal): Extension<Principal>,
+    req: axum::extract::Request,
+) -> Response {
+    // Protocol check runs before upgrade extraction so an incompatible
+    // client gets upstream's 426 JSON even on a plain GET (the
+    // `WebSocketUpgrade` extractor would otherwise reject with 400 first).
+    let protocol_ok = req
+        .uri()
+        .query()
+        .map(|query| query.split('&').any(|pair| pair == "orchestrationProtocol=2"))
+        .unwrap_or(false);
+    if !protocol_ok {
+        return (
+            StatusCode::UPGRADE_REQUIRED,
+            Json(json!({
+                "code": "orchestration_protocol_incompatible",
+                "message": "Update this client to one that supports orchestration protocol 2.",
+                "orchestrationProtocolVersion": 2,
+            })),
+        )
+            .into_response();
+    }
+    let (mut parts, _body) = req.into_parts();
+    match WebSocketUpgrade::from_request_parts(&mut parts, &app).await {
+        Ok(ws) => ws
+            .on_upgrade(move |socket| handle_socket(socket, app, principal))
+            .into_response(),
+        Err(rejection) => rejection.into_response(),
+    }
+}
+
+fn exit_success(id: &Value, value: Value) -> String {
+    json!({"_tag": "Exit", "requestId": id, "exit": {"_tag": "Success", "value": value}})
+        .to_string()
+}
+
+fn exit_die(id: &Value, defect: &str) -> String {
+    json!({"_tag": "Exit", "requestId": id, "exit": {"_tag": "Failure", "cause": [{"_tag": "Die", "defect": defect}]}})
+        .to_string()
+}
+
+fn chunk_frame(id: &Value, values: Vec<Value>) -> String {
+    json!({"_tag": "Chunk", "requestId": id, "values": values}).to_string()
+}
+
+fn parse_id(value: Option<&Value>) -> Option<i64> {
+    match value {
+        Some(Value::String(text)) => text.trim().parse().ok(),
+        Some(Value::Number(number)) => number.as_i64(),
+        _ => None,
+    }
+}
+
+async fn handle_socket(socket: WebSocket, app: App, principal: Principal) {
+    let (mut sink, mut stream) = socket.split();
+    let (tx, mut rx) = mpsc::channel::<String>(64);
+    let writer = tokio::spawn(async move {
+        while let Some(text) = rx.recv().await {
+            if sink.send(Message::Text(text.into())).await.is_err() {
+                break;
+            }
+        }
+    });
+    let mut streams: HashMap<String, tokio::task::AbortHandle> = HashMap::new();
+    'outer: while let Some(message) = stream.next().await {
+        let Ok(Message::Text(text)) = message else {
+            match message {
+                Ok(Message::Close(_)) | Err(_) => break,
+                _ => continue,
+            }
+        };
+        let decoded: Value = match serde_json::from_str(&text) {
+            Ok(value) => value,
+            Err(_) => {
+                let _ = tx
+                    .send(json!({"_tag": "Defect", "defect": "Could not decode RPC frame"}).to_string())
+                    .await;
+                continue;
+            }
+        };
+        let frames: Vec<Value> = match decoded {
+            Value::Array(items) => items,
+            other => vec![other],
+        };
+        for frame in frames {
+            match frame.get("_tag").and_then(Value::as_str) {
+                Some("Ping") => {
+                    let _ = tx.send(json!({"_tag": "Pong"}).to_string()).await;
+                }
+                Some("Eof") => break 'outer,
+                Some("Ack") => {}
+                Some("Interrupt") => {
+                    if let Some(id) = frame.get("requestId") {
+                        streams.remove(&id.to_string()).map(|h| h.abort());
+                    }
+                }
+                Some("Request") => {
+                    dispatch(&app, principal, &tx, &mut streams, frame).await;
+                }
+                Some(other) => {
+                    let _ = tx
+                        .send(
+                            json!({"_tag": "Defect", "defect": format!("Unknown request tag: {other}")})
+                                .to_string(),
+                        )
+                        .await;
+                }
+                None => {
+                    let _ = tx
+                        .send(json!({"_tag": "Defect", "defect": "Unknown request tag: "}).to_string())
+                        .await;
+                }
+            }
+        }
+    }
+    for handle in streams.values() {
+        handle.abort();
+    }
+    drop(tx);
+    writer.abort();
+}
+
+async fn dispatch(
+    app: &App,
+    principal: Principal,
+    tx: &mpsc::Sender<String>,
+    streams: &mut HashMap<String, tokio::task::AbortHandle>,
+    frame: Value,
+) {
+    let id = frame.get("id").cloned().unwrap_or(Value::Null);
+    let tag = frame.get("tag").and_then(Value::as_str).unwrap_or("").to_string();
+    let payload = frame.get("payload").cloned().unwrap_or(Value::Null);
+    let is_notification = frame.get("isNotification") == Some(&Value::Bool(true));
+    let discard = frame.get("discard") == Some(&Value::Bool(true));
+
+    if !principal.operates() && !READ_METHODS.contains(&tag.as_str()) {
+        if !is_notification {
+            let _ = tx.send(exit_die(&id, "insufficient scopes")).await;
+        }
+        return;
+    }
+
+    let silent = is_notification;
+    match tag.as_str() {
+        "orchestration.subscribeThread" | "orchestration.subscribeShell" => {
+            if discard {
+                if !silent {
+                    let _ = tx.send(exit_success(&id, Value::Null)).await;
+                }
+                return;
+            }
+            let app = app.clone();
+            let tx = tx.clone();
+            let stream_id = id.clone();
+            let stream_tag = tag.clone();
+            let handle = tokio::spawn(async move {
+                if silent {
+                    return;
+                }
+                if let Err(defect) =
+                    stream_loop(&app, principal, &stream_tag, &payload, &stream_id, &tx).await
+                {
+                    let _ = tx.send(exit_die(&stream_id, &defect)).await;
+                }
+            });
+            streams.insert(id.to_string(), handle.abort_handle());
+        }
+        "server.probe" | "orchestration.getThreadProjection" | "orchestration.launchThread" => {
+            let app = app.clone();
+            let tx = tx.clone();
+            let req_id = id.clone();
+            let known = tag.clone();
+            let join = tokio::spawn(async move {
+                let result = handle_unary(&app, principal, &known, &payload).await;
+                if silent {
+                    return;
+                }
+                let text = match result {
+                    Ok(value) => exit_success(&req_id, value),
+                    Err(defect) => exit_die(&req_id, &defect),
+                };
+                if discard {
+                    let _ = tx.send(exit_success(&req_id, Value::Null)).await;
+                } else {
+                    let _ = tx.send(text).await;
+                }
+            });
+            streams.insert(id.to_string(), join.abort_handle());
+        }
+        _ => {
+            if !is_notification {
+                let _ = tx
+                    .send(exit_die(&id, &format!("Unknown request tag: {tag}")))
+                    .await;
+            }
+        }
+    }
+}
+
+async fn handle_unary(
+    app: &App,
+    principal: Principal,
+    tag: &str,
+    payload: &Value,
+) -> Result<Value, String> {
+    match tag {
+        "server.probe" => {
+            let now = std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map_or(0, |d| d.as_secs() as i64);
+            Ok(json!({ "serverTime": iso_utc(now) }))
+        }
+        "orchestration.getThreadProjection" => {
+            let thread_id = parse_id(payload.get("threadId"))
+                .ok_or_else(|| "threadId required".to_string())?;
+            let snapshot = view_snapshot(app, thread_id, principal)
+                .map_err(|error| error.message().to_string())?;
+            let path = project_path(app, &snapshot);
+            let range = 0..snapshot.messages.len();
+            Ok(projection(&snapshot, path.as_deref(), range))
+        }
+        "orchestration.launchThread" => launch_thread(app, principal, payload).await,
+        _ => Err(format!("Unknown request tag: {tag}")),
+    }
+}
+
+/// Sends the initial snapshot chunk, then a fresh full snapshot on every
+/// store update for the subscribed scope. Upstream sends domain events /
+/// patches instead; full resends are the honest subset we can produce
+/// from the store today.
+#[allow(clippy::too_many_arguments)]
+async fn stream_loop(
+    app: &App,
+    principal: Principal,
+    tag: &str,
+    payload: &Value,
+    id: &Value,
+    tx: &mpsc::Sender<String>,
+) -> Result<(), String> {
+    let thread_id = if tag == "orchestration.subscribeThread" {
+        Some(
+            parse_id(payload.get("threadId"))
+                .ok_or_else(|| "threadId required".to_string())?,
+        )
+    } else {
+        None
+    };
+    let snapshot_item = |app: &App| -> Result<Value, String> {
+        match thread_id {
+            Some(thread_id) => {
+                let snapshot = view_snapshot(app, thread_id, principal)
+                    .map_err(|error| error.message().to_string())?;
+                let path = project_path(app, &snapshot);
+                let range = 0..snapshot.messages.len();
+                Ok(json!({
+                    "kind": "snapshot",
+                    "snapshotSequence": snapshot_sequence(&snapshot),
+                    "projection": projection(&snapshot, path.as_deref(), range),
+                    "historyCursor": null,
+                    "hasMoreHistory": false,
+                    "latestLocalTurnOrdinal": null,
+                }))
+            }
+            None => Ok(json!({
+                "kind": "snapshot",
+                "snapshot": shell_snapshot_value(app, principal)
+                    .map_err(|error| error.message().to_string())?,
+            })),
+        }
+    };
+    tx.send(chunk_frame(id, vec![snapshot_item(app)?]))
+        .await
+        .map_err(|_| "connection closed".to_string())?;
+    let mut updates = app.updates.subscribe();
+    loop {
+        tokio::select! {
+            _ = app.shutdown.cancelled() => return Ok(()),
+            update = updates.recv() => {
+                match update {
+                    Ok(updated) if thread_id.is_some_and(|tid| updated != tid) => continue,
+                    Ok(_) | Err(broadcast::error::RecvError::Lagged(_)) => {}
+                    Err(broadcast::error::RecvError::Closed) => return Ok(()),
+                }
+                tx.send(chunk_frame(id, vec![snapshot_item(app)?]))
+                    .await
+                    .map_err(|_| "connection closed".to_string())?;
+            }
+        }
+    }
+}
+
+fn provider_alias(instance: &str) -> String {
+    match instance.trim().to_ascii_lowercase().as_str() {
+        "claude-code" | "claudecode" => "claude".to_string(),
+        other => other.to_string(),
+    }
+}
+
+async fn launch_thread(
+    app: &App,
+    principal: Principal,
+    payload: &Value,
+) -> Result<Value, String> {
+    // Resumed launch: an existing threadId wins, as upstream.
+    if let Some(thread_id) = parse_id(payload.get("threadId"))
+        && app.store.thread(thread_id).ok().flatten().is_some()
+    {
+        let snapshot = view_snapshot(app, thread_id, principal)
+            .map_err(|error| error.message().to_string())?;
+        let path = project_path(app, &snapshot);
+        let range = 0..snapshot.messages.len();
+        return Ok(json!({
+            "threadId": thread_id.to_string(),
+            "projection": projection(&snapshot, path.as_deref(), range),
+            "resumed": true,
+            "sequence": snapshot_sequence(&snapshot),
+        }));
+    }
+
+    let project_id =
+        parse_id(payload.get("projectId")).ok_or_else(|| "projectId required".to_string())?;
+    let title = payload
+        .get("title")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|title| !title.is_empty())
+        .ok_or_else(|| "title required".to_string())?
+        .to_string();
+    let selection = payload.get("modelSelection").cloned().unwrap_or(Value::Null);
+    let provider = provider_alias(
+        selection
+            .get("instanceId")
+            .and_then(Value::as_str)
+            .unwrap_or_default(),
+    );
+    if provider.is_empty() {
+        return Err("modelSelection.instanceId required".to_string());
+    }
+    let mut model = selection
+        .get("model")
+        .and_then(Value::as_str)
+        .unwrap_or_default()
+        .trim()
+        .to_string();
+    if let Some(options) = selection.get("options").and_then(Value::as_array) {
+        for option in options {
+            if option.get("id").and_then(Value::as_str) == Some("reasoningEffort")
+                && let Some(value) = option.get("value").and_then(Value::as_str)
+                && !value.trim().is_empty()
+                && !model.contains('#')
+            {
+                model = format!("{model}#{}", value.trim());
+            }
+        }
+    }
+    let writable = payload.get("runtimeMode").and_then(Value::as_str) != Some("approval-required");
+    let settings = Settings {
+        title,
+        provider,
+        model: (!model.is_empty()).then_some(model),
+        writable,
+    };
+    let strategy = payload.get("workspaceStrategy").cloned().unwrap_or(Value::Null);
+    let strategy_type = strategy.get("type").and_then(Value::as_str).unwrap_or("");
+    let thread = match strategy_type {
+        "root" => {
+            let branch = strategy
+                .get("branch")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|branch| !branch.is_empty())
+                .map(str::to_string);
+            app.add_thread(NewThread {
+                project_id,
+                branch,
+                settings,
+            })
+            .await
+            .map_err(|error| error.message().to_string())?
+        }
+        "existing_worktree" => {
+            let cwd = strategy
+                .get("worktreePath")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|path| !path.is_empty())
+                .ok_or_else(|| "worktreePath required".to_string())?
+                .to_string();
+            let validated = settings.validate().map_err(|e| e.message().to_string())?;
+            app.store
+                .add_thread(project_id, &cwd, &validated)
+                .map_err(|error| error.to_string())?
+        }
+        "worktree" => {
+            let branch = strategy
+                .get("branch")
+                .and_then(Value::as_str)
+                .or_else(|| strategy.get("baseRef").and_then(Value::as_str))
+                .map(str::trim)
+                .filter(|branch| !branch.is_empty())
+                .map(str::to_string);
+            app.add_thread(NewThread {
+                project_id,
+                branch,
+                settings,
+            })
+            .await
+            .map_err(|error| error.message().to_string())?
+        }
+        other => return Err(format!("unsupported workspaceStrategy: {other}")),
+    };
+
+    if let Some(text) = payload
+        .get("initialMessage")
+        .and_then(|message| message.get("text"))
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|text| !text.is_empty())
+    {
+        app.send(thread.id, text.to_string())
+            .await
+            .map_err(|error| error.message().to_string())?;
+    }
+
+    let snapshot = view_snapshot(app, thread.id, principal)
+        .map_err(|error| error.message().to_string())?;
+    let path = project_path(app, &snapshot);
+    let range = 0..snapshot.messages.len();
+    Ok(json!({
+        "threadId": thread.id.to_string(),
+        "projection": projection(&snapshot, path.as_deref(), range),
+        "resumed": false,
+        "sequence": snapshot_sequence(&snapshot),
+    }))
+}

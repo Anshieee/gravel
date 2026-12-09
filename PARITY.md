@@ -314,12 +314,19 @@ upstream endpoints.
 
 ## 5. WebSocket RPC — `WS_METHODS` + `ORCHESTRATION_V2_WS_METHODS` (`/ws`)
 
-Rust has **no** `/ws` RPC transport. Nearest analogues: REST+SSE under
-`/api/v1` (above), MCP `/mcp`, and CLI commands (`src/main.rs`). Rows marked
-Partial have a named REST/SSE/form analogue covering part of the behaviour;
-the RPC contract itself (Effect Rpc schemas in `packages/contracts/src/rpc.ts`)
-is Pending everywhere. Method strings are the raw `WS_METHODS` values
-(`rpc.ts:519`).
+Rust now has a `/ws` RPC transport (`src/ws.rs`, axum `ws`): whole-frame
+JSON Effect-RPC envelopes (`Request`/`Exit`/`Chunk`/`Ping`/`Pong`/`Ack`/
+`Interrupt`), `?orchestrationProtocol=2` required (426 JSON otherwise,
+upstream-shaped), guard cookie/bearer auth + read-only scope gating.
+Implemented methods (2026-12-09): `server.probe`,
+`orchestration.getThreadProjection`, `orchestration.subscribeThread`,
+`orchestration.subscribeShell`, `orchestration.launchThread` — exercised by
+`tests/http.rs websocket_rpc_probe_projection_subscribe_and_launch` over a
+real socket. All other methods answer an upstream-style
+`Unknown request tag` Die defect. Typed error schemas are not reproduced
+(errors are Die defects carrying the message); streams resend full
+snapshots instead of domain events/patches. Method strings are the raw
+`WS_METHODS` values (`rpc.ts:519`).
 
 ### 5a. projects / filesystem / workspace / assets / attachments
 
@@ -422,7 +429,7 @@ is Pending everywhere. Method strings are the raw `WS_METHODS` values
 
 | WS method | Rust analogue | Status |
 |---|---|---|
-| `server.probe` | `GET /healthz` | Partial |
+| `server.probe` | WS `server.probe` (`src/ws.rs`) → `{serverTime}`; also `GET /healthz` | Partial | Exercised 2026-12-09 over a real websocket (`websocket_rpc_probe_projection_subscribe_and_launch`). Gap: typed `EnvironmentAuthorizationError` not reproduced (Die defect instead) |
 | `server.getConfig` | — | Pending |
 | `server.refreshProviders` | `GET /api/v1/providers` (`provider::providers()`) | Partial |
 | `server.getProviderRuntimeModeLimits` | — | Pending |
@@ -550,15 +557,15 @@ protocol, projections, and subscriptions are Pending.
 | `orchestration.getThreadLinkMetadata` | — | Pending |
 | `orchestration.getWorktreeThreadIds` | — | Pending |
 | `orchestration.getOlderSettledThreads` | — | Pending |
-| `orchestration.getThreadProjection` | `GET /api/v1/threads/{id}` snapshot | Partial |
+| `orchestration.getThreadProjection` | WS `orchestration.getThreadProjection` (`src/ws.rs`) reusing the HTTP projection builder; also `GET /api/orchestration/threads/{id}` | Partial | Exercised 2026-12-09 over a real websocket. Gaps: `fields`/`subagentId` slicing ignored, projection gaps as in §4b threadSnapshot |
 | `orchestration.getWorkflowScript` | — | Pending |
 | `orchestration.getNativeChildWork` | delegate child threads | Partial |
 | `orchestration.stopWorkflow` | — | Pending |
 | `orchestration.forceStopThread` | `POST .../cancel` | Partial |
 | `orchestration.getTurnItem` | transcript messages | Partial |
-| `orchestration.launchThread` | `POST /api/v1/threads` | Partial |
-| `orchestration.subscribeShell` | SSE `GET .../events` (per-thread only) | Partial |
-| `orchestration.subscribeThread` | SSE events | Partial |
+| `orchestration.launchThread` | WS `orchestration.launchThread` (`src/ws.rs`): root/worktree/existing_worktree strategies, resume by threadId, initialMessage send; also `POST /api/v1/threads` | Partial | Exercised 2026-12-09 over a real websocket (create + resume). Gaps: `commandId` not logged (no dedupe), title generation/group ignored, `worktree` strategy maps baseRef→branch approx |
+| `orchestration.subscribeShell` | WS `orchestration.subscribeShell` (`src/ws.rs`): snapshot chunk then full re-snapshot per update; also SSE `GET /api/v1/threads/{id}/events` (per-thread) | Partial | Exercised 2026-12-09 (initial chunk, resend on pin update, silence after Interrupt). Gaps: no `thread.updated`/`thread.patched` deltas, no cursor/resume replay, ack frames ignored |
+| `orchestration.subscribeThread` | WS `orchestration.subscribeThread` (`src/ws.rs`): snapshot chunk then full re-snapshot per thread update; also SSE events | Partial | Exercised 2026-12-09 (initial chunk, resend on pin update, silence after Interrupt). Gaps: no domain-event/text-delta items, `afterSequence` resume ignored |
 | `orchestration.subscribeCommandOutput` | terminal output/SSE | Partial |
 | `orchestration.subscribePromptSuggestion` | — | Pending |
 

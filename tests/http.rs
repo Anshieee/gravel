@@ -1213,3 +1213,217 @@ async fn orchestration_shell_snapshot_lists_threads_projects_and_runs() -> Resul
     assert_eq!(response.status(), StatusCode::BAD_REQUEST);
     Ok(())
 }
+
+#[tokio::test]
+async fn websocket_rpc_probe_projection_subscribe_and_launch() -> Result<()> {
+    use futures_util::{SinkExt as _, StreamExt as _};
+
+    let directory = tempfile::tempdir()?;
+    let store = Store::open(Path::new(":memory:"))?;
+    let project = store.add_project(directory.path().to_str().unwrap(), "Demo")?;
+    let thread = store.add_thread(
+        project.id,
+        &project.path,
+        &workbench::store::ThreadSettings {
+            title: "WS thread".into(),
+            provider: "codex".into(),
+            model: None,
+            writable: true,
+        },
+    )?;
+    store.add_message(thread.id, "user", "hello ws")?;
+    let server = Server::new(
+        store.clone(),
+        directory.path().join("worktrees"),
+        None,
+        None,
+    )?;
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
+    let addr = listener.local_addr()?;
+    let router = server.router();
+    let serve_router = router.clone();
+    let serve = tokio::spawn(async move {
+        let _ = axum::serve(listener, serve_router).await;
+    });
+
+    // Missing orchestrationProtocol=2 is a 426, like upstream — even on a
+    // plain GET without upgrade headers.
+    let response = get(&router, "/ws").await?;
+    assert_eq!(response.status(), StatusCode::UPGRADE_REQUIRED);
+    let body: Value = serde_json::from_str(&text(response).await?)?;
+    assert_eq!(body["code"], "orchestration_protocol_incompatible");
+    assert_eq!(body["orchestrationProtocolVersion"], 2);
+    let refused =
+        tokio_tungstenite::connect_async(format!("ws://{addr}/ws")).await;
+    assert!(refused.is_err(), "upgrade without protocol must fail");
+
+    let (mut socket, _) = tokio_tungstenite::connect_async(format!(
+        "ws://{addr}/ws?orchestrationProtocol=2"
+    ))
+    .await?;
+
+    type ClientSocket =
+        tokio_tungstenite::WebSocketStream<tokio_tungstenite::MaybeTlsStream<tokio::net::TcpStream>>;
+
+    async fn recv_json(socket: &mut ClientSocket) -> Result<Value> {
+        let message = tokio::time::timeout(Duration::from_secs(5), socket.next())
+            .await?
+            .expect("frame")?;
+        let text = message.into_text()?;
+        Ok(serde_json::from_str(&text)?)
+    }
+
+    async fn send_json(socket: &mut ClientSocket, value: Value) -> Result<()> {
+        socket
+            .send(tokio_tungstenite::tungstenite::Message::Text(
+                value.to_string().into(),
+            ))
+            .await?;
+        Ok(())
+    }
+
+    // server.probe
+    send_json(
+        &mut socket,
+        json!({"_tag": "Request", "id": 1, "tag": "server.probe", "payload": {}, "headers": []}),
+    )
+    .await?;
+    let reply = recv_json(&mut socket).await?;
+    assert_eq!(reply["_tag"], "Exit");
+    assert_eq!(reply["requestId"], 1);
+    assert_eq!(reply["exit"]["_tag"], "Success");
+    assert!(reply["exit"]["value"]["serverTime"].as_str().unwrap().ends_with('Z'));
+
+    // orchestration.getThreadProjection
+    send_json(
+        &mut socket,
+        json!({"_tag": "Request", "id": "p1", "tag": "orchestration.getThreadProjection", "payload": {"threadId": thread.id.to_string()}, "headers": []}),
+    )
+    .await?;
+    let reply = recv_json(&mut socket).await?;
+    assert_eq!(reply["exit"]["_tag"], "Success");
+    assert_eq!(reply["exit"]["value"]["thread"]["id"], thread.id.to_string());
+    assert_eq!(reply["exit"]["value"]["messages"][0]["text"], "hello ws");
+
+    // Unknown tag is a terminal Die defect, upstream-style.
+    send_json(
+        &mut socket,
+        json!({"_tag": "Request", "id": 9, "tag": "nope.nope", "payload": {}, "headers": []}),
+    )
+    .await?;
+    let reply = recv_json(&mut socket).await?;
+    assert_eq!(reply["exit"]["_tag"], "Failure");
+    assert!(reply["exit"]["cause"][0]["defect"]
+        .as_str()
+        .unwrap()
+        .contains("Unknown request tag: nope.nope"));
+
+    // Ping -> Pong.
+    send_json(&mut socket, json!({"_tag": "Ping"})).await?;
+    let reply = recv_json(&mut socket).await?;
+    assert_eq!(reply["_tag"], "Pong");
+
+    // subscribeThread: initial snapshot chunk, then Interrupt stops it.
+    send_json(
+        &mut socket,
+        json!({"_tag": "Request", "id": 3, "tag": "orchestration.subscribeThread", "payload": {"threadId": thread.id.to_string()}, "headers": []}),
+    )
+    .await?;
+    let frame = recv_json(&mut socket).await?;
+    assert_eq!(frame["_tag"], "Chunk");
+    assert_eq!(frame["requestId"], 3);
+    assert_eq!(frame["values"][0]["kind"], "snapshot");
+    assert_eq!(frame["values"][0]["projection"]["thread"]["id"], thread.id.to_string());
+
+    // subscribeShell: snapshot chunk with thread rows.
+    send_json(
+        &mut socket,
+        json!({"_tag": "Request", "id": 4, "tag": "orchestration.subscribeShell", "payload": {}, "headers": []}),
+    )
+    .await?;
+    let frame = recv_json(&mut socket).await?;
+    assert_eq!(frame["_tag"], "Chunk");
+    assert_eq!(frame["values"][0]["kind"], "snapshot");
+    assert_eq!(frame["values"][0]["snapshot"]["schemaVersion"], 1);
+    assert_eq!(frame["values"][0]["snapshot"]["threads"][0]["title"], "WS thread");
+
+    // A store update (via the App pin action, which broadcasts) re-snapshots
+    // the thread stream (id 3 still live).
+    let pin_path = format!("/api/v1/threads/{}/pin", thread.id);
+    let response = json_post(&router, &pin_path, json!({"pinned": true})).await?;
+    assert_eq!(response.status(), StatusCode::OK);
+    // Both live streams re-snapshot; collect until the thread chunk (id 3).
+    let mut saw_thread_chunk = false;
+    for _ in 0..4 {
+        let frame = recv_json(&mut socket).await?;
+        assert_eq!(frame["_tag"], "Chunk");
+        if frame["requestId"] == 3 {
+            assert_eq!(
+                frame["values"][0]["projection"]["messages"][0]["text"],
+                "hello ws"
+            );
+            saw_thread_chunk = true;
+            break;
+        }
+    }
+    assert!(saw_thread_chunk, "thread stream must re-snapshot on update");
+
+    // Drain any queued re-snapshot chunks before interrupting.
+    while tokio::time::timeout(Duration::from_millis(150), socket.next())
+        .await
+        .is_ok()
+    {}
+
+    // Interrupt the thread stream; later updates produce no chunk for id 3.
+    send_json(&mut socket, json!({"_tag": "Interrupt", "requestId": 3})).await?;
+    send_json(&mut socket, json!({"_tag": "Interrupt", "requestId": 4})).await?;
+    tokio::time::sleep(Duration::from_millis(50)).await;
+    let response = json_post(&router, &pin_path, json!({"pinned": false})).await?;
+    assert_eq!(response.status(), StatusCode::OK);
+    let silent = tokio::time::timeout(Duration::from_millis(300), socket.next()).await;
+    assert!(silent.is_err(), "interrupted streams must stay silent");
+
+    // launchThread creates a thread and returns its projection.
+    send_json(
+        &mut socket,
+        json!({"_tag": "Request", "id": 5, "tag": "orchestration.launchThread", "payload": {
+            "commandId": "cmd-1",
+            "projectId": project.id.to_string(),
+            "title": "Launched over WS",
+            "modelSelection": {"instanceId": "codex", "model": "gpt-5-codex"},
+            "runtimeMode": "auto-accept-edits",
+            "interactionMode": "default",
+            "workspaceStrategy": {"type": "root"}
+        }, "headers": []}),
+    )
+    .await?;
+    let reply = recv_json(&mut socket).await?;
+    assert_eq!(reply["exit"]["_tag"], "Success", "{reply}");
+    let launched_id = reply["exit"]["value"]["threadId"].as_str().unwrap().to_string();
+    assert_ne!(launched_id, thread.id.to_string());
+    assert_eq!(reply["exit"]["value"]["resumed"], false);
+    assert_eq!(reply["exit"]["value"]["projection"]["thread"]["title"], "Launched over WS");
+
+    // Relaunch with the returned threadId resumes instead of duplicating.
+    send_json(
+        &mut socket,
+        json!({"_tag": "Request", "id": 6, "tag": "orchestration.launchThread", "payload": {
+            "commandId": "cmd-2",
+            "threadId": launched_id,
+            "projectId": project.id.to_string(),
+            "title": "Ignored on resume",
+            "modelSelection": {"instanceId": "codex", "model": "gpt-5-codex"},
+            "runtimeMode": "auto-accept-edits",
+            "interactionMode": "default",
+            "workspaceStrategy": {"type": "root"}
+        }, "headers": []}),
+    )
+    .await?;
+    let reply = recv_json(&mut socket).await?;
+    assert_eq!(reply["exit"]["value"]["resumed"], true);
+    assert_eq!(reply["exit"]["value"]["threadId"], launched_id);
+
+    drop(socket);
+    serve.abort();
+    Ok(())
+}

@@ -477,16 +477,16 @@ Rust analogues: forge panels + `/api/v1/threads/{id}/forge*`
 
 | WS method | Rust analogue | Status |
 |---|---|---|
-| `pullRequests.list` | forge PR list (per-thread) | Partial |
-| `pullRequests.listStats` | — | Pending |
-| `pullRequests.filterOptions` | — | Pending |
+| `pullRequests.list` | WS `pullRequests.list` (`src/ws.rs`: per-project forge aggregation → entries/providers/errors); forge PR list (per-thread) | Partial | Exercised 2026-12-09 over a real websocket (remote-less project yields per-project error, no fabricated rows). Gaps: additions/deletions zero (listStats not implemented), cursors always empty (single slice), involvement/filters beyond state/host/query ignored, closed/merged only if the driver returns them (ours list open only) |
+| `pullRequests.listStats` | — (unknown-tag defect over `/ws`) | Pending | Per-ref diff stats not implemented |
+| `pullRequests.filterOptions` | WS `pullRequests.filterOptions` (`src/ws.rs`: labels/authors harvested from listed PRs) | Partial | Exercised 2026-12-09 over a real websocket (empty on driver failure). Gaps: references always [], per-project errors swallowed |
 | `pullRequests.summary` | — | Pending |
 | `pullRequests.routing` / `pullRequests.routingIdentity` | — | Pending |
 | `pullRequests.stack` | — | Pending |
 | `pullRequests.linkedThreads` | — | Pending |
-| `pullRequests.detail` | — | Pending |
+| `pullRequests.detail` | WS `pullRequests.detail` (`src/ws.rs`: summary mapping + empty capabilities/permissions/checks) | Partial | Exercised 2026-12-09 (not-found/driver defect path over websocket; happy path uses the same list mapping as `pullRequests.list`). Gaps: capabilities/permissions always empty-false, additions/deletions/changedFiles zero, no reviewers/merge-queue/auto-merge state |
 | `pullRequests.preview` | — | Pending |
-| `pullRequests.checks` | GitHub checks parse (`src/forge.rs:645 CheckCategory`) | Partial |
+| `pullRequests.checks` | WS `pullRequests.checks` (`src/ws.rs`: single placeholder check from the roll-up summary, or null); GitHub checks parse (`src/forge.rs:645 CheckCategory`) | Partial | Exercised 2026-12-09 (driver defect path over websocket). Gaps: per-check names/urls not retained by our driver (placeholder carries the roll-up summary), other forges have no checks at all |
 | `pullRequests.activity` | — | Pending |
 | `pullRequests.reviewGuide` / `pullRequests.generateReviewGuide` | — | Pending |
 | `pullRequests.threadComments` | — | Pending |

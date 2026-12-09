@@ -2561,6 +2561,43 @@ async fn websocket_rpc_probe_projection_subscribe_and_launch() -> Result<()> {
     );
     send_json(&mut socket, json!({"_tag": "Interrupt", "requestId": 95})).await?;
 
+    // pullRequests.* against a repo with no usable forge remote: honest
+    // per-project errors / defects, never fabricated rows.
+    send_json(
+        &mut socket,
+        json!({"_tag": "Request", "id": 96, "tag": "pullRequests.list", "payload": {"state": "open", "projectId": project.id.to_string()}, "headers": []}),
+    )
+    .await?;
+    let reply = recv_json(&mut socket).await?;
+    assert_eq!(reply["exit"]["_tag"], "Success", "{reply}");
+    assert_eq!(reply["exit"]["value"]["entries"], json!([]));
+    assert!(!reply["exit"]["value"]["errors"].as_array().unwrap().is_empty());
+
+    send_json(
+        &mut socket,
+        json!({"_tag": "Request", "id": 97, "tag": "pullRequests.filterOptions", "payload": {"kind": "labels", "projectId": project.id.to_string()}, "headers": []}),
+    )
+    .await?;
+    let reply = recv_json(&mut socket).await?;
+    assert_eq!(reply["exit"]["_tag"], "Success", "{reply}");
+    assert_eq!(reply["exit"]["value"]["labels"], json!([]));
+
+    send_json(
+        &mut socket,
+        json!({"_tag": "Request", "id": 98, "tag": "pullRequests.detail", "payload": {"projectId": project.id.to_string(), "repository": "x/y", "number": 1}, "headers": []}),
+    )
+    .await?;
+    let reply = recv_json(&mut socket).await?;
+    assert_eq!(reply["exit"]["_tag"], "Failure", "{reply}");
+
+    send_json(
+        &mut socket,
+        json!({"_tag": "Request", "id": 99, "tag": "pullRequests.checks", "payload": {"projectId": project.id.to_string(), "repository": "x/y", "number": 1}, "headers": []}),
+    )
+    .await?;
+    let reply = recv_json(&mut socket).await?;
+    assert_eq!(reply["exit"]["_tag"], "Failure", "{reply}");
+
     drop(socket);
     serve.abort();
     Ok(())

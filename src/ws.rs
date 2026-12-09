@@ -44,7 +44,7 @@ use crate::{
     },
 };
 
-const READ_METHODS: [&str; 57] = [
+const READ_METHODS: [&str; 61] = [
     "server.probe",
     "server.refreshProviders",
     "tools.list",
@@ -78,6 +78,10 @@ const READ_METHODS: [&str; 57] = [
     "review.getBranchCommits",
     "projects.searchEntries",
     "projects.listIgnoredFiles",
+    "pullRequests.list",
+    "pullRequests.filterOptions",
+    "pullRequests.detail",
+    "pullRequests.checks",
     "issues.list",
     "issues.detail",
     "issues.comments",
@@ -346,6 +350,10 @@ async fn dispatch(
         | "review.getDiffFileContents"
         | "filesystem.browse"
         | "filesystem.getMetadata"
+        | "pullRequests.list"
+        | "pullRequests.filterOptions"
+        | "pullRequests.detail"
+        | "pullRequests.checks"
         | "issues.list"
         | "issues.detail"
         | "issues.comments"
@@ -488,6 +496,10 @@ async fn handle_unary(
         "orchestration.forceStopThread" => force_stop_thread(app, payload).await,
         "orchestration.getTurnDiff" => turn_diff(app, principal, payload, false).await,
         "orchestration.getFullThreadDiff" => turn_diff(app, principal, payload, true).await,
+        "pullRequests.list" => pull_requests_list(app, payload).await,
+        "pullRequests.filterOptions" => pull_requests_filter_options(app, payload).await,
+        "pullRequests.detail" => pull_requests_detail(app, payload).await,
+        "pullRequests.checks" => pull_requests_checks(app, payload).await,
         "issues.list" => issues_list(app, payload),
         "issues.detail" => issues_detail(app, payload).await,
         "issues.comments" => issues_comments(payload).await,
@@ -3898,6 +3910,453 @@ async fn subscribe_server_config_stream(
             }
         }
     }
+}
+
+struct ForgeList {
+    kind: String,
+    host: String,
+    repository: String,
+    prs: Vec<crate::forge::PullRequest>,
+}
+
+fn parse_origin(origin: &str) -> (String, String) {
+    let trimmed = origin.trim().trim_end_matches(".git");
+    let host = trimmed
+        .strip_prefix("https://")
+        .or_else(|| trimmed.strip_prefix("http://"))
+        .and_then(|rest| rest.split('/').next())
+        .unwrap_or("github.com")
+        .to_string();
+    let path = trimmed
+        .rsplit_once(':')
+        .map_or(trimmed, |(_, rest)| rest)
+        .trim_start_matches('/')
+        .to_string();
+    let repository = if trimmed.starts_with("http") {
+        trimmed
+            .split("://")
+            .nth(1)
+            .and_then(|rest| rest.split_once('/'))
+            .map_or_else(|| path.clone(), |(_, rest)| rest.to_string())
+    } else {
+        path
+    };
+    (host, repository)
+}
+
+async fn list_forge_prs(cwd: &std::path::Path) -> Result<ForgeList, String> {
+    if let Some(repo) = crate::extra_forges::detect(cwd)
+        .await
+        .map_err(|error| format!("{error:#}"))?
+    {
+        let kind = match repo.kind {
+            crate::extra_forges::ForgeKind::Gitlab => "gitlab",
+            crate::extra_forges::ForgeKind::Forgejo => "forgejo",
+        }
+        .to_string();
+        let prs = crate::extra_forges::reviews(&repo)
+            .await
+            .map_err(|error| format!("{error:#}"))?;
+        return Ok(ForgeList {
+            kind,
+            host: repo.host.clone(),
+            repository: repo.repository.clone(),
+            prs,
+        });
+    }
+    if let Some(repo) = crate::more_forges::detect(cwd)
+        .await
+        .map_err(|error| format!("{error:#}"))?
+    {
+        let kind = match repo.kind {
+            crate::more_forges::ForgeKind::BitbucketCloud => "bitbucket",
+            crate::more_forges::ForgeKind::AzureDevOpsServices => "azure-devops",
+        }
+        .to_string();
+        let prs = crate::more_forges::reviews(&repo)
+            .await
+            .map_err(|error| format!("{error:#}"))?;
+        return Ok(ForgeList {
+            kind,
+            host: repo.host.clone(),
+            repository: repo.repository.clone(),
+            prs,
+        });
+    }
+    let prs = crate::forge::pull_requests(cwd)
+        .await
+        .map_err(|error| format!("{error:#}"))?;
+    let (host, repository) = match crate::workspace::remote_origin(cwd).await {
+        Ok(origin) if !origin.is_empty() => parse_origin(&origin),
+        _ => ("github.com".to_string(), String::new()),
+    };
+    Ok(ForgeList {
+        kind: "github".to_string(),
+        host,
+        repository,
+        prs,
+    })
+}
+
+fn pr_state(raw: &str) -> &'static str {
+    match raw.trim().to_ascii_uppercase().as_str() {
+        "CLOSED" => "closed",
+        "MERGED" => "merged",
+        _ => "open",
+    }
+}
+
+fn pr_actor(author: &Option<crate::forge::Author>) -> Value {
+    match author {
+        Some(author) => {
+            let mut actor = json!({ "login": author.login });
+            if let Some(name) = &author.name {
+                actor["name"] = json!(name);
+            }
+            actor
+        }
+        None => Value::Null,
+    }
+}
+
+fn pr_mergeability(raw: &Option<String>) -> &'static str {
+    match raw.as_deref().unwrap_or_default().trim().to_ascii_uppercase().as_str() {
+        "MERGEABLE" => "mergeable",
+        "CONFLICTING" => "conflicting",
+        _ => "unknown",
+    }
+}
+
+fn pr_list_entry(
+    pr: &crate::forge::PullRequest,
+    kind: &str,
+    host: &str,
+    project_id: i64,
+    project_title: &str,
+    repository: &str,
+) -> Value {
+    let created = pr.created_at.clone().unwrap_or_else(|| iso_utc(0));
+    json!({
+        "provider": kind,
+        "host": host,
+        "projectId": project_id.to_string(),
+        "projectTitle": project_title,
+        "repository": repository,
+        "number": pr.number,
+        "title": pr.title,
+        "url": pr.url,
+        "author": pr_actor(&pr.author),
+        "headBranch": pr.head_ref_name.clone().unwrap_or_default(),
+        "baseBranch": pr.base_ref_name.clone().unwrap_or_default(),
+        "state": pr_state(&pr.state),
+        "isDraft": pr.is_draft,
+        "mergeability": pr_mergeability(&pr.mergeable),
+        "additions": 0,
+        "deletions": 0,
+        "createdAt": created,
+        "updatedAt": pr.updated_at.clone().unwrap_or_else(|| iso_utc(0)),
+    })
+}
+
+fn filtered_projects(app: &App, payload: &Value) -> Result<Vec<crate::store::Project>, String> {
+    let mut projects = app
+        .store
+        .projects()
+        .map_err(|error| error.to_string())?;
+    let wanted: Vec<i64> = {
+        let mut ids = Vec::new();
+        if let Some(id) = parse_id(payload.get("projectId")) {
+            ids.push(id);
+        }
+        if let Some(list) = payload.get("projectIds").and_then(Value::as_array) {
+            ids.extend(list.iter().filter_map(|v| parse_id(Some(v))));
+        }
+        ids
+    };
+    if !wanted.is_empty() {
+        projects.retain(|project| wanted.contains(&project.id));
+    }
+    Ok(projects)
+}
+
+async fn pull_requests_list(app: &App, payload: &Value) -> Result<Value, String> {
+    let state_filter = payload
+        .get("state")
+        .and_then(Value::as_str)
+        .unwrap_or("open")
+        .trim()
+        .to_ascii_lowercase();
+    let host_filter = payload
+        .get("host")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|h| !h.is_empty())
+        .map(str::to_string);
+    let query = payload
+        .get("query")
+        .and_then(Value::as_str)
+        .unwrap_or("")
+        .trim()
+        .to_lowercase();
+    let limit = payload
+        .get("limit")
+        .and_then(Value::as_u64)
+        .unwrap_or(100)
+        .clamp(1, 500) as usize;
+    let mut entries: Vec<Value> = Vec::new();
+    let mut errors: Vec<Value> = Vec::new();
+    let mut providers_map: std::collections::BTreeMap<(String, String), (usize, Vec<String>)> =
+        Default::default();
+    for project in filtered_projects(app, payload)? {
+        let title = if project.name.trim().is_empty() {
+            project.path.clone()
+        } else {
+            project.name.clone()
+        };
+        match list_forge_prs(std::path::Path::new(&project.path)).await {
+            Ok(list) => {
+                if let Some(host) = &host_filter
+                    && host != &list.host
+                {
+                    continue;
+                }
+                let key = (list.kind.clone(), list.host.clone());
+                let slot = providers_map.entry(key).or_insert_with(|| (0, Vec::new()));
+                slot.0 += 1;
+                slot.1.push(project.id.to_string());
+                for pr in &list.prs {
+                    let state = pr_state(&pr.state);
+                    if state_filter != "all" && state != state_filter {
+                        continue;
+                    }
+                    if !query.is_empty() && !pr.title.to_lowercase().contains(&query) {
+                        continue;
+                    }
+                    entries.push(pr_list_entry(
+                        pr,
+                        &list.kind,
+                        &list.host,
+                        project.id,
+                        &title,
+                        &list.repository,
+                    ));
+                }
+            }
+            Err(message) => {
+                errors.push(json!({
+                    "projectId": project.id.to_string(),
+                    "projectTitle": title,
+                    "message": message,
+                }));
+            }
+        }
+    }
+    entries.sort_by(|a, b| {
+        b["updatedAt"]
+            .as_str()
+            .unwrap_or_default()
+            .cmp(a["updatedAt"].as_str().unwrap_or_default())
+    });
+    let truncated = entries.len() > limit;
+    entries.truncate(limit);
+    let providers: Vec<Value> = providers_map
+        .into_iter()
+        .map(|((kind, host), (count, ids))| {
+            json!({
+                "host": host,
+                "kind": kind,
+                "searchesOnHost": false,
+                "projectCount": count.max(1),
+                "projectIds": ids,
+            })
+        })
+        .collect();
+    Ok(json!({
+        "viewers": {},
+        "providers": providers,
+        "entries": entries,
+        "errors": errors,
+        "truncated": truncated,
+        "nextCursors": {},
+    }))
+}
+
+async fn pull_requests_filter_options(app: &App, payload: &Value) -> Result<Value, String> {
+    let _kind = payload
+        .get("kind")
+        .and_then(Value::as_str)
+        .unwrap_or("labels");
+    let query = payload
+        .get("query")
+        .and_then(Value::as_str)
+        .unwrap_or("")
+        .trim()
+        .to_lowercase();
+    let mut labels: Vec<String> = Vec::new();
+    let mut authors: Vec<Value> = Vec::new();
+    for project in filtered_projects(app, payload)? {
+        let Ok(list) = list_forge_prs(std::path::Path::new(&project.path)).await else {
+            continue;
+        };
+        for pr in &list.prs {
+            for label in &pr.labels {
+                if !labels.contains(label) {
+                    labels.push(label.clone());
+                }
+            }
+            if let Some(author) = &pr.author
+                && !authors
+                    .iter()
+                    .any(|a| a["login"] == json!(author.login))
+            {
+                authors.push(pr_actor(&pr.author));
+            }
+        }
+    }
+    labels.sort();
+    if !query.is_empty() {
+        labels.retain(|label| label.to_lowercase().contains(&query));
+        authors.retain(|a| {
+            a["login"]
+                .as_str()
+                .unwrap_or_default()
+                .to_lowercase()
+                .contains(&query)
+        });
+    }
+    let labels: Vec<Value> = labels.iter().map(|name| json!({ "name": name })).collect();
+    Ok(json!({
+        "labels": labels,
+        "authors": authors,
+        "references": [],
+        "truncated": false,
+    }))
+}
+
+async fn find_pr(
+    app: &App,
+    payload: &Value,
+) -> Result<(crate::store::Project, ForgeList, crate::forge::PullRequest), String> {
+    let project_id = parse_id(payload.get("projectId"))
+        .ok_or_else(|| "projectId required".to_string())?;
+    let number = payload
+        .get("number")
+        .and_then(Value::as_i64)
+        .ok_or_else(|| "number required".to_string())?;
+    let project = app
+        .store
+        .project(project_id)
+        .map_err(|error| error.to_string())?
+        .ok_or_else(|| "Project not found".to_string())?;
+    let list = list_forge_prs(std::path::Path::new(&project.path)).await?;
+    let ForgeList {
+        kind,
+        host,
+        repository,
+        prs,
+    } = list;
+    let pr = prs
+        .into_iter()
+        .find(|pr| pr.number == number)
+        .ok_or_else(|| "Pull request not found".to_string())?;
+    let list = ForgeList {
+        kind,
+        host,
+        repository,
+        prs: Vec::new(),
+    };
+    Ok((project, list, pr))
+}
+
+async fn pull_requests_detail(app: &App, payload: &Value) -> Result<Value, String> {
+    let (project, list, pr) = find_pr(app, payload).await?;
+    let title = if project.name.trim().is_empty() {
+        project.path.clone()
+    } else {
+        project.name.clone()
+    };
+    let state = pr_state(&pr.state);
+    let updated = pr.updated_at.clone().unwrap_or_else(|| iso_utc(0));
+    Ok(json!({
+        "provider": list.kind,
+        "capabilities": {
+            "diff": false,
+            "comment": false,
+            "actions": [],
+            "mergeMethods": [],
+            "search": false,
+            "review": { "inlineComment": false, "reply": false, "resolve": false, "verdicts": [] },
+            "reviewers": { "request": false, "listCandidates": false },
+        },
+        "viewerPermissions": {
+            "actions": [],
+            "comment": false,
+            "resolve": false,
+            "verdicts": [],
+            "requestReviewers": false,
+        },
+        "projectId": project.id.to_string(),
+        "projectTitle": title,
+        "workspaceRoot": project.path,
+        "repository": list.repository,
+        "number": pr.number,
+        "title": pr.title,
+        "body": pr.body.clone().unwrap_or_default(),
+        "url": pr.url,
+        "author": pr_actor(&pr.author),
+        "state": state,
+        "isDraft": pr.is_draft,
+        "mergeability": pr_mergeability(&pr.mergeable),
+        "additions": 0,
+        "deletions": 0,
+        "changedFiles": 0,
+        "headBranch": pr.head_ref_name.clone().unwrap_or_default(),
+        "baseBranch": pr.base_ref_name.clone().unwrap_or_default(),
+        "createdAt": pr.created_at.clone().unwrap_or_else(|| iso_utc(0)),
+        "updatedAt": updated,
+        "mergedAt": if state == "merged" { json!(pr.updated_at.clone().unwrap_or_else(|| iso_utc(0))) } else { Value::Null },
+        "closedAt": if state == "closed" { json!(pr.updated_at.clone().unwrap_or_else(|| iso_utc(0))) } else { Value::Null },
+        "reviewers": [],
+        "labels": pr.labels.iter().map(|name| json!({ "name": name })).collect::<Vec<_>>(),
+        "checks": [],
+        "mergeCapabilities": { "merge": false, "squash": false, "rebase": false },
+    }))
+}
+
+async fn pull_requests_checks(app: &App, payload: &Value) -> Result<Value, String> {
+    let (_project, _list, pr) = find_pr(app, payload).await?;
+    let Some(summary) = pr.check_summary else {
+        return Ok(Value::Null);
+    };
+    if summary.total == 0 {
+        return Ok(Value::Null);
+    }
+    let status = if summary.failed > 0 {
+        "failure"
+    } else if summary.pending > 0 {
+        "pending"
+    } else if summary.passed == summary.total {
+        "success"
+    } else if summary.skipped == summary.total {
+        "skipped"
+    } else {
+        "neutral"
+    };
+    let name = if summary.summary.trim().is_empty() {
+        "Status checks".to_string()
+    } else {
+        summary.summary.clone()
+    };
+    Ok(json!({
+        "state": pr_state(&pr.state),
+        "checks": [{
+            "name": name,
+            "status": status,
+            "description": null,
+            "url": null,
+            "placeholder": true,
+        }],
+    }))
 }
 
 fn selection_parts(selection: &Value) -> (String, Option<String>) {

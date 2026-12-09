@@ -213,8 +213,8 @@ means behaviour, not path equality — but the upstream path is the spec.
 
 | Upstream endpoint (group `name`, method+path) | Rust counterpart | Status | Evidence / gap |
 |---|---|---|---|
-| `metadata.get descriptor` `GET /.well-known/t3/environment` | — | Pending | No well-known descriptor |
-| `auth.get session` `GET /api/auth/session` | cookie/bearer guard `src/auth.rs guard` | Partial | Token auth only; no session/OAuth semantics |
+| `metadata.get descriptor` `GET /.well-known/t3/environment` | `GET /.well-known/t3/environment` `environment_descriptor` (`src/auth.rs`), public in guard | Exercised | 2026-12-09: `tests/http.rs environment_descriptor_and_auth_session_match_upstream_contract` + live curl (200, schema fields `environmentId=local`, `label=Workbench`, platform os/arch, `serverVersion`, empty `capabilities` — no optional features claimed, honestly, since there is no `/ws` transport yet) |
+| `auth.get session` `GET /api/auth/session` | `GET /api/auth/session` `auth_session` (`src/auth.rs`), optional credential via guard `SessionInfo` | Partial | Same test 2026-12-09 (open host `unsafe-no-auth` authenticated; token host unauthenticated 200 `authenticated:false`, bearer `sessionMethod` + 17 grant scopes for admin). Gap: two-role device model mapped to upstream scopes (`scopes_for`); no OAuth/DPoP semantics, no `expiresAt` |
 | `auth.post browserSession` `POST /api/auth/browser-session` | `POST /login` `src/auth.rs:336` | Partial | Form login, not upstream browser-session contract |
 | `auth.post token` `POST /oauth/token` | — | Pending | No OAuth token endpoint |
 | `auth.post webSocketTicket` `POST /api/auth/websocket-ticket` | — | Pending | No WS transport |

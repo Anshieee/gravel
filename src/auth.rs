@@ -10,6 +10,7 @@ use axum::{
     routing::{get, post},
 };
 use serde::Deserialize;
+use serde_json::{Value, json};
 use subtle::ConstantTimeEq;
 
 use crate::{
@@ -25,6 +26,16 @@ const SESSION_COOKIE: &str = "workbench_session";
 pub(crate) struct Principal {
     access: Access,
     device: Option<DeviceSession>,
+}
+
+/// Whether this request carried a credential the host accepted, and via
+/// the session cookie vs the bearer token. Public paths resolve
+/// opportunistically so `/api/auth/session` can report real state; other
+/// handlers keep using `Principal` unchanged.
+#[derive(Debug, Clone, Copy)]
+pub(crate) struct SessionInfo {
+    pub authenticated: bool,
+    pub via_cookie: bool,
 }
 
 impl Principal {
@@ -206,8 +217,14 @@ pub(crate) async fn guard(State(auth): State<Auth>, mut req: Request, next: Next
             | "/inter-variable.woff2"
             | "/pair"
             | "/api/v1/auth/pair/redeem"
+            | "/.well-known/t3/environment"
+            | "/api/auth/session"
     );
     let mut refresh_cookie = None;
+    let mut session_info = SessionInfo {
+        authenticated: true,
+        via_cookie: false,
+    };
     let principal = if auth.requires_token() && !public {
         let cookie = req
             .headers()
@@ -250,10 +267,39 @@ pub(crate) async fn guard(State(auth): State<Auth>, mut req: Request, next: Next
             }
             return Redirect::to("/login").into_response();
         };
+        session_info.via_cookie = authorization.is_none();
         if authorization.is_none() && principal.device.is_some_and(|device| device.refreshed) {
             refresh_cookie = cookie.map(|token| auth.cookie(token, SESSION_SECONDS));
         }
         principal
+    } else if auth.requires_token() {
+        // Public path on a token host: resolve any credential provided so
+        // `/api/auth/session` reports real state. Unresolved public
+        // handlers keep the ADMIN fallback principal as before.
+        let cookie = req
+            .headers()
+            .get_all(header::COOKIE)
+            .iter()
+            .find_map(|value| {
+                value.to_str().ok()?.split(';').find_map(|pair| {
+                    let (name, token) = pair.trim().split_once('=')?;
+                    (name == SESSION_COOKIE).then_some(token)
+                })
+            });
+        let authorization = req.headers().get(header::AUTHORIZATION);
+        let credential = match authorization {
+            Some(value) => value
+                .to_str()
+                .ok()
+                .and_then(|value| value.strip_prefix("Bearer ")),
+            None => cookie,
+        };
+        let resolved = credential
+            .and_then(|candidate| auth.resolve(candidate).ok())
+            .flatten();
+        session_info.authenticated = resolved.is_some();
+        session_info.via_cookie = authorization.is_none() && resolved.is_some();
+        resolved.unwrap_or(Principal::ADMIN)
     } else {
         Principal::ADMIN
     };
@@ -268,6 +314,7 @@ pub(crate) async fn guard(State(auth): State<Auth>, mut req: Request, next: Next
         return (StatusCode::FORBIDDEN, "This device has read-only access").into_response();
     }
     req.extensions_mut().insert(principal);
+    req.extensions_mut().insert(session_info);
 
     let mut response = next.run(req).await;
     let headers = response.headers_mut();
@@ -308,6 +355,8 @@ fn read_only_route(method: &Method, path: &str) -> bool {
             | "/api/v1/providers"
             | "/api/v1/projects"
             | "/api/v1/threads"
+            | "/api/auth/session"
+            | "/.well-known/t3/environment"
     ) {
         return true;
     }
@@ -341,6 +390,8 @@ where
     Auth: FromRef<S>,
 {
     Router::new()
+        .route("/.well-known/t3/environment", get(environment_descriptor))
+        .route("/api/auth/session", get(auth_session))
         .route("/login", get(login_page).post(login))
         .route("/logout", post(logout))
         .route("/pair", get(pair_page).post(pair_form))
@@ -356,6 +407,126 @@ where
         )
         .route("/api/v1/auth/devices", get(devices_json))
         .route("/api/v1/auth/devices/{id}/revoke", post(revoke_device_json))
+}
+
+/// Upstream scope literals (`AuthGrantScope` in `packages/contracts/src/
+/// auth.ts`): every grantable scope except retained `review:write`.
+const ALL_GRANT_SCOPES: [&str; 17] = [
+    "orchestration:read",
+    "orchestration:operate",
+    "settings:write",
+    "providers:manage",
+    "environment:maintain",
+    "preview:operate",
+    "diagnostics:read",
+    "terminal:read",
+    "terminal:operate",
+    "filesystem:read",
+    "filesystem:write",
+    "source-control:write",
+    "access:read",
+    "access:write",
+    "relay:read",
+    "relay:write",
+    "relay:configure",
+];
+
+fn scopes_for(access: Access) -> Vec<&'static str> {
+    match access {
+        Access::Admin => ALL_GRANT_SCOPES.to_vec(),
+        Access::Operator => vec![
+            "orchestration:read",
+            "orchestration:operate",
+            "preview:operate",
+            "terminal:read",
+            "terminal:operate",
+            "filesystem:read",
+            "filesystem:write",
+            "source-control:write",
+        ],
+        Access::ReadOnly => vec![
+            "orchestration:read",
+            "terminal:read",
+            "filesystem:read",
+        ],
+    }
+}
+
+fn platform_os() -> &'static str {
+    match std::env::consts::OS {
+        "macos" => "darwin",
+        "linux" => "linux",
+        "windows" => "windows",
+        _ => "unknown",
+    }
+}
+
+fn platform_arch() -> &'static str {
+    match std::env::consts::ARCH {
+        "aarch64" => "arm64",
+        "x86_64" => "x64",
+        _ => "other",
+    }
+}
+
+/// Upstream `metadata.get descriptor`
+/// (`GET /.well-known/t3/environment`, success
+/// `ExecutionEnvironmentDescriptor`). Single-environment host: id `local`,
+/// no optional capabilities claimed (no `/ws` RPC transport yet).
+async fn environment_descriptor() -> Json<Value> {
+    Json(json!({
+        "environmentId": "local",
+        "label": "Workbench",
+        "platform": { "os": platform_os(), "arch": platform_arch() },
+        "serverVersion": env!("CARGO_PKG_VERSION"),
+        "capabilities": {},
+    }))
+}
+
+/// Upstream `auth.get session` (`GET /api/auth/session` with optional
+/// bearer/cookie credential, success `AuthSessionState`). Our two-role
+/// device model maps to upstream scopes via [`scopes_for`].
+async fn auth_session(
+    State(auth): State<Auth>,
+    Extension(principal): Extension<Principal>,
+    Extension(info): Extension<SessionInfo>,
+) -> Json<Value> {
+    let policy = if auth.origin.is_some() {
+        "remote-reachable"
+    } else if auth.requires_token() {
+        "loopback-browser"
+    } else {
+        "unsafe-no-auth"
+    };
+    let mut body = json!({
+        "authenticated": info.authenticated,
+        "auth": {
+            "policy": policy,
+            "bootstrapMethods": if auth.requires_token() { json!(["one-time-token"]) } else { json!([]) },
+            "sessionMethods": if auth.requires_token() {
+                json!(["browser-session-cookie", "bearer-access-token"])
+            } else {
+                json!([])
+            },
+            "sessionCookieName": SESSION_COOKIE,
+        },
+    });
+    if info.authenticated {
+        let scopes = scopes_for(principal.access);
+        body["scopes"] = json!(scopes);
+        body["permissions"] = json!(scopes);
+        if auth.requires_token() {
+            body["sessionMethod"] = json!(if info.via_cookie {
+                "browser-session-cookie"
+            } else {
+                "bearer-access-token"
+            });
+        }
+        if let Some(device) = principal.device {
+            body["sessionId"] = json!(device.id.to_string());
+        }
+    }
+    Json(body)
 }
 
 // The auth frame mirrors upstream `StandalonePage` / `StandalonePageHeader`

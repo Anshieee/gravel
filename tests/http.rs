@@ -142,6 +142,84 @@ async fn source_control_detects_the_current_repository_and_blocks_archived_write
 }
 
 #[tokio::test]
+async fn environment_descriptor_and_auth_session_match_upstream_contract() -> Result<()> {
+    let directory = tempfile::tempdir()?;
+
+    // Open host (no token): descriptor + authenticated session.
+    let open = app(&directory, None, None)?;
+    let response = get(&open, "/.well-known/t3/environment").await?;
+    assert_eq!(response.status(), StatusCode::OK);
+    let descriptor: Value = serde_json::from_str(&text(response).await?)?;
+    assert_eq!(descriptor["environmentId"], "local");
+    assert_eq!(descriptor["label"], "Workbench");
+    assert_eq!(descriptor["serverVersion"], env!("CARGO_PKG_VERSION"));
+    assert_eq!(descriptor["capabilities"], json!({}));
+    assert!(
+        ["darwin", "linux", "windows", "unknown"]
+            .contains(&descriptor["platform"]["os"].as_str().unwrap_or_default())
+    );
+    assert!(
+        ["arm64", "x64", "other"]
+            .contains(&descriptor["platform"]["arch"].as_str().unwrap_or_default())
+    );
+
+    let response = get(&open, "/api/auth/session").await?;
+    assert_eq!(response.status(), StatusCode::OK);
+    let session: Value = serde_json::from_str(&text(response).await?)?;
+    assert_eq!(session["authenticated"], true);
+    assert_eq!(session["auth"]["policy"], "unsafe-no-auth");
+    assert_eq!(session["auth"]["bootstrapMethods"], json!([]));
+    assert_eq!(session["auth"]["sessionMethods"], json!([]));
+    assert_eq!(session["auth"]["sessionCookieName"], "workbench_session");
+    let scopes = session["scopes"].as_array().expect("scopes array");
+    assert_eq!(scopes.len(), 17, "open host principal is admin: {session}");
+    assert!(session.get("sessionMethod").is_none());
+
+    // Token host: unauthenticated session still answers 200 + descriptor.
+    let token = "a".repeat(64);
+    let secured = app(&directory, None, Some(token.clone()))?;
+    for credential in [None, Some("wrong-token")] {
+        let response = auth_request(
+            &secured,
+            Method::GET,
+            "/api/auth/session",
+            credential,
+            None,
+        )
+        .await?;
+        assert_eq!(response.status(), StatusCode::OK);
+        let session: Value = serde_json::from_str(&text(response).await?)?;
+        assert_eq!(session["authenticated"], false, "{session}");
+        assert_eq!(session["auth"]["policy"], "loopback-browser");
+        assert_eq!(session["auth"]["bootstrapMethods"], json!(["one-time-token"]));
+        assert_eq!(
+            session["auth"]["sessionMethods"],
+            json!(["browser-session-cookie", "bearer-access-token"])
+        );
+        assert!(session.get("scopes").is_none());
+    }
+
+    let response = auth_request(
+        &secured,
+        Method::GET,
+        "/api/auth/session",
+        Some(&token),
+        None,
+    )
+    .await?;
+    assert_eq!(response.status(), StatusCode::OK);
+    let session: Value = serde_json::from_str(&text(response).await?)?;
+    assert_eq!(session["authenticated"], true);
+    assert_eq!(session["sessionMethod"], "bearer-access-token");
+    assert_eq!(session["scopes"].as_array().expect("scopes").len(), 17);
+    assert_eq!(session["permissions"], session["scopes"]);
+
+    let response = get(&secured, "/.well-known/t3/environment").await?;
+    assert_eq!(response.status(), StatusCode::OK);
+    Ok(())
+}
+
+#[tokio::test]
 async fn device_pairing_narrows_access_persists_and_revokes() -> Result<()> {
     let directory = tempfile::tempdir()?;
     let store = Store::open(&directory.path().join("state.sqlite"))?;

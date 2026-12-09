@@ -19,6 +19,7 @@ use workbench::{
     store::Store,
 };
 
+mod service;
 mod tunnel;
 
 #[derive(Parser)]
@@ -43,6 +44,11 @@ struct Cli {
 enum Command {
     /// Run the workspace server.
     Serve(Serve),
+    /// Manage the background workspace server for this user.
+    Service {
+        #[command(subcommand)]
+        action: service::Action,
+    },
     /// Create or print the local access token.
     Token,
     /// Create, redeem, or revoke a one-time device pairing.
@@ -329,6 +335,7 @@ async fn main() -> Result<()> {
         .unwrap_or_else(|| data_dir.join("access-token"));
     match cli.command {
         Some(Command::Serve(options)) => serve(options, &data_dir, &token_file).await,
+        Some(Command::Service { action }) => service::run(action, &data_dir, &token_file).await,
         None => serve(Serve::default(), &data_dir, &token_file).await,
         Some(Command::Token) => {
             println!("{}", open_or_create_token(&token_file)?);
@@ -403,6 +410,8 @@ async fn serve(options: Serve, data_dir: &Path, token_file: &Path) -> Result<()>
         .context("Could not bind HTTP listener")?;
     let public = options.public_origin.clone();
     let local = listener.local_addr()?;
+    #[cfg(target_os = "linux")]
+    service::notify_ready()?;
     println!(
         "Workbench is listening at {}",
         public.unwrap_or_else(|| format!("http://{local}"))
@@ -611,6 +620,7 @@ async fn execute(command: Command, url: &str, token_file: &Path) -> Result<()> {
             }
         },
         Command::Serve(_)
+        | Command::Service { .. }
         | Command::Token
         | Command::Doctor
         | Command::ImportT3 { .. }

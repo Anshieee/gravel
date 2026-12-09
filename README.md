@@ -28,6 +28,8 @@ The native desktop client runs alongside the server.
 cargo run --locked --features desktop --bin workbench-desktop
 ```
 
+On Linux, run `workbench service install` to start an authenticated background server under your user’s systemd manager. Choose a workspace with `--data-dir` and use `workbench service status`, `restart`, or `uninstall` for that same data directory. Uninstalling removes the service unit and keeps the workspace data.
+
 Build a desktop installer with `scripts/package-desktop.sh FORMAT OUTPUT_DIR`.
 On Linux, use `appimage` with `appimagetool` on `PATH` (or set `APPIMAGETOOL`) or use `deb` with `dpkg-deb`.
 On macOS, use `dmg` with the Xcode command-line tools. For Windows, use `nsis` with `makensis`.

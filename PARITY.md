@@ -227,7 +227,9 @@ Rust server.
 |---|---|---|---|
 | `electron/ElectronApp.ts`, `boot.ts`, app lifecycle | `workbench-desktop.rs:94 main` | Partial | Native window only; no Electron lifecycle/menu/tray |
 | `ipc/DesktopIpc.ts`, `channels.ts` (`desktop:*` channels) | — (direct HTTP `api_url` `workbench-desktop.rs:999`) | Pending | No IPC bridge; Rust client calls `/api/v1` directly |
-| `ipc/methods/window.ts` (window/fullscreen/popout) | — | Pending | No popout/fullscreen handling found |
+| `ipc/methods/window.ts` (window/fullscreen/popout) | Fullscreen toggle in the desktop File/View menus (`src/bin/workbench-desktop.rs` `ui_menu_bar`, `ViewportCommand::Fullscreen`) | Partial | Implemented 2026-12-09 (compile-verified with `--features desktop`; GUI not exercised — no display server in this environment). Gaps: no popout windows (eframe single-window; upstream popouts are separate BrowserWindows), no window-state persistence |
+| `window/DesktopApplicationMenu.ts`, `AltMenuTap.ts`, `QuitHold.ts`, spellchecker | Native menu bar (`File`/`View` menus: fullscreen toggle, Quit via `ViewportCommand::Close`) in `workbench-desktop.rs` | Partial | Same compile-verification. Gaps: no Alt-key menu tap, quit-hold confirmation, or spellchecker (egui has none built-in) |
+| `ipc/methods/notificationBadge.ts` (in the combined drag/badge row below) | Window-title approval count (`({n}) T3 Code` when the selected thread has pending approvals, `workbench-desktop.rs` update loop) | Partial | Same compile-verification. Gap: counts only the selected thread's approvals (upstream badge aggregates) |
 | `ipc/methods/clientSettings.ts`, `settings/` | Appearance cookie page (unwired `settings_ui.rs`) | Partial | No desktop settings store |
 | `ipc/methods/connectionCatalog.ts`, `app/DesktopConnectionCatalogStore.ts` | URL/token config `workbench-desktop.rs:416 validate_server_url` | Partial | Single-server config; no multi-environment catalog |
 | `ipc/methods/localEnvironment.ts`, `backend/*` (managed server pool/recovery) | `src/desktop_local.rs`, desktop Start/Stop controls, `--managed-local` | Partial | 2026-12-09 Linux native X11 run started, authenticated, stopped and restarted a scratch server through the desktop controls. `tests/desktop_local.rs` also verified token enforcement and external server adoption. Owned startup requires the child listener announcement and a successful health probe. Remaining: multiple managed environments, SSH/WSL/Tailscale, fd3 bootstrap and per-launch readiness token, persisted enable setting and relaunch, crash recovery, and macOS/Windows runs. |
@@ -238,7 +240,7 @@ Rust server.
 | `ipc/methods/providerAuth.ts`, `app/CodexAuthCallback.ts` | — | Pending | No provider auth flows in desktop |
 | `ipc/methods/snapShot.ts`, `snapShot/*` | — | Pending | No SnapShots |
 | `ipc/methods/appleSpeech.ts`, `speech/*` | — | Pending | No speech |
-| `ipc/methods/fileDrag.ts`, `notificationBadge.ts`, `webLinks.ts`, `appActivation.ts`, `cliCommand.ts`, `legacyLocalStorage.ts`, `serverExposure.ts` | — |Pending | No drag/badge/deep-link/CLI-shim/exposure equivalents found |
+| `ipc/methods/fileDrag.ts`, `webLinks.ts`, `appActivation.ts`, `cliCommand.ts`, `legacyLocalStorage.ts`, `serverExposure.ts` | — |Pending | No drag/deep-link/CLI-shim/exposure equivalents found (notificationBadge: see window row above) |
 | `window/DesktopApplicationMenu.ts`, `AltMenuTap.ts`, `QuitHold.ts`, spellchecker | — | Pending | No native menus |
 | `preview/BrowserImport/*`, `browserImport.ts` contract | — | Pending | No browser-profile import |
 | `gnome-extension/` (`captureService.js` etc.) | — | Pending | No GNOME extension |

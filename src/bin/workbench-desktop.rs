@@ -1938,6 +1938,8 @@ struct DesktopApp {
     token_source: TokenSource,
     connected: bool,
     started: bool,
+    fullscreen: bool,
+    last_approval_count: Option<usize>,
     pending: HashSet<&'static str>,
     error: Option<String>,
     notice: Option<String>,
@@ -2053,6 +2055,8 @@ impl DesktopApp {
             token_source: TokenSource::Unresolved,
             connected: false,
             started: false,
+            fullscreen: false,
+            last_approval_count: None,
             pending: HashSet::new(),
             error: None,
             notice: None,
@@ -3378,6 +3382,36 @@ impl DesktopApp {
         }
         if stop_clicked {
             self.stop_local(ctx);
+        }
+    }
+
+    fn ui_menu_bar(&mut self, ui: &mut egui::Ui, ctx: &egui::Context) {
+        let mut quit = false;
+        let mut toggle_fullscreen = false;
+        egui::MenuBar::new().ui(ui, |ui| {
+            ui.menu_button("File", |ui| {
+                if ui.button("Toggle fullscreen").clicked() {
+                    toggle_fullscreen = true;
+                    ui.close_menu();
+                }
+                if ui.button("Quit").clicked() {
+                    quit = true;
+                    ui.close_menu();
+                }
+            });
+            ui.menu_button("View", |ui| {
+                if ui.button("Toggle fullscreen").clicked() {
+                    toggle_fullscreen = true;
+                    ui.close_menu();
+                }
+            });
+        });
+        if toggle_fullscreen {
+            self.fullscreen = !self.fullscreen;
+            ctx.send_viewport_cmd(egui::ViewportCommand::Fullscreen(self.fullscreen));
+        }
+        if quit {
+            ctx.send_viewport_cmd(egui::ViewportCommand::Close);
         }
     }
 
@@ -4884,6 +4918,25 @@ impl eframe::App for DesktopApp {
         self.poll_local_exit();
         self.maybe_poll(ctx);
 
+        // Window title carries the pending-approval count (upstream's
+        // notification badge, window-title edition).
+        let approval_count = self
+            .snapshot
+            .as_ref()
+            .map_or(0, |snapshot| snapshot.approvals.len());
+        if self.last_approval_count != Some(approval_count) {
+            self.last_approval_count = Some(approval_count);
+            let title = if approval_count > 0 {
+                format!("({approval_count}) T3 Code")
+            } else {
+                "T3 Code".to_string()
+            };
+            ctx.send_viewport_cmd(egui::ViewportCommand::Title(title));
+        }
+
+        egui::TopBottomPanel::top("menu_bar").show(ctx, |ui| {
+            self.ui_menu_bar(ui, ctx);
+        });
         egui::TopBottomPanel::top("top_bar").show(ctx, |ui| {
             self.ui_top_bar(ui, ctx);
         });

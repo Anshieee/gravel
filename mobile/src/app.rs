@@ -49,7 +49,7 @@ use crate::{
     send_prompt, set_thread_archived, terminal_action, terminal_can_operate, terminal_display_text,
     terminal_status_label, tracker_label, usage_counts,
     validate_branch_name, validate_prompt, validate_repository_input, validate_server_url,
-    visible_folder_entries,
+    update_language_setting, visible_folder_entries,
 };
 
 const CHANNEL_CAPACITY: usize = 32;
@@ -311,6 +311,12 @@ enum Command {
         token: Option<String>,
         generation: u64,
     },
+    UpdateLanguage {
+        origin: Url,
+        token: Option<String>,
+        language: String,
+        generation: u64,
+    },
     Diagnostics {
         origin: Url,
         token: Option<String>,
@@ -477,6 +483,10 @@ enum Msg {
     ServerConfig {
         generation: u64,
         result: Result<ServerConfigSummary, ApiError>,
+    },
+    LanguageSaved {
+        generation: u64,
+        result: Result<serde_json::Value, ApiError>,
     },
     Diagnostics {
         generation: u64,
@@ -957,6 +967,15 @@ fn spawn_command(
                 let result = fetch_server_config_summary(&origin, token.as_deref()).await;
                 Msg::ServerConfig { generation, result }
             }
+            Command::UpdateLanguage {
+                origin,
+                token,
+                language,
+                generation,
+            } => {
+                let result = update_language_setting(&origin, token.as_deref(), &language).await;
+                Msg::LanguageSaved { generation, result }
+            }
             Command::Diagnostics {
                 origin,
                 token,
@@ -997,6 +1016,10 @@ pub struct MobileApp {
     // Connection/profile form.
     server_url_input: String,
     label_input: String,
+    /// Device-local language setting (`system` or a supported locale) and
+    /// the catalog locale resolved from it (see `crate::i18n`).
+    language_setting: String,
+    locale: &'static str,
     token_input: String,
     pair_code_input: String,
     request_read_only: bool,
@@ -1137,6 +1160,12 @@ impl MobileApp {
         let store: Box<dyn SessionStore> =
             Box::new(crate::FileSessionStore::load(config.session_dir.clone()));
 
+        let language_setting = store
+            .profile()
+            .map(|profile| profile.language.clone())
+            .filter(|language| !language.trim().is_empty())
+            .unwrap_or_else(|| crate::i18n::SYSTEM_LANGUAGE.to_string());
+        let locale = crate::resolve_mobile_locale(&language_setting);
         let mut server_url_input = config
             .initial_url
             .clone()
@@ -1164,6 +1193,8 @@ impl MobileApp {
             notice: None,
             server_url_input,
             label_input,
+            language_setting,
+            locale,
             token_input: String::new(),
             pair_code_input: String::new(),
             request_read_only: false,
@@ -1433,6 +1464,7 @@ impl MobileApp {
     fn persist(&mut self) {
         let Some(origin) = &self.origin else { return };
         let profile = crate::StoredProfile {
+            language: self.language_setting.clone(),
             server_url: origin.to_string(),
             label: self.label_input.trim().to_owned(),
             device_id: self.device_id,
@@ -1442,6 +1474,32 @@ impl MobileApp {
             let message =
                 format!("Connected, but the session could not be saved on this device: {error}");
             self.error = Some(message);
+        }
+    }
+
+    /// Localized message for the active catalog locale.
+    fn tr(&self, id: &str) -> String {
+        crate::i18n::t(self.locale, id)
+    }
+
+    /// Apply a language choice: switch the UI immediately, persist it
+    /// device-locally in the profile, and mirror it into the shared
+    /// server-settings store (`server.updateSettings`) when connected.
+    fn apply_language(&mut self, language: String) {
+        self.language_setting = language.clone();
+        self.locale = crate::resolve_mobile_locale(&language);
+        if self.origin.is_some() {
+            self.persist();
+        }
+        if self.ready() && !self.busy("language") {
+            let generation = self.generation;
+            self.pending.insert("language".into());
+            self.spawn(Command::UpdateLanguage {
+                origin: self.origin.clone().expect("ready implies origin"),
+                token: self.token.clone(),
+                language,
+                generation,
+            });
         }
     }
 
@@ -2541,7 +2599,7 @@ impl MobileApp {
     }
 
     fn show_add_project(&mut self, ui: &mut egui::Ui) {
-        let (back, _) = self.top_bar(ui, Some("‹ Back"), "Add project", false);
+        let (back, _) = self.top_bar(ui, Some("‹ Back"), &self.tr("add_project"), false);
         if back {
             self.screen = self.add_project_return;
             return;
@@ -2898,7 +2956,7 @@ impl MobileApp {
     // -- issues inbox + read-only detail (PARITY §3: upstream `features/issues`) --
 
     fn show_issues(&mut self, ui: &mut egui::Ui) {
-        let (back, _) = self.top_bar(ui, Some("‹ Projects"), "Issues", false);
+        let (back, _) = self.top_bar(ui, Some(&format!("‹ {}", self.tr("projects"))), &self.tr("issues"), false);
         if back {
             self.screen = Screen::Projects;
             return;
@@ -4573,6 +4631,22 @@ impl MobileApp {
                         }
                     }
                 }
+                Msg::LanguageSaved { generation, result } => {
+                    self.pending.remove("language");
+                    if generation != self.generation {
+                        continue;
+                    }
+                    if let Err(error) = result {
+                        if error.unauthorized {
+                            self.on_unauthorized(error);
+                        } else {
+                            self.error = Some(format!(
+                                "Language saved on this device, but not on the server: {}",
+                                error.message
+                            ));
+                        }
+                    }
+                }
                 Msg::Diagnostics { generation, result } => {
                     self.pending.remove("diagnostics");
                     if generation != self.generation {
@@ -4885,7 +4959,7 @@ impl MobileApp {
                     if ui
                         .add_enabled(
                             !self.busy("lists") && !self.busy("connect") && !self.busy("pair"),
-                            egui::Button::new("↻ Refresh").min_size(egui::vec2(120.0, 48.0)),
+                            egui::Button::new(format!("↻ {}", self.tr("refresh"))).min_size(egui::vec2(120.0, 48.0)),
                         )
                         .clicked()
                     {
@@ -4964,7 +5038,7 @@ impl MobileApp {
                 }
 
                 ui.add_space(8.0);
-                ui.label("Server URL");
+                ui.label(self.tr("server_url"));
                 ui.add(
                     egui::TextEdit::singleline(&mut self.server_url_input)
                         .hint_text("https://your-server.example")
@@ -4983,7 +5057,7 @@ impl MobileApp {
                 );
 
                 ui.add_space(10.0);
-                ui.heading("Pair a new device");
+                ui.heading(self.tr("local.pair_new_device"));
                 ui.label("One-time code from the host (valid 10 minutes):");
                 ui.add(
                     egui::TextEdit::singleline(&mut self.pair_code_input)
@@ -5026,7 +5100,7 @@ impl MobileApp {
                 if busy {
                     ui.horizontal(|ui| {
                         ui.spinner();
-                        ui.label("Working…");
+                        ui.label(self.tr("working_ellipsis"));
                     });
                 } else if big_button(ui, "Pair & connect", true) {
                     self.start_pair();
@@ -5034,11 +5108,12 @@ impl MobileApp {
 
                 ui.add_space(10.0);
                 ui.heading("Use an existing token");
-                ui.label("Access token:");
+                ui.label(self.tr("access_token"));
+                let access_token_label = self.tr("access_token");
                 ui.add(
                     egui::TextEdit::singleline(&mut self.token_input)
                         .password(true)
-                        .hint_text("Access token")
+                        .hint_text(access_token_label)
                         .desired_width(f32::INFINITY),
                 );
                 let connect_label = if self.token_input.trim().is_empty() && has_saved_token {
@@ -5097,7 +5172,7 @@ impl MobileApp {
     }
 
     fn show_projects(&mut self, ui: &mut egui::Ui) {
-        let (back, refresh) = self.top_bar(ui, Some("‹ Connection"), "Projects", true);
+        let (back, refresh) = self.top_bar(ui, Some("‹ Connection"), &self.tr("projects"), true);
         if back {
             self.screen = Screen::Connection;
             return;
@@ -5447,7 +5522,7 @@ impl MobileApp {
     }
 
     fn show_archived_threads(&mut self, ui: &mut egui::Ui) {
-        let (back, refresh) = self.top_bar(ui, Some("‹ Projects"), "Archived threads", true);
+        let (back, refresh) = self.top_bar(ui, Some(&format!("‹ {}", self.tr("projects"))), &self.tr("archived_threads"), true);
         if back {
             self.screen = Screen::Projects;
             return;
@@ -5535,7 +5610,7 @@ impl MobileApp {
     }
 
     fn show_usage(&mut self, ui: &mut egui::Ui) {
-        let (back, _refresh) = self.top_bar(ui, Some("‹ Projects"), "Usage", false);
+        let (back, _refresh) = self.top_bar(ui, Some(&format!("‹ {}", self.tr("projects"))), &self.tr("usage"), false);
         if back {
             self.screen = Screen::Projects;
             return;
@@ -5565,7 +5640,7 @@ impl MobileApp {
     }
 
     fn show_workflows(&mut self, ui: &mut egui::Ui) {
-        let (back, refresh) = self.top_bar(ui, Some("‹ Projects"), "Workflows", true);
+        let (back, refresh) = self.top_bar(ui, Some(&format!("‹ {}", self.tr("projects"))), &self.tr("workflows"), true);
         if back {
             self.screen = Screen::Projects;
             return;
@@ -5629,7 +5704,7 @@ impl MobileApp {
     }
 
     fn show_mobile_settings(&mut self, ui: &mut egui::Ui) {
-        let (back, refresh) = self.top_bar(ui, Some("‹ Projects"), "Settings", true);
+        let (back, refresh) = self.top_bar(ui, Some(&format!("‹ {}", self.tr("projects"))), &self.tr("settings"), true);
         if back {
             self.screen = Screen::Projects;
             return;
@@ -5653,15 +5728,39 @@ impl MobileApp {
         }
         if let Some(config) = &self.server_config {
             ui.strong(&config.label);
-            ui.label(format!("Environment: {}", config.environment_id));
+            ui.label(crate::i18n::t_with(self.locale, "environment_labelled", &[("environment", &config.environment_id)]));
             if !config.server_version.is_empty() {
                 ui.label(format!("Server version: {}", config.server_version));
             }
             ui.label(format!(
-                "Workflows: {}",
-                if config.workflows_enabled { "on" } else { "off" }
+                "{}: {}",
+                self.tr("workflows"),
+                if config.workflows_enabled {
+                    self.tr("on")
+                } else {
+                    self.tr("off")
+                }
             ));
             ui.label(format!("Custom keybindings: {}", config.keybindings_count));
+        }
+        ui.separator();
+        ui.strong(self.tr("language"));
+        ui.label(self.tr("language_description"));
+        let current = self.language_setting.clone();
+        let mut options = vec![(crate::i18n::SYSTEM_LANGUAGE.to_string(), self.tr("system_default"))];
+        for supported in crate::i18n::SUPPORTED_LOCALES {
+            options.push((supported.to_string(), crate::i18n::native_language_name(supported)));
+        }
+        for (value, label) in &options {
+            let selected = &current == value
+                || (current != crate::i18n::SYSTEM_LANGUAGE
+                    && !crate::i18n::is_supported(&current)
+                    && value == crate::i18n::SYSTEM_LANGUAGE);
+            if ui.selectable_label(selected, label).clicked() && &current != value {
+                let chosen = value.clone();
+                self.apply_language(chosen);
+                return;
+            }
         }
         ui.separator();
         ui.strong("Providers on this host");
@@ -5672,19 +5771,28 @@ impl MobileApp {
                 ui.label(format!(
                     "{} · {}",
                     provider.label,
-                    if provider.available { "available" } else { "unavailable" }
+                    if provider.available {
+                        self.tr("available")
+                    } else {
+                        self.tr("unavailable")
+                    }
                 ));
             }
         }
         ui.separator();
-        for (label, target) in [
-            ("Connection", Screen::Connection),
-            ("Usage", Screen::Usage),
-            ("Archived threads", Screen::ArchivedThreads),
-            ("Workflows", Screen::Workflows),
-            ("Diagnostics", Screen::Diagnostics),
+        for (label_id, target) in [
+            ("connection", Screen::Connection),
+            ("usage", Screen::Usage),
+            ("archived_threads", Screen::ArchivedThreads),
+            ("workflows", Screen::Workflows),
+            ("settings_diagnostics", Screen::Diagnostics),
         ] {
-            if big_button(ui, label, true) {
+            let label = if label_id == "connection" {
+                "Connection".to_string()
+            } else {
+                self.tr(label_id)
+            };
+            if big_button(ui, &label, true) {
                 self.error = None;
                 self.notice = None;
                 self.screen = target;
@@ -5696,7 +5804,7 @@ impl MobileApp {
     }
 
     fn show_thread_diff(&mut self, ui: &mut egui::Ui, thread_id: i64) {
-        let (back, refresh) = self.top_bar(ui, Some("‹ Thread"), "Diff", true);
+        let (back, refresh) = self.top_bar(ui, Some(&format!("‹ {}", self.tr("thread"))), &self.tr("diff"), true);
         if back {
             self.screen = Screen::Thread(thread_id);
             return;
@@ -5745,7 +5853,7 @@ impl MobileApp {
     }
 
     fn show_thread_files(&mut self, ui: &mut egui::Ui, thread_id: i64) {
-        let (back, refresh) = self.top_bar(ui, Some("‹ Thread"), "Files", true);
+        let (back, refresh) = self.top_bar(ui, Some(&format!("‹ {}", self.tr("thread"))), &self.tr("files"), true);
         if back {
             self.screen = Screen::Thread(thread_id);
             return;
@@ -5847,7 +5955,12 @@ impl MobileApp {
     }
 
     fn show_thread_terminal(&mut self, ui: &mut egui::Ui, thread_id: i64) {
-        let (back, refresh) = self.top_bar(ui, Some("‹ Thread"), "Terminal", true);
+        let (back, refresh) = self.top_bar(
+            ui,
+            Some(&format!("‹ {}", self.tr("thread"))),
+            &self.tr("terminal"),
+            true,
+        );
         if back {
             self.screen = Screen::Thread(thread_id);
             return;
@@ -6007,7 +6120,7 @@ impl MobileApp {
     }
 
     fn show_thread_pull_requests(&mut self, ui: &mut egui::Ui, thread_id: i64) {
-        let (back, refresh) = self.top_bar(ui, Some("‹ Thread"), "Pull requests", true);
+        let (back, refresh) = self.top_bar(ui, Some(&format!("‹ {}", self.tr("thread"))), &self.tr("pull_requests"), true);
         if back {
             self.screen = Screen::Thread(thread_id);
             return;
@@ -6100,7 +6213,7 @@ impl MobileApp {
     }
 
     fn show_diagnostics(&mut self, ui: &mut egui::Ui) {
-        let (back, refresh) = self.top_bar(ui, Some("‹ Settings"), "Diagnostics", true);
+        let (back, refresh) = self.top_bar(ui, Some(&format!("‹ {}", self.tr("settings"))), &self.tr("settings_diagnostics"), true);
         if back {
             self.screen = Screen::MobileSettings;
             return;
@@ -6189,13 +6302,14 @@ impl MobileApp {
         let sending = self.busy("send");
         let cancelling = self.busy("cancel");
         let byte_len = self.composer.len();
+        let message_hint = crate::i18n::t(self.locale, "local.message_agent");
         egui::TopBottomPanel::bottom("composer")
             .resizable(false)
             .show(ctx, |ui| {
                 ui.add_enabled(
                     !read_only,
                     egui::TextEdit::multiline(&mut self.composer)
-                        .hint_text("Message the agent…")
+                        .hint_text(message_hint)
                         .desired_rows(3)
                         .desired_width(f32::INFINITY),
                 );
@@ -6209,7 +6323,7 @@ impl MobileApp {
                     if ui
                         .add_enabled(
                             !read_only && !sending && self.composer.trim().len() > 0,
-                            egui::Button::new("Send").min_size(egui::vec2(140.0, 52.0)),
+                            egui::Button::new(self.tr("send")).min_size(egui::vec2(140.0, 52.0)),
                         )
                         .clicked()
                     {
@@ -6218,7 +6332,7 @@ impl MobileApp {
                     if ui
                         .add_enabled(
                             !read_only && running && !cancelling,
-                            egui::Button::new("Cancel run").min_size(egui::vec2(160.0, 52.0)),
+                            egui::Button::new(self.tr("cancel_run")).min_size(egui::vec2(160.0, 52.0)),
                         )
                         .clicked()
                     {
@@ -6246,7 +6360,7 @@ impl MobileApp {
     // pickers are honest stubs in exactly those spots (see each screen).
 
     fn show_new_task(&mut self, ui: &mut egui::Ui) {
-        let (back, _) = self.top_bar(ui, Some("‹ Back"), "New task", false);
+        let (back, _) = self.top_bar(ui, Some("‹ Back"), &self.tr("new_task"), false);
         if back {
             self.screen = self.new_task_return;
             return;
@@ -6312,7 +6426,7 @@ impl MobileApp {
                     self.screen = Screen::NewTaskBranches;
                 }
                 ui.add_space(10.0);
-                ui.heading("Provider");
+                ui.heading(self.tr("provider"));
                 if providers.is_empty() {
                     ui.label("No providers reported by the host. Refresh from Projects.");
                 }
@@ -6342,9 +6456,10 @@ impl MobileApp {
                 }
                 if selected_provider.is_some() {
                     ui.label("Model (optional — blank uses the provider's own default)");
+                    let provider_default_hint = self.tr("provider_default");
                     ui.add(
                         egui::TextEdit::singleline(&mut self.new_task_model)
-                            .hint_text("Provider default")
+                            .hint_text(provider_default_hint)
                             .desired_width(f32::INFINITY),
                     );
                     if model_suggestions.is_empty() {
@@ -6360,7 +6475,7 @@ impl MobileApp {
                                     self.new_task_model = model.clone();
                                 }
                             }
-                            if ui.button("Provider default").clicked() {
+                            if ui.button(self.tr("provider_default")).clicked() {
                                 self.new_task_model.clear();
                             }
                         });
@@ -6368,16 +6483,17 @@ impl MobileApp {
                 }
 
                 ui.add_space(10.0);
-                ui.heading("Title (optional)");
+                ui.heading(self.tr("local.title_optional"));
                 ui.add(
                     egui::TextEdit::singleline(&mut self.new_task_title)
                         .hint_text("Defaults to the first line of the task")
                         .desired_width(f32::INFINITY),
                 );
-                ui.heading("Task");
+                ui.heading(self.tr("task"));
+                let describe_task_hint = self.tr("local.describe_task");
                 ui.add(
                     egui::TextEdit::multiline(&mut self.new_task_prompt)
-                        .hint_text("Describe the task for the agent…")
+                        .hint_text(describe_task_hint)
                         .desired_rows(5)
                         .desired_width(f32::INFINITY),
                 );
@@ -6433,7 +6549,7 @@ impl MobileApp {
     }
 
     fn show_new_task_projects(&mut self, ui: &mut egui::Ui) {
-        let (back, refresh) = self.top_bar(ui, Some("‹ New task"), "Choose project", true);
+        let (back, refresh) = self.top_bar(ui, Some(&format!("‹ {}", self.tr("new_task"))), &self.tr("choose_a_project"), true);
         if back {
             self.screen = Screen::NewTask;
             return;
@@ -6685,7 +6801,7 @@ impl MobileApp {
     }
 
     fn show_new_task_environment(&mut self, ui: &mut egui::Ui) {
-        let (back, _) = self.top_bar(ui, Some("‹ New task"), "Environment", false);
+        let (back, _) = self.top_bar(ui, Some(&format!("‹ {}", self.tr("new_task"))), &self.tr("settings_environments"), false);
         if back {
             self.screen = Screen::NewTask;
             return;

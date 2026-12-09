@@ -46,6 +46,7 @@ pub struct Page<'a> {
     pub devices_enabled: bool,
     pub appearance: &'static str,
     pub timestamp_format: &'static str,
+    pub locale: &'static str,
     pub guest_pending: &'a [crate::store::GuestMessage],
 }
 
@@ -63,6 +64,11 @@ pub(crate) fn esc(s: &str) -> String {
         }
     }
     out
+}
+
+/// Localized message for this page's locale (`crate::i18n`).
+fn tr(page: &Page<'_>, id: &str) -> String {
+    crate::i18n::t(page.locale, id)
 }
 
 /// Lowercase token safe for use in CSS class / `data-status` values.
@@ -116,11 +122,11 @@ fn display_status(status: &str) -> &str {
     }
 }
 
-fn display_title(thread: &Thread) -> &str {
+fn display_title(locale: &str, thread: &Thread) -> String {
     if thread.title.trim().is_empty() {
-        "Untitled thread"
+        crate::i18n::t(locale, "untitled_thread")
     } else {
-        thread.title.as_str()
+        thread.title.clone()
     }
 }
 
@@ -132,7 +138,7 @@ fn project_label(projects: &[Project], project_id: i64) -> String {
     }
 }
 
-fn provider_options(providers: &[ProviderInfo], selected: Option<&str>) -> String {
+fn provider_options(locale: &str, providers: &[ProviderInfo], selected: Option<&str>) -> String {
     let mut out = String::new();
     let selected = selected.filter(|s| !s.trim().is_empty());
     let has_selected = selected.is_some_and(|sel| providers.iter().any(|p| p.id == sel));
@@ -154,7 +160,15 @@ fn provider_options(providers: &[ProviderInfo], selected: Option<&str>) -> Strin
         let label = if p.available {
             p.label.to_string()
         } else {
-            format!("{} (unavailable)", p.label)
+            // Parenthetical suffix: upstream "Unavailable" is capitalized
+            // as a standalone pill; lowercase its first letter here.
+            let unavailable = crate::i18n::t(locale, "unavailable");
+            let mut suffix = unavailable.chars();
+            let lowered = match suffix.next() {
+                Some(first) => first.to_lowercase().collect::<String>() + suffix.as_str(),
+                None => unavailable,
+            };
+            format!("{} ({})", p.label, lowered)
         };
         let mut attrs = String::new();
         if is_selected {
@@ -279,9 +293,12 @@ fn markdown(text: &str) -> String {
     output
 }
 
-fn messages_html(messages: &[Message], timestamp_format: &str) -> String {
+fn messages_html(locale: &str, messages: &[Message], timestamp_format: &str) -> String {
     if messages.is_empty() {
-        return "<p class=\"empty-note\">No messages yet.</p>".to_string();
+        return format!(
+            "<p class=\"empty-note\">{}</p>",
+            esc(&crate::i18n::t(locale, "local.no_messages_yet"))
+        );
     }
     let mut out = String::from("<ol class=\"messages\">\n");
     for message in messages {
@@ -292,13 +309,13 @@ fn messages_html(messages: &[Message], timestamp_format: &str) -> String {
     out
 }
 
-fn head_html(title: &str, refresh_url: Option<i64>) -> String {
+fn head_html(title: &str, refresh_url: Option<i64>, lang: &str) -> String {
     let refresh = match refresh_url {
         Some(id) => format!("<meta http-equiv=\"refresh\" content=\"3; url=/transcript/{id}\">\n"),
         None => String::new(),
     };
     format!(
-        "<!doctype html>\n<html lang=\"en\">\n<head>\n\
+        "<!doctype html>\n<html lang=\"{lang}\">\n<head>\n\
          <meta charset=\"utf-8\">\n\
          <meta name=\"viewport\" content=\"width=device-width, initial-scale=1\">\n\
          <meta name=\"color-scheme\" content=\"light dark\">\n\
@@ -318,18 +335,21 @@ pub fn transcript(
     embed: bool,
     appearance: &str,
     timestamp_format: &str,
+    locale: &str,
 ) -> String {
     let active = is_active(thread);
-    let title = display_title(thread);
+    let title = display_title(locale, thread);
     let mut out = String::with_capacity(4096);
     let mut head = head_html(
-        &format!("Transcript: {} — T3 Code", esc(title)),
+        &format!("Transcript: {} — T3 Code", esc(&title)),
         active.then_some(thread.id),
+        locale,
     )
     .replacen(
-        "<html lang=\"en\">",
+        &format!("<html lang=\"{locale}\">"),
         &format!(
-            "<html lang=\"en\" data-appearance-mode=\"{}\">",
+            "<html lang=\"{}\" data-appearance-mode=\"{}\">",
+            esc(locale),
             esc(appearance)
         ),
         1,
@@ -345,21 +365,29 @@ pub fn transcript(
         out.push_str("<body class=\"transcript-page\">\n");
         out.push_str("<header class=\"transcript-page-head\">\n");
         out.push_str("<p class=\"eyebrow\">T3 Code transcript</p>\n");
-        out.push_str(&format!("<h1>{}</h1>\n", esc(title)));
+        out.push_str(&format!("<h1>{}</h1>\n", esc(&title)));
         let model = thread
             .model
             .as_deref()
             .map(str::trim)
             .filter(|m| !m.is_empty());
-        out.push_str("<dl class=\"meta-line\" aria-label=\"Thread details\">\n");
         out.push_str(&format!(
-            "<div><dt>Provider</dt> <dd>{}{}</dd></div>\n",
-            esc(&thread.provider),
-            model.map_or(" (default model)".to_string(), |m| format!(" ({})", esc(m)))
+            "<dl class=\"meta-line\" aria-label=\"{}\">\n",
+            esc(&crate::i18n::t(locale, "thread_details"))
         ));
         out.push_str(&format!(
-            "<div><dt>Status</dt> \
+            "<div><dt>{}</dt> <dd>{}{}</dd></div>\n",
+            esc(&crate::i18n::t(locale, "provider")),
+            esc(&thread.provider),
+            model.map_or_else(
+                || format!(" ({})", esc(&crate::i18n::t(locale, "default_model"))),
+                |m| format!(" ({})", esc(m))
+            )
+        ));
+        out.push_str(&format!(
+            "<div><dt>{}</dt> \
          <dd><span class=\"pill\" data-status=\"{}\">{}</span></dd></div>\n",
+            esc(&crate::i18n::t(locale, "status")),
             esc(&token(&thread.status)),
             esc(display_status(&thread.status))
         ));
@@ -381,6 +409,7 @@ pub fn transcript(
         let title = esc(&approval.title);
         let details = esc(&approval.details);
         let request = esc(&approval.request_id);
+        let decline = esc(&crate::i18n::t(locale, "decline"));
         write!(
             out,
             r#"<section class="workspace-output panel" aria-label="Approval request">
@@ -388,41 +417,42 @@ pub fn transcript(
 <form method="post" target="_top" action="/thread/{id}/approval">
 <input type="hidden" name="request_id" value="{request}">
 <button class="btn btn-primary" type="submit" name="approved" value="true">Approve once</button>
-<button class="btn" type="submit" name="approved" value="false">Decline</button></form>
+<button class="btn" type="submit" name="approved" value="false">{decline}</button></form>
 </section>"#
         )
         .unwrap();
     }
     out.push_str("<section aria-label=\"Transcript messages\">\n");
-    out.push_str(&messages_html(messages, timestamp_format));
+    out.push_str(&messages_html(locale, messages, timestamp_format));
     out.push_str("\n</section>\n</body>\n</html>\n");
     out
 }
 
-fn model_label<'a>(page: &'a Page<'_>, thread: &Thread) -> &'a str {
+fn model_label(page: &Page<'_>, thread: &Thread) -> String {
     page.providers
         .iter()
         .find(|provider| provider.id == thread.provider)
-        .map_or("Provider", |provider| provider.label)
+        .map_or_else(|| tr(page, "provider"), |provider| provider.label.to_string())
 }
 
 fn selected_thread_html(page: &Page<'_>, thread: &Thread) -> String {
     let active = is_active(thread);
     let id = thread.id;
-    let title = display_title(thread);
+    let title = display_title(page.locale, thread);
     let project = page
         .projects
         .iter()
         .find(|project| project.id == thread.project_id);
+    let transcript_label = esc(&tr(page, "transcript"));
     let mut out = format!(
         r#"<article class="selected-thread">{}<div class="thread-grid"><div class="conversation">
-<section class="conversation-transcript" aria-label="Transcript">"#,
-        thread_header(page, project, title),
+<section class="conversation-transcript" aria-label="{transcript_label}">"#,
+        thread_header(page, project, &title),
     );
     if active {
-        write!(out, r#"<iframe class="transcript-frame" src="/transcript/{id}?embed=true" title="Live transcript for {}"></iframe>"#, esc(title)).unwrap();
+        write!(out, r#"<iframe class="transcript-frame" src="/transcript/{id}?embed=true" title="Live transcript for {}"></iframe>"#, esc(&title)).unwrap();
     } else {
-        out.push_str(&messages_html(page.messages, page.timestamp_format));
+        out.push_str(&messages_html(page.locale, page.messages, page.timestamp_format));
     }
     out.push_str("</section>");
 
@@ -470,7 +500,7 @@ fn selected_thread_html(page: &Page<'_>, thread: &Thread) -> String {
             out.push_str(r#"<p class="archived-note">This thread is archived. Restore it to send new prompts.</p>"#);
         }
         let disabled = if thread.archived { " disabled" } else { "" };
-        let provider = esc(model_label(page, thread));
+        let provider = esc(&model_label(page, thread));
         let (model, reasoning) = thread
             .model
             .as_deref()
@@ -479,24 +509,28 @@ fn selected_thread_html(page: &Page<'_>, thread: &Thread) -> String {
         let model = esc(model.rsplit('/').next().unwrap_or(model));
         let reasoning = esc(reasoning);
         let action = if active {
-            "Queue prompt"
+            tr(page, "local.queue_prompt")
         } else {
-            "Send prompt"
+            tr(page, "local.send_prompt")
         };
+        let prompt_label = esc(&tr(page, "prompt"));
+        let placeholder = esc(&tr(page, "composer_placeholder"));
+        let action_attr = esc(&action);
         write!(out, r#"<form id="composer" class="composer-form" method="post" action="/thread/{id}/send" enctype="multipart/form-data">
-<label class="visually-hidden" for="prompt">Prompt</label>
-<textarea id="prompt" name="prompt" rows="2" placeholder="Ask anything. @ files, $ skills, / commands"{disabled}></textarea>
+<label class="visually-hidden" for="prompt">{prompt_label}</label>
+<textarea id="prompt" name="prompt" rows="2" placeholder="{placeholder}"{disabled}></textarea>
 <div class="composer-toolbar">{}<span class="spacer"></span>
 <a class="model-picker" href="/?thread={id}&amp;inspector=true#thread-settings" title="Change model">{} <span>{provider} {model}</span> <span class="reasoning-label">{reasoning}</span></a>
-<button class="btn btn-primary send-button" type="submit" aria-label="{action}" title="{action}"{disabled}>{}</button>
+<button class="btn btn-primary send-button" type="submit" aria-label="{action_attr}" title="{action_attr}"{disabled}>{}</button>
 </div></form>"#,
-            attachment_input("message-attachments", disabled), symbol("provider"), symbol("send"),
+            attachment_input(page.locale, "message-attachments", disabled), symbol("provider"), symbol("send"),
         ).unwrap();
         if active {
+            let cancel_run_label = esc(&tr(page, "cancel_run"));
             write!(
                 out,
                 r#"<form class="pause-turn" method="post" action="/thread/{id}/cancel">
-<button class="btn" type="submit">Cancel run</button></form>"#
+<button class="btn" type="submit">{cancel_run_label}</button></form>"#
             )
             .unwrap();
         }
@@ -513,10 +547,11 @@ fn selected_thread_html(page: &Page<'_>, thread: &Thread) -> String {
     out
 }
 
-fn attachment_input(id: &str, disabled: &str) -> String {
+fn attachment_input(locale: &str, id: &str, disabled: &str) -> String {
+    let attach_label = crate::i18n::t(locale, "local.attach_files");
     format!(
-        r#"<label class="icon-control attachment-control" title="Attach UTF-8 text files">{}
-<input id="{id}" type="file" class="visually-hidden" name="attachments" multiple aria-label="Attach UTF-8 text files"{disabled}></label>"#,
+        r#"<label class="icon-control attachment-control" title="{attach_label}">{}
+<input id="{id}" type="file" class="visually-hidden" name="attachments" multiple aria-label="{attach_label}"{disabled}></label>"#,
         symbol("clip"),
     )
 }
@@ -656,7 +691,7 @@ fn thread_inspector(page: &Page<'_>, thread: &Thread) -> String {
             "<div class=\"field\"><label for=\"settings-provider\">Provider</label>\
          <select id=\"settings-provider\" name=\"provider\" required>",
         );
-        out.push_str(&provider_options(page.providers, Some(&thread.provider)));
+        out.push_str(&provider_options(page.locale, page.providers, Some(thread.provider.as_str())));
         out.push_str("</select></div>\n");
         out.push_str(&format!(
             "<div class=\"field\"><label for=\"settings-model\">Model</label>\
@@ -721,7 +756,7 @@ fn thread_inspector(page: &Page<'_>, thread: &Thread) -> String {
             out.push_str("</ul>");
         }
         if page.can_operate && !thread.archived {
-            let providers = provider_options(page.providers, Some("opencode"));
+            let providers = provider_options(page.locale, page.providers, Some("opencode"));
             write!(
                 out,
                 r#"
@@ -877,7 +912,7 @@ fn sidebar_thread(page: &Page<'_>, thread: &Thread) -> String {
         .iter()
         .find(|project| project.id == thread.project_id);
     let project = project.map_or_else(
-        || "No project".to_owned(),
+        || tr(page, "no_project"),
         |project| {
             format!(
                 r#"{}<span title="{}">{}</span>"#,
@@ -887,17 +922,22 @@ fn sidebar_thread(page: &Page<'_>, thread: &Thread) -> String {
             )
         },
     );
-    let (kind, label, icon) = match thread.status.as_str() {
-        _ if thread.archived => ("idle", "Archived", ""),
-        "limited" => ("limited", "Limited", "issue"),
-        _ if page.limited_threads.contains(&thread.id) => ("limited", "Limited", "issue"),
-        _ if is_active(thread) => ("working", "Working", "working"),
-        "completed" | "done" | "finished" => ("done", "Done", "done"),
-        "failed" | "error" => ("failed", "Failed", "issue"),
-        "cancelled" | "interrupted" => ("idle", "Stopped", ""),
+    let (kind, label_id, icon) = match thread.status.as_str() {
+        _ if thread.archived => ("idle", "archived", ""),
+        "limited" => ("limited", "limited", "issue"),
+        _ if page.limited_threads.contains(&thread.id) => ("limited", "limited", "issue"),
+        _ if is_active(thread) => ("working", "working", "working"),
+        "completed" | "done" | "finished" => ("done", "done", "done"),
+        "failed" | "error" => ("failed", "failed", "issue"),
+        "cancelled" | "interrupted" => ("idle", "stopped", ""),
         _ => ("idle", "", ""),
     };
-    let avatar = provider_avatar(&thread.provider, model_label(page, thread));
+    let label = if label_id.is_empty() {
+        String::new()
+    } else {
+        tr(page, label_id)
+    };
+    let avatar = provider_avatar(&thread.provider, &model_label(page, thread));
     format!(
         r#"<li><a class="thread-item" href="/?thread={}"{current}>
 <span class="thread-row-meta"><span class="thread-project">{project}</span><span class="thread-row-status" data-status="{kind}">{}{label}</span></span>
@@ -910,40 +950,49 @@ fn sidebar_thread(page: &Page<'_>, thread: &Thread) -> String {
         } else {
             symbol(icon)
         },
-        esc(display_title(thread)),
+        esc(&display_title(page.locale, thread)),
         symbol("cloud"),
         esc(page.environment_label),
     )
 }
 
 fn sidebar(page: &Page<'_>) -> String {
+    let threads_label = esc(&tr(page, "threads"));
+    let toggle_label = esc(&tr(page, "toggle_sidebar"));
+    let search_threads_label = esc(&tr(page, "search_threads"));
+    let search_label = esc(&tr(page, "search"));
     let mut out = format!(
-        r#"<aside class="sidebar" aria-label="Threads">
+        r#"<aside class="sidebar" aria-label="{threads_label}">
 <header class="sidebar-header">
 <div class="sidebar-brand-row">
-<label class="icon-control sidebar-toggle" for="sidebar-closed" title="Toggle sidebar">{}</label>
+<label class="icon-control sidebar-toggle" for="sidebar-closed" title="{toggle_label}">{}</label>
 <a class="sidebar-brand" href="/" aria-label="T3 Code"><strong>T3</strong> <span>Code</span></a>
 </div>
 <div class="sidebar-actions">
 <form class="sidebar-search" action="/search" method="get">
-{}<input type="search" name="q" aria-label="Search threads" placeholder="Search"></form>"#,
+{}<input type="search" name="q" aria-label="{search_threads_label}" placeholder="{search_label}"></form>"#,
         symbol("sidebar"),
         symbol("search"),
     );
     if page.can_operate {
+        let add_project_label = esc(&tr(page, "add_project"));
         write!(
             out,
-            r#"<details class="add-project"><summary class="icon-control" title="Add project" aria-label="Add project">{}</summary>
+            r#"<details class="add-project"><summary class="icon-control" title="{add_project_label}" aria-label="{add_project_label}">{}</summary>
 <form method="post" action="/project" class="floating-form">
-<label>Project path <input name="path" required autocomplete="off"></label>
-<label>Name <input name="name" autocomplete="off"></label>
-<button class="btn btn-primary" type="submit">Add project</button></form></details>"#,
+<label>{project_path_label} <input name="path" required autocomplete="off"></label>
+<label>{name_label} <input name="name" autocomplete="off"></label>
+<button class="btn btn-primary" type="submit">{add_project_label}</button></form></details>"#,
             symbol("folder"),
+            project_path_label = esc(&tr(page, "local.project_path")),
+            name_label = esc(&tr(page, "name")),
         ).unwrap();
         if page.projects.len() < 2 {
-            out.push_str(&icon_link("edit", "New thread", "/new"));
+            out.push_str(&icon_link("edit", &tr(page, "new_thread"), "/new"));
         } else {
-            write!(out, r#"<details class="new-thread-picker"><summary class="icon-control" title="New thread" aria-label="New thread">{}</summary><nav class="draft-popover" aria-label="Projects">"#,
+            let new_thread_label = esc(&tr(page, "new_thread"));
+            let projects_label = esc(&tr(page, "projects"));
+            write!(out, r#"<details class="new-thread-picker"><summary class="icon-control" title="{new_thread_label}" aria-label="{new_thread_label}">{}</summary><nav class="draft-popover" aria-label="{projects_label}">"#,
                 symbol("edit")).unwrap();
             for project in page.projects {
                 write!(
@@ -955,12 +1004,22 @@ fn sidebar(page: &Page<'_>) -> String {
                 )
                 .unwrap();
             }
-            out.push_str(r#"<a href="/new?scratch=true">No project</a></nav></details>"#);
+            write!(
+                out,
+                r#"<a href="/new?scratch=true">{}</a></nav></details>"#,
+                esc(&tr(page, "no_project"))
+            )
+            .unwrap();
         }
     }
     out.push_str(r#"</div></header><div class="sidebar-scroll">"#);
     if page.threads.is_empty() {
-        out.push_str(r#"<p class="sidebar-empty">No threads yet</p>"#);
+        write!(
+            out,
+            r#"<p class="sidebar-empty">{}</p>"#,
+            esc(&tr(page, "no_threads_yet"))
+        )
+        .unwrap();
     }
     let mut working = Vec::new();
     let mut settled = Vec::new();
@@ -975,7 +1034,7 @@ fn sidebar(page: &Page<'_>) -> String {
         }
     }
     out.push_str("</ul>");
-    for (label, threads) in [("Working", working), ("Settled", settled)] {
+    for (label_id, threads) in [("working", working), ("settled", settled)] {
         let open = if threads.iter().any(|thread| {
             page.selected
                 .is_some_and(|selected| selected.id == thread.id)
@@ -984,6 +1043,7 @@ fn sidebar(page: &Page<'_>) -> String {
         } else {
             ""
         };
+        let label = esc(&tr(page, label_id));
         write!(out, r#"<details class="sidebar-shelf"{open}><summary><span>{label}</span><span>{}</span>{}</summary><ul class="thread-list">"#,
             threads.len(), symbol("chevron"),
         ).unwrap();
@@ -993,22 +1053,27 @@ fn sidebar(page: &Page<'_>) -> String {
         out.push_str("</ul></details>");
     }
     out.push_str(r#"</div><footer class="sidebar-footer">"#);
-    out.push_str(&icon_link("settings", "Settings", "/settings"));
+    out.push_str(&icon_link("settings", &tr(page, "settings"), "/settings"));
     if page.can_operate {
         out.push_str(&icon_link(
             "pull-request",
-            "Pull requests",
+            &tr(page, "pull_requests"),
             "/pull-requests",
         ));
-        out.push_str(&icon_link("issue", "Issues", "/issues"));
-        out.push_str(&icon_link("workflow", "Workflows", "/workflows"));
+        out.push_str(&icon_link("issue", &tr(page, "issues"), "/issues"));
+        out.push_str(&icon_link("workflow", &tr(page, "workflows"), "/workflows"));
     }
-    out.push_str(&icon_link("activity", "Usage", "/usage"));
+    out.push_str(&icon_link("activity", &tr(page, "usage"), "/usage"));
     if page.can_manage_access {
-        out.push_str(&icon_link("lock", "Device access", "/access"));
+        out.push_str(&icon_link("lock", &tr(page, "local.device_access"), "/access"));
     }
     if page.signed_in {
-        out.push_str(r#"<form method="post" action="/logout"><button type="submit" class="icon-control" title="Sign out" aria-label="Sign out">↪</button></form>"#);
+        write!(
+            out,
+            r#"<form method="post" action="/logout"><button type="submit" class="icon-control" title="{sign_out_label}" aria-label="{sign_out_label}">↪</button></form>"#,
+            sign_out_label = esc(&tr(page, "sign_out")),
+        )
+        .unwrap();
     }
     out.push_str("</footer></aside>");
     out
@@ -1016,7 +1081,10 @@ fn sidebar(page: &Page<'_>) -> String {
 
 fn thread_header(page: &Page<'_>, project: Option<&Project>, title: &str) -> String {
     let mut out = String::from(
-        r#"<header class="thread-head"><div class="thread-breadcrumb"><label class="icon-control main-sidebar-toggle" for="sidebar-closed" title="Toggle sidebar">"#,
+        format!(
+            r#"<header class="thread-head"><div class="thread-breadcrumb"><label class="icon-control main-sidebar-toggle" for="sidebar-closed" title=\"{}\">"#,
+            esc(&tr(page, "toggle_sidebar"))
+        ),
     );
     out.push_str(&symbol("sidebar"));
     out.push_str("</label>");
@@ -1038,40 +1106,39 @@ fn thread_header(page: &Page<'_>, project: Option<&Project>, title: &str) -> Str
     let separator = if context.contains('?') { '&' } else { '?' };
     if page.selected.is_some() || project.is_some() {
         let other_surface = page.browser || (page.devices && page.devices_enabled);
+        let details_visible = page.inspector && !other_surface;
+        let details_label = tr(page, if details_visible { "hide_details" } else { "show_details" });
         out.push_str(&icon_link(
             "details",
-            if page.inspector && !other_surface {
-                "Hide details"
-            } else {
-                "Show details"
-            },
-            &format!("{context}{separator}inspector={}", !page.inspector || other_surface),
+            &details_label,
+            &format!("{context}{separator}inspector={}", !details_visible),
         ));
     }
     if page.selected.is_none() && !page.inspector_explicit && !page.scratch && project.is_some() {
-        write!(out, r#"<a class="icon-control mobile-draft-details" href="{}" aria-label="Show details" title="Show details">{}</a>"#,
+        let show_details_label = esc(&tr(page, "show_details"));
+        write!(out, r#"<a class="icon-control mobile-draft-details" href="{}" aria-label="{show_details_label}" title="{show_details_label}">{}</a>"#,
             esc(&format!("{context}{separator}inspector=true")), symbol("details")).unwrap();
     }
     if let Some(thread) = page.selected.filter(|_| page.devices_enabled) {
-        let label = if page.devices { "Hide devices" } else { "Devices" };
+        let label = if page.devices { "Hide devices".into() } else { tr(page, "settings_devices") };
         out.push_str(&icon_link(
             "device",
-            label,
+            &label,
             &format!("/?thread={}&devices={}", thread.id, !page.devices),
         ));
     }
     if let Some(thread) = page.selected.filter(|_| page.can_operate) {
-        let browser_label = if page.browser { "Hide browser" } else { "Browser" };
+        let browser_label = if page.browser { "Hide browser".into() } else { tr(page, "browser") };
         let browser_url = format!("/?thread={}&browser={}", thread.id, !page.browser);
-        out.push_str(&icon_link("globe", browser_label, &browser_url));
+        out.push_str(&icon_link("globe", &browser_label, &browser_url));
         out.push_str(&icon_link(
             "terminal",
-            "Terminal",
+            &tr(page, "terminal"),
             &format!("/thread/{}/terminal", thread.id),
         ));
         out.push_str(&icon_link(
             "panel",
-            "Files",
+            &tr(page, "files"),
             &format!("/thread/{}/files", thread.id),
         ));
     }
@@ -1094,6 +1161,7 @@ fn draft_action_query(page: &Page<'_>) -> String {
 }
 
 fn branch_picker(
+    page: &Page<'_>,
     out: &mut String,
     id: i64,
     workspace: &DraftWorkspace,
@@ -1116,11 +1184,12 @@ fn branch_picker(
         .unwrap();
         return;
     }
+    let local_branch_label = esc(&tr(page, "local_branch"));
     write!(
         out,
         r#"<details class="draft-branch"><summary{class}>{}<span>{}</span>{}</summary>
 <form class="draft-popover" method="post" action="/project/{id}/branch{query}">
-<label>Local branch <select name="branch">"#,
+<label>{local_branch_label} <select name="branch">"#,
         symbol("git"),
         esc(branch),
         symbol("chevron")
@@ -1131,7 +1200,12 @@ fn branch_picker(
         let name = esc(name);
         write!(out, r#"<option value="{name}"{selected}>{name}</option>"#).unwrap();
     }
-    out.push_str(r#"</select></label><button class="btn" type="submit">Switch branch</button></form></details>"#);
+    write!(
+        out,
+        r#"</select></label><button class="btn" type="submit">{}</button></form></details>"#,
+        esc(&tr(page, "switch_branch"))
+    )
+    .unwrap();
 }
 
 fn draft_inspector(
@@ -1165,14 +1239,15 @@ fn draft_inspector(
         out.push_str("</nav>");
     }
     out.push_str("</details>");
+    let open_in_editor_label = esc(&tr(page, "open_in_editor"));
     if page.can_operate {
         if workspace.editors.is_empty() {
-            write!(out, r#"<div class="inspector-row inspector-unavailable" title="No supported editor is installed on this environment">{}<span>Open in editor</span>{}</div>"#,
+            write!(out, r#"<div class="inspector-row inspector-unavailable" title="No supported editor is installed on this environment">{}<span>{open_in_editor_label}</span>{}</div>"#,
                 symbol("external"), symbol("chevron")).unwrap();
         } else {
             write!(
                 out,
-                r#"<details><summary class="inspector-row">{}<span>Open in editor</span>{}</summary>
+                r#"<details><summary class="inspector-row">{}<span>{open_in_editor_label}</span>{}</summary>
 <form method="post" action="/project/{id}/editor{query}" class="draft-inspector-form">
 <label>Editor <select name="editor">"#,
                 symbol("external"),
@@ -1188,7 +1263,12 @@ fn draft_inspector(
                 )
                 .unwrap();
             }
-            out.push_str(r#"</select></label><button class="btn" type="submit">Open</button></form></details>"#);
+            write!(
+                out,
+                r#"</select></label><button class="btn" type="submit">{open_label}</button></form></details>"#,
+                open_label = esc(&tr(page, "open"))
+            )
+            .unwrap();
         }
         for script in &workspace.scripts {
             write!(out, r#"<details><summary class="inspector-row">{}<span>{}</span>{}</summary>
@@ -1196,9 +1276,10 @@ fn draft_inspector(
 <button class="btn" type="submit">Remove script</button></form></div></details>"#,
                 symbol("terminal"), esc(&script.name), symbol("chevron"), esc(&script.command), script.id).unwrap();
         }
+        let add_script_label = esc(&tr(page, "add_project_script"));
         write!(
             out,
-            r#"<details><summary class="inspector-row">{}<span>Add project script</span></summary>
+            r#"<details><summary class="inspector-row">{}<span>{add_script_label}</span></summary>
 <form method="post" action="/project/{id}/scripts{query}" class="draft-inspector-form">
 <label>Name <input name="name" required maxlength="96"></label>
 <label>Command <textarea name="command" required maxlength="4096" rows="2"></textarea></label>
@@ -1209,7 +1290,7 @@ fn draft_inspector(
     }
     out.push_str(r#"<div class="inspector-footer">"#);
     if page.can_operate {
-        branch_picker(&mut out, id, workspace, branch, true, &query);
+        branch_picker(page, &mut out, id, workspace, branch, true, &query);
     } else {
         write!(
             out,
@@ -1220,18 +1301,19 @@ fn draft_inspector(
         .unwrap();
     }
     if let Some(status) = &workspace.status {
+        let publish_label = esc(&tr(page, "publish_repository"));
         if page.can_operate && !status.has_primary_remote && status.ref_name.is_some() {
-            write!(out, r#"<details><summary class="inspector-row">{}<span>Publish repository</span>{}</summary>
+            write!(out, r#"<details><summary class="inspector-row">{}<span>{publish_label}</span>{}</summary>
 <form method="post" action="/project/{id}/publish{query}" class="draft-inspector-form">
 <label>GitHub repository <input name="name" placeholder="owner/repository" required maxlength="200"></label>
-<label>Visibility <select name="visibility"><option value="private">Private</option><option value="public">Public</option></select></label>
-<button class="btn" type="submit">Publish and push</button></form></details>"#,
-                symbol("upload"), symbol("chevron")).unwrap();
+<label>{visibility_label} <select name="visibility"><option value="private">{private_label}</option><option value="public">{public_label}</option></select></label>
+<button class="btn" type="submit">{publish_push_label}</button></form></details>"#,
+                symbol("upload"), symbol("chevron"), visibility_label = esc(&tr(page, "visibility")), private_label = esc(&tr(page, "private")), public_label = esc(&tr(page, "public")), publish_push_label = esc(&tr(page, "local.publish_and_push"))).unwrap();
         }
         let change_state = if status.files.is_empty() {
-            "Clean"
+            tr(page, "clean")
         } else {
-            "Uncommitted"
+            tr(page, "uncommitted")
         };
         let counts = if status.files.is_empty() {
             String::new()
@@ -1242,8 +1324,9 @@ fn draft_inspector(
             )
         };
         let row = format!(
-            r#"{}<span class="inspector-changes-label">Changes <small>{change_state}</small></span>{counts}"#,
-            symbol("changes")
+            r#"{}<span class="inspector-changes-label">{changes_label} <small>{change_state}</small></span>{counts}"#,
+            symbol("changes"),
+            changes_label = esc(&tr(page, "changes")),
         );
         if page.can_operate {
             write!(
@@ -1262,9 +1345,10 @@ fn draft_inspector(
 fn draft_view(page: &Page<'_>) -> String {
     let project = page.draft_project;
     let workspace = page.draft_workspace;
+    let branch_owned = tr(page, "select_ref");
     let branch = workspace
         .and_then(|workspace| workspace.status.as_ref()?.ref_name.as_deref())
-        .unwrap_or("Select ref");
+        .unwrap_or(&branch_owned);
     let auto_inspector = if page.inspector_explicit {
         ""
     } else {
@@ -1272,18 +1356,37 @@ fn draft_view(page: &Page<'_>) -> String {
     };
     let mut out = format!(
         r#"<article class="selected-thread draft-thread{auto_inspector}">{}<div class="thread-grid"><div class="conversation draft-view"><div class="draft-stack">"#,
-        thread_header(page, project, "New thread")
+        thread_header(page, project, &tr(page, "new_thread"))
     );
-    out.push_str("<h2>What should we build");
     if let Some(project) = project {
+        // Localized sentence with the project interpolated (upstream
+        // `What should we build in {project}?`); the mobile span keeps the
+        // bare localized question because the project name has its own
+        // mobile line below.
+        let template = tr(page, "what_should_we_build_in");
+        let bare = esc(&tr(page, "what_should_we_build"));
+        let desktop = match template.split_once("{project}") {
+            Some((prefix, suffix)) => format!(
+                "{prefix}<strong>{}</strong>{suffix}",
+                esc(&project.name),
+                prefix = esc(prefix),
+                suffix = esc(suffix),
+            ),
+            None => esc(&template),
+        };
         write!(
             out,
-            r#"<span class="draft-desktop-project"> in <strong>{}</strong></span>"#,
-            esc(&project.name)
+            r#"<h2><span class="draft-mobile-project">{bare}</span><span class="draft-desktop-project">{desktop}</span></h2>"#
+        )
+        .unwrap();
+    } else {
+        write!(
+            out,
+            "<h2>{}</h2>",
+            esc(&tr(page, "what_should_we_build"))
         )
         .unwrap();
     }
-    out.push_str("?</h2>");
     if let Some(project) = project {
         write!(
             out,
@@ -1299,16 +1402,18 @@ fn draft_view(page: &Page<'_>) -> String {
         );
         write!(
             out,
-            r#"<a class="draft-scratch-link" href="{}">or start without a project</a>"#,
-            esc(&url)
+            r#"<a class="draft-scratch-link" href="{}">{}</a>"#,
+            esc(&url),
+            esc(&tr(page, "start_without_project"))
         )
         .unwrap();
     } else if page.scratch && !page.projects.is_empty() {
         let url = draft_context_url(page, None, false);
         write!(
             out,
-            r#"<a class="draft-scratch-link" href="{}">Choose a project</a>"#,
-            esc(&url)
+            r#"<a class="draft-scratch-link" href="{}">{}</a>"#,
+            esc(&url),
+            esc(&tr(page, "choose_a_project"))
         )
         .unwrap();
     }
@@ -1341,11 +1446,12 @@ fn draft_view(page: &Page<'_>) -> String {
                     .find(|provider| provider.id == thread.provider)
             })
             .or_else(|| page.providers.iter().find(|provider| provider.available));
-        let providers = provider_options(page.providers, provider.map(|provider| provider.id));
+        let providers = provider_options(page.locale, page.providers, provider.map(|provider| provider.id));
         let model = last_thread
             .and_then(|thread| thread.model.as_deref())
             .unwrap_or_default();
-        let provider_label = provider.map_or("Select a provider", |provider| provider.label);
+        let provider_label = provider
+        .map_or_else(|| tr(page, "local.select_provider"), |provider| provider.label.to_string());
         let avatar = provider.map_or_else(
             || symbol("provider"),
             |provider| provider_avatar(provider.id, provider.label),
@@ -1353,32 +1459,39 @@ fn draft_view(page: &Page<'_>) -> String {
         let supports_full_access =
             provider.is_some_and(|provider| crate::provider::supports_full_access(provider.id));
         let (mode, permissions) = match page.default_runtime_mode.unwrap_or("full-access") {
-            "full-access" if supports_full_access => ("full-access", "Full access"),
-            "auto-accept-edits" => ("auto-accept-edits", "Workspace write"),
-            _ => ("approval-required", "Read only"),
+            "full-access" if supports_full_access => ("full-access", tr(page, "full_access")),
+            "auto-accept-edits" => ("auto-accept-edits", tr(page, "local.workspace_write")),
+            _ => ("approval-required", tr(page, "read_only")),
         };
+        let prompt_label = esc(&tr(page, "prompt"));
+        let placeholder = esc(&tr(page, "composer_placeholder"));
         write!(out,
             r#"<form class="composer-form" id="draft-composer" action="/thread/draft" method="post" enctype="multipart/form-data">
 {target}{draft_field}
-<label class="visually-hidden" for="draft-prompt">Prompt</label>
-<textarea id="draft-prompt" name="prompt" rows="2" placeholder="Ask anything. @ files, $ skills, / commands"></textarea>
+<label class="visually-hidden" for="draft-prompt">{prompt_label}</label>
+<textarea id="draft-prompt" name="prompt" rows="2" placeholder="{placeholder}"></textarea>
 <div class="composer-toolbar">{}<span class="spacer"></span>
 <details class="model-picker"><summary>{avatar} <span data-model-label>{}</span></summary>
-<div class="picker-fields"><label>Provider <select name="provider" required>{providers}</select></label>
-<label>Model <input name="model" value="{}" placeholder="Provider default"></label></div></details>
-<button class="btn btn-primary send-button" type="submit" aria-label="Send prompt" title="Send prompt">{}</button></div>
+<div class="picker-fields"><label>{provider_word} <select name="provider" required>{providers}</select></label>
+<label>{model_word} <input name="model" value="{}" placeholder="{provider_default_label}"></label></div></details>
+<button class="btn btn-primary send-button" type="submit" aria-label="{send_label}" title="{send_label}">{}</button></div>
 </form>
 <div class="composer-context">"#,
-            attachment_input("draft-attachments", ""),
-            esc(if model.is_empty() { provider_label } else { model }),
+            attachment_input(page.locale, "draft-attachments", ""),
+            esc(if model.is_empty() { &provider_label } else { model }),
             esc(model),
             symbol("send"),
+            provider_word = esc(&tr(page, "provider")),
+            model_word = esc(&tr(page, "model")),
+            provider_default_label = esc(&tr(page, "provider_default")),
+            send_label = esc(&tr(page, "local.send_prompt")),
         ).unwrap();
         if let (Some(project), Some(workspace)) = (project, workspace) {
-            write!(out, r#"<details class="checkout-picker"><summary>{} <span data-checkout-label>Current checkout</span></summary>
-<div class="draft-popover"><label>New worktree branch <input name="branch" form="draft-composer" autocomplete="off"></label></div></details><span class="context-dot">·</span>"#,
-                symbol("folder")).unwrap();
+            write!(out, r#"<details class="checkout-picker"><summary>{} <span data-checkout-label>{checkout_label}</span></summary>
+<div class="draft-popover"><label>{new_branch_label} <input name="branch" form="draft-composer" autocomplete="off"></label></div></details><span class="context-dot">·</span>"#,
+                symbol("folder"), checkout_label = esc(&tr(page, "current_checkout")), new_branch_label = esc(&tr(page, "local.new_worktree_branch"))).unwrap();
             branch_picker(
+                page,
                 &mut out,
                 project.id,
                 workspace,
@@ -1387,15 +1500,15 @@ fn draft_view(page: &Page<'_>) -> String {
                 &draft_action_query(page),
             );
         } else {
-            write!(out, "<span>{} No project</span>", symbol("folder")).unwrap();
+            write!(out, "<span>{} {}</span>", symbol("folder"), esc(&tr(page, "no_project"))).unwrap();
         }
         let mode_options = [
-            ("approval-required", "Read only"),
-            ("auto-accept-edits", "Workspace write"),
-            ("full-access", "Full access"),
+            ("approval-required", tr(page, "read_only")),
+            ("auto-accept-edits", tr(page, "local.workspace_write")),
+            ("full-access", tr(page, "full_access")),
         ];
         write!(out, r#"<span class="context-dot">·</span><details class="permission-picker"><summary>{}<span data-permission-label>{permissions}</span></summary>
-<div class="draft-popover"><label>Permissions <select name="runtime_mode" form="draft-composer">"#, symbol("lock")).unwrap();
+<div class="draft-popover"><label>{permissions_label} <select name="runtime_mode" form="draft-composer">"#, symbol("lock"), permissions_label = esc(&tr(page, "permissions"))).unwrap();
         for (value, text) in mode_options {
             let selected = if value == mode { " selected" } else { "" };
             let disabled = if value == "full-access" && !supports_full_access {
@@ -1405,7 +1518,7 @@ fn draft_view(page: &Page<'_>) -> String {
             };
             write!(
                 out,
-                r#"<option value="{value}"{selected}{disabled}>{text}</option>"#
+                r#"<option value="{value}"{selected}{disabled}>{}</option>"#, esc(&text)
             )
             .unwrap();
         }
@@ -1422,10 +1535,11 @@ fn draft_view(page: &Page<'_>) -> String {
 }
 
 pub fn render(page: Page<'_>) -> String {
-    let mut out = head_html("T3 Code", None).replacen(
-        "<html lang=\"en\">",
+    let mut out = head_html("T3 Code", None, page.locale).replacen(
+        &format!("<html lang=\"{}\">", page.locale),
         &format!(
-            "<html lang=\"en\" data-appearance-mode=\"{}\">",
+            "<html lang=\"{}\" data-appearance-mode=\"{}\">",
+            esc(page.locale),
             esc(page.appearance)
         ),
         1,
@@ -1440,8 +1554,10 @@ pub fn render(page: Page<'_>) -> String {
     let sent_draft = page.sent_draft.map_or_else(String::new, |id| {
         format!(r#" data-sent-draft="{}""#, esc(id))
     });
-    write!(out, r##"<body class="workspace-app"{sent_draft}><a class="skip-link" href="#main-content">Skip to main content</a>
-<input id="sidebar-closed" class="visually-hidden" type="checkbox" aria-label="Hide sidebar">
+    let skip_label = esc(&tr(&page, "local.skip_to_main_content"));
+    let hide_label = esc(&tr(&page, "hide_sidebar"));
+    write!(out, r##"<body class="workspace-app"{sent_draft}><a class="skip-link" href="#main-content">{skip_label}</a>
+<input id="sidebar-closed" class="visually-hidden" type="checkbox" aria-label="{hide_label}">
 <div class="layout">"##).unwrap();
     out.push_str(&sidebar(&page));
     out.push_str(r#"<main class="main" id="main-content">"#);
@@ -1572,6 +1688,7 @@ mod tests {
             devices_enabled: false,
             appearance: "system",
             timestamp_format: "locale",
+            locale: "en",
             guest_pending: &[],
         }
     }
@@ -1695,11 +1812,11 @@ mod tests {
         let idle = thread("idle");
         let messages = vec![message()];
 
-        let live = transcript(&running, &messages, &[], false, "system", "24-hour");
+        let live = transcript(&running, &messages, &[], false, "system", "24-hour", "en");
         assert!(live.contains("http-equiv=\"refresh\" content=\"3; url=/transcript/7\""));
         assert!(live.contains("&lt;script&gt;"));
 
-        let settled = transcript(&idle, &messages, &[], false, "system", "24-hour");
+        let settled = transcript(&idle, &messages, &[], false, "system", "24-hour", "en");
         assert!(!settled.contains("http-equiv=\"refresh\""));
         assert!(settled.contains("href=\"/workbench.css\""));
     }

@@ -32,6 +32,13 @@
 
 pub mod app;
 
+/// Shared locale negotiation/catalogs with the web and desktop clients
+/// (`src/i18n.rs` in the server crate; self-contained so this standalone
+/// crate can include it without depending on the server). Message
+/// templates come from `assets/i18n/*.json` (upstream MIT notice there).
+#[path = "../../src/i18n.rs"]
+pub mod i18n;
+
 use std::{
     fmt,
     fs::{self, OpenOptions},
@@ -1501,6 +1508,8 @@ pub struct ServerConfigSummary {
     pub server_version: String,
     pub workflows_enabled: bool,
     pub keybindings_count: usize,
+    /// Server-settings `language` (merged default `"en"` when unset).
+    pub language: String,
 }
 
 pub fn parse_server_config_summary(value: &Value) -> ServerConfigSummary {
@@ -1525,6 +1534,8 @@ pub fn parse_server_config_summary(value: &Value) -> ServerConfigSummary {
             .get("keybindings")
             .and_then(Value::as_array)
             .map_or(0, Vec::len),
+        language: text(&value.pointer("/settings").cloned().unwrap_or(Value::Null), "language")
+            .unwrap_or_else(|| i18n::DEFAULT_LOCALE.to_string()),
     }
 }
 
@@ -1543,6 +1554,37 @@ pub async fn fetch_server_config_summary(
     )
     .await?;
     Ok(parse_server_config_summary(&value))
+}
+
+/// `server.updateSettings` payload carrying a language choice (the
+/// existing WS settings contract shared with the web client).
+pub fn language_settings_payload(language: &str) -> Value {
+    serde_json::json!({ "patch": { "language": language } })
+}
+
+/// Persist a language choice to the server's settings store over WS.
+pub async fn update_language_setting(
+    origin: &Url,
+    token: Option<&str>,
+    language: &str,
+) -> Result<Value, ApiError> {
+    ws_rpc_call(
+        origin,
+        token,
+        "server.updateSettings",
+        language_settings_payload(language),
+        WS_OVERALL_TIMEOUT,
+    )
+    .await
+}
+
+/// Resolve the catalog locale for a device-local language setting
+/// (`"system"`/unknown follow the host locales).
+pub fn resolve_mobile_locale(language_setting: &str) -> &'static str {
+    i18n::resolve_setting(
+        Some(language_setting),
+        &i18n::host_locales_from_env(),
+    )
 }
 
 /// One live process row from `server.getProcessDiagnostics`.
@@ -3255,10 +3297,19 @@ pub async fn fetch_older_issue_comments(
 // Session storage (app-private; see module docs for honest limits)
 // ---------------------------------------------------------------------------
 
+/// Default device-local language setting: follow the host locale.
+fn default_language_setting() -> String {
+    i18n::SYSTEM_LANGUAGE.to_string()
+}
+
 /// Non-secret profile data persisted alongside the token.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct StoredProfile {
     pub server_url: String,
+    /// Device-local UI language setting (`system` or a supported locale;
+    /// absent in older profile files, defaults to `system`).
+    #[serde(default = "default_language_setting")]
+    pub language: String,
     #[serde(default)]
     pub label: String,
     #[serde(default)]
@@ -3744,6 +3795,7 @@ mod tests {
     fn file_store_roundtrip_and_clear() {
         let dir = temp_dir("store");
         let profile = StoredProfile {
+            language: "system".into(),
             server_url: "http://127.0.0.1:7878/".into(),
             label: "Phone".into(),
             device_id: Some(7),
@@ -3790,6 +3842,7 @@ mod tests {
         store
             .save(
                 StoredProfile {
+                    language: "system".into(),
                     server_url: "https://example.com/".into(),
                     label: String::new(),
                     device_id: None,
@@ -4798,10 +4851,28 @@ mod tests {
         assert_eq!(summary.server_version, "0.1.15");
         assert!(summary.workflows_enabled);
         assert_eq!(summary.keybindings_count, 2);
+        assert_eq!(summary.language, "en");
         let empty = parse_server_config_summary(&serde_json::json!({}));
         assert_eq!(empty.environment_id, "local");
         assert!(!empty.workflows_enabled);
         assert_eq!(empty.keybindings_count, 0);
+        assert_eq!(empty.language, "en");
+        let fr = parse_server_config_summary(&serde_json::json!({
+            "settings": { "language": "fr" }
+        }));
+        assert_eq!(fr.language, "fr");
+    }
+
+    #[test]
+    fn language_payload_and_profile_default() {
+        assert_eq!(
+            language_settings_payload("pt-BR"),
+            serde_json::json!({ "patch": { "language": "pt-BR" } })
+        );
+        let legacy: StoredProfile =
+            serde_json::from_str(r#"{"server_url":"http://127.0.0.1:7878/"}"#).unwrap();
+        assert_eq!(legacy.language, "system");
+        assert_eq!(i18n::resolve_locale("system", &["fr-FR".to_string()]), "fr");
     }
 
     #[test]

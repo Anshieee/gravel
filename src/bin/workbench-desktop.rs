@@ -64,7 +64,16 @@ use anyhow::{Context as _, Result, bail, ensure};
 use clap::Parser;
 use eframe::egui::{self, Color32, RichText};
 use reqwest::{Client, Method, Url};
+use futures_util::{SinkExt as _, StreamExt as _};
 use serde::Deserialize;
+use serde_json::Value;
+use tokio_tungstenite::{
+    connect_async_with_config,
+    tungstenite::{
+        Message as SocketMessage, client::IntoClientRequest,
+        http::{HeaderValue, header::AUTHORIZATION}, protocol::WebSocketConfig,
+    },
+};
 use workbench::desktop_local::{
     LocalServerConfig, LocalStartOutcome, ManagedLocalServer, loopback_http_origin,
 };
@@ -97,6 +106,11 @@ struct Cli {
     /// File containing the bearer access token (first line, trimmed).
     #[arg(long, env = "WORKBENCH_TOKEN_FILE")]
     token_file: Option<PathBuf>,
+    /// UI language setting (`system` or a supported locale code such as
+    /// `de` or `pt-BR`). Defaults to `<data-dir>/language` when present,
+    /// else the host locale negotiation.
+    #[arg(long, env = "WORKBENCH_LANGUAGE")]
+    language: Option<String>,
     /// `workbench` server binary the managed local server is spawned
     /// from. Defaults to a sibling of this executable, then PATH.
     #[arg(long, env = "WORKBENCH_SERVER_BIN")]
@@ -136,6 +150,7 @@ fn main() -> Result<()> {
         .build()
         .context("Could not build the HTTP client")?;
 
+    let language_cli = cli.language;
     let url = cli.url;
     let server_bin = cli.server_bin;
     let managed_local = cli.managed_local;
@@ -163,6 +178,7 @@ fn main() -> Result<()> {
                 server_bin,
                 data_dir,
                 managed_local,
+                language_cli,
             )))
         }),
     )
@@ -390,14 +406,17 @@ enum WorkspaceTab {
 }
 
 impl WorkspaceTab {
-    fn label(self) -> &'static str {
-        match self {
-            WorkspaceTab::Chat => "Chat",
-            WorkspaceTab::Git => "Git",
-            WorkspaceTab::Files => "Files",
-            WorkspaceTab::Terminal => "Terminal",
-            WorkspaceTab::SourceControl => "Source control",
-        }
+    fn label(self, locale: &str) -> String {
+        workbench::i18n::t(
+            locale,
+            match self {
+                WorkspaceTab::Chat => "chat",
+                WorkspaceTab::Git => "git",
+                WorkspaceTab::Files => "files",
+                WorkspaceTab::Terminal => "terminal",
+                WorkspaceTab::SourceControl => "source_control",
+            },
+        )
     }
 }
 
@@ -768,6 +787,15 @@ enum Command {
         token: Option<String>,
         archived: bool,
     },
+    LanguageFetch {
+        origin: Url,
+        token: Option<String>,
+    },
+    LanguageSave {
+        origin: Url,
+        token: Option<String>,
+        language: String,
+    },
     Threads {
         origin: Url,
         token: Option<String>,
@@ -823,6 +851,8 @@ enum Msg {
         result: std::result::Result<ListsData, String>,
     },
     Lists(std::result::Result<ListsData, String>),
+    LanguageFetched(std::result::Result<String, String>),
+    LanguageSaved(std::result::Result<(), String>),
     Threads(std::result::Result<Vec<Thread>, String>),
     Snapshot {
         thread_id: i64,
@@ -865,6 +895,91 @@ enum Msg {
     },
 }
 
+fn ws_find_defect(value: &Value) -> Option<String> {
+    match value {
+        Value::Object(map) => {
+            if let Some(defect) = map.get("defect").and_then(Value::as_str) {
+                return Some(defect.to_owned());
+            }
+            map.values().find_map(ws_find_defect)
+        }
+        Value::Array(items) => items.iter().find_map(ws_find_defect),
+        _ => None,
+    }
+}
+
+/// One `server.*` settings RPC over a fresh `/ws` connection (the same
+/// Effect-RPC transport the mobile client uses for `server.getConfig`).
+async fn ws_rpc_call(
+    origin: &Url,
+    token: Option<&str>,
+    tag: &str,
+    payload: Value,
+) -> std::result::Result<Value, String> {
+    let mut url = origin
+        .join("/ws?orchestrationProtocol=2")
+        .map_err(|error| format!("Could not resolve the settings URL: {error}"))?;
+    let scheme = if url.scheme() == "https" { "wss" } else { "ws" };
+    url.set_scheme(scheme)
+        .map_err(|()| "Could not set the settings scheme.".to_string())?;
+    let mut request = url
+        .as_str()
+        .into_client_request()
+        .map_err(|error| format!("Could not build the settings request: {error}"))?;
+    if let Some(token) = token.filter(|token| !token.trim().is_empty()) {
+        let value = HeaderValue::from_str(&format!("Bearer {token}"))
+            .map_err(|_| "Access token contains invalid characters.".to_string())?;
+        request.headers_mut().insert(AUTHORIZATION, value);
+    }
+    let envelope = serde_json::json!({
+        "_tag": "Request", "id": 1, "tag": tag, "payload": payload, "headers": [],
+    });
+    let work = async {
+        let config = WebSocketConfig::default()
+            .max_message_size(Some(MAX_RESPONSE_BYTES))
+            .max_frame_size(Some(MAX_RESPONSE_BYTES));
+        let (mut socket, _) = connect_async_with_config(request, Some(config), false)
+            .await
+            .map_err(|error| format!("Could not open the {tag} connection: {error}"))?;
+        socket
+            .send(SocketMessage::Text(envelope.to_string().into()))
+            .await
+            .map_err(|error| format!("Could not send the {tag} request: {error}"))?;
+        while let Some(message) = socket.next().await {
+            match message.map_err(|error| format!("Could not read the {tag} reply: {error}"))? {
+                SocketMessage::Text(text) => {
+                    let value: Value = serde_json::from_str(&text)
+                        .map_err(|error| format!("Invalid {tag} reply: {error}"))?;
+                    if value["_tag"] == "Ping" {
+                        socket
+                            .send(SocketMessage::Text(r#"{"_tag":"Pong"}"#.into()))
+                            .await
+                            .map_err(|error| format!("Could not acknowledge the server: {error}"))?;
+                        continue;
+                    }
+                    if value["_tag"] == "Exit" && (value["requestId"] == 1 || value["requestId"] == "1") {
+                        let _ = socket.close(None).await;
+                        return match value.get("exit").and_then(|exit| exit.get("_tag")).and_then(Value::as_str) {
+                            Some("Success") => Ok(value["exit"]["value"].clone()),
+                            _ => Err(format!(
+                                "Server refused {tag}: {}",
+                                ws_find_defect(&value).unwrap_or_else(|| "unknown server error".to_string())
+                            )),
+                        };
+                    }
+                }
+                SocketMessage::Close(_) => break,
+                _ => {}
+            }
+        }
+        Err(format!("Server closed the {tag} connection."))
+    };
+    match tokio::time::timeout(Duration::from_secs(10), work).await {
+        Ok(result) => result,
+        Err(_) => Err(format!("The {tag} request timed out.")),
+    }
+}
+
 /// Run one command on the background runtime and report back. The egui
 /// context is woken so the result is applied on the very next frame.
 fn spawn_command(
@@ -895,6 +1010,33 @@ fn spawn_command(
                     source,
                     result: result.map_err(|error| format!("{error:#}")),
                 }
+            }
+            Command::LanguageFetch { origin, token } => {
+                let result = ws_rpc_call(&origin, token.as_deref(), "server.getSettings", serde_json::json!({}))
+                    .await
+                    .and_then(|value| {
+                        value
+                            .get("language")
+                            .and_then(Value::as_str)
+                            .map(str::to_string)
+                            .ok_or_else(|| "server settings had no language".to_string())
+                    });
+                Msg::LanguageFetched(result)
+            }
+            Command::LanguageSave {
+                origin,
+                token,
+                language,
+            } => {
+                let result = ws_rpc_call(
+                    &origin,
+                    token.as_deref(),
+                    "server.updateSettings",
+                    serde_json::json!({ "patch": { "language": language } }),
+                )
+                .await
+                .map(|_| ());
+                Msg::LanguageSaved(result)
             }
             Command::RefreshLists {
                 origin,
@@ -1951,6 +2093,13 @@ struct DesktopApp {
     local_server: Option<ManagedLocalServer>,
     local_server_bin: Option<PathBuf>,
     local_data_dir: PathBuf,
+    /// Device-local language setting (`system` or a supported locale).
+    language_setting: String,
+    locale: &'static str,
+    /// True when `--language`/env or the `<data-dir>/language` file gave
+    /// an explicit choice (server settings do not override it).
+    language_explicit: bool,
+    language_fetched: bool,
 
     // Server data.
     providers: Vec<ProviderInfo>,
@@ -2039,8 +2188,21 @@ impl DesktopApp {
         server_bin: Option<PathBuf>,
         data_dir: PathBuf,
         managed_local: bool,
+        language_cli: Option<String>,
     ) -> Self {
         let (tx, rx) = channel();
+        let file_language = std::fs::read_to_string(data_dir.join("language"))
+            .ok()
+            .map(|text| text.trim().to_string())
+            .filter(|text| !text.is_empty());
+        let language_explicit = language_cli.is_some() || file_language.is_some();
+        let language_setting = language_cli
+            .or(file_language)
+            .unwrap_or_else(|| workbench::i18n::SYSTEM_LANGUAGE.to_string());
+        let locale = workbench::i18n::resolve_setting(
+            Some(&language_setting),
+            &workbench::i18n::host_locales_from_env(),
+        );
         Self {
             _runtime: runtime,
             handle,
@@ -2065,6 +2227,10 @@ impl DesktopApp {
             local_server: None,
             local_server_bin: server_bin,
             local_data_dir: data_dir,
+            language_setting,
+            locale,
+            language_explicit,
+            language_fetched: false,
             providers: Vec::new(),
             projects: Vec::new(),
             threads: Vec::new(),
@@ -2155,6 +2321,40 @@ impl DesktopApp {
 
     /// Validate the URL shown in the top bar and (re)connect: resolve the
     /// token, then fetch providers, projects, and threads.
+    /// Localized message for the active catalog locale.
+    fn tr(&self, id: &str) -> String {
+        workbench::i18n::t(self.locale, id)
+    }
+
+    /// Apply a language choice: switch immediately, persist it in
+    /// `<data-dir>/language`, and mirror it to the server settings
+    /// (`server.updateSettings`) when connected.
+    fn apply_language(&mut self, ctx: &egui::Context, language: String) {
+        self.language_setting = language.clone();
+        self.language_explicit = true;
+        self.locale = workbench::i18n::resolve_setting(
+            Some(&language),
+            &workbench::i18n::host_locales_from_env(),
+        );
+        let _ = std::fs::write(
+            self.local_data_dir.join("language"),
+            format!("{language}\n"),
+        );
+        if self.connected && !self.busy("language_save") {
+            if let Some(origin) = self.origin.clone() {
+                self.pending.insert("language_save");
+                self.spawn(
+                    ctx,
+                    Command::LanguageSave {
+                        origin,
+                        token: self.token.clone(),
+                        language,
+                    },
+                );
+            }
+        }
+    }
+
     fn connect(&mut self, ctx: &egui::Context) {
         if self.busy("connect") {
             return;
@@ -2169,6 +2369,7 @@ impl DesktopApp {
                 self.token = None;
                 self.token_source = TokenSource::Unresolved;
                 self.connected = false;
+                self.language_fetched = false;
                 self.error = None;
                 self.notice = None;
                 self.pending.insert("connect");
@@ -2614,6 +2815,27 @@ impl DesktopApp {
                             self.connected = false;
                             self.set_error(message);
                         }
+                    }
+                }
+                Msg::LanguageFetched(result) => {
+                    self.pending.remove("language_fetch");
+                    if !self.language_explicit
+                        && let Ok(language) = result
+                        && !language.trim().is_empty()
+                    {
+                        self.language_setting = language.clone();
+                        self.locale = workbench::i18n::resolve_setting(
+                            Some(&language),
+                            &workbench::i18n::host_locales_from_env(),
+                        );
+                    }
+                }
+                Msg::LanguageSaved(result) => {
+                    self.pending.remove("language_save");
+                    if let Err(error) = result {
+                        self.set_error(format!(
+                            "Language saved on this device, but not on the server: {error}"
+                        ));
                     }
                 }
                 Msg::Lists(result) => {
@@ -3388,19 +3610,23 @@ impl DesktopApp {
     fn ui_menu_bar(&mut self, ui: &mut egui::Ui, ctx: &egui::Context) {
         let mut quit = false;
         let mut toggle_fullscreen = false;
+        let file_label = self.tr("file");
+        let view_label = self.tr("view");
+        let fullscreen_label = self.tr("local.toggle_fullscreen");
+        let quit_label = self.tr("quit");
         egui::MenuBar::new().ui(ui, |ui| {
-            ui.menu_button("File", |ui| {
-                if ui.button("Toggle fullscreen").clicked() {
+            ui.menu_button(file_label, |ui| {
+                if ui.button(fullscreen_label.clone()).clicked() {
                     toggle_fullscreen = true;
                     ui.close_menu();
                 }
-                if ui.button("Quit").clicked() {
+                if ui.button(quit_label.clone()).clicked() {
                     quit = true;
                     ui.close_menu();
                 }
             });
-            ui.menu_button("View", |ui| {
-                if ui.button("Toggle fullscreen").clicked() {
+            ui.menu_button(view_label, |ui| {
+                if ui.button(fullscreen_label.clone()).clicked() {
                     toggle_fullscreen = true;
                     ui.close_menu();
                 }
@@ -3420,7 +3646,7 @@ impl DesktopApp {
             ui.heading("T3 Code");
             if self.busy("connect") {
                 ui.spinner();
-                ui.label("connecting…");
+                ui.label(self.tr("connecting"));
             } else if self.busy("lists") {
                 ui.spinner();
                 ui.label("refreshing lists…");
@@ -3442,7 +3668,7 @@ impl DesktopApp {
             if ui
                 .add_enabled(
                     !self.busy("connect") && !self.busy("lists"),
-                    egui::Button::new("Refresh"),
+                    egui::Button::new(self.tr("refresh")),
                 )
                 .clicked()
             {
@@ -3457,7 +3683,7 @@ impl DesktopApp {
         });
 
         ui.horizontal_wrapped(|ui| {
-            ui.label("Server");
+            ui.label(self.tr("server"));
             let url_response = ui.add(
                 egui::TextEdit::singleline(&mut self.server_url)
                     .hint_text(DEFAULT_URL)
@@ -3475,7 +3701,7 @@ impl DesktopApp {
             if enter_pressed(ui, &path_response) {
                 self.connect(ctx);
             }
-            ui.label("Token");
+            ui.label(self.tr("token"));
             let token_response = ui.add(
                 egui::TextEdit::singleline(&mut self.typed_token)
                     .password(true)
@@ -3486,10 +3712,63 @@ impl DesktopApp {
                 self.connect(ctx);
             }
             if ui
-                .add_enabled(!self.busy("connect"), egui::Button::new("Connect"))
+                .add_enabled(!self.busy("connect"), egui::Button::new(self.tr("connect")))
                 .clicked()
             {
                 self.connect(ctx);
+            }
+        });
+
+        if self.connected && !self.language_fetched && !self.busy("language_fetch") {
+            self.language_fetched = true;
+            if let Some(origin) = self.origin.clone() {
+                self.pending.insert("language_fetch");
+                self.spawn(
+                    ctx,
+                    Command::LanguageFetch {
+                        origin,
+                        token: self.token.clone(),
+                    },
+                );
+            }
+        }
+        ui.horizontal_wrapped(|ui| {
+            ui.label(self.tr("language"));
+            let current_text = if workbench::i18n::is_supported(&self.language_setting) {
+                workbench::i18n::native_language_name(&self.language_setting)
+            } else {
+                self.tr("system_default")
+            };
+            let mut picked: Option<String> = None;
+            egui::ComboBox::from_id_salt("desktop-language")
+                .selected_text(current_text)
+                .show_ui(ui, |ui| {
+                    let mut chosen = self.language_setting.clone();
+                    if ui
+                        .selectable_value(
+                            &mut chosen,
+                            workbench::i18n::SYSTEM_LANGUAGE.to_string(),
+                            self.tr("system_default"),
+                        )
+                        .clicked()
+                    {
+                        picked = Some(chosen.clone());
+                    }
+                    for supported in workbench::i18n::SUPPORTED_LOCALES.iter() {
+                        if ui
+                            .selectable_value(
+                                &mut chosen,
+                                (*supported).to_string(),
+                                workbench::i18n::native_language_name(supported),
+                            )
+                            .clicked()
+                        {
+                            picked = Some(chosen.clone());
+                        }
+                    }
+                });
+            if let Some(language) = picked {
+                self.apply_language(ctx, language);
             }
         });
 
@@ -3508,7 +3787,7 @@ impl DesktopApp {
         if let Some(error) = error {
             ui.horizontal_wrapped(|ui| {
                 ui.colored_label(Color32::from_rgb(220, 38, 38), format!("Error: {error}"));
-                if ui.button("Dismiss").clicked() {
+                if ui.button(self.tr("dismiss")).clicked() {
                     self.error = None;
                 }
             });
@@ -3525,7 +3804,7 @@ impl DesktopApp {
             .auto_shrink([false, false])
             .show(ui, |ui| {
                 // -- Projects ---------------------------------------------
-                ui.label(RichText::new("Projects").strong());
+                ui.label(RichText::new(self.tr("projects")).strong());
                 ui.label(format!("{} registered", self.projects.len()));
                 if self.projects.is_empty() {
                     ui.label("No projects yet. Add one below.");
@@ -3574,7 +3853,7 @@ impl DesktopApp {
                 ui.separator();
 
                 // -- Threads ----------------------------------------------
-                ui.label(RichText::new("Threads").strong());
+                ui.label(RichText::new(self.tr("threads")).strong());
                 ui.label(format!(
                     "{} {}",
                     self.threads.len(),
@@ -3629,8 +3908,8 @@ impl DesktopApp {
                 ui.separator();
 
                 // -- New thread --------------------------------------------
-                ui.label(RichText::new("New thread").strong());
-                ui.label("Project");
+                ui.label(RichText::new(self.tr("new_thread")).strong());
+                ui.label(self.tr("project"));
                 if self.projects.is_empty() {
                     ui.label("Add a project first.");
                 } else {
@@ -3649,7 +3928,7 @@ impl DesktopApp {
                     }
                 }
 
-                ui.label("Title");
+                ui.label(self.tr("title"));
                 let title_response = ui.add(
                     egui::TextEdit::singleline(&mut self.new_thread_title)
                         .hint_text("Thread title")
@@ -3657,7 +3936,7 @@ impl DesktopApp {
                 );
                 let title_entered = enter_pressed(ui, &title_response);
 
-                ui.label("Provider");
+                ui.label(self.tr("provider"));
                 if self.providers.is_empty() {
                     ui.label("Loading providers… (connect to the server first)");
                 } else {
@@ -3684,17 +3963,17 @@ impl DesktopApp {
                     }
                 }
 
-                ui.label("Model (optional)");
+                ui.label(self.tr("local.model_optional"));
                 ui.add(
                     egui::TextEdit::singleline(&mut self.new_thread_model)
-                        .hint_text("Provider default")
+                        .hint_text(workbench::i18n::t(self.locale, "provider_default"))
                         .desired_width(f32::INFINITY),
                 );
                 ui.checkbox(&mut self.new_thread_writable, "Writable workspace");
-                ui.label("Branch (optional)");
+                ui.label(self.tr("local.branch_optional"));
                 ui.add(
                     egui::TextEdit::singleline(&mut self.new_thread_branch)
-                        .hint_text("New worktree branch")
+                        .hint_text(workbench::i18n::t(self.locale, "local.new_worktree_branch"))
                         .desired_width(f32::INFINITY),
                 );
                 ui.label(
@@ -3719,17 +3998,17 @@ impl DesktopApp {
     fn ui_settings_editor(&mut self, ui: &mut egui::Ui, running: bool) -> bool {
         ui.label(RichText::new("Thread settings").strong());
         ui.horizontal_wrapped(|ui| {
-            ui.label("Title");
+            ui.label(self.tr("title"));
             ui.add(egui::TextEdit::singleline(&mut self.settings_title).desired_width(280.0));
-            ui.label("Model");
+            ui.label(self.tr("model"));
             ui.add(
                 egui::TextEdit::singleline(&mut self.settings_model)
-                    .hint_text("Provider default")
+                    .hint_text(workbench::i18n::t(self.locale, "provider_default"))
                     .desired_width(220.0),
             );
             ui.checkbox(&mut self.settings_writable, "Writable workspace");
         });
-        ui.label("Provider");
+        ui.label(self.tr("provider"));
         ui.horizontal_wrapped(|ui| {
             let providers = self.providers.clone();
             let mut clicked_provider = None;
@@ -3779,7 +4058,7 @@ impl DesktopApp {
         let Some(selected_id) = self.selected_thread else {
             ui.vertical_centered(|ui| {
                 ui.add_space(80.0);
-                ui.heading("Select a thread");
+                ui.heading(self.tr("select_a_thread"));
                 ui.label(
                     "Choose a thread in the sidebar to read its transcript and send \
                      prompts, or create a new thread to get started.",
@@ -3801,7 +4080,7 @@ impl DesktopApp {
             ui.horizontal(|ui| {
                 ui.spinner();
                 ui.label(format!("Loading thread #{selected_id}…"));
-                if ui.button("Retry").clicked() {
+                if ui.button(self.tr("retry")).clicked() {
                     self.fetch_snapshot(ctx, selected_id);
                 }
             });
@@ -3858,7 +4137,7 @@ impl DesktopApp {
                 WorkspaceTab::SourceControl,
             ] {
                 if ui
-                    .selectable_label(self.workspace_tab == tab, tab.label())
+                    .selectable_label(self.workspace_tab == tab, tab.label(self.locale))
                     .clicked()
                     && self.workspace_tab != tab
                 {
@@ -4003,7 +4282,7 @@ impl DesktopApp {
 
         ui.separator();
         ui.horizontal(|ui| {
-            ui.label(RichText::new("Transcript").strong());
+            ui.label(RichText::new(self.tr("transcript")).strong());
             if running {
                 ui.colored_label(status_color("running"), "Live — polling");
             }
@@ -4028,7 +4307,7 @@ impl DesktopApp {
                     return;
                 };
                 if snapshot.messages.is_empty() {
-                    ui.label("No messages yet.");
+                    ui.label(self.tr("local.no_messages_yet"));
                     return;
                 }
                 for message in &snapshot.messages {
@@ -4141,7 +4420,7 @@ impl DesktopApp {
         archived: bool,
         running: bool,
     ) {
-        ui.label(RichText::new("Git").strong());
+        ui.label(RichText::new(self.tr("git")).strong());
         ui.label(format!("Working directory: {cwd}"));
         ui.horizontal_wrapped(|ui| {
             if ui
@@ -4262,7 +4541,7 @@ impl DesktopApp {
         cwd: &str,
         archived: bool,
     ) {
-        ui.label(RichText::new("Files").strong());
+        ui.label(RichText::new(self.tr("files")).strong());
         ui.label(format!("Working directory: {cwd}"));
         let dirty = self.current_file_path.is_some()
             && self.current_file_text != self.current_file_loaded_text;
@@ -4436,7 +4715,7 @@ impl DesktopApp {
         cwd: &str,
         archived: bool,
     ) {
-        ui.label(RichText::new("Terminal").strong());
+        ui.label(RichText::new(self.tr("terminal")).strong());
         ui.label(format!("Working directory: {cwd}"));
 
         let session = self.terminal_session.clone();
@@ -4615,7 +4894,7 @@ impl DesktopApp {
         archived: bool,
         running: bool,
     ) {
-        ui.label(RichText::new("Source control").strong());
+        ui.label(RichText::new(self.tr("source_control")).strong());
         ui.label(format!("Working directory: {cwd}"));
         ui.label(
             "Issue and pull/merge request lists and creation use the server's generic \
@@ -4650,9 +4929,9 @@ impl DesktopApp {
             "pull request"
         };
         let items_label = if info.is_merge_request() {
-            "Merge requests"
+            "Merge requests".to_string()
         } else {
-            "Pull requests"
+            self.tr("pull_requests")
         };
         let mut forge_line = info.label().to_owned();
         if let Some(host) = &info.host {
@@ -4663,7 +4942,7 @@ impl DesktopApp {
         }
         ui.label(format!("Forge: {forge_line}"));
 
-        ui.label(RichText::new(items_label).strong());
+        ui.label(RichText::new(&items_label).strong());
         if let Some(error) = self.forge_reviews_error.clone() {
             ui.colored_label(
                 Color32::from_rgb(220, 38, 38),
@@ -4703,7 +4982,7 @@ impl DesktopApp {
             ui.label("Not loaded yet — click Refresh lists.");
         }
 
-        ui.label(RichText::new("Issues").strong());
+        ui.label(RichText::new(self.tr("issues")).strong());
         if let Some(error) = self.forge_issues_error.clone() {
             ui.colored_label(
                 Color32::from_rgb(220, 38, 38),
@@ -4746,7 +5025,7 @@ impl DesktopApp {
 
         ui.label(RichText::new(format!("Create a {item_label}")).strong());
         ui.label("Push the topic branch first (see the Git tab).");
-        ui.label("Title");
+        ui.label(self.tr("title"));
         ui.add(
             egui::TextEdit::singleline(&mut self.forge_review_title).desired_width(f32::INFINITY),
         );
@@ -4779,7 +5058,7 @@ impl DesktopApp {
 
         ui.separator();
         ui.label(RichText::new("Create an issue").strong());
-        ui.label("Title");
+        ui.label(self.tr("title"));
         ui.add(
             egui::TextEdit::singleline(&mut self.forge_issue_title).desired_width(f32::INFINITY),
         );
@@ -4840,10 +5119,11 @@ impl DesktopApp {
             ui.label("This thread is archived. Restore it to send new prompts.");
         }
 
+        let composer_hint = workbench::i18n::t(self.locale, "local.message_agent");
         let edit_response = ui.add_enabled(
             !thread.archived,
             egui::TextEdit::multiline(&mut self.composer)
-                .hint_text("Message the agent…")
+                .hint_text(composer_hint)
                 .desired_rows(4)
                 .desired_width(f32::INFINITY),
         );

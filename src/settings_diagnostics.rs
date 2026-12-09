@@ -11,7 +11,7 @@ use crate::{
     auth::{self, Principal},
     diagnostics::{self, ProcessDiagnostics, ProcessSignal, SignalInput},
     server::{ApiError, App},
-    settings_ui::{render_shell, theme_from_headers},
+    settings_ui::{locale_for_request, render_shell, theme_from_headers, tr},
     web::{esc, symbol},
     ws,
 };
@@ -50,8 +50,9 @@ pub(crate) async fn maintenance_page(
     Ok(Html(render_shell(
         &app,
         theme_from_headers(req.headers()),
+        locale_for_request(&app, req.headers()),
         "/settings/maintenance",
-        "Maintenance",
+        "settings_maintenance",
         &content,
     )))
 }
@@ -81,17 +82,19 @@ pub(crate) async fn confirm_signal(
 <p class="settings-row-description">The process cannot handle this signal.</p></div>
 <form class="diagnostic-signal-actions" method="post" action="/settings/diagnostics/signal#processes">
 {}
-<a class="btn" href="/settings/diagnostics#processes">Cancel</a>
+<a class="btn" href="/settings/diagnostics#processes">{}</a>
 <button class="btn diagnostic-kill" name="signal" value="SIGKILL">Send SIGKILL</button>
 </form></div></section>"#,
         input.pid,
         process_identity_fields(input.pid, input.start_time_ms),
+        esc(&tr(locale_for_request(&app, &headers), "cancel")),
     );
     Ok(Html(render_shell(
         &app,
         theme_from_headers(&headers),
+        locale_for_request(&app, &headers),
         "/settings/diagnostics",
-        "Diagnostics",
+        "settings_diagnostics",
         &content,
     )))
 }
@@ -123,13 +126,14 @@ fn require_diagnostics(principal: Principal) -> Result<(), ApiError> {
 
 async fn render_diagnostics(app: &App, headers: &HeaderMap, notice: Option<&str>) -> Html<String> {
     let theme = theme_from_headers(headers);
+    let locale = locale_for_request(app, headers);
     let snapshot = diagnostics::sample().await;
     let processes = &snapshot.processes;
     let host = &snapshot.host;
     let availability = if snapshot.server_rss_bytes.is_some() {
-        "Available"
+        tr(locale, "available")
     } else {
-        "Unavailable"
+        tr(locale, "unavailable")
     };
     let status = match &processes.error {
         Some(error) => format!(
@@ -286,8 +290,9 @@ async fn render_diagnostics(app: &App, headers: &HeaderMap, notice: Option<&str>
     Html(render_shell(
         app,
         theme,
+        locale,
         "/settings/diagnostics",
-        "Diagnostics",
+        "settings_diagnostics",
         &content,
     ))
 }

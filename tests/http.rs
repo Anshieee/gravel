@@ -8907,3 +8907,136 @@ async fn tanstack_source_discovery_lookup_reviews_and_merge_use_the_source_api()
     fixture_task.abort();
     Ok(())
 }
+
+
+#[tokio::test]
+async fn language_preference_negotiates_persists_and_localizes_web_and_ws_settings() -> Result<()> {
+    use futures_util::{SinkExt as _, StreamExt as _};
+
+    let directory = tempfile::tempdir()?;
+    let store = Store::open(Path::new(":memory:"))?;
+    store.add_project(directory.path().to_str().unwrap(), "Demo")?;
+    let server = Server::new(
+        store.clone(),
+        directory.path().join("worktrees"),
+        None,
+        None,
+    )?;
+    let router = server.router();
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
+    let addr = listener.local_addr()?;
+    let serve_router = server.router();
+    let serve = tokio::spawn(async move {
+        let _ = axum::serve(listener, serve_router).await;
+    });
+
+    async fn get_with(
+        app: &Router,
+        path: &str,
+        accept_language: Option<&str>,
+        cookie: Option<&str>,
+    ) -> Result<Response> {
+        let mut request = Request::get(path).header(header::HOST, "127.0.0.1:7878");
+        if let Some(value) = accept_language {
+            request = request.header(header::ACCEPT_LANGUAGE, value);
+        }
+        if let Some(value) = cookie {
+            request = request.header(header::COOKIE, value);
+        }
+        Ok(app.clone().oneshot(request.body(Body::empty())?).await?)
+    }
+
+    // Locale negotiation: no saved setting, Accept-Language wins.
+    let page = text(get_with(&router, "/", Some("de-DE,de;q=0.9,en;q=0.8"), None).await?).await?;
+    assert!(page.contains("<html lang=\"de\""), "{page}");
+    assert!(page.contains("Einstellungen"), "{page}");
+    assert!(page.contains("Threads durchsuchen"), "{page}");
+
+    // Traditional Chinese tags do not match the Simplified `zh` catalog.
+    let page = text(get_with(&router, "/", Some("zh-TW,zh-Hant;q=0.9"), None).await?).await?;
+    assert!(page.contains("<html lang=\"en\""), "{page}");
+
+    // General settings offers System + every supported locale by native name.
+    let page = text(get_with(&router, "/settings/general", None, None).await?).await?;
+    assert!(page.contains("Language"), "{page}");
+    assert!(page.contains("Deutsch"), "{page}");
+    assert!(page.contains("Português (Brasil)"), "{page}");
+    assert!(page.contains("value=\"pt-BR\""), "{page}");
+    assert!(page.contains("System default"), "{page}");
+
+    // Switching language: cookie set, page re-renders localized, and the
+    // choice is mirrored into the shared server-settings store.
+    let response = form(&router, "/settings/general", "language=es".to_string()).await?;
+    assert_eq!(response.status(), StatusCode::SEE_OTHER, "{response:?}");
+    let cookie = response
+        .headers()
+        .get(header::SET_COOKIE)
+        .unwrap()
+        .to_str()
+        .unwrap()
+        .to_string();
+    assert!(cookie.starts_with("workbench_language=es"), "{cookie}");
+
+    let page = text(
+        get_with(&router, "/settings/general", None, Some("workbench_language=es")).await?,
+    )
+    .await?;
+    assert!(page.contains("<html lang=\"es\""), "{page}");
+    assert!(page.contains("Idioma"), "{page}");
+    assert!(page.contains("value=\"es\" selected"), "{page}");
+
+    // Without a cookie, the stored server setting localizes the workspace.
+    let page = text(get_with(&router, "/", None, None).await?).await?;
+    assert!(page.contains("<html lang=\"es\""), "{page}");
+    assert!(page.contains("Ajustes"), "{page}");
+
+    // Unknown language values are refused like other preference forms.
+    let response = form(&router, "/settings/general", "language=xx".to_string()).await?;
+    assert_eq!(response.status(), StatusCode::BAD_REQUEST, "{response:?}");
+
+    // The existing WS settings contract carries the same choice:
+    // getSettings reads it, updateSettings moves it, web follows.
+    let (mut socket, _) =
+        tokio_tungstenite::connect_async(format!("ws://{addr}/ws?orchestrationProtocol=2")).await?;
+    type ClientSocket = tokio_tungstenite::WebSocketStream<
+        tokio_tungstenite::MaybeTlsStream<tokio::net::TcpStream>,
+    >;
+    async fn recv_json(socket: &mut ClientSocket) -> Result<Value> {
+        let message = tokio::time::timeout(Duration::from_secs(10), socket.next())
+            .await?
+            .expect("frame")?;
+        let text = message.into_text()?;
+        Ok(serde_json::from_str(&text)?)
+    }
+    async fn send_json(socket: &mut ClientSocket, value: Value) -> Result<()> {
+        socket
+            .send(tokio_tungstenite::tungstenite::Message::Text(
+                value.to_string().into(),
+            ))
+            .await?;
+        Ok(())
+    }
+    send_json(
+        &mut socket,
+        json!({"_tag": "Request", "id": 1, "tag": "server.getSettings", "payload": {}, "headers": []}),
+    )
+    .await?;
+    let reply = recv_json(&mut socket).await?;
+    assert_eq!(reply["exit"]["value"]["language"], "es", "{reply}");
+
+    send_json(
+        &mut socket,
+        json!({"_tag": "Request", "id": 2, "tag": "server.updateSettings", "payload": {"patch": {"language": "fr"}}, "headers": []}),
+    )
+    .await?;
+    let reply = recv_json(&mut socket).await?;
+    assert_eq!(reply["exit"]["value"]["language"], "fr", "{reply}");
+    drop(socket);
+
+    let page = text(get_with(&router, "/", None, None).await?).await?;
+    assert!(page.contains("<html lang=\"fr\""), "{page}");
+    assert!(page.contains("Paramètres"), "{page}");
+
+    serve.abort();
+    Ok(())
+}

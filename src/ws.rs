@@ -4291,6 +4291,11 @@ fn default_server_settings() -> serde_json::Map<String, Value> {
             "backgroundActivityProfile": "balanced",
         }),
         json!({
+            // Upstream client-settings default (`language` is a client
+            // setting upstream; the Rust server store is the shared
+            // settings contract native clients use, and the browser
+            // cookie wins over it - see crate::i18n).
+            "language": "en",
             "defaultTheme": "",
             "defaultThemeSetAt": "",
             "defaultAppearance": "",

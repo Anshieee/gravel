@@ -123,23 +123,6 @@ impl ThemeMode {
             Self::Dark => "dark",
         }
     }
-
-    pub fn label(self) -> &'static str {
-        match self {
-            Self::System => "System",
-            Self::Light => "Light",
-            Self::Dark => "Dark",
-        }
-    }
-
-    /// Upstream tile wording for the appearance-mode picker.
-    pub fn aria_label(self) -> &'static str {
-        match self {
-            Self::System => "Follow the system appearance",
-            Self::Light => "Use light mode",
-            Self::Dark => "Use dark mode",
-        }
-    }
 }
 
 /// Reads the theme cookie from request headers. Missing or invalid values
@@ -172,6 +155,63 @@ pub const TIMESTAMP_COOKIE: &str = "workbench_timestamp_format";
 pub const SEND_SHORTCUT_COOKIE: &str = "workbench_send_shortcut";
 /// Cookie carrying the diff ignore-whitespace preference (`1`/`0`).
 pub const DIFF_IGNORE_WS_COOKIE: &str = "workbench_diff_ignore_ws";
+/// Cookie carrying the UI language setting (a supported locale code or
+/// `system`, upstream client-settings `language`).
+pub const LANGUAGE_COOKIE: &str = "workbench_language";
+
+/// Saved language setting for a request: the browser cookie wins over the
+/// shared server-settings store (`server.updateSettings` `language`), the
+/// same split as upstream client vs server settings.
+pub(crate) fn language_setting_from_headers(headers: &HeaderMap) -> Option<String> {
+    cookie_value(headers, LANGUAGE_COOKIE).filter(|value| !value.trim().is_empty())
+}
+
+/// The sparse stored server-settings `language`, if one was ever saved.
+pub(crate) fn stored_language_setting(app: &App) -> Option<String> {
+    let text = app.store.server_settings_json().ok().flatten()?;
+    let value: Value = serde_json::from_str(&text).ok()?;
+    value
+        .get("language")
+        .and_then(Value::as_str)
+        .filter(|value| !value.trim().is_empty())
+        .map(str::to_string)
+}
+
+/// Persist a language choice into the shared server-settings store (the
+/// existing sparse `server_settings_json` contract behind WS
+/// `server.getSettings`/`server.updateSettings`). The browser cookie is
+/// set separately by the form handler and remains device-local.
+pub(crate) fn persist_language_setting(app: &App, language: &str) -> Result<(), String> {
+    let mut stored: serde_json::Map<String, Value> = match app
+        .store
+        .server_settings_json()
+        .map_err(|error| error.to_string())?
+    {
+        Some(text) => serde_json::from_str::<Value>(&text)
+            .map_err(|error| error.to_string())?
+            .as_object()
+            .cloned()
+            .unwrap_or_default(),
+        None => serde_json::Map::new(),
+    };
+    stored.insert("language".to_string(), Value::String(language.to_string()));
+    let text = serde_json::to_string(&Value::Object(stored)).map_err(|error| error.to_string())?;
+    app.store
+        .set_server_settings_json(&text)
+        .map_err(|error| error.to_string())
+}
+
+/// Catalog locale for a web request: cookie setting, then stored server
+/// setting, then `Accept-Language` negotiation, then English
+/// (`crate::i18n::resolve_request`).
+pub(crate) fn locale_for_request(app: &App, headers: &HeaderMap) -> &'static str {
+    let stored = stored_language_setting(app);
+    let setting = language_setting_from_headers(headers).or(stored);
+    let accept_language = headers
+        .get(header::ACCEPT_LANGUAGE)
+        .and_then(|value| value.to_str().ok());
+    crate::i18n::resolve_request(setting.as_deref(), accept_language)
+}
 
 const PREF_COOKIE_MAX_AGE: u64 = 31_536_000;
 
@@ -289,92 +329,94 @@ const fn pending(path: &'static str, label: &'static str) -> NavItem {
 /// Upstream `settingsNavGroups`: heading, heading-hidden flag, paths.
 /// Supported items link to real pages; pending items link to their route,
 /// which renders a "not yet available" notice and no controls.
+/// `label` fields hold i18n message ids (see `crate::i18n`), not display
+/// text; the English catalog values reproduce the upstream labels.
 const NAV_GROUPS: &[(&str, bool, &[NavItem])] = &[
     (
-        "Preferences",
+        "nav_preferences",
         true,
         &[
-            nav("/settings/general", "General"),
-            nav("/settings/appearance", "Appearance"),
-            nav("/settings/chat", "Chat"),
-            nav("/settings/diffs", "Diffs & pull requests"),
-            nav("/settings/keybindings", "Keybindings"),
-            nav("/settings/voice", "Voice"),
-            pending("/settings/snap-shot", "SnapShots"),
+            nav("/settings/general", "settings_general"),
+            nav("/settings/appearance", "settings_appearance"),
+            nav("/settings/chat", "settings_chat"),
+            nav("/settings/diffs", "settings_diffs"),
+            nav("/settings/keybindings", "settings_keybindings"),
+            nav("/settings/voice", "settings_voice"),
+            pending("/settings/snap-shot", "settings_snapshots"),
         ],
     ),
     (
-        "Agents",
+        "nav_agents",
         false,
         &[
-            nav("/settings/providers", "Providers"),
-            nav("/settings/tools", "Tools"),
-            nav("/settings/threads", "Threads"),
-            nav("/settings/browser", "Browser"),
-            nav("/settings/devices", "Devices"),
-            nav("/settings/scheduled-tasks", "Scheduled tasks"),
+            nav("/settings/providers", "settings_providers"),
+            nav("/settings/tools", "settings_tools"),
+            nav("/settings/threads", "settings_threads"),
+            nav("/settings/browser", "settings_browser"),
+            nav("/settings/devices", "settings_devices"),
+            nav("/settings/scheduled-tasks", "settings_scheduled_tasks"),
         ],
     ),
     (
-        "Code",
+        "nav_code",
         false,
         &[
-            nav("/settings/projects", "Projects"),
-            nav("/settings/source-control", "Source control & issues"),
-            nav("/settings/worktrees", "Worktrees"),
+            nav("/settings/projects", "settings_projects"),
+            nav("/settings/source-control", "settings_source_control"),
+            nav("/settings/worktrees", "settings_worktrees"),
         ],
     ),
     (
-        "Connections",
+        "nav_connections",
         false,
         &[
-            nav("/settings/connections", "Environments"),
-            nav("/settings/access", "Sharing & access"),
-            nav("/settings/secrets", "Secrets"),
+            nav("/settings/connections", "settings_environments"),
+            nav("/settings/access", "settings_sharing_access"),
+            nav("/settings/secrets", "settings_secrets"),
         ],
     ),
     (
-        "More",
+        "nav_more",
         true,
         &[
-            nav("/settings/maintenance", "Maintenance"),
-            nav("/settings/labs", "Labs"),
-            nav("/settings/about", "About"),
-            nav("/settings/archived", "Archive"),
+            nav("/settings/maintenance", "settings_maintenance"),
+            nav("/settings/labs", "settings_labs"),
+            nav("/settings/about", "settings_about"),
+            nav("/settings/archived", "settings_archive"),
         ],
     ),
 ];
 
-/// Section label for a `/settings/…` path, including detail pages that
-/// have no navigation entry of their own (upstream breadcrumb labels).
+/// Section label message id for a `/settings/…` path, including detail
+/// pages that have no navigation entry of their own (upstream breadcrumb
+/// labels). Ids resolve through `crate::i18n::t` at render time.
 fn section_label(path: &str) -> Option<&'static str> {
     match path {
-        "/settings/general" => Some("General"),
-        "/settings/appearance" => Some("Appearance"),
-        "/settings/chat" => Some("Chat"),
-        "/settings/diffs" => Some("Diffs & pull requests"),
-        "/settings/keybindings" => Some("Keybindings"),
-        "/settings/voice" => Some("Voice"),
-        "/settings/snap-shot" => Some("SnapShots"),
-        "/settings/providers" => Some("Providers"),
-        "/settings/tools" => Some("Tools"),
-        "/settings/threads" => Some("Threads"),
-        "/settings/browser" => Some("Browser"),
-        "/settings/devices" => Some("Devices"),
-        "/settings/scheduled-tasks" => Some("Scheduled tasks"),
-        "/settings/projects" => Some("Projects"),
-        "/settings/source-control" => Some("Source control & issues"),
-        "/settings/worktrees" => Some("Worktrees"),
-        "/settings/connections" => Some("Environments"),
-        "/settings/access" => Some("Sharing & access"),
-        "/settings/secrets" => Some("Secrets"),
-        "/settings/maintenance" => Some("Maintenance"),
-        "/settings/diagnostics" => Some("Diagnostics"),
-        "/settings/labs" => Some("Labs"),
-        "/settings/about" => Some("About"),
-        "/settings/archived" => Some("Archive"),
-        "/settings/open-source-licenses" => Some("Open source licenses"),
-        "/settings/beta" => Some("Labs"),
+        "/settings/general" => Some("settings_general"),
+        "/settings/appearance" => Some("settings_appearance"),
+        "/settings/chat" => Some("settings_chat"),
+        "/settings/diffs" => Some("settings_diffs"),
+        "/settings/keybindings" => Some("settings_keybindings"),
+        "/settings/voice" => Some("settings_voice"),
+        "/settings/snap-shot" => Some("settings_snapshots"),
+        "/settings/providers" => Some("settings_providers"),
+        "/settings/tools" => Some("settings_tools"),
+        "/settings/threads" => Some("settings_threads"),
+        "/settings/browser" => Some("settings_browser"),
+        "/settings/devices" => Some("settings_devices"),
+        "/settings/scheduled-tasks" => Some("settings_scheduled_tasks"),
+        "/settings/projects" => Some("settings_projects"),
+        "/settings/source-control" => Some("settings_source_control"),
+        "/settings/worktrees" => Some("settings_worktrees"),
+        "/settings/connections" => Some("settings_environments"),
+        "/settings/access" => Some("settings_sharing_access"),
+        "/settings/secrets" => Some("settings_secrets"),
+        "/settings/maintenance" => Some("settings_maintenance"),
+        "/settings/diagnostics" => Some("settings_diagnostics"),
+        "/settings/labs" | "/settings/beta" => Some("settings_labs"),
+        "/settings/about" => Some("settings_about"),
+        "/settings/archived" => Some("settings_archive"),
+        "/settings/open-source-licenses" => Some("settings_licenses"),
         _ => None,
     }
 }
@@ -419,8 +461,16 @@ const SUPPORTED_PATHS: &[&str] = &[
 // Page shell
 // ---------------------------------------------------------------------------
 
-fn settings_nav(active_path: &str) -> String {
-    let mut out = String::from(r#"<nav class="settings-nav" aria-label="Settings sections">"#);
+/// Localized message lookup for this module's renderers.
+pub(crate) fn tr(locale: &str, id: &str) -> String {
+    crate::i18n::t(locale, id)
+}
+
+fn settings_nav(locale: &str, active_path: &str) -> String {
+    let mut out = format!(
+        r#"<nav class="settings-nav" aria-label="{}">"#,
+        esc(&tr(locale, "settings_sections"))
+    );
     for (index, (heading, heading_hidden, items)) in NAV_GROUPS.iter().enumerate() {
         let heading_id = format!("settings-nav-group-{index}");
         write!(
@@ -435,7 +485,8 @@ fn settings_nav(active_path: &str) -> String {
         .unwrap();
         write!(
             out,
-            "<h3 class=\"settings-nav-heading\" id=\"{heading_id}\">{heading}</h3>"
+            "<h3 class=\"settings-nav-heading\" id=\"{heading_id}\">{}</h3>",
+            esc(&tr(locale, heading))
         )
         .unwrap();
         write!(
@@ -455,15 +506,16 @@ fn settings_nav(active_path: &str) -> String {
             if is_active {
                 out.push_str(" aria-current=\"page\"");
             }
+            let item_label = tr(locale, item.label);
             if !item.supported {
                 write!(
                     out,
                     " aria-label=\"{} (not yet available)\"",
-                    esc(item.label)
+                    esc(&item_label)
                 )
                 .unwrap();
             } else {
-                write!(out, " aria-label=\"{}\"", esc(item.label)).unwrap();
+                write!(out, " aria-label=\"{}\"", esc(&item_label)).unwrap();
             }
             let icon = match item.path {
                 "/settings/general" => "sliders",
@@ -491,7 +543,7 @@ fn settings_nav(active_path: &str) -> String {
                 " data-settings-section=\"{}\">{}<span>{}</span></a></li>",
                 item.path,
                 crate::web::symbol(icon),
-                esc(item.label)
+                esc(&item_label)
             )
             .unwrap();
         }
@@ -504,50 +556,59 @@ fn settings_nav(active_path: &str) -> String {
 pub(crate) fn render_shell(
     app: &App,
     theme: ThemeMode,
+    locale: &str,
     active_path: &str,
-    label: &str,
+    label_id: &str,
     content: &str,
 ) -> String {
-    render_shell_with_dialog(app, theme, active_path, label, content, None)
+    render_shell_with_dialog(app, theme, locale, active_path, label_id, content, None)
 }
 
 fn render_shell_with_dialog(
     app: &App,
     theme: ThemeMode,
+    locale: &str,
     active_path: &str,
-    label: &str,
+    label_id: &str,
     content: &str,
     dialog: Option<&str>,
 ) -> String {
-    let nav = settings_nav(active_nav_path(active_path));
+    let nav = settings_nav(locale, active_nav_path(active_path));
+    let label = tr(locale, label_id);
+    let settings_word = tr(locale, "settings");
+    let close_label = esc(&tr(locale, "local.close_settings"));
+    let search_label = esc(&tr(locale, "search"));
     let wide_content = matches!(active_path, "/settings/diagnostics" | "/settings/maintenance");
     let body_class = if wide_content { "settings-overlay settings-overlay-wide" } else { "settings-overlay" };
     let backdrop = r#"<iframe class="settings-backdrop" title="" src="/?inspector=false" tabindex="-1" aria-hidden="true" sandbox="allow-same-origin" loading="lazy"></iframe>"#;
     let close = format!(
-        r#"<a class="icon-control" href="/" aria-label="Close settings" title="Close settings">{}</a>"#,
+        r#"<a class="icon-control" href="/" aria-label="{close_label}" title="{close_label}">{}</a>"#,
         crate::web::symbol("close")
     );
     let search = format!(
-        r#"<label class="settings-search">{}<input type="search" aria-label="Search settings" placeholder="Search" autocomplete="off"><kbd aria-hidden="true">/</kbd></label>"#,
+        r#"<label class="settings-search">{}<input type="search" aria-label="{search_label}" placeholder="{search_label}" autocomplete="off"><kbd aria-hidden="true">/</kbd></label>"#,
         crate::web::symbol("search")
     );
     let sign_out = if app.auth.requires_token() {
-        r#"<div class="settings-sidebar-footer"><form method="post" action="/logout"><button class="btn" type="submit">Sign out</button></form></div>"#
+        format!(
+            r#"<div class="settings-sidebar-footer"><form method="post" action="/logout"><button class="btn" type="submit">{}</button></form></div>"#,
+            esc(&tr(locale, "sign_out"))
+        )
     } else {
-        ""
+        String::new()
     };
     format!(
         r##"<!doctype html>
-<html lang="en" data-appearance-mode="{mode}">
+<html lang="{lang}" data-appearance-mode="{mode}">
 <head><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1">
 <meta name="color-scheme" content="light dark">
-<title>{label} · Settings · T3 Code</title><link rel="stylesheet" href="/workbench.css"></head>
-<body class="{body_class}"><a class="skip-link" href="#settings-content">Skip to settings content</a>
+<title>{label} · {settings} · T3 Code</title><link rel="stylesheet" href="/workbench.css"></head>
+<body class="{body_class}"><a class="skip-link" href="#settings-content">{skip}</a>
 {backdrop}
 <div class="settings-shell"{inert}>
 <aside class="settings-sidebar">{search}{nav}{sign_out}</aside>
 <main class="settings-main" id="settings-content"><header class="settings-header">
-<nav class="settings-breadcrumb" aria-label="Settings breadcrumb"><ol><li>Settings</li><li aria-hidden="true">/</li><li aria-current="page">{label}</li></ol></nav>
+<nav class="settings-breadcrumb" aria-label="Settings breadcrumb"><ol><li>{settings}</li><li aria-hidden="true">/</li><li aria-current="page">{label}</li></ol></nav>
 {close}
 </header><div class="settings-content">
 {content}
@@ -556,8 +617,11 @@ fn render_shell_with_dialog(
 {dialog}
 <script src="/workbench-settings.js" defer></script>
 </body></html>"##,
+        lang = esc(locale),
         mode = theme.as_str(),
-        label = esc(label),
+        label = esc(&label),
+        settings = esc(&settings_word),
+        skip = esc(&tr(locale, "local.skip_to_settings_content")),
         nav = nav,
         sign_out = sign_out,
         content = content,
@@ -627,7 +691,7 @@ fn preview_pane(mode: ThemeMode) -> String {
     )
 }
 
-fn appearance_tiles(current: ThemeMode) -> String {
+fn appearance_tiles(locale: &str, current: ThemeMode) -> String {
     let mut out = String::from(
         "<div class=\"appearance-modes\" role=\"group\" aria-label=\"Appearance mode\">",
     );
@@ -653,8 +717,22 @@ fn appearance_tiles(current: ThemeMode) -> String {
             mode.as_str(),
             if is_active { " is-active" } else { "" },
             is_active,
-            mode.aria_label(),
-            mode.label(),
+            esc(&tr(
+                locale,
+                match mode {
+                    ThemeMode::System => "follow_system_appearance",
+                    ThemeMode::Light => "use_light_mode",
+                    ThemeMode::Dark => "use_dark_mode",
+                },
+            )),
+            esc(&tr(
+                locale,
+                match mode {
+                    ThemeMode::System => "system",
+                    ThemeMode::Light => "light",
+                    ThemeMode::Dark => "dark",
+                },
+            )),
         )
         .unwrap();
     }
@@ -662,11 +740,11 @@ fn appearance_tiles(current: ThemeMode) -> String {
     out
 }
 
-fn render_appearance(app: &App, theme: ThemeMode, error: Option<&str>) -> String {
+fn render_appearance(app: &App, theme: ThemeMode, locale: &str, error: Option<&str>) -> String {
     let alert = error.map_or_else(String::new, |message| {
         format!("<p class=\"form-hint\" role=\"alert\">{}</p>", esc(message))
     });
-    let body = format!("{alert}{}", appearance_tiles(theme));
+    let body = format!("{alert}{}", appearance_tiles(locale, theme));
     let interface_row = settings_row(
         "Interface customization",
         Some(
@@ -677,17 +755,19 @@ fn render_appearance(app: &App, theme: ThemeMode, error: Option<&str>) -> String
     );
     let content = format!(
         "{}{}",
-        settings_section("color-scheme", "Color scheme", false, &body),
-        settings_section("interface", "Interface", true, &interface_row),
+        settings_section("color-scheme", &tr(locale, "color_scheme"), false, &body),
+        settings_section("interface", &tr(locale, "interface"), true, &interface_row),
     );
-    render_shell(app, theme, "/settings/appearance", "Appearance", &content)
+    render_shell(app, theme, locale,
+         "/settings/appearance", "settings_appearance", &content)
 }
 
 type SettingsResult = Result<Html<String>, ApiError>;
 
 async fn appearance_page(State(app): State<App>, req: Request) -> SettingsResult {
     let theme = theme_from_headers(req.headers());
-    Ok(Html(render_appearance(&app, theme, None)))
+    let locale = locale_for_request(&app, req.headers());
+    Ok(Html(render_appearance(&app, theme, locale, None)))
 }
 
 #[derive(Deserialize)]
@@ -707,6 +787,7 @@ async fn appearance_form(
             Html(render_appearance(
                 &app,
                 theme_from_headers(&headers),
+                locale_for_request(&app, &headers),
                 Some("Choose System, Light, or Dark."),
             )),
         )
@@ -768,9 +849,9 @@ fn thread_groups(projects: &[Project], threads: &[Thread]) -> Vec<(String, Vec<T
     groups
 }
 
-fn thread_row(thread: &Thread, can_operate: bool, archived_page: bool) -> String {
+fn thread_row(locale: &str, thread: &Thread, can_operate: bool, archived_page: bool) -> String {
     let title = if thread.title.trim().is_empty() {
-        "Untitled thread".to_string()
+        tr(locale, "untitled_thread")
     } else {
         thread.title.clone()
     };
@@ -782,25 +863,27 @@ fn thread_row(thread: &Thread, can_operate: bool, archived_page: bool) -> String
     let description = format!(
         "{} · {} · {} · {}",
         esc(&thread.provider),
-        model.map_or_else(|| "Default model".to_string(), |model| esc(model)),
+        model.map_or_else(|| esc(&tr(locale, "default_model")), |model| esc(model)),
         status_pill(&thread.status),
         if thread.writable {
-            "Writable"
+            esc(&tr(locale, "local.writable"))
         } else {
-            "Read-only"
+            esc(&tr(locale, "read_only_dash"))
         }
     );
     let control = if can_operate {
-        let (action, verb) = if archived_page {
-            ("restore", "Restore")
+        let (action, label) = if archived_page {
+            ("restore", tr(locale, "local.restore_thread"))
         } else {
-            ("archive", "Archive")
+            ("archive", tr(locale, "archive_thread"))
         };
         Some(format!(
             "<form class=\"inline-form\" method=\"post\" action=\"/thread/{}/{action}\">\
-             <button class=\"btn\" type=\"submit\" aria-label=\"{verb} thread {}\">{verb} thread</button></form>",
+             <button class=\"btn\" type=\"submit\" aria-label=\"{} {}\">{}</button></form>",
             thread.id,
-            esc(&title)
+            esc(&label),
+            esc(&title),
+            esc(&label)
         ))
     } else {
         None
@@ -815,6 +898,7 @@ fn thread_row(thread: &Thread, can_operate: bool, archived_page: bool) -> String
 fn render_thread_list(
     app: &App,
     theme: ThemeMode,
+    locale: &str,
     path: &'static str,
     label: &'static str,
     can_operate: bool,
@@ -833,7 +917,7 @@ fn render_thread_list(
         };
         settings_section(
             "threads-empty",
-            label,
+            &tr(locale, label),
             true,
             &settings_row(title, Some(description), None),
         )
@@ -843,7 +927,7 @@ fn render_thread_list(
         {
             let rows: String = owned
                 .iter()
-                .map(|thread| thread_row(thread, can_operate, archived_page))
+                .map(|thread| thread_row(locale, thread, can_operate, archived_page))
                 .collect();
             out.push_str(&settings_section(
                 &format!("project-{index}"),
@@ -854,17 +938,20 @@ fn render_thread_list(
         }
         out
     };
-    Ok(Html(render_shell(app, theme, path, label, &content)))
+    Ok(Html(render_shell(app, theme, locale,
+         path, label, &content)))
 }
 
 async fn threads_page(State(app): State<App>, req: Request) -> SettingsResult {
     let theme = theme_from_headers(req.headers());
+    let locale = locale_for_request(&app, req.headers());
     let can_operate = principal(&req).is_some_and(Principal::operates);
     render_thread_list(
         &app,
         theme,
+        locale,
         "/settings/threads",
-        "Threads",
+        "settings_threads",
         can_operate,
         false,
     )
@@ -872,12 +959,14 @@ async fn threads_page(State(app): State<App>, req: Request) -> SettingsResult {
 
 async fn archived_page(State(app): State<App>, req: Request) -> SettingsResult {
     let theme = theme_from_headers(req.headers());
+    let locale = locale_for_request(&app, req.headers());
     let can_operate = principal(&req).is_some_and(Principal::operates);
     render_thread_list(
         &app,
         theme,
+        locale,
         "/settings/archived",
-        "Archive",
+        "settings_archive",
         can_operate,
         true,
     )
@@ -899,10 +988,11 @@ async fn providers_page(
     req: Request,
 ) -> SettingsResult {
     let theme = theme_from_headers(req.headers());
+    let locale = locale_for_request(&app, req.headers());
     let providers = provider::providers();
     let rows = if providers.is_empty() {
         settings_row(
-            "No providers",
+            &tr(locale, "no_providers"),
             Some("No providers are configured on this host."),
             None,
         )
@@ -910,9 +1000,9 @@ async fn providers_page(
         let mut out = String::new();
         for item in &providers {
             let (status, label) = if item.available {
-                ("available", "Available")
+                ("available", tr(locale, "available"))
             } else {
-                ("unavailable", "Unavailable")
+                ("unavailable", tr(locale, "unavailable"))
             };
             let control = format!("<span class=\"pill\" data-status=\"{status}\">{label}</span>");
             let description = format!("<code>{}</code> · {}", esc(item.command), esc(item.id));
@@ -928,26 +1018,28 @@ async fn providers_page(
                 when the page loads.</p>";
     let content = format!(
         r#"<p class="settings-provider-actions"><a class="btn" href="/settings/providers?registry=true">Browse ACP Registry</a></p>{}{hint}"#,
-        settings_section("providers", "Providers", true, &rows)
+        settings_section("providers", &tr(locale, "settings_providers"), true, &rows)
     );
     let dialog = if query.registry == Some(true) {
         let search = crate::acp_registry::Search { query: query.query.unwrap_or_default(), limit: None };
         let result = app.acp_catalog.search(&search).await;
-        Some(acp_registry_dialog(&search.query, result))
+        Some(acp_registry_dialog(locale, &search.query, result))
     } else {
         None
     };
     Ok(Html(render_shell_with_dialog(
         &app,
         theme,
+        locale,
         "/settings/providers",
-        "Providers",
+        "settings_providers",
         &content,
         dialog.as_deref(),
     )))
 }
 
 fn acp_registry_dialog(
+    locale: &str,
     query: &str,
     result: Result<crate::acp_registry::SearchResult, String>,
 ) -> String {
@@ -959,9 +1051,10 @@ fn acp_registry_dialog(
 <form method="get" action="/settings/providers" role="search">
 <input type="hidden" name="registry" value="true">
 <input type="search" name="query" maxlength="120" placeholder="Search agents…" aria-label="Search ACP Registry" value="{}" autofocus>
-<button class="btn">Search</button></form>"#,
+<button class="btn">{}</button></form>"#,
         crate::web::symbol("close"),
         esc(query),
+        esc(&tr(locale, "search")),
     );
     match result {
         Err(error) => {
@@ -995,6 +1088,7 @@ fn acp_registry_dialog(
 
 async fn labs_page(State(app): State<App>, req: Request) -> SettingsResult {
     let theme = theme_from_headers(req.headers());
+    let locale = locale_for_request(&app, req.headers());
     let on = crate::workflows::enabled(&app);
     let control = if principal(&req).is_some_and(Principal::administers) {
         let (true_selected, false_selected) = if on {
@@ -1005,34 +1099,40 @@ async fn labs_page(State(app): State<App>, req: Request) -> SettingsResult {
         Some(format!(
             "<form method=\"post\" action=\"/workflows/enable\">\
              <input type=\"hidden\" name=\"next\" value=\"/settings/labs\">\
-             <label>Workflows <select name=\"enabled\">\
-             <option value=\"true\"{true_selected}>On</option>\
-             <option value=\"false\"{false_selected}>Off</option></select></label> \
-             <button type=\"submit\">Save</button></form>"
+             <label>{workflows_word} <select name=\"enabled\">\
+             <option value=\"true\"{true_selected}>{on_word}</option>\
+             <option value=\"false\"{false_selected}>{off_word}</option></select></label> \
+             <button type=\"submit\">{save_word}</button></form>",
+            workflows_word = esc(&tr(locale, "workflows")),
+            on_word = esc(&tr(locale, "on")),
+            off_word = esc(&tr(locale, "off")),
+            save_word = esc(&tr(locale, "save")),
         ))
     } else {
         None
     };
     let row = settings_row(
-        "Workflows",
+        &tr(locale, "workflows"),
         Some(
             "Definition files under <a href=\"/workflows?definitions=true\">Definitions</a> \
              are stored and checked on this server. Runs are not executed yet.",
         ),
         control.as_deref(),
     );
-    let content = settings_section("labs", "Labs", true, &row);
+    let content = settings_section("labs", &tr(locale, "settings_labs"), true, &row);
     Ok(Html(render_shell(
         &app,
         theme,
+        locale,
         "/settings/labs",
-        "Labs",
+        "settings_labs",
         &content,
     )))
 }
 
 async fn access_page(State(app): State<App>, req: Request) -> SettingsResult {
     let theme = theme_from_headers(req.headers());
+    let locale = locale_for_request(&app, req.headers());
     let (description, control) = if can_manage_access(&app, principal(&req)) {
         (
             "Pair devices and manage authorized sessions for this environment.",
@@ -1047,21 +1147,23 @@ async fn access_page(State(app): State<App>, req: Request) -> SettingsResult {
             None,
         )
     };
-    let row = settings_row("Device access", Some(description), control);
-    let content = settings_section("access", "Sharing & access", true, &row);
+    let row = settings_row(&tr(locale, "local.device_access"), Some(description), control);
+    let content = settings_section("access", &tr(locale, "settings_sharing_access"), true, &row);
     Ok(Html(render_shell(
         &app,
         theme,
+        locale,
         "/settings/access",
-        "Sharing & access",
+        "settings_sharing_access",
         &content,
     )))
 }
 
 async fn about_page(State(app): State<App>, req: Request) -> SettingsResult {
     let theme = theme_from_headers(req.headers());
+    let locale = locale_for_request(&app, req.headers());
     let row = settings_row(
-        "Version",
+        &tr(locale, "version"),
         Some("Current version of the application."),
         Some(&format!("<code>{}</code>", esc(env!("CARGO_PKG_VERSION")))),
     );
@@ -1069,8 +1171,9 @@ async fn about_page(State(app): State<App>, req: Request) -> SettingsResult {
     Ok(Html(render_shell(
         &app,
         theme,
+        locale,
         "/settings/about",
-        "About",
+        "settings_about",
         &content,
     )))
 }
@@ -1110,6 +1213,7 @@ fn schedule_title(prompt: &str) -> String {
 fn render_scheduled_tasks(
     app: &App,
     theme: ThemeMode,
+    locale: &str,
     operate: bool,
     error: Option<&str>,
 ) -> SettingsResult {
@@ -1169,9 +1273,9 @@ fn render_scheduled_tasks(
         };
         let control = if operate {
             let (next_enabled, verb) = if schedule.enabled {
-                ("false", "Disable")
+                ("false", tr(locale, "disable"))
             } else {
-                ("true", "Enable")
+                ("true", tr(locale, "enable"))
             };
             Some(format!(
                 "<form class=\"inline-form\" method=\"post\" action=\"/settings/scheduled-tasks/toggle\">\
@@ -1182,8 +1286,8 @@ fn render_scheduled_tasks(
                  <form class=\"inline-form\" method=\"post\" action=\"/settings/scheduled-tasks/delete\">\
                  <input type=\"hidden\" name=\"schedule_id\" value=\"{}\">\
                  <input type=\"hidden\" name=\"thread_id\" value=\"{}\">\
-                 <button class=\"btn\" type=\"submit\">Delete</button></form>",
-                schedule.id, schedule.thread_id, next_enabled, schedule.id, schedule.thread_id,
+                 <button class=\"btn\" type=\"submit\">{delete_word}</button></form>",
+                schedule.id, schedule.thread_id, next_enabled, schedule.id, schedule.thread_id, delete_word = esc(&tr(locale, "delete")),
             ))
         } else {
             None
@@ -1197,7 +1301,7 @@ fn render_scheduled_tasks(
     let mut content = format!(
         "{}{}",
         alert,
-        settings_section("scheduled-tasks", "Scheduled tasks", true, &rows)
+        settings_section("scheduled-tasks", &tr(locale, "settings_scheduled_tasks"), true, &rows)
     );
     if operate {
         let threads = app.store.threads(false)?;
@@ -1232,15 +1336,17 @@ fn render_scheduled_tasks(
     Ok(Html(render_shell(
         app,
         theme,
+        locale,
         "/settings/scheduled-tasks",
-        "Scheduled tasks",
+        "settings_scheduled_tasks",
         &content,
     )))
 }
 
 async fn scheduled_tasks_page(State(app): State<App>, req: Request) -> SettingsResult {
     let theme = theme_from_headers(req.headers());
-    render_scheduled_tasks(&app, theme, can_operate(&req), None)
+    let locale = locale_for_request(&app, req.headers());
+    render_scheduled_tasks(&app, theme, locale, can_operate(&req), None)
 }
 
 #[derive(Deserialize)]
@@ -1268,12 +1374,13 @@ struct ScheduleCreateForm {
 fn operate_forbidden(
     app: &App,
     theme: ThemeMode,
+    locale: &str,
     path: &'static str,
     label: &'static str,
-    render: impl FnOnce(&App, ThemeMode, bool, Option<&str>) -> SettingsResult,
+    render: impl FnOnce(&App, ThemeMode, &str, bool, Option<&str>) -> SettingsResult,
 ) -> Response {
     let _ = (path, label);
-    match render(app, theme, false, Some("This change requires operator access.")) {
+    match render(app, theme, locale, false, Some("This change requires operator access.")) {
         Ok(html) => (StatusCode::FORBIDDEN, html).into_response(),
         Err(error) => error.into_response(),
     }
@@ -1286,9 +1393,10 @@ async fn scheduled_task_toggle(
     Form(form): Form<ScheduleToggleForm>,
 ) -> Response {
     let theme = theme_from_headers(&headers);
+    let locale = locale_for_request(&app, &headers);
     if !principal.operates() {
-        return operate_forbidden(&app, theme, "/settings/scheduled-tasks", "Scheduled tasks", |a, t, op, e| {
-            render_scheduled_tasks(a, t, op, e)
+        return operate_forbidden(&app, theme, locale, "/settings/scheduled-tasks", "settings_scheduled_tasks", |a, t, locale, op, e| {
+            render_scheduled_tasks(a, t, locale, op, e)
         });
     }
     match app
@@ -1299,7 +1407,7 @@ async fn scheduled_task_toggle(
         Err(error) => match render_scheduled_tasks(
             &app,
             theme,
-            true,
+            locale, true,
             Some(&format!("Could not update the schedule: {error:#}")),
         ) {
             Ok(html) => html.into_response(),
@@ -1315,9 +1423,10 @@ async fn scheduled_task_delete(
     Form(form): Form<ScheduleDeleteForm>,
 ) -> Response {
     let theme = theme_from_headers(&headers);
+    let locale = locale_for_request(&app, &headers);
     if !principal.operates() {
-        return operate_forbidden(&app, theme, "/settings/scheduled-tasks", "Scheduled tasks", |a, t, op, e| {
-            render_scheduled_tasks(a, t, op, e)
+        return operate_forbidden(&app, theme, locale, "/settings/scheduled-tasks", "settings_scheduled_tasks", |a, t, locale, op, e| {
+            render_scheduled_tasks(a, t, locale, op, e)
         });
     }
     match app.store.delete_schedule(form.thread_id, form.schedule_id) {
@@ -1325,7 +1434,7 @@ async fn scheduled_task_delete(
         Err(error) => match render_scheduled_tasks(
             &app,
             theme,
-            true,
+            locale, true,
             Some(&format!("Could not delete the schedule: {error:#}")),
         ) {
             Ok(html) => html.into_response(),
@@ -1341,13 +1450,14 @@ async fn scheduled_task_create(
     Form(form): Form<ScheduleCreateForm>,
 ) -> Response {
     let theme = theme_from_headers(&headers);
+    let locale = locale_for_request(&app, &headers);
     if !principal.operates() {
-        return operate_forbidden(&app, theme, "/settings/scheduled-tasks", "Scheduled tasks", |a, t, op, e| {
-            render_scheduled_tasks(a, t, op, e)
+        return operate_forbidden(&app, theme, locale, "/settings/scheduled-tasks", "settings_scheduled_tasks", |a, t, locale, op, e| {
+            render_scheduled_tasks(a, t, locale, op, e)
         });
     }
     let fail = |app: &App, message: String| -> Response {
-        match render_scheduled_tasks(app, theme, true, Some(&message)) {
+        match render_scheduled_tasks(app, theme, locale, true, Some(&message)) {
             Ok(html) => html.into_response(),
             Err(error) => error.into_response(),
         }
@@ -1391,6 +1501,7 @@ async fn scheduled_task_create(
 fn render_projects(
     app: &App,
     theme: ThemeMode,
+    locale: &str,
     operate: bool,
     error: Option<&str>,
 ) -> SettingsResult {
@@ -1456,15 +1567,17 @@ fn render_projects(
     Ok(Html(render_shell(
         app,
         theme,
+        locale,
         "/settings/projects",
-        "Projects",
+        "settings_projects",
         &content,
     )))
 }
 
 async fn projects_page(State(app): State<App>, req: Request) -> SettingsResult {
     let theme = theme_from_headers(req.headers());
-    render_projects(&app, theme, can_operate(&req), None)
+    let locale = locale_for_request(&app, req.headers());
+    render_projects(&app, theme, locale, can_operate(&req), None)
 }
 
 #[derive(Deserialize)]
@@ -1485,14 +1598,15 @@ async fn project_rename(
     Form(form): Form<ProjectRenameForm>,
 ) -> Response {
     let theme = theme_from_headers(&headers);
+    let locale = locale_for_request(&app, &headers);
     if !principal.operates() {
-        return operate_forbidden(&app, theme, "/settings/projects", "Projects", |a, t, op, e| {
-            render_projects(a, t, op, e)
+        return operate_forbidden(&app, theme, locale, "/settings/projects", "settings_projects", |a, t, locale, op, e| {
+            render_projects(a, t, locale, op, e)
         });
     }
     let name = form.name.trim();
     if name.is_empty() {
-        return match render_projects(&app, theme, true, Some("A project name must not be empty.")) {
+        return match render_projects(&app, theme, locale, true, Some("A project name must not be empty.")) {
             Ok(html) => html.into_response(),
             Err(error) => error.into_response(),
         };
@@ -1502,7 +1616,7 @@ async fn project_rename(
         Err(error) => match render_projects(
             &app,
             theme,
-            true,
+            locale, true,
             Some(&format!("Could not rename the project: {error:#}")),
         ) {
             Ok(html) => html.into_response(),
@@ -1518,9 +1632,10 @@ async fn project_delete(
     Form(form): Form<ProjectDeleteForm>,
 ) -> Response {
     let theme = theme_from_headers(&headers);
+    let locale = locale_for_request(&app, &headers);
     if !principal.operates() {
-        return operate_forbidden(&app, theme, "/settings/projects", "Projects", |a, t, op, e| {
-            render_projects(a, t, op, e)
+        return operate_forbidden(&app, theme, locale, "/settings/projects", "settings_projects", |a, t, locale, op, e| {
+            render_projects(a, t, locale, op, e)
         });
     }
     match app.store.delete_project(form.project_id) {
@@ -1528,7 +1643,7 @@ async fn project_delete(
         Err(error) => match render_projects(
             &app,
             theme,
-            true,
+            locale, true,
             Some(&format!("Could not delete the project: {error:#}")),
         ) {
             Ok(html) => html.into_response(),
@@ -1543,6 +1658,7 @@ async fn project_delete(
 
 async fn source_control_page(State(app): State<App>, req: Request) -> SettingsResult {
     let theme = theme_from_headers(req.headers());
+    let locale = locale_for_request(&app, req.headers());
     let discovered = crate::ws::discover_source_control();
     let mut rows = String::new();
     if let Some(items) = discovered
@@ -1621,8 +1737,9 @@ async fn source_control_page(State(app): State<App>, req: Request) -> SettingsRe
     Ok(Html(render_shell(
         &app,
         theme,
+        locale,
         "/settings/source-control",
-        "Source control & issues",
+        "settings_source_control",
         &content,
     )))
 }
@@ -1636,6 +1753,7 @@ const WORKTREE_KEEP_WHEN: &[&str] = &["any-local-files", "uncommitted-changes", 
 fn render_worktrees(
     app: &App,
     theme: ThemeMode,
+    locale: &str,
     operate: bool,
     error: Option<&str>,
 ) -> SettingsResult {
@@ -1731,15 +1849,17 @@ fn render_worktrees(
     Ok(Html(render_shell(
         app,
         theme,
+        locale,
         "/settings/worktrees",
-        "Worktrees",
+        "settings_worktrees",
         &content,
     )))
 }
 
 async fn worktrees_page(State(app): State<App>, req: Request) -> SettingsResult {
     let theme = theme_from_headers(req.headers());
-    render_worktrees(&app, theme, can_operate(&req), None)
+    let locale = locale_for_request(&app, req.headers());
+    render_worktrees(&app, theme, locale, can_operate(&req), None)
 }
 
 #[derive(Deserialize)]
@@ -1756,13 +1876,14 @@ async fn worktrees_form(
     Form(form): Form<WorktreesForm>,
 ) -> Response {
     let theme = theme_from_headers(&headers);
+    let locale = locale_for_request(&app, &headers);
     if !principal.operates() {
-        return operate_forbidden(&app, theme, "/settings/worktrees", "Worktrees", |a, t, op, e| {
-            render_worktrees(a, t, op, e)
+        return operate_forbidden(&app, theme, locale, "/settings/worktrees", "settings_worktrees", |a, t, locale, op, e| {
+            render_worktrees(a, t, locale, op, e)
         });
     }
     let fail = |app: &App, message: String| -> Response {
-        match render_worktrees(app, theme, true, Some(&message)) {
+        match render_worktrees(app, theme, locale, true, Some(&message)) {
             Ok(html) => html.into_response(),
             Err(error) => error.into_response(),
         }
@@ -1797,6 +1918,7 @@ async fn worktrees_form(
 
 async fn connections_page(State(app): State<App>, req: Request) -> SettingsResult {
     let theme = theme_from_headers(req.headers());
+    let locale = locale_for_request(&app, req.headers());
     let descriptor = crate::auth::environment_descriptor_value(&app.store);
     let auth_descriptor = crate::auth::auth_descriptor_value(&app.auth);
     let label = descriptor
@@ -1882,8 +2004,9 @@ async fn connections_page(State(app): State<App>, req: Request) -> SettingsResul
     Ok(Html(render_shell(
         &app,
         theme,
+        locale,
         "/settings/connections",
-        "Environments",
+        "settings_environments",
         &content,
     )))
 }
@@ -1895,6 +2018,7 @@ async fn connections_page(State(app): State<App>, req: Request) -> SettingsResul
 fn render_keybindings(
     app: &App,
     theme: ThemeMode,
+    locale: &str,
     operate: bool,
     error: Option<&str>,
 ) -> SettingsResult {
@@ -1986,15 +2110,17 @@ fn render_keybindings(
     Ok(Html(render_shell(
         app,
         theme,
+        locale,
         "/settings/keybindings",
-        "Keybindings",
+        "settings_keybindings",
         &content,
     )))
 }
 
 async fn keybindings_page(State(app): State<App>, req: Request) -> SettingsResult {
     let theme = theme_from_headers(req.headers());
-    render_keybindings(&app, theme, can_operate(&req), None)
+    let locale = locale_for_request(&app, req.headers());
+    render_keybindings(&app, theme, locale, can_operate(&req), None)
 }
 
 #[derive(Deserialize)]
@@ -2012,9 +2138,10 @@ async fn keybinding_add(
     Form(form): Form<KeybindingForm>,
 ) -> Response {
     let theme = theme_from_headers(&headers);
+    let locale = locale_for_request(&app, &headers);
     if !principal.operates() {
-        return operate_forbidden(&app, theme, "/settings/keybindings", "Keybindings", |a, t, op, e| {
-            render_keybindings(a, t, op, e)
+        return operate_forbidden(&app, theme, locale, "/settings/keybindings", "settings_keybindings", |a, t, locale, op, e| {
+            render_keybindings(a, t, locale, op, e)
         });
     }
     let mut payload = json!({ "key": form.key, "command": form.command });
@@ -2024,7 +2151,7 @@ async fn keybinding_add(
     }
     match crate::ws::upsert_keybinding(&app, &payload).await {
         Ok(_) => Redirect::to("/settings/keybindings").into_response(),
-        Err(error) => match render_keybindings(&app, theme, true, Some(&error)) {
+        Err(error) => match render_keybindings(&app, theme, locale, true, Some(&error)) {
             Ok(html) => html.into_response(),
             Err(error) => error.into_response(),
         },
@@ -2038,22 +2165,23 @@ async fn keybinding_remove(
     Form(form): Form<KeybindingForm>,
 ) -> Response {
     let theme = theme_from_headers(&headers);
+    let locale = locale_for_request(&app, &headers);
     if !principal.operates() {
-        return operate_forbidden(&app, theme, "/settings/keybindings", "Keybindings", |a, t, op, e| {
-            render_keybindings(a, t, op, e)
+        return operate_forbidden(&app, theme, locale, "/settings/keybindings", "settings_keybindings", |a, t, locale, op, e| {
+            render_keybindings(a, t, locale, op, e)
         });
     }
     let payload = json!({ "key": form.key, "command": form.command, "when": form.when });
     match crate::ws::remove_keybinding(&app, &payload).await {
         Ok(_) => Redirect::to("/settings/keybindings").into_response(),
-        Err(error) => match render_keybindings(&app, theme, true, Some(&error)) {
+        Err(error) => match render_keybindings(&app, theme, locale, true, Some(&error)) {
             Ok(html) => html.into_response(),
             Err(error) => error.into_response(),
         },
     }
 }
 
-fn pref_select_form(action: &str, field: &str, current: &str, options: &[(&str, &str)]) -> String {
+fn pref_select_form(locale: &str, action: &str, field: &str, current: &str, options: &[(&str, &str)]) -> String {
     let mut opts = String::new();
     for (value, label) in options {
         write!(
@@ -2066,14 +2194,17 @@ fn pref_select_form(action: &str, field: &str, current: &str, options: &[(&str, 
     format!(
         "<form method=\"post\" action=\"{action}\">\
          <select name=\"{field}\" aria-label=\"{field}\">{opts}</select> \
-         <button class=\"btn\" type=\"submit\">Save</button></form>"
+         <button class=\"btn\" type=\"submit\">{}</button></form>",
+        esc(&tr(locale, "save"))
     )
 }
 
 async fn general_page(State(app): State<App>, req: Request) -> SettingsResult {
     let theme = theme_from_headers(req.headers());
+    let locale = locale_for_request(&app, req.headers());
     let current = timestamp_format_from_headers(req.headers());
     let control = pref_select_form(
+        locale,
         "/settings/general",
         "timestamp_format",
         current,
@@ -2084,13 +2215,58 @@ async fn general_page(State(app): State<App>, req: Request) -> SettingsResult {
         ],
     );
     let row = settings_row(
-        "Timestamp format",
+        &tr(locale, "timestamp_format"),
         Some(
             "How message timestamps render in the workspace transcript. \
              “Locale” uses this server’s default 24-hour UTC rendering \
              (the browser locale is not visible to server-rendered pages).",
         ),
         Some(&control),
+    );
+    // Language (upstream General → Display → Language): System default
+    // follows the browser/OS language; supported locales are shown in
+    // their own language (native names, upstream `nativeLanguageName`).
+    let language_setting = language_setting_from_headers(req.headers())
+        .or_else(|| stored_language_setting(&app))
+        .unwrap_or_else(|| crate::i18n::SYSTEM_LANGUAGE.to_string());
+    let language_current = if crate::i18n::is_supported(&language_setting) {
+        language_setting.clone()
+    } else {
+        crate::i18n::SYSTEM_LANGUAGE.to_string()
+    };
+    let mut language_options = format!(
+        "<option value=\"system\"{}>{}</option>",
+        if language_current == crate::i18n::SYSTEM_LANGUAGE {
+            " selected"
+        } else {
+            ""
+        },
+        esc(&tr(locale, "system_default"))
+    );
+    for supported in crate::i18n::SUPPORTED_LOCALES {
+        write!(
+            language_options,
+            "<option value=\"{supported}\"{selected}>{}</option>",
+            esc(&crate::i18n::native_language_name(supported)),
+            selected = if language_current == *supported {
+                " selected"
+            } else {
+                ""
+            }
+        )
+        .unwrap();
+    }
+    let language_control = format!(
+        "<form method=\"post\" action=\"/settings/general\">\
+         <select name=\"language\" aria-label=\"{}\">{language_options}</select> \
+         <button class=\"btn\" type=\"submit\">{}</button></form>",
+        esc(&tr(locale, "language")),
+        esc(&tr(locale, "save"))
+    );
+    let language_row = settings_row(
+        &tr(locale, "language"),
+        Some(&tr(locale, "language_description")),
+        Some(&language_control),
     );
     let unavailable = settings_row(
         "Notifications, sidebar grouping, and confirmations",
@@ -2100,48 +2276,83 @@ async fn general_page(State(app): State<App>, req: Request) -> SettingsResult {
         ),
         None,
     );
-    let content = settings_section("general", "General", true, &format!("{row}{unavailable}"));
+    let content = settings_section(
+        "general",
+        &tr(locale, "settings_general"),
+        true,
+        &format!("{language_row}{row}{unavailable}"),
+    );
     Ok(Html(render_shell(
         &app,
         theme,
+        locale,
         "/settings/general",
-        "General",
+        "settings_general",
         &content,
     )))
 }
 
 #[derive(Deserialize)]
 struct GeneralForm {
-    timestamp_format: String,
+    #[serde(default)]
+    timestamp_format: Option<String>,
+    #[serde(default)]
+    language: Option<String>,
 }
 
 async fn general_form(
-    State(_app): State<App>,
+    State(app): State<App>,
     uri: Uri,
     headers: HeaderMap,
+    Extension(principal): Extension<Principal>,
     Form(form): Form<GeneralForm>,
 ) -> Response {
-    if !matches!(form.timestamp_format.as_str(), "locale" | "12-hour" | "24-hour") {
+    if let Some(timestamp_format) = form.timestamp_format.as_deref()
+        && !matches!(timestamp_format, "locale" | "12-hour" | "24-hour")
+    {
         return (StatusCode::BAD_REQUEST, "Choose a timestamp format.").into_response();
     }
+    if let Some(language) = form.language.as_deref()
+        && language != crate::i18n::SYSTEM_LANGUAGE
+        && !crate::i18n::is_supported(language)
+    {
+        return (StatusCode::BAD_REQUEST, "Choose a language.").into_response();
+    }
+    // The cookie is device-local (upstream client settings). The shared
+    // server-settings store is only updated by callers allowed to operate
+    // the host; read-only devices keep their local choice without moving
+    // everyone else's.
+    if let Some(language) = form.language.as_deref()
+        && principal.operates()
+        && let Err(error) = persist_language_setting(&app, language)
+    {
+        return (StatusCode::INTERNAL_SERVER_ERROR, error).into_response();
+    }
+    let secure = request_secure(&uri, &headers);
     let mut response = Redirect::to("/settings/general").into_response();
-    response.headers_mut().insert(
-        header::SET_COOKIE,
-        pref_set_cookie(
-            TIMESTAMP_COOKIE,
-            &form.timestamp_format,
-            request_secure(&uri, &headers),
-        ),
-    );
+    if let Some(timestamp_format) = form.timestamp_format.as_deref() {
+        response.headers_mut().insert(
+            header::SET_COOKIE,
+            pref_set_cookie(TIMESTAMP_COOKIE, timestamp_format, secure),
+        );
+    }
+    if let Some(language) = form.language.as_deref() {
+        response.headers_mut().append(
+            header::SET_COOKIE,
+            pref_set_cookie(LANGUAGE_COOKIE, language, secure),
+        );
+    }
     response
 }
 
 async fn chat_page(State(app): State<App>, req: Request) -> SettingsResult {
     let theme = theme_from_headers(req.headers());
+    let locale = locale_for_request(&app, req.headers());
     let current = cookie_value(req.headers(), SEND_SHORTCUT_COOKIE)
         .filter(|v| matches!(v.as_str(), "enter" | "mod-enter" | "mod-enter-multiline"))
         .unwrap_or_else(|| "enter".to_string());
     let control = pref_select_form(
+        locale,
         "/settings/chat",
         "send_shortcut",
         &current,
@@ -2172,8 +2383,9 @@ async fn chat_page(State(app): State<App>, req: Request) -> SettingsResult {
     Ok(Html(render_shell(
         &app,
         theme,
+        locale,
         "/settings/chat",
-        "Chat",
+        "settings_chat",
         &content,
     )))
 }
@@ -2209,11 +2421,13 @@ async fn chat_form(
 
 async fn diffs_page(State(app): State<App>, req: Request) -> SettingsResult {
     let theme = theme_from_headers(req.headers());
+    let locale = locale_for_request(&app, req.headers());
     let current = match cookie_value(req.headers(), DIFF_IGNORE_WS_COOKIE).as_deref() {
         Some("0") => "false",
         _ => "true",
     };
     let control = pref_select_form(
+        locale,
         "/settings/diffs",
         "diff_ignore_whitespace",
         current,
@@ -2245,8 +2459,9 @@ async fn diffs_page(State(app): State<App>, req: Request) -> SettingsResult {
     Ok(Html(render_shell(
         &app,
         theme,
+        locale,
         "/settings/diffs",
-        "Diffs & pull requests",
+        "settings_diffs",
         &content,
     )))
 }
@@ -2277,6 +2492,7 @@ async fn diffs_form(
 
 async fn tools_page(State(app): State<App>, req: Request) -> SettingsResult {
     let theme = theme_from_headers(req.headers());
+    let locale = locale_for_request(&app, req.headers());
     let settings = crate::ws::merged_server_settings(&app).map_err(ApiError::bad)?;
     let gateway = settings
         .get("mcpGatewayEnabled")
@@ -2315,14 +2531,16 @@ async fn tools_page(State(app): State<App>, req: Request) -> SettingsResult {
     Ok(Html(render_shell(
         &app,
         theme,
+        locale,
         "/settings/tools",
-        "Tools",
+        "settings_tools",
         &content,
     )))
 }
 
 async fn browser_settings_page(State(app): State<App>, req: Request) -> SettingsResult {
     let theme = theme_from_headers(req.headers());
+    let locale = locale_for_request(&app, req.headers());
     let (status, description) = match crate::browser::browser_binary() {
         Ok(path) => (
             "available",
@@ -2365,8 +2583,9 @@ async fn browser_settings_page(State(app): State<App>, req: Request) -> Settings
     Ok(Html(render_shell(
         &app,
         theme,
+        locale,
         "/settings/browser",
-        "Browser",
+        "settings_browser",
         &content,
     )))
 }
@@ -2377,6 +2596,7 @@ fn env_present(name: &str) -> bool {
 
 async fn secrets_page(State(app): State<App>, req: Request) -> SettingsResult {
     let theme = theme_from_headers(req.headers());
+    let locale = locale_for_request(&app, req.headers());
     let settings = crate::ws::merged_server_settings(&app).map_err(ApiError::bad)?;
     let providers_count = settings
         .get("secretProviders")
@@ -2425,8 +2645,9 @@ async fn secrets_page(State(app): State<App>, req: Request) -> SettingsResult {
     Ok(Html(render_shell(
         &app,
         theme,
+        locale,
         "/settings/secrets",
-        "Secrets",
+        "settings_secrets",
         &content,
     )))
 }
@@ -2449,6 +2670,7 @@ pub(crate) fn url_segment(value: &str) -> String {
 async fn render_devices(
     app: &App,
     theme: ThemeMode,
+    locale: &str,
     manage: bool,
     can_operate: bool,
     error: Option<&str>,
@@ -2640,19 +2862,22 @@ async fn render_devices(
     Ok(Html(render_shell(
         app,
         theme,
+        locale,
         "/settings/devices",
-        "Devices",
+        "settings_devices",
         &content,
     )))
 }
 
 async fn devices_page(State(app): State<App>, req: Request) -> SettingsResult {
     let theme = theme_from_headers(req.headers());
+    let locale = locale_for_request(&app, req.headers());
     let principal = principal(&req);
     let can_operate = principal.is_none_or(|p| p.operates());
     render_devices(
         &app,
         theme,
+        locale,
         can_manage_access(&app, principal),
         can_operate,
         None,
@@ -2681,8 +2906,9 @@ async fn device_host_configure(
     Form(form): Form<DeviceHostConfigureForm>,
 ) -> Response {
     let theme = theme_from_headers(&headers);
+    let locale = locale_for_request(&app, &headers);
     if !principal.operates() {
-        return match render_devices(&app, theme, false, false, Some("This change requires operator access.")).await {
+        return match render_devices(&app, theme, locale, false, false, Some("This change requires operator access.")).await {
             Ok(html) => (StatusCode::FORBIDDEN, html).into_response(),
             Err(error) => error.into_response(),
         };
@@ -2691,7 +2917,7 @@ async fn device_host_configure(
         parse_bool_field(&form.enabled),
         parse_bool_field(&form.agent_access_enabled),
     ) else {
-        return match render_devices(&app, theme, false, true, Some("Device support settings must be on or off.")).await {
+        return match render_devices(&app, theme, locale, false, true, Some("Device support settings must be on or off.")).await {
             Ok(html) => html.into_response(),
             Err(error) => error.into_response(),
         };
@@ -2703,7 +2929,7 @@ async fn device_host_configure(
         prefs.onboarding_completed = true;
     }
     if let Err(error) = crate::ws::device_persist_prefs(&app, prefs) {
-        return match render_devices(&app, theme, false, true, Some(&format!("Could not save device host settings: {error}"))).await {
+        return match render_devices(&app, theme, locale, false, true, Some(&format!("Could not save device host settings: {error}"))).await {
             Ok(html) => html.into_response(),
             Err(error) => error.into_response(),
         };
@@ -2733,8 +2959,9 @@ async fn device_input_form(
     Form(form): Form<DeviceInputForm>,
 ) -> Response {
     let theme = theme_from_headers(&headers);
+    let locale = locale_for_request(&app, &headers);
     if !principal.operates() {
-        return match render_devices(&app, theme, false, false, Some("This change requires operator access.")).await {
+        return match render_devices(&app, theme, locale, false, false, Some("This change requires operator access.")).await {
             Ok(html) => (StatusCode::FORBIDDEN, html).into_response(),
             Err(error) => error.into_response(),
         };
@@ -2752,6 +2979,7 @@ async fn device_input_form(
             match render_devices(
                 &app,
                 theme,
+                locale,
                 false,
                 true,
                 Some(&format!("Could not send {} to the device: {error}", form.key)),
@@ -2782,8 +3010,9 @@ async fn device_revoke(
     Form(form): Form<DeviceRevokeForm>,
 ) -> Response {
     let theme = theme_from_headers(&headers);
+    let locale = locale_for_request(&app, &headers);
     if !can_manage_access(&app, Some(principal)) {
-        return match render_devices(&app, theme, false, false, Some("This change requires operator access.")).await {
+        return match render_devices(&app, theme, locale, false, false, Some("This change requires operator access.")).await {
             Ok(html) => (StatusCode::FORBIDDEN, html).into_response(),
             Err(error) => error.into_response(),
         };
@@ -2793,6 +3022,7 @@ async fn device_revoke(
         Err(error) => match render_devices(
             &app,
             theme,
+            locale,
             true,
             true,
             Some(&format!("Could not revoke the device: {error:#}")),
@@ -2812,8 +3042,9 @@ async fn device_revoke_pairing(
     Form(form): Form<PairingRevokeForm>,
 ) -> Response {
     let theme = theme_from_headers(&headers);
+    let locale = locale_for_request(&app, &headers);
     if !can_manage_access(&app, Some(principal)) {
-        return match render_devices(&app, theme, false, false, Some("This change requires operator access.")).await {
+        return match render_devices(&app, theme, locale, false, false, Some("This change requires operator access.")).await {
             Ok(html) => (StatusCode::FORBIDDEN, html).into_response(),
             Err(error) => error.into_response(),
         };
@@ -2823,6 +3054,7 @@ async fn device_revoke_pairing(
         Err(error) => match render_devices(
             &app,
             theme,
+            locale,
             true,
             true,
             Some(&format!("Could not revoke the pairing code: {error:#}")),
@@ -2864,6 +3096,7 @@ fn cargo_lock_packages() -> Vec<(String, String)> {
 
 async fn licenses_page(State(app): State<App>, req: Request) -> SettingsResult {
     let theme = theme_from_headers(req.headers());
+    let locale = locale_for_request(&app, req.headers());
     let packages = cargo_lock_packages();
     let mut rows = String::new();
     rows.push_str(&settings_row(
@@ -2886,14 +3119,16 @@ async fn licenses_page(State(app): State<App>, req: Request) -> SettingsResult {
     Ok(Html(render_shell(
         &app,
         theme,
+        locale,
         "/settings/open-source-licenses",
-        "Open source licenses",
+        "settings_licenses",
         &content,
     )))
 }
 
 async fn voice_page(State(app): State<App>, req: Request) -> SettingsResult {
     let theme = theme_from_headers(req.headers());
+    let locale = locale_for_request(&app, req.headers());
     let keys = crate::voice::cloud_keys_value(&app).await;
     let mut rows = String::new();
     rows.push_str(&settings_row(
@@ -2930,8 +3165,9 @@ async fn voice_page(State(app): State<App>, req: Request) -> SettingsResult {
     Ok(Html(render_shell(
         &app,
         theme,
+        locale,
         "/settings/voice",
-        "Voice",
+        "settings_voice",
         &content,
     )))
 }
@@ -2942,6 +3178,7 @@ async fn pending_page(
     req: Request,
 ) -> Response {
     let theme = theme_from_headers(req.headers());
+    let locale = locale_for_request(&app, req.headers());
     let path = format!("/settings/{section}");
     let (status, label, title, description) = match section_label(&path) {
         Some(label) if SUPPORTED_PATHS.contains(&path.as_str()) => {
@@ -2962,16 +3199,16 @@ async fn pending_page(
         ),
         None => (
             StatusCode::NOT_FOUND,
-            "Settings",
+            "settings",
             "Unknown settings section",
             "Check the address, or choose a section from the navigation.",
         ),
     };
     let row = settings_row(title, Some(description), None);
-    let content = settings_section("pending", label, true, &row);
+    let content = settings_section("pending", &tr(locale, label), true, &row);
     (
         status,
-        Html(render_shell(&app, theme, &path, label, &content)),
+        Html(render_shell(&app, theme, locale, &path, label, &content)),
     )
         .into_response()
 }
@@ -3056,7 +3293,7 @@ mod tests {
 
     #[test]
     fn appearance_tiles_mark_only_the_current_mode() {
-        let html = appearance_tiles(ThemeMode::Dark);
+        let html = appearance_tiles("en", ThemeMode::Dark);
         assert!(html.contains("action=\"/settings/appearance\""));
         assert!(html.contains("name=\"theme\" value=\"dark\""));
         assert_eq!(html.matches("aria-pressed=\"true\"").count(), 1);

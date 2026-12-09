@@ -19,6 +19,7 @@ mod extra_providers;
 mod forge;
 mod gitcafe;
 mod guest;
+pub mod i18n;
 pub mod import_t3;
 mod issue_tracker;
 mod local_servers;

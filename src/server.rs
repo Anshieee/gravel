@@ -1259,6 +1259,7 @@ async fn render_workspace(
         devices_enabled: crate::ws::device_prefs(&app).enabled,
         appearance: crate::settings_ui::theme_from_headers(&headers).as_str(),
         timestamp_format: crate::settings_ui::timestamp_format_from_headers(&headers),
+        locale: crate::settings_ui::locale_for_request(&app, &headers),
         guest_pending: &guest_pending,
     };
     Ok(Html(web::render(page)))
@@ -1306,6 +1307,7 @@ async fn transcript(
         view.embed,
         crate::settings_ui::theme_from_headers(&headers).as_str(),
         crate::settings_ui::timestamp_format_from_headers(&headers),
+        crate::settings_ui::locale_for_request(&app, &headers),
     )))
 }
 

@@ -37,6 +37,12 @@ To package binaries you already built, pass their directory as the third argumen
 
 The touch-first native client uses the same server and can sign in with a pairing code. The [mobile build instructions](mobile/README.md) cover running the client on a development machine and packaging it for Android and iOS. The mobile client currently covers projects, threads, prompts, cancellation, approval decisions, archived threads, usage counts, workflow definitions, per-thread diffs/files/one-shot terminal/pull requests, and a settings summary.
 
+## Language
+
+The web, desktop and mobile clients are localized into the same 11 locales as upstream T3 Code: English, Deutsch, Español, Français, 日本語, 한국어, Polski, Português (Brasil), Русский, Svenska and 中文（简体）. The message catalogs in [assets/i18n](assets/i18n/UPSTREAM-NOTICE.txt) are adapted from the upstream MIT translation files (see the included upstream notice).
+
+Switching is immediate in every client. In the browser, open **Settings → General → Language**; the choice is kept in a `workbench_language` cookie for that browser and mirrored into the server settings store, so other clients without their own choice follow it. **System default** follows the browser `Accept-Language` list (web) or the host locales (native clients). The desktop client also accepts `--language <locale>` / `WORKBENCH_LANGUAGE` and otherwise remembers its choice in `<data-dir>/language`; the mobile client keeps its choice in its app-private profile and mirrors it to the server when connected. Coverage is partial: the workspace shell, settings navigation, General/Appearance pages and composer prompts are localized, while panel pages, some settings body copy and Intl date/number formatting remain English for now — see [PARITY.md](PARITY.md) §10.
+
 Set `WORKBENCH_URL` and `WORKBENCH_TOKEN_FILE` when connecting to a different authenticated server. The default data directory follows the operating system's application-data convention. Set `WORKBENCH_DATA_DIR` to choose a directory.
 
 To bring over projects and transcripts from an existing T3 Code SQLite backup, import it while the Workbench server is stopped.

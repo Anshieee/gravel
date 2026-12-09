@@ -1,0 +1,45 @@
+Workbench locale catalogs (assets/i18n/*.json)
+===============================================
+
+Most entries in these catalogs are adapted from the upstream T3 Code
+translation catalogs (MIT License, Copyright (c) 2026 T3 Tools Inc.),
+pinned at upstream commit 2d4fe89052d351bc99153ba25b3adf5bd1ad082e:
+
+  apps/web/src/i18n/translations/{de,en,es,fr,ja,ko,pl,pt-BR,ru,sv,zh}.json
+  apps/mobile/src/i18n/translations/{de,en,es,fr,ja,ko,pl,pt-BR,ru,sv,zh}.json
+  apps/desktop/src/i18n/translations/{de,en,es,fr,ja,ko,pl,pt-BR,ru,sv,zh}.json
+
+Upstream catalogs are hash-keyed. Each Workbench key below was selected by
+matching its English source text (or simple {variable} template) against the
+upstream English value with the same flattened text, preferring the web
+catalog, then mobile, then desktop; the same hash's entry was then taken from
+each upstream locale catalog. Plural/select/tag-shaped upstream entries were
+not converted. provenance.json records the upstream file and hash for every
+borrowed key (`web:<hash>`, `mobile:<hash>`, `desktop:<hash>`).
+
+Keys prefixed `local.` are Workbench-authored translations for short UI
+strings that have no upstream counterpart; they are not upstream text.
+
+The upstream MIT license follows (required notice for substantial portions):
+
+MIT License
+
+Copyright (c) 2026 T3 Tools Inc.
+
+Permission is hereby granted, free of charge, to any person obtaining a copy
+of this software and associated documentation files (the "Software"), to deal
+in the Software without restriction, including without limitation the rights
+to use, copy, modify, merge, publish, distribute, sublicense, and/or sell
+copies of the Software, and to permit persons to whom the Software is
+furnished to do so, subject to the following conditions:
+
+The above copyright notice and this permission notice shall be included in all
+copies or substantial portions of the Software.
+
+THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
+IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
+FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE
+AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
+LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
+OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
+SOFTWARE.

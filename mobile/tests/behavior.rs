@@ -13,11 +13,12 @@ use std::{
 };
 
 use workbench_mobile::{
-    ThreadFilesView, add_local_project, cancel_thread, decide_approval, fetch_archived_threads,
+    TerminalCommand, ThreadFilesView, add_local_project, cancel_thread, decide_approval, fetch_archived_threads,
     fetch_issue_detail, fetch_issue_trackers, fetch_lists, fetch_older_issue_comments,
     fetch_scope_issues, fetch_snapshot, fetch_thread_files, fetch_thread_forge,
-    fetch_thread_pull_requests, fetch_tracker_probe, fetch_workflow_definitions, http_client,
+    fetch_thread_pull_requests, fetch_terminal_session, fetch_tracker_probe, fetch_workflow_definitions, http_client,
     redeem_pairing, register_project, run_terminal_command, send_prompt, set_thread_archived,
+    strip_ansi_escapes, terminal_action,
 };
 
 const DEVICE_TOKEN: &str = "wbd_0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef";
@@ -101,7 +102,19 @@ fn respond(stream: &mut TcpStream, status: &str, content_type: &str, body: &str)
     let _ = stream.flush();
 }
 
-fn handle(stream: &mut TcpStream, seen: &Arc<Mutex<Vec<Recorded>>>) {
+/// Stateful fake for the one-terminal-per-thread session: `open` starts
+/// it, `input`/`interrupt` append to its scrollback, `close` drops it.
+#[derive(Default)]
+struct StubTerminal {
+    open: bool,
+    text: String,
+}
+
+fn handle(
+    stream: &mut TcpStream,
+    seen: &Arc<Mutex<Vec<Recorded>>>,
+    terminal: &Arc<Mutex<StubTerminal>>,
+) {
     let Some(request) = read_request(stream) else {
         return;
     };
@@ -290,6 +303,71 @@ fn handle(stream: &mut TcpStream, seen: &Arc<Mutex<Vec<Recorded>>>) {
             "application/json",
             r#"{"directory":"/data/workflows","single":false,"files":[{"name":"nightly.ts","source":"T3.workflow({})","workflows":[{"name":"nightly"}],"problems":[]}],"problems":[],"revision":3,"problem":null}"#,
         );
+    } else if path == "/api/v1/threads/7/terminal/session" {
+        let snapshot = |state: &StubTerminal| {
+            if state.open {
+                serde_json::json!({ "text": state.text, "running": true }).to_string()
+            } else {
+                "null".to_owned()
+            }
+        };
+        if method == "GET" {
+            let state = terminal.lock().unwrap();
+            respond(stream, "200 OK", "application/json", &snapshot(&state));
+        } else {
+            let parsed: serde_json::Value =
+                serde_json::from_str(&body).unwrap_or(serde_json::Value::Null);
+            let operation = parsed["operation"].as_str().unwrap_or_default();
+            let mut state = terminal.lock().unwrap();
+            match operation {
+                "open" => {
+                    state.open = true;
+                    state.text = "$ ".to_owned();
+                    respond(stream, "200 OK", "application/json", &snapshot(&state));
+                }
+                "input" if !state.open => {
+                    respond(
+                        stream,
+                        "400 Bad Request",
+                        "application/json",
+                        r#"{"error":"terminal for thread 7 is not open; open it first"}"#,
+                    );
+                }
+                "input" => {
+                    let input = parsed["input"].as_str().unwrap_or_default();
+                    state.text.push_str(input);
+                    if input.contains("mobile-hello") {
+                        state.text.push_str("mobile-hello\r\n$ ");
+                    }
+                    respond(stream, "200 OK", "application/json", &snapshot(&state));
+                }
+                "interrupt" if !state.open => {
+                    respond(
+                        stream,
+                        "400 Bad Request",
+                        "application/json",
+                        r#"{"error":"terminal for thread 7 is not open; open it first"}"#,
+                    );
+                }
+                "interrupt" => {
+                    state.text.push_str("^C\r\n$ ");
+                    respond(stream, "200 OK", "application/json", &snapshot(&state));
+                }
+                "close" => {
+                    state.open = false;
+                    state.text.clear();
+                    respond(stream, "200 OK", "application/json", "null");
+                }
+                _ => {
+                    respond(
+                        stream,
+                        "400 Bad Request",
+                        "application/json",
+                        r#"{"error":"unknown terminal operation"}"#,
+                    );
+                }
+            }
+        }
     } else if path.starts_with("/redirect-me") {
         // A redirect must never be followed (no token leakage).
         let _ = stream.write_all(
@@ -310,11 +388,13 @@ fn start_stub() -> Stub {
     let port = listener.local_addr().unwrap().port();
     let seen = Arc::new(Mutex::new(Vec::new()));
     let seen_thread = seen.clone();
+    let terminal_thread = Arc::new(Mutex::new(StubTerminal::default()));
     let handle = thread::spawn(move || {
         for stream in listener.incoming() {
             let Ok(mut stream) = stream else { continue };
             let seen = seen_thread.clone();
-            thread::spawn(move || handle(&mut stream, &seen));
+            let terminal = terminal_thread.clone();
+            thread::spawn(move || handle(&mut stream, &seen, &terminal));
         }
     });
     Stub {
@@ -814,6 +894,178 @@ async fn archived_files_workflows_terminal_and_prs_hit_documented_endpoints() {
         .unwrap();
     assert_eq!(terminal.method, "POST");
     assert!(terminal.body.contains("echo hello"), "{}", terminal.body);
+
+    stub.shutdown();
+}
+
+#[tokio::test]
+async fn terminal_open_type_interrupt_close_and_errors_hit_session_endpoint() {
+    let stub = start_stub();
+    let client = http_client().unwrap();
+
+    // No terminal yet: the snapshot read answers `null`.
+    assert_eq!(
+        fetch_terminal_session(&client, &stub.base, Some("tok_test123"), 7)
+            .await
+            .unwrap(),
+        None
+    );
+
+    // Typing before opening surfaces the host refusal verbatim.
+    let err = terminal_action(
+        &client,
+        &stub.base,
+        Some("tok_test123"),
+        7,
+        &TerminalCommand::Input("echo mobile-hello".into()),
+    )
+    .await
+    .unwrap_err();
+    assert!(err.message.contains("not open"), "{}", err.message);
+    assert!(!err.unauthorized);
+
+    // Open starts the shell; the action answer is the live snapshot.
+    let opened = terminal_action(
+        &client,
+        &stub.base,
+        Some("tok_test123"),
+        7,
+        &TerminalCommand::Open,
+    )
+    .await
+    .unwrap()
+    .expect("open returns a session");
+    assert!(opened.running);
+    assert_eq!(opened.text, "$ ");
+
+    // A typed command round-trips (newline appended by the client) and
+    // the refreshed snapshot carries the echoed output.
+    let after_input = terminal_action(
+        &client,
+        &stub.base,
+        Some("tok_test123"),
+        7,
+        &TerminalCommand::Input("echo mobile-hello".into()),
+    )
+    .await
+    .unwrap()
+    .expect("input returns a session");
+    assert!(
+        strip_ansi_escapes(&after_input.text).contains("mobile-hello"),
+        "output was: {:?}",
+        after_input.text
+    );
+    let fetched = fetch_terminal_session(&client, &stub.base, Some("tok_test123"), 7)
+        .await
+        .unwrap()
+        .expect("session stays open");
+    assert_eq!(fetched.text, after_input.text);
+
+    // Ctrl+C answers with the interrupted prompt line.
+    let after_interrupt = terminal_action(
+        &client,
+        &stub.base,
+        Some("tok_test123"),
+        7,
+        &TerminalCommand::Interrupt,
+    )
+    .await
+    .unwrap()
+    .expect("interrupt returns a session");
+    assert!(after_interrupt.text.contains("^C"));
+
+    // Oversized / NUL input is refused locally: no request is sent.
+    let before = stub.recorded().len();
+    let err = terminal_action(
+        &client,
+        &stub.base,
+        Some("tok_test123"),
+        7,
+        &TerminalCommand::Input("x".repeat(16_385)),
+    )
+    .await
+    .unwrap_err();
+    assert!(err.message.contains("too large"), "{}", err.message);
+    let err = terminal_action(
+        &client,
+        &stub.base,
+        Some("tok_test123"),
+        7,
+        &TerminalCommand::Input("a\0b".into()),
+    )
+    .await
+    .unwrap_err();
+    assert!(err.message.contains("NUL"), "{}", err.message);
+    assert_eq!(stub.recorded().len(), before, "no request may be sent");
+
+    // Close ends the shell; afterwards the snapshot is `null` again and
+    // typing fails honestly until reopened.
+    assert_eq!(
+        terminal_action(
+            &client,
+            &stub.base,
+            Some("tok_test123"),
+            7,
+            &TerminalCommand::Close,
+        )
+        .await
+        .unwrap(),
+        None
+    );
+    assert_eq!(
+        fetch_terminal_session(&client, &stub.base, Some("tok_test123"), 7)
+            .await
+            .unwrap(),
+        None
+    );
+    let err = terminal_action(
+        &client,
+        &stub.base,
+        Some("tok_test123"),
+        7,
+        &TerminalCommand::Interrupt,
+    )
+    .await
+    .unwrap_err();
+    assert!(err.message.contains("not open"), "{}", err.message);
+
+    // Every terminal call hit the session endpoint with the bearer token;
+    // bodies carry the exact host operation strings (and the newline).
+    let seen = stub.recorded();
+    let terminal_calls: Vec<&Recorded> = seen
+        .iter()
+        .filter(|r| r.path == "/api/v1/threads/7/terminal/session")
+        .collect();
+    assert!(!terminal_calls.is_empty());
+    for call in &terminal_calls {
+        assert_eq!(call.authorization.as_deref(), Some("Bearer tok_test123"));
+    }
+    let bodies: Vec<serde_json::Value> = terminal_calls
+        .iter()
+        .filter(|r| r.method == "POST")
+        .map(|r| serde_json::from_str(&r.body).unwrap())
+        .collect();
+    assert!(
+        bodies
+            .iter()
+            .any(|b| b == &serde_json::json!({"operation":"open"}))
+    );
+    assert!(
+        bodies
+            .iter()
+            .any(|b| b == &serde_json::json!({"operation":"input","input":"echo mobile-hello\n"})),
+        "{bodies:?}"
+    );
+    assert!(
+        bodies
+            .iter()
+            .any(|b| b == &serde_json::json!({"operation":"interrupt"}))
+    );
+    assert!(
+        bodies
+            .iter()
+            .any(|b| b == &serde_json::json!({"operation":"close"}))
+    );
 
     stub.shutdown();
 }

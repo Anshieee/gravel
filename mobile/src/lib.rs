@@ -610,6 +610,237 @@ pub async fn decide_approval(
 }
 
 // ---------------------------------------------------------------------------
+// Thread terminal (PARITY §3 — upstream `features/terminal`)
+// ---------------------------------------------------------------------------
+//
+// Mirrors upstream `ThreadTerminalRouteScreen` as far as this server's
+// real APIs go, for the one terminal per thread the host keeps:
+//
+// * state/output: `GET /api/v1/threads/{id}/terminal/session` returns
+//   `null` (no terminal open) or `{text, running}` — the full scrollback
+//   with ANSI escapes, exactly like the web terminal panel's snapshot.
+//   The mobile client refreshes that snapshot on a timer (see app.rs)
+//   instead of holding the SSE stream at
+//   `/api/v1/threads/{id}/terminal/events` or a WS `terminal.observe`
+//   stream open; both exist host-side, but a bounded snapshot refresh
+//   fits this client's single-flight request model and survives being
+//   backgrounded. Output is shown as plain text (ANSI stripped, see
+//   [`terminal_display_text`]) — there is no terminal emulator rendering.
+// * actions: `POST .../terminal/session` with `{operation}` — `open`
+//   (starts the thread's shell in its cwd, or restarts an exited one),
+//   `input` (typed command text; the host appends the newline, like its
+//   web panel), `interrupt` (Ctrl+C), and `close` (ends the shell). Each
+//   answers with the post-action snapshot (`null` after close).
+// * capability: upstream splits `terminal:read` (observe) from
+//   `terminal:operate` (open/type/close). This client's read-only
+//   sessions (`access == Some("read-only")`) therefore get the GET
+//   refresh but no mutations — the host enforces the same split (its
+//   guard 403s every POST for read-only devices and allows the GET
+//   read paths), so a stale UI can never operate a terminal it should
+//   only watch. Archived threads are refused host-side for every
+//   operation except `close`.
+
+/// Mirrors the server's terminal input limit (`panels.rs` `TerminalAction`).
+pub const MAX_TERMINAL_INPUT_BYTES: usize = 16_384;
+/// Cap on the plain-text scrollback handed to the UI. The host retains up
+/// to 256 KiB of raw PTY output per terminal; rendering all of it as one
+/// egui label every frame is wasteful, so only the tail is shown.
+pub const MAX_TERMINAL_DISPLAY_BYTES: usize = 64 * 1024;
+
+/// `GET /api/v1/threads/{id}/terminal/session` payload (host
+/// `pty::TerminalSnapshot`): the full scrollback, ANSI escapes included.
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
+pub struct TerminalSessionView {
+    #[serde(default)]
+    pub text: String,
+    #[serde(default)]
+    pub running: bool,
+}
+
+/// One terminal mutation for `POST .../terminal/session`. `Input` carries
+/// the typed command text (a trailing newline is added when sending,
+/// mirroring the host web panel); `Interrupt` sends Ctrl+C.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum TerminalCommand {
+    Open,
+    Input(String),
+    Interrupt,
+    Close,
+}
+
+impl TerminalCommand {
+    /// The host `operation` string for this command.
+    pub fn operation(&self) -> &'static str {
+        match self {
+            TerminalCommand::Open => "open",
+            TerminalCommand::Input(_) => "input",
+            TerminalCommand::Interrupt => "interrupt",
+            TerminalCommand::Close => "close",
+        }
+    }
+}
+
+/// Validate typed terminal input the way the host does before sending:
+/// at most [`MAX_TERMINAL_INPUT_BYTES`] bytes, no NUL, and a trailing
+/// newline appended when missing (an empty line is a bare Enter, which
+/// shells answer with a fresh prompt). Idempotent on already-newlined
+/// text, so callers may normalise for validation and again for sending.
+pub fn normalize_terminal_input(raw: &str) -> Result<String, String> {
+    if raw.len() > MAX_TERMINAL_INPUT_BYTES {
+        return Err(format!(
+            "Terminal input is too large ({} bytes; limit is {MAX_TERMINAL_INPUT_BYTES}).",
+            raw.len()
+        ));
+    }
+    if raw.contains('\0') {
+        return Err("Terminal input cannot contain NUL bytes.".into());
+    }
+    let mut input = raw.to_owned();
+    if !input.ends_with('\n') {
+        input.push('\n');
+    }
+    Ok(input)
+}
+
+/// Whether this session's access level permits terminal operations
+/// (upstream `terminal:operate`). Read-only sessions may observe output
+/// (`terminal:read`) but never open/type/interrupt/close; the host
+/// enforces the same split, this is only the local gate.
+pub fn terminal_can_operate(access: Option<&str>) -> bool {
+    access_allows_mutation(access)
+}
+
+/// Upstream `getTerminalStatusLabel` for the states this host reports:
+/// no session yet, a live shell, or an exited shell whose scrollback is
+/// still pinned. (The host snapshot carries no subprocess flag, so there
+/// is no separate "Task running" state here.)
+pub fn terminal_status_label(session: Option<&TerminalSessionView>) -> &'static str {
+    match session {
+        None => "Not started",
+        Some(view) if view.running => "Running",
+        Some(_) => "Exited",
+    }
+}
+
+/// Strip ANSI/OSC escape sequences and other control bytes from raw PTY
+/// scrollback, keeping newlines/tabs and folding carriage returns the
+/// way a dumb terminal would: `\r\n` stays a line ending, a lone `\r`
+/// (progress redraws, prompt rewrites) becomes a line ending too.
+pub fn strip_ansi_escapes(text: &str) -> String {
+    let mut out = String::with_capacity(text.len());
+    let mut chars = text.chars().peekable();
+    while let Some(c) = chars.next() {
+        match c {
+            '\u{1b}' => match chars.next() {
+                // CSI: ESC [ params/intermediates final-byte(@-~)
+                Some('[') => {
+                    for next in chars.by_ref() {
+                        if ('\u{40}'..='\u{7e}').contains(&next) {
+                            break;
+                        }
+                    }
+                }
+                // OSC: ESC ] ... terminated by BEL or ESC \
+                Some(']') => {
+                    let mut prev_was_esc = false;
+                    for next in chars.by_ref() {
+                        if next == '\u{07}' || (prev_was_esc && next == '\\') {
+                            break;
+                        }
+                        prev_was_esc = next == '\u{1b}';
+                    }
+                }
+                // Character-set designators take one extra byte.
+                Some('(' | ')' | '*' | '+') => {
+                    let _ = chars.next();
+                }
+                // Any other escape drops both bytes (ESC + final).
+                Some(_) | None => {}
+            },
+            '\r' => {
+                if chars.peek() != Some(&'\n') {
+                    out.push('\n');
+                }
+            }
+            c if c == '\n' || c == '\t' => out.push(c),
+            c if c.is_control() => {}
+            c => out.push(c),
+        }
+    }
+    out
+}
+
+/// Plain-text scrollback for display: ANSI-stripped, and when the shell
+/// has produced more than [`MAX_TERMINAL_DISPLAY_BYTES`] the tail only,
+/// marked with an omission note (the host keeps the full history; this
+/// client just does not render megabytes of it in one label).
+pub fn terminal_display_text(raw: &str) -> String {
+    let plain = strip_ansi_escapes(raw);
+    if plain.len() <= MAX_TERMINAL_DISPLAY_BYTES {
+        return plain;
+    }
+    let mut start = plain.len() - MAX_TERMINAL_DISPLAY_BYTES;
+    while start < plain.len() && !plain.is_char_boundary(start) {
+        start += 1;
+    }
+    // Prefer starting at a line boundary so the tail is not mid-word.
+    let tail = match plain[start..].find('\n') {
+        Some(offset) if offset < 4096 => &plain[start + offset + 1..],
+        _ => &plain[start..],
+    };
+    format!("… earlier terminal output omitted …\n{tail}")
+}
+
+/// `GET /api/v1/threads/{id}/terminal/session`: `Ok(None)` when no
+/// terminal is open for the thread (never opened, closed, or the host
+/// restarted).
+pub async fn fetch_terminal_session(
+    client: &Client,
+    origin: &Url,
+    token: Option<&str>,
+    thread_id: i64,
+) -> Result<Option<TerminalSessionView>, ApiError> {
+    request_json(
+        client,
+        Method::GET,
+        origin,
+        token,
+        &format!("/threads/{thread_id}/terminal/session"),
+        None,
+    )
+    .await
+}
+
+/// `POST /api/v1/threads/{id}/terminal/session` with one
+/// [`TerminalCommand`]; answers with the post-action snapshot (`null`
+/// after close). Input is validated/normalised before any request, so
+/// oversized or NUL-bearing text fails locally with no round-trip.
+pub async fn terminal_action(
+    client: &Client,
+    origin: &Url,
+    token: Option<&str>,
+    thread_id: i64,
+    command: &TerminalCommand,
+) -> Result<Option<TerminalSessionView>, ApiError> {
+    let body = match command {
+        TerminalCommand::Input(text) => {
+            let input = normalize_terminal_input(text).map_err(api_err)?;
+            serde_json::json!({ "operation": "input", "input": input })
+        }
+        other => serde_json::json!({ "operation": other.operation() }),
+    };
+    request_json(
+        client,
+        Method::POST,
+        origin,
+        token,
+        &format!("/threads/{thread_id}/terminal/session"),
+        Some(body),
+    )
+    .await
+}
+
+// ---------------------------------------------------------------------------
 // New-task flow: project / provider+model / branch destination (PARITY §3)
 // ---------------------------------------------------------------------------
 //
@@ -3413,6 +3644,74 @@ mod tests {
         assert!(access_allows_mutation(Some("operator")));
         assert!(access_allows_mutation(Some("admin")));
         assert!(!access_allows_mutation(Some("read-only")));
+    }
+
+    #[test]
+    fn terminal_input_status_and_capability_rules() {
+        // Newline is appended exactly once; empty input is a bare Enter.
+        assert_eq!(normalize_terminal_input("pwd").unwrap(), "pwd\n");
+        assert_eq!(normalize_terminal_input("pwd\n").unwrap(), "pwd\n");
+        assert_eq!(normalize_terminal_input("").unwrap(), "\n");
+        assert_eq!(
+            normalize_terminal_input(&"x".repeat(MAX_TERMINAL_INPUT_BYTES))
+                .unwrap()
+                .len(),
+            MAX_TERMINAL_INPUT_BYTES + 1
+        );
+        assert!(normalize_terminal_input(&"x".repeat(MAX_TERMINAL_INPUT_BYTES + 1)).is_err());
+        assert!(normalize_terminal_input("a\0b").is_err());
+
+        // Read-only may observe but not operate (upstream terminal:read
+        // vs terminal:operate); unknown/manual tokens pass through to
+        // the host, which stays the authority (403 for read-only).
+        assert!(terminal_can_operate(None));
+        assert!(terminal_can_operate(Some("operator")));
+        assert!(!terminal_can_operate(Some("read-only")));
+
+        assert_eq!(terminal_status_label(None), "Not started");
+        assert_eq!(
+            terminal_status_label(Some(&TerminalSessionView {
+                text: String::new(),
+                running: true,
+            })),
+            "Running"
+        );
+        assert_eq!(
+            terminal_status_label(Some(&TerminalSessionView {
+                text: "bye".into(),
+                running: false,
+            })),
+            "Exited"
+        );
+
+        assert_eq!(TerminalCommand::Open.operation(), "open");
+        assert_eq!(TerminalCommand::Input("x".into()).operation(), "input");
+        assert_eq!(TerminalCommand::Interrupt.operation(), "interrupt");
+        assert_eq!(TerminalCommand::Close.operation(), "close");
+    }
+
+    #[test]
+    fn terminal_output_is_stripped_and_tail_capped() {
+        // CSI colour/cursor codes and a hyperlinked OSC vanish; the
+        // printable text and line structure survive.
+        let raw = "\u{1b}[1m$ \u{1b}[32mecho hi\u{1b}[0m\r\n\u{1b}]8;;https://example.com\u{07}hi\u{1b}]8;;\u{07}\r\n\
+                   \u{1b}[2Kprogress 50%\rprogress 100%\n\u{07}done\t!\u{1b}[?25l";
+        assert_eq!(
+            strip_ansi_escapes(raw),
+            "$ echo hi\nhi\nprogress 50%\nprogress 100%\ndone\t!"
+        );
+        // A lone trailing ESC and partial sequences never panic or leak.
+        assert_eq!(strip_ansi_escapes("a\u{1b}"), "a");
+        assert_eq!(strip_ansi_escapes("a\u{1b}["), "a");
+
+        // Short output passes through untouched (stderr marker absent).
+        assert_eq!(terminal_display_text("one\ntwo"), "one\ntwo");
+        // Long output is tail-capped with an omission note.
+        let long = "x".repeat(MAX_TERMINAL_DISPLAY_BYTES + 5000);
+        let shown = terminal_display_text(&long);
+        assert!(shown.starts_with("… earlier terminal output omitted …\n"));
+        assert!(shown.len() <= MAX_TERMINAL_DISPLAY_BYTES + 64);
+        assert!(shown.ends_with("xxxx"));
     }
 
     #[test]

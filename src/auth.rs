@@ -542,6 +542,8 @@ fn read_only_route(method: &Method, path: &str) -> bool {
     match (kind, segments.next(), segments.next()) {
         (None, None, None) => true,
         (Some("events"), None, None) => true,
+        (Some("events"), Some("terminal"), Some("session" | "events")) => segments.next().is_none(),
+        (Some("export"), Some("terminal"), Some("output")) => segments.next().is_none(),
         (Some(expected), Some(actual), None) => expected == actual,
         _ => false,
     }

@@ -320,12 +320,29 @@ async fn device_pairing_narrows_access_persists_and_revokes() -> Result<()> {
     assert!(!workspace.contains("Send prompt") && !workspace.contains("Device access"));
     let trackers = auth_request(&router, Method::GET, "/api/v1/issue-trackers", Some(device), None).await?;
     assert_eq!(trackers.status(), StatusCode::OK);
+    // Terminal read (`terminal:read`): a read-only device may refresh the
+    // snapshot (here `null` — no terminal opened yet) but operating the
+    // terminal stays forbidden (asserted in the denied list below).
+    let terminal_read = auth_request(
+        &router,
+        Method::GET,
+        &format!("/api/v1/threads/{}/terminal/session", thread.id),
+        Some(device),
+        None,
+    )
+    .await?;
+    assert_eq!(terminal_read.status(), StatusCode::OK);
+    assert_eq!(text(terminal_read).await?.trim(), "null");
     for (method, path) in [
         (
             Method::GET,
             format!("/api/v1/threads/{}/files?path=.", thread.id),
         ),
         (Method::POST, format!("/api/v1/threads/{}/send", thread.id)),
+        (
+            Method::POST,
+            format!("/api/v1/threads/{}/terminal/session", thread.id),
+        ),
         (Method::GET, "/issues".into()),
         (Method::POST, "/api/v1/issue-trackers/jira/scopes/ENG/issues".into()),
         (Method::GET, "/api/v1/auth/devices".into()),

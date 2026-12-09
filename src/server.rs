@@ -1316,7 +1316,7 @@ fn id_str(id: i64) -> String {
     id.to_string()
 }
 
-fn thread_title(thread: &Thread) -> &str {
+pub(crate) fn thread_title(thread: &Thread) -> &str {
     if thread.title.trim().is_empty() {
         "Untitled thread"
     } else {
@@ -1359,7 +1359,7 @@ fn conversation_message(
     })
 }
 
-fn turn_item(
+pub(crate) fn turn_item(
     message: &crate::store::Message,
     thread_id: i64,
     ordinal: usize,

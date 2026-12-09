@@ -549,21 +549,21 @@ protocol, projections, and subscriptions are Pending.
 | `orchestration.dispatchCommand` | WS `orchestration.dispatchCommand` (`src/ws.rs` subset: thread.create/archive/unarchive/pin/unpin/stop, thread.metadata.update (title only), thread.runtime-mode.set, thread.model-selection.set/provider.switch, message.dispatch (start_immediately/queue_after_active, text-only), runtime-request.respond (decision only)); REST thread actions remain the form analogue | Partial | Exercised 2026-12-09 over a real websocket (pin/metadata/runtime-mode/create apply to store; snooze + defer_start are honest defects). Gaps: remaining ~35 command types are `unsupported command` defects; client-minted ids ignored (store-assigned numeric); `sequence` is max message id, not a global event sequence; no command-id dedupe/log |
 | `orchestration.getTurnDiff` | run-diff panel | Partial |
 | `orchestration.getFullThreadDiff` | — | Pending |
-| `orchestration.searchThreads` | `GET /api/v1/search` | Partial |
+| `orchestration.searchThreads` | WS `orchestration.searchThreads` (`src/ws.rs` → `store::search`, hits mapped to `OrchestrationThreadSearchMatch`); `GET /api/v1/search` | Partial | Exercised 2026-12-09 over a real websocket. Gaps: quality scores omitted, `olderSettledBefore` extra rows not implemented, title-only hits use `source:user` with null timestamp |
 | `orchestration.searchThread` | `GET /api/v1/search` | Partial |
 | `orchestration.searchThreadStream` | — | Pending |
-| `orchestration.getArchivedShellSnapshot` | archived threads list | Partial |
-| `orchestration.getThreadFamily` | parent/child links in thread view | Partial |
-| `orchestration.getThreadTitles` | thread list titles | Partial |
-| `orchestration.getThreadLinkMetadata` | — | Pending |
-| `orchestration.getWorktreeThreadIds` | — | Pending |
-| `orchestration.getOlderSettledThreads` | — | Pending |
+| `orchestration.getArchivedShellSnapshot` | WS `orchestration.getArchivedShellSnapshot` (`src/ws.rs` → shell value, archived threads) | Partial | Exercised 2026-12-09 over a real websocket. Gaps: compact-wire options ignored |
+| `orchestration.getThreadFamily` | WS `orchestration.getThreadFamily` (`src/ws.rs`: root-subtree filter over shell rows via parent-chain walk) | Partial | Exercised 2026-12-09. Gaps: forks have no distinct lineage kind (delegates only), compact options ignored |
+| `orchestration.getThreadTitles` | WS `orchestration.getThreadTitles` (`src/ws.rs` record of existing threads incl. archived) | Partial | Exercised 2026-12-09 (unknown ids absent). Gap: none known beyond transport notes in §5 intro |
+| `orchestration.getThreadLinkMetadata` | WS `orchestration.getThreadLinkMetadata` (`src/ws.rs` `{title, projectId}` record) | Partial | Exercised 2026-12-09. Gap: none beyond §5 intro |
+| `orchestration.getWorktreeThreadIds` | WS `orchestration.getWorktreeThreadIds` (`src/ws.rs` cwd equality over active+archived) | Partial | Exercised 2026-12-09. Gap: exact path string match (no canonicalization beyond stored cwd) |
+| `orchestration.getOlderSettledThreads` | WS `orchestration.getOlderSettledThreads` (`src/ws.rs`: settled = non-running active threads, settledAt = latest message ts; cursor/limit/counts) | Partial | Exercised 2026-12-09. Gaps: no true settle-time tracking (derived from messages), compact options ignored |
 | `orchestration.getThreadProjection` | WS `orchestration.getThreadProjection` (`src/ws.rs`) reusing the HTTP projection builder; also `GET /api/orchestration/threads/{id}` | Partial | Exercised 2026-12-09 over a real websocket. Gaps: `fields`/`subagentId` slicing ignored, projection gaps as in §4b threadSnapshot |
 | `orchestration.getWorkflowScript` | — | Pending |
 | `orchestration.getNativeChildWork` | delegate child threads | Partial |
 | `orchestration.stopWorkflow` | — | Pending |
-| `orchestration.forceStopThread` | `POST .../cancel` | Partial |
-| `orchestration.getTurnItem` | transcript messages | Partial |
+| `orchestration.forceStopThread` | WS `orchestration.forceStopThread` (`src/ws.rs` → `App::cancel`, runId supersede check); `POST .../cancel` | Partial | Exercised 2026-12-09 (idle thread = defect). Gaps: outcome always `killed` (no released/releasing/shared distinction), typed superseded error not reproduced |
+| `orchestration.getTurnItem` | WS `orchestration.getTurnItem` (`src/ws.rs` → projected turn item by message id, null when absent) | Partial | Exercised 2026-12-09. Gaps: only message-backed items exist (no tool/plan items), revision ignored |
 | `orchestration.launchThread` | WS `orchestration.launchThread` (`src/ws.rs`): root/worktree/existing_worktree strategies, resume by threadId, initialMessage send; also `POST /api/v1/threads` | Partial | Exercised 2026-12-09 over a real websocket (create + resume). Gaps: `commandId` not logged (no dedupe), title generation/group ignored, `worktree` strategy maps baseRef→branch approx |
 | `orchestration.subscribeShell` | WS `orchestration.subscribeShell` (`src/ws.rs`): snapshot chunk then full re-snapshot per update; also SSE `GET /api/v1/threads/{id}/events` (per-thread) | Partial | Exercised 2026-12-09 (initial chunk, resend on pin update, silence after Interrupt). Gaps: no `thread.updated`/`thread.patched` deltas, no cursor/resume replay, ack frames ignored |
 | `orchestration.subscribeThread` | WS `orchestration.subscribeThread` (`src/ws.rs`): snapshot chunk then full re-snapshot per thread update; also SSE events | Partial | Exercised 2026-12-09 (initial chunk, resend on pin update, silence after Interrupt). Gaps: no domain-event/text-delta items, `afterSequence` resume ignored |

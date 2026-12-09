@@ -1765,6 +1765,127 @@ async fn websocket_rpc_probe_projection_subscribe_and_launch() -> Result<()> {
     let reply = recv_json(&mut socket).await?;
     assert_eq!(reply["exit"]["_tag"], "Failure", "{reply}");
 
+    // §5h batch: titles, link metadata, family, worktree ids, archived
+    // shell, older settled, search, turn item, force-stop.
+    send_json(
+        &mut socket,
+        json!({"_tag": "Request", "id": 30, "tag": "orchestration.getThreadTitles", "payload": {"threadIds": [thread.id.to_string(), launched_id.clone(), "9999"]}, "headers": []}),
+    )
+    .await?;
+    let reply = recv_json(&mut socket).await?;
+    assert_eq!(reply["exit"]["_tag"], "Success", "{reply}");
+    assert_eq!(
+        reply["exit"]["value"][thread.id.to_string()],
+        "Renamed over WS"
+    );
+    assert!(reply["exit"]["value"].get("9999").is_none());
+
+    send_json(
+        &mut socket,
+        json!({"_tag": "Request", "id": 31, "tag": "orchestration.getThreadLinkMetadata", "payload": {"threadIds": [thread.id.to_string()]}, "headers": []}),
+    )
+    .await?;
+    let reply = recv_json(&mut socket).await?;
+    assert_eq!(
+        reply["exit"]["value"][thread.id.to_string()]["projectId"],
+        project.id.to_string()
+    );
+
+    send_json(
+        &mut socket,
+        json!({"_tag": "Request", "id": 32, "tag": "orchestration.getWorktreeThreadIds", "payload": {"worktreePath": directory.path().to_str().unwrap()}, "headers": []}),
+    )
+    .await?;
+    let reply = recv_json(&mut socket).await?;
+    assert_eq!(reply["exit"]["_tag"], "Success", "{reply}");
+    assert!(reply["exit"]["value"]["threadIds"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .any(|id| id == &json!(thread.id.to_string())));
+
+    send_json(
+        &mut socket,
+        json!({"_tag": "Request", "id": 33, "tag": "orchestration.getArchivedShellSnapshot", "payload": {}, "headers": []}),
+    )
+    .await?;
+    let reply = recv_json(&mut socket).await?;
+    assert_eq!(reply["exit"]["_tag"], "Success", "{reply}");
+    assert_eq!(reply["exit"]["value"]["schemaVersion"], 1);
+    assert_eq!(reply["exit"]["value"]["threads"], json!([]));
+
+    send_json(
+        &mut socket,
+        json!({"_tag": "Request", "id": 34, "tag": "orchestration.getOlderSettledThreads", "payload": {"before": {"settledAt": "9999-12-31T23:59:59Z"}, "limit": 50}, "headers": []}),
+    )
+    .await?;
+    let reply = recv_json(&mut socket).await?;
+    assert_eq!(reply["exit"]["_tag"], "Success", "{reply}");
+    assert!(reply["exit"]["value"]["threads"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .any(|t| t["id"] == json!(thread.id.to_string())));
+
+    send_json(
+        &mut socket,
+        json!({"_tag": "Request", "id": 35, "tag": "orchestration.searchThreads", "payload": {"query": "hello"}, "headers": []}),
+    )
+    .await?;
+    let reply = recv_json(&mut socket).await?;
+    assert_eq!(reply["exit"]["_tag"], "Success", "{reply}");
+    assert!(reply["exit"]["value"]["matches"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .any(|m| m["threadId"] == json!(thread.id.to_string())));
+
+    let first_message_id = store.snapshot(thread.id)?.expect("snapshot").messages[0].id;
+    send_json(
+        &mut socket,
+        json!({"_tag": "Request", "id": 36, "tag": "orchestration.searchThread", "payload": {"threadId": thread.id.to_string(), "query": "hello"}, "headers": []}),
+    )
+    .await?;
+    let reply = recv_json(&mut socket).await?;
+    assert_eq!(reply["exit"]["value"]["totalMatches"], 1, "{reply}");
+    assert_eq!(
+        reply["exit"]["value"]["match"]["entryId"],
+        first_message_id.to_string()
+    );
+
+    send_json(
+        &mut socket,
+        json!({"_tag": "Request", "id": 37, "tag": "orchestration.getTurnItem", "payload": {"threadId": thread.id.to_string(), "itemId": first_message_id.to_string()}, "headers": []}),
+    )
+    .await?;
+    let reply = recv_json(&mut socket).await?;
+    assert_eq!(reply["exit"]["value"]["item"]["type"], "user_message");
+
+    send_json(
+        &mut socket,
+        json!({"_tag": "Request", "id": 38, "tag": "orchestration.getThreadFamily", "payload": {"threadId": launched_id.clone()}, "headers": []}),
+    )
+    .await?;
+    let reply = recv_json(&mut socket).await?;
+    assert_eq!(reply["exit"]["_tag"], "Success", "{reply}");
+    assert!(reply["exit"]["value"]["threads"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .any(|t| t["id"] == json!(launched_id)));
+
+    send_json(
+        &mut socket,
+        json!({"_tag": "Request", "id": 39, "tag": "orchestration.forceStopThread", "payload": {"threadId": thread.id.to_string()}, "headers": []}),
+    )
+    .await?;
+    let reply = recv_json(&mut socket).await?;
+    assert_eq!(reply["exit"]["_tag"], "Failure", "{reply}");
+    assert!(reply["exit"]["cause"][0]["defect"]
+        .as_str()
+        .unwrap()
+        .contains("No run is active"));
+
     drop(socket);
     serve.abort();
     Ok(())

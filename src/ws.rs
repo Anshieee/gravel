@@ -40,11 +40,11 @@ use crate::{
     auth::Principal,
     server::{
         App, NewThread, Settings, iso_utc, project_path, projection, shell_snapshot_value,
-        snapshot_sequence, view_snapshot,
+        snapshot_sequence, thread_title, turn_item, view_snapshot,
     },
 };
 
-const READ_METHODS: [&str; 12] = [
+const READ_METHODS: [&str; 21] = [
     "server.probe",
     "server.refreshProviders",
     "tools.list",
@@ -55,6 +55,15 @@ const READ_METHODS: [&str; 12] = [
     "vcs.listRefs",
     "terminal.observe",
     "orchestration.getThreadProjection",
+    "orchestration.getThreadTitles",
+    "orchestration.getThreadLinkMetadata",
+    "orchestration.getThreadFamily",
+    "orchestration.getWorktreeThreadIds",
+    "orchestration.getArchivedShellSnapshot",
+    "orchestration.getOlderSettledThreads",
+    "orchestration.searchThreads",
+    "orchestration.searchThread",
+    "orchestration.getTurnItem",
     "orchestration.subscribeThread",
     "orchestration.subscribeShell",
 ];
@@ -250,6 +259,16 @@ async fn dispatch(
         | "terminal.resize"
         | "terminal.clear"
         | "terminal.close"
+        | "orchestration.getThreadTitles"
+        | "orchestration.getThreadLinkMetadata"
+        | "orchestration.getThreadFamily"
+        | "orchestration.getWorktreeThreadIds"
+        | "orchestration.getArchivedShellSnapshot"
+        | "orchestration.getOlderSettledThreads"
+        | "orchestration.searchThreads"
+        | "orchestration.searchThread"
+        | "orchestration.getTurnItem"
+        | "orchestration.forceStopThread"
         | "orchestration.getThreadProjection"
         | "orchestration.launchThread"
         | "orchestration.dispatchCommand" => {
@@ -322,6 +341,20 @@ async fn handle_unary(
         "terminal.resize" => terminal_resize(app, payload).await,
         "terminal.clear" => terminal_clear(app, payload).await,
         "terminal.close" => terminal_close(app, payload).await,
+        "orchestration.getThreadTitles" => Ok(thread_titles(app, payload, false)),
+        "orchestration.getThreadLinkMetadata" => Ok(thread_titles(app, payload, true)),
+        "orchestration.getThreadFamily" => thread_family(app, principal, payload).await,
+        "orchestration.getWorktreeThreadIds" => Ok(worktree_thread_ids(app, payload)?),
+        "orchestration.getArchivedShellSnapshot" => {
+            archived_shell_snapshot(app, principal).await
+        }
+        "orchestration.getOlderSettledThreads" => {
+            older_settled_threads(app, principal, payload).await
+        }
+        "orchestration.searchThreads" => search_threads(app, payload),
+        "orchestration.searchThread" => search_thread(app, principal, payload).await,
+        "orchestration.getTurnItem" => get_turn_item(app, principal, payload).await,
+        "orchestration.forceStopThread" => force_stop_thread(app, payload).await,
         _ => Err(format!("Unknown request tag: {tag}")),
     }
 }
@@ -883,6 +916,377 @@ async fn vcs_pull(payload: &Value) -> Result<Value, String> {
         "refName": outcome.ref_name,
         "upstreamRef": outcome.upstream_ref,
     }))
+}
+
+fn thread_titles(app: &App, payload: &Value, link_metadata: bool) -> Value {
+    let mut out = serde_json::Map::new();
+    if let Some(ids) = payload.get("threadIds").and_then(Value::as_array) {
+        for raw in ids {
+            let Some(id) = parse_id(Some(raw)) else { continue };
+            let Ok(Some(thread)) = app.store.thread(id) else {
+                continue;
+            };
+            if link_metadata {
+                out.insert(
+                    id.to_string(),
+                    json!({
+                        "title": thread_title(&thread),
+                        "projectId": thread.project_id.to_string(),
+                    }),
+                );
+            } else {
+                out.insert(
+                    id.to_string(),
+                    Value::String(thread_title(&thread).to_string()),
+                );
+            }
+        }
+    }
+    Value::Object(out)
+}
+
+fn root_of(app: &App, mut id: i64) -> i64 {
+    let mut seen = std::collections::HashSet::new();
+    loop {
+        if !seen.insert(id) {
+            return id;
+        }
+        match app.snapshot(id).ok().and_then(|s| s.parent_id) {
+            Some(parent) => id = parent,
+            None => return id,
+        }
+    }
+}
+
+async fn thread_family(
+    app: &App,
+    principal: Principal,
+    payload: &Value,
+) -> Result<Value, String> {
+    let shell = shell_snapshot_value(app, principal)
+        .map_err(|error| error.message().to_string())?;
+    let target = parse_id(payload.get("threadId"));
+    let threads: Vec<Value> = match target {
+        Some(target)
+            if app.store.thread(target).ok().flatten().is_some() =>
+        {
+            let root = root_of(app, target);
+            let mut all: Vec<Value> = Vec::new();
+            for key in ["threads", "archivedThreads"] {
+                if let Some(rows) = shell.get(key).and_then(Value::as_array) {
+                    for row in rows {
+                        if let Some(id) = parse_id(row.get("id"))
+                            && root_of(app, id) == root
+                        {
+                            all.push(row.clone());
+                        }
+                    }
+                }
+            }
+            all
+        }
+        _ => Vec::new(),
+    };
+    Ok(json!({
+        "snapshotSequence": shell.get("snapshotSequence").cloned().unwrap_or(json!(0)),
+        "threads": threads,
+    }))
+}
+
+fn worktree_thread_ids(app: &App, payload: &Value) -> Result<Value, String> {
+    let path = payload_str(payload, "worktreePath")?;
+    let mut ids = Vec::new();
+    for archived in [false, true] {
+        for thread in app
+            .store
+            .threads(archived)
+            .map_err(|error| error.to_string())?
+        {
+            if thread.cwd == path {
+                ids.push(thread.id.to_string());
+            }
+        }
+    }
+    Ok(json!({ "threadIds": ids }))
+}
+
+async fn archived_shell_snapshot(
+    app: &App,
+    principal: Principal,
+) -> Result<Value, String> {
+    let shell = shell_snapshot_value(app, principal)
+        .map_err(|error| error.message().to_string())?;
+    Ok(json!({
+        "schemaVersion": 1,
+        "snapshotSequence": shell.get("snapshotSequence").cloned().unwrap_or(json!(0)),
+        "projects": shell.get("projects").cloned().unwrap_or(json!([])),
+        "threads": shell.get("archivedThreads").cloned().unwrap_or(json!([])),
+    }))
+}
+
+async fn older_settled_threads(
+    app: &App,
+    principal: Principal,
+    payload: &Value,
+) -> Result<Value, String> {
+    let before = payload.get("before").cloned().unwrap_or(Value::Null);
+    let before_at = before
+        .get("settledAt")
+        .and_then(Value::as_str)
+        .unwrap_or("9999-12-31T23:59:59Z")
+        .to_string();
+    let before_thread = parse_id(before.get("threadId"));
+    let project_filter: Option<Vec<i64>> = payload
+        .get("projectIds")
+        .and_then(Value::as_array)
+        .map(|ids| ids.iter().filter_map(|v| parse_id(Some(v))).collect());
+    let limit = payload
+        .get("limit")
+        .and_then(Value::as_i64)
+        .unwrap_or(50)
+        .clamp(0, 50) as usize;
+
+    // Settled proxy: non-running, non-archived threads; settledAt is the
+    // latest message timestamp (epoch when none).
+    let mut settled: Vec<(String, i64, i64)> = Vec::new(); // (settledAt, threadId, projectId)
+    for thread in app
+        .store
+        .threads(false)
+        .map_err(|error| error.to_string())?
+    {
+        if thread.status == "running" {
+            continue;
+        }
+        if let Some(projects) = &project_filter
+            && !projects.contains(&thread.project_id)
+        {
+            continue;
+        }
+        let snapshot = view_snapshot(app, thread.id, principal)
+            .map_err(|error| error.message().to_string())?;
+        let settled_at = iso_utc(snapshot.messages.last().map_or(0, |m| m.created_at));
+        settled.push((settled_at, thread.id, thread.project_id));
+    }
+    let below: Vec<&(String, i64, i64)> = settled
+        .iter()
+        .filter(|(at, id, _)| {
+            at.as_str() < before_at.as_str()
+                || (at.as_str() == before_at.as_str()
+                    && before_thread.is_some_and(|cursor_id| *id < cursor_id))
+        })
+        .collect();
+    let mut counts_map: std::collections::BTreeMap<i64, u64> = Default::default();
+    for (_, _, project_id) in &below {
+        *counts_map.entry(*project_id).or_default() += 1;
+    }
+    let counts: Vec<Value> = counts_map
+        .iter()
+        .map(|(project_id, count)| json!({ "projectId": project_id.to_string(), "count": count }))
+        .collect();
+
+    let shell = shell_snapshot_value(app, principal)
+        .map_err(|error| error.message().to_string())?;
+    let mut rows: Vec<&(String, i64, i64)> = below.clone();
+    rows.sort_by(|a, b| b.0.cmp(&a.0).then_with(|| a.1.cmp(&b.1)));
+    let threads: Vec<Value> = if limit == 0 {
+        Vec::new()
+    } else {
+        let wanted: std::collections::HashSet<i64> =
+            rows.iter().take(limit).map(|(_, id, _)| *id).collect();
+        let mut out = Vec::new();
+        if let Some(active) = shell.get("threads").and_then(Value::as_array) {
+            // Preserve upstream order: settledAt desc, id asc.
+            let by_id: std::collections::HashMap<String, Value> = active
+                .iter()
+                .filter_map(|row| {
+                    parse_id(row.get("id")).map(|id| (id.to_string(), row.clone()))
+                })
+                .collect();
+            for (_, id, _) in rows.iter().take(limit) {
+                if let Some(row) = by_id.get(&id.to_string()) {
+                    out.push(row.clone());
+                }
+            }
+            let _ = wanted;
+        }
+        out
+    };
+    Ok(json!({
+        "snapshotSequence": shell.get("snapshotSequence").cloned().unwrap_or(json!(0)),
+        "threads": threads,
+        "counts": counts,
+    }))
+}
+
+fn search_threads(app: &App, payload: &Value) -> Result<Value, String> {
+    let query = payload
+        .get("query")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|q| !q.is_empty())
+        .ok_or_else(|| "query required".to_string())?;
+    if query.chars().count() < 2 {
+        return Err("query must be at least 2 characters".to_string());
+    }
+    let limit = payload
+        .get("limit")
+        .and_then(Value::as_u64)
+        .unwrap_or(25)
+        .clamp(1, 50) as usize;
+    let project_filter: Option<Vec<i64>> = payload
+        .get("projectIds")
+        .and_then(Value::as_array)
+        .map(|ids| ids.iter().filter_map(|v| parse_id(Some(v))).collect());
+    let hits = app
+        .store
+        .search(query)
+        .map_err(|error| error.to_string())?;
+    let mut per_thread: std::collections::HashMap<i64, usize> = Default::default();
+    for hit in &hits {
+        *per_thread.entry(hit.thread_id).or_default() += 1;
+    }
+    let mut matches = Vec::new();
+    for hit in hits.iter().take(limit) {
+        let Ok(Some(thread)) = app.store.thread(hit.thread_id) else {
+            continue;
+        };
+        if let Some(projects) = &project_filter
+            && !projects.contains(&thread.project_id)
+        {
+            continue;
+        }
+        let (source, snippet, created_at) = match hit.message_id {
+            Some(message_id) => {
+                let message = app
+                    .snapshot(hit.thread_id)
+                    .ok()
+                    .and_then(|s| s.messages.into_iter().find(|m| m.id == message_id));
+                match &message {
+                    Some(message) => (
+                        if message.role == "user" { "user" } else { "assistant" },
+                        hit.excerpt.clone(),
+                        json!(iso_utc(message.created_at)),
+                    ),
+                    None => ("user", hit.excerpt.clone(), Value::Null),
+                }
+            }
+            None => ("user", hit.title.clone(), Value::Null),
+        };
+        let mut item = json!({
+            "threadId": hit.thread_id.to_string(),
+            "projectId": thread.project_id.to_string(),
+            "source": source,
+            "snippet": snippet.chars().take(240).collect::<String>(),
+            "messageCreatedAt": created_at,
+            "hits": per_thread.get(&hit.thread_id).copied().unwrap_or(1),
+        });
+        if let Some(message_id) = hit.message_id {
+            item["messageId"] = json!(message_id.to_string());
+        }
+        matches.push(item);
+    }
+    Ok(json!({ "matches": matches }))
+}
+
+async fn search_thread(
+    app: &App,
+    principal: Principal,
+    payload: &Value,
+) -> Result<Value, String> {
+    let thread_id = parse_id(payload.get("threadId"))
+        .ok_or_else(|| "threadId required".to_string())?;
+    let query = payload
+        .get("query")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|q| !q.is_empty())
+        .ok_or_else(|| "query required".to_string())?
+        .to_string();
+    let index = payload
+        .get("index")
+        .and_then(Value::as_u64)
+        .unwrap_or(0) as usize;
+    let snapshot = view_snapshot(app, thread_id, principal)
+        .map_err(|error| error.message().to_string())?;
+    // Case-sensitive substring occurrences over user/assistant messages.
+    let mut occurrences: Vec<(i64, usize)> = Vec::new(); // (messageId, occurrenceInMessage)
+    for message in &snapshot.messages {
+        if message.role != "user" && message.role != "assistant" {
+            continue;
+        }
+        let mut from = 0usize;
+        let mut occurrence = 0usize;
+        while let Some(found) = message.text[from..].find(&query) {
+            occurrences.push((message.id, occurrence));
+            occurrence += 1;
+            from += found + query.len().max(1);
+            if from > message.text.len() {
+                break;
+            }
+        }
+    }
+    let total = occurrences.len();
+    let active_index = if total == 0 { 0 } else { index.min(total - 1) };
+    let matched = occurrences.get(active_index).map(|(message_id, occurrence)| {
+        json!({
+            "entryId": message_id.to_string(),
+            "runId": null,
+            "occurrence": occurrence,
+        })
+    });
+    Ok(json!({
+        "snapshotSequence": snapshot_sequence(&snapshot),
+        "totalMatches": total,
+        "activeIndex": active_index,
+        "match": matched,
+    }))
+}
+
+async fn get_turn_item(
+    app: &App,
+    principal: Principal,
+    payload: &Value,
+) -> Result<Value, String> {
+    let thread_id = parse_id(payload.get("threadId"))
+        .ok_or_else(|| "threadId required".to_string())?;
+    let item_id =
+        parse_id(payload.get("itemId")).ok_or_else(|| "itemId required".to_string())?;
+    let snapshot = view_snapshot(app, thread_id, principal)
+        .map_err(|error| error.message().to_string())?;
+    let running = snapshot.thread.status == "running";
+    let last_index = snapshot.messages.len().saturating_sub(1);
+    let item = snapshot
+        .messages
+        .iter()
+        .position(|message| message.id == item_id)
+        .map(|index| {
+            turn_item(
+                &snapshot.messages[index],
+                thread_id,
+                index,
+                running && index == last_index,
+            )
+        });
+    Ok(json!({ "item": item }))
+}
+
+async fn force_stop_thread(app: &App, payload: &Value) -> Result<Value, String> {
+    let thread_id = parse_id(payload.get("threadId"))
+        .ok_or_else(|| "threadId required".to_string())?;
+    if let Some(run_id) = parse_id(payload.get("runId")) {
+        let snapshot = app
+            .snapshot(thread_id)
+            .map_err(|error| error.message().to_string())?;
+        if let Some(latest) = snapshot.runs.last()
+            && latest.id != run_id
+        {
+            return Err("superseded: a newer run has started".to_string());
+        }
+    }
+    app.cancel(thread_id)
+        .await
+        .map_err(|error| error.message().to_string())?;
+    Ok(json!({ "outcome": "killed", "sharedWithThreadIds": [] }))
 }
 
 fn selection_parts(selection: &Value) -> (String, Option<String>) {

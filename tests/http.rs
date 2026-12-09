@@ -3027,24 +3027,79 @@ async fn websocket_rpc_probe_projection_subscribe_and_launch() -> Result<()> {
     Ok(())
 }
 
+/// Serializes every test in this binary that mutates process env
+/// (`WORKBENCH_GH_BIN`, fixture HOME, ACP overrides): the guards below
+/// hold this lock for their whole lifetime, so parallel tests can no
+/// longer rewrite each other's fixture environment. Reentrant per
+/// thread because several tests set two variables at once.
 #[cfg(unix)]
-struct GhBinGuard(Option<std::ffi::OsString>);
+static ENV_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+#[cfg(unix)]
+thread_local! {
+    static ENV_LOCK_STATE: std::cell::RefCell<Option<std::sync::MutexGuard<'static, ()>>> =
+        const { std::cell::RefCell::new(None) };
+    static ENV_LOCK_DEPTH: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+#[cfg(unix)]
+struct EnvLockGuard;
+
+#[cfg(unix)]
+impl EnvLockGuard {
+    fn acquire() -> Self {
+        ENV_LOCK_DEPTH.with(|depth| {
+            if depth.get() == 0 {
+                let guard = ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+                ENV_LOCK_STATE.with(|state| *state.borrow_mut() = Some(guard));
+            }
+            depth.set(depth.get() + 1);
+        });
+        Self
+    }
+}
+
+#[cfg(unix)]
+impl Drop for EnvLockGuard {
+    fn drop(&mut self) {
+        ENV_LOCK_DEPTH.with(|depth| {
+            let next = depth.get().saturating_sub(1);
+            depth.set(next);
+            if next == 0 {
+                ENV_LOCK_STATE.with(|state| {
+                    let _ = state.borrow_mut().take();
+                });
+            }
+        });
+    }
+}
+
+#[cfg(unix)]
+struct GhBinGuard {
+    _lock: EnvLockGuard,
+    previous: Option<std::ffi::OsString>,
+}
 
 #[cfg(unix)]
 impl GhBinGuard {
     fn set(path: &Path) -> Self {
+        let lock = EnvLockGuard::acquire();
         let previous = std::env::var_os("WORKBENCH_GH_BIN");
-        // SAFETY: this test sets the variable before its fixture reads and
-        // the guard restores the previous value on drop.
+        // SAFETY: the env lock above serializes every env mutation in
+        // this binary; the guard restores the previous value on drop
+        // before releasing it.
         unsafe { std::env::set_var("WORKBENCH_GH_BIN", path) };
-        Self(previous)
+        Self {
+            _lock: lock,
+            previous,
+        }
     }
 }
 
 #[cfg(unix)]
 impl Drop for GhBinGuard {
     fn drop(&mut self) {
-        match &self.0 {
+        match &self.previous {
             Some(value) => unsafe { std::env::set_var("WORKBENCH_GH_BIN", value) },
             None => unsafe { std::env::remove_var("WORKBENCH_GH_BIN") },
         }
@@ -4159,6 +4214,7 @@ workflow(
 
 #[cfg(unix)]
 struct EnvGuard {
+    _lock: EnvLockGuard,
     name: &'static str,
     previous: Option<std::ffi::OsString>,
 }
@@ -4166,11 +4222,17 @@ struct EnvGuard {
 #[cfg(unix)]
 impl EnvGuard {
     fn set(name: &'static str, value: &str) -> Self {
+        let lock = EnvLockGuard::acquire();
         let previous = std::env::var_os(name);
-        // SAFETY: this test sets the variable before its fixture reads and
-        // the guard restores the previous value on drop.
+        // SAFETY: the env lock serializes every env mutation in this
+        // binary; the guard restores the previous value on drop before
+        // releasing it.
         unsafe { std::env::set_var(name, value) };
-        Self { name, previous }
+        Self {
+            _lock: lock,
+            name,
+            previous,
+        }
     }
 }
 

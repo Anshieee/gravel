@@ -209,6 +209,15 @@ impl Server {
                 }),
             )
             .route(
+                "/workbench-palette.js",
+                get(|| async {
+                    (
+                        [(header::CONTENT_TYPE, "text/javascript; charset=utf-8")],
+                        include_str!("../assets/workbench-palette.js"),
+                    )
+                }),
+            )
+            .route(
                 "/workbench.css",
                 get(|| async {
                     (

@@ -615,7 +615,7 @@ fn render_shell_with_dialog(
 </div></main>
 </div>
 {dialog}
-<script src="/workbench-settings.js" defer></script>
+<script src="/workbench-settings.js" defer></script><script src="/workbench-palette.js" defer></script>
 </body></html>"##,
         lang = esc(locale),
         mode = theme.as_str(),

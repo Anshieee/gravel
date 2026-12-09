@@ -9368,3 +9368,45 @@ async fn language_preference_negotiates_persists_and_localizes_web_and_ws_settin
     serve.abort();
     Ok(())
 }
+
+#[tokio::test]
+async fn command_palette_asset_is_served_to_workspace_and_settings_shells() -> Result<()> {
+    let directory = tempfile::tempdir()?;
+    let store = Store::open(Path::new(":memory:"))?;
+    let project = store.add_project(directory.path().to_str().unwrap(), "Demo")?;
+    store.add_thread(
+        project.id,
+        &project.path,
+        &workbench::store::ThreadSettings {
+            title: "Palette thread".into(),
+            provider: "codex".into(),
+            model: None,
+            writable: true,
+        },
+    )?;
+    let router = Server::new(store, directory.path().join("worktrees"), None, None)?.router();
+
+    let response = get(&router, "/").await?;
+    assert_eq!(response.status(), StatusCode::OK);
+    let page = text(response).await?;
+    assert!(page.contains("/workbench-palette.js"), "{page}");
+
+    let response = get(&router, "/settings/general").await?;
+    assert_eq!(response.status(), StatusCode::OK);
+    let page = text(response).await?;
+    assert!(page.contains("/workbench-palette.js"), "{page}");
+
+    let response = get(&router, "/workbench-palette.js").await?;
+    assert_eq!(response.status(), StatusCode::OK);
+    assert_eq!(
+        response.headers().get(header::CONTENT_TYPE).unwrap(),
+        "text/javascript; charset=utf-8"
+    );
+    let script = text(response).await?;
+    assert!(script.contains("wb-command-palette"), "{script}");
+    assert!(script.contains("\"k\""), "{script}");
+    assert!(script.contains("\"n\""), "{script}");
+    assert!(script.contains("New thread"), "{script}");
+    assert!(script.contains("/settings/general"), "{script}");
+    Ok(())
+}

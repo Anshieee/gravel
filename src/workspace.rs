@@ -709,6 +709,26 @@ pub(crate) async fn show_file(cwd: &Path, rev: &str, path: &str) -> Result<Strin
     }
 }
 
+pub(crate) async fn clone_repo(url: &str, dest: &Path) -> Result<()> {
+    let parent = dest.parent().context("clone destination has no parent")?;
+    tokio::fs::create_dir_all(parent)
+        .await
+        .context("creating clone parent directory")?;
+    run_git_text(
+        parent,
+        "git clone",
+        &[
+            "clone".to_string(),
+            "--".to_string(),
+            url.to_string(),
+            dest.to_string_lossy().into_owned(),
+        ],
+        PUSH_TIMEOUT,
+    )
+    .await?;
+    Ok(())
+}
+
 /// Untracked files git ignores (one relative path per line).
 pub(crate) async fn ignored_files(cwd: &Path) -> Result<Vec<String>> {
     let out = run_git_text(

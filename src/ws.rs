@@ -44,7 +44,7 @@ use crate::{
     },
 };
 
-const READ_METHODS: [&str; 44] = [
+const READ_METHODS: [&str; 50] = [
     "server.probe",
     "server.refreshProviders",
     "tools.list",
@@ -61,6 +61,12 @@ const READ_METHODS: [&str; 44] = [
     "review.getDiffFileContents",
     "filesystem.browse",
     "filesystem.getMetadata",
+    "workspace.listFolders",
+    "workspace.scanFolders",
+    "workspace.taskFolder",
+    "server.getProviderRuntimeModeLimits",
+    "server.checkSecretSource",
+    "server.reportClientActivity",
     "server.discoverSourceControl",
     "server.getUsageSummary",
     "server.refreshUsageRates",
@@ -287,6 +293,14 @@ async fn dispatch(
         | "vcs.init"
         | "review.getBranchCommits"
         | "server.discoverSourceControl"
+        | "workspace.listFolders"
+        | "workspace.scanFolders"
+        | "workspace.taskFolder"
+        | "workspace.addTaskFolderRepository"
+        | "server.getProviderRuntimeModeLimits"
+        | "server.checkSecretSource"
+        | "server.reportClientActivity"
+        | "sourceControl.cloneRepository"
         | "server.getUsageSummary"
         | "server.refreshUsageRates"
         | "tools.agentMcpServers"
@@ -407,6 +421,16 @@ async fn handle_unary(
         "vcs.createWorktree" => vcs_create_worktree(app, payload).await,
         "vcs.removeWorktree" => vcs_remove_worktree(payload).await,
         "review.getBranchCommits" => review_branch_commits(payload).await,
+        "workspace.listFolders" => workspace_list_folders(app, payload).await,
+        "workspace.scanFolders" => workspace_scan_folders(payload).await,
+        "workspace.taskFolder" => Ok(json!({ "taskFolder": null })),
+        "workspace.addTaskFolderRepository" => Err(
+            "multi-repository task folders are not supported".to_string(),
+        ),
+        "server.getProviderRuntimeModeLimits" => Ok(json!({ "limits": [] })),
+        "server.checkSecretSource" => Ok(check_secret_source(payload)),
+        "server.reportClientActivity" => Ok(Value::Null),
+        "sourceControl.cloneRepository" => clone_repository(payload).await,
         "server.discoverSourceControl" => Ok(discover_source_control()),
         "server.getUsageSummary" => usage_summary(payload),
         "server.refreshUsageRates" => Ok(usage_pricing_value()),
@@ -3026,6 +3050,182 @@ async fn filesystem_get_metadata(payload: &Value) -> Result<Value, String> {
         }
     }
     Ok(json!({ "entries": entries }))
+}
+
+fn folder_state(path: &std::path::Path) -> &'static str {
+    if path.join(".git").exists() {
+        "git"
+    } else if path.exists() {
+        "plain"
+    } else {
+        "missing"
+    }
+}
+
+async fn workspace_list_folders(app: &App, payload: &Value) -> Result<Value, String> {
+    let project_id =
+        parse_id(payload.get("projectId")).ok_or_else(|| "projectId required".to_string())?;
+    let project = app
+        .store
+        .project(project_id)
+        .map_err(|error| error.to_string())?
+        .ok_or_else(|| "Project not found".to_string())?;
+    let root = std::path::Path::new(&project.path);
+    let mut folders = vec![json!({
+        "name": if project.name.trim().is_empty() {
+            root.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_else(|| project.path.clone())
+        } else {
+            project.name.clone()
+        },
+        "path": project.path,
+        "state": folder_state(root),
+        "discovered": true,
+    })];
+    if let Ok(entries) = crate::workspace::list(root, "").await {
+        for entry in entries {
+            if !entry.directory {
+                continue;
+            }
+            let child = root.join(&entry.path);
+            if child.join(".git").exists() {
+                folders.push(json!({
+                    "name": entry.name,
+                    "path": child.to_string_lossy(),
+                    "state": "git",
+                    "discovered": true,
+                }));
+            }
+        }
+    }
+    Ok(json!({ "folders": folders }))
+}
+
+async fn workspace_scan_folders(payload: &Value) -> Result<Value, String> {
+    let workspace_root = payload_str(payload, "workspaceRoot")?.to_string();
+    let root = std::path::Path::new(&workspace_root);
+    let canonical = tokio::fs::canonicalize(root)
+        .await
+        .map_err(|error| error.to_string())?;
+    let is_git = canonical.join(".git").exists();
+    let mut code_workspace_file: Value = Value::Null;
+    let mut folders: Vec<Value> = Vec::new();
+    // A VS Code workspace file at the root lists its folders explicitly.
+    let mut from_code_workspace = false;
+    if let Ok(entries) = crate::workspace::list(&canonical, "").await {
+        for entry in &entries {
+            if entry.path.ends_with(".code-workspace") && !entry.directory {
+                if let Ok(text) = crate::workspace::read(&canonical, &entry.path).await
+                    && let Ok(parsed) = serde_json::from_str::<Value>(&text)
+                    && let Some(items) = parsed.get("folders").and_then(Value::as_array)
+                {
+                    code_workspace_file = json!(canonical.join(&entry.path).to_string_lossy());
+                    from_code_workspace = true;
+                    for item in items {
+                        let Some(rel) = item.get("path").and_then(Value::as_str) else {
+                            continue;
+                        };
+                        let joined = if std::path::Path::new(rel).is_absolute() {
+                            std::path::PathBuf::from(rel)
+                        } else {
+                            canonical.join(rel)
+                        };
+                        let name = joined
+                            .file_name()
+                            .map(|n| n.to_string_lossy().into_owned())
+                            .filter(|n| !n.is_empty())
+                            .unwrap_or_else(|| rel.to_string());
+                        folders.push(json!({
+                            "path": joined.to_string_lossy(),
+                            "name": name,
+                            "isGitRepository": joined.join(".git").exists(),
+                            "source": "code-workspace",
+                        }));
+                    }
+                }
+                break;
+            }
+        }
+        if !from_code_workspace {
+            for entry in entries {
+                if entry.directory {
+                    let child = canonical.join(&entry.path);
+                    folders.push(json!({
+                        "path": child.to_string_lossy(),
+                        "name": entry.name,
+                        "isGitRepository": child.join(".git").exists(),
+                        "source": "child",
+                    }));
+                }
+            }
+        }
+    }
+    Ok(json!({
+        "workspaceRoot": canonical.to_string_lossy(),
+        "isGitRepository": is_git,
+        "codeWorkspaceFile": code_workspace_file,
+        "folders": folders,
+    }))
+}
+
+fn check_secret_source(payload: &Value) -> Value {
+    let source = payload.get("source").cloned().unwrap_or(Value::Null);
+    let provider = source
+        .get("provider")
+        .and_then(Value::as_str)
+        .unwrap_or_default()
+        .trim()
+        .to_ascii_lowercase();
+    let reference = source
+        .get("reference")
+        .and_then(Value::as_str)
+        .unwrap_or_default()
+        .trim()
+        .to_string();
+    if provider.contains("env") {
+        match std::env::var(&reference) {
+            Ok(value) if !value.is_empty() => json!({ "_tag": "Resolved" }),
+            _ => json!({
+                "_tag": "Failed",
+                "detail": format!("environment variable {reference} is not set"),
+            }),
+        }
+    } else {
+        json!({
+            "_tag": "Failed",
+            "detail": format!("unsupported secret provider: {provider}"),
+        })
+    }
+}
+
+async fn clone_repository(payload: &Value) -> Result<Value, String> {
+    let destination = payload_str(payload, "destinationPath")?.to_string();
+    let dest = std::path::Path::new(&destination);
+    let remote_url = match payload.get("remoteUrl").and_then(Value::as_str).map(str::trim).filter(|u| !u.is_empty()) {
+        Some(url) => url.to_string(),
+        None => {
+            let provider = payload
+                .get("provider")
+                .and_then(Value::as_str)
+                .unwrap_or("github");
+            let repository = payload_str(payload, "repository")?;
+            let host = match provider.trim().to_ascii_lowercase().as_str() {
+                "gitlab" => "gitlab.com",
+                "bitbucket" => "bitbucket.org",
+                "azure-devops" => "dev.azure.com",
+                "forgejo" => "codeberg.org",
+                _ => "github.com",
+            };
+            format!("https://{host}/{repository}")
+        }
+    };
+    crate::workspace::clone_repo(&remote_url, dest)
+        .await
+        .map_err(|error| format!("{error:#}"))?;
+    Ok(json!({
+        "cwd": destination,
+        "remoteUrl": remote_url,
+        "repository": null,
+    }))
 }
 
 fn selection_parts(selection: &Value) -> (String, Option<String>) {

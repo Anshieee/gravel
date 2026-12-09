@@ -2304,6 +2304,76 @@ async fn websocket_rpc_probe_projection_subscribe_and_launch() -> Result<()> {
         .any(|t| t["threadId"] == json!(thread.id.to_string())));
     send_json(&mut socket, json!({"_tag": "Interrupt", "requestId": 71})).await?;
 
+    // Workspace folders + runtime limits + secret source + clone.
+    send_json(
+        &mut socket,
+        json!({"_tag": "Request", "id": 72, "tag": "workspace.listFolders", "payload": {"projectId": project.id.to_string()}, "headers": []}),
+    )
+    .await?;
+    let reply = recv_json(&mut socket).await?;
+    assert_eq!(reply["exit"]["_tag"], "Success", "{reply}");
+    assert_eq!(reply["exit"]["value"]["folders"][0]["path"], project.path);
+    assert_eq!(reply["exit"]["value"]["folders"][0]["state"], "plain");
+
+    send_json(
+        &mut socket,
+        json!({"_tag": "Request", "id": 73, "tag": "workspace.scanFolders", "payload": {"workspaceRoot": repo_cwd}, "headers": []}),
+    )
+    .await?;
+    let reply = recv_json(&mut socket).await?;
+    assert_eq!(reply["exit"]["value"]["isGitRepository"], true, "{reply}");
+
+    send_json(
+        &mut socket,
+        json!({"_tag": "Request", "id": 74, "tag": "workspace.taskFolder", "payload": {"worktreePath": repo_cwd}, "headers": []}),
+    )
+    .await?;
+    let reply = recv_json(&mut socket).await?;
+    assert_eq!(reply["exit"]["value"]["taskFolder"], Value::Null);
+
+    send_json(
+        &mut socket,
+        json!({"_tag": "Request", "id": 75, "tag": "server.getProviderRuntimeModeLimits", "payload": {"instanceId": "codex", "cwd": repo_cwd}, "headers": []}),
+    )
+    .await?;
+    let reply = recv_json(&mut socket).await?;
+    assert_eq!(reply["exit"]["value"], json!({ "limits": [] }));
+
+    send_json(
+        &mut socket,
+        json!({"_tag": "Request", "id": 76, "tag": "server.checkSecretSource", "payload": {"source": {"provider": "environment", "reference": "WORKBENCH_DEFINITELY_UNSET_XYZ"}}, "headers": []}),
+    )
+    .await?;
+    let reply = recv_json(&mut socket).await?;
+    assert_eq!(reply["exit"]["value"]["_tag"], "Failed", "{reply}");
+
+    send_json(
+        &mut socket,
+        json!({"_tag": "Request", "id": 77, "tag": "server.checkSecretSource", "payload": {"source": {"provider": "environment", "reference": "PATH"}}, "headers": []}),
+    )
+    .await?;
+    let reply = recv_json(&mut socket).await?;
+    assert_eq!(reply["exit"]["value"]["_tag"], "Resolved", "{reply}");
+
+    send_json(
+        &mut socket,
+        json!({"_tag": "Request", "id": 78, "tag": "server.reportClientActivity", "payload": {"clientId": "c1"}, "headers": []}),
+    )
+    .await?;
+    let reply = recv_json(&mut socket).await?;
+    assert_eq!(reply["exit"]["_tag"], "Success", "{reply}");
+
+    let clone_dest = directory.path().join("cloned");
+    send_json(
+        &mut socket,
+        json!({"_tag": "Request", "id": 79, "tag": "sourceControl.cloneRepository", "payload": {"remoteUrl": repo_cwd, "destinationPath": clone_dest.to_str().unwrap()}, "headers": []}),
+    )
+    .await?;
+    let reply = recv_json(&mut socket).await?;
+    assert_eq!(reply["exit"]["_tag"], "Success", "{reply}");
+    assert_eq!(reply["exit"]["value"]["cwd"], clone_dest.to_str().unwrap());
+    assert!(clone_dest.join("a.txt").exists());
+
     drop(socket);
     serve.abort();
     Ok(())

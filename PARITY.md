@@ -346,10 +346,10 @@ snapshots instead of domain events/patches. Method strings are the raw
 | `threads.moveWorkspace` | — | Pending |
 | `shell.openInEditor` | — | Pending |
 | `filesystem.browse` | WS `filesystem.browse` (`src/ws.rs`: parent-dir listing filtered by partial prefix, `~` expanded, cwd-anchored relatives) | Partial | Exercised 2026-12-09 over a real websocket. Gaps: no typed FilesystemBrowseError fields (defect strings), entries unsorted beyond name order guarantee |
-| `workspace.listFolders` | — | Pending |
-| `workspace.scanFolders` | — | Pending |
-| `workspace.taskFolder` | — | Pending |
-| `workspace.addTaskFolderRepository` | — | Pending |
+| `workspace.listFolders` | WS `workspace.listFolders` (`src/ws.rs`: root folder + discovered child git repos) | Partial | Exercised 2026-12-09 over a real websocket. Gaps: no user-added folders (none modelled), hasCommits omitted |
+| `workspace.scanFolders` | WS `workspace.scanFolders` (`src/ws.rs`: child dirs, `.code-workspace` folders when present) | Partial | Exercised 2026-12-09 (git root detection). Gaps: no deeper recursive scan |
+| `workspace.taskFolder` | WS `workspace.taskFolder` (`src/ws.rs` → always `{taskFolder:null}`) | Partial | Exercised 2026-12-09. Gap: single-checkout only; multi-repo task folders unimplemented (next row is a defect) |
+| `workspace.addTaskFolderRepository` | WS defect (`src/ws.rs`: "multi-repository task folders are not supported") | Pending | Transport answers honestly; no multi-repo task-folder model exists |
 | `workspace.layoutCommands` | — | Pending |
 | `workspace.approveLayoutCommands` | — | Pending |
 | `filesystem.getMetadata` | WS `filesystem.getMetadata` (`src/ws.rs`: batch stat, null for missing) | Partial | Exercised 2026-12-09 over a real websocket. Gap: no mimeType detection |
@@ -433,7 +433,7 @@ snapshots instead of domain events/patches. Method strings are the raw
 | `server.probe` | WS `server.probe` (`src/ws.rs`) → `{serverTime}`; also `GET /healthz` | Partial | Exercised 2026-12-09 over a real websocket (`websocket_rpc_probe_projection_subscribe_and_launch`). Gap: typed `EnvironmentAuthorizationError` not reproduced (Die defect instead) |
 | `server.getConfig` | — | Pending |
 | `server.refreshProviders` | WS `server.refreshProviders` (`src/ws.rs` → `provider::providers()` mapped to `ServerProvider`); also `GET /api/v1/providers` | Partial | Exercised 2026-12-09 over a real websocket. Gaps: `models: []` (no catalog probing), auth always `unknown`, no per-instance/cwd snapshots (payload options ignored), no config-stream push |
-| `server.getProviderRuntimeModeLimits` | — | Pending |
+| `server.getProviderRuntimeModeLimits` | WS `server.getProviderRuntimeModeLimits` (`src/ws.rs` → empty limits) | Partial | Exercised 2026-12-09. Gap: no provider declares runtime-mode limits in our drivers; empty means unlimited, which matches current behaviour |
 | `server.updateProvider` | — | Pending |
 | `server.getNpmRelease` | — | Pending |
 | `server.updateServer` / `server.updateServerWithProgress` / `server.commitDesktopUpdate` | — | Pending |
@@ -443,13 +443,13 @@ snapshots instead of domain events/patches. Method strings are the raw
 | `server.runStorageCleanup` / `server.getStorageCleanupReport` / `server.getDatabaseStorage` / `server.reclaimDatabaseSpace` | — | Pending |
 | `server.getSettings` / `server.updateSettings` | env vars + token file only | Partial |
 | `server.discoverSourceControl` | WS `server.discoverSourceControl` (`src/ws.rs`: git/gh PATH probe + our five forge kinds with env-token hints); forge detect (`GET /api/v1/threads/{id}/forge`) | Partial | Exercised 2026-12-09 over a real websocket. Gaps: auth always `unknown` (no per-host probing), no jj/cursor-origin/gitcafe/tanstack entries, versions null |
-| `server.checkSecretSource` | — | Pending |
+| `server.checkSecretSource` | WS `server.checkSecretSource` (`src/ws.rs`: env-kind providers resolve iff the named env var is non-empty; other providers Failed) | Partial | Exercised 2026-12-09 over a real websocket (unset → Failed, PATH → Resolved). Gaps: no 1Password/vault providers, provider-id matching is substring `env` |
 | `server.searchAcpRegistry`, `server.prepareAcpRegistryAgent`, `server.uninstallAcpRegistryManagedBinary`, `server.acceptAcpRegistryUrlAuth`, `server.listAcpRegistrySessions`, `server.importAcpRegistrySession`, `server.deleteAcpRegistrySession`, `server.listAcpRegistryProviders`, `server.setAcpRegistryProvider`, `server.disableAcpRegistryProvider`, `server.logoutAcpRegistry` | generic ACP via `WORKBENCH_ACP_COMMAND` (`src/acp.rs`) | Partial (one row per method when upgraded; registry/catalogue itself Pending) |
 | `server.getTraceDiagnostics` / `server.getProcessDiagnostics` / `server.getHostResources` / `server.getProcessResourceHistory` / `server.getResourceTelemetryHistory` / `server.retryResourceTelemetry` / `server.checkOtlpEndpoint` | — | Pending |
 | `server.listTextGeneratorModels` | — | Pending |
 | `server.prepareTriage` | — | Pending |
 | `server.signalProcess` | — | Pending |
-| `server.reportClientActivity` | — | Pending |
+| `server.reportClientActivity` | WS `server.reportClientActivity` (`src/ws.rs` → accepts, returns void) | Partial | Exercised 2026-12-09. Gap: activity is not retained (no notification/background state consumes it) |
 | `server.getUsageSummary` | WS `server.getUsageSummary` (`src/ws.rs`: contractVersion 6, empty buckets/sources, pricing unavailable) | Partial | Exercised 2026-12-09 over a real websocket. Gaps: we record no token usage, so no buckets/pricing/limits parity (see §9); day-window validated as YYYY-MM-DD only |
 | `server.refreshUsageRates` | WS `server.refreshUsageRates` (`src/ws.rs` → unavailable pricing object) | Partial | Exercised via usage_pricing_value (same test). Gap: no rate fetching exists to refresh |
 
@@ -511,7 +511,7 @@ Rust analogues: forge panels + `/api/v1/threads/{id}/forge*`
 | `issueTrackers.connect` | env-token configuration (no connect flow) | Partial |
 | `issueTrackers.bindProject` | issue↔thread link (project binding differs) | Partial |
 | `sourceControl.lookupRepository` | WS `sourceControl.lookupRepository` (`src/ws.rs`: cwd forge detect/origin parse, else provider-host construction) | Partial | Exercised 2026-12-09 (github owner/repo construction). Gaps: no live host verification, azure sshUrl is approximate, provider payload wins over detected kind only on the fallback path |
-| `sourceControl.cloneRepository` | — (`git clone` not exposed) | Pending |
+| `sourceControl.cloneRepository` | WS `sourceControl.cloneRepository` (`src/ws.rs` → `workspace::clone_repo`, remoteUrl or provider+repository construction) | Partial | Exercised 2026-12-09 over a real websocket (local-path clone). Gaps: `repository` (info) always null, protocol option ignored, no auth/progress streaming, no projectClone tracking (see §5f projectClone rows) |
 | `sourceControl.publishRepository` | — | Pending |
 | `sourceControl.signInStart` / `sourceControl.signInWait` / `sourceControl.signInCancel` | `gh` auth on host (GitHub only) | Partial |
 | `sourceControl.appAccess` | — | Pending |

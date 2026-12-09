@@ -28,6 +28,11 @@ The native desktop client runs alongside the server.
 cargo run --locked --features desktop --bin workbench-desktop
 ```
 
+Build a desktop installer with `scripts/package-desktop.sh FORMAT OUTPUT_DIR`.
+On Linux, use `appimage` with `appimagetool` on `PATH` (or set `APPIMAGETOOL`) or use `deb` with `dpkg-deb`.
+On macOS, use `dmg` with the Xcode command-line tools. For Windows, use `nsis` with `makensis`.
+To package binaries you already built, pass their directory as the third argument. Each package installs the native desktop client and its local server together.
+
 The touch-first native client uses the same server and can sign in with a pairing code. The [mobile build instructions](mobile/README.md) cover running the client on a development machine and packaging it for Android and iOS. The mobile client currently covers projects, threads, prompts, cancellation, approval decisions, archived threads, usage counts, workflow definitions, per-thread diffs/files/one-shot terminal/pull requests, and a settings summary.
 
 Set `WORKBENCH_URL` and `WORKBENCH_TOKEN_FILE` when connecting to a different authenticated server. The default data directory follows the operating system's application-data convention. Set `WORKBENCH_DATA_DIR` to choose a directory.

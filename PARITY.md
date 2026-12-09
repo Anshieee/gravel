@@ -274,7 +274,7 @@ Rust server.
 | `window/DesktopApplicationMenu.ts`, `AltMenuTap.ts`, `QuitHold.ts`, spellchecker | — | Pending | No native menus |
 | `preview/BrowserImport/*`, `browserImport.ts` contract | — | Pending | No browser-profile import |
 | `gnome-extension/` (`captureService.js` etc.) | — | Pending | No GNOME extension |
-| `resources/` packaging (dmg/AppImage/nsis), `scripts/` build | Cargo binary only | Pending | No installer packaging in this repo |
+| `resources/` packaging (dmg/AppImage/nsis), `scripts/` build | `scripts/package-desktop.sh` packages both Rust executables for Linux AppImage and Debian, macOS DMG, and Windows NSIS | Partial | 2026-12-09 built Linux aarch64 AppImage and arm64 Debian package from existing binaries, extracted both, and ran the packaged executables. Desktop launchers request the sibling managed server. The macOS builder requires macOS with Xcode tools. This Linux host has no configured NSIS compiler or Windows runtime for an installer run. Platform signing, notarization, updater metadata and installed GUI verification are pending. |
 
 Desktop screens/behaviour in Rust (for reference, all Unverified until run):
 thread list + chat (`WorkspaceTab::Chat`), Git panel, Files panel, Terminal

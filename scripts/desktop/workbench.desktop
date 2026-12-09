@@ -1,0 +1,10 @@
+[Desktop Entry]
+Type=Application
+Name=T3 Code
+Comment=Local workspace for coding agents
+Exec=workbench-desktop --managed-local
+Icon=workbench
+Categories=Development;
+Terminal=false
+StartupNotify=true
+StartupWMClass=workbench-desktop

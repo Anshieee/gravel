@@ -6576,3 +6576,228 @@ async fn guest_share_redeem_propose_stream_and_owner_answers() -> Result<()> {
     serve.abort();
     Ok(())
 }
+
+/// `/oauth/token` exchange (bootstrap + renewal + scope narrowing) and
+/// the honest Connect surface: link state/preferences persistence,
+/// reachability, relay refusals, and connect-device approve/revoke.
+#[tokio::test]
+async fn oauth_token_exchange_and_connect_endpoints() -> Result<()> {
+    let directory = tempfile::tempdir()?;
+    let host_token = "a".repeat(64);
+    let router = app(&directory, None, Some(host_token.clone()))?;
+    async fn form_post(
+        router: Router,
+        path: &'static str,
+        body: String,
+        token: Option<&'static str>,
+    ) -> Result<Response> {
+        let mut request = Request::post(path)
+            .header(header::HOST, "127.0.0.1:7878")
+            .header(header::ORIGIN, "http://127.0.0.1:7878")
+            .header(header::CONTENT_TYPE, "application/x-www-form-urlencoded");
+        if let Some(token) = token {
+            request = request.header(header::AUTHORIZATION, format!("Bearer {token}"));
+        }
+        Ok(router.clone().oneshot(request.body(Body::from(body))?).await?)
+    }
+
+    // Exchange the host token (bootstrap) for a device session token.
+    let exchange = |subject: &str, scope: Option<&str>| {
+        let mut body = format!(
+            "grant_type=urn%3Aietf%3Aparams%3Aoauth%3Agrant-type%3Atoken-exchange\
+             &subject_token={subject}\
+             &subject_token_type=urn%3At3%3Aparams%3Aoauth%3Atoken-type%3Aenvironment-bootstrap\
+             &requested_token_type=urn%3Aietf%3Aparams%3Aoauth%3Atoken-type%3Aaccess_token"
+        );
+        if let Some(scope) = scope {
+            body.push_str(&format!("&scope={scope}"));
+        }
+        form_post(router.clone(), "/oauth/token", body, None)
+    };
+    let response = exchange(&host_token, None).await?;
+    assert_eq!(response.status(), StatusCode::OK, "{response:?}");
+    let exchanged: Value = serde_json::from_str(&text(response).await?)?;
+    let access_token = exchanged["access_token"].as_str().unwrap().to_string();
+    assert!(access_token.starts_with("wbd_"), "{exchanged}");
+    assert_eq!(exchanged["token_type"], "Bearer");
+    assert_eq!(exchanged["expires_in"], 2_592_000);
+    assert!(exchanged["scope"].as_str().unwrap().contains("orchestration:read"));
+
+    // The minted token authenticates API calls.
+    let response = auth_request(
+        &router,
+        Method::GET,
+        "/api/v1/threads",
+        Some(&access_token),
+        None,
+    )
+    .await?;
+    assert_eq!(response.status(), StatusCode::OK, "{response:?}");
+
+    // Renewal from the device token, narrowed to one scope.
+    let body = format!(
+        "grant_type=urn%3Aietf%3Aparams%3Aoauth%3Agrant-type%3Atoken-exchange\
+         &subject_token={access_token}\
+         &subject_token_type=urn%3Aietf%3Aparams%3Aoauth%3Atoken-type%3Aaccess_token\
+         &requested_token_type=urn%3Aietf%3Aparams%3Aoauth%3Atoken-type%3Aaccess_token\
+         &scope=orchestration%3Aread"
+    );
+    let response = form_post(router.clone(), "/oauth/token", body, None).await?;
+    assert_eq!(response.status(), StatusCode::OK, "{response:?}");
+    let renewed: Value = serde_json::from_str(&text(response).await?)?;
+    assert_eq!(renewed["scope"], "orchestration:read");
+
+    // Bad subject and over-broad scope are refused.
+    let response = exchange("wrong-token", None).await?;
+    assert_eq!(response.status(), StatusCode::UNAUTHORIZED, "{response:?}");
+    let response = exchange(&host_token, Some("bogus%3Ascope")).await?;
+    assert_eq!(response.status(), StatusCode::BAD_REQUEST, "{response:?}");
+    let body = text(response).await.unwrap_or_default();
+    assert!(body.contains("invalid_scope"), "{body}");
+
+    // Connect link state + preferences round-trip.
+    let response = auth_request(
+        &router,
+        Method::GET,
+        "/api/connect/link-state",
+        Some(host_token.as_str()),
+        None,
+    )
+    .await?;
+    assert_eq!(response.status(), StatusCode::OK, "{response:?}");
+    let state: Value = serde_json::from_str(&text(response).await?)?;
+    assert_eq!(state["linked"], false);
+    assert_eq!(state["publishAgentActivity"], false);
+    let response = auth_request(
+        &router,
+        Method::POST,
+        "/api/connect/preferences",
+        Some(host_token.as_str()),
+        Some(json!({ "publishAgentActivity": true, "holdWebhooksWhileOffline": true })),
+    )
+    .await?;
+    assert_eq!(response.status(), StatusCode::OK, "{response:?}");
+    let state: Value = serde_json::from_str(&text(response).await?)?;
+    assert_eq!(state["publishAgentActivity"], true);
+    let response = auth_request(
+        &router,
+        Method::POST,
+        "/api/connect/live-activity-preference",
+        Some(host_token.as_str()),
+        Some(json!({ "liveActivitiesEnabled": true })),
+    )
+    .await?;
+    assert_eq!(response.status(), StatusCode::OK, "{response:?}");
+
+    // Reachability reports not-linked and is remembered on link state.
+    let response = auth_request(
+        &router,
+        Method::POST,
+        "/api/connect/reachability",
+        Some(host_token.as_str()),
+        Some(json!({})),
+    )
+    .await?;
+    assert_eq!(response.status(), StatusCode::OK, "{response:?}");
+    let reach: Value = serde_json::from_str(&text(response).await?)?;
+    assert_eq!(reach["status"], "unreachable");
+    assert_eq!(reach["cause"], "not_linked");
+    let response = auth_request(
+        &router,
+        Method::GET,
+        "/api/connect/link-state",
+        Some(host_token.as_str()),
+        None,
+    )
+    .await?;
+    let state: Value = serde_json::from_str(&text(response).await?)?;
+    assert_eq!(state["reachability"]["cause"], "not_linked", "{state}");
+
+    // Relay config/link-proof/health honestly refuse (no hosted relay).
+    let response = auth_request(
+        &router,
+        Method::POST,
+        "/api/connect/relay-config",
+        Some(host_token.as_str()),
+        Some(json!({})),
+    )
+    .await?;
+    assert_eq!(response.status(), StatusCode::OK, "{response:?}");
+    let config: Value = serde_json::from_str(&text(response).await?)?;
+    assert_eq!(config["ok"], false);
+    let response = auth_request(
+        &router,
+        Method::POST,
+        "/api/connect/link-proof",
+        Some(host_token.as_str()),
+        Some(json!({})),
+    )
+    .await?;
+    assert_eq!(response.status(), StatusCode::FORBIDDEN, "{response:?}");
+    let response = auth_request(
+        &router,
+        Method::POST,
+        "/api/t3-connect/health",
+        None,
+        Some(json!({ "proof": "x" })),
+    )
+    .await?;
+    assert_eq!(response.status(), StatusCode::FORBIDDEN, "{response:?}");
+    let response = auth_request(
+        &router,
+        Method::POST,
+        "/api/connect/unlink",
+        Some(host_token.as_str()),
+        Some(json!({})),
+    )
+    .await?;
+    assert_eq!(response.status(), StatusCode::OK, "{response:?}");
+    let unlinked: Value = serde_json::from_str(&text(response).await?)?;
+    assert_eq!(unlinked["ok"], true);
+
+    // Connect-device approve: existing pairing approves, unknown does not.
+    let response = auth_request(
+        &router,
+        Method::POST,
+        "/api/auth/pairing-token",
+        Some(host_token.as_str()),
+        Some(json!({ "label": "Phone" })),
+    )
+    .await?;
+    assert_eq!(response.status(), StatusCode::OK, "{response:?}");
+    let minted: Value = serde_json::from_str(&text(response).await?)?;
+    let pairing_id = minted["id"].as_str().unwrap().to_string();
+    let response = auth_request(
+        &router,
+        Method::POST,
+        "/api/auth/connect-devices/approve",
+        Some(host_token.as_str()),
+        Some(json!({ "pairingLinkId": pairing_id })),
+    )
+    .await?;
+    assert_eq!(response.status(), StatusCode::OK, "{response:?}");
+    let approved: Value = serde_json::from_str(&text(response).await?)?;
+    assert_eq!(approved["approved"], true);
+    let response = auth_request(
+        &router,
+        Method::POST,
+        "/api/auth/connect-devices/approve",
+        Some(host_token.as_str()),
+        Some(json!({ "pairingLinkId": "9999" })),
+    )
+    .await?;
+    let approved: Value = serde_json::from_str(&text(response).await?)?;
+    assert_eq!(approved["approved"], false);
+    let response = auth_request(
+        &router,
+        Method::POST,
+        "/api/auth/connect-devices/revoke",
+        Some(host_token.as_str()),
+        Some(json!({ "proofKeyThumbprint": "abc" })),
+    )
+    .await?;
+    assert_eq!(response.status(), StatusCode::OK, "{response:?}");
+    let revoked: Value = serde_json::from_str(&text(response).await?)?;
+    assert_eq!(revoked["revoked"], false);
+    Ok(())
+}

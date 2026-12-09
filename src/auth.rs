@@ -337,6 +337,9 @@ pub(crate) async fn guard(State(auth): State<Auth>, mut req: Request, next: Next
                 | "/oauth/mcp/authorize"
                 | "/oauth/mcp/token"
                 | "/oauth/mcp/revoke"
+                | "/oauth/token"
+                | "/api/t3-connect/health"
+                | "/api/t3-connect/mint-credential"
                 | "/connect-agent"
                 | "/connect-agent/decision"
                 | "/.well-known/oauth-protected-resource"
@@ -559,6 +562,30 @@ pub(crate) fn routes() -> Router<crate::server::App> {
         .route("/oauth/mcp/decision", post(oauth_decision_json))
         .route("/oauth/mcp/token", post(oauth_token))
         .route("/oauth/mcp/revoke", post(oauth_revoke))
+        .route("/oauth/token", post(oauth_token_exchange))
+        .route(
+            "/api/auth/connect-devices/approve",
+            post(approve_connect_device),
+        )
+        .route(
+            "/api/auth/connect-devices/revoke",
+            post(revoke_connect_device),
+        )
+        .route("/api/connect/link-proof", post(connect_link_proof))
+        .route("/api/connect/relay-config", post(connect_relay_config))
+        .route("/api/connect/link-state", get(connect_link_state))
+        .route("/api/connect/reachability", post(connect_reachability))
+        .route("/api/connect/unlink", post(connect_unlink))
+        .route("/api/connect/preferences", post(connect_preferences))
+        .route(
+            "/api/connect/live-activity-preference",
+            post(connect_live_activity_preference),
+        )
+        .route("/api/t3-connect/health", post(connect_relay_not_configured))
+        .route(
+            "/api/t3-connect/mint-credential",
+            post(connect_relay_not_configured),
+        )
         .route("/connect-agent", get(connect_agent_page))
         .route("/connect-agent/decision", post(connect_agent_decision))
         .route("/api/auth/pairing-token", post(pairing_credential))
@@ -1367,6 +1394,335 @@ async fn oauth_token(
         }))
         .into_response(),
     )
+}
+
+const TOKEN_EXCHANGE_GRANT: &str = "urn:ietf:params:oauth:grant-type:token-exchange";
+const ACCESS_TOKEN_TYPE: &str = "urn:ietf:params:oauth:token-type:access_token";
+const BOOTSTRAP_TOKEN_TYPE: &str = "urn:t3:params:oauth:token-type:environment-bootstrap";
+
+#[derive(Deserialize)]
+struct TokenExchangeForm {
+    grant_type: String,
+    subject_token: String,
+    subject_token_type: String,
+    requested_token_type: String,
+    #[serde(default)]
+    scope: Option<String>,
+    #[serde(default)]
+    client_label: Option<String>,
+}
+
+/// Upstream `auth.post token` (`POST /oauth/token`): RFC 8693-style
+/// token exchange. The subject token is our host token (bootstrap) or
+/// an existing device session token (renewal); either mints a fresh
+/// device session at the same access level. There is no DPoP, so
+/// renewal is bearer-only here (documented gap).
+async fn oauth_token_exchange(
+    State(auth): State<Auth>,
+    Form(form): Form<TokenExchangeForm>,
+) -> Response {
+    let token_error = |status: StatusCode, error: &str, description: &str| {
+        no_store(
+            (
+                status,
+                Json(oauth_error_json(error, description)),
+            )
+                .into_response(),
+        )
+    };
+    if form.grant_type.trim() != TOKEN_EXCHANGE_GRANT {
+        return token_error(
+            StatusCode::BAD_REQUEST,
+            "unsupported_grant_type",
+            "only token-exchange is supported",
+        );
+    }
+    if form.requested_token_type.trim() != ACCESS_TOKEN_TYPE {
+        return token_error(
+            StatusCode::BAD_REQUEST,
+            "invalid_request",
+            "requested_token_type must be access_token",
+        );
+    }
+    if !matches!(
+        form.subject_token_type.trim(),
+        ACCESS_TOKEN_TYPE | BOOTSTRAP_TOKEN_TYPE
+    ) {
+        return token_error(
+            StatusCode::BAD_REQUEST,
+            "invalid_request",
+            "unsupported subject_token_type",
+        );
+    }
+    let subject = form.subject_token.trim();
+    let (access, default_label) = if auth.authenticates(subject) {
+        (Access::Admin, "Token exchange")
+    } else {
+        match auth.devices.authenticate(subject) {
+            Ok(Some(session)) => (session.access, "Token renewal"),
+            Ok(None) => {
+                return token_error(
+                    StatusCode::UNAUTHORIZED,
+                    "invalid_grant",
+                    "subject token is not valid",
+                );
+            }
+            Err(error) => return ApiError::from(error).into_response(),
+        }
+    };
+    let granted_scopes = scopes_for(access);
+    let scope_text = match form.scope.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+        Some(requested) => {
+            for scope in requested.split_whitespace() {
+                if !granted_scopes.contains(&scope) {
+                    return token_error(
+                        StatusCode::BAD_REQUEST,
+                        "invalid_scope",
+                        "requested scope exceeds the subject token's scopes",
+                    );
+                }
+            }
+            requested.to_string()
+        }
+        None => granted_scopes.join(" "),
+    };
+    let label = form
+        .client_label
+        .as_deref()
+        .map(str::trim)
+        .filter(|text| !text.is_empty())
+        .unwrap_or(default_label);
+    let session = match auth.devices.create_session(label, access) {
+        Ok(session) => session,
+        Err(error) => return ApiError::from(error).into_response(),
+    };
+    no_store(
+        Json(json!({
+            "access_token": session.token,
+            "issued_token_type": ACCESS_TOKEN_TYPE,
+            "token_type": "Bearer",
+            "expires_in": SESSION_SECONDS,
+            "scope": scope_text,
+        }))
+        .into_response(),
+    )
+}
+
+#[derive(Deserialize)]
+struct ApproveConnectDeviceForm {
+    #[serde(rename = "pairingLinkId")]
+    pairing_link_id: String,
+}
+
+/// Upstream `auth.post approveConnectDevice`: approves a Connect
+/// pairing link. Our pairing codes are redeemable immediately (there
+/// is no pending-approval state), so approval reports whether the
+/// pairing link exists.
+async fn approve_connect_device(
+    State(auth): State<Auth>,
+    Extension(principal): Extension<Principal>,
+    Json(form): Json<ApproveConnectDeviceForm>,
+) -> Response {
+    if !principal.administers() {
+        return (
+            StatusCode::FORBIDDEN,
+            Json(json!({ "error": "administrator access is required" })),
+        )
+            .into_response();
+    }
+    let link_id = form.pairing_link_id.trim();
+    let approved = link_id
+        .parse::<i64>()
+        .ok()
+        .and_then(|id| auth.devices.list_pairings().ok().map(|pairings| {
+            pairings.iter().any(|pairing| pairing.id == id)
+        }))
+        .unwrap_or(false);
+    Json(json!({ "approved": approved })).into_response()
+}
+
+#[derive(Deserialize)]
+struct RevokeConnectDeviceForm {
+    #[serde(rename = "proofKeyThumbprint")]
+    _proof_key_thumbprint: String,
+}
+
+/// Upstream `auth.post revokeConnectDevice`: revokes by DPoP proof-key
+/// thumbprint. This host has no DPoP keys, so nothing ever matches.
+async fn revoke_connect_device(
+    Extension(principal): Extension<Principal>,
+    Json(_form): Json<RevokeConnectDeviceForm>,
+) -> Response {
+    if !principal.administers() {
+        return (
+            StatusCode::FORBIDDEN,
+            Json(json!({ "error": "administrator access is required" })),
+        )
+            .into_response();
+    }
+    Json(json!({ "revoked": false })).into_response()
+}
+
+fn connect_prefs(auth: &Auth) -> Value {
+    let prefs = auth
+        .store
+        .server_settings_json()
+        .ok()
+        .flatten()
+        .and_then(|text| serde_json::from_str::<Value>(&text).ok())
+        .and_then(|value| {
+            value
+                .get("__connect_preferences")
+                .cloned()
+                .filter(Value::is_object)
+        })
+        .unwrap_or_else(|| json!({}));
+    prefs
+}
+
+fn save_connect_prefs(auth: &Auth, prefs: &Value) -> Result<(), String> {
+    let mut stored = auth
+        .store
+        .server_settings_json()
+        .map_err(|error| error.to_string())?
+        .and_then(|text| serde_json::from_str::<Value>(&text).ok())
+        .and_then(|value| value.as_object().cloned())
+        .unwrap_or_default();
+    stored.insert("__connect_preferences".to_string(), prefs.clone());
+    let text = Value::Object(stored).to_string();
+    auth.store
+        .set_server_settings_json(&text)
+        .map_err(|error| error.to_string())
+}
+
+fn connect_link_state_value(auth: &Auth) -> Value {
+    let prefs = connect_prefs(auth);
+    let mut state = json!({
+        "linked": false,
+        "cloudUserId": Value::Null,
+        "relayUrl": Value::Null,
+        "relayIssuer": Value::Null,
+        "publishAgentActivity": prefs
+            .get("publishAgentActivity")
+            .and_then(Value::as_bool)
+            .unwrap_or(false),
+        "holdWebhooksWhileOffline": prefs
+            .get("holdWebhooksWhileOffline")
+            .and_then(Value::as_bool)
+            .unwrap_or(false),
+        "linkableHere": false,
+    });
+    if let Some(reachability) = prefs.get("lastReachability") {
+        state["reachability"] = reachability.clone();
+    }
+    state
+}
+
+async fn connect_link_state(State(auth): State<Auth>) -> Response {
+    Json(connect_link_state_value(&auth)).into_response()
+}
+
+#[derive(Deserialize)]
+struct ConnectPreferencesForm {
+    #[serde(rename = "publishAgentActivity")]
+    publish_agent_activity: bool,
+    #[serde(rename = "holdWebhooksWhileOffline", default)]
+    hold_webhooks_while_offline: Option<bool>,
+}
+
+async fn connect_preferences(
+    State(auth): State<Auth>,
+    Json(form): Json<ConnectPreferencesForm>,
+) -> Response {
+    let mut prefs = connect_prefs(&auth);
+    if let Some(object) = prefs.as_object_mut() {
+        object.insert(
+            "publishAgentActivity".to_string(),
+            json!(form.publish_agent_activity),
+        );
+        if let Some(hold) = form.hold_webhooks_while_offline {
+            object.insert("holdWebhooksWhileOffline".to_string(), json!(hold));
+        }
+    }
+    if let Err(error) = save_connect_prefs(&auth, &prefs) {
+        return (StatusCode::INTERNAL_SERVER_ERROR, Json(json!({ "error": error }))).into_response();
+    }
+    Json(connect_link_state_value(&auth)).into_response()
+}
+
+#[derive(Deserialize)]
+struct LiveActivityPreferenceForm {
+    #[serde(rename = "liveActivitiesEnabled")]
+    live_activities_enabled: bool,
+}
+
+async fn connect_live_activity_preference(
+    State(auth): State<Auth>,
+    Json(form): Json<LiveActivityPreferenceForm>,
+) -> Response {
+    let mut prefs = connect_prefs(&auth);
+    if let Some(object) = prefs.as_object_mut() {
+        object.insert(
+            "liveActivitiesEnabled".to_string(),
+            json!(form.live_activities_enabled),
+        );
+    }
+    if let Err(error) = save_connect_prefs(&auth, &prefs) {
+        return (StatusCode::INTERNAL_SERVER_ERROR, Json(json!({ "error": error }))).into_response();
+    }
+    Json(json!({ "ok": true })).into_response()
+}
+
+async fn connect_reachability(State(auth): State<Auth>) -> Response {
+    let result = json!({
+        "status": "unreachable",
+        "checkedAt": crate::server::iso_utc(Auth::now_unix()),
+        "cause": "not_linked",
+        "reason": "This environment is not linked to T3 Connect",
+        "hint": "No hosted account is configured on this host",
+        "fix": "Sign in to T3 Connect and link this environment",
+    });
+    let mut prefs = connect_prefs(&auth);
+    if let Some(object) = prefs.as_object_mut() {
+        object.insert("lastReachability".to_string(), result.clone());
+    }
+    let _ = save_connect_prefs(&auth, &prefs);
+    Json(result).into_response()
+}
+
+async fn connect_unlink(State(auth): State<Auth>) -> Response {
+    let mut prefs = connect_prefs(&auth);
+    if let Some(object) = prefs.as_object_mut() {
+        object.remove("lastReachability");
+    }
+    let _ = save_connect_prefs(&auth, &prefs);
+    Json(json!({ "ok": true, "endpointRuntimeStatus": Value::Null })).into_response()
+}
+
+async fn connect_relay_config(State(_auth): State<Auth>) -> Response {
+    // No hosted relay exists to configure from; the honest answer is an
+    // unconfigured result, never a fabricated endpoint.
+    Json(json!({ "ok": false, "endpointRuntimeStatus": Value::Null })).into_response()
+}
+
+async fn connect_link_proof(State(_auth): State<Auth>) -> Response {
+    (
+        StatusCode::FORBIDDEN,
+        Json(json!({
+            "error": "T3 Connect linking is unavailable on this host: no hosted account is configured"
+        })),
+    )
+        .into_response()
+}
+
+async fn connect_relay_not_configured(State(_auth): State<Auth>) -> Response {
+    (
+        StatusCode::FORBIDDEN,
+        Json(json!({
+            "error": "T3 Connect relay is not configured on this host"
+        })),
+    )
+        .into_response()
 }
 
 /// Upstream `mcpOAuth.post revoke` (RFC 7009: always 200).

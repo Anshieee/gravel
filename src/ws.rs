@@ -4067,8 +4067,8 @@ fn stored_server_settings(app: &App) -> Result<serde_json::Map<String, Value>, S
 pub(crate) fn merged_server_settings(app: &App) -> Result<Value, String> {
     let mut merged = default_server_settings();
     for (key, value) in stored_server_settings(app)? {
-        // Internal rule store, not a ServerSettings field.
-        if key == "__keybindings" {
+        // Internal rule stores, not ServerSettings fields.
+        if key == "__keybindings" || key == "__connect_preferences" {
             continue;
         }
         merged.insert(key, value);

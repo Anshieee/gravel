@@ -57,6 +57,10 @@ impl Principal {
     pub(crate) fn administers(self) -> bool {
         self.access == Access::Admin
     }
+
+    pub(crate) fn device_id(self) -> Option<i64> {
+        self.device.map(|device| device.id)
+    }
 }
 
 #[derive(Clone)]
@@ -64,7 +68,7 @@ pub(crate) struct Auth {
     origin: Option<Arc<str>>,
     authority: Option<Authority>,
     token: Option<Arc<str>>,
-    devices: Devices,
+    pub(crate) devices: Devices,
     /// Single-use websocket tickets: ticket -> (access, use, expires_unix).
     tickets: Arc<Mutex<HashMap<String, (String, String, i64)>>>,
 }
@@ -528,7 +532,7 @@ const ALL_GRANT_SCOPES: [&str; 17] = [
     "relay:configure",
 ];
 
-fn scopes_for(access: Access) -> Vec<&'static str> {
+pub(crate) fn scopes_for(access: Access) -> Vec<&'static str> {
     match access {
         Access::Admin => ALL_GRANT_SCOPES.to_vec(),
         Access::Operator => vec![

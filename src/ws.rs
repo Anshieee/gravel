@@ -44,7 +44,7 @@ use crate::{
     },
 };
 
-const READ_METHODS: [&str; 74] = [
+const READ_METHODS: [&str; 77] = [
     "server.probe",
     "server.refreshProviders",
     "tools.list",
@@ -73,6 +73,9 @@ const READ_METHODS: [&str; 74] = [
     "server.getProcessResourceHistory",
     "server.getResourceTelemetryHistory",
     "server.listTextGeneratorModels",
+    "server.getNpmRelease",
+    "server.prepareTriage",
+    "preview.list",
     "mcpGateway.servers",
     "server.getSettings",
     "server.getConfig",
@@ -121,7 +124,7 @@ const READ_METHODS: [&str; 74] = [
     "orchestration.subscribeShell",
 ];
 
-const STREAM_METHODS: [&str; 14] = [
+const STREAM_METHODS: [&str; 15] = [
     "orchestration.subscribeThread",
     "orchestration.subscribeShell",
     "terminal.attach",
@@ -136,6 +139,7 @@ const STREAM_METHODS: [&str; 14] = [
     "server.getDatabaseStorage",
     "server.getStorageCleanupReport",
     "subscribeServerLifecycle",
+    "subscribeAuthAccess",
 ];
 
 pub(crate) async fn upgrade(
@@ -335,6 +339,12 @@ async fn dispatch(
         | "server.getProcessResourceHistory"
         | "server.getResourceTelemetryHistory"
         | "server.listTextGeneratorModels"
+        | "server.getNpmRelease"
+        | "server.prepareTriage"
+        | "preview.list"
+        | "preview.clearProfile"
+        | "preview.reportProfiles"
+        | "subscribeAuthAccess"
         | "mcpGateway.servers"
         | "server.checkOtlpEndpoint"
         | "server.upsertKeybinding"
@@ -503,6 +513,11 @@ async fn handle_unary(
         "server.getProcessResourceHistory" => Ok(process_resource_history_value(payload)),
         "server.getResourceTelemetryHistory" => Ok(resource_telemetry_history_value(payload)),
         "server.listTextGeneratorModels" => list_text_generator_models(payload),
+        "server.getNpmRelease" => get_npm_release(payload).await,
+        "server.prepareTriage" => prepare_triage(app, payload),
+        "preview.list" => Ok(preview_list_value()),
+        "preview.clearProfile" => Ok(Value::Null),
+        "preview.reportProfiles" => Ok(Value::Null),
         "mcpGateway.servers" => mcp_gateway_servers(app),
         "server.checkOtlpEndpoint" => check_otlp_endpoint(payload).await,
         "server.upsertKeybinding" => upsert_keybinding(app, payload).await,
@@ -626,6 +641,9 @@ async fn stream_loop(
     }
     if tag == "server.getStorageCleanupReport" {
         return storage_cleanup_report_stream(app, id, tx).await;
+    }
+    if tag == "subscribeAuthAccess" {
+        return auth_access_stream(app, principal, id, tx).await;
     }
     let thread_id = if tag == "orchestration.subscribeThread" {
         Some(
@@ -5545,6 +5563,211 @@ async fn scheduled_tasks_get_delivery(app: &App, payload: &Value) -> Result<Valu
         None => Value::Null,
     };
     Ok(json!({ "delivery": value }))
+}
+
+fn server_epoch() -> String {
+    use std::sync::OnceLock;
+    static START: OnceLock<String> = OnceLock::new();
+    START
+        .get_or_init(|| {
+            let now = std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map_or(0, |d| d.as_secs());
+            format!("{}-{now}", std::process::id())
+        })
+        .clone()
+}
+
+fn preview_list_value() -> Value {
+    json!({
+        "sessions": [],
+        "serverEpoch": server_epoch(),
+        "revision": 0,
+    })
+}
+
+async fn get_npm_release(payload: &Value) -> Result<Value, String> {
+    let spec = payload
+        .get("spec")
+        .and_then(Value::as_str)
+        .unwrap_or("latest")
+        .trim();
+    let valid = spec == "latest"
+        || spec == "nightly"
+        || {
+            let base = spec.split('-').next().unwrap_or(spec);
+            let parts: Vec<&str> = base.split('.').collect();
+            parts.len() == 3 && parts.iter().all(|p| p.chars().all(|c| c.is_ascii_digit()) && !p.is_empty())
+        };
+    if !valid {
+        return Err(format!("invalid spec: {spec}"));
+    }
+    let url = format!("https://registry.npmjs.org/t3/{spec}");
+    let client = reqwest::Client::builder()
+        .timeout(std::time::Duration::from_secs(10))
+        .build()
+        .map_err(|error| error.to_string())?;
+    let response = client.get(&url).send().await;
+    match response {
+        Ok(response) if response.status().is_success() => {
+            let body: Value = response
+                .json()
+                .await
+                .map_err(|error| error.to_string())?;
+            match body.get("version").and_then(Value::as_str) {
+                Some(version) => Ok(json!({ "version": version })),
+                None => Ok(Value::Null),
+            }
+        }
+        _ => Ok(Value::Null),
+    }
+}
+
+fn prepare_triage(app: &App, payload: &Value) -> Result<Value, String> {
+    let descriptor = crate::auth::environment_descriptor_value();
+    let platform = &descriptor["platform"];
+    let providers: Vec<String> = crate::provider::providers()
+        .iter()
+        .map(|p| {
+            format!(
+                "- {} ({}) — {}",
+                p.label,
+                p.id,
+                if p.available { "available" } else { "unavailable" }
+            )
+        })
+        .collect();
+    let projects = app.store.projects().map_err(|e| e.to_string())?.len();
+    let active = app.store.threads(false).map_err(|e| e.to_string())?.len();
+    let archived = app.store.threads(true).map_err(|e| e.to_string())?.len();
+    let client_kind = payload
+        .get("client")
+        .and_then(|c| c.get("clientKind"))
+        .and_then(Value::as_str)
+        .unwrap_or("unknown");
+    let prompt = format!(
+        "Please triage this Workbench environment and suggest next steps.\n\n\
+         Environment: {} ({})\nPlatform: {} {}\nServer version: {}\n\
+         Client kind: {}\nProjects: {}\nThreads: {} active, {} archived\n\
+         Providers:\n{}\n\n\
+         Summarize likely failure modes from this context and ask for any missing details.",
+        descriptor["label"].as_str().unwrap_or("Workbench"),
+        descriptor["environmentId"].as_str().unwrap_or("local"),
+        platform["os"].as_str().unwrap_or("unknown"),
+        platform["arch"].as_str().unwrap_or("other"),
+        env!("CARGO_PKG_VERSION"),
+        client_kind,
+        projects,
+        active,
+        archived,
+        providers.join("\n"),
+    );
+    Ok(json!({ "prompt": prompt }))
+}
+
+fn auth_access_snapshot(app: &App, principal: Principal) -> Result<Value, String> {
+    let pairings = app
+        .auth
+        .devices
+        .list_pairings()
+        .map_err(|error| error.to_string())?;
+    let links: Vec<Value> = pairings
+        .iter()
+        .map(|pairing| {
+            let scopes = crate::auth::scopes_for(pairing.access);
+            let mut link = json!({
+                "id": pairing.id.to_string(),
+                "scopes": scopes,
+                "permissions": scopes,
+                "subject": if pairing.label.trim().is_empty() {
+                    format!("pairing-{}", pairing.id)
+                } else {
+                    pairing.label.clone()
+                },
+                "createdAt": iso_utc(pairing.expires_at - 600),
+                "expiresAt": iso_utc(pairing.expires_at),
+            });
+            if !pairing.label.trim().is_empty() {
+                link["label"] = json!(pairing.label);
+            }
+            link
+        })
+        .collect();
+    let sessions = app
+        .auth
+        .devices
+        .list()
+        .map_err(|error| error.to_string())?;
+    let clients: Vec<Value> = sessions
+        .iter()
+        .map(|device| {
+            let scopes = crate::auth::scopes_for(device.access);
+            json!({
+                "sessionId": device.id.to_string(),
+                "subject": if device.label.trim().is_empty() {
+                    format!("device-{}", device.id)
+                } else {
+                    device.label.clone()
+                },
+                "scopes": scopes,
+                "permissions": scopes,
+                "method": "bearer-access-token",
+                "client": { "deviceType": "unknown" },
+                "issuedAt": iso_utc(device.created_at),
+                "expiresAt": iso_utc(device.last_seen_at + crate::devices::SESSION_SECONDS),
+                "lastConnectedAt": iso_utc(device.last_seen_at),
+                "connected": false,
+                "current": principal.device_id() == Some(device.id),
+            })
+        })
+        .collect();
+    Ok(json!({
+        "pairingLinks": links,
+        "clientSessions": clients,
+    }))
+}
+
+async fn auth_access_stream(
+    app: &App,
+    principal: Principal,
+    id: &Value,
+    tx: &mpsc::Sender<String>,
+) -> Result<(), String> {
+    let mut revision = 0i64;
+    let mut last = auth_access_snapshot(app, principal)?.to_string();
+    let event = json!({
+        "version": 1,
+        "revision": revision,
+        "type": "snapshot",
+        "payload": serde_json::from_str::<Value>(&last).map_err(|e| e.to_string())?,
+    });
+    tx.send(chunk_frame(id, vec![event]))
+        .await
+        .map_err(|_| "connection closed".to_string())?;
+    let mut tick = tokio::time::interval(std::time::Duration::from_secs(5));
+    tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+    tick.tick().await;
+    loop {
+        tokio::select! {
+            _ = app.shutdown.cancelled() => return Ok(()),
+            _ = tick.tick() => {}
+        }
+        let current = auth_access_snapshot(app, principal)?.to_string();
+        if current == last {
+            continue;
+        }
+        last = current;
+        revision += 1;
+        let event = json!({
+            "version": 1,
+            "revision": revision,
+            "type": "snapshot",
+            "payload": serde_json::from_str::<Value>(&last).map_err(|e| e.to_string())?,
+        });
+        tx.send(chunk_frame(id, vec![event]))
+            .await
+            .map_err(|_| "connection closed".to_string())?;
+    }
 }
 
 fn selection_parts(selection: &Value) -> (String, Option<String>) {

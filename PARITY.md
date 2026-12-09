@@ -416,9 +416,9 @@ snapshots instead of domain events/patches. Method strings are the raw
 | `preview.resize` | — | Pending |
 | `preview.adjust` | — | Pending |
 | `preview.close` | — | Pending |
-| `preview.list` | — | Pending |
-| `preview.clearProfile` | isolated capture profile (`src/browser.rs`) | Partial |
-| `preview.reportProfiles` | — | Pending |
+| `preview.list` | WS `preview.list` (`src/ws.rs`: empty sessions + process epoch, revision 0) | Partial | Exercised 2026-12-09 over a real websocket. Gap: no interactive preview sessions exist to list |
+| `preview.clearProfile` | WS `preview.clearProfile` (`src/ws.rs`: accepted no-op; captures use isolated temp profiles) | Partial | Exercised 2026-12-09. Gap: profileId not validated against any stored profile (none exist) |
+| `preview.reportProfiles` | WS `preview.reportProfiles` (`src/ws.rs`: accepted no-op) | Partial | Exercised via clearProfile path 2026-12-09. Gap: reported Electron profiles are dropped (no preview sessions consume them) |
 | `preview.reportStatus` | — | Pending |
 | `preview.stopLocalServer` | — | Pending |
 | `device.configure` | — (Rust "devices" = paired clients, `src/devices.rs`) | Pending |
@@ -435,7 +435,7 @@ snapshots instead of domain events/patches. Method strings are the raw
 | `server.refreshProviders` | WS `server.refreshProviders` (`src/ws.rs` → `provider::providers()` mapped to `ServerProvider`); also `GET /api/v1/providers` | Partial | Exercised 2026-12-09 over a real websocket. Gaps: `models: []` (no catalog probing), auth always `unknown`, no per-instance/cwd snapshots (payload options ignored), no config-stream push |
 | `server.getProviderRuntimeModeLimits` | WS `server.getProviderRuntimeModeLimits` (`src/ws.rs` → empty limits) | Partial | Exercised 2026-12-09. Gap: no provider declares runtime-mode limits in our drivers; empty means unlimited, which matches current behaviour |
 | `server.updateProvider` | — | Pending |
-| `server.getNpmRelease` | — | Pending |
+| `server.getNpmRelease` | WS `server.getNpmRelease` (`src/ws.rs`: real registry.npmjs.org lookup for the upstream `t3` package, null on failure) | Partial | Exercised 2026-12-09 over a real websocket. Gaps: checks upstream's package (ours is unpublished), no databaseMigration field, custom registries unsupported |
 | `server.updateServer` / `server.updateServerWithProgress` / `server.commitDesktopUpdate` | — | Pending |
 | `tools.list` | WS `tools.list` (`src/ws.rs` → empty `mcpServers`/`skills`); `/mcp` tool list (stateless subset, `src/mcp.rs`) | Partial | Exercised 2026-12-09 over a real websocket. Gap: agent-config MCP server + skill discovery not implemented (empty lists are truthful for our config surface, which has neither) |
 | `tools.agentMcpServers` | WS `tools.agentMcpServers` (`src/ws.rs` → empty list) | Partial | Exercised 2026-12-09. Gap: agent-config MCP discovery not implemented (empty is truthful for our config surface) |
@@ -457,7 +457,7 @@ snapshots instead of domain events/patches. Method strings are the raw
 | `server.retryResourceTelemetry` | — (unknown-tag defect over `/ws`) | Pending | No telemetry collector exists to retry |
 | `server.checkOtlpEndpoint` | WS (`src/ws.rs`: real POST probe, 5s timeout, no redirects → Accepted/Rejected/Unreachable tagged results) | Partial | Exercised 2026-12-09 over a real websocket (loopback-refused → Unreachable). Gap: empty POST body (no signal payload), operator-gated via scope check |
 | `server.listTextGeneratorModels` | WS (`src/ws.rs`: known catalog instances → empty models; unknown instance/test=true are defects) | Partial | Exercised 2026-12-09 over a real websocket. Gaps: no text-generation drivers exist (no model listing or probe runs) |
-| `server.prepareTriage` | — | Pending |
+| `server.prepareTriage` | WS `server.prepareTriage` (`src/ws.rs`: composed prompt from descriptor/platform/provider availability + store counts) | Partial | Exercised 2026-12-09 over a real websocket. Gaps: no log/diagnostic attachments (prompt text only, per upstream result shape) |
 | `server.signalProcess` | — | Pending |
 | `server.reportClientActivity` | WS `server.reportClientActivity` (`src/ws.rs` → accepts, returns void) | Partial | Exercised 2026-12-09. Gap: activity is not retained (no notification/background state consumes it) |
 | `server.getUsageSummary` | WS `server.getUsageSummary` (`src/ws.rs`: contractVersion 6, empty buckets/sources, pricing unavailable) | Partial | Exercised 2026-12-09 over a real websocket. Gaps: we record no token usage, so no buckets/pricing/limits parity (see §9); day-window validated as YYYY-MM-DD only |
@@ -547,7 +547,7 @@ Rust analogues: forge panels + `/api/v1/threads/{id}/forge*`
 | `subscribeDeviceState` | — (device = paired client here) | Pending |
 | `subscribeServerConfig` | WS `subscribeServerConfig` (`src/ws.rs`: snapshot chunk, then full snapshot resend per store update) | Partial | Exercised 2026-12-09 over a real websocket. Gaps: no settingsPatched/provider-delta events, subscribe options (digests/omit flags) ignored |
 | `subscribeServerLifecycle` | WS `subscribeServerLifecycle` (`src/ws.rs`: welcome+ready chunks, then held open) | Partial | Exercised 2026-12-09 over a real websocket. Gaps: bootstrap fields static (`complete`, no project/thread ids), no legacy-migration or update-outcome events |
-| `subscribeAuthAccess` | — | Pending |
+| `subscribeAuthAccess` | WS stream (`src/ws.rs`: snapshot events from device pairings/sessions, resent on change) | Partial | Exercised 2026-12-09 over a real websocket. Gaps: no per-link/session upsert events (full snapshots only), client metadata is `{deviceType:"unknown"}`, connected always false |
 | `subscribeResourceTelemetry` | — | Pending |
 
 ### 5h. Orchestration v2 (`ORCHESTRATION_V2_WS_METHODS`, `orchestrationV2.ts:4533`)

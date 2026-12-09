@@ -2878,6 +2878,55 @@ async fn websocket_rpc_probe_projection_subscribe_and_launch() -> Result<()> {
     let reply = recv_json(&mut socket).await?;
     assert_eq!(reply["exit"]["value"]["deliveries"], json!([]), "{reply}");
 
+    // npm release check (network may or may not answer; either is honest).
+    send_json(
+        &mut socket,
+        json!({"_tag": "Request", "id": 123, "tag": "server.getNpmRelease", "payload": {"spec": "latest"}, "headers": []}),
+    )
+    .await?;
+    let reply = recv_json(&mut socket).await?;
+    assert_eq!(reply["exit"]["_tag"], "Success", "{reply}");
+
+    send_json(
+        &mut socket,
+        json!({"_tag": "Request", "id": 124, "tag": "server.prepareTriage", "payload": {"client": {"clientKind": "web"}}, "headers": []}),
+    )
+    .await?;
+    let reply = recv_json(&mut socket).await?;
+    assert_eq!(reply["exit"]["_tag"], "Success", "{reply}");
+    assert!(reply["exit"]["value"]["prompt"]
+        .as_str()
+        .unwrap()
+        .contains("Workbench"));
+
+    send_json(
+        &mut socket,
+        json!({"_tag": "Request", "id": 125, "tag": "preview.list", "payload": {"threadId": thread.id.to_string()}, "headers": []}),
+    )
+    .await?;
+    let reply = recv_json(&mut socket).await?;
+    assert_eq!(reply["exit"]["value"]["sessions"], json!([]), "{reply}");
+    assert!(reply["exit"]["value"]["serverEpoch"].as_str().unwrap().contains('-'));
+
+    send_json(
+        &mut socket,
+        json!({"_tag": "Request", "id": 126, "tag": "preview.clearProfile", "payload": {"profileId": "p1"}, "headers": []}),
+    )
+    .await?;
+    let reply = recv_json(&mut socket).await?;
+    assert_eq!(reply["exit"]["_tag"], "Success", "{reply}");
+
+    send_json(
+        &mut socket,
+        json!({"_tag": "Request", "id": 127, "tag": "subscribeAuthAccess", "payload": {}, "headers": []}),
+    )
+    .await?;
+    let frame = recv_json(&mut socket).await?;
+    assert_eq!(frame["values"][0]["type"], "snapshot", "{frame}");
+    assert!(frame["values"][0]["payload"]["pairingLinks"].is_array());
+    assert!(frame["values"][0]["payload"]["clientSessions"].is_array());
+    send_json(&mut socket, json!({"_tag": "Interrupt", "requestId": 127})).await?;
+
     drop(socket);
     serve.abort();
     Ok(())

@@ -435,7 +435,7 @@ Pending unless noted.
 | Read-aloud (`features/read-aloud/*`), voice input (`features/voice-input/*`) | — | Pending | No audio features |
 | MCP app fullscreen/sign-in (`features/threads/McpAppFullscreenScreen.tsx`, `McpSignInSheet.tsx`) | — | Pending | No MCP apps on mobile |
 | Handoff/guest-share/link cards (`ThreadHandoff*`, `ThreadGuestShare*`, `LinkRequestCard`) | — | Pending | No handoff/guest UI |
-| Hardware keyboard/command palette (`features/keyboard/*`) | — | Pending | See §11 |
+| Hardware keyboard/command palette (`features/keyboard/*`) | `handle_hardware_keys`/`show_palette` (`mobile/src/app.rs`): Cmd/Ctrl+K command window, Cmd/Ctrl+N new task, Escape/Back | Partial | Compiled/tested 2026-12-09 (mobile suite green; no display server, so not exercised on a real keyboard). See §10; gaps: no keybinding registry/customisation or Android Back integration |
 | Diagnostics/crash log (`features/diagnostics/*`, `features/observability/*`) | `Screen::Diagnostics` (Settings root entry) + `fetch_process_diagnostics`/`fetch_host_resources` over WS `server.getProcessDiagnostics`/`server.getHostResources` | Partial | Unit tests `diagnostics_payloads_parse_host_shapes` 2026-12-09 (mobile suite); GUI unverified (no display server here). Gaps: no crash-log viewer/export, no resource history/charts |
 | `apps/mobile-nitro` native modules (Android/iOS) | `android_main`/`workbench_ios_main` entrypoints `mobile/src/lib.rs:882,902` only | Partial | Entrypoints exist; Nitro-equivalent native modules absent |
 

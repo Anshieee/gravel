@@ -80,6 +80,16 @@ pub fn routes() -> Router<App> {
         .route("/settings/keybindings", get(keybindings_page))
         .route("/settings/keybindings/add", axum::routing::post(keybinding_add))
         .route("/settings/keybindings/remove", axum::routing::post(keybinding_remove))
+        .route("/settings/general", get(general_page).post(general_form))
+        .route("/settings/chat", get(chat_page).post(chat_form))
+        .route("/settings/diffs", get(diffs_page).post(diffs_form))
+        .route("/settings/tools", get(tools_page))
+        .route("/settings/browser", get(browser_settings_page))
+        .route("/settings/secrets", get(secrets_page))
+        .route("/settings/devices", get(devices_page))
+        .route("/settings/devices/revoke", axum::routing::post(device_revoke))
+        .route("/settings/devices/revoke-pairing", axum::routing::post(device_revoke_pairing))
+        .route("/settings/open-source-licenses", get(licenses_page))
         .route("/settings/{section}", get(pending_page))
 }
 
@@ -149,6 +159,64 @@ pub fn theme_from_headers(headers: &HeaderMap) -> ThemeMode {
         }
     }
     ThemeMode::System
+}
+
+/// Cookie carrying the transcript timestamp format
+/// (`locale` / `12-hour` / `24-hour`, upstream `timestampFormat`).
+pub const TIMESTAMP_COOKIE: &str = "workbench_timestamp_format";
+/// Cookie carrying the composer send shortcut
+/// (`enter` / `mod-enter` / `mod-enter-multiline`).
+pub const SEND_SHORTCUT_COOKIE: &str = "workbench_send_shortcut";
+/// Cookie carrying the diff ignore-whitespace preference (`1`/`0`).
+pub const DIFF_IGNORE_WS_COOKIE: &str = "workbench_diff_ignore_ws";
+
+const PREF_COOKIE_MAX_AGE: u64 = 31_536_000;
+
+/// Reads one cookie value from request headers.
+pub(crate) fn cookie_value(headers: &HeaderMap, name: &str) -> Option<String> {
+    for value in headers.get_all(header::COOKIE) {
+        let Ok(value) = value.to_str() else {
+            continue;
+        };
+        for pair in value.split(';') {
+            if let Some((key, val)) = pair.trim().split_once('=') {
+                if key.trim() == name {
+                    return Some(val.trim().trim_matches('"').to_string());
+                }
+            }
+        }
+    }
+    None
+}
+
+/// Effective transcript timestamp format for a request.
+pub(crate) fn timestamp_format_from_headers(headers: &HeaderMap) -> &'static str {
+    match cookie_value(headers, TIMESTAMP_COOKIE).as_deref() {
+        Some("12-hour") => "12-hour",
+        Some("24-hour") => "24-hour",
+        _ => "locale",
+    }
+}
+
+fn pref_set_cookie(name: &str, value: &str, secure: bool) -> HeaderValue {
+    let mut cookie = format!("{name}={value}; Path=/; Max-Age={PREF_COOKIE_MAX_AGE}; SameSite=Lax");
+    if secure {
+        cookie.push_str("; Secure");
+    }
+    HeaderValue::from_str(&cookie).expect("preference cookie contains only safe ASCII")
+}
+
+fn request_secure(uri: &Uri, headers: &HeaderMap) -> bool {
+    uri.scheme_str() == Some("https")
+        || headers
+            .get("x-forwarded-proto")
+            .and_then(|value| value.to_str().ok())
+            .is_some_and(|value| {
+                value
+                    .split(',')
+                    .next()
+                    .is_some_and(|proto| proto.trim() == "https")
+            })
 }
 
 fn theme_set_cookie(mode: ThemeMode, secure: bool) -> HeaderValue {
@@ -223,10 +291,10 @@ const NAV_GROUPS: &[(&str, bool, &[NavItem])] = &[
         "Preferences",
         true,
         &[
-            pending("/settings/general", "General"),
+            nav("/settings/general", "General"),
             nav("/settings/appearance", "Appearance"),
-            pending("/settings/chat", "Chat"),
-            pending("/settings/diffs", "Diffs & pull requests"),
+            nav("/settings/chat", "Chat"),
+            nav("/settings/diffs", "Diffs & pull requests"),
             nav("/settings/keybindings", "Keybindings"),
             pending("/settings/voice", "Voice"),
             pending("/settings/snap-shot", "SnapShots"),
@@ -237,10 +305,10 @@ const NAV_GROUPS: &[(&str, bool, &[NavItem])] = &[
         false,
         &[
             nav("/settings/providers", "Providers"),
-            pending("/settings/tools", "Tools"),
+            nav("/settings/tools", "Tools"),
             nav("/settings/threads", "Threads"),
-            pending("/settings/browser", "Browser"),
-            pending("/settings/devices", "Devices"),
+            nav("/settings/browser", "Browser"),
+            nav("/settings/devices", "Devices"),
             nav("/settings/scheduled-tasks", "Scheduled tasks"),
         ],
     ),
@@ -259,7 +327,7 @@ const NAV_GROUPS: &[(&str, bool, &[NavItem])] = &[
         &[
             nav("/settings/connections", "Environments"),
             nav("/settings/access", "Sharing & access"),
-            pending("/settings/secrets", "Secrets"),
+            nav("/settings/secrets", "Secrets"),
         ],
     ),
     (
@@ -333,6 +401,14 @@ const SUPPORTED_PATHS: &[&str] = &[
     "/settings/worktrees",
     "/settings/connections",
     "/settings/keybindings",
+    "/settings/general",
+    "/settings/chat",
+    "/settings/diffs",
+    "/settings/tools",
+    "/settings/browser",
+    "/settings/secrets",
+    "/settings/devices",
+    "/settings/open-source-licenses",
 ];
 
 // ---------------------------------------------------------------------------
@@ -1969,6 +2045,596 @@ async fn keybinding_remove(
             Err(error) => error.into_response(),
         },
     }
+}
+
+fn pref_select_form(action: &str, field: &str, current: &str, options: &[(&str, &str)]) -> String {
+    let mut opts = String::new();
+    for (value, label) in options {
+        write!(
+            opts,
+            "<option value=\"{value}\"{selected}>{label}</option>",
+            selected = if *value == current { " selected" } else { "" }
+        )
+        .unwrap();
+    }
+    format!(
+        "<form method=\"post\" action=\"{action}\">\
+         <select name=\"{field}\" aria-label=\"{field}\">{opts}</select> \
+         <button class=\"btn\" type=\"submit\">Save</button></form>"
+    )
+}
+
+async fn general_page(State(app): State<App>, req: Request) -> SettingsResult {
+    let theme = theme_from_headers(req.headers());
+    let current = timestamp_format_from_headers(req.headers());
+    let control = pref_select_form(
+        "/settings/general",
+        "timestamp_format",
+        current,
+        &[
+            ("locale", "Locale (server default)"),
+            ("12-hour", "12-hour"),
+            ("24-hour", "24-hour"),
+        ],
+    );
+    let row = settings_row(
+        "Timestamp format",
+        Some(
+            "How message timestamps render in the workspace transcript. \
+             “Locale” uses this server’s default 24-hour UTC rendering \
+             (the browser locale is not visible to server-rendered pages).",
+        ),
+        Some(&control),
+    );
+    let unavailable = settings_row(
+        "Notifications, sidebar grouping, and confirmations",
+        Some(
+            "These general preferences have no consumer in the Rust build \
+             yet and are not offered as dead controls.",
+        ),
+        None,
+    );
+    let content = format!(
+        "{}",
+        settings_section("general", "General", true, &format!("{row}{unavailable}"))
+    );
+    Ok(Html(render_shell(
+        &app,
+        theme,
+        "/settings/general",
+        "General",
+        &content,
+    )))
+}
+
+#[derive(Deserialize)]
+struct GeneralForm {
+    timestamp_format: String,
+}
+
+async fn general_form(
+    State(_app): State<App>,
+    uri: Uri,
+    headers: HeaderMap,
+    Form(form): Form<GeneralForm>,
+) -> Response {
+    if !matches!(form.timestamp_format.as_str(), "locale" | "12-hour" | "24-hour") {
+        return (StatusCode::BAD_REQUEST, "Choose a timestamp format.").into_response();
+    }
+    let mut response = Redirect::to("/settings/general").into_response();
+    response.headers_mut().insert(
+        header::SET_COOKIE,
+        pref_set_cookie(
+            TIMESTAMP_COOKIE,
+            &form.timestamp_format,
+            request_secure(&uri, &headers),
+        ),
+    );
+    response
+}
+
+async fn chat_page(State(app): State<App>, req: Request) -> SettingsResult {
+    let theme = theme_from_headers(req.headers());
+    let current = cookie_value(req.headers(), SEND_SHORTCUT_COOKIE)
+        .filter(|v| matches!(v.as_str(), "enter" | "mod-enter" | "mod-enter-multiline"))
+        .unwrap_or_else(|| "enter".to_string());
+    let control = pref_select_form(
+        "/settings/chat",
+        "send_shortcut",
+        &current,
+        &[
+            ("enter", "Enter sends"),
+            ("mod-enter", "Ctrl/⌘+Enter sends"),
+            ("mod-enter-multiline", "Enter sends single-line drafts; Ctrl/⌘+Enter for multiline"),
+        ],
+    );
+    let row = settings_row(
+        "Send shortcut",
+        Some(
+            "Whether plain Enter submits the composer, or Ctrl/⌘+Enter is \
+             required (for multiline drafts only in the third mode). \
+             Applied by the workspace composer script.",
+        ),
+        Some(&control),
+    );
+    let unavailable = settings_row(
+        "Rich text, slash commands, and follow-up modes",
+        Some(
+            "The Rust composer is a plain text form; these chat preferences \
+             have no consumer yet and are not offered as dead controls.",
+        ),
+        None,
+    );
+    let content = settings_section("chat", "Chat", true, &format!("{row}{unavailable}"));
+    Ok(Html(render_shell(
+        &app,
+        theme,
+        "/settings/chat",
+        "Chat",
+        &content,
+    )))
+}
+
+#[derive(Deserialize)]
+struct ChatForm {
+    send_shortcut: String,
+}
+
+async fn chat_form(
+    State(_app): State<App>,
+    uri: Uri,
+    headers: HeaderMap,
+    Form(form): Form<ChatForm>,
+) -> Response {
+    if !matches!(
+        form.send_shortcut.as_str(),
+        "enter" | "mod-enter" | "mod-enter-multiline"
+    ) {
+        return (StatusCode::BAD_REQUEST, "Choose a send shortcut.").into_response();
+    }
+    let mut response = Redirect::to("/settings/chat").into_response();
+    response.headers_mut().insert(
+        header::SET_COOKIE,
+        pref_set_cookie(
+            SEND_SHORTCUT_COOKIE,
+            &form.send_shortcut,
+            request_secure(&uri, &headers),
+        ),
+    );
+    response
+}
+
+async fn diffs_page(State(app): State<App>, req: Request) -> SettingsResult {
+    let theme = theme_from_headers(req.headers());
+    let current = match cookie_value(req.headers(), DIFF_IGNORE_WS_COOKIE).as_deref() {
+        Some("0") => "false",
+        _ => "true",
+    };
+    let control = pref_select_form(
+        "/settings/diffs",
+        "diff_ignore_whitespace",
+        current,
+        &[("true", "Ignore whitespace"), ("false", "Show whitespace changes")],
+    );
+    let row = settings_row(
+        "Whitespace in diffs",
+        Some(
+            "Whether workspace diffs ignore whitespace-only changes \
+             (`git diff -w`). Applied by the Git panel in this browser.",
+        ),
+        Some(&control),
+    );
+    let unavailable = settings_row(
+        "Layout and proactive panels",
+        Some(
+            "Stacked/split layout, collapsed files, and proactive diff \
+             panels need a diff component the server-rendered UI does not \
+             have yet.",
+        ),
+        None,
+    );
+    let content = settings_section(
+        "diffs",
+        "Diffs & pull requests",
+        true,
+        &format!("{row}{unavailable}"),
+    );
+    Ok(Html(render_shell(
+        &app,
+        theme,
+        "/settings/diffs",
+        "Diffs & pull requests",
+        &content,
+    )))
+}
+
+#[derive(Deserialize)]
+struct DiffsForm {
+    diff_ignore_whitespace: String,
+}
+
+async fn diffs_form(
+    State(_app): State<App>,
+    uri: Uri,
+    headers: HeaderMap,
+    Form(form): Form<DiffsForm>,
+) -> Response {
+    let value = match form.diff_ignore_whitespace.as_str() {
+        "true" => "1",
+        "false" => "0",
+        _ => return (StatusCode::BAD_REQUEST, "Choose whether to ignore whitespace.").into_response(),
+    };
+    let mut response = Redirect::to("/settings/diffs").into_response();
+    response.headers_mut().insert(
+        header::SET_COOKIE,
+        pref_set_cookie(DIFF_IGNORE_WS_COOKIE, value, request_secure(&uri, &headers)),
+    );
+    response
+}
+
+async fn tools_page(State(app): State<App>, req: Request) -> SettingsResult {
+    let theme = theme_from_headers(req.headers());
+    let settings = crate::ws::merged_server_settings(&app).map_err(ApiError::bad)?;
+    let gateway = settings
+        .get("mcpGatewayEnabled")
+        .and_then(Value::as_bool)
+        .unwrap_or(false);
+    let stored_servers = settings
+        .get("mcpServers")
+        .and_then(Value::as_object)
+        .map_or(0, serde_json::Map::len);
+    let mut rows = String::new();
+    rows.push_str(&settings_row(
+        "MCP gateway",
+        Some(&format!(
+            "Gateway sign-in is {} on this host. No gateway accounts or \
+             servers are configured here; the gateway list is empty.",
+            if gateway { "enabled" } else { "disabled" }
+        )),
+        Some(&status_pill(if gateway { "enabled" } else { "disabled" })),
+    ));
+    rows.push_str(&settings_row(
+        "Agent MCP servers",
+        Some(&format!(
+            "Stored MCP server entries: {stored_servers}. This server does \
+             not connect to external MCP servers or inject them into agent \
+             runs, so editing them here would have no effect and is not \
+             offered."
+        )),
+        None,
+    ));
+    rows.push_str(&settings_row(
+        "This server as an MCP endpoint",
+        Some("Agents can read providers, projects, and threads from this host at <code>/mcp</code>."),
+        Some("<a class=\"btn\" href=\"/mcp\">Open /mcp</a>"),
+    ));
+    let content = settings_section("tools", "Tools", true, &rows);
+    Ok(Html(render_shell(
+        &app,
+        theme,
+        "/settings/tools",
+        "Tools",
+        &content,
+    )))
+}
+
+async fn browser_settings_page(State(app): State<App>, req: Request) -> SettingsResult {
+    let theme = theme_from_headers(req.headers());
+    let (status, description) = match crate::browser::browser_binary() {
+        Ok(path) => (
+            "available",
+            format!(
+                "Headless capture uses <code>{}</code> (override with \
+                 <code>WORKBENCH_BROWSER_BIN</code>). Captures are \
+                 1280×720 PNGs or ≤10s recordings from an isolated profile.",
+                esc(&path.to_string_lossy())
+            ),
+        ),
+        Err(_) => (
+            "unavailable",
+            "No Chromium/Chrome executable was found on this host \
+             (<code>WORKBENCH_BROWSER_BIN</code> can point at one). \
+             Interactive browser sessions and annotations are not part \
+             of the Rust build."
+                .to_string(),
+        ),
+    };
+    let row = settings_row(
+        "Headless browser capture",
+        Some(&description),
+        Some(&status_pill(status)),
+    );
+    let unavailable = settings_row(
+        "Interactive browser",
+        Some(
+            "Viewport, zoom, recording, and agent-browser-access \
+             preferences need interactive browser sessions, which do not \
+             exist in the Rust build yet.",
+        ),
+        None,
+    );
+    let content = settings_section(
+        "browser",
+        "Browser",
+        true,
+        &format!("{row}{unavailable}"),
+    );
+    Ok(Html(render_shell(
+        &app,
+        theme,
+        "/settings/browser",
+        "Browser",
+        &content,
+    )))
+}
+
+fn env_present(name: &str) -> bool {
+    std::env::var(name).is_ok_and(|value| !value.trim().is_empty())
+}
+
+async fn secrets_page(State(app): State<App>, req: Request) -> SettingsResult {
+    let theme = theme_from_headers(req.headers());
+    let settings = crate::ws::merged_server_settings(&app).map_err(ApiError::bad)?;
+    let providers_count = settings
+        .get("secretProviders")
+        .and_then(Value::as_object)
+        .map_or(0, serde_json::Map::len);
+    let mut rows = String::new();
+    rows.push_str(&settings_row(
+        "Secret providers",
+        Some(&format!(
+            "Configured secret-provider entries: {providers_count}. No \
+             secret resolver exists on this host, so stored entries are \
+             never used to fulfil agent secret requests; values are not \
+             shown here."
+        )),
+        None,
+    ));
+    const ENV_ROWS: &[(&str, &str)] = &[
+        ("Linear token", "WORKBENCH_LINEAR_TOKEN"),
+        ("Jira base URL", "WORKBENCH_JIRA_BASE_URL"),
+        ("Jira email", "WORKBENCH_JIRA_EMAIL"),
+        ("Jira token", "WORKBENCH_JIRA_TOKEN"),
+        ("GitLab token", "WORKBENCH_GITLAB_TOKEN"),
+        ("Forgejo token", "WORKBENCH_FORGEJO_TOKEN"),
+        ("Codeberg token", "CODEBERG_TOKEN"),
+        ("Bitbucket email", "WORKBENCH_BITBUCKET_EMAIL"),
+        ("Bitbucket API token", "WORKBENCH_BITBUCKET_API_TOKEN"),
+        ("Azure DevOps token", "WORKBENCH_AZURE_DEVOPS_TOKEN"),
+    ];
+    for (label, env_name) in ENV_ROWS {
+        let present = env_present(env_name);
+        rows.push_str(&settings_row(
+            label,
+            Some(&format!("<code>{env_name}</code> on the host")),
+            Some(&status_pill(if present { "present" } else { "missing" })),
+        ));
+    }
+    rows.push_str(&settings_row(
+        "Host-specific tokens",
+        Some(
+            "Per-host variants such as <code>WORKBENCH_GITLAB_TOKEN__GITLAB_EXAMPLE_COM</code> \
+             are also honoured by the forge drivers; only presence is reported here, never values.",
+        ),
+        None,
+    ));
+    let content = settings_section("secrets", "Secrets", true, &rows);
+    Ok(Html(render_shell(
+        &app,
+        theme,
+        "/settings/secrets",
+        "Secrets",
+        &content,
+    )))
+}
+
+fn render_devices(
+    app: &App,
+    theme: ThemeMode,
+    manage: bool,
+    error: Option<&str>,
+) -> SettingsResult {
+    let alert = settings_alert(error);
+    let mut rows = String::new();
+    if !manage {
+        let description = if app.auth.requires_token() {
+            "Device management requires administrator access."
+        } else {
+            "Device management requires token authentication on the host, so \
+             there is nothing to manage here."
+        };
+        rows.push_str(&settings_row("Devices", Some(description), None));
+    } else {
+        let devices = app.auth.devices.list()?;
+        if devices.is_empty() {
+            rows.push_str(&settings_row(
+                "No paired devices",
+                Some("Devices paired with this environment will appear here."),
+                None,
+            ));
+        }
+        for device in &devices {
+            let description = format!(
+                "{} · created {} · last seen {}",
+                esc(device.access.as_str()),
+                iso_utc(device.created_at),
+                iso_utc(device.last_seen_at),
+            );
+            let control = format!(
+                "<form class=\"inline-form\" method=\"post\" action=\"/settings/devices/revoke\">\
+                 <input type=\"hidden\" name=\"device_id\" value=\"{}\">\
+                 <button class=\"btn\" type=\"submit\">Revoke</button></form>",
+                device.id,
+            );
+            rows.push_str(&settings_row(
+                &esc(&device.label),
+                Some(&description),
+                Some(&control),
+            ));
+        }
+        let pairings = app.auth.devices.list_pairings()?;
+        if !pairings.is_empty() {
+            rows.push_str(&settings_row(
+                "Pending pairing codes",
+                Some("Unredeemed pairing codes for this environment."),
+                None,
+            ));
+            for pairing in &pairings {
+                let description = format!(
+                    "{} · expires {}",
+                    esc(pairing.access.as_str()),
+                    iso_utc(pairing.expires_at),
+                );
+                let control = format!(
+                    "<form class=\"inline-form\" method=\"post\" action=\"/settings/devices/revoke-pairing\">\
+                     <input type=\"hidden\" name=\"pairing_id\" value=\"{}\">\
+                     <button class=\"btn\" type=\"submit\">Revoke code</button></form>",
+                    pairing.id,
+                );
+                rows.push_str(&settings_row(
+                    &esc(&pairing.label),
+                    Some(&description),
+                    Some(&control),
+                ));
+            }
+        }
+    }
+    let content = format!(
+        "{}{}",
+        alert,
+        settings_section("devices", "Devices", true, &rows)
+    );
+    Ok(Html(render_shell(
+        &app,
+        theme,
+        "/settings/devices",
+        "Devices",
+        &content,
+    )))
+}
+
+async fn devices_page(State(app): State<App>, req: Request) -> SettingsResult {
+    let theme = theme_from_headers(req.headers());
+    render_devices(&app, theme, can_manage_access(&app, principal(&req)), None)
+}
+
+#[derive(Deserialize)]
+struct DeviceRevokeForm {
+    device_id: i64,
+}
+
+#[derive(Deserialize)]
+struct PairingRevokeForm {
+    pairing_id: i64,
+}
+
+async fn device_revoke(
+    State(app): State<App>,
+    headers: HeaderMap,
+    Extension(principal): Extension<Principal>,
+    Form(form): Form<DeviceRevokeForm>,
+) -> Response {
+    let theme = theme_from_headers(&headers);
+    if !can_manage_access(&app, Some(principal)) {
+        return operate_forbidden(&app, theme, "/settings/devices", "Devices", |a, t, _op, e| {
+            render_devices(a, t, false, e)
+        });
+    }
+    match app.auth.devices.revoke(form.device_id) {
+        Ok(_) => Redirect::to("/settings/devices").into_response(),
+        Err(error) => match render_devices(
+            &app,
+            theme,
+            true,
+            Some(&format!("Could not revoke the device: {error:#}")),
+        ) {
+            Ok(html) => html.into_response(),
+            Err(error) => error.into_response(),
+        },
+    }
+}
+
+async fn device_revoke_pairing(
+    State(app): State<App>,
+    headers: HeaderMap,
+    Extension(principal): Extension<Principal>,
+    Form(form): Form<PairingRevokeForm>,
+) -> Response {
+    let theme = theme_from_headers(&headers);
+    if !can_manage_access(&app, Some(principal)) {
+        return operate_forbidden(&app, theme, "/settings/devices", "Devices", |a, t, _op, e| {
+            render_devices(a, t, false, e)
+        });
+    }
+    match app.auth.devices.revoke_pairing(form.pairing_id) {
+        Ok(_) => Redirect::to("/settings/devices").into_response(),
+        Err(error) => match render_devices(
+            &app,
+            theme,
+            true,
+            Some(&format!("Could not revoke the pairing code: {error:#}")),
+        ) {
+            Ok(html) => html.into_response(),
+            Err(error) => error.into_response(),
+        },
+    }
+}
+
+fn cargo_lock_packages() -> Vec<(String, String)> {
+    let text = include_str!("../Cargo.lock");
+    let mut packages: Vec<(String, String)> = Vec::new();
+    let mut name: Option<String> = None;
+    for line in text.lines() {
+        let line = line.trim();
+        if line == "[[package]]" {
+            name = None;
+            continue;
+        }
+        if let Some(rest) = line.strip_prefix("name = \"") {
+            name = Some(rest.trim_end_matches('"').to_string());
+        } else if let Some(rest) = line.strip_prefix("version = \"")
+            && let Some(name) = name.take()
+        {
+            let version = rest.trim_end_matches('"').to_string();
+            let entry = (name, version);
+            if !packages.contains(&entry) {
+                packages.push(entry);
+            }
+        }
+    }
+    packages.sort();
+    packages.dedup();
+    packages
+}
+
+async fn licenses_page(State(app): State<App>, req: Request) -> SettingsResult {
+    let theme = theme_from_headers(req.headers());
+    let packages = cargo_lock_packages();
+    let mut rows = String::new();
+    rows.push_str(&settings_row(
+        &format!("{} packages in Cargo.lock", packages.len()),
+        Some(
+            "Names and versions from this build’s lockfile. License texts \
+             are not bundled with the Rust build, so only the package \
+             inventory can be listed here.",
+        ),
+        None,
+    ));
+    for (name, version) in &packages {
+        rows.push_str(&settings_row(
+            &esc(name),
+            None,
+            Some(&format!("<code>{}</code>", esc(version))),
+        ));
+    }
+    let content = settings_section("licenses", "Open source licenses", true, &rows);
+    Ok(Html(render_shell(
+        &app,
+        theme,
+        "/settings/open-source-licenses",
+        "Open source licenses",
+        &content,
+    )))
 }
 
 async fn pending_page(

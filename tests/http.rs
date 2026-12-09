@@ -6145,3 +6145,188 @@ async fn assets_signed_urls_uploads_and_persisted_chat_images() -> Result<()> {
     serve.abort();
     Ok(())
 }
+
+/// Settings batch 2: cookie-backed preferences with real consumers
+/// (timestamp format in the transcript, diff whitespace in the Git
+/// panel), honest read-only tools/browser/secrets pages, the devices
+/// note on an open host, and the Cargo.lock license inventory.
+#[tokio::test]
+async fn settings_pages_batch2_preferences_and_readonly_pages() -> Result<()> {
+    let directory = tempfile::tempdir()?;
+    for arguments in [
+        ["init", "--quiet", "-b", "main"].as_slice(),
+        &["config", "user.email", "t@example.com"],
+        &["config", "user.name", "T"],
+    ] {
+        anyhow::ensure!(
+            std::process::Command::new("git")
+                .args(arguments)
+                .current_dir(directory.path())
+                .status()?
+                .success(),
+            "git {arguments:?} failed"
+        );
+    }
+    std::fs::write(directory.path().join("a.txt"), "hello  world\n")?;
+    for arguments in [["add", "."].as_slice(), &["commit", "--quiet", "-m", "seed"]] {
+        anyhow::ensure!(
+            std::process::Command::new("git")
+                .args(arguments)
+                .current_dir(directory.path())
+                .status()?
+                .success(),
+            "git {arguments:?} failed"
+        );
+    }
+    // Whitespace-only change: invisible under `git diff -w`.
+    std::fs::write(directory.path().join("a.txt"), "hello world\n")?;
+
+    let store = Store::open(Path::new(":memory:"))?;
+    let project = store.add_project(directory.path().to_str().unwrap(), "Demo")?;
+    let thread = store.add_thread(
+        project.id,
+        &project.path,
+        &workbench::store::ThreadSettings {
+            title: "Prefs thread".into(),
+            provider: "codex".into(),
+            model: None,
+            writable: true,
+        },
+    )?;
+    store.add_message(thread.id, "user", "timed message")?;
+    let created_at = store.snapshot(thread.id)?.unwrap().messages[0].created_at;
+    let secs = created_at.rem_euclid(86_400);
+    let hour24 = secs / 3600;
+    let hour12 = match hour24 % 12 {
+        0 => 12,
+        h => h,
+    };
+    let meridiem = if hour24 < 12 { "AM" } else { "PM" };
+    let server = Server::new(
+        store.clone(),
+        directory.path().join("worktrees"),
+        None,
+        None,
+    )?;
+    let router = server.router();
+
+    async fn get_with_cookie(app: &Router, path: &str, cookie: &str) -> Result<Response> {
+        Ok(app
+            .clone()
+            .oneshot(
+                Request::get(path)
+                    .header(header::HOST, "127.0.0.1:7878")
+                    .header(header::COOKIE, cookie)
+                    .body(Body::empty())?,
+            )
+            .await?)
+    }
+
+    // Timestamp preference persists as a cookie and changes rendering.
+    let page = text(get(&router, "/settings/general").await?).await?;
+    assert!(page.contains("Timestamp format"), "{page}");
+    let response = form(
+        &router,
+        "/settings/general",
+        "timestamp_format=12-hour".to_string(),
+    )
+    .await?;
+    assert_eq!(response.status(), StatusCode::SEE_OTHER, "{response:?}");
+    let cookie = response
+        .headers()
+        .get(header::SET_COOKIE)
+        .unwrap()
+        .to_str()
+        .unwrap()
+        .to_string();
+    assert!(cookie.starts_with("workbench_timestamp_format=12-hour"), "{cookie}");
+    let page = text(
+        get_with_cookie(
+            &router,
+            &format!("/?thread={}", thread.id),
+            "workbench_timestamp_format=12-hour",
+        )
+        .await?,
+    )
+    .await?;
+    assert!(
+        page.contains(&format!("{hour12:02}:")) && page.contains(&format!("{meridiem} UTC")),
+        "{page}"
+    );
+
+    // Chat send-shortcut and diffs preferences persist as cookies.
+    let response = form(
+        &router,
+        "/settings/chat",
+        "send_shortcut=mod-enter".to_string(),
+    )
+    .await?;
+    assert_eq!(response.status(), StatusCode::SEE_OTHER, "{response:?}");
+    assert!(
+        response
+            .headers()
+            .get(header::SET_COOKIE)
+            .unwrap()
+            .to_str()
+            .unwrap()
+            .starts_with("workbench_send_shortcut=mod-enter")
+    );
+    let response = form(
+        &router,
+        "/settings/diffs",
+        "diff_ignore_whitespace=false".to_string(),
+    )
+    .await?;
+    assert_eq!(response.status(), StatusCode::SEE_OTHER, "{response:?}");
+    assert!(
+        response
+            .headers()
+            .get(header::SET_COOKIE)
+            .unwrap()
+            .to_str()
+            .unwrap()
+            .starts_with("workbench_diff_ignore_ws=0")
+    );
+
+    // The diff preference has a real consumer: whitespace-only change
+    // hidden by default/-w cookie, shown with =0.
+    let shown: Value = serde_json::from_str(
+        &text(
+            get_with_cookie(
+                &router,
+                &format!("/api/v1/threads/{}/git", thread.id),
+                "workbench_diff_ignore_ws=0",
+            )
+            .await?,
+        )
+        .await?,
+    )?;
+    assert!(shown["diff"].as_str().unwrap().contains("hello"), "{shown}");
+    let hidden: Value = serde_json::from_str(
+        &text(
+            get_with_cookie(
+                &router,
+                &format!("/api/v1/threads/{}/git", thread.id),
+                "workbench_diff_ignore_ws=1",
+            )
+            .await?,
+        )
+        .await?,
+    )?;
+    assert!(!hidden["diff"].as_str().unwrap().contains("hello"), "{hidden}");
+
+    // Read-only honest pages.
+    let page = text(get(&router, "/settings/tools").await?).await?;
+    assert!(page.contains("MCP gateway"), "{page}");
+    let page = text(get(&router, "/settings/browser").await?).await?;
+    assert!(page.contains("Headless browser capture"), "{page}");
+    let page = text(get(&router, "/settings/secrets").await?).await?;
+    assert!(page.contains("WORKBENCH_LINEAR_TOKEN"), "{page}");
+    assert!(page.contains("Configured secret-provider entries: 0"), "{page}");
+    let page = text(get(&router, "/settings/devices").await?).await?;
+    assert!(page.contains("requires token authentication"), "{page}");
+    let page = text(get(&router, "/settings/open-source-licenses").await?).await?;
+    assert!(page.contains("packages in Cargo.lock"), "{page}");
+    assert!(page.contains(">serde<"), "{page}");
+    Ok(())
+}

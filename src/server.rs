@@ -1207,6 +1207,7 @@ async fn render_workspace(
         inspector: query.inspector.unwrap_or(true),
         inspector_explicit: query.inspector.is_some(),
         appearance: crate::settings_ui::theme_from_headers(&headers).as_str(),
+        timestamp_format: crate::settings_ui::timestamp_format_from_headers(&headers),
     };
     Ok(Html(web::render(page)))
 }
@@ -1236,6 +1237,7 @@ async fn transcript(
         approvals,
         view.embed,
         crate::settings_ui::theme_from_headers(&headers).as_str(),
+        crate::settings_ui::timestamp_format_from_headers(&headers),
     )))
 }
 

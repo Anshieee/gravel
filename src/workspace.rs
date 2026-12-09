@@ -77,21 +77,33 @@ pub async fn status(cwd: &Path) -> Result<String> {
 /// Uncommitted changes versus HEAD (staged plus unstaged). Falls back to
 /// staged changes (`--cached`) when HEAD does not exist yet.
 pub async fn diff(cwd: &Path) -> Result<String> {
-    let head_args = vec![
+    diff_opts(cwd, false).await
+}
+
+/// [`diff`] with optional whitespace-insensitive comparison
+/// (`git diff -w`, the settings page's ignore-whitespace preference).
+pub async fn diff_opts(cwd: &Path, ignore_whitespace: bool) -> Result<String> {
+    let mut head_args = vec![
         "diff".to_string(),
         "--no-ext-diff".to_string(),
         "--no-textconv".to_string(),
-        "HEAD".to_string(),
     ];
+    if ignore_whitespace {
+        head_args.push("-w".to_string());
+    }
+    head_args.push("HEAD".to_string());
     match run_git_text(cwd, "git diff", &head_args, GIT_TIMEOUT).await {
         Ok(out) => Ok(finish_text(out)),
         Err(head_err) => {
-            let cached_args = vec![
+            let mut cached_args = vec![
                 "diff".to_string(),
                 "--no-ext-diff".to_string(),
                 "--no-textconv".to_string(),
-                "--cached".to_string(),
             ];
+            if ignore_whitespace {
+                cached_args.push("-w".to_string());
+            }
+            cached_args.push("--cached".to_string());
             match run_git_text(cwd, "git diff --cached", &cached_args, GIT_TIMEOUT).await {
                 Ok(out) => Ok(finish_text(out)),
                 Err(_) => Err(head_err),

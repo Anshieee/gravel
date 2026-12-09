@@ -3,7 +3,7 @@ use std::{convert::Infallible, fmt::Write, path::Path};
 use axum::{
     Extension, Form, Json, Router,
     extract::{DefaultBodyLimit, Path as RoutePath, Query, State},
-    http::{StatusCode, header},
+    http::{HeaderMap, StatusCode, header},
     response::{
         Html, IntoResponse, Redirect, Response, Sse,
         sse::{Event, KeepAlive},
@@ -743,11 +743,18 @@ struct GitView {
     log: String,
 }
 
-async fn git_view(thread: &Thread) -> PanelResult<GitView> {
+fn diff_ignore_whitespace(headers: &HeaderMap) -> bool {
+    // Upstream default is to ignore whitespace; the settings cookie
+    // value "0" is the only opt-out.
+    crate::settings_ui::cookie_value(headers, crate::settings_ui::DIFF_IGNORE_WS_COOKIE)
+        .is_none_or(|value| value != "0")
+}
+
+async fn git_view(thread: &Thread, ignore_whitespace: bool) -> PanelResult<GitView> {
     let cwd = Path::new(&thread.cwd);
     let (status, diff, log) = tokio::join!(
         workspace::status(cwd),
-        workspace::diff(cwd),
+        workspace::diff_opts(cwd, ignore_whitespace),
         workspace::log(cwd, 20)
     );
     Ok(GitView {
@@ -759,9 +766,10 @@ async fn git_view(thread: &Thread) -> PanelResult<GitView> {
 
 async fn git_json(
     State(app): State<App>,
+    headers: HeaderMap,
     RoutePath(id): RoutePath<i64>,
 ) -> PanelResult<Json<GitView>> {
-    Ok(Json(git_view(&app.thread(id)?).await?))
+    Ok(Json(git_view(&app.thread(id)?, diff_ignore_whitespace(&headers)).await?))
 }
 
 #[derive(Deserialize)]
@@ -810,26 +818,37 @@ async fn git_action(
 
 async fn git_panel(
     State(app): State<App>,
+    headers: HeaderMap,
     RoutePath(id): RoutePath<i64>,
 ) -> PanelResult<Html<String>> {
-    Ok(Html(render_git(&app, &app.thread(id)?, None).await))
+    Ok(Html(
+        render_git(&app, &app.thread(id)?, None, diff_ignore_whitespace(&headers)).await,
+    ))
 }
 
 async fn git_form(
     State(app): State<App>,
+    headers: HeaderMap,
     RoutePath(id): RoutePath<i64>,
     Form(action): Form<GitAction>,
 ) -> PanelResult<Html<String>> {
     let thread = app.thread(id)?;
     let result = run_git(&thread, action).await;
-    Ok(Html(render_git(&app, &thread, Some(result)).await))
+    Ok(Html(
+        render_git(&app, &thread, Some(result), diff_ignore_whitespace(&headers)).await,
+    ))
 }
 
-async fn render_git(app: &App, thread: &Thread, result: Option<PanelResult<Output>>) -> String {
+async fn render_git(
+    app: &App,
+    thread: &Thread,
+    result: Option<PanelResult<Output>>,
+    ignore_whitespace: bool,
+) -> String {
     let id = thread.id;
     let mut body = String::new();
     output(&mut body, result);
-    match git_view(thread).await {
+    match git_view(thread, ignore_whitespace).await {
         Ok(view) => {
             pre(&mut body, "Working tree", &view.status);
             if !thread.archived && thread.status != "running" {

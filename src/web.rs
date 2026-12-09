@@ -42,6 +42,7 @@ pub struct Page<'a> {
     pub inspector: bool,
     pub inspector_explicit: bool,
     pub appearance: &'static str,
+    pub timestamp_format: &'static str,
 }
 
 /// Escape text for both element and double-quoted attribute contexts.
@@ -171,10 +172,17 @@ fn provider_options(providers: &[ProviderInfo], selected: Option<&str>) -> Strin
 /// Format a Unix timestamp (seconds) as `YYYY-MM-DD HH:MM:SS UTC` without
 /// external crates (civil-from-days algorithm).
 pub(crate) fn format_timestamp(ts: i64) -> String {
+    format_timestamp_mode(ts, "24-hour")
+}
+
+/// [`format_timestamp`] with the settings-page format preference:
+/// `24-hour` (and `locale`, which server rendering cannot localize)
+/// keeps the `YYYY-MM-DD HH:MM:SS UTC` form; `12-hour` converts the
+/// hour with an AM/PM marker.
+pub(crate) fn format_timestamp_mode(ts: i64, mode: &str) -> String {
     let days = ts.div_euclid(86_400);
     let secs = ts.rem_euclid(86_400);
     let (hour, minute, second) = (secs / 3600, (secs % 3600) / 60, secs % 60);
-
     let z = days + 719_468;
     let era = z.div_euclid(146_097);
     let doe = z.rem_euclid(146_097);
@@ -187,10 +195,19 @@ pub(crate) fn format_timestamp(ts: i64) -> String {
     if month <= 2 {
         year += 1;
     }
-    format!("{year:04}-{month:02}-{day:02} {hour:02}:{minute:02}:{second:02} UTC")
+    if mode == "12-hour" {
+        let meridiem = if hour < 12 { "AM" } else { "PM" };
+        let hour12 = match hour % 12 {
+            0 => 12,
+            h => h,
+        };
+        format!("{year:04}-{month:02}-{day:02} {hour12:02}:{minute:02}:{second:02} {meridiem} UTC")
+    } else {
+        format!("{year:04}-{month:02}-{day:02} {hour:02}:{minute:02}:{second:02} UTC")
+    }
 }
 
-fn message_html(message: &Message) -> String {
+fn message_html(message: &Message, timestamp_format: &str) -> String {
     let role_token = token(&message.role);
     let (role_class, role_label) = match role_token.as_str() {
         "user" => ("message-user", message.role.trim()),
@@ -206,7 +223,7 @@ fn message_html(message: &Message) -> String {
         role_label
     };
     let time_html = if message.created_at > 0 {
-        let ts = format_timestamp(message.created_at);
+        let ts = format_timestamp_mode(message.created_at, timestamp_format);
         let iso = ts.replace(" UTC", "Z").replace(' ', "T");
         format!("<time class=\"message-time\" datetime=\"{iso}\">{ts}</time>")
     } else {
@@ -258,13 +275,13 @@ fn markdown(text: &str) -> String {
     output
 }
 
-fn messages_html(messages: &[Message]) -> String {
+fn messages_html(messages: &[Message], timestamp_format: &str) -> String {
     if messages.is_empty() {
         return "<p class=\"empty-note\">No messages yet.</p>".to_string();
     }
     let mut out = String::from("<ol class=\"messages\">\n");
     for message in messages {
-        out.push_str(&message_html(message));
+        out.push_str(&message_html(message, timestamp_format));
         out.push('\n');
     }
     out.push_str("</ol>");
@@ -296,6 +313,7 @@ pub fn transcript(
     approvals: &[ApprovalRequest],
     embed: bool,
     appearance: &str,
+    timestamp_format: &str,
 ) -> String {
     let active = is_active(thread);
     let title = display_title(thread);
@@ -372,7 +390,7 @@ pub fn transcript(
         .unwrap();
     }
     out.push_str("<section aria-label=\"Transcript messages\">\n");
-    out.push_str(&messages_html(messages));
+    out.push_str(&messages_html(messages, timestamp_format));
     out.push_str("\n</section>\n</body>\n</html>\n");
     out
 }
@@ -400,7 +418,7 @@ fn selected_thread_html(page: &Page<'_>, thread: &Thread) -> String {
     if active {
         write!(out, r#"<iframe class="transcript-frame" src="/transcript/{id}?embed=true" title="Live transcript for {}"></iframe>"#, esc(title)).unwrap();
     } else {
-        out.push_str(&messages_html(page.messages));
+        out.push_str(&messages_html(page.messages, page.timestamp_format));
     }
     out.push_str("</section>");
 
@@ -1513,6 +1531,7 @@ mod tests {
             inspector: true,
             inspector_explicit: false,
             appearance: "system",
+            timestamp_format: "locale",
         }
     }
 
@@ -1635,11 +1654,11 @@ mod tests {
         let idle = thread("idle");
         let messages = vec![message()];
 
-        let live = transcript(&running, &messages, &[], false, "system");
+        let live = transcript(&running, &messages, &[], false, "system", "24-hour");
         assert!(live.contains("http-equiv=\"refresh\" content=\"3; url=/transcript/7\""));
         assert!(live.contains("&lt;script&gt;"));
 
-        let settled = transcript(&idle, &messages, &[], false, "system");
+        let settled = transcript(&idle, &messages, &[], false, "system", "24-hour");
         assert!(!settled.contains("http-equiv=\"refresh\""));
         assert!(settled.contains("href=\"/workbench.css\""));
     }

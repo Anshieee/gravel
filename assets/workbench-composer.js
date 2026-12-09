@@ -71,4 +71,21 @@ if (composer) {
     });
     window.addEventListener("pageshow", update);
     update();
+    // Send shortcut preference (Settings → Chat), mirroring upstream's
+    // composerRequiresModifier: "mod-enter" always needs Ctrl/⌘+Enter,
+    // "mod-enter-multiline" only for multiline prompts, "enter" sends
+    // on plain Enter. Shift+Enter always inserts a newline.
+    const sendShortcutMode =
+        document.cookie.match(/(?:^|;\s*)workbench_send_shortcut=([^;]*)/)?.[1] ?? "enter";
+    prompt?.addEventListener("keydown", (event) => {
+        if (event.isComposing || event.keyCode === 229 || event.repeat) return;
+        if (event.key !== "Enter" || event.shiftKey || event.altKey) return;
+        const needsModifier =
+            sendShortcutMode === "mod-enter" ||
+            (sendShortcutMode === "mod-enter-multiline" && /[\r\n]/.test(prompt.value));
+        if (needsModifier && !event.ctrlKey && !event.metaKey) return;
+        if (send.disabled) return;
+        event.preventDefault();
+        composer.requestSubmit();
+    });
 }

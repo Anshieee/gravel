@@ -1385,6 +1385,34 @@ async fn forge_issues_json(
     ))
 }
 
+/// After a successful review creation, link the thread to the new pull
+/// request (feeding `pullRequests.linkedThreads`) when the created URL
+/// ends in its number, and bump the linked-thread refresh counter.
+async fn link_created_pull_request(app: &App, thread: &Thread, url: &str) {
+    let Some(number) = url
+        .trim_end_matches('/')
+        .rsplit('/')
+        .next()
+        .and_then(|tail| tail.parse::<i64>().ok())
+        .filter(|n| *n > 0)
+    else {
+        return;
+    };
+    let Ok(identity) = crate::ws::forge_identity(Path::new(&thread.cwd)).await else {
+        return;
+    };
+    if identity.repository.is_empty() {
+        return;
+    }
+    if app
+        .store
+        .link_pull_request(thread.id, &identity.host, &identity.repository, number)
+        .unwrap_or(false)
+    {
+        app.pr_linked.send_modify(|value| *value += 1);
+    }
+}
+
 async fn create_review_json(
     State(app): State<App>,
     RoutePath(id): RoutePath<i64>,
@@ -1393,7 +1421,9 @@ async fn create_review_json(
     let thread = app.thread(id)?;
     ensure_forge_edit(&thread)?;
     let backend = RemoteForge::detect(Path::new(&thread.cwd)).await?;
-    Ok(Json(backend.create_review(&thread, form).await?))
+    let created = backend.create_review(&thread, form).await?;
+    link_created_pull_request(&app, &thread, &created.url).await;
+    Ok(Json(created))
 }
 
 async fn create_issue_json(
@@ -1421,6 +1451,9 @@ async fn create_review_form(
     ensure_forge_edit(&thread)?;
     let backend = RemoteForge::detect(Path::new(&thread.cwd)).await?;
     let result = backend.create_review(&thread, form).await;
+    if let Ok(created) = &result {
+        link_created_pull_request(&app, &thread, &created.url).await;
+    }
     Ok(Html(render_forge_result(
         &thread,
         backend.label(),

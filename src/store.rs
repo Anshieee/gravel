@@ -249,6 +249,14 @@ impl Store {
                 title TEXT NOT NULL,
                 UNIQUE (thread_id, tracker, scope, issue_key)
             );
+            CREATE TABLE IF NOT EXISTS thread_pull_requests (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                thread_id INTEGER NOT NULL REFERENCES threads(id) ON DELETE CASCADE,
+                host TEXT NOT NULL,
+                repository TEXT NOT NULL,
+                number INTEGER NOT NULL,
+                UNIQUE (thread_id, host, repository, number)
+            );
             CREATE TABLE IF NOT EXISTS schedules (
                 id INTEGER PRIMARY KEY AUTOINCREMENT,
                 thread_id INTEGER NOT NULL REFERENCES threads(id),
@@ -848,6 +856,55 @@ impl Store {
              ON CONFLICT(thread_id, tracker, scope, issue_key) DO UPDATE SET title = excluded.title",
             params![thread_id, tracker, scope, key, title],
         )? != 0))
+    }
+
+    /// Record that `thread_id` works on pull request `number` of
+    /// `repository` on `host` (the local half of upstream's
+    /// `pullRequests.linkedThreads`). Returns whether a new row appeared.
+    pub fn link_pull_request(
+        &self,
+        thread_id: i64,
+        host: &str,
+        repository: &str,
+        number: i64,
+    ) -> Result<bool> {
+        self.query(|conn| {
+            Ok(conn.execute(
+                "INSERT INTO thread_pull_requests (thread_id, host, repository, number)
+                 VALUES (?1, ?2, ?3, ?4)
+                 ON CONFLICT(thread_id, host, repository, number) DO NOTHING",
+                params![thread_id, host, repository, number],
+            )? != 0)
+        })
+    }
+
+    /// Threads linked to one pull request, most recently updated first
+    /// (upstream orders its linked threads that way). Host and repository
+    /// match case-insensitively, as forge identities are case-folded.
+    pub fn pull_request_threads(
+        &self,
+        host: &str,
+        repository: &str,
+        number: i64,
+    ) -> Result<Vec<Thread>> {
+        self.query(|conn| {
+            // Qualified twin of THREAD_COLUMNS: the join would make bare
+            // `id` ambiguous, and the pin subquery must use the alias.
+            let mut stmt = conn.prepare(
+                "SELECT t.id, t.project_id, t.title, t.provider, t.model, t.status,
+                        t.writable, t.cwd, t.archived, t.session_id,
+                        EXISTS(SELECT 1 FROM thread_pins WHERE thread_id = t.id) AS pinned
+                 FROM threads t
+                 JOIN thread_pull_requests l ON l.thread_id = t.id
+                 WHERE l.host = ?1 COLLATE NOCASE AND l.repository = ?2 COLLATE NOCASE
+                   AND l.number = ?3
+                 ORDER BY t.updated_at DESC, t.id ASC",
+            )?;
+            let threads = stmt
+                .query_map(params![host, repository, number], thread_row)?
+                .collect::<rusqlite::Result<_>>()?;
+            Ok(threads)
+        })
     }
 
     pub(crate) fn unlink_issue(&self, thread_id: i64, link_id: i64) -> Result<bool> {

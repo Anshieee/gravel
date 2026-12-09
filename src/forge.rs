@@ -1065,6 +1065,374 @@ pub(crate) async fn pr_label_candidates(
     Ok((merged, truncated))
 }
 
+/// One activity comment on a pull request (issue comment or review).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub(crate) struct PrActivityComment {
+    pub id: String,
+    pub kind: String,
+    #[serde(default)]
+    pub author: Option<PrSummaryAuthor>,
+    pub body: String,
+    pub created_at: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub url: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub review_state: Option<String>,
+}
+
+/// One commit on a pull request.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub(crate) struct PrActivityCommit {
+    pub oid: String,
+    pub message_headline: String,
+    pub committed_date: String,
+    pub authors: Vec<PrSummaryAuthor>,
+}
+
+/// Activity for one pull request from `gh pr view` (comments, reviews,
+/// commits). This is the step-1 activity read: review threads and
+/// reactions are not exposed by `gh pr view`, so the WS layer reports
+/// threads as truncated rather than inventing them.
+pub(crate) async fn pr_activity(
+    cwd: &Path,
+    number: i64,
+) -> Result<(Option<PrSummaryAuthor>, Vec<PrActivityComment>, Vec<PrActivityCommit>)> {
+    let raw = run_gh(
+        cwd,
+        &gh_program(),
+        "gh pr view",
+        &pr_view_args(number, "author,comments,reviews,commits")?,
+        LIST_TIMEOUT,
+        MAX_LIST_OUTPUT_BYTES,
+    )
+    .await?;
+    ensure_not_truncated("gh pr view", &raw, MAX_LIST_OUTPUT_BYTES)?;
+    parse_pr_activity(&raw.stdout, number)
+}
+
+fn parse_pr_activity(
+    stdout: &[u8],
+    number: i64,
+) -> Result<(Option<PrSummaryAuthor>, Vec<PrActivityComment>, Vec<PrActivityCommit>)> {
+    if stdout.iter().all(|b| b.is_ascii_whitespace()) {
+        bail!("GitHub CLI returned no pull request output (expected a JSON object)");
+    }
+    let value: serde_json::Value = serde_json::from_slice(stdout)
+        .context("GitHub CLI returned unexpected pull request output (expected a JSON object)")?;
+    let author = value
+        .get("author")
+        .cloned()
+        .and_then(|raw| serde_json::from_value::<RawAuthor>(raw).ok())
+        .and_then(pr_summary_author);
+    let mut comments: Vec<PrActivityComment> = Vec::new();
+    let mut push_comment = |id: String,
+                            kind: &str,
+                            raw: &serde_json::Value,
+                            created_key: &str,
+                            review_state: Option<String>| {
+        let created_at = raw
+            .get(created_key)
+            .and_then(serde_json::Value::as_str)
+            .unwrap_or_default()
+            .trim()
+            .to_string();
+        if created_at.is_empty() {
+            return;
+        }
+        let comment_author = raw
+            .get("author")
+            .cloned()
+            .and_then(|raw_author| serde_json::from_value::<RawAuthor>(raw_author).ok())
+            .and_then(pr_summary_author);
+        comments.push(PrActivityComment {
+            id,
+            kind: kind.to_string(),
+            author: comment_author,
+            body: raw
+                .get("body")
+                .and_then(serde_json::Value::as_str)
+                .unwrap_or_default()
+                .to_string(),
+            created_at,
+            url: trimmed_json(raw.get("url")),
+            review_state,
+        });
+    };
+    let gh_id = |raw: &serde_json::Value| -> Option<String> {
+        match raw.get("id") {
+            Some(serde_json::Value::String(text)) if !text.trim().is_empty() => {
+                Some(text.trim().to_string())
+            }
+            Some(serde_json::Value::Number(n)) => Some(n.to_string()),
+            _ => None,
+        }
+    };
+    if let Some(items) = value.get("comments").and_then(serde_json::Value::as_array) {
+        for (index, item) in items.iter().enumerate() {
+            let id = gh_id(item).unwrap_or_else(|| format!("{number}-comment-{index}"));
+            push_comment(id, "issue-comment", item, "createdAt", None);
+        }
+    }
+    if let Some(items) = value.get("reviews").and_then(serde_json::Value::as_array) {
+        for (index, item) in items.iter().enumerate() {
+            let id = gh_id(item).unwrap_or_else(|| format!("{number}-review-{index}"));
+            let review_state = item
+                .get("state")
+                .and_then(serde_json::Value::as_str)
+                .map(|state| match state.trim().to_ascii_uppercase().as_str() {
+                    "APPROVED" => "approved".to_string(),
+                    "CHANGES_REQUESTED" => "changes-requested".to_string(),
+                    "COMMENTED" => "commented".to_string(),
+                    "DISMISSED" => "dismissed".to_string(),
+                    "PENDING" => "pending".to_string(),
+                    other => other.to_ascii_lowercase(),
+                });
+            push_comment(id, "review", item, "submittedAt", review_state);
+        }
+    }
+    comments.sort_by(|a, b| a.created_at.cmp(&b.created_at));
+    let mut commits = Vec::new();
+    if let Some(items) = value.get("commits").and_then(serde_json::Value::as_array) {
+        for item in items {
+            let oid = trimmed_json(item.get("oid")).unwrap_or_default();
+            if oid.is_empty() {
+                continue;
+            }
+            let mut authors = Vec::new();
+            if let Some(raw_authors) = item.get("authors").and_then(serde_json::Value::as_array) {
+                for raw_author in raw_authors {
+                    let name = trimmed_json(raw_author.get("name"));
+                    let login = trimmed_json(raw_author.get("login")).or_else(|| name.clone());
+                    if let Some(login) = login {
+                        authors.push(PrSummaryAuthor {
+                            login,
+                            name,
+                            avatar_url: trimmed_json(raw_author.get("avatarUrl")),
+                        });
+                    }
+                }
+            }
+            commits.push(PrActivityCommit {
+                oid,
+                message_headline: item
+                    .get("messageHeadline")
+                    .and_then(serde_json::Value::as_str)
+                    .unwrap_or_default()
+                    .to_string(),
+                committed_date: item
+                    .get("committedDate")
+                    .and_then(serde_json::Value::as_str)
+                    .unwrap_or_default()
+                    .to_string(),
+                authors,
+            });
+        }
+    }
+    Ok((author, comments, commits))
+}
+
+/// One comment inside a review thread.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub(crate) struct PrThreadComment {
+    pub id: String,
+    #[serde(default)]
+    pub author: Option<PrSummaryAuthor>,
+    pub body: String,
+    pub created_at: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub edited_at: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub url: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub review_url: Option<String>,
+    pub reactions: Vec<serde_json::Value>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub can_edit: Option<bool>,
+}
+
+/// Comments of one review thread, via GraphQL, with upstream's
+/// belongs-to-this-pull-request check. Minimized comments are skipped and
+/// counted in `hidden`. `next_cursor` is the page cursor when more
+/// comments remain.
+pub(crate) async fn pr_thread_comments(
+    cwd: &Path,
+    repository: &str,
+    number: i64,
+    thread_id: &str,
+    cursor: &str,
+) -> Result<(Vec<PrThreadComment>, Option<String>, usize)> {
+    let (owner, name) = split_repository(repository)?;
+    let data = gh_api_graphql(
+        cwd,
+        "query ReviewThreadComments($owner: String!, $name: String!, $number: Int!, $threadId: ID!, $cursor: String) \
+         { viewer { login } \
+         repository(owner: $owner, name: $name) { pullRequest(number: $number) { id } } \
+         node(id: $threadId) { ... on PullRequestReviewThread { \
+         pullRequest { id } \
+         comments(first: 100, after: $cursor) { pageInfo { hasNextPage endCursor } nodes { \
+         id isMinimized author { login name avatarUrl } body createdAt lastEditedAt url \
+         pullRequestReview { url } \
+         reactions(first: 100) { nodes { content actor { login } } } } } } } }",
+        serde_json::json!({
+            "owner": owner, "name": name, "number": number,
+            "threadId": thread_id, "cursor": cursor,
+        }),
+    )
+    .await?;
+    let expected_id = data
+        .get("repository")
+        .and_then(|repo| repo.get("pullRequest"))
+        .and_then(|pr| pr.get("id"))
+        .and_then(serde_json::Value::as_str);
+    let thread = data
+        .get("node")
+        .ok_or_else(|| anyhow::anyhow!("review thread not found"))?;
+    let thread_pr_id = thread
+        .get("pullRequest")
+        .and_then(|pr| pr.get("id"))
+        .and_then(serde_json::Value::as_str);
+    if thread_pr_id.is_none() || thread_pr_id != expected_id {
+        bail!("review thread does not belong to this pull request");
+    }
+    let viewer = data
+        .pointer("/viewer/login")
+        .and_then(serde_json::Value::as_str)
+        .map(str::trim)
+        .filter(|text| !text.is_empty())
+        .map(str::to_string);
+    let comments_conn = thread
+        .get("comments")
+        .ok_or_else(|| anyhow::anyhow!("review thread has no comments connection"))?;
+    let next_cursor = match comments_conn
+        .get("pageInfo")
+        .and_then(|info| info.get("hasNextPage"))
+        .and_then(serde_json::Value::as_bool)
+    {
+        Some(true) => comments_conn
+            .get("pageInfo")
+            .and_then(|info| info.get("endCursor"))
+            .and_then(serde_json::Value::as_str)
+            .map(str::to_string),
+        _ => None,
+    };
+    let mut comments = Vec::new();
+    let mut hidden = 0usize;
+    if let Some(items) = comments_conn.get("nodes").and_then(serde_json::Value::as_array) {
+        for item in items {
+            if item
+                .get("isMinimized")
+                .and_then(serde_json::Value::as_bool)
+                .unwrap_or(false)
+            {
+                hidden += 1;
+                continue;
+            }
+            let Some(id) = trimmed_json(item.get("id")) else {
+                continue;
+            };
+            let comment_author = item
+                .get("author")
+                .cloned()
+                .and_then(|raw| serde_json::from_value::<RawAuthor>(raw).ok())
+                .and_then(pr_summary_author);
+            let can_edit = match (&viewer, &comment_author) {
+                (Some(viewer), Some(author)) => Some(viewer == &author.login),
+                _ => None,
+            };
+            comments.push(PrThreadComment {
+                id,
+                author: comment_author,
+                body: item
+                    .get("body")
+                    .and_then(serde_json::Value::as_str)
+                    .unwrap_or_default()
+                    .to_string(),
+                created_at: item
+                    .get("createdAt")
+                    .and_then(serde_json::Value::as_str)
+                    .unwrap_or_default()
+                    .to_string(),
+                edited_at: trimmed_json(item.get("lastEditedAt")),
+                url: trimmed_json(item.get("url")),
+                review_url: item
+                    .get("pullRequestReview")
+                    .and_then(|review| review.get("url"))
+                    .cloned()
+                    .and_then(|v| trimmed_json(Some(&v))),
+                reactions: reaction_groups(item),
+                can_edit,
+            });
+        }
+    }
+    Ok((comments, next_cursor, hidden))
+}
+
+fn reaction_groups(item: &serde_json::Value) -> Vec<serde_json::Value> {
+    // Port of upstream `toReactions`: group the viewer's reaction nodes by
+    // content, counting actors and flagging the viewer's own reactions is
+    // not possible here (nodes carry no viewer flag), so `viewerHasReacted`
+    // stays false — the same conservative answer as other hosts without a
+    // viewer-scoped read. Actor logins are retained in order.
+    let mut order: Vec<String> = Vec::new();
+    let mut groups: std::collections::HashMap<String, Vec<String>> =
+        std::collections::HashMap::new();
+    if let Some(nodes) = item
+        .get("reactions")
+        .and_then(|reactions| reactions.get("nodes"))
+        .and_then(serde_json::Value::as_array)
+    {
+        for node in nodes {
+            let Some(raw) = node.get("content").and_then(serde_json::Value::as_str) else {
+                continue;
+            };
+            let Some(content) = reaction_content(raw) else {
+                continue;
+            };
+            let actor = node
+                .get("actor")
+                .and_then(|actor| actor.get("login"))
+                .and_then(serde_json::Value::as_str)
+                .unwrap_or_default()
+                .trim()
+                .to_string();
+            if !groups.contains_key(content) {
+                order.push(content.to_string());
+            }
+            groups.entry(content.to_string()).or_default().push(actor);
+        }
+    }
+    order
+        .iter()
+        .map(|content| {
+            let actors = &groups[content];
+            serde_json::json!({
+                "content": content,
+                "count": actors.len(),
+                "actors": actors,
+                "viewerHasReacted": false,
+            })
+        })
+        .collect()
+}
+
+fn reaction_content(raw: &str) -> Option<&'static str> {
+    // Upstream `reactionContent` map (gitHubPullRequestJson.ts).
+    match raw.trim().to_ascii_uppercase().as_str() {
+        "THUMBS_UP" => Some("thumbs-up"),
+        "THUMBS_DOWN" => Some("thumbs-down"),
+        "LAUGH" => Some("laugh"),
+        "HOORAY" => Some("hooray"),
+        "CONFUSED" => Some("confused"),
+        "HEART" => Some("heart"),
+        "ROCKET" => Some("rocket"),
+        "EYES" => Some("eyes"),
+        _ => None,
+    }
+}
+
 /// Classify a changed file by path alone, porting upstream's
 /// `classifyChangedFile` (packages/shared/src/changedFileKind.ts) without
 /// a regex engine: each upstream pattern is spelled out below. The order

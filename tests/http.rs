@@ -4619,3 +4619,319 @@ exit 1
     serve.abort();
     Ok(())
 }
+
+/// `pullRequests.invalidate/reportState/subscribeRefreshes/
+/// subscribeLinkedThreadRefreshes/linkedThreads/activity/threadComments`
+/// over a real websocket with a fixture `gh` (activity via `pr view`,
+/// thread comments via GraphQL, PR creation via `pr create` for the
+/// linked-thread writer in the panels route).
+#[cfg(unix)]
+#[tokio::test]
+async fn pull_requests_refresh_linked_activity_and_thread_comments_with_fixture_gh(
+) -> Result<()> {
+    use futures_util::{SinkExt as _, StreamExt as _};
+    use std::os::unix::fs::PermissionsExt as _;
+
+    let directory = tempfile::tempdir()?;
+    let git = |args: &[&str]| -> Result<()> {
+        anyhow::ensure!(
+            std::process::Command::new("git")
+                .args(args)
+                .current_dir(directory.path())
+                .status()?
+                .success(),
+            "git {args:?} failed"
+        );
+        Ok(())
+    };
+    git(&["init", "--quiet"])?;
+    git(&["checkout", "--quiet", "-b", "fix/frob"])?;
+    std::fs::write(directory.path().join("README.md"), "# Fixture\n")?;
+    git(&["add", "."])?;
+    git(&[
+        "-c",
+        "user.email=t@example.com",
+        "-c",
+        "user.name=T",
+        "commit",
+        "--quiet",
+        "-m",
+        "seed",
+    ])?;
+    git(&["remote", "add", "origin", "https://github.com/example/repo.git"])?;
+    git(&["update-ref", "refs/remotes/origin/fix/frob", "HEAD"])?;
+
+    let fixture = directory.path().join("fixture-gh");
+    std::fs::write(
+        &fixture,
+        r#"#!/bin/sh
+case "$1" in
+  api)
+    if [ "$2" = "graphql" ]; then
+      for a in "$@"; do case "$a" in --input=*) f=${a#--input=} ;; esac; done
+      q=$(cat "$f")
+      case "$q" in
+        *PRRT_other*) printf '{"data":{"viewer":{"login":"octocat"},"repository":{"pullRequest":{"id":"PR_node42"}},"node":{"pullRequest":{"id":"PR_other"},"comments":{"pageInfo":{"hasNextPage":false,"endCursor":null},"nodes":[]}}}}\n'; exit 0 ;;
+        *ReviewThreadComments*) printf '{"data":{"viewer":{"login":"octocat"},"repository":{"pullRequest":{"id":"PR_node42"}},"node":{"pullRequest":{"id":"PR_node42"},"comments":{"pageInfo":{"hasNextPage":true,"endCursor":"cur1"},"nodes":[{"id":"c1","isMinimized":false,"author":{"login":"octocat","name":"The Octocat","avatarUrl":null},"body":"First","createdAt":"2026-12-01T11:00:00Z","lastEditedAt":null,"url":"https://github.com/example/repo/pull/42#discussion_r1","pullRequestReview":{"url":"https://github.com/example/repo/pull/42#pullrequestreview-1"},"reactions":{"nodes":[{"content":"THUMBS_UP","actor":{"login":"hubot"}},{"content":"THUMBS_UP","actor":{"login":"octocat"}},{"content":"HEART","actor":{"login":"hubot"}}]}},{"id":"c2","isMinimized":true,"author":{"login":"hubot"},"body":"Hidden","createdAt":"2026-12-01T11:30:00Z","lastEditedAt":null,"url":null,"pullRequestReview":null,"reactions":{"nodes":[]}},{"id":"c3","isMinimized":false,"author":{"login":"hubot"},"body":"Third","createdAt":"2026-12-01T12:00:00Z","lastEditedAt":"2026-12-01T12:30:00Z","url":null,"pullRequestReview":null,"reactions":{"nodes":[]}}]}}}}\n'; exit 0 ;;
+      esac
+    fi ;;
+  pr)
+    case "$2" in
+      create) printf 'https://github.com/example/repo/pull/99\n'; exit 0 ;;
+      view)
+        case "$4" in
+          *comments*)
+            cat <<'JSON'
+{"author": {"login": "octocat", "name": "The Octocat", "avatarUrl": "https://avatars.example/octocat.png"}, "comments": [{"id": "ic1", "author": {"login": "hubot", "name": null}, "body": "Looks good", "createdAt": "2026-12-01T11:00:00Z", "url": "https://github.com/example/repo/pull/42#issuecomment-1"}, {"id": "ic2", "author": {"login": "mona"}, "body": "Second", "createdAt": "2026-12-01T10:00:00Z", "url": null}], "reviews": [{"author": {"login": "hubot"}, "body": "LGTM", "submittedAt": "2026-12-01T12:00:00Z", "state": "APPROVED"}], "commits": [{"oid": "abc123def456", "messageHeadline": "Fix the frobnicate", "committedDate": "2026-12-01T09:00:00Z", "authors": [{"name": "Octo Cat", "email": "o@example.com", "login": "octocat"}]}]}
+JSON
+            exit 0 ;;
+        esac ;;
+    esac ;;
+esac
+echo "fixture gh: unsupported command: $*" >&2
+exit 1
+"#,
+    )?;
+    let mut perms = std::fs::metadata(&fixture)?.permissions();
+    perms.set_mode(0o755);
+    std::fs::set_permissions(&fixture, perms)?;
+    let _gh_guard = GhBinGuard::set(&fixture);
+
+    let store = Store::open(Path::new(":memory:"))?;
+    let project = store.add_project(directory.path().to_str().unwrap(), "Demo")?;
+    let thread = store.add_thread(
+        project.id,
+        &project.path,
+        &workbench::store::ThreadSettings {
+            title: "PR thread".into(),
+            provider: "codex".into(),
+            model: None,
+            writable: true,
+        },
+    )?;
+    anyhow::ensure!(
+        store.link_pull_request(thread.id, "github.com", "example/repo", 42)?,
+        "link seed failed"
+    );
+    let server = Server::new(
+        store.clone(),
+        directory.path().join("worktrees"),
+        None,
+        None,
+    )?;
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
+    let addr = listener.local_addr()?;
+    let router = server.router();
+    let serve_router = router.clone();
+    let serve = tokio::spawn(async move {
+        let _ = axum::serve(listener, serve_router).await;
+    });
+    let (mut socket, _) =
+        tokio_tungstenite::connect_async(format!("ws://{addr}/ws?orchestrationProtocol=2")).await?;
+    type ClientSocket = tokio_tungstenite::WebSocketStream<
+        tokio_tungstenite::MaybeTlsStream<tokio::net::TcpStream>,
+    >;
+    async fn recv_json(socket: &mut ClientSocket) -> Result<Value> {
+        let message = tokio::time::timeout(Duration::from_secs(10), socket.next())
+            .await?
+            .expect("frame")?;
+        Ok(serde_json::from_str(&message.into_text()?)?)
+    }
+    async fn send_json(socket: &mut ClientSocket, value: Value) -> Result<()> {
+        socket
+            .send(tokio_tungstenite::tungstenite::Message::Text(
+                value.to_string().into(),
+            ))
+            .await?;
+        Ok(())
+    }
+    async fn request(
+        socket: &mut ClientSocket,
+        id: i64,
+        tag: &str,
+        payload: Value,
+    ) -> Result<Value> {
+        send_json(
+            socket,
+            json!({"_tag": "Request", "id": id, "tag": tag, "payload": payload, "headers": []}),
+        )
+        .await?;
+        recv_json(socket).await
+    }
+    let reference = |number: i64| {
+        json!({
+            "projectId": project.id.to_string(),
+            "repository": "example/repo",
+            "number": number,
+        })
+    };
+
+    // linkedThreads: seeded link found, other numbers and unknown
+    // projects answer an empty success (upstream canonicalisation rule).
+    let reply = request(&mut socket, 1, "pullRequests.linkedThreads", reference(42)).await?;
+    assert_eq!(reply["exit"]["_tag"], "Success", "{reply}");
+    let threads = reply["exit"]["value"]["threads"].as_array().unwrap();
+    assert_eq!(threads.len(), 1, "{reply}");
+    assert_eq!(threads[0]["id"], thread.id.to_string());
+    assert_eq!(threads[0]["title"], "PR thread");
+    assert_eq!(threads[0]["archivedAt"], Value::Null);
+    let reply = request(&mut socket, 2, "pullRequests.linkedThreads", reference(43)).await?;
+    assert_eq!(reply["exit"]["value"], json!({ "threads": [] }), "{reply}");
+    let reply = request(
+        &mut socket,
+        3,
+        "pullRequests.linkedThreads",
+        json!({ "projectId": "9999", "repository": "example/repo", "number": 42 }),
+    )
+    .await?;
+    assert_eq!(reply["exit"]["value"], json!({ "threads": [] }), "{reply}");
+
+    // Unscoped refresh subscription receives bare revisions; a global
+    // invalidate bumps revision 1. Frames may interleave with the Exit.
+    send_json(
+        &mut socket,
+        json!({"_tag": "Request", "id": 50, "tag": "pullRequests.subscribeRefreshes", "payload": {}, "headers": []}),
+    )
+    .await?;
+    send_json(
+        &mut socket,
+        json!({"_tag": "Request", "id": 51, "tag": "pullRequests.invalidate", "payload": {}, "headers": []}),
+    )
+    .await?;
+    let mut saw_revision_one = false;
+    let mut saw_exit = false;
+    for _ in 0..4 {
+        let frame = recv_json(&mut socket).await?;
+        if frame["_tag"] == "Chunk" && frame["values"][0] == 1 {
+            saw_revision_one = true;
+        }
+        if frame["_tag"] == "Exit" && frame["requestId"] == 51 {
+            assert_eq!(frame["exit"]["_tag"], "Success", "{frame}");
+            assert_eq!(frame["exit"]["value"], Value::Null, "{frame}");
+            saw_exit = true;
+        }
+        if saw_revision_one && saw_exit {
+            break;
+        }
+    }
+    assert!(saw_revision_one, "expected a revision-1 chunk");
+    assert!(saw_exit, "expected the invalidate Exit");
+    // filesViewedOnly is a successful no-op with no refresh event behind
+    // it on this server (no epoch modelled); reportState accepts and
+    // dedupes identical reports inside the window.
+    let reply = request(
+        &mut socket,
+        52,
+        "pullRequests.invalidate",
+        json!({ "filesViewedOnly": true }),
+    )
+    .await?;
+    assert_eq!(reply["exit"]["_tag"], "Success", "{reply}");
+    // reportState takes the reference nested, not flattened.
+    let nested = json!({ "reference": reference(42), "state": "closed", "isDraft": false });
+    for id in [53, 54] {
+        let reply = request(&mut socket, id, "pullRequests.reportState", nested.clone()).await?;
+        assert_eq!(reply["exit"]["_tag"], "Success", "{reply}");
+    }
+    send_json(&mut socket, json!({"_tag": "Interrupt", "requestId": 50})).await?;
+
+    // Scoped subscription replays the latest event on connect.
+    send_json(
+        &mut socket,
+        json!({"_tag": "Request", "id": 55, "tag": "pullRequests.subscribeRefreshes", "payload": {"scoped": true}, "headers": []}),
+    )
+    .await?;
+    let frame = recv_json(&mut socket).await?;
+    assert_eq!(frame["_tag"], "Chunk", "{frame}");
+    assert_eq!(frame["values"][0]["revision"], 1, "{frame}");
+    assert_eq!(frame["values"][0]["reason"], "invalidate", "{frame}");
+    assert!(frame["values"][0]["streamId"].as_str().is_some_and(|s| !s.is_empty()), "{frame}");
+    send_json(&mut socket, json!({"_tag": "Interrupt", "requestId": 55})).await?;
+
+    // Linked-thread refreshes fire when the panels writer links a newly
+    // created pull request to this thread.
+    send_json(
+        &mut socket,
+        json!({"_tag": "Request", "id": 56, "tag": "pullRequests.subscribeLinkedThreadRefreshes", "payload": {}, "headers": []}),
+    )
+    .await?;
+    let response = json_post(
+        &router,
+        &format!("/api/v1/threads/{}/forge/pull-requests", thread.id),
+        json!({ "title": "New thing", "body": "details" }),
+    )
+    .await?;
+    assert_eq!(response.status(), StatusCode::OK, "{response:?}");
+    let created: Value = serde_json::from_str(&text(response).await?)?;
+    assert_eq!(created["url"], "https://github.com/example/repo/pull/99", "{created}");
+    let frame = recv_json(&mut socket).await?;
+    assert_eq!(frame["_tag"], "Chunk", "{frame}");
+    assert_eq!(frame["values"][0], 1, "{frame}");
+    send_json(&mut socket, json!({"_tag": "Interrupt", "requestId": 56})).await?;
+    let reply = request(&mut socket, 57, "pullRequests.linkedThreads", reference(99)).await?;
+    assert_eq!(reply["exit"]["_tag"], "Success", "{reply}");
+    let threads = reply["exit"]["value"]["threads"].as_array().unwrap();
+    assert_eq!(threads.len(), 1, "{reply}");
+    assert_eq!(threads[0]["id"], thread.id.to_string());
+
+    // Activity (step-1 gh read): comments sorted, review kind/state,
+    // commits, empty threads reported truncated.
+    let reply = request(&mut socket, 60, "pullRequests.activity", reference(42)).await?;
+    assert_eq!(reply["exit"]["_tag"], "Success", "{reply}");
+    let activity = &reply["exit"]["value"];
+    assert_eq!(activity["author"]["login"], "octocat");
+    assert_eq!(activity["commentCount"], 3);
+    assert_eq!(activity["commentsTruncated"], false);
+    assert_eq!(activity["reviewThreads"], json!([]));
+    assert_eq!(activity["reviewThreadsTruncated"], true);
+    let kinds: Vec<&str> = activity["comments"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|comment| comment["kind"].as_str().unwrap())
+        .collect();
+    assert_eq!(kinds, ["issue-comment", "issue-comment", "review"]);
+    assert_eq!(activity["comments"][2]["reviewState"], "approved");
+    assert_eq!(activity["comments"][0]["id"], "ic2");
+    assert_eq!(activity["commits"][0]["oid"], "abc123def456");
+    assert_eq!(activity["commits"][0]["authors"][0]["login"], "octocat");
+
+    // Thread comments: minimized hidden + counted, reactions grouped,
+    // canEdit from the viewer, nextCursor passthrough; a thread from
+    // another pull request is refused.
+    let mut payload = reference(42);
+    payload["threadId"] = json!("PRRT_thread1");
+    payload["cursor"] = json!("");
+    let reply = request(&mut socket, 61, "pullRequests.threadComments", payload).await?;
+    assert_eq!(reply["exit"]["_tag"], "Success", "{reply}");
+    let value = &reply["exit"]["value"];
+    assert_eq!(value["nextCursor"], "cur1");
+    assert_eq!(value["hiddenCount"], 1);
+    let comments = value["comments"].as_array().unwrap();
+    assert_eq!(comments.len(), 2, "{value}");
+    assert_eq!(comments[0]["id"], "c1");
+    assert_eq!(comments[0]["canEdit"], true);
+    assert_eq!(comments[0]["reviewUrl"], "https://github.com/example/repo/pull/42#pullrequestreview-1");
+    let reactions = comments[0]["reactions"].as_array().unwrap();
+    assert_eq!(reactions.len(), 2, "{reactions:?}");
+    assert_eq!(reactions[0]["content"], "thumbs-up");
+    assert_eq!(reactions[0]["count"], 2);
+    assert_eq!(comments[1]["canEdit"], false);
+    assert_eq!(comments[1]["editedAt"], "2026-12-01T12:30:00Z");
+    let mut payload = reference(42);
+    payload["threadId"] = json!("PRRT_other");
+    payload["cursor"] = json!("");
+    let reply = request(&mut socket, 62, "pullRequests.threadComments", payload).await?;
+    assert_eq!(reply["exit"]["_tag"], "Failure", "{reply}");
+    assert!(
+        reply["exit"]["cause"][0]["defect"]
+            .as_str()
+            .unwrap()
+            .contains("does not belong to this pull request"),
+        "{reply}"
+    );
+
+    drop(socket);
+    serve.abort();
+    Ok(())
+}

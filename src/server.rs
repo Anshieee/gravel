@@ -53,6 +53,25 @@ pub(crate) struct App {
     pub(crate) capture_slots: Arc<tokio::sync::Semaphore>,
     approvals: Arc<SyncMutex<HashMap<i64, ApprovalInbox>>>,
     workers: TaskTracker,
+    /// Pull-request refresh signals (`pullRequests.subscribeRefreshes`):
+    /// every emit bumps the revision, records the latest event for scoped
+    /// replay, and broadcasts it to subscribers.
+    pub(crate) pr_refresh: broadcast::Sender<serde_json::Value>,
+    pub(crate) pr_refresh_state: Arc<SyncMutex<PrRefreshState>>,
+    /// Linked-thread change counter (`pullRequests.subscribeLinkedThreadRefreshes`).
+    pub(crate) pr_linked: tokio::sync::watch::Sender<i64>,
+}
+
+/// Refresh-subscription state for pull requests. `stream_id` is minted on
+/// first emit (per server instance, like upstream's uuid) so clients can
+/// detect restarts across reconnects; `reported` holds client-reported
+/// PR states for the five-minute dedupe window.
+#[derive(Default)]
+pub(crate) struct PrRefreshState {
+    pub(crate) revision: i64,
+    pub(crate) stream_id: String,
+    pub(crate) latest: Option<serde_json::Value>,
+    pub(crate) reported: HashMap<String, (String, Option<bool>, i64)>,
 }
 
 struct ApprovalInbox {
@@ -94,6 +113,9 @@ impl Server {
                 capture_slots: Arc::new(tokio::sync::Semaphore::new(2)),
                 approvals: Arc::default(),
                 workers: TaskTracker::new(),
+                pr_refresh: broadcast::channel(64).0,
+                pr_refresh_state: Arc::default(),
+                pr_linked: tokio::sync::watch::channel(0).0,
             },
         })
     }

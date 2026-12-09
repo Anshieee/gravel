@@ -108,6 +108,11 @@ const READ_METHODS: &[&str] = &[
     "pullRequests.filesViewed",
     "pullRequests.reviewerCandidates",
     "pullRequests.labelCandidates",
+    "pullRequests.linkedThreads",
+    "pullRequests.activity",
+    "pullRequests.threadComments",
+    "pullRequests.subscribeRefreshes",
+    "pullRequests.subscribeLinkedThreadRefreshes",
     "issues.list",
     "issues.detail",
     "issues.comments",
@@ -155,6 +160,8 @@ const STREAM_METHODS: &[&str] = &[
     "subscribeServerLifecycle",
     "subscribeAuthAccess",
     "subscribeDiscoveredLocalServers",
+    "pullRequests.subscribeRefreshes",
+    "pullRequests.subscribeLinkedThreadRefreshes",
 ];
 
 pub(crate) async fn upgrade(
@@ -456,6 +463,11 @@ async fn dispatch(
         | "pullRequests.setFilesViewed"
         | "pullRequests.reviewerCandidates"
         | "pullRequests.labelCandidates"
+        | "pullRequests.invalidate"
+        | "pullRequests.reportState"
+        | "pullRequests.linkedThreads"
+        | "pullRequests.activity"
+        | "pullRequests.threadComments"
         | "issues.list"
         | "issues.detail"
         | "issues.comments"
@@ -662,6 +674,11 @@ async fn handle_unary(
         "pullRequests.setFilesViewed" => pull_requests_set_files_viewed(app, payload).await,
         "pullRequests.reviewerCandidates" => pull_requests_reviewer_candidates(app, payload).await,
         "pullRequests.labelCandidates" => pull_requests_label_candidates(app, payload).await,
+        "pullRequests.invalidate" => pull_requests_invalidate(app, payload).await,
+        "pullRequests.reportState" => pull_requests_report_state(app, payload).await,
+        "pullRequests.linkedThreads" => pull_requests_linked_threads(app, payload).await,
+        "pullRequests.activity" => pull_requests_activity(app, payload).await,
+        "pullRequests.threadComments" => pull_requests_thread_comments(app, payload).await,
         "issues.list" => issues_list(app, payload),
         "issues.detail" => issues_detail(app, payload).await,
         "issues.comments" => issues_comments(payload).await,
@@ -747,6 +764,12 @@ async fn stream_loop(
     }
     if tag == "subscribeAuthAccess" {
         return auth_access_stream(app, principal, id, tx).await;
+    }
+    if tag == "pullRequests.subscribeRefreshes" {
+        return pull_requests_refresh_stream(app, payload, id, tx).await;
+    }
+    if tag == "pullRequests.subscribeLinkedThreadRefreshes" {
+        return pull_requests_linked_refresh_stream(app, id, tx).await;
     }
     let thread_id = if tag == "orchestration.subscribeThread" {
         Some(
@@ -4312,17 +4335,19 @@ async fn list_forge_prs(cwd: &std::path::Path) -> Result<ForgeList, String> {
 }
 
 #[derive(Clone)]
-struct ForgeIdentity {
-    kind: String,
-    host: String,
-    repository: String,
+pub(crate) struct ForgeIdentity {
+    pub(crate) kind: String,
+    pub(crate) host: String,
+    pub(crate) repository: String,
 }
 
 /// Which forge a checkout belongs to, without listing its pull requests.
 /// Mirrors the detection order in `list_forge_prs`: GitLab/Forgejo and
 /// Bitbucket/Azure detection first, GitHub (the `gh` driver) otherwise,
 /// with host/repository parsed from the origin remote.
-async fn forge_identity(cwd: &std::path::Path) -> Result<ForgeIdentity, String> {
+pub(crate) async fn forge_identity(
+    cwd: &std::path::Path,
+) -> Result<ForgeIdentity, String> {
     if let Some(repo) = crate::extra_forges::detect(cwd)
         .await
         .map_err(|error| format!("{error:#}"))?
@@ -5209,6 +5234,388 @@ async fn pull_requests_label_candidates(app: &App, payload: &Value) -> Result<Va
             .collect::<Vec<_>>(),
         "truncated": truncated,
     }))
+}
+
+/// Build a refresh-event scope for one reference, upstream-shaped:
+/// `{projectId, repositories?, reference}` with the reference carrying
+/// host only when known.
+fn pr_refresh_scope(project_id: i64, host: &str, repository: &str, number: i64) -> Value {
+    let host = host.trim();
+    let mut reference = json!({
+        "projectId": project_id.to_string(),
+        "repository": repository,
+        "number": number,
+    });
+    let mut scope = json!({ "projectId": project_id.to_string() });
+    if !host.is_empty() {
+        reference["host"] = json!(host);
+        scope["repositories"] = json!([{ "host": host, "repository": repository }]);
+    }
+    scope["reference"] = reference;
+    scope
+}
+
+/// Emit one pull-request refresh event: bumps the revision, keeps it as
+/// the latest event for scoped replay, and broadcasts it. Returns the
+/// event (also used for mutation notifications).
+fn emit_pr_refresh(app: &App, scope: Option<Value>, reason: &str) -> Value {
+    let event = {
+        let mut state = app
+            .pr_refresh_state
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        state.revision += 1;
+        if state.stream_id.is_empty() {
+            state.stream_id = format!(
+                "{:x}-{}",
+                now_millis().max(0) as u64 ^ ((std::process::id() as u64) << 32),
+                std::process::id()
+            );
+        }
+        let mut event = json!({
+            "revision": state.revision,
+            "streamId": state.stream_id.clone(),
+        });
+        if let Some(scope) = scope {
+            event["scope"] = scope;
+        }
+        event["reason"] = json!(reason);
+        state.latest = Some(event.clone());
+        event
+    };
+    let _ = app.pr_refresh.send(event.clone());
+    event
+}
+
+async fn pull_requests_invalidate(app: &App, payload: &Value) -> Result<Value, String> {
+    let files_viewed_only = payload.get("filesViewedOnly") == Some(&Value::Bool(true));
+    if files_viewed_only {
+        // Upstream only bumps its files-viewed epochs here (no refresh
+        // event) — we have no such cache, so this is a successful no-op
+        // apart from validating a supplied reference's project when it
+        // resolves. The epoch itself is not modelled (documented gap).
+        return Ok(Value::Null);
+    }
+    match payload.get("reference") {
+        None | Some(Value::Null) => {
+            emit_pr_refresh(app, None, "invalidate");
+        }
+        Some(reference) => {
+            // Upstream resolves the canonical ref and emits scoped; when
+            // resolution fails it still emits, scoped to the raw input
+            // reference. Mirror both paths.
+            match resolve_ref(app, reference).await {
+                Ok(resolved) => {
+                    let scope = pr_refresh_scope(
+                        resolved.project.id,
+                        &resolved.identity.host,
+                        &resolved.repository,
+                        resolved.number,
+                    );
+                    emit_pr_refresh(app, Some(scope), "invalidate");
+                }
+                Err(_) => {
+                    let project_id = parse_id(reference.get("projectId")).unwrap_or(0);
+                    let host = reference
+                        .get("host")
+                        .and_then(Value::as_str)
+                        .unwrap_or_default();
+                    let repository = reference
+                        .get("repository")
+                        .and_then(Value::as_str)
+                        .unwrap_or_default();
+                    let number = reference.get("number").and_then(Value::as_i64).unwrap_or(0);
+                    let scope = pr_refresh_scope(project_id, host, repository, number);
+                    emit_pr_refresh(app, Some(scope), "invalidate");
+                }
+            }
+        }
+    }
+    Ok(Value::Null)
+}
+
+async fn pull_requests_report_state(app: &App, payload: &Value) -> Result<Value, String> {
+    let Some(reference) = payload.get("reference") else {
+        return Err("reference required".to_string());
+    };
+    let resolved = resolve_ref(app, reference).await?;
+    let state = payload
+        .get("state")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|text| !text.is_empty())
+        .ok_or_else(|| "state required".to_string())?
+        .to_string();
+    let is_draft = payload.get("isDraft").and_then(Value::as_bool);
+    let key = format!(
+        "{}|{}|{}|{}",
+        resolved.project.id, resolved.identity.host, resolved.repository, resolved.number
+    );
+    let now = now_millis();
+    let mut refresh_state = app
+        .pr_refresh_state
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
+    // Five-minute dedupe, upstream-style: an identical (state, isDraft)
+    // report inside the window changes nothing.
+    if let Some((prev_state, prev_draft, at)) = refresh_state.reported.get(&key)
+        && *prev_state == state
+        && *prev_draft == is_draft
+        && now.saturating_sub(*at) < 300_000
+    {
+        return Ok(Value::Null);
+    }
+    // Insertion-order eviction at the same cap upstream uses for its
+    // epoch maps keeps the store bounded.
+    if !refresh_state.reported.contains_key(&key)
+        && refresh_state.reported.len() >= 4096
+        && let Some(oldest) = refresh_state.reported.keys().next().cloned()
+    {
+        refresh_state.reported.remove(&oldest);
+    }
+    refresh_state.reported.insert(key, (state, is_draft, now));
+    Ok(Value::Null)
+}
+
+async fn pull_requests_linked_threads(app: &App, payload: &Value) -> Result<Value, String> {
+    // Upstream answers `{threads: []}` whenever the reference cannot be
+    // canonicalised, so resolution failures are empty successes here.
+    let resolved = match resolve_ref(app, payload).await {
+        Ok(resolved) => resolved,
+        Err(_) => return Ok(json!({ "threads": [] })),
+    };
+    let threads = app
+        .store
+        .pull_request_threads(&resolved.identity.host, &resolved.repository, resolved.number)
+        .map_err(|error| error.to_string())?;
+    let mut values = Vec::new();
+    for thread in threads {
+        let updated = app
+            .store
+            .snapshot(thread.id)
+            .ok()
+            .flatten()
+            .and_then(|snapshot| snapshot.messages.last().map(|message| message.created_at))
+            .unwrap_or(0);
+        values.push(json!({
+            "id": thread.id.to_string(),
+            "projectId": thread.project_id.to_string(),
+            "title": thread_title(&thread),
+            "archivedAt": if thread.archived { json!(iso_utc(updated)) } else { Value::Null },
+            "settled": thread.status != "running",
+        }));
+    }
+    Ok(json!({ "threads": values }))
+}
+
+async fn pull_requests_activity(app: &App, payload: &Value) -> Result<Value, String> {
+    let resolved = resolve_ref(app, payload).await?;
+    require_github_identity(&resolved.identity)?;
+    let (author, comments, commits) = crate::forge::pr_activity(
+        std::path::Path::new(&resolved.project.path),
+        resolved.number,
+    )
+    .await
+    .map_err(|error| format!("{error:#}"))?;
+    Ok(json!({
+        "author": pr_summary_author_value(&author),
+        "comments": comments
+            .iter()
+            .map(|comment| {
+                json!({
+                    "id": comment.id,
+                    "kind": comment.kind,
+                    "author": pr_summary_author_value(&comment.author),
+                    "body": comment.body,
+                    "createdAt": comment.created_at,
+                    "url": comment.url,
+                    "path": Value::Null,
+                    "reviewState": comment.review_state,
+                })
+            })
+            .collect::<Vec<_>>(),
+        "commentCount": comments.len(),
+        "commentsTruncated": false,
+        // Step-1 activity has no review-thread read (gh pr view exposes
+        // none), so threads report truncated exactly like an upstream
+        // thread-read failure would.
+        "reviewThreadsTruncated": true,
+        "reviewThreads": [],
+        "commits": commits
+            .iter()
+            .map(|commit| {
+                let mut value = json!({
+                    "oid": commit.oid,
+                    "messageHeadline": commit.message_headline,
+                    "committedDate": commit.committed_date,
+                });
+                if !commit.authors.is_empty() {
+                    value["authors"] = json!(commit
+                        .authors
+                        .iter()
+                        .map(|author| pr_summary_author_value(&Some(author.clone())))
+                        .collect::<Vec<_>>());
+                }
+                value
+            })
+            .collect::<Vec<_>>(),
+    }))
+}
+
+async fn pull_requests_thread_comments(app: &App, payload: &Value) -> Result<Value, String> {
+    let resolved = resolve_ref(app, payload).await?;
+    require_github_identity(&resolved.identity)?;
+    let thread_id = payload
+        .get("threadId")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|text| !text.is_empty())
+        .ok_or_else(|| "threadId required".to_string())?
+        .to_string();
+    let cursor = payload
+        .get("cursor")
+        .and_then(Value::as_str)
+        .ok_or_else(|| "cursor required".to_string())?
+        .to_string();
+    let (comments, next_cursor, hidden) = crate::forge::pr_thread_comments(
+        std::path::Path::new(&resolved.project.path),
+        &resolved.repository,
+        resolved.number,
+        &thread_id,
+        &cursor,
+    )
+    .await
+    .map_err(|error| format!("{error:#}"))?;
+    let mut value = json!({
+        "comments": comments
+            .iter()
+            .map(|comment| {
+                let author = pr_summary_author_value(&comment.author);
+                let mut entry = json!({
+                    "id": comment.id,
+                    "author": author,
+                    "body": comment.body,
+                    "createdAt": comment.created_at,
+                    "url": comment.url,
+                    "reactions": comment.reactions,
+                });
+                if let Some(edited) = &comment.edited_at {
+                    entry["editedAt"] = json!(edited);
+                }
+                if let Some(review_url) = &comment.review_url {
+                    entry["reviewUrl"] = json!(review_url);
+                }
+                if let Some(can_edit) = comment.can_edit {
+                    entry["canEdit"] = json!(can_edit);
+                }
+                entry
+            })
+            .collect::<Vec<_>>(),
+        "nextCursor": next_cursor,
+    });
+    if hidden > 0 {
+        value["hiddenCount"] = json!(hidden);
+    }
+    Ok(value)
+}
+
+async fn pull_requests_refresh_stream(
+    app: &App,
+    payload: &Value,
+    id: &Value,
+    tx: &mpsc::Sender<String>,
+) -> Result<(), String> {
+    let scoped = payload.get("scoped") == Some(&Value::Bool(true));
+    let mut rx = app.pr_refresh.subscribe();
+    if scoped {
+        // Scoped subscribers replay the latest event on connect, like
+        // upstream's subscribeRefreshEvents.
+        let latest = {
+            let state = app
+                .pr_refresh_state
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            state.latest.clone()
+        };
+        if let Some(event) = latest {
+            tx.send(chunk_frame(id, vec![event]))
+                .await
+                .map_err(|_| "connection closed".to_string())?;
+        }
+    }
+    loop {
+        tokio::select! {
+            _ = app.shutdown.cancelled() => return Ok(()),
+            received = rx.recv() => {
+                match received {
+                    Ok(event) => {
+                        let value = if scoped {
+                            event
+                        } else {
+                            event.get("revision").cloned().unwrap_or(json!(0))
+                        };
+                        tx.send(chunk_frame(id, vec![value]))
+                            .await
+                            .map_err(|_| "connection closed".to_string())?;
+                    }
+                    Err(broadcast::error::RecvError::Lagged(_)) => {
+                        // Coalesce the gap into the latest revision,
+                        // upstream-style.
+                        let latest = {
+                            let state = app.pr_refresh_state.lock().unwrap_or_else(|p| p.into_inner());
+                            state.latest.clone()
+                        };
+                        if let Some(event) = latest {
+                            let value = if scoped {
+                                event
+                            } else {
+                                event.get("revision").cloned().unwrap_or(json!(0))
+                            };
+                            tx.send(chunk_frame(id, vec![value]))
+                                .await
+                                .map_err(|_| "connection closed".to_string())?;
+                        }
+                    }
+                    Err(broadcast::error::RecvError::Closed) => return Ok(()),
+                }
+            }
+        }
+    }
+}
+
+async fn pull_requests_linked_refresh_stream(
+    app: &App,
+    id: &Value,
+    tx: &mpsc::Sender<String>,
+) -> Result<(), String> {
+    let mut rx = app.pr_linked.subscribe();
+    // Replay the current counter when it is already past zero, the way
+    // upstream's SubscriptionRef stream emits its current value first —
+    // a bump that lands before this task subscribes is not lost.
+    let current = *rx.borrow();
+    if current > 0 {
+        tx.send(chunk_frame(id, vec![json!(current)]))
+            .await
+            .map_err(|_| "connection closed".to_string())?;
+    }
+    loop {
+        tokio::select! {
+            _ = app.shutdown.cancelled() => return Ok(()),
+            changed = rx.changed() => {
+                match changed {
+                    Ok(()) => {
+                        let value = *rx.borrow();
+                        if value > 0 {
+                            tx.send(chunk_frame(id, vec![json!(value)]))
+                                .await
+                                .map_err(|_| "connection closed".to_string())?;
+                        }
+                    }
+                    Err(_) => return Ok(()),
+                }
+            }
+        }
+    }
 }
 
 async fn pull_requests_list_stats(app: &App, payload: &Value) -> Result<Value, String> {
@@ -6595,6 +7002,21 @@ fn require_github(list: &ForgeList) -> Result<(), String> {
     Ok(())
 }
 
+/// Refresh subscribers hear about a successful PR mutation with reason
+/// `mutation`, upstream-style (`invalidatedByMutation`).
+fn emit_pr_mutation(
+    app: &App,
+    project: &crate::store::Project,
+    list: &ForgeList,
+    pr: &crate::forge::PullRequest,
+) {
+    emit_pr_refresh(
+        app,
+        Some(pr_refresh_scope(project.id, &list.host, &list.repository, pr.number)),
+        "mutation",
+    );
+}
+
 async fn pull_requests_comment(app: &App, payload: &Value) -> Result<Value, String> {
     let (project, list, pr) = find_pr(app, payload).await?;
     require_github(&list)?;
@@ -6602,6 +7024,7 @@ async fn pull_requests_comment(app: &App, payload: &Value) -> Result<Value, Stri
     crate::forge::pr_comment(std::path::Path::new(&project.path), pr.number, body)
         .await
         .map_err(|error| format!("{error:#}"))?;
+    emit_pr_mutation(app, &project, &list, &pr);
     Ok(Value::Null)
 }
 
@@ -6619,6 +7042,7 @@ async fn pull_requests_update(app: &App, payload: &Value) -> Result<Value, Strin
     crate::forge::pr_update(std::path::Path::new(&project.path), pr.number, title, body)
         .await
         .map_err(|error| format!("{error:#}"))?;
+    emit_pr_mutation(app, &project, &list, &pr);
     Ok(Value::Null)
 }
 
@@ -6633,6 +7057,7 @@ async fn pull_requests_set_labels(app: &App, payload: &Value) -> Result<Value, S
     crate::forge::pr_set_labels(std::path::Path::new(&project.path), pr.number, &labels, applied)
         .await
         .map_err(|error| format!("{error:#}"))?;
+    emit_pr_mutation(app, &project, &list, &pr);
     Ok(Value::Null)
 }
 
@@ -6661,6 +7086,7 @@ async fn pull_requests_request_reviewers(app: &App, payload: &Value) -> Result<V
     )
     .await
     .map_err(|error| format!("{error:#}"))?;
+    emit_pr_mutation(app, &project, &list, &pr);
     Ok(Value::Null)
 }
 

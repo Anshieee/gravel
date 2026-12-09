@@ -175,6 +175,32 @@ impl Devices {
         })
     }
 
+    pub(crate) fn create_session(
+        &self,
+        label: &str,
+        access: Access,
+    ) -> Result<SessionCredential> {
+        let token = session_token()?;
+        let session = self
+            .store
+            .query(|conn| register(conn, &token, label, access, now()))?;
+        Ok(SessionCredential {
+            token,
+            id: session.id,
+            access,
+        })
+    }
+
+    pub(crate) fn revoke_token(&self, token: &str) -> Result<bool> {
+        let digest = digest(&SHA256, token.as_bytes());
+        self.store.query(|conn| {
+            Ok(conn.execute(
+                "DELETE FROM device_sessions WHERE digest = ?1",
+                [digest.as_ref()],
+            )? != 0)
+        })
+    }
+
     pub(crate) fn administrator_cookie(&self) -> Result<String> {
         let token = session_token()?;
         self.store

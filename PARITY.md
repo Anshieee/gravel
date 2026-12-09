@@ -1,5 +1,64 @@
 # Workbench parity tracker
 
+## Handoff (2026-12-09, Muse Ember session)
+
+Just finished (all committed, `cargo test` green at 318 tests):
+visual parity pass (tokens/layout/footer/inspector/auth cards/mobile sheet,
+screenshots at 1440px/390px/dark vs live T3 pair screen + upstream source);
+wired unwired modules (settings_ui, attachments, cursor — cursor parser
+session bug fixed); forge kind strings aligned to upstream; `/pull-requests`
+and `/usage` pages; upstream HTTP surface (environment descriptor
+**Exercised**, auth session, orchestration shell/thread/transcript/bounded/
+history); full `/ws` Effect-RPC JSON transport (426 protocol gate, tickets,
+Ping/Interrupt) with methods: probe, getConfig/subscribeServerConfig,
+getSettings/updateSettings (persistent sparse store + defaults), storage
+diagnostics/cleanup/reclaim, lifecycle stream, keybindings store, npm
+release, triage, OTLP probe, diagnostics empties, refreshProviders,
+tools.list/agentMcpServers, projects CRUD/search/mutate/createNew/ensureScratch/
+createFromThread, filesystem browse/metadata, workspace folders, VCS
+status/refs/pull/create/switch/init/worktrees, branch commits, review diffs,
+terminals (open/attach/observe/write/resize/clear/close/metadata stream),
+orchestration projection/subscribeShell/subscribeThread/launchThread/
+dispatchCommand subset/titles/family/search/turnItem/forceStop/turnDiffs/
+nativeChildWork/commandOutput, scheduledTasks CRUD + webhook ingress/
+deliveries/rotate, issues.* over tracker drivers, pullRequests
+list/filterOptions/detail/checks + gh write actions, sourceControl
+lookup/clone/publish, discoverSourceControl, openInEditor, agentSessions.scan,
+workflows counts/subscribe (empty). Auth: browser-session, websocket tickets
+(rpc/media, single-use), pairing-token mint + revokes, OAuth discovery docs,
+and a lite OAuth AS (register/authorize/approval/decision/token/revoke,
+PKCE, approval page) — token↔device-session mapping is the documented gap.
+
+Mid-flight when handed off: nothing half-applied; tree builds and tests pass.
+Known flake fixed: scheduledTasks.subscribe immediate-tick duplicate chunk.
+
+Build notes for the next driver: this box has no `cc` — use
+`export PATH="$HOME/zigwork/bin:$HOME/.cargo/bin:$PATH" CC=cc CARGO_INCREMENTAL=0`.
+Disk filled once (target/ hit 100%): `cargo clean` recovered 9.9GiB; keep an
+eye on `df -h /`. Snap chromium screenshots must target `$HOME/*.png`.
+
+Next three batches I would have run, in order:
+1. §5f PR write depth + §5g subscriptions: pullRequests
+   summary/routing/stack/linkedThreads/preview/activity/reviewGuide/
+   threadComments/filesViewed/changeBreakdown/submitReview/reply/resolution/
+   reaction/invalidate/reportState/subscribeRefreshes/reviewerCandidates/
+   labelCandidates; subscribePreviewEvents/HtmlPreviewTheme/
+   DiscoveredLocalServers/DeviceState/ResourceTelemetry/worktreeSetup.
+   Most need forge-driver extensions first (forge.rs currently
+   list/create/comment/edit-labels/reviewers only).
+2. §5b provider auth/install + mcpApps + §5e peerLinks/handoff/cloud/
+   guest/secrets/feedback and §5c interactive preview/device: mostly
+   honest-defect territory until those subsystems exist; start with
+   provider.install (doctor-adjacent detection exists in `src/provider.rs`)
+   and mcpGateway signIn status shapes, keep defects explicit.
+3. §1/§2/§3 surfaces: welcome/onboarding page, draft-thread route alias,
+   desktop Electron behaviours (IPC methods in PARITY §2), mobile screens
+   beyond the four in `mobile/` (issues/PRs/files/diffs/settings stacks).
+   Plus §10 i18n scaffolding (upstream locale JSONs under
+   `apps/web/src/i18n/translations/`) if a whole session can be spared.
+
+---
+
 One row per upstream screen, endpoint, provider/source-control/issue adapter, and
 behaviour. The spec is upstream T3 Code at commit
 `2d4fe89052d351bc99153ba25b3adf5bd1ad082e` (reference checkout
@@ -225,15 +284,15 @@ means behaviour, not path equality — but the upstream path is the spec.
 | `auth.post approveConnectDevice` `POST /api/auth/connect-devices/approve` | — | Pending | No Connect device approval |
 | `auth.post revokeConnectDevice` `POST /api/auth/connect-devices/revoke` | — | Pending | No Connect devices |
 | `auth.post revokeOtherClients` `POST /api/auth/clients/revoke-others` | `POST /api/auth/clients/revoke-others` (`src/auth.rs` → `devices::revoke_all_except`, admin-only, `{revokedCount}`) | Partial | Exercised 2026-12-09 (redeemed device revoked, count ≥ 1). Gap: host-token callers revoke all device sessions (upstream keeps the calling session by construction; ours has no host session id) |
-| `mcpOAuth.get protectedResource` `GET /.well-known/oauth-protected-resource` | `GET /.well-known/oauth-protected-resource` (`src/auth.rs`, public) | Partial | Exercised 2026-12-09 by `browser_session_and_websocket_tickets`. Gap: discovery only — the OAuth AS endpoints below remain unimplemented, so clients cannot complete a flow against this document alone |
+| `mcpOAuth.get protectedResource` `GET /.well-known/oauth-protected-resource` | `GET /.well-known/oauth-protected-resource` (`src/auth.rs`, public) | Partial | Exercised 2026-12-09 by `browser_session_and_websocket_tickets`. Gap: resource is the request origin (no canonical issuer config) |
 | `mcpOAuth.get mcpProtectedResource` `GET /.well-known/oauth-protected-resource/mcp` | `GET /.well-known/oauth-protected-resource/mcp` (`src/auth.rs`) | Partial | Exercised 2026-12-09 (resource suffix `/mcp`) |
-| `mcpOAuth.get authorizationServer` `GET /.well-known/oauth-authorization-server` | `GET /.well-known/oauth-authorization-server` (`src/auth.rs`) | Partial | Exercised 2026-12-09 (issuer/endpoints/scopes shape). Gap: advertised endpoints are not implemented (register/authorize/token/revoke stay Pending) |
-| `mcpOAuth.post register` `POST /oauth/mcp/register` | — | Pending | `/mcp` is unauthenticated-discovery + bearer guard; no dynamic registration |
-| `mcpOAuth.get authorize` `GET /oauth/mcp/authorize` | — | Pending | — |
-| `mcpOAuth.post approval` `POST /oauth/mcp/approval` | — | Pending | — |
-| `mcpOAuth.post decision` `POST /oauth/mcp/decision` | — | Pending | — |
-| `mcpOAuth.post token` `POST /oauth/mcp/token` | — | Pending | — |
-| `mcpOAuth.post revoke` `POST /oauth/mcp/revoke` | — | Pending | — |
+| `mcpOAuth.get authorizationServer` `GET /.well-known/oauth-authorization-server` | `GET /.well-known/oauth-authorization-server` (`src/auth.rs`) | Partial | Exercised 2026-12-09 (issuer/endpoints/scopes shape). Gap: served endpoints are the lite AS below (no DPoP, operator-capped tokens) |
+| `mcpOAuth.post register` `POST /oauth/mcp/register` | `POST /oauth/mcp/register` (`src/auth.rs` + `oauth_clients` table; RFC 7591 lite validation, 201) | Partial | Exercised 2026-12-09 by `oauth_flow_register_authorize_decide_token_revoke`. Gaps: no metadata beyond name/redirect_uris/software_id, no per-client auth methods beyond `none` |
+| `mcpOAuth.get authorize` `GET /oauth/mcp/authorize` | `GET /oauth/mcp/authorize` (`src/auth.rs`: validate → 302 to `/connect-agent?...`; page errors HTML 400, protocol errors redirect with `error=`) | Partial | Exercised 2026-12-09 (302 to approval page). Gaps: hosted approval redirect (T3 Connect) absent, resource indicator ignored |
+| `mcpOAuth.post approval` `POST /oauth/mcp/approval` | `POST /oauth/mcp/approval` (`src/auth.rs`: details + CSRF token + oneClickAccess from principal scopes) | Partial | Exercised 2026-12-09. Gaps: runtimeModeCeiling unsupported, approving session is guard principal (no DPoP proof) |
+| `mcpOAuth.post decision` `POST /oauth/mcp/decision` | `POST /oauth/mcp/decision` + server-rendered form post at `POST /connect-agent/decision` (`src/auth.rs` `oauth_decide`: deny/pairing-code/browser-session) | Partial | Exercised 2026-12-09 (browser-session approve → code redirect). Gaps: pairing-code path redeems our device codes (upstream MCP approval code format differs), approval codes single-use via device redeem side-effects |
+| `mcpOAuth.post token` `POST /oauth/mcp/token` | `POST /oauth/mcp/token` (`src/auth.rs`: form grant, single-use code, PKCE S256, mints device session -> Bearer token) | Partial | Exercised 2026-12-09 (RFC 7636 vector; read-only token reads but cannot write; code reuse refused). Gaps: token is a device session (operator cap), scope string from access level mapping, no DPoP-bound tokens |
+| `mcpOAuth.post revoke` `POST /oauth/mcp/revoke` | `POST /oauth/mcp/revoke` (`src/auth.rs`: always 200, deletes session by token digest) | Partial | Exercised 2026-12-09 (revoked token then 401) |
 | `connect.post linkProof` `POST /api/connect/link-proof` | — | Pending | No hosted linking |
 | `connect.post relayConfig` `POST /api/connect/relay-config` | — | Pending | No relay config |
 | `connect.get linkState` `GET /api/connect/link-state` | — | Pending | — |

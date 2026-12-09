@@ -7,7 +7,7 @@ use std::{
 use anyhow::{Result, ensure};
 use axum::{
     Extension, Form, Json, Router,
-    extract::{FromRef, Path, Request, State},
+    extract::{FromRef, Path, Query, Request, State},
     http::{
         HeaderMap, HeaderName, HeaderValue, Method, StatusCode, Uri, header, uri::Authority,
     },
@@ -69,7 +69,9 @@ pub(crate) struct Auth {
     authority: Option<Authority>,
     token: Option<Arc<str>>,
     pub(crate) devices: Devices,
+    store: Store,
     /// Single-use websocket tickets: ticket -> (access, use, expires_unix).
+    csrf_tokens: Arc<Mutex<HashMap<String, (String, i64)>>>,
     tickets: Arc<Mutex<HashMap<String, (String, String, i64)>>>,
 }
 
@@ -112,8 +114,10 @@ impl Auth {
             origin,
             authority,
             token: token.map(Arc::from),
-            devices: Devices::new(store),
+            devices: Devices::new(store.clone()),
+            store,
             tickets: Arc::default(),
+            csrf_tokens: Arc::default(),
         })
     }
 
@@ -215,6 +219,34 @@ impl Auth {
         })
     }
 
+    fn mint_csrf(&self, principal: Principal) -> Result<String, ApiError> {
+        let token = random_hex::<24>().map_err(ApiError::from)?;
+        let mut tokens = self
+            .csrf_tokens
+            .lock()
+            .map_err(|_| ApiError::from(anyhow::anyhow!("csrf lock poisoned")))?;
+        tokens.insert(
+            token.clone(),
+            (
+                principal.access.as_str().to_string(),
+                Self::now_unix() + 600,
+            ),
+        );
+        Ok(token)
+    }
+
+    fn consume_csrf(&self, token: &str, principal: Principal) -> bool {
+        let Ok(mut tokens) = self.csrf_tokens.lock() else {
+            return false;
+        };
+        match tokens.remove(token) {
+            Some((access, expires)) => {
+                expires > Self::now_unix() && access == principal.access.as_str()
+            }
+            None => false,
+        }
+    }
+
     pub(crate) async fn session_ended(&self, principal: Principal) {
         if let Some(device) = principal.device {
             self.devices.session_ended(device.id).await;
@@ -286,6 +318,12 @@ pub(crate) async fn guard(State(auth): State<Auth>, mut req: Request, next: Next
             | "/.well-known/t3/environment"
             | "/api/auth/session"
             | "/api/auth/browser-session"
+            | "/oauth/mcp/register"
+            | "/oauth/mcp/authorize"
+            | "/oauth/mcp/token"
+            | "/oauth/mcp/revoke"
+            | "/connect-agent"
+            | "/connect-agent/decision"
             | "/.well-known/oauth-protected-resource"
             | "/.well-known/oauth-protected-resource/mcp"
             | "/.well-known/oauth-authorization-server"
@@ -488,6 +526,14 @@ where
         )
         .route("/api/auth/session", get(auth_session))
         .route("/api/auth/browser-session", post(browser_session))
+        .route("/oauth/mcp/register", post(oauth_register))
+        .route("/oauth/mcp/authorize", get(oauth_authorize))
+        .route("/oauth/mcp/approval", post(oauth_approval))
+        .route("/oauth/mcp/decision", post(oauth_decision_json))
+        .route("/oauth/mcp/token", post(oauth_token))
+        .route("/oauth/mcp/revoke", post(oauth_revoke))
+        .route("/connect-agent", get(connect_agent_page))
+        .route("/connect-agent/decision", post(connect_agent_decision))
         .route("/api/auth/pairing-token", post(pairing_credential))
         .route("/api/auth/pairing-links/revoke", post(revoke_pairing_link))
         .route("/api/auth/clients/revoke", post(revoke_client))
@@ -725,6 +771,671 @@ async fn oauth_authorization_server(
         "scopes_supported": ALL_ENVIRONMENT_SCOPES,
         "authorization_response_iss_parameter_supported": true,
     }))
+}
+
+const MCP_ACCESS_LEVELS: [&str; 5] = [
+    "read-only",
+    "approval-required",
+    "auto-accept-edits",
+    "auto",
+    "full-access",
+];
+
+fn mcp_client_scopes(access: &str) -> Vec<&'static str> {
+    match access {
+        "read-only" => vec!["orchestration:read"],
+        "full-access" => vec![
+            "orchestration:read",
+            "orchestration:operate",
+            "settings:write",
+            "source-control:write",
+        ],
+        _ => vec!["orchestration:read", "orchestration:operate"],
+    }
+}
+
+fn access_grant(access: &str) -> Grant {
+    if access == "read-only" {
+        Grant::ReadOnly
+    } else {
+        Grant::Operator
+    }
+}
+
+fn grant_level(grant: Grant) -> &'static str {
+    match grant {
+        Grant::ReadOnly => "read-only",
+        Grant::Operator => "auto",
+    }
+}
+
+fn one_click_levels(principal: Principal) -> Vec<&'static str> {
+    let held = scopes_for(principal.access);
+    MCP_ACCESS_LEVELS
+        .iter()
+        .copied()
+        .filter(|level| {
+            mcp_client_scopes(level)
+                .iter()
+                .all(|scope| held.contains(scope))
+        })
+        .collect()
+}
+
+struct ValidatedAuthorization {
+    client_id: String,
+    client_name: String,
+    redirect_uri: String,
+    state: Option<String>,
+    challenge: String,
+}
+
+enum AuthorizationProblem {
+    /// Never redirect: the client or redirect target is unverified.
+    Page(String),
+    /// Safe to send back to the verified redirect_uri.
+    Redirect(String, String),
+}
+
+fn validate_authorization(
+    auth: &Auth,
+    params: &HashMap<String, String>,
+) -> Result<ValidatedAuthorization, AuthorizationProblem> {
+    let get = |key: &str| params.get(key).map(|v| v.trim().to_string()).filter(|v| !v.is_empty());
+    let client_id = get("client_id").ok_or_else(|| {
+        AuthorizationProblem::Page("client_id is required".to_string())
+    })?;
+    let client = auth
+        .store
+        .oauth_client(&client_id)
+        .map_err(|error| AuthorizationProblem::Page(error.to_string()))?
+        .ok_or_else(|| AuthorizationProblem::Page("unknown client".to_string()))?;
+    let (client_name, redirect_uris, _software) = client;
+    let redirect_uri = get("redirect_uri").ok_or_else(|| {
+        AuthorizationProblem::Page("redirect_uri is required".to_string())
+    })?;
+    if !redirect_uris.contains(&redirect_uri) {
+        return Err(AuthorizationProblem::Page(
+            "redirect_uri is not registered for this client".to_string(),
+        ));
+    }
+    if get("response_type").as_deref() != Some("code") {
+        return Err(AuthorizationProblem::Redirect(
+            "unsupported_response_type".to_string(),
+            "only response_type=code is supported".to_string(),
+        ));
+    }
+    let challenge = get("code_challenge");
+    let method = get("code_challenge_method");
+    if challenge.is_none() || method.as_deref() != Some("S256") {
+        return Err(AuthorizationProblem::Redirect(
+            "invalid_request".to_string(),
+            "PKCE with code_challenge_method=S256 is required.".to_string(),
+        ));
+    }
+    Ok(ValidatedAuthorization {
+        client_id,
+        client_name,
+        redirect_uri,
+        state: get("state"),
+        challenge: challenge.expect("checked above"),
+    })
+}
+
+fn append_query(base: &str, pairs: &[(&str, String)]) -> String {
+    let separator = if base.contains('?') { '&' } else { '?' };
+    let mut url = format!("{base}{separator}");
+    url.push_str(
+        &pairs
+            .iter()
+            .map(|(key, value)| format!("{key}={value}"))
+            .collect::<Vec<_>>()
+            .join("&"),
+    );
+    url
+}
+
+fn redirect_for_error(
+    validated_redirect: &str,
+    error: &str,
+    description: &str,
+    state: &Option<String>,
+) -> String {
+    let mut pairs = vec![
+        ("error", error.to_string()),
+        ("error_description", description.to_string()),
+    ];
+    if let Some(state) = state {
+        pairs.push(("state", state.clone()));
+    }
+    append_query(validated_redirect, &pairs)
+}
+
+fn oauth_error_json(error: &str, description: &str) -> Value {
+    json!({ "error": error, "error_description": description })
+}
+
+fn no_store(mut response: Response) -> Response {
+    response.headers_mut().insert(
+        header::CACHE_CONTROL,
+        HeaderValue::from_static("no-store"),
+    );
+    response.headers_mut().insert(
+        HeaderName::from_static("pragma"),
+        HeaderValue::from_static("no-cache"),
+    );
+    response
+}
+
+/// Upstream `mcpOAuth.post register` (RFC 7591 dynamic client registration).
+async fn oauth_register(
+    State(auth): State<Auth>,
+    Json(body): Json<Value>,
+) -> Response {
+    let invalid = |description: &str| {
+        no_store(
+            (
+                StatusCode::BAD_REQUEST,
+                Json(oauth_error_json("invalid_client_metadata", description)),
+            )
+                .into_response(),
+        )
+    };
+    if let Some(method) = body.get("token_endpoint_auth_method")
+        && method.as_str() != Some("none")
+    {
+        return invalid("token_endpoint_auth_method must be none");
+    }
+    let Some(redirect_uris) = body.get("redirect_uris").and_then(Value::as_array) else {
+        return invalid("redirect_uris is required");
+    };
+    if redirect_uris.is_empty() || redirect_uris.len() > 16 {
+        return invalid("redirect_uris must contain 1 to 16 entries");
+    }
+    let mut uris: Vec<String> = Vec::new();
+    for uri in redirect_uris {
+        let Some(uri) = uri.as_str().map(str::trim).filter(|u| !u.is_empty()) else {
+            return invalid("redirect_uris entries must be non-empty strings");
+        };
+        match reqwest::Url::parse(uri) {
+            Ok(parsed) if matches!(parsed.scheme(), "http" | "https") => {
+                uris.push(uri.to_string());
+            }
+            _ => return invalid("redirect_uris entries must be absolute http(s) URLs"),
+        }
+    }
+    let name = body
+        .get("client_name")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|n| !n.is_empty())
+        .unwrap_or("MCP client")
+        .to_string();
+    let software_id = body
+        .get("software_id")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_string);
+    let client_id = match random_hex::<16>() {
+        Ok(id) => format!("mcp_{id}"),
+        Err(error) => return ApiError::from(error).into_response(),
+    };
+    let uris_json = match serde_json::to_string(&uris) {
+        Ok(json_text) => json_text,
+        Err(error) => return ApiError::from(anyhow::Error::new(error)).into_response(),
+    };
+    if let Err(error) = auth.store.register_oauth_client(
+        &client_id,
+        &name,
+        &uris_json,
+        software_id.as_deref(),
+    ) {
+        return ApiError::from(error).into_response();
+    }
+    no_store(
+        (
+            StatusCode::CREATED,
+            Json(json!({
+                "client_id": client_id,
+                "client_name": name,
+                "redirect_uris": uris,
+                "grant_types": ["authorization_code"],
+                "response_types": ["code"],
+                "token_endpoint_auth_method": "none",
+            })),
+        )
+            .into_response(),
+    )
+}
+
+/// Upstream `mcpOAuth.get authorize`: validate, then redirect to the
+/// approval page (state carried in the raw query).
+async fn oauth_authorize(
+    State(auth): State<Auth>,
+    Query(params): Query<HashMap<String, String>>,
+    req: axum::extract::Request,
+) -> Response {
+    let raw_query = req.uri().query().unwrap_or("").to_string();
+    match validate_authorization(&auth, &params) {
+        Ok(_) => {
+            let mut response =
+                Redirect::to(&format!("/connect-agent?{raw_query}")).into_response();
+            response.headers_mut().insert(
+                header::CACHE_CONTROL,
+                HeaderValue::from_static("no-store"),
+            );
+            response
+        }
+        Err(AuthorizationProblem::Page(message)) => {
+            oauth_error_page(&message, StatusCode::BAD_REQUEST)
+        }
+        Err(AuthorizationProblem::Redirect(error, description)) => {
+            let redirect_uri = params
+                .get("redirect_uri")
+                .map(|v| v.trim().to_string())
+                .unwrap_or_default();
+            let state = params.get("state").cloned();
+            let target = redirect_for_error(&redirect_uri, &error, &description, &state);
+            let mut response = Redirect::to(&target).into_response();
+            response.headers_mut().insert(
+                header::CACHE_CONTROL,
+                HeaderValue::from_static("no-store"),
+            );
+            response
+        }
+    }
+}
+
+fn oauth_error_page(message: &str, status: StatusCode) -> Response {
+    let mut headers = HeaderMap::new();
+    headers.insert(
+        header::CONTENT_TYPE,
+        HeaderValue::from_static("text/html; charset=utf-8"),
+    );
+    headers.insert(
+        header::CONTENT_SECURITY_POLICY,
+        HeaderValue::from_static("default-src 'none'; style-src 'unsafe-inline'; frame-ancestors 'none'"),
+    );
+    headers.insert(
+        HeaderName::from_static("x-frame-options"),
+        HeaderValue::from_static("DENY"),
+    );
+    headers.insert(
+        header::CACHE_CONTROL,
+        HeaderValue::from_static("no-store"),
+    );
+    let html = format!(
+        "<!doctype html><html lang=\"en\"><head><meta charset=\"utf-8\"><title>Authorization failed</title></head><body><main><h1>Authorization failed</h1><p>{}</p></main></body></html>",
+        esc(message)
+    );
+    (status, headers, Html(html)).into_response()
+}
+
+fn params_from_value(body: &Value) -> HashMap<String, String> {
+    let mut out = HashMap::new();
+    if let Some(obj) = body.as_object() {
+        for (key, value) in obj {
+            if let Some(text) = value.as_str() {
+                out.insert(key.clone(), text.to_string());
+            }
+        }
+    }
+    out
+}
+
+fn host_of(url: &str) -> String {
+    reqwest::Url::parse(url)
+        .ok()
+        .and_then(|parsed| parsed.authority().to_string().into())
+        .unwrap_or_default()
+}
+
+/// Upstream `mcpOAuth.post approval`: details for the approval page.
+async fn oauth_approval(
+    State(auth): State<Auth>,
+    Extension(principal): Extension<Principal>,
+    headers: HeaderMap,
+    Json(body): Json<Value>,
+) -> Result<Json<Value>, ApiError> {
+    let params = params_from_value(&body);
+    let validated = match validate_authorization(&auth, &params) {
+        Ok(validated) => validated,
+        Err(AuthorizationProblem::Page(message)) => return Err(ApiError::bad(message)),
+        Err(AuthorizationProblem::Redirect(error, description)) => {
+            let state = params.get("state").cloned();
+            let redirect_uri = params.get("redirect_uri").cloned().unwrap_or_default();
+            return Err(ApiError::bad(redirect_for_error(
+                &redirect_uri,
+                &error,
+                &description,
+                &state,
+            )));
+        }
+    };
+    let csrf = auth.mint_csrf(principal)?;
+    let issuer = request_origin(&auth, &headers);
+    Ok(Json(json!({
+        "clientName": validated.client_name,
+        "redirectHost": host_of(&validated.redirect_uri),
+        "environmentHost": host_of(&issuer),
+        "csrfToken": csrf,
+        "oneClickAccess": one_click_levels(principal),
+    })))
+}
+
+fn oauth_decide(
+    auth: &Auth,
+    principal: Principal,
+    issuer: &str,
+    authorization: &HashMap<String, String>,
+    decision: &Value,
+) -> Result<String, String> {
+    let validated = match validate_authorization(auth, authorization) {
+        Ok(validated) => validated,
+        Err(AuthorizationProblem::Page(message)) => return Err(message),
+        Err(AuthorizationProblem::Redirect(error, description)) => {
+            let state = authorization.get("state").cloned();
+            return Ok(redirect_for_error(
+                &authorization
+                    .get("redirect_uri")
+                    .cloned()
+                    .unwrap_or_default(),
+                &error,
+                &description,
+                &state,
+            ));
+        }
+    };
+    let tag = decision.get("_tag").and_then(Value::as_str).unwrap_or("");
+    if tag == "deny" {
+        let state = validated.state.clone();
+        return Ok(redirect_for_error(
+            &validated.redirect_uri,
+            "access_denied",
+            "The user denied the request",
+            &state,
+        ));
+    }
+    let access = decision
+        .get("access")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .unwrap_or_default()
+        .to_string();
+    if !MCP_ACCESS_LEVELS.contains(&access.as_str()) {
+        return Err(format!("unknown access level: {access}"));
+    }
+    let approved_level: String = match tag {
+        "browser-session" => {
+            let csrf = decision
+                .get("csrfToken")
+                .and_then(Value::as_str)
+                .unwrap_or_default();
+            if !auth.consume_csrf(csrf, principal) {
+                return Err("csrf token is invalid or expired".to_string());
+            }
+            if !one_click_levels(principal).contains(&access.as_str()) {
+                return Err("access level exceeds your session scopes".to_string());
+            }
+            access.clone()
+        }
+        "pairing-code" => {
+            let code = decision
+                .get("code")
+                .and_then(Value::as_str)
+                .unwrap_or_default();
+            let requested = access_grant(&access);
+            match auth.devices.redeem(code.trim(), Some(requested)) {
+                Ok(Some(credential)) => grant_level(match credential.access {
+                    Access::ReadOnly => Grant::ReadOnly,
+                    _ => Grant::Operator,
+                })
+                .to_string(),
+                Ok(None) => {
+                    return Err(
+                        "pairing code is expired, already used, or insufficient".to_string()
+                    );
+                }
+                Err(error) => return Err(error.to_string()),
+            }
+        }
+        other => return Err(format!("unknown decision: {other}")),
+    };
+    let code = random_hex::<24>().map_err(|e| e.to_string())?;
+    auth.store
+        .store_oauth_code(
+            &code,
+            &validated.client_id,
+            &validated.redirect_uri,
+            &approved_level,
+            &validated.challenge,
+            Auth::now_unix() + 600,
+        )
+        .map_err(|error| error.to_string())?;
+    let mut pairs = vec![("code", code), ("iss", issuer.to_string())];
+    if let Some(state) = &validated.state {
+        pairs.push(("state", state.clone()));
+    }
+    Ok(append_query(&validated.redirect_uri, &pairs))
+}
+
+/// Upstream `mcpOAuth.post decision` (JSON API used by the approval page app).
+async fn oauth_decision_json(
+    State(auth): State<Auth>,
+    Extension(principal): Extension<Principal>,
+    headers: HeaderMap,
+    Json(body): Json<Value>,
+) -> Result<Json<Value>, ApiError> {
+    let authorization = body
+        .get("authorization")
+        .cloned()
+        .unwrap_or(Value::Null);
+    let params = params_from_value(&authorization);
+    let decision = body.get("decision").cloned().unwrap_or(Value::Null);
+    let issuer = request_origin(&auth, &headers);
+    match oauth_decide(&auth, principal, &issuer, &params, &decision) {
+        Ok(redirect_to) => Ok(Json(json!({ "redirectTo": redirect_to }))),
+        Err(message) => Err(ApiError::bad(message)),
+    }
+}
+
+fn base64url_nopad(bytes: &[u8]) -> String {
+    const ALPHABET: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-_";
+    let mut out = String::new();
+    for chunk in bytes.chunks(3) {
+        let b = [chunk[0], *chunk.get(1).unwrap_or(&0), *chunk.get(2).unwrap_or(&0)];
+        out.push(ALPHABET[(b[0] >> 2) as usize] as char);
+        out.push(ALPHABET[(((b[0] & 0x03) << 4) | (b[1] >> 4)) as usize] as char);
+        if chunk.len() > 1 {
+            out.push(ALPHABET[(((b[1] & 0x0f) << 2) | (b[2] >> 6)) as usize] as char);
+        }
+        if chunk.len() > 2 {
+            out.push(ALPHABET[(b[2] & 0x3f) as usize] as char);
+        }
+    }
+    out
+}
+
+/// Upstream `mcpOAuth.post token` (authorization_code exchange, PKCE enforced).
+async fn oauth_token(
+    State(auth): State<Auth>,
+    Form(form): Form<HashMap<String, String>>,
+) -> Response {
+    let token_error = |error: &str, description: &str| {
+        no_store(
+            (
+                StatusCode::BAD_REQUEST,
+                Json(oauth_error_json(error, description)),
+            )
+                .into_response(),
+        )
+    };
+    if form.get("grant_type").map(|v| v.trim()) != Some("authorization_code") {
+        return token_error("unsupported_grant_type", "only authorization_code is supported");
+    }
+    let Some(code) = form.get("code").map(|v| v.trim()).filter(|v| !v.is_empty()) else {
+        return token_error("invalid_request", "code is required");
+    };
+    let Some((client_id, redirect_uri, access, challenge)) = auth
+        .store
+        .take_oauth_code(code, Auth::now_unix())
+        .ok()
+        .flatten()
+    else {
+        return token_error("invalid_grant", "code expired or already used");
+    };
+    if form.get("client_id").map(|v| v.trim()) != Some(client_id.as_str()) {
+        return token_error("invalid_client", "client_id does not match the code");
+    }
+    if form.get("redirect_uri").map(|v| v.trim()) != Some(redirect_uri.as_str()) {
+        return token_error("invalid_grant", "redirect_uri does not match the code");
+    }
+    let Some(verifier) = form
+        .get("code_verifier")
+        .map(|v| v.trim())
+        .filter(|v| !v.is_empty())
+    else {
+        return token_error("invalid_request", "code_verifier is required");
+    };
+    let digest = ring::digest::digest(&ring::digest::SHA256, verifier.as_bytes());
+    if base64url_nopad(digest.as_ref()) != challenge {
+        return token_error("invalid_grant", "PKCE verification failed");
+    }
+    let client_name = auth
+        .store
+        .oauth_client(&client_id)
+        .ok()
+        .flatten()
+        .map(|(name, _, _)| name)
+        .unwrap_or_else(|| "MCP client".to_string());
+    let session_access = if access.as_str() == "read-only" {
+        Access::ReadOnly
+    } else {
+        Access::Operator
+    };
+    let session = match auth.devices.create_session(&client_name, session_access) {
+        Ok(session) => session,
+        Err(error) => return ApiError::from(error).into_response(),
+    };
+    no_store(
+        Json(json!({
+            "access_token": session.token,
+            "token_type": "Bearer",
+            "expires_in": SESSION_SECONDS,
+            "scope": mcp_client_scopes(&access).join(" "),
+        }))
+        .into_response(),
+    )
+}
+
+/// Upstream `mcpOAuth.post revoke` (RFC 7009: always 200).
+async fn oauth_revoke(
+    State(auth): State<Auth>,
+    Form(form): Form<HashMap<String, String>>,
+) -> Response {
+    if let Some(token) = form.get("token") {
+        let _ = auth.devices.revoke_token(token.trim());
+    }
+    no_store(StatusCode::OK.into_response())
+}
+
+fn approval_page_html(
+    validated: &ValidatedAuthorization,
+    issuer: &str,
+    csrf: &str,
+    levels: &[&str],
+    params: &HashMap<String, String>,
+) -> String {
+    let options: String = levels
+        .iter()
+        .map(|level| format!("<option value=\"{level}\">{level}</option>"))
+        .collect();
+    let hidden = ["client_id", "redirect_uri", "state", "code_challenge", "code_challenge_method", "resource"]
+        .iter()
+        .filter_map(|key| {
+            params.get(*key).map(|value| {
+                format!(
+                    "<input type=\"hidden\" name=\"{key}\" value=\"{}\">",
+                    esc(value)
+                )
+            })
+        })
+        .collect::<String>();
+    format!(
+        "<!doctype html><html lang=\"en\"><head><meta charset=\"utf-8\"><title>Approve sign-in</title><link rel=\"stylesheet\" href=\"/workbench.css\"></head><body><main class=\"auth-shell\"><section class=\"auth-card\"><div class=\"auth-header\"><span class=\"auth-brand\"><strong>Work</strong><span>bench</span></span></div><h1>Approve sign-in</h1><p class=\"auth-description\">{} wants to connect this environment. It will return to <code>{}</code>. This environment is <code>{}</code>.</p><form class=\"auth-form stacked-form\" method=\"post\" action=\"/connect-agent/decision\">{hidden}<input type=\"hidden\" name=\"csrfToken\" value=\"{csrf}\"><div class=\"auth-field field\"><label class=\"auth-label\" for=\"access\">Access level</label><select id=\"access\" name=\"access\">{options}</select></div><div class=\"auth-field field\"><label class=\"auth-label\" for=\"pairing_code\">Pairing code (for a higher level)</label><input id=\"pairing_code\" name=\"pairing_code\" type=\"text\" autocomplete=\"off\" placeholder=\"Optional\"></div><div class=\"auth-actions\"><button class=\"btn btn-primary auth-button\" type=\"submit\">Approve</button><button class=\"btn auth-button\" type=\"submit\" name=\"decision\" value=\"deny\">Deny</button></div></form></section></main></body></html>",
+        esc(&validated.client_name),
+        esc(&host_of(&validated.redirect_uri)),
+        esc(&host_of(issuer)),
+    )
+}
+
+/// Approval page served at `/connect-agent` (upstream SPA route analogue).
+async fn connect_agent_page(
+    State(auth): State<Auth>,
+    Extension(principal): Extension<Principal>,
+    Query(params): Query<HashMap<String, String>>,
+    headers: HeaderMap,
+) -> Response {
+    let validated = match validate_authorization(&auth, &params) {
+        Ok(validated) => validated,
+        Err(AuthorizationProblem::Page(message)) => {
+            return oauth_error_page(&message, StatusCode::BAD_REQUEST);
+        }
+        Err(AuthorizationProblem::Redirect(error, description)) => {
+            let redirect_uri = params.get("redirect_uri").cloned().unwrap_or_default();
+            let state = params.get("state").cloned();
+            let target = redirect_for_error(&redirect_uri, &error, &description, &state);
+            return Redirect::to(&target).into_response();
+        }
+    };
+    let csrf = match auth.mint_csrf(principal) {
+        Ok(csrf) => csrf,
+        Err(error) => return error.into_response(),
+    };
+    let issuer = request_origin(&auth, &headers);
+    let levels = one_click_levels(principal);
+    let html = approval_page_html(&validated, &issuer, &csrf, &levels, &params);
+    let mut response = Html(html).into_response();
+    response.headers_mut().insert(
+        header::CACHE_CONTROL,
+        HeaderValue::from_static("no-store"),
+    );
+    response
+}
+
+/// Form post from the approval page (our server-rendered analogue of the
+/// JSON decision endpoint, which the SPA calls).
+async fn connect_agent_decision(
+    State(auth): State<Auth>,
+    Extension(principal): Extension<Principal>,
+    headers: HeaderMap,
+    Form(form): Form<HashMap<String, String>>,
+) -> Response {
+    let issuer = request_origin(&auth, &headers);
+    let decision = if form.get("decision").map(|v| v.trim()) == Some("deny") {
+        json!({ "_tag": "deny" })
+    } else if form
+        .get("pairing_code")
+        .map(|v| v.trim())
+        .is_some_and(|code| !code.is_empty())
+    {
+        json!({
+            "_tag": "pairing-code",
+            "access": form.get("access").cloned().unwrap_or_default(),
+            "code": form.get("pairing_code").cloned().unwrap_or_default(),
+        })
+    } else {
+        json!({
+            "_tag": "browser-session",
+            "access": form.get("access").cloned().unwrap_or_default(),
+            "csrfToken": form.get("csrfToken").cloned().unwrap_or_default(),
+        })
+    };
+    match oauth_decide(&auth, principal, &issuer, &form, &decision) {
+        Ok(target) => Redirect::to(&target).into_response(),
+        Err(message) => oauth_error_page(&message, StatusCode::BAD_REQUEST),
+    }
 }
 
 #[derive(Deserialize)]

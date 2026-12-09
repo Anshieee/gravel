@@ -3170,6 +3170,7 @@ async fn browser_session_and_websocket_tickets() -> Result<()> {
     ))
     .await;
     assert!(refused.is_err(), "media ticket must not upgrade rpc");
+    // (oauth flow test follows in its own fn below)
 
     // OAuth discovery documents are public and upstream-shaped.
     let response = get(&secured, "/.well-known/oauth-protected-resource").await?;
@@ -3275,5 +3276,169 @@ async fn browser_session_and_websocket_tickets() -> Result<()> {
     let _ = pairing_id;
 
     serve.abort();
+    Ok(())
+}
+
+#[tokio::test]
+async fn oauth_flow_register_authorize_decide_token_revoke() -> Result<()> {
+    // RFC 7636 Appendix B verifier/challenge pair.
+    const VERIFIER: &str = "dBjftJeZ4CVP-mB92K27uhbUJU1p1r_wW1gFWFOEjXk";
+    const CHALLENGE: &str = "E9Melhoa2OwvFrEMTJguCHaoeK1t8URWbuGJSstw-cM";
+    let directory = tempfile::tempdir()?;
+    let token = "c".repeat(64);
+    let secured = app(&directory, None, Some(token.clone()))?;
+
+    let response = json_post(
+        &secured,
+        "/oauth/mcp/register",
+        json!({
+            "client_name": "Test MCP",
+            "redirect_uris": ["http://localhost:51234/callback"]
+        }),
+    )
+    .await?;
+    assert_eq!(response.status(), StatusCode::CREATED);
+    let registered: Value = serde_json::from_str(&text(response).await?)?;
+    let client_id = registered["client_id"].as_str().expect("client_id").to_string();
+
+    let authorize_url = format!(
+        "/oauth/mcp/authorize?response_type=code&client_id={client_id}&redirect_uri=http%3A%2F%2Flocalhost%3A51234%2Fcallback&code_challenge={CHALLENGE}&code_challenge_method=S256&state=xyz"
+    );
+    let response = get(&secured, &authorize_url).await?;
+    assert_eq!(response.status(), StatusCode::SEE_OTHER);
+    let location = response.headers().get(header::LOCATION).unwrap().to_str()?;
+    assert!(location.starts_with("/connect-agent?"), "{location}");
+
+    let authorization = json!({
+        "response_type": "code",
+        "client_id": client_id,
+        "redirect_uri": "http://localhost:51234/callback",
+        "code_challenge": CHALLENGE,
+        "code_challenge_method": "S256",
+        "state": "xyz",
+    });
+    let response = auth_request(
+        &secured,
+        Method::POST,
+        "/oauth/mcp/approval",
+        Some(&token),
+        Some(authorization.clone()),
+    )
+    .await?;
+    assert_eq!(response.status(), StatusCode::OK);
+    let approval: Value = serde_json::from_str(&text(response).await?)?;
+    assert_eq!(approval["clientName"], "Test MCP");
+    let csrf = approval["csrfToken"].as_str().expect("csrf").to_string();
+    assert!(approval["oneClickAccess"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .any(|level| level == "full-access"));
+
+    let response = auth_request(
+        &secured,
+        Method::POST,
+        "/oauth/mcp/decision",
+        Some(&token),
+        Some(json!({
+            "authorization": authorization,
+            "decision": { "_tag": "browser-session", "access": "read-only", "csrfToken": csrf }
+        })),
+    )
+    .await?;
+    assert_eq!(response.status(), StatusCode::OK);
+    let decided: Value = serde_json::from_str(&text(response).await?)?;
+    let redirect_to = decided["redirectTo"].as_str().unwrap().to_string();
+    let code = redirect_to
+        .split("code=")
+        .nth(1)
+        .expect("code in redirect")
+        .split('&')
+        .next()
+        .unwrap()
+        .to_string();
+    assert!(redirect_to.contains("state=xyz"), "{redirect_to}");
+
+    async fn form_post(
+        router: &Router,
+        path: &str,
+        body: String,
+        bearer: Option<&str>,
+    ) -> Result<Response> {
+        let mut request = Request::post(path)
+            .header(header::HOST, "127.0.0.1:7878")
+            .header(header::ORIGIN, "http://127.0.0.1:7878")
+            .header(
+                header::CONTENT_TYPE,
+                "application/x-www-form-urlencoded",
+            );
+        if let Some(token) = bearer {
+            request = request.header(header::AUTHORIZATION, format!("Bearer {token}"));
+        }
+        Ok(router.clone().oneshot(request.body(Body::from(body))?).await?)
+    }
+
+    let response = form_post(
+        &secured,
+        "/oauth/mcp/token",
+        format!(
+            "grant_type=authorization_code&code={code}&redirect_uri=http%3A%2F%2Flocalhost%3A51234%2Fcallback&client_id={client_id}&code_verifier={VERIFIER}"
+        ),
+        None,
+    )
+    .await?;
+    assert_eq!(response.status(), StatusCode::OK);
+    let granted: Value = serde_json::from_str(&text(response).await?)?;
+    assert_eq!(granted["token_type"], "Bearer");
+    assert_eq!(granted["scope"], "orchestration:read");
+    let access_token = granted["access_token"].as_str().unwrap().to_string();
+
+    let response = auth_request(
+        &secured,
+        Method::GET,
+        "/api/v1/projects",
+        Some(&access_token),
+        None,
+    )
+    .await?;
+    assert_eq!(response.status(), StatusCode::OK);
+    let response = auth_request(
+        &secured,
+        Method::POST,
+        "/api/v1/projects",
+        Some(&access_token),
+        Some(json!({ "path": "/tmp", "name": "Nope" })),
+    )
+    .await?;
+    assert_eq!(response.status(), StatusCode::FORBIDDEN);
+
+    let response = form_post(
+        &secured,
+        "/oauth/mcp/token",
+        format!(
+            "grant_type=authorization_code&code={code}&redirect_uri=http%3A%2F%2Flocalhost%3A51234%2Fcallback&client_id={client_id}&code_verifier={VERIFIER}"
+        ),
+        None,
+    )
+    .await?;
+    assert_eq!(response.status(), StatusCode::BAD_REQUEST);
+
+    let response = form_post(
+        &secured,
+        "/oauth/mcp/revoke",
+        format!("token={access_token}"),
+        None,
+    )
+    .await?;
+    assert_eq!(response.status(), StatusCode::OK);
+    let response = auth_request(
+        &secured,
+        Method::GET,
+        "/api/v1/projects",
+        Some(&access_token),
+        None,
+    )
+    .await?;
+    assert_eq!(response.status(), StatusCode::UNAUTHORIZED);
     Ok(())
 }

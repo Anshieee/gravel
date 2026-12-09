@@ -240,6 +240,21 @@ impl Store {
                 enabled INTEGER NOT NULL DEFAULT 1,
                 webhook_token TEXT
             );
+            CREATE TABLE IF NOT EXISTS oauth_clients (
+                client_id TEXT PRIMARY KEY,
+                name TEXT NOT NULL,
+                redirect_uris TEXT NOT NULL,
+                software_id TEXT
+            );
+            CREATE TABLE IF NOT EXISTS oauth_codes (
+                code TEXT PRIMARY KEY,
+                client_id TEXT NOT NULL,
+                redirect_uri TEXT NOT NULL,
+                access TEXT NOT NULL,
+                challenge TEXT NOT NULL,
+                expires_at INTEGER NOT NULL,
+                used INTEGER NOT NULL DEFAULT 0
+            );
             CREATE TABLE IF NOT EXISTS webhook_deliveries (
                 id INTEGER PRIMARY KEY AUTOINCREMENT,
                 schedule_id INTEGER NOT NULL REFERENCES schedules(id) ON DELETE CASCADE,
@@ -998,6 +1013,95 @@ impl Store {
                     webhook_delivery_row,
                 )
                 .optional()?)
+        })
+    }
+
+    pub fn register_oauth_client(
+        &self,
+        client_id: &str,
+        name: &str,
+        redirect_uris_json: &str,
+        software_id: Option<&str>,
+    ) -> Result<()> {
+        self.query(|conn| {
+            conn.execute(
+                "INSERT INTO oauth_clients (client_id, name, redirect_uris, software_id) VALUES (?1, ?2, ?3, ?4)",
+                params![client_id, name, redirect_uris_json, software_id],
+            )?;
+            Ok(())
+        })
+    }
+
+    pub fn oauth_client(&self, client_id: &str) -> Result<Option<(String, Vec<String>, Option<String>)>> {
+        self.query(|conn| {
+            let found = conn.query_row(
+                "SELECT name, redirect_uris, software_id FROM oauth_clients WHERE client_id = ?1",
+                [client_id],
+                |row| {
+                    Ok((
+                        row.get::<_, String>(0)?,
+                        row.get::<_, String>(1)?,
+                        row.get::<_, Option<String>>(2)?,
+                    ))
+                },
+            );
+            match found {
+                Ok((name, uris_json, software)) => {
+                    let uris: Vec<String> = serde_json::from_str(&uris_json).unwrap_or_default();
+                    Ok(Some((name, uris, software)))
+                }
+                Err(rusqlite::Error::QueryReturnedNoRows) => Ok(None),
+                Err(error) => Err(error.into()),
+            }
+        })
+    }
+
+    pub fn store_oauth_code(
+        &self,
+        code: &str,
+        client_id: &str,
+        redirect_uri: &str,
+        access: &str,
+        challenge: &str,
+        expires_at: i64,
+    ) -> Result<()> {
+        self.query(|conn| {
+            conn.execute(
+                "INSERT INTO oauth_codes (code, client_id, redirect_uri, access, challenge, expires_at) VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
+                params![code, client_id, redirect_uri, access, challenge, expires_at],
+            )?;
+            Ok(())
+        })
+    }
+
+    /// Atomically take an unused, unexpired code: (client_id, redirect_uri, access, challenge).
+    pub fn take_oauth_code(
+        &self,
+        code: &str,
+        now: i64,
+    ) -> Result<Option<(String, String, String, String)>> {
+        self.query(|conn| {
+            let tx = conn.transaction()?;
+            let found = tx
+                .query_row(
+                    "SELECT client_id, redirect_uri, access, challenge FROM oauth_codes WHERE code = ?1 AND used = 0 AND expires_at > ?2",
+                    params![code, now],
+                    |row| {
+                        Ok((
+                            row.get::<_, String>(0)?,
+                            row.get::<_, String>(1)?,
+                            row.get::<_, String>(2)?,
+                            row.get::<_, String>(3)?,
+                        ))
+                    },
+                )
+                .optional()?;
+            if found.is_none() {
+                return Ok(None);
+            }
+            tx.execute("UPDATE oauth_codes SET used = 1 WHERE code = ?1", [code])?;
+            tx.commit()?;
+            Ok(found)
         })
     }
 

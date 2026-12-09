@@ -684,6 +684,104 @@ pub(crate) async fn remote_origin(cwd: &Path) -> Result<String> {
     Ok(out.stdout.trim().to_string())
 }
 
+/// Names of the remotes configured in the checkout at `cwd`.
+pub(crate) async fn remote_names(cwd: &Path) -> Result<Vec<String>> {
+    let out = run_git_text(cwd, "git remote", &["remote".to_string()], GIT_TIMEOUT).await?;
+    Ok(out
+        .stdout
+        .lines()
+        .map(str::trim)
+        .filter(|name| !name.is_empty())
+        .map(str::to_string)
+        .collect())
+}
+
+/// The primary remote name: `origin` when configured, otherwise the sole
+/// or first remote (upstream `resolvePrimaryRemoteName`).
+pub(crate) async fn primary_remote_name(cwd: &Path) -> Result<String> {
+    let remotes = remote_names(cwd).await?;
+    if remotes.iter().any(|remote| remote == "origin") {
+        return Ok("origin".to_string());
+    }
+    remotes
+        .into_iter()
+        .next()
+        .ok_or_else(|| anyhow::anyhow!("the checkout has no git remote"))
+}
+
+/// Make sure a remote named `preferred_name` exists pointing at `url`
+/// (added when absent, repointed when it names another URL) and return
+/// its name. Used when publishing a checkout to a newly created forge
+/// repository; never pushes by itself.
+pub(crate) async fn ensure_remote(cwd: &Path, preferred_name: &str, url: &str) -> Result<String> {
+    let name = if preferred_name.trim().is_empty() {
+        "origin".to_string()
+    } else {
+        preferred_name.trim().to_string()
+    };
+    let existing = remote_names(cwd).await?;
+    if existing.contains(&name) {
+        let out = run_git_text(
+            cwd,
+            "git remote get-url",
+            &["remote".to_string(), "get-url".to_string(), name.clone()],
+            GIT_TIMEOUT,
+        )
+        .await?;
+        if out.stdout.trim() != url {
+            run_git_text(
+                cwd,
+                "git remote set-url",
+                &[
+                    "remote".to_string(),
+                    "set-url".to_string(),
+                    name.clone(),
+                    url.to_string(),
+                ],
+                GIT_TIMEOUT,
+            )
+            .await?;
+        }
+    } else {
+        run_git_text(
+            cwd,
+            "git remote add",
+            &[
+                "remote".to_string(),
+                "add".to_string(),
+                name.clone(),
+                url.to_string(),
+            ],
+            GIT_TIMEOUT,
+        )
+        .await?;
+    }
+    Ok(name)
+}
+
+/// Push the current branch to `remote` and set its upstream there.
+/// No force flags are ever used; only called for an explicit publish.
+pub(crate) async fn push_to_remote(cwd: &Path, remote: &str) -> Result<String> {
+    let branch = current_branch(cwd).await?;
+    if branch.is_empty() || branch == "HEAD" {
+        bail!("Check out a local branch before pushing");
+    }
+    run_git_text(
+        cwd,
+        "git push",
+        &[
+            "push".to_string(),
+            "--set-upstream".to_string(),
+            "--".to_string(),
+            remote.to_string(),
+            format!("HEAD:refs/heads/{branch}"),
+        ],
+        PUSH_TIMEOUT,
+    )
+    .await?;
+    Ok(branch)
+}
+
 pub(crate) struct BranchCommit {
     pub sha: String,
     pub subject: String,

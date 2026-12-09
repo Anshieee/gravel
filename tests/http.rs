@@ -7773,3 +7773,341 @@ async fn ws_sweep_peer_handoff_relay_clone_and_session_import() -> Result<()> {
     serve.abort();
     Ok(())
 }
+
+#[cfg(unix)]
+struct CursorOriginEnvGuard {
+    _lock: EnvLockGuard,
+    previous: Vec<(&'static str, Option<std::ffi::OsString>)>,
+}
+
+#[cfg(unix)]
+impl CursorOriginEnvGuard {
+    fn set(bin: &Path, api_base: &str) -> Self {
+        let lock = EnvLockGuard::acquire();
+        let mut previous = Vec::new();
+        for (name, value) in [
+            ("WORKBENCH_ORIGIN_BIN", bin.to_string_lossy().into_owned()),
+            ("WORKBENCH_CURSOR_ORIGIN_API_BASE_URL", api_base.to_string()),
+        ] {
+            previous.push((name, std::env::var_os(name)));
+            // SAFETY: the env lock serializes every env mutation in this
+            // binary; the guard restores prior values on drop.
+            unsafe { std::env::set_var(name, value) };
+        }
+        Self {
+            _lock: lock,
+            previous,
+        }
+    }
+}
+
+#[cfg(unix)]
+impl Drop for CursorOriginEnvGuard {
+    fn drop(&mut self) {
+        for (name, value) in &self.previous {
+            match value {
+                Some(value) => unsafe { std::env::set_var(name, value) },
+                None => unsafe { std::env::remove_var(name) },
+            }
+        }
+    }
+}
+
+/// Cursor Origin over a real websocket: a loopback stub stands in for
+/// `api.cursor.com` and a fixture script for the `origin` CLI (token,
+/// auth status, avatars). No real Cursor service or credential is used.
+#[cfg(unix)]
+#[tokio::test]
+async fn cursor_origin_pull_requests_over_websocket_with_loopback_fixture() -> Result<()> {
+    use futures_util::{SinkExt as _, StreamExt as _};
+    use std::io::{Read as _, Write as _};
+    use std::os::unix::fs::PermissionsExt as _;
+    use std::sync::{Arc, Mutex as StdMutex};
+
+    const PULL: &str = r##"{
+      "number": 7, "state": "open", "draft": true, "title": "Fix the frobnicate",
+      "body": "Details", "head": {"ref": "fix/frob", "sha": "abc123"},
+      "base": {"ref": "main", "sha": "def456"},
+      "author": {"user": {"id": "u1", "email": "ada@example.com", "displayName": "Ada L", "handle": "ada"}},
+      "createdAt": "2026-12-01T10:00:00Z", "updatedAt": "2026-12-02T11:00:00Z",
+      "additions": 120, "deletions": 30, "changedFiles": 4,
+      "labels": [{"name": "bug", "color": "#d73a4a"}],
+      "webUrl": "https://cursor.com/codebase/acme/web/pull/7",
+      "version": {"headSha": "abc123", "baseSha": "def456", "potentialMergeCommit": {"state": "prepared", "baseSha": "def456"}}
+    }"##;
+
+    // Loopback stub for api.cursor.com, recording every request line.
+    let listener = std::net::TcpListener::bind("127.0.0.1:0")?;
+    let api_base = format!("http://{}", listener.local_addr()?);
+    let recorded: Arc<StdMutex<Vec<String>>> = Arc::new(StdMutex::new(Vec::new()));
+    let recorded_clone = recorded.clone();
+    let stub = std::thread::spawn(move || {
+        for stream in listener.incoming() {
+            let Ok(mut stream) = stream else { break };
+            let mut buf = [0u8; 16384];
+            let Ok(n) = stream.read(&mut buf) else { continue };
+            let head = String::from_utf8_lossy(&buf[..n]).to_string();
+            let mut lines = head.lines();
+            let request_line = lines.next().unwrap_or_default().to_string();
+            let mut parts = request_line.split_whitespace();
+            let method = parts.next().unwrap_or_default().to_string();
+            let target = parts.next().unwrap_or_default().to_string();
+            let authorization = lines
+                .filter_map(|line| {
+                    let (key, value) = line.split_once(':')?;
+                    (key.trim().eq_ignore_ascii_case("authorization")).then(|| value.trim().to_string())
+                })
+                .next()
+                .unwrap_or_default();
+            // Body follows the header terminator inside the same read (small calls).
+            let body = head
+                .split("\r\n\r\n")
+                .nth(1)
+                .unwrap_or_default()
+                .to_string();
+            recorded_clone
+                .lock()
+                .expect("record lock")
+                .push(format!("{method} {target} auth=[{authorization}] body=[{body}]"));
+            let (status, response_body): (u16, String) = match (method.as_str(), target.as_str()) {
+                ("GET", "/v1/origin/repos/acme/web/pulls?state=open&pageSize=50&sortBy=updated") => {
+                    (200, format!(r#"{{"pullRequests":[{PULL}]}}"#))
+                }
+                ("GET", "/v1/origin/repos/acme/web/pulls/7") => (200, PULL.to_string()),
+                ("GET", t) if t.starts_with("/v1/origin/repos/acme/web/commits/abc123/check-runs") => {
+                    (200, r#"{"checkRuns":[{"name":"ci","status":"completed","conclusion":"success"},{"name":"lint","status":"completed","conclusion":"failure","output":{"title":"2 errors"}}]}"#.to_string())
+                }
+                ("GET", "/v1/origin/repos/acme/web/git/ref/heads%2Fmain") => {
+                    (200, r#"{"object":{"sha":"def456"}}"#.to_string())
+                }
+                ("GET", "/v1/origin/repos/acme/web") => (
+                    200,
+                    r#"{"name":"web","owner":{"slug":"acme"},"allowMergeCommit":true,"allowSquashMerge":false}"#.to_string(),
+                ),
+                ("POST", "/v1/origin/repos/acme/web/pulls/7/comments") => (200, "{}".to_string()),
+                ("PATCH", "/v1/origin/repos/acme/web/pulls/7") => (200, "{}".to_string()),
+                _ => (404, format!(r#"{{"message":"stub miss"}}"#)),
+            };
+            let reason = match status {
+                200 => "OK",
+                404 => "Not Found",
+                _ => "Status",
+            };
+            let out = format!(
+                "HTTP/1.1 {status} {reason}\r\ncontent-type: application/json\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{}",
+                response_body.len(),
+                response_body
+            );
+            let _ = stream.write_all(out.as_bytes());
+            let _ = stream.flush();
+        }
+    });
+
+    let directory = tempfile::tempdir()?;
+    for arguments in [
+        ["init", "--quiet"].as_slice(),
+        &["remote", "add", "origin", "git@origin.cursor.com:acme/web.git"],
+    ] {
+        anyhow::ensure!(
+            std::process::Command::new("git")
+                .args(arguments)
+                .current_dir(directory.path())
+                .status()?
+                .success(),
+            "could not prepare test Git repository"
+        );
+    }
+    let fixture = directory.path().join("fixture-origin");
+    std::fs::write(
+        &fixture,
+        "#!/bin/sh\n\
+         if [ \"$1\" = \"auth\" ] && [ \"$2\" = \"token\" ]; then printf 'fixture-token-123\\n'; exit 0; fi\n\
+         if [ \"$1\" = \"auth\" ] && [ \"$2\" = \"status\" ]; then printf '{\"authenticated\":true,\"tokenValid\":true,\"account\":{\"email\":\"ada@example.com\"}}\\n'; exit 0; fi\n\
+         if [ \"$1\" = \"pr\" ]; then printf '[{\"author\":{\"id\":\"u1\",\"avatarUrl\":\"https://avatars.example/ada.png\"}}]\\n'; exit 0; fi\n\
+         echo \"fixture origin: unsupported: $*\" >&2; exit 1\n",
+    )?;
+    let mut perms = std::fs::metadata(&fixture)?.permissions();
+    perms.set_mode(0o755);
+    std::fs::set_permissions(&fixture, perms)?;
+    let _env_guard = CursorOriginEnvGuard::set(&fixture, &api_base);
+
+    let store = Store::open(Path::new(":memory:"))?;
+    let project = store.add_project(directory.path().to_str().unwrap(), "Demo")?;
+    let server = Server::new(
+        store.clone(),
+        directory.path().join("worktrees"),
+        None,
+        None,
+    )?;
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
+    let addr = listener.local_addr()?;
+    let serve_router = server.router();
+    let serve = tokio::spawn(async move {
+        let _ = axum::serve(listener, serve_router).await;
+    });
+    let (mut socket, _) =
+        tokio_tungstenite::connect_async(format!("ws://{addr}/ws?orchestrationProtocol=2")).await?;
+
+    type ClientSocket = tokio_tungstenite::WebSocketStream<
+        tokio_tungstenite::MaybeTlsStream<tokio::net::TcpStream>,
+    >;
+
+    async fn recv_json(socket: &mut ClientSocket) -> Result<Value> {
+        let message = tokio::time::timeout(Duration::from_secs(15), socket.next())
+            .await?
+            .expect("frame")?;
+        let text = message.into_text()?;
+        Ok(serde_json::from_str(&text)?)
+    }
+
+    async fn send_json(socket: &mut ClientSocket, value: Value) -> Result<()> {
+        socket
+            .send(tokio_tungstenite::tungstenite::Message::Text(
+                value.to_string().into(),
+            ))
+            .await?;
+        Ok(())
+    }
+
+    async fn request(
+        socket: &mut ClientSocket,
+        id: u32,
+        tag: &str,
+        payload: Value,
+    ) -> Result<Value> {
+        send_json(
+            socket,
+            json!({"_tag": "Request", "id": id, "tag": tag, "payload": payload, "headers": []}),
+        )
+        .await?;
+        let reply = recv_json(socket).await?;
+        assert_eq!(reply["requestId"], id, "{reply}");
+        Ok(reply)
+    }
+
+    // Discovery offers Cursor Origin when the CLI (or its fixture override) is present.
+    let reply = request(&mut socket, 301, "server.discoverSourceControl", json!({})).await?;
+    assert_eq!(reply["exit"]["_tag"], "Success", "{reply}");
+    let providers = reply["exit"]["value"]["sourceControlProviders"]
+        .as_array()
+        .expect("providers");
+    let cursor = providers
+        .iter()
+        .find(|item| item["kind"] == "cursor-origin")
+        .expect("cursor-origin discovery entry");
+    assert_eq!(cursor["label"], "Cursor Origin");
+    assert_eq!(cursor["status"], "available");
+
+    // The open list comes from the loopback Origin API.
+    let reply = request(
+        &mut socket,
+        302,
+        "pullRequests.list",
+        json!({"state": "open", "projectId": project.id.to_string()}),
+    )
+    .await?;
+    assert_eq!(reply["exit"]["_tag"], "Success", "{reply}");
+    let entries = reply["exit"]["value"]["entries"].as_array().expect("entries");
+    assert_eq!(entries.len(), 1, "{reply}");
+    assert_eq!(entries[0]["provider"], "cursor-origin");
+    assert_eq!(entries[0]["number"], 7);
+
+    // Summary: one REST read with counts, actor avatar, prepared mergeability.
+    let reply = request(
+        &mut socket,
+        303,
+        "pullRequests.summary",
+        json!({"projectId": project.id.to_string(), "repository": "acme/web", "host": "origin.cursor.com", "number": 7}),
+    )
+    .await?;
+    assert_eq!(reply["exit"]["_tag"], "Success", "{reply}");
+    let summary = &reply["exit"]["value"];
+    assert_eq!(summary["provider"], "cursor-origin");
+    assert_eq!(summary["additions"], 120);
+    assert_eq!(summary["deletions"], 30);
+    assert_eq!(summary["mergeability"], "mergeable");
+    assert_eq!(summary["headSha"], "abc123");
+    assert_eq!(summary["author"]["login"], "ada");
+    assert_eq!(summary["author"]["avatarUrl"], "https://avatars.example/ada.png");
+
+    // Detail: real checks and repo merge settings (no squash offered).
+    let reply = request(
+        &mut socket,
+        304,
+        "pullRequests.detail",
+        json!({"projectId": project.id.to_string(), "number": 7}),
+    )
+    .await?;
+    assert_eq!(reply["exit"]["_tag"], "Success", "{reply}");
+    let detail = &reply["exit"]["value"];
+    assert_eq!(detail["provider"], "cursor-origin");
+    assert_eq!(detail["checks"].as_array().expect("checks").len(), 2);
+    assert_eq!(detail["checksState"], "failing");
+    assert_eq!(detail["mergeCapabilities"]["merge"], true);
+    assert_eq!(detail["mergeCapabilities"]["squash"], false);
+    assert_eq!(detail["additions"], 120);
+
+    // Comment + draft action reach the stub with the fixture CLI's token.
+    let reply = request(
+        &mut socket,
+        305,
+        "pullRequests.comment",
+        json!({"projectId": project.id.to_string(), "number": 7, "body": "hello origin"}),
+    )
+    .await?;
+    assert_eq!(reply["exit"]["_tag"], "Success", "{reply}");
+    let reply = request(
+        &mut socket,
+        306,
+        "pullRequests.runAction",
+        json!({"projectId": project.id.to_string(), "repository": "acme/web", "number": 7, "action": "draft"}),
+    )
+    .await?;
+    assert_eq!(reply["exit"]["_tag"], "Success", "{reply}");
+
+    // Repository lookup is API-backed, never synthesized.
+    let reply = request(
+        &mut socket,
+        307,
+        "sourceControl.lookupRepository",
+        json!({"provider": "cursor-origin", "repository": "acme/web"}),
+    )
+    .await?;
+    assert_eq!(reply["exit"]["_tag"], "Success", "{reply}");
+    assert_eq!(reply["exit"]["value"]["url"], "https://origin.cursor.com/acme/web.git");
+    assert_eq!(reply["exit"]["value"]["sshUrl"], "https://origin.cursor.com/acme/web.git");
+
+    // Reactions are an explicit upstream refusal for this driver.
+    let reply = request(
+        &mut socket,
+        308,
+        "pullRequests.setReaction",
+        json!({"projectId": project.id.to_string(), "repository": "acme/web", "number": 7, "content": "heart", "reacted": true}),
+    )
+    .await?;
+    assert_eq!(reply["exit"]["_tag"], "Failure", "{reply}");
+    assert!(
+        reply["exit"]["cause"][0]["defect"]
+            .as_str()
+            .unwrap()
+            .contains("Reactions are not supported for Cursor Origin"),
+        "{reply}"
+    );
+
+    drop(socket);
+    serve.abort();
+    drop(stub);
+    let sent = recorded.lock().expect("record lock").clone();
+    assert!(
+        sent.iter().any(|line| line.contains("POST /v1/origin/repos/acme/web/pulls/7/comments")
+            && line.contains("auth=[Bearer fixture-token-123]")
+            && line.contains("hello origin")),
+        "{sent:?}"
+    );
+    assert!(
+        sent.iter().any(|line| line.contains("PATCH /v1/origin/repos/acme/web/pulls/7")
+            && line.contains("\"draft\":true")),
+        "{sent:?}"
+    );
+    Ok(())
+}

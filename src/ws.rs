@@ -476,6 +476,7 @@ async fn dispatch(
         | "filesystem.browse"
         | "filesystem.getMetadata"
         | "pullRequests.list"
+        | "pullRequests.runAction"
         | "pullRequests.comment"
         | "pullRequests.update"
         | "pullRequests.setLabels"
@@ -879,6 +880,7 @@ async fn handle_unary(
         "orchestration.getTurnDiff" => turn_diff(app, principal, payload, false).await,
         "orchestration.getFullThreadDiff" => turn_diff(app, principal, payload, true).await,
         "pullRequests.list" => pull_requests_list(app, payload).await,
+        "pullRequests.runAction" => pull_requests_run_action(app, payload).await,
         "pullRequests.comment" => pull_requests_comment(app, payload).await,
         "pullRequests.update" => pull_requests_update(app, payload).await,
         "pullRequests.setLabels" => pull_requests_set_labels(app, payload).await,
@@ -2576,6 +2578,10 @@ pub(crate) fn discover_source_control() -> Value {
         "sourceControlProviders": [
             provider_item("github", "GitHub", Some("gh"), gh_available,
                 "Install the GitHub CLI (gh) and run `gh auth login`."),
+            provider_item("cursor-origin", "Cursor Origin", Some("origin"),
+                path_executable("origin")
+                    || std::env::var_os("WORKBENCH_ORIGIN_BIN").is_some_and(|v| !v.is_empty()),
+                crate::cursor_origin::INSTALL_HINT),
             provider_item("gitlab", "GitLab", None, true,
                 "Set WORKBENCH_GITLAB_TOKEN (or a host-scoped variant) on the host."),
             provider_item("forgejo", "Forgejo", None, true,
@@ -2679,6 +2685,22 @@ async fn lookup_repository(payload: &Value) -> Result<Value, String> {
                 "sshUrl": format!("git@{}:{}.git", repo.host, repo.repository),
             }));
         }
+        if let Some(repo) = crate::cursor_origin::detect(root)
+            .await
+            .map_err(|error| format!("{error:#}"))?
+        {
+            // Cursor Origin clone URLs are read from the API (the repository
+            // must exist and be readable), never synthesized.
+            let urls = crate::cursor_origin::get_clone_urls(root, &repo.repository)
+                .await
+                .map_err(|error| format!("{error:#}"))?;
+            return Ok(json!({
+                "provider": "cursor-origin",
+                "nameWithOwner": urls.name_with_owner,
+                "url": urls.url,
+                "sshUrl": urls.ssh_url,
+            }));
+        }
         if let Ok(origin) = crate::workspace::remote_origin(root).await
             && !origin.is_empty()
         {
@@ -2700,6 +2722,26 @@ async fn lookup_repository(payload: &Value) -> Result<Value, String> {
                 "sshUrl": format!("git@{host}:{repository}.git"),
             }));
         }
+    }
+    if provider == "cursor-origin" {
+        let cwd = payload
+            .get("cwd")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|cwd| !cwd.is_empty())
+            .map(std::path::PathBuf::from)
+            .unwrap_or_else(|| {
+                std::env::current_dir().unwrap_or_else(|_| std::path::PathBuf::from("."))
+            });
+        let urls = crate::cursor_origin::get_clone_urls(&cwd, &repository)
+            .await
+            .map_err(|error| format!("{error:#}"))?;
+        return Ok(json!({
+            "provider": provider,
+            "nameWithOwner": urls.name_with_owner,
+            "url": urls.url,
+            "sshUrl": urls.ssh_url,
+        }));
     }
     let host = match provider.as_str() {
         "gitlab" => "gitlab.com",
@@ -3827,9 +3869,16 @@ async fn clone_repository(payload: &Value) -> Result<Value, String> {
                 "bitbucket" => "bitbucket.org",
                 "azure-devops" => "dev.azure.com",
                 "forgejo" => "codeberg.org",
+                "cursor-origin" => "origin.cursor.com",
                 _ => "github.com",
             };
-            format!("https://{host}/{repository}")
+            if provider.trim().eq_ignore_ascii_case("cursor-origin") {
+                let normalized = crate::cursor_origin::parse_origin_repository(repository)
+                    .unwrap_or_else(|| repository.trim_end_matches(".git").to_string());
+                format!("https://{host}/{normalized}.git")
+            } else {
+                format!("https://{host}/{repository}")
+            }
         }
     };
     crate::workspace::clone_repo(&remote_url, dest)
@@ -4632,6 +4681,20 @@ async fn list_forge_prs(cwd: &std::path::Path) -> Result<ForgeList, String> {
             prs,
         });
     }
+    if let Some(repo) = crate::cursor_origin::detect(cwd)
+        .await
+        .map_err(|error| format!("{error:#}"))?
+    {
+        let prs = crate::cursor_origin::reviews(cwd, &repo)
+            .await
+            .map_err(|error| format!("{error:#}"))?;
+        return Ok(ForgeList {
+            kind: "cursor-origin".to_string(),
+            host: repo.host.clone(),
+            repository: repo.repository.clone(),
+            prs,
+        });
+    }
     let prs = crate::forge::pull_requests(cwd)
         .await
         .map_err(|error| format!("{error:#}"))?;
@@ -4694,6 +4757,13 @@ pub(crate) async fn forge_identity(
     if let Ok(Some(repo)) = crate::gitcafe::detect(cwd).await {
         return Ok(ForgeIdentity {
             kind: "gitcafe".to_string(),
+            host: repo.host,
+            repository: repo.repository,
+        });
+    }
+    if let Ok(Some(repo)) = crate::cursor_origin::detect(cwd).await {
+        return Ok(ForgeIdentity {
+            kind: "cursor-origin".to_string(),
             host: repo.host,
             repository: repo.repository,
         });
@@ -4979,7 +5049,124 @@ async fn find_pr(
     Ok((project, list, pr))
 }
 
+/// Cursor Origin detail: the REST detail read (checks, real mergeability,
+/// merge settings) instead of the listed-row mapping other forges get.
+/// `Ok(None)` when the project is not a Cursor Origin checkout.
+async fn cursor_origin_detail_value(app: &App, payload: &Value) -> Result<Option<Value>, String> {
+    let project_id = parse_id(payload.get("projectId"))
+        .ok_or_else(|| "projectId required".to_string())?;
+    let number = payload
+        .get("number")
+        .and_then(Value::as_i64)
+        .ok_or_else(|| "number required".to_string())?;
+    let project = app
+        .store
+        .project(project_id)
+        .map_err(|error| error.to_string())?
+        .ok_or_else(|| "Project not found".to_string())?;
+    let cwd = std::path::Path::new(&project.path);
+    // Direct detect (not the full forge_identity chain): this handler is
+    // already deep in the RPC poll chain in debug builds.
+    let Some(repo) = crate::cursor_origin::detect(cwd)
+        .await
+        .map_err(|error| format!("{error:#}"))?
+    else {
+        return Ok(None);
+    };
+    let identity = ForgeIdentity {
+        kind: "cursor-origin".to_string(),
+        host: repo.host.clone(),
+        repository: repo.repository.clone(),
+    };
+    let detail = crate::cursor_origin::detail(cwd, &repo, number)
+        .await
+        .map_err(|error| format!("{error:#}"))?;
+    let pull = &detail.pull;
+    let title = if project.name.trim().is_empty() {
+        project.path.clone()
+    } else {
+        project.name.clone()
+    };
+    let labels: Vec<Value> = pull
+        .labels
+        .iter()
+        .map(|label| {
+            json!({
+                "name": label.name,
+                "color": label.color,
+                "description": label.description,
+            })
+        })
+        .collect();
+    let checks: Vec<Value> = detail
+        .checks
+        .iter()
+        .map(|check| {
+            json!({
+                "name": check.name,
+                "status": check.status,
+                "description": check.description,
+                "url": check.url,
+            })
+        })
+        .collect();
+    let mut value = json!({
+        "provider": "cursor-origin",
+        "capabilities": {
+            "diff": true,
+            "comment": true,
+            "actions": ["merge", "ready", "draft", "close", "reopen"],
+            "mergeMethods": ["merge", "squash"],
+            "search": false,
+            "reactions": false,
+            "review": { "inlineComment": true, "reply": true, "resolve": true, "verdicts": ["comment", "approve", "request-changes"] },
+            "reviewers": { "request": false, "listCandidates": false },
+            "edit": { "changeRequest": true, "comment": true },
+        },
+        "viewerPermissions": {
+            "actions": ["merge", "ready", "draft", "close", "reopen"],
+            "comment": true,
+            "resolve": true,
+            "verdicts": ["comment", "approve", "request-changes"],
+            "requestReviewers": false,
+        },
+        "projectId": project.id.to_string(),
+        "projectTitle": title,
+        "workspaceRoot": project.path,
+        "repository": identity.repository,
+        "number": pull.number,
+        "title": pull.title,
+        "body": detail.body,
+        "url": pull.url,
+        "author": pr_summary_author_value(&pull.author),
+        "state": pull.state,
+        "isDraft": pull.is_draft,
+        "mergeability": pull.mergeability,
+        "additions": pull.additions.max(0),
+        "deletions": pull.deletions.max(0),
+        "changedFiles": pull.changed_files.max(0),
+        "headBranch": pull.head_ref,
+        "baseBranch": pull.base_ref,
+        "headSha": pull.head_sha,
+        "createdAt": pull.created_at.clone().unwrap_or_else(|| pull.updated_at.clone()),
+        "updatedAt": pull.updated_at,
+        "mergedAt": pull.merged_at,
+        "closedAt": pull.closed_at,
+        "reviewers": [],
+        "labels": labels,
+        "checks": checks,
+        "mergeCapabilities": { "merge": detail.merge_capabilities.0, "squash": detail.merge_capabilities.1, "rebase": false },
+    });
+    if let Some(checks_state) = &detail.checks_state {
+        value["checksState"] = json!(checks_state);
+    }
+    Ok(Some(value))
+}
+
 async fn pull_requests_detail(app: &App, payload: &Value) -> Result<Value, String> {
+    if let Some(value) = cursor_origin_detail_value(app, payload).await? {
+        return Ok(value);
+    }
     let (project, list, pr) = find_pr(app, payload).await?;
     let title = if project.name.trim().is_empty() {
         project.path.clone()
@@ -5035,6 +5222,35 @@ async fn pull_requests_detail(app: &App, payload: &Value) -> Result<Value, Strin
 }
 
 async fn pull_requests_checks(app: &App, payload: &Value) -> Result<Value, String> {
+    // Cursor Origin reads its head commit's real check runs.
+    {
+        let project_id = parse_id(payload.get("projectId"));
+        let number = payload.get("number").and_then(Value::as_i64);
+        if let (Some(project_id), Some(number)) = (project_id, number) {
+            if let Ok(Some(project)) = app.store.project(project_id) {
+                let cwd = std::path::Path::new(&project.path);
+                if let Ok(Some(repo)) = crate::cursor_origin::detect(cwd).await {
+                    {
+                        let (checks, _rollup, state) = crate::cursor_origin::checks(cwd, &repo, number)
+                            .await
+                            .map_err(|error| format!("{error:#}"))?;
+                        return Ok(json!({
+                            "state": state,
+                            "checks": checks
+                                .iter()
+                                .map(|check| json!({
+                                    "name": check.name,
+                                    "status": check.status,
+                                    "description": check.description,
+                                    "url": check.url,
+                                }))
+                                .collect::<Vec<_>>(),
+                        }));
+                    }
+                }
+            }
+        }
+    }
     let (_project, _list, pr) = find_pr(app, payload).await?;
     let Some(summary) = pr.check_summary else {
         return Ok(Value::Null);
@@ -5172,6 +5388,34 @@ fn require_github_identity(identity: &ForgeIdentity) -> Result<(), String> {
     Ok(())
 }
 
+fn cursor_origin_repo(identity: &ForgeIdentity, repository: &str) -> crate::cursor_origin::Repo {
+    let (owner, name) = repository
+        .split_once('/')
+        .map(|(owner, name)| (owner.to_string(), name.to_string()))
+        .unwrap_or_default();
+    crate::cursor_origin::Repo {
+        host: if identity.host.is_empty() {
+            crate::cursor_origin::GIT_HOST.to_string()
+        } else {
+            identity.host.clone()
+        },
+        repository: repository.to_string(),
+        owner,
+        name,
+    }
+}
+
+fn cursor_origin_repo_from_list(list: &ForgeList) -> crate::cursor_origin::Repo {
+    cursor_origin_repo(
+        &ForgeIdentity {
+            kind: list.kind.clone(),
+            host: list.host.clone(),
+            repository: list.repository.clone(),
+        },
+        &list.repository,
+    )
+}
+
 async fn pull_requests_summary(app: &App, payload: &Value) -> Result<Value, String> {
     let resolved = resolve_ref(app, payload).await?;
     let project = resolved.project;
@@ -5179,6 +5423,38 @@ async fn pull_requests_summary(app: &App, payload: &Value) -> Result<Value, Stri
     let number = resolved.number;
     let output_repository = resolved.repository.clone();
     let identity = &resolved.identity;
+    if identity.kind == "cursor-origin" {
+        // One REST read for any state, carrying the line counts listings omit.
+        let repo = cursor_origin_repo(identity, &output_repository);
+        let summary = crate::cursor_origin::summary(cwd, &repo, number)
+            .await
+            .map_err(|error| format!("{error:#}"))?;
+        let mut value = json!({
+            "provider": "cursor-origin",
+            "projectId": project.id.to_string(),
+            "repository": output_repository,
+            "number": summary.number,
+            "title": summary.title,
+            "url": summary.url,
+            "state": summary.state,
+            "isDraft": summary.is_draft,
+            "headBranch": summary.head_ref,
+            "baseBranch": summary.base_ref,
+            "closedAt": summary.closed_at,
+            "mergedAt": summary.merged_at,
+            "updatedAt": summary.updated_at,
+            "observedAt": now_millis(),
+            "author": pr_summary_author_value(&summary.author),
+            "additions": summary.additions.max(0),
+            "deletions": summary.deletions.max(0),
+            "changedFiles": summary.changed_files.max(0),
+            "mergeability": summary.mergeability,
+        });
+        if let Some(head_sha) = &summary.head_sha {
+            value["headSha"] = json!(head_sha);
+        }
+        return Ok(value);
+    }
     if identity.kind == "github" {
         // Real driver read: one `gh pr view` for any state (open, closed,
         // or merged), carrying the line counts listings omit.
@@ -5282,6 +5558,27 @@ async fn pull_requests_preview(app: &App, payload: &Value) -> Result<Value, Stri
     // Upstream `previewUncached` maps the host read through
     // `previewFields`, which keeps only the preview subset (no
     // updatedAt/observedAt, no counts).
+    if resolved.identity.kind == "cursor-origin" {
+        let repo = cursor_origin_repo(&resolved.identity, &resolved.repository);
+        let summary = crate::cursor_origin::summary(
+            std::path::Path::new(&project.path),
+            &repo,
+            resolved.number,
+        )
+        .await
+        .map_err(|error| format!("{error:#}"))?;
+        return Ok(json!({
+            "projectId": project.id.to_string(),
+            "repository": resolved.repository,
+            "number": summary.number,
+            "title": summary.title,
+            "url": summary.url,
+            "author": pr_summary_author_value(&summary.author),
+            "state": summary.state,
+            "isDraft": summary.is_draft,
+            "createdAt": summary.created_at.unwrap_or_else(|| summary.updated_at.clone()),
+        }));
+    }
     if resolved.identity.kind == "github" {
         let preview = crate::forge::pr_preview(
             std::path::Path::new(&project.path),
@@ -5728,8 +6025,77 @@ async fn pull_requests_linked_threads(app: &App, payload: &Value) -> Result<Valu
     Ok(json!({ "threads": values }))
 }
 
+fn cursor_activity_comment_value(comment: &crate::cursor_origin::ActivityComment) -> Value {
+    let mut value = json!({
+        "id": comment.id,
+        "kind": comment.kind,
+        "author": pr_summary_author_value(&comment.author),
+        "body": comment.body,
+        "createdAt": comment.created_at,
+        "url": comment.url,
+        "path": comment.path,
+        "reviewState": comment.review_state,
+    });
+    if let Some(edited) = &comment.edited_at {
+        value["editedAt"] = json!(edited);
+    }
+    value
+}
+
 async fn pull_requests_activity(app: &App, payload: &Value) -> Result<Value, String> {
     let resolved = resolve_ref(app, payload).await?;
+    if resolved.identity.kind == "cursor-origin" {
+        let repo = cursor_origin_repo(&resolved.identity, &resolved.repository);
+        let activity = crate::cursor_origin::activity(
+            std::path::Path::new(&resolved.project.path),
+            &repo,
+            resolved.number,
+        )
+        .await
+        .map_err(|error| format!("{error:#}"))?;
+        return Ok(json!({
+            "author": Value::Null,
+            "comments": activity
+                .comments
+                .iter()
+                .map(cursor_activity_comment_value)
+                .collect::<Vec<_>>(),
+            "commentCount": activity.comments.len(),
+            "commentsTruncated": activity.comments_truncated,
+            "reviewThreadsTruncated": activity.threads_truncated,
+            "reviewThreads": activity
+                .threads
+                .iter()
+                .map(|thread| json!({
+                    "id": thread.id,
+                    "path": thread.path,
+                    "line": thread.line,
+                    "side": thread.side,
+                    "isResolved": thread.is_resolved,
+                    "isOutdated": thread.is_outdated,
+                    "comments": thread.comments.iter().map(cursor_activity_comment_value).collect::<Vec<_>>(),
+                }))
+                .collect::<Vec<_>>(),
+            "commits": activity
+                .commits
+                .iter()
+                .map(|commit| {
+                    let mut value = json!({
+                        "oid": commit.oid,
+                        "messageHeadline": commit.message_headline,
+                        "committedDate": commit.committed_date,
+                    });
+                    if let Some(additions) = commit.additions {
+                        value["additions"] = json!(additions);
+                    }
+                    if let Some(deletions) = commit.deletions {
+                        value["deletions"] = json!(deletions);
+                    }
+                    value
+                })
+                .collect::<Vec<_>>(),
+        }));
+    }
     require_github_identity(&resolved.identity)?;
     let (author, comments, commits) = crate::forge::pr_activity(
         std::path::Path::new(&resolved.project.path),
@@ -5784,6 +6150,42 @@ async fn pull_requests_activity(app: &App, payload: &Value) -> Result<Value, Str
 
 async fn pull_requests_thread_comments(app: &App, payload: &Value) -> Result<Value, String> {
     let resolved = resolve_ref(app, payload).await?;
+    if resolved.identity.kind == "cursor-origin" {
+        // Origin embeds a thread's comments in its activity read; there is
+        // no separate per-thread page, so the thread's comments are whole.
+        let thread_id = payload
+            .get("threadId")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|text| !text.is_empty())
+            .ok_or_else(|| "threadId required".to_string())?;
+        let repo = cursor_origin_repo(&resolved.identity, &resolved.repository);
+        let activity = crate::cursor_origin::activity(
+            std::path::Path::new(&resolved.project.path),
+            &repo,
+            resolved.number,
+        )
+        .await
+        .map_err(|error| format!("{error:#}"))?;
+        let Some(thread) = activity.threads.iter().find(|thread| thread.id == thread_id) else {
+            return Err("thread not found".to_string());
+        };
+        return Ok(json!({
+            "comments": thread
+                .comments
+                .iter()
+                .map(|comment| json!({
+                    "id": comment.id,
+                    "author": pr_summary_author_value(&comment.author),
+                    "body": comment.body,
+                    "createdAt": comment.created_at,
+                    "url": comment.url,
+                    "reactions": [],
+                }))
+                .collect::<Vec<_>>(),
+            "nextCursor": Value::Null,
+        }));
+    }
     require_github_identity(&resolved.identity)?;
     let thread_id = payload
         .get("threadId")
@@ -5964,6 +6366,30 @@ fn pr_required_id(payload: &Value, field: &str) -> Result<String, String> {
 
 async fn pull_requests_update_comment(app: &App, payload: &Value) -> Result<Value, String> {
     let resolved = resolve_ref(app, payload).await?;
+    if resolved.identity.kind == "cursor-origin" {
+        let comment_id = pr_required_id(payload, "commentId")?;
+        let body = pr_comment_body(payload)?;
+        let repo = cursor_origin_repo(&resolved.identity, &resolved.repository);
+        crate::cursor_origin::update_comment(
+            std::path::Path::new(&resolved.project.path),
+            &repo,
+            &comment_id,
+            &body,
+        )
+        .await
+        .map_err(|error| format!("{error:#}"))?;
+        emit_pr_refresh(
+            app,
+            Some(pr_refresh_scope(
+                resolved.project.id,
+                &resolved.identity.host,
+                &resolved.repository,
+                resolved.number,
+            )),
+            "mutation",
+        );
+        return Ok(Value::Null);
+    }
     require_github_identity(&resolved.identity)?;
     let comment_id = pr_required_id(payload, "commentId")?;
     let kind = payload
@@ -6030,7 +6456,6 @@ fn pr_review_position(value: &Value) -> Result<crate::forge::ReviewPosition, Str
 
 async fn pull_requests_submit_review(app: &App, payload: &Value) -> Result<Value, String> {
     let resolved = resolve_ref(app, payload).await?;
-    require_github_identity(&resolved.identity)?;
     let verdict = payload
         .get("verdict")
         .and_then(Value::as_str)
@@ -6085,6 +6510,37 @@ async fn pull_requests_submit_review(app: &App, payload: &Value) -> Result<Value
         .map(str::trim)
         .filter(|text| !text.is_empty())
         .map(str::to_string);
+    if resolved.identity.kind == "cursor-origin" {
+        let repo = cursor_origin_repo(&resolved.identity, &resolved.repository);
+        let cwd = std::path::Path::new(&resolved.project.path);
+        if let Some(expected) = &expected_head_sha {
+            let current = crate::cursor_origin::summary(cwd, &repo, resolved.number)
+                .await
+                .map_err(|error| format!("{error:#}"))?
+                .head_sha
+                .unwrap_or_else(|| "unknown".to_string());
+            if current != *expected {
+                return Err(format!(
+                    "The head is now {current}, not {expected}. Review the new commits first."
+                ));
+            }
+        }
+        crate::cursor_origin::submit_review(cwd, &repo, resolved.number, &verdict, &body, &comments)
+            .await
+            .map_err(|error| format!("{error:#}"))?;
+        emit_pr_refresh(
+            app,
+            Some(pr_refresh_scope(
+                resolved.project.id,
+                &resolved.identity.host,
+                &resolved.repository,
+                resolved.number,
+            )),
+            "mutation",
+        );
+        return Ok(Value::Null);
+    }
+    require_github_identity(&resolved.identity)?;
     if let Some(expected) = &expected_head_sha {
         let summary = crate::forge::pr_summary(
             std::path::Path::new(&resolved.project.path),
@@ -6125,9 +6581,32 @@ async fn pull_requests_submit_review(app: &App, payload: &Value) -> Result<Value
 
 async fn pull_requests_reply_to_thread(app: &App, payload: &Value) -> Result<Value, String> {
     let resolved = resolve_ref(app, payload).await?;
-    require_github_identity(&resolved.identity)?;
     let thread_id = pr_required_id(payload, "threadId")?;
     let body = pr_comment_body(payload)?;
+    if resolved.identity.kind == "cursor-origin" {
+        let repo = cursor_origin_repo(&resolved.identity, &resolved.repository);
+        crate::cursor_origin::reply_to_thread(
+            std::path::Path::new(&resolved.project.path),
+            &repo,
+            resolved.number,
+            &thread_id,
+            &body,
+        )
+        .await
+        .map_err(|error| format!("{error:#}"))?;
+        emit_pr_refresh(
+            app,
+            Some(pr_refresh_scope(
+                resolved.project.id,
+                &resolved.identity.host,
+                &resolved.repository,
+                resolved.number,
+            )),
+            "mutation",
+        );
+        return Ok(Value::Null);
+    }
+    require_github_identity(&resolved.identity)?;
     crate::forge::pr_reply_to_thread(
         std::path::Path::new(&resolved.project.path),
         &resolved.repository,
@@ -6155,12 +6634,34 @@ async fn pull_requests_set_thread_resolution(
     payload: &Value,
 ) -> Result<Value, String> {
     let resolved = resolve_ref(app, payload).await?;
-    require_github_identity(&resolved.identity)?;
     let thread_id = pr_required_id(payload, "threadId")?;
     let resolved_flag = payload
         .get("resolved")
         .and_then(Value::as_bool)
         .ok_or_else(|| "resolved required".to_string())?;
+    if resolved.identity.kind == "cursor-origin" {
+        let repo = cursor_origin_repo(&resolved.identity, &resolved.repository);
+        crate::cursor_origin::set_thread_resolution(
+            std::path::Path::new(&resolved.project.path),
+            &repo,
+            &thread_id,
+            resolved_flag,
+        )
+        .await
+        .map_err(|error| format!("{error:#}"))?;
+        emit_pr_refresh(
+            app,
+            Some(pr_refresh_scope(
+                resolved.project.id,
+                &resolved.identity.host,
+                &resolved.repository,
+                resolved.number,
+            )),
+            "mutation",
+        );
+        return Ok(Value::Null);
+    }
+    require_github_identity(&resolved.identity)?;
     crate::forge::pr_set_thread_resolution(
         std::path::Path::new(&resolved.project.path),
         &resolved.repository,
@@ -6185,6 +6686,9 @@ async fn pull_requests_set_thread_resolution(
 
 async fn pull_requests_set_reaction(app: &App, payload: &Value) -> Result<Value, String> {
     let resolved = resolve_ref(app, payload).await?;
+    if resolved.identity.kind == "cursor-origin" {
+        return Err("Reactions are not supported for Cursor Origin yet.".to_string());
+    }
     require_github_identity(&resolved.identity)?;
     let content = payload
         .get("content")
@@ -6212,6 +6716,48 @@ async fn pull_requests_set_reaction(app: &App, payload: &Value) -> Result<Value,
     )
     .await
     .map_err(|error| format!("{error:#}"))?;
+    emit_pr_refresh(
+        app,
+        Some(pr_refresh_scope(
+            resolved.project.id,
+            &resolved.identity.host,
+            &resolved.repository,
+            resolved.number,
+        )),
+        "mutation",
+    );
+    Ok(Value::Null)
+}
+
+/// `pullRequests.runAction`: merge / ready / draft / close / reopen and
+/// their provider kin, dispatched by the resolved forge kind. Providers
+/// without an action read answer with their own refusal; kinds with no
+/// action support at all are defects here.
+async fn pull_requests_run_action(app: &App, payload: &Value) -> Result<Value, String> {
+    let resolved = resolve_ref(app, payload).await?;
+    let action = payload
+        .get("action")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|text| !text.is_empty())
+        .ok_or_else(|| "action required".to_string())?;
+    let merge_method = payload
+        .get("mergeMethod")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|text| !text.is_empty());
+    let cwd = std::path::Path::new(&resolved.project.path);
+    match resolved.identity.kind.as_str() {
+        "cursor-origin" => {
+            let repo = cursor_origin_repo(&resolved.identity, &resolved.repository);
+            crate::cursor_origin::run_action(cwd, &repo, resolved.number, action, merge_method)
+                .await
+                .map_err(|error| format!("{error:#}"))?;
+        }
+        other => {
+            return Err(format!("unsupported provider for this action: {other}"));
+        }
+    }
     emit_pr_refresh(
         app,
         Some(pr_refresh_scope(
@@ -6401,10 +6947,10 @@ async fn pull_requests_list_stats(app: &App, payload: &Value) -> Result<Value, S
         let Some((project, identity)) = resolved else {
             continue;
         };
-        // Only the GitHub driver reports line counts today; other forges
-        // have no stats read in our drivers, so their refs are skipped
-        // (upstream likewise skips providers without the stats read).
-        if identity.kind != "github" {
+        // Only drivers with a stats read report counts (GitHub via
+        // `gh pr view`, Cursor Origin via its detail read, whose rows carry
+        // additions/deletions); other forges' refs are skipped, upstream-style.
+        if identity.kind != "github" && identity.kind != "cursor-origin" {
             continue;
         }
         if !identity.repository.is_empty() && !identity.repository.eq_ignore_ascii_case(repository)
@@ -6438,17 +6984,26 @@ async fn pull_requests_list_stats(app: &App, payload: &Value) -> Result<Value, S
     // read drops only its own row, matching upstream's per-ref handling.
     let mut stats: Vec<Value> = Vec::new();
     for (project, identity, repository, number) in wanted {
-        let Ok(counts) = crate::forge::pr_stats(std::path::Path::new(&project.path), number).await
-        else {
-            continue;
+        let cwd = std::path::Path::new(&project.path);
+        let counts = if identity.kind == "cursor-origin" {
+            let repo = cursor_origin_repo(&identity, &repository);
+            match crate::cursor_origin::summary(cwd, &repo, number).await {
+                Ok(summary) => (summary.additions, summary.deletions),
+                Err(_) => continue,
+            }
+        } else {
+            let Ok(counts) = crate::forge::pr_stats(cwd, number).await else {
+                continue;
+            };
+            (counts.additions, counts.deletions)
         };
         stats.push(json!({
             "projectId": project.id.to_string(),
             "host": identity.host,
             "repository": repository,
             "number": number,
-            "additions": counts.additions.max(0),
-            "deletions": counts.deletions.max(0),
+            "additions": counts.0.max(0),
+            "deletions": counts.1.max(0),
         }));
     }
     Ok(json!({ "stats": stats }))
@@ -6790,7 +7345,15 @@ async fn prepare_pull_request_thread(app: &App, payload: &Value) -> Result<Value
         .unwrap_or("local");
     let root = std::path::Path::new(&cwd);
     let list = list_forge_prs(root).await?;
-    let number_hint: Option<i64> = reference.trim_start_matches('#').parse().ok();
+    let number_hint: Option<i64> = if list.kind == "cursor-origin" {
+        let (repository, number) = crate::cursor_origin::pull_reference(&reference);
+        if repository.as_deref().is_some_and(|repository| !repository.eq_ignore_ascii_case(&list.repository)) {
+            return Err("Pull request belongs to a different Cursor Origin repository".to_string());
+        }
+        number
+    } else {
+        reference.trim_start_matches('#').parse().ok()
+    };
     let pr = list
         .prs
         .iter()
@@ -6802,9 +7365,16 @@ async fn prepare_pull_request_thread(app: &App, payload: &Value) -> Result<Value
         .ok_or_else(|| "pull request has no head branch".to_string())?;
     let (worktree_path, on_head): (Value, bool) = match mode {
         "local" => {
-            crate::workspace::switch_ref(root, &branch)
-                .await
-                .map_err(|error| format!("{error:#}"))?;
+            if list.kind == "cursor-origin" {
+                let repo = cursor_origin_repo_from_list(&list);
+                crate::cursor_origin::checkout(root, &repo, &pr.number.to_string(), false, None)
+                    .await
+                    .map_err(|error| format!("{error:#}"))?;
+            } else {
+                crate::workspace::switch_ref(root, &branch)
+                    .await
+                    .map_err(|error| format!("{error:#}"))?;
+            }
             (Value::Null, true)
         }
         "worktree" => {
@@ -7197,6 +7767,60 @@ pub(crate) async fn open_in_editor(payload: &Value) -> Result<Value, String> {
     Ok(Value::Null)
 }
 
+/// Upstream publish flow for Cursor Origin: create the (private)
+/// repository through the API, ensure the remote, then push the current
+/// branch — or report `remote_added` when the checkout has no commits.
+async fn publish_cursor_repository(payload: &Value) -> Result<Value, String> {
+    let cwd = payload_str(payload, "cwd")?.to_string();
+    let name = payload_str(payload, "repository")?.to_string();
+    let visibility = payload
+        .get("visibility")
+        .and_then(Value::as_str)
+        .unwrap_or("private")
+        .trim()
+        .to_ascii_lowercase();
+    let remote_name = payload
+        .get("remoteName")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|n| !n.is_empty())
+        .unwrap_or("origin")
+        .to_string();
+    let root = std::path::Path::new(&cwd);
+    let urls = crate::cursor_origin::create_repository(root, &name, &visibility)
+        .await
+        .map_err(|error| format!("{error:#}"))?;
+    let remote_name = crate::workspace::ensure_remote(root, &remote_name, &urls.url)
+        .await
+        .map_err(|error| format!("{error:#}"))?;
+    let (branch, status) = match crate::workspace::head_sha(root).await {
+        Ok(_) => (
+            crate::workspace::push_to_remote(root, &remote_name)
+                .await
+                .map_err(|error| format!("{error:#}"))?,
+            "pushed",
+        ),
+        Err(_) => (
+            crate::workspace::current_branch(root)
+                .await
+                .unwrap_or_else(|_| "main".to_string()),
+            "remote_added",
+        ),
+    };
+    Ok(json!({
+        "repository": {
+            "provider": "cursor-origin",
+            "nameWithOwner": urls.name_with_owner,
+            "url": urls.url,
+            "sshUrl": urls.ssh_url,
+        },
+        "remoteName": remote_name,
+        "remoteUrl": urls.url,
+        "branch": branch,
+        "status": status,
+    }))
+}
+
 async fn publish_repository(payload: &Value) -> Result<Value, String> {
     let cwd = payload_str(payload, "cwd")?.to_string();
     let provider = payload
@@ -7205,6 +7829,9 @@ async fn publish_repository(payload: &Value) -> Result<Value, String> {
         .unwrap_or_default()
         .trim()
         .to_ascii_lowercase();
+    if provider == "cursor-origin" {
+        return publish_cursor_repository(payload).await;
+    }
     if provider != "github" {
         return Err(format!("unsupported provider for publish: {provider}"));
     }
@@ -8074,6 +8701,22 @@ async fn git_resolve_pull_request(payload: &Value) -> Result<Value, String> {
             "state": state,
         }})
     };
+    if identity.kind == "cursor-origin" {
+        let (repository, number) = crate::cursor_origin::pull_reference(&reference);
+        if repository.as_deref().is_some_and(|repository| !repository.eq_ignore_ascii_case(&identity.repository)) {
+            return Err("Pull request belongs to a different Cursor Origin repository".to_string());
+        }
+        if let Some(number) = number {
+            let repo = cursor_origin_repo(&identity, &identity.repository);
+            let summary = crate::cursor_origin::summary(root, &repo, number)
+                .await
+                .map_err(|error| format!("{error:#}"))?;
+            return Ok(resolved_pr(
+                summary.number, summary.title, summary.url, summary.base_ref,
+                summary.head_ref, pr_state(&summary.state),
+            ));
+        }
+    }
     if identity.kind == "github"
         && let Some(number) = number
     {
@@ -10337,8 +10980,16 @@ fn emit_pr_mutation(
 
 async fn pull_requests_comment(app: &App, payload: &Value) -> Result<Value, String> {
     let (project, list, pr) = find_pr(app, payload).await?;
-    require_github(&list)?;
     let body = payload_str(payload, "body")?;
+    if list.kind == "cursor-origin" {
+        let repo = cursor_origin_repo_from_list(&list);
+        crate::cursor_origin::comment(std::path::Path::new(&project.path), &repo, pr.number, body)
+            .await
+            .map_err(|error| format!("{error:#}"))?;
+        emit_pr_mutation(app, &project, &list, &pr);
+        return Ok(Value::Null);
+    }
+    require_github(&list)?;
     crate::forge::pr_comment(std::path::Path::new(&project.path), pr.number, body)
         .await
         .map_err(|error| format!("{error:#}"))?;
@@ -10351,12 +11002,20 @@ async fn pull_requests_update(app: &App, payload: &Value) -> Result<Value, Strin
         return Err("maintainerCanModify is not supported".to_string());
     }
     let (project, list, pr) = find_pr(app, payload).await?;
-    require_github(&list)?;
     let title = payload.get("title").and_then(Value::as_str).map(str::trim).filter(|t| !t.is_empty());
     let body = payload.get("body").and_then(Value::as_str);
     if title.is_none() && body.is_none() {
         return Err("nothing to update".to_string());
     }
+    if list.kind == "cursor-origin" {
+        let repo = cursor_origin_repo_from_list(&list);
+        crate::cursor_origin::update(std::path::Path::new(&project.path), &repo, pr.number, title, body)
+            .await
+            .map_err(|error| format!("{error:#}"))?;
+        emit_pr_mutation(app, &project, &list, &pr);
+        return Ok(Value::Null);
+    }
+    require_github(&list)?;
     crate::forge::pr_update(std::path::Path::new(&project.path), pr.number, title, body)
         .await
         .map_err(|error| format!("{error:#}"))?;

@@ -6,6 +6,7 @@ mod auth;
 mod browser;
 mod codex_app;
 mod cursor;
+pub(crate) mod cursor_origin;
 #[cfg(feature = "desktop")]
 pub mod desktop_local;
 mod diagnostics;

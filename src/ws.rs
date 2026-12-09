@@ -47,6 +47,7 @@ use crate::{
 const READ_METHODS: &[&str] = &[
     "server.probe",
     "server.refreshProviders",
+    "server.searchAcpRegistry",
     "tools.list",
     "projects.listEntries",
     "projects.readFile",
@@ -329,6 +330,7 @@ async fn dispatch(
         }
         "server.probe"
         | "server.refreshProviders"
+        | "server.searchAcpRegistry"
         | "tools.list"
         | "projects.listEntries"
         | "projects.readFile"
@@ -519,6 +521,10 @@ async fn handle_unary(
         "orchestration.launchThread" => launch_thread(app, principal, payload).await,
         "orchestration.dispatchCommand" => dispatch_command(app, principal, payload).await,
         "server.refreshProviders" => Ok(refresh_providers_value()),
+        "server.searchAcpRegistry" => {
+            let search = serde_json::from_value(payload.clone()).map_err(|error| error.to_string())?;
+            to_json_value(&app.acp_catalog.search(&search).await?)
+        }
         "tools.list" => Ok(json!({ "mcpServers": [], "skills": [] })),
         "projects.listEntries" => projects_list_entries(payload).await,
         "projects.readFile" => projects_read_file(payload).await,

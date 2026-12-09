@@ -1,4 +1,5 @@
 mod acp;
+mod acp_registry;
 mod attachments;
 mod auth;
 mod browser;

@@ -25,7 +25,7 @@ use std::fmt::Write;
 
 use axum::{
     Form, Router,
-    extract::{Path as RoutePath, Request, State},
+    extract::{Path as RoutePath, Query, Request, State},
     http::{HeaderMap, HeaderValue, StatusCode, Uri, header},
     response::{Html, IntoResponse, Redirect, Response},
     routing::get,
@@ -405,6 +405,17 @@ pub(crate) fn render_shell(
     label: &str,
     content: &str,
 ) -> String {
+    render_shell_with_dialog(app, theme, active_path, label, content, None)
+}
+
+fn render_shell_with_dialog(
+    app: &App,
+    theme: ThemeMode,
+    active_path: &str,
+    label: &str,
+    content: &str,
+    dialog: Option<&str>,
+) -> String {
     let nav = settings_nav(active_nav_path(active_path));
     let overlay = matches!(active_path, "/settings/diagnostics" | "/settings/maintenance");
     let (body_class, backdrop, close) = if overlay {
@@ -429,7 +440,7 @@ pub(crate) fn render_shell(
 <title>{label} · Settings · T3 Code</title><link rel="stylesheet" href="/workbench.css"></head>
 <body{body_class}><a class="skip-link" href="#settings-content">Skip to settings content</a>
 {backdrop}
-<div class="settings-shell">
+<div class="settings-shell"{inert}>
 <aside class="settings-sidebar">{nav}{sign_out}</aside>
 <main class="settings-main" id="settings-content"><header class="settings-header">
 <nav class="settings-breadcrumb" aria-label="Settings breadcrumb"><ol><li>Settings</li><li aria-hidden="true">/</li><li aria-current="page">{label}</li></ol></nav>
@@ -438,12 +449,15 @@ pub(crate) fn render_shell(
 {content}
 </div></main>
 </div>
+{dialog}
 </body></html>"##,
         mode = theme.as_str(),
         label = esc(label),
         nav = nav,
         sign_out = sign_out,
         content = content,
+        inert = if dialog.is_some() { " inert" } else { "" },
+        dialog = dialog.unwrap_or_default(),
     )
 }
 
@@ -768,7 +782,17 @@ async fn archived_page(State(app): State<App>, req: Request) -> SettingsResult {
 // Providers
 // ---------------------------------------------------------------------------
 
-async fn providers_page(State(app): State<App>, req: Request) -> SettingsResult {
+#[derive(Default, Deserialize)]
+struct ProvidersQuery {
+    registry: Option<bool>,
+    query: Option<String>,
+}
+
+async fn providers_page(
+    State(app): State<App>,
+    Query(query): Query<ProvidersQuery>,
+    req: Request,
+) -> SettingsResult {
     let theme = theme_from_headers(req.headers());
     let providers = provider::providers();
     let rows = if providers.is_empty() {
@@ -798,16 +822,66 @@ async fn providers_page(State(app): State<App>, req: Request) -> SettingsResult 
     let hint = "<p class=\"form-hint\">Availability is checked on this host \
                 when the page loads.</p>";
     let content = format!(
-        "{}{hint}",
+        r#"<p class="settings-provider-actions"><a class="btn" href="/settings/providers?registry=true">Browse ACP Registry</a></p>{}{hint}"#,
         settings_section("providers", "Providers", true, &rows)
     );
-    Ok(Html(render_shell(
+    let dialog = if query.registry == Some(true) {
+        let search = crate::acp_registry::Search { query: query.query.unwrap_or_default(), limit: None };
+        let result = app.acp_catalog.search(&search).await;
+        Some(acp_registry_dialog(&search.query, result))
+    } else {
+        None
+    };
+    Ok(Html(render_shell_with_dialog(
         &app,
         theme,
         "/settings/providers",
         "Providers",
         &content,
+        dialog.as_deref(),
     )))
+}
+
+fn acp_registry_dialog(
+    query: &str,
+    result: Result<crate::acp_registry::SearchResult, String>,
+) -> String {
+    let mut content = format!(
+        r#"<div class="acp-registry-overlay">
+<section class="acp-registry-dialog" role="dialog" aria-modal="true" aria-labelledby="acp-registry-title">
+<header><h2 id="acp-registry-title">ACP Registry</h2>
+<a class="icon-control" href="/settings/providers" aria-label="Close ACP Registry" title="Close ACP Registry">{}</a></header>
+<form method="get" action="/settings/providers" role="search">
+<input type="hidden" name="registry" value="true">
+<input type="search" name="query" maxlength="120" placeholder="Search agents…" aria-label="Search ACP Registry" value="{}" autofocus>
+<button class="btn">Search</button></form>"#,
+        crate::web::symbol("close"),
+        esc(query),
+    );
+    match result {
+        Err(error) => {
+            write!(content, r#"<p role="alert" class="acp-registry-status">{}</p>"#, esc(&error)).unwrap();
+        }
+        Ok(result) if result.agents.is_empty() => {
+            content.push_str(r#"<p role="status" class="acp-registry-status">No compatible agents found.</p>"#);
+        }
+        Ok(result) => {
+            content.push_str(r#"<ul class="acp-registry-results" aria-label="Compatible agents">"#);
+            for result in result.agents {
+                let agent = result.agent;
+                let link = agent.website.as_ref().or(agent.repository.as_ref());
+                write!(content, r#"<li><div><strong>{}</strong><span class="pill">{}</span></div><p>{}</p>"#,
+                    esc(&agent.name), esc(&agent.version), esc(&agent.description)).unwrap();
+                if let Some(url) = link {
+                    write!(content, r#"<a href="{}" target="_blank" rel="noreferrer">Provider details</a>"#, esc(url)).unwrap();
+                }
+                content.push_str("</li>");
+            }
+            content.push_str("</ul>");
+        }
+    }
+    content.push_str("</section></div>");
+    content
 }
 
 // ---------------------------------------------------------------------------

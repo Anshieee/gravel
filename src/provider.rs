@@ -564,7 +564,7 @@ fn resolve_program(kind: ProviderKind) -> String {
 
 /// Whether `program` (a bare name or a path) resolves to an executable
 /// file, honoring the current `PATH` for bare names.
-fn command_available(program: &str) -> bool {
+pub(crate) fn command_available(program: &str) -> bool {
     if program.contains('/') || program.contains('\\') {
         is_executable(Path::new(program))
     } else {

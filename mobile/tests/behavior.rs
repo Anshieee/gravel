@@ -13,12 +13,15 @@ use std::{
 };
 
 use workbench_mobile::{
-    TerminalCommand, ThreadFilesView, add_local_project, cancel_thread, decide_approval, fetch_archived_threads,
+    TerminalCommand, ThreadFilesView, add_local_project, agent_awareness_device_id, build_agent_awareness_registration,
+    cancel_thread, decide_approval, extract_agent_notification_deep_link, fetch_agent_awareness_activity,
+    fetch_agent_awareness_deliveries, fetch_agent_awareness_devices, fetch_archived_threads,
     fetch_issue_detail, fetch_issue_trackers, fetch_lists, fetch_older_issue_comments,
     fetch_scope_issues, fetch_snapshot, fetch_thread_files, fetch_thread_forge,
     fetch_thread_pull_requests, fetch_terminal_session, fetch_tracker_probe, fetch_workflow_definitions, http_client,
-    redeem_pairing, register_project, run_terminal_command, send_prompt, set_thread_archived,
-    strip_ansi_escapes, terminal_action,
+    redeem_pairing, register_agent_awareness_device, register_project, run_terminal_command, send_prompt,
+    set_thread_archived, strip_ansi_escapes, terminal_action, thread_id_from_deep_link,
+    unregister_agent_awareness_device,
 };
 
 const DEVICE_TOKEN: &str = "wbd_0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef";
@@ -368,6 +371,36 @@ fn handle(
                 }
             }
         }
+    } else if path == "/api/v1/agent-awareness/devices" && method == "POST" {
+        respond(
+            stream,
+            "200 OK",
+            "application/json",
+            r#"{"deviceId":"eframe-mobile-deadbeef","label":"Workbench mobile","platform":"web","iosMajorVersion":null,"androidApiLevel":null,"appVersion":"0.1.0","hasPushToken":false,"hasPushToStartToken":false,"hasActivityPushToken":false,"endpointUrl":null,"notifications":{"enabled":true,"notifyOnApproval":true,"notifyOnInput":true,"notifyOnCompletion":true,"notifyOnFailure":true},"liveActivities":{"enabled":false},"createdAt":"2026-01-01T00:00:00Z","updatedAt":"2026-01-02T00:00:00Z"}"#,
+        );
+    } else if path == "/api/v1/agent-awareness/devices" {
+        respond(
+            stream,
+            "200 OK",
+            "application/json",
+            r#"{"devices":[{"deviceId":"eframe-mobile-deadbeef","label":"Workbench mobile","platform":"web","iosMajorVersion":null,"androidApiLevel":null,"appVersion":"0.1.0","hasPushToken":false,"hasPushToStartToken":false,"hasActivityPushToken":false,"endpointUrl":null,"notifications":{"enabled":true,"notifyOnApproval":true,"notifyOnInput":true,"notifyOnCompletion":true,"notifyOnFailure":true},"liveActivities":{"enabled":false},"createdAt":"2026-01-01T00:00:00Z","updatedAt":"2026-01-02T00:00:00Z"}]}"#,
+        );
+    } else if path == "/api/v1/agent-awareness/devices/eframe-mobile-deadbeef" && method == "DELETE" {
+        respond(stream, "200 OK", "application/json", r#"{"ok":true}"#);
+    } else if path.starts_with("/api/v1/agent-awareness/deliveries") {
+        respond(
+            stream,
+            "200 OK",
+            "application/json",
+            r#"{"deliveries":[{"id":2,"deviceId":"eframe-mobile-deadbeef","threadId":"7","phase":"completed","headline":"Agent finished","detail":"Review the completed task.","deepLink":"/threads/local/7","channel":"inbox","status":"delivered","providerDetail":"local_inbox","httpStatus":null,"error":null,"createdAt":"2026-01-02T00:00:00Z"},{"id":1,"deviceId":"eframe-mobile-deadbeef","threadId":"7","phase":"waiting_for_approval","headline":"Approval needed","detail":"Run tests","deepLink":"/threads/local/7","channel":"inbox","status":"delivered","providerDetail":"local_inbox","httpStatus":null,"error":null,"createdAt":"2026-01-01T00:00:00Z"}]}"#,
+        );
+    } else if path == "/api/v1/agent-awareness/activity" {
+        respond(
+            stream,
+            "200 OK",
+            "application/json",
+            r#"{"aggregate":{"title":"T3 Code","subtitle":"1 agent working","activeCount":1,"updatedAt":"2026-01-02T00:00:00Z","activities":[{"environmentId":"local","threadId":"7","projectTitle":"Repo","threadTitle":"Review","modelTitle":"gpt-fixture","phase":"waiting_for_approval","status":"waiting_for_approval","updatedAt":"2026-01-02T00:00:00Z","deepLink":"/threads/local/7"}]}}"#,
+        );
     } else if path.starts_with("/redirect-me") {
         // A redirect must never be followed (no token leakage).
         let _ = stream.write_all(
@@ -1067,5 +1100,94 @@ async fn terminal_open_type_interrupt_close_and_errors_hit_session_endpoint() {
             .any(|b| b == &serde_json::json!({"operation":"close"}))
     );
 
+    stub.shutdown();
+}
+
+#[tokio::test]
+async fn agent_awareness_register_deliveries_activity_and_unregister_hit_endpoints() {
+    let stub = start_stub();
+    let client = http_client().unwrap();
+    let device_id = agent_awareness_device_id(&stub.base);
+    assert!(device_id.starts_with("eframe-mobile-"));
+
+    let registration = build_agent_awareness_registration(&device_id, "Workbench mobile", None);
+    let record = register_agent_awareness_device(
+        &client,
+        &stub.base,
+        Some(DEVICE_TOKEN),
+        &registration,
+    )
+    .await
+    .unwrap();
+    assert_eq!(record.platform, "web");
+    assert!(record.notifications.enabled);
+    assert!(record.notifications.notify_on_completion);
+    assert!(!record.live_activities.enabled);
+
+    let devices = fetch_agent_awareness_devices(&client, &stub.base, Some(DEVICE_TOKEN))
+        .await
+        .unwrap();
+    assert_eq!(devices.len(), 1);
+    assert_eq!(devices[0].device_id, "eframe-mobile-deadbeef");
+
+    let deliveries = fetch_agent_awareness_deliveries(&client, &stub.base, Some(DEVICE_TOKEN), 5)
+        .await
+        .unwrap();
+    assert_eq!(deliveries.len(), 2);
+    assert_eq!(deliveries[0].phase, "completed");
+    assert_eq!(deliveries[0].channel, "inbox");
+    assert_eq!(deliveries[0].provider_detail.as_deref(), Some("local_inbox"));
+    // The delivery carries the upstream-shaped deep link, resolvable to
+    // the local thread (the stub's thread 7).
+    assert_eq!(thread_id_from_deep_link(&deliveries[0].deep_link), Some(7));
+    let data = serde_json::json!({
+        "deepLink": deliveries[1].deep_link,
+        "environmentId": "local",
+        "threadId": deliveries[1].thread_id
+    });
+    assert_eq!(
+        extract_agent_notification_deep_link(&data).as_deref(),
+        Some("/threads/local/7")
+    );
+
+    let activity = fetch_agent_awareness_activity(&client, &stub.base, Some(DEVICE_TOKEN))
+        .await
+        .unwrap()
+        .expect("aggregate present");
+    assert_eq!(activity.active_count, 1);
+    assert_eq!(activity.activities[0].phase, "waiting_for_approval");
+    assert_eq!(thread_id_from_deep_link(&activity.activities[0].deep_link), Some(7));
+
+    let removed =
+        unregister_agent_awareness_device(&client, &stub.base, Some(DEVICE_TOKEN), "eframe-mobile-deadbeef")
+            .await
+            .unwrap();
+    assert!(removed);
+
+    // Every call carried the documented path and bearer token.
+    let seen = stub.recorded();
+    let hits = |method: &str, path_prefix: &str| {
+        seen.iter()
+            .any(|r| r.method == method && r.path.starts_with(path_prefix))
+    };
+    assert!(hits("POST", "/api/v1/agent-awareness/devices"), "{seen:?}");
+    assert!(hits("GET", "/api/v1/agent-awareness/devices"), "{seen:?}");
+    assert!(hits("GET", "/api/v1/agent-awareness/deliveries?limit=5"), "{seen:?}");
+    assert!(hits("GET", "/api/v1/agent-awareness/activity"), "{seen:?}");
+    assert!(
+        hits("DELETE", "/api/v1/agent-awareness/devices/eframe-mobile-deadbeef"),
+        "{seen:?}"
+    );
+    let expected_authorization = format!("Bearer {DEVICE_TOKEN}");
+    for call in seen
+        .iter()
+        .filter(|r| r.path.starts_with("/api/v1/agent-awareness/"))
+    {
+        assert_eq!(
+            call.authorization.as_deref(),
+            Some(expected_authorization.as_str()),
+            "{call:?}"
+        );
+    }
     stub.shutdown();
 }

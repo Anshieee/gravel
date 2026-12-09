@@ -27,17 +27,20 @@ use eframe::egui::{self, Color32, RichText};
 use reqwest::{Client, Url};
 
 use crate::{
-    AddedProject, ApiError, BranchDestination, BrowseEntry, CommentsPageView, CreatedNewProject,
+    AddedProject, AgentActivityAggregateView, ApiError, AwarenessDeliveryView, AwarenessDeviceRecord,
+    BranchDestination, BrowseEntry, CommentsPageView, CreatedNewProject,
     HostResourcesView, ProcessDiagnosticsView,
     CreatedTask, FileEntryView, ForgeInfoView, IssueCommentView, IssueDetailView, IssuePageView,
     IssueSummaryView, ListsData, MobileConfig, NewThreadRequest, PairResponse, Project,
     ProjectBranches, ProviderInfo, PullRequestView, RepositoryLookup, ServerConfigSummary,
     SessionStore, Snapshot, SourceProviderInfo, TerminalCommand, TerminalSessionView, Thread, ThreadFilesView,
     ThreadGitView, TrackerAvailability, TrackerProbe, WorkflowDefinitionsView,
-    access_allows_mutation, add_local_project, browse_directory_path, browse_filter_for_path,
-    build_new_thread_request, cancel_thread, clean_issue_scope, clean_new_project_name,
+    access_allows_mutation, add_local_project, agent_awareness_device_id, browse_directory_path,
+    browse_filter_for_path, build_agent_awareness_registration, build_new_thread_request,
+    cancel_thread, clean_issue_scope, clean_new_project_name,
     clone_and_register_project, clone_destination_path, create_new_project, create_task,
     decide_approval, discover_source_control, fetch_archived_threads, fetch_folder_browse,
+    fetch_agent_awareness_activity, fetch_agent_awareness_deliveries, fetch_agent_awareness_devices,
     fetch_host_resources, fetch_issue_detail, fetch_issue_trackers, fetch_lists,
     fetch_new_projects_root, fetch_process_diagnostics,
     fetch_older_issue_comments, fetch_project_branches, fetch_scope_issues,
@@ -45,9 +48,11 @@ use crate::{
     fetch_thread_git, fetch_thread_pull_requests, fetch_terminal_session, fetch_threads, fetch_tracker_probe,
     fetch_workflow_definitions, filter_branches, filter_projects, get_clone_directory_name,
     issue_state_filter_label, lookup_repository, models_for_provider, new_project_slug,
-    normalize_clone_url, normalize_terminal_input, path_parent, redeem_pairing, resolve_add_project_path,
+    normalize_clone_url, normalize_terminal_input, path_parent, redeem_pairing,
+    register_agent_awareness_device, resolve_add_project_path,
     send_prompt, set_thread_archived, terminal_action, terminal_can_operate, terminal_display_text,
-    terminal_status_label, tracker_label, usage_counts,
+    terminal_status_label, thread_id_from_deep_link, tracker_label,
+    unregister_agent_awareness_device, usage_counts,
     validate_branch_name, validate_prompt, validate_repository_input, validate_server_url,
     visible_folder_entries,
 };
@@ -100,6 +105,23 @@ enum Screen {
     ThreadTerminal(i64),
     ThreadPullRequests(i64),
     Diagnostics,
+    AgentAwareness,
+}
+
+/// What one agent-awareness command should do before reloading the
+/// screen state (upstream mobile registers/unregisters its device with
+/// the relay; here the local server inbox plays that role).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum AwarenessAction {
+    Load,
+    Register,
+    Unregister,
+}
+
+struct AwarenessLoad {
+    devices: Vec<AwarenessDeviceRecord>,
+    deliveries: Vec<AwarenessDeliveryView>,
+    activity: Option<AgentActivityAggregateView>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -316,6 +338,12 @@ enum Command {
         token: Option<String>,
         generation: u64,
     },
+    AgentAwareness {
+        origin: Url,
+        token: Option<String>,
+        action: AwarenessAction,
+        generation: u64,
+    },
 }
 
 enum Msg {
@@ -481,6 +509,11 @@ enum Msg {
     Diagnostics {
         generation: u64,
         result: Result<(ProcessDiagnosticsView, Option<HostResourcesView>), ApiError>,
+    },
+    AgentAwareness {
+        generation: u64,
+        action: AwarenessAction,
+        result: Result<AwarenessLoad, ApiError>,
     },
 }
 
@@ -971,6 +1004,60 @@ fn spawn_command(
                 };
                 Msg::Diagnostics { generation, result }
             }
+            Command::AgentAwareness {
+                origin,
+                token,
+                action,
+                generation,
+            } => {
+                let token_ref = token.as_deref();
+                let result = async {
+                    match action {
+                        AwarenessAction::Register => {
+                            let device_id = agent_awareness_device_id(&origin);
+                            let registration = build_agent_awareness_registration(
+                                &device_id,
+                                "Workbench mobile",
+                                None,
+                            );
+                            register_agent_awareness_device(
+                                &client,
+                                &origin,
+                                token_ref,
+                                &registration,
+                            )
+                            .await?;
+                        }
+                        AwarenessAction::Unregister => {
+                            let device_id = agent_awareness_device_id(&origin);
+                            unregister_agent_awareness_device(
+                                &client,
+                                &origin,
+                                token_ref,
+                                &device_id,
+                            )
+                            .await?;
+                        }
+                        AwarenessAction::Load => {}
+                    }
+                    let devices = fetch_agent_awareness_devices(&client, &origin, token_ref).await?;
+                    let deliveries =
+                        fetch_agent_awareness_deliveries(&client, &origin, token_ref, 50).await?;
+                    let activity =
+                        fetch_agent_awareness_activity(&client, &origin, token_ref).await?;
+                    Ok::<_, ApiError>(AwarenessLoad {
+                        devices,
+                        deliveries,
+                        activity,
+                    })
+                }
+                .await;
+                Msg::AgentAwareness {
+                    generation,
+                    action,
+                    result,
+                }
+            }
         };
         let _ = tx.send(msg);
         ctx.request_repaint();
@@ -1123,6 +1210,12 @@ pub struct MobileApp {
     diag_host: Option<HostResourcesView>,
     diag_error: Option<String>,
     diag_loaded: bool,
+    awareness_devices: Vec<AwarenessDeviceRecord>,
+    awareness_deliveries: Vec<AwarenessDeliveryView>,
+    awareness_activity: Option<AgentActivityAggregateView>,
+    awareness_error: Option<String>,
+    awareness_notice: Option<String>,
+    awareness_loaded: bool,
 }
 
 impl MobileApp {
@@ -1269,6 +1362,12 @@ impl MobileApp {
             diag_host: None,
             diag_error: None,
             diag_loaded: false,
+            awareness_devices: Vec::new(),
+            awareness_deliveries: Vec::new(),
+            awareness_activity: None,
+            awareness_error: None,
+            awareness_notice: None,
+            awareness_loaded: false,
         };
 
         // Reconnect a previously paired/entry session when one is saved.
@@ -1609,6 +1708,36 @@ impl MobileApp {
         self.fetch_diagnostics();
     }
 
+    fn fetch_agent_awareness(&mut self, action: AwarenessAction) {
+        if self.busy("agent-awareness") || !self.ready() {
+            return;
+        }
+        let generation = self.generation;
+        self.pending.insert("agent-awareness".into());
+        self.spawn(Command::AgentAwareness {
+            origin: self.origin.clone().expect("ready implies origin"),
+            token: self.token.clone(),
+            action,
+            generation,
+        });
+    }
+
+    fn refresh_agent_awareness(&mut self) {
+        self.awareness_loaded = false;
+        self.fetch_agent_awareness(AwarenessAction::Load);
+    }
+
+    /// Whether this device is currently registered for alerts.
+    fn awareness_registered(&self) -> bool {
+        let Some(origin) = &self.origin else {
+            return false;
+        };
+        let device_id = agent_awareness_device_id(origin);
+        self.awareness_devices
+            .iter()
+            .any(|device| device.device_id == device_id && device.notifications.enabled)
+    }
+
     // -- new-task draft -----------------------------------------------------
 
     fn clear_branch_list(&mut self) {
@@ -1700,6 +1829,12 @@ impl MobileApp {
         self.diag_host = None;
         self.diag_error = None;
         self.diag_loaded = false;
+        self.awareness_devices.clear();
+        self.awareness_deliveries.clear();
+        self.awareness_activity = None;
+        self.awareness_error = None;
+        self.awareness_notice = None;
+        self.awareness_loaded = false;
     }
 
     fn fetch_archived_threads(&mut self) {
@@ -4595,6 +4730,47 @@ impl MobileApp {
                         }
                     }
                 }
+                Msg::AgentAwareness {
+                    generation,
+                    action,
+                    result,
+                } => {
+                    self.pending.remove("agent-awareness");
+                    if generation != self.generation {
+                        continue;
+                    }
+                    self.awareness_loaded = true;
+                    match result {
+                        Ok(load) => {
+                            self.awareness_devices = load.devices;
+                            self.awareness_deliveries = load.deliveries;
+                            self.awareness_activity = load.activity;
+                            self.awareness_error = None;
+                            self.awareness_notice = match action {
+                                AwarenessAction::Register => Some(
+                                    "Notifications enabled for this device. Alerts arrive in \
+                                     this inbox and at any webhook endpoint registered on \
+                                     the server; no APNs/FCM push is configured."
+                                        .into(),
+                                ),
+                                AwarenessAction::Unregister => {
+                                    Some("Notifications disabled for this device.".into())
+                                }
+                                AwarenessAction::Load => None,
+                            };
+                        }
+                        Err(error) => {
+                            if error.unauthorized {
+                                self.on_unauthorized(error);
+                            } else {
+                                self.awareness_error = Some(format!(
+                                    "Agent notifications unavailable: {}",
+                                    error.message
+                                ));
+                            }
+                        }
+                    }
+                }
             }
         }
     }
@@ -4682,6 +4858,7 @@ impl MobileApp {
             | Screen::ThreadFiles(_)
             | Screen::ThreadPullRequests(_)
             | Screen::Diagnostics
+            | Screen::AgentAwareness
             | Screen::Connection => {}
         }
     }
@@ -4834,6 +5011,7 @@ impl eframe::App for MobileApp {
                     self.show_thread_pull_requests(ui, thread_id)
                 }
                 Screen::Diagnostics => self.show_diagnostics(ui),
+                Screen::AgentAwareness => self.show_agent_awareness(ui),
             }
         });
     }
@@ -5683,6 +5861,7 @@ impl MobileApp {
             ("Archived threads", Screen::ArchivedThreads),
             ("Workflows", Screen::Workflows),
             ("Diagnostics", Screen::Diagnostics),
+            ("Notifications", Screen::AgentAwareness),
         ] {
             if big_button(ui, label, true) {
                 self.error = None;
@@ -6178,6 +6357,121 @@ impl MobileApp {
                     ui.small(format!("…and {} more", processes.processes.len() - 50));
                 }
             });
+    }
+
+    fn show_agent_awareness(&mut self, ui: &mut egui::Ui) {
+        let (back, refresh) = self.top_bar(ui, Some("‹ Settings"), "Notifications", true);
+        if back {
+            self.screen = Screen::MobileSettings;
+            return;
+        }
+        if refresh {
+            self.refresh_agent_awareness();
+            return;
+        }
+        if !self.awareness_loaded && !self.busy("agent-awareness") {
+            self.fetch_agent_awareness(AwarenessAction::Load);
+        }
+        if self.busy("agent-awareness") {
+            ui.horizontal(|ui| {
+                ui.spinner();
+                ui.label("Loading agent notifications…");
+            });
+        }
+        if let Some(error) = &self.awareness_error {
+            ui.colored_label(Color32::from_rgb(230, 90, 70), RichText::new(error).size(17.0));
+            if big_button(ui, "Retry", true) {
+                self.awareness_error = None;
+                self.refresh_agent_awareness();
+            }
+            return;
+        }
+        if let Some(notice) = self.awareness_notice.clone() {
+            ui.label(notice);
+            ui.separator();
+        }
+        let registered = self.awareness_registered();
+        ui.strong("Agent alerts on this device");
+        ui.label(if registered {
+            "Enabled: approval, input, completion and failure alerts are recorded for this device."
+        } else {
+            "Disabled: this device is not registered for agent alerts."
+        });
+        ui.label(
+            "Local delivery: alerts land in the inbox below (and at any \
+             webhook endpoint configured on the server). This build has \
+             no APNs/FCM push or iOS Live Activities.",
+        );
+        ui.add_space(4.0);
+        if registered {
+            if big_button(ui, "Disable notifications on this device", true) {
+                self.fetch_agent_awareness(AwarenessAction::Unregister);
+            }
+        } else if big_button(ui, "Enable notifications on this device", true) {
+            self.fetch_agent_awareness(AwarenessAction::Register);
+        }
+        ui.separator();
+
+        if let Some(activity) = self.awareness_activity.clone() {
+            ui.strong("Agent activity right now");
+            ui.label(format!("{} · {}", activity.title, activity.subtitle));
+            let mut open_activity_thread: Option<i64> = None;
+            for row in activity.activities.iter().take(20) {
+                ui.horizontal(|ui| {
+                    ui.label(format!("{} — {}", row.thread_title, row.phase));
+                    if let Some(thread_id) = thread_id_from_deep_link(&row.deep_link)
+                        && ui.button("Open").clicked()
+                    {
+                        open_activity_thread = Some(thread_id);
+                    }
+                });
+            }
+            if let Some(thread_id) = open_activity_thread {
+                self.select_thread(thread_id);
+                return;
+            }
+            ui.separator();
+        }
+
+        ui.strong("Recent alerts");
+        if self.awareness_deliveries.is_empty() {
+            if self.awareness_loaded {
+                ui.label("No alerts delivered yet.");
+            }
+            return;
+        }
+        let deliveries = self.awareness_deliveries.clone();
+        let mut open_thread: Option<i64> = None;
+        egui::ScrollArea::vertical()
+            .id_salt("agent-awareness-deliveries")
+            .auto_shrink([false, false])
+            .show(ui, |ui| {
+                for delivery in &deliveries {
+                    ui.horizontal(|ui| {
+                        ui.strong(&delivery.headline);
+                        ui.label(format!(
+                            "{} · {} · {}",
+                            delivery.phase, delivery.channel, delivery.status
+                        ));
+                    });
+                    if let Some(detail) = &delivery.detail {
+                        ui.label(detail);
+                    }
+                    ui.label(format!(
+                        "{} · {}",
+                        delivery.thread_id, delivery.created_at
+                    ));
+                    if let Some(thread_id) = thread_id_from_deep_link(&delivery.deep_link)
+                        && big_button(ui, "Open thread", true)
+                    {
+                        open_thread = Some(thread_id);
+                    }
+                    ui.separator();
+                }
+            });
+        if let Some(thread_id) = open_thread {
+            self.select_thread(thread_id);
+        }
     }
 
     fn show_composer(&mut self, ctx: &egui::Context, thread_id: i64) {

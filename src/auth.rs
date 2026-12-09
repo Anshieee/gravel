@@ -291,7 +291,7 @@ pub(crate) async fn guard(State(auth): State<Auth>, mut req: Request, next: Next
     };
 
     let path = req.uri().path();
-    let workspace_shell = path == "/";
+    let workspace_shell = path == "/" || path.starts_with("/draft/");
     if !matches!(*req.method(), Method::GET | Method::HEAD | Method::OPTIONS) || path == "/mcp" {
         let origin_ok = match req.headers().get(header::ORIGIN) {
             Some(value) => value
@@ -472,7 +472,7 @@ fn read_only_route(method: &Method, path: &str) -> bool {
     if !matches!(*method, Method::GET | Method::HEAD) {
         return false;
     }
-    if path.starts_with("/api/orchestration/") || path == "/ws" {
+    if path.starts_with("/api/orchestration/") || path.starts_with("/draft/") || path == "/ws" {
         return true;
     }
     if path == "/settings" || path.starts_with("/settings/") {

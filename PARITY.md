@@ -100,8 +100,9 @@ declared in `src/lib.rs` (or the mobile crate root) is **not** wired — say so.
   (`apps/server/src/ws.ts:4741`, methods `WS_METHODS` +
   `ORCHESTRATION_V2_WS_METHODS` in `packages/contracts/src/rpc.ts` /
   `orchestrationV2.ts`). Rust exposes axum routes under `/`, `/api/v1/...`,
-  form POSTs, SSE (`/api/v1/threads/{id}/events`), and `/mcp`
-  (`src/server.rs:129 router()`). There is no `/ws` RPC transport in Rust.
+  form POSTs, SSE (`/api/v1/threads/{id}/events`), `/mcp`, and an Effect-RPC
+  JSON transport at `/ws` (`src/server.rs` `router()`, `src/ws.rs`).
+  Individual RPC coverage and protocol gaps are tracked in §5.
 - Upstream desktop is Electron (`apps/desktop/src/electron/`, IPC in
   `apps/desktop/src/ipc/`); Rust desktop is an eframe app
   (`src/bin/workbench-desktop.rs`, feature `desktop`).
@@ -130,7 +131,7 @@ hierarchy (wired 2026-12-09; see §1b).
 | `_chat.tsx` (workspace layout) | `GET /` `src/server.rs:131 index`, `src/web.rs` shell | Partial | Server-rendered shell, not the React layout; no drag/split panes verified. Visual pass 2026-12-09 (Chromium 1440x900 thread/draft + 390x844 mobile + dark `workbench_theme=dark`): sidebar/search/thread rows/header/composer/inspector geometry and tokens matched to upstream `index.css`; footer fixed to icon row (Settings/Pull requests/Issues/Usage) |
 | `_chat.index.tsx` | `GET /?thread={id}` / `/?project={id}` `src/web.rs` | Partial | Thread list + transcript; upstream home/search/saved-views scope larger |
 | `_chat.$environmentId.$threadId.tsx` | `GET /?thread={id}`, `GET /api/v1/threads/{id}` | Partial | No environment dimension; single-server only |
-| `_chat.draft.$draftId.tsx` | — | Pending | No draft-thread route found |
+| `_chat.draft.$draftId.tsx` | `GET /new` → `GET /draft/{draft_id}`, `draft_index` (`src/server.rs`), browser storage (`assets/workbench-composer.js`) | Partial | 2026-12-09 Chromium created a draft, reloaded its prompt, toggled the inspector, switched its branch, and sent it from a project-free context. Successful submission cleared the saved draft. Attachment persistence, cross-environment drafts, and redirects from a consumed draft URL remain pending. |
 | `_chat.new.tsx` | `POST /thread` form, `POST /api/v1/threads` | Unverified | New-thread form exists; upstream composer controls (model/effort/permissions) not at parity |
 | `_chat.issues.tsx` | `GET /issues`, `src/tracker_panel.rs:29 issues` | Partial | Tracker browse/link; upstream issue detail/edit surfaces larger |
 | `_chat.linked.$viaEnvironmentId.$linkedEnvironmentId.$linkedThreadId.tsx` | — (parent/child links in `src/web.rs:626` only) | Pending | Cross-environment linked-thread route absent |
@@ -152,8 +153,8 @@ hierarchy (wired 2026-12-09; see §1b).
 | `Sidebar.tsx`, `__root.tsx` (workspace wordmark and document title) | `web::sidebar`, `web::render` | Exercised | 2026-12-09 headless Chromium at 1440×900 verified the T3 Code sidebar and document title against the running 0.1.15 reference at port 3773. |
 | `SidebarThreadRow.tsx`, `SidebarSectionHeader` (thread metadata and shelves) | `web::sidebar_thread`, `Store::sidebar_thread_state`, `POST /thread/{id}/settle` | Partial | 2026-12-09 Chromium scratch run checked project badges, environment labels, provider avatars, Done/Limited/Working states, and confirmed a thread moved into the collapsible Settled shelf. Limits are inferred from provider error text. Per-instance avatars, unread status, snooze, and drag ordering are pending. |
 | `OpenInPicker.tsx`, `ProjectScriptsControl.tsx`, `GitActionsControl.tsx` (draft workspace inspector) | `web::draft_inspector`, `draft_workspace::routes`, `workspace::status_detail` | Partial | 2026-12-09 Chromium scratch run verified the editor fixture, project script creation, local branch switching, diff and numstat, and the GitHub publish form against a fixture CLI. Script execution, SSH editors, and other publishing providers are pending. |
-| `ComposerPermissionsSection.tsx`, `GitActionsControl.tsx` (draft composer context) | `web::draft_view`, `assets/workbench-composer.js`, `draft_form` | Partial | 2026-12-09 Chromium at 1440×900 and 390×844 verified the checkout, Git ref, permissions, and active model display. Scratch submission verified the Codex CLI Full access arguments. The provider catalog, reasoning controls, and other providers' Full access modes are pending. |
-| `DraftHeroHeadline.tsx` (start without a project) | `GET /?scratch=true`, `draft_form`, `draft_workspace::ensure_scratch` | Partial | 2026-12-09 Chromium followed the heading action and sent a prompt to an isolated scratch directory. Scratch uses an internal project record and the browser draft lifecycle remains pending. |
+| `ComposerPermissionsSection.tsx`, `GitActionsControl.tsx` (draft composer context) | `web::draft_view`, `assets/workbench-composer.js`, `draft_form` | Partial | 2026-12-09 Chromium at 1440×900 and 390×844 verified the checkout, Git ref, permissions, and active model display. A Codex scratch submission exercised the upstream Full access default and checked the fixture CLI arguments. The provider catalog, reasoning controls, and other providers' Full access modes are pending. |
+| `DraftHeroHeadline.tsx` (start without a project) | `GET /new?scratch=true`, `draft_form`, `draft_workspace::ensure_scratch` | Partial | 2026-12-09 Chromium followed the heading action and sent a prompt to an isolated scratch directory. The thread appears without a project in the workspace and the original project stays selected on return. Scratch uses an internal project record in the API. |
 
 ### 1b. Settings screens — `_chat.settings.*.tsx` → Rust `/settings/*`
 

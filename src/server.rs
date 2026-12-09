@@ -130,6 +130,8 @@ impl Server {
     pub fn router(&self) -> Router {
         Router::new()
             .route("/", get(index))
+            .route("/new", get(new_draft))
+            .route("/draft/{draft_id}", get(draft_index))
             .route("/healthz", get(|| async { "ok" }))
             .route(
                 "/workbench-composer.js",
@@ -999,6 +1001,7 @@ struct Selection {
     archived: bool,
     #[serde(default)]
     scratch: bool,
+    sent_draft: Option<String>,
 }
 
 #[derive(Serialize)]
@@ -1014,8 +1017,84 @@ async fn index(
     headers: HeaderMap,
     Query(query): Query<Selection>,
 ) -> WebResult<Html<String>> {
+    render_workspace(app, principal, headers, query, None).await
+}
+
+async fn new_draft(Query(query): Query<Selection>) -> WebResult<Redirect> {
+    let mut hex = random_hex::<16>()?;
+    hex.replace_range(12..13, "4");
+    let variant = u8::from_str_radix(&hex[16..17], 16).expect("generated hex");
+    hex.replace_range(16..17, &format!("{:x}", (variant & 3) | 8));
+    let draft = format!(
+        "{}-{}-{}-{}-{}",
+        &hex[..8],
+        &hex[8..12],
+        &hex[12..16],
+        &hex[16..20],
+        &hex[20..]
+    );
+    Ok(Redirect::to(&draft_url(
+        &draft,
+        query.project,
+        query.scratch,
+    )))
+}
+
+pub(crate) fn valid_draft_id(id: &str) -> bool {
+    id.len() == 36
+        && id.bytes().enumerate().all(|(index, byte)| match index {
+            8 | 13 | 18 | 23 => byte == b'-',
+            _ => byte.is_ascii_hexdigit(),
+        })
+}
+
+pub(crate) fn draft_url(id: &str, project_id: Option<i64>, scratch: bool) -> String {
+    if scratch {
+        format!("/draft/{id}?scratch=true")
+    } else if let Some(project_id) = project_id {
+        format!("/draft/{id}?project={project_id}")
+    } else {
+        format!("/draft/{id}")
+    }
+}
+
+async fn draft_index(
+    State(app): State<App>,
+    Extension(principal): Extension<Principal>,
+    RoutePath(draft_id): RoutePath<String>,
+    headers: HeaderMap,
+    Query(mut query): Query<Selection>,
+) -> WebResult<Html<String>> {
+    if !valid_draft_id(&draft_id) {
+        return Err(ApiError::missing("Draft not found"));
+    }
+    query.thread = None;
+    render_workspace(app, principal, headers, query, Some(&draft_id)).await
+}
+
+async fn render_workspace(
+    app: App,
+    principal: Principal,
+    headers: HeaderMap,
+    query: Selection,
+    draft_id: Option<&str>,
+) -> WebResult<Html<String>> {
     let selected = query.thread.map(|id| app.snapshot(id)).transpose()?;
-    let projects = app.store.projects()?;
+    let scratch_path = crate::ws::data_base(&app).join("scratch");
+    let mut scratch_project_id = None;
+    let mut projects = app.store.projects()?;
+    projects.retain(|project| {
+        if Path::new(&project.path) == scratch_path {
+            scratch_project_id = Some(project.id);
+            false
+        } else {
+            true
+        }
+    });
+    let scratch = query.scratch
+        || query
+            .project
+            .is_some_and(|id| Some(id) == scratch_project_id);
     let threads = app
         .store
         .threads(query.archived || selected.as_ref().is_some_and(|s| s.thread.archived))?;
@@ -1029,7 +1108,7 @@ async fn index(
     let default_runtime_mode = settings
         .as_ref()
         .and_then(|settings| settings["defaultRuntimeMode"].as_str());
-    let draft_project = if query.scratch || selected.is_some() {
+    let draft_project = if scratch || selected.is_some() {
         None
     } else {
         query
@@ -1064,7 +1143,13 @@ async fn index(
         limited_threads: &limited_threads,
         draft_project,
         draft_workspace: draft_workspace.as_ref(),
-        scratch: query.scratch,
+        scratch,
+        scratch_project_id,
+        draft_id,
+        sent_draft: query
+            .sent_draft
+            .as_deref()
+            .filter(|id| selected.is_some() && valid_draft_id(id)),
         default_runtime_mode,
         notice: None,
         signed_in: app.auth.requires_token(),
@@ -1152,6 +1237,7 @@ async fn thread_form(State(app): State<App>, Form(form): Form<ThreadForm>) -> Re
 }
 
 async fn draft_form(State(app): State<App>, request: Request) -> Response {
+    let mut back = "/".to_owned();
     let result = async {
         let input = attachments::prompt_from_request(request).await?;
         let field = |name: &str| {
@@ -1163,6 +1249,10 @@ async fn draft_form(State(app): State<App>, request: Request) -> Response {
         };
         let project_id = field("project_id").and_then(|value| value.parse().ok());
         let scratch = field("scratch").is_some_and(|value| value == "true");
+        let draft_id = field("draft_id").filter(|id| valid_draft_id(id));
+        if let Some(draft_id) = draft_id {
+            back = draft_url(draft_id, project_id, scratch);
+        }
         let provider = field("provider").cloned().unwrap_or_else(|| "codex".into());
         check_available(&provider)?;
         let title: String = input
@@ -1191,6 +1281,7 @@ async fn draft_form(State(app): State<App>, request: Request) -> Response {
         };
         let branch = field("branch").cloned();
         let model = field("model").cloned();
+        let draft_id = draft_id.cloned();
         let prompt = input.into_prompt()?;
         validate_prompt(&prompt)?;
         let form = NewThread {
@@ -1209,10 +1300,15 @@ async fn draft_form(State(app): State<App>, request: Request) -> Response {
         };
         let thread = app.add_thread_with_access(form, full_access).await?;
         app.send(thread.id, prompt).await?;
-        Ok(thread_url(thread.id))
+        let mut url = thread_url(thread.id);
+        if let Some(draft_id) = draft_id {
+            use std::fmt::Write;
+            write!(url, "&sent_draft={draft_id}").unwrap();
+        }
+        Ok(url)
     }
     .await;
-    form_response(result, "/")
+    form_response(result, &back)
 }
 
 async fn settings_form(

@@ -2,7 +2,7 @@ use std::path::Path;
 
 use axum::{
     Form, Router,
-    extract::{Path as RoutePath, State},
+    extract::{Path as RoutePath, Query, State},
     response::{Html, Response},
     routing::{get, post},
 };
@@ -11,7 +11,7 @@ use serde_json::json;
 
 use crate::{
     forge, panels,
-    server::{ApiError, App, form_response, validate_label},
+    server::{ApiError, App, draft_url, form_response, valid_draft_id, validate_label},
     store::{Project, ProjectScript},
     web::esc,
     workspace::{self, StatusDetail},
@@ -80,8 +80,18 @@ fn project(app: &App, id: i64) -> Result<Project> {
         .ok_or_else(|| ApiError::missing("Project not found"))
 }
 
-fn project_url(id: i64) -> String {
-    format!("/?project={id}")
+#[derive(Deserialize)]
+struct ReturnToDraft {
+    draft: Option<String>,
+}
+
+impl ReturnToDraft {
+    fn project_url(&self, id: i64) -> String {
+        match self.draft.as_deref().filter(|id| valid_draft_id(id)) {
+            Some(draft) => draft_url(draft, Some(id), false),
+            None => format!("/?project={id}"),
+        }
+    }
 }
 
 #[derive(Deserialize)]
@@ -92,9 +102,10 @@ struct EditorForm {
 async fn open_editor(
     State(app): State<App>,
     RoutePath(id): RoutePath<i64>,
+    Query(context): Query<ReturnToDraft>,
     Form(form): Form<EditorForm>,
 ) -> Response {
-    let url = project_url(id);
+    let url = context.project_url(id);
     let result = async {
         let project = project(&app, id)?;
         ws::open_in_editor(&json!({"cwd": project.path, "editor": form.editor}))
@@ -114,9 +125,10 @@ struct BranchForm {
 async fn switch_branch(
     State(app): State<App>,
     RoutePath(id): RoutePath<i64>,
+    Query(context): Query<ReturnToDraft>,
     Form(form): Form<BranchForm>,
 ) -> Response {
-    let url = project_url(id);
+    let url = context.project_url(id);
     let result = async {
         let project = project(&app, id)?;
         let cwd = Path::new(&project.path);
@@ -144,9 +156,10 @@ struct PublishForm {
 async fn publish(
     State(app): State<App>,
     RoutePath(id): RoutePath<i64>,
+    Query(context): Query<ReturnToDraft>,
     Form(form): Form<PublishForm>,
 ) -> Response {
-    let url = project_url(id);
+    let url = context.project_url(id);
     let result = async {
         let project = project(&app, id)?;
         let name = form.name.trim();
@@ -183,7 +196,11 @@ async fn publish(
     form_response(result, &url)
 }
 
-async fn changes(State(app): State<App>, RoutePath(id): RoutePath<i64>) -> Result<Html<String>> {
+async fn changes(
+    State(app): State<App>,
+    RoutePath(id): RoutePath<i64>,
+    Query(context): Query<ReturnToDraft>,
+) -> Result<Html<String>> {
     let project = project(&app, id)?;
     let cwd = Path::new(&project.path);
     let status = workspace::status_detail(cwd)
@@ -203,7 +220,8 @@ async fn changes(State(app): State<App>, RoutePath(id): RoutePath<i64>) -> Resul
     Ok(Html(panels::document(
         "Uncommitted changes",
         &format!(
-            r#"<p><a href="/?project={id}">Back to {}</a></p><h1>Uncommitted changes</h1><ul>{files}</ul><pre>{}</pre>"#,
+            r#"<p><a href="{}">Back to {}</a></p><h1>Uncommitted changes</h1><ul>{files}</ul><pre>{}</pre>"#,
+            esc(&context.project_url(id)),
             esc(&project.name),
             esc(&diff),
         ),
@@ -219,9 +237,10 @@ struct ScriptForm {
 async fn add_script(
     State(app): State<App>,
     RoutePath(id): RoutePath<i64>,
+    Query(context): Query<ReturnToDraft>,
     Form(form): Form<ScriptForm>,
 ) -> Response {
-    let url = project_url(id);
+    let url = context.project_url(id);
     let result = (|| {
         project(&app, id)?;
         let name = validate_label(&form.name, 96, "Script name")?;
@@ -242,8 +261,9 @@ async fn add_script(
 async fn delete_script(
     State(app): State<App>,
     RoutePath((id, script)): RoutePath<(i64, i64)>,
+    Query(context): Query<ReturnToDraft>,
 ) -> Response {
-    let url = project_url(id);
+    let url = context.project_url(id);
     let result = app
         .store
         .delete_project_script(id, script)

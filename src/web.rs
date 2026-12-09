@@ -31,6 +31,9 @@ pub struct Page<'a> {
     pub draft_project: Option<&'a Project>,
     pub draft_workspace: Option<&'a DraftWorkspace>,
     pub scratch: bool,
+    pub scratch_project_id: Option<i64>,
+    pub draft_id: Option<&'a str>,
+    pub sent_draft: Option<&'a str>,
     pub default_runtime_mode: Option<&'a str>,
     pub notice: Option<&'a str>,
     pub signed_in: bool,
@@ -483,9 +486,14 @@ fn thread_inspector(page: &Page<'_>, thread: &Thread) -> String {
         r#"<aside class="inspector" aria-label="Thread details"><section class="inspector-card">"#,
     );
     out.push_str("<dl class=\"meta-line\" aria-label=\"Thread details\">\n");
+    let project = if Some(thread.project_id) == page.scratch_project_id {
+        "No project".to_owned()
+    } else {
+        project_label(page.projects, thread.project_id)
+    };
     out.push_str(&format!(
         "<div><dt>Project</dt> <dd>{}</dd></div>\n",
-        esc(&project_label(page.projects, thread.project_id))
+        esc(&project)
     ));
     out.push_str(&format!(
         "<div class=\"meta-path\"><dt>Working directory</dt> <dd><code>{}</code></dd></div>\n",
@@ -863,21 +871,21 @@ fn sidebar(page: &Page<'_>) -> String {
             symbol("folder"),
         ).unwrap();
         if page.projects.len() < 2 {
-            out.push_str(&icon_link("edit", "New thread", "/"));
+            out.push_str(&icon_link("edit", "New thread", "/new"));
         } else {
             write!(out, r#"<details class="new-thread-picker"><summary class="icon-control" title="New thread" aria-label="New thread">{}</summary><nav class="draft-popover" aria-label="Projects">"#,
                 symbol("edit")).unwrap();
             for project in page.projects {
                 write!(
                     out,
-                    r#"<a href="/?project={}">{}{}</a>"#,
+                    r#"<a href="/new?project={}">{}{}</a>"#,
                     project.id,
                     project_badge(project),
                     esc(&project.name)
                 )
                 .unwrap();
             }
-            out.push_str(r#"<a href="/?scratch=true">No project</a></nav></details>"#);
+            out.push_str(r#"<a href="/new?scratch=true">No project</a></nav></details>"#);
         }
     }
     out.push_str(r#"</div></header><div class="sidebar-scroll">"#);
@@ -942,8 +950,9 @@ fn thread_header(page: &Page<'_>, project: Option<&Project>, title: &str) -> Str
     out.push_str(&symbol("sidebar"));
     out.push_str("</label>");
     if let Some(project) = project {
-        write!(out, r#"<a href="/?project={}" class="breadcrumb-project">{}{}</a><span class="breadcrumb-separator">/</span>"#,
-            project.id, project_badge(project), esc(&project.name)).unwrap();
+        let url = draft_context_url(page, Some(project.id), false);
+        write!(out, r#"<a href="{}" class="breadcrumb-project">{}{}</a><span class="breadcrumb-separator">/</span>"#,
+            esc(&url), project_badge(project), esc(&project.name)).unwrap();
     }
     write!(
         out,
@@ -951,30 +960,25 @@ fn thread_header(page: &Page<'_>, project: Option<&Project>, title: &str) -> Str
         esc(title)
     )
     .unwrap();
-    let location = match page.selected {
-        Some(thread) => format!("/?thread={}&inspector={}", thread.id, !page.inspector),
-        None if page.scratch => format!("/?scratch=true&inspector={}", !page.inspector),
-        None if let Some(project) = project => {
-            format!("/?project={}&inspector={}", project.id, !page.inspector)
-        }
-        None => format!("/?inspector={}", !page.inspector),
+    let context = match page.selected {
+        Some(thread) => format!("/?thread={}", thread.id),
+        None => draft_context_url(page, project.map(|project| project.id), page.scratch),
     };
-    out.push_str(&icon_link(
-        "details",
-        if page.inspector {
-            "Hide details"
-        } else {
-            "Show details"
-        },
-        &location,
-    ));
-    if page.selected.is_none()
-        && !page.inspector_explicit
-        && !page.scratch
-        && let Some(project) = project
-    {
-        write!(out, r#"<a class="icon-control mobile-draft-details" href="/?project={}&amp;inspector=true" aria-label="Show details" title="Show details">{}</a>"#,
-            project.id, symbol("details")).unwrap();
+    let separator = if context.contains('?') { '&' } else { '?' };
+    if page.selected.is_some() || project.is_some() {
+        out.push_str(&icon_link(
+            "details",
+            if page.inspector {
+                "Hide details"
+            } else {
+                "Show details"
+            },
+            &format!("{context}{separator}inspector={}", !page.inspector),
+        ));
+    }
+    if page.selected.is_none() && !page.inspector_explicit && !page.scratch && project.is_some() {
+        write!(out, r#"<a class="icon-control mobile-draft-details" href="{}" aria-label="Show details" title="Show details">{}</a>"#,
+            esc(&format!("{context}{separator}inspector=true")), symbol("details")).unwrap();
     }
     if let Some(thread) = page.selected.filter(|_| page.can_operate) {
         out.push_str(&icon_link(
@@ -992,12 +996,27 @@ fn thread_header(page: &Page<'_>, project: Option<&Project>, title: &str) -> Str
     out
 }
 
+fn draft_context_url(page: &Page<'_>, project_id: Option<i64>, scratch: bool) -> String {
+    match page.draft_id {
+        Some(id) => crate::server::draft_url(id, project_id, scratch),
+        None if scratch => "/?scratch=true".into(),
+        None if let Some(project_id) = project_id => format!("/?project={project_id}"),
+        None => "/".into(),
+    }
+}
+
+fn draft_action_query(page: &Page<'_>) -> String {
+    page.draft_id
+        .map_or_else(String::new, |id| format!("?draft={id}"))
+}
+
 fn branch_picker(
     out: &mut String,
     id: i64,
     workspace: &DraftWorkspace,
     branch: &str,
     inspector: bool,
+    query: &str,
 ) {
     let class = if inspector {
         " class=\"inspector-row\""
@@ -1017,7 +1036,7 @@ fn branch_picker(
     write!(
         out,
         r#"<details class="draft-branch"><summary{class}>{}<span>{}</span>{}</summary>
-<form class="draft-popover" method="post" action="/project/{id}/branch">
+<form class="draft-popover" method="post" action="/project/{id}/branch{query}">
 <label>Local branch <select name="branch">"#,
         symbol("git"),
         esc(branch),
@@ -1039,6 +1058,7 @@ fn draft_inspector(
     branch: &str,
 ) -> String {
     let id = project.id;
+    let query = draft_action_query(page);
     let mut out = format!(
         r#"<aside class="inspector" aria-label="Project details"><section class="inspector-card draft-inspector">
 <details><summary class="inspector-row">{}<span>{}</span>{}{}</summary><p class="inspector-path"><code>{}</code></p>"#,
@@ -1053,8 +1073,8 @@ fn draft_inspector(
         for other in page.projects.iter().filter(|other| other.id != id) {
             write!(
                 out,
-                r#"<a href="/?project={}">{}</a>"#,
-                other.id,
+                r#"<a href="{}">{}</a>"#,
+                esc(&draft_context_url(page, Some(other.id), false)),
                 esc(&other.name)
             )
             .unwrap();
@@ -1070,7 +1090,7 @@ fn draft_inspector(
             write!(
                 out,
                 r#"<details><summary class="inspector-row">{}<span>Open in editor</span>{}</summary>
-<form method="post" action="/project/{id}/editor" class="draft-inspector-form">
+<form method="post" action="/project/{id}/editor{query}" class="draft-inspector-form">
 <label>Editor <select name="editor">"#,
                 symbol("external"),
                 symbol("chevron")
@@ -1089,14 +1109,14 @@ fn draft_inspector(
         }
         for script in &workspace.scripts {
             write!(out, r#"<details><summary class="inspector-row">{}<span>{}</span>{}</summary>
-<div class="draft-inspector-form"><code>{}</code><form method="post" action="/project/{id}/scripts/{}/delete">
+<div class="draft-inspector-form"><code>{}</code><form method="post" action="/project/{id}/scripts/{}/delete{query}">
 <button class="btn" type="submit">Remove script</button></form></div></details>"#,
                 symbol("terminal"), esc(&script.name), symbol("chevron"), esc(&script.command), script.id).unwrap();
         }
         write!(
             out,
             r#"<details><summary class="inspector-row">{}<span>Add project script</span></summary>
-<form method="post" action="/project/{id}/scripts" class="draft-inspector-form">
+<form method="post" action="/project/{id}/scripts{query}" class="draft-inspector-form">
 <label>Name <input name="name" required maxlength="96"></label>
 <label>Command <textarea name="command" required maxlength="4096" rows="2"></textarea></label>
 <button class="btn" type="submit">Add script</button></form></details>"#,
@@ -1106,7 +1126,7 @@ fn draft_inspector(
     }
     out.push_str(r#"<div class="inspector-footer">"#);
     if page.can_operate {
-        branch_picker(&mut out, id, workspace, branch, true);
+        branch_picker(&mut out, id, workspace, branch, true, &query);
     } else {
         write!(
             out,
@@ -1119,7 +1139,7 @@ fn draft_inspector(
     if let Some(status) = &workspace.status {
         if page.can_operate && !status.has_primary_remote && status.ref_name.is_some() {
             write!(out, r#"<details><summary class="inspector-row">{}<span>Publish repository</span>{}</summary>
-<form method="post" action="/project/{id}/publish" class="draft-inspector-form">
+<form method="post" action="/project/{id}/publish{query}" class="draft-inspector-form">
 <label>GitHub repository <input name="name" placeholder="owner/repository" required maxlength="200"></label>
 <label>Visibility <select name="visibility"><option value="private">Private</option><option value="public">Public</option></select></label>
 <button class="btn" type="submit">Publish and push</button></form></details>"#,
@@ -1145,7 +1165,7 @@ fn draft_inspector(
         if page.can_operate {
             write!(
                 out,
-                r#"<a class="inspector-row" href="/project/{id}/changes">{row}</a>"#
+                r#"<a class="inspector-row" href="/project/{id}/changes{query}">{row}</a>"#
             )
             .unwrap();
         } else {
@@ -1190,11 +1210,24 @@ fn draft_view(page: &Page<'_>) -> String {
         .unwrap();
     }
     if page.can_operate && project.is_some() {
-        out.push_str(
-            r#"<a class="draft-scratch-link" href="/?scratch=true">or start without a project</a>"#,
+        let url = page.draft_id.map_or_else(
+            || "/new?scratch=true".into(),
+            |_| draft_context_url(page, None, true),
         );
+        write!(
+            out,
+            r#"<a class="draft-scratch-link" href="{}">or start without a project</a>"#,
+            esc(&url)
+        )
+        .unwrap();
     } else if page.scratch && !page.projects.is_empty() {
-        out.push_str(r#"<a class="draft-scratch-link" href="/">Choose a project</a>"#);
+        let url = draft_context_url(page, None, false);
+        write!(
+            out,
+            r#"<a class="draft-scratch-link" href="{}">Choose a project</a>"#,
+            esc(&url)
+        )
+        .unwrap();
     }
     if page.can_operate {
         let target = if let Some(project) = project {
@@ -1205,6 +1238,12 @@ fn draft_view(page: &Page<'_>) -> String {
         } else {
             r#"<input name="scratch" type="hidden" value="true">"#.to_owned()
         };
+        let draft_field = page.draft_id.map_or_else(String::new, |id| {
+            format!(
+                r#"<input name="draft_id" type="hidden" value="{}">"#,
+                esc(id)
+            )
+        });
         let last_thread = page.threads.iter().find(|thread| {
             project.is_none_or(|project| thread.project_id == project.id)
                 && page
@@ -1230,14 +1269,14 @@ fn draft_view(page: &Page<'_>) -> String {
         );
         let supports_full_access =
             provider.is_some_and(|provider| crate::provider::supports_full_access(provider.id));
-        let (mode, permissions) = match page.default_runtime_mode {
-            Some("full-access") if supports_full_access => ("full-access", "Full access"),
-            Some("auto-accept-edits") => ("auto-accept-edits", "Workspace write"),
+        let (mode, permissions) = match page.default_runtime_mode.unwrap_or("full-access") {
+            "full-access" if supports_full_access => ("full-access", "Full access"),
+            "auto-accept-edits" => ("auto-accept-edits", "Workspace write"),
             _ => ("approval-required", "Read only"),
         };
         write!(out,
             r#"<form class="composer-form" id="draft-composer" action="/thread/draft" method="post" enctype="multipart/form-data">
-{target}
+{target}{draft_field}
 <label class="visually-hidden" for="draft-prompt">Prompt</label>
 <textarea id="draft-prompt" name="prompt" rows="2" placeholder="Ask anything. @ files, $ skills, / commands"></textarea>
 <div class="composer-toolbar">{}<span class="spacer"></span>
@@ -1256,7 +1295,14 @@ fn draft_view(page: &Page<'_>) -> String {
             write!(out, r#"<details class="checkout-picker"><summary>{} <span data-checkout-label>Current checkout</span></summary>
 <div class="draft-popover"><label>New worktree branch <input name="branch" form="draft-composer" autocomplete="off"></label></div></details><span class="context-dot">·</span>"#,
                 symbol("folder")).unwrap();
-            branch_picker(&mut out, project.id, workspace, branch, false);
+            branch_picker(
+                &mut out,
+                project.id,
+                workspace,
+                branch,
+                false,
+                &draft_action_query(page),
+            );
         } else {
             write!(out, "<span>{} No project</span>", symbol("folder")).unwrap();
         }
@@ -1301,16 +1347,19 @@ pub fn render(page: Page<'_>) -> String {
         ),
         1,
     );
-    if page.selected.is_none() && page.can_operate {
+    if (page.selected.is_none() && page.can_operate) || page.sent_draft.is_some() {
         out = out.replacen(
             "</head>",
             r#"<script src="/workbench-composer.js" defer></script></head>"#,
             1,
         );
     }
-    out.push_str(r##"<body class="workspace-app"><a class="skip-link" href="#main-content">Skip to main content</a>
+    let sent_draft = page.sent_draft.map_or_else(String::new, |id| {
+        format!(r#" data-sent-draft="{}""#, esc(id))
+    });
+    write!(out, r##"<body class="workspace-app"{sent_draft}><a class="skip-link" href="#main-content">Skip to main content</a>
 <input id="sidebar-closed" class="visually-hidden" type="checkbox" aria-label="Hide sidebar">
-<div class="layout">"##);
+<div class="layout">"##).unwrap();
     out.push_str(&sidebar(&page));
     out.push_str(r#"<main class="main" id="main-content">"#);
     if let Some(notice) = page.notice.filter(|notice| !notice.trim().is_empty()) {
@@ -1425,6 +1474,9 @@ mod tests {
             draft_project: projects.first(),
             draft_workspace: None,
             scratch: false,
+            scratch_project_id: None,
+            draft_id: None,
+            sent_draft: None,
             default_runtime_mode: None,
             notice: Some("Saved <ok>"),
             signed_in: false,

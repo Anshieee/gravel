@@ -6951,3 +6951,347 @@ async fn voice_endpoints_report_unsupported_and_store_keys() -> Result<()> {
     assert!(page.contains("OpenAI key"), "{page}");
     Ok(())
 }
+
+/// Provider install/auth honest states, feedback persistence, MCP
+/// sign-in refusals, and ACP registry prepare/uninstall against a
+/// loopback fixture index + archive (tar.gz built in-test).
+#[cfg(unix)]
+#[tokio::test]
+async fn provider_setup_states_feedback_and_acp_prepare_uninstall() -> Result<()> {
+    use futures_util::{SinkExt as _, StreamExt as _};
+    use std::os::unix::fs::PermissionsExt as _;
+    use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
+
+    // Build a tiny registry binary archive fixture.
+    let directory = tempfile::tempdir()?;
+    let src = directory.path().join("pkg-src");
+    std::fs::create_dir_all(src.join("pkg"))?;
+    std::fs::write(src.join("pkg/agent"), "#!/bin/sh\necho fixture-agent\n")?;
+    {
+        let mut perms = std::fs::metadata(src.join("pkg/agent"))?.permissions();
+        perms.set_mode(0o755);
+        std::fs::set_permissions(src.join("pkg/agent"), perms)?;
+    }
+    let archive_path = directory.path().join("agent.tar.gz");
+    anyhow::ensure!(
+        std::process::Command::new("tar")
+            .args(["-czf", archive_path.to_str().unwrap(), "-C", src.to_str().unwrap(), "pkg"])
+            .status()?
+            .success(),
+        "tar fixture failed"
+    );
+    let archive_bytes = std::fs::read(&archive_path)?;
+    let sha_out = std::process::Command::new("sha256sum")
+        .arg(&archive_path)
+        .output()?;
+    let sha256 = String::from_utf8_lossy(&sha_out.stdout)
+        .split_whitespace()
+        .next()
+        .unwrap()
+        .to_string();
+    let arch = match std::env::consts::ARCH {
+        "x86_64" => "x86_64",
+        "aarch64" => "aarch64",
+        other => anyhow::bail!("unsupported test arch {other}"),
+    };
+    let target = format!("{}-{arch}", std::env::consts::OS.replace("macos", "darwin"));
+
+    // Fixture registry+archive HTTP server.
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
+    let fixture_addr = listener.local_addr()?;
+    let registry_body = json!({
+        "version": "1.0.0",
+        "agents": [{
+            "id": "test-acp", "name": "Test Agent", "version": "1.2.3",
+            "description": "Fixture agent",
+            "distribution": { "binary": { target.as_str(): {
+                "archive": format!("http://{fixture_addr}/agent.tar.gz"),
+                "cmd": "pkg/agent",
+                "sha256": sha256,
+            } } },
+        }],
+    })
+    .to_string();
+    let fixture_server = tokio::spawn(async move {
+        loop {
+            let Ok((mut stream, _)) = listener.accept().await else {
+                continue;
+            };
+            let registry_body = registry_body.clone();
+            let archive_bytes = archive_bytes.clone();
+            tokio::spawn(async move {
+                let mut buf = [0u8; 2048];
+                let _ = stream.read(&mut buf).await;
+                let request = String::from_utf8_lossy(&buf);
+                let (content_type, body): (&str, Vec<u8>) = if request.contains("agent.tar.gz") {
+                    ("application/gzip", archive_bytes)
+                } else {
+                    ("application/json", registry_body.into_bytes())
+                };
+                let head = format!(
+                    "HTTP/1.1 200 OK\r\ncontent-type: {content_type}\r\ncontent-length: {}\r\nconnection: close\r\n\r\n",
+                    body.len()
+                );
+                let _ = stream.write_all(head.as_bytes()).await;
+                let _ = stream.write_all(&body).await;
+                let _ = stream.shutdown().await;
+            });
+        }
+    });
+    let _url_guard = EnvGuard::set(
+        "WORKBENCH_ACP_REGISTRY_URL",
+        &format!("http://{fixture_addr}/registry.json"),
+    );
+    let fake_home = directory.path().join("home");
+    std::fs::create_dir_all(&fake_home)?;
+    let _home_guard = EnvGuard::set("HOME", fake_home.to_str().unwrap());
+
+    let store = Store::open(Path::new(":memory:"))?;
+    let project = store.add_project(directory.path().to_str().unwrap(), "Demo")?;
+    let thread = store.add_thread(
+        project.id,
+        &project.path,
+        &workbench::store::ThreadSettings {
+            title: "Provider thread".into(),
+            provider: "codex".into(),
+            model: None,
+            writable: true,
+        },
+    )?;
+    let server = Server::new(
+        store.clone(),
+        directory.path().join("worktrees"),
+        None,
+        None,
+    )?;
+    let ws_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
+    let addr = ws_listener.local_addr()?;
+    let serve_router = server.router();
+    let serve = tokio::spawn(async move {
+        let _ = axum::serve(ws_listener, serve_router).await;
+    });
+    let (mut socket, _) =
+        tokio_tungstenite::connect_async(format!("ws://{addr}/ws?orchestrationProtocol=2")).await?;
+    type ClientSocket = tokio_tungstenite::WebSocketStream<
+        tokio_tungstenite::MaybeTlsStream<tokio::net::TcpStream>,
+    >;
+    async fn recv_json(socket: &mut ClientSocket) -> Result<Value> {
+        let message = tokio::time::timeout(Duration::from_secs(15), socket.next())
+            .await?
+            .expect("frame")?;
+        Ok(serde_json::from_str(&message.into_text()?)?)
+    }
+    async fn send_json(socket: &mut ClientSocket, value: Value) -> Result<()> {
+        socket
+            .send(tokio_tungstenite::tungstenite::Message::Text(
+                value.to_string().into(),
+            ))
+            .await?;
+        Ok(())
+    }
+    async fn request(
+        socket: &mut ClientSocket,
+        id: i64,
+        tag: &str,
+        payload: Value,
+    ) -> Result<Value> {
+        send_json(
+            socket,
+            json!({"_tag": "Request", "id": id, "tag": tag, "payload": payload, "headers": []}),
+        )
+        .await?;
+        recv_json(socket).await
+    }
+
+    // ACP prepare installs the fixture binary; uninstall removes it.
+    let reply = request(
+        &mut socket,
+        1,
+        "server.prepareAcpRegistryAgent",
+        json!({ "agentId": "test-acp" }),
+    )
+    .await?;
+    assert_eq!(reply["exit"]["_tag"], "Success", "{reply}");
+    assert_eq!(reply["exit"]["value"]["prepared"], true);
+    assert_eq!(reply["exit"]["value"]["distribution"], "binary");
+    assert_eq!(reply["exit"]["value"]["version"], "1.2.3");
+    let exe = directory
+        .path()
+        .join("acp-tools/test-acp/1.2.3")
+        .join(&target)
+        .join("pkg/agent");
+    assert!(exe.is_file(), "prepared executable missing at {exe:?}");
+    assert_eq!(std::fs::read_to_string(&exe)?, "#!/bin/sh\necho fixture-agent\n");
+    #[cfg(unix)]
+    assert_ne!(
+        std::fs::metadata(&exe)?.permissions().mode() & 0o111,
+        0,
+        "prepared executable must be executable"
+    );
+    let reply = request(
+        &mut socket,
+        2,
+        "server.prepareAcpRegistryAgent",
+        json!({ "agentId": "test-acp" }),
+    )
+    .await?;
+    assert_eq!(reply["exit"]["_tag"], "Success", "{reply}");
+    let reply = request(
+        &mut socket,
+        3,
+        "server.prepareAcpRegistryAgent",
+        json!({ "agentId": "nope-acp" }),
+    )
+    .await?;
+    assert!(
+        reply["exit"]["cause"][0]["defect"].as_str().unwrap().contains("agent_not_found"),
+        "{reply}"
+    );
+    let reply = request(
+        &mut socket,
+        4,
+        "server.uninstallAcpRegistryManagedBinary",
+        json!({ "agentId": "test-acp" }),
+    )
+    .await?;
+    assert_eq!(reply["exit"]["value"]["removed"], true, "{reply}");
+    assert!(!exe.exists());
+    let reply = request(
+        &mut socket,
+        5,
+        "server.uninstallAcpRegistryManagedBinary",
+        json!({ "agentId": "test-acp" }),
+    )
+    .await?;
+    assert_eq!(reply["exit"]["value"]["removed"], false, "{reply}");
+
+    // Install subscribe: catalog state for a known driver; bogus dies.
+    send_json(
+        &mut socket,
+        json!({"_tag": "Request", "id": 6, "tag": "provider.install.subscribe", "payload": { "instanceId": "codex" }, "headers": []}),
+    )
+    .await?;
+    let frame = recv_json(&mut socket).await?;
+    assert_eq!(frame["values"][0]["driver"], "codex", "{frame}");
+    assert_eq!(frame["values"][0]["phase"], "idle", "{frame}");
+    send_json(&mut socket, json!({"_tag": "Interrupt", "requestId": 6})).await?;
+    send_json(
+        &mut socket,
+        json!({"_tag": "Request", "id": 7, "tag": "provider.install.subscribe", "payload": { "instanceId": "nope" }, "headers": []}),
+    )
+    .await?;
+    let frame = recv_json(&mut socket).await?;
+    assert_eq!(frame["exit"]["_tag"], "Failure", "{frame}");
+    assert!(
+        frame["exit"]["cause"][0]["defect"].as_str().unwrap().contains("unknown provider instance"),
+        "{frame}"
+    );
+
+    // Auth subscribe reports detection state; flows refuse honestly.
+    send_json(
+        &mut socket,
+        json!({"_tag": "Request", "id": 8, "tag": "provider.auth.subscribe", "payload": { "instanceId": "codex" }, "headers": []}),
+    )
+    .await?;
+    let frame = recv_json(&mut socket).await?;
+    assert_eq!(frame["values"][0]["phase"], "idle", "{frame}");
+    assert_eq!(frame["values"][0]["methods"][0]["id"], "cli", "{frame}");
+    assert!(
+        frame["values"][0]["message"].as_str().unwrap().contains("No Codex credentials"),
+        "{frame}"
+    );
+    send_json(&mut socket, json!({"_tag": "Interrupt", "requestId": 8})).await?;
+    let reply = request(
+        &mut socket,
+        9,
+        "provider.auth.start",
+        json!({ "instanceId": "codex" }),
+    )
+    .await?;
+    assert!(
+        reply["exit"]["cause"][0]["defect"].as_str().unwrap().contains("provider CLI"),
+        "{reply}"
+    );
+    let reply = request(
+        &mut socket,
+        10,
+        "provider.auth.logout",
+        json!({ "instanceId": "codex" }),
+    )
+    .await?;
+    assert_eq!(reply["exit"]["_tag"], "Failure", "{reply}");
+    let reply = request(
+        &mut socket,
+        11,
+        "provider.consumeResetCredit",
+        json!({ "instanceId": "codex" }),
+    )
+    .await?;
+    assert!(
+        reply["exit"]["cause"][0]["defect"].as_str().unwrap().contains("not available"),
+        "{reply}"
+    );
+    let reply = request(
+        &mut socket,
+        12,
+        "provider.chatgpt.reconnect-profile",
+        json!({ "instanceId": "codex", "methodId": "m1" }),
+    )
+    .await?;
+    assert_eq!(reply["exit"]["_tag"], "Success", "{reply}");
+    assert_eq!(reply["exit"]["value"], Value::Null, "{reply}");
+
+    // Feedback persists locally with a returned id.
+    let reply = request(
+        &mut socket,
+        13,
+        "provider.uploadFeedback",
+        json!({ "threadId": thread.id.to_string(), "reason": "wrong answer" }),
+    )
+    .await?;
+    assert_eq!(reply["exit"]["_tag"], "Success", "{reply}");
+    let feedback_id = reply["exit"]["value"]["feedbackId"].as_str().unwrap().to_string();
+    assert!(feedback_id.starts_with("fb_"), "{feedback_id}");
+    let stored: Value = serde_json::from_str(
+        &std::fs::read_to_string(directory.path().join(format!("feedback/{feedback_id}.json")))?,
+    )?;
+    assert_eq!(stored["threadId"], thread.id);
+    assert_eq!(stored["reason"], "wrong answer");
+
+    // MCP sign-in/gateway: sign-out no-ops, sign-in refuses.
+    let reply = request(
+        &mut socket,
+        14,
+        "mcpGateway.signOut",
+        json!({ "server": "srv" }),
+    )
+    .await?;
+    assert_eq!(reply["exit"]["_tag"], "Success", "{reply}");
+    let reply = request(
+        &mut socket,
+        15,
+        "mcpGateway.signIn.start",
+        json!({ "server": "srv" }),
+    )
+    .await?;
+    assert!(
+        reply["exit"]["cause"][0]["defect"].as_str().unwrap().contains("not supported"),
+        "{reply}"
+    );
+    let reply = request(
+        &mut socket,
+        16,
+        "provider.mcpSignIn.start",
+        json!({ "threadId": thread.id.to_string(), "providerThreadId": "pt-1", "server": "srv" }),
+    )
+    .await?;
+    assert!(
+        reply["exit"]["cause"][0]["defect"].as_str().unwrap().contains("not supported"),
+        "{reply}"
+    );
+
+    drop(socket);
+    serve.abort();
+    fixture_server.abort();
+    Ok(())
+}

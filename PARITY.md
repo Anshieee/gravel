@@ -461,24 +461,29 @@ snapshots instead of domain events/patches. Method strings are the raw
 | `mcpApps.toolInfo` | — | Pending |
 | `mcpApps.readResource` | — | Pending |
 | `mcpApps.updateModelContext` | — | Pending |
-| `provider.uploadFeedback` | — | Pending |
-| `provider.mcpSignIn.start` | — | Pending |
+| `provider.uploadFeedback` | WS (`src/ws.rs`: validates thread, persists `{feedbackId, threadId, provider, reason, submittedAt}` JSON under `<data>/feedback/`, returns `{feedbackId}`) | Partial | Exercised 2026-12-09 by `tests/http.rs provider_setup_states_feedback_and_acp_prepare_uninstall` (file on disk matches returned id). Gaps: local persistence only — upstream uploads to the provider; no external transmission here |
+| `provider.mcpSignIn.start` | WS honest defect (`src/ws.rs`: field validation, then "MCP sign-in is not supported on this server" — no MCP client sessions exist) | Partial | Same test. Gaps: agent MCP-server OAuth sign-in flows unimplemented |
 | `mcpGateway.servers` | WS `mcpGateway.servers` (`src/ws.rs`: stored `mcpGatewayEnabled` + empty servers); `/mcp` discovery | Partial | Exercised 2026-12-09 over a real websocket. Gaps: no gateway accounts/sign-in state, servers always empty (no gateway registry exists) |
 | `mcpGateway.serverIcons` | WS `mcpGateway.serverIcons` (`src/ws.rs` → empty icons record) | Partial | Exercised 2026-12-09 over a real websocket. Gap: no gateway servers exist to iconify (sign-in flows unimplemented) |
-| `mcpGateway.signIn.start` / `mcpGateway.signIn.complete` / `mcpGateway.signOut` | — | Pending |
-| `provider.mcpSignIn.complete` | — | Pending |
-| `provider.auth.start` | — (provider login stays in provider CLI, per README) | Pending |
-| `provider.auth.respond` | — | Pending |
-| `provider.auth.complete` | — | Pending |
-| `provider.auth.cancel` | — | Pending |
-| `provider.auth.removeMethod` | — | Pending |
-| `provider.auth.logout` | — | Pending |
-| `provider.auth.subscribe` | — | Pending |
-| `provider.consumeResetCredit` | — | Pending |
-| `provider.chatgpt.reconnect-profile` | — | Pending |
-| `provider.chatgpt.import-profile` | — | Pending |
-| `provider.chatgpt.handoff.subscribe` | — | Pending |
-| `provider.install.start` / `provider.install.cancel` / `provider.install.subscribe` / `provider.install.remove` | `workbench doctor` (detect only, `src/main.rs:341`) | Partial |
+| `mcpGateway.signIn.start` | WS honest defect (no gateway accounts exist) | Partial | Same test (start refused) |
+| `mcpGateway.signIn.complete` | WS honest defect (same) | Partial | Implemented alongside start |
+| `mcpGateway.signOut` | WS (`src/ws.rs` → Void success; nothing is ever signed in, so sign-out is a truthful no-op) | Partial | Same test |
+| `provider.mcpSignIn.complete` | WS honest defect (same as start) | Partial | Implemented alongside start; not separately asserted |
+| `provider.auth.start` | WS honest defect (`src/ws.rs`: catalog-validated instance, then "sign in with the provider CLI on the host" — flows are never run by this server, per README) | Partial | Exercised 2026-12-09 by the provider-setup test |
+| `provider.auth.respond` | WS honest defect (no flow in progress) | Partial | Implemented alongside start |
+| `provider.auth.complete` | WS honest defect (same) | Partial | Implemented alongside start |
+| `provider.auth.cancel` | WS honest defect (same) | Partial | Implemented alongside start |
+| `provider.auth.removeMethod` | WS honest defect (host CLI credentials cannot be removed here) | Partial | Implemented alongside start |
+| `provider.auth.logout` | WS honest defect (same) | Partial | Same test |
+| `provider.auth.subscribe` | WS stream (`src/ws.rs`: idle state with host credential-file detection for codex/claude/opencode + the CLI sign-in method) | Partial | Same test (fixture HOME without credentials → "No Codex credentials…" + cli method). Gaps: detection is presence-only (no account email/expiry), other providers always report none found |
+| `provider.consumeResetCredit` | WS honest defect ("no usage-limit sources are configured") | Partial | Same test. Gaps: usage-limit sources/pooled accounts unimplemented (§9) |
+| `provider.chatgpt.reconnect-profile` | WS (`src/ws.rs` → `null` profile; no ChatGPT profile store exists) | Partial | Same test |
+| `provider.chatgpt.import-profile` | WS honest defect (profile import unsupported) | Partial | Implemented alongside |
+| `provider.chatgpt.handoff.subscribe` | WS stream honest defect after field validation (Die frame) | Partial | Implemented alongside |
+| `provider.install.subscribe` | WS stream (`src/ws.rs`: idle install state from the provider catalog — executable/source when present, `canRemove:false` since nothing is managed here) | Partial | Exercised 2026-12-09 by the provider-setup test (codex state chunk; bogus instance Die). Gaps: no managed installs to report (ACP-prepared agents are separate, §5d) |
+| `provider.install.start` | WS (`src/ws.rs`: returns the idle state when already installed; honest defect when not — installs never run from the server) | Partial | Implemented alongside subscribe (available-branch unasserted on this host where codex is off-PATH) |
+| `provider.install.cancel` | WS (returns current idle install state; nothing can be running) | Partial | Implemented alongside subscribe |
+| `provider.install.remove` | WS honest defect (nothing installed by Workbench; remove the CLI manually) | Partial | Implemented alongside subscribe |
 
 ### 5c. VCS / git / review / terminal / preview / device
 
@@ -543,8 +548,8 @@ snapshots instead of domain events/patches. Method strings are the raw
 | `server.discoverSourceControl` | WS `server.discoverSourceControl` (`src/ws.rs`: git/gh PATH probe + our five forge kinds with env-token hints); forge detect (`GET /api/v1/threads/{id}/forge`) | Partial | Exercised 2026-12-09 over a real websocket. Gaps: auth always `unknown` (no per-host probing), no jj/cursor-origin/gitcafe/tanstack entries, versions null |
 | `server.checkSecretSource` | WS `server.checkSecretSource` (`src/ws.rs`: env-kind providers resolve iff the named env var is non-empty; other providers Failed) | Partial | Exercised 2026-12-09 over a real websocket (unset → Failed, PATH → Resolved). Gaps: no 1Password/vault providers, provider-id matching is substring `env` |
 | `server.searchAcpRegistry` | WS `server.searchAcpRegistry` (`src/ws.rs` → `src/acp_registry.rs` `Catalog::search`: official CDN index fetch (1 MiB cap, no redirects, 5-min cache), upstream-shaped query/limit validation, platform-target + package-manager availability gating, rank ordering 0/10/20/30/40/50/100, rows dropped whole on schema-invalid links/checksums/package specs); Settings → Providers "Browse ACP Registry" dialog (`GET /settings/providers?registry=true&query=…`, `src/settings_ui.rs` `acp_registry_dialog`) | Partial | Exercised 2026-12-09 by `tests/http.rs acp_registry_search_over_websocket_and_settings_dialog` (fixture index over loopback via `WORKBENCH_ACP_REGISTRY_URL`: binary agent returned with sha256 integrity, bad-link row dropped, 121-char query refused, dialog renders the same row) and live against the real CDN (Chromium 1440px dialog listed Claude Agent binary; codex-acp honestly absent on a host without `npm`, matching upstream's manager-availability gate). Gaps: no on-disk index cache (upstream persists `registry.json`), distribution `args`/`env` fields not validated, typed `AcpRegistryOperationError` not reproduced (Die defect), generic ACP launch remains via `WORKBENCH_ACP_COMMAND` (`src/acp.rs`) |
-| `server.prepareAcpRegistryAgent` | — (unknown-tag defect over `/ws`) | Pending | No binary/package install of registry agents |
-| `server.uninstallAcpRegistryManagedBinary` | — | Pending | No managed-binary installs exist to remove |
+| `server.prepareAcpRegistryAgent` | WS (`src/ws.rs` → `acp_registry::Catalog::prepare`: binary archives downloaded (256MiB cap), SHA-256 verified, entry-validated and extracted under `<data>/acp-tools/{id}/{version}/{target}/`; npx via `npm install --global --prefix`, uvx via `uv tool install --force` with bin discovery + receipt) | Partial | Exercised 2026-12-09 by the provider-setup test (fixture index+tar.gz over loopback: prepared, executable landed +x, idempotent re-prepare, unknown agent refused) and `acp_registry` unit tests (raw/tar extraction). Gaps: installs are not wired into provider launching (no provider-instance model — prepared binaries are inert files), package receipts are our minimal JSON (upstream has a full receipt/discovery/identity system), archive cap 256MiB vs upstream 1GiB |
+| `server.uninstallAcpRegistryManagedBinary` | WS (`src/ws.rs` → removes the agent's managed tree) | Partial | Same test (removed:true then false). Gaps as prepare |
 | `server.acceptAcpRegistryUrlAuth` | — | Pending | No probe/URL-auth elicitation flow |
 | `server.listAcpRegistrySessions` | — | Pending | No registry-agent session listing (provider instances absent) |
 | `server.importAcpRegistrySession` | — | Pending | — |
@@ -803,7 +808,7 @@ errors (`src/more_forges.rs` header; `src/forge.rs:1054`).
 | Usage-limit sources / pooled accounts (`UsageLimitSources.ts`, mobile `UsageLimitsPooled`) | — | Pending | No limit-source endpoints/UI |
 | Secrets: 1Password provider (`secret-provider-onepassword`, `secret-provider-definitions` registry) | env-var tokens only | Partial | No secret-provider registry, resolver, or settings secret values |
 | Secret requests to agent (`secrets.answerRequest`, `SecretRequests.ts`) | — | Pending | No agent secret-request flow |
-| Agent feedback (`agentFeedback.ts`, `provider.uploadFeedback`) | — | Pending | No feedback channel |
+| Agent feedback (`agentFeedback.ts`, `provider.uploadFeedback`) | `provider.uploadFeedback` persists locally (see §5b); `agentFeedback.answerRequest` still Pending (§5e) | Partial | 2026-12-09 provider-setup test. Gaps: no external upload, agent-feedback elicitation unimplemented |
 | MCP gateway + toolkits (`apps/server/src/mcp/*` incl. 16 toolkits: attachment, device, environment, feedback, html, issues, message, orchestrator, preview, previewControls, project, pullRequests, theme, thread, toolSearch, workflow, worktree) | stateless `/mcp` (`src/mcp.rs`): list providers/projects/threads, read transcript; `delegate_task` only with `--mcp-delegation` (`README.md:103`) | Partial | No gateway sign-in/icons/apps; orchestrator toolkit subset only. Test `mcp_exposes_discovery_and_keeps_delegation_opt_in` (Unverified) |
 | MCP apps (`mcpApps.*`, `apps/server/src/mcpApps/*`) | — | Pending | No MCP-app hosting |
 | Text generation drivers (`apps/server/src/textGeneration/*`) | — | Pending | No server text-gen (titles/summaries/paraphrase) |

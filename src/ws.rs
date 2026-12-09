@@ -123,6 +123,9 @@ const READ_METHODS: &[&str] = &[
     "subscribeHtmlPreviewTheme",
     "subscribeDeviceState",
     "subscribeResourceTelemetry",
+    "provider.install.subscribe",
+    "provider.auth.subscribe",
+    "provider.chatgpt.reconnect-profile",
     "issues.list",
     "issues.detail",
     "issues.comments",
@@ -180,6 +183,9 @@ const STREAM_METHODS: &[&str] = &[
     "subscribeHtmlPreviewTheme",
     "subscribeDeviceState",
     "subscribeResourceTelemetry",
+    "provider.install.subscribe",
+    "provider.auth.subscribe",
+    "provider.chatgpt.handoff.subscribe",
 ];
 
 pub(crate) async fn upgrade(
@@ -510,6 +516,26 @@ async fn dispatch(
         | "attachments.createUploadUrl"
         | "attachments.delete"
         | "guestShare.create"
+        | "provider.install.start"
+        | "provider.install.cancel"
+        | "provider.install.remove"
+        | "provider.auth.start"
+        | "provider.auth.respond"
+        | "provider.auth.complete"
+        | "provider.auth.cancel"
+        | "provider.auth.removeMethod"
+        | "provider.auth.logout"
+        | "provider.consumeResetCredit"
+        | "provider.uploadFeedback"
+        | "provider.mcpSignIn.start"
+        | "provider.mcpSignIn.complete"
+        | "mcpGateway.signIn.start"
+        | "mcpGateway.signIn.complete"
+        | "mcpGateway.signOut"
+        | "provider.chatgpt.reconnect-profile"
+        | "provider.chatgpt.import-profile"
+        | "server.prepareAcpRegistryAgent"
+        | "server.uninstallAcpRegistryManagedBinary"
         | "issues.list"
         | "issues.detail"
         | "issues.comments"
@@ -666,6 +692,28 @@ async fn handle_unary(
         "attachments.createUploadUrl" => attachments_create_upload_url(app, payload),
         "attachments.delete" => attachments_delete(app, payload),
         "guestShare.create" => guest_share_create(app, payload),
+        "provider.install.start" => provider_install_start(app, payload),
+        "provider.install.cancel" => provider_install_state(app, payload),
+        "provider.install.remove" => provider_install_remove(app, payload),
+        "provider.auth.start" => provider_auth_start(app, payload),
+        "provider.auth.respond" | "provider.auth.complete" | "provider.auth.cancel" => {
+            provider_auth_no_flow(payload)
+        }
+        "provider.auth.removeMethod" => provider_auth_remove_method(app, payload),
+        "provider.auth.logout" => provider_auth_logout(app, payload),
+        "provider.consumeResetCredit" => provider_consume_reset_credit(payload),
+        "provider.uploadFeedback" => provider_upload_feedback(app, payload),
+        "provider.mcpSignIn.start" => provider_mcp_sign_in_start(payload),
+        "provider.mcpSignIn.complete" => provider_mcp_sign_in_complete(payload),
+        "mcpGateway.signIn.start" => mcp_gateway_sign_in_start(payload),
+        "mcpGateway.signIn.complete" => mcp_gateway_sign_in_complete(payload),
+        "mcpGateway.signOut" => mcp_gateway_sign_out(payload),
+        "provider.chatgpt.reconnect-profile" => chatgpt_reconnect_profile(app, payload),
+        "provider.chatgpt.import-profile" => chatgpt_import_profile(app, payload),
+        "server.prepareAcpRegistryAgent" => prepare_acp_registry_agent(app, payload).await,
+        "server.uninstallAcpRegistryManagedBinary" => {
+            uninstall_acp_registry_agent(app, payload)
+        }
         "mcpGateway.servers" => mcp_gateway_servers(app),
         "server.checkOtlpEndpoint" => check_otlp_endpoint(payload).await,
         "server.upsertKeybinding" => upsert_keybinding(app, payload).await,
@@ -872,6 +920,15 @@ async fn stream_loop(
     }
     if tag == "subscribeResourceTelemetry" {
         return resource_telemetry_stream(app, id, tx).await;
+    }
+    if tag == "provider.install.subscribe" {
+        return provider_install_subscribe_stream(app, payload, id, tx).await;
+    }
+    if tag == "provider.auth.subscribe" {
+        return provider_auth_subscribe_stream(app, payload, id, tx).await;
+    }
+    if tag == "provider.chatgpt.handoff.subscribe" {
+        return chatgpt_handoff_stream(app, payload, id, tx).await;
     }
     let thread_id = if tag == "orchestration.subscribeThread" {
         Some(
@@ -8781,6 +8838,330 @@ fn guest_share_create(app: &App, payload: &Value) -> Result<Value, String> {
             "messages": [],
         },
     }))
+}
+
+fn resolve_catalog_provider(instance_id: &str) -> Result<crate::provider::ProviderInfo, String> {
+    let instance_id = instance_id.trim();
+    if instance_id.is_empty() {
+        return Err("instanceId required".to_string());
+    }
+    crate::provider::providers()
+        .into_iter()
+        .find(|provider| provider.id == instance_id)
+        .ok_or_else(|| format!("unknown provider instance: {instance_id}"))
+}
+
+fn provider_install_state_value(
+    provider: &crate::provider::ProviderInfo,
+) -> Value {
+    json!({
+        "driver": provider.id,
+        "operationId": Value::Null,
+        "phase": "idle",
+        "downloadedBytes": 0,
+        "totalBytes": Value::Null,
+        "version": Value::Null,
+        "installedVersion": Value::Null,
+        "executablePath": if provider.available { json!(provider.command) } else { Value::Null },
+        "source": if provider.available { json!("local") } else { Value::Null },
+        "canRemove": false,
+        "message": if provider.available {
+            format!("{} is installed locally on this host", provider.label)
+        } else {
+            format!("{} is not installed on this host", provider.label)
+        },
+    })
+}
+
+fn provider_install_state(app: &App, payload: &Value) -> Result<Value, String> {
+    let _ = app;
+    let instance_id = payload
+        .get("instanceId")
+        .and_then(Value::as_str)
+        .ok_or_else(|| "instanceId required".to_string())?;
+    let provider = resolve_catalog_provider(instance_id)?;
+    Ok(provider_install_state_value(&provider))
+}
+
+fn provider_install_start(_app: &App, payload: &Value) -> Result<Value, String> {
+    let instance_id = payload
+        .get("instanceId")
+        .and_then(Value::as_str)
+        .ok_or_else(|| "instanceId required".to_string())?;
+    let provider = resolve_catalog_provider(instance_id)?;
+    if provider.available {
+        return Ok(provider_install_state_value(&provider));
+    }
+    Err(format!(
+        "Installing {} is not supported on this host; install `{}` manually and restart the server",
+        provider.label, provider.command
+    ))
+}
+
+fn provider_install_remove(app: &App, payload: &Value) -> Result<Value, String> {
+    let instance_id = payload
+        .get("instanceId")
+        .and_then(Value::as_str)
+        .ok_or_else(|| "instanceId required".to_string())?;
+    let provider = resolve_catalog_provider(instance_id)?;
+    let _ = app;
+    Err(format!(
+        "{} was not installed by Workbench; remove `{}` manually to uninstall it",
+        provider.label, provider.command
+    ))
+}
+
+fn provider_credentials_present(provider_id: &str) -> bool {
+    let Some(home) = std::env::var_os("HOME").filter(|v| !v.is_empty()) else {
+        return false;
+    };
+    let home = std::path::PathBuf::from(home);
+    let candidates: Vec<std::path::PathBuf> = match provider_id {
+        "codex" | "codex-app" => {
+            let mut paths = vec![home.join(".codex/auth.json")];
+            if let Some(codex_home) = std::env::var_os("CODEX_HOME") {
+                paths.push(std::path::PathBuf::from(codex_home).join("auth.json"));
+            }
+            paths
+        }
+        "claude" => {
+            let mut paths = vec![home.join(".claude/.credentials.json")];
+            if let Some(dir) = std::env::var_os("CLAUDE_CONFIG_DIR") {
+                paths.push(std::path::PathBuf::from(dir).join(".credentials.json"));
+            }
+            paths
+        }
+        "opencode" => {
+            let mut paths = Vec::new();
+            if let Some(data) = std::env::var_os("XDG_DATA_HOME") {
+                paths.push(std::path::PathBuf::from(data).join("opencode/auth.json"));
+            }
+            paths.push(home.join(".local/share/opencode/auth.json"));
+            paths
+        }
+        _ => Vec::new(),
+    };
+    candidates.iter().any(|path| path.is_file())
+}
+
+fn provider_auth_state_value(app: &App, payload: &Value) -> Result<Value, String> {
+    let instance_id = payload
+        .get("instanceId")
+        .and_then(Value::as_str)
+        .ok_or_else(|| "instanceId required".to_string())?;
+    let provider = resolve_catalog_provider(instance_id)?;
+    let _ = app;
+    let signed_in = provider_credentials_present(&provider.id);
+    Ok(json!({
+        "instanceId": provider.id,
+        "phase": "idle",
+        "flowId": Value::Null,
+        "authorizationUrl": Value::Null,
+        "expiresAt": Value::Null,
+        "message": if signed_in {
+            format!("{} credentials were found on this host", provider.label)
+        } else {
+            format!("No {} credentials were found on this host; sign in with the provider CLI on the host", provider.label)
+        },
+        "methods": [{
+            "id": "cli",
+            "name": format!("{} CLI sign-in", provider.label),
+            "description": format!("Run `{}` sign-in on this host, then reopen this page", provider.command),
+            "type": "terminal",
+            "canRemove": false,
+        }],
+        "interaction": Value::Null,
+        "credentialOwner": "provider",
+    }))
+}
+
+fn provider_auth_defect(instance_id: &str) -> String {
+    format!(
+        "Provider sign-in flows are not run by this server for {instance_id}; sign in with the provider CLI on the host"
+    )
+}
+
+fn required_payload_id(payload: &Value, field: &str) -> Result<String, String> {
+    payload
+        .get(field)
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|text| !text.is_empty())
+        .ok_or_else(|| format!("{field} required"))
+        .map(str::to_string)
+}
+
+fn provider_auth_start(app: &App, payload: &Value) -> Result<Value, String> {
+    let instance_id = required_payload_id(payload, "instanceId")?;
+    let _ = app;
+    let _provider = resolve_catalog_provider(&instance_id)?;
+    Err(provider_auth_defect(&instance_id))
+}
+
+fn provider_auth_no_flow(payload: &Value) -> Result<Value, String> {
+    let instance_id = required_payload_id(payload, "instanceId")?;
+    let flow_id = required_payload_id(payload, "flowId")?;
+    Err(format!(
+        "No provider sign-in flow {flow_id} is in progress for {instance_id}"
+    ))
+}
+
+fn provider_auth_remove_method(_app: &App, payload: &Value) -> Result<Value, String> {
+    let instance_id = required_payload_id(payload, "instanceId")?;
+    let _method_id = required_payload_id(payload, "methodId")?;
+    Err(format!(
+        "Auth methods for {instance_id} are managed by the provider CLI on this host and cannot be removed here"
+    ))
+}
+
+fn provider_auth_logout(_app: &App, payload: &Value) -> Result<Value, String> {
+    let instance_id = required_payload_id(payload, "instanceId")?;
+    Err(format!(
+        "Sign-out for {instance_id} is managed by the provider CLI on this host"
+    ))
+}
+
+fn provider_consume_reset_credit(payload: &Value) -> Result<Value, String> {
+    let _instance_id = required_payload_id(payload, "instanceId")?;
+    Err("Usage reset credits are not available on this server (no usage-limit sources are configured)".to_string())
+}
+
+fn provider_upload_feedback(app: &App, payload: &Value) -> Result<Value, String> {
+    let thread_id = parse_id(payload.get("threadId"))
+        .ok_or_else(|| "threadId required".to_string())?;
+    let thread = app
+        .store
+        .thread(thread_id)
+        .map_err(|error| error.to_string())?
+        .ok_or_else(|| "Thread not found".to_string())?;
+    let reason = payload
+        .get("reason")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|text| !text.is_empty());
+    let feedback_id = format!("fb_{}", sha256_hex(&format!("{}{}", thread_id, now_millis())));
+    let dir = crate::ws::data_base(app).join("feedback");
+    std::fs::create_dir_all(&dir).map_err(|e| format!("could not create feedback dir: {e}"))?;
+    let record = json!({
+        "feedbackId": feedback_id,
+        "threadId": thread.id,
+        "provider": thread.provider,
+        "reason": reason,
+        "submittedAt": now_iso(),
+    });
+    std::fs::write(dir.join(format!("{feedback_id}.json")), record.to_string())
+        .map_err(|e| format!("could not store feedback: {e}"))?;
+    Ok(json!({ "feedbackId": feedback_id }))
+}
+
+fn mcp_signin_defect() -> String {
+    "MCP sign-in is not supported on this server (no MCP client or gateway is configured)".to_string()
+}
+
+fn provider_mcp_sign_in_start(payload: &Value) -> Result<Value, String> {
+    let _thread_id = required_payload_id(payload, "threadId")?;
+    let _provider_thread_id = required_payload_id(payload, "providerThreadId")?;
+    let _server = required_payload_id(payload, "server")?;
+    Err(mcp_signin_defect())
+}
+
+fn provider_mcp_sign_in_complete(payload: &Value) -> Result<Value, String> {
+    let _thread_id = required_payload_id(payload, "threadId")?;
+    let _callback_url = required_payload_id(payload, "callbackUrl")?;
+    Err(mcp_signin_defect())
+}
+
+fn mcp_gateway_sign_in_start(payload: &Value) -> Result<Value, String> {
+    let _server = required_payload_id(payload, "server")?;
+    Err(mcp_signin_defect())
+}
+
+fn mcp_gateway_sign_in_complete(payload: &Value) -> Result<Value, String> {
+    let _server = required_payload_id(payload, "server")?;
+    let _callback_url = required_payload_id(payload, "callbackUrl")?;
+    Err(mcp_signin_defect())
+}
+
+fn mcp_gateway_sign_out(payload: &Value) -> Result<Value, String> {
+    let _server = required_payload_id(payload, "server")?;
+    // Nothing is ever signed in to a gateway on this host, so signing
+    // out is a truthful no-op (upstream success is Void).
+    Ok(Value::Null)
+}
+
+fn chatgpt_reconnect_profile(_app: &App, payload: &Value) -> Result<Value, String> {
+    let _instance_id = required_payload_id(payload, "instanceId")?;
+    // No ChatGPT profile store exists on this host.
+    Ok(Value::Null)
+}
+
+fn chatgpt_import_profile(_app: &App, payload: &Value) -> Result<Value, String> {
+    let _instance_id = required_payload_id(payload, "instanceId")?;
+    Err("Importing ChatGPT profiles is not supported on this server".to_string())
+}
+
+async fn provider_install_subscribe_stream(
+    app: &App,
+    payload: &Value,
+    id: &Value,
+    tx: &mpsc::Sender<String>,
+) -> Result<(), String> {
+    let state = provider_install_state(app, payload)?;
+    tx.send(chunk_frame(id, vec![state]))
+        .await
+        .map_err(|_| "connection closed".to_string())?;
+    hold_open_stream(app).await
+}
+
+async fn provider_auth_subscribe_stream(
+    app: &App,
+    payload: &Value,
+    id: &Value,
+    tx: &mpsc::Sender<String>,
+) -> Result<(), String> {
+    let state = provider_auth_state_value(app, payload)?;
+    tx.send(chunk_frame(id, vec![state]))
+        .await
+        .map_err(|_| "connection closed".to_string())?;
+    hold_open_stream(app).await
+}
+
+async fn chatgpt_handoff_stream(
+    app: &App,
+    payload: &Value,
+    _id: &Value,
+    _tx: &mpsc::Sender<String>,
+) -> Result<(), String> {
+    let _instance_id = required_payload_id(payload, "instanceId")?;
+    let _environment_id = required_payload_id(payload, "environmentId")?;
+    let _attempt_id = required_payload_id(payload, "attemptId")?;
+    let _return_url = required_payload_id(payload, "returnUrl")?;
+    let _ = app;
+    Err("ChatGPT profile handoff is not supported on this server".to_string())
+}
+
+async fn prepare_acp_registry_agent(app: &App, payload: &Value) -> Result<Value, String> {
+    let agent_id = payload
+        .get("agentId")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|text| !text.is_empty())
+        .ok_or_else(|| "agentId required".to_string())?;
+    let tools_root = data_base(app).join("acp-tools");
+    let result = app.acp_catalog.prepare(&tools_root, agent_id).await?;
+    to_json_value(&result)
+}
+
+fn uninstall_acp_registry_agent(app: &App, payload: &Value) -> Result<Value, String> {
+    let agent_id = payload
+        .get("agentId")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|text| !text.is_empty())
+        .ok_or_else(|| "agentId required".to_string())?;
+    let tools_root = data_base(app).join("acp-tools");
+    let removed = crate::acp_registry::Catalog::uninstall_agent(&tools_root, agent_id)?;
+    Ok(json!({ "agentId": agent_id, "removed": removed }))
 }
 
 fn preview_list_value() -> Value {

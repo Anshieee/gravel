@@ -8,6 +8,7 @@
 
 use std::{
     collections::HashMap,
+    path::{Path, PathBuf},
     sync::Arc,
     time::{Duration, Instant},
 };
@@ -136,6 +137,80 @@ impl Catalog {
         })
     }
 
+    /// Prepare (install) one registry agent under `tools_root`,
+    /// upstream `prepareAcpRegistryAgent` at catalog level: binary
+    /// archives are downloaded, SHA-256-verified, safely extracted;
+    /// npx/uvx packages are installed into a managed prefix.
+    pub(crate) async fn prepare(
+        &self,
+        tools_root: &Path,
+        agent_id: &str,
+    ) -> Result<PrepareResult, String> {
+        if !agent_id_valid(agent_id) {
+            return Err(format!("invalid agent id: {agent_id}"));
+        }
+        let agents = self.index().await?;
+        let agent = agents
+            .iter()
+            .find(|candidate| candidate.id == agent_id)
+            .cloned()
+            .ok_or_else(|| {
+                format!("agent_not_found: ACP Registry does not contain agent '{agent_id}'")
+            })?;
+        let targets = platform_targets();
+        let available = crate::provider::command_available;
+        let npm = available("npm") || (cfg!(windows) && available("npm.cmd"));
+        let uv = available(if cfg!(windows) { "uv.exe" } else { "uv" });
+        let Some(compatible) = agent.distribution.compatible(&targets, npm, uv) else {
+            return Err(if targets.is_empty() {
+                "unsupported_platform: no compatible distribution for this platform".to_string()
+            } else {
+                format!(
+                    "unsupported_distribution: ACP Registry agent {} has no compatible distribution",
+                    agent.id
+                )
+            });
+        };
+        let distribution = compatible.kind();
+        match &compatible {
+            Compatible::Binary {
+                target,
+                archive,
+                cmd,
+                sha256,
+            } => {
+                install_binary(tools_root, &agent, target, archive, cmd, sha256.as_deref())
+                    .await?;
+            }
+            Compatible::Npx(spec) => {
+                ensure_package(tools_root, &agent, true, spec).await?;
+            }
+            Compatible::Uvx(spec) => {
+                ensure_package(tools_root, &agent, false, spec).await?;
+            }
+        }
+        Ok(PrepareResult {
+            agent_id: agent.id,
+            version: agent.version,
+            distribution,
+            prepared: true,
+        })
+    }
+
+    /// Remove a prepared agent's managed install tree. Returns whether
+    /// anything was removed.
+    pub(crate) fn uninstall_agent(tools_root: &Path, agent_id: &str) -> Result<bool, String> {
+        if !agent_id_valid(agent_id) {
+            return Err(format!("invalid agent id: {agent_id}"));
+        }
+        let dir = tools_root.join(agent_id);
+        if !dir.exists() {
+            return Ok(false);
+        }
+        std::fs::remove_dir_all(&dir).map_err(|e| format!("could not remove {agent_id}: {e}"))?;
+        Ok(true)
+    }
+
     async fn index(&self) -> Result<Arc<[Agent]>, String> {
         let mut cache = self.cache.lock().await;
         if let Some((instant, error)) = &cache.last_attempt {
@@ -165,6 +240,332 @@ impl Catalog {
             }
         }
     }
+}
+
+fn normalize_command_path(cmd: &str) -> Result<PathBuf, String> {
+    let mut out = PathBuf::new();
+    for segment in cmd.split('/') {
+        if segment.is_empty() || segment == "." {
+            continue;
+        }
+        if segment == ".." || segment.contains('\\') {
+            return Err(format!("invalid agent command path: {cmd}"));
+        }
+        out.push(segment);
+    }
+    if out.as_os_str().is_empty() {
+        return Err(format!("invalid agent command path: {cmd}"));
+    }
+    Ok(out)
+}
+
+fn agent_install_root(tools_root: &Path, agent: &Agent) -> PathBuf {
+    tools_root
+        .join(&agent.id)
+        .join(encode_version_segment(&agent.version))
+}
+
+async fn download_archive(url: &str, dest: &Path) -> Result<String, String> {
+    use tokio::io::AsyncWriteExt as _;
+    let client = reqwest::Client::builder()
+        .timeout(Duration::from_secs(600))
+        .redirect(reqwest::redirect::Policy::limited(5))
+        .build()
+        .map_err(|error| format!("could not initialize download client: {error}"))?;
+    let mut response = client
+        .get(url)
+        .send()
+        .await
+        .map_err(|error| format!("download_failed: could not download {url}: {error}"))?;
+    let final_url = response.url().clone();
+    let scheme_ok = final_url.scheme() == "https"
+        || (registry_overridden()
+            && final_url.scheme() == "http"
+            && final_url
+                .host_str()
+                .is_some_and(|host| host == "127.0.0.1" || host == "localhost"));
+    if !scheme_ok {
+        return Err("download_failed: archive URL must use HTTPS".to_string());
+    }
+    if !response.status().is_success() {
+        return Err(format!(
+            "download_failed: archive returned HTTP {}",
+            response.status().as_u16()
+        ));
+    }
+    let mut file = tokio::fs::File::create(dest)
+        .await
+        .map_err(|error| format!("could not save archive: {error}"))?;
+    let mut hasher = ring::digest::Context::new(&ring::digest::SHA256);
+    let mut total: usize = 0;
+    while let Some(chunk) = response
+        .chunk()
+        .await
+        .map_err(|error| format!("download_failed: {error}"))?
+    {
+        if chunk.len() > MAX_ARCHIVE_BYTES - total {
+            return Err(format!(
+                "archive_invalid: archive exceeds {MAX_ARCHIVE_BYTES} bytes"
+            ));
+        }
+        total += chunk.len();
+        hasher.update(&chunk);
+        file.write_all(&chunk)
+            .await
+            .map_err(|error| format!("could not save archive: {error}"))?;
+    }
+    file.flush()
+        .await
+        .map_err(|error| format!("could not save archive: {error}"))?;
+    Ok(hex(&hasher.finish().as_ref()))
+}
+
+fn hex(bytes: &[u8]) -> String {
+    bytes.iter().map(|b| format!("{b:02x}")).collect()
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum ArchiveKind {
+    TarGz,
+    TarBz2,
+    Zip,
+    Raw,
+}
+
+fn archive_kind(archive_url: &str, cmd: &str) -> ArchiveKind {
+    let path = Url::parse(archive_url)
+        .map(|url| url.path().to_string())
+        .unwrap_or_else(|_| archive_url.to_string())
+        .to_ascii_lowercase();
+    if path.ends_with(".tar.gz") || path.ends_with(".tgz") {
+        ArchiveKind::TarGz
+    } else if path.ends_with(".tar.bz2") || path.ends_with(".tbz2") {
+        ArchiveKind::TarBz2
+    } else if path.ends_with(".zip") {
+        ArchiveKind::Zip
+    } else if path.ends_with(".tar") {
+        ArchiveKind::TarGz
+    } else {
+        let _ = cmd;
+        ArchiveKind::Raw
+    }
+}
+
+fn run_tool(program: &str, args: &[&str]) -> Result<String, String> {
+    let output = std::process::Command::new(program)
+        .args(args)
+        .stdin(std::process::Stdio::null())
+        .output()
+        .map_err(|error| format!("archive_invalid: could not run {program}: {error}"))?;
+    if !output.status.success() {
+        return Err(format!(
+            "archive_invalid: {program} failed ({})",
+            String::from_utf8_lossy(&output.stderr).trim()
+        ));
+    }
+    Ok(String::from_utf8_lossy(&output.stdout).into_owned())
+}
+
+fn validate_archive_entries(listing: &str) -> Result<(), String> {
+    for entry in listing.lines() {
+        let entry = entry.trim();
+        if entry.is_empty() {
+            continue;
+        }
+        let unsafe_entry = entry.starts_with('/')
+            || entry.split('/').any(|segment| segment == "..");
+        if unsafe_entry {
+            return Err(format!(
+                "archive_invalid: archive contains an unsafe path: {entry}"
+            ));
+        }
+    }
+    Ok(())
+}
+
+/// Extract `archive` into `staging` and return the executable path for
+/// `cmd` inside it. Synchronous (short-lived local tools).
+fn extract_archive(archive: &Path, kind: ArchiveKind, staging: &Path, cmd: &str) -> Result<PathBuf, String> {
+    std::fs::create_dir_all(staging).map_err(|e| format!("could not create staging dir: {e}"))?;
+    let archive_text = archive.to_string_lossy().into_owned();
+    let staging_text = staging.to_string_lossy().into_owned();
+    match kind {
+        ArchiveKind::TarGz | ArchiveKind::TarBz2 => {
+            let list_flag = if kind == ArchiveKind::TarGz { "-tzf" } else { "-tjf" };
+            let listing = run_tool("tar", &[list_flag, &archive_text])?;
+            validate_archive_entries(&listing)?;
+            let extract_flag = if kind == ArchiveKind::TarGz { "-xzf" } else { "-xjf" };
+            run_tool("tar", &[extract_flag, &archive_text, "-C", &staging_text])?;
+        }
+        ArchiveKind::Zip => {
+            match run_tool("unzip", &["-Z1", &archive_text]) {
+                Ok(listing) => {
+                    validate_archive_entries(&listing)?;
+                    run_tool("unzip", &["-q", &archive_text, "-d", &staging_text])?;
+                }
+                Err(_) => {
+                    let listing = run_tool("tar", &["-tf", &archive_text])?;
+                    validate_archive_entries(&listing)?;
+                    run_tool("tar", &["-xf", &archive_text, "-C", &staging_text])?;
+                }
+            }
+        }
+        ArchiveKind::Raw => {
+            let target = staging.join(normalize_command_path(cmd)?);
+            if let Some(parent) = target.parent() {
+                std::fs::create_dir_all(parent)
+                    .map_err(|e| format!("could not create staging dir: {e}"))?;
+            }
+            std::fs::copy(archive, &target)
+                .map_err(|e| format!("could not stage executable: {e}"))?;
+        }
+    }
+    let executable = staging.join(normalize_command_path(cmd)?);
+    if !executable.is_file() {
+        return Err(format!(
+            "archive_invalid: archive did not contain '{cmd}'"
+        ));
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt as _;
+        std::fs::set_permissions(&executable, std::fs::Permissions::from_mode(0o755))
+            .map_err(|e| format!("could not mark executable: {e}"))?;
+    }
+    Ok(executable)
+}
+
+async fn install_binary(
+    tools_root: &Path,
+    agent: &Agent,
+    target: &str,
+    archive: &str,
+    cmd: &str,
+    sha256: Option<&str>,
+) -> Result<(), String> {
+    let install_root = agent_install_root(tools_root, agent).join(target);
+    let command_path = normalize_command_path(cmd)?;
+    let executable = install_root.join(&command_path);
+    if executable.is_file() {
+        return Ok(());
+    }
+    std::fs::create_dir_all(tools_root)
+        .map_err(|e| format!("could not create tools directory: {e}"))?;
+    let staging = tools_root.join(format!(".staging-{}-{}", agent.id, random_suffix()));
+    let archive_path = tools_root.join(format!(".download-{agent_id}", agent_id = agent.id));
+    let digest = download_archive(archive, &archive_path).await?;
+    if let Some(expected) = sha256.filter(|text| !text.trim().is_empty())
+        && !digest.eq_ignore_ascii_case(expected.trim())
+    {
+        let _ = std::fs::remove_file(&archive_path);
+        return Err(format!(
+            "checksum_mismatch: ACP Registry agent {} download did not match its declared SHA-256",
+            agent.id
+        ));
+    }
+    let kind = archive_kind(archive, cmd);
+    let staging_for_extract = staging.clone();
+    let archive_for_extract = archive_path.clone();
+    let cmd_owned = cmd.to_string();
+    let extracted = tokio::task::spawn_blocking(move || {
+        extract_archive(&archive_for_extract, kind, &staging_for_extract, &cmd_owned)
+    })
+    .await
+    .map_err(|_| "extract task failed".to_string())??;
+    let _ = std::fs::remove_file(&archive_path);
+    let _ = extracted;
+    if install_root.exists() {
+        std::fs::remove_dir_all(&install_root)
+            .map_err(|e| format!("could not replace install: {e}"))?;
+    }
+    if let Some(parent) = install_root.parent() {
+        std::fs::create_dir_all(parent)
+            .map_err(|e| format!("could not create install directory: {e}"))?;
+    }
+    std::fs::rename(&staging, &install_root)
+        .map_err(|e| format!("could not install agent {}: {e}", agent.id))?;
+    Ok(())
+}
+
+fn random_suffix() -> String {
+    let mut buf = [0u8; 6];
+    getrandom::fill(&mut buf).expect("getrandom must succeed");
+    hex(&buf)
+}
+
+async fn ensure_package(
+    tools_root: &Path,
+    agent: &Agent,
+    is_npx: bool,
+    spec: &str,
+) -> Result<(), String> {
+    let root = agent_install_root(tools_root, agent).join(if is_npx { "npm" } else { "python" });
+    let receipt_path = root.join(".workbench-receipt.json");
+    if receipt_path.is_file() {
+        return Ok(());
+    }
+    std::fs::create_dir_all(&root)
+        .map_err(|e| format!("could not create the managed install directory for {}: {e}", agent.id))?;
+    let mut command = if is_npx {
+        let mut cmd = tokio::process::Command::new("npm");
+        cmd.args(["install", "--global", spec, "--prefix"])
+            .arg(&root)
+            .env("npm_config_prefix", &root);
+        cmd
+    } else {
+        let mut cmd = tokio::process::Command::new("uv");
+        cmd.args(["tool", "install", "--force", spec])
+            .env("UV_TOOL_DIR", &root)
+            .env("UV_TOOL_BIN_DIR", root.join("bin"));
+        cmd
+    };
+    command
+        .stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::piped())
+        .kill_on_drop(true);
+    let output = tokio::time::timeout(Duration::from_secs(300), command.output())
+        .await
+        .map_err(|_| format!("install_failed: installing {} timed out", agent.id))?
+        .map_err(|error| format!("install_failed: could not run package manager: {error}"))?;
+    if !output.status.success() {
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        let snippet: String = stderr.trim().chars().take(400).collect();
+        return Err(format!(
+            "install_failed: installing {} failed: {}",
+            agent.id,
+            snippet.trim()
+        ));
+    }
+    let candidates = package_command_candidates(&agent.id, spec, !is_npx);
+    let bin_dirs: Vec<PathBuf> = if is_npx {
+        vec![root.join("node_modules").join(".bin")]
+    } else {
+        vec![root.join("bin")]
+    };
+    let executable = candidates.iter().find_map(|candidate| {
+        bin_dirs
+            .iter()
+            .map(|dir| dir.join(candidate))
+            .find(|path| path.is_file())
+    });
+    let Some(executable) = executable else {
+        return Err(format!(
+            "install_failed: installed package for {} produced no known executable ({})",
+            agent.id,
+            candidates.join(", ")
+        ));
+    };
+    let receipt = serde_json::json!({
+        "agentId": agent.id,
+        "agentVersion": agent.version,
+        "distribution": if is_npx { "npx" } else { "uvx" },
+        "packageSpec": spec,
+        "executablePath": executable.to_string_lossy(),
+    });
+    std::fs::write(&receipt_path, receipt.to_string())
+        .map_err(|e| format!("could not write install receipt: {e}"))?;
+    Ok(())
 }
 
 fn index_url() -> String {
@@ -253,7 +654,7 @@ impl Agent {
             return None;
         }
         if self.distribution.binary.values().any(|binary| {
-            !public_link(&binary.archive)
+            !archive_url_ok(&binary.archive)
                 || !bounded(&binary.cmd, 1_024)
                 || binary.cmd.trim().is_empty()
                 || binary.sha256.as_ref().is_some_and(|checksum| {
@@ -279,32 +680,165 @@ impl Agent {
     }
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum Compatible {
+    Binary {
+        target: String,
+        archive: String,
+        cmd: String,
+        sha256: Option<String>,
+    },
+    Npx(String),
+    Uvx(String),
+}
+
+impl Compatible {
+    fn kind(&self) -> &'static str {
+        match self {
+            Compatible::Binary { .. } => "binary",
+            Compatible::Npx(_) => "npx",
+            Compatible::Uvx(_) => "uvx",
+        }
+    }
+
+    fn integrity(&self) -> &'static str {
+        match self {
+            Compatible::Binary { sha256, .. } if sha256.is_some() => "sha256",
+            _ => "registry",
+        }
+    }
+}
+
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+pub(crate) struct PrepareResult {
+    pub agent_id: String,
+    pub version: String,
+    pub distribution: &'static str,
+    pub prepared: bool,
+}
+
+const MAX_ARCHIVE_BYTES: usize = 256 * 1024 * 1024;
+
+fn agent_id_valid(id: &str) -> bool {
+    id.len() <= 128
+        && id
+            .as_bytes()
+            .first()
+            .is_some_and(|c| c.is_ascii_lowercase() || c.is_ascii_digit())
+        && id.bytes()
+            .all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || b"._-".contains(&c))
+}
+
+fn encode_version_segment(version: &str) -> String {
+    let mut out = String::new();
+    for byte in version.bytes() {
+        if byte.is_ascii_alphanumeric() || matches!(byte, b'.' | b'_' | b'-') {
+            out.push(byte as char);
+        } else {
+            out.push_str(&format!("%{byte:02X}"));
+        }
+    }
+    out
+}
+
+fn registry_overridden() -> bool {
+    std::env::var("WORKBENCH_ACP_REGISTRY_URL")
+        .is_ok_and(|value| !value.trim().is_empty())
+}
+
+/// Archive URLs must be public HTTPS, except on loopback when the
+/// registry index itself is overridden (fixture/self-hosted mirrors).
+fn archive_url_ok(value: &str) -> bool {
+    if public_link(value) {
+        return true;
+    }
+    if !registry_overridden() {
+        return false;
+    }
+    Url::parse(value).is_ok_and(|url| {
+        url.scheme() == "http"
+            && url
+                .host_str()
+                .is_some_and(|host| host == "127.0.0.1" || host == "localhost")
+            && url.username().is_empty()
+    })
+}
+
+fn package_name_of(spec: &str, uv: bool) -> String {
+    let name = if uv {
+        spec.rsplit_once("==")
+            .filter(|(name, _)| !name.contains('@'))
+            .map(|(name, _)| name)
+            .or_else(|| spec.rsplit_once('@').map(|(name, _)| name))
+            .unwrap_or(spec)
+    } else {
+        spec.rsplit_once('@').map(|(name, _)| name).unwrap_or(spec)
+    };
+    match name.rsplit_once('/') {
+        Some((_, leaf)) if name.starts_with('@') => leaf.to_string(),
+        _ => name.to_string(),
+    }
+}
+
+fn package_command_candidates(agent_id: &str, spec: &str, uv: bool) -> Vec<String> {
+    let package_name = package_name_of(spec, uv);
+    let stripped = package_name.strip_suffix("-acp").unwrap_or(&package_name).to_string();
+    let mut candidates = vec![
+        agent_id.to_string(),
+        package_name,
+        stripped,
+    ];
+    candidates.retain(|c| {
+        c.bytes()
+            .next()
+            .is_some_and(|b| b.is_ascii_lowercase() || b.is_ascii_digit())
+            && c.bytes()
+                .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b"._-".contains(&b))
+    });
+    candidates.dedup();
+    candidates
+}
+
 impl Distributions {
+    fn compatible(&self, targets: &[String], npm: bool, uv: bool) -> Option<Compatible> {
+        for target in targets {
+            if let Some(binary) = self.binary.get(target)
+                && archive_url_ok(&binary.archive)
+                && bounded(&binary.cmd, 1_024)
+                && !binary.cmd.trim().is_empty()
+            {
+                return Some(Compatible::Binary {
+                    target: target.clone(),
+                    archive: binary.archive.clone(),
+                    cmd: binary.cmd.clone(),
+                    sha256: binary.sha256.clone(),
+                });
+            }
+        }
+        if let Some(package) = &self.npx
+            && exact_package_version(&package.package, false)
+            && npm
+        {
+            return Some(Compatible::Npx(package.package.clone()));
+        }
+        if let Some(package) = &self.uvx
+            && uv
+            && exact_package_version(&package.package, true)
+        {
+            return Some(Compatible::Uvx(package.package.clone()));
+        }
+        None
+    }
+
     fn for_host(
         &self,
         targets: &[String],
         npm: bool,
         uv: bool,
     ) -> Option<(&'static str, &'static str)> {
-        if let Some(binary) = targets.iter().find_map(|target| self.binary.get(target))
-            && public_link(&binary.archive)
-            && bounded(&binary.cmd, 1_024)
-            && !binary.cmd.trim().is_empty()
-        {
-            let checksum = binary.sha256.as_ref().is_some_and(|checksum| {
-                checksum.len() == 64 && checksum.bytes().all(|c| c.is_ascii_hexdigit())
-            });
-            return Some(("binary", if checksum { "sha256" } else { "registry" }));
-        }
-        if let Some(package) = &self.npx
-            && exact_package_version(&package.package, false)
-        {
-            return npm.then_some(("npx", "registry"));
-        }
-        self.uvx
-            .as_ref()
-            .filter(|package| uv && exact_package_version(&package.package, true))
-            .map(|_| ("uvx", "registry"))
+        self.compatible(targets, npm, uv)
+            .map(|compatible| (compatible.kind(), compatible.integrity()))
     }
 }
 
@@ -505,6 +1039,63 @@ mod tests {
         assert!(exact_package_version("test-agent==1.2.3", true));
         assert!(exact_package_version("test-agent@v1.2.3-rc.1", true));
         assert!(!exact_package_version("test-agent==1.2.3-", true));
+    }
+
+    #[test]
+    fn agent_ids_and_version_segments_are_path_safe() {
+        assert!(agent_id_valid("codex-acp"));
+        assert!(agent_id_valid("a1.b_c-d"));
+        assert!(!agent_id_valid("../escape"));
+        assert!(!agent_id_valid("a/b"));
+        assert!(!agent_id_valid(""));
+        assert!(!agent_id_valid("-leading-dash"));
+        assert_eq!(encode_version_segment("1.2.3+build"), "1.2.3%2Bbuild");
+        assert_eq!(package_name_of("@owner/agent@1.2.3", false), "agent");
+        assert_eq!(package_name_of("agent==1.2.3", true), "agent");
+        assert_eq!(
+            package_command_candidates("codex-acp", "@owner/codex-acp@1.0.0", false),
+            vec!["codex-acp".to_string(), "codex".to_string()]
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn extract_binary_archive_and_raw() {
+        use std::io::Write as _;
+        let dir = tempfile::tempdir().unwrap();
+        // Raw archive: copy lands at the command path, executable bit set.
+        let raw = dir.path().join("agent.bin");
+        std::fs::write(&raw, b"#!/bin/sh\necho hi\n").unwrap();
+        let staging = dir.path().join("staging-raw");
+        let exe = extract_archive(&raw, ArchiveKind::Raw, &staging, "bin/agent").unwrap();
+        assert!(exe.is_file());
+        assert_eq!(std::fs::read(&exe).unwrap(), b"#!/bin/sh\necho hi\n");
+
+        // tar.gz with a nested executable.
+        let src = dir.path().join("src");
+        std::fs::create_dir_all(src.join("pkg")).unwrap();
+        let mut f = std::fs::File::create(src.join("pkg/agent")).unwrap();
+        f.write_all(b"#!/bin/sh\necho tar\n").unwrap();
+        let archive = dir.path().join("agent.tar.gz");
+        let packed = std::process::Command::new("tar")
+            .args(["-czf", archive.to_str().unwrap(), "-C", src.to_str().unwrap(), "pkg"])
+            .status()
+            .unwrap();
+        assert!(packed.success(), "tar fixture creation failed");
+        let staging2 = dir.path().join("staging-tar");
+        let exe2 = extract_archive(&archive, ArchiveKind::TarGz, &staging2, "pkg/agent").unwrap();
+        assert!(exe2.is_file());
+        assert_eq!(std::fs::read(&exe2).unwrap(), b"#!/bin/sh\necho tar\n");
+        use std::os::unix::fs::PermissionsExt as _;
+        assert_ne!(
+            std::fs::metadata(&exe2).unwrap().permissions().mode() & 0o111,
+            0,
+            "executable bit must be set"
+        );
+
+        // Traversal command paths are refused.
+        assert!(normalize_command_path("../evil").is_err());
+        assert!(normalize_command_path("a/../../evil").is_err());
     }
 
     #[test]

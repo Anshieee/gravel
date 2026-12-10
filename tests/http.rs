@@ -14484,6 +14484,219 @@ async fn trace_diagnostics_aggregates_seeded_and_live_spans() -> Result<()> {
 }
 
 #[tokio::test]
+async fn usage_summary_aggregates_records_and_live_provider_turns() -> Result<()> {
+    use futures_util::{SinkExt as _, StreamExt as _};
+    use std::os::unix::fs::PermissionsExt as _;
+
+    struct CodexBinGuard {
+        _lock: EnvLockGuard,
+        previous: Option<std::ffi::OsString>,
+    }
+    impl CodexBinGuard {
+        fn set(path: &Path) -> Self {
+            let lock = EnvLockGuard::acquire();
+            let previous = std::env::var_os("T3_CODEX_BIN");
+            // SAFETY: env lock serializes mutation in this test binary.
+            unsafe { std::env::set_var("T3_CODEX_BIN", path) };
+            Self { _lock: lock, previous }
+        }
+    }
+    impl Drop for CodexBinGuard {
+        fn drop(&mut self) {
+            // SAFETY: same serialization as `set`.
+            unsafe {
+                match &self.previous {
+                    Some(v) => std::env::set_var("T3_CODEX_BIN", v),
+                    None => std::env::remove_var("T3_CODEX_BIN"),
+                }
+            }
+        }
+    }
+
+    let directory = tempfile::tempdir()?;
+    let bin = directory.path().join("fake-codex");
+    std::fs::write(
+        &bin,
+        r#"#!/bin/sh
+cat >/dev/null
+echo '{"type":"thread.started","thread_id":"fake-session"}'
+printf '%s\n' '{"type":"item.completed","item":{"type":"agent_message","text":"Live usage turn"}}'
+echo '{"type":"turn.completed","usage":{"input_tokens":100,"cached_input_tokens":30,"output_tokens":25,"reasoning_output_tokens":5}}'
+"#,
+    )?;
+    let mut perms = std::fs::metadata(&bin)?.permissions();
+    perms.set_mode(0o755);
+    std::fs::set_permissions(&bin, perms)?;
+    let _codex_guard = CodexBinGuard::set(&bin);
+
+    let store = Store::open(Path::new(":memory:"))?;
+    let project = store.add_project(directory.path().to_str().unwrap(), "Usage")?;
+    let thread = store.add_thread(
+        project.id,
+        &project.path,
+        &workbench::store::ThreadSettings {
+            title: "Usage thread".into(),
+            provider: "codex".into(),
+            model: Some("gpt-live".into()),
+            writable: true,
+        },
+    )?;
+    let thread2 = store.add_thread(
+        project.id,
+        &project.path,
+        &workbench::store::ThreadSettings {
+            title: "Seeded thread".into(),
+            provider: "claude".into(),
+            model: Some("claude-sonnet".into()),
+            writable: true,
+        },
+    )?;
+    // 2026-12-08T10:30:00Z and a second record the same day.
+    let day_ms: i64 = 1_796_724_000_000;
+    for (thread_id, provider, model, uncached, cached_read, creation, output, reasoning, at) in [
+        (thread2.id, "claude", Some("claude-sonnet"), 100_i64, 40_i64, 10_i64, 50_i64, 0_i64, day_ms),
+        (thread2.id, "claude", Some("claude-sonnet"), 20, 0, 0, 5, 0, day_ms + 3_600_000),
+    ] {
+        store.record_usage(&workbench::store::UsageRecord {
+            thread_id,
+            provider: provider.to_string(),
+            model: model.map(str::to_string),
+            uncached_input_tokens: uncached,
+            cached_input_tokens: cached_read,
+            cache_creation_tokens: creation,
+            output_tokens: output,
+            reasoning_tokens: reasoning,
+            recorded_at_ms: at,
+        })?;
+    }
+    // Beyond the 92-day retention horizon: excluded from summaries.
+    let now_ms = i64::try_from(
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)?
+            .as_millis(),
+    )?;
+    store.record_usage(&workbench::store::UsageRecord {
+        thread_id: thread2.id,
+        provider: "claude".to_string(),
+        model: Some("claude-sonnet".into()),
+        uncached_input_tokens: 999,
+        cached_input_tokens: 0,
+        cache_creation_tokens: 0,
+        output_tokens: 999,
+        reasoning_tokens: 0,
+        recorded_at_ms: now_ms - 100 * 86_400_000,
+    })?;
+
+    let server = Server::new(store.clone(), directory.path().join("wt"), None, None)?;
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
+    let addr = listener.local_addr()?;
+    let serve_router = server.router();
+    let http_router = serve_router.clone();
+    let serve = tokio::spawn(async move {
+        let _ = axum::serve(listener, serve_router).await;
+    });
+    let (mut socket, _) =
+        tokio_tungstenite::connect_async(format!("ws://{addr}/ws?orchestrationProtocol=2"))
+            .await?;
+    type ClientSocket = tokio_tungstenite::WebSocketStream<
+        tokio_tungstenite::MaybeTlsStream<tokio::net::TcpStream>,
+    >;
+    async fn request(socket: &mut ClientSocket, id: i64, tag: &str, payload: Value) -> Result<Value> {
+        socket
+            .send(tokio_tungstenite::tungstenite::Message::Text(
+                json!({"_tag": "Request", "id": id, "tag": tag, "payload": payload, "headers": []})
+                    .to_string()
+                    .into(),
+            ))
+            .await?;
+        loop {
+            let frame = tokio::time::timeout(Duration::from_secs(15), socket.next())
+                .await?
+                .expect("frame")?;
+            let reply: Value = serde_json::from_str(&frame.into_text()?)?;
+            if reply.get("requestId") == Some(&json!(id)) && reply.get("exit").is_some() {
+                return Ok(reply);
+            }
+        }
+    }
+
+    // Live turn through the fake codex records usage automatically.
+    let response = json_post(
+        &http_router,
+        &format!("/api/v1/threads/{}/send", thread.id),
+        json!({"prompt": "Say something"}),
+    )
+    .await?;
+    assert!(response.status().is_success(), "{response:?}");
+    let deadline = std::time::Instant::now() + Duration::from_secs(20);
+    loop {
+        let records = store.usage_records_between(0, i64::MAX)?;
+        if records.iter().any(|r| r.provider == "codex") {
+            break;
+        }
+        anyhow::ensure!(std::time::Instant::now() < deadline, "live usage never recorded");
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+
+    let reply = request(&mut socket, 1, "server.getUsageSummary", json!({
+        "sinceDay": "2026-12-01", "untilDay": "2026-12-31", "timeZone": "UTC",
+    })).await?;
+    assert_eq!(reply["exit"]["_tag"], "Success", "{reply}");
+    let summary = &reply["exit"]["value"];
+    let buckets = summary["buckets"].as_array().expect("buckets");
+    let claude_bucket = buckets
+        .iter()
+        .find(|b| b["provider"] == "claude")
+        .unwrap_or_else(|| panic!("claude bucket missing: {buckets:?}"));
+    assert_eq!(claude_bucket["day"], "2026-12-08");
+    assert_eq!(claude_bucket["totals"]["uncachedInputTokens"], 120);
+    assert_eq!(claude_bucket["totals"]["cachedInputTokens"], 40);
+    assert_eq!(claude_bucket["totals"]["cacheCreationTokens"], 10);
+    assert_eq!(claude_bucket["totals"]["outputTokens"], 55);
+    assert_eq!(claude_bucket["records"], 2);
+    assert_eq!(claude_bucket["sessions"], 1);
+    assert_eq!(claude_bucket["costSource"], "unpriced");
+    let codex_bucket = buckets
+        .iter()
+        .find(|b| b["provider"] == "codex")
+        .unwrap_or_else(|| panic!("live codex bucket missing: {buckets:?}"));
+    assert_eq!(codex_bucket["model"], "gpt-live");
+    assert_eq!(codex_bucket["totals"]["uncachedInputTokens"], 70);
+    assert_eq!(codex_bucket["totals"]["cachedInputTokens"], 30);
+    assert_eq!(codex_bucket["totals"]["outputTokens"], 25);
+    assert_eq!(codex_bucket["totals"]["reasoningTokens"], 5);
+
+    // Hour resolution carries hourStart bucket keys.
+    let reply = request(&mut socket, 2, "server.getUsageSummary", json!({
+        "sinceDay": "2026-12-08", "untilDay": "2026-12-08", "timeZone": "UTC", "resolution": "hour",
+    })).await?;
+    let hourly = reply["exit"]["value"]["buckets"].as_array().expect("hourly buckets");
+    assert!(
+        hourly.iter().any(|b| b["provider"] == "claude" && b["hourStart"] == "2026-12-08T10:00:00Z"),
+        "{hourly:?}"
+    );
+
+    // Model filter excludes the claude model entirely.
+    let reply = request(&mut socket, 3, "server.getUsageSummary", json!({
+        "sinceDay": "2026-12-01", "untilDay": "2026-12-31", "timeZone": "UTC",
+        "modelFilter": {"exclude": [{"provider": "claude", "model": "claude-sonnet"}]},
+    })).await?;
+    let filtered = reply["exit"]["value"]["buckets"].as_array().expect("filtered buckets");
+    assert!(filtered.iter().all(|b| b["provider"] != "claude"), "{filtered:?}");
+
+    // Revision round-trip: identical payload digest → notModified.
+    let revision = summary["revision"].as_str().expect("revision").to_string();
+    let reply = request(&mut socket, 4, "server.getUsageSummary", json!({
+        "sinceDay": "2026-12-01", "untilDay": "2026-12-31", "timeZone": "UTC",
+        "ifRevision": revision,
+    })).await?;
+    assert_eq!(reply["exit"]["value"]["notModified"], true, "{reply}");
+    assert_eq!(reply["exit"]["value"]["buckets"], json!([]));
+    serve.abort();
+    Ok(())
+}
+
+#[tokio::test]
 async fn filesystem_browse_lists_folders_naturally_and_filters_hidden() -> Result<()> {
     use futures_util::{SinkExt as _, StreamExt as _};
 

@@ -900,7 +900,7 @@ async fn handle_unary(
         "agentSessions.scan" => Ok(agent_sessions_scan(app).await),
         "agentSessions.import" => agent_sessions_import(app, payload),
         "server.discoverSourceControl" => Ok(discover_source_control()),
-        "server.getUsageSummary" => usage_summary(payload),
+        "server.getUsageSummary" => usage_summary(app, payload),
         "server.refreshUsageRates" => Ok(usage_pricing_value()),
         "tools.agentMcpServers" => Ok(json!({ "servers": [] })),
         "sourceControl.lookupRepository" => lookup_repository(payload).await,
@@ -3080,7 +3080,89 @@ fn usage_pricing_value() -> Value {
     })
 }
 
-fn usage_summary(payload: &Value) -> Result<Value, String> {
+fn civil_from_days(days: i64) -> (i64, u32, u32) {
+    // Howard Hinnant's civil_from_days.
+    let z = days + 719_468;
+    let era = if z >= 0 { z } else { z - 146_096 } / 146_097;
+    let doe = (z - era * 146_097) as u64;
+    let yoe = (doe - doe / 1460 + doe / 36524 - doe / 146_096) / 365;
+    let y = yoe as i64 + era * 400;
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+    let mp = (5 * doy + 2) / 153;
+    let d = (doy - (153 * mp + 2) / 5 + 1) as u32;
+    let m = if mp < 10 { mp + 3 } else { mp - 9 } as u32;
+    (if m <= 2 { y + 1 } else { y }, m, d)
+}
+
+fn days_from_civil(y: i64, m: u32, d: u32) -> i64 {
+    // Howard Hinnant's days_from_civil.
+    let y = if m <= 2 { y - 1 } else { y };
+    let era = if y >= 0 { y } else { y - 399 } / 400;
+    let yoe = (y - era * 400) as u64;
+    let mp = if m > 2 { m - 3 } else { m + 9 } as u64;
+    let doy = (153 * mp + 2) / 5 + d as u64 - 1;
+    let doe = yoe * 365 + yoe / 4 - yoe / 100 + doy;
+    era * 146_097 + doe as i64 - 719_468
+}
+
+fn parse_usage_day(text: &str) -> Option<i64> {
+    let mut parts = text.split('-');
+    let y: i64 = parts.next()?.parse().ok()?;
+    let m: u32 = parts.next()?.parse().ok()?;
+    let d: u32 = parts.next()?.parse().ok()?;
+    if parts.next().is_some() || !(1..=12).contains(&m) || !(1..=31).contains(&d) {
+        return None;
+    }
+    Some(days_from_civil(y, m, d))
+}
+
+/// Fixed-offset zone parsing (`UTC`, `UTC+05:30`, `UTC-8`); named IANA
+/// zones fall back to UTC (no tz database in this build).
+fn tz_offset_ms(tz: &str) -> i64 {
+    let rest = tz.strip_prefix("UTC").unwrap_or(tz);
+    if rest.is_empty() {
+        return 0;
+    }
+    let (sign, rest) = match rest.strip_prefix('-') {
+        Some(r) => (-1i64, r),
+        None => (1i64, rest.strip_prefix('+').unwrap_or(rest)),
+    };
+    let (hours, minutes) = match rest.split_once(':') {
+        Some((h, m)) => (h.parse::<i64>().unwrap_or(0), m.parse::<i64>().unwrap_or(0)),
+        None => (rest.parse::<i64>().unwrap_or(0), 0),
+    };
+    sign * (hours * 3600 + minutes * 60) * 1000
+}
+
+fn usage_provider_kind(raw: &str) -> Option<&'static str> {
+    match raw.trim().to_ascii_lowercase().as_str() {
+        "claude" => Some("claude"),
+        "codex" | "codex-app" => Some("codex"),
+        "grok" => Some("grok"),
+        "cursor" | "cursor-origin" => Some("cursor"),
+        "opencode" => Some("opencode"),
+        "antigravity" | "agy" => Some("antigravity"),
+        "pi" => Some("pi"),
+        "muse" => Some("muse"),
+        _ => None,
+    }
+}
+
+fn fnv1a_hex(parts: &[String]) -> String {
+    let mut hash: u64 = 0xcbf2_9ce4_8422_2325;
+    for part in parts {
+        for byte in part.as_bytes() {
+            hash ^= u64::from(*byte);
+            hash = hash.wrapping_mul(0x100_0000_01b3);
+        }
+        hash ^= 0xff;
+        hash = hash.wrapping_mul(0x100_0000_01b3);
+    }
+    format!("{hash:016x}")
+}
+
+fn usage_summary(app: &App, payload: &Value) -> Result<Value, String> {
+    let started = std::time::Instant::now();
     let day_ok = |field: &str| -> Result<String, String> {
         let raw = payload_str(payload, field)?;
         let valid = raw.len() == 10
@@ -3097,8 +3179,12 @@ fn usage_summary(payload: &Value) -> Result<Value, String> {
             Err(format!("{field} must be a YYYY-MM-DD day"))
         }
     };
-    let since = day_ok("sinceDay")?;
-    let until = day_ok("untilDay")?;
+    let since_day_text = day_ok("sinceDay")?;
+    let until_day_text = day_ok("untilDay")?;
+    let since_days = parse_usage_day(&since_day_text)
+        .ok_or_else(|| "sinceDay must be a YYYY-MM-DD day".to_string())?;
+    let until_days = parse_usage_day(&until_day_text)
+        .ok_or_else(|| "untilDay must be a YYYY-MM-DD day".to_string())?;
     let time_zone = payload
         .get("timeZone")
         .and_then(Value::as_str)
@@ -3106,17 +3192,212 @@ fn usage_summary(payload: &Value) -> Result<Value, String> {
         .filter(|tz| !tz.is_empty())
         .unwrap_or("UTC")
         .to_string();
-    Ok(json!({
+    let offset_ms = tz_offset_ms(&time_zone);
+    let window_since = since_days * 86_400_000 - offset_ms;
+    let window_until_excl = (until_days + 1) * 86_400_000 - offset_ms;
+    let since_time_ms = payload
+        .get("sinceTime")
+        .and_then(Value::as_str)
+        .and_then(crate::wf_js::parse_iso_ms);
+    let until_time_ms = payload
+        .get("untilTime")
+        .and_then(Value::as_str)
+        .and_then(crate::wf_js::parse_iso_ms);
+    // Retention: upstream prunes scan history beyond
+    // `usageHistoryRetentionDays` (default 92; "unlimited" disables).
+    let retention_days: Option<i64> = {
+        let settings = merged_server_settings(app).unwrap_or(Value::Null);
+        match settings.get("usageHistoryRetentionDays") {
+            Some(Value::String(text)) if text == "unlimited" => None,
+            Some(Value::Number(n)) => n.as_i64().map(|d| (d * 86_400_000).max(0)),
+            _ => Some(92 * 86_400_000),
+        }
+    };
+    let retention_cutoff = retention_days.map(|span| now_millis() - span);
+    let query_since = match (retention_cutoff, since_time_ms) {
+        (Some(cutoff), Some(since)) => cutoff.max(since).max(window_since),
+        (Some(cutoff), None) => cutoff.max(window_since),
+        (None, Some(since)) => since.max(window_since),
+        (None, None) => window_since,
+    };
+    let query_until = match until_time_ms {
+        Some(until) => until.min(window_until_excl - 1),
+        None => window_until_excl - 1,
+    };
+    let mut records = if query_until >= query_since {
+        app.store
+            .usage_records_between(query_since, query_until)
+            .map_err(|error| error.to_string())?
+    } else {
+        Vec::new()
+    };
+    if let Some(cutoff) = retention_cutoff {
+        records.retain(|r| r.recorded_at_ms >= cutoff);
+    }
+    records.retain(|r| {
+        r.recorded_at_ms >= window_since && r.recorded_at_ms < window_until_excl
+    });
+    let hour_resolution = payload.get("resolution").and_then(Value::as_str) == Some("hour");
+    let model_filter = payload.get("modelFilter").cloned();
+    let selector_matches = |record: &crate::store::UsageRecord, kind: &str, model: &str, list: &Value| -> bool {
+        let _ = record;
+        list.as_array().is_some_and(|selectors| {
+            selectors.iter().any(|sel| {
+                let provider_ok = sel
+                    .get("provider")
+                    .and_then(Value::as_str)
+                    .is_none_or(|p| p == kind);
+                let model_ok = sel
+                    .get("model")
+                    .and_then(Value::as_str)
+                    .is_none_or(|m| m == model);
+                provider_ok && model_ok
+            })
+        })
+    };
+    #[derive(Default)]
+    struct Agg {
+        uncached: i64,
+        cached: i64,
+        creation: i64,
+        output: i64,
+        reasoning: i64,
+        records: i64,
+        sessions: std::collections::HashSet<i64>,
+    }
+    let mut buckets_map: std::collections::BTreeMap<(String, i64, String, String), Agg> =
+        Default::default();
+    let mut source_sessions: std::collections::HashMap<String, (i64, std::collections::HashSet<i64>)> =
+        Default::default();
+    for record in &records {
+        let Some(kind) = usage_provider_kind(&record.provider) else {
+            continue;
+        };
+        let source = source_sessions.entry(kind.to_string()).or_default();
+        source.0 += 1;
+        source.1.insert(record.thread_id);
+        if let Some(filter) = &model_filter {
+            let model_name = record.model.as_deref().unwrap_or("unknown");
+            let included = filter
+                .get("include")
+                .is_none_or(|list| selector_matches(record, kind, model_name, list));
+            let excluded = filter
+                .get("exclude")
+                .is_some_and(|list| selector_matches(record, kind, model_name, list));
+            if !included || excluded {
+                continue;
+            }
+        }
+        let shifted = record.recorded_at_ms + offset_ms;
+        let day_index = shifted.div_euclid(86_400_000);
+        let (y, m, d) = civil_from_days(day_index);
+        let day = format!("{y:04}-{m:02}-{d:02}");
+        let hour_start_ms = if hour_resolution {
+            shifted.div_euclid(3_600_000) * 3_600_000 - offset_ms
+        } else {
+            0
+        };
+        let model = record
+            .model
+            .clone()
+            .filter(|m| !m.trim().is_empty())
+            .unwrap_or_else(|| "unknown".to_string());
+        let agg = buckets_map
+            .entry((day, hour_start_ms, kind.to_string(), model))
+            .or_default();
+        agg.uncached += record.uncached_input_tokens.max(0);
+        agg.cached += record.cached_input_tokens.max(0);
+        agg.creation += record.cache_creation_tokens.max(0);
+        agg.output += record.output_tokens.max(0);
+        agg.reasoning += record.reasoning_tokens.max(0);
+        agg.records += 1;
+        agg.sessions.insert(record.thread_id);
+    }
+    let mut buckets: Vec<Value> = buckets_map
+        .into_iter()
+        .map(|((day, hour_start_ms, provider, model), agg)| {
+            let all_tokens = agg.uncached + agg.cached + agg.creation + agg.output + agg.reasoning;
+            let mut bucket = json!({
+                "day": day,
+                "provider": provider,
+                "model": model,
+                "totals": {
+                    "uncachedInputTokens": agg.uncached,
+                    "cachedInputTokens": agg.cached,
+                    "cacheCreationTokens": agg.creation,
+                    "outputTokens": agg.output,
+                    "reasoningTokens": agg.reasoning,
+                },
+                "costUsd": 0.0,
+                "cacheSavingsUsd": 0.0,
+                "costSource": "unpriced",
+                "records": agg.records,
+                "unpricedRecords": agg.records,
+                "unpricedTokens": all_tokens.max(0),
+                "sessions": agg.sessions.len(),
+            });
+            if hour_resolution {
+                bucket["hourStart"] = json!(iso_utc(hour_start_ms / 1000));
+            }
+            bucket
+        })
+        .collect();
+    buckets.sort_by(|a, b| {
+        a["day"]
+            .as_str()
+            .cmp(&b["day"].as_str())
+            .then_with(|| a["provider"].as_str().cmp(&b["provider"].as_str()))
+            .then_with(|| a["model"].as_str().cmp(&b["model"].as_str()))
+    });
+    let revision = fnv1a_hex(
+        &buckets
+            .iter()
+            .map(|b| b.to_string())
+            .collect::<Vec<_>>(),
+    );
+    let not_modified = payload
+        .get("ifRevision")
+        .and_then(Value::as_str)
+        .is_some_and(|rev| rev == revision);
+    let home_path = data_base(app).to_string_lossy().into_owned();
+    let sources: Vec<Value> = source_sessions
+        .into_iter()
+        .map(|(provider, (count, sessions))| {
+            json!({
+                "fingerprint": {
+                    "hostId": "local",
+                    "provider": provider,
+                    "resolvedHomePath": home_path,
+                    "volumeId": "",
+                },
+                "status": "ok",
+                "scannedFiles": count,
+                "skippedFiles": 0,
+                "malformedRecords": 0,
+                "distinctSessions": sessions.len(),
+                "message": Value::Null,
+            })
+        })
+        .collect();
+    let mut result = json!({
         "contractVersion": 6,
         "readAt": now_iso(),
         "timeZone": time_zone,
-        "sinceDay": since,
-        "untilDay": until,
-        "buckets": [],
-        "sources": [],
+        "sinceDay": since_day_text,
+        "untilDay": until_day_text,
+        "buckets": if not_modified { Vec::new() } else { buckets },
+        "sources": sources,
         "pricing": usage_pricing_value(),
-        "scanDurationMs": 0,
-    }))
+        "scanDurationMs": started.elapsed().as_millis() as u64,
+        "revision": revision,
+    });
+    if let Some(filter) = model_filter {
+        result["modelFilter"] = filter;
+    }
+    if not_modified {
+        result["notModified"] = json!(true);
+    }
+    Ok(result)
 }
 
 async fn lookup_tanstack_source(repository: &str) -> Result<Value, String> {

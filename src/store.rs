@@ -294,6 +294,20 @@ impl Store {
                 mutation_type TEXT NOT NULL,
                 result_json TEXT NOT NULL
             );
+            CREATE TABLE IF NOT EXISTS usage_records (
+                id INTEGER PRIMARY KEY,
+                thread_id INTEGER NOT NULL REFERENCES threads(id) ON DELETE CASCADE,
+                provider TEXT NOT NULL,
+                model TEXT,
+                uncached_input_tokens INTEGER NOT NULL DEFAULT 0,
+                cached_input_tokens INTEGER NOT NULL DEFAULT 0,
+                cache_creation_tokens INTEGER NOT NULL DEFAULT 0,
+                output_tokens INTEGER NOT NULL DEFAULT 0,
+                reasoning_tokens INTEGER NOT NULL DEFAULT 0,
+                recorded_at_ms INTEGER NOT NULL
+            );
+            CREATE INDEX IF NOT EXISTS usage_records_time
+                ON usage_records(recorded_at_ms, provider);
             CREATE TABLE IF NOT EXISTS threads (
                 id INTEGER PRIMARY KEY,
                 project_id INTEGER NOT NULL REFERENCES projects(id),
@@ -1013,6 +1027,58 @@ impl Store {
                 params![command_id, mutation_type, result_json],
             )?;
             Ok(())
+        })
+    }
+
+    pub fn record_usage(&self, record: &UsageRecord) -> Result<()> {
+        self.query(|conn| {
+            conn.execute(
+                "INSERT INTO usage_records (thread_id, provider, model, uncached_input_tokens, \
+                 cached_input_tokens, cache_creation_tokens, output_tokens, reasoning_tokens, \
+                 recorded_at_ms) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)",
+                params![
+                    record.thread_id,
+                    record.provider,
+                    record.model,
+                    record.uncached_input_tokens.max(0),
+                    record.cached_input_tokens.max(0),
+                    record.cache_creation_tokens.max(0),
+                    record.output_tokens.max(0),
+                    record.reasoning_tokens.max(0),
+                    record.recorded_at_ms,
+                ],
+            )?;
+            Ok(())
+        })
+    }
+
+    pub fn usage_records_between(
+        &self,
+        since_ms: i64,
+        until_ms: i64,
+    ) -> Result<Vec<UsageRecord>> {
+        self.query(|conn| {
+            let mut stmt = conn.prepare(
+                "SELECT thread_id, provider, model, uncached_input_tokens, cached_input_tokens, \
+                 cache_creation_tokens, output_tokens, reasoning_tokens, recorded_at_ms \
+                 FROM usage_records WHERE recorded_at_ms >= ?1 AND recorded_at_ms <= ?2 \
+                 ORDER BY recorded_at_ms, id",
+            )?;
+            Ok(stmt
+                .query_map(params![since_ms, until_ms], |row| {
+                    Ok(UsageRecord {
+                        thread_id: row.get(0)?,
+                        provider: row.get(1)?,
+                        model: row.get(2)?,
+                        uncached_input_tokens: row.get(3)?,
+                        cached_input_tokens: row.get(4)?,
+                        cache_creation_tokens: row.get(5)?,
+                        output_tokens: row.get(6)?,
+                        reasoning_tokens: row.get(7)?,
+                        recorded_at_ms: row.get(8)?,
+                    })
+                })?
+                .collect::<rusqlite::Result<Vec<_>>>()?)
         })
     }
 
@@ -2764,6 +2830,21 @@ fn task_folder_row(row: &Row<'_>) -> rusqlite::Result<TaskFolder> {
         repositories_json: row.get(7)?,
         created_at: row.get(8)?,
     })
+}
+
+/// One provider-reported token-usage observation from a completed turn,
+/// normalized across providers (uncached input excludes cache reads).
+#[derive(Debug, Clone)]
+pub struct UsageRecord {
+    pub thread_id: i64,
+    pub provider: String,
+    pub model: Option<String>,
+    pub uncached_input_tokens: i64,
+    pub cached_input_tokens: i64,
+    pub cache_creation_tokens: i64,
+    pub output_tokens: i64,
+    pub reasoning_tokens: i64,
+    pub recorded_at_ms: i64,
 }
 
 /// Tri-state patch for `project.update` fields: outer `None` leaves the field,

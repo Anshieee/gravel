@@ -171,6 +171,15 @@ pub enum AgentEvent {
     /// A tool invocation (or a short tool-result summary), rendered as a
     /// single human-readable line.
     Tool(String),
+    /// Provider-reported token usage for a completed step/turn, normalized
+    /// across providers (uncached input excludes cache reads).
+    Usage {
+        uncached_input_tokens: u64,
+        cached_input_tokens: u64,
+        cache_creation_tokens: u64,
+        output_tokens: u64,
+        reasoning_tokens: u64,
+    },
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -833,6 +842,23 @@ impl LineParser {
                 let output = usage
                     .and_then(|u| u.get("output_tokens"))
                     .and_then(json_u64);
+                let cached = usage
+                    .and_then(|u| u.get("cached_input_tokens"))
+                    .and_then(json_u64)
+                    .unwrap_or(0);
+                let reasoning = usage
+                    .and_then(|u| u.get("reasoning_output_tokens"))
+                    .and_then(json_u64)
+                    .unwrap_or(0);
+                if let (Some(input), Some(output)) = (input, output) {
+                    out.push(AgentEvent::Usage {
+                        uncached_input_tokens: input.saturating_sub(cached),
+                        cached_input_tokens: cached,
+                        cache_creation_tokens: 0,
+                        output_tokens: output,
+                        reasoning_tokens: reasoning,
+                    });
+                }
                 let status = match (input, output) {
                     (Some(input), Some(output)) => {
                         format!("turn completed ({input} input / {output} output tokens)")
@@ -1015,6 +1041,20 @@ impl LineParser {
             return;
         }
 
+        if let Some(usage) = value.get("usage") {
+            let get = |key: &str| usage.get(key).and_then(json_u64).unwrap_or(0);
+            let (input, output) = (get("input_tokens"), get("output_tokens"));
+            if input + output > 0 {
+                out.push(AgentEvent::Usage {
+                    uncached_input_tokens: input,
+                    cached_input_tokens: get("cache_read_input_tokens"),
+                    cache_creation_tokens: get("cache_creation_input_tokens"),
+                    output_tokens: output,
+                    reasoning_tokens: 0,
+                });
+            }
+        }
+
         if is_error {
             let mut message = collect_string_array(value.get("errors"));
             if message.is_empty() {
@@ -1081,6 +1121,26 @@ impl LineParser {
                 out.push(AgentEvent::Tool(describe_tool(name, &summary)));
             }
             "step_finish" => {
+                if let Some(tokens) = part.and_then(|p| p.get("tokens")) {
+                    let get = |key: &str| tokens.get(key).and_then(json_u64).unwrap_or(0);
+                    let cache = tokens.get("cache");
+                    let (input, output) = (get("input"), get("output"));
+                    if input + output > 0 {
+                        out.push(AgentEvent::Usage {
+                            uncached_input_tokens: input,
+                            cached_input_tokens: cache
+                                .and_then(|c| c.get("read"))
+                                .and_then(json_u64)
+                                .unwrap_or(0),
+                            cache_creation_tokens: cache
+                                .and_then(|c| c.get("write"))
+                                .and_then(json_u64)
+                                .unwrap_or(0),
+                            output_tokens: output,
+                            reasoning_tokens: get("reasoning"),
+                        });
+                    }
+                }
                 let reason = part
                     .and_then(|p| str_field(p, "reason"))
                     .unwrap_or_default();
@@ -1825,9 +1885,18 @@ mod tests {
             parser.parse_line(
                 r#"{"type":"turn.completed","usage":{"input_tokens":10,"cached_input_tokens":0,"output_tokens":4,"reasoning_output_tokens":0}}"#
             ),
-            vec![AgentEvent::Status(
-                "turn completed (10 input / 4 output tokens)".to_string()
-            )]
+            vec![
+                AgentEvent::Usage {
+                    uncached_input_tokens: 10,
+                    cached_input_tokens: 0,
+                    cache_creation_tokens: 0,
+                    output_tokens: 4,
+                    reasoning_tokens: 0,
+                },
+                AgentEvent::Status(
+                    "turn completed (10 input / 4 output tokens)".to_string()
+                ),
+            ]
         );
         assert!(parser.terminal_error.is_none());
     }

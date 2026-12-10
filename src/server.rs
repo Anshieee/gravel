@@ -901,6 +901,8 @@ impl App {
                 },
             );
         }
+        let usage_provider = request.provider.clone();
+        let usage_model = request.model.clone();
         let cancel = token.clone();
         let child = tokio::spawn(provider::run_with_decisions(
             request,
@@ -934,6 +936,23 @@ impl App {
                         self.store.add_message(id, "status", &text).map(drop)
                     }
                     AgentEvent::Session(session) => self.store.set_session(id, &session),
+                    AgentEvent::Usage {
+                        uncached_input_tokens,
+                        cached_input_tokens,
+                        cache_creation_tokens,
+                        output_tokens,
+                        reasoning_tokens,
+                    } => self.store.record_usage(&crate::store::UsageRecord {
+                        thread_id: id,
+                        provider: usage_provider.clone(),
+                        model: usage_model.clone(),
+                        uncached_input_tokens: uncached_input_tokens as i64,
+                        cached_input_tokens: cached_input_tokens as i64,
+                        cache_creation_tokens: cache_creation_tokens as i64,
+                        output_tokens: output_tokens as i64,
+                        reasoning_tokens: reasoning_tokens as i64,
+                        recorded_at_ms: crate::store::now_secs() * 1000,
+                    }),
                     AgentEvent::Approval {
                         request_id,
                         title,

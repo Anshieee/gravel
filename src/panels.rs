@@ -2581,25 +2581,40 @@ async fn usage_panel(State(app): State<App>, headers: HeaderMap) -> PanelResult<
         }
     }
     let running = active.iter().filter(|thread| thread.status == "running").count();
-    // Provider-reported token counts (currently Codex's `turn.completed`
-    // status line). Threads whose provider reports none are simply absent
-    // rather than estimated.
+    // Provider-reported token counts from recorded usage (all providers
+    // that report usage); threads predating recording (e.g. imported
+    // transcripts) fall back to Codex's `turn.completed` status line.
+    // Threads whose provider reports none are simply absent rather than
+    // estimated.
+    let mut recorded: std::collections::HashMap<i64, (u64, u64)> = Default::default();
+    if let Ok(records) = app.store.usage_records_between(0, i64::MAX) {
+        for record in &records {
+            let entry = recorded.entry(record.thread_id).or_default();
+            entry.0 = entry.0.saturating_add(
+                (record.uncached_input_tokens.max(0)
+                    + record.cached_input_tokens.max(0)
+                    + record.cache_creation_tokens.max(0)) as u64,
+            );
+            entry.1 = entry.1.saturating_add(record.output_tokens.max(0) as u64);
+        }
+    }
     let mut token_rows: Vec<(i64, String, String, u64, u64)> = Vec::new();
     let mut total_input = 0u64;
     let mut total_output = 0u64;
     for thread in active.iter().chain(archived.iter()) {
-        let Ok(snapshot) = app.snapshot(thread.id) else {
-            continue;
-        };
-        let mut input = 0u64;
-        let mut output = 0u64;
-        for message in &snapshot.messages {
-            if message.role != "status" {
+        let (mut input, mut output) = recorded.get(&thread.id).copied().unwrap_or((0, 0));
+        if input == 0 && output == 0 {
+            let Ok(snapshot) = app.snapshot(thread.id) else {
                 continue;
-            }
-            if let Some((i, o)) = parse_token_usage(&message.text) {
-                input = input.saturating_add(i);
-                output = output.saturating_add(o);
+            };
+            for message in &snapshot.messages {
+                if message.role != "status" {
+                    continue;
+                }
+                if let Some((i, o)) = parse_token_usage(&message.text) {
+                    input = input.saturating_add(i);
+                    output = output.saturating_add(o);
+                }
             }
         }
         if input > 0 || output > 0 {

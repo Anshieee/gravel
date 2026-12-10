@@ -139,6 +139,7 @@ const READ_METHODS: &[&str] = &[
     "issues.candidates",
     "issues.templates",
     "issues.linkedThreads",
+    "issueTrackers.list",
     "orchestration.getTurnDiff",
     "orchestration.getFullThreadDiff",
     "orchestration.getNativeChildWork",
@@ -628,6 +629,9 @@ async fn dispatch(
         | "issues.candidates"
         | "issues.templates"
         | "issues.linkedThreads"
+        | "issueTrackers.list"
+        | "issueTrackers.connect"
+        | "issueTrackers.bindProject"
         | "orchestration.getTurnDiff"
         | "orchestration.getFullThreadDiff"
         | "orchestration.getThreadTitles"
@@ -974,16 +978,19 @@ async fn handle_unary(
         "pullRequests.generateReviewGuide" => {
             pull_requests_generate_review_guide(app, payload).await
         }
-        "issues.list" => issues_list(app, payload),
+        "issues.list" => issues_list(app, payload).await,
         "issues.detail" => issues_detail(app, payload).await,
-        "issues.comments" => issues_comments(payload).await,
-        "issues.create" => issues_create(payload).await,
-        "issues.comment" => issues_comment(payload).await,
-        "issues.update" => issues_update(payload).await,
-        "issues.setState" => issues_set_state(payload).await,
-        "issues.react" => issues_react(payload).await,
-        "issues.candidates" => issues_candidates(payload).await,
-        "issues.templates" => issues_templates(payload).await,
+        "issues.comments" => issues_comments(app, payload).await,
+        "issues.create" => issues_create(app, payload).await,
+        "issues.comment" => issues_comment(app, payload).await,
+        "issues.update" => issues_update(app, payload).await,
+        "issues.setState" => issues_set_state(app, payload).await,
+        "issues.react" => issues_react(app, payload).await,
+        "issues.candidates" => issues_candidates(app, payload).await,
+        "issues.templates" => issues_templates(app, payload).await,
+        "issueTrackers.list" => issue_trackers_list(app).await,
+        "issueTrackers.connect" => issue_trackers_connect(app, payload).await,
+        "issueTrackers.bindProject" => issue_trackers_bind_project(app, payload),
         "issues.linkedThreads" => issues_linked_threads(app, payload),
         "scheduledTasks.upsert" => scheduled_tasks_upsert(app, payload).await,
         "scheduledTasks.setEnabled" => scheduled_tasks_set_enabled(app, payload).await,
@@ -2825,8 +2832,13 @@ enum WsTracker {
     Jira(crate::issue_tracker::JiraConfig),
 }
 
-fn ws_tracker(payload: &Value) -> Result<(crate::issue_tracker::TrackerKind, WsTracker), String> {
-    use crate::issue_tracker::{JiraConfig, LinearConfig, TrackerKind};
+/// Internal settings keys for tracker credentials/bindings (stripped
+/// from merged ServerSettings like `__keybindings`).
+const ISSUE_ACCOUNTS_KEY: &str = "__issue_tracker_accounts";
+const ISSUE_BINDINGS_KEY: &str = "__issue_tracker_bindings";
+
+fn issue_tracker_kind(payload: &Value) -> Result<crate::issue_tracker::TrackerKind, String> {
+    use crate::issue_tracker::TrackerKind;
     let kind_raw = payload
         .get("tracker")
         .and_then(Value::as_str)
@@ -2834,19 +2846,298 @@ fn ws_tracker(payload: &Value) -> Result<(crate::issue_tracker::TrackerKind, WsT
         .trim()
         .to_ascii_lowercase();
     match kind_raw.as_str() {
-        "linear" => {
+        "linear" => Ok(TrackerKind::Linear),
+        "jira" => Ok(TrackerKind::Jira),
+        other => Err(format!("unsupported tracker kind: {other}")),
+    }
+}
+
+fn tracker_kind_str(kind: crate::issue_tracker::TrackerKind) -> &'static str {
+    match kind {
+        crate::issue_tracker::TrackerKind::Linear => "linear",
+        crate::issue_tracker::TrackerKind::Jira => "jira",
+    }
+}
+
+fn load_issue_tracker_store(
+    app: &App,
+) -> Result<(serde_json::Map<String, Value>, serde_json::Map<String, Value>), String> {
+    let stored = stored_server_settings(app)?;
+    let accounts = stored
+        .get(ISSUE_ACCOUNTS_KEY)
+        .and_then(Value::as_object)
+        .cloned()
+        .unwrap_or_default();
+    let bindings = stored
+        .get(ISSUE_BINDINGS_KEY)
+        .and_then(Value::as_object)
+        .cloned()
+        .unwrap_or_default();
+    Ok((accounts, bindings))
+}
+
+fn save_issue_tracker_store(
+    app: &App,
+    key: &str,
+    value: Value,
+) -> Result<(), String> {
+    let mut patch = serde_json::Map::new();
+    patch.insert(key.to_string(), value);
+    app.store
+        .patch_server_settings(&patch)
+        .map_err(|error| error.to_string())
+}
+
+/// One stored credential: `{token, fields}` for one account entry.
+fn stored_credential<'a>(
+    accounts: &'a serde_json::Map<String, Value>,
+    kind: crate::issue_tracker::TrackerKind,
+    account_id: Option<&str>,
+) -> Option<(String, serde_json::Map<String, Value>)> {
+    let entries = accounts
+        .get(tracker_kind_str(kind))
+        .and_then(Value::as_array)?;
+    let entry = entries.iter().find(|entry| {
+        let entry_account = entry.get("accountId").and_then(Value::as_str);
+        entry_account == account_id
+    })?;
+    let token = entry.get("token").and_then(Value::as_str)?.to_string();
+    let fields = entry
+        .get("fields")
+        .and_then(Value::as_object)
+        .cloned()
+        .unwrap_or_default();
+    Some((token, fields))
+}
+
+fn linear_config_for_token(token: &str) -> Result<crate::issue_tracker::LinearConfig, String> {
+    let api_url = std::env::var("WORKBENCH_LINEAR_API_URL")
+        .ok()
+        .filter(|value| !value.trim().is_empty())
+        .unwrap_or_else(|| "https://api.linear.app/graphql".to_string());
+    crate::issue_tracker::LinearConfig::new(token.to_string(), api_url)
+        .map_err(|error| error.to_string())
+}
+
+fn jira_config_for_fields(
+    fields: &serde_json::Map<String, Value>,
+    token: &str,
+) -> Result<crate::issue_tracker::JiraConfig, String> {
+    let site = fields.get("site").and_then(Value::as_str).unwrap_or_default();
+    let email = fields.get("email").and_then(Value::as_str).unwrap_or_default();
+    crate::issue_tracker::JiraConfig::new(site.to_string(), email.to_string(), token.to_string())
+        .map_err(|error| error.to_string())
+}
+
+fn ws_tracker_for_credential(
+    kind: crate::issue_tracker::TrackerKind,
+    token: &str,
+    fields: &serde_json::Map<String, Value>,
+) -> Result<WsTracker, String> {
+    Ok(match kind {
+        crate::issue_tracker::TrackerKind::Linear => {
+            WsTracker::Linear(linear_config_for_token(token)?)
+        }
+        crate::issue_tracker::TrackerKind::Jira => {
+            WsTracker::Jira(jira_config_for_fields(fields, token)?)
+        }
+    })
+}
+
+fn env_ws_tracker(
+    kind: crate::issue_tracker::TrackerKind,
+) -> Result<(crate::issue_tracker::TrackerKind, WsTracker), String> {
+    use crate::issue_tracker::{JiraConfig, LinearConfig};
+    match kind {
+        crate::issue_tracker::TrackerKind::Linear => {
             let config = LinearConfig::from_env()
                 .map_err(|error| error.to_string())?
                 .ok_or_else(|| "Configure the Linear connection on the Workbench host".to_string())?;
-            Ok((TrackerKind::Linear, WsTracker::Linear(config)))
+            Ok((kind, WsTracker::Linear(config)))
         }
-        "jira" => {
+        crate::issue_tracker::TrackerKind::Jira => {
             let config = JiraConfig::from_env()
                 .map_err(|error| error.to_string())?
                 .ok_or_else(|| "Configure the Jira connection on the Workbench host".to_string())?;
-            Ok((TrackerKind::Jira, WsTracker::Jira(config)))
+            Ok((kind, WsTracker::Jira(config)))
         }
-        other => Err(format!("unsupported tracker kind: {other}")),
+    }
+}
+
+/// Resolve the credential for one tracker call: the binding's account
+/// for the payload's project when bound, else the first stored account,
+/// else the host-env credential (the pre-bindings model).
+fn resolve_ws_tracker(
+    app: &App,
+    payload: &Value,
+) -> Result<(crate::issue_tracker::TrackerKind, WsTracker), String> {
+    let kind = issue_tracker_kind(payload)?;
+    let (accounts, bindings) = load_issue_tracker_store(app)?;
+    let project_id = payload
+        .get("projectId")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|text| !text.is_empty());
+    let binding = project_id.and_then(|pid| bindings.get(pid)).filter(|binding| {
+        binding.get("tracker").and_then(Value::as_str) == Some(tracker_kind_str(kind))
+    });
+    let account_id = binding
+        .and_then(|binding| binding.get("accountId").and_then(Value::as_str))
+        .map(str::to_string)
+        .or_else(|| {
+            payload
+                .get("accountId")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|text| !text.is_empty())
+                .map(str::to_string)
+        });
+    if let Some(account_id) = account_id {
+        return match stored_credential(&accounts, kind, Some(&account_id)) {
+            Some((token, fields)) => Ok((kind, ws_tracker_for_credential(kind, &token, &fields)?)),
+            None => Err("This account is not saved on the server.".to_string()),
+        };
+    }
+    if let Some((token, fields)) = stored_credential(&accounts, kind, None) {
+        return Ok((kind, ws_tracker_for_credential(kind, &token, &fields)?));
+    }
+    env_ws_tracker(kind)
+}
+
+/// Upstream's `trackerDetail` for the reasons our drivers produce.
+fn tracker_detail(error: &crate::issue_tracker::TrackerError) -> String {
+    match error.reason {
+        crate::issue_tracker::ErrorReason::Unauthenticated => {
+            "This tracker has no working credentials.".to_string()
+        }
+        _ => error.detail.clone(),
+    }
+}
+
+fn tracker_descriptor(kind: crate::issue_tracker::TrackerKind) -> Value {
+    match kind {
+        crate::issue_tracker::TrackerKind::Linear => json!({
+            "tracker": "linear",
+            "displayName": "Linear",
+            "host": "linear.app",
+            "scopeNoun": "team",
+            "credential": {
+                "label": "Personal API key",
+                "helpUrl": "https://linear.app/settings/account/security",
+            },
+        }),
+        crate::issue_tracker::TrackerKind::Jira => json!({
+            "tracker": "jira",
+            "displayName": "Jira",
+            "host": "atlassian.net",
+            "scopeNoun": "project",
+            "credential": {
+                "label": "API token",
+                "helpUrl": "https://id.atlassian.com/manage-profile/security/api-tokens",
+                "fields": [
+                    { "key": "site", "label": "Site", "placeholder": "yourteam.atlassian.net" },
+                    { "key": "email", "label": "Account email", "placeholder": "you@example.com" },
+                ],
+            },
+        }),
+    }
+}
+
+fn tracker_connection(
+    kind: crate::issue_tracker::TrackerKind,
+    account_id: Option<&str>,
+    connected: bool,
+    account: Option<String>,
+    detail: Option<String>,
+    workspace: Option<String>,
+    scopes: Vec<Value>,
+    fields: Option<serde_json::Map<String, Value>>,
+) -> Value {
+    let mut value = tracker_descriptor(kind);
+    let object = value.as_object_mut().expect("descriptor object");
+    if let Some(account_id) = account_id {
+        object.insert("accountId".to_string(), json!(account_id));
+    }
+    object.insert("connected".to_string(), Value::Bool(connected));
+    object.insert("account".to_string(), account.map_or(Value::Null, Value::String));
+    object.insert("detail".to_string(), detail.map_or(Value::Null, Value::String));
+    if let Some(workspace) = workspace {
+        object.insert("workspace".to_string(), Value::String(workspace));
+    }
+    object.insert("scopes".to_string(), Value::Array(scopes));
+    if let Some(fields) = fields {
+        object.insert("fields".to_string(), Value::Object(fields));
+    }
+    value
+}
+
+/// Probe one credential and shape upstream's connection status: a
+/// refusal is status (`connected: true`, account null, detail set),
+/// exactly like upstream's `status()`.
+async fn tracker_connection_status(
+    kind: crate::issue_tracker::TrackerKind,
+    account_id: Option<&str>,
+    token: &str,
+    fields: &serde_json::Map<String, Value>,
+) -> Value {
+    use crate::issue_tracker::{jira_probe, linear_probe};
+    let probe = match kind {
+        crate::issue_tracker::TrackerKind::Linear => match linear_config_for_token(token) {
+            Ok(config) => linear_probe(&config).await,
+            Err(message) => {
+                return tracker_connection(
+                    kind,
+                    account_id,
+                    true,
+                    None,
+                    Some(message),
+                    None,
+                    Vec::new(),
+                    Some(fields.clone()),
+                )
+            }
+        },
+        crate::issue_tracker::TrackerKind::Jira => match jira_config_for_fields(fields, token) {
+            Ok(config) => jira_probe(&config).await,
+            Err(message) => {
+                return tracker_connection(
+                    kind,
+                    account_id,
+                    true,
+                    None,
+                    Some(message),
+                    None,
+                    Vec::new(),
+                    Some(fields.clone()),
+                )
+            }
+        },
+    };
+    match probe {
+        Ok(probe) => tracker_connection(
+            kind,
+            account_id,
+            true,
+            Some(probe.account),
+            None,
+            probe.workspace,
+            probe
+                .scopes
+                .iter()
+                .map(|scope| json!({ "key": scope.key, "name": scope.name }))
+                .collect(),
+            Some(fields.clone()),
+        ),
+        Err(error) => tracker_connection(
+            kind,
+            account_id,
+            true,
+            None,
+            Some(tracker_detail(&error)),
+            None,
+            Vec::new(),
+            Some(fields.clone()),
+        ),
     }
 }
 
@@ -2868,39 +3159,812 @@ fn to_json_value<T: serde::Serialize>(value: &T) -> Result<Value, String> {
     serde_json::to_value(value).map_err(|error| error.to_string())
 }
 
-/// Workspace-scoped listing needs project→tracker bindings, which this
-/// server does not model (credentials are host-env per kind; scopes are
-/// named per call). With none bound, the honest listing is empty, with
-/// an explanatory per-project error when a project was asked about.
-fn issues_list(app: &App, payload: &Value) -> Result<Value, String> {
-    let mut errors = Vec::new();
-    if let Some(project_id) = parse_id(payload.get("projectId")) {
-        let title = app
-            .store
-            .project(project_id)
-            .ok()
-            .flatten()
-            .map(|project| {
-                if project.name.trim().is_empty() {
-                    project.path.clone()
-                } else {
-                    project.name.clone()
-                }
-            })
-            .unwrap_or_else(|| "Project".to_string());
-        errors.push(json!({
-            "projectId": project_id.to_string(),
-            "projectTitle": title,
-            "message": "no issue tracker is bound to this project",
+/// Sort-key timestamp for an RFC 3339-ish driver timestamp
+/// (`YYYY-MM-DDTHH:MM:SS[.fff](Z|±HH:MM|±HHMM)`); unparseable reads as
+/// the oldest instant, like upstream's `Date.parse` NaN handling.
+fn issue_list_parse_time(text: &str) -> i64 {
+    fn days_from_civil(y: i64, m: i64, d: i64) -> i64 {
+        let y = if m <= 2 { y - 1 } else { y };
+        let era = if y >= 0 { y } else { y - 399 } / 400;
+        let yoe = y - era * 400;
+        let mp = (m + 9) % 12;
+        let doy = (153 * mp + 2) / 5 + d - 1;
+        let doe = yoe * 365 + yoe / 4 - yoe / 100 + doy;
+        era * 146_097 + doe - 719_468
+    }
+    let bytes = text.as_bytes();
+    if bytes.len() < 19 {
+        return i64::MIN;
+    }
+    let num = |start: usize, len: usize| -> Option<i64> {
+        std::str::from_utf8(bytes.get(start..start + len)?).ok()?.parse().ok()
+    };
+    let (Some(year), Some(month), Some(day), Some(hour), Some(minute), Some(second)) = (
+        num(0, 4),
+        num(5, 2),
+        num(8, 2),
+        num(11, 2),
+        num(14, 2),
+        num(17, 2),
+    ) else {
+        return i64::MIN;
+    };
+    if !(1..=12).contains(&month) || !(1..=31).contains(&day) || hour > 23 || minute > 59 || second > 60
+    {
+        return i64::MIN;
+    }
+    let mut rest = &text[19..];
+    let mut millis: i64 = 0;
+    if let Some(frac) = rest.strip_prefix('.') {
+        let digits: String = frac.chars().take_while(|c| c.is_ascii_digit()).collect();
+        if !digits.is_empty() {
+            let padded = format!("{digits:0<3}");
+            millis = padded[..3].parse().unwrap_or(0);
+            rest = &frac[digits.len()..];
+        }
+    }
+    let offset_ms: i64 = match rest {
+        "" | "Z" | "z" => 0,
+        _ => {
+            let (sign, digits_part) = match rest.strip_prefix('+') {
+                Some(part) => (1i64, part),
+                None => match rest.strip_prefix('-') {
+                    Some(part) => (-1i64, part),
+                    None => return i64::MIN,
+                },
+            };
+            let cleaned: String = digits_part.chars().filter(|c| *c != ':').collect();
+            if cleaned.len() < 2 {
+                return i64::MIN;
+            }
+            let hours: i64 = cleaned[..2].parse().unwrap_or(0);
+            let minutes: i64 = if cleaned.len() >= 4 {
+                cleaned[2..4].parse().unwrap_or(0)
+            } else {
+                0
+            };
+            sign * (hours * 60 + minutes) * 60_000
+        }
+    };
+    let days = days_from_civil(year, month, day);
+    (((days * 24 + hour) * 60 + minute) * 60 + second) * 1000 + millis - offset_ms
+}
+
+/// Workspace issues listing over project→tracker bindings (upstream
+/// `IssueService.list`, standalone-tracker scopes): bound scopes are
+/// read once per cursor key, viewers resolve only for narrowed
+/// involvement, failures land per-project, and entries merge sorted
+/// newest-first across trackers.
+async fn issues_list(app: &App, payload: &Value) -> Result<Value, String> {
+    use crate::issue_tracker::{
+        Involvement, IssueListInput, IssueListSort, IssueListState, jira_list_issues,
+        jira_viewer, linear_list_issues, linear_viewer,
+    };
+    let state_raw = payload.get("state").and_then(Value::as_str).unwrap_or_default().trim();
+    let state = match state_raw {
+        "open" => IssueListState::Open,
+        "closed" => IssueListState::Closed,
+        "all" => IssueListState::All,
+        "" => return Err("state required".to_string()),
+        other => return Err(format!("invalid issue list state: {other}")),
+    };
+    let involvement_raw = payload
+        .get("involvement")
+        .and_then(Value::as_str)
+        .unwrap_or("all")
+        .trim();
+    let involvement = match involvement_raw {
+        "all" => Involvement::All,
+        "assigned" => Involvement::Assigned,
+        "authored" => Involvement::Authored,
+        "mentioned" => Involvement::Mentioned,
+        other => return Err(format!("invalid issue involvement: {other}")),
+    };
+    let sort_raw = payload.get("sort").and_then(Value::as_str).unwrap_or("updated").trim();
+    let sort = match sort_raw {
+        "updated" => IssueListSort::Updated,
+        "created" => IssueListSort::Created,
+        other => return Err(format!("invalid issue list sort: {other}")),
+    };
+    let limit = payload
+        .get("limit")
+        .and_then(Value::as_i64)
+        .unwrap_or(50)
+        .clamp(1, 200) as usize;
+    let host_filter = payload
+        .get("host")
+        .and_then(Value::as_str)
+        .map(|host| host.trim().to_ascii_lowercase())
+        .filter(|host| !host.is_empty());
+    let only_project = parse_id(payload.get("projectId"));
+    let excluded: Vec<i64> = payload
+        .get("excludeProjectIds")
+        .and_then(Value::as_array)
+        .map(|items| items.iter().filter_map(|item| parse_id(Some(item))).collect())
+        .unwrap_or_default();
+    let query = payload
+        .get("query")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|text| !text.is_empty())
+        .map(str::to_string);
+    let labels = payload_strings(payload, "labels");
+    let assignee = payload
+        .get("assignee")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|text| !text.is_empty())
+        .map(str::to_string);
+    let continuing: Option<serde_json::Map<String, Value>> = payload
+        .get("cursors")
+        .and_then(Value::as_object)
+        .cloned();
+
+    let (_accounts, bindings) = load_issue_tracker_store(app)?;
+    let projects = app.store.projects().map_err(|error| error.to_string())?;
+    // Bound candidates: (project, tracker, accountId, scope) per bound scope.
+    #[derive(Clone)]
+    struct Candidate {
+        project_id: i64,
+        project_title: String,
+        kind: crate::issue_tracker::TrackerKind,
+        account_id: Option<String>,
+        scope: String,
+    }
+    let mut candidates: Vec<Candidate> = Vec::new();
+    for project in &projects {
+        if let Some(only) = only_project {
+            if project.id != only {
+                continue;
+            }
+        }
+        if excluded.contains(&project.id) {
+            continue;
+        }
+        let Some(binding) = bindings.get(&project.id.to_string()) else {
+            continue;
+        };
+        let kind = match binding.get("tracker").and_then(Value::as_str) {
+            Some("linear") => crate::issue_tracker::TrackerKind::Linear,
+            Some("jira") => crate::issue_tracker::TrackerKind::Jira,
+            _ => continue,
+        };
+        let account_id = binding
+            .get("accountId")
+            .and_then(Value::as_str)
+            .map(str::to_string);
+        let title = if project.name.trim().is_empty() {
+            project.path.clone()
+        } else {
+            project.name.clone()
+        };
+        let mut scopes = vec![binding
+            .get("scope")
+            .and_then(Value::as_str)
+            .unwrap_or_default()
+            .to_string()];
+        if let Some(extra) = binding.get("additionalScopes").and_then(Value::as_array) {
+            scopes.extend(extra.iter().filter_map(|item| item.as_str().map(str::to_string)));
+        }
+        for scope in scopes {
+            if scope.trim().is_empty() {
+                continue;
+            }
+            candidates.push(Candidate {
+                project_id: project.id,
+                project_title: title.clone(),
+                kind,
+                account_id: account_id.clone(),
+                scope,
+            });
+        }
+    }
+
+    // Tracker summaries count every bound project (pre-host-filter),
+    // like upstream: trackers name every host so a narrowed client can
+    // switch to another.
+    let mut tracker_summaries: Vec<Value> = Vec::new();
+    for kind in [
+        crate::issue_tracker::TrackerKind::Linear,
+        crate::issue_tracker::TrackerKind::Jira,
+    ] {
+        let host = kind.host().to_string();
+        let mut project_ids: Vec<i64> = Vec::new();
+        for candidate in candidates.iter().filter(|c| c.kind == kind) {
+            if !project_ids.contains(&candidate.project_id) {
+                project_ids.push(candidate.project_id);
+            }
+        }
+        if project_ids.is_empty() {
+            continue;
+        }
+        let capabilities = match kind {
+            crate::issue_tracker::TrackerKind::Linear => {
+                crate::issue_tracker::linear_capabilities()
+            }
+            crate::issue_tracker::TrackerKind::Jira => crate::issue_tracker::jira_capabilities(),
+        };
+        tracker_summaries.push(json!({
+            "tracker": tracker_kind_str(kind),
+            "host": host,
+            "projectCount": project_ids.len(),
+            "capabilities": to_json_value(&capabilities)?,
+            "configured": true,
+            "detail": Value::Null,
         }));
     }
+
+    // Deduped scopes to read (host-narrowed), one read per cursor key.
+    let cursor_key = |candidate: &Candidate| -> String {
+        let scope = candidate.scope.trim().to_ascii_lowercase();
+        match &candidate.account_id {
+            Some(account) => format!("{} {}/{}", candidate.kind.host(), account, scope),
+            None => format!("{} {}", candidate.kind.host(), scope),
+        }
+    };
+    let viewer_key = |candidate: &Candidate| -> String {
+        match &candidate.account_id {
+            Some(account) => format!("{} {}", candidate.kind.host(), account),
+            None => candidate.kind.host().to_string(),
+        }
+    };
+    let mut scopes: Vec<Candidate> = Vec::new();
+    let mut scope_keys: Vec<String> = Vec::new();
+    for candidate in &candidates {
+        if let Some(host) = &host_filter {
+            if candidate.kind.host() != host {
+                continue;
+            }
+        }
+        let key = cursor_key(candidate);
+        if !scope_keys.contains(&key) {
+            scope_keys.push(key);
+            scopes.push(candidate.clone());
+        }
+    }
+
+    let mut viewers: serde_json::Map<String, Value> = serde_json::Map::new();
+    let mut viewer_errors: std::collections::HashMap<String, String> = std::collections::HashMap::new();
+    if involvement != Involvement::All {
+        let mut seen: Vec<String> = Vec::new();
+        for candidate in &scopes {
+            let key = viewer_key(candidate);
+            if seen.contains(&key) {
+                continue;
+            }
+            seen.push(key.clone());
+            let payload_for = json!({
+                "tracker": tracker_kind_str(candidate.kind),
+                "projectId": candidate.project_id.to_string(),
+            });
+            let resolved = resolve_ws_tracker(app, &payload_for);
+            let viewer = match resolved {
+                Ok((_, WsTracker::Linear(config))) => linear_viewer(&config).await,
+                Ok((_, WsTracker::Jira(config))) => jira_viewer(&config).await,
+                Err(message) => {
+                    viewer_errors.insert(key, message);
+                    continue;
+                }
+            };
+            match viewer {
+                Ok(login) => {
+                    viewers.insert(key, Value::String(login));
+                }
+                Err(error) => {
+                    viewer_errors.insert(key, tracker_detail(&error));
+                }
+            }
+        }
+    }
+
+    let mut entries: Vec<Value> = Vec::new();
+    let mut errors: Vec<Value> = Vec::new();
+    let mut next_cursors: serde_json::Map<String, Value> = serde_json::Map::new();
+    let mut usable_hosts: Vec<&'static str> = Vec::new();
+    let mut unusable: std::collections::HashMap<String, String> = std::collections::HashMap::new();
+    for candidate in &scopes {
+        let key = cursor_key(candidate);
+        if let Some(continuing) = &continuing {
+            if !continuing.contains_key(&key) {
+                continue;
+            }
+        }
+        let cursor = continuing
+            .as_ref()
+            .and_then(|map| map.get(&key))
+            .and_then(Value::as_str)
+            .map(str::to_string);
+        let viewer = viewers.get(&viewer_key(candidate)).and_then(Value::as_str).map(str::to_string);
+        if involvement != Involvement::All && viewer.is_none() {
+            if let Some(cursor) = &cursor {
+                next_cursors.insert(key.clone(), Value::String(cursor.clone()));
+            }
+            if let Some(detail) = viewer_errors.get(&viewer_key(candidate)) {
+                errors.push(json!({
+                    "projectId": candidate.project_id.to_string(),
+                    "projectTitle": candidate.project_title,
+                    "message": detail,
+                }));
+            }
+            continue;
+        }
+        let payload_for = json!({
+            "tracker": tracker_kind_str(candidate.kind),
+            "projectId": candidate.project_id.to_string(),
+        });
+        let resolved = resolve_ws_tracker(app, &payload_for);
+        let page = match resolved {
+            Ok((_, WsTracker::Linear(config))) => {
+                let input = IssueListInput {
+                    state,
+                    involvement,
+                    viewer: viewer.clone(),
+                    query: query.clone(),
+                    labels: labels.clone(),
+                    assignee: assignee.clone(),
+                    sort,
+                    cursor: cursor.clone(),
+                    limit,
+                };
+                linear_list_issues(&config, &candidate.scope, &input).await
+            }
+            Ok((_, WsTracker::Jira(config))) => {
+                let input = IssueListInput {
+                    state,
+                    involvement,
+                    viewer: viewer.clone(),
+                    query: query.clone(),
+                    labels: labels.clone(),
+                    assignee: assignee.clone(),
+                    sort,
+                    cursor: cursor.clone(),
+                    limit,
+                };
+                jira_list_issues(&config, &candidate.scope, &input).await
+            }
+            Err(message) => {
+                if let Some(cursor) = &cursor {
+                    next_cursors.insert(key.clone(), Value::String(cursor.clone()));
+                }
+                errors.push(json!({
+                    "projectId": candidate.project_id.to_string(),
+                    "projectTitle": candidate.project_title,
+                    "message": message,
+                }));
+                continue;
+            }
+        };
+        match page {
+            Ok(page) => {
+                if !usable_hosts.contains(&candidate.kind.host()) {
+                    usable_hosts.push(candidate.kind.host());
+                }
+                for item in page.items {
+                    let mut entry = to_json_value(&item)?;
+                    entry["tracker"] = json!(tracker_kind_str(candidate.kind));
+                    entry["host"] = json!(candidate.kind.host());
+                    entry["scope"] = json!(candidate.scope);
+                    entry["projectId"] = json!(candidate.project_id.to_string());
+                    entry["projectTitle"] = json!(candidate.project_title);
+                    entries.push(entry);
+                }
+                if let Some(next) = page.next_cursor {
+                    next_cursors.insert(key, Value::String(next));
+                }
+            }
+            Err(error) => {
+                if let Some(cursor) = &cursor {
+                    next_cursors.insert(key.clone(), Value::String(cursor.clone()));
+                }
+                if error.reason == crate::issue_tracker::ErrorReason::Unauthenticated {
+                    unusable.insert(viewer_key(candidate), tracker_detail(&error));
+                }
+                let forked = candidates
+                    .iter()
+                    .any(|other| other.project_id == candidate.project_id && other.scope != candidate.scope);
+                let title = if forked {
+                    format!("{} ({})", candidate.project_title, candidate.scope)
+                } else {
+                    candidate.project_title.clone()
+                };
+                errors.push(json!({
+                    "projectId": candidate.project_id.to_string(),
+                    "projectTitle": title,
+                    "message": tracker_detail(&error),
+                }));
+            }
+        }
+    }
+
+    // A host is unusable (configured: false) only when every account
+    // read for it failed for want of credentials (upstream's rule).
+    for summary in tracker_summaries.iter_mut() {
+        let host = summary.get("host").and_then(Value::as_str).unwrap_or_default().to_string();
+        if usable_hosts.contains(&host.as_str()) {
+            continue;
+        }
+        let mut details: Vec<String> = Vec::new();
+        for candidate in scopes.iter().filter(|c| c.kind.host() == host) {
+            if let Some(detail) = unusable.get(&viewer_key(candidate)) {
+                details.push(detail.clone());
+            }
+        }
+        let account_count = {
+            let mut keys: Vec<String> = Vec::new();
+            for candidate in scopes.iter().filter(|c| c.kind.host() == host) {
+                let key = viewer_key(candidate);
+                if !keys.contains(&key) {
+                    keys.push(key);
+                }
+            }
+            keys.len()
+        };
+        if account_count > 0 && details.len() == account_count {
+            summary["configured"] = Value::Bool(false);
+            summary["detail"] = json!(details[0]);
+        }
+    }
+
+    let sort_field = if sort == IssueListSort::Created { "createdAt" } else { "updatedAt" };
+    entries.sort_by(|a, b| {
+        let a_time = a.get(sort_field).and_then(Value::as_str).map(issue_list_parse_time).unwrap_or(i64::MIN);
+        let b_time = b.get(sort_field).and_then(Value::as_str).map(issue_list_parse_time).unwrap_or(i64::MIN);
+        b_time
+            .cmp(&a_time)
+            .then_with(|| {
+                b.get(sort_field)
+                    .and_then(Value::as_str)
+                    .unwrap_or_default()
+                    .cmp(a.get(sort_field).and_then(Value::as_str).unwrap_or_default())
+            })
+    });
     Ok(json!({
-        "viewers": {},
-        "trackers": [],
-        "entries": [],
+        "viewers": Value::Object(viewers),
+        "trackers": tracker_summaries,
+        "entries": entries,
         "errors": errors,
-        "nextCursors": {},
+        "nextCursors": Value::Object(next_cursors),
+        "scopes": scopes
+            .iter()
+            .map(|candidate| json!({
+                "projectId": candidate.project_id.to_string(),
+                "tracker": tracker_kind_str(candidate.kind),
+                "host": candidate.kind.host(),
+                "scope": candidate.scope,
+            }))
+            .collect::<Vec<Value>>(),
     }))
+}
+
+/// Probe the first (or named) account per tracker for `issueTrackers.list`.
+async fn tracker_first_connection(
+    app: &App,
+    kind: crate::issue_tracker::TrackerKind,
+    account_id: Option<&str>,
+) -> Value {
+    let (accounts, _bindings) = load_issue_tracker_store(app).unwrap_or_default();
+    if let Some((token, fields)) = stored_credential(&accounts, kind, account_id) {
+        return tracker_connection_status(kind, account_id, &token, &fields).await;
+    }
+    if account_id.is_none() {
+        // Env credential as the de-facto first account (this host's
+        // pre-bindings model), probed like a stored one.
+        match kind {
+            crate::issue_tracker::TrackerKind::Linear => {
+                if let Ok(Some(_)) = crate::issue_tracker::LinearConfig::from_env() {
+                    let token = std::env::var("WORKBENCH_LINEAR_TOKEN").unwrap_or_default();
+                    let fields = serde_json::Map::new();
+                    return tracker_connection_status(kind, None, &token, &fields).await;
+                }
+            }
+            crate::issue_tracker::TrackerKind::Jira => {
+                if let Ok(Some(_)) = crate::issue_tracker::JiraConfig::from_env() {
+                    let mut fields = serde_json::Map::new();
+                    fields.insert(
+                        "site".to_string(),
+                        Value::String(std::env::var("WORKBENCH_JIRA_BASE_URL").unwrap_or_default()),
+                    );
+                    fields.insert(
+                        "email".to_string(),
+                        Value::String(std::env::var("WORKBENCH_JIRA_EMAIL").unwrap_or_default()),
+                    );
+                    let token = std::env::var("WORKBENCH_JIRA_TOKEN").unwrap_or_default();
+                    return tracker_connection_status(kind, None, &token, &fields).await;
+                }
+            }
+        }
+    }
+    tracker_connection(kind, account_id, false, None, None, None, Vec::new(), None)
+}
+
+async fn issue_trackers_list(app: &App) -> Result<Value, String> {
+    let (accounts, bindings) = load_issue_tracker_store(app)?;
+    let mut trackers = Vec::new();
+    for kind in [
+        crate::issue_tracker::TrackerKind::Linear,
+        crate::issue_tracker::TrackerKind::Jira,
+    ] {
+        trackers.push(tracker_first_connection(app, kind, None).await);
+    }
+    let mut accounts_out: Vec<Value> = Vec::new();
+    for (kind_str, kind) in [
+        ("linear", crate::issue_tracker::TrackerKind::Linear),
+        ("jira", crate::issue_tracker::TrackerKind::Jira),
+    ] {
+        if let Some(entries) = accounts.get(kind_str).and_then(Value::as_array) {
+            for entry in entries {
+                let Some(account_id) = entry.get("accountId").and_then(Value::as_str) else {
+                    continue;
+                };
+                accounts_out.push(tracker_first_connection(app, kind, Some(account_id)).await);
+            }
+        }
+    }
+    let mut first_bindings = serde_json::Map::new();
+    let mut account_bindings = serde_json::Map::new();
+    for (project_id, binding) in &bindings {
+        if binding.get("accountId").is_some_and(|v| !v.is_null()) {
+            account_bindings.insert(project_id.clone(), binding.clone());
+        } else {
+            first_bindings.insert(project_id.clone(), binding.clone());
+        }
+    }
+    Ok(json!({
+        "trackers": trackers,
+        "accounts": accounts_out,
+        "bindings": Value::Object(first_bindings),
+        "accountBindings": Value::Object(account_bindings),
+    }))
+}
+
+async fn issue_trackers_connect(app: &App, payload: &Value) -> Result<Value, String> {
+    use crate::issue_tracker::TrackerKind;
+    let kind = issue_tracker_kind(payload).map_err(|_| {
+        "This server has no such issue tracker.".to_string()
+    })?;
+    let add_account = payload.get("addAccount") == Some(&Value::Bool(true));
+    let account_id_raw = payload
+        .get("accountId")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|text| !text.is_empty())
+        .map(str::to_string);
+    let token_value = payload.get("token");
+    let token = match token_value {
+        Some(Value::String(text)) => Some(text.clone()),
+        Some(Value::Null) | None => None,
+        Some(_) => return Err("token must be a string or null".to_string()),
+    };
+    let (mut accounts, mut bindings) = load_issue_tracker_store(app)?;
+    let kind_str = tracker_kind_str(kind).to_string();
+    if token.is_none() {
+        if add_account {
+            return Err("A new account needs a credential.".to_string());
+        }
+        // Disconnect: drop the named (or first) account and its bindings.
+        if let Some(entries) = accounts.get_mut(&kind_str).and_then(Value::as_array_mut) {
+            entries.retain(|entry| {
+                entry.get("accountId").and_then(Value::as_str) != account_id_raw.as_deref()
+            });
+        }
+        let kept: serde_json::Map<String, Value> = bindings
+            .iter()
+            .filter(|(_, binding)| {
+                !(binding.get("tracker").and_then(Value::as_str) == Some(kind_str.as_str())
+                    && binding.get("accountId").and_then(Value::as_str) == account_id_raw.as_deref())
+            })
+            .map(|(key, value)| (key.clone(), value.clone()))
+            .collect();
+        bindings = kept;
+        save_issue_tracker_store(app, ISSUE_BINDINGS_KEY, Value::Object(bindings))?;
+        save_issue_tracker_store(app, ISSUE_ACCOUNTS_KEY, Value::Object(accounts))?;
+        return Ok(tracker_connection(
+            kind,
+            account_id_raw.as_deref(),
+            false,
+            None,
+            None,
+            None,
+            Vec::new(),
+            None,
+        ));
+    }
+    let token = token.expect("token present");
+    // Required credential fields per tracker (upstream descriptors).
+    let required_fields: &[(&str, &str)] = match kind {
+        TrackerKind::Linear => &[],
+        TrackerKind::Jira => &[("site", "Site"), ("email", "Account email")],
+    };
+    let input_fields = payload.get("fields").and_then(Value::as_object);
+    let mut fields = serde_json::Map::new();
+    for (key, label) in required_fields {
+        let value = input_fields
+            .and_then(|map| map.get(*key))
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|text| !text.is_empty());
+        match value {
+            Some(value) => {
+                fields.insert(key.to_string(), Value::String(value.to_string()));
+            }
+            None => {
+                let display = match kind {
+                    TrackerKind::Linear => "Linear",
+                    TrackerKind::Jira => "Jira",
+                };
+                return Err(format!("{display} needs its {} too.", label.to_lowercase()));
+            }
+        }
+    }
+    // Probe before storing (upstream asks the tracker first).
+    let status = tracker_connection_status(kind, account_id_raw.as_deref(), &token, &fields).await;
+    if status.get("account").is_none_or(Value::is_null) {
+        let detail = status
+            .get("detail")
+            .and_then(Value::as_str)
+            .unwrap_or("This tracker has no working credentials.")
+            .to_string();
+        return Err(detail);
+    }
+    let target_account: Option<String> = if add_account {
+        Some(crate::server::random_hex::<16>().map_err(|error| error.to_string())?)
+    } else if let Some(account_id) = &account_id_raw {
+        let exists = accounts
+            .get(&kind_str)
+            .and_then(Value::as_array)
+            .is_some_and(|entries| {
+                entries
+                    .iter()
+                    .any(|entry| entry.get("accountId").and_then(Value::as_str) == Some(account_id.as_str()))
+            });
+        if !exists {
+            return Err("This account is not saved on the server.".to_string());
+        }
+        Some(account_id.clone())
+    } else {
+        None
+    };
+    // The same credential must not be held by two accounts.
+    if let Some(entries) = accounts.get(&kind_str).and_then(Value::as_array) {
+        for entry in entries {
+            if entry.get("accountId").and_then(Value::as_str) == target_account.as_deref() {
+                continue;
+            }
+            let same_token = entry.get("token").and_then(Value::as_str) == Some(token.as_str());
+            let same_fields = entry.get("fields").and_then(Value::as_object) == Some(&fields);
+            if same_token && same_fields {
+                return Err("This credential is already connected as another account.".to_string());
+            }
+        }
+    }
+    let now_ms = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_millis() as i64)
+        .unwrap_or(0);
+    let now = iso_utc(now_ms);
+    let entries = accounts
+        .entry(kind_str.clone())
+        .or_insert_with(|| Value::Array(Vec::new()));
+    let entries = entries.as_array_mut().expect("account entries array");
+    if let Some(existing) = entries
+        .iter_mut()
+        .find(|entry| entry.get("accountId").and_then(Value::as_str) == target_account.as_deref())
+    {
+        existing["token"] = Value::String(token.clone());
+        existing["fields"] = Value::Object(fields.clone());
+    } else {
+        entries.push(json!({
+            "accountId": target_account,
+            "createdAt": now,
+            "token": token,
+            "fields": fields,
+        }));
+    }
+    save_issue_tracker_store(app, ISSUE_ACCOUNTS_KEY, Value::Object(accounts))?;
+    let mut status = status;
+    if let Some(account_id) = &target_account {
+        status["accountId"] = Value::String(account_id.clone());
+    }
+    Ok(status)
+}
+
+fn issue_trackers_bind_project(app: &App, payload: &Value) -> Result<Value, String> {
+    let project_id = payload
+        .get("projectId")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|text| !text.is_empty())
+        .ok_or_else(|| "projectId required".to_string())?
+        .to_string();
+    let named_account = payload
+        .get("accountId")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|text| !text.is_empty())
+        .map(str::to_string);
+    let (_accounts, mut bindings) = load_issue_tracker_store(app)?;
+    match payload.get("binding") {
+        Some(Value::Null) | None => {
+            let current_account = bindings
+                .get(&project_id)
+                .and_then(|binding| binding.get("accountId").and_then(Value::as_str))
+                .map(str::to_string);
+            if current_account != named_account {
+                // An unbind not naming the bound account leaves it alone
+                // (upstream's older-client guard).
+                if bindings.contains_key(&project_id) && named_account.is_some() {
+                    return Ok(Value::Null);
+                }
+            }
+            if bindings.remove(&project_id).is_some() {
+                save_issue_tracker_store(app, ISSUE_BINDINGS_KEY, Value::Object(bindings))?;
+            }
+            Ok(Value::Null)
+        }
+        Some(binding) => {
+            let kind = issue_tracker_kind(binding).map_err(|_| {
+                "This server has no such issue tracker.".to_string()
+            })?;
+            let scope = binding
+                .get("scope")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .unwrap_or_default()
+                .to_string();
+            if scope.is_empty() {
+                return Err("binding scope required".to_string());
+            }
+            let account_id = binding
+                .get("accountId")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|text| !text.is_empty())
+                .map(str::to_string);
+            if let Some(account_id) = &account_id {
+                let (accounts, _) = load_issue_tracker_store(app)?;
+                let exists = accounts
+                    .get(tracker_kind_str(kind))
+                    .and_then(Value::as_array)
+                    .is_some_and(|entries| {
+                        entries.iter().any(|entry| {
+                            entry.get("accountId").and_then(Value::as_str)
+                                == Some(account_id.as_str())
+                        })
+                    });
+                if !exists {
+                    return Err("This account is not saved on the server.".to_string());
+                }
+            }
+            let mut normalized = serde_json::Map::new();
+            normalized.insert("tracker".to_string(), json!(tracker_kind_str(kind)));
+            if let Some(account_id) = account_id {
+                normalized.insert("accountId".to_string(), Value::String(account_id));
+            }
+            normalized.insert("scope".to_string(), Value::String(scope));
+            let additional: Vec<Value> = binding
+                .get("additionalScopes")
+                .and_then(Value::as_array)
+                .map(|items| {
+                    items
+                        .iter()
+                        .filter_map(Value::as_str)
+                        .map(|text| text.trim())
+                        .filter(|text| !text.is_empty())
+                        .map(|text| Value::String(text.to_string()))
+                        .collect()
+                })
+                .unwrap_or_default();
+            if additional.len() > 250 {
+                return Err("too many additional scopes".to_string());
+            }
+            if !additional.is_empty() {
+                normalized.insert("additionalScopes".to_string(), Value::Array(additional));
+            }
+            bindings.insert(project_id, Value::Object(normalized));
+            save_issue_tracker_store(app, ISSUE_BINDINGS_KEY, Value::Object(bindings))?;
+            Ok(Value::Null)
+        }
+    }
 }
 
 async fn issues_detail(app: &App, payload: &Value) -> Result<Value, String> {
@@ -2915,7 +3979,7 @@ async fn issues_detail(app: &App, payload: &Value) -> Result<Value, String> {
         return Err("projectId required".to_string());
     }
     let key = payload_str(payload, "key")?.to_string();
-    let detail = match ws_tracker(payload)? {
+    let detail = match resolve_ws_tracker(app, payload)? {
         (_, WsTracker::Linear(config)) => linear_get_issue(&config, &key)
             .await
             .map_err(|error| error.to_string())?,
@@ -2940,11 +4004,11 @@ async fn issues_detail(app: &App, payload: &Value) -> Result<Value, String> {
     Ok(value)
 }
 
-async fn issues_comments(payload: &Value) -> Result<Value, String> {
+async fn issues_comments(app: &App, payload: &Value) -> Result<Value, String> {
     use crate::issue_tracker::{jira_list_comments, linear_list_comments};
     let key = payload_str(payload, "key")?.to_string();
     let cursor = payload_str(payload, "cursor")?.to_string();
-    let page = match ws_tracker(payload)? {
+    let page = match resolve_ws_tracker(app, payload)? {
         (_, WsTracker::Linear(config)) => linear_list_comments(&config, &key, Some(&cursor))
             .await
             .map_err(|error| error.to_string())?,
@@ -2955,7 +4019,7 @@ async fn issues_comments(payload: &Value) -> Result<Value, String> {
     to_json_value(&page)
 }
 
-async fn issues_create(payload: &Value) -> Result<Value, String> {
+async fn issues_create(app: &App, payload: &Value) -> Result<Value, String> {
     use crate::issue_tracker::{jira_create_issue, linear_create_issue};
     let scope = payload_str(payload, "scope")?.to_string();
     let title = payload_str(payload, "title")?.to_string();
@@ -2966,7 +4030,7 @@ async fn issues_create(payload: &Value) -> Result<Value, String> {
         .to_string();
     let labels = payload_strings(payload, "labels");
     let assignees = payload_strings(payload, "assignees");
-    let created = match ws_tracker(payload)? {
+    let created = match resolve_ws_tracker(app, payload)? {
         (_, WsTracker::Linear(config)) => {
             linear_create_issue(&config, &scope, &title, &body, &labels, &assignees)
                 .await
@@ -2981,7 +4045,7 @@ async fn issues_create(payload: &Value) -> Result<Value, String> {
     to_json_value(&created)
 }
 
-async fn issues_comment(payload: &Value) -> Result<Value, String> {
+async fn issues_comment(app: &App, payload: &Value) -> Result<Value, String> {
     use crate::issue_tracker::{CommentAudience, jira_add_comment, linear_create_comment};
     let scope = payload_str(payload, "scope")?.to_string();
     let key = payload_str(payload, "key")?.to_string();
@@ -2992,7 +4056,7 @@ async fn issues_comment(payload: &Value) -> Result<Value, String> {
             serde_json::from_value(raw.clone()).map_err(|error| error.to_string())?,
         ),
     };
-    match ws_tracker(payload)? {
+    match resolve_ws_tracker(app, payload)? {
         (_, WsTracker::Linear(config)) => linear_create_comment(&config, &scope, &key, &body)
             .await
             .map_err(|error| error.to_string())?,
@@ -3005,7 +4069,7 @@ async fn issues_comment(payload: &Value) -> Result<Value, String> {
     Ok(Value::Null)
 }
 
-async fn issues_update(payload: &Value) -> Result<Value, String> {
+async fn issues_update(app: &App, payload: &Value) -> Result<Value, String> {
     use crate::issue_tracker::{IssueUpdatePatch, jira_update_issue, linear_update_issue};
     let scope = payload_str(payload, "scope")?.to_string();
     let key = payload_str(payload, "key")?.to_string();
@@ -3031,7 +4095,7 @@ async fn issues_update(payload: &Value) -> Result<Value, String> {
     {
         return Err("nothing to update".to_string());
     }
-    match ws_tracker(payload)? {
+    match resolve_ws_tracker(app, payload)? {
         (_, WsTracker::Linear(config)) => linear_update_issue(&config, &scope, &key, &patch)
             .await
             .map_err(|error| error.to_string())?,
@@ -3042,12 +4106,12 @@ async fn issues_update(payload: &Value) -> Result<Value, String> {
     Ok(Value::Null)
 }
 
-async fn issues_set_state(payload: &Value) -> Result<Value, String> {
+async fn issues_set_state(app: &App, payload: &Value) -> Result<Value, String> {
     use crate::issue_tracker::{jira_set_state, linear_set_state};
     let scope = payload_str(payload, "scope")?.to_string();
     let key = payload_str(payload, "key")?.to_string();
     let state = payload_str(payload, "state")?.to_string();
-    match ws_tracker(payload)? {
+    match resolve_ws_tracker(app, payload)? {
         (_, WsTracker::Linear(config)) => linear_set_state(&config, &scope, &key, &state)
             .await
             .map_err(|error| error.to_string())?,
@@ -3058,7 +4122,7 @@ async fn issues_set_state(payload: &Value) -> Result<Value, String> {
     Ok(Value::Null)
 }
 
-async fn issues_react(payload: &Value) -> Result<Value, String> {
+async fn issues_react(app: &App, payload: &Value) -> Result<Value, String> {
     use crate::issue_tracker::{ReactionContent, linear_set_reaction};
     let scope = payload_str(payload, "scope")?.to_string();
     let key = payload_str(payload, "key")?.to_string();
@@ -3074,7 +4138,7 @@ async fn issues_react(payload: &Value) -> Result<Value, String> {
     )
     .map_err(|error| error.to_string())?;
     let reacted = payload.get("reacted") == Some(&Value::Bool(true));
-    match ws_tracker(payload)? {
+    match resolve_ws_tracker(app, payload)? {
         (_, WsTracker::Linear(config)) => {
             linear_set_reaction(&config, &scope, &key, subject_id.as_deref(), content, reacted)
                 .await
@@ -3087,10 +4151,10 @@ async fn issues_react(payload: &Value) -> Result<Value, String> {
     Ok(Value::Null)
 }
 
-async fn issues_templates(payload: &Value) -> Result<Value, String> {
+async fn issues_templates(app: &App, payload: &Value) -> Result<Value, String> {
     use crate::issue_tracker::linear_templates;
     let scope = payload_str(payload, "scope")?.to_string();
-    match ws_tracker(payload)? {
+    match resolve_ws_tracker(app, payload)? {
         (_, WsTracker::Linear(config)) => {
             let list = linear_templates(&config, &scope)
                 .await
@@ -3105,14 +4169,14 @@ async fn issues_templates(payload: &Value) -> Result<Value, String> {
     }
 }
 
-async fn issues_candidates(payload: &Value) -> Result<Value, String> {
+async fn issues_candidates(app: &App, payload: &Value) -> Result<Value, String> {
     use crate::issue_tracker::{jira_candidates, linear_candidates};
     let scope = payload_str(payload, "scope")?.to_string();
     let query = payload
         .get("query")
         .and_then(Value::as_str)
         .map(str::to_string);
-    let candidates = match ws_tracker(payload)? {
+    let candidates = match resolve_ws_tracker(app, payload)? {
         (_, WsTracker::Linear(config)) => linear_candidates(&config, &scope)
             .await
             .map_err(|error| error.to_string())?,
@@ -7302,6 +8366,8 @@ pub(crate) fn merged_server_settings(app: &App) -> Result<Value, String> {
             || key == "__connect_preferences"
             || key == "__device_service"
             || key == "__storage_cleanup_report"
+            || key == "__issue_tracker_accounts"
+            || key == "__issue_tracker_bindings"
         {
             continue;
         }

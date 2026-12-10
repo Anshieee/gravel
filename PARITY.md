@@ -1,5 +1,65 @@
 # Workbench parity tracker
 
+## Handoff (2026-12-10, Issues bindings batch)
+
+Current exact status-column counts: **136 Exercised / 349 Partial / 27
+Pending / 0 Unverified** (counted from the status column after this
+batch's edits). `cargo test` is green (388 unit passed + 2 ignored,
+123 HTTP, 3 i18n; mobile 54 unit + 12 behavior) and `cargo build`
+succeeds; the worktree is clean at the commit that records this
+handoff. Heavy WS/terminal tests flaked twice under parallel load in
+full runs this batch (`ws_sweep_…`, `terminal_multiple_ids_…` — the
+latter also once alone at a 20s timeout) and pass on rerun; the full
+HTTP suite is green at 123 on rerun. No provider cap was hit.
+
+Just finished (batch 4, Issues workspace listing): project→tracker
+bindings landed, moving `issues.list`, `issueTrackers.connect` and
+`issueTrackers.bindProject` Partial → Exercised.
+`issueTrackers.connect` ports upstream's probe-then-store flow
+(required Jira site/email fields with upstream's refusal details,
+held-elsewhere duplicate refusal, first-account replace, `addAccount`
+minting an id, null-token disconnect clearing that account's
+bindings); credentials and bindings live in the local settings store
+under stripped internal keys, never returned by list/settings, and
+the host-env credential remains the de-facto first account.
+`resolve_ws_tracker` now resolves binding account → stored account →
+env, so every `issues.*` method reads through stored credentials.
+`issues.list` ports upstream `IssueService.list` over bound scopes:
+cursor-key dedupe, host narrowing with pre-filter tracker summaries,
+involvement viewers per host/account, per-scope project errors with
+tracker-detail mapping, host-unusable only when every account failed
+unauthenticated, merged newest-first entries, per-scope
+`nextCursors`, and the `scopes` echo. Also fixed in passing:
+`linear_capabilities().templates` is now true (Batch 1 landed Linear
+templates without updating the flag). Exercised by
+`issues_bindings_connect_bind_and_list_over_loopback_stubs` (real
+websocket against loopback Linear/Jira stubs: connect/probe/store,
+duplicate refusal, added account, Jira field refusal + connect,
+bind/unbind/unknown-account refusals, bound listing, cursor
+continuation, assigned viewer, additionalScopes, disconnect clearing)
+plus a scratch-binary smoke (health, catalogue, `/issues` 200 +
+screenshot in `/home/t3code/workbench-issuesbind-verification/`).
+Batch-order note: this batch ran before the Forge residuals item
+because `pullRequests.runAction` cannot honestly close yet (stack
+actions remain), and Exercised must move every batch; Forge residuals
+are next below.
+
+Mid-flight: none.
+
+Next three batches:
+1. Forge/PR residuals continued: GitHub `revert` (GraphQL
+   `revertPullRequest`) and `approve-workflows` in `pr_run_action`;
+   Bitbucket merge/decline + update/comment and Azure REST actions
+   (complete/abandon/reopen/draft) + update in `more_forges`;
+   `pullRequests.stack` un-gated from github.com (row → Exercised).
+2. Appearance completion: ThemeLibrary built-in theme cards plus
+   custom theme files, ThreadDetailsItemsRow and SidebarRowLayoutRow.
+3. `preview.list` desktop-host surfaces (needs a desktop browser
+   host); remaining Settings screens residuals (browser desktop-only
+   controls stay notices until a desktop host exists).
+
+The `Needs owner input` table below remains the single ask list.
+
 ## Handoff (2026-12-10, Appearance + Browser settings batch)
 
 Current exact status-column counts: **133 Exercised / 352 Partial / 27
@@ -1474,8 +1534,8 @@ Rust analogues: forge panels + `/api/v1/threads/{id}/forge*`
 | `pullRequests.setLabels` | WS (`src/ws.rs` → `gh pr edit --add-label/--remove-label`, GitHub only) | Partial | Exercised 2026-12-09 (defect path over websocket) |
 | `pullRequests.reviewerCandidates` | WS (`src/ws.rs` → `forge::pr_reviewer_candidates` via GraphQL `assignableUsers` + `reviewRequests`, porting upstream `toReviewerCandidates`: requested users/teams first, author excluded, query narrows to host matches) | Partial | Exercised 2026-12-09 by the fixture-gh websocket test (team + requested user + assignable user; queried call narrows to the host-matched user). Gaps: GitHub only, typed errors not reproduced |
 | `pullRequests.labelCandidates` | WS (`src/ws.rs` → `forge::pr_label_candidates` via `gh label list --limit=100` + applied labels from `gh pr view`, porting upstream `toLabelCandidates` missing-applied-first merge) | Partial | Same fixture test (applied-missing first with null color/description). Gaps: `truncated` approximated by a full 100-label page (upstream reads `pageInfo.hasNextPage`); GitHub only |
-| `issues.list` | WS `issues.list` (`src/ws.rs`: empty listing + per-project "no issue tracker bound" error); `GET /api/v1/issue-trackers/{kind}/scopes/{scope}/issues` | Partial | Exercised 2026-12-09 over a real websocket. Gap: workspace listing needs project→tracker bindings we don't model (env credentials per kind only); no scope discovery in list |
-| `issues.detail` | WS `issues.detail` (`src/ws.rs` → `linear_get_issue`/`jira_get_issue`, + projectId/projectTitle/writable); `GET .../issues/{key}` | Exercised | 2026-12-10 `tests/http.rs issues_ws_methods_run_over_loopback_linear_and_jira_stubs` (real websocket: Linear detail from a loopback GraphQL stub — key/title/projectId/writable/commentsCursor; Jira detail from a loopback REST stub — viewerPermissions/states/first comment page) plus the `src/issue_tracker.rs` unit fixtures. Gaps: host/project credential resolution ignored (host-env credentials per kind), typed IssueRpcError not reproduced (Die defects, transport-wide) |
+| `issues.list` | WS `issues.list` (`src/ws.rs`: upstream `IssueService.list` over stored project→tracker bindings — bound scopes read once per cursor key (`<host> [<account>/]<scope>`), host narrowing, project/exclude filters, involvement viewers per host/account read only when narrowed, per-scope failures as project errors with upstream tracker-detail mapping, a host unusable only when every account failed unauthenticated, entries merged newest-first by updated/created, `nextCursors` per scope, `scopes` echoed); `GET /api/v1/issue-trackers/{kind}/scopes/{scope}/issues` | Exercised | 2026-12-10 `tests/http.rs issues_bindings_connect_bind_and_list_over_loopback_stubs` (bound ENG scope lists through the stored credential with projectId/projectTitle injected, continuation cursors read the next slice, assigned-involvement resolves the Linear viewer, additionalScopes read alongside) plus the probe test's unbound-project empty listing. Gaps: git-host tracker candidates are not merged (standalone bindings only; forge-host issues stay on the forge panels), live-network verification needs owner credentials |
+| `issues.detail` | WS `issues.detail` (`src/ws.rs` → `linear_get_issue`/`jira_get_issue`, + projectId/projectTitle/writable); `GET .../issues/{key}` | Exercised | 2026-12-10 `tests/http.rs issues_ws_methods_run_over_loopback_linear_and_jira_stubs` (real websocket: Linear detail from a loopback GraphQL stub — key/title/projectId/writable/commentsCursor; Jira detail from a loopback REST stub — viewerPermissions/states/first comment page) plus the `src/issue_tracker.rs` unit fixtures. Credentials resolve binding account → stored account → host env (`resolve_ws_tracker`, Batch 4). Gap: typed IssueRpcError not reproduced (Die defects, transport-wide) |
 | `issues.comments` | WS `issues.comments` (cursor page → tracker drivers); `GET .../issues/{key}/comments` | Exercised | 2026-12-10 `issues_ws_methods_run_over_loopback_linear_and_jira_stubs` (Linear `T3Comments` cursor page ends with `nextCursor: null`; Jira comment page past `startAt=1`) plus driver unit fixtures. Live-network verification needs owner credentials (Needs owner input) |
 | `issues.templates` | WS `issues.templates` (`src/ws.rs` → `linear_templates` porting upstream `toTemplate`: team templates read in the `T3Team` scope query, body-shaped ones inline with label/assignee resolution, form/rich ones as external `linear.app/team/<KEY>/new?template=…` links, non-issue types skipped, `templateData` read as JSON string or object; Jira → upstream's unsupported defect) | Exercised | 2026-12-10 `src/issue_tracker.rs` unit test `linear_templates_map_body_external_and_skip_non_issue` (body/external/descriptionData/non-issue mapping) and `tests/http.rs issues_ws_methods_run_over_loopback_linear_and_jira_stubs` (Linear success over WS incl. external URL; Jira Failure "This tracker does not support issue templates." matching upstream `capabilities.templates: false`; unconfigured Linear fails like detail — the probe test's old empty-list stub assertion was updated to that). Typed IssueRpcError not reproduced |
 | `issues.candidates` | WS `issues.candidates` (→ `linear_candidates`/`jira_candidates`); `GET .../scopes/{scope}/candidates` | Exercised | 2026-12-10 `issues_ws_methods_run_over_loopback_linear_and_jira_stubs` (Linear team+workspace labels with descriptions and members as assignees; Jira label catalogue + assignable-user search with `assigneeSearch: true`). Live-network verification needs owner credentials |
@@ -1486,8 +1546,8 @@ Rust analogues: forge panels + `/api/v1/threads/{id}/forge*`
 | `issues.react` | WS `issues.react` (Linear only → `linear_set_reaction`); `POST .../issues/{key}/reaction` | Exercised | 2026-12-10 `issues_ws_methods_run_over_loopback_linear_and_jira_stubs` (Linear `T3ReactionCreate` heart on the resolved issue; Jira refused "unsupported tracker kind: jira", matching upstream's `reactions: false` gate as a Die defect). Live-network verification needs owner credentials |
 | `issues.linkedThreads` | WS (`src/ws.rs`: threads linked to `(tracker, host, scope, key)`; `host` column captured at link time via `link_issue_with_host`, legacy rows resolve to the tracker public host) | Exercised | 2026-12-10 `websocket_rpc_probe_projection_subscribe_and_launch` (public-host `linear.app` query finds the thread; a non-public host returns no threads) |
 | `issueTrackers.list` | `GET /api/v1/issue-trackers` (`src/tracker_panel.rs`: Linear/Jira/GitHub catalogue and `/issues` panel without a network probe) | Exercised | `tests/http.rs issue_tracker_catalogue_and_panel_are_available_without_a_network_probe`: the catalogue and issue panel render without contacting a tracker. |
-| `issueTrackers.connect` | env-token configuration (no connect flow) | Partial |
-| `issueTrackers.bindProject` | issue↔thread link (project binding differs) | Partial |
+| `issueTrackers.connect` | WS `issueTrackers.connect` (`src/ws.rs`: probe-then-store per upstream — required-field validation with upstream's exact refusal details, held-elsewhere duplicate refusal, first-account replace, `addAccount` minting an account id, null-token disconnect clearing that account's bindings; credentials stored in the local settings store under `__issue_tracker_accounts`, stripped from merged ServerSettings and never returned) | Exercised | 2026-12-10 `issues_bindings_connect_bind_and_list_over_loopback_stubs` (Linear connect probes via stub viewer → connected + scopes, same-credential second account refused, distinct addAccount succeeds with an account id, Jira missing-field refusal "Jira needs its site too." then site+email connect against the loopback stub, null-token disconnect clears credential + bindings while the added account survives, no token material in list output). Stated simplifications: credentials live in the settings store rather than upstream's secret store; the host-env credential acts as the de-facto first account for status/resolution when nothing is stored (typed IssueTrackerConnectionError not reproduced, Die defects) |
+| `issueTrackers.bindProject` | WS `issueTrackers.bindProject` (`src/ws.rs`: normalized `{tracker, accountId?, scope, additionalScopes?}` stored per project under `__issue_tracker_bindings`; account must be saved, unbind leaves a differently-accounted binding alone per upstream's older-client guard) | Exercised | Same 2026-12-10 loopback test (bind succeeds, unknown account and unknown tracker refused with upstream details, additionalScopes persist and widen the listing, disconnect clears bindings). Live-network verification needs owner credentials |
 | `sourceControl.lookupRepository` | WS `sourceControl.lookupRepository` (`src/ws.rs`: cwd forge detect/origin parse, else provider-host construction) | Partial | Exercised 2026-12-09 (github owner/repo construction). Gaps: no live host verification, azure sshUrl is approximate, provider payload wins over detected kind only on the fallback path |
 | `sourceControl.cloneRepository` | WS `sourceControl.cloneRepository` (`src/ws.rs` → `workspace::clone_repo_progress` with the upstream 120s sync budget; provider+repository or remoteUrl construction, `protocol` honoured, returned `remoteUrl` redacted, `repository` info populated when provider+repository are given) | Exercised | 2026-12-10 `tests/http.rs project_clone_progress_cancel_retry_and_repository_info_with_fixture_git` (https info `{provider, nameWithOwner, url, sshUrl}` and ssh-protocol `git@github.com:example/repo.git` remote URL) plus the 2026-12-09 local-path clone over a real websocket. Authenticated https/ssh transports and the ssh↔https fallback need live credentials (Needs owner input) |
 | `sourceControl.publishRepository` | WS `sourceControl.publishRepository` via GitHub CLI or Cursor Origin REST repository creation and git remote setup/push | Partial | The existing GitHub fixture exercises the unmatched-provider path. Cursor Origin publish returns `remote_added` for a checkout with no commits and `pushed` after a push. Authenticated publish against either hosted service is unverified here. GitLab/Forgejo publish remains pending. |
@@ -1605,8 +1665,8 @@ Azure `src/more_forges.rs`. All Rust forge ops are explicit user actions over
 | `source-control-tanstack-source` | `src/tanstack_source.rs` behind `T3CODE_FEATURE_FLAGS=tanstack_source`. Checkout recognition, HTTPS lookup/clone, PR lists and details, project issue list and creation, and PR creation and lifecycle actions. Credentials come from host-scoped `SRC_TOKEN` or `src auth token`. | Partial | 2026-12-09 loopback WebSocket fixture exercised repository lookup, cursor-encoded list paging, detail/summary, and SHA-guarded squash merge through the Source REST routes. Live verification needs an authorized TanStack Source private-beta account and repository. Global Issues integration, review threads, check logs, stacks, authentication status, source events, and hosted clone credential setup remain pending. |
 | `source-control-cursor-origin` | `src/cursor_origin.rs`, forge discovery, repository lookup/publish, PR panel and WS driver | Partial | 2026-12-09 `cursor_origin_pull_requests_over_websocket_with_loopback_fixture` passed at the default test stack, with fixture CLI token auth, request/response decoding, list, detail, checks, and mutations. The hosted service requires the `origin` CLI, an authenticated Cursor account, and a repository the account can read or modify. Local worktree preparation for an unfetched PR head, CLI forge commands, and the full desktop/mobile UI remain pending. |
 | `source-control-core` / `-definitions` / `-testing` | ad-hoc `ForgeKind` enums, no definition registry | Partial | No registry/claim-order semantics (`claimChangeRequestUrlsFirst` etc.) |
-| `issue-tracker-linear` (`@t3tools/issue-tracker-linear`) | `src/issue_tracker.rs` Linear GraphQL | Partial | Scopes/issues/comments/create/update/state/react/link present; connect/bind flows env-only |
-| `issue-tracker-jira` (`@t3tools/issue-tracker-jira`) | `src/issue_tracker.rs` Jira REST | Partial | Same surface as Linear row; `WORKBENCH_JIRA_*` env config |
+| `issue-tracker-linear` (`@t3tools/issue-tracker-linear`) | `src/issue_tracker.rs` Linear GraphQL | Partial | Scopes/issues/comments/create/update/state/react/templates/link present; connect/bind stored locally since 2026-12-10 (settings store, not a secret store) and exercised over loopback stubs — live verification needs owner credentials |
+| `issue-tracker-jira` (`@t3tools/issue-tracker-jira`) | `src/issue_tracker.rs` Jira REST | Partial | Same surface as Linear row; `WORKBENCH_JIRA_*` env config or a stored site/email/token credential connected over WS |
 | Issue templates/candidates parity (`issues.templates`) | candidates only | Partial | Templates Pending (see §5f) |
 
 Security invariants already coded (Unverified until exercised): host-bound

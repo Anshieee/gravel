@@ -1189,6 +1189,468 @@ async fn issues_ws_methods_run_over_loopback_linear_and_jira_stubs() -> Result<(
     Ok(())
 }
 
+#[cfg(unix)]
+#[tokio::test]
+async fn issues_bindings_connect_bind_and_list_over_loopback_stubs() -> Result<()> {
+    use std::sync::{Arc, Mutex};
+    use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
+
+    fn start_http_stub<F>(handler: F) -> (String, Arc<Mutex<Vec<String>>>)
+    where
+        F: Fn(&str, &str, &str) -> (u16, Value) + Send + Sync + 'static,
+    {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("bind stub");
+        listener.set_nonblocking(true).expect("nonblocking");
+        let addr = listener.local_addr().expect("addr");
+        let recorded: Arc<Mutex<Vec<String>>> = Arc::new(Mutex::new(Vec::new()));
+        let recorded_clone = recorded.clone();
+        let handler = Arc::new(handler);
+        std::thread::spawn(move || {
+            let runtime = tokio::runtime::Builder::new_current_thread()
+                .enable_all()
+                .build()
+                .expect("runtime");
+            runtime.block_on(async move {
+                let listener = tokio::net::TcpListener::from_std(listener).expect("tokio listener");
+                loop {
+                    let Ok((mut stream, _)) = listener.accept().await else {
+                        continue;
+                    };
+                    let recorded = recorded_clone.clone();
+                    let handler = handler.clone();
+                    tokio::spawn(async move {
+                        let mut buf: Vec<u8> = Vec::new();
+                        let mut chunk = [0u8; 8192];
+                        let header_end = loop {
+                            match stream.read(&mut chunk).await {
+                                Ok(0) | Err(_) => return,
+                                Ok(n) => {
+                                    buf.extend_from_slice(&chunk[..n]);
+                                    if let Some(pos) =
+                                        buf.windows(4).position(|w| w == b"\r\n\r\n")
+                                    {
+                                        break pos;
+                                    }
+                                    if buf.len() > 1_048_576 {
+                                        return;
+                                    }
+                                }
+                            }
+                        };
+                        let head = String::from_utf8_lossy(&buf[..header_end]).to_string();
+                        let mut lines = head.lines();
+                        let request_line = lines.next().unwrap_or_default().to_string();
+                        let mut parts = request_line.split_whitespace();
+                        let method = parts.next().unwrap_or_default().to_string();
+                        let target = parts.next().unwrap_or_default().to_string();
+                        let mut content_length: usize = 0;
+                        for line in lines {
+                            if let Some((key, value)) = line.split_once(':') {
+                                if key.trim().eq_ignore_ascii_case("content-length") {
+                                    content_length = value.trim().parse().unwrap_or(0);
+                                }
+                            }
+                        }
+                        while buf.len() - (header_end + 4) < content_length {
+                            match stream.read(&mut chunk).await {
+                                Ok(0) | Err(_) => break,
+                                Ok(n) => buf.extend_from_slice(&chunk[..n]),
+                            }
+                        }
+                        let body =
+                            String::from_utf8_lossy(&buf[header_end + 4..]).to_string();
+                        recorded
+                            .lock()
+                            .expect("lock")
+                            .push(format!("{method} {target} {body}"));
+                        let (status, value) = handler(&method, &target, &body);
+                        let payload = if status == 204 {
+                            String::new()
+                        } else {
+                            value.to_string()
+                        };
+                        let reason = if status == 204 {
+                            "No Content"
+                        } else if status >= 400 {
+                            "Error"
+                        } else {
+                            "OK"
+                        };
+                        let head = format!(
+                            "HTTP/1.1 {status} {reason}\r\ncontent-type: application/json\r\ncontent-length: {}\r\nconnection: close\r\n\r\n",
+                            payload.len()
+                        );
+                        let _ = stream.write_all(head.as_bytes()).await;
+                        let _ = stream.write_all(payload.as_bytes()).await;
+                        let _ = stream.shutdown().await;
+                    });
+                }
+            });
+        });
+        (format!("http://{addr}"), recorded)
+    }
+
+    let user = json!({
+        "id": "u1", "name": "Ada Lovelace", "displayName": "ada",
+        "email": "ada@example.com", "avatarUrl": null
+    });
+    let linear_issue = json!({
+        "id": "issue-uuid-1", "identifier": "ENG-12", "number": 12,
+        "title": "Fix the frobnicate",
+        "url": "https://linear.app/acme/issue/ENG-12/fix-the-frobnicate",
+        "createdAt": "2026-12-01T10:00:00Z", "updatedAt": "2026-12-02T11:00:00Z",
+        "completedAt": null, "canceledAt": null,
+        "state": { "id": "s1", "name": "Todo", "type": "unstarted", "position": 1.0 },
+        "team": { "key": "ENG" },
+        "creator": user.clone(), "botActor": null, "assignee": user.clone(),
+        "labels": { "nodes": [{ "id": "l1", "name": "bug", "color": "#ff0000" }] }
+    });
+    let (linear_base, _linear_recorded) = start_http_stub({
+        let user = user.clone();
+        let linear_issue = linear_issue.clone();
+        move |_method, _target, body| {
+            if body.contains("T3Issues") {
+                if body.contains("\"after\":\"cur-2\"") || body.contains("\"after\": \"cur-2\"") {
+                    (
+                        200,
+                        json!({
+                            "data": { "issues": {
+                                "nodes": [],
+                                "pageInfo": { "hasNextPage": false, "endCursor": null }
+                            } }
+                        }),
+                    )
+                } else {
+                    (
+                        200,
+                        json!({
+                            "data": { "issues": {
+                                "nodes": [linear_issue.clone()],
+                                "pageInfo": { "hasNextPage": true, "endCursor": "cur-2" }
+                            } }
+                        }),
+                    )
+                }
+            } else {
+                (
+                    200,
+                    json!({
+                        "data": {
+                            "viewer": user.clone(),
+                            "organization": { "urlKey": "acme" },
+                            "teams": { "nodes": [{ "id": "t1", "key": "ENG", "name": "Engineering" }] }
+                        }
+                    }),
+                )
+            }
+        }
+    });
+    let jira_user = json!({
+        "accountId": "u-ada", "displayName": "Ada Lovelace",
+        "emailAddress": "ada@example.com", "accountType": "atlassian",
+        "avatarUrls": { "48x48": "https://example.invalid/ada.png" }
+    });
+    let (jira_base, _jira_recorded) = start_http_stub({
+        let jira_user = jira_user.clone();
+        move |_method, target, _body| {
+            if target.contains("/myself") {
+                (200, jira_user.clone())
+            } else if target.contains("/project") {
+                (
+                    200,
+                    json!({
+                        "values": [{ "key": "ENG", "name": "Engineering" }],
+                        "total": 1
+                    }),
+                )
+            } else {
+                (404, json!({ "errorMessages": ["unexpected"] }))
+            }
+        }
+    });
+
+    // No Linear token in env: connect supplies (and stores) it. The API
+    // URL env still points the driver at the loopback stub.
+    let _guard = FixtureEnvGuard::set(&[(
+        "WORKBENCH_LINEAR_API_URL",
+        format!("{linear_base}/graphql").into(),
+    )]);
+
+    let directory = tempfile::tempdir()?;
+    let store = Store::open(Path::new(":memory:"))?;
+    let project = store.add_project(directory.path().to_str().unwrap(), "Demo")?;
+    let server = Server::new(
+        store.clone(),
+        directory.path().join("worktrees"),
+        None,
+        None,
+    )?;
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
+    let addr = listener.local_addr()?;
+    let serve_router = server.router();
+    let serve = tokio::spawn(async move {
+        let _ = axum::serve(listener, serve_router).await;
+    });
+    let (mut socket, _) =
+        tokio_tungstenite::connect_async(format!("ws://{addr}/ws?orchestrationProtocol=2")).await?;
+
+    type ClientSocket = tokio_tungstenite::WebSocketStream<
+        tokio_tungstenite::MaybeTlsStream<tokio::net::TcpStream>,
+    >;
+    async fn recv_json(socket: &mut ClientSocket) -> Result<Value> {
+        use futures_util::StreamExt as _;
+        let message = tokio::time::timeout(Duration::from_secs(15), socket.next())
+            .await?
+            .expect("frame")?;
+        Ok(serde_json::from_str(&message.into_text()?)?)
+    }
+    async fn send_json(socket: &mut ClientSocket, value: Value) -> Result<()> {
+        use futures_util::SinkExt as _;
+        socket
+            .send(tokio_tungstenite::tungstenite::Message::Text(
+                value.to_string().into(),
+            ))
+            .await?;
+        Ok(())
+    }
+    async fn request(
+        socket: &mut ClientSocket,
+        id: u32,
+        tag: &str,
+        payload: Value,
+    ) -> Result<Value> {
+        send_json(
+            socket,
+            json!({"_tag": "Request", "id": id, "tag": tag, "payload": payload, "headers": []}),
+        )
+        .await?;
+        let reply = recv_json(socket).await?;
+        assert_eq!(reply["requestId"], id, "{reply}");
+        Ok(reply)
+    }
+    fn success(reply: &Value) -> Result<Value> {
+        assert_eq!(reply["exit"]["_tag"], "Success", "{reply}");
+        Ok(reply["exit"]["value"].clone())
+    }
+    fn failure(reply: &Value) -> String {
+        assert_eq!(reply["exit"]["_tag"], "Failure", "{reply}");
+        reply.to_string()
+    }
+    let project_id = project.id.to_string();
+
+    // Nothing connected yet.
+    let value = success(&request(&mut socket, 1, "issueTrackers.list", json!({})).await?)?;
+    assert_eq!(value["trackers"][0]["tracker"], "linear");
+    assert_eq!(value["trackers"][0]["connected"], false);
+    assert_eq!(value["accounts"], json!([]));
+    assert_eq!(value["bindings"], json!({}));
+
+    // Connect stores the credential after probing it.
+    let value = success(
+        &request(
+            &mut socket,
+            2,
+            "issueTrackers.connect",
+            json!({ "tracker": "linear", "token": "lin-token-1" }),
+        )
+        .await?,
+    )?;
+    assert_eq!(value["connected"], true, "{value}");
+    assert_eq!(value["scopes"][0]["key"], "ENG");
+    assert_eq!(value["credential"]["label"], "Personal API key");
+    // Reconnecting the first account with the same credential is fine;
+    // adding it as a second account is refused.
+    let value = success(
+        &request(
+            &mut socket,
+            3,
+            "issueTrackers.connect",
+            json!({ "tracker": "linear", "token": "lin-token-1" }),
+        )
+        .await?,
+    )?;
+    assert_eq!(value["connected"], true);
+    let refused = failure(
+        &request(
+            &mut socket,
+            4,
+            "issueTrackers.connect",
+            json!({ "tracker": "linear", "token": "lin-token-1", "addAccount": true }),
+        )
+        .await?,
+    );
+    assert!(refused.contains("already connected as another account"), "{refused}");
+    let value = success(
+        &request(
+            &mut socket,
+            5,
+            "issueTrackers.connect",
+            json!({ "tracker": "linear", "token": "lin-token-2", "addAccount": true }),
+        )
+        .await?,
+    )?;
+    assert_eq!(value["connected"], true);
+    assert!(value["accountId"].as_str().is_some_and(|id| !id.is_empty()), "{value}");
+
+    // Jira requires its site + email fields before probing.
+    let refused = failure(
+        &request(
+            &mut socket,
+            6,
+            "issueTrackers.connect",
+            json!({ "tracker": "jira", "token": "jir-token" }),
+        )
+        .await?,
+    );
+    assert!(refused.contains("needs its site too"), "{refused}");
+    let value = success(
+        &request(
+            &mut socket,
+            7,
+            "issueTrackers.connect",
+            json!({ "tracker": "jira", "token": "jir-token", "fields": { "site": jira_base, "email": "ada@example.com" } }),
+        )
+        .await?,
+    )?;
+    assert_eq!(value["connected"], true, "{value}");
+    assert_eq!(value["account"], "Ada Lovelace");
+    assert_eq!(value["scopes"][0]["key"], "ENG");
+
+    // Bind the project, then list through the binding.
+    let value = success(
+        &request(
+            &mut socket,
+            8,
+            "issueTrackers.bindProject",
+            json!({ "projectId": project_id, "binding": { "tracker": "linear", "scope": "ENG" } }),
+        )
+        .await?,
+    )?;
+    assert_eq!(value, Value::Null);
+    let refused = failure(
+        &request(
+            &mut socket,
+            9,
+            "issueTrackers.bindProject",
+            json!({ "projectId": project_id, "binding": { "tracker": "linear", "accountId": "nope", "scope": "ENG" } }),
+        )
+        .await?,
+    );
+    assert!(refused.contains("not saved on the server"), "{refused}");
+    let refused = failure(
+        &request(
+            &mut socket,
+            10,
+            "issueTrackers.bindProject",
+            json!({ "projectId": project_id, "binding": { "tracker": "trello", "scope": "ENG" } }),
+        )
+        .await?,
+    );
+    assert!(refused.contains("no such issue tracker"), "{refused}");
+
+    let value = success(
+        &request(
+            &mut socket,
+            11,
+            "issues.list",
+            json!({ "state": "open" }),
+        )
+        .await?,
+    )?;
+    assert_eq!(value["entries"].as_array().expect("entries").len(), 1, "{value}");
+    assert_eq!(value["entries"][0]["key"], "ENG-12");
+    assert_eq!(value["entries"][0]["projectId"], project_id);
+    assert_eq!(value["entries"][0]["projectTitle"], "Demo");
+    assert_eq!(value["entries"][0]["scope"], "ENG");
+    assert_eq!(value["trackers"][0]["host"], "linear.app");
+    assert_eq!(value["trackers"][0]["projectCount"], 1);
+    assert_eq!(value["trackers"][0]["configured"], true);
+    assert_eq!(value["scopes"][0]["scope"], "ENG");
+    assert_eq!(value["nextCursors"]["linear.app eng"], "cur-2", "{value}");
+    assert_eq!(value["viewers"], json!({}));
+
+    // Continuation reads only the named scope, past its cursor.
+    let value = success(
+        &request(
+            &mut socket,
+            12,
+            "issues.list",
+            json!({ "state": "open", "cursors": { "linear.app eng": "cur-2" } }),
+        )
+        .await?,
+    )?;
+    assert_eq!(value["entries"], json!([]), "{value}");
+    assert_eq!(value["nextCursors"], json!({}));
+
+    // Narrowed involvement resolves the signed-in viewer per host.
+    let value = success(
+        &request(
+            &mut socket,
+            13,
+            "issues.list",
+            json!({ "state": "open", "involvement": "assigned" }),
+        )
+        .await?,
+    )?;
+    assert_eq!(value["viewers"], json!({ "linear.app": "ada" }), "{value}");
+    assert_eq!(value["entries"].as_array().expect("entries").len(), 1);
+
+    // Connection list reflects stored accounts + the binding; stored
+    // credentials never appear in it.
+    let value = success(&request(&mut socket, 14, "issueTrackers.list", json!({})).await?)?;
+    assert_eq!(value["trackers"][0]["connected"], true, "{value}");
+    assert_eq!(value["accounts"].as_array().expect("accounts").len(), 1);
+    assert_eq!(
+        value["bindings"][project_id.clone()]["scope"],
+        "ENG"
+    );
+    assert!(!value.to_string().contains("lin-token"), "{value}");
+
+    // Additional scopes read alongside the binding scope.
+    let value = success(
+        &request(
+            &mut socket,
+            15,
+            "issueTrackers.bindProject",
+            json!({ "projectId": project_id, "binding": { "tracker": "linear", "scope": "ENG", "additionalScopes": ["OPS"] } }),
+        )
+        .await?,
+    )?;
+    assert_eq!(value, Value::Null);
+    let value = success(
+        &request(
+            &mut socket,
+            16,
+            "issues.list",
+            json!({ "state": "open" }),
+        )
+        .await?,
+    )?;
+    assert_eq!(value["entries"].as_array().expect("entries").len(), 2, "{value}");
+    assert_eq!(value["scopes"].as_array().expect("scopes").len(), 2);
+
+    // Disconnecting the first account clears its credential + bindings;
+    // the added account survives.
+    let value = success(
+        &request(
+            &mut socket,
+            17,
+            "issueTrackers.connect",
+            json!({ "tracker": "linear", "token": Value::Null }),
+        )
+        .await?,
+    )?;
+    assert_eq!(value["connected"], false, "{value}");
+    let value = success(&request(&mut socket, 18, "issueTrackers.list", json!({})).await?)?;
+    assert_eq!(value["trackers"][0]["connected"], false, "{value}");
+    assert_eq!(value["bindings"], json!({}), "{value}");
+    assert_eq!(value["accounts"].as_array().expect("accounts").len(), 1);
+    assert!(!value.to_string().contains("lin-token"), "{value}");
+
+    serve.abort();
+    Ok(())
+}
+
 #[tokio::test]
 async fn appearance_preference_changes_the_workspace_theme_cookie() -> Result<()> {
     let directory = tempfile::tempdir()?;
@@ -3055,7 +3517,9 @@ async fn websocket_rpc_probe_projection_subscribe_and_launch() -> Result<()> {
     assert_eq!(reply["exit"]["value"]["fromTurnCount"], 0);
 
     // issues.* — no bindings configured on this host: list is honestly
-    // empty with a per-project error; detail fails at connection setup.
+    // empty (unbound projects are simply not covered); detail fails at
+    // connection setup. Binding-driven listing is exercised by the
+    // loopback issues-bindings test.
     send_json(
         &mut socket,
         json!({"_tag": "Request", "id": 43, "tag": "issues.list", "payload": {"state": "open", "projectId": project.id.to_string()}, "headers": []}),
@@ -3064,10 +3528,8 @@ async fn websocket_rpc_probe_projection_subscribe_and_launch() -> Result<()> {
     let reply = recv_json(&mut socket).await?;
     assert_eq!(reply["exit"]["_tag"], "Success", "{reply}");
     assert_eq!(reply["exit"]["value"]["entries"], json!([]));
-    assert!(reply["exit"]["value"]["errors"][0]["message"]
-        .as_str()
-        .unwrap()
-        .contains("no issue tracker is bound"));
+    assert_eq!(reply["exit"]["value"]["errors"], json!([]));
+    assert_eq!(reply["exit"]["value"]["trackers"], json!([]));
 
     send_json(
         &mut socket,

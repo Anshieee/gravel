@@ -759,7 +759,7 @@ pub struct ParsedIssueUrl {
     pub key: String,
 }
 
-/// Linear's capabilities as implemented here (templates are not read).
+/// Linear's capabilities as implemented here (templates are read).
 pub(crate) fn linear_capabilities() -> IssueCapabilities {
     IssueCapabilities {
         create: true,
@@ -768,7 +768,7 @@ pub(crate) fn linear_capabilities() -> IssueCapabilities {
         labels: true,
         assignees: true,
         reactions: true,
-        templates: false,
+        templates: true,
         linked_pull_requests: true,
         events: true,
         search: true,
@@ -6686,7 +6686,7 @@ mod tests {
         let linear = linear_capabilities();
         assert!(linear.create && linear.edit && linear.comment && linear.search && linear.events);
         assert!(linear.reactions && linear.linked_pull_requests);
-        assert!(!linear.templates && !linear.internal_comments);
+        assert!(linear.templates && !linear.internal_comments);
         let jira = jira_capabilities();
         assert!(jira.create && jira.edit && jira.comment && jira.search && jira.internal_comments);
         assert!(!jira.reactions && !jira.templates && !jira.linked_pull_requests);

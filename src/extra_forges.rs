@@ -542,6 +542,265 @@ fn parse_forgejo_statuses(bytes: &[u8]) -> Vec<ForgejoCheck> {
     checks
 }
 
+/// Edit a merge/pull request's title and/or body.
+pub(crate) async fn update_review(
+    repo: &Repo,
+    number: i64,
+    title: Option<&str>,
+    body: Option<&str>,
+) -> Result<()> {
+    anyhow::ensure!(number > 0, "pull request number must be positive");
+    anyhow::ensure!(
+        title.is_some() || body.is_some(),
+        "nothing to update"
+    );
+    let validated = validate_repo(repo)?;
+    let env_fn = |name: &str| std::env::var(name).ok();
+    let token = resolve_token(repo, &env_fn);
+    let client = http_client()?;
+    let (path, method, payload) = match validated.kind {
+        ForgeKind::Gitlab => {
+            let mut payload = serde_json::Map::new();
+            if let Some(title) = title {
+                payload.insert("title".into(), Value::String(title.to_string()));
+            }
+            if let Some(body) = body {
+                payload.insert("description".into(), Value::String(body.to_string()));
+            }
+            (
+                api_path(&validated, &format!("merge_requests/{number}")),
+                Method::PUT,
+                Value::Object(payload),
+            )
+        }
+        ForgeKind::Forgejo => {
+            let mut payload = serde_json::Map::new();
+            if let Some(title) = title {
+                payload.insert("title".into(), Value::String(title.to_string()));
+            }
+            if let Some(body) = body {
+                payload.insert("body".into(), Value::String(body.to_string()));
+            }
+            (
+                api_path(&validated, &format!("pulls/{number}")),
+                Method::PATCH,
+                Value::Object(payload),
+            )
+        }
+    };
+    send_bounded(
+        &client,
+        &validated,
+        (method, &path),
+        Some(&payload),
+        token.as_deref(),
+        MAX_RESPONSE_BYTES,
+        "update pull request",
+    )
+    .await?;
+    Ok(())
+}
+
+/// Comment on a merge/pull request.
+pub(crate) async fn comment_review(repo: &Repo, number: i64, body: &str) -> Result<()> {
+    anyhow::ensure!(number > 0, "pull request number must be positive");
+    let validated = validate_repo(repo)?;
+    let env_fn = |name: &str| std::env::var(name).ok();
+    let token = resolve_token(repo, &env_fn);
+    let client = http_client()?;
+    let (path, payload) = match validated.kind {
+        ForgeKind::Gitlab => (
+            api_path(&validated, &format!("merge_requests/{number}/notes")),
+            serde_json::json!({ "body": body }),
+        ),
+        ForgeKind::Forgejo => (
+            api_path(&validated, &format!("issues/{number}/comments")),
+            serde_json::json!({ "body": body }),
+        ),
+    };
+    send_bounded(
+        &client,
+        &validated,
+        (Method::POST, &path),
+        Some(&payload),
+        token.as_deref(),
+        MAX_RESPONSE_BYTES,
+        "comment on pull request",
+    )
+    .await?;
+    Ok(())
+}
+
+/// Run one upstream pull-request action on GitLab or Forgejo.
+/// `title`/`head_branch` come from the caller's detail read (draft
+/// toggles and branch deletion need them). Actions a host cannot
+/// perform refuse honestly instead of being faked.
+pub(crate) async fn run_action(
+    repo: &Repo,
+    number: i64,
+    action: &str,
+    merge_method: Option<&str>,
+    title: Option<&str>,
+    head_branch: Option<&str>,
+) -> Result<()> {
+    anyhow::ensure!(number > 0, "pull request number must be positive");
+    let validated = validate_repo(repo)?;
+    let env_fn = |name: &str| std::env::var(name).ok();
+    let token = resolve_token(repo, &env_fn);
+    let client = http_client()?;
+
+async fn send_action(
+    client: &Client,
+    validated: &ValidatedRepo,
+    token: Option<&str>,
+    method: Method,
+    path: String,
+    payload: Option<Value>,
+) -> Result<()> {
+    send_bounded(
+        client,
+        validated,
+        (method, &path),
+        payload.as_ref(),
+        token,
+        MAX_RESPONSE_BYTES,
+        "pull request action",
+    )
+    .await
+    .map(|_| ())
+}
+
+    match (validated.kind, action) {
+        (ForgeKind::Gitlab, "merge") => {
+            let payload = serde_json::json!({
+                "squash": merge_method == Some("squash"),
+            });
+            send_action(&client, &validated, token.as_deref(), 
+                Method::PUT,
+                api_path(&validated, &format!("merge_requests/{number}/merge")),
+                Some(payload),
+            )
+            .await
+        }
+        (ForgeKind::Gitlab, "close") => {
+            send_action(&client, &validated, token.as_deref(), 
+                Method::PUT,
+                api_path(&validated, &format!("merge_requests/{number}")),
+                Some(serde_json::json!({ "state_event": "close" })),
+            )
+            .await
+        }
+        (ForgeKind::Gitlab, "reopen") => {
+            send_action(&client, &validated, token.as_deref(), 
+                Method::PUT,
+                api_path(&validated, &format!("merge_requests/{number}")),
+                Some(serde_json::json!({ "state_event": "reopen" })),
+            )
+            .await
+        }
+        (ForgeKind::Gitlab, "ready" | "draft") => {
+            let current = title.unwrap_or_default().trim();
+            let stripped = current
+                .strip_prefix("Draft:")
+                .or_else(|| current.strip_prefix("WIP:"))
+                .map(str::trim)
+                .unwrap_or(current);
+            let next = if action == "draft" {
+                if current == stripped {
+                    format!("Draft: {stripped}")
+                } else {
+                    current.to_string()
+                }
+            } else {
+                stripped.to_string()
+            };
+            send_action(&client, &validated, token.as_deref(), 
+                Method::PUT,
+                api_path(&validated, &format!("merge_requests/{number}")),
+                Some(serde_json::json!({ "title": next })),
+            )
+            .await
+        }
+        (ForgeKind::Gitlab, "update-branch") => {
+            send_action(&client, &validated, token.as_deref(), 
+                Method::POST,
+                api_path(&validated, &format!("merge_requests/{number}/rebase")),
+                Some(serde_json::json!({})),
+            )
+            .await
+        }
+        (ForgeKind::Gitlab, "enable-auto-merge") => {
+            send_action(&client, &validated, token.as_deref(), 
+                Method::PUT,
+                api_path(&validated, &format!("merge_requests/{number}")),
+                Some(serde_json::json!({ "merge_when_pipeline_succeeds": true })),
+            )
+            .await
+        }
+        (ForgeKind::Gitlab, "disable-auto-merge") => {
+            send_action(&client, &validated, token.as_deref(), 
+                Method::PUT,
+                api_path(&validated, &format!("merge_requests/{number}")),
+                Some(serde_json::json!({ "merge_when_pipeline_succeeds": false })),
+            )
+            .await
+        }
+        (ForgeKind::Gitlab, "delete-branch") => {
+            let head = head_branch.unwrap_or_default().trim();
+            anyhow::ensure!(!head.is_empty(), "pull request has no head branch to delete");
+            let encoded = encode_segment(head);
+            send_action(&client, &validated, token.as_deref(), 
+                Method::DELETE,
+                api_path(
+                    &validated,
+                    &format!("repository/branches/{encoded}"),
+                ),
+                None,
+            )
+            .await
+        }
+        (ForgeKind::Forgejo, "merge") | (ForgeKind::Forgejo, "enable-auto-merge") => {
+            let do_method = match merge_method {
+                Some("squash") => "squash",
+                Some("rebase") => "rebase",
+                Some("fast-forward") => "fast-forward-only",
+                _ => "merge",
+            };
+            let mut payload = serde_json::json!({ "Do": do_method });
+            if action == "enable-auto-merge" {
+                payload["merge_when_checks_succeed"] = Value::Bool(true);
+            }
+            send_action(&client, &validated, token.as_deref(), 
+                Method::POST,
+                api_path(&validated, &format!("pulls/{number}/merge")),
+                Some(payload),
+            )
+            .await
+        }
+        (ForgeKind::Forgejo, "close") => {
+            send_action(&client, &validated, token.as_deref(), 
+                Method::PATCH,
+                api_path(&validated, &format!("pulls/{number}")),
+                Some(serde_json::json!({ "state": "closed" })),
+            )
+            .await
+        }
+        (ForgeKind::Forgejo, "reopen") => {
+            send_action(&client, &validated, token.as_deref(), 
+                Method::PATCH,
+                api_path(&validated, &format!("pulls/{number}")),
+                Some(serde_json::json!({ "state": "open" })),
+            )
+            .await
+        }
+        (_, "revert") => bail!("reverting pull requests is not supported from this server"),
+        (_, "approve-workflows") => {
+            bail!("approving workflow runs is not supported from this server")
+        }
+        (_, other) => bail!("action {other} is not supported for this provider"),
+    }
+}
+
 /// List open issues for `repo` (one bounded page).
 pub(crate) async fn issues(repo: &Repo) -> Result<Vec<Issue>> {
     let validated = validate_repo(repo)?;

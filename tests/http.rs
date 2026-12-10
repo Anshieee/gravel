@@ -13707,6 +13707,243 @@ async fn settings_project_update_form_persists_pin_archive_model_and_env() -> Re
     Ok(())
 }
 
+/// `pullRequests.runAction` (GitHub), `pullRequests.update` and
+/// `pullRequests.comment` happy paths over a real websocket with a
+/// fixture `gh` capturing argv and body files.
+#[cfg(unix)]
+#[tokio::test]
+async fn pull_requests_run_action_update_and_comment_with_fixture_gh() -> Result<()> {
+    use futures_util::{SinkExt as _, StreamExt as _};
+    use std::os::unix::fs::PermissionsExt as _;
+
+    let directory = tempfile::tempdir()?;
+    for arguments in [
+        ["init", "--quiet"].as_slice(),
+        &["remote", "add", "origin", "https://github.com/example/repo.git"],
+    ] {
+        assert!(std::process::Command::new("git")
+            .args(arguments)
+            .current_dir(directory.path())
+            .status()?
+            .success());
+    }
+    let capture_dir = directory.path().join("capture");
+    std::fs::create_dir_all(&capture_dir)?;
+    let fixture = directory.path().join("fixture-gh");
+    std::fs::write(
+        &fixture,
+        format!(
+            r#"#!/bin/sh
+printf '%s\n' "$*" >> "{cap}/args.log"
+for a in "$@"; do
+  case "$a" in
+    --body-file=*) cat "${{a#--body-file=}}" >> "{cap}/body.log" 2>/dev/null || true ;;
+    --input=*) cat "${{a#--input=}}" >> "{cap}/graphql.log" 2>/dev/null || true ;;
+  esac
+done
+if [ "$1" = "api" ] && [ "$2" = "graphql" ]; then
+  q=$(cat "{cap}/graphql.log")
+  case "$q" in
+    *disablePullRequestAutoMerge*) printf '{{"data":{{"disablePullRequestAutoMerge":{{"pullRequest":{{"id":"PR_node42"}}}}}}}}\n' ;;
+    *) printf '{{"data":{{"repository":{{"pullRequest":{{"id":"PR_node42"}}}}}}}}\n' ;;
+  esac
+  exit 0
+fi
+if [ "$1" = "api" ]; then printf '{{}}\n'; exit 0; fi
+if [ "$1" = "pr" ] && [ "$2" = "view" ]; then
+  case "$3" in
+    42) printf '{{"number":42,"title":"Fix the frobnicate","url":"https://github.com/example/repo/pull/42","state":"OPEN","isDraft":false,"author":{{"login":"hubot"}},"headRefName":"fix/frob","baseRefName":"main","headRefOid":"abc123","additions":10,"deletions":2,"changedFiles":1,"mergeable":"MERGEABLE","statusCheckRollup":[],"createdAt":"2026-12-01T10:00:00Z","updatedAt":"2026-12-03T10:00:00Z","closedAt":null,"mergedAt":null}}\n'; exit 0 ;;
+    43) printf '{{"number":43,"title":"Needs changes","url":"https://github.com/example/repo/pull/43","state":"OPEN","isDraft":false,"author":{{"login":"hubot"}},"headRefName":"needs","baseRefName":"main","headRefOid":"def456","additions":5,"deletions":1,"changedFiles":1,"mergeable":"MERGEABLE","statusCheckRollup":[],"createdAt":"2026-12-01T10:00:00Z","updatedAt":"2026-12-02T10:00:00Z","closedAt":null,"mergedAt":null}}\n'; exit 0 ;;
+  esac
+fi
+if [ "$1" = "pr" ]; then exit 0; fi
+echo "fixture gh: unsupported command: $*" >&2
+exit 1
+"#,
+            cap = capture_dir.display(),
+        ),
+    )?;
+    let mut perms = std::fs::metadata(&fixture)?.permissions();
+    perms.set_mode(0o755);
+    std::fs::set_permissions(&fixture, perms)?;
+    let _gh_guard = GhBinGuard::set(&fixture);
+    let captured = |name: &str| {
+        std::fs::read_to_string(capture_dir.join(name)).unwrap_or_default()
+    };
+
+    let store = Store::open(Path::new(":memory:"))?;
+    let project = store.add_project(directory.path().to_str().unwrap(), "Demo")?;
+    let server = Server::new(store, directory.path().join("wt"), None, None)?;
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
+    let addr = listener.local_addr()?;
+    let serve_router = server.router();
+    let serve = tokio::spawn(async move {
+        let _ = axum::serve(listener, serve_router).await;
+    });
+    let (mut socket, _) =
+        tokio_tungstenite::connect_async(format!("ws://{addr}/ws?orchestrationProtocol=2"))
+            .await?;
+    type ClientSocket = tokio_tungstenite::WebSocketStream<
+        tokio_tungstenite::MaybeTlsStream<tokio::net::TcpStream>,
+    >;
+    async fn recv_json(socket: &mut ClientSocket) -> Result<Value> {
+        let message = tokio::time::timeout(Duration::from_secs(10), socket.next())
+            .await?
+            .expect("frame")?;
+        Ok(serde_json::from_str(&message.into_text()?)?)
+    }
+    async fn request(
+        socket: &mut ClientSocket,
+        id: i64,
+        tag: &str,
+        payload: Value,
+    ) -> Result<Value> {
+        socket
+            .send(tokio_tungstenite::tungstenite::Message::Text(
+                json!({"_tag": "Request", "id": id, "tag": tag, "payload": payload, "headers": []})
+                    .to_string()
+                    .into(),
+            ))
+            .await?;
+        recv_json(socket).await
+    }
+    let reference = |number: i64, extra: Value| {
+        let mut value = json!({
+            "projectId": project.id.to_string(),
+            "repository": "example/repo",
+            "number": number,
+        });
+        value.as_object_mut().unwrap().extend(extra.as_object().unwrap().clone());
+        value
+    };
+
+    // Merge with method + expected head, replying with the summary.
+    let reply = request(
+        &mut socket,
+        1,
+        "pullRequests.runAction",
+        reference(42, json!({ "action": "merge", "mergeMethod": "squash", "expectedHeadSha": "abc123", "replyWithSummary": true })),
+    )
+    .await?;
+    assert_eq!(reply["exit"]["_tag"], "Success", "{reply}");
+    assert_eq!(reply["exit"]["value"]["number"], 42, "{reply}");
+    assert!(captured("args.log").contains("pr merge 42 --squash --match-head-commit=abc123"), "{}", captured("args.log"));
+
+    for (id, action, number, needle) in [
+        (2, "ready", 43, "pr ready 43"),
+        (3, "draft", 42, "pr draft 42"),
+        (4, "close", 42, "pr close 42"),
+        (5, "reopen", 42, "pr reopen 42"),
+    ] {
+        let reply = request(
+            &mut socket,
+            id,
+            "pullRequests.runAction",
+            reference(number, json!({ "action": action })),
+        )
+        .await?;
+        assert_eq!(reply["exit"]["_tag"], "Success", "{reply}");
+        assert_eq!(reply["exit"]["value"], Value::Null, "{reply}");
+        assert!(captured("args.log").contains(needle), "{}", captured("args.log"));
+    }
+
+    let reply = request(
+        &mut socket,
+        6,
+        "pullRequests.runAction",
+        reference(42, json!({ "action": "enable-auto-merge", "mergeMethod": "merge" })),
+    )
+    .await?;
+    assert_eq!(reply["exit"]["_tag"], "Success", "{reply}");
+    assert!(captured("args.log").contains("pr merge 42 --auto --merge"), "{}", captured("args.log"));
+
+    let reply = request(
+        &mut socket,
+        7,
+        "pullRequests.runAction",
+        reference(42, json!({ "action": "disable-auto-merge" })),
+    )
+    .await?;
+    assert_eq!(reply["exit"]["_tag"], "Success", "{reply}");
+    assert!(captured("graphql.log").contains("disablePullRequestAutoMerge"), "{}", captured("graphql.log"));
+    assert!(captured("graphql.log").contains("PR_node42"), "{}", captured("graphql.log"));
+
+    let reply = request(
+        &mut socket,
+        8,
+        "pullRequests.runAction",
+        reference(42, json!({ "action": "update-branch" })),
+    )
+    .await?;
+    assert_eq!(reply["exit"]["_tag"], "Success", "{reply}");
+    assert!(captured("args.log").contains("repos/example/repo/pulls/42/update-branch"), "{}", captured("args.log"));
+
+    let reply = request(
+        &mut socket,
+        9,
+        "pullRequests.runAction",
+        reference(42, json!({ "action": "delete-branch" })),
+    )
+    .await?;
+    assert_eq!(reply["exit"]["_tag"], "Success", "{reply}");
+    assert!(captured("args.log").contains("repos/example/repo/git/refs/heads/fix/frob"), "{}", captured("args.log"));
+
+    let reply = request(
+        &mut socket,
+        10,
+        "pullRequests.runAction",
+        reference(42, json!({ "action": "revert" })),
+    )
+    .await?;
+    assert_eq!(reply["exit"]["_tag"], "Failure", "{reply}");
+    assert!(reply.to_string().contains("reverting"), "{reply}");
+
+    let reply = request(
+        &mut socket,
+        11,
+        "pullRequests.runAction",
+        reference(42, json!({ "action": "bogus" })),
+    )
+    .await?;
+    assert_eq!(reply["exit"]["_tag"], "Failure", "{reply}");
+
+    // Update: title/body via pr edit, maintainer edits refused.
+    let reply = request(
+        &mut socket,
+        12,
+        "pullRequests.update",
+        reference(42, json!({ "title": "New title", "body": "New body" })),
+    )
+    .await?;
+    assert_eq!(reply["exit"]["_tag"], "Success", "{reply}");
+    assert!(captured("args.log").contains("pr edit 42 --title=New title"), "{}", captured("args.log"));
+    assert!(captured("body.log").contains("New body"), "{}", captured("body.log"));
+    let reply = request(
+        &mut socket,
+        13,
+        "pullRequests.update",
+        reference(42, json!({ "title": "X", "maintainerCanModify": true })),
+    )
+    .await?;
+    assert_eq!(reply["exit"]["_tag"], "Failure", "{reply}");
+
+    // Comment via pr comment --body-file.
+    let reply = request(
+        &mut socket,
+        14,
+        "pullRequests.comment",
+        reference(42, json!({ "body": "Nice work" })),
+    )
+    .await?;
+    assert_eq!(reply["exit"]["_tag"], "Success", "{reply}");
+    assert!(captured("args.log").contains("pr comment 42"), "{}", captured("args.log"));
+    assert!(captured("body.log").contains("Nice work"), "{}", captured("body.log"));
+
+    drop(socket);
+    serve.abort();
+    Ok(())
+}
+
 /// GitLab detail/checks/summary depth over a real websocket against a
 /// loopback GitLab REST fixture (base URL overridden to the fixture
 /// server, origin remote pointing at the same authority).
@@ -13744,9 +13981,42 @@ async fn gitlab_detail_checks_and_summary_over_websocket_with_loopback_fixture()
     }
 
     // Loopback GitLab REST fixture: one MR detail shape, success for
-    // iid 42 and a merged/failed-pipeline variant for iid 43.
-    let gitlab_router = axum::Router::new().route(
-        "/api/v4/projects/{project}/merge_requests/{iid}",
+    // iid 42 and a merged/failed-pipeline variant for iid 43. Write
+    // calls are recorded for assertions.
+    let gitlab_records = std::sync::Arc::new(std::sync::Mutex::new(Vec::<String>::new()));
+    let gitlab_router = axum::Router::new()
+        .route(
+            "/api/v4/projects/{project}/merge_requests/{iid}/merge",
+            axum::routing::put(
+                |axum::extract::State(records): axum::extract::State<
+                        std::sync::Arc<std::sync::Mutex<Vec<String>>>>,
+                    axum::extract::Path((_project, iid)): axum::extract::Path<(String, String)>,
+                    axum::Json(body): axum::Json<Value>| async move {
+                    records
+                        .lock()
+                        .unwrap()
+                        .push(format!("merge {iid} {body}"));
+                    axum::Json(json!({}))
+                },
+            ),
+        )
+        .route(
+            "/api/v4/projects/{project}/merge_requests/{iid}/notes",
+            axum::routing::post(
+                |axum::extract::State(records): axum::extract::State<
+                        std::sync::Arc<std::sync::Mutex<Vec<String>>>>,
+                    axum::extract::Path((_project, iid)): axum::extract::Path<(String, String)>,
+                    axum::Json(body): axum::Json<Value>| async move {
+                    records
+                        .lock()
+                        .unwrap()
+                        .push(format!("note {iid} {body}"));
+                    axum::Json(json!({}))
+                },
+            ),
+        )
+        .route(
+            "/api/v4/projects/{project}/merge_requests/{iid}",
         axum::routing::get(
             |axum::extract::Path((_project, iid)): axum::extract::Path<(String, String)>| async move {
                 let (state, status, can_merge, merged_at) = if iid == "43" {
@@ -13784,8 +14054,20 @@ async fn gitlab_detail_checks_and_summary_over_websocket_with_loopback_fixture()
                     "user": { "can_merge": can_merge }
                 }))
             },
+        ).put(
+            |axum::extract::State(records): axum::extract::State<
+                    std::sync::Arc<std::sync::Mutex<Vec<String>>>>,
+                axum::extract::Path((_project, iid)): axum::extract::Path<(String, String)>,
+                axum::Json(body): axum::Json<Value>| async move {
+                records
+                    .lock()
+                    .unwrap()
+                    .push(format!("put {iid} {body}"));
+                axum::Json(json!({}))
+            },
         ),
-    );
+        )
+        .with_state(gitlab_records.clone());
     let gitlab_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
     let gitlab_port = gitlab_listener.local_addr()?.port();
     let gitlab_serve = tokio::spawn(async move {
@@ -13928,6 +14210,30 @@ async fn gitlab_detail_checks_and_summary_over_websocket_with_loopback_fixture()
     assert_eq!(stats[0]["additions"], 120);
     assert_eq!(stats[0]["deletions"], 30);
 
+    // Write actions record against the REST fixture.
+    let mut payload = reference(42);
+    payload["action"] = json!("merge");
+    payload["mergeMethod"] = json!("squash");
+    let reply = request(&mut socket, 7, "pullRequests.runAction", payload).await?;
+    assert_eq!(reply["exit"]["_tag"], "Success", "{reply}");
+    let mut payload = reference(42);
+    payload["action"] = json!("draft");
+    let reply = request(&mut socket, 8, "pullRequests.runAction", payload).await?;
+    assert_eq!(reply["exit"]["_tag"], "Success", "{reply}");
+    let mut payload = reference(42);
+    payload["title"] = json!("Renamed MR");
+    let reply = request(&mut socket, 9, "pullRequests.update", payload).await?;
+    assert_eq!(reply["exit"]["_tag"], "Success", "{reply}");
+    let mut payload = reference(42);
+    payload["body"] = json!("MR note");
+    let reply = request(&mut socket, 10, "pullRequests.comment", payload).await?;
+    assert_eq!(reply["exit"]["_tag"], "Success", "{reply}");
+    let recorded = gitlab_records.lock().unwrap().join("\n");
+    assert!(recorded.contains("merge 42") && recorded.contains("\"squash\":true"), "{recorded}");
+    assert!(recorded.contains("\"title\":\"Draft: GitLab MR work\""), "{recorded}");
+    assert!(recorded.contains("\"title\":\"Renamed MR\""), "{recorded}");
+    assert!(recorded.contains("note 42") && recorded.contains("MR note"), "{recorded}");
+
     drop(socket);
     serve.abort();
     gitlab_serve.abort();
@@ -13969,7 +14275,46 @@ async fn forgejo_detail_checks_and_summary_over_websocket_with_loopback_fixture(
         }
     }
 
+    let forgejo_records = std::sync::Arc::new(std::sync::Mutex::new(Vec::<String>::new()));
     let forgejo_router = axum::Router::new()
+        .route(
+            "/api/v1/repos/{owner}/{repo}/pulls/{index}/merge",
+            axum::routing::post(
+                |axum::extract::State(records): axum::extract::State<
+                        std::sync::Arc<std::sync::Mutex<Vec<String>>>>,
+                    axum::extract::Path((_owner, _repo, index)): axum::extract::Path<(
+                        String,
+                        String,
+                        String,
+                    )>,
+                    axum::Json(body): axum::Json<Value>| async move {
+                    records
+                        .lock()
+                        .unwrap()
+                        .push(format!("merge {index} {body}"));
+                    axum::Json(json!({ "merged": true }))
+                },
+            ),
+        )
+        .route(
+            "/api/v1/repos/{owner}/{repo}/issues/{index}/comments",
+            axum::routing::post(
+                |axum::extract::State(records): axum::extract::State<
+                        std::sync::Arc<std::sync::Mutex<Vec<String>>>>,
+                    axum::extract::Path((_owner, _repo, index)): axum::extract::Path<(
+                        String,
+                        String,
+                        String,
+                    )>,
+                    axum::Json(body): axum::Json<Value>| async move {
+                    records
+                        .lock()
+                        .unwrap()
+                        .push(format!("comment {index} {body}"));
+                    axum::Json(json!({}))
+                },
+            ),
+        )
         .route(
             "/api/v1/repos/{owner}/{repo}/pulls/{index}",
             axum::routing::get(|_: axum::extract::Path<(String, String, String)>| async {
@@ -13994,7 +14339,22 @@ async fn forgejo_detail_checks_and_summary_over_websocket_with_loopback_fixture(
                     "requested_reviewers": [{ "login": "mona" }],
                     "merge_base": "base1"
                 }))
-            }),
+            }).patch(
+                |axum::extract::State(records): axum::extract::State<
+                        std::sync::Arc<std::sync::Mutex<Vec<String>>>>,
+                    axum::extract::Path((_owner, _repo, index)): axum::extract::Path<(
+                        String,
+                        String,
+                        String,
+                    )>,
+                    axum::Json(body): axum::Json<Value>| async move {
+                    records
+                        .lock()
+                        .unwrap()
+                        .push(format!("patch {index} {body}"));
+                    axum::Json(json!({}))
+                },
+            ),
         )
         .route(
             "/api/v1/repos/{owner}/{repo}/statuses/{sha}",
@@ -14022,7 +14382,8 @@ async fn forgejo_detail_checks_and_summary_over_websocket_with_loopback_fixture(
         .route(
             "/api/v1/user",
             axum::routing::get(|| async { axum::Json(json!({ "login": "octocat" })) }),
-        );
+        )
+        .with_state(forgejo_records.clone());
     let forgejo_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
     let forgejo_port = forgejo_listener.local_addr()?.port();
     let forgejo_serve = tokio::spawn(async move {
@@ -14144,6 +14505,29 @@ async fn forgejo_detail_checks_and_summary_over_websocket_with_loopback_fixture(
     assert_eq!(stats.as_array().unwrap().len(), 1, "{reply}");
     assert_eq!(stats[0]["additions"], 55);
     assert_eq!(stats[0]["deletions"], 12);
+
+    // Write actions record against the REST fixture.
+    let mut payload = reference.clone();
+    payload["action"] = json!("merge");
+    let reply = request(&mut socket, 6, "pullRequests.runAction", payload).await?;
+    assert_eq!(reply["exit"]["_tag"], "Success", "{reply}");
+    let mut payload = reference.clone();
+    payload["action"] = json!("close");
+    let reply = request(&mut socket, 7, "pullRequests.runAction", payload).await?;
+    assert_eq!(reply["exit"]["_tag"], "Success", "{reply}");
+    let mut payload = reference.clone();
+    payload["title"] = json!("Renamed PR");
+    let reply = request(&mut socket, 8, "pullRequests.update", payload).await?;
+    assert_eq!(reply["exit"]["_tag"], "Success", "{reply}");
+    let mut payload = reference.clone();
+    payload["body"] = json!("PR note");
+    let reply = request(&mut socket, 9, "pullRequests.comment", payload).await?;
+    assert_eq!(reply["exit"]["_tag"], "Success", "{reply}");
+    let recorded = forgejo_records.lock().unwrap().join("\n");
+    assert!(recorded.contains("merge 42") && recorded.contains("\"Do\":\"merge\""), "{recorded}");
+    assert!(recorded.contains("patch 42") && recorded.contains("\"state\":\"closed\""), "{recorded}");
+    assert!(recorded.contains("\"title\":\"Renamed PR\""), "{recorded}");
+    assert!(recorded.contains("comment 42") && recorded.contains("PR note"), "{recorded}");
 
     drop(socket);
     serve.abort();

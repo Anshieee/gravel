@@ -532,6 +532,130 @@ pub(crate) async fn pr_request_reviewers(
     Ok(())
 }
 
+/// Run one upstream pull-request action on GitHub via `gh`.
+/// `merge_method` is the upstream merge-method literal; `expected_head_sha`
+/// pins a merge to the observed head. Revert and workflow approval have
+/// no `gh` surface here and refuse honestly.
+pub(crate) async fn pr_run_action(
+    cwd: &Path,
+    repository: &str,
+    number: i64,
+    action: &str,
+    merge_method: Option<&str>,
+    expected_head_sha: Option<&str>,
+) -> Result<()> {
+    let method_flag = match merge_method {
+        Some("squash") => "--squash",
+        Some("rebase") => "--rebase",
+        Some("fast-forward") => {
+            bail!("fast-forward merges are not supported for GitHub pull requests")
+        }
+        _ => "--merge",
+    };
+    let run = |args: Vec<String>, label: &'static str| {
+        let cwd = cwd.to_path_buf();
+        async move {
+            run_gh(&cwd, &gh_program(), label, &args, CREATE_TIMEOUT, MAX_CREATE_OUTPUT_BYTES)
+                .await
+                .map(|_| ())
+        }
+    };
+    match action {
+        "merge" => {
+            let mut args = vec![
+                "pr".to_string(),
+                "merge".to_string(),
+                number.to_string(),
+                method_flag.to_string(),
+            ];
+            if let Some(sha) = expected_head_sha {
+                args.push(format!("--match-head-commit={sha}"));
+            }
+            run(args, "gh pr merge").await
+        }
+        "enable-auto-merge" => {
+            let mut args = vec![
+                "pr".to_string(),
+                "merge".to_string(),
+                number.to_string(),
+                "--auto".to_string(),
+                method_flag.to_string(),
+            ];
+            if let Some(sha) = expected_head_sha {
+                args.push(format!("--match-head-commit={sha}"));
+            }
+            run(args, "gh pr merge --auto").await
+        }
+        "ready" => {
+            run(
+                vec!["pr".into(), "ready".into(), number.to_string()],
+                "gh pr ready",
+            )
+            .await
+        }
+        "draft" => {
+            run(
+                vec!["pr".into(), "draft".into(), number.to_string()],
+                "gh pr draft",
+            )
+            .await
+        }
+        "close" => {
+            run(
+                vec!["pr".into(), "close".into(), number.to_string()],
+                "gh pr close",
+            )
+            .await
+        }
+        "reopen" => {
+            run(
+                vec!["pr".into(), "reopen".into(), number.to_string()],
+                "gh pr reopen",
+            )
+            .await
+        }
+        "disable-auto-merge" => {
+            let (owner, name) = split_repository(repository)?;
+            let data = gh_api_graphql(
+                cwd,
+                "query($owner: String!, $name: String!, $number: Int!) \
+                 { repository(owner: $owner, name: $name) { pullRequest(number: $number) { id } } }",
+                serde_json::json!({ "owner": owner, "name": name, "number": number }),
+            )
+            .await?;
+            let id = data
+                .pointer("/repository/pullRequest/id")
+                .and_then(serde_json::Value::as_str)
+                .ok_or_else(|| anyhow::anyhow!("pull request node id not found"))?;
+            gh_api_graphql(
+                cwd,
+                "mutation($id: ID!) { disablePullRequestAutoMerge(input: { pullRequestId: $id }) { pullRequest { id } } }",
+                serde_json::json!({ "id": id }),
+            )
+            .await?;
+            Ok(())
+        }
+        "update-branch" => {
+            let path = format!("repos/{repository}/pulls/{number}/update-branch");
+            gh_api(cwd, "PUT", &path, None).await?;
+            Ok(())
+        }
+        "delete-branch" => {
+            let summary = pr_summary(cwd, number).await?;
+            let head = summary.head_ref_name.trim();
+            anyhow::ensure!(!head.is_empty(), "pull request has no head branch to delete");
+            let path = format!("repos/{repository}/git/refs/heads/{head}");
+            gh_api(cwd, "DELETE", &path, None).await?;
+            Ok(())
+        }
+        "revert" => bail!("reverting pull requests is not supported from this server"),
+        "approve-workflows" => {
+            bail!("approving workflow runs is not supported from this server")
+        }
+        other => bail!("invalid pull request action: {other}"),
+    }
+}
+
 /// Run one GraphQL operation through `gh api graphql`, returning the
 /// decoded JSON envelope's `data` value (or the whole envelope when `gh`
 /// reports no `data` key, as older versions do not wrap it).

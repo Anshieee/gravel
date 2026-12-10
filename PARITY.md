@@ -2,8 +2,8 @@
 
 ## Handoff (2026-12-10, PR reportState + Settings Projects batches)
 
-Current exact status-column counts: **103 Exercised / 382 Partial / 27
-Pending / 0 Unverified**. `cargo test` is green (380 unit + 99 HTTP;
+Current exact status-column counts: **105 Exercised / 380 Partial / 27
+Pending / 0 Unverified**. `cargo test` is green (380 unit + 100 HTTP;
 pre-existing parallel-load flakes in the heavy WS/Chromium tests pass
 serially and on rerun) and `cargo build` succeeds; the worktree is
 clean at the commit that records this handoff. No provider cap was hit.
@@ -112,12 +112,24 @@ landed on the same detail reads. Exercised by
 and extended GitLab preview/listStats assertions, plus a
 scratch-binary smoke. `pullRequests.preview` moves to Exercised.
 
+Just finished in the actions batch: `pullRequests.runAction` gained
+GitHub (merge with method + expected-head pin, ready/draft/close/
+reopen, auto-merge enable/disable, update-branch, delete-branch;
+revert/approve-workflows refuse honestly) and GitLab/Forgejo REST
+actions, plus `replyWithSummary`; `pullRequests.update`/`comment`
+now resolve any-state refs (repository-less payloads keep the
+listed-row fallback the Cursor Origin fixture relies on) and work
+on GitHub/GitLab/Forgejo. Exercised by
+`pull_requests_run_action_update_and_comment_with_fixture_gh` and
+recorded loopback writes in the GitLab/Forgejo tests, plus a
+scratch-binary smoke. Update/comment move to Exercised;
+runAction stays Partial (Bitbucket/Azure, revert, stack actions).
+
 Next three batches:
 1. Forge/PR residuals continued: Bitbucket/Azure detail/checks/
-   stats depth, `pullRequests.runAction` for GitHub/GitLab/Forgejo
-   beyond Cursor Origin, review-guide stage B still needs a
-   text-generation backend (owner-input cloud key) and live forge
-   verification needs owner credentials.
+   stats depth, review-guide stage B still needs a text-generation
+   backend (owner-input cloud key) and live forge verification
+   needs owner credentials.
 2. History-adjacent Partial clusters: `preview.list`/`reportStatus`
    desktop-host surfaces, `scheduledTasks` fixed_time schedules,
    mobile Usage reading `server.getUsageSummary`, `subscribeVcsStatus`
@@ -1141,9 +1153,9 @@ Rust analogues: forge panels + `/api/v1/threads/{id}/forge*`
 | `pullRequests.filesViewed` | WS (`src/ws.rs` → `forge::pr_files_viewed`: paged GraphQL `viewerViewedState`, 5-page cap → `truncated`, VIEWED/DISMISSED mapping ported; non-GitHub → upstream's "does not track" defect) | Partial | Exercised 2026-12-09 by the fixture-gh websocket test (viewed/unviewed/dismissed rows). Gaps: environment-local viewed store not implemented (GitHub host store only), typed errors not reproduced |
 | `pullRequests.setFilesViewed` | WS (`src/ws.rs` → `forge::pr_set_files_viewed`: PR node-id read, then one aliased mark/unmark GraphQL mutation, last-toggle-wins per path; ≤500 files validated) | Partial | Same fixture test (captured mutation document + node id + paths). Gaps as filesViewed; `revision` ignored (host store has no revision concept upstream either) |
 | `pullRequests.changeBreakdown` | WS (`src/ws.rs` → `forge::pr_file_stats` paged GraphQL + `forge::classify_changed_file`/`summarize_changed_files` ported from upstream `changedFileKind.ts`) | Partial | Exercised 2026-12-09 by the fixture-gh websocket test (all five buckets) and `forge::tests::classify_changed_file_matches_upstream_buckets`. Gaps: truncated (>5 pages) → null like upstream; non-GitHub → null (no file-stats driver) |
-| `pullRequests.runAction` | WS routes Cursor Origin merge (merge commit or squash), draft, ready, close, and reopen through `cursor_origin::run_action` | Partial | The Cursor Origin WS fixture exercises an action over loopback. Writes require an operator. Other forge drivers and the web action controls are pending. |
-| `pullRequests.update` | WS (`src/ws.rs` → `forge::pr_update` via `gh pr edit`, GitHub only; maintainerCanModify refused) | Partial | Exercised 2026-12-09 over a real websocket (remote-less defect path). Gaps: non-GitHub forges unsupported |
-| `pullRequests.comment` | WS (`src/ws.rs` → `forge::pr_comment` via `gh pr comment --body-file`, GitHub only) | Partial | Exercised 2026-12-09 (defect path). Gaps as update |
+| `pullRequests.runAction` | WS routes actions per provider: Cursor Origin (`cursor_origin::run_action`), TanStack Source, GitHub (`forge::pr_run_action`: merge with method + expected-head pin, ready/draft/close/reopen, enable/disable auto-merge, update-branch, delete-branch; revert/approve-workflows refuse honestly), GitLab/Forgejo REST (`extra_forges::run_action`: merge/close/reopen/draft-title/rebase/auto-merge toggles/branch delete for GitLab; merge/close/reopen/auto-merge-schedule for Forgejo); `replyWithSummary` returns the post-action summary | Partial | Cursor Origin + TanStack fixtures plus 2026-12-10 `pull_requests_run_action_update_and_comment_with_fixture_gh` (captured `gh pr merge --squash --match-head-commit=…`, ready/draft/close/reopen, `--auto` enable, GraphQL disable mutation, update-branch PUT, delete-branch DELETE ref, revert/invalid defects) and loopback-recorded GitLab/Forgejo writes in their detail tests. Writes require an operator. Gaps: Bitbucket/Azure actions, GitHub revert/approve-workflows, Forgejo draft/update-branch/delete-branch, stack actions, web action controls |
+| `pullRequests.update` | WS (`src/ws.rs` via `pr_write_target`: full refs resolve any state, repository-less refs fall back to the listed row; GitHub `forge::pr_update` via `gh pr edit`, GitLab PUT / Forgejo PATCH via `extra_forges::update_review`, Cursor Origin existing path; maintainerCanModify refused) | Exercised | 2026-12-09 defect path plus 2026-12-10 `pull_requests_run_action_update_and_comment_with_fixture_gh` (captured `pr edit 42 --title=…` + body file; maintainerCanModify refused) and loopback-recorded GitLab/Forgejo title updates. Bitbucket/Azure updates remain unsupported |
+| `pullRequests.comment` | WS (`src/ws.rs` via `pr_write_target`: GitHub `forge::pr_comment` via `gh pr comment --body-file`, GitLab MR notes / Forgejo issue comments via `extra_forges::comment_review`, Cursor Origin existing path) | Exercised | 2026-12-09 defect path plus the same 2026-12-10 fixture test (captured `pr comment 42` + body file) and loopback-recorded GitLab note / Forgejo comment writes; the Cursor Origin comment path stays covered by its loopback fixture. Bitbucket/Azure comments remain unsupported |
 | `pullRequests.updateComment` | WS (`src/ws.rs` → `forge::pr_update_comment`: belongs-to-PR subject check, then `UpdateIssueComment`/`UpdatePullRequestReviewComment` mutation by kind) | Partial | Exercised 2026-12-09 by the fixture-gh websocket test (both kinds captured; wrong-PR subject refused). Gaps: capability/viewer-permission gating replaced by GitHub-only + belongs check; typed errors not reproduced |
 | `pullRequests.submitReview` | WS (`src/ws.rs` → `forge::pr_submit_review` via REST `POST …/pulls/{n}/reviews`, porting `buildReviewSubmission`: verdict events, added/deleted/context sides, one-line range collapse; `expectedHeadSha` pinned against the summary read with upstream's exact refusal) | Partial | Same fixture test (APPROVE + commit_id, collapsed range, LEFT context line, stale-head refusal). Gaps: GitHub only; viewer verdict permission not checked |
 | `pullRequests.replyToThread` | WS (`src/ws.rs` → `forge::pr_reply_to_thread`: belongs check + `addPullRequestReviewThreadReply`) | Partial | Same fixture test (mutation captured). Gaps as updateComment |

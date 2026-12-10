@@ -10573,8 +10573,29 @@ async fn pull_requests_run_action(app: &App, payload: &Value) -> Result<Value, S
         .map(str::trim)
         .filter(|text| !text.is_empty())
         .ok_or_else(|| "action required".to_string())?;
+    if !matches!(
+        action,
+        "merge"
+            | "ready"
+            | "draft"
+            | "close"
+            | "reopen"
+            | "delete-branch"
+            | "update-branch"
+            | "enable-auto-merge"
+            | "disable-auto-merge"
+            | "revert"
+            | "approve-workflows"
+    ) {
+        return Err(format!("invalid pull request action: {action}"));
+    }
     let merge_method = payload
         .get("mergeMethod")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|text| !text.is_empty());
+    let expected_head_sha = payload
+        .get("expectedHeadSha")
         .and_then(Value::as_str)
         .map(str::trim)
         .filter(|text| !text.is_empty());
@@ -10596,6 +10617,66 @@ async fn pull_requests_run_action(app: &App, payload: &Value) -> Result<Value, S
             .await
             .map_err(|error| format!("{error:#}"))?;
         }
+        "github" => {
+            crate::forge::pr_run_action(
+                cwd,
+                &resolved.repository,
+                resolved.number,
+                action,
+                merge_method,
+                expected_head_sha,
+            )
+            .await
+            .map_err(|error| format!("{error:#}"))?;
+        }
+        "gitlab" | "forgejo" => {
+            let Some(repo) = crate::extra_forges::detect(cwd)
+                .await
+                .map_err(|error| format!("{error:#}"))?
+            else {
+                return Err("no GitLab/Forgejo repository detected".to_string());
+            };
+            // Draft toggles, branch deletion and the expected-head
+            // guard need the current detail row.
+            let (current_title, head_branch, head_sha) = if repo.kind
+                == crate::extra_forges::ForgeKind::Gitlab
+            {
+                let detail = crate::extra_forges::mr_detail(&repo, resolved.number)
+                    .await
+                    .map_err(|error| format!("{error:#}"))?;
+                (
+                    Some(detail.review.title.clone()),
+                    detail.review.head_ref_name.clone(),
+                    detail.head_sha.clone(),
+                )
+            } else {
+                let detail = crate::extra_forges::forgejo_detail(&repo, resolved.number)
+                    .await
+                    .map_err(|error| format!("{error:#}"))?;
+                (
+                    Some(detail.review.title.clone()),
+                    detail.review.head_ref_name.clone(),
+                    detail.head_sha.clone(),
+                )
+            };
+            if let (Some(expected), Some(actual)) = (expected_head_sha, head_sha.as_deref())
+                && expected != actual
+            {
+                return Err(format!(
+                    "head commit has changed (expected {expected}, got {actual})"
+                ));
+            }
+            crate::extra_forges::run_action(
+                &repo,
+                resolved.number,
+                action,
+                merge_method,
+                current_title.as_deref(),
+                head_branch.as_deref(),
+            )
+            .await
+            .map_err(|error| format!("{error:#}"))?;
+        }
         other => {
             return Err(format!("unsupported provider for this action: {other}"));
         }
@@ -10610,6 +10691,10 @@ async fn pull_requests_run_action(app: &App, payload: &Value) -> Result<Value, S
         )),
         "mutation",
     );
+    if payload.get("replyWithSummary") == Some(&Value::Bool(true)) {
+        let summary = pull_requests_summary(app, payload).await?;
+        return Ok(summary);
+    }
     Ok(Value::Null)
 }
 
@@ -16374,22 +16459,78 @@ fn emit_pr_mutation(
     );
 }
 
-async fn pull_requests_comment(app: &App, payload: &Value) -> Result<Value, String> {
-    let (project, list, pr) = find_pr(app, payload).await?;
-    let body = payload_str(payload, "body")?;
-    if list.kind == "cursor-origin" {
-        let repo = cursor_origin_repo_from_list(&list);
-        crate::cursor_origin::comment(std::path::Path::new(&project.path), &repo, pr.number, body)
-            .await
-            .map_err(|error| format!("{error:#}"))?;
-        emit_pr_mutation(app, &project, &list, &pr);
-        return Ok(Value::Null);
+/// Resolve a comment/update/action target: full refs resolve directly
+/// (any state); refs without a repository fall back to the listed-row
+/// lookup (open rows), as before.
+struct PrWriteTarget {
+    project: crate::store::Project,
+    kind: String,
+    host: String,
+    repository: String,
+    number: i64,
+}
+
+async fn pr_write_target(app: &App, payload: &Value) -> Result<PrWriteTarget, String> {
+    if payload.get("repository").is_some() {
+        let resolved = resolve_ref(app, payload).await?;
+        return Ok(PrWriteTarget {
+            project: resolved.project,
+            kind: resolved.identity.kind,
+            host: resolved.identity.host,
+            repository: resolved.repository,
+            number: resolved.number,
+        });
     }
-    require_github(&list)?;
-    crate::forge::pr_comment(std::path::Path::new(&project.path), pr.number, body)
-        .await
-        .map_err(|error| format!("{error:#}"))?;
-    emit_pr_mutation(app, &project, &list, &pr);
+    let (project, list, pr) = find_pr(app, payload).await?;
+    Ok(PrWriteTarget {
+        project,
+        kind: list.kind,
+        host: list.host,
+        repository: list.repository,
+        number: pr.number,
+    })
+}
+
+async fn pull_requests_comment(app: &App, payload: &Value) -> Result<Value, String> {
+    let target = pr_write_target(app, payload).await?;
+    let body = payload_str(payload, "body")?;
+    let cwd = std::path::Path::new(&target.project.path);
+    match target.kind.as_str() {
+        "cursor-origin" => {
+            let (_project, list, pr) = find_pr(app, payload).await?;
+            let repo = cursor_origin_repo_from_list(&list);
+            crate::cursor_origin::comment(cwd, &repo, pr.number, body)
+                .await
+                .map_err(|error| format!("{error:#}"))?;
+        }
+        "github" => {
+            crate::forge::pr_comment(cwd, target.number, body)
+                .await
+                .map_err(|error| format!("{error:#}"))?;
+        }
+        "gitlab" | "forgejo" => {
+            let Some(repo) = crate::extra_forges::detect(cwd)
+                .await
+                .map_err(|error| format!("{error:#}"))?
+            else {
+                return Err("no GitLab/Forgejo repository detected".to_string());
+            };
+            crate::extra_forges::comment_review(&repo, target.number, body)
+                .await
+                .map_err(|error| format!("{error:#}"))?;
+        }
+        other => return Err(format!("unsupported provider for this action: {other}")),
+    }
+    emit_pr_refresh(
+        app,
+        Some(pr_refresh_scope(
+            target.project.id,
+            &target.host,
+            &target.repository,
+            target.number,
+        )),
+        "mutation",
+    );
     Ok(Value::Null)
 }
 
@@ -16397,25 +16538,49 @@ async fn pull_requests_update(app: &App, payload: &Value) -> Result<Value, Strin
     if payload.get("maintainerCanModify").is_some_and(|v| !v.is_null()) {
         return Err("maintainerCanModify is not supported".to_string());
     }
-    let (project, list, pr) = find_pr(app, payload).await?;
     let title = payload.get("title").and_then(Value::as_str).map(str::trim).filter(|t| !t.is_empty());
     let body = payload.get("body").and_then(Value::as_str);
     if title.is_none() && body.is_none() {
         return Err("nothing to update".to_string());
     }
-    if list.kind == "cursor-origin" {
-        let repo = cursor_origin_repo_from_list(&list);
-        crate::cursor_origin::update(std::path::Path::new(&project.path), &repo, pr.number, title, body)
-            .await
-            .map_err(|error| format!("{error:#}"))?;
-        emit_pr_mutation(app, &project, &list, &pr);
-        return Ok(Value::Null);
+    let target = pr_write_target(app, payload).await?;
+    let cwd = std::path::Path::new(&target.project.path);
+    match target.kind.as_str() {
+        "cursor-origin" => {
+            let (_project, list, pr) = find_pr(app, payload).await?;
+            let repo = cursor_origin_repo_from_list(&list);
+            crate::cursor_origin::update(cwd, &repo, pr.number, title, body)
+                .await
+                .map_err(|error| format!("{error:#}"))?;
+        }
+        "github" => {
+            crate::forge::pr_update(cwd, target.number, title, body)
+                .await
+                .map_err(|error| format!("{error:#}"))?;
+        }
+        "gitlab" | "forgejo" => {
+            let Some(repo) = crate::extra_forges::detect(cwd)
+                .await
+                .map_err(|error| format!("{error:#}"))?
+            else {
+                return Err("no GitLab/Forgejo repository detected".to_string());
+            };
+            crate::extra_forges::update_review(&repo, target.number, title, body)
+                .await
+                .map_err(|error| format!("{error:#}"))?;
+        }
+        other => return Err(format!("unsupported provider for this action: {other}")),
     }
-    require_github(&list)?;
-    crate::forge::pr_update(std::path::Path::new(&project.path), pr.number, title, body)
-        .await
-        .map_err(|error| format!("{error:#}"))?;
-    emit_pr_mutation(app, &project, &list, &pr);
+    emit_pr_refresh(
+        app,
+        Some(pr_refresh_scope(
+            target.project.id,
+            &target.host,
+            &target.repository,
+            target.number,
+        )),
+        "mutation",
+    );
     Ok(Value::Null)
 }
 

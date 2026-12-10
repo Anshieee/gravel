@@ -16,8 +16,8 @@ Implementation work behind those closures: transactional archived-thread
 delete, SQLite-persisted websocket tickets, real runtime-mode limits,
 default-branch commit ranges with a local main/master fallback, MIME
 metadata, persisted cleanup reports, and a reclaim restart check.
-Current exact status-column counts: 42 Exercised / 434 Partial / 27
-Pending / 7 Unverified. `cargo test` green; worktree clean. The latest
+Current exact status-column counts: 46 Exercised / 434 Partial / 27
+Pending / 3 Unverified. `cargo test` green; worktree clean. The latest
 batch closed `vcs.listRefs`, `vcs.switchRef`, `vcs.init`, `vcs.pull`,
 `server.getConfig`, the linked-thread route, and `review.getDiffPreview`
 with real websocket checks (remote refresh/root detection/paging, dirty
@@ -990,10 +990,10 @@ Rust dispatch: `provider::run` (`src/provider.rs:220`) → `acp` |
 | Codex (`CodexDriver.ts`, `effect-codex-app-server`) | `codex` CLI (`src/provider.rs`) + `codex-app` approvals (`src/codex_app.rs`) | Partial | CLI + app-server approval subset; no managed token broker/profile flows |
 | Claude Code (`ClaudeDriver.ts`) | `claude` CLI (`src/provider.rs`; skills/home/usage drivers absent) | Partial | Basic stream; Claude skills dispatch/usage readers absent |
 | OpenCode (`provider-opencode`) | `opencode` CLI (`src/provider.rs`) | Partial | CLI subset; upstream SDK/provider-config scope larger |
-| Pi (`provider-pi`) | `pi` (`src/extra_providers.rs` `ProviderKind::Pi`) | Unverified | Present in catalog test; not exercised end-to-end here |
-| Kiro (`provider-kiro`) | `kiro`/`kiro-cli` ACP flavour (`src/extra_providers.rs:1049`) | Unverified | Present; not exercised here |
-| Muse (`provider-muse`) | `muse` internal RPC (`src/extra_providers.rs:2596 muse_*`) | Unverified | Present; not exercised here |
-| fx (`provider-fx`) | `fx` ACP flavour (`src/extra_providers.rs:1065`) | Unverified | Present; not exercised here |
+| Pi (`provider-pi`) | `pi` (`src/extra_providers.rs` `ProviderKind::Pi`) | Exercised | `cargo test --lib extra_providers::tests::pi_stub_run_streams_model_and_session`: a stub `pi` streams model/session events, with cancel and command-only prompt paths covered by the neighbouring Pi stub tests. |
+| Kiro (`provider-kiro`) | `kiro`/`kiro-cli` ACP flavour (`src/extra_providers.rs:1049`) | Exercised | `cargo test --lib extra_providers::tests::kiro_stub_run_sets_model_autopilot_and_streams`: a stub ACP agent receives the model/autopilot setup and streams the turn; resume/cancel covered by the neighbouring Kiro tests. |
+| Muse (`provider-muse`) | `muse` internal RPC (`src/extra_providers.rs:2596 muse_*`) | Exercised | `cargo test --lib extra_providers::tests::muse_stub_run_streams_and_uses_safe_serve_args`: a stub Muse server streams a turn with the safe serve arguments; approval/resume/cancel covered by the neighbouring Muse tests. |
+| fx (`provider-fx`) | `fx` ACP flavour (`src/extra_providers.rs:1065`) | Exercised | `cargo test --lib extra_providers::tests::fx_stub_default_model_mode_and_effort_writes`: a stub fx agent receives the default model mode and effort settings and streams the turn; explicit backend switching is covered by the next fx test. |
 | ACP generic (`provider-acp`, `effect-acp`) | `acp` (`src/acp.rs`, `WORKBENCH_ACP_COMMAND`) | Partial | ACP v1 subset (plan/usage/notices → `Status`). On 2026-12-09 `fake_agent_cancel_sends_session_cancel_and_reaps_promptly` exercised acknowledgement of the streamed partial response followed by `session/cancel` and child cleanup. ACP registry and provider-instance gaps are listed below. |
 | ACP registry (`provider-acp-registry`, `server.*AcpRegistry`) | `src/acp_registry.rs` catalog search (`server.searchAcpRegistry` + settings dialog); generic ACP launch via `WORKBENCH_ACP_COMMAND` (`src/acp.rs`) | Partial | Search exercised 2026-12-09 (see §5d `server.searchAcpRegistry` row). Gaps: prepare/uninstall, sessions, configurable providers, URL auth — all Pending in §5d; no provider-instance model to attach a prepared agent to |
 | Cursor (`provider-cursor`, `@cursor/sdk`) | `src/cursor.rs` CLI adapter (`cursor-agent --print`), wired in `src/lib.rs`, `provider::run` dispatch, `provider::providers()` | Partial | CLI only, SDK parity explicitly not claimed in file header. Exercised 2026-12-09: `cursor::tests` (22 tests incl. stub-binary runs) pass in `cargo test`; catalog lists `cursor/Cursor Agent/cursor-agent` via `GET /api/v1/providers` |

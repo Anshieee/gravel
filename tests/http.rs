@@ -5277,6 +5277,7 @@ case "$1" in
       for a in "$@"; do case "$a" in --input=*) f=${a#--input=} ;; esac; done
       q=$(cat "$f")
       case "$q" in
+        *ReviewThreadsActivity*) printf '{"data":{"viewer":{"login":"octocat"},"repository":{"pullRequest":{"id":"PR_node42","reviewThreads":{"pageInfo":{"hasNextPage":false},"nodes":[{"id":"PRRT_thread1","path":"src/main.rs","line":12,"side":"RIGHT","isResolved":false,"isOutdated":false,"comments":{"pageInfo":{"hasNextPage":false},"nodes":[{"id":"tc1","isMinimized":false,"author":{"login":"mona","name":"Mona","avatarUrl":null},"body":"Please rename this","createdAt":"2026-12-01T12:00:00Z","lastEditedAt":null,"url":"https://github.com/example/repo/pull/42#discussion_r9","pullRequestReview":{"url":"https://github.com/example/repo/pull/42#pullrequestreview-9"},"reactions":{"nodes":[{"content":"THUMBS_UP","actor":{"login":"hubot"}},{"content":"THUMBS_UP","actor":{"login":"octocat"}}]}},{"id":"tc2","isMinimized":true,"author":{"login":"mona"},"body":"Hidden","createdAt":"2026-12-01T12:01:00Z","lastEditedAt":null,"url":null,"pullRequestReview":null,"reactions":{"nodes":[]}}]}}]},"reviewRequests":{"nodes":[{"requestedReviewer":{"__typename":"User","login":"mona","name":"Mona","avatarUrl":"https://avatars.example/mona.png"}},{"requestedReviewer":{"__typename":"Team","slug":"platform","name":"Platform","organization":{"login":"example"}}}]}}}}}\n'; exit 0 ;;
         *PRRT_other*) printf '{"data":{"viewer":{"login":"octocat"},"repository":{"pullRequest":{"id":"PR_node42"}},"node":{"pullRequest":{"id":"PR_other"},"comments":{"pageInfo":{"hasNextPage":false,"endCursor":null},"nodes":[]}}}}\n'; exit 0 ;;
         *ReviewThreadComments*) printf '{"data":{"viewer":{"login":"octocat"},"repository":{"pullRequest":{"id":"PR_node42"}},"node":{"pullRequest":{"id":"PR_node42"},"comments":{"pageInfo":{"hasNextPage":true,"endCursor":"cur1"},"nodes":[{"id":"c1","isMinimized":false,"author":{"login":"octocat","name":"The Octocat","avatarUrl":null},"body":"First","createdAt":"2026-12-01T11:00:00Z","lastEditedAt":null,"url":"https://github.com/example/repo/pull/42#discussion_r1","pullRequestReview":{"url":"https://github.com/example/repo/pull/42#pullrequestreview-1"},"reactions":{"nodes":[{"content":"THUMBS_UP","actor":{"login":"hubot"}},{"content":"THUMBS_UP","actor":{"login":"octocat"}},{"content":"HEART","actor":{"login":"hubot"}}]}},{"id":"c2","isMinimized":true,"author":{"login":"hubot"},"body":"Hidden","createdAt":"2026-12-01T11:30:00Z","lastEditedAt":null,"url":null,"pullRequestReview":null,"reactions":{"nodes":[]}},{"id":"c3","isMinimized":false,"author":{"login":"hubot"},"body":"Third","createdAt":"2026-12-01T12:00:00Z","lastEditedAt":"2026-12-01T12:30:00Z","url":null,"pullRequestReview":null,"reactions":{"nodes":[]}}]}}}}\n'; exit 0 ;;
       esac
@@ -5486,10 +5487,30 @@ exit 1
     assert_eq!(reply["exit"]["_tag"], "Success", "{reply}");
     let activity = &reply["exit"]["value"];
     assert_eq!(activity["author"]["login"], "octocat");
-    assert_eq!(activity["commentCount"], 3);
+    // Step-1 comments (3) plus the one visible step-2 thread comment
+    // (the minimized one is skipped, like threadComments hiding).
+    assert_eq!(activity["commentCount"], 4, "{activity}");
     assert_eq!(activity["commentsTruncated"], false);
-    assert_eq!(activity["reviewThreads"], json!([]));
-    assert_eq!(activity["reviewThreadsTruncated"], true);
+    assert_eq!(activity["reviewThreadsTruncated"], false);
+    let threads = activity["reviewThreads"].as_array().unwrap();
+    assert_eq!(threads.len(), 1, "{activity}");
+    assert_eq!(threads[0]["id"], "PRRT_thread1");
+    assert_eq!(threads[0]["path"], "src/main.rs");
+    assert_eq!(threads[0]["line"], 12);
+    assert_eq!(threads[0]["side"], "right");
+    assert_eq!(threads[0]["isResolved"], false);
+    assert_eq!(threads[0]["isOutdated"], false);
+    let thread_comments = threads[0]["comments"].as_array().unwrap();
+    assert_eq!(thread_comments.len(), 1, "{threads:?}");
+    assert_eq!(thread_comments[0]["body"], "Please rename this");
+    assert_eq!(thread_comments[0]["author"]["login"], "mona");
+    assert_eq!(thread_comments[0]["reactions"][0]["content"], "thumbs-up");
+    assert_eq!(thread_comments[0]["reactions"][0]["count"], 2);
+    let activity_reviewers = activity["reviewers"].as_array().unwrap();
+    assert_eq!(activity_reviewers.len(), 2, "{activity}");
+    assert_eq!(activity_reviewers[0]["login"], "mona");
+    assert_eq!(activity_reviewers[0]["avatarUrl"], "https://avatars.example/mona.png");
+    assert_eq!(activity_reviewers[1]["login"], "example/platform");
     let kinds: Vec<&str> = activity["comments"]
         .as_array()
         .unwrap()

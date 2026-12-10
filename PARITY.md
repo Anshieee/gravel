@@ -2,7 +2,7 @@
 
 ## Handoff (2026-12-10, PR reportState + Settings Projects batches)
 
-Current exact status-column counts: **98 Exercised / 387 Partial / 27
+Current exact status-column counts: **99 Exercised / 386 Partial / 27
 Pending / 0 Unverified**. `cargo test` is green (379 unit + 95 HTTP;
 pre-existing parallel-load flakes in the heavy WS/Chromium tests pass
 serially and on rerun) and `cargo build` succeeds; the worktree is
@@ -55,14 +55,25 @@ refs snapshot, 32 hex chars) on full and `omitResult` replies.
 Exercised by `vcs_refresh_status_resolves_branch_pr_provider_and_refs_digest`.
 The `subscribeVcsStatus` stream remote half still reports `pr: null`.
 
+Just finished in the activity batch: `pullRequests.activity` step 2
+landed — review threads with comments, grouped reactions,
+editedAt/reviewUrl/canEdit and requested reviewers from one GraphQL
+read (`forge::pr_review_threads`), merged into the step-1
+`gh pr view` comments/commits with upstream's failed-read fallback
+(empty threads, truncated). Exercised by the extended
+`pull_requests_refresh_linked_activity_and_thread_comments_with_fixture_gh`
+and a scratch-binary smoke (health/thread 200s). The row is Exercised
+on the GitHub path; other REST forges still gate at identity.
+
 Mid-flight: none.
 
 Next three batches:
-1. Forge/PR residuals continued: non-GitHub detail/checks depth
-   (GitLab/Forgejo pipelines and counts), `pullRequests.list`
-   filters/cursors, activity review threads; review-guide stage B
-   still needs a text-generation backend (owner-input cloud key) and
-   live forge verification needs owner credentials.
+1. Forge/PR residuals continued: `pullRequests.list` state-aware
+   GitHub listing with involvement/filters/cursors and required
+   entry fields (labels/viewerReviewRequested), non-GitHub
+   detail/checks depth; review-guide stage B still needs a
+   text-generation backend (owner-input cloud key) and live forge
+   verification needs owner credentials.
 2. History-adjacent Partial clusters: `preview.list`/`reportStatus`
    desktop-host surfaces, `scheduledTasks` fixed_time schedules,
    mobile Usage reading `server.getUsageSummary`, `subscribeVcsStatus`
@@ -1078,7 +1089,7 @@ Rust analogues: forge panels + `/api/v1/threads/{id}/forge*`
 | `pullRequests.detail` | WS `pullRequests.detail` (`src/ws.rs` `github_pr_detail_value` over `forge::pr_detail`: `gh pr view` core for any state + one GraphQL access read; Cursor Origin keeps its own detail; other providers keep the list-mapped shape) | Exercised | 2026-12-10 `pull_requests_detail_checks_and_diff_file_contents_with_fixture_gh` (#42: additions/deletions/changedFiles 120/30/4, static GitHub capabilities verbatim, viewer permissions ported from `gitHubViewerPermissions` incl. action list, merge capabilities from repo settings with squash refused, user/bot/team reviewers, labels with color/description, per-check rows, `behindBy`/`baseComparison`/`maintainerCanModify`; merged #7 resolves with real `mergedAt`). Non-GitHub providers still return the list-mapped detail with empty capabilities |
 | `pullRequests.preview` | WS (`src/ws.rs` `pull_requests_preview` → `forge::pr_preview` (summary read + `createdAt`); non-GitHub mapped from the listed row via `find_pr`) | Partial | Exercised 2026-12-09 by the fixture-gh websocket test (subset fields only — no `updatedAt`/`observedAt`, matching upstream `previewFields`; wrong-repository ref refused). Gaps: no read cache (`allowStale` ignored), typed errors not reproduced |
 | `pullRequests.checks` | WS `pullRequests.checks` (GitHub: `forge::pr_detail` checks mapped to upstream `PullRequestCheck` rows + roll-up state; Cursor Origin reads its head commit checks; other forges keep the roll-up placeholder/null) | Exercised | Same 2026-12-10 fixture test (`ci` success with URL and `lint` failure rows, state `failing`). Non-GitHub forges have no per-check reads, as before |
-| `pullRequests.activity` | WS (`src/ws.rs` `pull_requests_activity` → `forge::pr_activity` via `gh pr view --json=author,comments,reviews,commits`; reviewThreads empty with `reviewThreadsTruncated: true`) | Partial | Exercised 2026-12-09 by the fixture-gh websocket test (issue-comments + approved review sorted by time, commit with author). Gaps: no review-thread/reaction/overview reads (GraphQL step 2 not done — `threadComments` covers single threads), reviewers list omitted, GitHub only |
+| `pullRequests.activity` | WS (`src/ws.rs` `pull_requests_activity` → `forge::pr_activity` via `gh pr view --json=author,comments,reviews,commits` merged with step-2 `forge::pr_review_threads` GraphQL (review threads with comments/reactions/editedAt/reviewUrl/canEdit, requested reviewers) with upstream's failed-thread-read fallback to empty+truncated; Cursor Origin keeps its own activity read) | Exercised | 2026-12-09 step-1 fixture run plus 2026-12-10 `pull_requests_refresh_linked_activity_and_thread_comments_with_fixture_gh` extended (step-2 GraphQL: one thread `src/main.rs:12` right side with visible comment + grouped thumbs-up reactions, minimized comment skipped, reviewers mona + example/platform, commentCount = step-1 3 + visible thread comments, truncated flags from pageInfo). GitHub path exercised; other REST forges still defect at the identity gate and overview threads/dismissal-reason/avatar hydration from upstream's fuller step 2 are not ported |
 | `pullRequests.reviewGuide` | WS (`src/ws.rs` `pull_requests_review_guide`: stored guide from `pull_request_review_guides` + live `currentHeadSha` from `forge::pr_summary` + in-memory run state in `App.guide_runs`) | Partial | Exercised 2026-12-09 by `tests/http.rs pull_requests_mutations_and_review_guide_over_websocket_with_fixture_gh` (null guide/run with live head). Gaps: stage A — no writer produces guides yet (no text-generation backend), so stored guides are always absent until stage B lands |
 | `pullRequests.generateReviewGuide` | WS (`src/ws.rs` `pull_requests_generate_review_guide`: `reviewGuidesEnabled` gate with upstream's exact detail, head-sha read, claims a Running run then finishes it Failed with an honest detail, no fabricated guide) | Partial | Same fixture test (disabled refusal, enabled Running→Failed poll). Gaps: stage B (fetch/worktree/diff pipeline + text generation + guide persistence) not implemented; guide table/`save_review_guide` exist ahead of it |
 | `pullRequests.threadComments` | WS (`src/ws.rs` → `forge::pr_thread_comments` via GraphQL with viewer + belongs-to-PR node-id check; minimized comments skipped and counted in `hiddenCount`, reactions grouped by content) | Partial | Exercised 2026-12-09 by the fixture-gh websocket test (hidden counted, thumbs-up/hearts grouped, canEdit from viewer, wrong-PR thread refused). Gaps: `viewerHasReacted` always false (no viewer-scoped reaction read), GitHub only, typed errors not reproduced |

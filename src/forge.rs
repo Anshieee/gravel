@@ -1726,6 +1726,201 @@ pub(crate) async fn pr_thread_comments(
     Ok((comments, next_cursor, hidden))
 }
 
+/// One review thread in a pull-request activity read (step 2).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct PrActivityThread {
+    pub id: String,
+    pub path: String,
+    pub line: Option<i64>,
+    pub side: String,
+    pub is_resolved: bool,
+    pub is_outdated: bool,
+    pub comments: Vec<PrThreadComment>,
+}
+
+/// Step-2 activity reads: review threads (with their comments) and the
+/// requested reviewers, from one GraphQL read. `truncated` is true when
+/// any page (threads or a thread's comments) reported a next page.
+pub(crate) async fn pr_review_threads(
+    cwd: &Path,
+    repository: &str,
+    number: i64,
+) -> Result<(Vec<PrActivityThread>, Vec<PrDetailReviewer>, bool)> {
+    let (owner, name) = split_repository(repository)?;
+    let data = gh_api_graphql(
+        cwd,
+        "query ReviewThreadsActivity($owner: String!, $name: String!, $number: Int!) \
+         { viewer { login } \
+         repository(owner: $owner, name: $name) { pullRequest(number: $number) { \
+         reviewThreads(first: 100) { pageInfo { hasNextPage } nodes { \
+         id path line side isResolved isOutdated \
+         comments(first: 100) { pageInfo { hasNextPage } nodes { \
+         id isMinimized author { login name avatarUrl } body createdAt lastEditedAt url \
+         pullRequestReview { url } \
+         reactions(first: 100) { nodes { content actor { login } } } } } } } \
+         reviewRequests(first: 100) { nodes { requestedReviewer { __typename \
+         ... on User { login name avatarUrl } ... on Bot { login name avatarUrl } \
+         ... on Team { slug name organization { login } } } } } } } }",
+        serde_json::json!({ "owner": owner, "name": name, "number": number }),
+    )
+    .await?;
+    let pr = data
+        .pointer("/repository/pullRequest")
+        .ok_or_else(|| anyhow::anyhow!("pull request not found in GraphQL response"))?;
+    let viewer = data
+        .pointer("/viewer/login")
+        .and_then(serde_json::Value::as_str)
+        .map(str::trim)
+        .filter(|text| !text.is_empty())
+        .map(str::to_string);
+    let mut truncated = pr
+        .pointer("/reviewThreads/pageInfo/hasNextPage")
+        .and_then(serde_json::Value::as_bool)
+        .unwrap_or(false);
+    let mut threads = Vec::new();
+    if let Some(nodes) = pr
+        .pointer("/reviewThreads/nodes")
+        .and_then(serde_json::Value::as_array)
+    {
+        for node in nodes {
+            let Some(id) = trimmed_json(node.get("id")) else {
+                continue;
+            };
+            if node
+                .pointer("/comments/pageInfo/hasNextPage")
+                .and_then(serde_json::Value::as_bool)
+                .unwrap_or(false)
+            {
+                truncated = true;
+            }
+            let mut comments = Vec::new();
+            if let Some(items) = node
+                .pointer("/comments/nodes")
+                .and_then(serde_json::Value::as_array)
+            {
+                for item in items {
+                    if item
+                        .get("isMinimized")
+                        .and_then(serde_json::Value::as_bool)
+                        .unwrap_or(false)
+                    {
+                        continue;
+                    }
+                    let Some(comment_id) = trimmed_json(item.get("id")) else {
+                        continue;
+                    };
+                    let comment_author = item
+                        .get("author")
+                        .cloned()
+                        .and_then(|raw| serde_json::from_value::<RawAuthor>(raw).ok())
+                        .and_then(pr_summary_author);
+                    let can_edit = match (&viewer, &comment_author) {
+                        (Some(viewer), Some(author)) => Some(viewer == &author.login),
+                        _ => None,
+                    };
+                    comments.push(PrThreadComment {
+                        id: comment_id,
+                        author: comment_author,
+                        body: item
+                            .get("body")
+                            .and_then(serde_json::Value::as_str)
+                            .unwrap_or_default()
+                            .to_string(),
+                        created_at: item
+                            .get("createdAt")
+                            .and_then(serde_json::Value::as_str)
+                            .unwrap_or_default()
+                            .to_string(),
+                        edited_at: trimmed_json(item.get("lastEditedAt")),
+                        url: trimmed_json(item.get("url")),
+                        review_url: item
+                            .pointer("/pullRequestReview/url")
+                            .cloned()
+                            .and_then(|v| trimmed_json(Some(&v))),
+                        reactions: reaction_groups(item),
+                        can_edit,
+                    });
+                }
+            }
+            threads.push(PrActivityThread {
+                id,
+                path: node
+                    .get("path")
+                    .and_then(serde_json::Value::as_str)
+                    .unwrap_or_default()
+                    .to_string(),
+                line: node.get("line").and_then(serde_json::Value::as_i64),
+                side: match node
+                    .get("side")
+                    .and_then(serde_json::Value::as_str)
+                    .unwrap_or_default()
+                    .trim()
+                    .to_ascii_uppercase()
+                    .as_str()
+                {
+                    "LEFT" => "left".to_string(),
+                    _ => "right".to_string(),
+                },
+                is_resolved: node
+                    .get("isResolved")
+                    .and_then(serde_json::Value::as_bool)
+                    .unwrap_or(false),
+                is_outdated: node
+                    .get("isOutdated")
+                    .and_then(serde_json::Value::as_bool)
+                    .unwrap_or(false),
+                comments,
+            });
+        }
+    }
+    let mut reviewers = Vec::new();
+    if let Some(nodes) = pr
+        .pointer("/reviewRequests/nodes")
+        .and_then(serde_json::Value::as_array)
+    {
+        for node in nodes {
+            let Some(reviewer) = node.get("requestedReviewer") else {
+                continue;
+            };
+            let typename = reviewer
+                .get("__typename")
+                .and_then(serde_json::Value::as_str)
+                .unwrap_or_default();
+            if typename == "Team" {
+                let slug = reviewer
+                    .get("slug")
+                    .and_then(serde_json::Value::as_str)
+                    .unwrap_or_default();
+                let org = reviewer
+                    .pointer("/organization/login")
+                    .and_then(serde_json::Value::as_str)
+                    .unwrap_or_default();
+                if slug.is_empty() {
+                    continue;
+                }
+                reviewers.push(PrDetailReviewer {
+                    login: if org.is_empty() {
+                        slug.to_string()
+                    } else {
+                        format!("{org}/{slug}")
+                    },
+                    name: trimmed_json(reviewer.get("name")),
+                    avatar_url: None,
+                    is_bot: false,
+                });
+            } else if let Some(login) = trimmed_json(reviewer.get("login")) {
+                reviewers.push(PrDetailReviewer {
+                    login,
+                    name: trimmed_json(reviewer.get("name")),
+                    avatar_url: trimmed_json(reviewer.get("avatarUrl")),
+                    is_bot: typename == "Bot",
+                });
+            }
+        }
+    }
+    Ok((threads, reviewers, truncated))
+}
+
 fn reaction_groups(item: &serde_json::Value) -> Vec<serde_json::Value> {
     // Port of upstream `toReactions`: group the viewer's reaction nodes by
     // content, counting actors and flagging the viewer's own reactions is

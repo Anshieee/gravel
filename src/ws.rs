@@ -9062,14 +9062,38 @@ async fn pull_requests_activity(app: &App, payload: &Value) -> Result<Value, Str
         }));
     }
     require_github_identity(&resolved.identity)?;
-    let (author, comments, commits) = crate::forge::pr_activity(
-        std::path::Path::new(&resolved.project.path),
-        resolved.number,
-    )
-    .await
-    .map_err(|error| format!("{error:#}"))?;
-    Ok(json!({
+    let cwd = std::path::Path::new(&resolved.project.path);
+    let (author, comments, commits) =
+        crate::forge::pr_activity(cwd, resolved.number)
+            .await
+            .map_err(|error| format!("{error:#}"))?;
+    // Step 2 (upstream `listReviewThreadComments`): review threads and
+    // requested reviewers from GraphQL. A failed thread read falls back
+    // to empty threads reported truncated, exactly like upstream's
+    // catch; the step-1 read above still anchors the response.
+    let (threads, reviewers, threads_truncated) =
+        match crate::forge::pr_review_threads(cwd, &resolved.repository, resolved.number).await
+        {
+            Ok((threads, reviewers, truncated)) => (threads, reviewers, truncated),
+            Err(_) => (Vec::new(), Vec::new(), true),
+        };
+    let thread_comment_count: usize = threads.iter().map(|thread| thread.comments.len()).sum();
+    let mut value = json!({
         "author": pr_summary_author_value(&author),
+        "reviewers": reviewers
+            .iter()
+            .map(|reviewer| {
+                let mut actor = json!({
+                    "login": reviewer.login,
+                    "name": reviewer.name,
+                    "avatarUrl": reviewer.avatar_url,
+                });
+                if reviewer.is_bot {
+                    actor["isBot"] = json!(true);
+                }
+                actor
+            })
+            .collect::<Vec<_>>(),
         "comments": comments
             .iter()
             .map(|comment| {
@@ -9085,13 +9109,27 @@ async fn pull_requests_activity(app: &App, payload: &Value) -> Result<Value, Str
                 })
             })
             .collect::<Vec<_>>(),
-        "commentCount": comments.len(),
-        "commentsTruncated": false,
-        // Step-1 activity has no review-thread read (gh pr view exposes
-        // none), so threads report truncated exactly like an upstream
-        // thread-read failure would.
-        "reviewThreadsTruncated": true,
-        "reviewThreads": [],
+        "commentCount": comments.len() + thread_comment_count,
+        "commentsTruncated": threads_truncated,
+        "reviewThreadsTruncated": threads_truncated,
+        "reviewThreads": threads
+            .iter()
+            .map(|thread| {
+                json!({
+                    "id": thread.id,
+                    "path": thread.path,
+                    "line": thread.line,
+                    "side": thread.side,
+                    "isResolved": thread.is_resolved,
+                    "isOutdated": thread.is_outdated,
+                    "comments": thread
+                        .comments
+                        .iter()
+                        .map(pr_thread_comment_value)
+                        .collect::<Vec<_>>(),
+                })
+            })
+            .collect::<Vec<_>>(),
         "commits": commits
             .iter()
             .map(|commit| {
@@ -9110,7 +9148,32 @@ async fn pull_requests_activity(app: &App, payload: &Value) -> Result<Value, Str
                 value
             })
             .collect::<Vec<_>>(),
-    }))
+    });
+    Ok(value)
+}
+
+/// One review-thread comment as both `pullRequests.activity` threads and
+/// `pullRequests.threadComments` carry it (upstream
+/// `PullRequestThreadComment`).
+fn pr_thread_comment_value(comment: &crate::forge::PrThreadComment) -> Value {
+    let mut entry = json!({
+        "id": comment.id,
+        "author": pr_summary_author_value(&comment.author),
+        "body": comment.body,
+        "createdAt": comment.created_at,
+        "url": comment.url,
+        "reactions": comment.reactions,
+    });
+    if let Some(edited) = &comment.edited_at {
+        entry["editedAt"] = json!(edited);
+    }
+    if let Some(review_url) = &comment.review_url {
+        entry["reviewUrl"] = json!(review_url);
+    }
+    if let Some(can_edit) = comment.can_edit {
+        entry["canEdit"] = json!(can_edit);
+    }
+    entry
 }
 
 async fn pull_requests_thread_comments(app: &App, payload: &Value) -> Result<Value, String> {
@@ -9176,27 +9239,7 @@ async fn pull_requests_thread_comments(app: &App, payload: &Value) -> Result<Val
     let mut value = json!({
         "comments": comments
             .iter()
-            .map(|comment| {
-                let author = pr_summary_author_value(&comment.author);
-                let mut entry = json!({
-                    "id": comment.id,
-                    "author": author,
-                    "body": comment.body,
-                    "createdAt": comment.created_at,
-                    "url": comment.url,
-                    "reactions": comment.reactions,
-                });
-                if let Some(edited) = &comment.edited_at {
-                    entry["editedAt"] = json!(edited);
-                }
-                if let Some(review_url) = &comment.review_url {
-                    entry["reviewUrl"] = json!(review_url);
-                }
-                if let Some(can_edit) = comment.can_edit {
-                    entry["canEdit"] = json!(can_edit);
-                }
-                entry
-            })
+            .map(pr_thread_comment_value)
             .collect::<Vec<_>>(),
         "nextCursor": next_cursor,
     });

@@ -1482,6 +1482,37 @@ pub(crate) async fn list_entries(
     })
 }
 
+/// Tracked and untracked non-ignored paths for the project search index,
+/// with their parent folders. Sorted; `.git` never appears.
+pub(crate) async fn indexed_paths(cwd: &Path) -> Result<Vec<String>> {
+    let out = run_git_text(
+        cwd,
+        "git ls-files index",
+        &[
+            "ls-files".to_string(),
+            "--cached".to_string(),
+            "--others".to_string(),
+            "--exclude-standard".to_string(),
+            "-z".to_string(),
+        ],
+        GIT_TIMEOUT,
+    )
+    .await?;
+    let mut paths = std::collections::BTreeSet::new();
+    for file in out.stdout.split('\0').filter(|path| !path.is_empty()) {
+        paths.insert(file.to_string());
+        let mut parent = Path::new(file).parent();
+        while let Some(dir) = parent {
+            if dir.as_os_str().is_empty() {
+                break;
+            }
+            paths.insert(path_to_slash(dir));
+            parent = dir.parent();
+        }
+    }
+    Ok(paths.into_iter().collect())
+}
+
 /// Paths among `paths` (relative to `cwd`) that Git ignores, including
 /// children of wholly ignored folders.
 pub(crate) async fn ignored_entry_paths(

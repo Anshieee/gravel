@@ -12973,3 +12973,122 @@ async fn filesystem_browse_lists_folders_naturally_and_filters_hidden() -> Resul
     serve.abort();
     Ok(())
 }
+
+#[tokio::test]
+async fn projects_search_entries_uses_the_git_index_fuzzy_and_images() -> Result<()> {
+    use futures_util::{SinkExt as _, StreamExt as _};
+
+    async fn call(
+        socket: &mut tokio_tungstenite::WebSocketStream<
+            tokio_tungstenite::MaybeTlsStream<tokio::net::TcpStream>,
+        >,
+        id: u64,
+        payload: Value,
+    ) -> Result<Value> {
+        socket
+            .send(tokio_tungstenite::tungstenite::Message::Text(
+                json!({"_tag": "Request", "id": id, "tag": "projects.searchEntries", "payload": payload, "headers": []})
+                    .to_string()
+                    .into(),
+            ))
+            .await?;
+        loop {
+            let frame = socket.next().await.expect("frame")?;
+            let reply: Value = serde_json::from_str(&frame.into_text()?)?;
+            if reply["requestId"] == json!(id) {
+                return Ok(reply);
+            }
+        }
+    }
+
+    let directory = tempfile::tempdir()?;
+    let repo = directory.path().join("repo");
+    std::fs::create_dir_all(repo.join("src"))?;
+    std::fs::create_dir_all(repo.join("assets"))?;
+    std::fs::create_dir_all(repo.join("node_modules/pkg"))?;
+    for args in [
+        &["init", "-q", "-b", "main"][..],
+        &["config", "user.email", "test@example.com"][..],
+        &["config", "user.name", "Test"][..],
+    ] {
+        assert!(std::process::Command::new("git")
+            .args(args)
+            .current_dir(&repo)
+            .status()?
+            .success());
+    }
+    std::fs::write(repo.join(".gitignore"), "node_modules/\n")?;
+    std::fs::write(repo.join("src/main.rs"), "fn main() {}\n")?;
+    std::fs::write(repo.join("assets/logo.png"), b"\x89PNG\r\n")?;
+    std::fs::write(repo.join("notes.txt"), "notes\n")?;
+    std::fs::write(repo.join("node_modules/pkg/big.js"), "ignored\n")?;
+    assert!(std::process::Command::new("git")
+        .args(["add", "."])
+        .current_dir(&repo)
+        .status()?
+        .success());
+
+    let store = Store::open(Path::new(":memory:"))?;
+    let project = store.add_project(repo.to_str().unwrap(), "Search")?;
+    store.add_thread(
+        project.id,
+        &project.path,
+        &workbench::store::ThreadSettings {
+            title: "Search".into(),
+            provider: "codex".into(),
+            model: None,
+            writable: true,
+        },
+    )?;
+    let server = Server::new(store, directory.path().join("wt"), None, None)?;
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
+    let addr = listener.local_addr()?;
+    let serve_router = server.router();
+    let serve = tokio::spawn(async move {
+        let _ = axum::serve(listener, serve_router).await;
+    });
+    let (mut socket, _) =
+        tokio_tungstenite::connect_async(format!("ws://{addr}/ws?orchestrationProtocol=2"))
+            .await?;
+
+    let reply = call(&mut socket, 1, json!({"cwd": repo, "query": "mnr", "limit": 50})).await?;
+    assert_eq!(reply["exit"]["_tag"], "Success", "{reply}");
+    assert!(reply["exit"]["value"]["entries"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .any(|entry| entry["path"] == "src/main.rs"), "{reply}");
+
+    let reply = call(&mut socket, 2, json!({"cwd": repo, "query": "", "kind": "directory"})).await?;
+    let paths: Vec<&str> = reply["exit"]["value"]["entries"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|entry| entry["path"].as_str().unwrap())
+        .collect();
+    assert!(paths.contains(&"src") && paths.contains(&"assets"), "{paths:?}");
+    assert!(!paths.contains(&"node_modules"), "{paths:?}");
+
+    let reply = call(
+        &mut socket,
+        3,
+        json!({"cwd": repo, "query": "", "imageOnly": true}),
+    )
+    .await?;
+    let paths: Vec<&str> = reply["exit"]["value"]["entries"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|entry| entry["path"].as_str().unwrap())
+        .collect();
+    assert_eq!(paths, ["assets/logo.png"], "{paths:?}");
+
+    let reply = call(&mut socket, 4, json!({"cwd": repo, "query": "big"})).await?;
+    assert!(reply["exit"]["value"]["entries"].as_array().unwrap().is_empty());
+
+    let reply = call(&mut socket, 5, json!({"cwd": repo, "query": "", "limit": 1})).await?;
+    assert_eq!(reply["exit"]["value"]["truncated"], true);
+    assert_eq!(reply["exit"]["value"]["entries"].as_array().unwrap().len(), 1);
+    serve.abort();
+    Ok(())
+}

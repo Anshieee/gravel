@@ -2954,40 +2954,99 @@ async fn projects_search_entries(payload: &Value) -> Result<Value, String> {
         .unwrap_or(100)
         .clamp(1, 500) as usize;
     let kind_filter = payload.get("kind").and_then(Value::as_str).map(str::to_string);
+    let image_only = payload.get("imageOnly") == Some(&Value::Bool(true));
     let root = std::path::Path::new(&cwd);
-    let mut entries: Vec<Value> = Vec::new();
-    let mut truncated = false;
-    let mut stack: Vec<String> = vec![String::new()];
-    let mut seen = 0usize;
-    'outer: while let Some(dir) = stack.pop() {
-        let listed = match crate::workspace::list(root, &dir).await {
-            Ok(listed) => listed,
-            Err(_) => continue,
-        };
-        for entry in listed {
-            seen += 1;
-            if seen > 2000 {
-                truncated = true;
-                break 'outer;
-            }
-            let kind = if entry.directory { "directory" } else { "file" };
-            if kind_filter.as_deref() == Some(kind) || kind_filter.is_none() {
-                let matches = query.is_empty()
-                    || entry.path.to_lowercase().contains(&query);
-                if matches {
-                    entries.push(json!({ "path": entry.path, "kind": kind }));
-                    if entries.len() >= limit {
-                        truncated = true;
-                        break 'outer;
+
+    // Git's index already honours .gitignore and drops `.git`, so the
+    // prompt/file pickers do not spend their cap inside node_modules.
+    let indexed = crate::workspace::indexed_paths(root).await.ok();
+    let mut candidates: Vec<(String, bool)> = match indexed {
+        Some(paths) => paths
+            .into_iter()
+            .map(|path| {
+                let is_dir = std::fs::symlink_metadata(root.join(&path))
+                    .map(|meta| meta.is_dir())
+                    .unwrap_or(false);
+                (path, is_dir)
+            })
+            .collect(),
+        None => {
+            let mut found = Vec::new();
+            let mut stack: Vec<String> = vec![String::new()];
+            while let Some(dir) = stack.pop() {
+                let Ok(listed) = crate::workspace::list(root, &dir).await else {
+                    continue;
+                };
+                for entry in listed {
+                    if entry.directory {
+                        stack.push(entry.path.clone());
                     }
+                    found.push((entry.path, entry.directory));
                 }
             }
-            if entry.directory {
-                stack.push(entry.path);
+            found
+        }
+    };
+
+    let mut matches: Vec<(i32, String, bool)> = Vec::new();
+    for (path, is_dir) in candidates.drain(..) {
+        let kind = if is_dir { "directory" } else { "file" };
+        if kind_filter.as_deref().is_some_and(|filter| filter != kind) {
+            continue;
+        }
+        if image_only && (is_dir || !is_image_path(&path)) {
+            continue;
+        }
+        if let Some(score) = entry_match_score(&path, &query) {
+            matches.push((score, path, is_dir));
+        }
+    }
+    matches.sort_by(|a, b| b.0.cmp(&a.0).then_with(|| a.1.cmp(&b.1)));
+    let truncated = matches.len() > limit;
+    let entries: Vec<Value> = matches
+        .into_iter()
+        .take(limit)
+        .map(|(_, path, is_dir)| {
+            json!({
+                "path": path,
+                "kind": if is_dir { "directory" } else { "file" },
+            })
+        })
+        .collect();
+    Ok(json!({ "entries": entries, "truncated": truncated }))
+}
+
+/// Substring matches rank above in-order subsequence (fuzzy) matches.
+fn entry_match_score(path: &str, query: &str) -> Option<i32> {
+    if query.is_empty() {
+        return Some(0);
+    }
+    let lower = path.to_lowercase();
+    if let Some(index) = lower.find(query) {
+        return Some(1_000 - index as i32);
+    }
+    let mut score = 0i32;
+    let mut last = 0usize;
+    let mut query_chars = query.chars();
+    let mut next = query_chars.next()?;
+    for (index, character) in lower.char_indices() {
+        if character == next {
+            score += if index == last { 8 } else { 1 };
+            last = index + character.len_utf8();
+            match query_chars.next() {
+                Some(character) => next = character,
+                None => return Some(score - path.len() as i32 / 4),
             }
         }
     }
-    Ok(json!({ "entries": entries, "truncated": truncated }))
+    None
+}
+
+fn is_image_path(path: &str) -> bool {
+    let lower = path.to_lowercase();
+    [".png", ".jpg", ".jpeg", ".gif", ".webp", ".svg", ".bmp", ".ico"]
+        .iter()
+        .any(|extension| lower.ends_with(extension))
 }
 
 async fn projects_list_ignored_files(payload: &Value) -> Result<Value, String> {

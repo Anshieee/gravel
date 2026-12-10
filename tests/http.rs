@@ -12821,3 +12821,62 @@ async fn thread_queue_preserves_enqueue_order_and_removes_prompts() -> Result<()
     assert_eq!(response.status(), StatusCode::NOT_FOUND);
     Ok(())
 }
+
+#[tokio::test]
+async fn projects_http_snapshot_and_mutation_match_the_ws_surface() -> Result<()> {
+    let directory = tempfile::tempdir()?;
+    let workspace = directory.path().join("workspace");
+    std::fs::create_dir_all(&workspace)?;
+    let store = Store::open(Path::new(":memory:"))?;
+    let server = Server::new(store, directory.path().join("wt"), None, None)?;
+    let router = server.router();
+
+    let response = json_post(
+        &router,
+        "/api/projects/mutate",
+        json!({
+            "type": "project.create", "commandId": "c1", "projectId": "client-project",
+            "title": "HTTP project", "workspaceRoot": workspace
+        }),
+    )
+    .await?;
+    assert_eq!(response.status(), StatusCode::OK);
+    let created: Value = serde_json::from_str(&text(response).await?)?;
+    let project_id = created["id"].as_str().expect("project id").to_string();
+
+    let response = json_post(
+        &router,
+        "/api/projects/mutate",
+        json!({
+            "type": "project.update", "commandId": "c2", "projectId": project_id,
+            "title": "Renamed over HTTP"
+        }),
+    )
+    .await?;
+    assert_eq!(response.status(), StatusCode::OK);
+    let updated: Value = serde_json::from_str(&text(response).await?)?;
+    assert_eq!(updated["title"], "Renamed over HTTP");
+
+    let response = get(&router, "/api/projects").await?;
+    assert_eq!(response.status(), StatusCode::OK);
+    let snapshot: Value = serde_json::from_str(&text(response).await?)?;
+    assert_eq!(snapshot["projects"].as_array().unwrap().len(), 1);
+    assert_eq!(snapshot["projects"][0]["title"], "Renamed over HTTP");
+    assert!(snapshot["updatedAt"].as_str().is_some());
+
+    let response = json_post(
+        &router,
+        "/api/projects/mutate",
+        json!({
+            "type": "project.delete", "commandId": "c3", "projectId": project_id,
+            "force": true
+        }),
+    )
+    .await?;
+    assert_eq!(response.status(), StatusCode::OK);
+
+    let response = get(&router, "/api/projects").await?;
+    let snapshot: Value = serde_json::from_str(&text(response).await?)?;
+    assert!(snapshot["projects"].as_array().unwrap().is_empty());
+    Ok(())
+}

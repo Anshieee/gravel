@@ -294,6 +294,8 @@ impl Server {
             .route("/thread/{id}/restore", post(restore_form))
             .route("/transcript/{id}", get(transcript))
             .route("/linked/{via}/{env}/{thread}", get(linked_thread_route))
+            .route("/api/projects", get(projects_snapshot_json))
+            .route("/api/projects/mutate", post(project_mutate_json))
             .route(
                 "/api/v1/providers",
                 get(|| async { Json(provider::providers()) }),
@@ -2054,6 +2056,23 @@ async fn threads(
     Query(query): Query<Selection>,
 ) -> WebResult<Json<Vec<Thread>>> {
     Ok(Json(app.store.threads(query.archived)?))
+}
+
+async fn projects_snapshot_json(
+    State(app): State<App>,
+) -> WebResult<Json<serde_json::Value>> {
+    let value = crate::ws::projects_snapshot_value(&app).map_err(ApiError::bad)?;
+    Ok(Json(value))
+}
+
+async fn project_mutate_json(
+    State(app): State<App>,
+    Json(payload): Json<serde_json::Value>,
+) -> WebResult<Json<serde_json::Value>> {
+    let value = crate::ws::projects_mutate(&app, &payload)
+        .await
+        .map_err(ApiError::bad)?;
+    Ok(Json(value))
 }
 
 async fn project_json(

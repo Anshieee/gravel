@@ -3018,7 +3018,21 @@ async fn projects_list_ignored_files(payload: &Value) -> Result<Value, String> {
     Ok(json!({ "files": out, "truncated": truncated }))
 }
 
-fn project_value(project: &crate::store::Project) -> Value {
+pub(crate) fn projects_snapshot_value(app: &App) -> Result<Value, String> {
+    let projects = app
+        .store
+        .projects()
+        .map_err(|error| error.to_string())?
+        .iter()
+        .map(project_value)
+        .collect::<Vec<_>>();
+    Ok(json!({
+        "projects": projects,
+        "updatedAt": now_iso(),
+    }))
+}
+
+pub(crate) fn project_value(project: &crate::store::Project) -> Value {
     json!({
         "id": project.id.to_string(),
         "title": if project.name.trim().is_empty() { project.path.clone() } else { project.name.clone() },
@@ -3031,7 +3045,7 @@ fn project_value(project: &crate::store::Project) -> Value {
     })
 }
 
-async fn projects_mutate(app: &App, payload: &Value) -> Result<Value, String> {
+pub(crate) async fn projects_mutate(app: &App, payload: &Value) -> Result<Value, String> {
     match payload.get("type").and_then(Value::as_str).unwrap_or("") {
         "project.create" => {
             let title = payload_str(payload, "title")?.to_string();

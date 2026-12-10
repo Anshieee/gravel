@@ -1,6 +1,7 @@
 mod acp;
 mod acp_registry;
 mod agent_awareness;
+pub(crate) mod agent_mcp;
 mod assets;
 mod attachments;
 mod auth;

@@ -13488,6 +13488,148 @@ async fn scheduled_task_fixed_time_upsert_computes_next_run() -> Result<()> {
     Ok(())
 }
 
+/// `tools.agentMcpServers` discovery over a real websocket: Claude +
+/// Codex config fixtures merge into one server with both sources,
+/// written secrets blanked, references preserved, sse unsupported.
+#[cfg(unix)]
+#[tokio::test]
+async fn tools_agent_mcp_servers_discovers_and_merges_agent_configs() -> Result<()> {
+    use futures_util::{SinkExt as _, StreamExt as _};
+
+    struct HomeGuard {
+        _lock: EnvLockGuard,
+        previous: Vec<(&'static str, Option<std::ffi::OsString>)>,
+    }
+    impl HomeGuard {
+        fn set(vars: &[(&'static str, &str)]) -> Self {
+            let lock = EnvLockGuard::acquire();
+            let previous = vars
+                .iter()
+                .map(|(name, _)| (*name, std::env::var_os(name)))
+                .collect();
+            // SAFETY: the env lock serializes env mutation in this binary.
+            unsafe {
+                for (name, value) in vars {
+                    std::env::set_var(name, value);
+                }
+            }
+            Self {
+                _lock: lock,
+                previous,
+            }
+        }
+    }
+    impl Drop for HomeGuard {
+        fn drop(&mut self) {
+            // SAFETY: same serialization as `set`.
+            unsafe {
+                for (name, value) in &self.previous {
+                    match value {
+                        Some(value) => std::env::set_var(name, value),
+                        None => std::env::remove_var(name),
+                    }
+                }
+            }
+        }
+    }
+
+    let directory = tempfile::tempdir()?;
+    let home = directory.path().join("home");
+    let claude_dir = home.join("claude-config");
+    let codex_home = home.join("codex-home");
+    std::fs::create_dir_all(&home)?;
+    std::fs::create_dir_all(&claude_dir)?;
+    std::fs::create_dir_all(&codex_home)?;
+    std::fs::write(
+        claude_dir.join(".claude.json"),
+        r#"{
+          "mcpServers": {
+            "shared-tool": { "command": "run-tool", "args": ["--x"], "env": { "TOKEN": "secret", "REF": "${MY_TOKEN}" } },
+            "sse-one": { "type": "sse", "url": "https://example.com/sse" }
+          },
+          "projects": { "/work/proj": { "mcpServers": { "proj-tool": { "command": "ptool", "enabled": false } } } }
+        }"#,
+    )?;
+    std::fs::write(
+        codex_home.join("config.toml"),
+        r#"[mcp_servers.shared-tool]
+command = "run-tool"
+args = ["--x"]
+env = { TOKEN = "secret", REF = "${MY_TOKEN}" }
+"#,
+    )?;
+    let _home_guard = HomeGuard::set(&[
+        ("HOME", home.to_str().unwrap()),
+        ("CLAUDE_CONFIG_DIR", claude_dir.to_str().unwrap()),
+        ("CODEX_HOME", codex_home.to_str().unwrap()),
+    ]);
+
+    let store = Store::open(Path::new(":memory:"))?;
+    let server = Server::new(store, directory.path().join("wt"), None, None)?;
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
+    let addr = listener.local_addr()?;
+    let serve_router = server.router();
+    let serve = tokio::spawn(async move {
+        let _ = axum::serve(listener, serve_router).await;
+    });
+    let (mut socket, _) =
+        tokio_tungstenite::connect_async(format!("ws://{addr}/ws?orchestrationProtocol=2"))
+            .await?;
+    socket
+        .send(tokio_tungstenite::tungstenite::Message::Text(
+            json!({"_tag": "Request", "id": 1, "tag": "tools.agentMcpServers", "payload": {}, "headers": []})
+                .to_string()
+                .into(),
+        ))
+        .await?;
+    let frame = socket.next().await.expect("frame")?;
+    let reply: Value = serde_json::from_str(&frame.into_text()?)?;
+    assert_eq!(reply["exit"]["_tag"], "Success", "{reply}");
+    let servers = reply["exit"]["value"]["servers"].as_array().expect("servers");
+    assert_eq!(servers.len(), 3, "{servers:?}");
+
+    let shared = servers
+        .iter()
+        .find(|server| server["name"] == "shared-tool")
+        .expect("shared server");
+    let sources = shared["sources"].as_array().unwrap();
+    assert_eq!(sources.len(), 2, "{shared}");
+    assert_eq!(sources[0]["agent"], "Claude");
+    assert_eq!(sources[0]["driver"], "claudeAgent");
+    assert!(sources[0]["file"].as_str().unwrap().starts_with("~/"), "{sources:?}");
+    assert_eq!(sources[1]["agent"], "Codex");
+    assert_eq!(sources[1]["driver"], "codex");
+    assert_eq!(shared["valuesToEnter"], json!(["TOKEN"]));
+    let env = shared["transport"]["env"].as_array().unwrap();
+    let by_name = |name: &str| {
+        env.iter()
+            .find(|entry| entry["name"] == name)
+            .expect("env entry")
+            .clone()
+    };
+    assert_eq!(by_name("TOKEN")["value"], "");
+    assert_eq!(by_name("TOKEN")["sensitive"], true);
+    assert_eq!(by_name("REF")["value"], "${MY_TOKEN}");
+
+    let sse = servers
+        .iter()
+        .find(|server| server["name"] == "sse-one")
+        .expect("sse server");
+    assert_eq!(sse["unsupported"], "sse");
+    assert!(sse.get("transport").is_none(), "{sse}");
+
+    let proj = servers
+        .iter()
+        .find(|server| server["name"] == "proj-tool")
+        .expect("project server");
+    assert_eq!(proj["sources"][0]["project"], "/work/proj");
+    assert_eq!(proj["sources"][0]["disabled"], true);
+
+    drop(socket);
+    serve.abort();
+    Ok(())
+}
+
 /// `shell.openInEditor` launch styles over a real websocket with stub
 /// editor binaries first on PATH (argv captured per editor).
 #[cfg(unix)]

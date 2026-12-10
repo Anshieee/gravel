@@ -904,7 +904,7 @@ async fn handle_unary(
         "server.discoverSourceControl" => Ok(discover_source_control()),
         "server.getUsageSummary" => usage_summary(app, payload),
         "server.refreshUsageRates" => Ok(usage_pricing_value()),
-        "tools.agentMcpServers" => Ok(json!({ "servers": [] })),
+        "tools.agentMcpServers" => Ok(json!({ "servers": crate::agent_mcp::list_servers() })),
         "sourceControl.lookupRepository" => lookup_repository(payload).await,
         "projects.searchEntries" => projects_search_entries(payload).await,
         "projects.listIgnoredFiles" => projects_list_ignored_files(payload).await,
@@ -14080,7 +14080,7 @@ fn get_workflow_script(payload: &Value) -> Result<Value, String> {
     }))
 }
 
-fn dirs_home() -> Option<std::path::PathBuf> {
+pub(crate) fn dirs_home() -> Option<std::path::PathBuf> {
     std::env::var_os("HOME")
         .filter(|value| !value.is_empty())
         .map(std::path::PathBuf::from)

@@ -2,8 +2,8 @@
 
 ## Handoff (2026-12-10, PR reportState + Settings Projects batches)
 
-Current exact status-column counts: **113 Exercised / 372 Partial / 27
-Pending / 0 Unverified**. `cargo test` is green (383 unit + 110 HTTP,
+Current exact status-column counts: **114 Exercised / 371 Partial / 27
+Pending / 0 Unverified**. `cargo test` is green (385 unit + 111 HTTP,
 mobile 54 unit + 12 behavior;
 pre-existing parallel-load flakes in the heavy WS/Chromium tests pass
 serially and on rerun) and `cargo build` succeeds; the worktree is
@@ -188,6 +188,16 @@ Exercised by `open_in_editor_launches_stub_editors_with_upstream_argv`
 and `preview_stop_local_server_signals_the_whole_process_group`
 (plus the pre-existing direct-listener stop test). Both rows move
 to Exercised.
+
+Just finished in the agent-MCP batch: `tools.agentMcpServers` now
+discovers servers from Claude/Codex/Grok/Kiro/Antigravity/fx config
+files (read-only port of upstream `AgentMcpServers.ts`: merge by
+saved identity, secrets blanked to `valuesToEnter`, references
+preserved, sse unsupported, dropped keys named). Exercised by the
+two `agent_mcp` parser unit tests and
+`tools_agent_mcp_servers_discovers_and_merges_agent_configs` over a
+real websocket against fixture HOME configs, plus a scratch-binary
+smoke. The row moves to Exercised.
 
 Next three batches:
 1. History-adjacent residuals: `preview.list`/`reportStatus`
@@ -1125,7 +1135,7 @@ snapshots instead of domain events/patches. Method strings are the raw
 | `server.updateServerWithProgress` | WS stream honest defect (same) | Partial | Implemented alongside |
 | `server.commitDesktopUpdate` | WS honest defect (same) | Partial | Implemented alongside |
 | `tools.list` | WS `tools.list` (`src/ws.rs` → empty `mcpServers`/`skills`); `/mcp` tool list (stateless subset, `src/mcp.rs`) | Partial | Exercised 2026-12-09 over a real websocket. Gap: agent-config MCP server + skill discovery not implemented (empty lists are truthful for our config surface, which has neither) |
-| `tools.agentMcpServers` | WS `tools.agentMcpServers` (`src/ws.rs` → empty list) | Partial | Exercised 2026-12-09. Gap: agent-config MCP discovery not implemented (empty is truthful for our config surface) |
+| `tools.agentMcpServers` | WS `tools.agentMcpServers` (`src/ws.rs` → `src/agent_mcp.rs` read-only discovery: Claude `.claude.json` (user + per-project), Codex `config.toml`, Grok/Kiro/Antigravity/fx JSON, upstream merge/dedupe by saved identity, written secrets blanked to `valuesToEnter`, `${VAR}` references preserved, sse marked unsupported, dropped keys named per source) | Exercised | 2026-12-10 `agent_mcp::tests::parses_claude_json_user_and_project_servers` + `parses_codex_toml_tables_and_env_passthrough` unit tests and `tests/http.rs tools_agent_mcp_servers_discovers_and_merges_agent_configs` (fixture HOME configs over a real websocket: identical Claude/Codex entries merge to one server with both sources, TOKEN blanked/sensitive, `${MY_TOKEN}` preserved, sse unsupported, project scoping, `~`-relative file paths). HTTP-server icons are not fetched (optional field absent) |
 | `server.upsertKeybinding` | WS `server.upsertKeybinding` (`src/ws.rs`: rules persisted in the settings table under a stripped internal key; shortcut parsed from `mod+shift+k` form) | Partial | Exercised 2026-12-09 over a real websocket (upsert → getConfig shows rule → remove). Gaps: `whenAst` not computed (when-clause semantics lost), command validation is shallow (any string accepted), no keybindings file on disk |
 | `server.removeKeybinding` | WS `server.removeKeybinding` (`src/ws.rs`: exact key+command+when removal) | Exercised | `tests/http.rs websocket_rpc_probe_projection_subscribe_and_launch`: upsert then remove a keybinding and `server.getConfig` no longer contains the rule. |
 | `server.runStorageCleanup` | WS `server.runStorageCleanup` (`src/ws.rs`: managed-worktree retention sweep honoring stored storageCleanup settings; default null retention removes nothing) | Partial | Exercised 2026-12-09 over a real websocket (manual trigger, empty sweep). Gaps: browser-artifacts/logs kinds never emitted, keepWhen modes approximated from porcelain files, settled-thread retention ignored |

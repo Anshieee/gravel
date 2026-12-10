@@ -268,6 +268,250 @@ pub(crate) async fn reviews(repo: &Repo) -> Result<Vec<Review>> {
     reviews_with(&validated, &client, credential.as_ref(), MAX_RESPONSE_BYTES).await
 }
 
+/// One check row from a Bitbucket commit-status read.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct MoreCheck {
+    pub name: String,
+    pub status: String,
+    pub description: Option<String>,
+    pub url: Option<String>,
+}
+
+/// Bitbucket pull-request detail: the listed row plus diffstat counts,
+/// reviewers, head SHA and combined commit statuses.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct BitbucketDetail {
+    pub review: Review,
+    pub additions: i64,
+    pub deletions: i64,
+    pub changed_files: i64,
+    pub reviewers: Vec<crate::forge::Author>,
+    pub checks: Vec<MoreCheck>,
+    pub head_sha: Option<String>,
+    pub viewer_can_write: bool,
+}
+
+/// Azure DevOps pull-request detail: the listed row plus reviewers and
+/// the last merge source commit. (Policy-evaluation checks are not
+/// read here; see the checks row.)
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct AzureDetail {
+    pub review: Review,
+    pub reviewers: Vec<crate::forge::Author>,
+    pub head_sha: Option<String>,
+}
+
+/// Read one Bitbucket pull request with diffstat and commit statuses.
+pub(crate) async fn bitbucket_detail(repo: &Repo, number: i64) -> Result<BitbucketDetail> {
+    anyhow::ensure!(number > 0, "pull request number must be positive");
+    let validated = validate_repo(repo)?;
+    anyhow::ensure!(
+        validated.kind == ForgeKind::BitbucketCloud,
+        "pull request detail is Bitbucket-only"
+    );
+    let env_fn = |name: &str| std::env::var(name).ok();
+    let credential = resolve_credential(repo, &env_fn);
+    let client = http_client()?;
+    let base = bitbucket_repo_path(&validated);
+    let get = |path: String| {
+        let client = client.clone();
+        let validated = validated.clone();
+        let credential = credential.clone();
+        async move {
+            send_bounded(
+                &client,
+                &validated,
+                Method::GET,
+                &path,
+                None,
+                "application/json",
+                credential.as_ref(),
+                MAX_RESPONSE_BYTES,
+                "Bitbucket pull request detail",
+            )
+            .await
+        }
+    };
+    let bytes = get(format!("{base}/pullrequests/{number}")).await?;
+    let raw: RawBitbucketPullRequest = serde_json::from_slice(&bytes).context(
+        "Bitbucket Cloud returned unexpected pull request output (expected a JSON object)",
+    )?;
+    let text = std::str::from_utf8(&bytes).unwrap_or("{}");
+    let page = format!("{{\"values\":[{text}]}}");
+    let review = parse_bitbucket_reviews(page.as_bytes(), &validated)?
+        .into_iter()
+        .next()
+        .ok_or_else(|| anyhow::anyhow!("Bitbucket pull request detail had no pull request"))?;
+    let head_sha = raw.source.commit.as_ref().and_then(|c| nonempty(c.hash.clone()));
+    // Diffstat counts (best-effort: a failed read leaves zeroes).
+    let (mut additions, mut deletions, mut changed_files) = (0i64, 0i64, 0i64);
+    if let Ok(diff_bytes) = get(format!("{base}/pullrequests/{number}/diffstat")).await {
+        if let Ok(page) = serde_json::from_slice::<Value>(&diff_bytes) {
+            if let Some(values) = page.get("values").and_then(Value::as_array) {
+                changed_files = values.len() as i64;
+                for entry in values {
+                    additions += entry
+                        .get("lines_added")
+                        .and_then(Value::as_i64)
+                        .unwrap_or(0)
+                        .max(0);
+                    deletions += entry
+                        .get("lines_removed")
+                        .and_then(Value::as_i64)
+                        .unwrap_or(0)
+                        .max(0);
+                }
+            }
+        }
+    }
+    // Combined commit statuses for the head commit (best-effort).
+    let mut checks = Vec::new();
+    if let Some(sha) = &head_sha {
+        if let Ok(status_bytes) = get(format!("{base}/commit/{sha}/statuses")).await {
+            if let Ok(page) = serde_json::from_slice::<Value>(&status_bytes) {
+                if let Some(values) = page.get("values").and_then(Value::as_array) {
+                    for entry in values {
+                        let status = match entry
+                            .get("state")
+                            .and_then(Value::as_str)
+                            .unwrap_or_default()
+                            .trim()
+                            .to_ascii_uppercase()
+                            .as_str()
+                        {
+                            "SUCCESSFUL" => "success",
+                            "FAILED" => "failure",
+                            "STOPPED" => "cancelled",
+                            _ => "pending",
+                        };
+                        checks.push(MoreCheck {
+                            name: entry
+                                .get("name")
+                                .and_then(Value::as_str)
+                                .map(str::trim)
+                                .filter(|text| !text.is_empty())
+                                .unwrap_or("check")
+                                .to_string(),
+                            status: status.to_string(),
+                            description: entry
+                                .get("key")
+                                .and_then(Value::as_str)
+                                .map(str::trim)
+                                .filter(|text| !text.is_empty())
+                                .map(str::to_string),
+                            url: entry
+                                .get("url")
+                                .and_then(Value::as_str)
+                                .map(str::trim)
+                                .filter(|text| !text.is_empty())
+                                .map(str::to_string),
+                        });
+                    }
+                }
+            }
+        }
+    }
+    // Repository write permission for the viewer (best-effort).
+    let viewer_can_write = get(base.clone())
+        .await
+        .ok()
+        .and_then(|bytes| serde_json::from_slice::<Value>(&bytes).ok())
+        .and_then(|repo_json| {
+            repo_json
+                .pointer("/permissions/write")
+                .and_then(Value::as_bool)
+        })
+        .unwrap_or(false);
+    let reviewers = raw
+        .reviewers
+        .as_deref()
+        .unwrap_or(&[])
+        .iter()
+        .filter_map(|user| {
+            let login = nonempty(user.nickname.clone())
+                .or_else(|| nonempty(user.display_name.clone()))?;
+            Some(crate::forge::Author {
+                login,
+                name: None,
+            })
+        })
+        .collect();
+    Ok(BitbucketDetail {
+        review,
+        additions,
+        deletions,
+        changed_files,
+        reviewers,
+        checks,
+        head_sha,
+        viewer_can_write,
+    })
+}
+
+/// Read one Azure DevOps pull request by id.
+pub(crate) async fn azure_detail(repo: &Repo, number: i64) -> Result<AzureDetail> {
+    anyhow::ensure!(number > 0, "pull request number must be positive");
+    let validated = validate_repo(repo)?;
+    anyhow::ensure!(
+        validated.kind == ForgeKind::AzureDevOpsServices,
+        "pull request detail is Azure DevOps-only"
+    );
+    let env_fn = |name: &str| std::env::var(name).ok();
+    let credential = resolve_credential(repo, &env_fn);
+    let client = http_client()?;
+    let default_params = azure_default_query();
+    let params: Vec<(&str, &str)> = default_params.iter().map(|(k, v)| (*k, v.as_str())).collect();
+    let query = query_string(&params);
+    let target = format!(
+        "{}/_apis/git/repositories/{}/pullrequests/{number}{query}",
+        azure_project_path(&validated),
+        encode_segment(validated.name()),
+    );
+    let bytes = send_bounded(
+        &client,
+        &validated,
+        Method::GET,
+        &target,
+        None,
+        "application/json",
+        credential.as_ref(),
+        MAX_RESPONSE_BYTES,
+        "Azure DevOps pull request detail",
+    )
+    .await?;
+    let raw: RawAzurePullRequest = serde_json::from_slice(&bytes).context(
+        "Azure DevOps returned unexpected pull request output (expected a JSON object)",
+    )?;
+    let text = std::str::from_utf8(&bytes).unwrap_or("{}");
+    let wrapped = format!("{{\"value\":[{text}]}}");
+    let review = parse_azure_reviews(wrapped.as_bytes(), &validated)?
+        .into_iter()
+        .next()
+        .ok_or_else(|| anyhow::anyhow!("Azure DevOps pull request detail had no pull request"))?;
+    let reviewers = raw
+        .reviewers
+        .as_deref()
+        .unwrap_or(&[])
+        .iter()
+        .filter_map(|reviewer| {
+            let login = nonempty(reviewer.unique_name.clone())
+                .or_else(|| nonempty(reviewer.display_name.clone()))?;
+            Some(crate::forge::Author {
+                login,
+                name: None,
+            })
+        })
+        .collect();
+    Ok(AzureDetail {
+        review,
+        reviewers,
+        head_sha: raw
+            .last_merge_source_commit
+            .as_ref()
+            .and_then(|commit| nonempty(commit.commit_id.clone())),
+    })
+}
+
 /// List open issues for `repo` (one bounded page). For Azure DevOps
 /// Services these are open work items; for Bitbucket Cloud this fails
 /// explicitly (see [`Capabilities`]).
@@ -380,10 +624,44 @@ async fn detect_with(cwd: &Path, git: &Path) -> Result<Option<Repo>> {
     for (_name, remote) in &candidates {
         if let Some(repo) = classify_remote(remote) {
             tracing::debug!(kind = repo.kind.as_str(), host = %repo.host, "detected repository");
-            return Ok(Some(repo));
+            return Ok(Some(apply_api_base_override(repo)));
         }
     }
     Ok(None)
+}
+
+/// Test/self-host override for the REST base (`WORKBENCH_BITBUCKET_API_BASE_URL`
+/// / `WORKBENCH_AZURE_DEVOPS_BASE_URL`), mirroring the GitLab/Forgejo
+/// driver: an explicit loopback or HTTPS base replaces the canonical
+/// API base (and its bound authority) so fixture servers can serve the
+/// driver end to end. Malformed values are ignored.
+fn apply_api_base_override(mut repo: Repo) -> Repo {
+    let var = match repo.kind {
+        ForgeKind::BitbucketCloud => "WORKBENCH_BITBUCKET_API_BASE_URL",
+        ForgeKind::AzureDevOpsServices => "WORKBENCH_AZURE_DEVOPS_BASE_URL",
+    };
+    let Ok(raw) = std::env::var(var) else {
+        return repo;
+    };
+    let Ok(url) = Url::parse(raw.trim()) else {
+        return repo;
+    };
+    if !url.username().is_empty()
+        || url.password().is_some()
+        || url.query().is_some()
+        || url.fragment().is_some()
+    {
+        return repo;
+    }
+    let hostname = url.host_str().unwrap_or_default().to_ascii_lowercase();
+    let scheme_ok = url.scheme() == "https"
+        || (url.scheme() == "http" && is_loopback_hostname(&hostname));
+    if !scheme_ok {
+        return repo;
+    }
+    repo.api_host = authority_of_url(&url);
+    repo.api_base_url = raw.trim().trim_end_matches('/').to_string();
+    repo
 }
 
 /// A parsed git remote URL, with credentials already discarded.
@@ -1572,6 +1850,14 @@ struct RawBitbucketBranchName {
 #[derive(Debug, Deserialize)]
 struct RawBitbucketBranch {
     branch: RawBitbucketBranchName,
+    #[serde(default)]
+    commit: Option<RawBitbucketCommit>,
+}
+
+#[derive(Debug, Deserialize)]
+struct RawBitbucketCommit {
+    #[serde(default)]
+    hash: Option<String>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -1606,6 +1892,8 @@ struct RawBitbucketPullRequest {
     destination: RawBitbucketBranch,
     #[serde(default)]
     links: Option<RawBitbucketLinks>,
+    #[serde(default)]
+    reviewers: Option<Vec<RawBitbucketUser>>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -1722,6 +2010,12 @@ struct RawAzureLinks {
 }
 
 #[derive(Debug, Deserialize)]
+struct RawAzureCommitRef {
+    #[serde(rename = "commitId", default)]
+    commit_id: Option<String>,
+}
+
+#[derive(Debug, Deserialize)]
 #[serde(rename_all = "camelCase")]
 struct RawAzurePullRequest {
     pull_request_id: i64,
@@ -1738,6 +2032,10 @@ struct RawAzurePullRequest {
     created_by: Option<RawAzureIdentity>,
     source_ref_name: String,
     target_ref_name: String,
+    #[serde(default)]
+    reviewers: Option<Vec<RawAzureIdentity>>,
+    #[serde(default, rename = "lastMergeSourceCommit")]
+    last_merge_source_commit: Option<RawAzureCommitRef>,
     #[serde(default)]
     creation_date: Option<String>,
     #[serde(default)]

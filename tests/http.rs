@@ -13944,6 +13944,443 @@ exit 1
     Ok(())
 }
 
+/// Bitbucket detail/checks/summary/preview/listStats over a real
+/// websocket against a loopback Bitbucket REST fixture.
+#[cfg(unix)]
+#[tokio::test]
+async fn bitbucket_detail_checks_and_summary_over_websocket_with_loopback_fixture() -> Result<()> {
+    use futures_util::{SinkExt as _, StreamExt as _};
+
+    struct BitbucketBaseGuard {
+        _lock: EnvLockGuard,
+        previous: Option<std::ffi::OsString>,
+    }
+    impl BitbucketBaseGuard {
+        fn set(value: &str) -> Self {
+            let lock = EnvLockGuard::acquire();
+            let previous = std::env::var_os("WORKBENCH_BITBUCKET_API_BASE_URL");
+            // SAFETY: the env lock serializes env mutation in this binary.
+            unsafe { std::env::set_var("WORKBENCH_BITBUCKET_API_BASE_URL", value) };
+            Self {
+                _lock: lock,
+                previous,
+            }
+        }
+    }
+    impl Drop for BitbucketBaseGuard {
+        fn drop(&mut self) {
+            // SAFETY: same serialization as `set`.
+            unsafe {
+                match &self.previous {
+                    Some(value) => std::env::set_var("WORKBENCH_BITBUCKET_API_BASE_URL", value),
+                    None => std::env::remove_var("WORKBENCH_BITBUCKET_API_BASE_URL"),
+                }
+            }
+        }
+    }
+
+    let bitbucket_router = axum::Router::new()
+        .route(
+            "/repositories/{ws}/{slug}/pullrequests/{id}/diffstat",
+            axum::routing::get(|_: axum::extract::Path<(String, String, String)>| async {
+                axum::Json(json!({
+                    "values": [
+                        { "lines_added": 40, "lines_removed": 10 },
+                        { "lines_added": 15, "lines_removed": 2 }
+                    ]
+                }))
+            }),
+        )
+        .route(
+            "/repositories/{ws}/{slug}/commit/{sha}/statuses",
+            axum::routing::get(|_: axum::extract::Path<(String, String, String)>| async {
+                axum::Json(json!({
+                    "values": [
+                        { "key": "ci/build", "state": "SUCCESSFUL", "name": "build", "url": "https://ci.example/1" },
+                        { "key": "ci/lint", "state": "FAILED", "name": "lint", "url": "https://ci.example/2" }
+                    ]
+                }))
+            }),
+        )
+        .route(
+            "/repositories/{ws}/{slug}/pullrequests/{id}",
+            axum::routing::get(|_: axum::extract::Path<(String, String, String)>| async {
+                axum::Json(json!({
+                    "id": 42,
+                    "title": "Bitbucket PR work",
+                    "description": "PR body text",
+                    "state": "OPEN",
+                    "draft": false,
+                    "author": { "nickname": "hubot", "display_name": "Hubot" },
+                    "reviewers": [{ "nickname": "mona", "display_name": "Mona" }],
+                    "created_on": "2026-12-01T10:00:00Z",
+                    "updated_on": "2026-12-03T10:00:00Z",
+                    "source": { "branch": { "name": "fix/frob" }, "commit": { "hash": "head42" } },
+                    "destination": { "branch": { "name": "main" }, "commit": { "hash": "base1" } }
+                }))
+            }),
+        )
+        .route(
+            "/repositories/{ws}/{slug}",
+            axum::routing::get(|_: axum::extract::Path<(String, String)>| async {
+                axum::Json(json!({ "permissions": { "read": true, "write": true, "admin": false } }))
+            }),
+        );
+    let bitbucket_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
+    let bitbucket_port = bitbucket_listener.local_addr()?.port();
+    let bitbucket_serve = tokio::spawn(async move {
+        let _ = axum::serve(bitbucket_listener, bitbucket_router).await;
+    });
+    let _base_guard =
+        BitbucketBaseGuard::set(&format!("http://127.0.0.1:{bitbucket_port}"));
+
+    let directory = tempfile::tempdir()?;
+    for arguments in [
+        ["init", "--quiet"].as_slice(),
+        &["remote", "add", "origin", "https://bitbucket.org/acme/repo.git"],
+    ] {
+        assert!(std::process::Command::new("git")
+            .args(arguments)
+            .current_dir(directory.path())
+            .status()?
+            .success());
+    }
+
+    let store = Store::open(Path::new(":memory:"))?;
+    let project = store.add_project(directory.path().to_str().unwrap(), "Demo")?;
+    let server = Server::new(store, directory.path().join("wt"), None, None)?;
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
+    let addr = listener.local_addr()?;
+    let serve_router = server.router();
+    let serve = tokio::spawn(async move {
+        let _ = axum::serve(listener, serve_router).await;
+    });
+    let (mut socket, _) =
+        tokio_tungstenite::connect_async(format!("ws://{addr}/ws?orchestrationProtocol=2"))
+            .await?;
+    type ClientSocket = tokio_tungstenite::WebSocketStream<
+        tokio_tungstenite::MaybeTlsStream<tokio::net::TcpStream>,
+    >;
+    async fn recv_json(socket: &mut ClientSocket) -> Result<Value> {
+        let message = tokio::time::timeout(Duration::from_secs(10), socket.next())
+            .await?
+            .expect("frame")?;
+        Ok(serde_json::from_str(&message.into_text()?)?)
+    }
+    async fn request(
+        socket: &mut ClientSocket,
+        id: i64,
+        tag: &str,
+        payload: Value,
+    ) -> Result<Value> {
+        socket
+            .send(tokio_tungstenite::tungstenite::Message::Text(
+                json!({"_tag": "Request", "id": id, "tag": tag, "payload": payload, "headers": []})
+                    .to_string()
+                    .into(),
+            ))
+            .await?;
+        recv_json(socket).await
+    }
+    let reference = json!({
+        "projectId": project.id.to_string(),
+        "repository": "acme/repo",
+        "number": 42,
+    });
+
+    let reply = request(&mut socket, 1, "pullRequests.detail", reference.clone()).await?;
+    assert_eq!(reply["exit"]["_tag"], "Success", "{reply}");
+    let detail = &reply["exit"]["value"];
+    assert_eq!(detail["provider"], "bitbucket", "{detail}");
+    assert_eq!(detail["additions"], 55);
+    assert_eq!(detail["deletions"], 12);
+    assert_eq!(detail["changedFiles"], 2);
+    assert_eq!(detail["headSha"], "head42");
+    assert_eq!(detail["capabilities"]["actions"], json!(["merge", "close"]));
+    assert!(detail["viewerPermissions"]["actions"]
+        .as_array()
+        .unwrap()
+        .contains(&json!("merge")));
+    assert_eq!(detail["reviewers"][0]["login"], "mona");
+    assert_eq!(detail["checksState"], "failing");
+    assert_eq!(detail["checks"].as_array().unwrap().len(), 2);
+
+    let reply = request(&mut socket, 2, "pullRequests.checks", reference.clone()).await?;
+    assert_eq!(reply["exit"]["_tag"], "Success", "{reply}");
+    assert_eq!(reply["exit"]["value"]["state"], "failing", "{reply}");
+    assert_eq!(reply["exit"]["value"]["checks"][1]["status"], "failure");
+
+    let reply = request(&mut socket, 3, "pullRequests.summary", reference.clone()).await?;
+    assert_eq!(reply["exit"]["_tag"], "Success", "{reply}");
+    assert_eq!(reply["exit"]["value"]["provider"], "bitbucket");
+    assert_eq!(reply["exit"]["value"]["additions"], 55);
+    assert_eq!(reply["exit"]["value"]["changedFiles"], 2);
+
+    let reply = request(&mut socket, 4, "pullRequests.preview", reference.clone()).await?;
+    assert_eq!(reply["exit"]["_tag"], "Success", "{reply}");
+    assert_eq!(reply["exit"]["value"]["createdAt"], "2026-12-01T10:00:00Z", "{reply}");
+    assert!(reply["exit"]["value"].get("additions").is_none());
+
+    let reply = request(
+        &mut socket,
+        5,
+        "pullRequests.listStats",
+        json!({ "refs": [reference] }),
+    )
+    .await?;
+    assert_eq!(reply["exit"]["_tag"], "Success", "{reply}");
+    let stats = &reply["exit"]["value"]["stats"];
+    assert_eq!(stats.as_array().unwrap().len(), 1, "{reply}");
+    assert_eq!(stats[0]["additions"], 55);
+    assert_eq!(stats[0]["deletions"], 12);
+
+    drop(socket);
+    serve.abort();
+    bitbucket_serve.abort();
+    Ok(())
+}
+
+/// Azure DevOps detail/summary/preview over a real websocket against a
+/// loopback Azure REST fixture. Counts stay zero (Azure has no
+/// additions API) and checks stay empty (policy evaluations not read).
+#[cfg(unix)]
+#[tokio::test]
+async fn azure_detail_and_summary_over_websocket_with_loopback_fixture() -> Result<()> {
+    use futures_util::{SinkExt as _, StreamExt as _};
+
+    struct AzureBaseGuard {
+        _lock: EnvLockGuard,
+        previous: Option<std::ffi::OsString>,
+    }
+    impl AzureBaseGuard {
+        fn set(value: &str) -> Self {
+            let lock = EnvLockGuard::acquire();
+            let previous = std::env::var_os("WORKBENCH_AZURE_DEVOPS_BASE_URL");
+            // SAFETY: the env lock serializes env mutation in this binary.
+            unsafe { std::env::set_var("WORKBENCH_AZURE_DEVOPS_BASE_URL", value) };
+            Self {
+                _lock: lock,
+                previous,
+            }
+        }
+    }
+    impl Drop for AzureBaseGuard {
+        fn drop(&mut self) {
+            // SAFETY: same serialization as `set`.
+            unsafe {
+                match &self.previous {
+                    Some(value) => std::env::set_var("WORKBENCH_AZURE_DEVOPS_BASE_URL", value),
+                    None => std::env::remove_var("WORKBENCH_AZURE_DEVOPS_BASE_URL"),
+                }
+            }
+        }
+    }
+
+    let azure_router = axum::Router::new().route(
+        "/{project}/_apis/git/repositories/{repo}/pullrequests/{id}",
+        axum::routing::get(|_: axum::extract::Path<(String, String, String)>| async {
+            axum::Json(json!({
+                "pullRequestId": 42,
+                "title": "Azure PR work",
+                "description": "PR body text",
+                "status": "active",
+                "isDraft": false,
+                "mergeStatus": "succeeded",
+                "creationDate": "2026-12-01T10:00:00Z",
+                "closedDate": null,
+                "createdBy": { "displayName": "Hubot", "uniqueName": "hubot@example.com" },
+                "reviewers": [{ "displayName": "Mona", "uniqueName": "mona@example.com", "vote": 10 }],
+                "sourceRefName": "refs/heads/fix/frob",
+                "targetRefName": "refs/heads/main",
+                "lastMergeSourceCommit": { "commitId": "head42" },
+                "labels": [{ "name": "bug" }]
+            }))
+        }),
+    );
+    let azure_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
+    let azure_port = azure_listener.local_addr()?.port();
+    let azure_serve = tokio::spawn(async move {
+        let _ = axum::serve(azure_listener, azure_router).await;
+    });
+    let _base_guard = AzureBaseGuard::set(&format!("http://127.0.0.1:{azure_port}"));
+
+    let directory = tempfile::tempdir()?;
+    for arguments in [
+        ["init", "--quiet"].as_slice(),
+        &[
+            "remote",
+            "add",
+            "origin",
+            "https://dev.azure.com/acme/Web/_git/repo",
+        ],
+    ] {
+        assert!(std::process::Command::new("git")
+            .args(arguments)
+            .current_dir(directory.path())
+            .status()?
+            .success());
+    }
+
+    let store = Store::open(Path::new(":memory:"))?;
+    let project = store.add_project(directory.path().to_str().unwrap(), "Demo")?;
+    let server = Server::new(store, directory.path().join("wt"), None, None)?;
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
+    let addr = listener.local_addr()?;
+    let serve_router = server.router();
+    let serve = tokio::spawn(async move {
+        let _ = axum::serve(listener, serve_router).await;
+    });
+    let (mut socket, _) =
+        tokio_tungstenite::connect_async(format!("ws://{addr}/ws?orchestrationProtocol=2"))
+            .await?;
+    type ClientSocket = tokio_tungstenite::WebSocketStream<
+        tokio_tungstenite::MaybeTlsStream<tokio::net::TcpStream>,
+    >;
+    async fn recv_json(socket: &mut ClientSocket) -> Result<Value> {
+        let message = tokio::time::timeout(Duration::from_secs(10), socket.next())
+            .await?
+            .expect("frame")?;
+        Ok(serde_json::from_str(&message.into_text()?)?)
+    }
+    async fn request(
+        socket: &mut ClientSocket,
+        id: i64,
+        tag: &str,
+        payload: Value,
+    ) -> Result<Value> {
+        socket
+            .send(tokio_tungstenite::tungstenite::Message::Text(
+                json!({"_tag": "Request", "id": id, "tag": tag, "payload": payload, "headers": []})
+                    .to_string()
+                    .into(),
+            ))
+            .await?;
+        recv_json(socket).await
+    }
+    let reference = json!({
+        "projectId": project.id.to_string(),
+        "repository": "Web/repo",
+        "number": 42,
+    });
+
+    let reply = request(&mut socket, 1, "pullRequests.detail", reference.clone()).await?;
+    assert_eq!(reply["exit"]["_tag"], "Success", "{reply}");
+    let detail = &reply["exit"]["value"];
+    assert_eq!(detail["provider"], "azure-devops", "{detail}");
+    assert_eq!(detail["headBranch"], "fix/frob");
+    assert_eq!(detail["baseBranch"], "main");
+    assert_eq!(detail["headSha"], "head42");
+    assert_eq!(detail["capabilities"]["mergeMethods"], json!(["merge", "squash"]));
+    assert_eq!(detail["capabilities"]["comment"], false);
+    assert_eq!(detail["reviewers"][0]["login"], "mona@example.com");
+    assert_eq!(detail["checks"], json!([]));
+
+    let reply = request(&mut socket, 2, "pullRequests.summary", reference.clone()).await?;
+    assert_eq!(reply["exit"]["_tag"], "Success", "{reply}");
+    assert_eq!(reply["exit"]["value"]["provider"], "azure-devops");
+    assert_eq!(reply["exit"]["value"]["headSha"], "head42");
+    assert_eq!(reply["exit"]["value"]["additions"], 0);
+
+    let reply = request(&mut socket, 3, "pullRequests.preview", reference).await?;
+    assert_eq!(reply["exit"]["_tag"], "Success", "{reply}");
+    assert_eq!(reply["exit"]["value"]["createdAt"], "2026-12-01T10:00:00Z", "{reply}");
+
+    drop(socket);
+    serve.abort();
+    azure_serve.abort();
+    Ok(())
+}
+
+/// `sourceControl.starred`/`sourceControl.star` happy paths over a real
+/// websocket with a fixture `gh` (starred check and star write).
+#[cfg(unix)]
+#[tokio::test]
+async fn source_control_starred_and_star_with_fixture_gh() -> Result<()> {
+    use futures_util::{SinkExt as _, StreamExt as _};
+    use std::os::unix::fs::PermissionsExt as _;
+
+    let directory = tempfile::tempdir()?;
+    let fixture = directory.path().join("fixture-gh");
+    std::fs::write(
+        &fixture,
+        r#"#!/bin/sh
+if [ "$1" = "api" ] && [ "$2" = "user/starred/example/repo" ]; then
+  case "$4" in
+    GET) printf '{"starred_at":"2026-12-01T10:00:00Z"}\n'; exit 0 ;;
+    PUT) printf '{}\n'; exit 0 ;;
+  esac
+fi
+if [ "$1" = "api" ] && [ "$2" = "user/starred/example/unstarred" ]; then
+  echo "gh: Not Found (HTTP 404)" >&2; exit 1
+fi
+echo "fixture gh: unsupported command: $*" >&2
+exit 1
+"#,
+    )?;
+    let mut perms = std::fs::metadata(&fixture)?.permissions();
+    perms.set_mode(0o755);
+    std::fs::set_permissions(&fixture, perms)?;
+    let _gh_guard = GhBinGuard::set(&fixture);
+
+    let store = Store::open(Path::new(":memory:"))?;
+    let server = Server::new(store, directory.path().join("wt"), None, None)?;
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
+    let addr = listener.local_addr()?;
+    let serve_router = server.router();
+    let serve = tokio::spawn(async move {
+        let _ = axum::serve(listener, serve_router).await;
+    });
+    let (mut socket, _) =
+        tokio_tungstenite::connect_async(format!("ws://{addr}/ws?orchestrationProtocol=2"))
+            .await?;
+    type ClientSocket = tokio_tungstenite::WebSocketStream<
+        tokio_tungstenite::MaybeTlsStream<tokio::net::TcpStream>,
+    >;
+    async fn recv_json(socket: &mut ClientSocket) -> Result<Value> {
+        let message = tokio::time::timeout(Duration::from_secs(10), socket.next())
+            .await?
+            .expect("frame")?;
+        Ok(serde_json::from_str(&message.into_text()?)?)
+    }
+    async fn request(
+        socket: &mut ClientSocket,
+        id: i64,
+        tag: &str,
+        payload: Value,
+    ) -> Result<Value> {
+        socket
+            .send(tokio_tungstenite::tungstenite::Message::Text(
+                json!({"_tag": "Request", "id": id, "tag": tag, "payload": payload, "headers": []})
+                    .to_string()
+                    .into(),
+            ))
+            .await?;
+        recv_json(socket).await
+    }
+    let starred = |repository: &str| {
+        json!({ "provider": "github", "host": "github.com", "repository": repository })
+    };
+    let reply = request(&mut socket, 1, "sourceControl.starred", starred("example/repo")).await?;
+    assert_eq!(reply["exit"]["value"], true, "{reply}");
+    let reply = request(&mut socket, 2, "sourceControl.starred", starred("example/unstarred")).await?;
+    assert_eq!(reply["exit"]["value"], false, "{reply}");
+    let reply = request(&mut socket, 3, "sourceControl.star", starred("example/repo")).await?;
+    assert_eq!(reply["exit"]["value"], true, "{reply}");
+    // Non-GitHub providers cannot say (upstream registers no star driver there).
+    let reply = request(
+        &mut socket,
+        4,
+        "sourceControl.starred",
+        json!({ "provider": "gitlab", "host": "gitlab.com", "repository": "example/repo" }),
+    )
+    .await?;
+    assert_eq!(reply["exit"]["value"], false, "{reply}");
+
+    drop(socket);
+    serve.abort();
+    Ok(())
+}
+
 /// GitLab detail/checks/summary depth over a real websocket against a
 /// loopback GitLab REST fixture (base URL overridden to the fixture
 /// server, origin remote pointing at the same authority).

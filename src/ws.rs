@@ -8351,6 +8351,193 @@ fn forgejo_pr_detail_value(
     value
 }
 
+fn bitbucket_pr_capabilities() -> Value {
+    json!({
+        "diff": true,
+        "comment": true,
+        "actions": ["merge", "close"],
+        "mergeMethods": ["merge", "squash", "rebase"],
+        "search": true,
+        "reactions": false,
+        "mentions": false,
+        "referenceSigils": [],
+        "viewedFiles": "environment",
+        "review": {
+            "inlineComment": true,
+            "reply": true,
+            "resolve": true,
+            "verdicts": ["comment", "approve", "request-changes"],
+        },
+        "reviewers": { "request": true, "listCandidates": true, "searchCandidates": true },
+        "edit": { "changeRequest": true, "comment": true },
+    })
+}
+
+fn azure_pr_capabilities() -> Value {
+    json!({
+        "diff": true,
+        "comment": false,
+        "actions": ["merge", "ready", "draft", "close", "reopen", "enable-auto-merge", "disable-auto-merge"],
+        "mergeMethods": ["merge", "squash"],
+        "search": false,
+        "reactions": false,
+        "mentions": false,
+        "referenceSigils": [],
+        "viewedFiles": "environment",
+        "review": { "inlineComment": false, "reply": false, "resolve": false, "verdicts": [] },
+        "reviewers": { "request": true, "listCandidates": false, "searchCandidates": false },
+        "edit": { "changeRequest": true, "comment": false },
+    })
+}
+
+fn more_checks_state(checks: &[crate::more_forges::MoreCheck]) -> Option<&'static str> {
+    if checks.iter().any(|c| c.status == "failure" || c.status == "cancelled") {
+        Some("failing")
+    } else if checks.iter().any(|c| c.status == "pending") {
+        Some("pending")
+    } else if checks.iter().any(|c| c.status == "success") {
+        Some("passing")
+    } else {
+        None
+    }
+}
+
+fn bitbucket_pr_detail_value(
+    project: &crate::store::Project,
+    repository: &str,
+    detail: &crate::more_forges::BitbucketDetail,
+) -> Value {
+    let pr = &detail.review;
+    let title = if project.name.trim().is_empty() {
+        project.path.clone()
+    } else {
+        project.name.clone()
+    };
+    let mut actions = vec!["close"];
+    if detail.viewer_can_write {
+        actions.push("merge");
+    }
+    let mut value = json!({
+        "provider": "bitbucket",
+        "capabilities": bitbucket_pr_capabilities(),
+        "viewerPermissions": {
+            "actions": actions,
+            "comment": true,
+            "resolve": true,
+            "verdicts": ["comment", "approve", "request-changes"],
+            "requestReviewers": true,
+        },
+        "projectId": project.id.to_string(),
+        "projectTitle": title,
+        "workspaceRoot": project.path,
+        "repository": repository,
+        "number": pr.number,
+        "title": pr.title,
+        "body": pr.body.clone().unwrap_or_default(),
+        "url": pr.url,
+        "author": pr_actor(&pr.author),
+        "state": pr_state(&pr.state),
+        "isDraft": pr.is_draft,
+        "mergeability": pr_mergeability(&pr.mergeable),
+        "additions": detail.additions,
+        "deletions": detail.deletions,
+        "changedFiles": detail.changed_files,
+        "headBranch": pr.head_ref_name.clone().unwrap_or_default(),
+        "baseBranch": pr.base_ref_name.clone().unwrap_or_default(),
+        "createdAt": pr.created_at.clone().unwrap_or_else(|| pr.updated_at.clone().unwrap_or_else(|| iso_utc(0))),
+        "updatedAt": pr.updated_at.clone().unwrap_or_else(|| iso_utc(0)),
+        "observedAt": now_millis(),
+        "mergedAt": if pr_state(&pr.state) == "merged" { pr.updated_at.clone() } else { None },
+        "closedAt": if pr_state(&pr.state) == "closed" { pr.updated_at.clone() } else { None },
+        "reviewers": detail.reviewers.iter().map(|reviewer| {
+            json!({
+                "login": reviewer.login,
+                "name": reviewer.name,
+                "avatarUrl": Value::Null,
+            })
+        }).collect::<Vec<_>>(),
+        "labels": pr.labels.iter().map(|name| json!({ "name": name })).collect::<Vec<_>>(),
+        "checks": detail.checks.iter().map(|check| json!({
+            "name": check.name,
+            "status": check.status,
+            "description": check.description,
+            "url": check.url,
+        })).collect::<Vec<_>>(),
+        "mergeCapabilities": {
+            "merge": detail.viewer_can_write,
+            "squash": detail.viewer_can_write,
+            "rebase": detail.viewer_can_write,
+        },
+    });
+    if let Some(head_sha) = &detail.head_sha {
+        value["headSha"] = json!(head_sha);
+    }
+    if let Some(checks_state) = more_checks_state(&detail.checks) {
+        value["checksState"] = json!(checks_state);
+    }
+    value
+}
+
+fn azure_pr_detail_value(
+    project: &crate::store::Project,
+    repository: &str,
+    detail: &crate::more_forges::AzureDetail,
+) -> Value {
+    let pr = &detail.review;
+    let title = if project.name.trim().is_empty() {
+        project.path.clone()
+    } else {
+        project.name.clone()
+    };
+    let mut value = json!({
+        "provider": "azure-devops",
+        "capabilities": azure_pr_capabilities(),
+        "viewerPermissions": {
+            "actions": ["merge", "ready", "draft", "close", "reopen", "enable-auto-merge", "disable-auto-merge"],
+            "comment": false,
+            "resolve": false,
+            "verdicts": [],
+            "requestReviewers": true,
+        },
+        "projectId": project.id.to_string(),
+        "projectTitle": title,
+        "workspaceRoot": project.path,
+        "repository": repository,
+        "number": pr.number,
+        "title": pr.title,
+        "body": pr.body.clone().unwrap_or_default(),
+        "url": pr.url,
+        "author": pr_actor(&pr.author),
+        "state": pr_state(&pr.state),
+        "isDraft": pr.is_draft,
+        "mergeability": pr_mergeability(&pr.mergeable),
+        "additions": 0,
+        "deletions": 0,
+        "changedFiles": 0,
+        "headBranch": pr.head_ref_name.clone().unwrap_or_default(),
+        "baseBranch": pr.base_ref_name.clone().unwrap_or_default(),
+        "createdAt": pr.created_at.clone().unwrap_or_else(|| pr.updated_at.clone().unwrap_or_else(|| iso_utc(0))),
+        "updatedAt": pr.updated_at.clone().unwrap_or_else(|| iso_utc(0)),
+        "observedAt": now_millis(),
+        "mergedAt": if pr_state(&pr.state) == "merged" { pr.updated_at.clone() } else { None },
+        "closedAt": if pr_state(&pr.state) == "closed" { pr.updated_at.clone() } else { None },
+        "reviewers": detail.reviewers.iter().map(|reviewer| {
+            json!({
+                "login": reviewer.login,
+                "name": reviewer.name,
+                "avatarUrl": Value::Null,
+            })
+        }).collect::<Vec<_>>(),
+        "labels": pr.labels.iter().map(|name| json!({ "name": name })).collect::<Vec<_>>(),
+        "checks": [],
+        "mergeCapabilities": { "merge": true, "squash": true, "rebase": false },
+    });
+    if let Some(head_sha) = &detail.head_sha {
+        value["headSha"] = json!(head_sha);
+    }
+    value
+}
+
 async fn pull_requests_detail(app: &App, payload: &Value) -> Result<Value, String> {
     if let Some(value) = cursor_origin_detail_value(app, payload).await? {
         return Ok(value);
@@ -8403,6 +8590,36 @@ async fn pull_requests_detail(app: &App, payload: &Value) -> Result<Value, Strin
                 &resolved.repository,
                 &detail,
             ));
+        }
+    }
+    // Bitbucket/Azure: REST detail reads (diffstat / reviewers).
+    if let Ok(resolved) = resolve_ref(app, payload).await
+        && matches!(resolved.identity.kind.as_str(), "bitbucket" | "azure-devops")
+    {
+        let cwd = std::path::Path::new(&resolved.project.path);
+        if let Ok(Some(repo)) = crate::more_forges::detect(cwd).await {
+            match repo.kind {
+                crate::more_forges::ForgeKind::BitbucketCloud => {
+                    let detail = crate::more_forges::bitbucket_detail(&repo, resolved.number)
+                        .await
+                        .map_err(|error| format!("{error:#}"))?;
+                    return Ok(bitbucket_pr_detail_value(
+                        &resolved.project,
+                        &resolved.repository,
+                        &detail,
+                    ));
+                }
+                crate::more_forges::ForgeKind::AzureDevOpsServices => {
+                    let detail = crate::more_forges::azure_detail(&repo, resolved.number)
+                        .await
+                        .map_err(|error| format!("{error:#}"))?;
+                    return Ok(azure_pr_detail_value(
+                        &resolved.project,
+                        &resolved.repository,
+                        &detail,
+                    ));
+                }
+            }
         }
     }
     let (project, list, pr) = find_pr(app, payload).await?;
@@ -8750,6 +8967,31 @@ async fn pull_requests_checks(app: &App, payload: &Value) -> Result<Value, Strin
                 .map_err(|error| format!("{error:#}"))?;
             return Ok(json!({
                 "state": pr_state(&detail.review.state),
+                "checks": detail.checks.iter().map(|check| json!({
+                    "name": check.name,
+                    "status": check.status,
+                    "description": check.description,
+                    "url": check.url,
+                })).collect::<Vec<_>>(),
+            }));
+        }
+    }
+    // Bitbucket: combined commit statuses from the same detail read.
+    if let Ok(resolved) = resolve_ref(app, payload).await
+        && resolved.identity.kind == "bitbucket"
+    {
+        let cwd = std::path::Path::new(&resolved.project.path);
+        if let Ok(Some(repo)) = crate::more_forges::detect(cwd).await
+            && repo.kind == crate::more_forges::ForgeKind::BitbucketCloud
+        {
+            let detail = crate::more_forges::bitbucket_detail(&repo, resolved.number)
+                .await
+                .map_err(|error| format!("{error:#}"))?;
+            let state = more_checks_state(&detail.checks)
+                .map(str::to_string)
+                .unwrap_or_else(|| pr_state(&detail.review.state).to_string());
+            return Ok(json!({
+                "state": state,
                 "checks": detail.checks.iter().map(|check| json!({
                     "name": check.name,
                     "status": check.status,
@@ -9167,6 +9409,83 @@ async fn pull_requests_summary(app: &App, payload: &Value) -> Result<Value, Stri
         }
         return Ok(value);
     }
+    if matches!(identity.kind.as_str(), "bitbucket" | "azure-devops")
+        && let Ok(Some(repo)) = crate::more_forges::detect(cwd).await
+    {
+        // One REST read for any state; Bitbucket carries diffstat
+        // counts, Azure counts stay zero (no additions API).
+        let (pr, additions, deletions, changed_files, head_sha, merged_at) =
+            match repo.kind {
+                crate::more_forges::ForgeKind::BitbucketCloud => {
+                    let detail = crate::more_forges::bitbucket_detail(&repo, number)
+                        .await
+                        .map_err(|error| format!("{error:#}"))?;
+                    let merged_at = if pr_state(&detail.review.state) == "merged" {
+                        detail.review.updated_at.clone()
+                    } else {
+                        None
+                    };
+                    (
+                        detail.review.clone(),
+                        detail.additions,
+                        detail.deletions,
+                        detail.changed_files,
+                        detail.head_sha.clone(),
+                        merged_at,
+                    )
+                }
+                crate::more_forges::ForgeKind::AzureDevOpsServices => {
+                    let detail = crate::more_forges::azure_detail(&repo, number)
+                        .await
+                        .map_err(|error| format!("{error:#}"))?;
+                    let merged_at = if pr_state(&detail.review.state) == "merged" {
+                        detail.review.updated_at.clone()
+                    } else {
+                        None
+                    };
+                    (
+                        detail.review.clone(),
+                        0,
+                        0,
+                        0,
+                        detail.head_sha.clone(),
+                        merged_at,
+                    )
+                }
+            };
+        let mut value = json!({
+            "provider": identity.kind.clone(),
+            "projectId": project.id.to_string(),
+            "repository": output_repository,
+            "number": pr.number,
+            "title": pr.title,
+            "url": pr.url,
+            "state": pr_state(&pr.state),
+            "isDraft": pr.is_draft,
+            "headBranch": pr.head_ref_name.clone().unwrap_or_default(),
+            "baseBranch": pr.base_ref_name.clone().unwrap_or_default(),
+            "closedAt": if pr_state(&pr.state) == "closed" { pr.updated_at.clone() } else { None },
+            "mergedAt": merged_at,
+            "updatedAt": pr.updated_at.clone().unwrap_or_else(|| iso_utc(0)),
+            "observedAt": now_millis(),
+            "author": match &pr.author {
+                Some(author) => json!({
+                    "login": author.login,
+                    "name": author.name,
+                    "avatarUrl": Value::Null,
+                }),
+                None => Value::Null,
+            },
+            "additions": additions,
+            "deletions": deletions,
+            "changedFiles": changed_files,
+            "mergeability": pr_mergeability(&pr.mergeable),
+        });
+        if let Some(head_sha) = &head_sha {
+            value["headSha"] = json!(head_sha);
+        }
+        return Ok(value);
+    }
     // Other forges: the drivers expose only the listing shape, so the
     // summary is mapped from the listed row (open rows only, as with
     // `pullRequests.detail`). Counts, timestamps, stack, auto-merge, and
@@ -9302,6 +9621,26 @@ async fn pull_requests_preview(app: &App, payload: &Value) -> Result<Value, Stri
                 .await
                 .map_err(|error| format!("{error:#}"))?;
             return Ok(preview_from(&detail.review));
+        }
+    }
+    if matches!(resolved.identity.kind.as_str(), "bitbucket" | "azure-devops") {
+        let cwd = std::path::Path::new(&project.path);
+        if let Ok(Some(repo)) = crate::more_forges::detect(cwd).await {
+            let pr = match repo.kind {
+                crate::more_forges::ForgeKind::BitbucketCloud => {
+                    crate::more_forges::bitbucket_detail(&repo, resolved.number)
+                        .await
+                        .map_err(|error| format!("{error:#}"))?
+                        .review
+                }
+                crate::more_forges::ForgeKind::AzureDevOpsServices => {
+                    crate::more_forges::azure_detail(&repo, resolved.number)
+                        .await
+                        .map_err(|error| format!("{error:#}"))?
+                        .review
+                }
+            };
+            return Ok(preview_from(&pr));
         }
     }
     let (_project, list, pr) = find_pr(app, payload).await?;
@@ -10882,6 +11221,7 @@ async fn pull_requests_list_stats(app: &App, payload: &Value) -> Result<Value, S
             && identity.kind != "cursor-origin"
             && identity.kind != "gitlab"
             && identity.kind != "forgejo"
+            && identity.kind != "bitbucket"
         {
             continue;
         }
@@ -10936,6 +11276,14 @@ async fn pull_requests_list_stats(app: &App, payload: &Value) -> Result<Value, S
                 continue;
             };
             match crate::extra_forges::forgejo_detail(&repo, number).await {
+                Ok(detail) => (detail.additions, detail.deletions),
+                Err(_) => continue,
+            }
+        } else if identity.kind == "bitbucket" {
+            let Some(repo) = crate::more_forges::detect(cwd).await.ok().flatten() else {
+                continue;
+            };
+            match crate::more_forges::bitbucket_detail(&repo, number).await {
                 Ok(detail) => (detail.additions, detail.deletions),
                 Err(_) => continue,
             }

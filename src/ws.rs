@@ -4446,7 +4446,11 @@ pub(crate) fn merged_server_settings(app: &App) -> Result<Value, String> {
     let mut merged = default_server_settings();
     for (key, value) in stored_server_settings(app)? {
         // Internal rule stores, not ServerSettings fields.
-        if key == "__keybindings" || key == "__connect_preferences" || key == "__device_service" {
+        if key == "__keybindings"
+            || key == "__connect_preferences"
+            || key == "__device_service"
+            || key == "__storage_cleanup_report"
+        {
             continue;
         }
         merged.insert(key, value);
@@ -7238,6 +7242,22 @@ fn dir_size_capped(root: &std::path::Path, budget: &mut usize) -> u64 {
     total
 }
 
+fn stored_cleanup_report(app: &App) -> Option<Value> {
+    stored_server_settings(app)
+        .ok()?
+        .get("__storage_cleanup_report")
+        .cloned()
+}
+
+fn persist_cleanup_report(app: &App, report: &Value) -> Result<(), String> {
+    let mut stored = stored_server_settings(app)?;
+    stored.insert("__storage_cleanup_report".to_string(), report.clone());
+    let text = serde_json::to_string(&Value::Object(stored)).map_err(|e| e.to_string())?;
+    app.store
+        .set_server_settings_json(&text)
+        .map_err(|error| error.to_string())
+}
+
 async fn run_storage_cleanup(app: &App) -> Result<Value, String> {
     let started_at = now_iso();
     let settings = merged_server_settings(app)?;
@@ -7329,7 +7349,7 @@ async fn run_storage_cleanup(app: &App) -> Result<Value, String> {
             }
         }
     }
-    Ok(json!({
+    let report = json!({
         "trigger": "manual",
         "startedAt": started_at,
         "finishedAt": now_iso(),
@@ -7337,7 +7357,10 @@ async fn run_storage_cleanup(app: &App) -> Result<Value, String> {
         "counts": { "removed": removed, "kept": kept, "failed": failed },
         "omittedCount": 0,
         "bytesFreed": bytes_freed,
-    }))
+    });
+    persist_cleanup_report(app, &report)?;
+    let _ = app.updates.send(0);
+    Ok(report)
 }
 
 async fn database_storage_stream(
@@ -7374,22 +7397,32 @@ async fn storage_cleanup_report_stream(
     id: &Value,
     tx: &mpsc::Sender<String>,
 ) -> Result<(), String> {
-    // No cleanup report is persisted; upstream answers null until the
-    // first manual/automatic cleanup runs. Hold the stream open so a
-    // later cleanup can push (none is recorded today — documented gap).
-    tx.send(chunk_frame(id, vec![Value::Null]))
-        .await
-        .map_err(|_| "connection closed".to_string())?;
+    // Null until the first manual/automatic cleanup; after that the last
+    // persisted report, and every later run pushes its replacement.
+    let mut last = stored_cleanup_report(app);
+    tx.send(chunk_frame(
+        id,
+        vec![last.clone().unwrap_or(Value::Null)],
+    ))
+    .await
+    .map_err(|_| "connection closed".to_string())?;
     let mut updates = app.updates.subscribe();
     loop {
         tokio::select! {
             _ = app.shutdown.cancelled() => return Ok(()),
             update = updates.recv() => {
                 match update {
-                    Ok(_) | Err(broadcast::error::RecvError::Lagged(_)) => continue,
+                    Ok(_) | Err(broadcast::error::RecvError::Lagged(_)) => {}
                     Err(broadcast::error::RecvError::Closed) => return Ok(()),
                 }
             }
+        }
+        let current = stored_cleanup_report(app);
+        if current != last {
+            last = current.clone();
+            tx.send(chunk_frame(id, vec![current.unwrap_or(Value::Null)]))
+                .await
+                .map_err(|_| "connection closed".to_string())?;
         }
     }
 }

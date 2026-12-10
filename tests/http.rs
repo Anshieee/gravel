@@ -2839,6 +2839,25 @@ async fn websocket_rpc_probe_projection_subscribe_and_launch() -> Result<()> {
     assert_eq!(reply["exit"]["value"]["trigger"], "manual");
     assert!(reply["exit"]["value"]["counts"]["kept"].as_i64().is_some());
 
+    // The report is persisted and the subscription now starts from it.
+    send_json(
+        &mut socket,
+        json!({"_tag": "Request", "id": 1035, "tag": "server.getStorageCleanupReport", "payload": {}, "headers": []}),
+    )
+    .await?;
+    let mut report_frame = None;
+    for _ in 0..6 {
+        let frame = recv_json(&mut socket).await?;
+        if frame.get("requestId") == Some(&json!(1035)) {
+            report_frame = Some(frame);
+            break;
+        }
+    }
+    let frame = report_frame.expect("cleanup report chunk");
+    assert_eq!(frame["values"][0]["trigger"], "manual", "{frame}");
+    assert!(frame["values"][0]["finishedAt"].as_str().is_some(), "{frame}");
+    send_json(&mut socket, json!({"_tag": "Interrupt", "requestId": 1035})).await?;
+
     // Lifecycle stream: welcome + ready.
     send_json(
         &mut socket,

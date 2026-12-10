@@ -3074,17 +3074,15 @@ async fn projects_mutate(app: &App, payload: &Value) -> Result<Value, String> {
             let id = parse_id(payload.get("projectId"))
                 .ok_or_else(|| "projectId required".to_string())?;
             let force = payload.get("force") == Some(&Value::Bool(true));
-            match app.store.delete_project(id) {
+            let result = if force {
+                app.store.delete_project_forced(id)
+            } else {
+                app.store.delete_project(id)
+            };
+            match result {
                 Ok(Some(project)) => Ok(project_value(&project)),
                 Ok(None) => Err("Project not found".to_string()),
-                Err(error) => {
-                    let message = format!("{error:#}");
-                    if message.contains("still has threads") && force {
-                        Err("force delete of a project with threads is not supported".to_string())
-                    } else {
-                        Err(message)
-                    }
-                }
+                Err(error) => Err(format!("{error:#}")),
             }
         }
         other => Err(format!("unsupported mutation: {other}")),

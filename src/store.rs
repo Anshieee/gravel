@@ -14,6 +14,30 @@ use crate::import_t3::LegacyDb;
 #[derive(Clone)]
 pub struct Store(Arc<Mutex<Connection>>);
 
+fn delete_thread_rows(tx: &rusqlite::Transaction<'_>, id: i64) -> Result<()> {
+    for table in [
+        "run_diffs WHERE run_id IN (SELECT id FROM runs WHERE thread_id = ?1)",
+        "runs WHERE thread_id = ?1",
+        "prompt_queue WHERE thread_id = ?1",
+        "schedules WHERE thread_id = ?1",
+        "delegations WHERE child_id = ?1 OR parent_id = ?1",
+        "thread_pins WHERE thread_id = ?1",
+        "thread_settlements WHERE thread_id = ?1",
+        "imported_t3_threads WHERE thread_id = ?1",
+        "thread_issues WHERE thread_id = ?1",
+        "thread_pull_requests WHERE thread_id = ?1",
+        "agent_awareness_deliveries WHERE thread_id = ?1",
+        "workflow_agent_starts WHERE thread_id = ?1",
+        "guest_messages WHERE share_id IN (SELECT id FROM guest_shares WHERE thread_id = ?1)",
+        "guest_shares WHERE thread_id = ?1",
+        "messages WHERE thread_id = ?1",
+    ] {
+        tx.execute(&format!("DELETE FROM {table}"), [id])?;
+    }
+    tx.execute("DELETE FROM threads WHERE id = ?1", [id])?;
+    Ok(())
+}
+
 #[derive(Debug, Clone, Serialize)]
 pub struct Project {
     pub id: i64,
@@ -1032,28 +1056,42 @@ impl Store {
             if !archived {
                 anyhow::bail!("Archive the thread before deleting it");
             }
-            for table in [
-                "run_diffs WHERE run_id IN (SELECT id FROM runs WHERE thread_id = ?1)",
-                "runs WHERE thread_id = ?1",
-                "prompt_queue WHERE thread_id = ?1",
-                "schedules WHERE thread_id = ?1",
-                "delegations WHERE child_id = ?1 OR parent_id = ?1",
-                "thread_pins WHERE thread_id = ?1",
-                "thread_settlements WHERE thread_id = ?1",
-                "imported_t3_threads WHERE thread_id = ?1",
-                "thread_issues WHERE thread_id = ?1",
-                "thread_pull_requests WHERE thread_id = ?1",
-                "agent_awareness_deliveries WHERE thread_id = ?1",
-                "workflow_agent_starts WHERE thread_id = ?1",
-                "guest_messages WHERE share_id IN (SELECT id FROM guest_shares WHERE thread_id = ?1)",
-                "guest_shares WHERE thread_id = ?1",
-                "messages WHERE thread_id = ?1",
-            ] {
-                tx.execute(&format!("DELETE FROM {table}"), [id])?;
-            }
-            tx.execute("DELETE FROM threads WHERE id = ?1", [id])?;
+            delete_thread_rows(&tx, id)?;
             tx.commit()?;
             Ok(true)
+        })
+    }
+
+    /// Delete a project and all of its threads in one transaction (`force`).
+    pub fn delete_project_forced(&self, id: i64) -> Result<Option<Project>> {
+        self.query(|conn| {
+            let tx = conn.transaction()?;
+            let project = tx
+                .query_row(
+                    "SELECT id, name, path FROM projects WHERE id = ?1",
+                    [id],
+                    |row| {
+                        Ok(Project {
+                            id: row.get(0)?,
+                            name: row.get(1)?,
+                            path: row.get(2)?,
+                        })
+                    },
+                )
+                .optional()?;
+            let Some(project) = project else {
+                return Ok(None);
+            };
+            let thread_ids: Vec<i64> = tx
+                .prepare("SELECT id FROM threads WHERE project_id = ?1")?
+                .query_map([id], |row| row.get(0))?
+                .collect::<rusqlite::Result<_>>()?;
+            for thread_id in thread_ids {
+                delete_thread_rows(&tx, thread_id)?;
+            }
+            tx.execute("DELETE FROM projects WHERE id = ?1", [id])?;
+            tx.commit()?;
+            Ok(Some(project))
         })
     }
 

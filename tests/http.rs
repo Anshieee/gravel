@@ -9410,6 +9410,10 @@ async fn command_palette_asset_is_served_to_workspace_and_settings_shells() -> R
     assert!(script.contains("\"n\""), "{script}");
     assert!(script.contains("New thread"), "{script}");
     assert!(script.contains("/settings/general"), "{script}");
+
+    let composer = text(get(&router, "/workbench-composer.js").await?).await?;
+    assert!(composer.contains("getElementById(\"composer\")"), "{composer}");
+    assert!(composer.contains("workbench_send_shortcut"), "{composer}");
     Ok(())
 }
 async fn poll_workflow_run(

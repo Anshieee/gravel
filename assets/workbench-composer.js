@@ -89,3 +89,25 @@ if (composer) {
         composer.requestSubmit();
     });
 }
+
+// Existing-thread composer: same send-shortcut preference as the draft
+// composer, and Ctrl/⌘+Enter always sends.
+const threadComposer = document.getElementById("composer");
+if (threadComposer) {
+    const prompt = threadComposer.querySelector("#prompt");
+    const send = threadComposer.querySelector(".send-button");
+    const sendShortcutMode =
+        document.cookie.match(/(?:^|;\s*)workbench_send_shortcut=([^;]*)/)?.[1] ?? "enter";
+    prompt?.addEventListener("keydown", (event) => {
+        if (event.isComposing || event.keyCode === 229 || event.repeat) return;
+        if (event.key !== "Enter" || event.shiftKey || event.altKey) return;
+        const modifier = event.ctrlKey || event.metaKey;
+        const needsModifier =
+            sendShortcutMode === "mod-enter" ||
+            (sendShortcutMode === "mod-enter-multiline" && /[\r\n]/.test(prompt.value));
+        if (needsModifier && !modifier) return;
+        if (!modifier && send?.disabled) return;
+        event.preventDefault();
+        threadComposer.requestSubmit();
+    });
+}

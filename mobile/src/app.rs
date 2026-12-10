@@ -33,7 +33,7 @@ use crate::{
     CreatedTask, FileEntryView, ForgeInfoView, IssueCommentView, IssueDetailView, IssuePageView,
     IssueSummaryView, ListsData, MobileConfig, NewThreadRequest, PairResponse, Project, RunDiffView,
     ProjectBranches, ProviderInfo, PullRequestView, RepositoryLookup, ServerConfigSummary,
-    SessionStore, Snapshot, SourceProviderInfo, TerminalCommand, TerminalSessionView, Thread, ThreadFilesView,
+    ScheduleView, SessionStore, Snapshot, SourceProviderInfo, TerminalCommand, TerminalSessionView, Thread, ThreadFilesView,
     ThreadGitView, TrackerAvailability, TrackerProbe, WorkflowDefinitionsView,
     access_allows_mutation, add_local_project, agent_awareness_device_id, browse_directory_path,
     browse_filter_for_path, build_agent_awareness_registration, build_new_thread_request,
@@ -47,13 +47,13 @@ use crate::{
     fetch_new_projects_root, fetch_process_diagnostics,
     fetch_older_issue_comments, fetch_project_branches, fetch_scope_issues,
     fetch_server_config_summary, fetch_snapshot, fetch_thread_files, fetch_thread_forge,
-    fetch_run_diff, fetch_thread_git, fetch_thread_png, fetch_thread_pull_requests, fetch_terminal_session, fetch_threads, fetch_tracker_probe,
+    fetch_run_diff, fetch_schedules, fetch_thread_git, fetch_thread_png, fetch_thread_pull_requests, fetch_terminal_session, fetch_threads, fetch_tracker_probe,
     is_png_path,
     fetch_workflow_definitions, filter_branches, filter_projects, get_clone_directory_name,
     issue_state_filter_label, lookup_repository, models_for_provider, new_project_slug,
     normalize_clone_url, normalize_terminal_input, path_parent, redeem_pairing,
     register_agent_awareness_device, resolve_add_project_path, restore_run_checkpoint,
-    send_prompt, set_thread_archived, terminal_action, terminal_can_operate, terminal_display_text,
+    send_prompt, set_thread_archived, stop_schedule, terminal_action, terminal_can_operate, terminal_display_text,
     terminal_status_label, thread_id_from_deep_link, tracker_label,
     unregister_agent_awareness_device, usage_counts,
     validate_branch_name, validate_prompt, validate_repository_input, validate_server_url,
@@ -100,6 +100,7 @@ enum Screen {
     ArchivedThreads,
     Usage,
     Workflows,
+    ScheduledTasks,
     MobileSettings,
     Appearance,
     KeyboardShortcuts,
@@ -323,6 +324,18 @@ enum Command {
     WorkflowDefinitions {
         origin: Url,
         token: Option<String>,
+        generation: u64,
+    },
+    Schedules {
+        origin: Url,
+        token: Option<String>,
+        generation: u64,
+    },
+    StopSchedule {
+        origin: Url,
+        token: Option<String>,
+        thread_id: i64,
+        schedule_id: i64,
         generation: u64,
     },
     TerminalSession {
@@ -568,6 +581,14 @@ enum Msg {
     WorkflowDefinitions {
         generation: u64,
         result: Result<WorkflowDefinitionsView, ApiError>,
+    },
+    Schedules {
+        generation: u64,
+        result: Result<Vec<ScheduleView>, ApiError>,
+    },
+    ScheduleStopped {
+        generation: u64,
+        result: Result<(), ApiError>,
     },
     TerminalSession {
         thread_id: i64,
@@ -1073,6 +1094,25 @@ fn spawn_command(
                 let result = fetch_workflow_definitions(&client, &origin, token.as_deref()).await;
                 Msg::WorkflowDefinitions { generation, result }
             }
+            Command::Schedules {
+                origin,
+                token,
+                generation,
+            } => {
+                let result = fetch_schedules(&client, &origin, token.as_deref()).await;
+                Msg::Schedules { generation, result }
+            }
+            Command::StopSchedule {
+                origin,
+                token,
+                thread_id,
+                schedule_id,
+                generation,
+            } => {
+                let result =
+                    stop_schedule(&client, &origin, token.as_deref(), thread_id, schedule_id).await;
+                Msg::ScheduleStopped { generation, result }
+            }
             Command::TerminalSession {
                 origin,
                 token,
@@ -1542,6 +1582,9 @@ pub struct MobileApp {
     workflow_definitions: Option<WorkflowDefinitionsView>,
     workflows_loaded: bool,
     workflows_error: Option<String>,
+    schedules: Vec<ScheduleView>,
+    schedules_loaded: bool,
+    schedules_error: Option<String>,
     server_config: Option<ServerConfigSummary>,
     server_config_loaded: bool,
     server_config_error: Option<String>,
@@ -1729,6 +1772,9 @@ impl MobileApp {
             workflow_definitions: None,
             workflows_loaded: false,
             workflows_error: None,
+            schedules: Vec::new(),
+            schedules_loaded: false,
+            schedules_error: None,
             server_config: None,
             server_config_loaded: false,
             server_config_error: None,
@@ -2243,6 +2289,9 @@ impl MobileApp {
         self.workflow_definitions = None;
         self.workflows_loaded = false;
         self.workflows_error = None;
+        self.schedules.clear();
+        self.schedules_loaded = false;
+        self.schedules_error = None;
         self.server_config = None;
         self.server_config_loaded = false;
         self.server_config_error = None;
@@ -2384,6 +2433,38 @@ impl MobileApp {
             origin: self.origin.clone().expect("ready implies origin"),
             token: self.token.clone(),
             generation,
+        });
+    }
+
+    fn fetch_schedules_now(&mut self) {
+        if self.busy("schedules") || !self.ready() {
+            return;
+        }
+        self.schedules_loaded = true;
+        self.pending.insert("schedules".into());
+        self.spawn(Command::Schedules {
+            origin: self.origin.clone().expect("ready implies origin"),
+            token: self.token.clone(),
+            generation: self.generation,
+        });
+    }
+
+    fn refresh_schedules(&mut self) {
+        self.schedules_loaded = false;
+        self.fetch_schedules_now();
+    }
+
+    fn stop_schedule_now(&mut self, thread_id: i64, schedule_id: i64) {
+        if self.busy("schedule-stop") || self.read_only() || !self.ready() {
+            return;
+        }
+        self.pending.insert("schedule-stop".into());
+        self.spawn(Command::StopSchedule {
+            origin: self.origin.clone().expect("ready implies origin"),
+            token: self.token.clone(),
+            thread_id,
+            schedule_id,
+            generation: self.generation,
         });
     }
 
@@ -5227,6 +5308,45 @@ impl MobileApp {
                         }
                     }
                 }
+                Msg::Schedules { generation, result } => {
+                    self.pending.remove("schedules");
+                    if generation != self.generation {
+                        continue;
+                    }
+                    self.schedules_loaded = true;
+                    match result {
+                        Ok(schedules) => {
+                            self.schedules = schedules;
+                            self.schedules_error = None;
+                        }
+                        Err(error) => {
+                            if error.unauthorized {
+                                self.on_unauthorized(error);
+                            } else {
+                                self.schedules_error =
+                                    Some(format!("Schedules unavailable: {}", error.message));
+                            }
+                        }
+                    }
+                }
+                Msg::ScheduleStopped { generation, result } => {
+                    self.pending.remove("schedule-stop");
+                    if generation != self.generation {
+                        continue;
+                    }
+                    match result {
+                        Ok(()) => {
+                            self.notice = Some("Schedule stopped.".into());
+                            self.refresh_schedules();
+                        }
+                        Err(error) => {
+                            self.schedules_error = Some(error.message.clone());
+                            if error.unauthorized {
+                                self.on_unauthorized(error);
+                            }
+                        }
+                    }
+                }
                 Msg::TerminalSession {
                     thread_id,
                     generation,
@@ -5737,6 +5857,7 @@ impl MobileApp {
             | Screen::ThreadRunDiff { .. }
             | Screen::Diagnostics
             | Screen::AgentAwareness
+            | Screen::ScheduledTasks
             | Screen::Appearance
             | Screen::KeyboardShortcuts
             | Screen::ClientStorage
@@ -5890,6 +6011,7 @@ impl eframe::App for MobileApp {
                 Screen::Usage => self.show_usage(ui),
                 Screen::Workflows => self.show_workflows(ui),
                 Screen::MobileSettings => self.show_mobile_settings(ui),
+                Screen::ScheduledTasks => self.show_scheduled_tasks(ui),
                 Screen::Appearance => self.show_appearance(ui),
                 Screen::KeyboardShortcuts => self.show_keyboard_shortcuts(ui),
                 Screen::ClientStorage => self.show_client_storage(ui),
@@ -6815,12 +6937,14 @@ impl MobileApp {
             ("workflows", Screen::Workflows),
             ("settings_diagnostics", Screen::Diagnostics),
             ("Notifications", Screen::AgentAwareness),
+            ("Scheduled tasks", Screen::ScheduledTasks),
             ("Appearance", Screen::Appearance),
             ("Keyboard", Screen::KeyboardShortcuts),
             ("Client storage", Screen::ClientStorage),
         ] {
             let label = if label_id == "connection"
                 || label_id == "Notifications"
+                || label_id == "Scheduled tasks"
                 || label_id == "Appearance"
                 || label_id == "Keyboard"
                 || label_id == "Client storage"
@@ -7593,6 +7717,7 @@ impl MobileApp {
                 Screen::Threads(None)
             }
             Screen::AgentAwareness
+            | Screen::ScheduledTasks
             | Screen::Appearance
             | Screen::KeyboardShortcuts
             | Screen::ClientStorage => Screen::MobileSettings,
@@ -7773,6 +7898,79 @@ impl MobileApp {
                 Color32::from_rgb(230, 170, 60),
                 "Read-only session — thread settings cannot be changed here.",
             );
+        }
+    }
+
+    fn show_scheduled_tasks(&mut self, ui: &mut egui::Ui) {
+        let (back, refresh) = self.top_bar(
+            ui,
+            Some(&format!("‹ {}", self.tr("settings"))),
+            "Scheduled tasks",
+            true,
+        );
+        if back {
+            self.screen = Screen::MobileSettings;
+            return;
+        }
+        if refresh || !self.schedules_loaded {
+            self.fetch_schedules_now();
+        }
+        if self.busy("schedules") {
+            ui.horizontal(|ui| {
+                ui.spinner();
+                ui.label("Loading schedules…");
+            });
+        }
+        if let Some(error) = &self.schedules_error {
+            ui.colored_label(Color32::from_rgb(230, 90, 70), error);
+            if big_button(ui, "Retry", true) {
+                self.refresh_schedules();
+            }
+            return;
+        }
+        let schedules = self.schedules.clone();
+        if schedules.is_empty() {
+            if self.schedules_loaded {
+                ui.label("No scheduled prompts on this host.");
+                ui.small("Create schedules from a thread's Scheduled tasks panel on the web client.");
+            }
+            return;
+        }
+        let mut stop: Option<(i64, i64)> = None;
+        egui::ScrollArea::vertical()
+            .id_salt("mobile-schedules")
+            .auto_shrink([false, false])
+            .show(ui, |ui| {
+                for schedule in &schedules {
+                    ui.group(|ui| {
+                        ui.strong(&schedule.thread_title);
+                        ui.small(format!("{} · {}", schedule.project_name, schedule.prompt));
+                        let next = if schedule.next_at > 0 {
+                            crate::i18n::format_datetime(self.locale, schedule.next_at)
+                        } else {
+                            "not scheduled".to_string()
+                        };
+                        ui.small(format!(
+                            "{} · next {} · {}",
+                            if schedule.enabled { "enabled" } else { "stopped" },
+                            next,
+                            if schedule.interval_seconds > 0 {
+                                format!("every {}s", schedule.interval_seconds)
+                            } else {
+                                "once".to_string()
+                            }
+                        ));
+                        if schedule.enabled
+                            && big_button(ui, "Stop schedule", !self.read_only())
+                        {
+                            stop = Some((schedule.thread_id, schedule.id));
+                        }
+                    });
+                    ui.add_space(4.0);
+                }
+            });
+        if let Some((thread_id, schedule_id)) = stop {
+            self.stop_schedule_now(thread_id, schedule_id);
         }
     }
 

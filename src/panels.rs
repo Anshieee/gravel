@@ -43,6 +43,7 @@ pub(crate) fn routes() -> Router<App> {
         .route("/search", get(search_panel))
         .route("/api/v1/search", get(search_json))
         .route("/api/v1/search/files", get(search_files_json))
+        .route("/api/v1/schedules", get(all_schedules_json))
         .route(
             "/thread/{id}/files",
             get(files_panel)
@@ -197,6 +198,52 @@ async fn schedule_json(
     Json(form): Json<ScheduleInput>,
 ) -> PanelResult<Json<Schedule>> {
     Ok(Json(add_schedule(&app, id, form)?))
+}
+
+#[derive(Serialize)]
+struct GlobalSchedule {
+    #[serde(flatten)]
+    schedule: Schedule,
+    thread_title: String,
+    project_id: i64,
+    project_name: String,
+}
+
+async fn all_schedules_json(State(app): State<App>) -> PanelResult<Json<Vec<GlobalSchedule>>> {
+    let threads = app.store.threads(false)?;
+    let archived = app.store.threads(true)?;
+    let projects = app.store.projects()?;
+    let mut rows = Vec::new();
+    for schedule in app.store.all_schedules()? {
+        let Some(thread) = threads
+            .iter()
+            .chain(archived.iter())
+            .find(|thread| thread.id == schedule.thread_id)
+        else {
+            continue;
+        };
+        let project = projects.iter().find(|project| project.id == thread.project_id);
+        rows.push(GlobalSchedule {
+            schedule,
+            thread_title: if thread.title.trim().is_empty() {
+                format!("Thread #{}", thread.id)
+            } else {
+                thread.title.clone()
+            },
+            project_id: thread.project_id,
+            project_name: project.map_or_else(
+                || format!("Project #{}", thread.project_id),
+                |project| {
+                    if project.name.trim().is_empty() {
+                        project.path.clone()
+                    } else {
+                        project.name.clone()
+                    }
+                },
+            ),
+        });
+    }
+    Ok(Json(rows))
 }
 
 async fn stop_schedule_json(

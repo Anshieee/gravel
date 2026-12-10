@@ -17,9 +17,10 @@ use workbench_mobile::{
     cancel_thread, decide_approval, extract_agent_notification_deep_link, fetch_agent_awareness_activity,
     fetch_agent_awareness_deliveries, fetch_agent_awareness_devices, fetch_archived_threads,
     fetch_issue_detail, fetch_issue_trackers, fetch_lists, fetch_older_issue_comments,
-    fetch_run_diff, fetch_scope_issues, fetch_snapshot, fetch_thread_files, fetch_thread_forge,
+    fetch_run_diff, fetch_schedules, fetch_scope_issues, fetch_snapshot, fetch_thread_files, fetch_thread_forge,
     fetch_thread_pull_requests, fetch_terminal_session, fetch_tracker_probe, fetch_workflow_definitions, http_client,
     redeem_pairing, register_agent_awareness_device, register_project, restore_run_checkpoint, run_terminal_command, send_prompt,
+    stop_schedule,
     set_thread_archived, strip_ansi_escapes, terminal_action, thread_id_from_deep_link,
     unregister_agent_awareness_device, update_thread_settings,
 };
@@ -177,6 +178,15 @@ fn handle(
             "application/json",
             r#"{"thread":{"id":7,"project_id":1,"title":"Review","provider":"codex","model":null,"status":"running","writable":true,"cwd":"/repo","archived":false,"pinned":false},"messages":[{"id":1,"thread_id":7,"role":"user","text":"hello","created_at":1700000000}],"runs":[{"id":3,"thread_id":7,"status":"running","started_at":1700000000,"ended_at":null}],"queue":[{"id":9,"prompt":"next"}],"approvals":[{"request_id":"item-5","title":"Run tests","details":"cargo test"}]}"#,
         );
+    } else if path == "/api/v1/schedules" {
+        respond(
+            stream,
+            "200 OK",
+            "application/json",
+            r#"[{"id":5,"thread_id":7,"prompt":"check the build","next_at":1800000000,"interval_seconds":3600,"enabled":true,"thread_title":"Review","project_id":1,"project_name":"Repo"}]"#,
+        );
+    } else if path == "/api/v1/threads/7/schedules/5/stop" && method == "POST" {
+        respond(stream, "204 No Content", "text/plain", "");
     } else if path == "/api/v1/threads/7/runs/3/diff" {
         respond(
             stream,
@@ -1275,6 +1285,37 @@ async fn run_diff_fetch_and_restore_hit_documented_endpoints() {
         .expect("restore call");
     assert_eq!(
         restore.authorization.as_deref(),
+        Some(format!("Bearer {DEVICE_TOKEN}").as_str())
+    );
+    stub.shutdown();
+}
+
+#[tokio::test]
+async fn schedules_list_and_stop_hit_documented_endpoints() {
+    let stub = start_stub();
+    let client = http_client().unwrap();
+    let schedules = fetch_schedules(&client, &stub.base, Some(DEVICE_TOKEN))
+        .await
+        .unwrap();
+    assert_eq!(schedules.len(), 1);
+    assert_eq!(schedules[0].thread_title, "Review");
+    assert_eq!(schedules[0].project_name, "Repo");
+    assert!(schedules[0].enabled);
+
+    stop_schedule(&client, &stub.base, Some(DEVICE_TOKEN), 7, 5)
+        .await
+        .unwrap();
+
+    let seen = stub.recorded();
+    assert!(seen
+        .iter()
+        .any(|call| call.method == "GET" && call.path == "/api/v1/schedules"));
+    let stop = seen
+        .iter()
+        .find(|call| call.method == "POST" && call.path == "/api/v1/threads/7/schedules/5/stop")
+        .expect("stop call");
+    assert_eq!(
+        stop.authorization.as_deref(),
         Some(format!("Bearer {DEVICE_TOKEN}").as_str())
     );
     stub.shutdown();

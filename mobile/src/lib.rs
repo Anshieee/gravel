@@ -1279,6 +1279,53 @@ pub async fn fetch_thread_git(
 
 /// `GET /api/v1/threads?archived=true` — the archived-threads screen's
 /// listing (the server defaults to active threads only).
+#[derive(Debug, Clone, Deserialize, PartialEq, Eq)]
+pub struct ScheduleView {
+    pub id: i64,
+    pub thread_id: i64,
+    #[serde(default)]
+    pub prompt: String,
+    #[serde(default)]
+    pub next_at: i64,
+    #[serde(default)]
+    pub interval_seconds: i64,
+    #[serde(default)]
+    pub enabled: bool,
+    #[serde(default)]
+    pub thread_title: String,
+    #[serde(default)]
+    pub project_id: i64,
+    #[serde(default)]
+    pub project_name: String,
+}
+
+pub async fn fetch_schedules(
+    client: &Client,
+    origin: &Url,
+    token: Option<&str>,
+) -> Result<Vec<ScheduleView>, ApiError> {
+    request_json(client, Method::GET, origin, token, "/schedules", None).await
+}
+
+pub async fn stop_schedule(
+    client: &Client,
+    origin: &Url,
+    token: Option<&str>,
+    thread_id: i64,
+    schedule_id: i64,
+) -> Result<(), ApiError> {
+    request_bytes(
+        client,
+        Method::POST,
+        origin,
+        token,
+        &format!("/threads/{thread_id}/schedules/{schedule_id}/stop"),
+        None,
+    )
+    .await
+    .map(|_| ())
+}
+
 pub async fn fetch_archived_threads(
     client: &Client,
     origin: &Url,

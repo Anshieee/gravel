@@ -10865,3 +10865,32 @@ async fn browser_toolbar_offers_copying_the_remote_selection() -> Result<()> {
     assert!(script.contains("navigator.clipboard"), "{script}");
     Ok(())
 }
+
+#[tokio::test]
+async fn global_schedules_endpoint_lists_thread_and_project_context() -> Result<()> {
+    let directory = tempfile::tempdir()?;
+    let store = Store::open(Path::new(":memory:"))?;
+    let project = store.add_project(directory.path().to_str().unwrap(), "Scheduler")?;
+    let thread = store.add_thread(
+        project.id,
+        &project.path,
+        &workbench::store::ThreadSettings {
+            title: "Nightly".into(),
+            provider: "codex".into(),
+            model: None,
+            writable: true,
+        },
+    )?;
+    let schedule = store.add_schedule(thread.id, "check the build", 60, Some(3600))?;
+    let router = Server::new(store, directory.path().join("worktrees"), None, None)?.router();
+
+    let response = get(&router, "/api/v1/schedules").await?;
+    assert_eq!(response.status(), StatusCode::OK);
+    let rows: Value = serde_json::from_str(&text(response).await?)?;
+    assert_eq!(rows[0]["id"], schedule.id);
+    assert_eq!(rows[0]["thread_id"], thread.id);
+    assert_eq!(rows[0]["thread_title"], "Nightly");
+    assert_eq!(rows[0]["project_id"], project.id);
+    assert_eq!(rows[0]["project_name"], "Scheduler");
+    Ok(())
+}

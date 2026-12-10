@@ -3749,13 +3749,43 @@ async fn filesystem_get_metadata(payload: &Value) -> Result<Value, String> {
                 entries.push(json!({ "kind": "directory" }));
             }
             Ok(meta) if meta.is_file() => {
-                entries.push(json!({ "kind": "file", "byteLength": meta.len() }));
+                entries.push(json!({
+                    "kind": "file",
+                    "byteLength": meta.len(),
+                    "mimeType": file_mime(&resolved),
+                }));
             }
             Ok(_) => entries.push(json!({ "kind": "other" })),
             Err(_) => entries.push(Value::Null),
         }
     }
     Ok(json!({ "entries": entries }))
+}
+
+fn file_mime(path: &std::path::Path) -> &'static str {
+    let extension = path
+        .extension()
+        .and_then(|extension| extension.to_str())
+        .unwrap_or_default()
+        .to_ascii_lowercase();
+    match extension.as_str() {
+        "png" => "image/png",
+        "jpg" | "jpeg" => "image/jpeg",
+        "gif" => "image/gif",
+        "webp" => "image/webp",
+        "svg" => "image/svg+xml",
+        "pdf" => "application/pdf",
+        "json" => "application/json",
+        "html" | "htm" => "text/html",
+        "css" => "text/css",
+        "js" | "mjs" => "text/javascript",
+        "md" | "txt" | "rs" | "toml" | "yml" | "yaml" | "ts" | "tsx" | "jsx" => "text/plain",
+        "mp3" => "audio/mpeg",
+        "wav" => "audio/wav",
+        "mp4" => "video/mp4",
+        "webm" => "video/webm",
+        _ => "application/octet-stream",
+    }
 }
 
 fn folder_state(path: &std::path::Path) -> &'static str {

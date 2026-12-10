@@ -2443,6 +2443,10 @@ async fn websocket_rpc_probe_projection_subscribe_and_launch() -> Result<()> {
     let reply = recv_json(&mut socket).await?;
     assert_eq!(reply["exit"]["value"]["entries"][0]["kind"], "file", "{reply}");
     assert!(reply["exit"]["value"]["entries"][0]["byteLength"].as_u64().unwrap() > 0);
+    assert_eq!(
+        reply["exit"]["value"]["entries"][0]["mimeType"], "text/plain",
+        "{reply}"
+    );
     assert_eq!(reply["exit"]["value"]["entries"][1], Value::Null);
 
     // Reopen the terminal, then subscribeTerminalMetadata sees it.

@@ -10308,6 +10308,9 @@ async fn general_notifications_preferences_persist_and_drive_the_client_script()
         "Navigation entries",
         "nav_pull_requests",
         "workbench-nav.js",
+        "Confirmations",
+        "confirm_archive",
+        "confirm_terminal_close",
     ] {
         assert!(page.contains(needle), "missing {needle}: {page}");
     }
@@ -10415,6 +10418,34 @@ async fn general_notifications_preferences_persist_and_drive_the_client_script()
         "{page}"
     );
 
+    // Confirmation toggles persist as independent cookies; unchecked means
+    // off even for the defaults-on terminal close.
+    let response = form(
+        &router,
+        "/settings/general",
+        "confirmations_form=1&confirm_archive=1".to_string(),
+    )
+    .await?;
+    let cookies: Vec<String> = response
+        .headers()
+        .get_all(header::SET_COOKIE)
+        .iter()
+        .filter_map(|value| value.to_str().ok())
+        .map(str::to_string)
+        .collect();
+    assert!(
+        cookies
+            .iter()
+            .any(|cookie| cookie.starts_with("workbench_confirm_archive=1")),
+        "{cookies:?}"
+    );
+    assert!(
+        cookies
+            .iter()
+            .any(|cookie| cookie.starts_with("workbench_confirm_terminal_close=0")),
+        "{cookies:?}"
+    );
+
     // Bad mode is refused.
     let response = form(
         &router,
@@ -10439,6 +10470,8 @@ async fn general_notifications_preferences_persist_and_drive_the_client_script()
     assert!(script.contains("workbench_nav_entries"), "{script}");
     assert!(script.contains("/pull-requests"), "{script}");
     assert!(script.contains("hidden = true"), "{script}");
+    assert!(script.contains("workbench_confirm_archive"), "{script}");
+    assert!(script.contains("Archive this thread?"), "{script}");
     Ok(())
 }
 

@@ -167,6 +167,20 @@ pub const IN_APP_NOTIFICATIONS_COOKIE: &str = "workbench_in_app_notifications";
 /// Cookie carrying the visible sidebar navigation entries
 /// (`pull_requests,issues,usage`; Settings is always visible).
 pub const NAV_ENTRIES_COOKIE: &str = "workbench_nav_entries";
+pub const CONFIRM_UNPIN_COOKIE: &str = "workbench_confirm_unpin";
+pub const CONFIRM_ARCHIVE_COOKIE: &str = "workbench_confirm_archive";
+pub const CONFIRM_DELETE_COOKIE: &str = "workbench_confirm_delete";
+pub const CONFIRM_TERMINAL_CLOSE_COOKIE: &str = "workbench_confirm_terminal_close";
+
+/// Whether a confirmation is enabled: an explicit cookie wins, otherwise
+/// the upstream default (unpin/archive off, delete/terminal-close on).
+pub(crate) fn confirm_preference(headers: &HeaderMap, cookie: &str, default: bool) -> bool {
+    match cookie_value(headers, cookie).as_deref() {
+        Some("1" | "true" | "on") => true,
+        Some("0" | "false" | "off") => false,
+        _ => default,
+    }
+}
 
 pub(crate) fn nav_entries_from_headers(headers: &HeaderMap) -> Vec<&'static str> {
     const ALL: [&str; 3] = ["pull_requests", "issues", "usage"];
@@ -2390,12 +2404,44 @@ async fn general_page(State(app): State<App>, req: Request) -> SettingsResult {
         ),
         Some(&nav_control),
     );
-    let unavailable = settings_row(
-        "Project grouping and confirmations",
+    let confirm_checkbox = |cookie: &str, default: bool, name: &str, label: &str| {
+        format!(
+            "<label class=\"settings-toggle\"><input type=\"checkbox\" name=\"confirm_{name}\" value=\"1\"{}> {label}</label>",
+            if confirm_preference(req.headers(), cookie, default) {
+                " checked"
+            } else {
+                ""
+            }
+        )
+    };
+    let confirmations_control = format!(
+        "<form method=\"post\" action=\"/settings/general\">\
+         <input type=\"hidden\" name=\"confirmations_form\" value=\"1\">\
+         {} {} {} {} <button class=\"btn\" type=\"submit\">{}</button></form>",
+        confirm_checkbox(CONFIRM_UNPIN_COOKIE, false, "unpin", "Unpin"),
+        confirm_checkbox(CONFIRM_ARCHIVE_COOKIE, false, "archive", "Archive"),
+        confirm_checkbox(CONFIRM_DELETE_COOKIE, true, "delete", "Delete"),
+        confirm_checkbox(
+            CONFIRM_TERMINAL_CLOSE_COOKIE,
+            true,
+            "terminal_close",
+            "Terminal close",
+        ),
+        esc(&tr(locale, "save"))
+    );
+    let confirmations_row = settings_row(
+        "Confirmations",
         Some(
-            "Project grouping/order, the Working section and confirmation \
-             prompts have no consumer in the Rust sidebar yet and are not \
-             offered as dead controls.",
+            "Ask before unpinning, archiving, deleting a thread, or closing a \
+             terminal. Saved on this device.",
+        ),
+        Some(&confirmations_control),
+    );
+    let unavailable = settings_row(
+        "Project grouping",
+        Some(
+            "Project grouping/order and the Working section have no consumer \
+             in the Rust sidebar yet and are not offered as dead controls.",
         ),
         None,
     );
@@ -2407,7 +2453,8 @@ async fn general_page(State(app): State<App>, req: Request) -> SettingsResult {
             "{language_row}{row}\
              <h3 class=\"settings-subsection-title\">Notifications</h3>\
              {notifications_row}{in_app_row}\
-             <h3 class=\"settings-subsection-title\">Sidebar</h3>{nav_row}{unavailable}"
+             <h3 class=\"settings-subsection-title\">Sidebar</h3>{nav_row}{unavailable}\
+             <h3 class=\"settings-subsection-title\">Confirmations</h3>{confirmations_row}"
         ),
     );
     Ok(Html(render_shell(
@@ -2438,6 +2485,16 @@ struct GeneralForm {
     nav_issues: Option<String>,
     #[serde(default)]
     nav_usage: Option<String>,
+    #[serde(default)]
+    confirmations_form: Option<String>,
+    #[serde(default)]
+    confirm_unpin: Option<String>,
+    #[serde(default)]
+    confirm_archive: Option<String>,
+    #[serde(default)]
+    confirm_delete: Option<String>,
+    #[serde(default)]
+    confirm_terminal_close: Option<String>,
 }
 
 async fn general_form(
@@ -2505,6 +2562,7 @@ async fn general_form(
         && form.timestamp_format.is_none()
         && form.language.is_none()
         && form.nav_entries_form.is_none()
+        && form.confirmations_form.is_none()
     {
         // The checkbox has its own form; an unchecked submit arrives with
         // no field at all, which means "turn it off".
@@ -2528,6 +2586,22 @@ async fn general_form(
             header::SET_COOKIE,
             pref_set_cookie(NAV_ENTRIES_COOKIE, &entries.join(","), secure),
         );
+    }
+    if form.confirmations_form.is_some() {
+        for (cookie, enabled) in [
+            (CONFIRM_UNPIN_COOKIE, form.confirm_unpin.is_some()),
+            (CONFIRM_ARCHIVE_COOKIE, form.confirm_archive.is_some()),
+            (CONFIRM_DELETE_COOKIE, form.confirm_delete.is_some()),
+            (
+                CONFIRM_TERMINAL_CLOSE_COOKIE,
+                form.confirm_terminal_close.is_some(),
+            ),
+        ] {
+            response.headers_mut().append(
+                header::SET_COOKIE,
+                pref_set_cookie(cookie, if enabled { "1" } else { "0" }, secure),
+            );
+        }
     }
     response
 }

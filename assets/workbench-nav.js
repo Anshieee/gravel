@@ -22,4 +22,33 @@
       anchor.hidden = true;
     }
   }
+
+  const confirmPref = (name, fallback) => {
+    const value = cookie(name);
+    if (value === "1" || value === "true" || value === "on") return true;
+    if (value === "0" || value === "false" || value === "off") return false;
+    return fallback;
+  };
+  const yes = (enabled, text) => !enabled || window.confirm(text);
+  document.addEventListener("submit", event => {
+    const form = event.target;
+    if (!(form instanceof HTMLFormElement)) return;
+    const action = form.getAttribute("action") || "";
+    const submitter = event.submitter;
+    if (/\/pin$/.test(action)
+      && submitter?.value === "false"
+      && !yes(confirmPref("workbench_confirm_unpin", false), "Unpin this thread?")) {
+      event.preventDefault();
+    } else if (/\/archive$/.test(action)
+      && !yes(confirmPref("workbench_confirm_archive", false), "Archive this thread?")) {
+      event.preventDefault();
+    } else if (/\/delete$/.test(action)
+      && !yes(confirmPref("workbench_confirm_delete", true), "Delete this thread and its chat history?")) {
+      event.preventDefault();
+    } else if (/\/terminal\/session$/.test(action)
+      && submitter?.value === "close"
+      && !yes(confirmPref("workbench_confirm_terminal_close", true), "Close this terminal?")) {
+      event.preventDefault();
+    }
+  });
 })();

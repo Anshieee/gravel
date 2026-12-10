@@ -901,7 +901,7 @@ async fn handle_unary(
         "shell.openInEditor" => open_in_editor(payload).await,
         "agentSessions.scan" => Ok(agent_sessions_scan(app).await),
         "agentSessions.import" => agent_sessions_import(app, payload),
-        "server.discoverSourceControl" => Ok(discover_source_control()),
+        "server.discoverSourceControl" => Ok(discover_source_control_async().await),
         "server.getUsageSummary" => usage_summary(app, payload),
         "server.refreshUsageRates" => Ok(usage_pricing_value()),
         "tools.agentMcpServers" => Ok(json!({ "servers": crate::agent_mcp::list_servers() })),
@@ -3186,55 +3186,279 @@ fn path_executable(name: &str) -> bool {
     })
 }
 
-pub(crate) fn discover_source_control() -> Value {
+/// `<tool> --version` first line, best-effort (local CLIs answer
+/// immediately; a missing or failing binary yields `None`).
+fn probe_version(binary: &str) -> Option<String> {
+    let output = std::process::Command::new(binary)
+        .arg("--version")
+        .output()
+        .ok()?;
+    let text = String::from_utf8_lossy(&output.stdout).into_owned()
+        + &String::from_utf8_lossy(&output.stderr);
+    text.lines()
+        .next()
+        .map(str::trim)
+        .filter(|line| !line.is_empty())
+        .map(str::to_string)
+}
+
+fn env_first(names: &[&str]) -> Option<String> {
+    names
+        .iter()
+        .find_map(|name| std::env::var(name).ok())
+        .map(|value| value.trim().to_string())
+        .filter(|value| !value.is_empty())
+}
+
+fn auth_unknown() -> Value {
+    json!({ "status": "unknown", "account": null, "host": null, "detail": null })
+}
+
+async fn probe_http_auth(
+    url: &str,
+    host: &str,
+    build: impl FnOnce(reqwest::RequestBuilder) -> reqwest::RequestBuilder,
+) -> Value {
+    let client = reqwest::Client::builder()
+        .timeout(std::time::Duration::from_secs(3))
+        .redirect(reqwest::redirect::Policy::none())
+        .build();
+    let Ok(client) = client else {
+        return auth_unknown();
+    };
+    let response = build(client.get(url)).send().await;
+    match response {
+        Ok(response) if response.status().is_success() => {
+            let body = response.json::<Value>().await.unwrap_or(Value::Null);
+            let account = body
+                .get("username")
+                .or_else(|| body.get("login"))
+                .or_else(|| body.get("nickname"))
+                .or_else(|| body.get("displayName"))
+                .and_then(Value::as_str)
+                .map(str::to_string);
+            json!({
+                "status": "authenticated",
+                "account": account,
+                "host": host,
+                "detail": null,
+            })
+        }
+        Ok(response) if response.status().as_u16() == 401 || response.status().as_u16() == 403 => {
+            json!({
+                "status": "unauthenticated",
+                "account": null,
+                "host": host,
+                "detail": format!("host refused the configured credential (HTTP {})", response.status().as_u16()),
+            })
+        }
+        _ => auth_unknown(),
+    }
+}
+
+pub(crate) async fn discover_source_control_async() -> Value {
     let git_available = path_executable("git");
     let gh_available = path_executable("gh");
+    let jj_available = path_executable("jj");
     let provider_item = |kind: &str,
                          label: &str,
                          executable: Option<&str>,
                          available: bool,
-                         install_hint: &str|
+                         version: Option<String>,
+                         install_hint: &str,
+                         auth: Value|
      -> Value {
         let mut item = json!({
             "kind": kind,
             "label": label,
             "status": if available { "available" } else { "missing" },
-            "version": null,
+            "version": version,
             "installHint": install_hint,
             "detail": null,
-            "auth": { "status": "unknown", "account": null, "host": null, "detail": null },
+            "auth": auth,
         });
         if let Some(executable) = executable {
             item["executable"] = json!(executable);
         }
         item
     };
+    // GitHub: `gh auth status` probe (binary via WORKBENCH_GH_BIN).
+    let gh_override = std::env::var_os("WORKBENCH_GH_BIN").filter(|v| !v.is_empty());
+    let gh_usable = gh_available
+        || gh_override
+            .as_deref()
+            .is_some_and(|value| std::path::Path::new(value).exists());
+    let github_auth = if gh_usable {
+        let mut command = std::process::Command::new(
+            gh_override.as_deref().unwrap_or_else(|| std::ffi::OsStr::new("gh")),
+        );
+        command.args(["auth", "status", "--hostname", "github.com"]);
+        match command.output() {
+            Ok(output) => {
+                let text = String::from_utf8_lossy(&output.stdout).into_owned()
+                    + &String::from_utf8_lossy(&output.stderr);
+                let account = text.lines().find_map(|line| {
+                    line.split("account ")
+                        .nth(1)
+                        .map(|rest| rest.split_whitespace().next().unwrap_or_default().to_string())
+                        .filter(|account| !account.is_empty())
+                });
+                if output.status.success() {
+                    json!({
+                        "status": "authenticated",
+                        "account": account.clone(),
+                        "host": "github.com",
+                        "detail": null,
+                        "accounts": [{
+                            "host": "github.com",
+                            "account": account,
+                            "active": true,
+                            "authenticated": true,
+                        }],
+                    })
+                } else {
+                    json!({
+                        "status": "unauthenticated",
+                        "account": null,
+                        "host": "github.com",
+                        "detail": "gh is not signed in to github.com",
+                    })
+                }
+            }
+            Err(_) => auth_unknown(),
+        }
+    } else {
+        auth_unknown()
+    };
+    // REST token probes for the token-based forges.
+    let gitlab_auth = match env_first(&[
+        "WORKBENCH_GITLAB_TOKEN__GITLAB_COM",
+        "WORKBENCH_GITLAB_TOKEN",
+        "GITLAB_TOKEN",
+    ]) {
+        Some(token) => {
+            let base = env_first(&["WORKBENCH_GITLAB_API_BASE_URL"])
+                .unwrap_or_else(|| "https://gitlab.com/api/v4".to_string());
+            probe_http_auth(
+                &format!("{}/user", base.trim_end_matches('/')),
+                "gitlab.com",
+                |request| request.header("PRIVATE-TOKEN", token),
+            )
+            .await
+        }
+        None => auth_unknown(),
+    };
+    let forgejo_auth = match env_first(&[
+        "WORKBENCH_FORGEJO_TOKEN__CODEBERG_ORG",
+        "WORKBENCH_FORGEJO_TOKEN",
+        "FORGEJO_TOKEN",
+    ]) {
+        Some(token) => {
+            let base = env_first(&["WORKBENCH_FORGEJO_API_BASE_URL"])
+                .unwrap_or_else(|| "https://codeberg.org/api/v1".to_string());
+            probe_http_auth(
+                &format!("{}/user", base.trim_end_matches('/')),
+                "codeberg.org",
+                |request| request.header("Authorization", format!("token {token}")),
+            )
+            .await
+        }
+        None => auth_unknown(),
+    };
+    let bitbucket_auth = {
+        let email = env_first(&["WORKBENCH_BITBUCKET_EMAIL"]);
+        let token = env_first(&[
+            "WORKBENCH_BITBUCKET_API_TOKEN",
+            "WORKBENCH_BITBUCKET_TOKEN",
+            "BITBUCKET_TOKEN",
+        ]);
+        match (email, token) {
+            (Some(email), Some(token)) => {
+                let base = env_first(&["WORKBENCH_BITBUCKET_API_BASE_URL"])
+                    .unwrap_or_else(|| "https://api.bitbucket.org/2.0".to_string());
+                probe_http_auth(
+                    &format!("{}/user", base.trim_end_matches('/')),
+                    "bitbucket.org",
+                    |request| request.basic_auth(email, Some(token)),
+                )
+                .await
+            }
+            _ => auth_unknown(),
+        }
+    };
+    let azure_auth = match env_first(&[
+        "WORKBENCH_AZURE_DEVOPS_TOKEN",
+        "AZURE_DEVOPS_PAT",
+        "AZURE_DEVOPS_EXT_PAT",
+    ]) {
+        Some(token) => {
+            let base = env_first(&["WORKBENCH_AZURE_DEVOPS_BASE_URL"])
+                .unwrap_or_else(|| "https://app.vssps.visualstudio.com".to_string());
+            probe_http_auth(
+                &format!(
+                    "{}/_apis/profile/profiles/me?api-version=7.2",
+                    base.trim_end_matches('/')
+                ),
+                "dev.azure.com",
+                |request| request.basic_auth("", Some(token)),
+            )
+            .await
+        }
+        None => auth_unknown(),
+    };
+    let gitcafe_available = env_first(&[
+        "WORKBENCH_GITCAFE_TOKEN",
+        "CAFE_TOKEN",
+    ])
+    .is_some()
+        || std::env::vars().any(|(key, _)| key.starts_with("WORKBENCH_GITCAFE_TOKEN__"));
     let mut discovery = json!({
-        "versionControlSystems": [{
-            "kind": "git",
-            "implemented": true,
-            "label": "Git",
-            "executable": "git",
-            "status": if git_available { "available" } else { "missing" },
-            "version": null,
-            "installHint": "Install Git and make sure `git` is on PATH.",
-            "detail": null,
-        }],
+        "versionControlSystems": [
+            {
+                "kind": "git",
+                "implemented": true,
+                "label": "Git",
+                "executable": "git",
+                "status": if git_available { "available" } else { "missing" },
+                "version": probe_version("git"),
+                "installHint": "Install Git and make sure `git` is on PATH.",
+                "detail": null,
+            },
+            {
+                "kind": "jj",
+                "implemented": false,
+                "label": "Jujutsu",
+                "executable": "jj",
+                "status": if jj_available { "available" } else { "missing" },
+                "version": jj_available.then(|| probe_version("jj")).flatten(),
+                "installHint": "Install Jujutsu (jj) and make sure `jj` is on PATH.",
+                "detail": null,
+            },
+        ],
         "sourceControlProviders": [
-            provider_item("github", "GitHub", Some("gh"), gh_available,
-                "Install the GitHub CLI (gh) and run `gh auth login`."),
+            provider_item("github", "GitHub", Some("gh"), gh_usable,
+                gh_usable.then(|| probe_version(gh_override.as_deref().map(|v| v.to_string_lossy().into_owned()).as_deref().unwrap_or("gh"))).flatten(),
+                "Install the GitHub CLI (gh) and run `gh auth login`.", github_auth),
             provider_item("cursor-origin", "Cursor Origin", Some("origin"),
                 path_executable("origin")
                     || std::env::var_os("WORKBENCH_ORIGIN_BIN").is_some_and(|v| !v.is_empty()),
-                crate::cursor_origin::INSTALL_HINT),
-            provider_item("gitlab", "GitLab", None, true,
-                "Set WORKBENCH_GITLAB_TOKEN (or a host-scoped variant) on the host."),
-            provider_item("forgejo", "Forgejo", None, true,
-                "Set WORKBENCH_FORGEJO_TOKEN (or a host-scoped variant) on the host."),
-            provider_item("bitbucket", "Bitbucket", None, true,
-                "Set WORKBENCH_BITBUCKET_TOKEN (or a host-scoped variant) on the host."),
-            provider_item("azure-devops", "Azure DevOps", None, true,
-                "Set AZURE_DEVOPS_PAT (or a host-scoped variant) on the host."),
+                None,
+                crate::cursor_origin::INSTALL_HINT, auth_unknown()),
+            provider_item("gitlab", "GitLab", None, true, None,
+                "Set WORKBENCH_GITLAB_TOKEN (or a host-scoped variant) on the host.",
+                gitlab_auth),
+            provider_item("forgejo", "Forgejo", None, true, None,
+                "Set WORKBENCH_FORGEJO_TOKEN (or a host-scoped variant) on the host.",
+                forgejo_auth),
+            provider_item("bitbucket", "Bitbucket", None, true, None,
+                "Set WORKBENCH_BITBUCKET_TOKEN (or a host-scoped variant) on the host.",
+                bitbucket_auth),
+            provider_item("azure-devops", "Azure DevOps", None, true, None,
+                "Set AZURE_DEVOPS_PAT (or a host-scoped variant) on the host.",
+                azure_auth),
+            provider_item("gitcafe", "GitCafe", None, gitcafe_available, None,
+                "Set WORKBENCH_GITCAFE_TOKEN (or a host-scoped variant) on the host.",
+                auth_unknown()),
         ],
     });
     if crate::tanstack_source::enabled()
@@ -3245,7 +3469,9 @@ pub(crate) fn discover_source_control() -> Value {
             "TanStack Source",
             Some("src"),
             path_executable("src") || crate::tanstack_source::has_token(),
+            None,
             crate::tanstack_source::INSTALL_HINT,
+            auth_unknown(),
         ));
     }
     discovery

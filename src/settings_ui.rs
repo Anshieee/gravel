@@ -2509,7 +2509,7 @@ async fn project_delete(
 async fn source_control_page(State(app): State<App>, req: Request) -> SettingsResult {
     let theme = theme_from_headers(req.headers());
     let locale = locale_for_request(&app, req.headers());
-    let discovered = crate::ws::discover_source_control();
+    let discovered = crate::ws::discover_source_control_async().await;
     let mut rows = String::new();
     if let Some(items) = discovered
         .get("versionControlSystems")
@@ -2534,11 +2534,24 @@ async fn source_control_page(State(app): State<App>, req: Request) -> SettingsRe
             let status = item.get("status").and_then(Value::as_str).unwrap_or("unknown");
             let label = item.get("label").and_then(Value::as_str).unwrap_or("Provider");
             let hint = item.get("installHint").and_then(Value::as_str).unwrap_or_default();
+            let auth = item.get("auth").cloned().unwrap_or(Value::Null);
+            let auth_text = match auth.get("status").and_then(Value::as_str) {
+                Some("authenticated") => format!(
+                    "Signed in as {}.",
+                    esc(auth.get("account").and_then(Value::as_str).unwrap_or_default())
+                ),
+                Some("unauthenticated") => "Not signed in.".to_string(),
+                _ => "Sign-in is checked by the provider tool itself when used.".to_string(),
+            };
+            let version_text = item
+                .get("version")
+                .and_then(Value::as_str)
+                .map(|version| format!(" · {version}"))
+                .unwrap_or_default();
             rows.push_str(&settings_row(
                 &esc(label),
                 Some(&format!(
-                    "{} Auth is checked by the provider tool itself when used; \
-                     this host does not verify sign-in here.",
+                    "{}{version_text} {auth_text}",
                     esc(hint)
                 )),
                 Some(&status_pill(status)),

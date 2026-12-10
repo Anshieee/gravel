@@ -9874,7 +9874,7 @@ async fn tanstack_source_discovery_lookup_reviews_and_merge_use_the_source_api()
     merge["mergeMethod"] = json!("squash");
     let expected = [
         ("server.getConfig", json!({}), "/featureFlags/tanstackSource", json!(true)),
-        ("server.discoverSourceControl", json!({}), "/sourceControlProviders/6/kind",
+        ("server.discoverSourceControl", json!({}), "/sourceControlProviders/7/kind",
             json!("tanstack-source")),
         ("sourceControl.lookupRepository", json!({"provider":"tanstack-source","repository":"acme/demo"}),
             "/sshUrl", json!("https://source.tanstack.com/@acme/demo.git")),
@@ -13488,6 +13488,192 @@ async fn scheduled_task_fixed_time_upsert_computes_next_run() -> Result<()> {
 
     drop(socket);
     serve.abort();
+    Ok(())
+}
+
+/// `server.discoverSourceControl` probing over a real websocket:
+/// fixture `gh` (version + auth status) and loopback REST user
+/// endpoints for GitLab/Forgejo/Bitbucket/Azure token probes.
+#[cfg(unix)]
+#[tokio::test]
+async fn discover_source_control_probes_versions_and_auth() -> Result<()> {
+    use axum::response::IntoResponse as _;
+    use futures_util::{SinkExt as _, StreamExt as _};
+    use std::os::unix::fs::PermissionsExt as _;
+
+    struct EnvGuard {
+        _lock: EnvLockGuard,
+        previous: Vec<(&'static str, Option<std::ffi::OsString>)>,
+    }
+    impl EnvGuard {
+        fn set(vars: &[(&'static str, String)]) -> Self {
+            let lock = EnvLockGuard::acquire();
+            let previous = vars
+                .iter()
+                .map(|(name, _)| (*name, std::env::var_os(name)))
+                .collect();
+            // SAFETY: the env lock serializes env mutation in this binary.
+            unsafe {
+                for (name, value) in vars {
+                    std::env::set_var(name, value);
+                }
+            }
+            Self {
+                _lock: lock,
+                previous,
+            }
+        }
+    }
+    impl Drop for EnvGuard {
+        fn drop(&mut self) {
+            // SAFETY: same serialization as `set`.
+            unsafe {
+                for (name, value) in &self.previous {
+                    match value {
+                        Some(value) => std::env::set_var(name, value),
+                        None => std::env::remove_var(name),
+                    }
+                }
+            }
+        }
+    }
+
+    let directory = tempfile::tempdir()?;
+    let fixture = directory.path().join("fixture-gh");
+    std::fs::write(
+        &fixture,
+        r#"#!/bin/sh
+if [ "$1" = "--version" ]; then printf 'gh version 2.62.0 (2024-01-01)\n'; exit 0; fi
+if [ "$1" = "auth" ] && [ "$2" = "status" ]; then
+  printf 'github.com\n  ✓ Logged in to github.com account octocat (keyring)\n' >&2
+  exit 0
+fi
+echo "fixture gh: unsupported command: $*" >&2
+exit 1
+"#,
+    )?;
+    let mut perms = std::fs::metadata(&fixture)?.permissions();
+    perms.set_mode(0o755);
+    std::fs::set_permissions(&fixture, perms)?;
+    let _gh_guard = GhBinGuard::set(&fixture);
+
+    let probe_router = axum::Router::new()
+        .route(
+            "/api/v4/user",
+            axum::routing::get(|headers: axum::http::HeaderMap| async move {
+                if headers.get("PRIVATE-TOKEN").and_then(|v| v.to_str().ok()) == Some("glpat-test") {
+                    axum::Json(json!({ "username": "gitlabuser" })).into_response()
+                } else {
+                    (axum::http::StatusCode::UNAUTHORIZED, axum::Json(json!({})))
+                        .into_response()
+                }
+            }),
+        )
+        .route(
+            "/api/v1/user",
+            axum::routing::get(|headers: axum::http::HeaderMap| async move {
+                if headers.get("authorization").and_then(|v| v.to_str().ok()) == Some("token fj-test") {
+                    axum::Json(json!({ "login": "forgeuser" })).into_response()
+                } else {
+                    (axum::http::StatusCode::UNAUTHORIZED, axum::Json(json!({})))
+                        .into_response()
+                }
+            }),
+        )
+        .route(
+            "/2.0/user",
+            axum::routing::get(|headers: axum::http::HeaderMap| async move {
+                let _ = headers;
+                axum::Json(json!({ "nickname": "bbuser", "display_name": "BB User" }))
+            }),
+        )
+        .route(
+            "/_apis/profile/profiles/me",
+            axum::routing::get(|| async { axum::Json(json!({ "displayName": "Azure User" })) }),
+        );
+    let probe_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
+    let probe_port = probe_listener.local_addr()?.port();
+    let probe_serve = tokio::spawn(async move {
+        let _ = axum::serve(probe_listener, probe_router).await;
+    });
+    let base = format!("http://127.0.0.1:{probe_port}");
+    let _env_guard = EnvGuard::set(&[
+        ("WORKBENCH_GITLAB_TOKEN", "glpat-test".to_string()),
+        (
+            "WORKBENCH_GITLAB_API_BASE_URL",
+            format!("{base}/api/v4"),
+        ),
+        ("WORKBENCH_FORGEJO_TOKEN", "fj-test".to_string()),
+        (
+            "WORKBENCH_FORGEJO_API_BASE_URL",
+            format!("{base}/api/v1"),
+        ),
+        ("WORKBENCH_BITBUCKET_EMAIL", "dev@example.com".to_string()),
+        ("WORKBENCH_BITBUCKET_API_TOKEN", "bb-token".to_string()),
+        (
+            "WORKBENCH_BITBUCKET_API_BASE_URL",
+            format!("{base}/2.0"),
+        ),
+        ("AZURE_DEVOPS_PAT", "az-pat".to_string()),
+        ("WORKBENCH_AZURE_DEVOPS_BASE_URL", base.clone()),
+    ]);
+
+    let store = Store::open(Path::new(":memory:"))?;
+    let server = Server::new(store, directory.path().join("wt"), None, None)?;
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
+    let addr = listener.local_addr()?;
+    let serve_router = server.router();
+    let serve = tokio::spawn(async move {
+        let _ = axum::serve(listener, serve_router).await;
+    });
+    let (mut socket, _) =
+        tokio_tungstenite::connect_async(format!("ws://{addr}/ws?orchestrationProtocol=2"))
+            .await?;
+    socket
+        .send(tokio_tungstenite::tungstenite::Message::Text(
+            json!({"_tag": "Request", "id": 1, "tag": "server.discoverSourceControl", "payload": {}, "headers": []})
+                .to_string()
+                .into(),
+        ))
+        .await?;
+    let frame = socket.next().await.expect("frame")?;
+    let reply: Value = serde_json::from_str(&frame.into_text()?)?;
+    assert_eq!(reply["exit"]["_tag"], "Success", "{reply}");
+    let value = &reply["exit"]["value"];
+    let provider = |kind: &str| {
+        value["sourceControlProviders"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|item| item["kind"] == kind)
+            .unwrap_or_else(|| panic!("provider {kind} missing: {value}"))
+            .clone()
+    };
+    let github = provider("github");
+    assert_eq!(github["auth"]["status"], "authenticated", "{github}");
+    assert_eq!(github["auth"]["account"], "octocat");
+    assert!(github["version"].as_str().unwrap().contains("2.62.0"), "{github}");
+    assert_eq!(provider("gitlab")["auth"]["account"], "gitlabuser");
+    assert_eq!(provider("gitlab")["auth"]["status"], "authenticated");
+    assert_eq!(provider("forgejo")["auth"]["account"], "forgeuser");
+    assert_eq!(provider("bitbucket")["auth"]["account"], "bbuser");
+    assert_eq!(provider("azure-devops")["auth"]["account"], "Azure User");
+    assert_eq!(provider("gitcafe")["kind"], "gitcafe");
+    let systems = value["versionControlSystems"].as_array().unwrap();
+    let jj = systems
+        .iter()
+        .find(|item| item["kind"] == "jj")
+        .expect("jj discovery item");
+    assert_eq!(jj["implemented"], false);
+    let git = systems
+        .iter()
+        .find(|item| item["kind"] == "git")
+        .expect("git discovery item");
+    assert!(git["version"].as_str().is_some_and(|v| v.contains("git version")), "{git}");
+
+    drop(socket);
+    serve.abort();
+    probe_serve.abort();
     Ok(())
 }
 

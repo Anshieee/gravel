@@ -541,6 +541,59 @@ async fn appearance_preference_changes_the_workspace_theme_cookie() -> Result<()
 }
 
 #[tokio::test]
+async fn appearance_width_and_glass_preferences_persist_and_about_rows_render() -> Result<()> {
+    let directory = tempfile::tempdir()?;
+    let router = app(&directory, None, None)?;
+
+    let page = text(get(&router, "/settings/appearance").await?).await?;
+    assert!(page.contains("Chat width"), "{page}");
+    assert!(page.contains("Glass opacity"), "{page}");
+    assert!(page.contains("workbench_chat_width"), "appearance script: {page}");
+    assert!(page.contains("<option value=\"wide\""), "{page}");
+
+    let changed = form(&router, "/settings/appearance", "chat_width=wide".into()).await?;
+    assert_eq!(changed.status(), StatusCode::SEE_OTHER, "{changed:?}");
+    let cookie = changed.headers()[header::SET_COOKIE].to_str()?.to_string();
+    assert!(cookie.contains("workbench_chat_width=wide"), "{cookie}");
+
+    let changed = form(&router, "/settings/appearance", "glass_opacity=95".into()).await?;
+    assert_eq!(changed.status(), StatusCode::SEE_OTHER, "{changed:?}");
+    let cookie = changed.headers()[header::SET_COOKIE].to_str()?.to_string();
+    assert!(cookie.contains("workbench_glass_opacity=95"), "{cookie}");
+
+    // The saved prefs prefill the form on the next render.
+    let response = router
+        .clone()
+        .oneshot(
+            Request::get("/settings/appearance")
+                .header(header::HOST, "127.0.0.1:7878")
+                .header(
+                    header::COOKIE,
+                    "workbench_chat_width=wide; workbench_glass_opacity=95",
+                )
+                .body(Body::empty())?,
+        )
+        .await?;
+    let page = text(response).await?;
+    assert!(page.contains("<option value=\"wide\" selected>"), "{page}");
+    assert!(page.contains("value=\"95\""), "{page}");
+
+    // Invalid values are refused with the page, not persisted.
+    for body in ["chat_width=huge", "glass_opacity=10", "glass_opacity=abc"] {
+        let rejected = form(&router, "/settings/appearance", body.into()).await?;
+        assert_eq!(rejected.status(), StatusCode::BAD_REQUEST, "{body}");
+    }
+
+    // About: version, welcome and legal rows.
+    let page = text(get(&router, "/settings/about").await?).await?;
+    assert!(page.contains("Welcome page"), "{page}");
+    assert!(page.contains("Privacy policy"), "{page}");
+    assert!(page.contains("View licenses"), "{page}");
+    assert!(page.contains(env!("CARGO_PKG_VERSION")), "{page}");
+    Ok(())
+}
+
+#[tokio::test]
 async fn cli_imports_t3_backup_idempotently() -> Result<()> {
     let dir = tempfile::tempdir()?;
     let backup = dir.path().join("state.sqlite");

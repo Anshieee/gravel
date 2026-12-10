@@ -2,8 +2,8 @@
 
 ## Handoff (2026-12-10, PR reportState + Settings Projects batches)
 
-Current exact status-column counts: **109 Exercised / 376 Partial / 27
-Pending / 0 Unverified**. `cargo test` is green (382 unit + 106 HTTP,
+Current exact status-column counts: **110 Exercised / 375 Partial / 27
+Pending / 0 Unverified**. `cargo test` is green (382 unit + 107 HTTP,
 mobile 54 unit + 12 behavior;
 pre-existing parallel-load flakes in the heavy WS/Chromium tests pass
 serially and on rerun) and `cargo build` succeeds; the worktree is
@@ -158,6 +158,17 @@ scratch-binary Chromium screenshot
 (`/home/t3code/workbench-batch11-verification/workbench-diagnostics.png`).
 The diagnostics row moves to Exercised (desktop counters remain
 honestly "Unavailable" — no native sidecar).
+
+Just finished in the appearance/about batch: Appearance gained
+working Chat width + Glass opacity controls (validated cookies
+applied as CSS custom properties in both shells via
+`web::APPEARANCE_SCRIPT`), and About gained Welcome + Legal
+(privacy/licenses) rows. Exercised by
+`appearance_width_and_glass_preferences_persist_and_about_rows_render`
+and a scratch Chromium screenshot
+(`/home/t3code/workbench-batch12-verification/workbench-appearance.png`).
+About moves to Exercised; Appearance stays Partial (theme files,
+contrast, effort/math/animation controls absent).
 
 Next three batches:
 1. History-adjacent residuals: `preview.list`/`reportStatus`
@@ -735,7 +746,7 @@ Archive, Providers (catalog status), Access (link to `/access`), About
 |---|---|---|---|
 | `_chat.settings.tsx` (layout) | Settings modal shell across `/settings/*`, blurred workspace backdrop, section links, keyboard search and close | Partial | 2026-12-09 compared 1440×900 Devices settings with live 0.1.15, then used /, typed Browser, and opened the matching section with Enter. Search now filters both navigation labels and the visible page's `.settings-row` bodies with a "No settings match" state (`assets/workbench-settings.js`, asserted by `general_notifications_preferences_persist_and_drive_the_client_script`). Gaps: no cross-page search results, scoped project/environment controls. |
 | `_chat.settings.general.tsx` | `/settings/general` (`src/settings_ui.rs`: language, timestamp-format, thread-notification mode and in-app-toggle preferences persisting `workbench_language` / `workbench_timestamp_format` / `workbench_notification_mode` / `workbench_in_app_notifications`) | Partial | Exercised 2026-12-09 by `tests/http.rs settings_pages_batch2_preferences_and_readonly_pages` (12-hour transcript), `language_preference_negotiates_persists_and_localizes_web_and_ws_settings`, and `general_notifications_preferences_persist_and_drive_the_client_script` (section renders, mode cookie + selected state, unchecked checkbox writes 0, bad mode 400, script served). Side-by-side Chromium at 1440×1000: upstream `/settings/general` Notifications/Sidebar sections vs Workbench (`/home/t3code/workbench-notification-verification/{upstream-settings-general,workbench-general-nav}.png`). `assets/workbench-notifications.js` polls the agent-awareness inbox every 15 s, fires OS notifications/sound/in-app toasts per the cookies, and `assets/workbench-nav.js` hides unchecked footer entries (cookie `workbench_nav_entries`). Both are loaded in the workspace and settings shells. Confirmations are now offered too (unpin/archive/delete/terminal-close cookies, with upstream defaults and a submit interceptor in `workbench-nav.js`; delete has no web form yet). Gaps: project-grouping/order and the Working-section control are not offered; upstream's per-thread OS notification suppression while focused is not implemented; browser permission is requested through `Notification.requestPermission()` only when the mode is saved from a permission-capable page (the Workbench page does not yet prompt inline) |
-| `_chat.settings.appearance.tsx` | `/settings/appearance` | Partial | Theme cookie only; upstream appearance/theme files absent |
+| `_chat.settings.appearance.tsx` | `/settings/appearance` (`src/settings_ui.rs`: theme tiles + Interface section with chat-width select and glass-opacity range, persisted as validated cookies and applied as CSS vars by `web::APPEARANCE_SCRIPT` in both shells) | Partial | 2026-12-10 `tests/http.rs appearance_width_and_glass_preferences_persist_and_about_rows_render` (wide/95% persist + prefill, invalid values 400) and scratch Chromium at 1440×1000 (`/home/t3code/workbench-batch12-verification/workbench-appearance.png`). Gaps: upstream theme artwork/files, contrast, HTML-preview width, effort display, math rendering, panel animation and environment-identification controls absent |
 | `_chat.settings.chat.tsx` | `/settings/chat` (send-shortcut select → `workbench_send_shortcut` cookie consumed by `assets/workbench-composer.js`) | Partial | Same test (cookie persisted). The preference now applies to both the draft and existing-thread composers, with Ctrl/⌘+Enter always sending and Shift+Enter keeping a newline (`command_palette_asset_is_served_to_workspace_and_settings_shells` asserts the thread-composer branch). Gaps: no keybinding-system resolution; rich-text/slash/follow-up keys not offered |
 | `_chat.settings.diffs.tsx` | `/settings/diffs` (ignore-whitespace select → `workbench_diff_ignore_ws` cookie consumed by `panels::git_view` → `workspace::diff_opts` `git diff -w`) | Partial | Same test (whitespace-only change hidden with `-w`, shown with `=0`) and Chromium. The Git and run-diff pages now render a grouped, colour-coded unified diff component (`panels::render_diff_html`; `tests/http.rs git_panel_renders_colour_coded_file_diffs`; screenshot `/home/t3code/workbench-media-verification/diff-view.png`) with file headers, hunks, add/del lines and escaped content. Gaps: no per-file collapse/expand, side-by-side/inline-review comments, proactive diff panels, or upstream diff typography; default ignore=true matches via cookie absence. |
 | `_chat.settings.keybindings.tsx` | `/settings/keybindings` (`src/settings_ui.rs`: list/add/remove over the persisted rule store shared with WS `server.upsertKeybinding/removeKeybinding`) | Partial | Exercised 2026-12-09 by `tests/http.rs settings_pages_render_real_data_and_mutations_apply` (add → list → remove round-trip) and Chromium (seeded rule rendered). Gaps: no upstream default command catalogue/conflict detection or shortcut recorder; this web UI executes no bindings (clients reading `server.getConfig.keybindings` do) — see §11 |
@@ -757,7 +768,7 @@ Archive, Providers (catalog status), Access (link to `/access`), About
 | `_chat.settings.diagnostics.tsx` | `/settings/diagnostics` (`settings_diagnostics::diagnostics_page`, `diagnostics::sample`; Resource History section from the retained telemetry ring via `ws::resource_telemetry_history_value`, Trace Diagnostics aggregates from `ws::trace_diagnostics_value`) | Exercised | 2026-12-09 Chromium captures against live T3 at 1440×900 and 390×844; scratch PTY descendant appear/remove + SIGKILL/SIGINT runs; 2026-12-10 `tests/http.rs diagnostics_page_shows_retained_history_and_traces` (sampler warming → Retained samples + bucket table after the 1s tick) and a scratch-binary Chromium screenshot at 1440×1200 (`/home/t3code/workbench-batch11-verification/workbench-diagnostics.png`). Desktop-process counters stay "Unavailable" (no native sidecar) and collection is Linux-only, stated on the page |
 | `_chat.settings.labs.tsx` | `/settings/labs` `labs_page` (`src/settings_ui.rs`): Workflows on/off toggle posting to `/workflows/enable` | Partial | Exercised 2026-12-09 in the scratch Chromium run (Labs screenshot, toggle persisted through the enable form). Gaps: the only lab control; no other feature flags |
 | `_chat.settings.beta.tsx` | `/settings/beta` → 303 redirect to `/settings/labs` (`beta_redirect`, upstream's renamed-route behaviour) | Partial | Exercised 2026-12-09 by the settings integration test (303 + Location). Previously fell into the catch-all and 404'd. Gap: Labs page itself remains one-toggle (see its row) |
-| `_chat.settings.about.tsx` | `/settings/about` | Partial | Version only; upstream about/update/licenses scope larger |
+| `_chat.settings.about.tsx` | `/settings/about` (`src/settings_ui.rs`: App section version + Welcome rows, Legal section privacy-policy (upstream URL) + open-source-licenses rows) | Exercised | Same 2026-12-10 test (rows render, version matches the package) and scratch-binary curl. Organization row appears only under a managed policy (separate Pending row); updater controls have no counterpart on this host |
 | `_chat.settings.archived.tsx` | `/settings/archived` | Exercised | 2026-12-10 `tests/http.rs archived_settings_delete_removes_the_thread_and_its_rows`: archived page lists the thread with Restore + Delete, delete removes the thread and its messages, the page no longer lists it, and a non-archived thread is refused with 409. Delete requires an archived thread. |
 | `_chat.settings.open-source-licenses.tsx` | `/settings/open-source-licenses` (`src/settings_ui.rs`: name/version inventory parsed from the build's `Cargo.lock` via `include_str!`) | Partial | Same test (inventory renders, serde present) and Chromium (437 packages listed). Gaps: license *texts* are not bundled/generated (upstream serves a third-party-licenses manifest) |
 

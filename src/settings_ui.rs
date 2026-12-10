@@ -177,6 +177,27 @@ pub const CONFIRM_UNPIN_COOKIE: &str = "workbench_confirm_unpin";
 pub const CONFIRM_ARCHIVE_COOKIE: &str = "workbench_confirm_archive";
 pub const CONFIRM_DELETE_COOKIE: &str = "workbench_confirm_delete";
 pub const CONFIRM_TERMINAL_CLOSE_COOKIE: &str = "workbench_confirm_terminal_close";
+/// Cookie carrying the chat width preference
+/// (`compact` / `comfortable` / `wide`; upstream `chatWidth`).
+pub const CHAT_WIDTH_COOKIE: &str = "workbench_chat_width";
+/// Cookie carrying the glass opacity preference (40–100 percent;
+/// upstream `glassOpacity`).
+pub const GLASS_OPACITY_COOKIE: &str = "workbench_glass_opacity";
+
+pub(crate) fn chat_width_from_headers(headers: &HeaderMap) -> &'static str {
+    match cookie_value(headers, CHAT_WIDTH_COOKIE).as_deref() {
+        Some("compact") => "compact",
+        Some("wide") => "wide",
+        _ => "comfortable",
+    }
+}
+
+pub(crate) fn glass_opacity_from_headers(headers: &HeaderMap) -> u32 {
+    cookie_value(headers, GLASS_OPACITY_COOKIE)
+        .and_then(|value| value.trim().parse::<u32>().ok())
+        .filter(|value| (40..=100).contains(value))
+        .unwrap_or(80)
+}
 
 /// Whether a confirmation is enabled: an explicit cookie wins, otherwise
 /// the upstream default (unpin/archive off, delete/terminal-close on).
@@ -658,7 +679,7 @@ fn render_shell_with_dialog(
 <html lang="{lang}" data-appearance-mode="{mode}">
 <head><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1">
 <meta name="color-scheme" content="light dark">
-<title>{label} · {settings} · T3 Code</title><link rel="stylesheet" href="/workbench.css"></head>
+<title>{label} · {settings} · T3 Code</title><link rel="stylesheet" href="/workbench.css">{appearance_script}</head>
 <body class="{body_class}"><a class="skip-link" href="#settings-content">{skip}</a>
 {backdrop}
 <div class="settings-shell"{inert}>
@@ -684,6 +705,7 @@ fn render_shell_with_dialog(
         content = content,
         inert = if dialog.is_some() { " inert" } else { "" },
         dialog = dialog.unwrap_or_default(),
+        appearance_script = crate::web::APPEARANCE_SCRIPT,
     )
 }
 
@@ -797,23 +819,57 @@ fn appearance_tiles(locale: &str, current: ThemeMode) -> String {
     out
 }
 
-fn render_appearance(app: &App, theme: ThemeMode, locale: &str, error: Option<&str>) -> String {
+fn render_appearance(
+    app: &App,
+    theme: ThemeMode,
+    locale: &str,
+    headers: &HeaderMap,
+    error: Option<&str>,
+) -> String {
     let alert = error.map_or_else(String::new, |message| {
         format!("<p class=\"form-hint\" role=\"alert\">{}</p>", esc(message))
     });
     let body = format!("{alert}{}", appearance_tiles(locale, theme));
-    let interface_row = settings_row(
-        "Interface customization",
-        Some(
-            "Contrast, glass opacity, chat width, and typography are not yet \
-             part of the Rust build.",
+    let chat_width = chat_width_from_headers(headers);
+    let glass_opacity = glass_opacity_from_headers(headers);
+    let width_options = ["compact", "comfortable", "wide"]
+        .iter()
+        .map(|value| {
+            let selected = if *value == chat_width { " selected" } else { "" };
+            let label = match *value {
+                "compact" => "Compact",
+                "wide" => "Wide",
+                _ => "Comfortable (default)",
+            };
+            format!("<option value=\"{value}\"{selected}>{label}</option>")
+        })
+        .collect::<String>();
+    let interface_rows = format!(
+        "{}{}",
+        settings_row(
+            "Chat width",
+            Some("Set how wide messages and the composer can grow on large screens."),
+            Some(&format!(
+                "<form class=\"inline-form\" method=\"post\" action=\"/settings/appearance\">\
+                 <select name=\"chat_width\" aria-label=\"Chat width\">{width_options}</select>\
+                 <button class=\"btn\" type=\"submit\">Save</button></form>"
+            )),
         ),
-        None,
+        settings_row(
+            "Glass opacity",
+            Some("Higher values make menus, dialogs, and the composer more solid."),
+            Some(&format!(
+                "<form class=\"inline-form\" method=\"post\" action=\"/settings/appearance\">\
+                 <input type=\"range\" name=\"glass_opacity\" min=\"40\" max=\"100\" step=\"5\" value=\"{glass_opacity}\" aria-label=\"Glass opacity\">\
+                 <span>{glass_opacity}%</span>\
+                 <button class=\"btn\" type=\"submit\">Save</button></form>"
+            )),
+        ),
     );
     let content = format!(
         "{}{}",
         settings_section("color-scheme", &tr(locale, "color_scheme"), false, &body),
-        settings_section("interface", &tr(locale, "interface"), true, &interface_row),
+        settings_section("interface", &tr(locale, "interface"), true, &interface_rows),
     );
     render_shell(app, theme, locale,
          "/settings/appearance", "settings_appearance", &content)
@@ -824,12 +880,14 @@ type SettingsResult = Result<Html<String>, ApiError>;
 async fn appearance_page(State(app): State<App>, req: Request) -> SettingsResult {
     let theme = theme_from_headers(req.headers());
     let locale = locale_for_request(&app, req.headers());
-    Ok(Html(render_appearance(&app, theme, locale, None)))
+    Ok(Html(render_appearance(&app, theme, locale, req.headers(), None)))
 }
 
 #[derive(Deserialize)]
 struct AppearanceForm {
-    theme: String,
+    theme: Option<String>,
+    chat_width: Option<String>,
+    glass_opacity: Option<String>,
 }
 
 async fn appearance_form(
@@ -838,17 +896,18 @@ async fn appearance_form(
     headers: HeaderMap,
     Form(form): Form<AppearanceForm>,
 ) -> Response {
-    let Some(mode) = ThemeMode::parse(&form.theme) else {
-        return (
+    let fail = |message: &str| {
+        (
             StatusCode::BAD_REQUEST,
             Html(render_appearance(
                 &app,
                 theme_from_headers(&headers),
                 locale_for_request(&app, &headers),
-                Some("Choose System, Light, or Dark."),
+                &headers,
+                Some(message),
             )),
         )
-            .into_response();
+            .into_response()
     };
     let secure = uri.scheme_str() == Some("https")
         || headers
@@ -860,10 +919,37 @@ async fn appearance_form(
                     .next()
                     .is_some_and(|proto| proto.trim() == "https")
             });
+    let mut cookies: Vec<HeaderValue> = Vec::new();
+    if let Some(theme) = form.theme.as_deref() {
+        let Some(mode) = ThemeMode::parse(theme) else {
+            return fail("Choose System, Light, or Dark.");
+        };
+        cookies.push(theme_set_cookie(mode, secure));
+    }
+    if let Some(width) = form.chat_width.as_deref() {
+        let width = width.trim();
+        if !matches!(width, "compact" | "comfortable" | "wide") {
+            return fail("Choose Compact, Comfortable, or Wide chat width.");
+        }
+        cookies.push(pref_set_cookie(CHAT_WIDTH_COOKIE, width, secure));
+    }
+    if let Some(opacity) = form.glass_opacity.as_deref() {
+        let Ok(opacity) = opacity.trim().parse::<i64>() else {
+            return fail("Glass opacity must be a whole percentage.");
+        };
+        if !(40..=100).contains(&opacity) {
+            return fail("Glass opacity must be between 40 and 100.");
+        }
+        cookies.push(pref_set_cookie(
+            GLASS_OPACITY_COOKIE,
+            &opacity.to_string(),
+            secure,
+        ));
+    }
     let mut response = Redirect::to("/settings/appearance").into_response();
-    response
-        .headers_mut()
-        .insert(header::SET_COOKIE, theme_set_cookie(mode, secure));
+    for cookie in cookies {
+        response.headers_mut().append(header::SET_COOKIE, cookie);
+    }
     response
 }
 
@@ -1242,7 +1328,29 @@ async fn about_page(State(app): State<App>, req: Request) -> SettingsResult {
         Some(&tr(locale, "current_version_description")),
         Some(&format!("<code>{}</code>", esc(env!("CARGO_PKG_VERSION")))),
     );
-    let content = settings_section("about", "App", true, &row);
+    let welcome_row = settings_row(
+        "Welcome page",
+        Some("See your agents, import projects, and set up your phone."),
+        Some("<a class=\"btn\" href=\"/welcome\">Open</a>"),
+    );
+    let legal_rows = format!(
+        "{}{}",
+        settings_row(
+            "Privacy policy",
+            Some("How we handle your data, including the pseudonymous product usage data T3 Code collects."),
+            Some("<a class=\"btn\" href=\"https://t3.codes/privacy-policy\" target=\"_blank\" rel=\"noreferrer noopener\">View policy</a>"),
+        ),
+        settings_row(
+            "Open-source licenses",
+            Some("Notices for dependencies, assets, and optional tools used by T3 Code."),
+            Some("<a class=\"btn\" href=\"/settings/open-source-licenses\">View licenses</a>"),
+        ),
+    );
+    let content = format!(
+        "{}{}",
+        settings_section("about", "App", true, &format!("{row}{welcome_row}")),
+        settings_section("legal", "Legal", true, &legal_rows),
+    );
     Ok(Html(render_shell(
         &app,
         theme,

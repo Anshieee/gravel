@@ -15,6 +15,11 @@ use crate::store::{ApprovalRequest, Message, Project, QueuedPrompt, Thread, Thre
 
 pub const CSS: &str = include_str!("../assets/workbench.css");
 
+/// Applies the cookie-backed appearance preferences (chat width, glass
+/// opacity) as CSS custom properties before first paint. Shared by the
+/// workspace shell and the settings shell.
+pub(crate) const APPEARANCE_SCRIPT: &str = r#"<script>(function(){try{var c=document.cookie;var w=(c.match(/(?:^|; )workbench_chat_width=([^;]*)/)||[])[1];var widths={compact:"38rem",comfortable:"46rem",wide:"64rem"};if(w&&widths[w])document.documentElement.style.setProperty("--chat-content-max-width",widths[w]);var g=parseInt((c.match(/(?:^|; )workbench_glass_opacity=([^;]*)/)||[])[1],10);if(g>=40&&g<=100)document.documentElement.style.setProperty("--glass-opacity",g+"%");}catch(e){}})();</script>"#;
+
 pub struct Page<'a> {
     pub projects: &'a [Project],
     pub threads: &'a [Thread],
@@ -335,7 +340,8 @@ fn head_html(title: &str, refresh_url: Option<i64>, lang: &str) -> String {
          {refresh}\
          <title>{title}</title>\n\
          <link rel=\"stylesheet\" href=\"/workbench.css\">\n\
-         </head>\n"
+         {appearance_script}\n\
+         </head>\n", appearance_script = APPEARANCE_SCRIPT
     )
 }
 

@@ -1670,6 +1670,8 @@ fn parse_bitbucket_reviews(bytes: &[u8], repo: &ValidatedRepo) -> Result<Vec<Rev
                 review_decision: None,
                 check_summary: None,
                 body: r.description,
+                review_request_logins: Vec::new(),
+                latest_review_logins: Vec::new(),
             }
         })
         .collect())
@@ -1919,6 +1921,8 @@ fn azure_pull_request_to_review(repo: &ValidatedRepo, raw: RawAzurePullRequest) 
         review_decision: None,
         check_summary: None,
         body: raw.description,
+        review_request_logins: Vec::new(),
+        latest_review_logins: Vec::new(),
     })
 }
 

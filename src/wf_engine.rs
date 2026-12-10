@@ -5175,6 +5175,8 @@ fn parse_gh_prs(text: &str) -> Result<Vec<crate::forge::PullRequest>, Flow> {
                 .map(str::to_string),
             check_summary: None,
             body: item.get("body").and_then(Json::as_str).map(str::to_string),
+            review_request_logins: Vec::new(),
+            latest_review_logins: Vec::new(),
         })
         .collect())
 }

@@ -352,6 +352,8 @@ fn parse_pulls(bytes: &[u8], repo: &Repo) -> Result<Vec<PullRequest>> {
             review_decision: None,
             check_summary: None,
             body: None,
+            review_request_logins: Vec::new(),
+            latest_review_logins: Vec::new(),
         });
         if pulls.len() >= LIST_LIMIT {
             break;

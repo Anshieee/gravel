@@ -1488,6 +1488,8 @@ fn parse_gitlab_reviews(bytes: &[u8]) -> Result<Vec<Review>> {
             review_decision: None,
             check_summary: None,
             body: r.description,
+            review_request_logins: Vec::new(),
+            latest_review_logins: Vec::new(),
         })
         .collect())
 }
@@ -1683,6 +1685,8 @@ fn parse_forgejo_reviews(bytes: &[u8]) -> Result<Vec<Review>> {
                 review_decision: None,
                 check_summary: None,
                 body: r.body,
+                review_request_logins: Vec::new(),
+                latest_review_logins: Vec::new(),
             }
         })
         .collect())

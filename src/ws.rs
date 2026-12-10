@@ -7186,6 +7186,15 @@ fn parse_origin(origin: &str) -> (String, String) {
 }
 
 async fn list_forge_prs(cwd: &std::path::Path) -> Result<ForgeList, String> {
+    list_forge_prs_for_state(cwd, "open").await
+}
+
+/// State-aware listing: the GitHub driver reads the requested state;
+/// the REST drivers list open rows only and callers narrow by state.
+async fn list_forge_prs_for_state(
+    cwd: &std::path::Path,
+    state: &str,
+) -> Result<ForgeList, String> {
     // A project that is not a checkout (or has no remote) has no forge to
     // list pull requests from. Check before running any driver so a fake
     // `gh` in a test environment cannot invent rows for an unrelated
@@ -7273,7 +7282,7 @@ async fn list_forge_prs(cwd: &std::path::Path) -> Result<ForgeList, String> {
             prs,
         });
     }
-    let prs = crate::forge::pull_requests(cwd)
+    let prs = crate::forge::pull_requests_for_state(cwd, state)
         .await
         .map_err(|error| format!("{error:#}"))?;
     let (host, repository) = match crate::workspace::remote_origin(cwd).await {
@@ -7400,9 +7409,18 @@ fn pr_list_entry(
     project_id: i64,
     project_title: &str,
     repository: &str,
+    viewer: Option<&str>,
 ) -> Value {
     let created = pr.created_at.clone().unwrap_or_else(|| iso_utc(0));
-    json!({
+    // Upstream `toEntry`: requested from the viewer and not authored by them.
+    let viewer_review_requested = viewer.is_some_and(|viewer| {
+        let author_login = pr.author.as_ref().map(|a| a.login.to_ascii_lowercase());
+        author_login.as_deref() != Some(&viewer.to_ascii_lowercase())
+            && pr.review_request_logins
+                .iter()
+                .any(|login| login.eq_ignore_ascii_case(viewer))
+    });
+    let mut value = json!({
         "provider": kind,
         "host": host,
         "projectId": project_id.to_string(),
@@ -7421,7 +7439,21 @@ fn pr_list_entry(
         "deletions": 0,
         "createdAt": created,
         "updatedAt": pr.updated_at.clone().unwrap_or_else(|| iso_utc(0)),
-    })
+        "observedAt": now_millis(),
+        "viewerReviewRequested": viewer_review_requested,
+        "labels": pr.labels.iter().map(|name| json!({ "name": name })).collect::<Vec<_>>(),
+    });
+    if let Some(decision) = pr
+        .review_decision
+        .as_deref()
+        .and_then(upstream_review_decision)
+    {
+        value["reviewDecision"] = json!(decision);
+    }
+    if let Some(checks_state) = pr.check_summary.as_ref().and_then(checks_state_from_counts) {
+        value["checksState"] = json!(checks_state);
+    }
+    value
 }
 
 fn filtered_projects(app: &App, payload: &Value) -> Result<Vec<crate::store::Project>, String> {
@@ -7445,6 +7477,97 @@ fn filtered_projects(app: &App, payload: &Value) -> Result<Vec<crate::store::Pro
     Ok(projects)
 }
 
+/// Upstream `toEntry`'s viewer-requested test for one listed row.
+fn pr_viewer_review_requested(pr: &crate::forge::PullRequest, viewer: Option<&str>) -> bool {
+    viewer.is_some_and(|viewer| {
+        let author_login = pr.author.as_ref().map(|a| a.login.to_ascii_lowercase());
+        author_login.as_deref() != Some(&viewer.to_ascii_lowercase())
+            && pr.review_request_logins
+                .iter()
+                .any(|login| login.eq_ignore_ascii_case(viewer))
+    })
+}
+
+/// Port of upstream `matchesRowFilters` + `resolvePullRequestAuthorFilter`.
+fn pr_matches_row_filters(
+    pr: &crate::forge::PullRequest,
+    filters: &Value,
+    viewer: Option<&str>,
+) -> bool {
+    let text = |container: &Value, key: &str| {
+        container
+            .get(key)
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|text| !text.is_empty())
+            .map(str::to_string)
+    };
+    if let Some(draft) = text(filters, "draft")
+        && pr.is_draft != (draft == "only")
+    {
+        return false;
+    }
+    // Unreported review/checks state passes, like upstream's
+    // `undefined` branches; reported state must match.
+    let decision = pr
+        .review_decision
+        .as_deref()
+        .and_then(upstream_review_decision);
+    if let Some(review) = text(filters, "review")
+        && decision.is_some()
+        && decision != Some(review.as_str())
+    {
+        return false;
+    }
+    if let Some(checks) = text(filters, "checks")
+        && let Some(checks_state) = pr.check_summary.as_ref().and_then(checks_state_from_counts)
+        && checks_state != checks
+    {
+        return false;
+    }
+    let holds = |name: &str| {
+        pr.labels
+            .iter()
+            .any(|label| label.eq_ignore_ascii_case(name.trim()))
+    };
+    if let Some(groups) = filters.get("labels").and_then(Value::as_array) {
+        for group in groups {
+            let Some(names) = group.as_array() else {
+                continue;
+            };
+            if !names
+                .iter()
+                .filter_map(Value::as_str)
+                .any(|name| holds(name))
+            {
+                return false;
+            }
+        }
+    }
+    if let Some(excluded) = filters.get("excludedLabels").and_then(Value::as_array)
+        && excluded
+            .iter()
+            .filter_map(Value::as_str)
+            .any(|name| holds(name))
+    {
+        return false;
+    }
+    if let Some(author) = text(filters, "author") {
+        let resolved = if author.eq_ignore_ascii_case("@me")
+            || author.eq_ignore_ascii_case("me")
+        {
+            viewer.map(str::to_string).unwrap_or(author.clone())
+        } else {
+            author
+        };
+        let login = pr.author.as_ref().map(|a| a.login.as_str());
+        if !login.is_some_and(|login| login.eq_ignore_ascii_case(&resolved)) {
+            return false;
+        }
+    }
+    true
+}
+
 async fn pull_requests_list(app: &App, payload: &Value) -> Result<Value, String> {
     let state_filter = payload
         .get("state")
@@ -7452,6 +7575,19 @@ async fn pull_requests_list(app: &App, payload: &Value) -> Result<Value, String>
         .unwrap_or("open")
         .trim()
         .to_ascii_lowercase();
+    if !matches!(state_filter.as_str(), "all" | "open" | "closed" | "merged") {
+        return Err(format!("invalid state: {state_filter}"));
+    }
+    let involvement = payload
+        .get("involvement")
+        .and_then(Value::as_str)
+        .unwrap_or("all")
+        .trim()
+        .to_ascii_lowercase();
+    if !matches!(involvement.as_str(), "all" | "authored" | "reviewing") {
+        return Err(format!("invalid involvement: {involvement}"));
+    }
+    let filters = payload.get("filters").cloned().unwrap_or(Value::Null);
     let host_filter = payload
         .get("host")
         .and_then(Value::as_str)
@@ -7469,17 +7605,34 @@ async fn pull_requests_list(app: &App, payload: &Value) -> Result<Value, String>
         .and_then(Value::as_u64)
         .unwrap_or(100)
         .clamp(1, 500) as usize;
+    // Continuation offset into the merged, sorted result. Upstream
+    // keys cursors per repository slice; ours stores one global offset
+    // under every contributing project's key (clients treat cursors as
+    // opaque and pass the record back whole).
+    let start = payload
+        .get("cursors")
+        .and_then(Value::as_object)
+        .and_then(|cursors| {
+            cursors
+                .values()
+                .filter_map(|value| value.as_str())
+                .filter_map(|text| text.trim().parse::<usize>().ok())
+                .next()
+        })
+        .unwrap_or(0);
     let mut entries: Vec<Value> = Vec::new();
     let mut errors: Vec<Value> = Vec::new();
     let mut providers_map: std::collections::BTreeMap<(String, String), (usize, Vec<String>)> =
         Default::default();
+    let mut viewers_map: std::collections::BTreeMap<String, String> = Default::default();
+    let mut contributing_projects: Vec<String> = Vec::new();
     for project in filtered_projects(app, payload)? {
         let title = if project.name.trim().is_empty() {
             project.path.clone()
         } else {
             project.name.clone()
         };
-        match list_forge_prs(std::path::Path::new(&project.path)).await {
+        match list_forge_prs_for_state(std::path::Path::new(&project.path), &state_filter).await {
             Ok(list) => {
                 if let Some(host) = &host_filter
                     && host != &list.host
@@ -7490,6 +7643,29 @@ async fn pull_requests_list(app: &App, payload: &Value) -> Result<Value, String>
                 let slot = providers_map.entry(key).or_insert_with(|| (0, Vec::new()));
                 slot.0 += 1;
                 slot.1.push(project.id.to_string());
+                // Viewer login per GitHub host (other drivers expose no
+                // viewer read here, so involvement/filter `@me` simply
+                // has no viewer on those hosts).
+                let viewer: Option<String> = if list.kind == "github" {
+                    if let Some(viewer) = viewers_map.get(&list.host) {
+                        Some(viewer.clone())
+                    } else {
+                        match crate::forge::pr_routing_identity(
+                            std::path::Path::new(&project.path),
+                            &list.host,
+                        )
+                        .await
+                        {
+                            Ok((_, login)) => {
+                                viewers_map.insert(list.host.clone(), login.clone());
+                                Some(login)
+                            }
+                            Err(_) => None,
+                        }
+                    }
+                } else {
+                    None
+                };
                 for pr in &list.prs {
                     let state = pr_state(&pr.state);
                     if state_filter != "all" && state != state_filter {
@@ -7498,6 +7674,31 @@ async fn pull_requests_list(app: &App, payload: &Value) -> Result<Value, String>
                     if !query.is_empty() && !pr.title.to_lowercase().contains(&query) {
                         continue;
                     }
+                    let author_login =
+                        pr.author.as_ref().map(|a| a.login.to_ascii_lowercase());
+                    let authored = viewer.as_deref().is_some_and(|viewer| {
+                        author_login.as_deref() == Some(&viewer.to_ascii_lowercase())
+                    });
+                    let reviewing = pr_viewer_review_requested(pr, viewer.as_deref())
+                        || viewer.as_deref().is_some_and(|viewer| {
+                            pr.latest_review_logins
+                                .iter()
+                                .any(|login| login.eq_ignore_ascii_case(viewer))
+                        });
+                    if involvement == "authored" && !authored {
+                        continue;
+                    }
+                    if involvement == "reviewing" && !reviewing {
+                        continue;
+                    }
+                    if !filters.is_null()
+                        && !pr_matches_row_filters(pr, &filters, viewer.as_deref())
+                    {
+                        continue;
+                    }
+                    if !contributing_projects.contains(&project.id.to_string()) {
+                        contributing_projects.push(project.id.to_string());
+                    }
                     entries.push(pr_list_entry(
                         pr,
                         &list.kind,
@@ -7505,6 +7706,7 @@ async fn pull_requests_list(app: &App, payload: &Value) -> Result<Value, String>
                         project.id,
                         &title,
                         &list.repository,
+                        viewer.as_deref(),
                     ));
                 }
             }
@@ -7523,8 +7725,19 @@ async fn pull_requests_list(app: &App, payload: &Value) -> Result<Value, String>
             .unwrap_or_default()
             .cmp(a["updatedAt"].as_str().unwrap_or_default())
     });
-    let truncated = entries.len() > limit;
-    entries.truncate(limit);
+    let total = entries.len();
+    let start = start.min(total);
+    let end = (start + limit).min(total);
+    let truncated = end < total;
+    let page: Vec<Value> = entries.into_iter().skip(start).take(limit).collect();
+    let next_cursors: serde_json::Map<String, Value> = if truncated {
+        contributing_projects
+            .iter()
+            .map(|id| (id.clone(), json!(end.to_string())))
+            .collect()
+    } else {
+        serde_json::Map::new()
+    };
     let providers: Vec<Value> = providers_map
         .into_iter()
         .map(|((kind, host), (count, ids))| {
@@ -7534,16 +7747,22 @@ async fn pull_requests_list(app: &App, payload: &Value) -> Result<Value, String>
                 "searchesOnHost": false,
                 "projectCount": count.max(1),
                 "projectIds": ids,
+                "configured": viewers_map.contains_key(&host),
+                "detail": Value::Null,
             })
         })
         .collect();
+    let viewers: serde_json::Map<String, Value> = viewers_map
+        .into_iter()
+        .map(|(host, login)| (host, json!(login)))
+        .collect();
     Ok(json!({
-        "viewers": {},
+        "viewers": viewers,
         "providers": providers,
-        "entries": entries,
+        "entries": page,
         "errors": errors,
         "truncated": truncated,
-        "nextCursors": {},
+        "nextCursors": next_cursors,
     }))
 }
 

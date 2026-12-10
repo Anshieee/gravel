@@ -13707,6 +13707,203 @@ async fn settings_project_update_form_persists_pin_archive_model_and_env() -> Re
     Ok(())
 }
 
+/// `pullRequests.list` depth: state-aware GitHub listing, viewer
+/// resolution, involvement (authored/reviewing), row filters
+/// (draft/review/checks/labels/author), entry completeness and
+/// cursor paging over a real websocket with a fixture `gh`.
+#[cfg(unix)]
+#[tokio::test]
+async fn pull_requests_list_state_involvement_filters_and_cursors_with_fixture_gh() -> Result<()> {
+    use futures_util::{SinkExt as _, StreamExt as _};
+    use std::os::unix::fs::PermissionsExt as _;
+
+    let directory = tempfile::tempdir()?;
+    for arguments in [
+        ["init", "--quiet"].as_slice(),
+        &["remote", "add", "origin", "https://github.com/example/repo.git"],
+    ] {
+        assert!(std::process::Command::new("git")
+            .args(arguments)
+            .current_dir(directory.path())
+            .status()?
+            .success());
+    }
+
+    let fixture = directory.path().join("fixture-gh");
+    std::fs::write(
+        &fixture,
+        r#"#!/bin/sh
+state="open"
+for a in "$@"; do case "$a" in --state=*) state=${a#--state=} ;; esac; done
+if [ "$1" = "api" ] && [ "$2" = "user" ]; then
+  printf '{"id":12345,"login":"octocat"}\n'; exit 0
+fi
+if [ "$1" = "pr" ] && [ "$2" = "list" ]; then
+  case "$state" in
+    open) cat <<'JSON'
+[{"number":42,"title":"Fix the frobnicate","url":"https://github.com/example/repo/pull/42","state":"OPEN","isDraft":false,"author":{"login":"octocat"},"headRefName":"fix/frob","baseRefName":"main","labels":[{"name":"bug"},{"name":"priority"}],"reviewDecision":"REVIEW_REQUIRED","statusCheckRollup":[{"__typename":"CheckRun","name":"ci","status":"COMPLETED","conclusion":"SUCCESS"}],"createdAt":"2026-12-01T10:00:00Z","updatedAt":"2026-12-03T10:00:00Z","reviewRequests":[],"latestReviews":[]},{"number":43,"title":"Needs your eyes","url":"https://github.com/example/repo/pull/43","state":"OPEN","isDraft":false,"author":{"login":"hubot"},"headRefName":"eyes","baseRefName":"main","labels":[],"statusCheckRollup":[{"__typename":"StatusContext","name":"lint","state":"FAILURE"}],"createdAt":"2026-12-01T10:00:00Z","updatedAt":"2026-12-02T10:00:00Z","reviewRequests":["octocat"],"latestReviews":[]},{"number":44,"title":"Reviewed by you","url":"https://github.com/example/repo/pull/44","state":"OPEN","isDraft":true,"author":{"login":"mona"},"headRefName":"reviewed","baseRefName":"main","labels":[{"name":"enhancement"}],"reviewDecision":"APPROVED","statusCheckRollup":[],"createdAt":"2026-12-01T10:00:00Z","updatedAt":"2026-12-01T10:00:00Z","reviewRequests":[],"latestReviews":[{"author":{"login":"octocat"}}]}]
+JSON
+      exit 0 ;;
+    closed) cat <<'JSON'
+[{"number":7,"title":"Closed cleanup","url":"https://github.com/example/repo/pull/7","state":"CLOSED","isDraft":false,"author":{"login":"hubot"},"headRefName":"cleanup","baseRefName":"main","labels":[],"createdAt":"2026-11-01T10:00:00Z","updatedAt":"2026-11-02T10:00:00Z","reviewRequests":[],"latestReviews":[]},{"number":9,"title":"Merged work","url":"https://github.com/example/repo/pull/9","state":"MERGED","isDraft":false,"author":{"login":"hubot"},"headRefName":"merged-work","baseRefName":"main","labels":[],"createdAt":"2026-11-01T10:00:00Z","updatedAt":"2026-11-03T10:00:00Z","reviewRequests":[],"latestReviews":[]}]
+JSON
+      exit 0 ;;
+  esac
+fi
+echo "fixture gh: unsupported command: $*" >&2
+exit 1
+"#,
+    )?;
+    let mut perms = std::fs::metadata(&fixture)?.permissions();
+    perms.set_mode(0o755);
+    std::fs::set_permissions(&fixture, perms)?;
+    let _gh_guard = GhBinGuard::set(&fixture);
+
+    let store = Store::open(Path::new(":memory:"))?;
+    let project = store.add_project(directory.path().to_str().unwrap(), "Demo")?;
+    let server = Server::new(store, directory.path().join("wt"), None, None)?;
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
+    let addr = listener.local_addr()?;
+    let serve_router = server.router();
+    let serve = tokio::spawn(async move {
+        let _ = axum::serve(listener, serve_router).await;
+    });
+    let (mut socket, _) =
+        tokio_tungstenite::connect_async(format!("ws://{addr}/ws?orchestrationProtocol=2"))
+            .await?;
+    type ClientSocket = tokio_tungstenite::WebSocketStream<
+        tokio_tungstenite::MaybeTlsStream<tokio::net::TcpStream>,
+    >;
+    async fn recv_json(socket: &mut ClientSocket) -> Result<Value> {
+        let message = tokio::time::timeout(Duration::from_secs(10), socket.next())
+            .await?
+            .expect("frame")?;
+        Ok(serde_json::from_str(&message.into_text()?)?)
+    }
+    let mut next_id = 0i64;
+    macro_rules! list {
+        ($payload:expr) => {{
+            next_id += 1;
+            let payload: Value = $payload;
+            socket
+                .send(tokio_tungstenite::tungstenite::Message::Text(
+                    json!({"_tag": "Request", "id": next_id, "tag": "pullRequests.list", "payload": payload, "headers": []})
+                        .to_string()
+                        .into(),
+                ))
+                .await?;
+            let reply = recv_json(&mut socket).await?;
+            assert_eq!(reply["exit"]["_tag"], "Success", "{reply}");
+            reply["exit"]["value"].clone()
+        }};
+    }
+    let numbers = |value: &Value| -> Vec<i64> {
+        value["entries"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|entry| entry["number"].as_i64().unwrap())
+            .collect()
+    };
+    let base = json!({ "projectId": project.id.to_string() });
+
+    // Open list: viewer resolved, complete entries, sorted newest first.
+    let value = list!(base.clone());
+    assert_eq!(numbers(&value), vec![42, 43, 44], "{value}");
+    assert_eq!(value["viewers"]["github.com"], "octocat");
+    assert_eq!(value["providers"][0]["configured"], true);
+    let entries = value["entries"].as_array().unwrap();
+    assert_eq!(entries[0]["labels"][0]["name"], "bug");
+    assert_eq!(entries[0]["reviewDecision"], "review-required");
+    assert_eq!(entries[0]["checksState"], "passing");
+    assert_eq!(entries[0]["viewerReviewRequested"], false);
+    assert_eq!(entries[1]["viewerReviewRequested"], true, "{value}");
+    assert_eq!(entries[1]["checksState"], "failing");
+    assert!(entries[0]["observedAt"].as_i64().unwrap() > 0);
+
+    // State-aware listing.
+    let mut payload = base.clone();
+    payload["state"] = json!("closed");
+    assert_eq!(numbers(&list!(payload)), vec![7]);
+    let mut payload = base.clone();
+    payload["state"] = json!("merged");
+    assert_eq!(numbers(&list!(payload)), vec![9]);
+    let mut payload = base.clone();
+    payload["state"] = json!("all");
+    assert_eq!(numbers(&list!(payload)), vec![42, 43, 44, 9, 7]);
+
+    // Involvement.
+    let mut payload = base.clone();
+    payload["involvement"] = json!("authored");
+    assert_eq!(numbers(&list!(payload)), vec![42]);
+    let mut payload = base.clone();
+    payload["involvement"] = json!("reviewing");
+    assert_eq!(numbers(&list!(payload)), vec![43, 44]);
+
+    // Row filters.
+    let mut payload = base.clone();
+    payload["filters"] = json!({ "draft": "only" });
+    assert_eq!(numbers(&list!(payload)), vec![44]);
+    let mut payload = base.clone();
+    payload["filters"] = json!({ "review": "approved" });
+    // 43 reports no reviewDecision, so upstream's undefined branch passes it.
+    assert_eq!(numbers(&list!(payload)), vec![43, 44]);
+    let mut payload = base.clone();
+    payload["filters"] = json!({ "checks": "failing" });
+    assert_eq!(numbers(&list!(payload)), vec![43, 44]);
+    let mut payload = base.clone();
+    payload["filters"] = json!({ "labels": [["bug"]] });
+    assert_eq!(numbers(&list!(payload)), vec![42]);
+    let mut payload = base.clone();
+    payload["filters"] = json!({ "labels": [["bug", "enhancement"]] });
+    assert_eq!(numbers(&list!(payload)), vec![42, 44]);
+    let mut payload = base.clone();
+    payload["filters"] = json!({ "excludedLabels": ["bug"] });
+    assert_eq!(numbers(&list!(payload)), vec![43, 44]);
+    let mut payload = base.clone();
+    payload["filters"] = json!({ "author": "@me" });
+    assert_eq!(numbers(&list!(payload)), vec![42]);
+    let mut payload = base.clone();
+    payload["filters"] = json!({ "author": "hubot" });
+    assert_eq!(numbers(&list!(payload)), vec![43]);
+
+    // Query narrows by title.
+    let mut payload = base.clone();
+    payload["query"] = json!("frobnicate");
+    assert_eq!(numbers(&list!(payload)), vec![42]);
+
+    // Cursor paging over the merged result.
+    let mut payload = base.clone();
+    payload["limit"] = json!(2);
+    let first = list!(payload.clone());
+    assert_eq!(numbers(&first), vec![42, 43]);
+    assert_eq!(first["truncated"], true);
+    assert!(!first["nextCursors"].as_object().unwrap().is_empty(), "{first}");
+    payload["cursors"] = first["nextCursors"].clone();
+    let second = list!(payload);
+    assert_eq!(numbers(&second), vec![44], "{second}");
+    assert_eq!(second["truncated"], false);
+    assert_eq!(second["nextCursors"], json!({}));
+
+    // Invalid literals are defects.
+    let mut payload = base.clone();
+    payload["state"] = json!("bogus");
+    next_id += 1;
+    socket
+        .send(tokio_tungstenite::tungstenite::Message::Text(
+            json!({"_tag": "Request", "id": next_id, "tag": "pullRequests.list", "payload": payload, "headers": []})
+                .to_string()
+                .into(),
+        ))
+        .await?;
+    let reply = recv_json(&mut socket).await?;
+    assert_eq!(reply["exit"]["_tag"], "Failure", "{reply}");
+
+    drop(socket);
+    serve.abort();
+    Ok(())
+}
+
 /// `vcs.refreshStatus` remote half: the current branch's open PR
 /// resolved through the forge listing, the source-control provider
 /// info, and a refs digest that tracks ref changes (including on the

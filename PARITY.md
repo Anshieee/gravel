@@ -2,8 +2,8 @@
 
 ## Handoff (2026-12-10, PR reportState + Settings Projects batches)
 
-Current exact status-column counts: **99 Exercised / 386 Partial / 27
-Pending / 0 Unverified**. `cargo test` is green (379 unit + 95 HTTP;
+Current exact status-column counts: **100 Exercised / 385 Partial / 27
+Pending / 0 Unverified**. `cargo test` is green (379 unit + 96 HTTP;
 pre-existing parallel-load flakes in the heavy WS/Chromium tests pass
 serially and on rerun) and `cargo build` succeeds; the worktree is
 clean at the commit that records this handoff. No provider cap was hit.
@@ -65,15 +65,26 @@ read (`forge::pr_review_threads`), merged into the step-1
 and a scratch-binary smoke (health/thread 200s). The row is Exercised
 on the GitHub path; other REST forges still gate at identity.
 
+Just finished in the list batch: `pullRequests.list` is state-aware
+on GitHub (open/closed/merged/all), resolves the viewer per host,
+applies authored/reviewing involvement and the full
+`matchesRowFilters` port, completes entries
+(labels/viewerReviewRequested/reviewDecision/checksState/observedAt),
+and pages with `nextCursors`. Exercised by
+`pull_requests_list_state_involvement_filters_and_cursors_with_fixture_gh`
+(fixture `gh`: every state, both involvements, every filter kind,
+cursor paging, invalid-literal defects). REST drivers still list
+open rows only and viewer resolution is GitHub-only.
+
 Mid-flight: none.
 
 Next three batches:
-1. Forge/PR residuals continued: `pullRequests.list` state-aware
-   GitHub listing with involvement/filters/cursors and required
-   entry fields (labels/viewerReviewRequested), non-GitHub
-   detail/checks depth; review-guide stage B still needs a
-   text-generation backend (owner-input cloud key) and live forge
-   verification needs owner credentials.
+1. Forge/PR residuals continued: non-GitHub detail/checks depth
+   (GitLab/Forgejo pipelines and counts), `pullRequests.filterOptions`
+   references, `pullRequests.summary` latest-reviews fallback;
+   review-guide stage B still needs a text-generation backend
+   (owner-input cloud key) and live forge verification needs owner
+   credentials.
 2. History-adjacent Partial clusters: `preview.list`/`reportStatus`
    desktop-host surfaces, `scheduledTasks` fixed_time schedules,
    mobile Usage reading `server.getUsageSummary`, `subscribeVcsStatus`
@@ -1078,7 +1089,7 @@ Rust analogues: forge panels + `/api/v1/threads/{id}/forge*`
 
 | WS method | Rust analogue | Status |
 |---|---|---|
-| `pullRequests.list` | WS `pullRequests.list` (`src/ws.rs`: per-project forge aggregation → entries/providers/errors); forge PR list (per-thread) | Partial | Exercised 2026-12-09 over a real websocket (remote-less project yields per-project error, no fabricated rows). Gaps: additions/deletions zero in list rows (upstream likewise leaves counts to the separate `pullRequests.listStats` read, now implemented), cursors always empty (single slice), involvement/filters beyond state/host/query ignored, closed/merged only if the driver returns them (ours list open only) |
+| `pullRequests.list` | WS `pullRequests.list` (`src/ws.rs`: per-project forge aggregation → entries/providers/errors/viewers; GitHub listing is state-aware via `forge::pull_requests_for_state` (open/closed reads, merged filtered client-side, `all` merged+deduped, review-request/latest-review fields with legacy-fields retry); involvement authored/reviewing from the resolved GitHub viewer, `matchesRowFilters` port (draft/review/checks/label groups/excluded labels/author `@me`), global-offset `nextCursors` paging, complete entries (labels/reviewDecision/checksState/observedAt/viewerReviewRequested)); forge PR list (per-thread) | Exercised | 2026-12-09 remote-less error path plus 2026-12-10 `tests/http.rs pull_requests_list_state_involvement_filters_and_cursors_with_fixture_gh` (open/closed/merged/all states, authored=[42], reviewing=[43,44] via requested+latest-review logins, every filter kind incl. upstream's unreported-state pass-through, title query, limit=2 cursor page → remainder, invalid state/involvement defects) and a scratch-binary smoke. REST drivers still list open rows only (state narrows client-side), viewer resolution is GitHub-only, and cursors are one global offset rather than upstream's per-repository slices |
 | `pullRequests.listStats` | WS `pullRequests.listStats` (`src/ws.rs` `pull_requests_list_stats` → `forge::pr_stats`, one `gh pr view --json additions,deletions` per wanted ref; refs deduped per project, unknown/mismatched/failed refs skipped so each project tracking the PR gets its own row, empty refs → `{stats: []}`, >500 refs is a defect) | Partial | Exercised 2026-12-09 over a real websocket by `tests/http.rs pull_requests_summary_and_list_stats_over_websocket_with_fixture_gh` (fixture `gh` via `WORKBENCH_GH_BIN`: #42 → 120/30, #7 → 5/2, duplicate collapsed, unknown-number/mismatched-repository/unknown-project refs skipped) and by a standalone scratch binary+raw-socket client run the same day. Gaps: GitHub only (our other forge drivers have no stats read, so their refs are skipped; upstream GitLab/Forgejo/Azure stats not ported); no GraphQL alias batching or read cache (one sequential `gh` call per ref); typed `PullRequestRpcError` not reproduced (Die defects, as elsewhere in §5) |
 | `pullRequests.filterOptions` | WS `pullRequests.filterOptions` (`src/ws.rs`: labels/authors harvested from listed PRs) | Partial | Exercised 2026-12-09 over a real websocket (empty on driver failure). Gaps: references always [], per-project errors swallowed |
 | `pullRequests.summary` | WS `pullRequests.summary` (`src/ws.rs` `pull_requests_summary` → `forge::pr_summary` via `gh pr view` for GitHub in any state (open/closed/merged, `mergedAt` settles merged state, additions/deletions/changedFiles/headSha included); listed-row mapping via `find_pr` for other forges) | Partial | Exercised 2026-12-09 over a real websocket by `tests/http.rs pull_requests_summary_and_list_stats_over_websocket_with_fixture_gh` (open #42: 120/30/4 files, `reviewDecision: review-required`, `checksState: failing`, actor with avatarUrl, `observedAt`; merged #7 from `mergedAt`; wrong-repository/missing-repository/unknown-number are defects) and by the standalone scratch run the same day. Gaps: no read cache (`allowStale` ignored) or credential routing (`expectedAccountId` ignored); no cross-project/public-host routing when the ref's repository/host is not the selected project's — defect instead of upstream `requireProject` routing; no stack/auto-merge fields (`gh pr view` fields we request carry none; upstream reads stack only on github.com); `reviewDecision` is the host-reported value only (upstream latest-reviews fallback not reproduced); `checksState` is rolled up from per-check statuses (upstream summary uses the last commit's rollup state); non-GitHub summaries are list-only (open rows, no counts/closed/merged timestamps/headSha) and typed `PullRequestRpcError` is not reproduced (Die defects) |

@@ -1386,6 +1386,8 @@ fn to_forge_pull(pull: &RawPull) -> PullRequest {
         review_decision: None,
         check_summary: None,
         body: pull.body.clone(),
+        review_request_logins: Vec::new(),
+        latest_review_logins: Vec::new(),
     }
 }
 

@@ -63,6 +63,11 @@ pub(crate) const MAX_BODY_BYTES: usize = 100_000;
 pub(crate) const MAX_TITLE_CHARS: usize = 1_000;
 
 const PR_FIELDS: &str = "number,title,url,state,isDraft,author,createdAt,updatedAt,headRefName,baseRefName,labels,mergeable,reviewDecision,statusCheckRollup,body";
+/// List fields including review-request/last-review logins for the
+/// `pullRequests.list` involvement + `viewerReviewRequested` reads.
+/// Older `gh` builds reject unknown fields, so list reads retry with
+/// `PR_FIELDS` on failure (the logins then simply stay empty).
+const PR_FIELDS_WITH_REVIEW: &str = "number,title,url,state,isDraft,author,createdAt,updatedAt,headRefName,baseRefName,labels,mergeable,reviewDecision,statusCheckRollup,body,reviewRequests,latestReviews";
 /// Fields for `gh pr view` summary reads. This mirrors the upstream GitHub
 /// `PullRequestSummary` GraphQL selection
 /// (`packages/source-control-github/src/server/pullRequestBatches.graphql`:
@@ -159,6 +164,13 @@ pub struct PullRequest {
     pub check_summary: Option<CheckSummary>,
     #[serde(default)]
     pub body: Option<String>,
+    /// Logins with a pending review request (`gh` `reviewRequests`),
+    /// when the list read could fetch them.
+    #[serde(default)]
+    pub review_request_logins: Vec<String>,
+    /// Logins that authored the latest reviews (`gh` `latestReviews`).
+    #[serde(default)]
+    pub latest_review_logins: Vec<String>,
 }
 
 /// Author of a single pull request as reported by `gh pr view`.
@@ -322,6 +334,39 @@ pub struct Issue {
 /// `cwd` belongs to, via the authenticated `gh` CLI.
 pub(crate) async fn pull_requests(cwd: &Path) -> anyhow::Result<Vec<PullRequest>> {
     pull_requests_with_program(cwd, &gh_program()).await
+}
+
+/// List pull requests in one upstream list state (`all`, `open`,
+/// `closed`, `merged`). `gh pr list --state` predates merged support on
+/// some builds, so merged reads list closed and filter client-side and
+/// `all` merges the open and closed reads (deduped by number).
+pub(crate) async fn pull_requests_for_state(
+    cwd: &Path,
+    state: &str,
+) -> anyhow::Result<Vec<PullRequest>> {
+    let gh = gh_program();
+    match state {
+        "open" | "" => pull_requests_with_program(cwd, &gh).await,
+        "closed" => pull_requests_with_program_state(cwd, &gh, "closed").await,
+        "merged" => {
+            let closed = pull_requests_with_program_state(cwd, &gh, "closed").await?;
+            Ok(closed
+                .into_iter()
+                .filter(|pr| pr.state.trim().eq_ignore_ascii_case("MERGED"))
+                .collect())
+        }
+        "all" => {
+            let mut all = pull_requests_with_program(cwd, &gh).await?;
+            let closed = pull_requests_with_program_state(cwd, &gh, "closed").await?;
+            for pr in closed {
+                if !all.iter().any(|existing| existing.number == pr.number) {
+                    all.push(pr);
+                }
+            }
+            Ok(all)
+        }
+        other => bail!("invalid pull request list state: {other}"),
+    }
 }
 
 /// List open issues for the GitHub repository that the checkout at `cwd`
@@ -2299,11 +2344,34 @@ fn git_program() -> PathBuf {
 // ---------------------------------------------------------------------------
 
 async fn pull_requests_with_program(cwd: &Path, gh: &Path) -> anyhow::Result<Vec<PullRequest>> {
+    pull_requests_with_program_state(cwd, gh, "open").await
+}
+
+async fn pull_requests_with_program_state(
+    cwd: &Path,
+    gh: &Path,
+    state: &str,
+) -> anyhow::Result<Vec<PullRequest>> {
+    // Prefer the review-aware field set; older `gh` builds reject the
+    // extra fields wholesale, so retry once with the legacy set (the
+    // involvement logins then stay empty rather than failing the list).
+    match pull_requests_list_once(cwd, gh, state, PR_FIELDS_WITH_REVIEW).await {
+        Ok(items) => Ok(items),
+        Err(_) => pull_requests_list_once(cwd, gh, state, PR_FIELDS).await,
+    }
+}
+
+async fn pull_requests_list_once(
+    cwd: &Path,
+    gh: &Path,
+    state: &str,
+    fields: &str,
+) -> anyhow::Result<Vec<PullRequest>> {
     let raw = run_gh(
         cwd,
         gh,
         "gh pr list",
-        &pull_request_list_args(),
+        &pull_request_list_args_for(state, fields),
         LIST_TIMEOUT,
         MAX_LIST_OUTPUT_BYTES,
     )
@@ -2871,12 +2939,16 @@ async fn issues_with_program(cwd: &Path, gh: &Path) -> anyhow::Result<Vec<Issue>
 }
 
 fn pull_request_list_args() -> Vec<String> {
+    pull_request_list_args_for("open", PR_FIELDS)
+}
+
+fn pull_request_list_args_for(state: &str, fields: &str) -> Vec<String> {
     vec![
         "pr".to_string(),
         "list".to_string(),
-        "--state=open".to_string(),
+        format!("--state={state}"),
         format!("--limit={LIST_LIMIT}"),
-        format!("--json={PR_FIELDS}"),
+        format!("--json={fields}"),
     ]
 }
 
@@ -3129,6 +3201,12 @@ struct RawPullRequest {
     status_check_rollup: Option<Vec<RawCheck>>,
     #[serde(default)]
     body: Option<String>,
+    /// `gh` `reviewRequests`: login strings on current builds.
+    #[serde(default, rename = "reviewRequests")]
+    review_requests: Option<Vec<serde_json::Value>>,
+    /// `gh` `latestReviews`: objects carrying an `author.login`.
+    #[serde(default, rename = "latestReviews")]
+    latest_reviews: Option<Vec<serde_json::Value>>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -3436,8 +3514,31 @@ impl From<RawPullRequest> for PullRequest {
             review_decision: raw.review_decision,
             check_summary: summarize_checks(raw.status_check_rollup.as_deref().unwrap_or(&[])),
             body: raw.body,
+            review_request_logins: login_values(raw.review_requests.as_deref().unwrap_or(&[])),
+            latest_review_logins: login_values(raw.latest_reviews.as_deref().unwrap_or(&[])),
         }
     }
+}
+
+/// Extract logins from `gh` list values that may be plain login strings
+/// or objects carrying `login` / `author.login`.
+fn login_values(values: &[serde_json::Value]) -> Vec<String> {
+    values
+        .iter()
+        .filter_map(|value| {
+            if let Some(text) = value.as_str() {
+                let text = text.trim();
+                return (!text.is_empty()).then(|| text.to_string());
+            }
+            value
+                .pointer("/author/login")
+                .or_else(|| value.get("login"))
+                .and_then(serde_json::Value::as_str)
+                .map(str::trim)
+                .filter(|text| !text.is_empty())
+                .map(str::to_string)
+        })
+        .collect()
 }
 
 impl From<RawIssue> for Issue {

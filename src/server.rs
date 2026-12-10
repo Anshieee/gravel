@@ -1324,6 +1324,9 @@ async fn render_workspace(
         messages: selected
             .as_ref()
             .map_or(&[], |snapshot| snapshot.messages.as_slice()),
+        runs: selected
+            .as_ref()
+            .map_or(&[], |snapshot| snapshot.runs.as_slice()),
         queue: selected
             .as_ref()
             .map_or(&[], |snapshot| snapshot.queue.as_slice()),

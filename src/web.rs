@@ -20,6 +20,7 @@ pub struct Page<'a> {
     pub threads: &'a [Thread],
     pub selected: Option<&'a Thread>,
     pub messages: &'a [Message],
+    pub runs: &'a [crate::store::Run],
     pub queue: &'a [QueuedPrompt],
     pub parent_id: Option<i64>,
     pub children: &'a [i64],
@@ -467,6 +468,29 @@ fn selected_thread_html(page: &Page<'_>, thread: &Thread) -> String {
         out.push_str(&messages_html(page.locale, page.messages, page.timestamp_format));
     }
     out.push_str("</section>");
+
+    if !page.runs.is_empty() {
+        write!(
+            out,
+            "<details class=\"runs\"><summary>Runs ({})</summary><ol>",
+            page.runs.len()
+        )
+        .unwrap();
+        for run in page.runs.iter().rev() {
+            let started = format_timestamp_mode(run.started_at, page.timestamp_format);
+            write!(
+                out,
+                r#"<li><a href="/thread/{id}/runs/{run_id}/diff">Run #{run_id}</a> <span data-status="{}">{}</span> <time>{}</time></li>"#,
+                token(&run.status),
+                esc(&run.status),
+                esc(&started),
+                id = thread.id,
+                run_id = run.id,
+            )
+            .unwrap();
+        }
+        out.push_str("</ol></details>");
+    }
 
     if page.can_operate && !page.queue.is_empty() {
         write!(
@@ -1690,6 +1714,7 @@ mod tests {
             threads,
             selected,
             messages,
+            runs: &[],
             queue: &[],
             parent_id: None,
             children: &[],

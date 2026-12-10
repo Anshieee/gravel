@@ -10751,6 +10751,13 @@ async fn run_checkpoint_restore_reverses_the_recorded_diff_only_when_clean() -> 
     store.store_run_diff(run_id, None, Some(&after))?;
     store.finish_run(thread.id, run_id, "completed", None)?;
 
+    let page = text(get(&router, &format!("/?thread={}", thread.id)).await?).await?;
+    assert!(
+        page.contains(&format!("/thread/{}/runs/{}/diff", thread.id, run_id)),
+        "{page}"
+    );
+    assert!(page.contains("Runs ("), "{page}");
+
     let response = form(
         &router,
         &format!("/thread/{}/runs/{}/restore", thread.id, run_id),

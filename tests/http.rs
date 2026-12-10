@@ -10894,3 +10894,60 @@ async fn global_schedules_endpoint_lists_thread_and_project_context() -> Result<
     assert_eq!(rows[0]["project_name"], "Scheduler");
     Ok(())
 }
+
+#[tokio::test]
+async fn archived_settings_delete_removes_the_thread_and_its_rows() -> Result<()> {
+    let directory = tempfile::tempdir()?;
+    let store = Store::open(Path::new(":memory:"))?;
+    let project = store.add_project(directory.path().to_str().unwrap(), "Archive")?;
+    let thread = store.add_thread(
+        project.id,
+        &project.path,
+        &workbench::store::ThreadSettings {
+            title: "Old thread".into(),
+            provider: "codex".into(),
+            model: None,
+            writable: true,
+        },
+    )?;
+    store.add_message(thread.id, "user", "hello")?;
+    store.archive(thread.id, true)?;
+    let router = Server::new(store.clone(), directory.path().join("worktrees"), None, None)?
+        .router();
+
+    let page = text(get(&router, "/settings/archived").await?).await?;
+    assert!(page.contains(&format!("/thread/{}/delete", thread.id)), "{page}");
+    assert!(page.contains("Delete"), "{page}");
+
+    let response = form(
+        &router,
+        &format!("/thread/{}/delete", thread.id),
+        String::new(),
+    )
+    .await?;
+    assert_eq!(response.status(), StatusCode::SEE_OTHER);
+    assert!(store.thread(thread.id)?.is_none());
+    let page = text(get(&router, "/settings/archived").await?).await?;
+    assert!(!page.contains(&format!("/thread/{}/delete", thread.id)), "{page}");
+
+    // A non-archived thread cannot be hard-deleted.
+    let live = store.add_thread(
+        project.id,
+        &project.path,
+        &workbench::store::ThreadSettings {
+            title: "Live".into(),
+            provider: "codex".into(),
+            model: None,
+            writable: true,
+        },
+    )?;
+    let response = form(
+        &router,
+        &format!("/thread/{}/delete", live.id),
+        String::new(),
+    )
+    .await?;
+    assert_eq!(response.status(), StatusCode::CONFLICT);
+    assert!(store.thread(live.id)?.is_some());
+    Ok(())
+}

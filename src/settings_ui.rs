@@ -923,19 +923,34 @@ fn thread_row(locale: &str, thread: &Thread, can_operate: bool, archived_page: b
         }
     );
     let control = if can_operate {
-        let (action, label) = if archived_page {
-            ("restore", tr(locale, "local.restore_thread"))
-        } else {
-            ("archive", tr(locale, "archive_thread"))
-        };
-        Some(format!(
-            "<form class=\"inline-form\" method=\"post\" action=\"/thread/{}/{action}\">\
+        let label = tr(locale, "local.restore_thread");
+        let mut forms = format!(
+            "<form class=\"inline-form\" method=\"post\" action=\"/thread/{}/restore\">\
              <button class=\"btn\" type=\"submit\" aria-label=\"{} {}\">{}</button></form>",
             thread.id,
             esc(&label),
             esc(&title),
             esc(&label)
-        ))
+        );
+        if archived_page {
+            forms.push_str(&format!(
+                "<form class=\"inline-form\" method=\"post\" action=\"/thread/{}/delete\">\
+                 <button class=\"btn btn-danger\" type=\"submit\" aria-label=\"Delete {}\">Delete</button></form>",
+                thread.id,
+                esc(&title)
+            ));
+        } else {
+            let label = tr(locale, "archive_thread");
+            forms = format!(
+                "<form class=\"inline-form\" method=\"post\" action=\"/thread/{}/archive\">\
+                 <button class=\"btn\" type=\"submit\" aria-label=\"{} {}\">{}</button></form>",
+                thread.id,
+                esc(&label),
+                esc(&title),
+                esc(&label)
+            );
+        }
+        Some(forms)
     } else {
         None
     };

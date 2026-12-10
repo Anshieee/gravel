@@ -1010,6 +1010,46 @@ impl Store {
         })
     }
 
+    /// Hard-delete an archived thread and every row that belongs to it.
+    pub fn delete_thread(&self, id: i64) -> Result<bool> {
+        self.query(|conn| {
+            let tx = conn.transaction()?;
+            let archived: Option<bool> = tx
+                .query_row("SELECT archived FROM threads WHERE id = ?1", [id], |row| {
+                    Ok(row.get::<_, i64>(0)? != 0)
+                })
+                .optional()?;
+            let Some(archived) = archived else {
+                return Ok(false);
+            };
+            if !archived {
+                anyhow::bail!("Archive the thread before deleting it");
+            }
+            for table in [
+                "run_diffs WHERE run_id IN (SELECT id FROM runs WHERE thread_id = ?1)",
+                "runs WHERE thread_id = ?1",
+                "prompt_queue WHERE thread_id = ?1",
+                "schedules WHERE thread_id = ?1",
+                "delegations WHERE child_id = ?1 OR parent_id = ?1",
+                "thread_pins WHERE thread_id = ?1",
+                "thread_settlements WHERE thread_id = ?1",
+                "imported_t3_threads WHERE thread_id = ?1",
+                "thread_issues WHERE thread_id = ?1",
+                "thread_pull_requests WHERE thread_id = ?1",
+                "agent_awareness_deliveries WHERE thread_id = ?1",
+                "workflow_agent_starts WHERE thread_id = ?1",
+                "guest_messages WHERE share_id IN (SELECT id FROM guest_shares WHERE thread_id = ?1)",
+                "guest_shares WHERE thread_id = ?1",
+                "messages WHERE thread_id = ?1",
+            ] {
+                tx.execute(&format!("DELETE FROM {table}"), [id])?;
+            }
+            tx.execute("DELETE FROM threads WHERE id = ?1", [id])?;
+            tx.commit()?;
+            Ok(true)
+        })
+    }
+
     pub fn pin(&self, id: i64, pinned: bool) -> Result<()> {
         self.query(|conn| {
             if pinned {

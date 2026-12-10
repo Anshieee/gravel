@@ -287,6 +287,7 @@ impl Server {
             .route("/thread/{id}/cancel", post(cancel_form))
             .route("/thread/{id}/approval", post(approval_form))
             .route("/thread/{id}/archive", post(archive_form))
+            .route("/thread/{id}/delete", post(delete_thread_form))
             .route("/thread/{id}/pin", post(pin_form))
             .route("/thread/{id}/settle", post(settle_form))
             .route("/thread/{id}/export", get(export_thread))
@@ -310,6 +311,7 @@ impl Server {
             .route("/api/v1/threads/{id}/cancel", post(cancel_json))
             .route("/api/v1/threads/{id}/approval", post(approval_json))
             .route("/api/v1/threads/{id}/archive", post(archive_json))
+            .route("/api/v1/threads/{id}/delete", post(delete_thread_json))
             .route("/api/v1/threads/{id}/pin", post(pin_json))
             .route("/api/v1/threads/{id}/events", get(events))
             .route("/api/orchestration/shell", get(orchestration_shell_snapshot))
@@ -602,6 +604,25 @@ impl App {
         }
         let _ = self.updates.send(id);
         self.thread(id)
+    }
+
+    pub(crate) fn delete_thread(&self, id: i64) -> WebResult<bool> {
+        if self.runs.try_lock().map(|runs| runs.contains_key(&id)).unwrap_or(true) {
+            return Err(ApiError::conflict(
+                "Wait for the run to finish before deleting the thread",
+            ));
+        }
+        if !self.thread(id)?.archived {
+            return Err(ApiError::conflict("Archive the thread before deleting it"));
+        }
+        let deleted = self
+            .store
+            .delete_thread(id)
+            .map_err(ApiError::operation)?;
+        if deleted {
+            let _ = self.updates.send(id);
+        }
+        Ok(deleted)
     }
 
     pub(crate) fn pin(&self, id: i64, pinned: bool) -> WebResult<Thread> {
@@ -1616,6 +1637,24 @@ async fn archive_form(State(app): State<App>, RoutePath(id): RoutePath<i64>) -> 
 
 async fn restore_form(State(app): State<App>, RoutePath(id): RoutePath<i64>) -> Response {
     thread_response(id, app.archive(id, false))
+}
+
+async fn delete_thread_form(
+    State(app): State<App>,
+    RoutePath(id): RoutePath<i64>,
+) -> Response {
+    match app.delete_thread(id) {
+        Ok(_) => Redirect::to("/settings/archived").into_response(),
+        Err(error) => error.into_response(),
+    }
+}
+
+async fn delete_thread_json(
+    State(app): State<App>,
+    RoutePath(id): RoutePath<i64>,
+) -> WebResult<Json<serde_json::Value>> {
+    let deleted = app.delete_thread(id)?;
+    Ok(Json(json!({ "deleted": deleted })))
 }
 
 async fn pin_form(

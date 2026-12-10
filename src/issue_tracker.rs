@@ -563,6 +563,43 @@ pub struct CreatedIssue {
     pub url: String,
 }
 
+/// One starting point a scope offers for a new issue, in the body-shaped
+/// form a composer can hold (upstream `IssueTemplate`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct IssueTemplate {
+    pub key: String,
+    pub name: String,
+    pub about: String,
+    pub title: String,
+    pub body: String,
+    pub labels: Vec<String>,
+    pub assignees: Vec<String>,
+}
+
+/// A starting point only the tracker's own site can render (upstream
+/// `IssueExternalTemplate`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct IssueExternalTemplate {
+    pub name: String,
+    pub about: String,
+    /// Opens the exact template on the tracker, ready to fill in.
+    pub url: String,
+}
+
+/// What a scope offers for filing from nothing (upstream `IssueTemplateList`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct IssueTemplateList {
+    pub templates: Vec<IssueTemplate>,
+    /// Absent from a tracker whose every template is body-shaped.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub external_templates: Option<Vec<IssueExternalTemplate>>,
+    /// False where the scope's config forbids an issue filed from nothing.
+    pub blank_issues_enabled: bool,
+}
+
 /// Who a new Jira comment is for where the issue has a customer.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
@@ -2181,6 +2218,28 @@ struct LinearTeamRaw {
     labels: LinearConnection<LinearLabelRaw>,
     #[serde(default)]
     members: LinearConnection<LinearUserRaw>,
+    #[serde(default)]
+    templates: LinearConnection<LinearTemplateRaw>,
+}
+
+/// One Linear template as the team query reads it. `templateData` arrives
+/// as a JSON-encoded string upstream, and has been sent as an object.
+#[derive(Debug, Clone, Default, Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct LinearTemplateRaw {
+    id: String,
+    #[serde(default)]
+    name: String,
+    #[serde(default)]
+    description: Option<String>,
+    #[serde(default)]
+    content: Option<String>,
+    #[serde(default, rename = "type")]
+    template_type: String,
+    #[serde(default)]
+    has_form_fields: bool,
+    #[serde(default)]
+    template_data: Value,
 }
 
 /// A team with the workspace-wide labels any of its issues may also carry.
@@ -2603,7 +2662,7 @@ async fn linear_team_scope(
             LINEAR_TEAM_LABEL_FRAGMENT,
             LINEAR_PAGE_FRAGMENT,
         ],
-        "query T3Team($key: String!) { teams(first: 1, filter: { key: { eq: $key } }) { nodes { id states(first: 100) { nodes { ...LinearWorkflowState } pageInfo { ...LinearPageInfo } } labels(first: 250) { nodes { ...LinearTeamLabel } pageInfo { ...LinearPageInfo } } members(first: 250) { nodes { ...LinearUser } pageInfo { ...LinearPageInfo } } } } issueLabels(first: 250, filter: { team: { null: true } }) { nodes { ...LinearTeamLabel } pageInfo { ...LinearPageInfo } } }",
+        "query T3Team($key: String!) { teams(first: 1, filter: { key: { eq: $key } }) { nodes { id states(first: 100) { nodes { ...LinearWorkflowState } pageInfo { ...LinearPageInfo } } labels(first: 250) { nodes { ...LinearTeamLabel } pageInfo { ...LinearPageInfo } } members(first: 250) { nodes { ...LinearUser } pageInfo { ...LinearPageInfo } } templates { nodes { id name description content type hasFormFields templateData } } } } issueLabels(first: 250, filter: { team: { null: true } }) { nodes { ...LinearTeamLabel } pageInfo { ...LinearPageInfo } } }",
     );
     let data: LinearTeamData =
         linear_graphql(client, config, operation, query, json!({ "key": team_key })).await?;
@@ -3336,6 +3395,113 @@ pub(crate) async fn linear_candidates(
 ) -> Result<IssueCandidates> {
     let client = http_client(TrackerKind::Linear, "listCandidates")?;
     linear_candidates_with(&client, config, scope).await
+}
+
+/// Read one template's `templateData`: Linear sends it as a JSON-encoded
+/// string, and has sent an object; anything undecodable reads as `{}`.
+fn linear_template_data(raw: &Value) -> Value {
+    match raw {
+        Value::String(text) => serde_json::from_str(text).unwrap_or(Value::Null),
+        Value::Object(_) => raw.clone(),
+        _ => Value::Null,
+    }
+}
+
+async fn linear_templates_with(
+    client: &Client,
+    config: &LinearConfig,
+    scope: &str,
+) -> Result<IssueTemplateList> {
+    let operation = "listTemplates";
+    let (key, team_scope) = linear_require_team(client, config, operation, scope).await?;
+    let label_names: std::collections::HashMap<&str, &str> = team_scope
+        .team
+        .labels
+        .nodes
+        .iter()
+        .chain(team_scope.workspace_labels.iter())
+        .map(|label| (label.id.as_str(), label.name.as_str()))
+        .collect();
+    let mut templates = Vec::new();
+    let mut external_templates = Vec::new();
+    for template in &team_scope.team.templates.nodes {
+        if template.template_type != "issue" {
+            continue;
+        }
+        let data = linear_template_data(&template.template_data);
+        let description_text = data
+            .get("description")
+            .and_then(Value::as_str)
+            .map(str::to_string);
+        let body = template
+            .content
+            .clone()
+            .or(description_text);
+        let has_description_data = data
+            .get("descriptionData")
+            .is_some_and(|value| !value.is_null());
+        // Ported from upstream `toTemplate`: a form template, or one with
+        // no markdown body but rich description data, can only be offered
+        // as a link into Linear where the exact template renders.
+        if template.has_form_fields || (body.is_none() && has_description_data) {
+            external_templates.push(IssueExternalTemplate {
+                name: template.name.clone(),
+                about: template.description.clone().unwrap_or_default(),
+                url: format!(
+                    "https://linear.app/team/{}/new?template={}",
+                    encode_segment(&key),
+                    encode_segment(&template.id)
+                ),
+            });
+            continue;
+        }
+        let labels = data
+            .get("labelIds")
+            .and_then(Value::as_array)
+            .map(|ids| {
+                ids.iter()
+                    .filter_map(Value::as_str)
+                    .filter_map(|id| label_names.get(id))
+                    .map(|name| (*name).to_string())
+                    .collect()
+            })
+            .unwrap_or_default();
+        let assignees = data
+            .get("assigneeId")
+            .and_then(Value::as_str)
+            .filter(|id| !id.is_empty())
+            .map(|id| id.to_string())
+            .into_iter()
+            .collect();
+        templates.push(IssueTemplate {
+            key: template.id.clone(),
+            name: template.name.clone(),
+            about: template.description.clone().unwrap_or_default(),
+            title: data
+                .get("title")
+                .and_then(Value::as_str)
+                .unwrap_or_default()
+                .to_string(),
+            body: body.unwrap_or_default(),
+            labels,
+            assignees,
+        });
+    }
+    Ok(IssueTemplateList {
+        templates,
+        external_templates: Some(external_templates),
+        blank_issues_enabled: true,
+    })
+}
+
+/// The templates a Linear team offers for a new issue, body-shaped ones
+/// inline and form ones as links (upstream's `listTemplates`).
+pub(crate) async fn linear_templates(
+    config: &LinearConfig,
+    scope: &str,
+) -> Result<IssueTemplateList> {
+    let client = http_client(TrackerKind::Linear, "listTemplates")?;
+    linear_templates_with(&client, config, scope).await
 }
 
 // ---------------------------------------------------------------------------
@@ -7052,6 +7218,91 @@ mod tests {
         let sent: Value = serde_json::from_str(&reactions[0].body).expect("json");
         assert_eq!(sent["variables"]["input"]["issueId"], "issue-uuid-1");
         assert_eq!(sent["variables"]["input"]["emoji"], "❤️");
+    }
+
+    #[tokio::test]
+    async fn linear_templates_map_body_external_and_skip_non_issue() {
+        let stub = start_stub(|request| {
+            if request.body.contains("T3Team") {
+                stub_ok(serde_json::json!({
+                    "data": {
+                        "teams": { "nodes": [{
+                            "id": "t1", "key": "ENG", "name": "Engineering",
+                            "states": {
+                                "nodes": [{ "id": "s1", "name": "Todo", "type": "unstarted", "position": 1.0 }],
+                                "pageInfo": { "hasNextPage": false, "endCursor": null }
+                            },
+                            "labels": {
+                                "nodes": [{ "id": "l1", "name": "bug", "color": null, "description": null }],
+                                "pageInfo": { "hasNextPage": false, "endCursor": null }
+                            },
+                            "members": {
+                                "nodes": [linear_user_json()],
+                                "pageInfo": { "hasNextPage": false, "endCursor": null }
+                            },
+                            "templates": { "nodes": [
+                                {
+                                    "id": "tpl-1", "name": "Bug report",
+                                    "description": "Broken things",
+                                    "content": "## What happened",
+                                    "type": "issue", "hasFormFields": false,
+                                    "templateData": "{\"title\":\"Bug: \",\"labelIds\":[\"l1\",\"gone\"],\"assigneeId\":\"u1\"}"
+                                },
+                                {
+                                    "id": "tpl-2", "name": "Intake form",
+                                    "description": "Answer the form",
+                                    "content": null,
+                                    "type": "issue", "hasFormFields": true,
+                                    "templateData": {}
+                                },
+                                {
+                                    "id": "tpl-3", "name": "Rich only",
+                                    "description": "Rich text",
+                                    "content": null,
+                                    "type": "issue", "hasFormFields": false,
+                                    "templateData": { "descriptionData": { "type": "doc" } }
+                                },
+                                {
+                                    "id": "tpl-4", "name": "Project plan",
+                                    "description": "Not an issue",
+                                    "content": "Plan body",
+                                    "type": "project", "hasFormFields": false,
+                                    "templateData": {}
+                                }
+                            ] }
+                        }] },
+                        "issueLabels": {
+                            "nodes": [{ "id": "l2", "name": "urgent", "color": null, "description": null }],
+                            "pageInfo": { "hasNextPage": false, "endCursor": null }
+                        }
+                    }
+                }))
+            } else {
+                stub_ok(linear_viewer_json())
+            }
+        })
+        .await;
+        let config = linear_stub_config(&stub.base_url);
+        let list = linear_templates(&config, "eng").await.expect("templates");
+        assert!(list.blank_issues_enabled);
+        assert_eq!(list.templates.len(), 1);
+        let template = &list.templates[0];
+        assert_eq!(template.key, "tpl-1");
+        assert_eq!(template.name, "Bug report");
+        assert_eq!(template.about, "Broken things");
+        assert_eq!(template.title, "Bug: ");
+        assert_eq!(template.body, "## What happened");
+        assert_eq!(template.labels, vec!["bug".to_string()]);
+        assert_eq!(template.assignees, vec!["u1".to_string()]);
+        let external = list.external_templates.expect("external list");
+        assert_eq!(external.len(), 2);
+        assert_eq!(external[0].name, "Intake form");
+        assert_eq!(external[0].about, "Answer the form");
+        assert_eq!(
+            external[0].url,
+            "https://linear.app/team/ENG/new?template=tpl-2"
+        );
+        assert_eq!(external[1].name, "Rich only");
     }
 
     // -- Jira fake-HTTP tests --

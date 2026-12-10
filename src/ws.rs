@@ -983,7 +983,7 @@ async fn handle_unary(
         "issues.setState" => issues_set_state(payload).await,
         "issues.react" => issues_react(payload).await,
         "issues.candidates" => issues_candidates(payload).await,
-        "issues.templates" => Ok(json!({ "templates": [], "blankIssuesEnabled": true })),
+        "issues.templates" => issues_templates(payload).await,
         "issues.linkedThreads" => issues_linked_threads(app, payload),
         "scheduledTasks.upsert" => scheduled_tasks_upsert(app, payload).await,
         "scheduledTasks.setEnabled" => scheduled_tasks_set_enabled(app, payload).await,
@@ -3085,6 +3085,24 @@ async fn issues_react(payload: &Value) -> Result<Value, String> {
         }
     };
     Ok(Value::Null)
+}
+
+async fn issues_templates(payload: &Value) -> Result<Value, String> {
+    use crate::issue_tracker::linear_templates;
+    let scope = payload_str(payload, "scope")?.to_string();
+    match ws_tracker(payload)? {
+        (_, WsTracker::Linear(config)) => {
+            let list = linear_templates(&config, &scope)
+                .await
+                .map_err(|error| error.to_string())?;
+            to_json_value(&list)
+        }
+        // Upstream's Jira driver declares no templates capability, so the
+        // service refuses with this operation detail.
+        (_, WsTracker::Jira(_)) => {
+            Err("This tracker does not support issue templates.".to_string())
+        }
+    }
 }
 
 async fn issues_candidates(payload: &Value) -> Result<Value, String> {

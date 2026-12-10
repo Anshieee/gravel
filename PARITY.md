@@ -1,5 +1,59 @@
 # Workbench parity tracker
 
+## Handoff (2026-12-10, Issues WS batch)
+
+Current exact status-column counts: **131 Exercised / 354 Partial / 27
+Pending / 0 Unverified** (counted from the status column after this
+batch's edits). `cargo test` is green (388 unit passed + 2 ignored,
+119 HTTP, 3 i18n; mobile 54 unit + 12 behavior) and `cargo build`
+succeeds; the worktree is clean at the commit that records this
+handoff. No provider cap was hit.
+
+Just finished (batch 1, Issues WS): `issues.detail`, `issues.comments`,
+`issues.candidates`, `issues.create`, `issues.comment`, `issues.update`,
+`issues.setState` and `issues.react` now move Partial → Exercised, and
+`issues.templates` was implemented for real (it previously returned an
+empty success for every tracker). Linear templates port upstream
+`toTemplate`: the `T3Team` scope query now also reads `templates`,
+body-shaped issue templates resolve label/assignee ids in-scope,
+form/rich templates become external `linear.app/team/<KEY>/new?template=…`
+links, non-issue types are skipped, and `templateData` is read as a
+JSON string or an object (`linear_templates` in `src/issue_tracker.rs`).
+Jira templates answer upstream's unsupported defect ("This tracker does
+not support issue templates."; upstream Jira `capabilities.templates`
+is false). Exercised by the new `linear_templates_map_body_external_and_skip_non_issue`
+unit test, the new `tests/http.rs issues_ws_methods_run_over_loopback_linear_and_jira_stubs`
+(real websocket → loopback Linear GraphQL + Jira REST stubs: detail,
+comment pages both ways, templates incl. the Jira refusal, candidates,
+create/comment/update/setState/react with the writes recorded at the
+stubs), and a scratch-binary smoke (health, tracker catalogue, `/issues`
+panel at 1440×1000, `/home/t3code/workbench-issuesbatch-verification/workbench-issues.png`;
+upstream at 3773 in the same Chromium shows its Issues empty state,
+"No trackers to read", `upstream-issues.png` there). One pre-existing
+assertion in `websocket_rpc_probe_projection_subscribe_and_launch` that
+pinned the old empty templates stub now expects the Failure an
+unconfigured Linear correctly returns. Still Partial as stated in their
+rows: `issues.list` (no project→tracker bindings modelled),
+`issueTrackers.connect`/`bindProject` (env credentials only), and live
+Linear/Jira verification needs owner credentials.
+
+Mid-flight: none.
+
+Next three batches:
+1. Settings screens completion: Appearance remainder (contrast,
+   HTML-preview width, effort display, math rendering, panel animation,
+   environment identification, typography font sizes/families) as
+   validated cookie preferences applied in both shells.
+2. Settings → Threads completion: ghq clone layout, snooze presets,
+   auto-resume/snooze-limited toggles, auto-settle-on-merge, response
+   streaming, thread-title instructions, text-generation selection form,
+   and the general project defaults (default model/env/auto-pull).
+3. Forge/PR residuals continued: `pullRequests.runAction` Bitbucket/Azure
+   actions and GitHub revert; `preview.list` desktop-host surfaces
+   (needs a desktop browser host).
+
+The `Needs owner input` table below remains the single ask list.
+
 ## Handoff (2026-12-10, PR reportState + Settings Projects batches)
 
 Current exact status-column counts: **122 Exercised / 363 Partial / 27
@@ -1312,15 +1366,15 @@ Rust analogues: forge panels + `/api/v1/threads/{id}/forge*`
 | `pullRequests.reviewerCandidates` | WS (`src/ws.rs` → `forge::pr_reviewer_candidates` via GraphQL `assignableUsers` + `reviewRequests`, porting upstream `toReviewerCandidates`: requested users/teams first, author excluded, query narrows to host matches) | Partial | Exercised 2026-12-09 by the fixture-gh websocket test (team + requested user + assignable user; queried call narrows to the host-matched user). Gaps: GitHub only, typed errors not reproduced |
 | `pullRequests.labelCandidates` | WS (`src/ws.rs` → `forge::pr_label_candidates` via `gh label list --limit=100` + applied labels from `gh pr view`, porting upstream `toLabelCandidates` missing-applied-first merge) | Partial | Same fixture test (applied-missing first with null color/description). Gaps: `truncated` approximated by a full 100-label page (upstream reads `pageInfo.hasNextPage`); GitHub only |
 | `issues.list` | WS `issues.list` (`src/ws.rs`: empty listing + per-project "no issue tracker bound" error); `GET /api/v1/issue-trackers/{kind}/scopes/{scope}/issues` | Partial | Exercised 2026-12-09 over a real websocket. Gap: workspace listing needs project→tracker bindings we don't model (env credentials per kind only); no scope discovery in list |
-| `issues.detail` | WS `issues.detail` (`src/ws.rs` → `linear_get_issue`/`jira_get_issue`, + projectId/projectTitle/writable); `GET .../issues/{key}` | Partial | Exercised 2026-12-09 (unconfigured-tracker defect path over websocket; happy path covered by REST fixture tests in `src/issue_tracker.rs`). Gaps: host/project credential resolution ignored, typed IssueRpcError not reproduced |
-| `issues.comments` | WS `issues.comments` (cursor page → tracker drivers); `GET .../issues/{key}/comments` | Partial | Same driver path as detail; cursor paging exercised via fixtures, not live network |
-| `issues.templates` | WS `issues.templates` (`src/ws.rs` → empty list, blankIssuesEnabled true, no tracker probe) | Partial | Exercised 2026-12-09. Gaps: no template fetching from any tracker |
-| `issues.candidates` | WS `issues.candidates` (→ `linear_candidates`/`jira_candidates`); `GET .../scopes/{scope}/candidates` | Partial | Same driver path; not live-network exercised |
-| `issues.create` | WS `issues.create` (→ tracker create drivers); `POST .../issues`, panel `/issues/create` | Partial | Same driver path; not live-network exercised |
-| `issues.comment` | WS `issues.comment` (→ create-comment drivers, audience mapped); `POST .../issues/{key}/comment` | Partial | Same driver path; Void success encoded as null value |
-| `issues.update` | WS `issues.update` (present-fields patch → tracker update drivers); `POST .../issues/{key}/update` | Partial | Same driver path; empty patch is a defect |
-| `issues.setState` | WS `issues.setState` (→ set-state drivers by state name); `POST .../issues/{key}/state` | Partial | Same driver path |
-| `issues.react` | WS `issues.react` (Linear only → `linear_set_reaction`); `POST .../issues/{key}/reaction` | Partial | Same driver path; Jira reacts are a defect (no Jira reaction API in our driver) |
+| `issues.detail` | WS `issues.detail` (`src/ws.rs` → `linear_get_issue`/`jira_get_issue`, + projectId/projectTitle/writable); `GET .../issues/{key}` | Exercised | 2026-12-10 `tests/http.rs issues_ws_methods_run_over_loopback_linear_and_jira_stubs` (real websocket: Linear detail from a loopback GraphQL stub — key/title/projectId/writable/commentsCursor; Jira detail from a loopback REST stub — viewerPermissions/states/first comment page) plus the `src/issue_tracker.rs` unit fixtures. Gaps: host/project credential resolution ignored (host-env credentials per kind), typed IssueRpcError not reproduced (Die defects, transport-wide) |
+| `issues.comments` | WS `issues.comments` (cursor page → tracker drivers); `GET .../issues/{key}/comments` | Exercised | 2026-12-10 `issues_ws_methods_run_over_loopback_linear_and_jira_stubs` (Linear `T3Comments` cursor page ends with `nextCursor: null`; Jira comment page past `startAt=1`) plus driver unit fixtures. Live-network verification needs owner credentials (Needs owner input) |
+| `issues.templates` | WS `issues.templates` (`src/ws.rs` → `linear_templates` porting upstream `toTemplate`: team templates read in the `T3Team` scope query, body-shaped ones inline with label/assignee resolution, form/rich ones as external `linear.app/team/<KEY>/new?template=…` links, non-issue types skipped, `templateData` read as JSON string or object; Jira → upstream's unsupported defect) | Exercised | 2026-12-10 `src/issue_tracker.rs` unit test `linear_templates_map_body_external_and_skip_non_issue` (body/external/descriptionData/non-issue mapping) and `tests/http.rs issues_ws_methods_run_over_loopback_linear_and_jira_stubs` (Linear success over WS incl. external URL; Jira Failure "This tracker does not support issue templates." matching upstream `capabilities.templates: false`; unconfigured Linear fails like detail — the probe test's old empty-list stub assertion was updated to that). Typed IssueRpcError not reproduced |
+| `issues.candidates` | WS `issues.candidates` (→ `linear_candidates`/`jira_candidates`); `GET .../scopes/{scope}/candidates` | Exercised | 2026-12-10 `issues_ws_methods_run_over_loopback_linear_and_jira_stubs` (Linear team+workspace labels with descriptions and members as assignees; Jira label catalogue + assignable-user search with `assigneeSearch: true`). Live-network verification needs owner credentials |
+| `issues.create` | WS `issues.create` (→ tracker create drivers); `POST .../issues`, panel `/issues/create` | Exercised | 2026-12-10 `issues_ws_methods_run_over_loopback_linear_and_jira_stubs` (Linear `T3IssueCreate` with team/label/assignee ids resolved in-scope → ENG-5; Jira createmeta Task-preferred + assignable resolution → ENG-9, recorded at the loopback stubs) plus driver unit writes tests. Live-network verification needs owner credentials |
+| `issues.comment` | WS `issues.comment` (→ create-comment drivers, audience mapped); `POST .../issues/{key}/comment` | Exercised | 2026-12-10 `issues_ws_methods_run_over_loopback_linear_and_jira_stubs` (Linear `T3CommentCreate` on the resolved issue id after the team check; Jira POST comment carrying the `sd.public.comment` audience property; Void success as null value). Live-network verification needs owner credentials |
+| `issues.update` | WS `issues.update` (present-fields patch → tracker update drivers); `POST .../issues/{key}/update` | Exercised | 2026-12-10 `issues_ws_methods_run_over_loopback_linear_and_jira_stubs` (Linear `T3IssueUpdate` title patch; Jira PUT with `fields.summary` recorded at the stub; empty patch remains a defect). Live-network verification needs owner credentials |
+| `issues.setState` | WS `issues.setState` (→ set-state drivers by state name); `POST .../issues/{key}/state` | Exercised | 2026-12-10 `issues_ws_methods_run_over_loopback_linear_and_jira_stubs` (Linear resolves state name → `stateId` in the team scope; Jira posts transition 31 for "Done", recorded at the stub). Live-network verification needs owner credentials |
+| `issues.react` | WS `issues.react` (Linear only → `linear_set_reaction`); `POST .../issues/{key}/reaction` | Exercised | 2026-12-10 `issues_ws_methods_run_over_loopback_linear_and_jira_stubs` (Linear `T3ReactionCreate` heart on the resolved issue; Jira refused "unsupported tracker kind: jira", matching upstream's `reactions: false` gate as a Die defect). Live-network verification needs owner credentials |
 | `issues.linkedThreads` | WS (`src/ws.rs`: threads linked to `(tracker, host, scope, key)`; `host` column captured at link time via `link_issue_with_host`, legacy rows resolve to the tracker public host) | Exercised | 2026-12-10 `websocket_rpc_probe_projection_subscribe_and_launch` (public-host `linear.app` query finds the thread; a non-public host returns no threads) |
 | `issueTrackers.list` | `GET /api/v1/issue-trackers` (`src/tracker_panel.rs`: Linear/Jira/GitHub catalogue and `/issues` panel without a network probe) | Exercised | `tests/http.rs issue_tracker_catalogue_and_panel_are_available_without_a_network_probe`: the catalogue and issue panel render without contacting a tracker. |
 | `issueTrackers.connect` | env-token configuration (no connect flow) | Partial |

@@ -512,6 +512,683 @@ async fn issue_tracker_catalogue_and_panel_are_available_without_a_network_probe
     Ok(())
 }
 
+#[cfg(unix)]
+#[tokio::test]
+async fn issues_ws_methods_run_over_loopback_linear_and_jira_stubs() -> Result<()> {
+    use std::sync::{Arc, Mutex};
+    use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
+
+    // One-shot HTTP stub: dispatch on (method, target, body), record
+    // "METHOD target body" lines, answer with a status + JSON value.
+    fn start_http_stub<F>(handler: F) -> (String, Arc<Mutex<Vec<String>>>)
+    where
+        F: Fn(&str, &str, &str) -> (u16, Value) + Send + Sync + 'static,
+    {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("bind stub");
+        listener.set_nonblocking(true).expect("nonblocking");
+        let addr = listener.local_addr().expect("addr");
+        let recorded: Arc<Mutex<Vec<String>>> = Arc::new(Mutex::new(Vec::new()));
+        let recorded_clone = recorded.clone();
+        let handler = Arc::new(handler);
+        std::thread::spawn(move || {
+            let runtime = tokio::runtime::Builder::new_current_thread()
+                .enable_all()
+                .build()
+                .expect("runtime");
+            runtime.block_on(async move {
+                let listener = tokio::net::TcpListener::from_std(listener).expect("tokio listener");
+                loop {
+                    let Ok((mut stream, _)) = listener.accept().await else {
+                        continue;
+                    };
+                    let recorded = recorded_clone.clone();
+                    let handler = handler.clone();
+                    tokio::spawn(async move {
+                        let mut buf: Vec<u8> = Vec::new();
+                        let mut chunk = [0u8; 8192];
+                        let header_end = loop {
+                            match stream.read(&mut chunk).await {
+                                Ok(0) | Err(_) => return,
+                                Ok(n) => {
+                                    buf.extend_from_slice(&chunk[..n]);
+                                    if let Some(pos) =
+                                        buf.windows(4).position(|w| w == b"\r\n\r\n")
+                                    {
+                                        break pos;
+                                    }
+                                    if buf.len() > 1_048_576 {
+                                        return;
+                                    }
+                                }
+                            }
+                        };
+                        let head = String::from_utf8_lossy(&buf[..header_end]).to_string();
+                        let mut lines = head.lines();
+                        let request_line = lines.next().unwrap_or_default().to_string();
+                        let mut parts = request_line.split_whitespace();
+                        let method = parts.next().unwrap_or_default().to_string();
+                        let target = parts.next().unwrap_or_default().to_string();
+                        let mut content_length: usize = 0;
+                        for line in lines {
+                            if let Some((key, value)) = line.split_once(':') {
+                                if key.trim().eq_ignore_ascii_case("content-length") {
+                                    content_length = value.trim().parse().unwrap_or(0);
+                                }
+                            }
+                        }
+                        while buf.len() - (header_end + 4) < content_length {
+                            match stream.read(&mut chunk).await {
+                                Ok(0) | Err(_) => break,
+                                Ok(n) => buf.extend_from_slice(&chunk[..n]),
+                            }
+                        }
+                        let body =
+                            String::from_utf8_lossy(&buf[header_end + 4..]).to_string();
+                        recorded
+                            .lock()
+                            .expect("lock")
+                            .push(format!("{method} {target} {body}"));
+                        let (status, value) = handler(&method, &target, &body);
+                        let payload = if status == 204 {
+                            String::new()
+                        } else {
+                            value.to_string()
+                        };
+                        let reason = if status == 204 {
+                            "No Content"
+                        } else if status >= 400 {
+                            "Error"
+                        } else {
+                            "OK"
+                        };
+                        let head = format!(
+                            "HTTP/1.1 {status} {reason}\r\ncontent-type: application/json\r\ncontent-length: {}\r\nconnection: close\r\n\r\n",
+                            payload.len()
+                        );
+                        let _ = stream.write_all(head.as_bytes()).await;
+                        let _ = stream.write_all(payload.as_bytes()).await;
+                        let _ = stream.shutdown().await;
+                    });
+                }
+            });
+        });
+        (format!("http://{addr}"), recorded)
+    }
+
+    let user = json!({
+        "id": "u1", "name": "Ada Lovelace", "displayName": "ada",
+        "email": "ada@example.com", "avatarUrl": null
+    });
+    let linear_issue = json!({
+        "id": "issue-uuid-1", "identifier": "ENG-12", "number": 12,
+        "title": "Fix the frobnicate",
+        "url": "https://linear.app/acme/issue/ENG-12/fix-the-frobnicate",
+        "createdAt": "2026-12-01T10:00:00Z", "updatedAt": "2026-12-02T11:00:00Z",
+        "completedAt": null, "canceledAt": null,
+        "state": { "id": "s1", "name": "Todo", "type": "unstarted", "position": 1.0 },
+        "team": { "key": "ENG" },
+        "creator": user.clone(), "botActor": null, "assignee": user.clone(),
+        "labels": { "nodes": [{ "id": "l1", "name": "bug", "color": "#ff0000" }] }
+    });
+
+    let (linear_base, linear_recorded) = start_http_stub({
+        let user = user.clone();
+        let linear_issue = linear_issue.clone();
+        move |_method, _target, body| {
+            if body.contains("T3IssueCreate") {
+                (
+                    200,
+                    json!({ "data": { "issueCreate": { "success": true, "issue": { "identifier": "ENG-5", "url": "https://linear.app/acme/issue/ENG-5/new" } } } }),
+                )
+            } else if body.contains("T3CommentCreate") {
+                (200, json!({ "data": { "commentCreate": { "success": true } } }))
+            } else if body.contains("T3IssueUpdate") {
+                (200, json!({ "data": { "issueUpdate": { "success": true } } }))
+            } else if body.contains("T3ReactionCreate") {
+                (200, json!({ "data": { "reactionCreate": { "success": true } } }))
+            } else if body.contains("T3Team") {
+                (
+                    200,
+                    json!({
+                        "data": {
+                            "teams": { "nodes": [{
+                                "id": "t1", "key": "ENG", "name": "Engineering",
+                                "states": {
+                                    "nodes": [
+                                        { "id": "s3", "name": "Done", "type": "completed", "position": 3.0 },
+                                        { "id": "s1", "name": "Todo", "type": "unstarted", "position": 1.0 }
+                                    ],
+                                    "pageInfo": { "hasNextPage": false, "endCursor": null }
+                                },
+                                "labels": {
+                                    "nodes": [{ "id": "l1", "name": "bug", "color": null, "description": "Broken" }],
+                                    "pageInfo": { "hasNextPage": false, "endCursor": null }
+                                },
+                                "members": {
+                                    "nodes": [user.clone()],
+                                    "pageInfo": { "hasNextPage": false, "endCursor": null }
+                                },
+                                "templates": { "nodes": [
+                                    {
+                                        "id": "tpl-1", "name": "Bug report",
+                                        "description": "Broken things",
+                                        "content": "## What happened",
+                                        "type": "issue", "hasFormFields": false,
+                                        "templateData": "{\"title\":\"Bug: \",\"labelIds\":[\"l1\"],\"assigneeId\":\"u1\"}"
+                                    },
+                                    {
+                                        "id": "tpl-2", "name": "Intake form",
+                                        "description": "Answer the form",
+                                        "content": null,
+                                        "type": "issue", "hasFormFields": true,
+                                        "templateData": {}
+                                    }
+                                ] }
+                            }] },
+                            "issueLabels": {
+                                "nodes": [{ "id": "l2", "name": "urgent", "color": "#00ff00", "description": null }],
+                                "pageInfo": { "hasNextPage": false, "endCursor": null }
+                            }
+                        }
+                    }),
+                )
+            } else if body.contains("T3Comments") {
+                (
+                    200,
+                    json!({
+                        "data": { "issue": { "comments": {
+                            "nodes": [{
+                                "id": "c0", "body": "Older note", "createdAt": "2026-11-30T12:00:00Z",
+                                "url": "https://linear.app/acme/issue/ENG-12#comment-c0",
+                                "user": user.clone(), "botActor": null, "reactions": []
+                            }],
+                            "pageInfo": { "hasNextPage": false, "endCursor": null }
+                        } } }
+                    }),
+                )
+            } else if body.contains("T3Issue(") {
+                let mut detail = linear_issue.clone();
+                detail["description"] = json!("Body text here");
+                detail["team"] = json!({
+                    "key": "ENG", "id": "t1",
+                    "states": { "nodes": [
+                        { "id": "s1", "name": "Todo", "type": "unstarted", "position": 1.0 },
+                        { "id": "s3", "name": "Done", "type": "completed", "position": 3.0 }
+                    ] }
+                });
+                detail["allLabels"] = json!({ "nodes": [{ "id": "l1", "name": "bug", "color": null }] });
+                detail["comments"] = json!({
+                    "nodes": [{
+                        "id": "c1", "body": "First comment", "createdAt": "2026-12-01T12:00:00Z",
+                        "url": "https://linear.app/acme/issue/ENG-12#comment-c1",
+                        "user": user.clone(), "botActor": null, "reactions": []
+                    }],
+                    "pageInfo": { "hasNextPage": true, "endCursor": "cur-2" }
+                });
+                detail["reactions"] = json!([]);
+                detail["attachments"] = json!({ "nodes": [] });
+                detail["history"] = json!({ "nodes": [] });
+                (200, json!({ "data": { "issue": detail } }))
+            } else {
+                (
+                    200,
+                    json!({
+                        "data": {
+                            "viewer": user.clone(),
+                            "organization": { "urlKey": "acme" },
+                            "teams": { "nodes": [{ "id": "t1", "key": "ENG", "name": "Engineering" }] }
+                        }
+                    }),
+                )
+            }
+        }
+    });
+
+    let jira_user = json!({
+        "accountId": "u-ada", "displayName": "Ada Lovelace",
+        "emailAddress": "ada@example.com", "accountType": "atlassian",
+        "avatarUrls": { "48x48": "https://example.invalid/ada.png" }
+    });
+    let jira_comment = {
+        let jira_user = jira_user.clone();
+        move |id: &str, text: &str, internal_note: bool| {
+            json!({
+                "id": id,
+                "author": jira_user.clone(),
+                "body": { "type": "doc", "version": 1, "content": [
+                    { "type": "paragraph", "content": [{ "type": "text", "text": text }] }
+                ] },
+                "created": "2026-12-01T12:00:00.000+0000",
+                "jsdPublic": !internal_note
+            })
+        }
+    };
+    let (jira_base, jira_recorded) = start_http_stub({
+        let jira_user = jira_user.clone();
+        move |method, target, _body| {
+            if target.contains("/myself") {
+                (200, jira_user.clone())
+            } else if target.contains("/mypermissions") {
+                (
+                    200,
+                    json!({
+                        "permissions": {
+                            "TRANSITION_ISSUES": { "havePermission": true },
+                            "ADD_COMMENTS": { "havePermission": true },
+                            "EDIT_ISSUES": { "havePermission": true },
+                            "ASSIGN_ISSUES": { "havePermission": true }
+                        }
+                    }),
+                )
+            } else if target.contains("/issue/createmeta/") {
+                (
+                    200,
+                    json!({
+                        "issueTypes": [
+                            { "id": "10009", "name": "Bug", "subtask": false },
+                            { "id": "10001", "name": "Task", "subtask": false }
+                        ]
+                    }),
+                )
+            } else if target.contains("/user/assignable/search") {
+                if target.contains("startAt=100") {
+                    (200, json!([]))
+                } else {
+                    (200, json!([jira_user.clone()]))
+                }
+            } else if target.contains("/rest/api/3/label") {
+                (200, json!({ "values": ["bug", "urgent"], "total": 2, "isLast": true }))
+            } else if method == "POST" && target == "/rest/api/3/issue" {
+                (201, json!({ "id": "10009", "key": "ENG-9" }))
+            } else if target.contains("fields=project") {
+                (
+                    200,
+                    json!({
+                        "id": "10009", "key": "ENG-9",
+                        "fields": { "project": { "key": "ENG", "projectTypeKey": "service_desk" } }
+                    }),
+                )
+            } else if method == "POST" && target.contains("/comment") {
+                (201, json!({ "id": "c9" }))
+            } else if method == "POST" && target.contains("/transitions") {
+                (204, json!(null))
+            } else if method == "PUT" && target.contains("/issue/") {
+                (204, json!(null))
+            } else if method == "GET" && target.contains("/comment") {
+                if target.contains("startAt=1") {
+                    (200, json!({ "comments": [jira_comment("c2", "Second note", false)], "total": 2 }))
+                } else {
+                    (200, json!({ "comments": [jira_comment("c1", "First note", true)], "total": 2 }))
+                }
+            } else if method == "GET" && target.contains("/issue/ENG-12") {
+                (
+                    200,
+                    json!({
+                        "id": "10012", "key": "ENG-12",
+                        "fields": {
+                            "summary": "Fix the frobnicate",
+                            "status": { "name": "In Progress", "statusCategory": { "key": "indeterminate" } },
+                            "project": { "key": "ENG", "projectTypeKey": "service_desk" },
+                            "reporter": jira_user.clone(),
+                            "assignee": null,
+                            "labels": ["bug"],
+                            "created": "2026-12-01T10:00:00.000+0000",
+                            "updated": "2026-12-02T11:00:00.000+0000",
+                            "resolutiondate": null,
+                            "description": { "type": "doc", "version": 1, "content": [
+                                { "type": "paragraph", "content": [{ "type": "text", "text": "It broke." }] }
+                            ] }
+                        },
+                        "transitions": [
+                            { "id": "31", "name": "Done", "to": { "name": "Done", "statusCategory": { "key": "done" } } }
+                        ],
+                        "changelog": { "histories": [] }
+                    }),
+                )
+            } else if method == "GET" && target.contains("/issue/ENG-9") {
+                (
+                    200,
+                    json!({
+                        "id": "10009", "key": "ENG-9",
+                        "fields": {
+                            "summary": "New bug",
+                            "status": { "name": "In Progress", "statusCategory": { "key": "indeterminate" } },
+                            "project": { "key": "ENG", "projectTypeKey": "service_desk" },
+                            "created": "2026-12-01T10:00:00.000+0000",
+                            "updated": "2026-12-01T10:00:00.000+0000",
+                            "description": null
+                        },
+                        "transitions": [
+                            { "id": "31", "name": "Done", "to": { "name": "Done", "statusCategory": { "key": "done" } } }
+                        ]
+                    }),
+                )
+            } else {
+                (404, json!({ "errorMessages": ["unexpected"] }))
+            }
+        }
+    });
+
+    let _guard = FixtureEnvGuard::set(&[
+        ("WORKBENCH_LINEAR_TOKEN", "linear-secret".into()),
+        (
+            "WORKBENCH_LINEAR_API_URL",
+            format!("{linear_base}/graphql").into(),
+        ),
+        ("WORKBENCH_JIRA_BASE_URL", jira_base.clone().into()),
+        ("WORKBENCH_JIRA_EMAIL", "ada@example.com".into()),
+        ("WORKBENCH_JIRA_TOKEN", "jira-secret".into()),
+    ]);
+
+    let directory = tempfile::tempdir()?;
+    let store = Store::open(Path::new(":memory:"))?;
+    let project = store.add_project(directory.path().to_str().unwrap(), "Demo")?;
+    let server = Server::new(
+        store.clone(),
+        directory.path().join("worktrees"),
+        None,
+        None,
+    )?;
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
+    let addr = listener.local_addr()?;
+    let serve_router = server.router();
+    let serve = tokio::spawn(async move {
+        let _ = axum::serve(listener, serve_router).await;
+    });
+    let (mut socket, _) =
+        tokio_tungstenite::connect_async(format!("ws://{addr}/ws?orchestrationProtocol=2")).await?;
+
+    type ClientSocket = tokio_tungstenite::WebSocketStream<
+        tokio_tungstenite::MaybeTlsStream<tokio::net::TcpStream>,
+    >;
+    async fn recv_json(socket: &mut ClientSocket) -> Result<Value> {
+        use futures_util::StreamExt as _;
+        let message = tokio::time::timeout(Duration::from_secs(15), socket.next())
+            .await?
+            .expect("frame")?;
+        Ok(serde_json::from_str(&message.into_text()?)?)
+    }
+    async fn send_json(socket: &mut ClientSocket, value: Value) -> Result<()> {
+        use futures_util::SinkExt as _;
+        socket
+            .send(tokio_tungstenite::tungstenite::Message::Text(
+                value.to_string().into(),
+            ))
+            .await?;
+        Ok(())
+    }
+    async fn request(
+        socket: &mut ClientSocket,
+        id: u32,
+        tag: &str,
+        payload: Value,
+    ) -> Result<Value> {
+        send_json(
+            socket,
+            json!({"_tag": "Request", "id": id, "tag": tag, "payload": payload, "headers": []}),
+        )
+        .await?;
+        let reply = recv_json(socket).await?;
+        assert_eq!(reply["requestId"], id, "{reply}");
+        Ok(reply)
+    }
+    fn success(reply: &Value) -> Result<Value> {
+        assert_eq!(reply["exit"]["_tag"], "Success", "{reply}");
+        Ok(reply["exit"]["value"].clone())
+    }
+    let project_id = project.id.to_string();
+
+    // --- Linear over WS ---
+    let value = success(
+        &request(
+            &mut socket,
+            1,
+            "issues.detail",
+            json!({ "projectId": project_id, "tracker": "linear", "scope": "ENG", "key": "ENG-12" }),
+        )
+        .await?,
+    )?;
+    assert_eq!(value["key"], "ENG-12", "{value}");
+    assert_eq!(value["title"], "Fix the frobnicate");
+    assert_eq!(value["projectId"], project_id);
+    assert_eq!(value["writable"], true);
+    assert_eq!(value["comments"][0]["body"], "First comment");
+    assert_eq!(value["commentsCursor"], "cur-2");
+
+    let value = success(
+        &request(
+            &mut socket,
+            2,
+            "issues.comments",
+            json!({ "projectId": project_id, "tracker": "linear", "scope": "ENG", "key": "ENG-12", "cursor": "cur-2" }),
+        )
+        .await?,
+    )?;
+    assert_eq!(value["comments"][0]["body"], "Older note");
+    assert_eq!(value["nextCursor"], Value::Null);
+
+    let value = success(
+        &request(
+            &mut socket,
+            3,
+            "issues.templates",
+            json!({ "projectId": project_id, "tracker": "linear", "scope": "ENG" }),
+        )
+        .await?,
+    )?;
+    assert_eq!(value["blankIssuesEnabled"], true);
+    assert_eq!(value["templates"][0]["key"], "tpl-1");
+    assert_eq!(value["templates"][0]["title"], "Bug: ");
+    assert_eq!(value["templates"][0]["labels"][0], "bug");
+    assert_eq!(
+        value["externalTemplates"][0]["url"],
+        "https://linear.app/team/ENG/new?template=tpl-2"
+    );
+
+    let value = success(
+        &request(
+            &mut socket,
+            4,
+            "issues.candidates",
+            json!({ "projectId": project_id, "tracker": "linear", "scope": "ENG" }),
+        )
+        .await?,
+    )?;
+    assert_eq!(value["labels"][0]["name"], "bug");
+    assert_eq!(value["labels"][1]["name"], "urgent");
+    assert_eq!(value["labels"][0]["description"], "Broken");
+    assert_eq!(value["assignees"][0]["login"], "ada");
+    assert_eq!(value["assignees"][0]["id"], "u1");
+    assert_eq!(value["truncated"], false);
+
+    let value = success(
+        &request(
+            &mut socket,
+            5,
+            "issues.create",
+            json!({ "projectId": project_id, "tracker": "linear", "scope": "ENG", "title": "New bug", "body": "It broke", "labels": ["bug"], "assignees": ["ada@example.com"] }),
+        )
+        .await?,
+    )?;
+    assert_eq!(value["key"], "ENG-5");
+    assert_eq!(value["displayKey"], "ENG-5");
+    assert_eq!(value["url"], "https://linear.app/acme/issue/ENG-5/new");
+
+    let value = success(
+        &request(
+            &mut socket,
+            6,
+            "issues.comment",
+            json!({ "projectId": project_id, "tracker": "linear", "scope": "ENG", "key": "ENG-12", "body": "Looking into it" }),
+        )
+        .await?,
+    )?;
+    assert_eq!(value, Value::Null);
+
+    let value = success(
+        &request(
+            &mut socket,
+            7,
+            "issues.update",
+            json!({ "projectId": project_id, "tracker": "linear", "scope": "ENG", "key": "ENG-12", "title": "Renamed frob" }),
+        )
+        .await?,
+    )?;
+    assert_eq!(value, Value::Null);
+
+    let value = success(
+        &request(
+            &mut socket,
+            8,
+            "issues.setState",
+            json!({ "projectId": project_id, "tracker": "linear", "scope": "ENG", "key": "ENG-12", "state": "Done" }),
+        )
+        .await?,
+    )?;
+    assert_eq!(value, Value::Null);
+
+    let value = success(
+        &request(
+            &mut socket,
+            9,
+            "issues.react",
+            json!({ "projectId": project_id, "tracker": "linear", "scope": "ENG", "key": "ENG-12", "content": "heart", "reacted": true }),
+        )
+        .await?,
+    )?;
+    assert_eq!(value, Value::Null);
+
+    let linear_requests = linear_recorded.lock().expect("lock").clone();
+    let joined = linear_requests.join("\n");
+    assert!(joined.contains("T3IssueCreate"), "{joined}");
+    assert!(joined.contains("\"teamId\":\"t1\""), "{joined}");
+    assert!(joined.contains("T3CommentCreate"), "{joined}");
+    assert!(joined.contains("\"issueId\":\"issue-uuid-1\""), "{joined}");
+    assert!(joined.contains("\"title\":\"Renamed frob\""), "{joined}");
+    assert!(joined.contains("\"stateId\":\"s3\""), "{joined}");
+    assert!(joined.contains("T3ReactionCreate"), "{joined}");
+
+    // --- Jira over WS ---
+    let value = success(
+        &request(
+            &mut socket,
+            10,
+            "issues.detail",
+            json!({ "projectId": project_id, "tracker": "jira", "scope": "ENG", "key": "ENG-12" }),
+        )
+        .await?,
+    )?;
+    assert_eq!(value["key"], "ENG-12", "{value}");
+    assert_eq!(value["tracker"], "jira");
+    assert_eq!(value["viewerPermissions"]["setState"], true);
+    assert_eq!(value["comments"][0]["body"], "First note");
+    assert_eq!(value["commentsCursor"], "1");
+
+    let value = success(
+        &request(
+            &mut socket,
+            11,
+            "issues.comments",
+            json!({ "projectId": project_id, "tracker": "jira", "scope": "ENG", "key": "ENG-12", "cursor": "1" }),
+        )
+        .await?,
+    )?;
+    assert_eq!(value["comments"][0]["body"], "Second note");
+    assert_eq!(value["nextCursor"], Value::Null);
+
+    let reply = request(
+        &mut socket,
+        12,
+        "issues.templates",
+        json!({ "projectId": project_id, "tracker": "jira", "scope": "ENG" }),
+    )
+    .await?;
+    assert_eq!(reply["exit"]["_tag"], "Failure", "{reply}");
+    assert!(
+        reply.to_string().contains("does not support issue templates"),
+        "{reply}"
+    );
+
+    let value = success(
+        &request(
+            &mut socket,
+            13,
+            "issues.candidates",
+            json!({ "projectId": project_id, "tracker": "jira", "scope": "ENG" }),
+        )
+        .await?,
+    )?;
+    assert_eq!(value["labels"][0]["name"], "bug");
+    assert_eq!(value["labels"][1]["name"], "urgent");
+    assert_eq!(value["assignees"][0]["id"], "u-ada");
+    assert_eq!(value["assigneeSearch"], true);
+
+    let value = success(
+        &request(
+            &mut socket,
+            14,
+            "issues.create",
+            json!({ "projectId": project_id, "tracker": "jira", "scope": "ENG", "title": "New bug", "body": "It broke", "labels": ["bug"], "assignees": ["Ada Lovelace"] }),
+        )
+        .await?,
+    )?;
+    assert_eq!(value["key"], "ENG-9");
+    assert_eq!(value["url"], format!("{jira_base}/browse/ENG-9"));
+
+    let value = success(
+        &request(
+            &mut socket,
+            15,
+            "issues.comment",
+            json!({ "projectId": project_id, "tracker": "jira", "scope": "ENG", "key": "ENG-9", "body": "Thanks", "audience": "public" }),
+        )
+        .await?,
+    )?;
+    assert_eq!(value, Value::Null);
+
+    let value = success(
+        &request(
+            &mut socket,
+            16,
+            "issues.update",
+            json!({ "projectId": project_id, "tracker": "jira", "scope": "ENG", "key": "ENG-9", "title": "Renamed bug" }),
+        )
+        .await?,
+    )?;
+    assert_eq!(value, Value::Null);
+
+    let value = success(
+        &request(
+            &mut socket,
+            17,
+            "issues.setState",
+            json!({ "projectId": project_id, "tracker": "jira", "scope": "ENG", "key": "ENG-9", "state": "Done" }),
+        )
+        .await?,
+    )?;
+    assert_eq!(value, Value::Null);
+
+    let reply = request(
+        &mut socket,
+        18,
+        "issues.react",
+        json!({ "projectId": project_id, "tracker": "jira", "scope": "ENG", "key": "ENG-9", "content": "heart", "reacted": true }),
+    )
+    .await?;
+    assert_eq!(reply["exit"]["_tag"], "Failure", "{reply}");
+    assert!(reply.to_string().contains("unsupported tracker kind: jira"), "{reply}");
+
+    let jira_requests = jira_recorded.lock().expect("lock").clone();
+    let joined = jira_requests.join("\n");
+    assert!(joined.contains("POST /rest/api/3/issue "), "{joined}");
+    assert!(joined.contains("\"summary\":\"Renamed bug\""), "{joined}");
+    assert!(joined.contains("sd.public.comment"), "{joined}");
+    assert!(joined.contains("\"transition\":{\"id\":\"31\"}"), "{joined}");
+
+    serve.abort();
+    Ok(())
+}
+
 #[tokio::test]
 async fn appearance_preference_changes_the_workspace_theme_cookie() -> Result<()> {
     let directory = tempfile::tempdir()?;
@@ -2178,8 +2855,9 @@ async fn websocket_rpc_probe_projection_subscribe_and_launch() -> Result<()> {
     )
     .await?;
     let reply = recv_json(&mut socket).await?;
-    assert_eq!(reply["exit"]["value"]["templates"], json!([]));
-    assert_eq!(reply["exit"]["value"]["blankIssuesEnabled"], true);
+    // No Linear credential on this host: templates fail like detail above
+    // (the happy path is exercised by the loopback-stub issues test).
+    assert_eq!(reply["exit"]["_tag"], "Failure", "{reply}");
 
     assert!(store.link_issue(thread.id, "linear", "ENG", "ENG-1", "Linked title")?);
     send_json(

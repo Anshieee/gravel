@@ -2,8 +2,8 @@
 
 ## Handoff (2026-12-10, project-model + terminal batches)
 
-Current exact status-column counts: **80 Exercised / 405 Partial / 27
-Pending / 0 Unverified**. `cargo test` is green (378 unit + 87 HTTP,
+Current exact status-column counts: **84 Exercised / 401 Partial / 27
+Pending / 0 Unverified**. `cargo test` is green (378 unit + 88 HTTP,
 mobile/desktop suites included) and `cargo build` succeeds; the worktree is
 clean at the commit that records this handoff. No provider cap was hit and
 no new externally blocked dependency surfaced.
@@ -79,15 +79,27 @@ binary/UTF-8 refusals; `POST /api/pull-requests/diff` serves paged
 patch pages. Exercised by
 `pull_requests_detail_checks_and_diff_file_contents_with_fixture_gh`.
 
+Just finished in the projectClone batch: tracked clones stream real
+`git clone --progress` stage/percent/detail (upstream parser ported,
+stall detection, global monotonic sequence, 30s done eviction),
+cancel kills the git child and discards the partial checkout, retry
+discards first, overlapping starts refuse, start creates the missing
+project, and `sourceControl.cloneRepository` honours protocol,
+redacts credentials, reports repository info, and keeps the 120s
+sync budget. Exercised by
+`project_clone_progress_cancel_retry_and_repository_info_with_fixture_git`
+(slow fixture git: progress → cancel-kill/discard → retry-done,
+failure retention, repository info) and the existing bare-remote sweep.
+
 Next three batches:
 
 1. Preview closure: persisted preview profiles with profile-backed
    Chromium, `reportProfiles`/`clearProfile`, the device preset catalog,
    fill/zoom fidelity, live `preview.adjust` verification; plus the
    shared terminal resize grid.
-2. Forge/PR closure: PR detail capabilities/counts/reviewers/checks,
-   `pullRequests.diffFileContents` + `POST /api/pull-requests/diff`,
-   projectClone progress/cancel-kills/repository info.
+2. Forge/PR residuals: PR `reportState` overlay on detail reads,
+   non-GitHub detail/checks depth, review-guide stage B (needs the
+   text-generation drivers), live-credential forge verification.
 3. Retained history closure: telemetry ring buckets, trace NDJSON
    aggregation, recorded usage history; plus Settings → Projects
    multi-environment scoping/icon/checkouts UI.
@@ -979,15 +991,15 @@ Rust analogues: forge panels + `/api/v1/threads/{id}/forge*`
 | `issueTrackers.connect` | env-token configuration (no connect flow) | Partial |
 | `issueTrackers.bindProject` | issue↔thread link (project binding differs) | Partial |
 | `sourceControl.lookupRepository` | WS `sourceControl.lookupRepository` (`src/ws.rs`: cwd forge detect/origin parse, else provider-host construction) | Partial | Exercised 2026-12-09 (github owner/repo construction). Gaps: no live host verification, azure sshUrl is approximate, provider payload wins over detected kind only on the fallback path |
-| `sourceControl.cloneRepository` | WS `sourceControl.cloneRepository` (`src/ws.rs` → `workspace::clone_repo`, remoteUrl or provider+repository construction) | Partial | Exercised 2026-12-09 over a real websocket (local-path clone). Gaps: `repository` (info) always null, protocol option ignored, no auth/progress streaming, no projectClone tracking (see §5f projectClone rows) |
+| `sourceControl.cloneRepository` | WS `sourceControl.cloneRepository` (`src/ws.rs` → `workspace::clone_repo_progress` with the upstream 120s sync budget; provider+repository or remoteUrl construction, `protocol` honoured, returned `remoteUrl` redacted, `repository` info populated when provider+repository are given) | Exercised | 2026-12-10 `tests/http.rs project_clone_progress_cancel_retry_and_repository_info_with_fixture_git` (https info `{provider, nameWithOwner, url, sshUrl}` and ssh-protocol `git@github.com:example/repo.git` remote URL) plus the 2026-12-09 local-path clone over a real websocket. Authenticated https/ssh transports and the ssh↔https fallback need live credentials (Needs owner input) |
 | `sourceControl.publishRepository` | WS `sourceControl.publishRepository` via GitHub CLI or Cursor Origin REST repository creation and git remote setup/push | Partial | The existing GitHub fixture exercises the unmatched-provider path. Cursor Origin publish returns `remote_added` for a checkout with no commits and `pushed` after a push. Authenticated publish against either hosted service is unverified here. GitLab/Forgejo publish remains pending. |
 | `sourceControl.signInStart` / `sourceControl.signInWait` / `sourceControl.signInCancel` | `gh` auth on host (GitHub only) | Partial |
 | `sourceControl.appAccess` | WS (`src/ws.rs` → `{status:"signed-out"}`; forge access here is user-token/`gh` based, never a forge-app installation) | Exercised | Exercised 2026-12-09 by the ws-sweep test. No forge-app installation exists on this host, so signed-out is the truthful contract result. |
 | `sourceControl.starred` | WS (`src/ws.rs` → `forge::gh_api GET user/starred/{repo}` (github.com only); false on any failure per upstream's cannot-say contract) | Partial | Same test (false with no `gh` auth on this host). Gaps: non-GitHub forges always false |
 | `sourceControl.star` | WS (`src/ws.rs` → `gh_api PUT user/starred/{repo}`; false on refusal) | Partial | Implemented alongside starred |
-| `projectClone.start` | WS (`src/ws.rs`: registers tracked clone state in `App.project_clones`, spawns `workspace::clone_repo` in background, returns `{projectId, cwd, remoteUrl, repository:null}`; destination must be absent/empty) | Partial | Same test (local bare remote cloned, snapshot reached done, files on disk). Gaps: no stage/percent progress (connecting → checkout only), cancel does not stop the running git clone (late completion is discarded), repository info always null |
-| `projectClone.cancel` | WS (`src/ws.rs` → `{applied}`; marks running clones cancelled) | Partial | Same test (applied:false after done). Gap as start |
-| `projectClone.retry` | WS (`src/ws.rs` → respawns failed/cancelled clones from stored url/destination) | Partial | Same test (applied:false when done). Gap as start |
+| `projectClone.start` | WS (`src/ws.rs`: tracked state in `App.project_clones` with global monotonic sequence, streamed `git clone --progress` stage/percent/detail, stall flag after 20s without output, overlap refusal, project created at the destination when missing, done snapshots evicted after 30s) | Exercised | Same 2026-12-10 fixture-git test (counting→receiving progress with percent 75 over `subscribeProjectClones`, overlapping start refused, start-created project registered at the destination) and `ws_sweep_peer_handoff_relay_clone_and_session_import` (local bare remote reaches done with files on disk) |
+| `projectClone.cancel` | WS (`src/ws.rs` → `{applied}`; aborts the clone task, which kills the git child via `kill_on_drop`, then discards the `.git`-bearing partial checkout preserving the empty destination) | Exercised | Same 2026-12-10 test (cancel during the fixture's 60s sleep applies, phase `cancelled` streams, partial `.git` destination is discarded) |
+| `projectClone.retry` | WS (`src/ws.rs` → `{applied}`; discards the partial destination first, resets to running/connecting with a fresh global sequence, respawns from the stored url/repository info) | Exercised | Same test (cancelled clone retries to `done` at percent 100 with README on disk; `ws_sweep` re-checks `applied:false` after done) |
 | `subscribeProjectClones` | WS stream (`src/ws.rs`: full snapshot-array chunks on connect and per clone-state change via watch counter) | Partial | Same test (done snapshot observed). Gaps as start |
 
 ### 5g. subscriptions

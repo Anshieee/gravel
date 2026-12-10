@@ -13802,6 +13802,231 @@ async fn terminal_multiple_ids_run_isolated_shells_over_websocket() -> Result<()
 }
 
 #[tokio::test]
+async fn project_clone_progress_cancel_retry_and_repository_info_with_fixture_git() -> Result<()> {
+    use futures_util::{SinkExt as _, StreamExt as _};
+    use std::os::unix::fs::PermissionsExt as _;
+
+    struct GitBinGuard {
+        _lock: EnvLockGuard,
+        previous: Option<std::ffi::OsString>,
+    }
+    impl GitBinGuard {
+        fn set(path: &Path) -> Self {
+            let lock = EnvLockGuard::acquire();
+            let previous = std::env::var_os("WORKBENCH_GIT_BIN");
+            // SAFETY: the env lock serializes env mutation in this binary;
+            // the guard restores the previous value on drop.
+            unsafe { std::env::set_var("WORKBENCH_GIT_BIN", path) };
+            Self {
+                _lock: lock,
+                previous,
+            }
+        }
+    }
+    impl Drop for GitBinGuard {
+        fn drop(&mut self) {
+            // SAFETY: same serialization as `set`.
+            unsafe {
+                match &self.previous {
+                    Some(value) => std::env::set_var("WORKBENCH_GIT_BIN", value),
+                    None => std::env::remove_var("WORKBENCH_GIT_BIN"),
+                }
+            }
+        }
+    }
+
+    let directory = tempfile::tempdir()?;
+    let fixture = directory.path().join("fixture-git");
+    std::fs::write(
+        &fixture,
+        r#"#!/bin/sh
+dest=""
+for a in "$@"; do dest="$a"; done
+ctl="$(dirname "$dest")/fixture-git-state"
+printf '%s\n' 'remote: Counting objects:  42% (42/100), done.' >&2
+printf '%s\r' 'Receiving objects:  75% (75/100)' >&2
+mkdir -p "$dest/.git"
+case "$dest" in
+  *fail-dest*) printf '%s\n' 'fatal: fixture failure' >&2; exit 3 ;;
+esac
+if [ ! -f "$ctl" ]; then touch "$ctl"; sleep 60; fi
+printf '%s\n' 'Checking out files: 100% (10/10), done.' >&2
+printf 'cloned\n' > "$dest/README.md"
+exit 0
+"#,
+    )?;
+    let mut perms = std::fs::metadata(&fixture)?.permissions();
+    perms.set_mode(0o755);
+    std::fs::set_permissions(&fixture, perms)?;
+    let _git_guard = GitBinGuard::set(&fixture);
+
+    let store = Store::open(Path::new(":memory:"))?;
+    let server = Server::new(store.clone(), directory.path().join("wt"), None, None)?;
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
+    let addr = listener.local_addr()?;
+    let serve_router = server.router();
+    let serve = tokio::spawn(async move {
+        let _ = axum::serve(listener, serve_router).await;
+    });
+    let (mut socket, _) =
+        tokio_tungstenite::connect_async(format!("ws://{addr}/ws?orchestrationProtocol=2"))
+            .await?;
+    type ClientSocket = tokio_tungstenite::WebSocketStream<
+        tokio_tungstenite::MaybeTlsStream<tokio::net::TcpStream>,
+    >;
+    async fn recv_json(socket: &mut ClientSocket) -> Result<Value> {
+        let message = tokio::time::timeout(Duration::from_secs(15), socket.next())
+            .await?
+            .expect("frame")?;
+        Ok(serde_json::from_str(&message.into_text()?)?)
+    }
+    async fn send_json(socket: &mut ClientSocket, value: Value) -> Result<()> {
+        socket
+            .send(tokio_tungstenite::tungstenite::Message::Text(
+                value.to_string().into(),
+            ))
+            .await?;
+        Ok(())
+    }
+    async fn request(socket: &mut ClientSocket, id: i64, tag: &str, payload: Value) -> Result<Value> {
+        send_json(socket, json!({"_tag": "Request", "id": id, "tag": tag, "payload": payload, "headers": []})).await?;
+        loop {
+            let frame = recv_json(socket).await?;
+            if frame.get("requestId") == Some(&json!(id)) && frame.get("exit").is_some() {
+                return Ok(frame);
+            }
+        }
+    }
+    async fn clones_until<F: Fn(&Value) -> bool>(
+        socket: &mut ClientSocket,
+        stream_id: i64,
+        done: F,
+    ) -> Result<Value> {
+        for _ in 0..200 {
+            let frame = recv_json(socket).await?;
+            if frame.get("requestId") != Some(&json!(stream_id)) {
+                continue;
+            }
+            let Some(list) = frame["values"][0].as_array() else {
+                continue;
+            };
+            if let Some(entry) = list.iter().find(|entry| done(entry)) {
+                return Ok(entry.clone());
+            }
+        }
+        anyhow::bail!("clone stream never matched")
+    }
+
+    send_json(&mut socket, json!({"_tag": "Request", "id": 20, "tag": "subscribeProjectClones", "payload": {}, "headers": []})).await?;
+
+    let slow_dest = directory.path().join("clone-slow");
+    let reply = request(&mut socket, 21, "projectClone.start", json!({
+        "projectId": "9999",
+        "title": "Slow Clone",
+        "createdAt": "2026-12-10T00:00:00Z",
+        "remoteUrl": "https://example.com/slow.git",
+        "destinationPath": slow_dest,
+    })).await?;
+    assert_eq!(reply["exit"]["_tag"], "Success", "{reply}");
+    let effective_id = reply["exit"]["value"]["projectId"].as_str().unwrap().to_string();
+    assert_ne!(effective_id, "9999", "start created the project: {reply}");
+    let created_project = store.project(effective_id.parse()?)?.expect("created project");
+    assert_eq!(created_project.path, slow_dest.to_string_lossy());
+    assert_eq!(reply["exit"]["value"]["repository"], Value::Null);
+
+    let entry = clones_until(&mut socket, 20, |e| {
+        e["projectId"] == effective_id && e["stage"] == "receiving"
+    })
+    .await?;
+    assert_eq!(entry["percent"], 75, "{entry}");
+    assert_eq!(entry["phase"], "running");
+    assert_eq!(entry["stalled"], false);
+
+    // Overlapping start into the same destination is refused.
+    let reply = request(&mut socket, 22, "projectClone.start", json!({
+        "projectId": effective_id,
+        "title": "Slow Clone",
+        "createdAt": "2026-12-10T00:00:00Z",
+        "remoteUrl": "https://example.com/slow.git",
+        "destinationPath": slow_dest,
+    })).await?;
+    assert_eq!(reply["exit"]["_tag"], "Failure", "{reply}");
+    assert!(reply.to_string().contains("already in progress"), "{reply}");
+
+    let reply = request(&mut socket, 23, "projectClone.cancel", json!({"projectId": effective_id})).await?;
+    assert_eq!(reply["exit"]["value"], json!({"applied": true}), "{reply}");
+    let entry = clones_until(&mut socket, 20, |e| {
+        e["projectId"] == effective_id && e["phase"] == "cancelled"
+    })
+    .await?;
+    assert_eq!(entry["phase"], "cancelled");
+    // Partial checkout discarded; destination preserved empty.
+    for _ in 0..50 {
+        if !slow_dest.join(".git").exists() {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+    assert!(!slow_dest.join(".git").exists(), "partial clone discarded");
+
+    let reply = request(&mut socket, 24, "projectClone.retry", json!({"projectId": effective_id})).await?;
+    assert_eq!(reply["exit"]["value"], json!({"applied": true}), "{reply}");
+    let entry = clones_until(&mut socket, 20, |e| {
+        e["projectId"] == effective_id && e["phase"] == "done"
+    })
+    .await?;
+    assert_eq!(entry["percent"], 100);
+    assert!(slow_dest.join("README.md").is_file());
+
+    // A failing clone lands in failed with the git error retained.
+    let fail_project = store.add_project(directory.path().to_str().unwrap(), "Fail")?;
+    let fail_dest = directory.path().join("fail-dest");
+    let reply = request(&mut socket, 25, "projectClone.start", json!({
+        "projectId": fail_project.id.to_string(),
+        "title": "Fail Clone",
+        "createdAt": "2026-12-10T00:00:00Z",
+        "remoteUrl": "https://example.com/fail.git",
+        "destinationPath": fail_dest,
+    })).await?;
+    assert_eq!(reply["exit"]["_tag"], "Success", "{reply}");
+    let entry = clones_until(&mut socket, 20, |e| {
+        e["projectId"] == fail_project.id.to_string() && e["phase"] == "failed"
+    })
+    .await?;
+    assert!(
+        entry["error"].as_str().unwrap_or_default().contains("fixture failure"),
+        "{entry}"
+    );
+
+    // Synchronous cloneRepository reports repository info for provider+repo.
+    let repo_dest = directory.path().join("clone-repo-dest");
+    let reply = request(&mut socket, 26, "sourceControl.cloneRepository", json!({
+        "provider": "github",
+        "repository": "example/repo",
+        "destinationPath": repo_dest,
+    })).await?;
+    assert_eq!(reply["exit"]["_tag"], "Success", "{reply}");
+    let value = &reply["exit"]["value"];
+    assert_eq!(value["repository"]["provider"], "github");
+    assert_eq!(value["repository"]["nameWithOwner"], "example/repo");
+    assert_eq!(value["repository"]["url"], "https://github.com/example/repo");
+    assert_eq!(value["repository"]["sshUrl"], "git@github.com:example/repo.git");
+    assert!(repo_dest.join("README.md").is_file());
+
+    let ssh_dest = directory.path().join("clone-ssh-dest");
+    let reply = request(&mut socket, 27, "sourceControl.cloneRepository", json!({
+        "provider": "github",
+        "repository": "example/repo",
+        "protocol": "ssh",
+        "destinationPath": ssh_dest,
+    })).await?;
+    assert_eq!(reply["exit"]["_tag"], "Success", "{reply}");
+    assert_eq!(reply["exit"]["value"]["remoteUrl"], "git@github.com:example/repo.git");
+    serve.abort();
+    Ok(())
+}
+
+#[tokio::test]
 async fn filesystem_browse_lists_folders_naturally_and_filters_hidden() -> Result<()> {
     use futures_util::{SinkExt as _, StreamExt as _};
 

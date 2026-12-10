@@ -791,8 +791,8 @@ async fn handle_unary(
         "sourceControl.starred" => source_control_starred(app, payload, false).await,
         "sourceControl.star" => source_control_starred(app, payload, true).await,
         "projectClone.start" => project_clone_start(app, payload).await,
-        "projectClone.cancel" => project_clone_cancel(app, payload),
-        "projectClone.retry" => project_clone_retry(app, payload),
+        "projectClone.cancel" => project_clone_cancel(app, payload).await,
+        "projectClone.retry" => project_clone_retry(app, payload).await,
         "device.list" => device_list(app, payload).await,
         "device.configure" => device_configure(app, payload).await,
         "device.open" => device_open(app, principal, payload).await,
@@ -5888,28 +5888,30 @@ fn check_secret_source(payload: &Value) -> Value {
 async fn clone_repository(payload: &Value) -> Result<Value, String> {
     let destination = payload_str(payload, "destinationPath")?.to_string();
     let dest = std::path::Path::new(&destination);
+    let provider = payload.get("provider").and_then(Value::as_str);
+    let repository = payload.get("repository").and_then(Value::as_str);
+    let repository_info = clone_repository_info(provider, repository);
     let remote_url = match payload.get("remoteUrl").and_then(Value::as_str).map(str::trim).filter(|u| !u.is_empty()) {
         Some(url) => url.to_string(),
         None => {
-            let provider = payload
-                .get("provider")
-                .and_then(Value::as_str)
-                .unwrap_or("github");
+            let provider_name = provider.unwrap_or("github");
             let repository = payload_str(payload, "repository")?;
-            let host = match provider.trim().to_ascii_lowercase().as_str() {
-                "gitlab" => "gitlab.com",
-                "bitbucket" => "bitbucket.org",
-                "azure-devops" => "dev.azure.com",
-                "forgejo" => "codeberg.org",
-                "cursor-origin" => "origin.cursor.com",
-                _ => "github.com",
-            };
-            if provider.trim().eq_ignore_ascii_case(crate::tanstack_source::KIND) {
+            let host = clone_provider_host(provider_name);
+            let protocol = payload
+                .get("protocol")
+                .and_then(Value::as_str)
+                .unwrap_or("auto")
+                .trim()
+                .to_ascii_lowercase();
+            if provider_name.trim().eq_ignore_ascii_case(crate::tanstack_source::KIND) {
                 crate::tanstack_source::repository(repository)
                     .await
                     .and_then(|repo| repo.clone_url().map(ToOwned::to_owned))
                     .map_err(|error| format!("{error:#}"))?
-            } else if provider.trim().eq_ignore_ascii_case("cursor-origin") {
+            } else if protocol == "ssh" {
+                let repo = repository.trim_end_matches(".git");
+                format!("git@{host}:{repo}.git")
+            } else if provider_name.trim().eq_ignore_ascii_case("cursor-origin") {
                 let normalized = crate::cursor_origin::parse_origin_repository(repository)
                     .unwrap_or_else(|| repository.trim_end_matches(".git").to_string());
                 format!("https://{host}/{normalized}.git")
@@ -5918,13 +5920,21 @@ async fn clone_repository(payload: &Value) -> Result<Value, String> {
             }
         }
     };
-    crate::workspace::clone_repo(&remote_url, dest)
-        .await
-        .map_err(|error| format!("{error:#}"))?;
+    // Synchronous clones carry upstream's 120s budget; tracked clones
+    // instead run until cancelled.
+    match tokio::time::timeout(
+        std::time::Duration::from_secs(120),
+        crate::workspace::clone_repo_progress(&remote_url, dest, |_| {}),
+    )
+    .await
+    {
+        Ok(result) => result.map_err(|error| format!("{error:#}"))?,
+        Err(_) => return Err("clone timed out after 120 seconds".to_string()),
+    }
     Ok(json!({
         "cwd": destination,
-        "remoteUrl": remote_url,
-        "repository": null,
+        "remoteUrl": redact_clone_url(&remote_url),
+        "repository": repository_info.unwrap_or(Value::Null),
     }))
 }
 
@@ -12676,31 +12686,121 @@ pub(crate) struct ProjectCloneState {
     pub project_id: String,
     pub remote_url: String,
     pub destination_path: String,
+    /// Upstream `SourceControlRepositoryInfo` when the clone was requested
+    /// by provider + repository; `null` for raw URLs.
+    pub repository: Option<Value>,
     pub phase: &'static str,
     pub stage: &'static str,
+    pub percent: Option<i64>,
     pub detail: Option<String>,
     pub error: Option<String>,
     pub started_at: i64,
     pub ended_at: Option<i64>,
     pub sequence: i64,
+    /// Epoch seconds of the last progress line (stall detection).
+    pub last_progress_at: i64,
+    /// Live clone task handle; aborting it kills the git child.
+    pub abort: Option<tokio::task::AbortHandle>,
 }
 
 impl ProjectCloneState {
+    fn new(
+        project_id: String,
+        remote_url: String,
+        destination_path: String,
+        repository: Option<Value>,
+    ) -> Self {
+        let now = now_millis() / 1000;
+        Self {
+            project_id,
+            remote_url,
+            destination_path,
+            repository,
+            phase: "running",
+            stage: "connecting",
+            percent: None,
+            detail: None,
+            error: None,
+            started_at: now,
+            ended_at: None,
+            sequence: 0,
+            last_progress_at: now,
+            abort: None,
+        }
+    }
+
     fn snapshot_value(&self) -> Value {
         json!({
             "projectId": self.project_id,
             "remoteUrl": self.remote_url,
             "destinationPath": self.destination_path,
-            "repository": Value::Null,
+            "repository": self.repository.clone().unwrap_or(Value::Null),
             "phase": self.phase,
             "stage": self.stage,
-            "percent": Value::Null,
+            "percent": self.percent,
+            "stalled": self.phase == "running"
+                && now_millis() / 1000 - self.last_progress_at > 20,
             "detail": self.detail,
             "error": self.error,
             "startedAt": iso_utc(self.started_at),
             "endedAt": self.ended_at.map(iso_utc),
             "sequence": self.sequence,
         })
+    }
+}
+
+fn next_clone_sequence(app: &App) -> i64 {
+    use std::sync::atomic::Ordering;
+    app.clone_sequence.fetch_add(1, Ordering::SeqCst) + 1
+}
+
+/// Forge host for a provider kind (shared by clone URL construction and
+/// repository info).
+fn clone_provider_host(provider: &str) -> &'static str {
+    match provider.trim().to_ascii_lowercase().as_str() {
+        "gitlab" => "gitlab.com",
+        "bitbucket" => "bitbucket.org",
+        "azure-devops" => "dev.azure.com",
+        "forgejo" => "codeberg.org",
+        "cursor-origin" => "origin.cursor.com",
+        _ => "github.com",
+    }
+}
+
+/// Upstream `SourceControlRepositoryInfo`, populated only when both
+/// provider and repository are given.
+fn clone_repository_info(provider: Option<&str>, repository: Option<&str>) -> Option<Value> {
+    let provider = provider?.trim().to_ascii_lowercase();
+    let repository = repository?.trim().trim_matches('/').trim_end_matches(".git");
+    if provider.is_empty() || repository.is_empty() {
+        return None;
+    }
+    let host = clone_provider_host(&provider);
+    Some(json!({
+        "provider": provider,
+        "nameWithOwner": repository,
+        "url": format!("https://{host}/{repository}"),
+        "sshUrl": format!("git@{host}:{repository}.git"),
+    }))
+}
+
+/// Strip URL userinfo (credentials) for display, as upstream returns a
+/// redacted remote URL while cloning with the real one.
+fn redact_clone_url(url: &str) -> String {
+    let Some((scheme, rest)) = url.split_once("://") else {
+        return url.to_string();
+    };
+    let (authority, path) = match rest.split_once('/') {
+        Some((authority, path)) => (authority, Some(path)),
+        None => (rest, None),
+    };
+    let authority = authority
+        .rsplit_once('@')
+        .map(|(_, host)| host)
+        .unwrap_or(authority);
+    match path {
+        Some(path) => format!("{scheme}://{authority}/{path}"),
+        None => format!("{scheme}://{authority}"),
     }
 }
 
@@ -12718,10 +12818,11 @@ fn bump_project_clones(app: &App) {
     app.clones_watch.send_modify(|value| *value += 1);
 }
 
-fn spawn_project_clone(app: &App, state: ProjectCloneState) {
+fn spawn_project_clone(app: &App, mut state: ProjectCloneState) {
     let project_id = state.project_id.clone();
     let remote_url = state.remote_url.clone();
     let destination = state.destination_path.clone();
+    state.sequence = next_clone_sequence(app);
     {
         let mut clones = app
             .project_clones
@@ -12730,13 +12831,39 @@ fn spawn_project_clone(app: &App, state: ProjectCloneState) {
         clones.insert(project_id.clone(), state);
     }
     bump_project_clones(app);
-    let app = app.clone();
-    tokio::spawn(async move {
-        let result = crate::workspace::clone_repo(
+    let progress_app = app.clone();
+    let progress_project_id = project_id.clone();
+    let task_app = app.clone();
+    let task_project_id = project_id.clone();
+    let handle = tokio::spawn(async move {
+        let app = task_app;
+        let project_id = task_project_id;
+        let progress_project_id = progress_project_id.clone();
+        let result = crate::workspace::clone_repo_progress(
             &remote_url,
             std::path::Path::new(&destination),
+            move |progress| {
+                let mut clones = progress_app
+                    .project_clones
+                    .lock()
+                    .unwrap_or_else(|poisoned| poisoned.into_inner());
+                if let Some(entry) = clones.get_mut(&progress_project_id)
+                    && entry.phase == "running"
+                {
+                    entry.stage = progress.stage;
+                    entry.percent = progress.percent;
+                    entry.detail = progress
+                        .detail
+                        .map(|d| d.chars().take(200).collect::<String>());
+                    entry.sequence = next_clone_sequence(&progress_app);
+                    entry.last_progress_at = now_millis() / 1000;
+                }
+                drop(clones);
+                bump_project_clones(&progress_app);
+            },
         )
         .await;
+        let started_at;
         let mut clones = app
             .project_clones
             .lock()
@@ -12744,12 +12871,14 @@ fn spawn_project_clone(app: &App, state: ProjectCloneState) {
         if let Some(entry) = clones.get_mut(&project_id)
             && entry.phase == "running"
         {
-            entry.sequence += 1;
+            entry.sequence = next_clone_sequence(&app);
             entry.ended_at = Some(now_millis() / 1000);
+            started_at = entry.started_at;
             match result {
                 Ok(()) => {
                     entry.phase = "done";
                     entry.stage = "checkout";
+                    entry.percent = Some(100);
                     entry.error = None;
                 }
                 Err(error) => {
@@ -12762,10 +12891,41 @@ fn spawn_project_clone(app: &App, state: ProjectCloneState) {
                     );
                 }
             }
+        } else {
+            started_at = 0;
         }
+        let is_done = clones
+            .get(&project_id)
+            .is_some_and(|entry| entry.phase == "done" && entry.started_at == started_at);
         drop(clones);
         bump_project_clones(&app);
+        if is_done {
+            // Upstream retains done snapshots for 30s, then evicts them.
+            let app = app.clone();
+            let project_id = project_id.clone();
+            tokio::spawn(async move {
+                tokio::time::sleep(std::time::Duration::from_secs(30)).await;
+                let mut clones = app
+                    .project_clones
+                    .lock()
+                    .unwrap_or_else(|poisoned| poisoned.into_inner());
+                if clones.get(&project_id).is_some_and(|entry| {
+                    entry.phase == "done" && entry.started_at == started_at
+                }) {
+                    clones.remove(&project_id);
+                    drop(clones);
+                    bump_project_clones(&app);
+                }
+            });
+        }
     });
+    let mut clones = app
+        .project_clones
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
+    if let Some(entry) = clones.get_mut(&project_id) {
+        entry.abort = Some(handle.abort_handle());
+    }
 }
 
 async fn project_clone_start(app: &App, payload: &Value) -> Result<Value, String> {
@@ -12778,15 +12938,24 @@ async fn project_clone_start(app: &App, payload: &Value) -> Result<Value, String
         .to_string();
     let project_id = parse_id(Some(&json!(project_id_value)))
         .ok_or_else(|| "projectId required".to_string())?;
-    app.store
-        .project(project_id)
-        .map_err(|error| error.to_string())?
-        .ok_or_else(|| "Project not found".to_string())?;
-    let _title = required_payload_id(payload, "title")?;
+    let title = required_payload_id(payload, "title")?;
     if payload.get("createdAt").and_then(Value::as_str).is_none() {
         return Err("createdAt required".to_string());
     }
     let destination = payload_str(payload, "destinationPath")?.to_string();
+    {
+        let clones = app
+            .project_clones
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        if clones.values().any(|entry| {
+            entry.phase == "running"
+                && (entry.project_id == project_id_value
+                    || entry.destination_path == destination)
+        }) {
+            return Err("A clone into this destination is already in progress.".to_string());
+        }
+    }
     let dest_path = std::path::Path::new(&destination);
     if dest_path.exists() {
         let non_empty = !dest_path.is_dir()
@@ -12797,6 +12966,9 @@ async fn project_clone_start(app: &App, payload: &Value) -> Result<Value, String
             return Err(format!("clone destination already exists and is not empty: {destination}"));
         }
     }
+    let provider = payload.get("provider").and_then(Value::as_str);
+    let repository = payload.get("repository").and_then(Value::as_str);
+    let repository_info = clone_repository_info(provider, repository);
     let remote_url = match payload
         .get("remoteUrl")
         .and_then(Value::as_str)
@@ -12805,18 +12977,9 @@ async fn project_clone_start(app: &App, payload: &Value) -> Result<Value, String
     {
         Some(url) => url.to_string(),
         None => {
-            let provider = payload
-                .get("provider")
-                .and_then(Value::as_str)
-                .unwrap_or("github");
+            let provider_name = provider.unwrap_or("github");
             let repository = payload_str(payload, "repository")?;
-            let host = match provider.trim().to_ascii_lowercase().as_str() {
-                "gitlab" => "gitlab.com",
-                "bitbucket" => "bitbucket.org",
-                "azure-devops" => "dev.azure.com",
-                "forgejo" => "codeberg.org",
-                _ => "github.com",
-            };
+            let host = clone_provider_host(provider_name);
             let protocol = payload
                 .get("protocol")
                 .and_then(Value::as_str)
@@ -12831,50 +12994,83 @@ async fn project_clone_start(app: &App, payload: &Value) -> Result<Value, String
             }
         }
     };
-    let state = ProjectCloneState {
-        project_id: project_id_value.clone(),
-        remote_url: remote_url.clone(),
-        destination_path: destination.clone(),
-        phase: "running",
-        stage: "connecting",
-        detail: None,
-        error: None,
-        started_at: now_millis() / 1000,
-        ended_at: None,
-        sequence: 1,
+    // Upstream creates the project before launching the clone; a missing
+    // project is registered at the destination with the requested title.
+    let effective_project_id = match app
+        .store
+        .project(project_id)
+        .map_err(|error| error.to_string())?
+    {
+        Some(project) => project.id.to_string(),
+        None => {
+            let title_text = title.as_str().to_string();
+            let created = app
+                .store
+                .create_project_full(
+                    &destination,
+                    &title_text,
+                    None,
+                    None,
+                    false,
+                    None,
+                    None,
+                    "[]",
+                    "[]",
+                )
+                .map_err(|error| error.to_string())?;
+            created.id.to_string()
+        }
     };
+    let state = ProjectCloneState::new(
+        effective_project_id.clone(),
+        remote_url.clone(),
+        destination.clone(),
+        repository_info.clone(),
+    );
     spawn_project_clone(app, state);
     Ok(json!({
-        "projectId": project_id_value,
+        "projectId": effective_project_id,
         "cwd": destination,
         "remoteUrl": remote_url,
-        "repository": Value::Null,
+        "repository": repository_info.unwrap_or(Value::Null),
     }))
 }
 
-fn project_clone_cancel(app: &App, payload: &Value) -> Result<Value, String> {
+async fn project_clone_cancel(app: &App, payload: &Value) -> Result<Value, String> {
     let project_id = required_payload_id(payload, "projectId")?;
-    let mut clones = app
-        .project_clones
-        .lock()
-        .unwrap_or_else(|poisoned| poisoned.into_inner());
-    let applied = match clones.get_mut(&project_id) {
-        Some(entry) if entry.phase == "running" => {
-            entry.phase = "cancelled";
-            entry.ended_at = Some(now_millis() / 1000);
-            entry.sequence += 1;
-            true
+    let (applied, destination) = {
+        let mut clones = app
+            .project_clones
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        match clones.get_mut(&project_id) {
+            Some(entry) if entry.phase == "running" => {
+                entry.phase = "cancelled";
+                entry.ended_at = Some(now_millis() / 1000);
+                entry.sequence = next_clone_sequence(app);
+                if let Some(abort) = entry.abort.take() {
+                    // Dropping the task kills the git child (kill_on_drop).
+                    abort.abort();
+                }
+                (true, entry.destination_path.clone())
+            }
+            _ => (false, String::new()),
         }
-        _ => false,
     };
-    drop(clones);
     if applied {
+        // Interrupting the clone discards the partial checkout, keeping
+        // the (now empty) destination directory.
+        let dest = std::path::PathBuf::from(&destination);
+        let _ = tokio::task::spawn_blocking(move || {
+            let _ = crate::workspace::discard_clone(&dest);
+        })
+        .await;
         bump_project_clones(app);
     }
     Ok(json!({ "applied": applied }))
 }
 
-fn project_clone_retry(app: &App, payload: &Value) -> Result<Value, String> {
+async fn project_clone_retry(app: &App, payload: &Value) -> Result<Value, String> {
     let project_id = required_payload_id(payload, "projectId")?;
     let snapshot = {
         let clones = app
@@ -12885,30 +13081,25 @@ fn project_clone_retry(app: &App, payload: &Value) -> Result<Value, String> {
             (
                 entry.remote_url.clone(),
                 entry.destination_path.clone(),
+                entry.repository.clone(),
                 entry.phase,
             )
         })
     };
-    let Some((remote_url, destination, phase)) = snapshot else {
+    let Some((remote_url, destination, repository, phase)) = snapshot else {
         return Ok(json!({ "applied": false }));
     };
     if phase != "failed" && phase != "cancelled" {
         return Ok(json!({ "applied": false }));
     }
+    let dest = std::path::PathBuf::from(&destination);
+    let _ = tokio::task::spawn_blocking(move || {
+        let _ = crate::workspace::discard_clone(&dest);
+    })
+    .await;
     spawn_project_clone(
         app,
-        ProjectCloneState {
-            project_id,
-            remote_url,
-            destination_path: destination,
-            phase: "running",
-            stage: "connecting",
-            detail: None,
-            error: None,
-            started_at: now_millis() / 1000,
-            ended_at: None,
-            sequence: 1,
-        },
+        ProjectCloneState::new(project_id, remote_url, destination, repository),
     );
     Ok(json!({ "applied": true }))
 }

@@ -1217,23 +1217,177 @@ pub(crate) async fn show_file(cwd: &Path, rev: &str, path: &str) -> Result<Strin
     }
 }
 
-pub(crate) async fn clone_repo(url: &str, dest: &Path) -> Result<()> {
+/// One parsed `git clone --progress` line (upstream `GitCloneProgressLine`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct CloneProgress {
+    pub stage: &'static str,
+    pub percent: Option<i64>,
+    pub detail: Option<String>,
+}
+
+/// Port of upstream `parseGitCloneProgressLine`: stage by stderr prefix,
+/// percent/detail from the `: NN% (n/m), detail` counter tail.
+pub(crate) fn parse_clone_progress_line(line: &str) -> Option<CloneProgress> {
+    let trimmed = line.trim();
+    let stage = [
+        ("remote: Enumerating objects", "counting"),
+        ("remote: Counting objects", "counting"),
+        ("remote: Compressing objects", "counting"),
+        ("Receiving objects", "receiving"),
+        ("Resolving deltas", "resolving"),
+        ("Updating files", "checkout"),
+        ("Checking out files", "checkout"),
+        ("Filtering content", "checkout"),
+    ]
+    .iter()
+    .find(|(prefix, _)| trimmed.starts_with(prefix))
+    .map(|(_, stage)| *stage)?;
+    // Manual equivalent of /:\s+(\d+)%\s+\((\d+)\/(\d+)\)(.*)$/s on the tail.
+    let bytes = trimmed.as_bytes();
+    let Some(pct_at) = bytes.iter().position(|b| *b == b'%') else {
+        return Some(CloneProgress {
+            stage,
+            percent: None,
+            detail: None,
+        });
+    };
+    let digits_start = (0..pct_at)
+        .rev()
+        .find(|i| !bytes[*i].is_ascii_digit())
+        .map(|i| i + 1)
+        .unwrap_or(0);
+    let mut colon_at = digits_start;
+    while colon_at > 0 && bytes[colon_at - 1] == b' ' {
+        colon_at -= 1;
+    }
+    if digits_start == pct_at || colon_at == 0 || bytes[colon_at - 1] != b':' {
+        return Some(CloneProgress {
+            stage,
+            percent: None,
+            detail: None,
+        });
+    }
+    let percent: i64 = trimmed[digits_start..pct_at].parse().ok()?;
+    let rest = trimmed[pct_at + 1..].trim_start();
+    if !rest.starts_with('(') {
+        return Some(CloneProgress {
+            stage,
+            percent: None,
+            detail: None,
+        });
+    }
+    let close = rest.find(')')?;
+    let mut tail = rest[close + 1..].trim_end().to_string();
+    if let Some(stripped) = tail.strip_suffix(", done.") {
+        tail = stripped.trim_end().to_string();
+    }
+    if !tail.is_empty() && !tail.starts_with(',') {
+        return Some(CloneProgress {
+            stage,
+            percent: None,
+            detail: None,
+        });
+    }
+    let detail = tail.strip_prefix(',').unwrap_or("").trim();
+    Some(CloneProgress {
+        stage,
+        percent: Some(percent.clamp(0, 100)),
+        detail: if detail.is_empty() || detail == "done." {
+            None
+        } else {
+            Some(detail.to_string())
+        },
+    })
+}
+
+fn git_clone_program() -> std::path::PathBuf {
+    std::env::var_os("WORKBENCH_GIT_BIN")
+        .filter(|v| !v.is_empty())
+        .map(std::path::PathBuf::from)
+        .unwrap_or_else(|| std::path::PathBuf::from("git"))
+}
+
+/// Clone with streamed `--progress` parsing. No deadline (cancel is the
+/// stop, upstream's tracked-clone model); dropping the future kills the
+/// child (`kill_on_drop`).
+pub(crate) async fn clone_repo_progress<F>(
+    url: &str,
+    dest: &Path,
+    mut on_progress: F,
+) -> Result<()>
+where
+    F: FnMut(CloneProgress) + Send,
+{
+    use tokio::io::AsyncReadExt as _;
     let parent = dest.parent().context("clone destination has no parent")?;
     tokio::fs::create_dir_all(parent)
         .await
         .context("creating clone parent directory")?;
-    run_git_text(
-        parent,
-        "git clone",
-        &[
-            "clone".to_string(),
-            "--".to_string(),
-            url.to_string(),
-            dest.to_string_lossy().into_owned(),
-        ],
-        PUSH_TIMEOUT,
-    )
-    .await?;
+    let mut command = tokio::process::Command::new(git_clone_program());
+    command
+        .args(["clone", "--progress", "--", url])
+        .arg(dest)
+        .env("GIT_PROGRESS_DELAY", "0")
+        .env("GIT_TERMINAL_PROMPT", "0")
+        .env("LANGUAGE", "C")
+        .env_remove("GIT_DIR")
+        .env_remove("GIT_WORK_TREE")
+        .stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::piped())
+        .kill_on_drop(true)
+        .current_dir(parent);
+    let mut child = command
+        .spawn()
+        .context("failed to start `git clone`")?;
+    let mut stderr = child.stderr.take().expect("stderr piped");
+    let mut buffer: Vec<u8> = Vec::new();
+    let mut stderr_tail = String::new();
+    let mut chunk = [0_u8; 8192];
+    loop {
+        match stderr.read(&mut chunk).await {
+            Ok(0) => break,
+            Ok(count) => {
+                buffer.extend_from_slice(&chunk[..count]);
+                // Git redraws progress with bare CRs; split on CR and LF.
+                while let Some(pos) = buffer.iter().position(|b| *b == b'\r' || *b == b'\n') {
+                    let raw: Vec<u8> = buffer.drain(..=pos).collect();
+                    let line = String::from_utf8_lossy(&raw[..raw.len() - 1]).into_owned();
+                    stderr_tail.push_str(&line);
+                    stderr_tail.push('\n');
+                    if stderr_tail.len() > 4000 {
+                        stderr_tail.drain(..stderr_tail.len() - 4000);
+                    }
+                    if let Some(progress) = parse_clone_progress_line(&line) {
+                        on_progress(progress);
+                    }
+                }
+            }
+            Err(error) => {
+                let _ = child.kill().await;
+                return Err(error).context("reading `git clone` progress failed");
+            }
+        }
+    }
+    let status = child.wait().await.context("waiting for `git clone`")?;
+    if !status.success() {
+        let detail = stderr_tail.trim();
+        if detail.is_empty() {
+            bail!("git clone failed with {status}");
+        }
+        bail!("git clone failed with {status}: {detail}");
+    }
+    Ok(())
+}
+
+/// Delete a partial checkout after a cancelled/failed tracked clone:
+/// only `.git`-bearing destinations are removed (then recreated empty),
+/// mirroring upstream `discardClone`. Blocking; call via `spawn_blocking`.
+pub(crate) fn discard_clone(dest: &Path) -> Result<()> {
+    if dest.join(".git").exists() {
+        std::fs::remove_dir_all(dest).context("discarding partial clone checkout")?;
+        std::fs::create_dir_all(dest).context("recreating clone destination")?;
+    }
     Ok(())
 }
 

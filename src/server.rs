@@ -73,6 +73,9 @@ pub(crate) struct App {
     pub(crate) project_clones:
         Arc<SyncMutex<HashMap<String, crate::ws::ProjectCloneState>>>,
     pub(crate) clones_watch: tokio::sync::watch::Sender<u64>,
+    /// Global monotonic sequence for project-clone snapshots (upstream
+    /// tracker sequence is global across clones).
+    pub(crate) clone_sequence: Arc<std::sync::atomic::AtomicI64>,
     /// Local device-host sessions/listing cache (`device.*` RPC + HTTP).
     pub(crate) device_host: crate::device_host::HostState,
 }
@@ -139,6 +142,7 @@ impl Server {
                 guide_runs: Arc::default(),
                 html_preview_themes: Arc::default(),
                 project_clones: Arc::default(),
+                clone_sequence: Arc::new(std::sync::atomic::AtomicI64::new(0)),
                 clones_watch: tokio::sync::watch::channel(0).0,
                 device_host: crate::device_host::HostState::new(),
             },

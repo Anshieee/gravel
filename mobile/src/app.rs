@@ -31,7 +31,7 @@ use crate::{
     BranchDestination, BrowseEntry, CommentsPageView, CreatedNewProject,
     DeviceListingView, HostResourcesView, ProcessDiagnosticsView,
     CreatedTask, FileEntryView, ForgeInfoView, IssueCommentView, IssueDetailView, IssuePageView,
-    IssueSummaryView, ListsData, MobileConfig, NewThreadRequest, PairResponse, Project,
+    IssueSummaryView, ListsData, MobileConfig, NewThreadRequest, PairResponse, Project, RunDiffView,
     ProjectBranches, ProviderInfo, PullRequestView, RepositoryLookup, ServerConfigSummary,
     SessionStore, Snapshot, SourceProviderInfo, TerminalCommand, TerminalSessionView, Thread, ThreadFilesView,
     ThreadGitView, TrackerAvailability, TrackerProbe, WorkflowDefinitionsView,
@@ -47,12 +47,12 @@ use crate::{
     fetch_new_projects_root, fetch_process_diagnostics,
     fetch_older_issue_comments, fetch_project_branches, fetch_scope_issues,
     fetch_server_config_summary, fetch_snapshot, fetch_thread_files, fetch_thread_forge,
-    fetch_thread_git, fetch_thread_png, fetch_thread_pull_requests, fetch_terminal_session, fetch_threads, fetch_tracker_probe,
+    fetch_run_diff, fetch_thread_git, fetch_thread_png, fetch_thread_pull_requests, fetch_terminal_session, fetch_threads, fetch_tracker_probe,
     is_png_path,
     fetch_workflow_definitions, filter_branches, filter_projects, get_clone_directory_name,
     issue_state_filter_label, lookup_repository, models_for_provider, new_project_slug,
     normalize_clone_url, normalize_terminal_input, path_parent, redeem_pairing,
-    register_agent_awareness_device, resolve_add_project_path,
+    register_agent_awareness_device, resolve_add_project_path, restore_run_checkpoint,
     send_prompt, set_thread_archived, terminal_action, terminal_can_operate, terminal_display_text,
     terminal_status_label, thread_id_from_deep_link, tracker_label,
     unregister_agent_awareness_device, usage_counts,
@@ -112,6 +112,7 @@ enum Screen {
     ThreadPullRequests(i64),
     ThreadDevices(i64),
     ThreadSettings(i64),
+    ThreadRunDiff { thread_id: i64, run_id: i64 },
     Diagnostics,
     AgentAwareness,
 }
@@ -388,6 +389,20 @@ enum Command {
         writable: bool,
         generation: u64,
     },
+    RunDiff {
+        origin: Url,
+        token: Option<String>,
+        thread_id: i64,
+        run_id: i64,
+        generation: u64,
+    },
+    RestoreRun {
+        origin: Url,
+        token: Option<String>,
+        thread_id: i64,
+        run_id: i64,
+        generation: u64,
+    },
     ServerConfig {
         origin: Url,
         token: Option<String>,
@@ -599,6 +614,18 @@ enum Msg {
         thread_id: i64,
         generation: u64,
         result: Result<Thread, ApiError>,
+    },
+    RunDiff {
+        thread_id: i64,
+        run_id: i64,
+        generation: u64,
+        result: Result<RunDiffView, ApiError>,
+    },
+    RestoreRun {
+        thread_id: i64,
+        run_id: i64,
+        generation: u64,
+        result: Result<serde_json::Value, ApiError>,
     },
     ServerConfig {
         generation: u64,
@@ -1226,6 +1253,39 @@ fn spawn_command(
                     result,
                 }
             }
+            Command::RunDiff {
+                origin,
+                token,
+                thread_id,
+                run_id,
+                generation,
+            } => {
+                let result =
+                    fetch_run_diff(&client, &origin, token.as_deref(), thread_id, run_id).await;
+                Msg::RunDiff {
+                    thread_id,
+                    run_id,
+                    generation,
+                    result,
+                }
+            }
+            Command::RestoreRun {
+                origin,
+                token,
+                thread_id,
+                run_id,
+                generation,
+            } => {
+                let result =
+                    restore_run_checkpoint(&client, &origin, token.as_deref(), thread_id, run_id)
+                        .await;
+                Msg::RestoreRun {
+                    thread_id,
+                    run_id,
+                    generation,
+                    result,
+                }
+            }
             Command::ServerConfig {
                 origin,
                 token,
@@ -1443,6 +1503,9 @@ pub struct MobileApp {
     thread_diff: Option<ThreadGitView>,
     thread_diff_for: Option<i64>,
     thread_diff_error: Option<String>,
+    run_diff: Option<RunDiffView>,
+    run_diff_for: Option<(i64, i64)>,
+    run_diff_error: Option<String>,
     files_path: String,
     files_entries: Vec<FileEntryView>,
     files_text: Option<String>,
@@ -1630,6 +1693,9 @@ impl MobileApp {
             thread_diff: None,
             thread_diff_for: None,
             thread_diff_error: None,
+            run_diff: None,
+            run_diff_for: None,
+            run_diff_error: None,
             files_path: String::new(),
             files_entries: Vec::new(),
             files_text: None,
@@ -2159,6 +2225,9 @@ impl MobileApp {
         self.thread_diff = None;
         self.thread_diff_for = None;
         self.thread_diff_error = None;
+        self.run_diff = None;
+        self.run_diff_for = None;
+        self.run_diff_error = None;
         self.files_entries.clear();
         self.files_text = None;
         self.files_error = None;
@@ -2230,6 +2299,42 @@ impl MobileApp {
             token: self.token.clone(),
             thread_id,
             generation,
+        });
+    }
+
+    fn open_run_diff(&mut self, thread_id: i64, run_id: i64) {
+        self.run_diff = None;
+        self.run_diff_error = None;
+        self.run_diff_for = Some((thread_id, run_id));
+        self.screen = Screen::ThreadRunDiff { thread_id, run_id };
+        self.fetch_run_diff_now(thread_id, run_id);
+    }
+
+    fn fetch_run_diff_now(&mut self, thread_id: i64, run_id: i64) {
+        if self.busy("run-diff") || !self.ready() {
+            return;
+        }
+        self.pending.insert("run-diff".into());
+        self.spawn(Command::RunDiff {
+            origin: self.origin.clone().expect("ready implies origin"),
+            token: self.token.clone(),
+            thread_id,
+            run_id,
+            generation: self.generation,
+        });
+    }
+
+    fn restore_run(&mut self, thread_id: i64, run_id: i64) {
+        if self.busy("restore-run") || self.read_only() || !self.ready() {
+            return;
+        }
+        self.pending.insert("restore-run".into());
+        self.spawn(Command::RestoreRun {
+            origin: self.origin.clone().expect("ready implies origin"),
+            token: self.token.clone(),
+            thread_id,
+            run_id,
+            generation: self.generation,
         });
     }
 
@@ -5379,6 +5484,58 @@ impl MobileApp {
                         }
                     }
                 }
+                Msg::RunDiff {
+                    thread_id,
+                    run_id,
+                    generation,
+                    result,
+                } => {
+                    self.pending.remove("run-diff");
+                    if generation != self.generation {
+                        continue;
+                    }
+                    self.run_diff_for = Some((thread_id, run_id));
+                    match result {
+                        Ok(diff) => {
+                            self.run_diff = Some(diff);
+                            self.run_diff_error = None;
+                        }
+                        Err(error) => {
+                            self.run_diff = None;
+                            self.run_diff_error = Some(error.message.clone());
+                            if error.unauthorized {
+                                self.on_unauthorized(error);
+                            }
+                        }
+                    }
+                }
+                Msg::RestoreRun {
+                    thread_id,
+                    run_id,
+                    generation,
+                    result,
+                } => {
+                    self.pending.remove("restore-run");
+                    if generation != self.generation {
+                        continue;
+                    }
+                    match result {
+                        Ok(_) => {
+                            self.notice = Some("Workspace restored to before this run.".into());
+                            self.run_diff = None;
+                            self.run_diff_for = None;
+                            self.screen = Screen::ThreadRunDiff { thread_id, run_id };
+                            self.fetch_run_diff_now(thread_id, run_id);
+                            self.fetch_snapshot(thread_id);
+                        }
+                        Err(error) => {
+                            self.run_diff_error = Some(error.message.clone());
+                            if error.unauthorized {
+                                self.on_unauthorized(error);
+                            }
+                        }
+                    }
+                }
                 Msg::ServerConfig { generation, result } => {
                     self.pending.remove("server-config");
                     if generation != self.generation {
@@ -5577,6 +5734,7 @@ impl MobileApp {
             | Screen::ThreadDiff(_)
             | Screen::ThreadFiles(_)
             | Screen::ThreadPullRequests(_)
+            | Screen::ThreadRunDiff { .. }
             | Screen::Diagnostics
             | Screen::AgentAwareness
             | Screen::Appearance
@@ -5743,6 +5901,9 @@ impl eframe::App for MobileApp {
                 }
                 Screen::ThreadDevices(thread_id) => self.show_thread_devices(ui, thread_id),
                 Screen::ThreadSettings(thread_id) => self.show_thread_settings(ui, thread_id),
+                Screen::ThreadRunDiff { thread_id, run_id } => {
+                    self.show_run_diff(ui, thread_id, run_id)
+                }
                 Screen::Diagnostics => self.show_diagnostics(ui),
                 Screen::AgentAwareness => self.show_agent_awareness(ui),
             }
@@ -6194,7 +6355,7 @@ impl MobileApp {
         }
 
         // Header facts (cloned out so handlers below can mutate freely).
-        let (title, status, provider_line, approvals, queued, message_count) = match &self.snapshot
+        let (title, status, provider_line, approvals, queued, message_count, runs) = match &self.snapshot
         {
             Some(s) if s.thread.id == thread_id => (
                 s.thread.title.clone(),
@@ -6208,6 +6369,7 @@ impl MobileApp {
                 s.approvals.clone(),
                 s.queue.clone(),
                 s.messages.len(),
+                s.runs.clone(),
             ),
             _ => (
                 format!("Thread #{thread_id}"),
@@ -6216,6 +6378,7 @@ impl MobileApp {
                 Vec::new(),
                 Vec::new(),
                 0,
+                Vec::new(),
             ),
         };
         if !title.is_empty() {
@@ -6311,6 +6474,27 @@ impl MobileApp {
         }
         if let Some((request_id, approved)) = decision {
             self.decide(thread_id, &request_id, approved);
+        }
+
+        if !runs.is_empty() {
+            ui.strong(format!("Runs ({})", runs.len()));
+            let mut open_run: Option<i64> = None;
+            for run in runs.iter().rev() {
+                if ui
+                    .add(
+                        egui::Button::new(format!("Run #{} · {}", run.id, run.status))
+                            .min_size(egui::vec2(ui.available_width(), 44.0)),
+                    )
+                    .clicked()
+                {
+                    open_run = Some(run.id);
+                }
+            }
+            if let Some(run_id) = open_run {
+                self.open_run_diff(thread_id, run_id);
+                return;
+            }
+            ui.add_space(6.0);
         }
 
         if !queued.is_empty() {
@@ -6654,6 +6838,95 @@ impl MobileApp {
             ui.add_space(6.0);
         }
         ui.label(format!("Mobile client version: {}", env!("CARGO_PKG_VERSION")));
+    }
+
+    fn show_run_diff(&mut self, ui: &mut egui::Ui, thread_id: i64, run_id: i64) {
+        let (back, refresh) = self.top_bar(
+            ui,
+            Some(&format!("‹ {}", self.tr("thread"))),
+            &format!("Run #{run_id}"),
+            true,
+        );
+        if back {
+            self.screen = Screen::Thread(thread_id);
+            return;
+        }
+        if refresh || self.run_diff_for != Some((thread_id, run_id)) {
+            self.fetch_run_diff_now(thread_id, run_id);
+        }
+        if self.busy("run-diff") {
+            ui.horizontal(|ui| {
+                ui.spinner();
+                ui.label("Loading run diff…");
+            });
+        }
+        if let Some(error) = &self.run_diff_error {
+            ui.colored_label(Color32::from_rgb(230, 90, 70), error);
+            if big_button(ui, "Retry", true) {
+                self.run_diff_error = None;
+                self.fetch_run_diff_now(thread_id, run_id);
+            }
+            return;
+        }
+        let Some(diff) = self.run_diff.clone() else {
+            return;
+        };
+        ui.label("Before this run");
+        ui.add(
+            egui::Label::new(
+                RichText::new(
+                    diff.before
+                        .as_deref()
+                        .filter(|text| !text.trim().is_empty())
+                        .unwrap_or("No changes."),
+                )
+                .monospace()
+                .size(14.0),
+            )
+            .wrap_mode(egui::TextWrapMode::Wrap)
+            .selectable(true),
+        );
+        ui.separator();
+        ui.label("After this run");
+        ui.add(
+            egui::Label::new(
+                RichText::new(
+                    diff.after
+                        .as_deref()
+                        .filter(|text| !text.trim().is_empty())
+                        .unwrap_or("No changes."),
+                )
+                .monospace()
+                .size(14.0),
+            )
+            .wrap_mode(egui::TextWrapMode::Wrap)
+            .selectable(true),
+        );
+        ui.add_space(8.0);
+        if self.read_only() {
+            ui.colored_label(
+                Color32::from_rgb(230, 170, 60),
+                "Read-only session — checkpoint restore is disabled here.",
+            );
+        } else if diff.after.is_some()
+            && big_button(
+                ui,
+                "Restore workspace to before this run",
+                !self.busy("restore-run"),
+            )
+        {
+            self.restore_run(thread_id, run_id);
+        }
+        if self.busy("restore-run") {
+            ui.horizontal(|ui| {
+                ui.spinner();
+                ui.label("Restoring…");
+            });
+        }
+        ui.small(
+            "Restore is refused if the working tree changed after this run. \
+             The thread and Git panels show the current state.",
+        );
     }
 
     fn show_thread_diff(&mut self, ui: &mut egui::Ui, thread_id: i64) {
@@ -7329,6 +7602,7 @@ impl MobileApp {
             | Screen::ThreadPullRequests(id)
             | Screen::ThreadDevices(id)
             | Screen::ThreadSettings(id) => Screen::Thread(id),
+            Screen::ThreadRunDiff { thread_id, .. } => Screen::Thread(thread_id),
             Screen::Diagnostics => Screen::MobileSettings,
         };
     }

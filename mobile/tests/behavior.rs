@@ -17,9 +17,9 @@ use workbench_mobile::{
     cancel_thread, decide_approval, extract_agent_notification_deep_link, fetch_agent_awareness_activity,
     fetch_agent_awareness_deliveries, fetch_agent_awareness_devices, fetch_archived_threads,
     fetch_issue_detail, fetch_issue_trackers, fetch_lists, fetch_older_issue_comments,
-    fetch_scope_issues, fetch_snapshot, fetch_thread_files, fetch_thread_forge,
+    fetch_run_diff, fetch_scope_issues, fetch_snapshot, fetch_thread_files, fetch_thread_forge,
     fetch_thread_pull_requests, fetch_terminal_session, fetch_tracker_probe, fetch_workflow_definitions, http_client,
-    redeem_pairing, register_agent_awareness_device, register_project, run_terminal_command, send_prompt,
+    redeem_pairing, register_agent_awareness_device, register_project, restore_run_checkpoint, run_terminal_command, send_prompt,
     set_thread_archived, strip_ansi_escapes, terminal_action, thread_id_from_deep_link,
     unregister_agent_awareness_device, update_thread_settings,
 };
@@ -176,6 +176,20 @@ fn handle(
             "200 OK",
             "application/json",
             r#"{"thread":{"id":7,"project_id":1,"title":"Review","provider":"codex","model":null,"status":"running","writable":true,"cwd":"/repo","archived":false,"pinned":false},"messages":[{"id":1,"thread_id":7,"role":"user","text":"hello","created_at":1700000000}],"runs":[{"id":3,"thread_id":7,"status":"running","started_at":1700000000,"ended_at":null}],"queue":[{"id":9,"prompt":"next"}],"approvals":[{"request_id":"item-5","title":"Run tests","details":"cargo test"}]}"#,
+        );
+    } else if path == "/api/v1/threads/7/runs/3/diff" {
+        respond(
+            stream,
+            "200 OK",
+            "application/json",
+            r#"{"run_id":3,"before":null,"after":"diff --git a/a.txt b/a.txt\n+two\n"}"#,
+        );
+    } else if path == "/api/v1/threads/7/runs/3/restore" && method == "POST" {
+        respond(
+            stream,
+            "200 OK",
+            "application/json",
+            r#"{"restored":true,"runId":3}"#,
         );
     } else if path == "/api/v1/threads/7/send" {
         respond(
@@ -1234,5 +1248,34 @@ async fn thread_settings_post_title_provider_model_and_writable() {
     assert_eq!(body["provider"], "claude");
     assert_eq!(body["model"], "sonnet");
     assert_eq!(body["writable"], false);
+    stub.shutdown();
+}
+
+#[tokio::test]
+async fn run_diff_fetch_and_restore_hit_documented_endpoints() {
+    let stub = start_stub();
+    let client = http_client().unwrap();
+    let diff = fetch_run_diff(&client, &stub.base, Some(DEVICE_TOKEN), 7, 3)
+        .await
+        .unwrap();
+    assert_eq!(diff.run_id, 3);
+    assert_eq!(diff.after.as_deref(), Some("diff --git a/a.txt b/a.txt\n+two\n"));
+
+    let restored = restore_run_checkpoint(&client, &stub.base, Some(DEVICE_TOKEN), 7, 3)
+        .await
+        .unwrap();
+    assert_eq!(restored["restored"], true);
+
+    let seen = stub.recorded();
+    assert!(seen.iter().any(|call| call.method == "GET"
+        && call.path == "/api/v1/threads/7/runs/3/diff"));
+    let restore = seen
+        .iter()
+        .find(|call| call.method == "POST" && call.path == "/api/v1/threads/7/runs/3/restore")
+        .expect("restore call");
+    assert_eq!(
+        restore.authorization.as_deref(),
+        Some(format!("Bearer {DEVICE_TOKEN}").as_str())
+    );
     stub.shutdown();
 }

@@ -274,6 +274,54 @@ pub struct Snapshot {
     pub approvals: Vec<PendingApproval>,
 }
 
+/// `GET /api/v1/threads/{id}/runs/{run_id}/diff`.
+#[derive(Debug, Clone, Deserialize, Default)]
+pub struct RunDiffView {
+    #[serde(default, rename = "run_id")]
+    pub run_id: i64,
+    #[serde(default)]
+    pub before: Option<String>,
+    #[serde(default)]
+    pub after: Option<String>,
+}
+
+pub async fn fetch_run_diff(
+    client: &Client,
+    origin: &Url,
+    token: Option<&str>,
+    thread_id: i64,
+    run_id: i64,
+) -> Result<RunDiffView, ApiError> {
+    request_json(
+        client,
+        Method::GET,
+        origin,
+        token,
+        &format!("/threads/{thread_id}/runs/{run_id}/diff"),
+        None,
+    )
+    .await
+}
+
+/// `POST /api/v1/threads/{id}/runs/{run_id}/restore`.
+pub async fn restore_run_checkpoint(
+    client: &Client,
+    origin: &Url,
+    token: Option<&str>,
+    thread_id: i64,
+    run_id: i64,
+) -> Result<Value, ApiError> {
+    request_json(
+        client,
+        Method::POST,
+        origin,
+        token,
+        &format!("/threads/{thread_id}/runs/{run_id}/restore"),
+        Some(serde_json::json!({})),
+    )
+    .await
+}
+
 /// `POST /api/v1/threads/{id}/send` response.
 #[derive(Debug, Clone, Deserialize)]
 pub struct AcceptedRun {

@@ -115,6 +115,10 @@ pub(crate) fn routes() -> Router<App> {
             get(run_diff_json),
         )
         .route(
+            "/api/v1/threads/{id}/runs/{run_id}/restore",
+            post(restore_run_json),
+        )
+        .route(
             "/api/v1/threads/{id}/github/pull-requests",
             get(pull_requests_json).post(create_pr_json),
         )
@@ -1379,10 +1383,7 @@ async fn run_diff_json(
     Ok(Json(run_diff(&app, id, run_id)?))
 }
 
-async fn restore_run_form(
-    State(app): State<App>,
-    RoutePath((id, run_id)): RoutePath<(i64, i64)>,
-) -> PanelResult<Response> {
+async fn restore_run(app: &App, id: i64, run_id: i64) -> PanelResult<()> {
     let thread = app.thread(id)?;
     if thread.status == "running" {
         return Err(ApiError::conflict(
@@ -1394,7 +1395,7 @@ async fn restore_run_form(
             "Restore this thread before restoring a checkpoint",
         ));
     }
-    let recorded = run_diff(&app, id, run_id)?;
+    let recorded = run_diff(app, id, run_id)?;
     let after = recorded
         .after
         .as_deref()
@@ -1411,7 +1412,23 @@ async fn restore_run_form(
         .await
         .map_err(ApiError::operation)?;
     let _ = app.updates.send(id);
+    Ok(())
+}
+
+async fn restore_run_form(
+    State(app): State<App>,
+    RoutePath((id, run_id)): RoutePath<(i64, i64)>,
+) -> PanelResult<Response> {
+    restore_run(&app, id, run_id).await?;
     Ok(Redirect::to(&format!("/thread/{id}/runs/{run_id}/diff")).into_response())
+}
+
+async fn restore_run_json(
+    State(app): State<App>,
+    RoutePath((id, run_id)): RoutePath<(i64, i64)>,
+) -> PanelResult<Json<serde_json::Value>> {
+    restore_run(&app, id, run_id).await?;
+    Ok(Json(serde_json::json!({ "restored": true, "runId": run_id })))
 }
 
 #[derive(Deserialize)]

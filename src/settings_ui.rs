@@ -62,6 +62,9 @@ pub fn routes() -> Router<App> {
         .route("/settings/access", get(access_page))
         .route("/settings/about", get(about_page))
         .route("/settings/maintenance", get(settings_diagnostics::maintenance_page))
+        .route("/settings/maintenance/retention", axum::routing::post(settings_diagnostics::maintenance_retention_form))
+        .route("/settings/maintenance/cleanup", axum::routing::post(settings_diagnostics::maintenance_cleanup_form))
+        .route("/settings/maintenance/reclaim", axum::routing::post(settings_diagnostics::maintenance_reclaim_form))
         .route("/settings/diagnostics", get(settings_diagnostics::diagnostics_page))
         .route(
             "/settings/diagnostics/signal",

@@ -14086,6 +14086,63 @@ async fn diagnostics_page_shows_retained_history_and_traces() -> Result<()> {
     Ok(())
 }
 
+/// Maintenance page: retention form persists, cleanup removes an
+/// aged-out clean worktree and records a report, reclaim runs.
+#[tokio::test]
+async fn maintenance_retention_cleanup_and_reclaim() -> Result<()> {
+    let directory = tempfile::tempdir()?;
+    let worktrees = directory.path().join("wt");
+    let old_wt = worktrees.join("proj").join("old-wt");
+    std::fs::create_dir_all(&old_wt)?;
+    std::fs::write(old_wt.join("file.txt"), "stale")?;
+    let two_days_ago = std::time::SystemTime::now() - std::time::Duration::from_secs(2 * 86_400);
+    let file = std::fs::File::options().write(true).open(old_wt.join("file.txt"))?;
+    file.set_times(std::fs::FileTimes::new().set_modified(two_days_ago))?;
+    drop(file);
+    std::fs::File::open(&old_wt)?.set_times(
+        std::fs::FileTimes::new().set_modified(two_days_ago),
+    )?;
+
+    let store = Store::open(Path::new(":memory:"))?;
+    let server = Server::new(store.clone(), worktrees, None, None)?;
+    let router = server.router();
+
+    let page = text(get(&router, "/settings/maintenance").await?).await?;
+    assert!(page.contains("Worktree retention"), "{page}");
+    assert!(page.contains("Run cleanup now"), "{page}");
+    assert!(page.contains("No cleanup has run yet"), "{page}");
+
+    let response = form(
+        &router,
+        "/settings/maintenance/retention",
+        "worktree_after_days=1&worktree_keep_when=tracked-changes&worktree_settled_after_days=&browser_artifacts_after_days=&logs_after_days=".to_string(),
+    )
+    .await?;
+    assert_eq!(response.status(), StatusCode::SEE_OTHER, "{response:?}");
+    let settings = workbench::store::Store::server_settings_json(&store)?;
+    assert!(settings.is_some(), "retention settings saved");
+
+    let response = form(&router, "/settings/maintenance/cleanup", String::new()).await?;
+    assert_eq!(response.status(), StatusCode::SEE_OTHER, "{response:?}");
+    assert!(!old_wt.exists(), "aged clean worktree removed by cleanup");
+
+    let page = text(get(&router, "/settings/maintenance").await?).await?;
+    assert!(page.contains("Last cleanup"), "{page}");
+    assert!(page.contains("removed 1"), "{page}");
+
+    let response = form(&router, "/settings/maintenance/reclaim", String::new()).await?;
+    assert_eq!(response.status(), StatusCode::SEE_OTHER, "{response:?}");
+
+    let rejected = form(
+        &router,
+        "/settings/maintenance/retention",
+        "worktree_after_days=abc".to_string(),
+    )
+    .await?;
+    assert_eq!(rejected.status(), StatusCode::BAD_REQUEST);
+    Ok(())
+}
+
 #[tokio::test]
 async fn new_thread_route_redirects_to_a_working_draft() -> Result<()> {
     let directory = tempfile::tempdir()?;

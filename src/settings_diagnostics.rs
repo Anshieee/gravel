@@ -4,7 +4,7 @@ use axum::{
     Extension, Form,
     extract::{Query, Request, State},
     http::HeaderMap,
-    response::Html,
+    response::{Html, IntoResponse, Response},
 };
 
 use crate::{
@@ -18,9 +18,85 @@ use crate::{
 
 pub(crate) async fn maintenance_page(
     State(app): State<App>,
+    Extension(principal): Extension<Principal>,
     req: Request,
 ) -> Result<Html<String>, ApiError> {
     let (used, free, _) = app.store.database_storage()?;
+    let locale = locale_for_request(&app, req.headers());
+    let operate = principal.operates();
+    let settings = ws::merged_server_settings(&app).unwrap_or(serde_json::Value::Null);
+    let cleanup = settings.get("storageCleanup").cloned().unwrap_or(serde_json::json!({}));
+    let days_value = |key: &str| {
+        cleanup
+            .get(key)
+            .and_then(serde_json::Value::as_i64)
+            .map(|days| days.to_string())
+            .unwrap_or_default()
+    };
+    let keep_when = cleanup
+        .get("worktreeKeepWhen")
+        .and_then(serde_json::Value::as_str)
+        .unwrap_or("uncommitted-changes")
+        .to_string();
+    let keep_options = ["uncommitted-changes", "tracked-changes", "any-local-files"]
+        .iter()
+        .map(|value| {
+            let selected = if *value == keep_when { " selected" } else { "" };
+            format!("<option value=\"{value}\"{selected}>{value}</option>")
+        })
+        .collect::<String>();
+    let retention_form = if operate {
+        format!(
+            "<form class=\"inline-form\" method=\"post\" action=\"/settings/maintenance/retention\">\
+             <label>Remove worktrees after (days) <input name=\"worktree_after_days\" type=\"number\" min=\"0\" value=\"{}\" placeholder=\"off\"></label> \
+             <label>Keep when <select name=\"worktree_keep_when\">{keep_options}</select></label> \
+             <label>Settled worktrees after (days) <input name=\"worktree_settled_after_days\" type=\"number\" min=\"0\" value=\"{}\" placeholder=\"off\"></label> \
+             <label>Browser artifacts after (days) <input name=\"browser_artifacts_after_days\" type=\"number\" min=\"0\" value=\"{}\" placeholder=\"off\"></label> \
+             <label>Logs after (days) <input name=\"logs_after_days\" type=\"number\" min=\"0\" value=\"{}\" placeholder=\"off\"></label> \
+             <button class=\"btn\" type=\"submit\">Save retention</button></form>",
+            days_value("worktreeAfterDays"),
+            days_value("worktreeSettledAfterDays"),
+            days_value("browserArtifactsAfterDays"),
+            days_value("logsAfterDays"),
+        )
+    } else {
+        String::new()
+    };
+    let report_html = match ws::stored_cleanup_report(&app) {
+        Some(report) => {
+            let counts = &report["counts"];
+            let mut entries_html = String::new();
+            if let Some(entries) = report["entries"].as_array() {
+                for entry in entries.iter().take(20) {
+                    let _ = write!(
+                        entries_html,
+                        "<div><dt>{}</dt><dd>{} · {} · {}</dd></div>",
+                        esc(entry["outcome"].as_str().unwrap_or_default()),
+                        esc(entry["path"].as_str().unwrap_or_default()),
+                        esc(entry["reason"].as_str().unwrap_or_default()),
+                        bytes(entry["bytes"].as_u64().unwrap_or(0) as f64),
+                    );
+                }
+            }
+            format!(
+                "<p class=\"diagnostic-notice\">Last cleanup ({}) · removed {} · kept {} · failed {} · freed {}</p><dl>{entries_html}</dl>",
+                esc(report["trigger"].as_str().unwrap_or("manual")),
+                counts["removed"].as_u64().unwrap_or(0),
+                counts["kept"].as_u64().unwrap_or(0),
+                counts["failed"].as_u64().unwrap_or(0),
+                bytes(report["bytesFreed"].as_u64().unwrap_or(0) as f64),
+            )
+        }
+        None => "<p class=\"diagnostic-notice\">No cleanup has run yet.</p>".to_string(),
+    };
+    let actions = if operate {
+        "<form class=\"inline-form\" method=\"post\" action=\"/settings/maintenance/cleanup\">\
+         <button class=\"btn\" type=\"submit\">Run cleanup now</button></form> \
+         <form class=\"inline-form\" method=\"post\" action=\"/settings/maintenance/reclaim\">\
+         <button class=\"btn\" type=\"submit\">Reclaim database space</button></form>"
+    } else {
+        ""
+    };
     let mut content = String::new();
     section(
         &mut content,
@@ -29,13 +105,21 @@ pub(crate) async fn maintenance_page(
         None,
         None,
         &format!(
-            r#"<div class="diagnostic-grid">{}</div>"#,
+            r#"<div class="diagnostic-grid">{}</div><p class="diagnostic-notice">{actions}</p>"#,
             [
                 metric("Database size", &bytes(used.max(0) as f64), "drive"),
                 metric("Reusable space", &bytes(free.max(0) as f64), "archive"),
             ]
             .concat()
         ),
+    );
+    section(
+        &mut content,
+        "Worktree retention",
+        "archive",
+        None,
+        None,
+        &format!("{retention_form}{report_html}"),
     );
     section(
         &mut content,
@@ -50,11 +134,130 @@ pub(crate) async fn maintenance_page(
     Ok(Html(render_shell(
         &app,
         theme_from_headers(req.headers()),
-        locale_for_request(&app, req.headers()),
+        locale,
         "/settings/maintenance",
         "settings_maintenance",
         &content,
     )))
+}
+
+#[derive(serde::Deserialize)]
+pub(crate) struct RetentionForm {
+    pub worktree_after_days: Option<String>,
+    pub worktree_keep_when: Option<String>,
+    pub worktree_settled_after_days: Option<String>,
+    pub browser_artifacts_after_days: Option<String>,
+    pub logs_after_days: Option<String>,
+}
+
+fn parse_retention_days(value: &Option<String>) -> Result<Option<i64>, String> {
+    match value.as_deref().map(str::trim) {
+        None | Some("") => Ok(None),
+        Some(text) => {
+            let days: i64 = text
+                .parse()
+                .map_err(|_| "retention days must be whole numbers".to_string())?;
+            if days < 0 {
+                return Err("retention days must not be negative".to_string());
+            }
+            Ok(Some(days))
+        }
+    }
+}
+
+pub(crate) async fn maintenance_retention_form(
+    State(app): State<App>,
+    Extension(principal): Extension<Principal>,
+    Form(form): Form<RetentionForm>,
+) -> Response {
+    if !principal.operates() {
+        return (axum::http::StatusCode::FORBIDDEN, "Operator access required").into_response();
+    }
+    let keep_when = form
+        .worktree_keep_when
+        .as_deref()
+        .map(str::trim)
+        .filter(|value| !value.is_empty())
+        .unwrap_or("uncommitted-changes");
+    if !matches!(
+        keep_when,
+        "uncommitted-changes" | "tracked-changes" | "any-local-files"
+    ) {
+        return (axum::http::StatusCode::BAD_REQUEST, "invalid keep-when mode").into_response();
+    }
+    let mut cleanup = serde_json::Map::new();
+    for (key, value) in [
+        ("worktreeAfterDays", &form.worktree_after_days),
+        ("worktreeSettledAfterDays", &form.worktree_settled_after_days),
+        ("browserArtifactsAfterDays", &form.browser_artifacts_after_days),
+        ("logsAfterDays", &form.logs_after_days),
+    ] {
+        match parse_retention_days(value) {
+            Ok(Some(days)) => {
+                cleanup.insert(key.to_string(), serde_json::Value::Number(days.into()));
+            }
+            Ok(None) => {
+                cleanup.insert(key.to_string(), serde_json::Value::Null);
+            }
+            Err(error) => {
+                return (axum::http::StatusCode::BAD_REQUEST, error).into_response();
+            }
+        }
+    }
+    cleanup.insert(
+        "worktreeKeepWhen".to_string(),
+        serde_json::Value::String(keep_when.to_string()),
+    );
+    cleanup.insert("worktreeOnMerge".to_string(), serde_json::Value::Bool(false));
+    cleanup.insert("worktreeOnDelete".to_string(), serde_json::Value::Bool(false));
+    cleanup.insert("worktreeUnchanged".to_string(), serde_json::Value::Bool(false));
+    let mut patch = serde_json::Map::new();
+    patch.insert(
+        "storageCleanup".to_string(),
+        serde_json::Value::Object(cleanup),
+    );
+    match app.store.patch_server_settings(&patch) {
+        Ok(()) => axum::response::Redirect::to("/settings/maintenance").into_response(),
+        Err(error) => (
+            axum::http::StatusCode::INTERNAL_SERVER_ERROR,
+            format!("Could not save retention: {error:#}"),
+        )
+            .into_response(),
+    }
+}
+
+pub(crate) async fn maintenance_cleanup_form(
+    State(app): State<App>,
+    Extension(principal): Extension<Principal>,
+) -> Response {
+    if !principal.operates() {
+        return (axum::http::StatusCode::FORBIDDEN, "Operator access required").into_response();
+    }
+    match ws::run_storage_cleanup(&app).await {
+        Ok(_) => axum::response::Redirect::to("/settings/maintenance").into_response(),
+        Err(error) => (
+            axum::http::StatusCode::INTERNAL_SERVER_ERROR,
+            format!("Cleanup failed: {error}"),
+        )
+            .into_response(),
+    }
+}
+
+pub(crate) async fn maintenance_reclaim_form(
+    State(app): State<App>,
+    Extension(principal): Extension<Principal>,
+) -> Response {
+    if !principal.operates() {
+        return (axum::http::StatusCode::FORBIDDEN, "Operator access required").into_response();
+    }
+    match app.store.reclaim_database_space() {
+        Ok(()) => axum::response::Redirect::to("/settings/maintenance").into_response(),
+        Err(error) => (
+            axum::http::StatusCode::INTERNAL_SERVER_ERROR,
+            format!("Reclaim failed: {error:#}"),
+        )
+            .into_response(),
+    }
 }
 
 pub(crate) async fn diagnostics_page(

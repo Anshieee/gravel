@@ -2,8 +2,8 @@
 
 ## Handoff (2026-12-10, PR reportState + Settings Projects batches)
 
-Current exact status-column counts: **117 Exercised / 368 Partial / 27
-Pending / 0 Unverified**. `cargo test` is green (387 unit + 112 HTTP,
+Current exact status-column counts: **118 Exercised / 367 Partial / 27
+Pending / 0 Unverified**. `cargo test` is green (387 unit + 113 HTTP,
 mobile 54 unit + 12 behavior;
 pre-existing parallel-load flakes in the heavy WS/Chromium tests pass
 serially and on rerun) and `cargo build` succeeds; the worktree is
@@ -215,6 +215,15 @@ lifecycle (opened → reported navigated → resized → reported failed
 subscription, flipping `preview.reportStatus` and
 `subscribePreviewEvents` to Exercised. `preview.list` stays Partial
 (no desktop browser host / automation ownership beyond the registry).
+
+Just finished in the maintenance batch: Settings → Maintenance now
+runs cleanup (with the stored report rendered), persists retention
+controls, and reclaims database space — all operator-gated forms
+over the existing WS/store backends. Exercised by
+`maintenance_retention_cleanup_and_reclaim` and a scratch Chromium
+screenshot
+(`/home/t3code/workbench-batch18-verification/workbench-maintenance.png`).
+The maintenance row moves to Exercised.
 
 Next three batches:
 1. History-adjacent residuals: `preview.list` desktop-host surfaces
@@ -811,7 +820,7 @@ Archive, Providers (catalog status), Access (link to `/access`), About
 | `_chat.settings.connections.tsx` | `/settings/connections` (`src/settings_ui.rs`: single-environment descriptor + auth policy rows, device-access link) | Partial | Same test (environment id rendered). Gaps: no multi-environment catalog, network exposure/Tailscale/WSL controls, or authorized-client management here (device admin lives at `/access`) |
 | `_chat.settings.access.tsx` | `/settings/access` → links `/access` | Partial | Pairing/device admin exists at `/access` (`src/auth.rs:339`) |
 | `_chat.settings.secrets.tsx` | `/settings/secrets` (read-only: stored secret-provider count + per-integration env-var presence from the host environment, never values) | Partial | Same test (env table renders, count 0). Gaps: no secret-provider registry/resolver/sign-in (§9); writing values into settings JSON would store plaintext secrets and is deliberately not offered |
-| `_chat.settings.maintenance.tsx` | `/settings/maintenance` (`settings_diagnostics::maintenance_page`) | Partial | 2026-12-09 Chromium verified storage from live SQLite page counts and navigation to Diagnostics. Cleanup reports, retention controls, and reclaim actions are pending in this page. |
+| `_chat.settings.maintenance.tsx` | `/settings/maintenance` (`settings_diagnostics::maintenance_page` + retention/cleanup/reclaim POST forms over `ws::run_storage_cleanup`, `store::reclaim_database_space`, `store::patch_server_settings`) | Exercised | 2026-12-09 storage-from-SQLite Chromium plus 2026-12-10 `tests/http.rs maintenance_retention_cleanup_and_reclaim` (retention persists, aged clean worktree removed with a stored report shown on the page, reclaim runs, invalid retention refused) and a scratch Chromium screenshot (`/home/t3code/workbench-batch18-verification/workbench-maintenance.png`). Browser-artifact/log retention kinds persist but the sweep still only emits worktree entries (as on the WS row) |
 | `_chat.settings.diagnostics.tsx` | `/settings/diagnostics` (`settings_diagnostics::diagnostics_page`, `diagnostics::sample`; Resource History section from the retained telemetry ring via `ws::resource_telemetry_history_value`, Trace Diagnostics aggregates from `ws::trace_diagnostics_value`) | Exercised | 2026-12-09 Chromium captures against live T3 at 1440×900 and 390×844; scratch PTY descendant appear/remove + SIGKILL/SIGINT runs; 2026-12-10 `tests/http.rs diagnostics_page_shows_retained_history_and_traces` (sampler warming → Retained samples + bucket table after the 1s tick) and a scratch-binary Chromium screenshot at 1440×1200 (`/home/t3code/workbench-batch11-verification/workbench-diagnostics.png`). Desktop-process counters stay "Unavailable" (no native sidecar) and collection is Linux-only, stated on the page |
 | `_chat.settings.labs.tsx` | `/settings/labs` `labs_page` (`src/settings_ui.rs`): Workflows on/off toggle posting to `/workflows/enable` | Partial | Exercised 2026-12-09 in the scratch Chromium run (Labs screenshot, toggle persisted through the enable form). Gaps: the only lab control; no other feature flags |
 | `_chat.settings.beta.tsx` | `/settings/beta` → 303 redirect to `/settings/labs` (`beta_redirect`, upstream's renamed-route behaviour) | Partial | Exercised 2026-12-09 by the settings integration test (303 + Location). Previously fell into the catch-all and 404'd. Gap: Labs page itself remains one-toggle (see its row) |

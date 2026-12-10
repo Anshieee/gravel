@@ -11539,7 +11539,7 @@ fn dir_size_capped(root: &std::path::Path, budget: &mut usize) -> u64 {
     total
 }
 
-fn stored_cleanup_report(app: &App) -> Option<Value> {
+pub(crate) fn stored_cleanup_report(app: &App) -> Option<Value> {
     stored_server_settings(app)
         .ok()?
         .get("__storage_cleanup_report")
@@ -11555,7 +11555,7 @@ fn persist_cleanup_report(app: &App, report: &Value) -> Result<(), String> {
         .map_err(|error| error.to_string())
 }
 
-async fn run_storage_cleanup(app: &App) -> Result<Value, String> {
+pub(crate) async fn run_storage_cleanup(app: &App) -> Result<Value, String> {
     let started_at = now_iso();
     let settings = merged_server_settings(app)?;
     let cleanup = settings.get("storageCleanup").cloned().unwrap_or(json!({}));

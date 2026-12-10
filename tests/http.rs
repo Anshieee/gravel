@@ -11276,3 +11276,62 @@ async fn review_branch_commits_defaults_to_the_default_branch() -> Result<()> {
     serve.abort();
     Ok(())
 }
+
+#[tokio::test]
+async fn reclaim_database_space_keeps_data_after_restart() -> Result<()> {
+    use futures_util::{SinkExt as _, StreamExt as _};
+
+    let directory = tempfile::tempdir()?;
+    let db = directory.path().join("reclaim.sqlite");
+    let (thread_id, project_path) = {
+        let store = Store::open(&db)?;
+        let project = store.add_project(directory.path().to_str().unwrap(), "Reclaim")?;
+        let thread = store.add_thread(
+            project.id,
+            &project.path,
+            &workbench::store::ThreadSettings {
+                title: "Keep me".into(),
+                provider: "codex".into(),
+                model: None,
+                writable: true,
+            },
+        )?;
+        store.add_message(thread.id, "user", "hello after vacuum")?;
+        (thread.id, project.path)
+    };
+
+    let server = Server::new(
+        Store::open(&db)?,
+        directory.path().join("wt"),
+        None,
+        None,
+    )?;
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
+    let addr = listener.local_addr()?;
+    let serve_router = server.router();
+    let serve = tokio::spawn(async move {
+        let _ = axum::serve(listener, serve_router).await;
+    });
+    let (mut socket, _) =
+        tokio_tungstenite::connect_async(format!("ws://{addr}/ws?orchestrationProtocol=2"))
+            .await?;
+    socket
+        .send(tokio_tungstenite::tungstenite::Message::Text(
+            json!({"_tag": "Request", "id": 1, "tag": "server.reclaimDatabaseSpace", "payload": {}, "headers": []})
+                .to_string()
+                .into(),
+        ))
+        .await?;
+    let frame = socket.next().await.expect("frame")?;
+    let reply: Value = serde_json::from_str(&frame.into_text()?)?;
+    assert_eq!(reply["exit"]["_tag"], "Success", "{reply}");
+    serve.abort();
+
+    // Reopen as a restarted server would; the row survives VACUUM.
+    let store = Store::open(&db)?;
+    let snapshot = store.snapshot(thread_id)?.expect("thread after restart");
+    assert_eq!(snapshot.thread.title, "Keep me");
+    assert_eq!(snapshot.thread.cwd, project_path);
+    assert_eq!(snapshot.messages[0].text, "hello after vacuum");
+    Ok(())
+}

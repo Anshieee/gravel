@@ -1046,7 +1046,7 @@ fn sidebar(page: &Page<'_>) -> String {
             let projects_label = esc(&tr(page, "projects"));
             write!(out, r#"<details class="new-thread-picker"><summary class="icon-control" title="{new_thread_label}" aria-label="{new_thread_label}">{}</summary><nav class="draft-popover" aria-label="{projects_label}">"#,
                 symbol("edit")).unwrap();
-            for project in page.projects {
+            for project in page.projects.iter().filter(|p| p.archived_at.is_none()) {
                 write!(
                     out,
                     r#"<a href="/new?project={}">{}{}</a>"#,
@@ -1655,6 +1655,19 @@ mod tests {
             id: 1,
             name: "Demo \"<script>\"".to_string(),
             path: "/tmp/demo & co".to_string(),
+            default_model_selection_json: None,
+            default_thread_env_mode: None,
+            auto_pull: false,
+            favicon_path: None,
+            project_icon_json: None,
+            scripts_json: "[]".to_string(),
+            tracked_folders_json: "[]".to_string(),
+            pinned_at: None,
+            archived_at: None,
+            created_at: 0,
+            updated_at: 0,
+            deleted_at: None,
+            has_custom_title: false,
         }
     }
 

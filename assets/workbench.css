@@ -725,6 +725,9 @@ input:disabled, select:disabled, textarea:disabled { opacity: 0.55; cursor: not-
 .btn-danger:hover { background: var(--error-surface); color: var(--error-foreground); }
 
 .inline-form { display: inline-flex; margin: 0; }
+.project-update-form { display: flex; flex-wrap: wrap; gap: .5rem .75rem; align-items: center; margin-top: .5rem; }
+.project-update-form label { display: inline-flex; align-items: center; gap: .25rem; white-space: nowrap; }
+.project-update-form input[type="text"] { width: 9rem; }
 
 /* ---------- Pills / badges (pages) ---------- */
 

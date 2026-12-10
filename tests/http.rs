@@ -2481,8 +2481,11 @@ async fn websocket_rpc_probe_projection_subscribe_and_launch() -> Result<()> {
     .await?;
     let reply = recv_json(&mut socket).await?;
     assert_eq!(reply["exit"]["_tag"], "Success", "{reply}");
-    assert_eq!(reply["exit"]["value"]["folders"][0]["path"], project.path);
-    assert_eq!(reply["exit"]["value"]["folders"][0]["state"], "plain");
+    let folders = reply["exit"]["value"]["folders"].as_array().unwrap();
+    assert!(
+        folders.iter().all(|f| f["path"] != json!(project.path)),
+        "project root itself is not a folder entry: {reply}"
+    );
 
     send_json(
         &mut socket,
@@ -12894,6 +12897,446 @@ async fn projects_http_snapshot_and_mutation_match_the_ws_surface() -> Result<()
     Ok(())
 }
 
+fn git_ok(dir: &Path, args: &[&str]) -> Result<()> {
+    assert!(
+        std::process::Command::new("git")
+            .args(args)
+            .current_dir(dir)
+            .status()?
+            .success(),
+        "git {args:?} failed in {}",
+        dir.display()
+    );
+    Ok(())
+}
+
+fn init_committed_repo(dir: &Path) -> Result<()> {
+    std::fs::create_dir_all(dir)?;
+    git_ok(dir, &["init", "-q", "-b", "main"])?;
+    git_ok(dir, &["config", "user.email", "test@example.com"])?;
+    git_ok(dir, &["config", "user.name", "Test"])?;
+    std::fs::write(dir.join("a.txt"), "one\n")?;
+    git_ok(dir, &["add", "a.txt"])?;
+    git_ok(dir, &["commit", "-qm", "base"])?;
+    Ok(())
+}
+
+#[tokio::test]
+async fn projects_mutate_update_persists_all_fields_and_timestamps() -> Result<()> {
+    let directory = tempfile::tempdir()?;
+    let workspace = directory.path().join("workspace");
+    init_committed_repo(&workspace)?;
+    git_ok(
+        &workspace,
+        &["remote", "add", "origin", "https://github.com/acme/demo.git"],
+    )?;
+    std::fs::write(workspace.join("favicon.svg"), "<svg/>")?;
+    let extra = directory.path().join("extra");
+    std::fs::create_dir_all(&extra)?;
+    let extra2 = directory.path().join("extra2");
+    std::fs::create_dir_all(&extra2)?;
+
+    let store = Store::open(Path::new(":memory:"))?;
+    let server = Server::new(store.clone(), directory.path().join("wt"), None, None)?;
+    let router = server.router();
+
+    let response = json_post(
+        &router,
+        "/api/projects/mutate",
+        json!({
+            "type": "project.create", "commandId": "cf-1", "projectId": "client-x",
+            "title": "Full fields", "workspaceRoot": workspace,
+            "defaultModelSelection": {"provider": "codex", "model": "gpt-x"},
+            "scripts": [{"id": "build", "name": "Build", "command": "make all",
+                         "icon": "build", "runOnWorktreeCreate": true}],
+            "trackedFolders": [{"path": extra, "name": "Extra"}]
+        }),
+    )
+    .await?;
+    assert_eq!(response.status(), StatusCode::OK);
+    let created: Value = serde_json::from_str(&text(response).await?)?;
+    let project_id = created["id"].as_str().expect("project id").to_string();
+    assert_eq!(created["defaultModelSelection"]["instanceId"], "codex");
+    assert_eq!(created["defaultModelSelection"]["model"], "gpt-x");
+    assert_eq!(created["scripts"].as_array().unwrap().len(), 1);
+    assert_eq!(created["scripts"][0]["icon"], "build");
+    assert_eq!(created["trackedFolders"].as_array().unwrap().len(), 1);
+    assert_eq!(created["trackedFolders"][0]["name"], "Extra");
+    assert_ne!(created["createdAt"], "1970-01-01T00:00:00Z");
+    assert_eq!(created["createdAt"], created["updatedAt"]);
+    assert_eq!(
+        created["repositoryIdentity"]["canonicalKey"],
+        "github.com/acme/demo"
+    );
+    assert_eq!(created["repositoryIdentity"]["provider"], "github");
+    assert_eq!(
+        created["faviconPath"],
+        json!(workspace.join("favicon.svg").to_string_lossy())
+    );
+    assert_eq!(created["autoPull"], false);
+    assert_eq!(created["deletedAt"], Value::Null);
+
+    // Replaying the create command returns the original receipt.
+    let response = json_post(
+        &router,
+        "/api/projects/mutate",
+        json!({
+            "type": "project.create", "commandId": "cf-1", "projectId": "client-x",
+            "title": "Full fields", "workspaceRoot": workspace
+        }),
+    )
+    .await?;
+    assert_eq!(response.status(), StatusCode::OK);
+    let replayed: Value = serde_json::from_str(&text(response).await?)?;
+    assert_eq!(replayed["id"], project_id);
+
+    let response = json_post(
+        &router,
+        "/api/projects/mutate",
+        json!({
+            "type": "project.update", "commandId": "cf-2", "projectId": project_id,
+            "pinned": true, "archived": true, "autoPull": true,
+            "defaultThreadEnvMode": "worktree",
+            "projectIcon": {"kind": "lucide", "name": "rocket", "color": "blue"},
+            "faviconPath": "/tmp/custom.ico"
+        }),
+    )
+    .await?;
+    assert_eq!(response.status(), StatusCode::OK);
+    let updated: Value = serde_json::from_str(&text(response).await?)?;
+    assert_eq!(updated["autoPull"], true);
+    assert_eq!(updated["defaultThreadEnvMode"], "worktree");
+    assert_eq!(updated["projectIcon"]["name"], "rocket");
+    assert_eq!(updated["faviconPath"], "/tmp/custom.ico");
+    assert!(updated["pinnedAt"].as_str().is_some_and(|s| !s.is_empty()));
+    assert!(updated["archivedAt"].as_str().is_some_and(|s| !s.is_empty()));
+    let pinned_at = updated["pinnedAt"].clone();
+
+    // Repeating pin keeps the original pinnedAt timestamp.
+    let response = json_post(
+        &router,
+        "/api/projects/mutate",
+        json!({"type": "project.update", "commandId": "cf-3", "projectId": project_id, "pinned": true}),
+    )
+    .await?;
+    assert_eq!(response.status(), StatusCode::OK);
+    let repinned: Value = serde_json::from_str(&text(response).await?)?;
+    assert_eq!(repinned["pinnedAt"], pinned_at);
+    assert_eq!(repinned["archivedAt"], updated["archivedAt"]);
+
+    // trackFolders/untrackFolders apply against the stored list.
+    let response = json_post(
+        &router,
+        "/api/projects/mutate",
+        json!({
+            "type": "project.update", "commandId": "cf-4", "projectId": project_id,
+            "trackFolders": [{"path": extra2, "name": "Extra2"}]
+        }),
+    )
+    .await?;
+    assert_eq!(response.status(), StatusCode::OK);
+    let tracked: Value = serde_json::from_str(&text(response).await?)?;
+    let names: Vec<&str> = tracked["trackedFolders"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter_map(|f| f["name"].as_str())
+        .collect();
+    assert!(names.contains(&"Extra") && names.contains(&"Extra2"), "{names:?}");
+    let response = json_post(
+        &router,
+        "/api/projects/mutate",
+        json!({
+            "type": "project.update", "commandId": "cf-5", "projectId": project_id,
+            "untrackFolders": [extra2]
+        }),
+    )
+    .await?;
+    assert_eq!(response.status(), StatusCode::OK);
+    let untracked: Value = serde_json::from_str(&text(response).await?)?;
+    let names: Vec<&str> = untracked["trackedFolders"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter_map(|f| f["name"].as_str())
+        .collect();
+    assert_eq!(names, vec!["Extra"]);
+
+    // Refusals: bad script id, oversized monogram, relative/self/missing folders.
+    for payload in [
+        json!({"type": "project.update", "commandId": "cf-bad1", "projectId": project_id,
+               "scripts": [{"id": "Bad Id!", "name": "X", "command": "x", "icon": "play", "runOnWorktreeCreate": false}]}),
+        json!({"type": "project.update", "commandId": "cf-bad2", "projectId": project_id,
+               "projectIcon": {"kind": "monogram", "text": "abc", "color": "red"}}),
+        json!({"type": "project.update", "commandId": "cf-bad3", "projectId": project_id,
+               "trackedFolders": [{"path": "relative/path", "name": "Rel"}]}),
+        json!({"type": "project.update", "commandId": "cf-bad4", "projectId": project_id,
+               "trackedFolders": [{"path": workspace, "name": "Self"}]}),
+        json!({"type": "project.update", "commandId": "cf-bad5", "projectId": project_id,
+               "trackedFolders": [{"path": directory.path().join("missing"), "name": "Gone"}]}),
+    ] {
+        let response = json_post(&router, "/api/projects/mutate", payload).await?;
+        assert_eq!(response.status(), StatusCode::BAD_REQUEST);
+    }
+
+    // Null clears: icon/model/env-mode clear; favicon falls back to discovered.
+    let response = json_post(
+        &router,
+        "/api/projects/mutate",
+        json!({
+            "type": "project.update", "commandId": "cf-6", "projectId": project_id,
+            "projectIcon": null, "faviconPath": null,
+            "defaultModelSelection": null, "defaultThreadEnvMode": null,
+            "pinned": false, "archived": false
+        }),
+    )
+    .await?;
+    assert_eq!(response.status(), StatusCode::OK);
+    let cleared: Value = serde_json::from_str(&text(response).await?)?;
+    assert_eq!(cleared["projectIcon"], Value::Null);
+    assert_eq!(cleared["defaultModelSelection"], Value::Null);
+    assert_eq!(cleared["defaultThreadEnvMode"], Value::Null);
+    assert_eq!(cleared["pinnedAt"], Value::Null);
+    assert_eq!(cleared["archivedAt"], Value::Null);
+    assert_eq!(
+        cleared["faviconPath"],
+        json!(workspace.join("favicon.svg").to_string_lossy())
+    );
+
+    // Settings mirror recorded the model default under the project entry.
+    let stored = store.project(project_id.parse()?)?.expect("project");
+    assert!(stored.created_at > 0);
+    assert!(stored.updated_at >= stored.created_at);
+
+    // Soft delete: receipt carries deletedAt == updatedAt; snapshot excludes it.
+    let response = json_post(
+        &router,
+        "/api/projects/mutate",
+        json!({"type": "project.delete", "commandId": "cf-7", "projectId": project_id, "force": true}),
+    )
+    .await?;
+    assert_eq!(response.status(), StatusCode::OK);
+    let deleted: Value = serde_json::from_str(&text(response).await?)?;
+    assert!(deleted["deletedAt"].as_str().is_some_and(|s| !s.is_empty()));
+    assert_eq!(deleted["deletedAt"], deleted["updatedAt"]);
+    let response = get(&router, "/api/projects").await?;
+    let snapshot: Value = serde_json::from_str(&text(response).await?)?;
+    assert!(snapshot["projects"].as_array().unwrap().is_empty());
+    Ok(())
+}
+
+#[tokio::test]
+async fn settings_project_update_form_persists_pin_archive_model_and_env() -> Result<()> {
+    let directory = tempfile::tempdir()?;
+    let store = Store::open(Path::new(":memory:"))?;
+    let project = store.add_project(directory.path().to_str().unwrap(), "Form Project")?;
+    let server = Server::new(store.clone(), directory.path().join("wt"), None, None)?;
+    let router = server.router();
+
+    let response = form(
+        &router,
+        "/settings/projects/update",
+        format!(
+            "project_id={}&pinned=on&auto_pull=on&env_mode=worktree&model_instance=codex&model_name=gpt-z",
+            project.id
+        ),
+    )
+    .await?;
+    assert_eq!(response.status(), StatusCode::SEE_OTHER, "{response:?}");
+    let stored = store.project(project.id)?.expect("project");
+    assert!(stored.pinned_at.is_some());
+    assert!(stored.archived_at.is_none());
+    assert!(stored.auto_pull);
+    assert_eq!(stored.default_thread_env_mode.as_deref(), Some("worktree"));
+    let model: Value = serde_json::from_str(stored.default_model_selection_json.as_deref().unwrap())?;
+    assert_eq!(model["instanceId"], "codex");
+    assert_eq!(model["model"], "gpt-z");
+
+    let page = text(get(&router, "/settings/projects").await?).await?;
+    assert!(page.contains("pinned"), "{page}");
+    assert!(page.contains("gpt-z"), "{page}");
+
+    // Unchecked boxes + empty selects/fields clear the values again.
+    let response = form(
+        &router,
+        "/settings/projects/update",
+        format!("project_id={}&env_mode=&model_instance=&model_name=", project.id),
+    )
+    .await?;
+    assert_eq!(response.status(), StatusCode::SEE_OTHER);
+    let stored = store.project(project.id)?.expect("project");
+    assert!(stored.pinned_at.is_none());
+    assert!(!stored.auto_pull);
+    assert!(stored.default_thread_env_mode.is_none());
+    assert!(stored.default_model_selection_json.is_none());
+    Ok(())
+}
+
+#[tokio::test]
+async fn task_folder_add_repository_creates_multi_repo_worktrees() -> Result<()> {
+    use futures_util::{SinkExt as _, StreamExt as _};
+
+    async fn call(
+        socket: &mut tokio_tungstenite::WebSocketStream<
+            tokio_tungstenite::MaybeTlsStream<tokio::net::TcpStream>,
+        >,
+        id: u64,
+        tag: &str,
+        payload: Value,
+    ) -> Result<Value> {
+        socket
+            .send(tokio_tungstenite::tungstenite::Message::Text(
+                json!({"_tag": "Request", "id": id, "tag": tag, "payload": payload, "headers": []})
+                    .to_string()
+                    .into(),
+            ))
+            .await?;
+        loop {
+            let frame = socket.next().await.expect("frame")?;
+            let reply: Value = serde_json::from_str(&frame.into_text()?)?;
+            if reply["requestId"] == json!(id) {
+                return Ok(reply);
+            }
+        }
+    }
+
+    let directory = tempfile::tempdir()?;
+    let root = directory.path().join("project");
+    init_committed_repo(&root)?;
+    let sibling = directory.path().join("extra-repo");
+    init_committed_repo(&sibling)?;
+    let late = directory.path().join("late-repo");
+    init_committed_repo(&late)?;
+    let untracked = directory.path().join("untracked-repo");
+    init_committed_repo(&untracked)?;
+
+    let store = Store::open(Path::new(":memory:"))?;
+    let project = store.add_project(root.to_str().unwrap(), "Multi")?;
+    let mut patch = workbench::store::ProjectPatch::default();
+    patch.tracked_folders_json = Some(
+        json!([{"path": sibling, "name": "extra-repo"}]).to_string(),
+    );
+    store.update_project_full(project.id, &patch)?;
+    let server = Server::new(store.clone(), directory.path().join("wt"), None, None)?;
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
+    let addr = listener.local_addr()?;
+    let serve_router = server.router();
+    let serve = tokio::spawn(async move {
+        let _ = axum::serve(listener, serve_router).await;
+    });
+    let (mut socket, _) =
+        tokio_tungstenite::connect_async(format!("ws://{addr}/ws?orchestrationProtocol=2"))
+            .await?;
+
+    // No task folder for the plain checkout itself.
+    let reply = call(
+        &mut socket,
+        1,
+        "workspace.taskFolder",
+        json!({"worktreePath": root}),
+    )
+    .await?;
+    assert_eq!(reply["exit"]["value"]["taskFolder"], Value::Null, "{reply}");
+
+    let reply = call(
+        &mut socket,
+        2,
+        "vcs.createWorktree",
+        json!({"cwd": root, "newRefName": "feature-x"}),
+    )
+    .await?;
+    assert_eq!(reply["exit"]["_tag"], "Success", "{reply}");
+    let worktree_path = reply["exit"]["value"]["worktree"]["path"]
+        .as_str()
+        .unwrap()
+        .to_string();
+
+    let reply = call(
+        &mut socket,
+        3,
+        "workspace.taskFolder",
+        json!({"worktreePath": worktree_path}),
+    )
+    .await?;
+    let folder = &reply["exit"]["value"]["taskFolder"];
+    assert_eq!(folder["projectId"], project.id.to_string(), "{reply}");
+    assert_eq!(folder["projectPath"], worktree_path);
+    assert_eq!(folder["repositories"].as_array().unwrap().len(), 1);
+    let mapped_sibling = folder["repositories"][0]["worktreePath"].as_str().unwrap().to_string();
+    assert_eq!(folder["repositories"][0]["repositoryPath"], json!(sibling.to_string_lossy()));
+    assert!(Path::new(&mapped_sibling).join(".git").exists());
+    let branch_out = std::process::Command::new("git")
+        .args(["branch", "--show-current"])
+        .current_dir(&mapped_sibling)
+        .output()?;
+    assert_eq!(String::from_utf8_lossy(&branch_out.stdout).trim(), "feature-x");
+
+    let thread = store.add_thread(
+        project.id,
+        &worktree_path,
+        &workbench::store::ThreadSettings {
+            title: "Multi thread".into(),
+            provider: "codex".into(),
+            model: None,
+            writable: true,
+        },
+    )?;
+
+    // Already-added repository is refused.
+    let reply = call(
+        &mut socket,
+        4,
+        "workspace.addTaskFolderRepository",
+        json!({"threadId": thread.id.to_string(), "repositoryPath": sibling}),
+    )
+    .await?;
+    assert_eq!(reply["exit"]["_tag"], "Failure", "{reply}");
+
+    // Track a second repo after layout, then add it to the live task folder.
+    let mut patch = workbench::store::ProjectPatch::default();
+    patch.tracked_folders_json = Some(
+        json!([
+            {"path": sibling, "name": "extra-repo"},
+            {"path": late, "name": "late-repo"}
+        ])
+        .to_string(),
+    );
+    store.update_project_full(project.id, &patch)?;
+    let reply = call(
+        &mut socket,
+        5,
+        "workspace.addTaskFolderRepository",
+        json!({"threadId": thread.id.to_string(), "repositoryPath": late}),
+    )
+    .await?;
+    assert_eq!(reply["exit"]["_tag"], "Success", "{reply}");
+    let folder = &reply["exit"]["value"];
+    assert_eq!(folder["repositories"].as_array().unwrap().len(), 2);
+    let late_worktree = folder["repositories"][1]["worktreePath"].as_str().unwrap().to_string();
+    assert!(Path::new(&late_worktree).join(".git").exists());
+    let branch_out = std::process::Command::new("git")
+        .args(["branch", "--show-current"])
+        .current_dir(&late_worktree)
+        .output()?;
+    assert_eq!(String::from_utf8_lossy(&branch_out.stdout).trim(), "feature-x");
+
+    // Untracked repository is refused.
+    let reply = call(
+        &mut socket,
+        6,
+        "workspace.addTaskFolderRepository",
+        json!({"threadId": thread.id.to_string(), "repositoryPath": untracked}),
+    )
+    .await?;
+    assert_eq!(reply["exit"]["_tag"], "Failure", "{reply}");
+    assert!(
+        reply.to_string().contains("not a tracked folder"),
+        "{reply}"
+    );
+    serve.abort();
+    Ok(())
+}
+
 #[tokio::test]
 async fn filesystem_browse_lists_folders_naturally_and_filters_hidden() -> Result<()> {
     use futures_util::{SinkExt as _, StreamExt as _};
@@ -13165,11 +13608,12 @@ async fn workspace_list_folders_reports_whether_git_folders_have_commits() -> Re
     let reply: Value = serde_json::from_str(&frame.into_text()?)?;
     assert_eq!(reply["exit"]["_tag"], "Success", "{reply}");
     let folders = reply["exit"]["value"]["folders"].as_array().unwrap();
-    let root_folder = folders
-        .iter()
-        .find(|folder| folder["path"] == json!(root.to_string_lossy()))
-        .expect("root folder");
-    assert_eq!(root_folder["hasCommits"], true);
+    assert!(
+        folders
+            .iter()
+            .all(|folder| folder["path"] != json!(root.to_string_lossy())),
+        "project root itself is not a folder entry: {folders:?}"
+    );
     let empty = folders
         .iter()
         .find(|folder| folder["name"] == "empty")

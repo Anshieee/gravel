@@ -1,14 +1,14 @@
 # Workbench parity tracker
 
-## Handoff (2026-12-10, row-close sweep)
+## Handoff (2026-12-10, project-model batch)
 
-Current exact status-column counts: **66 Exercised / 418 Partial / 27
-Pending / 0 Unverified**. `cargo test` is green (375 unit + 82 HTTP,
+Current exact status-column counts: **71 Exercised / 414 Partial / 27
+Pending / 0 Unverified**. `cargo test` is green (375 unit + 85 HTTP,
 mobile/desktop suites included) and `cargo build` succeeds; the worktree is
 clean at the commit that records this handoff. No provider cap was hit and
 no new externally blocked dependency surfaced.
 
-Just finished in this sweep (all with named checks in the rows): VCS
+Finished in the previous sweep (all with named checks in the rows): VCS
 `listRefs`/`switchRef`/`init`/`pull`/`createRef`/`createWorktree`; review
 diff preview/file contents; project list/read/write/search/ignored-files,
 scratch/new/from-thread creation, forced project deletion and the
@@ -26,19 +26,46 @@ Mid-flight: none. The last change (`terminal.clear` watcher signal) was
 finished with a PTY unit test; the earlier WS-only test was dropped rather
 than left half-applied.
 
+Just finished in this batch: the full project
+model landed — `project.create/update/delete` over WS `projects.mutate`
+and `POST /api/projects/mutate` now persist every upstream field
+(default model selection with legacy-provider decode, scripts with id/icon
+validation, tracked folders with upstream normalization plus
+track/untrack, icon union, favicon override with discovered fallback,
+autoPull, default thread env mode, pinned/archived timestamps that keep
+the original on repeat, real createdAt/updatedAt, soft delete with
+tombstone receipts, `commandId` idempotent replay, and the
+`projectSettingsOverrides` settings dual-write); the shell snapshot
+serializes projects through the same helper. Multi-repo task folders
+landed with them: `task_folders` records created at worktree creation
+(default-selected tracked git repos, >8 excluded),
+`workspace.taskFolder` lookup, `workspace.addTaskFolderRepository`, and
+`workspace.listFolders` rebuilt on the merged tracked list (root itself
+excluded). Settings → Projects gained a working pin/archive/auto-pull/
+env-mode/default-model form. Exercised by
+`projects_mutate_update_persists_all_fields_and_timestamps`,
+`task_folder_add_repository_creates_multi_repo_worktrees`,
+`settings_project_update_form_persists_pin_archive_model_and_env`, the
+updated `workspace_list_folders_reports_whether_git_folders_have_commits`,
+a scratch-binary HTTP run, and side-by-side Chromium against live
+0.1.15 Settings → Projects (`/home/t3code/workbench-project-verification/`).
+Known deliberate deviations: project ids are server-assigned (client
+`projectId` ignored; single-environment server), and projects declaring
+`t3.json` `worktreeLayout.create` keep the single-checkout layout.
+
 Next three batches:
 
-1. Project model/UI closure: the remaining `project.update` fields
-   (default model, icon/favicon, autoPull, pinned/archived, scripts,
-   tracked folders) with real project timestamps, then
-   `workspace.taskFolder` / `addTaskFolderRepository` multi-repo task
-   folders.
-2. Terminal/preview closure: terminalId-keyed multi-terminal sessions and
-   shared resize grids; persisted preview profiles with profile-backed
-   Chromium plus live `preview.adjust` verification.
-3. Forge/PR and telemetry closure: PR detail capabilities/counts/reviewers,
-   the PR diff-file endpoint, projectClone cancel/progress/repository info,
-   and retained trace/telemetry/usage history.
+1. Terminal/preview closure: terminalId-keyed multi-terminal sessions
+   with real pid/exit codes, started/exited/activity events and
+   sequences; shared resize grids; then persisted preview profiles with
+   profile-backed Chromium, `reportProfiles`/`clearProfile`, the preset
+   catalog, and live `preview.adjust` verification.
+2. Forge/PR closure: PR detail capabilities/counts/reviewers/checks,
+   `pullRequests.diffFileContents` + `POST /api/pull-requests/diff`,
+   projectClone progress/cancel-kills/repository info.
+3. Retained history closure: telemetry ring buckets, trace NDJSON
+   aggregation, recorded usage history; plus Settings → Projects
+   multi-environment scoping/icon/checkouts UI.
 
 The `Needs owner input` table below remains the single ask list; nothing in
 this sweep changed its rows.
@@ -452,7 +479,7 @@ Archive, Providers (catalog status), Access (link to `/access`), About
 | `_chat.settings.browser.tsx` | `/settings/browser` (read-only: detected capture binary via `browser::browser_binary()` + capture limits) | Partial | Same test (page renders) and Chromium. Gaps: interactive browser preferences need interactive sessions (§9) |
 | `_chat.settings.devices.tsx` | Local enable/access preferences and discovered Android controls; paired-device and pairing revocation for administrators | Partial | 2026-12-09 compared the reference screenshot and exercised enabling adb discovery in Chromium with a fixture phone. Separate source configuration, project/environment routing, hub/agent-device installation, and the exact upstream switches and rows are pending. |
 | `_chat.settings.scheduled-tasks.tsx` | `/settings/scheduled-tasks` (`src/settings_ui.rs`: global list over `Store::all_schedules` with thread links, enable/disable + delete forms, create form with thread picker; mutations operator-gated) | Partial | Exercised 2026-12-09 by the settings integration test (list/toggle/create/delete against the store) and Chromium 1440px with a seeded schedule. Gaps: signature secrets refused at upsert, no filters/coalescing/dedupe, schedules pin to an existing thread (no new-thread-per-run destinations), run history absent — see §5e/§8 |
-| `_chat.settings.projects.tsx` | `/settings/projects` (`src/settings_ui.rs`: project rows with paths + thread counts, rename form, delete form surfacing the has-threads refusal) | Partial | Same test (rename persists, delete-with-threads refused verbatim, delete-empty succeeds) and Chromium. Gaps: no project icons/checkouts/multi-environment project model |
+| `_chat.settings.projects.tsx` | `/settings/projects` (`src/settings_ui.rs`: project rows with paths + thread counts, rename form, pin/archive/auto-pull/new-thread-env/default-model form (`/settings/projects/update`), delete form surfacing the has-threads refusal) | Partial | Same test (rename persists, delete-with-threads refused verbatim, delete-empty succeeds) and Chromium; 2026-12-10 `tests/http.rs settings_project_update_form_persists_pin_archive_model_and_env` (pin/auto-pull/env-mode/default model persist and clear) with side-by-side Chromium against live 0.1.15 Settings → Projects at 1440×1000 (`/home/t3code/workbench-project-verification/{upstream-settings-projects,workbench-settings-projects}.png`). Gaps: no multi-environment/project scope selectors, icon picker, checkouts or project-actions UI (the underlying project fields are complete — see `projects.mutate`); archived projects are filtered from the web new-thread picker |
 | `_chat.settings.source-control.tsx` | `/settings/source-control` (`src/settings_ui.rs`: read-only scan reusing `ws::discover_source_control` + per-project forge identities) | Partial | Same test (page renders GitHub row + project identity) and Chromium. Gaps: offered-provider toggles have no consumer, auth status always `unknown` (read-only page by design), forge tokens env-only |
 | `_chat.settings.worktrees.tsx` | `/settings/worktrees` (`src/settings_ui.rs`: managed root + existing checkouts list, retention form writing `storageCleanup.worktreeAfterDays/worktreeKeepWhen` through the WS settings patch path) | Partial | Same test (form persists 30/tracked-changes into the settings store; page re-renders them). Gaps: directory/from-origin/fast-checkout/branch-naming controls are inert upstream keys with no consumer here — not offered; root is fixed at startup |
 | `_chat.settings.connections.tsx` | `/settings/connections` (`src/settings_ui.rs`: single-environment descriptor + auth policy rows, device-access link) | Partial | Same test (environment id rendered). Gaps: no multi-environment catalog, network exposure/Tailscale/WSL controls, or authorized-client management here (device admin lives at `/access`) |
@@ -492,7 +519,7 @@ Rust server.
 | `ipc/methods/providerAuth.ts`, `app/CodexAuthCallback.ts` | — | Pending | No provider auth flows in desktop |
 | `ipc/methods/snapShot.ts`, `snapShot/*` | — | Pending | No SnapShots |
 | `ipc/methods/appleSpeech.ts`, `speech/*` | — | Pending | No speech |
-| `ipc/methods/fileDrag.ts`, `webLinks.ts`, `appActivation.ts`, `cliCommand.ts`, `legacyLocalStorage.ts`, `serverExposure.ts` | — |Pending | No drag/deep-link/CLI-shim/exposure equivalents found (notificationBadge: see window row above) |
+| `ipc/methods/fileDrag.ts`, `webLinks.ts`, `appActivation.ts`, `cliCommand.ts`, `legacyLocalStorage.ts`, `serverExposure.ts` | — | Pending | No drag/deep-link/CLI-shim/exposure equivalents found (notificationBadge: see window row above) |
 | `window/DesktopApplicationMenu.ts`, `AltMenuTap.ts`, `QuitHold.ts`, spellchecker | eframe File/View menu with fullscreen and Quit (`src/bin/workbench-desktop.rs`) | Partial | Opened the File menu and used Quit in the Linux AppImage on 2026-12-09. System-native menu integration, Alt menu behavior, quit hold, and spellcheck are pending. |
 | `preview/BrowserImport/*`, `browserImport.ts` contract | — | Pending | No browser-profile import |
 | `gnome-extension/` (`captureService.js` etc.) | — | Pending | No GNOME extension |
@@ -594,13 +621,13 @@ means behaviour, not path equality — but the upstream path is the spec.
 
 | Upstream endpoint | Rust counterpart | Status | Evidence / gap |
 |---|---|---|---|
-| `orchestration.get shellSnapshot` `GET /api/orchestration/shell` | `GET /api/orchestration/shell` `orchestration_shell_snapshot` (`src/server.rs`), protocol header enforced | Partial | Exercised 2026-12-09 by `tests/http.rs orchestration_shell_snapshot_lists_threads_projects_and_runs` (schemaVersion 1, projects/threads/archivedThreads, run ids, latest message/user timestamps, counts). Gaps: `resumeFrom` replay + compact-wire (`compactShell`/`idTable`) not implemented (full snapshot always returned, which the success union allows); `pendingRuntimeRequest` always null (approvals proxy via `/api/v1` snapshot); project timestamps epoch (not stored) |
+| `orchestration.get shellSnapshot` `GET /api/orchestration/shell` | `GET /api/orchestration/shell` `orchestration_shell_snapshot` (`src/server.rs`), protocol header enforced | Partial | Exercised 2026-12-09 by `tests/http.rs orchestration_shell_snapshot_lists_threads_projects_and_runs` (schemaVersion 1, projects/threads/archivedThreads, run ids, latest message/user timestamps, counts). Gaps: `resumeFrom` replay + compact-wire (`compactShell`/`idTable`) not implemented (full snapshot always returned, which the success union allows); `pendingRuntimeRequest` always null (approvals proxy via `/api/v1` snapshot) |
 | `orchestration.get threadSnapshot` `GET /api/orchestration/threads/:threadId` | `GET /api/orchestration/threads/{thread_id}` `orchestration_thread_snapshot` (`src/server.rs`), protocol header `x-t3-orchestration-protocol: 2` enforced; also `GET /api/v1/threads/{id}` | Partial | Upstream-shaped projection (`thread`/`messages`/`turnItems`/`visibleTurnItems`) exercised 2026-12-09 by `tests/http.rs orchestration_http_transcript_bounded_and_history_page_over_store`. Gaps: runs/attempts/nodes/provider arrays empty (upstream `OrchestrationV2Run` needs `userMessageId`, not stored), thread timestamps derived from messages, `snapshotSequence` = max message id |
 | `orchestration.get threadTranscript` `GET /api/orchestration/threads/:threadId/transcript` | `GET /api/orchestration/threads/{thread_id}/transcript` `orchestration_thread_transcript` (`src/server.rs`); HTML at `GET /transcript/{id}` | Partial | Same test 2026-12-09 (61 projected items: user/assistant messages + tool line as system notification). Gaps: no provider turn/tool-call item fidelity, notifications are approximations |
 | `orchestration.get threadBoundedSnapshot` `GET /api/orchestration/threads/:threadId/bounded` | `GET /api/orchestration/threads/{thread_id}/bounded` `orchestration_thread_bounded` (`src/server.rs`) | Partial | Same test (latest-50 window, `historyCursor`/`hasMoreHistory`). Gaps: `deferWork`/`deferTurns`/compaction query options ignored (no deferred-work model), `idTable` wire compaction omitted |
 | `orchestration.get threadHistoryPage` `GET /api/orchestration/threads/:threadId/history` | `GET /api/orchestration/threads/{thread_id}/history` `orchestration_thread_history` (`src/server.rs`) | Partial | Same test (cursor paging to first message, missing cursor 400). Gaps: cursor is a message id (upstream opaque), `view`/`detach`/deferred-turn semantics not implemented |
 | `projects.get snapshot` `GET /api/projects` | `GET /api/projects` (`src/server.rs` `projects_snapshot_json` → `{projects, updatedAt}` from the same project values as the WS surface); also `GET /api/v1/projects` | Exercised | `tests/http.rs browser_forms_round_trip_to_json_and_escape_workspace_content` (id/name/raw path with spaces and `&`) and `projects_http_snapshot_and_mutation_match_the_ws_surface` (`/api/projects` lists the created project with `updatedAt`). |
-| `projects.post mutate` `POST /api/projects/mutate` | `POST /api/projects/mutate` (`src/server.rs` → the same `ws::projects_mutate` core: create/update/delete with forced thread cascade); also `POST /api/v1/projects`, `POST /project` | Partial | WS mutate exercised 2026-12-09 over a real websocket and `tests/http.rs projects_http_snapshot_and_mutation_match_the_ws_surface` (HTTP create → update title → snapshot → force delete). Gaps: update fields beyond title/workspaceRoot are defects, client projectId ignored, timestamps epoch |
+| `projects.post mutate` `POST /api/projects/mutate` | `POST /api/projects/mutate` (`src/server.rs` → the same `ws::projects_mutate` core: full create/update/delete, soft delete with tombstone receipts); also `POST /api/v1/projects`, `POST /project` | Exercised | 2026-12-10 `tests/http.rs projects_mutate_update_persists_all_fields_and_timestamps` (create with legacy-`provider` model selection decoded to `{instanceId,model}`, scripts, tracked folders, real `createdAt == updatedAt`, git-remote `repositoryIdentity`, discovered favicon; update of pin/archive/autoPull/env-mode/icon/favicon; null-clearing with favicon fallback; refusals for bad script id, 3-grapheme monogram, relative/self/missing tracked folders; `commandId` replay returns the first receipt; soft delete receipt `deletedAt == updatedAt`) plus `projects_http_snapshot_and_mutation_match_the_ws_surface`, and a scratch-binary HTTP run 2026-12-10 (`/home/t3code/workbench-project-verification/`). Client-supplied `projectId` is not honoured — ids are server-assigned (single-environment server; clients treat ids as opaque) |
 | `pullRequests.post diff` `POST /api/pull-requests/diff` | `GET /api/v1/threads/{id}/runs/{run_id}/diff` `src/panels.rs:96` | Partial | Run-diff only; no PR diff endpoint |
 
 ### 4c. voice HTTP group (`EnvironmentVoiceHttpApi`, ~35 endpoints) — honest unavailable surface
@@ -687,17 +714,17 @@ snapshots instead of domain events/patches. Method strings are the raw
 | `projects.searchContents` | WS `projects.searchContents` (`src/ws.rs` over Git's indexed files: regex via `regex-automata` with case/whole-word options and literal fallback, UTF-16 `matchRanges`, ignored trees excluded, same shape as the messages search); also `GET /api/v1/search` (thread messages) | Exercised | `tests/http.rs projects_search_contents_supports_regex_unicode_ranges_and_gitignore`: literal hits skip `node_modules`, `n[a-z]+dle` matches two lines, a whole-word search reports UTF-16 ranges (`start:2` after `é `), and an invalid regex succeeds with `regexFallbackError` and literal matching. |
 | `projects.searchEntries` | WS `projects.searchEntries` (`src/ws.rs` over `git ls-files --cached --others --exclude-standard`: tracked+untracked non-ignored paths and their folders, substring then fuzzy subsequence ranking, kind and `imageOnly` filters, limit + `truncated`) | Exercised | `tests/http.rs projects_search_entries_uses_the_git_index_fuzzy_and_images`: fuzzy `mnr` finds `src/main.rs`, an empty query with `kind:"directory"` returns `src`/`assets` but not ignored `node_modules`, `imageOnly` returns the PNG, an ignored filename finds nothing, and `limit:1` reports truncation. |
 | `projects.writeFile` | WS `projects.writeFile` (`src/ws.rs` → `workspace::write_new`: temp+rename, creates missing parent directories, preserves an existing UTF-8 BOM, refuses traversal/symlink targets); also `POST /api/v1/threads/{id}/files` (revision-checked) | Exercised | `tests/http.rs projects_write_file_creates_parents_and_keeps_a_bom`: a nested new path is created with its parents, a BOM-prefixed file keeps the BOM after an edit, and a `..` path is refused without writing outside the workspace. The revision precondition lives on the HTTP file route, not the upstream RPC contract. |
-| `projects.mutate` | WS `projects.mutate` (`src/ws.rs`: create/update(title+root)/delete via new store methods; `force` cascades threads in one transaction); `POST /api/v1/projects` | Partial | Exercised 2026-12-09 over a real websocket (create→update→delete) and 2026-12-10 `tests/http.rs projects_mutate_force_delete_cascades_threads` (non-force delete refused while threads exist; `force:true` removes the project and both threads). Gaps: other update fields (model/icon/scripts/tracked folders/pin/archive) are defects, client projectId ignored, timestamps epoch |
+| `projects.mutate` | WS `projects.mutate` (`src/ws.rs` `projects_mutate` + validators, `src/store.rs` `create_project_full`/`update_project_full` tri-state patch with real timestamps, soft delete, `project_commands` idempotency ledger); `POST /api/v1/projects` | Exercised | 2026-12-10 `tests/http.rs projects_mutate_update_persists_all_fields_and_timestamps` (every update field on the shared core: model/icon/scripts/`trackedFolders`+`trackFolders`/`untrackFolders`/pin/archive/autoPull/env-mode/favicon, repeat-pin keeps the original `pinnedAt`, settings dual-write into `projectSettingsOverrides`), the WS create→update→delete in `websocket_rpc_probe_projection_subscribe_and_launch`, and `projects_mutate_force_delete_cascades_threads` (non-force refused while threads exist; `force:true` cascades). Server-assigned ids as on the HTTP row |
 | `projects.ensureScratch` | WS `projects.ensureScratch` (`src/ws.rs`: find-or-create the "No project" record at `<data>/scratch`) | Exercised | Exercised 2026-12-09 over a real websocket (idempotent repeated call returns the same project id). Upstream's scratch project is also a plain managed folder, not a repository. |
 | `projects.createNew` | WS `projects.createNew` (`src/ws.rs`: slug directory under `<data>/new-projects/`, git init + seed README commit, register project; `commitError` on a failed seed) | Exercised | Exercised 2026-12-09 over a real websocket (README seeded on disk, project registered). The RPC contract only carries `name`; directory naming and the initial commit are server-managed like upstream. |
 | `projects.createFromThread` | WS `projects.createFromThread` (`src/ws.rs`: reuse a project already at the thread cwd (raw or canonical) or register that existing folder under the thread title) | Exercised | Exercised 2026-12-09 over a real websocket. The RPC input carries only `threadId`; registering the thread's existing checkout is the whole contract, with no template or clone step. |
 | `threads.moveWorkspace` | WS `threads.moveWorkspace` (`src/ws.rs` → `store::update_thread_workspace`; the contract's project/scratch/directory/project-directory targets, idle-only) | Exercised | Exercised 2026-12-09 over a real websocket (project + directory moves). `ThreadWorkspaceDestination` has no worktree variant, so existing-directory resolution and the idle guard are the full contract. |
 | `shell.openInEditor` | WS `shell.openInEditor` (`src/ws.rs`: upstream EDITORS table, PATH-resolved binary, detached spawn, goto/line-column/direct styles) | Partial | Exercised 2026-12-09 over a real websocket (missing-editor defect path on this host). Gaps: JetBrains remote/project semantics approximated, file-manager is xdg-open only, getConfig availableEditors now lists detected ids |
 | `filesystem.browse` | WS `filesystem.browse` (`src/ws.rs`: folder-picker semantics — only directories and symlinks resolving to a directory, case-insensitive partial prefix, hidden names only for an explicit `.` or trailing separator, trailing-whitespace names skipped, `~` expanded, cwd-anchored relatives, numeric-aware sort) | Exercised | `tests/http.rs filesystem_browse_lists_folders_naturally_and_filters_hidden`: a trailing-separator browse lists `.hidden`, `Dir2`, `dir10`, and a symlink-to-directory in natural order, a `d` prefix matches both cases, and `.h` exposes the hidden folder. Typed error bodies are the transport-wide Die-defect difference documented in §5. |
-| `workspace.listFolders` | WS `workspace.listFolders` (`src/ws.rs`: root folder + discovered child git repos, each git folder carrying `hasCommits` from `git rev-parse --verify HEAD^{commit}`) | Partial | Exercised 2026-12-09 over a real websocket and `tests/http.rs workspace_list_folders_reports_whether_git_folders_have_commits` (committed root true, empty child repo false). Gaps: no user-added tracked folders (no multi-repo model) |
+| `workspace.listFolders` | WS `workspace.listFolders` (`src/ws.rs`: merged tracked folders, discovered-first then added, classified git/plain/missing with `hasCommits`; the project root itself is not an entry) | Exercised | 2026-12-10 `tests/http.rs workspace_list_folders_reports_whether_git_folders_have_commits` (no root entry; empty child repo reports `hasCommits:false`) and the `websocket_rpc_probe_projection_subscribe_and_launch` call (plain project with no folders → empty list, no root entry) |
 | `workspace.scanFolders` | WS `workspace.scanFolders` (`src/ws.rs`: one level of child directories with `isGitRepository`, or the explicit `.code-workspace` folder list) | Exercised | Exercised 2026-12-09 over a real websocket (git root detection). Upstream's `child` source is also one level under the scanned folder; no recursive scan is part of the contract. |
-| `workspace.taskFolder` | WS `workspace.taskFolder` (`src/ws.rs` → always `{taskFolder:null}`) | Partial | Exercised 2026-12-09. Gap: single-checkout only; multi-repo task folders unimplemented (next row is a defect) |
-| `workspace.addTaskFolderRepository` | WS defect (`src/ws.rs`: "multi-repository task folders are not supported") | Pending | Transport answers honestly; no multi-repo task-folder model exists |
+| `workspace.taskFolder` | WS `workspace.taskFolder` (`src/ws.rs` `find_task_folder` over the `task_folders` store table: longest containing root by named then canonical path; task folders are recorded at worktree creation in `vcs.createWorktree`/`App::worktree`) | Exercised | 2026-12-10 `tests/http.rs task_folder_add_repository_creates_multi_repo_worktrees` (null for a plain checkout; non-null after `vcs.createWorktree` on a project with a tracked sibling repo, with the mapped repository `worktreePath` checked out on the thread branch) |
+| `workspace.addTaskFolderRepository` | WS `workspace.addTaskFolderRepository` (`src/ws.rs`: tracked/git/not-submodule/already-added/anchor/occupied refusals in upstream order, branch from the thread checkout, worktree creation, persisted record; rolls the checkout back if persistence fails) | Exercised | Same 2026-12-10 test: a repo tracked after layout is added live at the mapped path on `feature-x`, already-added and untracked repositories are refused. Projects declaring a `t3.json` `worktreeLayout.create` keep the single-checkout layout here (layout execution is the separate `workspace.layoutCommands` gap) |
 | `workspace.layoutCommands` | WS (`src/ws.rs`: project's `t3.json` `worktreeLayout` create/remove texts + approval by SHA-256 of exact text) | Partial | Exercised 2026-12-09 by `tests/http.rs ws_sweep_setup_layout_preview_stacked_action_and_streams` (empty without t3.json, unapproved after, approved after approve, text change revokes). Gaps: layout commands are never *executed* here (worktree creation does not run them; upstream TaskFolders does) |
 | `workspace.approveLayoutCommands` | WS (`src/ws.rs` → `store::set_layout_command_approval` in `layout_command_approvals`; null withdraws) | Partial | Same test (approve + withdraw round-trips). Gaps as layoutCommands execution |
 | `filesystem.getMetadata` | WS `filesystem.getMetadata` (`src/ws.rs`: batch stat, null for missing, extension-based `mimeType` for common text/image/audio/video/document types) | Exercised | `tests/http.rs websocket_rpc_probe_projection_subscribe_and_launch`: a real `.txt` returns `{kind: file, byteLength > 0, mimeType: text/plain}` and a missing path returns null. |

@@ -73,6 +73,7 @@ pub fn routes() -> Router<App> {
         .route("/settings/scheduled-tasks/create", axum::routing::post(scheduled_task_create))
         .route("/settings/projects", get(projects_page))
         .route("/settings/projects/rename", axum::routing::post(project_rename))
+        .route("/settings/projects/update", axum::routing::post(project_update))
         .route("/settings/projects/delete", axum::routing::post(project_delete))
         .route("/settings/source-control", get(source_control_page))
         .route("/settings/worktrees", get(worktrees_page).post(worktrees_form))
@@ -1600,25 +1601,86 @@ fn render_projects(
         } else {
             project.name.clone()
         };
-        let description = format!(
+        let mut description = format!(
             "<code>{}</code> · {} · {} archived",
             esc(&project.path),
             thread_text,
             archived_count,
         );
+        if project.pinned_at.is_some() {
+            description.push_str(" · pinned");
+        }
+        if project.archived_at.is_some() {
+            description.push_str(" · archived");
+        }
+        if let Some(mode) = &project.default_thread_env_mode {
+            description.push_str(&format!(" · new threads: {mode}"));
+        }
+        let (model_instance, model_name) = project
+            .default_model_selection_json
+            .as_deref()
+            .and_then(|text| serde_json::from_str::<serde_json::Value>(text).ok())
+            .map(|value| {
+                (
+                    value
+                        .get("instanceId")
+                        .and_then(serde_json::Value::as_str)
+                        .unwrap_or_default()
+                        .to_string(),
+                    value
+                        .get("model")
+                        .and_then(serde_json::Value::as_str)
+                        .unwrap_or_default()
+                        .to_string(),
+                )
+            })
+            .unwrap_or_default();
+        if !model_instance.is_empty() {
+            description.push_str(&format!(
+                " · default model {} / {}",
+                esc(&model_instance),
+                esc(&model_name)
+            ));
+        }
+        let checked = |on: bool| if on { " checked" } else { "" };
+        let env_selected = |mode: &str| {
+            if project.default_thread_env_mode.as_deref() == Some(mode) {
+                " selected"
+            } else {
+                ""
+            }
+        };
         let control = if operate {
             Some(format!(
                 "<form class=\"inline-form\" method=\"post\" action=\"/settings/projects/rename\">\
-                 <input type=\"hidden\" name=\"project_id\" value=\"{}\">\
-                 <input name=\"name\" value=\"{}\" aria-label=\"New name for {}\" required>\
+                 <input type=\"hidden\" name=\"project_id\" value=\"{id}\">\
+                 <input name=\"name\" value=\"{name_value}\" aria-label=\"New name for {name}\" required>\
                  <button class=\"btn\" type=\"submit\">Rename</button></form> \
+                 <form class=\"project-update-form\" method=\"post\" action=\"/settings/projects/update\">\
+                 <input type=\"hidden\" name=\"project_id\" value=\"{id}\">\
+                 <label><input type=\"checkbox\" name=\"pinned\"{pinned_checked}> Pinned</label> \
+                 <label><input type=\"checkbox\" name=\"archived\"{archived_checked}> Archived</label> \
+                 <label><input type=\"checkbox\" name=\"auto_pull\"{auto_pull_checked}> Auto-pull</label> \
+                 <label>New threads <select name=\"env_mode\">\
+                 <option value=\"\">Inherit</option>\
+                 <option value=\"local\"{env_local}>Local</option>\
+                 <option value=\"worktree\"{env_worktree}>Worktree</option></select></label> \
+                 <input name=\"model_instance\" value=\"{model_instance}\" placeholder=\"Model instance\" aria-label=\"Default model instance for {name}\"> \
+                 <input name=\"model_name\" value=\"{model_name}\" placeholder=\"Model\" aria-label=\"Default model for {name}\"> \
+                 <button class=\"btn\" type=\"submit\">Save project settings</button></form> \
                  <form class=\"inline-form\" method=\"post\" action=\"/settings/projects/delete\">\
-                 <input type=\"hidden\" name=\"project_id\" value=\"{}\">\
+                 <input type=\"hidden\" name=\"project_id\" value=\"{id}\">\
                  <button class=\"btn\" type=\"submit\">Delete project</button></form>",
-                project.id,
-                esc(&project.name),
-                esc(&name),
-                project.id,
+                id = project.id,
+                name_value = esc(&project.name),
+                name = esc(&name),
+                pinned_checked = checked(project.pinned_at.is_some()),
+                archived_checked = checked(project.archived_at.is_some()),
+                auto_pull_checked = checked(project.auto_pull),
+                env_local = env_selected("local"),
+                env_worktree = env_selected("worktree"),
+                model_instance = esc(&model_instance),
+                model_name = esc(&model_name),
             ))
         } else {
             None
@@ -1691,6 +1753,72 @@ async fn project_rename(
             Ok(html) => html.into_response(),
             Err(error) => error.into_response(),
         },
+    }
+}
+
+#[derive(Deserialize)]
+struct ProjectUpdateForm {
+    project_id: i64,
+    pinned: Option<String>,
+    archived: Option<String>,
+    auto_pull: Option<String>,
+    env_mode: Option<String>,
+    model_instance: Option<String>,
+    model_name: Option<String>,
+}
+
+async fn project_update(
+    State(app): State<App>,
+    headers: HeaderMap,
+    Extension(principal): Extension<Principal>,
+    Form(form): Form<ProjectUpdateForm>,
+) -> Response {
+    let theme = theme_from_headers(&headers);
+    let locale = locale_for_request(&app, &headers);
+    if !principal.operates() {
+        return operate_forbidden(&app, theme, locale, "/settings/projects", "settings_projects", |a, t, locale, op, e| {
+            render_projects(a, t, locale, op, e)
+        });
+    }
+    let fail = |app: &App, theme: ThemeMode, locale: &str, message: String| {
+        match render_projects(app, theme, locale, true, Some(&message)) {
+            Ok(html) => html.into_response(),
+            Err(error) => error.into_response(),
+        }
+    };
+    let instance = form.model_instance.as_deref().map(str::trim).unwrap_or_default();
+    let model = form.model_name.as_deref().map(str::trim).unwrap_or_default();
+    if instance.is_empty() != model.is_empty() {
+        return fail(
+            &app,
+            theme,
+            locale,
+            "Set both the default model instance and model, or clear both.".to_string(),
+        );
+    }
+    let mut patch = crate::store::ProjectPatch::default();
+    patch.pinned = Some(form.pinned.is_some());
+    patch.archived = Some(form.archived.is_some());
+    patch.auto_pull = Some(form.auto_pull.is_some());
+    patch.default_thread_env_mode = Some(match form.env_mode.as_deref().map(str::trim) {
+        Some("local") => Some("local".to_string()),
+        Some("worktree") => Some("worktree".to_string()),
+        _ => None,
+    });
+    patch.default_model_selection_json = if instance.is_empty() {
+        Some(None)
+    } else {
+        let selection = serde_json::json!({ "instanceId": instance, "model": model });
+        Some(Some(selection.to_string()))
+    };
+    match app.store.update_project_full(form.project_id, &patch) {
+        Ok(_) => Redirect::to("/settings/projects").into_response(),
+        Err(error) => fail(
+            &app,
+            theme,
+            locale,
+            format!("Could not update the project: {error:#}"),
+        ),
     }
 }
 

@@ -696,10 +696,10 @@ async fn handle_unary(
         "review.getBranchCommits" => review_branch_commits(payload).await,
         "workspace.listFolders" => workspace_list_folders(app, payload).await,
         "workspace.scanFolders" => workspace_scan_folders(payload).await,
-        "workspace.taskFolder" => Ok(json!({ "taskFolder": null })),
-        "workspace.addTaskFolderRepository" => Err(
-            "multi-repository task folders are not supported".to_string(),
-        ),
+        "workspace.taskFolder" => workspace_task_folder(app, payload),
+        "workspace.addTaskFolderRepository" => {
+            workspace_add_task_folder_repository(app, payload).await
+        }
         "server.getProviderRuntimeModeLimits" => provider_runtime_mode_limits(payload),
         "server.getTraceDiagnostics" => Ok(trace_diagnostics_value()),
         "server.getProcessDiagnostics" => serde_json::to_value(crate::diagnostics::sample().await.processes)
@@ -2931,12 +2931,14 @@ async fn vcs_create_worktree(app: &App, payload: &Value) -> Result<Value, String
         .and_then(Value::as_str)
         .map(str::trim)
         .filter(|base| !base.is_empty());
-    let project_dir = app
+    let matched_project = app
         .store
         .projects()
         .map_err(|error| error.to_string())?
         .into_iter()
-        .find(|project| project.path == cwd)
+        .find(|project| project.path == cwd);
+    let project_dir = matched_project
+        .as_ref()
         .map(|project| project.id.to_string())
         .unwrap_or_else(|| "misc".to_string());
     let destination = app
@@ -2954,6 +2956,13 @@ async fn vcs_create_worktree(app: &App, payload: &Value) -> Result<Value, String
     )
     .await
     .map_err(|error| format!("{error:#}"))?;
+    if let Some(project) = &matched_project
+        && let Err(error) =
+            create_task_folder_for_worktree(app, project, &destination, &branch).await
+    {
+        let _ = tokio::fs::remove_dir_all(&destination).await;
+        return Err(error);
+    }
     Ok(json!({
         "worktree": {
             "path": destination.to_string_lossy(),
@@ -3147,7 +3156,7 @@ pub(crate) fn projects_snapshot_value(app: &App) -> Result<Value, String> {
         .projects()
         .map_err(|error| error.to_string())?
         .iter()
-        .map(project_value)
+        .map(|project| project_value(app, project))
         .collect::<Vec<_>>();
     Ok(json!({
         "projects": projects,
@@ -3155,24 +3164,670 @@ pub(crate) fn projects_snapshot_value(app: &App) -> Result<Value, String> {
     }))
 }
 
-pub(crate) fn project_value(project: &crate::store::Project) -> Value {
-    json!({
+fn parse_stored_json(text: &str) -> Value {
+    serde_json::from_str(text).unwrap_or(Value::Null)
+}
+
+/// Caller-added tracked folders as stored (`[{path, name}]`, never `discovered`).
+fn added_tracked_folders(project: &crate::store::Project) -> Vec<Value> {
+    match parse_stored_json(&project.tracked_folders_json) {
+        Value::Array(rows) => rows
+            .into_iter()
+            .filter(|row| {
+                row.get("path").and_then(Value::as_str).is_some_and(|p| !p.trim().is_empty())
+            })
+            .collect(),
+        _ => Vec::new(),
+    }
+}
+
+/// Repositories the server finds inside the root (child or one level nested,
+/// own `.git` directory, minus `t3.json` `ignoreRepositories`), marked
+/// `discovered: true` like upstream.
+fn discovered_tracked_folders(root: &std::path::Path) -> Vec<Value> {
+    let mut ignored: Vec<String> = Vec::new();
+    if let Ok(raw) = std::fs::read_to_string(root.join("t3.json"))
+        && let Ok(parsed) = serde_json::from_str::<Value>(&raw)
+        && let Some(list) = parsed.get("ignoreRepositories").and_then(Value::as_array)
+    {
+        ignored = list
+            .iter()
+            .filter_map(|v| v.as_str().map(str::to_string))
+            .collect();
+    }
+    let is_ignored = |path: &std::path::Path| {
+        let text = path.to_string_lossy();
+        ignored.iter().any(|entry| {
+            entry == text.as_ref()
+                || path
+                    .strip_prefix(root)
+                    .is_ok_and(|rel| rel.to_string_lossy() == entry.trim_matches('/'))
+        })
+    };
+    let is_repo_dir = |dir: &std::path::Path| dir.join(".git").is_dir();
+    let mut found: Vec<std::path::PathBuf> = Vec::new();
+    let Ok(children) = std::fs::read_dir(root) else {
+        return Vec::new();
+    };
+    for child in children.flatten() {
+        let path = child.path();
+        if !path.is_dir() || is_ignored(&path) {
+            continue;
+        }
+        if is_repo_dir(&path) {
+            found.push(path);
+            continue;
+        }
+        if let Ok(grandchildren) = std::fs::read_dir(&path) {
+            for grandchild in grandchildren.flatten() {
+                let nested = grandchild.path();
+                if nested.is_dir() && is_repo_dir(&nested) && !is_ignored(&nested) {
+                    found.push(nested);
+                }
+            }
+        }
+    }
+    found.sort();
+    found
+        .into_iter()
+        .map(|path| {
+            json!({
+                "path": path.to_string_lossy(),
+                "name": path.file_name().map(|n| n.to_string_lossy().into_owned())
+                    .unwrap_or_else(|| path.to_string_lossy().into_owned()),
+                "discovered": true,
+            })
+        })
+        .collect()
+}
+
+/// Discovered-first merge of disk repositories and caller-added folders,
+/// capped at upstream's 128, deduplicated by canonical path.
+fn merged_tracked_folders(project: &crate::store::Project) -> Vec<Value> {
+    let root = std::path::Path::new(&project.path);
+    let mut out: Vec<Value> = Vec::new();
+    let mut seen: Vec<String> = Vec::new();
+    let key = |path: &std::path::Path| -> String {
+        std::fs::canonicalize(path)
+            .map(|c| c.to_string_lossy().into_owned())
+            .unwrap_or_else(|_| path.to_string_lossy().into_owned())
+    };
+    for folder in discovered_tracked_folders(root) {
+        let path = folder["path"].as_str().unwrap_or_default().to_string();
+        let k = key(std::path::Path::new(&path));
+        if !seen.contains(&k) {
+            seen.push(k);
+            out.push(folder);
+        }
+        if out.len() >= 128 {
+            return out;
+        }
+    }
+    for folder in added_tracked_folders(project) {
+        let path = folder["path"].as_str().unwrap_or_default().to_string();
+        let k = key(std::path::Path::new(&path));
+        if !seen.contains(&k) {
+            seen.push(k);
+            out.push(json!({
+                "path": path,
+                "name": folder["name"].as_str().unwrap_or_default(),
+            }));
+        }
+        if out.len() >= 128 {
+            break;
+        }
+    }
+    out
+}
+
+fn discovered_favicon(root: &std::path::Path) -> Option<String> {
+    for candidate in [
+        "favicon.svg",
+        "favicon.ico",
+        "favicon.png",
+        "public/favicon.svg",
+        "public/favicon.ico",
+        "public/favicon.png",
+        "web/favicon.png",
+        "web/favicon.svg",
+        "web/favicon.ico",
+        "static/favicon.ico",
+    ] {
+        let path = root.join(candidate);
+        if path.is_file() {
+            return Some(path.to_string_lossy().into_owned());
+        }
+    }
+    None
+}
+
+/// `repositoryIdentity` enriched from the `origin` remote (upstream shape:
+/// canonical key + git-remote locator + parsed owner/name + web URL).
+fn repository_identity_value(root: &std::path::Path) -> Value {
+    let Ok(output) = std::process::Command::new("git")
+        .args(["-C", &root.to_string_lossy(), "remote", "get-url", "origin"])
+        .output()
+    else {
+        return Value::Null;
+    };
+    let remote_url = String::from_utf8_lossy(&output.stdout).trim().to_string();
+    if remote_url.is_empty() {
+        return Value::Null;
+    }
+    let (host, path) = if let Some((_, rest)) = remote_url.split_once("://") {
+        let host_part = rest.split('/').next().unwrap_or_default();
+        let host = host_part
+            .rsplit('@')
+            .next()
+            .unwrap_or(host_part)
+            .split(':')
+            .next()
+            .unwrap_or(host_part)
+            .to_string();
+        let path = rest.splitn(2, '/').nth(1).unwrap_or_default().to_string();
+        (host, path)
+    } else if let Some((_, rest)) = remote_url.split_once(':') {
+        let host = remote_url
+            .split('@')
+            .next_back()
+            .unwrap_or(remote_url.split(':').next().unwrap_or_default())
+            .split(':')
+            .next()
+            .unwrap_or_default()
+            .to_string();
+        let _ = rest;
+        (host, remote_url.splitn(2, ':').nth(1).unwrap_or_default().to_string())
+    } else {
+        return Value::Null;
+    };
+    let segments: Vec<&str> = path.trim_matches('/').split('/').filter(|s| !s.is_empty()).collect();
+    if host.is_empty() || segments.len() < 2 {
+        return Value::Null;
+    }
+    let owner = segments[segments.len() - 2].to_string();
+    let name = segments[segments.len() - 1]
+        .trim_end_matches(".git")
+        .to_string();
+    if owner.is_empty() || name.is_empty() {
+        return Value::Null;
+    }
+    let canonical_key = format!("{host}/{owner}/{name}").to_lowercase();
+    let provider = if host.eq_ignore_ascii_case("github.com") {
+        Some("github")
+    } else if host.to_lowercase().contains("gitlab") {
+        Some("gitlab")
+    } else if host.eq_ignore_ascii_case("bitbucket.org") {
+        Some("bitbucket")
+    } else if host.to_lowercase().contains("visualstudio.com") || host.eq_ignore_ascii_case("dev.azure.com") {
+        Some("azure-devops")
+    } else {
+        None
+    };
+    let mut identity = json!({
+        "canonicalKey": canonical_key,
+        "locator": {
+            "source": "git-remote",
+            "remoteName": "origin",
+            "remoteUrl": remote_url,
+        },
+        "webUrl": format!("https://{host}/{owner}/{name}"),
+        "rootPath": root.to_string_lossy(),
+        "displayName": format!("{owner}/{name}"),
+        "owner": owner,
+        "name": name,
+    });
+    if let Some(provider) = provider {
+        identity["provider"] = json!(provider);
+    }
+    identity
+}
+
+fn project_json(app: &App, project: &crate::store::Project, shell: bool) -> Value {
+    let root = std::path::Path::new(&project.path);
+    // Scripts: the upstream JSON list, plus any legacy draft-inspector rows
+    // not yet folded into it (deduped by id).
+    let mut scripts = match parse_stored_json(&project.scripts_json) {
+        Value::Array(rows) => rows,
+        _ => Vec::new(),
+    };
+    let known: Vec<String> = scripts
+        .iter()
+        .filter_map(|s| s.get("id").and_then(Value::as_str).map(str::to_string))
+        .collect();
+    if let Ok(legacy) = app.store.project_scripts(project.id) {
+        for script in legacy {
+            let id = crate::store::slugify_script_id(&script.name);
+            if !known.contains(&id) {
+                scripts.push(json!({
+                    "id": id,
+                    "name": script.name,
+                    "command": script.command,
+                    "icon": "play",
+                    "runOnWorktreeCreate": false,
+                }));
+            }
+        }
+    }
+    let favicon_path = project
+        .favicon_path
+        .clone()
+        .filter(|v| !v.trim().is_empty())
+        .or_else(|| discovered_favicon(root));
+    let mut value = json!({
         "id": project.id.to_string(),
         "title": if project.name.trim().is_empty() { project.path.clone() } else { project.name.clone() },
         "workspaceRoot": project.path,
-        "defaultModelSelection": null,
-        "scripts": [],
-        "createdAt": iso_utc(0),
-        "updatedAt": iso_utc(0),
-        "deletedAt": null,
-    })
+        "repositoryIdentity": repository_identity_value(root),
+        "faviconPath": favicon_path,
+        "projectIcon": project.project_icon_json.as_deref()
+            .and_then(|text| serde_json::from_str::<Value>(text).ok()).unwrap_or(Value::Null),
+        "defaultModelSelection": project.default_model_selection_json.as_deref()
+            .and_then(|text| serde_json::from_str::<Value>(text).ok()).unwrap_or(Value::Null),
+        "defaultThreadEnvMode": project.default_thread_env_mode,
+        "autoPull": project.auto_pull,
+        "scripts": scripts,
+        "trackedFolders": merged_tracked_folders(project),
+        "pinnedAt": project.pinned_at.map(|ts| Value::String(iso_utc(ts))),
+        "archivedAt": project.archived_at.map(|ts| Value::String(iso_utc(ts))),
+        "createdAt": iso_utc(project.created_at),
+        "updatedAt": iso_utc(project.updated_at),
+    });
+    if shell {
+        value["hasCustomTitle"] = json!(project.has_custom_title);
+    } else {
+        value["deletedAt"] = project
+            .deleted_at
+            .map(|ts| Value::String(iso_utc(ts)))
+            .unwrap_or(Value::Null);
+    }
+    value
+}
+
+pub(crate) fn project_value(app: &App, project: &crate::store::Project) -> Value {
+    project_json(app, project, false)
+}
+
+/// Orchestration shell projection: same fields minus `deletedAt`, plus
+/// `hasCustomTitle` (upstream `OrchestrationProjectShell`).
+pub(crate) fn project_shell_value(app: &App, project: &crate::store::Project) -> Value {
+    project_json(app, project, true)
+}
+
+const SCRIPT_ICONS: [&str; 6] = ["play", "test", "lint", "configure", "build", "debug"];
+const ICON_COLORS: [&str; 18] = [
+    "gray", "red", "orange", "amber", "yellow", "lime", "green", "emerald", "teal", "cyan",
+    "sky", "blue", "indigo", "violet", "purple", "fuchsia", "pink", "rose",
+];
+
+fn valid_script_id(id: &str) -> bool {
+    !id.is_empty()
+        && id.len() <= 24
+        && id.chars().next().is_some_and(|c| c.is_ascii_lowercase() || c.is_ascii_digit())
+        && id.chars().all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || c == '-')
+}
+
+/// Validate a `scripts` payload; returns the normalized JSON array string.
+/// Ids already persisted on the project are grandfathered (upstream).
+fn validate_scripts_json(
+    value: &Value,
+    grandfathered: &std::collections::HashSet<String>,
+) -> Result<String, String> {
+    let rows = value
+        .as_array()
+        .ok_or_else(|| "scripts must be an array".to_string())?;
+    let mut out = Vec::new();
+    for row in rows {
+        let obj = row
+            .as_object()
+            .ok_or_else(|| "each script must be an object".to_string())?;
+        let field = |name: &str| -> Result<String, String> {
+            obj.get(name)
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(str::to_string)
+                .ok_or_else(|| format!("script field `{name}` must be a non-empty string"))
+        };
+        let id = field("id")?;
+        if !valid_script_id(&id) && !grandfathered.contains(&id) {
+            return Err(format!("invalid script id: {id}"));
+        }
+        let icon = field("icon")?;
+        if !SCRIPT_ICONS.contains(&icon.as_str()) {
+            return Err(format!("invalid script icon: {icon}"));
+        }
+        let run_on_create = obj
+            .get("runOnWorktreeCreate")
+            .and_then(Value::as_bool)
+            .ok_or_else(|| "script field `runOnWorktreeCreate` must be a boolean".to_string())?;
+        let mut entry = json!({
+            "id": id,
+            "name": field("name")?,
+            "command": field("command")?,
+            "icon": icon,
+            "runOnWorktreeCreate": run_on_create,
+        });
+        for flag in ["runOnSettle", "stopOnSettle", "async", "autoOpenPreview"] {
+            if let Some(v) = obj.get(flag) {
+                let b = v
+                    .as_bool()
+                    .ok_or_else(|| format!("script field `{flag}` must be a boolean"))?;
+                entry[flag] = json!(b);
+            }
+        }
+        if let Some(v) = obj.get("previewUrl") {
+            let url = v
+                .as_str()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .ok_or_else(|| "script field `previewUrl` must be a non-empty string".to_string())?;
+            entry["previewUrl"] = json!(url);
+        }
+        out.push(entry);
+    }
+    Ok(serde_json::to_string(&Value::Array(out)).map_err(|e| e.to_string())?)
+}
+
+fn grapheme_count_approx(text: &str) -> usize {
+    // Combining diacriticals and joiners do not start a new cluster; this is
+    // an approximation of grapheme counting (std has no segmenter).
+    text.chars()
+        .filter(|c| {
+            !('\u{0300}'..='\u{036f}').contains(c) && *c != '\u{200c}' && *c != '\u{200d}'
+        })
+        .count()
+}
+
+/// Validate a `projectIcon` payload; returns normalized JSON (legacy lucide
+/// monogram fields decode to the monogram kind, as upstream).
+fn validate_project_icon_json(value: &Value) -> Result<String, String> {
+    let obj = value
+        .as_object()
+        .ok_or_else(|| "projectIcon must be an object".to_string())?;
+    let kind = obj
+        .get("kind")
+        .and_then(Value::as_str)
+        .ok_or_else(|| "projectIcon.kind required".to_string())?;
+    let color = |obj: &serde_json::Map<String, Value>| -> Result<String, String> {
+        let color = obj
+            .get("color")
+            .and_then(Value::as_str)
+            .ok_or_else(|| "projectIcon.color required".to_string())?
+            .to_string();
+        if !ICON_COLORS.contains(&color.as_str()) {
+            return Err(format!("invalid projectIcon color: {color}"));
+        }
+        Ok(color)
+    };
+    let icon = match kind {
+        "emoji" => {
+            let emoji = obj
+                .get("emoji")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .ok_or_else(|| "projectIcon.emoji must be a non-empty string".to_string())?;
+            if emoji.chars().count() > 32 {
+                return Err("projectIcon.emoji exceeds 32 characters".to_string());
+            }
+            json!({ "kind": "emoji", "emoji": emoji })
+        }
+        "lucide" | "monogram" => {
+            let color = color(obj)?;
+            let text_field = if kind == "monogram" {
+                obj.get("text").and_then(Value::as_str)
+            } else {
+                obj.get("monogramText")
+                    .or_else(|| obj.get("monogram"))
+                    .and_then(Value::as_str)
+            };
+            if kind == "monogram" || text_field.is_some() {
+                let text = text_field
+                    .unwrap_or_default()
+                    .trim()
+                    .to_string();
+                let mut chars = text.chars();
+                let first_ok = chars.next().is_some_and(|c| c.is_alphabetic() || c.is_numeric());
+                if !first_ok
+                    || !chars.all(|c| c.is_alphabetic() || c.is_numeric() || c == '\u{200c}' || c == '\u{200d}')
+                {
+                    return Err("invalid projectIcon monogram text".to_string());
+                }
+                if text.chars().count() > 32 || grapheme_count_approx(&text) > 2 {
+                    return Err("projectIcon monogram text exceeds 2 characters".to_string());
+                }
+                json!({ "kind": "monogram", "text": text, "color": color })
+            } else {
+                let name = obj
+                    .get("name")
+                    .and_then(Value::as_str)
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .ok_or_else(|| "projectIcon.name must be a non-empty string".to_string())?;
+                let valid = name.len() <= 64
+                    && name
+                        .split('-')
+                        .all(|part| !part.is_empty() && part.chars().all(|c| c.is_ascii_lowercase() || c.is_ascii_digit()));
+                if !valid {
+                    return Err(format!("invalid projectIcon name: {name}"));
+                }
+                json!({ "kind": "lucide", "name": name, "color": color })
+            }
+        }
+        other => return Err(format!("invalid projectIcon kind: {other}")),
+    };
+    Ok(serde_json::to_string(&icon).map_err(|e| e.to_string())?)
+}
+
+/// Validate a `defaultModelSelection` payload; legacy `provider` decodes to
+/// `instanceId` (upstream `ModelSelection` transform). Returns JSON string.
+fn validate_model_selection_json(value: &Value) -> Result<String, String> {
+    let obj = value
+        .as_object()
+        .ok_or_else(|| "defaultModelSelection must be an object".to_string())?;
+    let instance = obj
+        .get("instanceId")
+        .or_else(|| obj.get("provider"))
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .ok_or_else(|| "defaultModelSelection.instanceId required".to_string())?;
+    let model = obj
+        .get("model")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .ok_or_else(|| "defaultModelSelection.model required".to_string())?;
+    let mut selection = json!({ "instanceId": instance, "model": model });
+    if let Some(options) = obj.get("options").filter(|v| !v.is_null()) {
+        if !options.is_object() {
+            return Err("defaultModelSelection.options must be an object".to_string());
+        }
+        selection["options"] = options.clone();
+    }
+    Ok(serde_json::to_string(&selection).map_err(|e| e.to_string())?)
+}
+
+fn canonical_key(path: &std::path::Path) -> String {
+    std::fs::canonicalize(path)
+        .map(|c| c.to_string_lossy().into_owned())
+        .unwrap_or_else(|_| path.to_string_lossy().into_owned())
+}
+
+/// Upstream tracked-folder normalization: absolute paths, never the project
+/// folder itself or a folder containing it, no duplicates, at most 128;
+/// newly added folders must exist as directories (already-tracked may be
+/// missing). Caller-supplied `discovered` flags are dropped.
+fn normalize_tracked_folders_json(
+    value: &Value,
+    root: &std::path::Path,
+    existing_added: &[Value],
+) -> Result<String, String> {
+    let rows = value
+        .as_array()
+        .ok_or_else(|| "trackedFolders must be an array".to_string())?;
+    if rows.len() > 128 {
+        return Err("trackedFolders exceeds 128 entries".to_string());
+    }
+    let root_key = canonical_key(root);
+    let existing_keys: Vec<String> = existing_added
+        .iter()
+        .filter_map(|row| row.get("path").and_then(Value::as_str))
+        .map(|p| canonical_key(std::path::Path::new(p.trim())))
+        .collect();
+    let mut seen: Vec<String> = Vec::new();
+    let mut out = Vec::new();
+    for row in rows {
+        let obj = row
+            .as_object()
+            .ok_or_else(|| "each tracked folder must be an object".to_string())?;
+        let raw_path = obj
+            .get("path")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .ok_or_else(|| "tracked folder path must be a non-empty string".to_string())?;
+        let path = std::path::Path::new(raw_path);
+        if !path.is_absolute() {
+            return Err(format!("tracked folder path must be absolute: {raw_path}"));
+        }
+        let name = obj
+            .get("name")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .ok_or_else(|| "tracked folder name must be a non-empty string".to_string())?
+            .to_string();
+        if name.chars().count() > 128 {
+            return Err("tracked folder name exceeds 128 characters".to_string());
+        }
+        let key = canonical_key(path);
+        if key == root_key || root_key.starts_with(&format!("{key}/")) {
+            return Err(format!(
+                "tracked folder must not be the project folder or contain it: {raw_path}"
+            ));
+        }
+        if seen.contains(&key) {
+            return Err(format!("duplicate tracked folder: {raw_path}"));
+        }
+        seen.push(key.clone());
+        if !existing_keys.contains(&key) && !path.is_dir() {
+            return Err(format!("tracked folder does not exist: {raw_path}"));
+        }
+        out.push(json!({ "path": key, "name": name }));
+    }
+    Ok(serde_json::to_string(&Value::Array(out)).map_err(|e| e.to_string())?)
+}
+
+/// Dual-write the settings-backed project defaults into
+/// `projectSettingsOverrides[projectId]` (upstream `saveProjectSettings`).
+fn mirror_project_settings(
+    app: &App,
+    project_id: i64,
+    scripts: Option<Value>,
+    model: Option<Option<Value>>,
+    env_mode: Option<Option<String>>,
+    auto_pull: Option<bool>,
+) -> Result<(), String> {
+    if scripts.is_none() && model.is_none() && env_mode.is_none() && auto_pull.is_none() {
+        return Ok(());
+    }
+    let mut stored = stored_server_settings(app)?;
+    let mut overrides = match stored.get("projectSettingsOverrides") {
+        Some(Value::Object(map)) => map.clone(),
+        _ => serde_json::Map::new(),
+    };
+    let mut entry = match overrides.get(&project_id.to_string()) {
+        Some(Value::Object(map)) => map.clone(),
+        _ => serde_json::Map::new(),
+    };
+    if entry.is_empty()
+        && scripts.is_none()
+        && matches!(model, None | Some(None))
+        && matches!(env_mode, None | Some(None))
+        && auto_pull.is_none()
+    {
+        // Nothing to record and nothing existing to clear.
+        return Ok(());
+    }
+    if let Some(scripts) = scripts {
+        entry.insert("defaultProjectScripts".to_string(), scripts);
+    }
+    match &model {
+        Some(Some(selection)) => {
+            entry.insert("defaultModelSelection".to_string(), selection.clone());
+        }
+        Some(None) => {
+            entry.remove("defaultModelSelection");
+        }
+        None => {}
+    }
+    match &env_mode {
+        Some(Some(mode)) => {
+            entry.insert("defaultThreadEnvMode".to_string(), json!(mode));
+        }
+        Some(None) => {
+            entry.remove("defaultThreadEnvMode");
+        }
+        None => {}
+    }
+    if let Some(auto_pull) = auto_pull {
+        entry.insert("defaultAutoPull".to_string(), json!(auto_pull));
+    }
+    overrides.insert(project_id.to_string(), Value::Object(entry));
+    stored.insert(
+        "projectSettingsOverrides".to_string(),
+        Value::Object(overrides),
+    );
+    let text = serde_json::to_string(&Value::Object(stored)).map_err(|e| e.to_string())?;
+    app.store
+        .set_server_settings_json(&text)
+        .map_err(|error| error.to_string())
 }
 
 pub(crate) async fn projects_mutate(app: &App, payload: &Value) -> Result<Value, String> {
+    // Upstream treats `commandId` as an idempotency key: a retry replays the
+    // first receipt; reusing it for a different mutation kind is an error.
+    let command_id = payload
+        .get("commandId")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_string);
+    let mutation_type = payload.get("type").and_then(Value::as_str).unwrap_or("").to_string();
+    if let Some(command_id) = &command_id
+        && let Some((seen_type, result_json)) = app
+            .store
+            .project_command(command_id)
+            .map_err(|error| error.to_string())?
+    {
+        if seen_type != mutation_type {
+            return Err(format!(
+                "commandId was already used for a different mutation: {command_id}"
+            ));
+        }
+        return serde_json::from_str(&result_json).map_err(|error| error.to_string());
+    }
+    let result = projects_mutate_inner(app, payload).await?;
+    if let Some(command_id) = &command_id {
+        let result_json = serde_json::to_string(&result).map_err(|e| e.to_string())?;
+        app.store
+            .save_project_command(command_id, &mutation_type, &result_json)
+            .map_err(|error| error.to_string())?;
+    }
+    Ok(result)
+}
+
+async fn projects_mutate_inner(app: &App, payload: &Value) -> Result<Value, String> {
     match payload.get("type").and_then(Value::as_str).unwrap_or("") {
         "project.create" => {
-            let title = payload_str(payload, "title")?.to_string();
-            let workspace_root = payload_str(payload, "workspaceRoot")?.to_string();
+            let title = payload_str(payload, "title")?
+                .trim()
+                .to_string();
+            if title.is_empty() {
+                return Err("project title must not be empty".to_string());
+            }
+            let workspace_root = payload_str(payload, "workspaceRoot")?.trim().to_string();
             let path = std::path::Path::new(&workspace_root);
             if !path.exists() {
                 if payload.get("createWorkspaceRootIfMissing") == Some(&Value::Bool(true)) {
@@ -3189,38 +3844,301 @@ pub(crate) async fn projects_mutate(app: &App, payload: &Value) -> Result<Value,
             if !canonical.is_dir() {
                 return Err("workspaceRoot must be a directory".to_string());
             }
+            let model_json = match payload.get("defaultModelSelection") {
+                None | Some(Value::Null) => None,
+                Some(value) => Some(validate_model_selection_json(value)?),
+            };
+            let scripts_json = match payload.get("scripts") {
+                None => "[]".to_string(),
+                Some(value) if value.is_null() => {
+                    return Err("scripts must be an array".to_string());
+                }
+                Some(value) => validate_scripts_json(
+                    value,
+                    &std::collections::HashSet::new(),
+                )?,
+            };
+            let tracked_json = match payload.get("trackedFolders") {
+                None => "[]".to_string(),
+                Some(value) => normalize_tracked_folders_json(value, &canonical, &[])?,
+            };
+            let canonical_str = canonical
+                .to_str()
+                .ok_or("workspaceRoot must be UTF-8")?
+                .to_string();
             let project = app
                 .store
-                .add_project(
-                    canonical.to_str().ok_or("workspaceRoot must be UTF-8")?,
+                .create_project_full(
+                    &canonical_str,
                     &title,
+                    model_json.clone(),
+                    None,
+                    false,
+                    None,
+                    None,
+                    &scripts_json,
+                    &tracked_json,
                 )
                 .map_err(|error| error.to_string())?;
-            Ok(project_value(&project))
+            if payload.get("scripts").is_some() || model_json.is_some() {
+                let parsed_model = model_json
+                    .as_deref()
+                    .and_then(|text| serde_json::from_str::<Value>(text).ok());
+                let mirror_model_create: Option<Option<Value>> = match (
+                    &model_json,
+                    payload.get("defaultModelSelection"),
+                ) {
+                    (Some(_), _) => Some(parsed_model),
+                    (None, Some(_)) => Some(None),
+                    _ => None,
+                };
+                mirror_project_settings(
+                    app,
+                    project.id,
+                    payload.get("scripts").cloned(),
+                    mirror_model_create,
+                    None,
+                    None,
+                )?;
+            }
+            Ok(project_value(app, &project))
         }
         "project.update" => {
-            for field in payload.as_object().map(|o| o.keys().collect::<Vec<_>>()).unwrap_or_default() {
-                if !matches!(
-                    field.as_str(),
-                    "type" | "commandId" | "projectId" | "title" | "workspaceRoot"
-                ) && payload.get(field.as_str()).is_some_and(|v| !v.is_null())
+            const ALLOWED: [&str; 18] = [
+                "type", "commandId", "projectId", "title", "workspaceRoot",
+                "defaultModelSelection", "defaultThreadEnvMode", "autoPull", "faviconPath",
+                "projectIcon", "scripts", "trackedFolders", "trackFolders", "untrackFolders",
+                "pinned", "archived", "createWorkspaceRootIfMissing", "force",
+            ];
+            for field in payload
+                .as_object()
+                .map(|o| o.keys().collect::<Vec<_>>())
+                .unwrap_or_default()
+            {
+                if !ALLOWED.contains(&field.as_str())
+                    && payload.get(field.as_str()).is_some_and(|v| !v.is_null())
                 {
                     return Err(format!("unsupported project.update field: {field}"));
                 }
             }
             let id = parse_id(payload.get("projectId"))
                 .ok_or_else(|| "projectId required".to_string())?;
-            let title = payload.get("title").and_then(Value::as_str).map(str::trim);
-            let root = payload
-                .get("workspaceRoot")
-                .and_then(Value::as_str)
-                .map(str::trim);
-            let updated = app
+            let existing = app
                 .store
-                .update_project(id, title, root)
+                .project(id)
                 .map_err(|error| error.to_string())?
                 .ok_or_else(|| "Project not found".to_string())?;
-            Ok(project_value(&updated))
+            let existing_root = std::path::Path::new(&existing.path).to_path_buf();
+            let mut patch = crate::store::ProjectPatch::default();
+            let mut mirror_scripts: Option<Value> = None;
+            let mut mirror_model: Option<Option<Value>> = None;
+            let mut mirror_env: Option<Option<String>> = None;
+            let mut mirror_autopull: Option<bool> = None;
+
+            if let Some(value) = payload.get("title") {
+                let title = value
+                    .as_str()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .ok_or_else(|| "project title must be a non-empty string".to_string())?;
+                patch.title = Some(title.to_string());
+            }
+            let mut new_root: Option<std::path::PathBuf> = None;
+            if let Some(value) = payload.get("workspaceRoot") {
+                let root_text = value
+                    .as_str()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .ok_or_else(|| "workspaceRoot must be a non-empty string".to_string())?;
+                let canonical = std::fs::canonicalize(root_text)
+                    .map_err(|error| format!("workspace root does not exist: {root_text} ({error})"))?;
+                if !canonical.is_dir() {
+                    return Err("workspaceRoot must be a directory".to_string());
+                }
+                let key = canonical.to_string_lossy().into_owned();
+                if key != existing.path
+                    && app
+                        .store
+                        .projects()
+                        .map_err(|error| error.to_string())?
+                        .iter()
+                        .any(|other| other.id != id && other.path == key)
+                {
+                    return Err("another project already uses this workspace root".to_string());
+                }
+                patch.workspace_root = Some(key);
+                new_root = Some(canonical);
+            }
+            let effective_root = new_root.clone().unwrap_or_else(|| existing_root.clone());
+            if let Some(value) = payload.get("defaultModelSelection") {
+                if value.is_null() {
+                    patch.default_model_selection_json = Some(None);
+                    mirror_model = Some(None);
+                } else {
+                    let json = validate_model_selection_json(value)?;
+                    mirror_model = Some(
+                        serde_json::from_str::<Value>(&json).ok(),
+                    );
+                    patch.default_model_selection_json = Some(Some(json));
+                }
+            }
+            if let Some(value) = payload.get("defaultThreadEnvMode") {
+                if value.is_null() {
+                    patch.default_thread_env_mode = Some(None);
+                    mirror_env = Some(None);
+                } else {
+                    let mode = value
+                        .as_str()
+                        .filter(|m| matches!(*m, "local" | "worktree"))
+                        .ok_or_else(|| {
+                            "defaultThreadEnvMode must be \"local\" or \"worktree\"".to_string()
+                        })?
+                        .to_string();
+                    mirror_env = Some(Some(mode.clone()));
+                    patch.default_thread_env_mode = Some(Some(mode));
+                }
+            }
+            if let Some(value) = payload.get("autoPull") {
+                let auto_pull = value
+                    .as_bool()
+                    .ok_or_else(|| "autoPull must be a boolean".to_string())?;
+                mirror_autopull = Some(auto_pull);
+                patch.auto_pull = Some(auto_pull);
+            }
+            if let Some(value) = payload.get("faviconPath") {
+                if value.is_null() {
+                    patch.favicon_path = Some(None);
+                } else {
+                    let favicon = value
+                        .as_str()
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty())
+                        .ok_or_else(|| {
+                            "faviconPath must be a non-empty string or null".to_string()
+                        })?;
+                    if favicon.chars().count() > 1024 {
+                        return Err("faviconPath exceeds 1024 characters".to_string());
+                    }
+                    patch.favicon_path = Some(Some(favicon.to_string()));
+                }
+            }
+            if let Some(value) = payload.get("projectIcon") {
+                if value.is_null() {
+                    patch.project_icon_json = Some(None);
+                } else {
+                    patch.project_icon_json = Some(Some(validate_project_icon_json(value)?));
+                }
+            }
+            if let Some(value) = payload.get("scripts") {
+                if value.is_null() {
+                    return Err("scripts must be an array".to_string());
+                }
+                let grandfathered: std::collections::HashSet<String> =
+                    match parse_stored_json(&existing.scripts_json) {
+                        Value::Array(rows) => rows
+                            .iter()
+                            .filter_map(|row| {
+                                row.get("id").and_then(Value::as_str).map(str::to_string)
+                            })
+                            .collect(),
+                        _ => std::collections::HashSet::new(),
+                    };
+                patch.scripts_json = Some(validate_scripts_json(value, &grandfathered)?);
+                mirror_scripts = Some(value.clone());
+            }
+            let added = added_tracked_folders(&existing);
+            if let Some(value) = payload.get("trackedFolders") {
+                if value.is_null() {
+                    return Err("trackedFolders must be an array".to_string());
+                }
+                patch.tracked_folders_json =
+                    Some(normalize_tracked_folders_json(value, &effective_root, &added)?);
+            } else if payload.get("trackFolders").is_some() || payload.get("untrackFolders").is_some() {
+                // Applied to the list as the server has it now.
+                let mut current: Vec<Value> = added;
+                if let Some(value) = payload.get("trackFolders") {
+                    if value.is_null() {
+                        return Err("trackFolders must be an array".to_string());
+                    }
+                    let combined = {
+                        let mut rows: Vec<Value> = current.clone();
+                        if let Some(extra) = value.as_array() {
+                            rows.extend(extra.iter().cloned());
+                        } else {
+                            return Err("trackFolders must be an array".to_string());
+                        }
+                        Value::Array(rows)
+                    };
+                    let normalized =
+                        normalize_tracked_folders_json(&combined, &effective_root, &current)?;
+                    current = match parse_stored_json(&normalized) {
+                        Value::Array(rows) => rows,
+                        _ => Vec::new(),
+                    };
+                }
+                if let Some(value) = payload.get("untrackFolders") {
+                    let removals = value
+                        .as_array()
+                        .ok_or_else(|| "untrackFolders must be an array".to_string())?;
+                    let removal_keys: Vec<String> = removals
+                        .iter()
+                        .filter_map(|v| v.as_str().map(str::trim).filter(|s| !s.is_empty()))
+                        .map(|p| canonical_key(std::path::Path::new(p)))
+                        .collect();
+                    if removals.iter().any(|v| {
+                        !v.as_str().is_some_and(|s| !s.trim().is_empty())
+                    }) {
+                        return Err(
+                            "untrackFolders entries must be non-empty path strings".to_string()
+                        );
+                    }
+                    current.retain(|row| {
+                        row.get("path")
+                            .and_then(Value::as_str)
+                            .is_some_and(|p| {
+                                !removal_keys.contains(&canonical_key(std::path::Path::new(p)))
+                            })
+                    });
+                }
+                patch.tracked_folders_json = Some(
+                    serde_json::to_string(&Value::Array(current)).map_err(|e| e.to_string())?,
+                );
+            } else if new_root.is_some() && !added.is_empty() {
+                // Moving the root re-validates kept folders against it.
+                patch.tracked_folders_json = Some(normalize_tracked_folders_json(
+                    &Value::Array(added),
+                    &effective_root,
+                    &added_tracked_folders(&existing),
+                )?);
+            }
+            if let Some(value) = payload.get("pinned") {
+                patch.pinned = Some(
+                    value
+                        .as_bool()
+                        .ok_or_else(|| "pinned must be a boolean".to_string())?,
+                );
+            }
+            if let Some(value) = payload.get("archived") {
+                patch.archived = Some(
+                    value
+                        .as_bool()
+                        .ok_or_else(|| "archived must be a boolean".to_string())?,
+                );
+            }
+            let updated = app
+                .store
+                .update_project_full(id, &patch)
+                .map_err(|error| error.to_string())?
+                .ok_or_else(|| "Project not found".to_string())?;
+            mirror_project_settings(
+                app,
+                id,
+                mirror_scripts,
+                mirror_model,
+                mirror_env,
+                mirror_autopull,
+            )?;
+            Ok(project_value(app, &updated))
         }
         "project.delete" => {
             let id = parse_id(payload.get("projectId"))
@@ -3232,7 +4150,7 @@ pub(crate) async fn projects_mutate(app: &App, payload: &Value) -> Result<Value,
                 app.store.delete_project(id)
             };
             match result {
-                Ok(Some(project)) => Ok(project_value(&project)),
+                Ok(Some(project)) => Ok(project_value(app, &project)),
                 Ok(None) => Err("Project not found".to_string()),
                 Err(error) => Err(format!("{error:#}")),
             }
@@ -4252,44 +5170,320 @@ async fn workspace_list_folders(app: &App, payload: &Value) -> Result<Value, Str
         .project(project_id)
         .map_err(|error| error.to_string())?
         .ok_or_else(|| "Project not found".to_string())?;
-    let root = std::path::Path::new(&project.path);
-    let mut root_folder = json!({
-        "name": if project.name.trim().is_empty() {
-            root.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_else(|| project.path.clone())
-        } else {
-            project.name.clone()
-        },
-        "path": project.path,
-        "state": folder_state(root),
-        "discovered": true,
-    });
-    if root_folder["state"] == json!("git")
-        && let Some(has_commits) = crate::workspace::has_commits(root).await
-    {
-        root_folder["hasCommits"] = json!(has_commits);
+    // Upstream: discovered-then-added tracked folders (the project root itself
+    // is not an entry), classified git/plain/missing with commit presence.
+    let mut folders = Vec::new();
+    for tracked in merged_tracked_folders(&project) {
+        let path_text = tracked["path"].as_str().unwrap_or_default().to_string();
+        let path = std::path::Path::new(&path_text);
+        let state = folder_state(path);
+        let mut folder = json!({
+            "name": tracked["name"].as_str().unwrap_or_default(),
+            "path": path_text,
+            "state": state,
+        });
+        if tracked.get("discovered") == Some(&Value::Bool(true)) {
+            folder["discovered"] = json!(true);
+        }
+        if state == "git"
+            && let Some(has_commits) = crate::workspace::has_commits(path).await
+        {
+            folder["hasCommits"] = json!(has_commits);
+        }
+        folders.push(folder);
     }
-    let mut folders = vec![root_folder];
-    if let Ok(entries) = crate::workspace::list(root, "").await {
-        for entry in entries {
-            if !entry.directory {
-                continue;
+    Ok(json!({ "folders": folders }))
+}
+
+fn task_folder_value(folder: &crate::store::TaskFolder) -> Value {
+    json!({
+        "root": folder.root,
+        "projectId": folder.project_id.to_string(),
+        "projectRoot": folder.project_root,
+        "anchor": folder.anchor,
+        "projectPath": folder.project_path,
+        "projectIsWorktree": folder.project_is_worktree,
+        "repositories": parse_stored_json(&folder.repositories_json),
+    })
+}
+
+fn find_task_folder(app: &App, path: &str) -> Result<Option<crate::store::TaskFolder>, String> {
+    let named = std::path::Path::new(path);
+    if !named.is_absolute() {
+        return Ok(None);
+    }
+    if let Some(folder) = app
+        .store
+        .task_folder_containing(path)
+        .map_err(|error| error.to_string())?
+    {
+        return Ok(Some(folder));
+    }
+    match std::fs::canonicalize(named) {
+        Ok(canonical) => app
+            .store
+            .task_folder_containing(&canonical.to_string_lossy())
+            .map_err(|error| error.to_string()),
+        Err(_) => Ok(None),
+    }
+}
+
+fn workspace_task_folder(app: &App, payload: &Value) -> Result<Value, String> {
+    let worktree_path = payload_str(payload, "worktreePath")?;
+    let folder = find_task_folder(app, worktree_path)?;
+    Ok(json!({
+        "taskFolder": folder.as_ref().map(task_folder_value),
+    }))
+}
+
+fn deepest_common_ancestor<'a>(
+    paths: &[&'a std::path::Path],
+) -> Option<std::path::PathBuf> {
+    let first = paths.first()?;
+    let mut common: Vec<std::ffi::OsString> = first
+        .components()
+        .filter_map(|c| match c {
+            std::path::Component::Normal(part) => Some(part.to_os_string()),
+            std::path::Component::RootDir => None,
+            _ => None,
+        })
+        .collect();
+    for path in &paths[1..] {
+        let parts: Vec<std::ffi::OsString> = path
+            .components()
+            .filter_map(|c| match c {
+                std::path::Component::Normal(part) => Some(part.to_os_string()),
+                _ => None,
+            })
+            .collect();
+        let mut keep = 0;
+        while keep < common.len() && keep < parts.len() && common[keep] == parts[keep] {
+            keep += 1;
+        }
+        common.truncate(keep);
+        if common.is_empty() {
+            break;
+        }
+    }
+    let mut ancestor = std::path::PathBuf::from("/");
+    for part in common {
+        ancestor.push(part);
+    }
+    Some(ancestor)
+}
+
+/// Plan + create the multi-repo task folder for a freshly created project
+/// worktree (upstream `TaskFolders` create, default selection). Returns the
+/// folder when one was laid out; `None` for a single-checkout worktree
+/// (no tracked git folders with commits, more than 8 of them, or a
+/// `t3.json` worktree layout this port does not execute).
+pub(crate) async fn create_task_folder_for_worktree(
+    app: &App,
+    project: &crate::store::Project,
+    project_worktree_path: &std::path::Path,
+    branch: &str,
+) -> Result<Option<crate::store::TaskFolder>, String> {
+    let root = std::path::Path::new(&project.path);
+    if let Ok(raw) = std::fs::read_to_string(root.join("t3.json"))
+        && let Ok(parsed) = serde_json::from_str::<Value>(&raw)
+        && parsed
+            .get("worktreeLayout")
+            .and_then(Value::as_object)
+            .is_some_and(|layout| layout.contains_key("create"))
+    {
+        return Ok(None);
+    }
+    let mut candidates: Vec<Value> = Vec::new();
+    for tracked in merged_tracked_folders(project) {
+        let repo_path = tracked["path"].as_str().unwrap_or_default().to_string();
+        let repo = std::path::Path::new(&repo_path);
+        if canonical_key(repo) == canonical_key(root) {
+            continue;
+        }
+        // Tracked = git repository, not a submodule (`.git` file = submodule
+        // or linked worktree), default-selected only with commits.
+        if !repo.join(".git").is_dir() {
+            continue;
+        }
+        if crate::workspace::has_commits(repo).await != Some(true) {
+            continue;
+        }
+        candidates.push(tracked);
+    }
+    if candidates.is_empty() || candidates.len() > 8 {
+        return Ok(None);
+    }
+    let mut anchor_paths: Vec<&std::path::Path> = vec![root];
+    for candidate in &candidates {
+        anchor_paths.push(std::path::Path::new(candidate["path"].as_str().unwrap_or_default()));
+    }
+    let Some(anchor) = deepest_common_ancestor(&anchor_paths) else {
+        return Ok(None);
+    };
+    let Ok(relative_project) = root.strip_prefix(&anchor) else {
+        return Ok(None);
+    };
+    if relative_project.as_os_str().is_empty() {
+        return Ok(None);
+    }
+    let mut task_root = project_worktree_path.to_path_buf();
+    for _ in relative_project.components() {
+        task_root.pop();
+    }
+    let project_is_worktree = root.join(".git").exists();
+    let mut folder = crate::store::TaskFolder {
+        root: task_root.to_string_lossy().into_owned(),
+        real_root: std::fs::canonicalize(&task_root)
+            .ok()
+            .map(|c| c.to_string_lossy().into_owned()),
+        project_id: project.id,
+        project_root: project.path.clone(),
+        anchor: anchor.to_string_lossy().into_owned(),
+        project_path: project_worktree_path.to_string_lossy().into_owned(),
+        project_is_worktree,
+        repositories_json: "[]".to_string(),
+        created_at: crate::store::now_secs(),
+    };
+    // Record the folder before creating any checkout (upstream ordering).
+    app.store
+        .upsert_task_folder(&folder)
+        .map_err(|error| error.to_string())?;
+    let mut repositories: Vec<Value> = Vec::new();
+    let mut created_paths: Vec<std::path::PathBuf> = Vec::new();
+    for candidate in &candidates {
+        let repo_text = candidate["path"].as_str().unwrap_or_default().to_string();
+        let repo = std::path::Path::new(&repo_text);
+        let Ok(relative) = repo.strip_prefix(&anchor) else {
+            continue;
+        };
+        let mapped = task_root.join(relative);
+        if let Some(parent) = mapped.parent() {
+            let _ = tokio::fs::create_dir_all(parent).await;
+        }
+        match crate::workspace::worktree(repo, &mapped, branch, None).await {
+            Ok(()) => {
+                created_paths.push(mapped.clone());
+                repositories.push(json!({
+                    "repositoryPath": repo_text,
+                    "worktreePath": mapped.to_string_lossy(),
+                    "name": candidate["name"].as_str().unwrap_or_default(),
+                }));
             }
-            let child = root.join(&entry.path);
-            if child.join(".git").exists() {
-                let mut folder = json!({
-                    "name": entry.name,
-                    "path": child.to_string_lossy(),
-                    "state": "git",
-                    "discovered": true,
-                });
-                if let Some(has_commits) = crate::workspace::has_commits(&child).await {
-                    folder["hasCommits"] = json!(has_commits);
+            Err(error) => {
+                for created in &created_paths {
+                    let _ = tokio::fs::remove_dir_all(created).await;
                 }
-                folders.push(folder);
+                let _ = app.store.delete_task_folder(&folder.root);
+                return Err(format!("{error:#}"));
             }
         }
     }
-    Ok(json!({ "folders": folders }))
+    folder.repositories_json =
+        serde_json::to_string(&repositories).map_err(|e| e.to_string())?;
+    if let Err(error) = app.store.upsert_task_folder(&folder) {
+        for created in &created_paths {
+            let _ = tokio::fs::remove_dir_all(created).await;
+        }
+        let _ = app.store.delete_task_folder(&folder.root);
+        return Err(error.to_string());
+    }
+    Ok(Some(folder))
+}
+
+async fn workspace_add_task_folder_repository(
+    app: &App,
+    payload: &Value,
+) -> Result<Value, String> {
+    let thread_id = parse_id(payload.get("threadId"))
+        .ok_or_else(|| "threadId required".to_string())?;
+    let repository_path = payload_str(payload, "repositoryPath")?.trim().to_string();
+    let thread = app
+        .store
+        .thread(thread_id)
+        .map_err(|error| error.to_string())?
+        .ok_or_else(|| "thread not found".to_string())?;
+    let mut folder = find_task_folder(app, &thread.cwd)?.ok_or_else(|| {
+        "This thread does not have a multi-repository task folder; start a new \
+         worktree thread from a project with tracked repositories."
+            .to_string()
+    })?;
+    let branch = crate::workspace::current_branch(std::path::Path::new(&thread.cwd))
+        .await
+        .map_err(|_| "This thread is not in a worktree with a checked-out branch.".to_string())?;
+    let project = app
+        .store
+        .project(folder.project_id)
+        .map_err(|error| error.to_string())?
+        .ok_or_else(|| "Project not found".to_string())?;
+    let tracked = merged_tracked_folders(&project);
+    let wanted_key = canonical_key(std::path::Path::new(&repository_path));
+    let entry = tracked
+        .iter()
+        .find(|row| {
+            row["path"]
+                .as_str()
+                .is_some_and(|p| canonical_key(std::path::Path::new(p)) == wanted_key)
+        })
+        .ok_or_else(|| {
+            format!("{repository_path} is not a tracked folder of this project")
+        })?;
+    let repo_text = entry["path"].as_str().unwrap_or_default().to_string();
+    let repo = std::path::Path::new(&repo_text);
+    let git_marker = repo.join(".git");
+    if git_marker.is_file() {
+        return Err(format!("{repository_path} is a submodule, not a repository of this project"));
+    }
+    if !git_marker.is_dir() {
+        return Err(format!("{repository_path} is not a git repository"));
+    }
+    let mut repositories = match parse_stored_json(&folder.repositories_json) {
+        Value::Array(rows) => rows,
+        _ => Vec::new(),
+    };
+    if repositories.iter().any(|row| {
+        row["repositoryPath"]
+            .as_str()
+            .is_some_and(|p| canonical_key(std::path::Path::new(p)) == wanted_key)
+    }) {
+        return Err(format!(
+            "{repository_path} already has a worktree in this task folder"
+        ));
+    }
+    let anchor = std::path::Path::new(&folder.anchor);
+    let relative = repo
+        .strip_prefix(anchor)
+        .map_err(|_| {
+            format!(
+                "{repository_path} is outside the task folder; start a new worktree thread for it"
+            )
+        })?;
+    let mapped = std::path::Path::new(&folder.root).join(relative);
+    if mapped.exists() {
+        return Err(format!(
+            "target path is already occupied: {}",
+            mapped.to_string_lossy()
+        ));
+    }
+    if let Some(parent) = mapped.parent() {
+        tokio::fs::create_dir_all(parent)
+            .await
+            .map_err(|error| error.to_string())?;
+    }
+    crate::workspace::worktree(repo, &mapped, branch.as_str(), None)
+        .await
+        .map_err(|error| format!("{error:#}"))?;
+    repositories.push(json!({
+        "repositoryPath": repo_text,
+        "worktreePath": mapped.to_string_lossy(),
+        "name": entry["name"].as_str().unwrap_or_default(),
+    }));
+    folder.repositories_json =
+        serde_json::to_string(&repositories).map_err(|e| e.to_string())?;
+    if let Err(error) = app.store.upsert_task_folder(&folder) {
+        let _ = tokio::fs::remove_dir_all(&mapped).await;
+        return Err(error.to_string());
+    }
+    Ok(task_folder_value(&folder))
 }
 
 async fn workspace_scan_folders(payload: &Value) -> Result<Value, String> {

@@ -542,6 +542,12 @@ impl App {
         workspace::worktree(Path::new(&project.path), &destination, branch, None)
             .await
             .map_err(ApiError::operation)?;
+        if let Err(error) =
+            crate::ws::create_task_folder_for_worktree(self, project, &destination, branch).await
+        {
+            let _ = tokio::fs::remove_dir_all(&destination).await;
+            return Err(ApiError::operation(anyhow::anyhow!(error)));
+        }
         Ok(cwd.into())
     }
 
@@ -2622,22 +2628,7 @@ pub(crate) fn shell_snapshot_value(
     let projects = app.store.projects()?;
     let project_shells: Vec<serde_json::Value> = projects
         .iter()
-        .map(|project| {
-            let title = if project.name.trim().is_empty() {
-                project.path.as_str()
-            } else {
-                project.name.as_str()
-            };
-            json!({
-                "id": id_str(project.id),
-                "title": title,
-                "workspaceRoot": project.path,
-                "defaultModelSelection": null,
-                "scripts": [],
-                "createdAt": iso_utc(0),
-                "updatedAt": iso_utc(0),
-            })
-        })
+        .map(|project| crate::ws::project_shell_value(app, project))
         .collect();
     let mut sequence = 0i64;
     let mut collect = |archived: bool| -> WebResult<Vec<serde_json::Value>> {

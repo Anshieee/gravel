@@ -43,6 +43,34 @@ pub struct Project {
     pub id: i64,
     pub name: String,
     pub path: String,
+    /// JSON `ModelSelection` (`{instanceId, model, options?}`) as stored upstream.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub default_model_selection_json: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub default_thread_env_mode: Option<String>,
+    #[serde(default)]
+    pub auto_pull: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub favicon_path: Option<String>,
+    /// JSON `ProjectIconOverride` as stored upstream.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub project_icon_json: Option<String>,
+    /// JSON array of upstream `ProjectScript` objects.
+    pub scripts_json: String,
+    /// JSON array of caller-added `{path, name}` tracked folders (discovered
+    /// folders are merged in at read time, never stored here).
+    pub tracked_folders_json: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pinned_at: Option<i64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub archived_at: Option<i64>,
+    /// Epoch seconds; `0` only for rows predating the column before backfill.
+    pub created_at: i64,
+    pub updated_at: i64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub deleted_at: Option<i64>,
+    #[serde(default)]
+    pub has_custom_title: bool,
 }
 
 pub(crate) struct ProjectScript {
@@ -235,7 +263,36 @@ impl Store {
             "CREATE TABLE IF NOT EXISTS projects (
                 id INTEGER PRIMARY KEY,
                 name TEXT NOT NULL,
-                path TEXT NOT NULL UNIQUE
+                path TEXT NOT NULL UNIQUE,
+                default_model_selection_json TEXT,
+                default_thread_env_mode TEXT,
+                auto_pull INTEGER NOT NULL DEFAULT 0,
+                favicon_path TEXT,
+                project_icon_json TEXT,
+                scripts_json TEXT NOT NULL DEFAULT '[]',
+                tracked_folders_json TEXT NOT NULL DEFAULT '[]',
+                pinned_at INTEGER,
+                archived_at INTEGER,
+                created_at INTEGER NOT NULL DEFAULT 0,
+                updated_at INTEGER NOT NULL DEFAULT 0,
+                deleted_at INTEGER,
+                has_custom_title INTEGER NOT NULL DEFAULT 0
+            );
+            CREATE TABLE IF NOT EXISTS task_folders (
+                root TEXT PRIMARY KEY,
+                real_root TEXT,
+                project_id INTEGER NOT NULL REFERENCES projects(id) ON DELETE CASCADE,
+                project_root TEXT NOT NULL,
+                anchor TEXT NOT NULL,
+                project_path TEXT NOT NULL,
+                project_is_worktree INTEGER NOT NULL DEFAULT 0,
+                repositories_json TEXT NOT NULL DEFAULT '[]',
+                created_at INTEGER NOT NULL DEFAULT 0
+            );
+            CREATE TABLE IF NOT EXISTS project_commands (
+                command_id TEXT PRIMARY KEY,
+                mutation_type TEXT NOT NULL,
+                result_json TEXT NOT NULL
             );
             CREATE TABLE IF NOT EXISTS threads (
                 id INTEGER PRIMARY KEY,
@@ -638,6 +695,71 @@ impl Store {
                 [],
             )?;
         }
+        // Older databases: projects gained the upstream model fields + timestamps.
+        for column in [
+            "default_model_selection_json TEXT",
+            "default_thread_env_mode TEXT",
+            "auto_pull INTEGER NOT NULL DEFAULT 0",
+            "favicon_path TEXT",
+            "project_icon_json TEXT",
+            "scripts_json TEXT NOT NULL DEFAULT '[]'",
+            "tracked_folders_json TEXT NOT NULL DEFAULT '[]'",
+            "pinned_at INTEGER",
+            "archived_at INTEGER",
+            "created_at INTEGER NOT NULL DEFAULT 0",
+            "updated_at INTEGER NOT NULL DEFAULT 0",
+            "deleted_at INTEGER",
+            "has_custom_title INTEGER NOT NULL DEFAULT 0",
+        ] {
+            let name = column.split(' ').next().unwrap_or_default();
+            let exists = {
+                let mut stmt = conn.prepare("PRAGMA table_info(projects)")?;
+                let cols = stmt
+                    .query_map([], |row| row.get::<_, String>(1))?
+                    .collect::<rusqlite::Result<Vec<_>>>()?;
+                cols.iter().any(|col| col == name)
+            };
+            if !exists {
+                conn.execute(&format!("ALTER TABLE projects ADD COLUMN {column}"), [])?;
+            }
+        }
+        // Backfill creation timestamps for rows that predate the columns and
+        // fold the legacy draft-inspector scripts into the upstream scripts list.
+        let migrated_at = now_secs();
+        conn.execute(
+            "UPDATE projects SET created_at = ?1, updated_at = ?1
+             WHERE created_at = 0 AND updated_at = 0",
+            [migrated_at],
+        )?;
+        {
+            let legacy: Vec<(i64, String, String)> = {
+                let mut stmt = conn.prepare(
+                    "SELECT project_id, name, command FROM project_scripts ORDER BY project_id, id",
+                )?;
+                stmt.query_map([], |row| {
+                    Ok((row.get(0)?, row.get(1)?, row.get(2)?))
+                })?
+                .collect::<rusqlite::Result<Vec<_>>>()?
+            };
+            let mut by_project: std::collections::HashMap<i64, Vec<String>> =
+                std::collections::HashMap::new();
+            for (project_id, name, command) in legacy {
+                let slug = slugify_script_id(&name);
+                let entry = format!(
+                    "{{\"id\":{slug_json},\"name\":{name_json},\"command\":{cmd_json},\"icon\":\"play\",\"runOnWorktreeCreate\":false}}",
+                    slug_json = serde_json::to_string(&slug).unwrap_or_else(|_| "\"script\"".into()),
+                    name_json = serde_json::to_string(&name).unwrap_or_else(|_| "\"\"".into()),
+                    cmd_json = serde_json::to_string(&command).unwrap_or_else(|_| "\"\"".into()),
+                );
+                by_project.entry(project_id).or_default().push(entry);
+            }
+            for (project_id, entries) in by_project {
+                conn.execute(
+                    "UPDATE projects SET scripts_json = ?2 WHERE id = ?1 AND scripts_json = '[]'",
+                    params![project_id, format!("[{}]", entries.join(","))],
+                )?;
+            }
+        }
         Ok(Self(Arc::new(Mutex::new(conn))))
     }
 
@@ -671,9 +793,14 @@ impl Store {
         })
     }
 
+    /// Active projects (soft-deleted rows excluded), upstream order
+    /// `created_at ASC, id ASC`.
     pub fn projects(&self) -> Result<Vec<Project>> {
         self.query(|conn| {
-            let mut stmt = conn.prepare("SELECT id, name, path FROM projects ORDER BY name, id")?;
+            let mut stmt = conn.prepare(&format!(
+                "SELECT {PROJECT_COLUMNS} FROM projects WHERE deleted_at IS NULL \
+                 ORDER BY created_at, id"
+            ))?;
             Ok(stmt
                 .query_map([], project_row)?
                 .collect::<rusqlite::Result<_>>()?)
@@ -684,10 +811,22 @@ impl Store {
         self.query(|conn| {
             Ok(conn
                 .query_row(
-                    "SELECT id, name, path FROM projects WHERE id = ?1",
+                    &format!(
+                        "SELECT {PROJECT_COLUMNS} FROM projects \
+                         WHERE id = ?1 AND deleted_at IS NULL"
+                    ),
                     [id],
                     project_row,
                 )
+                .optional()?)
+        })
+    }
+
+    /// Fetch a project including a soft-deleted tombstone (delete receipts).
+    pub fn project_including_deleted(&self, id: i64) -> Result<Option<Project>> {
+        self.query(|conn| {
+            Ok(conn
+                .query_row(&format!("SELECT {PROJECT_COLUMNS} FROM projects WHERE id = ?1"), [id], project_row)
                 .optional()?)
         })
     }
@@ -698,31 +837,242 @@ impl Store {
         name: Option<&str>,
         path: Option<&str>,
     ) -> Result<Option<Project>> {
+        let mut patch = ProjectPatch::default();
+        patch.title = name.map(str::to_string);
+        patch.workspace_root = path.map(str::to_string);
+        self.update_project_full(id, &patch)
+    }
+
+    /// Apply an upstream `project.update` patch. Present fields only; explicit
+    /// nulls clear. `pinned`/`archived` keep their original timestamp when
+    /// repeated; `updated_at` always advances. Returns the hydrated row.
+    pub fn update_project_full(&self, id: i64, patch: &ProjectPatch) -> Result<Option<Project>> {
         self.query(|conn| {
+            let Some(existing) = conn
+                .query_row(
+                    &format!(
+                        "SELECT {PROJECT_COLUMNS} FROM projects \
+                         WHERE id = ?1 AND deleted_at IS NULL"
+                    ),
+                    [id],
+                    project_row,
+                )
+                .optional()?
+            else {
+                return Ok(None);
+            };
+            let now = now_secs();
+            let pinned_at = match patch.pinned {
+                Some(true) => Some(existing.pinned_at.unwrap_or(now)),
+                Some(false) => None,
+                None => existing.pinned_at,
+            };
+            let archived_at = match patch.archived {
+                Some(true) => Some(existing.archived_at.unwrap_or(now)),
+                Some(false) => None,
+                None => existing.archived_at,
+            };
+            let name = patch.title.clone().unwrap_or_else(|| existing.name.clone());
+            let has_custom_title = existing.has_custom_title || patch.title.is_some();
             conn.execute(
-                "UPDATE projects SET name = COALESCE(?2, name), path = COALESCE(?3, path) WHERE id = ?1",
-                rusqlite::params![id, name, path],
+                "UPDATE projects SET name = ?2, path = ?3, \
+                 default_model_selection_json = ?4, default_thread_env_mode = ?5, \
+                 auto_pull = ?6, favicon_path = ?7, project_icon_json = ?8, \
+                 scripts_json = ?9, tracked_folders_json = ?10, pinned_at = ?11, \
+                 archived_at = ?12, updated_at = ?13, has_custom_title = ?14 WHERE id = ?1",
+                params![
+                    id,
+                    name,
+                    patch.workspace_root.clone().unwrap_or_else(|| existing.path.clone()),
+                    match &patch.default_model_selection_json {
+                        None => existing.default_model_selection_json.clone(),
+                        Some(v) => v.clone(),
+                    },
+                    match &patch.default_thread_env_mode {
+                        None => existing.default_thread_env_mode.clone(),
+                        Some(v) => v.clone(),
+                    },
+                    patch.auto_pull.unwrap_or(existing.auto_pull),
+                    match &patch.favicon_path {
+                        None => existing.favicon_path.clone(),
+                        Some(v) => v.clone(),
+                    },
+                    match &patch.project_icon_json {
+                        None => existing.project_icon_json.clone(),
+                        Some(v) => v.clone(),
+                    },
+                    patch.scripts_json.clone().unwrap_or_else(|| existing.scripts_json.clone()),
+                    patch
+                        .tracked_folders_json
+                        .clone()
+                        .unwrap_or_else(|| existing.tracked_folders_json.clone()),
+                    pinned_at,
+                    archived_at,
+                    now,
+                    has_custom_title,
+                ],
             )?;
-            let found = conn.query_row(
-                "SELECT id, name, path FROM projects WHERE id = ?1",
-                [id],
-                |row| {
-                    Ok(Project {
-                        id: row.get(0)?,
-                        name: row.get(1)?,
-                        path: row.get(2)?,
-                    })
-                },
-            );
-            match found {
-                Ok(project) => Ok(Some(project)),
-                Err(rusqlite::Error::QueryReturnedNoRows) => Ok(None),
-                Err(error) => Err(error.into()),
+            // A scripts mutation via the project API replaces the legacy
+            // draft-inspector list so the two never disagree afterwards.
+            if patch.scripts_json.is_some() {
+                conn.execute(
+                    "DELETE FROM project_scripts WHERE project_id = ?1",
+                    [id],
+                )?;
             }
+            Ok(Some(conn.query_row(
+                &format!("SELECT {PROJECT_COLUMNS} FROM projects WHERE id = ?1"),
+                [id],
+                project_row,
+            )?))
         })
     }
 
-    /// Delete a project with no threads; returns the deleted row.
+    /// Create a project with upstream defaults (`createdAt == updatedAt`).
+    /// Refuses a root already owned by another active project; a soft-deleted
+    /// tombstone at the same root is purged first so the root can be reused.
+    #[allow(clippy::too_many_arguments)]
+    pub fn create_project_full(
+        &self,
+        path: &str,
+        name: &str,
+        default_model_selection_json: Option<String>,
+        default_thread_env_mode: Option<String>,
+        auto_pull: bool,
+        favicon_path: Option<String>,
+        project_icon_json: Option<String>,
+        scripts_json: &str,
+        tracked_folders_json: &str,
+    ) -> Result<Project> {
+        self.query(|conn| {
+            let owner = conn
+                .query_row(
+                    &format!("SELECT {PROJECT_COLUMNS} FROM projects WHERE path = ?1"),
+                    [path],
+                    project_row,
+                )
+                .optional()?;
+            if let Some(owner) = owner {
+                anyhow::ensure!(
+                    owner.deleted_at.is_some(),
+                    "another project already uses this workspace root"
+                );
+                conn.execute("DELETE FROM projects WHERE id = ?1", [owner.id])?;
+            }
+            let now = now_secs();
+            conn.execute(
+                "INSERT INTO projects (name, path, default_model_selection_json, \
+                 default_thread_env_mode, auto_pull, favicon_path, project_icon_json, \
+                 scripts_json, tracked_folders_json, created_at, updated_at) \
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?10)",
+                params![
+                    name,
+                    path,
+                    default_model_selection_json,
+                    default_thread_env_mode,
+                    auto_pull,
+                    favicon_path,
+                    project_icon_json,
+                    scripts_json,
+                    tracked_folders_json,
+                    now,
+                ],
+            )?;
+            let id = conn.last_insert_rowid();
+            Ok(conn.query_row(
+                &format!("SELECT {PROJECT_COLUMNS} FROM projects WHERE id = ?1"),
+                [id],
+                project_row,
+            )?)
+        })
+    }
+
+    /// Upstream `commandId` idempotency: `(mutation_type, result_json)` receipt.
+    pub(crate) fn project_command(&self, command_id: &str) -> Result<Option<(String, String)>> {
+        self.query(|conn| {
+            Ok(conn
+                .query_row(
+                    "SELECT mutation_type, result_json FROM project_commands WHERE command_id = ?1",
+                    [command_id],
+                    |row| Ok((row.get(0)?, row.get(1)?)),
+                )
+                .optional()?)
+        })
+    }
+
+    pub(crate) fn save_project_command(
+        &self,
+        command_id: &str,
+        mutation_type: &str,
+        result_json: &str,
+    ) -> Result<()> {
+        self.query(|conn| {
+            conn.execute(
+                "INSERT OR IGNORE INTO project_commands (command_id, mutation_type, result_json) \
+                 VALUES (?1, ?2, ?3)",
+                params![command_id, mutation_type, result_json],
+            )?;
+            Ok(())
+        })
+    }
+
+    pub(crate) fn upsert_task_folder(&self, folder: &TaskFolder) -> Result<()> {
+        self.query(|conn| {
+            conn.execute(
+                "INSERT INTO task_folders (root, real_root, project_id, project_root, anchor, \
+                 project_path, project_is_worktree, repositories_json, created_at) \
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9) \
+                 ON CONFLICT(root) DO UPDATE SET real_root = excluded.real_root, \
+                 project_path = excluded.project_path, \
+                 project_is_worktree = excluded.project_is_worktree, \
+                 repositories_json = excluded.repositories_json",
+                params![
+                    folder.root,
+                    folder.real_root,
+                    folder.project_id,
+                    folder.project_root,
+                    folder.anchor,
+                    folder.project_path,
+                    folder.project_is_worktree,
+                    folder.repositories_json,
+                    folder.created_at,
+                ],
+            )?;
+            Ok(())
+        })
+    }
+
+    pub(crate) fn delete_task_folder(&self, root: &str) -> Result<()> {
+        self.query(|conn| {
+            conn.execute("DELETE FROM task_folders WHERE root = ?1", [root])?;
+            Ok(())
+        })
+    }
+
+    /// Longest stored task-folder root that is-or-contains `path` (upstream
+    /// lookup tries the named path; callers also try the canonical path).
+    pub(crate) fn task_folder_containing(&self, path: &str) -> Result<Option<TaskFolder>> {
+        self.query(|conn| {
+            let mut stmt = conn.prepare(
+                "SELECT root, real_root, project_id, project_root, anchor, project_path, \
+                 project_is_worktree, repositories_json, created_at FROM task_folders",
+            )?;
+            let all = stmt
+                .query_map([], task_folder_row)?
+                .collect::<rusqlite::Result<Vec<_>>>()?;
+            let target = std::path::Path::new(path);
+            Ok(all
+                .into_iter()
+                .filter(|folder| {
+                    let root = std::path::Path::new(&folder.root);
+                    target == root || target.starts_with(root)
+                })
+                .max_by_key(|folder| folder.root.len()))
+        })
+    }
+
+    /// Soft-delete a project with no threads (`deletedAt == updatedAt`);
+    /// returns the tombstone row. Deleted projects leave every listing.
     pub fn delete_project(&self, id: i64) -> Result<Option<Project>> {
         self.query(|conn| {
             let threads: i64 = conn.query_row(
@@ -731,24 +1081,29 @@ impl Store {
                 |row| row.get(0),
             )?;
             anyhow::ensure!(threads == 0, "project still has threads");
-            let project = conn.query_row(
-                "SELECT id, name, path FROM projects WHERE id = ?1",
-                [id],
-                |row| {
-                    Ok(Project {
-                        id: row.get(0)?,
-                        name: row.get(1)?,
-                        path: row.get(2)?,
-                    })
-                },
-            );
-            let project = match project {
-                Ok(project) => project,
-                Err(rusqlite::Error::QueryReturnedNoRows) => return Ok(None),
-                Err(error) => return Err(error.into()),
+            let project = conn
+                .query_row(
+                    &format!(
+                        "SELECT {PROJECT_COLUMNS} FROM projects \
+                         WHERE id = ?1 AND deleted_at IS NULL"
+                    ),
+                    [id],
+                    project_row,
+                )
+                .optional()?;
+            let Some(_project) = project else {
+                return Ok(None);
             };
-            conn.execute("DELETE FROM projects WHERE id = ?1", [id])?;
-            Ok(Some(project))
+            let now = now_secs();
+            conn.execute(
+                "UPDATE projects SET deleted_at = ?2, updated_at = ?2 WHERE id = ?1",
+                params![id, now],
+            )?;
+            Ok(Some(conn.query_row(
+                &format!("SELECT {PROJECT_COLUMNS} FROM projects WHERE id = ?1"),
+                [id],
+                project_row,
+            )?))
         })
     }
 
@@ -1092,23 +1447,22 @@ impl Store {
     }
 
     /// Delete a project and all of its threads in one transaction (`force`).
+    /// Like upstream, the project row is soft-deleted (tombstone retained);
+    /// its threads are removed durably first.
     pub fn delete_project_forced(&self, id: i64) -> Result<Option<Project>> {
         self.query(|conn| {
             let tx = conn.transaction()?;
             let project = tx
                 .query_row(
-                    "SELECT id, name, path FROM projects WHERE id = ?1",
+                    &format!(
+                        "SELECT {PROJECT_COLUMNS} FROM projects \
+                         WHERE id = ?1 AND deleted_at IS NULL"
+                    ),
                     [id],
-                    |row| {
-                        Ok(Project {
-                            id: row.get(0)?,
-                            name: row.get(1)?,
-                            path: row.get(2)?,
-                        })
-                    },
+                    project_row,
                 )
                 .optional()?;
-            let Some(project) = project else {
+            let Some(_project) = project else {
                 return Ok(None);
             };
             let thread_ids: Vec<i64> = tx
@@ -1118,9 +1472,18 @@ impl Store {
             for thread_id in thread_ids {
                 delete_thread_rows(&tx, thread_id)?;
             }
-            tx.execute("DELETE FROM projects WHERE id = ?1", [id])?;
+            let now = now_secs();
+            tx.execute(
+                "UPDATE projects SET deleted_at = ?2, updated_at = ?2 WHERE id = ?1",
+                params![id, now],
+            )?;
+            let tombstone = tx.query_row(
+                &format!("SELECT {PROJECT_COLUMNS} FROM projects WHERE id = ?1"),
+                [id],
+                project_row,
+            )?;
             tx.commit()?;
-            Ok(Some(project))
+            Ok(Some(tombstone))
         })
     }
 
@@ -2191,16 +2554,31 @@ fn project_row(row: &Row<'_>) -> rusqlite::Result<Project> {
         id: row.get(0)?,
         name: row.get(1)?,
         path: row.get(2)?,
+        default_model_selection_json: row.get(3)?,
+        default_thread_env_mode: row.get(4)?,
+        auto_pull: row.get::<_, i64>(5)? != 0,
+        favicon_path: row.get(6)?,
+        project_icon_json: row.get(7)?,
+        scripts_json: row.get(8)?,
+        tracked_folders_json: row.get(9)?,
+        pinned_at: row.get(10)?,
+        archived_at: row.get(11)?,
+        created_at: row.get(12)?,
+        updated_at: row.get(13)?,
+        deleted_at: row.get(14)?,
+        has_custom_title: row.get::<_, i64>(15)? != 0,
     })
 }
 
 fn upsert_project(conn: &Connection, path: &str, name: &str) -> Result<(Project, bool)> {
+    let now = now_secs();
     let created = conn.execute(
-        "INSERT INTO projects (path, name) VALUES (?1, ?2) ON CONFLICT(path) DO NOTHING",
-        params![path, name],
+        "INSERT INTO projects (path, name, created_at, updated_at) VALUES (?1, ?2, ?3, ?3) \
+         ON CONFLICT(path) DO NOTHING",
+        params![path, name, now],
     )? == 1;
     let project = conn.query_row(
-        "SELECT id, name, path FROM projects WHERE path = ?1",
+        &format!("SELECT {PROJECT_COLUMNS} FROM projects WHERE path = ?1"),
         [path],
         project_row,
     )?;
@@ -2327,6 +2705,82 @@ fn timestamp() -> i64 {
         .map_or(0, |duration| {
             i64::try_from(duration.as_millis()).unwrap_or(i64::MAX)
         })
+}
+
+/// Epoch seconds for ISO-8601 project timestamps (`iso_utc` takes seconds).
+pub(crate) fn now_secs() -> i64 {
+    timestamp().div_euclid(1000)
+}
+
+/// Slug for legacy script ids: `^[a-z0-9][a-z0-9-]*$`, at most 24 chars.
+pub(crate) fn slugify_script_id(name: &str) -> String {
+    let mut slug = String::new();
+    let mut last_dash = true; // suppress leading dashes
+    for ch in name.trim().to_lowercase().chars() {
+        if ch.is_ascii_lowercase() || ch.is_ascii_digit() {
+            slug.push(ch);
+            last_dash = false;
+        } else if !last_dash && !slug.is_empty() {
+            slug.push('-');
+            last_dash = true;
+        }
+        if slug.len() >= 24 {
+            break;
+        }
+    }
+    let slug = slug.trim_end_matches('-').to_string();
+    if slug.is_empty() { "script".into() } else { slug }
+}
+
+pub(crate) const PROJECT_COLUMNS: &str = "id, name, path, default_model_selection_json, \
+    default_thread_env_mode, auto_pull, favicon_path, project_icon_json, scripts_json, \
+    tracked_folders_json, pinned_at, archived_at, created_at, updated_at, deleted_at, \
+    has_custom_title";
+
+/// Upstream `TaskFolder` row (see `packages/contracts/src/workspaceFolders.ts`).
+#[derive(Debug, Clone)]
+pub struct TaskFolder {
+    pub root: String,
+    pub real_root: Option<String>,
+    pub project_id: i64,
+    pub project_root: String,
+    pub anchor: String,
+    pub project_path: String,
+    pub project_is_worktree: bool,
+    /// JSON array of `{repositoryPath, worktreePath, name}`.
+    pub repositories_json: String,
+    pub created_at: i64,
+}
+
+fn task_folder_row(row: &Row<'_>) -> rusqlite::Result<TaskFolder> {
+    Ok(TaskFolder {
+        root: row.get(0)?,
+        real_root: row.get(1)?,
+        project_id: row.get(2)?,
+        project_root: row.get(3)?,
+        anchor: row.get(4)?,
+        project_path: row.get(5)?,
+        project_is_worktree: row.get::<_, i64>(6)? != 0,
+        repositories_json: row.get(7)?,
+        created_at: row.get(8)?,
+    })
+}
+
+/// Tri-state patch for `project.update` fields: outer `None` leaves the field,
+/// `Some(None)` clears it (model/env-mode/icon/favicon), `Some(Some(v))` sets it.
+#[derive(Debug, Default, Clone)]
+pub struct ProjectPatch {
+    pub title: Option<String>,
+    pub workspace_root: Option<String>,
+    pub default_model_selection_json: Option<Option<String>>,
+    pub default_thread_env_mode: Option<Option<String>>,
+    pub auto_pull: Option<bool>,
+    pub favicon_path: Option<Option<String>>,
+    pub project_icon_json: Option<Option<String>>,
+    pub scripts_json: Option<String>,
+    pub tracked_folders_json: Option<String>,
+    pub pinned: Option<bool>,
+    pub archived: Option<bool>,
 }
 
 #[cfg(test)]

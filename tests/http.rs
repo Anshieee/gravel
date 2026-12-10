@@ -2915,7 +2915,10 @@ async fn websocket_rpc_probe_projection_subscribe_and_launch() -> Result<()> {
     )
     .await?;
     let reply = recv_json(&mut socket).await?;
-    assert_eq!(reply["exit"]["value"]["recordCount"], 0, "{reply}");
+    assert!(
+        reply["exit"]["value"]["recordCount"].as_u64().is_some_and(|n| n > 0),
+        "live RPC spans were emitted and aggregated: {reply}"
+    );
     assert_eq!(reply["exit"]["value"]["error"], Value::Null);
 
     #[cfg(target_os = "linux")]

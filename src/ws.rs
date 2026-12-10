@@ -3785,54 +3785,89 @@ async fn review_diff_file_contents(payload: &Value) -> Result<Value, String> {
         .get("sourceKind")
         .and_then(Value::as_str)
         .unwrap_or("working-tree");
+    let change_type = payload
+        .get("changeType")
+        .and_then(Value::as_str)
+        .unwrap_or("change");
     let root = std::path::Path::new(&cwd);
-    let (old_contents, new_contents) = match source_kind {
-        "branch-range" => {
-            let base = payload
+    let text_at = |contents: String, path: &str| -> Result<String, String> {
+        if contents.contains('\0') {
+            return Err(format!("Cannot expand binary file '{path}'."));
+        }
+        Ok(contents)
+    };
+    let (old_revision, new_revision, working_new) = match source_kind {
+        "working-tree" => (
+            payload
                 .get("baseRef")
                 .and_then(Value::as_str)
-                .unwrap_or("HEAD");
-            let head = payload
-                .get("headRef")
-                .and_then(Value::as_str)
-                .unwrap_or("HEAD");
-            (
-                crate::workspace::show_file(root, base, old_path)
+                .unwrap_or("HEAD")
+                .to_string(),
+            None,
+            true,
+        ),
+        "branch-range" => {
+            let base = match payload.get("baseRef").and_then(Value::as_str) {
+                Some(base) if !base.trim().is_empty() => base.trim().to_string(),
+                _ => crate::workspace::default_branch(root)
                     .await
-                    .map_err(|error| format!("{error:#}"))?,
-                crate::workspace::show_file(root, head, new_path)
-                    .await
-                    .map_err(|error| format!("{error:#}"))?,
-            )
-        }
-        "working-tree" => {
-            let old = crate::workspace::show_file(root, "HEAD", old_path)
+                    .ok_or_else(|| {
+                        "baseRef required (no default branch found)".to_string()
+                    })?,
+            };
+            let merge_base = crate::workspace::merge_base(root, &base)
                 .await
                 .map_err(|error| format!("{error:#}"))?;
-            let new = crate::workspace::read(root, new_path)
-                .await
-                .unwrap_or_default();
-            (old, new)
+            (merge_base, None, true)
         }
         "commit" => {
             let head = payload
                 .get("headRef")
                 .and_then(Value::as_str)
                 .ok_or_else(|| "headRef required for commit".to_string())?;
-            let base = payload
-                .get("baseRef")
-                .and_then(Value::as_str)
-                .ok_or_else(|| "baseRef required for commit".to_string())?;
-            (
-                crate::workspace::show_file(root, base, old_path)
-                    .await
-                    .map_err(|error| format!("{error:#}"))?,
-                crate::workspace::show_file(root, head, new_path)
-                    .await
-                    .map_err(|error| format!("{error:#}"))?,
-            )
+            let (sha, _, parent) = crate::workspace::resolve_review_commit(root, head)
+                .await
+                .map_err(|error| format!("{error:#}"))?;
+            let Some(parent) = parent else {
+                return Err("Selected commit is no longer available.".to_string());
+            };
+            if payload.get("baseRef").and_then(Value::as_str) != Some(parent.as_str()) {
+                return Err("Selected commit changed. Refresh the comparison.".to_string());
+            }
+            (parent, Some(sha), false)
         }
         other => return Err(format!("unsupported sourceKind: {other}")),
+    };
+    let old_contents = if change_type == "new" {
+        String::new()
+    } else {
+        text_at(
+            crate::workspace::show_file(root, &old_revision, old_path)
+                .await
+                .map_err(|error| format!("{error:#}"))?,
+            old_path,
+        )?
+    };
+    let new_contents = if change_type == "deleted" {
+        String::new()
+    } else if working_new {
+        text_at(
+            crate::workspace::read(root, new_path)
+                .await
+                .map_err(|error| format!("{error:#}"))?,
+            new_path,
+        )?
+    } else {
+        text_at(
+            crate::workspace::show_file(
+                root,
+                new_revision.as_deref().expect("commit new revision"),
+                new_path,
+            )
+            .await
+            .map_err(|error| format!("{error:#}"))?,
+            new_path,
+        )?
     };
     Ok(json!({
         "oldContents": old_contents,

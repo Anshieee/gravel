@@ -11931,6 +11931,7 @@ async fn review_diff_preview_serves_both_sources_files_and_commit_diffs() -> Res
     }
     std::fs::write(repo.join("a.txt"), "one\n")?;
     std::fs::write(repo.join("gone.txt"), "bye\n")?;
+    std::fs::write(repo.join("bin.dat"), [0u8, 1, 2, 3])?;
     git(&repo, &["add", "."])?;
     git(&repo, &["commit", "-qm", "base"])?;
     let main_sha = git(&repo, &["rev-parse", "HEAD"])?;
@@ -12041,6 +12042,121 @@ async fn review_diff_preview_serves_both_sources_files_and_commit_diffs() -> Res
         .unwrap()
         .iter()
         .any(|file| file["path"] == "gone.txt" && file["deletions"] == json!(1)));
+
+    // File contents follow changeType and the source's refs.
+    socket
+        .send(tokio_tungstenite::tungstenite::Message::Text(
+            json!({
+                "_tag": "Request", "id": 5, "tag": "review.getDiffFileContents",
+                "payload": {
+                    "cwd": repo, "sourceKind": "branch-range", "changeType": "change",
+                    "baseRef": "main", "headRef": null, "oldPath": "a.txt", "newPath": "a.txt"
+                },
+                "headers": []
+            })
+            .to_string()
+            .into(),
+        ))
+        .await?;
+    let mut reply = Value::Null;
+    while reply["requestId"] != json!(5) {
+        let frame = socket.next().await.expect("frame")?;
+        reply = serde_json::from_str(&frame.into_text()?)?;
+    }
+    assert_eq!(reply["exit"]["_tag"], "Success", "{reply}");
+    assert_eq!(reply["exit"]["value"]["oldContents"], "one\n");
+    assert_eq!(reply["exit"]["value"]["newContents"], "one\ntwo\n");
+
+    socket
+        .send(tokio_tungstenite::tungstenite::Message::Text(
+            json!({
+                "_tag": "Request", "id": 6, "tag": "review.getDiffFileContents",
+                "payload": {
+                    "cwd": repo, "sourceKind": "working-tree", "changeType": "new",
+                    "baseRef": null, "headRef": null, "oldPath": "b.txt", "newPath": "b.txt"
+                },
+                "headers": []
+            })
+            .to_string()
+            .into(),
+        ))
+        .await?;
+    let mut reply = Value::Null;
+    while reply["requestId"] != json!(6) {
+        let frame = socket.next().await.expect("frame")?;
+        reply = serde_json::from_str(&frame.into_text()?)?;
+    }
+    assert_eq!(reply["exit"]["_tag"], "Success", "{reply}");
+    assert_eq!(reply["exit"]["value"]["oldContents"], "");
+    assert_eq!(reply["exit"]["value"]["newContents"], "brand new\ndirty\n");
+
+    socket
+        .send(tokio_tungstenite::tungstenite::Message::Text(
+            json!({
+                "_tag": "Request", "id": 7, "tag": "review.getDiffFileContents",
+                "payload": {
+                    "cwd": repo, "sourceKind": "branch-range", "changeType": "deleted",
+                    "baseRef": "main", "headRef": null, "oldPath": "gone.txt", "newPath": "gone.txt"
+                },
+                "headers": []
+            })
+            .to_string()
+            .into(),
+        ))
+        .await?;
+    let mut reply = Value::Null;
+    while reply["requestId"] != json!(7) {
+        let frame = socket.next().await.expect("frame")?;
+        reply = serde_json::from_str(&frame.into_text()?)?;
+    }
+    assert_eq!(reply["exit"]["_tag"], "Success", "{reply}");
+    assert_eq!(reply["exit"]["value"]["oldContents"], "bye\n");
+    assert_eq!(reply["exit"]["value"]["newContents"], "");
+
+    socket
+        .send(tokio_tungstenite::tungstenite::Message::Text(
+            json!({
+                "_tag": "Request", "id": 8, "tag": "review.getDiffFileContents",
+                "payload": {
+                    "cwd": repo, "sourceKind": "commit", "changeType": "change",
+                    "baseRef": main_sha, "headRef": feature_sha,
+                    "oldPath": "a.txt", "newPath": "a.txt"
+                },
+                "headers": []
+            })
+            .to_string()
+            .into(),
+        ))
+        .await?;
+    let mut reply = Value::Null;
+    while reply["requestId"] != json!(8) {
+        let frame = socket.next().await.expect("frame")?;
+        reply = serde_json::from_str(&frame.into_text()?)?;
+    }
+    assert_eq!(reply["exit"]["_tag"], "Success", "{reply}");
+    assert_eq!(reply["exit"]["value"]["oldContents"], "one\n");
+    assert_eq!(reply["exit"]["value"]["newContents"], "one\ntwo\n");
+
+    socket
+        .send(tokio_tungstenite::tungstenite::Message::Text(
+            json!({
+                "_tag": "Request", "id": 9, "tag": "review.getDiffFileContents",
+                "payload": {
+                    "cwd": repo, "sourceKind": "working-tree", "changeType": "change",
+                    "baseRef": null, "headRef": null, "oldPath": "bin.dat", "newPath": "bin.dat"
+                },
+                "headers": []
+            })
+            .to_string()
+            .into(),
+        ))
+        .await?;
+    let mut reply = Value::Null;
+    while reply["requestId"] != json!(9) {
+        let frame = socket.next().await.expect("frame")?;
+        reply = serde_json::from_str(&frame.into_text()?)?;
+    }
+    assert_eq!(reply["exit"]["_tag"], "Failure", "{reply}");
     serve.abort();
     Ok(())
 }

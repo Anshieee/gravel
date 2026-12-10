@@ -961,6 +961,22 @@ pub(crate) async fn branch_commits(cwd: &Path, base: Option<&str>) -> Result<Vec
     Ok(commits)
 }
 
+/// Merge base between `base` and HEAD (the comparison point for a branch range).
+pub(crate) async fn merge_base(cwd: &Path, base: &str) -> Result<String> {
+    let out = run_git_text(
+        cwd,
+        "git merge-base",
+        &["merge-base".to_string(), base.to_string(), "HEAD".to_string()],
+        GIT_TIMEOUT,
+    )
+    .await?;
+    let sha = out.stdout.trim().to_string();
+    if sha.is_empty() {
+        bail!("no merge base between {base} and HEAD");
+    }
+    Ok(sha)
+}
+
 /// Diff of `base..HEAD` (merge-base three-dot form).
 pub(crate) async fn branch_diff(cwd: &Path, base: &str) -> Result<String> {
     let out = run_git_text(

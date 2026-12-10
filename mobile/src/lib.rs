@@ -3994,6 +3994,10 @@ fn default_language_setting() -> String {
     i18n::SYSTEM_LANGUAGE.to_string()
 }
 
+fn default_theme_setting() -> String {
+    "system".to_string()
+}
+
 /// Non-secret profile data persisted alongside the token.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct StoredProfile {
@@ -4002,6 +4006,10 @@ pub struct StoredProfile {
     /// absent in older profile files, defaults to `system`).
     #[serde(default = "default_language_setting")]
     pub language: String,
+    /// Device-local appearance (`system`, `light`, `dark`; absent in older
+    /// profiles means `system`).
+    #[serde(default = "default_theme_setting")]
+    pub theme: String,
     #[serde(default)]
     pub label: String,
     #[serde(default)]
@@ -4489,6 +4497,7 @@ mod tests {
         let dir = temp_dir("store");
         let profile = StoredProfile {
             language: "system".into(),
+            theme: "dark".into(),
             server_url: "http://127.0.0.1:7878/".into(),
             label: "Phone".into(),
             device_id: Some(7),
@@ -4536,6 +4545,7 @@ mod tests {
             .save(
                 StoredProfile {
                     language: "system".into(),
+                    theme: "system".into(),
                     server_url: "https://example.com/".into(),
                     label: String::new(),
                     device_id: None,

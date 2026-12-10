@@ -101,6 +101,9 @@ enum Screen {
     Usage,
     Workflows,
     MobileSettings,
+    Appearance,
+    KeyboardShortcuts,
+    ClientStorage,
     // Per-thread auxiliary screens reached from the thread header:
     // diff review, file browser, one-shot terminal, pull requests.
     ThreadDiff(i64),
@@ -1337,6 +1340,7 @@ pub struct MobileApp {
     /// Device-local language setting (`system` or a supported locale) and
     /// the catalog locale resolved from it (see `crate::i18n`).
     language_setting: String,
+    theme_setting: String,
     locale: &'static str,
     token_input: String,
     pair_code_input: String,
@@ -1510,6 +1514,11 @@ impl MobileApp {
             .map(|profile| profile.language.clone())
             .filter(|language| !language.trim().is_empty())
             .unwrap_or_else(|| crate::i18n::SYSTEM_LANGUAGE.to_string());
+        let theme_setting = store
+            .profile()
+            .map(|profile| profile.theme.clone())
+            .filter(|theme| matches!(theme.as_str(), "system" | "light" | "dark"))
+            .unwrap_or_else(|| "system".to_string());
         let locale = crate::resolve_mobile_locale(&language_setting);
         let mut server_url_input = config
             .initial_url
@@ -1539,6 +1548,7 @@ impl MobileApp {
             server_url_input,
             label_input,
             language_setting,
+            theme_setting,
             locale,
             token_input: String::new(),
             pair_code_input: String::new(),
@@ -1833,6 +1843,7 @@ impl MobileApp {
         let Some(origin) = &self.origin else { return };
         let profile = crate::StoredProfile {
             language: self.language_setting.clone(),
+            theme: self.theme_setting.clone(),
             server_url: origin.to_string(),
             label: self.label_input.trim().to_owned(),
             device_id: self.device_id,
@@ -1868,6 +1879,17 @@ impl MobileApp {
                 language,
                 generation,
             });
+        }
+    }
+
+    fn apply_theme(&mut self, ctx: &egui::Context, theme: String) {
+        self.theme_setting = theme;
+        if self.origin.is_some() {
+            self.persist();
+        }
+        match self.theme_setting.as_str() {
+            "light" => ctx.set_visuals(egui::Visuals::light()),
+            _ => ctx.set_visuals(egui::Visuals::dark()),
         }
     }
 
@@ -5557,6 +5579,9 @@ impl MobileApp {
             | Screen::ThreadPullRequests(_)
             | Screen::Diagnostics
             | Screen::AgentAwareness
+            | Screen::Appearance
+            | Screen::KeyboardShortcuts
+            | Screen::ClientStorage
             | Screen::Connection => {}
         }
     }
@@ -5667,6 +5692,10 @@ fn clock_label(created_at: i64) -> String {
 impl eframe::App for MobileApp {
     fn update(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
         self.apply_touch_style();
+        match self.theme_setting.as_str() {
+            "light" => ctx.set_visuals(egui::Visuals::light()),
+            _ => ctx.set_visuals(egui::Visuals::dark()),
+        }
         self.drain_messages();
         self.maybe_poll();
         self.handle_hardware_keys(ctx);
@@ -5703,6 +5732,9 @@ impl eframe::App for MobileApp {
                 Screen::Usage => self.show_usage(ui),
                 Screen::Workflows => self.show_workflows(ui),
                 Screen::MobileSettings => self.show_mobile_settings(ui),
+                Screen::Appearance => self.show_appearance(ui),
+                Screen::KeyboardShortcuts => self.show_keyboard_shortcuts(ui),
+                Screen::ClientStorage => self.show_client_storage(ui),
                 Screen::ThreadDiff(thread_id) => self.show_thread_diff(ui, thread_id),
                 Screen::ThreadFiles(thread_id) => self.show_thread_files(ui, thread_id),
                 Screen::ThreadTerminal(thread_id) => self.show_thread_terminal(ui, thread_id),
@@ -6599,8 +6631,16 @@ impl MobileApp {
             ("workflows", Screen::Workflows),
             ("settings_diagnostics", Screen::Diagnostics),
             ("Notifications", Screen::AgentAwareness),
+            ("Appearance", Screen::Appearance),
+            ("Keyboard", Screen::KeyboardShortcuts),
+            ("Client storage", Screen::ClientStorage),
         ] {
-            let label = if label_id == "connection" || label_id == "Notifications" {
+            let label = if label_id == "connection"
+                || label_id == "Notifications"
+                || label_id == "Appearance"
+                || label_id == "Keyboard"
+                || label_id == "Client storage"
+            {
                 label_id.to_string()
             } else {
                 self.tr(label_id)
@@ -7279,7 +7319,10 @@ impl MobileApp {
             Screen::ArchivedThreads | Screen::Usage | Screen::Workflows | Screen::MobileSettings => {
                 Screen::Threads(None)
             }
-            Screen::AgentAwareness => Screen::MobileSettings,
+            Screen::AgentAwareness
+            | Screen::Appearance
+            | Screen::KeyboardShortcuts
+            | Screen::ClientStorage => Screen::MobileSettings,
             Screen::ThreadDiff(id)
             | Screen::ThreadFiles(id)
             | Screen::ThreadTerminal(id)
@@ -7457,6 +7500,108 @@ impl MobileApp {
                 "Read-only session — thread settings cannot be changed here.",
             );
         }
+    }
+
+    fn show_appearance(&mut self, ui: &mut egui::Ui) {
+        let (back, _) = self.top_bar(
+            ui,
+            Some(&format!("‹ {}", self.tr("settings"))),
+            "Appearance",
+            false,
+        );
+        if back {
+            self.screen = Screen::MobileSettings;
+            return;
+        }
+        ui.label("Choose how this device renders T3 Code. Saved on this device.");
+        ui.add_space(8.0);
+        let mut chosen: Option<String> = None;
+        for (value, label) in [
+            ("system", "System default"),
+            ("light", "Light"),
+            ("dark", "Dark"),
+        ] {
+            if ui
+                .selectable_label(self.theme_setting == value, label)
+                .clicked()
+            {
+                chosen = Some(value.to_string());
+            }
+        }
+        if let Some(theme) = chosen {
+            self.apply_theme(ui.ctx(), theme);
+        }
+        ui.add_space(8.0);
+        ui.small("System default follows the host framework theme; this eframe build currently renders it as Dark.");
+    }
+
+    fn show_keyboard_shortcuts(&mut self, ui: &mut egui::Ui) {
+        let (back, _) = self.top_bar(
+            ui,
+            Some(&format!("‹ {}", self.tr("settings"))),
+            "Keyboard",
+            false,
+        );
+        if back {
+            self.screen = Screen::MobileSettings;
+            return;
+        }
+        ui.label("Hardware-keyboard shortcuts available on this device:");
+        ui.add_space(6.0);
+        for (keys, action) in [
+            ("Cmd/Ctrl+K", "Open the command window"),
+            ("Cmd/Ctrl+N", "Start a new task"),
+            ("Esc", "Close the command window or go back"),
+            ("Enter", "Send text in a focused field"),
+        ] {
+            ui.horizontal(|ui| {
+                ui.strong(keys);
+                ui.label(action);
+            });
+        }
+        ui.add_space(8.0);
+        ui.small(
+            "Custom per-command bindings and the upstream shortcut recorder are not \
+             implemented on this client yet.",
+        );
+    }
+
+    fn show_client_storage(&mut self, ui: &mut egui::Ui) {
+        let (back, _) = self.top_bar(
+            ui,
+            Some(&format!("‹ {}", self.tr("settings"))),
+            "Client storage",
+            false,
+        );
+        if back {
+            self.screen = Screen::MobileSettings;
+            return;
+        }
+        let profile = self.store.profile().cloned();
+        ui.label("This client stores only its session, server URL, language and appearance on this device.");
+        ui.add_space(6.0);
+        if let Some(profile) = &profile {
+            ui.label(format!("Server: {}", profile.server_url));
+            if let Some(id) = profile.device_id {
+                ui.label(format!("Device #{id}"));
+            }
+            if let Some(access) = &profile.access {
+                ui.label(format!("Access: {access}"));
+            }
+        } else {
+            ui.label("No saved session profile.");
+        }
+        ui.label(format!(
+            "Access token saved: {}",
+            if self.store.token().is_some() { "yes" } else { "no" }
+        ));
+        ui.label(format!("Language: {}", self.language_setting));
+        ui.label(format!("Appearance: {}", self.theme_setting));
+        ui.add_space(8.0);
+        ui.small(
+            "The host keeps transcripts, projects, settings and attachments; this client \
+             does not cache them after disconnecting.",
+        );
     }
 
     fn show_diagnostics(&mut self, ui: &mut egui::Ui) {

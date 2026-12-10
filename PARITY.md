@@ -16,7 +16,7 @@ Implementation work behind those closures: transactional archived-thread
 delete, SQLite-persisted websocket tickets, real runtime-mode limits,
 default-branch commit ranges with a local main/master fallback, MIME
 metadata, persisted cleanup reports, and a reclaim restart check.
-Current exact status-column counts: 48 Exercised / 435 Partial / 27
+Current exact status-column counts: 49 Exercised / 434 Partial / 27
 Pending / 0 Unverified. `cargo test` green; worktree clean. The latest
 batch closed `vcs.listRefs`, `vcs.switchRef`, `vcs.init`, `vcs.pull`,
 `server.getConfig`, the linked-thread route, and `review.getDiffPreview`
@@ -676,7 +676,7 @@ snapshots instead of domain events/patches. Method strings are the raw
 | `projects.createFromThread` | WS `projects.createFromThread` (`src/ws.rs`: reuse project at thread cwd or register it under the thread title) | Partial | Exercised 2026-12-09 over a real websocket. Gaps: no template/git scaffolding beyond registering the existing folder |
 | `threads.moveWorkspace` | WS `threads.moveWorkspace` (`src/ws.rs` → `store::update_thread_workspace`; project/scratch/directory/project-directory targets, idle-only) | Partial | Exercised 2026-12-09 over a real websocket (project + directory moves). Gaps: no worktree creation for the destination (cwd must exist), running threads refused, no rollback of in-flight file operations |
 | `shell.openInEditor` | WS `shell.openInEditor` (`src/ws.rs`: upstream EDITORS table, PATH-resolved binary, detached spawn, goto/line-column/direct styles) | Partial | Exercised 2026-12-09 over a real websocket (missing-editor defect path on this host). Gaps: JetBrains remote/project semantics approximated, file-manager is xdg-open only, getConfig availableEditors now lists detected ids |
-| `filesystem.browse` | WS `filesystem.browse` (`src/ws.rs`: parent-dir listing filtered by partial prefix, `~` expanded, cwd-anchored relatives) | Partial | Exercised 2026-12-09 over a real websocket. Gaps: no typed FilesystemBrowseError fields (defect strings), entries unsorted beyond name order guarantee |
+| `filesystem.browse` | WS `filesystem.browse` (`src/ws.rs`: folder-picker semantics — only directories and symlinks resolving to a directory, case-insensitive partial prefix, hidden names only for an explicit `.` or trailing separator, trailing-whitespace names skipped, `~` expanded, cwd-anchored relatives, numeric-aware sort) | Exercised | `tests/http.rs filesystem_browse_lists_folders_naturally_and_filters_hidden`: a trailing-separator browse lists `.hidden`, `Dir2`, `dir10`, and a symlink-to-directory in natural order, a `d` prefix matches both cases, and `.h` exposes the hidden folder. Typed error bodies are the transport-wide Die-defect difference documented in §5. |
 | `workspace.listFolders` | WS `workspace.listFolders` (`src/ws.rs`: root folder + discovered child git repos) | Partial | Exercised 2026-12-09 over a real websocket. Gaps: no user-added folders (none modelled), hasCommits omitted |
 | `workspace.scanFolders` | WS `workspace.scanFolders` (`src/ws.rs`: child dirs, `.code-workspace` folders when present) | Partial | Exercised 2026-12-09 (git root detection). Gaps: no deeper recursive scan |
 | `workspace.taskFolder` | WS `workspace.taskFolder` (`src/ws.rs` → always `{taskFolder:null}`) | Partial | Exercised 2026-12-09. Gap: single-checkout only; multi-repo task folders unimplemented (next row is a defect) |

@@ -2429,11 +2429,12 @@ async fn websocket_rpc_probe_projection_subscribe_and_launch() -> Result<()> {
     .await?;
     let reply = recv_json(&mut socket).await?;
     assert_eq!(reply["exit"]["_tag"], "Success", "{reply}");
+    // The folder picker offers directories only, never files.
     assert!(reply["exit"]["value"]["entries"]
         .as_array()
         .unwrap()
         .iter()
-        .any(|e| e["name"] == "a.txt"));
+        .all(|e| e["name"] != "a.txt"));
 
     send_json(
         &mut socket,
@@ -12878,5 +12879,97 @@ async fn projects_http_snapshot_and_mutation_match_the_ws_surface() -> Result<()
     let response = get(&router, "/api/projects").await?;
     let snapshot: Value = serde_json::from_str(&text(response).await?)?;
     assert!(snapshot["projects"].as_array().unwrap().is_empty());
+    Ok(())
+}
+
+#[tokio::test]
+async fn filesystem_browse_lists_folders_naturally_and_filters_hidden() -> Result<()> {
+    use futures_util::{SinkExt as _, StreamExt as _};
+
+    async fn call(
+        socket: &mut tokio_tungstenite::WebSocketStream<
+            tokio_tungstenite::MaybeTlsStream<tokio::net::TcpStream>,
+        >,
+        id: u64,
+        partial: &str,
+    ) -> Result<Value> {
+        socket
+            .send(tokio_tungstenite::tungstenite::Message::Text(
+                json!({"_tag": "Request", "id": id, "tag": "filesystem.browse", "payload": {"partialPath": partial}, "headers": []})
+                    .to_string()
+                    .into(),
+            ))
+            .await?;
+        loop {
+            let frame = socket.next().await.expect("frame")?;
+            let reply: Value = serde_json::from_str(&frame.into_text()?)?;
+            if reply["requestId"] == json!(id) {
+                return Ok(reply);
+            }
+        }
+    }
+
+    let directory = tempfile::tempdir()?;
+    let parent = directory.path().join("folders");
+    std::fs::create_dir_all(parent.join("Dir2"))?;
+    std::fs::create_dir_all(parent.join("dir10"))?;
+    std::fs::create_dir_all(parent.join(".hidden"))?;
+    std::fs::write(parent.join("file.txt"), "not a folder\n")?;
+    std::os::unix::fs::symlink(parent.join("Dir2"), parent.join("linked"))?;
+
+    let store = Store::open(Path::new(":memory:"))?;
+    let server = Server::new(store, directory.path().join("wt"), None, None)?;
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
+    let addr = listener.local_addr()?;
+    let serve_router = server.router();
+    let serve = tokio::spawn(async move {
+        let _ = axum::serve(listener, serve_router).await;
+    });
+    let (mut socket, _) =
+        tokio_tungstenite::connect_async(format!("ws://{addr}/ws?orchestrationProtocol=2"))
+            .await?;
+
+    let trailing = format!("{}/", parent.to_string_lossy());
+    let reply = call(&mut socket, 1, &trailing).await?;
+    assert_eq!(reply["exit"]["_tag"], "Success", "{reply}");
+    let entries = reply["exit"]["value"]["entries"].as_array().unwrap();
+    let names: Vec<&str> = entries
+        .iter()
+        .map(|entry| entry["name"].as_str().unwrap())
+        .collect();
+    assert_eq!(names, [".hidden", "Dir2", "dir10", "linked"], "{names:?}");
+    assert_eq!(
+        reply["exit"]["value"]["parentPath"],
+        json!(parent.to_string_lossy())
+    );
+
+    let reply = call(
+        &mut socket,
+        2,
+        &format!("{}/d", parent.to_string_lossy()),
+    )
+    .await?;
+    let names: Vec<&str> = reply["exit"]["value"]["entries"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|entry| entry["name"].as_str().unwrap())
+        .collect();
+    assert_eq!(names, ["Dir2", "dir10"], "{names:?}");
+
+    let reply = call(
+        &mut socket,
+        3,
+        &format!("{}/.h", parent.to_string_lossy()),
+    )
+    .await?;
+    let names: Vec<&str> = reply["exit"]["value"]["entries"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|entry| entry["name"].as_str().unwrap())
+        .collect();
+    assert_eq!(names, [".hidden"], "{names:?}");
+    serve.abort();
     Ok(())
 }

@@ -3929,7 +3929,12 @@ fn expand_home(path: &str) -> std::path::PathBuf {
 
 async fn filesystem_browse(payload: &Value) -> Result<Value, String> {
     let partial = payload_str(payload, "partialPath")?.to_string();
-    let mut target = expand_home(&partial);
+    let ends_with_separator = partial.ends_with('/') || partial.ends_with('\\');
+    let mut target = expand_home(if ends_with_separator {
+        partial.trim_end_matches(['/', '\\'])
+    } else {
+        partial.as_str()
+    });
     if !target.is_absolute() {
         let base = payload
             .get("cwd")
@@ -3941,20 +3946,26 @@ async fn filesystem_browse(payload: &Value) -> Result<Value, String> {
             });
         target = base.join(target);
     }
-    let (parent, prefix) = match tokio::fs::metadata(&target).await {
-        Ok(meta) if meta.is_dir() => (target.clone(), String::new()),
-        _ => {
-            let parent = target
-                .parent()
-                .map(std::path::Path::to_path_buf)
-                .unwrap_or_else(|| std::path::PathBuf::from("/"));
-            let prefix = target
-                .file_name()
-                .map(|name| name.to_string_lossy().into_owned())
-                .unwrap_or_default();
-            (parent, prefix)
+    let (parent, prefix) = if ends_with_separator {
+        (target, String::new())
+    } else {
+        match tokio::fs::metadata(&target).await {
+            Ok(meta) if meta.is_dir() => (target.clone(), String::new()),
+            _ => {
+                let parent = target
+                    .parent()
+                    .map(std::path::Path::to_path_buf)
+                    .unwrap_or_else(|| std::path::PathBuf::from("/"));
+                let prefix = target
+                    .file_name()
+                    .map(|name| name.to_string_lossy().into_owned())
+                    .unwrap_or_default();
+                (parent, prefix)
+            }
         }
     };
+    let lower_prefix = prefix.to_lowercase();
+    let show_hidden = ends_with_separator || prefix.starts_with('.');
     let mut read_dir = tokio::fs::read_dir(&parent)
         .await
         .map_err(|error| format!("read_directory_failed: {error}"))?;
@@ -3965,23 +3976,80 @@ async fn filesystem_browse(payload: &Value) -> Result<Value, String> {
         .map_err(|error| error.to_string())?
     {
         let name = entry.file_name().to_string_lossy().into_owned();
-        if name.starts_with(&prefix) {
-            entries.push(json!({
-                "name": name,
-                "fullPath": entry.path().to_string_lossy(),
-            }));
+        // Folder picker: only directories (symlinks are followed), matching upstream.
+        if !name.to_lowercase().starts_with(&lower_prefix)
+            || (!show_hidden && name.starts_with('.'))
+            || name.trim_end() != name
+        {
+            continue;
         }
+        // `DirEntry::metadata` does not follow symlinks; the picker offers
+        // symlinks that resolve to a folder, so stat the path itself.
+        let is_dir = tokio::fs::metadata(entry.path())
+            .await
+            .map(|meta| meta.is_dir())
+            .unwrap_or(false);
+        if !is_dir {
+            continue;
+        }
+        entries.push(json!({
+            "name": name,
+            "fullPath": entry.path().to_string_lossy(),
+        }));
     }
     entries.sort_by(|a, b| {
-        a["name"]
-            .as_str()
-            .unwrap_or_default()
-            .cmp(b["name"].as_str().unwrap_or_default())
+        natural_cmp(
+            a["name"].as_str().unwrap_or_default(),
+            b["name"].as_str().unwrap_or_default(),
+        )
     });
     Ok(json!({
         "parentPath": parent.to_string_lossy(),
         "entries": entries,
     }))
+}
+
+/// Case-insensitive numeric-aware ordering (`dir2` before `dir10`).
+fn natural_cmp(left: &str, right: &str) -> std::cmp::Ordering {
+    let mut left_chars = left.chars().peekable();
+    let mut right_chars = right.chars().peekable();
+    loop {
+        match (left_chars.peek().copied(), right_chars.peek().copied()) {
+            (None, None) => return std::cmp::Ordering::Equal,
+            (None, Some(_)) => return std::cmp::Ordering::Less,
+            (Some(_), None) => return std::cmp::Ordering::Greater,
+            (Some(a), Some(b)) if a.is_ascii_digit() && b.is_ascii_digit() => {
+                let mut left_number = String::new();
+                while let Some(digit) = left_chars.peek().copied().filter(char::is_ascii_digit) {
+                    left_number.push(digit);
+                    left_chars.next();
+                }
+                let mut right_number = String::new();
+                while let Some(digit) = right_chars.peek().copied().filter(char::is_ascii_digit) {
+                    right_number.push(digit);
+                    right_chars.next();
+                }
+                let left_trimmed = left_number.trim_start_matches('0');
+                let right_trimmed = right_number.trim_start_matches('0');
+                let ordering = left_trimmed
+                    .len()
+                    .cmp(&right_trimmed.len())
+                    .then_with(|| left_trimmed.cmp(right_trimmed))
+                    .then_with(|| left_number.len().cmp(&right_number.len()));
+                if ordering != std::cmp::Ordering::Equal {
+                    return ordering;
+                }
+            }
+            (Some(a), Some(b)) => {
+                let ordering = a.to_ascii_lowercase().cmp(&b.to_ascii_lowercase());
+                if ordering != std::cmp::Ordering::Equal {
+                    return ordering;
+                }
+                left_chars.next();
+                right_chars.next();
+            }
+        }
+    }
 }
 
 async fn filesystem_get_metadata(payload: &Value) -> Result<Value, String> {

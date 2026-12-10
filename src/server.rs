@@ -112,6 +112,9 @@ impl Server {
         public_origin: Option<&str>,
         token: Option<String>,
     ) -> Result<Self> {
+        let history_dir = worktrees
+            .parent()
+            .map(|parent| parent.join("terminal-history"));
         Ok(Self {
             app: App {
                 auth: Auth::new(public_origin, token, store.clone())?,
@@ -123,7 +126,7 @@ impl Server {
                 runs: Arc::default(),
                 updates: broadcast::channel(128).0,
                 shutdown: CancellationToken::new(),
-                terminals: Terminals::default(),
+                terminals: history_dir.map_or_else(Terminals::default, Terminals::with_history_dir),
                 mcp_delegation: false,
                 file_writes: Arc::default(),
                 capture_slots: Arc::new(tokio::sync::Semaphore::new(2)),

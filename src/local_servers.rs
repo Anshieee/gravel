@@ -30,8 +30,8 @@ pub(crate) async fn scan(app: &App, thread: Option<i64>) -> Vec<LocalServer> {
             .summaries()
             .await
             .into_iter()
-            .filter(|(id, running, _)| *running && thread.is_none_or(|thread| thread == *id))
-            .filter_map(|(id, _, pid)| Some((pid?, id)))
+            .filter(|(id, _, running, _)| *running && thread.is_none_or(|thread| thread == *id))
+            .filter_map(|(id, _, _, pid)| Some((pid?, id)))
             .collect();
         if terminals.is_empty() {
             return Vec::new();

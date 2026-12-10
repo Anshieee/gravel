@@ -1450,17 +1450,85 @@ fn terminal_snapshot_value(
 ) -> Value {
     json!({
         "threadId": thread_id.to_string(),
-        "terminalId": terminal_id,
-        "cwd": if cwd.is_empty() { "." } else { cwd },
+        "terminalId": if snapshot.terminal_id.is_empty() { terminal_id } else { snapshot.terminal_id.as_str() },
+        "cwd": if snapshot.cwd.is_empty() {
+            if cwd.is_empty() { "." } else { cwd }
+        } else {
+            snapshot.cwd.as_str()
+        },
         "worktreePath": null,
-        "status": if snapshot.running { "running" } else { "exited" },
-        "pid": null,
+        "status": snapshot.status,
+        "pid": snapshot.pid,
         "history": snapshot.text,
-        "exitCode": null,
-        "exitSignal": null,
-        "label": "Terminal",
-        "updatedAt": now_iso(),
+        "exitCode": snapshot.exit_code,
+        "exitSignal": snapshot.exit_signal,
+        "label": snapshot.label,
+        "updatedAt": iso_utc(snapshot.updated_at),
+        "sequence": snapshot.sequence,
+        "sessionGeneration": snapshot.session_generation.to_string(),
+        "incremental": false,
+        "cols": snapshot.cols,
+        "rows": snapshot.rows,
     })
+}
+
+/// Validate an upstream `env` overlay object (≤128 keys matching
+/// `^[A-Za-z_][A-Za-z0-9_]*$`, values ≤8192 chars).
+fn terminal_env_overlay(payload: &Value) -> Result<Vec<(String, String)>, String> {
+    let Some(value) = payload.get("env") else {
+        return Ok(Vec::new());
+    };
+    if value.is_null() {
+        return Ok(Vec::new());
+    }
+    let obj = value
+        .as_object()
+        .ok_or_else(|| "env must be an object".to_string())?;
+    if obj.len() > 128 {
+        return Err("env exceeds 128 entries".to_string());
+    }
+    let mut out = Vec::new();
+    for (name, raw) in obj {
+        let mut chars = name.chars();
+        let valid = chars.next().is_some_and(|c| c.is_ascii_alphabetic() || c == '_')
+            && chars.all(|c| c.is_ascii_alphanumeric() || c == '_');
+        if !valid {
+            return Err(format!("invalid env var name: {name}"));
+        }
+        let text = raw
+            .as_str()
+            .ok_or_else(|| format!("env var {name} must be a string"))?;
+        if text.chars().count() > 8192 {
+            return Err(format!("env var {name} exceeds 8192 characters"));
+        }
+        out.push((name.clone(), text.to_string()));
+    }
+    Ok(out)
+}
+
+/// Launch params shared by open/attach: cwd (worktreePath wins when given),
+/// the validated env overlay, and an explicit refusal for provider-instance
+/// resolution this server does not perform.
+fn terminal_launch_params(
+    app: &App,
+    thread_id: i64,
+    payload: &Value,
+) -> Result<(String, Vec<(String, String)>), String> {
+    if let Some(instance) = payload
+        .get("providerInstanceId")
+        .filter(|v| !v.is_null())
+    {
+        let id = instance.as_str().unwrap_or_default();
+        return Err(format!("provider instance not found: {id}"));
+    }
+    let cwd = payload
+        .get("worktreePath")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_string)
+        .unwrap_or_else(|| terminal_cwd(app, thread_id, payload));
+    Ok((cwd, terminal_env_overlay(payload)?))
 }
 
 fn terminal_size(payload: &Value) -> Option<(u16, u16)> {
@@ -1471,49 +1539,98 @@ fn terminal_size(payload: &Value) -> Option<(u16, u16)> {
 
 async fn terminal_open(app: &App, payload: &Value) -> Result<Value, String> {
     let (thread_id, terminal_id) = terminal_thread_id(payload)?;
-    let cwd = payload_str(payload, "cwd")?.to_string();
+    let has_cwd = ["cwd", "worktreePath"]
+        .iter()
+        .any(|f| payload.get(*f).and_then(Value::as_str).is_some_and(|s| !s.trim().is_empty()));
+    if !has_cwd {
+        return Err("cwd required".to_string());
+    }
+    let (cwd, env) = terminal_launch_params(app, thread_id, payload)?;
     app.terminals
-        .open(thread_id, std::path::PathBuf::from(&cwd))
+        .open_terminal(thread_id, &terminal_id, std::path::PathBuf::from(&cwd), &env)
         .await
         .map_err(|error| format!("{error:#}"))?;
     if let Some((cols, rows)) = terminal_size(payload) {
-        let _ = app.terminals.resize(thread_id, rows, cols).await;
+        let _ = app
+            .terminals
+            .resize_terminal(thread_id, &terminal_id, rows, cols)
+            .await;
     }
     let snapshot = app
         .terminals
-        .snapshot(thread_id)
+        .snapshot_terminal(thread_id, &terminal_id)
         .await
         .ok_or_else(|| "terminal not open".to_string())?;
     Ok(terminal_snapshot_value(thread_id, &terminal_id, &cwd, &snapshot))
 }
 
 async fn terminal_write(app: &App, payload: &Value) -> Result<Value, String> {
-    let (thread_id, _terminal_id) = terminal_thread_id(payload)?;
+    let (thread_id, terminal_id) = terminal_thread_id(payload)?;
+    let mut deliver = true;
+    for phase_field in ["bracketedPaste", "plainWrite"] {
+        if let Some(phase) = payload.get(phase_field).filter(|v| !v.is_null()) {
+            let phase_text = phase
+                .as_str()
+                .map(str::to_string)
+                .or_else(|| {
+                    phase
+                        .get("phase")
+                        .and_then(Value::as_str)
+                        .map(str::to_string)
+                })
+                .unwrap_or_default();
+            deliver = app
+                .terminals
+                .write_phase_note(thread_id, &terminal_id, phase_field, &phase_text)
+                .await
+                .map_err(|error| format!("{error:#}"))?;
+        }
+    }
+    if !deliver {
+        return Ok(Value::Null);
+    }
+    if let Some(expected) = payload.get("expectedPid").filter(|v| !v.is_null()) {
+        let expected_pid = expected.as_u64();
+        let current = app
+            .terminals
+            .snapshot_terminal(thread_id, &terminal_id)
+            .await
+            .and_then(|s| s.pid.map(u64::from));
+        if expected_pid != current {
+            return Err("terminal process changed".to_string());
+        }
+    }
     let data = payload
         .get("data")
         .and_then(Value::as_str)
         .ok_or_else(|| "data required".to_string())?;
+    let bytes = if payload.get("binary") == Some(&Value::Bool(true)) {
+        // One byte per code unit (low byte), as upstream binary writes.
+        data.chars().map(|c| (c as u32 & 0xff) as u8).collect::<Vec<u8>>()
+    } else {
+        data.as_bytes().to_vec()
+    };
     app.terminals
-        .write(thread_id, data.as_bytes().to_vec())
+        .write_terminal(thread_id, &terminal_id, bytes)
         .await
         .map_err(|error| format!("{error:#}"))?;
     Ok(Value::Null)
 }
 
 async fn terminal_resize(app: &App, payload: &Value) -> Result<Value, String> {
-    let (thread_id, _terminal_id) = terminal_thread_id(payload)?;
+    let (thread_id, terminal_id) = terminal_thread_id(payload)?;
     let (cols, rows) = terminal_size(payload).ok_or_else(|| "cols and rows required".to_string())?;
     app.terminals
-        .resize(thread_id, rows, cols)
+        .resize_terminal(thread_id, &terminal_id, rows, cols)
         .await
         .map_err(|error| format!("{error:#}"))?;
     Ok(Value::Null)
 }
 
 async fn terminal_clear(app: &App, payload: &Value) -> Result<Value, String> {
-    let (thread_id, _terminal_id) = terminal_thread_id(payload)?;
+    let (thread_id, terminal_id) = terminal_thread_id(payload)?;
     app.terminals
-        .clear(thread_id)
+        .clear_terminal(thread_id, &terminal_id)
         .await
         .map_err(|error| format!("{error:#}"))?;
     Ok(Value::Null)
@@ -1521,9 +1638,15 @@ async fn terminal_clear(app: &App, payload: &Value) -> Result<Value, String> {
 
 async fn terminal_close(app: &App, payload: &Value) -> Result<Value, String> {
     let (thread_id, _terminal_id) = terminal_thread_id(payload)?;
+    // An omitted terminalId closes every terminal of the thread (upstream).
+    let terminal_id = payload
+        .get("terminalId")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
     let keep_history = payload.get("deleteHistory") == Some(&Value::Bool(false));
     app.terminals
-        .close_with_history(thread_id, keep_history)
+        .close_terminal(thread_id, terminal_id, keep_history)
         .await
         .map_err(|error| format!("{error:#}"))?;
     Ok(Value::Null)
@@ -1537,17 +1660,55 @@ async fn terminal_stream(
     tx: &mpsc::Sender<String>,
 ) -> Result<(), String> {
     let (thread_id, terminal_id) = terminal_thread_id(payload)?;
-    if tag == "terminal.attach" && app.terminals.snapshot(thread_id).await.is_none() {
-        let cwd = terminal_cwd(app, thread_id, payload);
-        app.terminals
-            .open(thread_id, std::path::PathBuf::from(&cwd))
-            .await
-            .map_err(|error| format!("{error:#}"))?;
+    if tag == "terminal.attach" {
+        let existing = app
+            .terminals
+            .snapshot_terminal(thread_id, &terminal_id)
+            .await;
+        let resume = payload.get("resume") == Some(&Value::Bool(true));
+        let restart_if_not_running =
+            payload.get("restartIfNotRunning") == Some(&Value::Bool(true));
+        if existing.is_none() && !resume {
+            // Attach opens when absent (upstream); observe never does, and
+            // resume attaches only preserve an existing (possibly stopped)
+            // terminal.
+            let (cwd, env) = terminal_launch_params(app, thread_id, payload)?;
+            app.terminals
+                .open_terminal(thread_id, &terminal_id, std::path::PathBuf::from(&cwd), &env)
+                .await
+                .map_err(|error| format!("{error:#}"))?;
+        } else if restart_if_not_running
+            && existing.is_some_and(|s| !s.running)
+        {
+            let (cwd, env) = terminal_launch_params(app, thread_id, payload)?;
+            app.terminals
+                .open_terminal(thread_id, &terminal_id, std::path::PathBuf::from(&cwd), &env)
+                .await
+                .map_err(|error| format!("{error:#}"))?;
+        }
     }
     let cwd = terminal_cwd(app, thread_id, payload);
-    let (snapshot, mut receiver, mut cleared) = app
+    let cursor = if tag == "terminal.attach" {
+        match (
+            payload.get("afterSequence").and_then(Value::as_u64),
+            payload.get("sessionGeneration").and_then(Value::as_str),
+        ) {
+            (Some(after), Some(generation)) => Some((
+                after,
+                generation.to_string(),
+                payload
+                    .get("maxHistoryBytes")
+                    .and_then(Value::as_u64)
+                    .unwrap_or(0) as usize,
+            )),
+            _ => None,
+        }
+    } else {
+        None
+    };
+    let (snapshot, mut receiver, mut cleared, mut activity) = app
         .terminals
-        .subscribe(thread_id)
+        .subscribe_terminal_cursor(thread_id, &terminal_id, cursor)
         .await
         .map_err(|error| format!("{error:#}"))?;
     let snapshot_event = json!({
@@ -1557,42 +1718,161 @@ async fn terminal_stream(
     tx.send(chunk_frame(id, vec![snapshot_event]))
         .await
         .map_err(|_| "connection closed".to_string())?;
+    let mut tick = tokio::time::interval(std::time::Duration::from_millis(500));
+    tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+    tick.tick().await;
+    let mut last_sequence = snapshot.sequence;
+    let mut exited_emitted = snapshot.status == "exited";
+    if exited_emitted {
+        let event = json!({
+            "type": "exited",
+            "threadId": thread_id.to_string(),
+            "terminalId": terminal_id,
+            "sequence": snapshot.sequence,
+            "exitCode": snapshot.exit_code,
+            "exitSignal": snapshot.exit_signal,
+        });
+        tx.send(chunk_frame(id, vec![event]))
+            .await
+            .map_err(|_| "connection closed".to_string())?;
+    }
     loop {
         tokio::select! {
             _ = app.shutdown.cancelled() => return Ok(()),
+            _ = tick.tick() => {
+                if !exited_emitted
+                    && let Some(fresh) = app
+                        .terminals
+                        .snapshot_terminal(thread_id, &terminal_id)
+                        .await
+                    && fresh.status == "exited"
+                {
+                    exited_emitted = true;
+                    let event = json!({
+                        "type": "exited",
+                        "threadId": thread_id.to_string(),
+                        "terminalId": terminal_id,
+                        "sequence": fresh.sequence,
+                        "exitCode": fresh.exit_code,
+                        "exitSignal": fresh.exit_signal,
+                    });
+                    tx.send(chunk_frame(id, vec![event]))
+                        .await
+                        .map_err(|_| "connection closed".to_string())?;
+                }
+            }
             cleared_signal = cleared.recv() => {
                 match cleared_signal {
                     Ok(()) => {
+                        let fresh = app
+                            .terminals
+                            .snapshot_terminal(thread_id, &terminal_id)
+                            .await;
                         let event = json!({
                             "type": "cleared",
                             "threadId": thread_id.to_string(),
                             "terminalId": terminal_id,
+                            "sequence": fresh.as_ref().map(|s| s.sequence).unwrap_or_default(),
                         });
                         tx.send(chunk_frame(id, vec![event]))
                             .await
                             .map_err(|_| "connection closed".to_string())?;
                     }
                     Err(broadcast::error::RecvError::Lagged(_)) => {}
-                    Err(broadcast::error::RecvError::Closed) => return Ok(()),
-                }
-            }
-            chunk = receiver.recv() => {
-                match chunk {
-                    Ok(bytes) => {
+                    Err(broadcast::error::RecvError::Closed) => {
                         let event = json!({
-                            "type": "output",
+                            "type": "closed",
                             "threadId": thread_id.to_string(),
                             "terminalId": terminal_id,
-                            "data": String::from_utf8_lossy(&bytes).into_owned(),
+                            "sequence": last_sequence,
+                        });
+                        let _ = tx.send(chunk_frame(id, vec![event])).await;
+                        return Ok(());
+                    }
+                }
+            }
+            activity_signal = activity.recv() => {
+                match activity_signal {
+                    Ok(()) => {
+                        let Some(fresh) = app
+                            .terminals
+                            .snapshot_terminal(thread_id, &terminal_id)
+                            .await
+                        else {
+                            continue;
+                        };
+                        let event = json!({
+                            "type": "activity",
+                            "threadId": thread_id.to_string(),
+                            "terminalId": terminal_id,
+                            "sequence": fresh.sequence,
+                            "hasRunningSubprocess": fresh.running,
+                            "label": fresh.label,
+                            "cols": fresh.cols,
+                            "rows": fresh.rows,
                         });
                         tx.send(chunk_frame(id, vec![event]))
                             .await
                             .map_err(|_| "connection closed".to_string())?;
                     }
+                    Err(broadcast::error::RecvError::Lagged(_)) => {}
+                    Err(broadcast::error::RecvError::Closed) => {
+                        let event = json!({
+                            "type": "closed",
+                            "threadId": thread_id.to_string(),
+                            "terminalId": terminal_id,
+                            "sequence": last_sequence,
+                        });
+                        let _ = tx.send(chunk_frame(id, vec![event])).await;
+                        return Ok(());
+                    }
+                }
+            }
+            chunk = receiver.recv() => {
+                match chunk {
+                    Ok((sequence, bytes)) => {
+                        last_sequence = sequence;
+                        let event = json!({
+                            "type": "output",
+                            "threadId": thread_id.to_string(),
+                            "terminalId": terminal_id,
+                            "sequence": sequence,
+                            "data": String::from_utf8_lossy(&bytes).into_owned(),
+                        });
+                        tx.send(chunk_frame(id, vec![event]))
+                            .await
+                            .map_err(|_| "connection closed".to_string())?;
+                        if !exited_emitted
+                            && let Some(fresh) = app
+                                .terminals
+                                .snapshot_terminal(thread_id, &terminal_id)
+                                .await
+                            && fresh.status == "exited"
+                        {
+                            exited_emitted = true;
+                            let event = json!({
+                                "type": "exited",
+                                "threadId": thread_id.to_string(),
+                                "terminalId": terminal_id,
+                                "sequence": fresh.sequence,
+                                "exitCode": fresh.exit_code,
+                                "exitSignal": fresh.exit_signal,
+                            });
+                            tx.send(chunk_frame(id, vec![event]))
+                                .await
+                                .map_err(|_| "connection closed".to_string())?;
+                        }
+                    }
                     Err(broadcast::error::RecvError::Lagged(_)) => {
-                        let Some(fresh) = app.terminals.snapshot(thread_id).await else {
+                        let Some(fresh) = app
+                            .terminals
+                            .snapshot_terminal(thread_id, &terminal_id)
+                            .await
+                        else {
                             return Ok(());
                         };
+                        exited_emitted = fresh.status == "exited";
+                        last_sequence = fresh.sequence;
                         let event = json!({
                             "type": "snapshot",
                             "snapshot": terminal_snapshot_value(thread_id, &terminal_id, &cwd, &fresh),
@@ -1601,7 +1881,16 @@ async fn terminal_stream(
                             .await
                             .map_err(|_| "connection closed".to_string())?;
                     }
-                    Err(broadcast::error::RecvError::Closed) => return Ok(()),
+                    Err(broadcast::error::RecvError::Closed) => {
+                        let event = json!({
+                            "type": "closed",
+                            "threadId": thread_id.to_string(),
+                            "terminalId": terminal_id,
+                            "sequence": last_sequence,
+                        });
+                        let _ = tx.send(chunk_frame(id, vec![event])).await;
+                        return Ok(());
+                    }
                 }
             }
         }
@@ -4571,32 +4860,44 @@ async fn scheduled_tasks_run_now(app: &App, payload: &Value) -> Result<Value, St
     Ok(json!({ "task": value }))
 }
 
-fn terminal_summary_value(
-    app: &App,
-    thread_id: i64,
-    running: bool,
-    pid: Option<u32>,
-) -> Value {
-    let cwd = app
-        .store
-        .thread(thread_id)
-        .ok()
-        .flatten()
-        .map(|thread| thread.cwd)
-        .unwrap_or_else(|| ".".to_string());
+fn terminal_summary_value(app: &App, snapshot: &crate::pty::TerminalSnapshot) -> Value {
+    let cwd = if snapshot.cwd.is_empty() {
+        app.store
+            .thread(snapshot.thread_id)
+            .ok()
+            .flatten()
+            .map(|thread| thread.cwd)
+            .unwrap_or_else(|| ".".to_string())
+    } else {
+        snapshot.cwd.clone()
+    };
     json!({
-        "threadId": thread_id.to_string(),
-        "terminalId": "default",
+        "threadId": snapshot.thread_id.to_string(),
+        "terminalId": snapshot.terminal_id,
         "cwd": cwd,
         "worktreePath": null,
-        "status": if running { "running" } else { "exited" },
-        "pid": pid,
-        "exitCode": null,
-        "exitSignal": null,
-        "hasRunningSubprocess": running,
-        "label": "Terminal",
-        "updatedAt": now_iso(),
+        "status": snapshot.status,
+        "pid": snapshot.pid,
+        "exitCode": snapshot.exit_code,
+        "exitSignal": snapshot.exit_signal,
+        "hasRunningSubprocess": snapshot.running,
+        "label": snapshot.label,
+        "updatedAt": iso_utc(snapshot.updated_at),
     })
+}
+
+fn terminal_summary_fingerprint(snapshot: &crate::pty::TerminalSnapshot) -> String {
+    format!(
+        "{}|{:?}|{:?}|{:?}|{}|{}|{}|{}",
+        snapshot.status,
+        snapshot.pid,
+        snapshot.exit_code,
+        snapshot.exit_signal,
+        snapshot.running,
+        snapshot.label,
+        snapshot.cols,
+        snapshot.rows,
+    )
 }
 
 async fn terminal_metadata_stream(
@@ -4604,22 +4905,18 @@ async fn terminal_metadata_stream(
     id: &Value,
     tx: &mpsc::Sender<String>,
 ) -> Result<(), String> {
-    let snapshot_of = |app: &App,
-                       summaries: &[(i64, bool, Option<u32>)]|
-     -> Vec<Value> {
-        summaries
-            .iter()
-            .map(|(tid, running, pid)| terminal_summary_value(app, *tid, *running, *pid))
-            .collect()
-    };
-    let mut known: std::collections::HashMap<i64, (bool, Option<u32>)> = Default::default();
-    let initial = app.terminals.summaries().await;
-    for (tid, running, pid) in &initial {
-        known.insert(*tid, (*running, *pid));
+    type Key = (i64, String);
+    let mut known: std::collections::HashMap<Key, String> = Default::default();
+    let initial = app.terminals.session_snapshots().await;
+    for snapshot in &initial {
+        known.insert(
+            (snapshot.thread_id, snapshot.terminal_id.clone()),
+            terminal_summary_fingerprint(snapshot),
+        );
     }
     let event = json!({
         "type": "snapshot",
-        "terminals": snapshot_of(app, &initial),
+        "terminals": initial.iter().map(|s| terminal_summary_value(app, s)).collect::<Vec<_>>(),
     });
     tx.send(chunk_frame(id, vec![event]))
         .await
@@ -4631,26 +4928,26 @@ async fn terminal_metadata_stream(
             _ = app.shutdown.cancelled() => return Ok(()),
             _ = tick.tick() => {}
         }
-        let current = app.terminals.summaries().await;
-        let current_map: std::collections::HashMap<i64, (bool, Option<u32>)> = current
-            .iter()
-            .map(|(tid, running, pid)| (*tid, (*running, *pid)))
-            .collect();
+        let current = app.terminals.session_snapshots().await;
+        let mut current_map: std::collections::HashMap<Key, String> = Default::default();
         let mut events = Vec::new();
-        for (tid, running, pid) in &current {
-            if known.get(tid) != Some(&(*running, *pid)) {
+        for snapshot in &current {
+            let key = (snapshot.thread_id, snapshot.terminal_id.clone());
+            let fingerprint = terminal_summary_fingerprint(snapshot);
+            if known.get(&key) != Some(&fingerprint) {
                 events.push(json!({
                     "type": "upsert",
-                    "terminal": terminal_summary_value(app, *tid, *running, *pid),
+                    "terminal": terminal_summary_value(app, snapshot),
                 }));
             }
+            current_map.insert(key, fingerprint);
         }
-        for tid in known.keys() {
-            if !current_map.contains_key(tid) {
+        for (tid, terminal_id) in known.keys() {
+            if !current_map.contains_key(&(*tid, terminal_id.clone())) {
                 events.push(json!({
                     "type": "remove",
                     "threadId": tid.to_string(),
-                    "terminalId": "default",
+                    "terminalId": terminal_id,
                 }));
             }
         }

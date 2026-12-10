@@ -1,7 +1,9 @@
 //! Local, persistent, interactive terminals backed by a real PTY.
 //!
-//! One terminal (one shell process attached to one pseudo-terminal) is kept
-//! per thread id for as long as the host process runs. A shell is spawned
+//! Terminals are keyed by `(thread_id, terminal_id)` — the terminal id is
+//! client-chosen upstream (`"default"` when the caller does not name one) —
+//! and are kept for as long as the host process runs, one shell process per
+//! key. A shell is spawned
 //! *only* when [`Terminals::open`] is explicitly called, and only on this
 //! machine: there are no remote invocations of any kind. Closing the browser
 //! client does not close a terminal; dropping the connection is harmless
@@ -26,7 +28,7 @@ use std::{
     path::{Path, PathBuf},
     sync::{
         Arc, Mutex, MutexGuard,
-        atomic::{AtomicBool, AtomicU16, Ordering},
+        atomic::{AtomicBool, AtomicU16, AtomicU64, Ordering},
     },
     time::{Duration, Instant},
 };
@@ -35,6 +37,10 @@ use anyhow::{Context, Result, bail};
 use portable_pty::{Child, ChildKiller, CommandBuilder, MasterPty, PtySize, native_pty_system};
 use serde::Serialize;
 use tokio::sync::{Mutex as AsyncMutex, broadcast};
+
+/// Terminal id used when a caller does not name one (the panels/HTTP
+/// session surface and older clients).
+pub(crate) const DEFAULT_TERMINAL_ID: &str = "default";
 
 /// Default terminal height used when a terminal is first opened. Callers
 /// (usually a browser terminal widget) resize it to the real size.
@@ -74,22 +80,128 @@ pub(crate) struct TerminalSnapshot {
     pub text: String,
     /// Whether the shell process is still alive.
     pub running: bool,
+    pub thread_id: i64,
+    pub terminal_id: String,
+    /// Upstream `TerminalSessionStatus`: starting|running|exited|error.
+    pub status: String,
+    pub pid: Option<u32>,
+    pub exit_code: Option<i32>,
+    pub exit_signal: Option<i32>,
+    pub label: String,
+    pub cols: u16,
+    pub rows: u16,
+    /// Epoch seconds of the last session activity.
+    pub updated_at: i64,
+    /// Per-session event sequence (advanced on every output/exit event).
+    pub sequence: u64,
+    /// Rotates on (re)start and clear; stale incremental cursors fall back
+    /// to a full snapshot.
+    pub session_generation: u64,
+    pub cwd: String,
+    /// True when `text` holds only output after the caller's cursor.
+    pub incremental: bool,
+    /// Whether the shell currently has a foreground subprocess running
+    /// (any living child process on Linux).
+    pub has_running_subprocess: bool,
 }
 
-/// Handle to the set of live terminals, one per thread id.
+/// Handle to the set of live terminals, keyed by `(thread_id, terminal_id)`.
 ///
 /// Cheap to clone; all clones share the same terminals. This is the object
 /// the host application owns for its whole lifetime.
 #[derive(Clone, Default)]
 pub(crate) struct Terminals {
     inner: Arc<Inner>,
+    /// Directory holding per-terminal history files (`<thread>/<id>.log`),
+    /// loaded on open and appended to on output, when configured.
+    history_dir: Option<PathBuf>,
 }
+
+impl Terminals {
+    pub(crate) fn with_history_dir(dir: PathBuf) -> Self {
+        Self {
+            inner: Arc::default(),
+            history_dir: Some(dir),
+        }
+    }
+
+    fn history_file(&self, thread_id: i64, terminal_id: &str) -> Option<PathBuf> {
+        let dir = self.history_dir.as_ref()?;
+        let safe: String = terminal_id
+            .chars()
+            .map(|c| {
+                if c.is_ascii_alphanumeric() || c == '-' || c == '_' {
+                    c
+                } else {
+                    '_'
+                }
+            })
+            .collect();
+        Some(dir.join(thread_id.to_string()).join(format!("{safe}.log")))
+    }
+
+    fn truncate_history(&self, thread_id: i64, terminal_id: &str) {
+        if let Some(path) = self.history_file(thread_id, terminal_id) {
+            let _ = std::fs::write(&path, b"");
+        }
+    }
+
+    fn remove_history(&self, thread_id: i64, terminal_id: &str) {
+        if let Some(path) = self.history_file(thread_id, terminal_id) {
+            let _ = std::fs::remove_file(path);
+        }
+    }
+
+    /// Snapshot rebuilt from the persisted history file (after a server
+    /// restart, or for a terminal closed with history kept).
+    fn file_snapshot(&self, thread_id: i64, terminal_id: &str) -> Option<TerminalSnapshot> {
+        let path = self.history_file(thread_id, terminal_id)?;
+        let metadata = std::fs::metadata(&path).ok()?;
+        if !metadata.is_file() || metadata.len() == 0 {
+            return None;
+        }
+        let mut bytes = std::fs::read(&path).ok()?;
+        if bytes.len() > MAX_SCROLLBACK_BYTES {
+            bytes.drain(..bytes.len() - MAX_SCROLLBACK_BYTES);
+        }
+        let updated_at = metadata
+            .modified()
+            .ok()
+            .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
+            .map_or(0, |d| d.as_secs() as i64);
+        Some(TerminalSnapshot {
+            text: String::from_utf8_lossy(&bytes).into_owned(),
+            running: false,
+            thread_id,
+            terminal_id: terminal_id.to_string(),
+            status: "exited".into(),
+            pid: None,
+            exit_code: None,
+            exit_signal: None,
+            label: if terminal_id == DEFAULT_TERMINAL_ID {
+                "Terminal".into()
+            } else {
+                terminal_id.to_string()
+            },
+            cols: DEFAULT_COLS,
+            rows: DEFAULT_ROWS,
+            updated_at,
+            sequence: 0,
+            session_generation: 1,
+            cwd: String::new(),
+            incremental: false,
+            has_running_subprocess: false,
+        })
+    }
+}
+
+type TerminalKey = (i64, String);
 
 #[derive(Default)]
 struct Inner {
-    sessions: Mutex<HashMap<i64, Arc<Session>>>,
+    sessions: Mutex<HashMap<TerminalKey, Arc<Session>>>,
     /// Final scrollback kept after a close that asked to keep history.
-    histories: Mutex<HashMap<i64, TerminalSnapshot>>,
+    histories: Mutex<HashMap<TerminalKey, TerminalSnapshot>>,
     /// Serializes concurrent `open` calls so two racing callers for the
     /// same thread cannot both spawn a shell.
     open_gate: AsyncMutex<()>,
@@ -100,9 +212,16 @@ struct Inner {
 }
 
 /// Bounded scrollback plus the state the reader/monitor threads publish.
+/// Bounded retained output deltas for incremental attach cursors.
+const MAX_DELTAS: usize = 1024;
+const MAX_DELTA_BYTES: usize = 1024 * 1024;
+
 #[derive(Default)]
 struct Scrollback {
     buffer: VecDeque<u8>,
+    /// Recent `(sequence, bytes)` output chunks for incremental attach.
+    deltas: VecDeque<(u64, Vec<u8>)>,
+    delta_bytes: usize,
     /// Whether the "[Terminal exited]" marker has been appended yet.
     exit_marker_appended: bool,
     /// Human-readable note about how the shell exited, recorded by the
@@ -119,6 +238,23 @@ impl Scrollback {
         }
     }
 
+    fn append_delta(&mut self, sequence: u64, bytes: &[u8]) {
+        self.delta_bytes += bytes.len();
+        self.deltas.push_back((sequence, bytes.to_vec()));
+        while self.deltas.len() > MAX_DELTAS || self.delta_bytes > MAX_DELTA_BYTES {
+            let Some((_, dropped)) = self.deltas.pop_front() else {
+                break;
+            };
+            self.delta_bytes -= dropped.len();
+        }
+    }
+
+    fn clear(&mut self) {
+        self.buffer.clear();
+        self.deltas.clear();
+        self.delta_bytes = 0;
+    }
+
     fn text(&self) -> String {
         let bytes: Vec<u8> = self.buffer.iter().copied().collect();
         String::from_utf8_lossy(&bytes).into_owned()
@@ -127,6 +263,19 @@ impl Scrollback {
 
 struct Session {
     thread_id: i64,
+    terminal_id: String,
+    /// Resolved launch directory; reopening with a different cwd restarts.
+    cwd: PathBuf,
+    /// Env overlay applied at spawn; reopening with a different overlay
+    /// restarts (upstream launch-context change).
+    env_overlay: Vec<(String, String)>,
+    label: String,
+    /// Shared with the reader/monitor threads, which advance it per event.
+    sequence: Arc<AtomicU64>,
+    generation: AtomicU64,
+    exit_code: Arc<Mutex<Option<i32>>>,
+    exit_signal: Arc<Mutex<Option<i32>>>,
+    updated_at: Arc<AtomicU64>,
     /// PID of the shell (the PTY session leader), if the platform reports
     /// one. Used for process-group signalling during close.
     pid: Option<u32>,
@@ -134,10 +283,14 @@ struct Session {
     master: Arc<Mutex<Option<Box<dyn MasterPty + Send>>>>,
     killer: Arc<Mutex<Option<Box<dyn ChildKiller + Send + Sync>>>>,
     scrollback: Arc<Mutex<Scrollback>>,
-    chunks: broadcast::Sender<Vec<u8>>,
+    chunks: broadcast::Sender<(u64, Vec<u8>)>,
     clears: broadcast::Sender<()>,
+    activity: broadcast::Sender<()>,
     running: Arc<AtomicBool>,
     closing: Arc<AtomicBool>,
+    /// Set on delete-history close so the dying reader cannot resurrect
+    /// the history file with its exit marker.
+    history_suppressed: Arc<AtomicBool>,
     exited: Arc<AtomicBool>,
     reader_eof: Arc<AtomicBool>,
     size_rows: AtomicU16,
@@ -146,6 +299,8 @@ struct Session {
     /// the order callers submitted them, even though the actual write
     /// happens on a blocking thread.
     write_gate: AsyncMutex<()>,
+    /// Active split-write phase kind (`bracketedPaste`/`plainWrite`).
+    write_phase: Mutex<Option<String>>,
     resize_gate: AsyncMutex<()>,
     /// Serializes `close_session_blocking` for this session.
     close_gate: Mutex<()>,
@@ -177,10 +332,43 @@ impl Session {
         Ok(())
     }
 
+    fn status(&self) -> String {
+        // `exited` is only published by the monitor after it records the
+        // exit code/signal, so an exited snapshot never races ahead of them.
+        if self.exited.load(Ordering::SeqCst) {
+            "exited".into()
+        } else if self.is_live() {
+            "running".into()
+        } else if self.closing.load(Ordering::SeqCst) {
+            "exited".into()
+        } else {
+            "starting".into()
+        }
+    }
+
     fn snapshot(&self) -> TerminalSnapshot {
+        self.snapshot_with_text(lock(&self.scrollback).text())
+    }
+
+    fn snapshot_with_text(&self, text: String) -> TerminalSnapshot {
         TerminalSnapshot {
-            text: lock(&self.scrollback).text(),
+            text,
             running: self.is_live(),
+            thread_id: self.thread_id,
+            terminal_id: self.terminal_id.clone(),
+            status: self.status(),
+            pid: self.pid,
+            exit_code: *lock(&self.exit_code),
+            exit_signal: *lock(&self.exit_signal),
+            label: self.label.clone(),
+            cols: self.size_cols.load(Ordering::SeqCst),
+            rows: self.size_rows.load(Ordering::SeqCst),
+            updated_at: self.updated_at.load(Ordering::SeqCst) as i64,
+            sequence: self.sequence.load(Ordering::SeqCst),
+            session_generation: self.generation.load(Ordering::SeqCst),
+            cwd: self.cwd.to_string_lossy().into_owned(),
+            incremental: false,
+            has_running_subprocess: pid_has_children(self.pid),
         }
     }
 }
@@ -193,47 +381,90 @@ fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
         .unwrap_or_else(|poisoned| poisoned.into_inner())
 }
 
+fn epoch_secs() -> u64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0, |d| d.as_secs())
+}
+
+/// Upstream terminal ids are client-chosen trimmed strings, max 128 chars.
+fn normalize_terminal_id(terminal_id: &str) -> Result<String> {
+    let id = terminal_id.trim();
+    if id.is_empty() {
+        bail!("terminalId must be a non-empty string");
+    }
+    if id.chars().count() > 128 {
+        bail!("terminalId exceeds 128 characters");
+    }
+    Ok(id.to_string())
+}
+
+fn paths_equal(a: &Path, b: &Path) -> bool {
+    let key = |p: &Path| {
+        std::fs::canonicalize(p)
+            .map(|c| c.to_string_lossy().into_owned())
+            .unwrap_or_else(|_| p.to_string_lossy().into_owned())
+    };
+    key(a) == key(b)
+}
+
 impl Terminals {
-    /// Open the terminal for `thread_id`, starting a shell in `cwd` if one
-    /// is not already running.
+    /// Open the default terminal for `thread_id` (panels/HTTP surface).
+    pub(crate) async fn open(&self, thread_id: i64, cwd: PathBuf) -> Result<()> {
+        self.open_terminal(thread_id, DEFAULT_TERMINAL_ID, cwd, &[])
+            .await
+    }
+
+    /// Open the `(thread_id, terminal_id)` terminal, starting a shell in
+    /// `cwd` if one is not already running.
     ///
-    /// Idempotent while a shell is live for this thread: an existing live
-    /// terminal is kept as-is (its working directory and state are left
-    /// untouched) and no second shell is spawned. If the previous shell
-    /// has exited, a fresh shell is started with an empty scrollback.
+    /// Idempotent while a shell is live for that key with the same launch
+    /// context (cwd + env overlay). A live terminal reopened with a
+    /// different cwd/env is restarted, matching upstream. If the previous
+    /// shell has exited, a fresh shell is started with an empty scrollback.
     ///
     /// This is the only operation that launches a shell, and it should only
     /// be called in response to an explicit user request to open a terminal.
-    pub(crate) async fn open(&self, thread_id: i64, cwd: PathBuf) -> Result<()> {
+    pub(crate) async fn open_terminal(
+        &self,
+        thread_id: i64,
+        terminal_id: &str,
+        cwd: PathBuf,
+        env_overlay: &[(String, String)],
+    ) -> Result<()> {
+        let terminal_id = normalize_terminal_id(terminal_id)?;
+        let key: TerminalKey = (thread_id, terminal_id.clone());
         let _open_guard = self.inner.open_gate.lock().await;
         if self.inner.shutting_down.load(Ordering::SeqCst) {
             bail!("terminal manager is shutting down");
         }
-        lock(&self.inner.histories).remove(&thread_id);
+        lock(&self.inner.histories).remove(&key);
 
-        if let Some(existing) = self.session(thread_id) {
-            if existing.is_live() {
+        if let Some(existing) = self.session_for(&key) {
+            let same_context = paths_equal(&existing.cwd, &cwd)
+                && existing.env_overlay.iter().eq(env_overlay.iter());
+            if existing.is_live() && same_context {
                 return Ok(());
             }
-            // The old shell is gone but its scrollback is still around.
-            // Remove it (only if the map still points at this session) and
-            // clean it up before starting a replacement, so a lingering
-            // reader thread or detached grandchild from the old terminal
-            // cannot outlive the new one unintentionally.
+            // The old shell is gone, or its launch context changed: remove
+            // it (only if the map still points at this session) and clean it
+            // up before starting a replacement, so a lingering reader thread
+            // or detached grandchild cannot outlive the new one.
             {
                 let mut sessions = lock(&self.inner.sessions);
                 if sessions
-                    .get(&thread_id)
+                    .get(&key)
                     .is_some_and(|current| Arc::ptr_eq(current, &existing))
                 {
-                    sessions.remove(&thread_id);
+                    sessions.remove(&key);
                 }
             }
             if let Err(error) = close_session_async(existing).await {
                 tracing::warn!(
                     thread_id,
+                    terminal_id = %terminal_id,
                     error = %error,
-                    "cleaning up the previous exited terminal failed; starting a fresh one anyway"
+                    "cleaning up the previous terminal failed; starting a fresh one anyway"
                 );
             }
         }
@@ -241,11 +472,19 @@ impl Terminals {
         if self.inner.shutting_down.load(Ordering::SeqCst) {
             bail!("terminal manager is shutting down");
         }
-        lock(&self.inner.histories).remove(&thread_id);
+        lock(&self.inner.histories).remove(&key);
 
-        let session = tokio::task::spawn_blocking(move || create_session(thread_id, cwd))
-            .await
-            .context("terminal startup task failed")??;
+        // An explicit open starts a fresh shell: persisted history from a
+        // previous incarnation is cleared first (upstream clear + restart).
+        self.truncate_history(thread_id, &terminal_id);
+        let history_path = self.history_file(thread_id, &terminal_id);
+        let env_owned: Vec<(String, String)> = env_overlay.to_vec();
+        let create_id = terminal_id.clone();
+        let session = tokio::task::spawn_blocking(move || {
+            create_session(thread_id, &create_id, cwd, &env_owned, history_path)
+        })
+        .await
+        .context("terminal startup task failed")??;
 
         enum InsertOutcome {
             Inserted,
@@ -256,15 +495,12 @@ impl Terminals {
             let mut sessions = lock(&self.inner.sessions);
             if self.inner.shutting_down.load(Ordering::SeqCst) {
                 InsertOutcome::ShuttingDown
-            } else if sessions
-                .get(&thread_id)
-                .is_some_and(|current| current.is_live())
-            {
+            } else if sessions.get(&key).is_some_and(|current| current.is_live()) {
                 // Defensive: the open gate should make this unreachable,
-                // but never spawn a second live shell for one thread.
+                // but never spawn a second live shell for one terminal.
                 InsertOutcome::DuplicateLive
             } else {
-                sessions.insert(thread_id, Arc::clone(&session));
+                sessions.insert(key.clone(), Arc::clone(&session));
                 InsertOutcome::Inserted
             }
         };
@@ -288,6 +524,16 @@ impl Terminals {
     /// The write itself runs on a blocking thread, so a PTY whose input
     /// buffer is momentarily full cannot stall the async runtime.
     pub(crate) async fn write(&self, thread_id: i64, text: Vec<u8>) -> Result<()> {
+        self.write_terminal(thread_id, DEFAULT_TERMINAL_ID, text)
+            .await
+    }
+
+    pub(crate) async fn write_terminal(
+        &self,
+        thread_id: i64,
+        terminal_id: &str,
+        text: Vec<u8>,
+    ) -> Result<()> {
         if text.len() > MAX_WRITE_BYTES {
             bail!(
                 "terminal write of {} bytes exceeds the {} byte limit per write",
@@ -295,7 +541,7 @@ impl Terminals {
                 MAX_WRITE_BYTES
             );
         }
-        let session = self.live_session(thread_id)?;
+        let session = self.live_session(thread_id, terminal_id)?;
         if text.is_empty() {
             return Ok(());
         }
@@ -321,16 +567,75 @@ impl Terminals {
         .context("terminal writer task failed")?
     }
 
+    /// Advance the split-write phase machine for one terminal.
+    /// `kind` is `bracketedPaste` or `plainWrite`; `phase` is
+    /// start|continue|end|abort. Returns whether the accompanying data
+    /// should be delivered (`abort` discards it).
+    pub(crate) async fn write_phase_note(
+        &self,
+        thread_id: i64,
+        terminal_id: &str,
+        kind: &str,
+        phase: &str,
+    ) -> Result<bool> {
+        if !matches!(kind, "bracketedPaste" | "plainWrite") {
+            bail!("invalid write phase kind: {kind}");
+        }
+        if !matches!(phase, "start" | "continue" | "end" | "abort") {
+            bail!("invalid write phase: {phase}");
+        }
+        let session = self.live_session(thread_id, terminal_id)?;
+        let mut active = lock(&session.write_phase);
+        match phase {
+            "start" => {
+                if active.is_some() {
+                    bail!("a split write is already in progress for this terminal");
+                }
+                *active = Some(kind.to_string());
+                Ok(true)
+            }
+            "continue" => {
+                if active.as_deref() != Some(kind) {
+                    bail!("split write continue without start for this terminal");
+                }
+                Ok(true)
+            }
+            "end" => {
+                if active.as_deref() != Some(kind) {
+                    bail!("split write end without start for this terminal");
+                }
+                *active = None;
+                Ok(true)
+            }
+            _ => {
+                // abort
+                *active = None;
+                Ok(false)
+            }
+        }
+    }
+
     /// Resize the terminal for `thread_id` to `rows` x `cols`.
     ///
     /// Resizing to the size the terminal already has is a no-op. A resize
     /// delivers SIGWINCH to the foreground process group, as a real
     /// terminal resize would.
     pub(crate) async fn resize(&self, thread_id: i64, rows: u16, cols: u16) -> Result<()> {
+        self.resize_terminal(thread_id, DEFAULT_TERMINAL_ID, rows, cols)
+            .await
+    }
+
+    pub(crate) async fn resize_terminal(
+        &self,
+        thread_id: i64,
+        terminal_id: &str,
+        rows: u16,
+        cols: u16,
+    ) -> Result<()> {
         if rows == 0 || cols == 0 {
             bail!("terminal resize requires at least 1 row and 1 column");
         }
-        let session = self.live_session(thread_id)?;
+        let session = self.live_session(thread_id, terminal_id)?;
         if session.size_rows.load(Ordering::SeqCst) == rows
             && session.size_cols.load(Ordering::SeqCst) == cols
         {
@@ -365,6 +670,9 @@ impl Terminals {
         .context("terminal resize task failed")??;
         session.size_rows.store(rows, Ordering::SeqCst);
         session.size_cols.store(cols, Ordering::SeqCst);
+        session.sequence.fetch_add(1, Ordering::SeqCst);
+        session.updated_at.store(epoch_secs(), Ordering::SeqCst);
+        let _ = session.activity.send(());
         Ok(())
     }
 
@@ -375,10 +683,22 @@ impl Terminals {
     /// returns `Some` snapshot with `running == false`, so callers can show
     /// the final output before reopening.
     pub(crate) async fn snapshot(&self, thread_id: i64) -> Option<TerminalSnapshot> {
-        if let Some(session) = self.session(thread_id) {
+        self.snapshot_terminal(thread_id, DEFAULT_TERMINAL_ID).await
+    }
+
+    pub(crate) async fn snapshot_terminal(
+        &self,
+        thread_id: i64,
+        terminal_id: &str,
+    ) -> Option<TerminalSnapshot> {
+        let key: TerminalKey = (thread_id, terminal_id.to_string());
+        if let Some(session) = self.session_for(&key) {
             return Some(session.snapshot());
         }
-        lock(&self.inner.histories).get(&thread_id).cloned()
+        if let Some(history) = lock(&self.inner.histories).get(&key).cloned() {
+            return Some(history);
+        }
+        self.file_snapshot(thread_id, terminal_id)
     }
 
     /// Subscribe to the terminal's raw output stream.
@@ -399,18 +719,55 @@ impl Terminals {
         thread_id: i64,
     ) -> Result<(
         TerminalSnapshot,
-        broadcast::Receiver<Vec<u8>>,
+        broadcast::Receiver<(u64, Vec<u8>)>,
+        broadcast::Receiver<()>,
         broadcast::Receiver<()>,
     )> {
-        let Some(session) = self.session(thread_id) else {
-            if let Some(history) = lock(&self.inner.histories).get(&thread_id).cloned() {
+        self.subscribe_terminal(thread_id, DEFAULT_TERMINAL_ID).await
+    }
+
+    pub(crate) async fn subscribe_terminal(
+        &self,
+        thread_id: i64,
+        terminal_id: &str,
+    ) -> Result<(
+        TerminalSnapshot,
+        broadcast::Receiver<(u64, Vec<u8>)>,
+        broadcast::Receiver<()>,
+        broadcast::Receiver<()>,
+    )> {
+        self.subscribe_terminal_cursor(thread_id, terminal_id, None)
+            .await
+    }
+
+    /// Subscribe with an optional incremental-attach cursor
+    /// `(after_sequence, session_generation, max_history_bytes)`: when the
+    /// generation matches and every event after the cursor is still
+    /// retained, the snapshot carries only the delta (`incremental: true`);
+    /// otherwise it falls back to the full scrollback.
+    pub(crate) async fn subscribe_terminal_cursor(
+        &self,
+        thread_id: i64,
+        terminal_id: &str,
+        cursor: Option<(u64, String, usize)>,
+    ) -> Result<(
+        TerminalSnapshot,
+        broadcast::Receiver<(u64, Vec<u8>)>,
+        broadcast::Receiver<()>,
+        broadcast::Receiver<()>,
+    )> {
+        let key: TerminalKey = (thread_id, terminal_id.to_string());
+        let Some(session) = self.session_for(&key) else {
+            if let Some(mut history) = lock(&self.inner.histories).get(&key).cloned().or_else(|| self.file_snapshot(thread_id, terminal_id)) {
                 // A closed terminal with kept history has no live output; the
-                // sender is dropped so the caller's stream completes.
+                // senders are dropped so the caller's stream completes.
                 let (sender, receiver) = broadcast::channel(1);
                 let (clear_sender, clear_receiver) = broadcast::channel(1);
+                let (activity_sender, activity_receiver) = broadcast::channel(1);
                 drop(sender);
                 drop(clear_sender);
-                return Ok((history, receiver, clear_receiver));
+                drop(activity_sender);
+                return Ok((history, receiver, clear_receiver, activity_receiver));
             }
             bail!("terminal for thread {thread_id} is not open");
         };
@@ -420,28 +777,76 @@ impl Terminals {
         let scrollback = lock(&session.scrollback);
         let receiver = session.chunks.subscribe();
         let clear_receiver = session.clears.subscribe();
-        let snapshot = TerminalSnapshot {
-            text: scrollback.text(),
-            running: session.is_live(),
+        let activity_receiver = session.activity.subscribe();
+        let snapshot = match &cursor {
+            Some((after, generation, max_bytes))
+                if *generation == session.generation.load(Ordering::SeqCst).to_string() =>
+            {
+                let current = session.sequence.load(Ordering::SeqCst);
+                let covered = *after <= current
+                    && if scrollback.deltas.is_empty() {
+                        *after == current
+                    } else {
+                        scrollback
+                            .deltas
+                            .front()
+                            .is_some_and(|(oldest, _)| *after + 1 >= *oldest)
+                    };
+                if covered {
+                    let delta: Vec<u8> = scrollback
+                        .deltas
+                        .iter()
+                        .filter(|(seq, _)| seq > after)
+                        .flat_map(|(_, bytes)| bytes.iter().copied())
+                        .collect();
+                    if *max_bytes == 0 || delta.len() <= *max_bytes {
+                        let mut snap = session
+                            .snapshot_with_text(String::from_utf8_lossy(&delta).into_owned());
+                        snap.incremental = true;
+                        snap
+                    } else {
+                        session.snapshot_with_text(scrollback.text())
+                    }
+                } else {
+                    session.snapshot_with_text(scrollback.text())
+                }
+            }
+            _ => session.snapshot_with_text(scrollback.text()),
         };
         drop(scrollback);
-        Ok((snapshot, receiver, clear_receiver))
+        Ok((snapshot, receiver, clear_receiver, activity_receiver))
     }
 
-    /// (thread_id, running, pid) for every known terminal session.
-    pub(crate) async fn summaries(&self) -> Vec<(i64, bool, Option<u32>)> {
-        lock(&self.inner.sessions)
-            .values()
-            .map(|session| (session.thread_id, session.is_live(), session.pid))
+    /// (thread_id, terminal_id, running, pid) for every known session.
+    pub(crate) async fn summaries(&self) -> Vec<(i64, String, bool, Option<u32>)> {
+        self.session_snapshots()
+            .await
+            .iter()
+            .map(|s| (s.thread_id, s.terminal_id.clone(), s.running, s.pid))
             .collect()
+    }
+
+    /// Point-in-time snapshots for every live session (metadata stream).
+    pub(crate) async fn session_snapshots(&self) -> Vec<TerminalSnapshot> {
+        let sessions: Vec<Arc<Session>> = lock(&self.inner.sessions).values().cloned().collect();
+        sessions.iter().map(|session| session.snapshot()).collect()
     }
 
     /// Clear the scrollback for `thread_id` (the shell keeps running).
     pub(crate) async fn clear(&self, thread_id: i64) -> Result<()> {
-        let Some(session) = self.session(thread_id) else {
+        self.clear_terminal(thread_id, DEFAULT_TERMINAL_ID).await
+    }
+
+    pub(crate) async fn clear_terminal(&self, thread_id: i64, terminal_id: &str) -> Result<()> {
+        let key: TerminalKey = (thread_id, terminal_id.to_string());
+        let Some(session) = self.session_for(&key) else {
             bail!("terminal for thread {thread_id} is not open");
         };
-        lock(&session.scrollback).buffer.clear();
+        lock(&session.scrollback).clear();
+        self.truncate_history(thread_id, terminal_id);
+        session.sequence.fetch_add(1, Ordering::SeqCst);
+        session.generation.fetch_add(1, Ordering::SeqCst);
+        session.updated_at.store(epoch_secs(), Ordering::SeqCst);
         let _ = session.clears.send(());
         Ok(())
     }
@@ -463,26 +868,101 @@ impl Terminals {
         thread_id: i64,
         keep_history: bool,
     ) -> Result<()> {
-        let session = {
-            let mut sessions = lock(&self.inner.sessions);
-            sessions.remove(&thread_id)
+        self.close_terminal(thread_id, None, keep_history).await
+    }
+
+    /// Close one terminal (`Some(id)`) or every terminal of the thread
+    /// (`None`, upstream's omitted-terminalId close), optionally keeping
+    /// final scrollback for a later attach.
+    pub(crate) async fn close_terminal(
+        &self,
+        thread_id: i64,
+        terminal_id: Option<&str>,
+        keep_history: bool,
+    ) -> Result<()> {
+        let matches = |tid: &i64, id: &str| {
+            *tid == thread_id && terminal_id.is_none_or(|want| want.trim() == id)
         };
-        let snapshot = session.as_ref().map(|session| {
-            let mut snapshot = session.snapshot();
-            snapshot.running = false;
-            snapshot
-        });
-        if keep_history {
-            if let Some(snapshot) = snapshot {
-                lock(&self.inner.histories).insert(thread_id, snapshot);
+        let mut keys: Vec<TerminalKey> = {
+            let sessions = lock(&self.inner.sessions);
+            sessions
+                .keys()
+                .filter(|(tid, id)| matches(tid, id))
+                .cloned()
+                .collect()
+        };
+        // A terminal closed earlier with kept history has no session left;
+        // closing it again with deleteHistory must still drop that history.
+        {
+            let histories = lock(&self.inner.histories);
+            for key in histories.keys().filter(|(tid, id)| matches(tid, id)) {
+                if !keys.contains(key) {
+                    keys.push(key.clone());
+                }
             }
-        } else {
-            lock(&self.inner.histories).remove(&thread_id);
         }
-        let Some(session) = session else {
-            return Ok(());
-        };
-        close_session_async(session).await
+        // File-backed terminals (after a restart) live in neither map.
+        match terminal_id {
+            Some(want) => {
+                let key: TerminalKey = (thread_id, want.trim().to_string());
+                if !keys.contains(&key) {
+                    keys.push(key);
+                }
+            }
+            None => {
+                if let Some(dir) = self
+                    .history_dir
+                    .as_ref()
+                    .map(|d| d.join(thread_id.to_string()))
+                {
+                    if let Ok(entries) = std::fs::read_dir(dir) {
+                        for entry in entries.flatten() {
+                            if let Some(stem) =
+                                entry.path().file_stem().and_then(|s| s.to_str())
+                            {
+                                let key: TerminalKey =
+                                    (thread_id, stem.to_string());
+                                if !keys.contains(&key) {
+                                    keys.push(key);
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        for key in keys {
+            let session = {
+                let mut sessions = lock(&self.inner.sessions);
+                sessions.remove(&key)
+            };
+            let snapshot = session.as_ref().map(|session| {
+                let mut snapshot = session.snapshot();
+                snapshot.running = false;
+                if snapshot.status == "running" || snapshot.status == "starting" {
+                    snapshot.status = "exited".into();
+                }
+                snapshot
+            });
+            if keep_history {
+                if let Some(snapshot) = snapshot {
+                    lock(&self.inner.histories).insert(key.clone(), snapshot);
+                }
+            } else {
+                lock(&self.inner.histories).remove(&key);
+            }
+            if let Some(session) = session {
+                if !keep_history {
+                    session.history_suppressed.store(true, Ordering::SeqCst);
+                }
+                close_session_async(session).await?;
+            }
+            if !keep_history {
+                // After the kill: the reader can no longer resurrect it.
+                self.remove_history(key.0, &key.1);
+            }
+        }
+        Ok(())
     }
 
     /// Close every open terminal, terminating all shells. Intended for
@@ -523,12 +1003,13 @@ impl Terminals {
         self.inner.shutting_down.store(false, Ordering::SeqCst);
     }
 
-    fn session(&self, thread_id: i64) -> Option<Arc<Session>> {
-        lock(&self.inner.sessions).get(&thread_id).cloned()
+    fn session_for(&self, key: &TerminalKey) -> Option<Arc<Session>> {
+        lock(&self.inner.sessions).get(key).cloned()
     }
 
-    fn live_session(&self, thread_id: i64) -> Result<Arc<Session>> {
-        let Some(session) = self.session(thread_id) else {
+    fn live_session(&self, thread_id: i64, terminal_id: &str) -> Result<Arc<Session>> {
+        let key: TerminalKey = (thread_id, terminal_id.to_string());
+        let Some(session) = self.session_for(&key) else {
             bail!("terminal for thread {thread_id} is not open; open it first");
         };
         session.ensure_live()?;
@@ -546,8 +1027,25 @@ async fn close_session_async(session: Arc<Session>) -> Result<()> {
 /// `spawn_blocking`. On any failure after the shell was spawned, the shell
 /// is signalled for termination and the PTY is dropped, so a half-started
 /// terminal does not leave a running shell behind.
-fn create_session(thread_id: i64, cwd: PathBuf) -> Result<Arc<Session>> {
+fn create_session(
+    thread_id: i64,
+    terminal_id: &str,
+    cwd: PathBuf,
+    env_overlay: &[(String, String)],
+    history_path: Option<PathBuf>,
+) -> Result<Arc<Session>> {
     let cwd = resolve_cwd(&cwd)?;
+    // Preload persisted history (bounded tail) ahead of the new shell's
+    // output, mirroring upstream reading history from disk first.
+    let mut initial_history: VecDeque<u8> = VecDeque::new();
+    if let Some(path) = &history_path
+        && let Ok(mut bytes) = std::fs::read(path)
+    {
+        if bytes.len() > MAX_SCROLLBACK_BYTES {
+            bytes.drain(..bytes.len() - MAX_SCROLLBACK_BYTES);
+        }
+        initial_history = bytes.into_iter().collect();
+    }
     let (program, args) = interactive_shell();
 
     let pty_system = native_pty_system();
@@ -567,6 +1065,11 @@ fn create_session(thread_id: i64, cwd: PathBuf) -> Result<Arc<Session>> {
     }
     command.env("TERM", "xterm-256color");
     command.env("COLORTERM", "truecolor");
+    command.env("TERM_PROGRAM", "t3code");
+    command.env("AGENT_THREAD_ENV", thread_id.to_string());
+    for (name, value) in env_overlay {
+        command.env(name, value);
+    }
 
     let child = pair
         .slave
@@ -594,13 +1097,22 @@ fn create_session(thread_id: i64, cwd: PathBuf) -> Result<Arc<Session>> {
         }
     };
 
-    let scrollback = Arc::new(Mutex::new(Scrollback::default()));
+    let scrollback = Arc::new(Mutex::new(Scrollback {
+        buffer: initial_history,
+        ..Scrollback::default()
+    }));
     let (chunks, _) = broadcast::channel(BROADCAST_CAPACITY);
     let (clears, _) = broadcast::channel(8);
+    let (activity, _) = broadcast::channel(8);
     let running = Arc::new(AtomicBool::new(true));
     let closing = Arc::new(AtomicBool::new(false));
+    let history_suppressed = Arc::new(AtomicBool::new(false));
     let exited = Arc::new(AtomicBool::new(false));
     let reader_eof = Arc::new(AtomicBool::new(false));
+    let sequence = Arc::new(AtomicU64::new(0));
+    let exit_code = Arc::new(Mutex::new(None::<i32>));
+    let exit_signal = Arc::new(Mutex::new(None::<i32>));
+    let updated_at = Arc::new(AtomicU64::new(epoch_secs()));
 
     // The monitor thread owns the child handle and blocks in `wait`, which
     // is what reaps the shell. Nobody else waits on the child, so there is
@@ -611,7 +1123,22 @@ fn create_session(thread_id: i64, cwd: PathBuf) -> Result<Arc<Session>> {
             let running = Arc::clone(&running);
             let exited = Arc::clone(&exited);
             let scrollback = Arc::clone(&scrollback);
-            move || monitor_loop(child, running, exited, scrollback)
+            let exit_code = Arc::clone(&exit_code);
+            let exit_signal = Arc::clone(&exit_signal);
+            let sequence = Arc::clone(&sequence);
+            let updated_at = Arc::clone(&updated_at);
+            move || {
+                monitor_loop(
+                    child,
+                    running,
+                    exited,
+                    scrollback,
+                    exit_code,
+                    exit_signal,
+                    sequence,
+                    updated_at,
+                )
+            }
         });
     let monitor_handle = match monitor_handle {
         Ok(handle) => handle,
@@ -628,7 +1155,22 @@ fn create_session(thread_id: i64, cwd: PathBuf) -> Result<Arc<Session>> {
             let reader_eof = Arc::clone(&reader_eof);
             let scrollback = Arc::clone(&scrollback);
             let chunks = chunks.clone();
-            move || reader_loop(reader, scrollback, chunks, running, reader_eof)
+            let sequence = Arc::clone(&sequence);
+            let updated_at = Arc::clone(&updated_at);
+            let history_suppressed = Arc::clone(&history_suppressed);
+            move || {
+                reader_loop(
+                    reader,
+                    scrollback,
+                    chunks,
+                    running,
+                    reader_eof,
+                    sequence,
+                    updated_at,
+                    history_path,
+                    history_suppressed,
+                )
+            }
         });
     let reader_handle = match reader_handle {
         Ok(handle) => handle,
@@ -640,6 +1182,19 @@ fn create_session(thread_id: i64, cwd: PathBuf) -> Result<Arc<Session>> {
 
     Ok(Arc::new(Session {
         thread_id,
+        terminal_id: terminal_id.to_string(),
+        cwd: cwd.clone(),
+        env_overlay: env_overlay.to_vec(),
+        label: if terminal_id == DEFAULT_TERMINAL_ID {
+            "Terminal".to_string()
+        } else {
+            terminal_id.to_string()
+        },
+        sequence,
+        generation: AtomicU64::new(1),
+        exit_code,
+        exit_signal,
+        updated_at,
         pid,
         writer: Arc::new(Mutex::new(Some(writer))),
         master: Arc::new(Mutex::new(Some(pair.master))),
@@ -647,13 +1202,16 @@ fn create_session(thread_id: i64, cwd: PathBuf) -> Result<Arc<Session>> {
         scrollback,
         chunks,
         clears,
+        activity,
         running,
         closing,
+        history_suppressed,
         exited,
         reader_eof,
         size_rows: AtomicU16::new(DEFAULT_ROWS),
         size_cols: AtomicU16::new(DEFAULT_COLS),
         write_gate: AsyncMutex::new(()),
+        write_phase: Mutex::new(None),
         resize_gate: AsyncMutex::new(()),
         close_gate: Mutex::new(()),
         reader_handle: Mutex::new(Some(reader_handle)),
@@ -663,12 +1221,28 @@ fn create_session(thread_id: i64, cwd: PathBuf) -> Result<Arc<Session>> {
 
 /// Blocking reader loop: copies PTY output into the bounded scrollback and
 /// onto the broadcast channel until EOF/error, then records the exit.
+fn append_history_file(path: &Option<PathBuf>, bytes: &[u8]) {
+    if let Some(path) = path {
+        if let Some(parent) = path.parent() {
+            let _ = std::fs::create_dir_all(parent);
+        }
+        if let Ok(mut file) = std::fs::OpenOptions::new().create(true).append(true).open(path) {
+            use std::io::Write as _;
+            let _ = file.write_all(bytes);
+        }
+    }
+}
+
 fn reader_loop(
     mut reader: Box<dyn Read + Send>,
     scrollback: Arc<Mutex<Scrollback>>,
-    chunks: broadcast::Sender<Vec<u8>>,
+    chunks: broadcast::Sender<(u64, Vec<u8>)>,
     running: Arc<AtomicBool>,
     reader_eof: Arc<AtomicBool>,
+    sequence: Arc<AtomicU64>,
+    updated_at: Arc<AtomicU64>,
+    history_path: Option<PathBuf>,
+    history_suppressed: Arc<AtomicBool>,
 ) {
     let mut buffer = [0_u8; READ_CHUNK_BYTES];
     loop {
@@ -676,12 +1250,18 @@ fn reader_loop(
             Ok(0) => break,
             Ok(count) => {
                 let chunk = &buffer[..count];
+                if !history_suppressed.load(Ordering::SeqCst) {
+                    append_history_file(&history_path, chunk);
+                }
                 // Broadcast while holding the scrollback lock so that
                 // `subscribe` cannot slip between appending a chunk and
                 // publishing it (see `Terminals::subscribe`).
                 let mut state = lock(&scrollback);
                 state.append(chunk);
-                let _ = chunks.send(chunk.to_vec());
+                let seq = sequence.fetch_add(1, Ordering::SeqCst) + 1;
+                state.append_delta(seq, chunk);
+                updated_at.store(epoch_secs(), Ordering::SeqCst);
+                let _ = chunks.send((seq, chunk.to_vec()));
             }
             Err(error) if error.kind() == std::io::ErrorKind::Interrupted => continue,
             Err(error) => {
@@ -702,26 +1282,115 @@ fn reader_loop(
             }
             _ => b"\r\n[Terminal exited]\r\n".to_vec(),
         };
+        if !history_suppressed.load(Ordering::SeqCst) {
+            append_history_file(&history_path, &marker);
+        }
         state.append(&marker);
-        let _ = chunks.send(marker);
+        let seq = sequence.fetch_add(1, Ordering::SeqCst) + 1;
+        state.append_delta(seq, &marker);
+        let _ = chunks.send((seq, marker));
     }
 }
 
+/// Whether `pid` currently has any living child process (Linux `/proc`
+/// scan by parent pid). Used for `hasRunningSubprocess`.
+#[cfg(target_os = "linux")]
+fn pid_has_children(pid: Option<u32>) -> bool {
+    let Some(pid) = pid else { return false };
+    let Ok(entries) = std::fs::read_dir("/proc") else {
+        return false;
+    };
+    for entry in entries.flatten() {
+        let name = entry.file_name();
+        let Some(name) = name.to_str() else { continue };
+        if !name.chars().all(|c| c.is_ascii_digit()) {
+            continue;
+        }
+        let Ok(stat) = std::fs::read_to_string(entry.path().join("stat")) else {
+            continue;
+        };
+        // Format: pid (comm) state ppid ... — comm may contain spaces, so
+        // parse fields after the last ')'.
+        let Some(after) = stat.rsplit(')').next() else {
+            continue;
+        };
+        let mut fields = after.split_whitespace();
+        let _state = fields.next();
+        if fields.next().is_some_and(|ppid| ppid.parse::<u32>() == Ok(pid)) {
+            return true;
+        }
+    }
+    false
+}
+
+#[cfg(not(target_os = "linux"))]
+fn pid_has_children(_pid: Option<u32>) -> bool {
+    false
+}
+
+/// Map a portable-pty signal description (libc `strsignal` text or a
+/// `SIG*` name, depending on platform) to its signal number.
+fn signal_number(description: &str) -> Option<i32> {
+    let n = match description {
+        "Hangup" | "SIGHUP" => 1,
+        "Interrupt" | "SIGINT" => 2,
+        "Quit" | "SIGQUIT" => 3,
+        "Illegal instruction" | "SIGILL" => 4,
+        "Trace/breakpoint trap" | "SIGTRAP" => 5,
+        "Aborted" | "SIGABRT" | "SIGIOT" => 6,
+        "Bus error" | "SIGBUS" => 7,
+        "Floating point exception" | "SIGFPE" => 8,
+        "Killed" | "SIGKILL" => 9,
+        "User defined signal 1" | "SIGUSR1" => 10,
+        "Segmentation fault" | "SIGSEGV" => 11,
+        "User defined signal 2" | "SIGUSR2" => 12,
+        "Broken pipe" | "SIGPIPE" => 13,
+        "Alarm clock" | "SIGALRM" => 14,
+        "Terminated" | "SIGTERM" => 15,
+        "Stack fault" | "SIGSTKFLT" => 16,
+        "Child exited" | "SIGCHLD" => 17,
+        "Continued" | "SIGCONT" => 18,
+        "Stopped (signal)" | "SIGSTOP" => 19,
+        "Stopped" | "SIGTSTP" => 20,
+        _ => return None,
+    };
+    Some(n)
+}
+
 /// Blocking monitor loop: waits for (and thereby reaps) the shell, then
-/// publishes its exit. Runs until the shell exits, however long that is.
+/// publishes its exit code/signal. Runs until the shell exits.
 fn monitor_loop(
     mut child: Box<dyn Child + Send + Sync>,
     running: Arc<AtomicBool>,
     exited: Arc<AtomicBool>,
     scrollback: Arc<Mutex<Scrollback>>,
+    exit_code: Arc<Mutex<Option<i32>>>,
+    exit_signal: Arc<Mutex<Option<i32>>>,
+    sequence: Arc<AtomicU64>,
+    updated_at: Arc<AtomicU64>,
 ) {
     let note = match child.wait() {
-        Ok(status) if status.success() => String::new(),
-        Ok(status) => status.to_string(),
+        Ok(status) => {
+            match status.signal() {
+                Some(description) => {
+                    *lock(&exit_signal) = signal_number(description);
+                }
+                None => {
+                    *lock(&exit_code) = Some(status.exit_code() as i32);
+                }
+            }
+            if status.success() {
+                String::new()
+            } else {
+                status.to_string()
+            }
+        }
         Err(error) => format!("could not be reaped ({error})"),
     };
     exited.store(true, Ordering::SeqCst);
     running.store(false, Ordering::SeqCst);
+    sequence.fetch_add(1, Ordering::SeqCst);
+    updated_at.store(epoch_secs(), Ordering::SeqCst);
     lock(&scrollback).exit_status = Some(note);
     // `child` is dropped here, after `wait` has reaped the process.
 }
@@ -1277,14 +1946,14 @@ mod tests {
         write_str(&terminals, thread_id, "export PTY_TEST_MARKER=alive-1001\n").await;
         wait_for_text(&terminals, thread_id, "alive-1001").await;
 
-        // Idempotent open with a different cwd keeps the live shell,
-        // including its state.
+        // Upstream: reopening a live terminal with a different cwd is a
+        // launch-context change and restarts the shell (state is lost).
         terminals
             .open(thread_id, other_dir.path().to_path_buf())
             .await
-            .expect("second open should be idempotent");
+            .expect("second open restarts with the new cwd");
         write_str(&terminals, thread_id, "echo marker:$PTY_TEST_MARKER\n").await;
-        wait_for_text(&terminals, thread_id, "marker:alive-1001").await;
+        wait_for_text(&terminals, thread_id, "marker:\r\n").await;
 
         // Oversized and zero-size handling.
         let error = terminals
@@ -1320,7 +1989,7 @@ mod tests {
         // Exiting the shell leaves a readable, not-running snapshot...
         write_str(&terminals, thread_id, "exit\n").await;
         let exited = wait_for_running(&terminals, thread_id, false).await;
-        assert!(exited.text.contains("marker:alive-1001"));
+        assert!(exited.text.contains("marker:\r\n"));
 
         // ...writes and resizes now fail clearly...
         assert!(
@@ -1377,7 +2046,9 @@ mod tests {
                 .contains("alpha-3001")
         );
 
-        // Racing opens for a live thread must not replace its shell.
+        // Racing opens for a live thread serialize: the first restarts it
+        // for the new cwd (upstream launch-context change), the second
+        // then keeps that fresh shell.
         let (a, b) = tokio::join!(
             terminals.open(first, other_dir.path().to_path_buf()),
             terminals.open(first, other_dir.path().to_path_buf())
@@ -1390,7 +2061,7 @@ mod tests {
             "echo isolation-after-reopen:$ISOLATION_MARKER\n",
         )
         .await;
-        wait_for_text(&terminals, first, "isolation-after-reopen:alpha-3001").await;
+        wait_for_text(&terminals, first, "isolation-after-reopen:\r\n").await;
 
         terminals.close(first).await.expect("close first");
         terminals.close(second).await.expect("close second");
@@ -1407,7 +2078,7 @@ mod tests {
             .open(thread_id, dir.path().to_path_buf())
             .await
             .expect("open terminal");
-        let (_snapshot, _output, mut cleared) = terminals
+        let (_snapshot, _output, mut cleared, _activity) = terminals
             .subscribe(thread_id)
             .await
             .expect("subscribe to terminal");
@@ -1435,7 +2106,7 @@ mod tests {
             .await
             .expect("open terminal");
 
-        let (snapshot, mut receiver, _clears) = terminals
+        let (snapshot, mut receiver, _clears, _activity) = terminals
             .subscribe(thread_id)
             .await
             .expect("subscribe to terminal");
@@ -1451,7 +2122,7 @@ mod tests {
                 .any(|window| window == needle.as_slice())
             {
                 match receiver.recv().await {
-                    Ok(chunk) => seen.extend_from_slice(&chunk),
+                    Ok((_sequence, chunk)) => seen.extend_from_slice(&chunk),
                     Err(broadcast::error::RecvError::Lagged(_)) => continue,
                     Err(broadcast::error::RecvError::Closed) => break,
                 }
@@ -1524,4 +2195,237 @@ mod tests {
         // Shutdown is idempotent.
         terminals.shutdown().await;
     }
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn two_terminals_on_one_thread_stay_isolated() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let terminals = Terminals::default();
+        let thread_id = 9001;
+        terminals
+            .open_terminal(thread_id, "term-a", dir.path().to_path_buf(), &[])
+            .await
+            .expect("open term-a");
+        terminals
+            .open_terminal(thread_id, "term-b", dir.path().to_path_buf(), &[])
+            .await
+            .expect("open term-b");
+        terminals
+            .write_terminal(thread_id, "term-a", b"echo alpha-9001\n".to_vec())
+            .await
+            .expect("write a");
+        terminals
+            .write_terminal(thread_id, "term-b", b"echo beta-9001\n".to_vec())
+            .await
+            .expect("write b");
+        let deadline = std::time::Instant::now() + Duration::from_secs(10);
+        loop {
+            let a = terminals
+                .snapshot_terminal(thread_id, "term-a")
+                .await
+                .expect("snapshot a");
+            let b = terminals
+                .snapshot_terminal(thread_id, "term-b")
+                .await
+                .expect("snapshot b");
+            if a.text.contains("alpha-9001") && b.text.contains("beta-9001") {
+                assert!(!a.text.contains("beta-9001"));
+                assert!(!b.text.contains("alpha-9001"));
+                assert_eq!(a.terminal_id, "term-a");
+                assert_eq!(b.terminal_id, "term-b");
+                assert!(a.pid.is_some() && b.pid.is_some());
+                assert_ne!(a.pid, b.pid);
+                assert_eq!(a.status, "running");
+                assert!(a.sequence > 0);
+                break;
+            }
+            assert!(
+                std::time::Instant::now() < deadline,
+                "timed out waiting for isolated output: a={:?} b={:?}",
+                a.text,
+                b.text
+            );
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+        terminals
+            .close_terminal(thread_id, Some("term-a"), false)
+            .await
+            .expect("close a");
+        assert!(
+            terminals
+                .snapshot_terminal(thread_id, "term-a")
+                .await
+                .is_none()
+        );
+        assert!(
+            terminals
+                .snapshot_terminal(thread_id, "term-b")
+                .await
+                .is_some()
+        );
+        terminals
+            .close_terminal(thread_id, None, false)
+            .await
+            .expect("close all");
+        assert!(
+            terminals
+                .snapshot_terminal(thread_id, "term-b")
+                .await
+                .is_none()
+        );
+        terminals.shutdown().await;
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn exit_code_env_overlay_and_cwd_restart_are_captured() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let other = tempfile::tempdir().expect("tempdir");
+        let terminals = Terminals::default();
+        let thread_id = 9002;
+        terminals
+            .open_terminal(
+                thread_id,
+                "default",
+                dir.path().to_path_buf(),
+                &[("WB_MARKER".to_string(), "overlay-9002".to_string())],
+            )
+            .await
+            .expect("open");
+        let first = terminals.snapshot(thread_id).await.expect("snapshot");
+        assert!(first.pid.is_some());
+        // Reopening the same terminal id with a different cwd restarts it.
+        terminals
+            .open_terminal(
+                thread_id,
+                "default",
+                other.path().to_path_buf(),
+                &[("WB_MARKER".to_string(), "overlay-9002".to_string())],
+            )
+            .await
+            .expect("reopen other cwd");
+        let restarted = terminals.snapshot(thread_id).await.expect("snapshot");
+        assert_ne!(restarted.pid, first.pid);
+        terminals
+            .write(thread_id, b"echo val=$WB_MARKER\n".to_vec())
+            .await
+            .expect("write echo");
+        wait_for_text(&terminals, thread_id, "val=overlay-9002").await;
+        terminals
+            .write(thread_id, b"exit 7\n".to_vec())
+            .await
+            .expect("write exit");
+        let deadline = std::time::Instant::now() + Duration::from_secs(10);
+        loop {
+            let snapshot = terminals.snapshot(thread_id).await.expect("snapshot");
+            if snapshot.status == "exited" {
+                assert_eq!(snapshot.exit_code, Some(7));
+                assert_eq!(snapshot.exit_signal, None);
+                assert!(snapshot.pid.is_some());
+                break;
+            }
+            assert!(
+                std::time::Instant::now() < deadline,
+                "timed out waiting for exit: {snapshot:?}"
+            );
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+        terminals.shutdown().await;
+    }
+
+    async fn wait_for_count(
+        terminals: &Terminals,
+        thread_id: i64,
+        needle: &str,
+        count: usize,
+    ) -> TerminalSnapshot {
+        let deadline = Instant::now() + Duration::from_secs(10);
+        loop {
+            let snapshot = terminals
+                .snapshot(thread_id)
+                .await
+                .expect("terminal should exist while waiting for output");
+            if snapshot.text.matches(needle).count() >= count {
+                return snapshot;
+            }
+            assert!(
+                Instant::now() < deadline,
+                "timed out waiting for {count} occurrences of {needle:?}; snapshot tail: {:?}",
+                tail_text(&snapshot.text)
+            );
+            tokio::time::sleep(Duration::from_millis(25)).await;
+        }
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn history_persists_across_restart_and_cursors_go_incremental() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let hist_dir = dir.path().join("terminal-history");
+        let thread_id = 9101;
+        let terminals = Terminals::with_history_dir(hist_dir.clone());
+        terminals
+            .open(thread_id, dir.path().to_path_buf())
+            .await
+            .expect("open");
+        wait_for_running(&terminals, thread_id, true).await;
+        write_str(&terminals, thread_id, "echo hist-marker-9101\n").await;
+        // The marker appears twice when the output lands: once in the
+        // echoed command line, once as the command's output.
+        wait_for_count(&terminals, thread_id, "hist-marker-9101", 2).await;
+        let before = terminals.snapshot(thread_id).await.expect("snapshot");
+        let generation = before.session_generation.to_string();
+        let cursor_seq = before.sequence;
+        write_str(&terminals, thread_id, "echo delta-marker-9101\n").await;
+        wait_for_count(&terminals, thread_id, "delta-marker-9101", 2).await;
+
+        // Incremental attach from the earlier cursor: only the delta, and
+        // a stale generation falls back to the full snapshot.
+        let (delta, _, _, _) = terminals
+            .subscribe_terminal_cursor(
+                thread_id,
+                "default",
+                Some((cursor_seq, generation.clone(), 0)),
+            )
+            .await
+            .expect("incremental subscribe");
+        assert!(delta.incremental, "{delta:?}");
+        assert!(delta.text.contains("delta-marker-9101"));
+        assert!(!delta.text.contains("hist-marker-9101"));
+        let (full, _, _, _) = terminals
+            .subscribe_terminal_cursor(thread_id, "default", Some((cursor_seq, "stale".into(), 0)))
+            .await
+            .expect("full subscribe");
+        assert!(!full.incremental);
+        assert!(full.text.contains("hist-marker-9101"));
+
+        terminals
+            .close_terminal(thread_id, Some("default"), true)
+            .await
+            .expect("close keeping history");
+
+        // A fresh manager over the same history dir serves the kept
+        // scrollback as an exited snapshot (server-restart behaviour).
+        let restarted = Terminals::with_history_dir(hist_dir);
+        let kept = restarted
+            .snapshot_terminal(thread_id, "default")
+            .await
+            .expect("persisted snapshot");
+        assert_eq!(kept.status, "exited");
+        assert!(kept.text.contains("hist-marker-9101"));
+
+        // deleteHistory removes the persisted file even with no live
+        // session in this manager.
+        restarted
+            .close_terminal(thread_id, Some("default"), false)
+            .await
+            .expect("close deleting history");
+        assert!(
+            restarted
+                .snapshot_terminal(thread_id, "default")
+                .await
+                .is_none()
+        );
+        restarted.shutdown().await;
+    }
+
 }

@@ -1,9 +1,9 @@
 # Workbench parity tracker
 
-## Handoff (2026-12-10, project-model batch)
+## Handoff (2026-12-10, project-model + terminal batches)
 
-Current exact status-column counts: **71 Exercised / 414 Partial / 27
-Pending / 0 Unverified**. `cargo test` is green (375 unit + 85 HTTP,
+Current exact status-column counts: **76 Exercised / 409 Partial / 27
+Pending / 0 Unverified**. `cargo test` is green (378 unit + 86 HTTP,
 mobile/desktop suites included) and `cargo build` succeeds; the worktree is
 clean at the commit that records this handoff. No provider cap was hit and
 no new externally blocked dependency surfaced.
@@ -53,13 +53,27 @@ Known deliberate deviations: project ids are server-assigned (client
 `projectId` ignored; single-environment server), and projects declaring
 `t3.json` `worktreeLayout.create` keep the single-checkout layout.
 
+Just finished in the terminal batch: terminals are now keyed by
+`(threadId, terminalId)` with client-chosen ids, real pid/exit-code/
+exit-signal/status/sequence/sessionGeneration/cols/rows in snapshots,
+env overlays with upstream launch-context restart, split-write phase
+sequencing plus binary writes and the `expectedPid` guard, sequenced
+output/exited/cleared/activity/closed stream events, incremental attach
+cursors with generation fallback, persisted per-terminal history files
+(reloaded after restart, deleted by `deleteHistory`), and a keyed
+metadata stream with real subprocess detection. Exercised by
+`terminal_multiple_ids_run_isolated_shells_over_websocket` and the
+`pty::tests` multi-terminal/exit-code/history/cursor tests (two
+pre-existing lifecycle tests updated to upstream restart-on-cwd-change
+semantics). `terminal.resize` stays Partial: the shared viewer grid is
+not implemented.
+
 Next three batches:
 
-1. Terminal/preview closure: terminalId-keyed multi-terminal sessions
-   with real pid/exit codes, started/exited/activity events and
-   sequences; shared resize grids; then persisted preview profiles with
-   profile-backed Chromium, `reportProfiles`/`clearProfile`, the preset
-   catalog, and live `preview.adjust` verification.
+1. Preview closure: persisted preview profiles with profile-backed
+   Chromium, `reportProfiles`/`clearProfile`, the device preset catalog,
+   fill/zoom fidelity, live `preview.adjust` verification; plus the
+   shared terminal resize grid.
 2. Forge/PR closure: PR detail capabilities/counts/reviewers/checks,
    `pullRequests.diffFileContents` + `POST /api/pull-requests/diff`,
    projectClone progress/cancel-kills/repository info.
@@ -785,11 +799,11 @@ snapshots instead of domain events/patches. Method strings are the raw
 | `review.getBranchCommits` | WS `review.getBranchCommits` (`src/ws.rs` → `git log` range, 100 cap; absent `baseRef` resolves the checkout's default branch via `workspace::default_branch`) | Exercised | `tests/http.rs review_branch_commits_defaults_to_the_default_branch`: on a feature branch, both an absent baseRef and `baseRef: main` return the feature commit; `websocket_rpc_probe_projection_subscribe_and_launch` confirms a checkout on main returns no commits since the default branch. |
 | `review.getDiffPreview` | WS `review.getDiffPreview` (`src/ws.rs`: `sourceKind` filter; both working-tree and branch-range sources with per-file additions/deletions, optional content fingerprints and `metadataOnly`/`patchesDeferred`; commit sources diff `<sha>^..<sha>` with subject and parent; optional single-file narrowing); run-diff panel | Exercised | `tests/http.rs review_diff_preview_serves_both_sources_files_and_commit_diffs`: a dirty feature branch returns both sources, the working-tree file stat carries a fingerprint, the branch-range stats show the added/modified/deleted files, `metadataOnly` returns an empty patch with `patchesDeferred` and files, a `file` request narrows patch and files, and `commitSha` returns a commit source with subject/parent/file stats. |
 | `review.getDiffFileContents` | WS `review.getDiffFileContents` (`src/ws.rs`: working-tree old revision from `baseRef`/HEAD, branch-range old side at the merge base, commit side validated against the selected parent; `new`/`deleted` change types return an empty side; binary files are refused like upstream); files panel | Exercised | `tests/http.rs review_diff_preview_serves_both_sources_files_and_commit_diffs`: branch-range reads the merge-base and working-copy sides, `new` returns an empty old side, `deleted` an empty new side, a commit reads both refs, and a NUL-containing file fails with the binary-file refusal. |
-| `terminal.open` | WS `terminal.open` (`src/ws.rs` → `pty::Terminals::open`); also `POST /api/v1/threads/{id}/terminal/session {operation:open}` | Partial | Exercised 2026-12-09 over a real websocket + PTY shell. Gaps: one terminal per thread (upstream client-chosen terminalIds per thread), `pid`/exit codes null, env overrides ignored |
-| `terminal.attach` | WS `terminal.attach` stream (`src/ws.rs`: snapshot chunk, then output chunks from PTY broadcast; opens if absent given cwd) | Partial | Exercised 2026-12-09 (snapshot + live `echo` output). Gaps: output decoded lossily to UTF-8 strings, no sequence/incremental attach cursors, no started/exited/activity events |
-| `terminal.observe` | WS `terminal.observe` stream (same loop, never auto-opens); also `GET .../terminal/output` + SSE | Partial | Exercised 2026-12-09 (observe on closed terminal = Die defect Exit). Gaps as attach |
-| `terminal.write` | WS `terminal.write` (`src/ws.rs` → `pty::write`); also session `{operation:input}` | Partial | Exercised 2026-12-09 (`echo` round-trip). Gaps: bracketed-paste/binary phase inputs treated as plain text |
-| `terminal.resize` | WS `terminal.resize` (`src/ws.rs` → `pty::resize`); also session `{operation:resize}` | Partial | Exercised 2026-12-09. Gap: grid is per-thread, not shared across viewers |
+| `terminal.open` | WS `terminal.open` (`src/ws.rs` → `pty::Terminals::open_terminal`, keyed `(threadId, terminalId)`; also `POST /api/v1/threads/{id}/terminal/session {operation:open}`) | Exercised | 2026-12-10 `tests/http.rs terminal_multiple_ids_run_isolated_shells_over_websocket` (two client-chosen ids on one thread run isolated shells with distinct real pids, cols/rows/sequence/sessionGeneration in the snapshot) and `pty::tests::two_terminals_on_one_thread_stay_isolated` + `exit_code_env_overlay_and_cwd_restart_are_captured` (env overlay reaches the shell, reopen with changed cwd/env restarts, `exit 7` recorded). History persists per terminal under `<data-dir>/terminal-history` and reloads after restart (`history_persists_across_restart_and_cursors_go_incremental`). Spawn failures answer as transport errors rather than upstream's retained `error` snapshot (the §5 Die-body difference) |
+| `terminal.attach` | WS `terminal.attach` stream (`src/ws.rs`: snapshot chunk, then sequenced output/exited/cleared/activity/closed events from PTY broadcast; opens if absent unless `resume`; `restartIfNotRunning` honoured) | Exercised | Same 2026-12-10 WS test (snapshot carries the opened pid; live output events carry `sequence`; attached `term-env` stream receives the `exited` event with `exitCode: 7`) plus `pty::tests::history_persists_across_restart_and_cursors_go_incremental` (incremental cursor returns only the delta with `incremental:true`; stale generation falls back to full). A terminal restarted mid-attach ends the stream with `closed` (re-attach gets the fresh snapshot) rather than upstream's in-stream `restarted` event |
+| `terminal.observe` | WS `terminal.observe` stream (same loop, never auto-opens); also `GET .../terminal/output` + SSE | Exercised | 2026-12-10 same WS suite (observe after close-all is a Failure exit; observe of a kept-history terminal serves the exited snapshot — `terminal_close_keep_history_serves_the_final_scrollback`); mid-stream close emits the `closed` event |
+| `terminal.write` | WS `terminal.write` (`src/ws.rs` → `pty::Terminals::write_terminal`/`write_phase_note`); also session `{operation:input}` | Exercised | Same suites plus `pty` lifecycle tests: plain and binary (byte-per-code-unit) writes round-trip, `expectedPid` guard refuses a changed process, bracketed-paste/plain-write phase sequencing is enforced (`start`/`continue`/`end`/`abort`, abort discards). Single-owner `reply` routing is not implemented |
+| `terminal.resize` | WS `terminal.resize` (`src/ws.rs` → `pty::Terminals::resize_terminal`, per `(threadId, terminalId)`); also session `{operation:resize}` | Partial | Exercised 2026-12-09 and 2026-12-10 (`terminal_multiple_ids_run_isolated_shells_over_websocket` resizes a named terminal; resize broadcasts sequenced `activity{cols,rows}` to attached viewers). Gap: the PTY grid is still last-writer-wins per terminal, not upstream's shared per-axis-minimum across attached viewers |
 | `terminal.clear` | WS `terminal.clear` (`src/ws.rs` → `pty::clear` resets scrollback and signals watchers; the WS output stream emits a `cleared` event and the SSE stream emits `cleared`) | Exercised | `cargo test --lib pty::tests::clear_signals_observers_and_resets_scrollback`: a subscriber receives the clear signal and the marker is gone from the snapshot; the existing terminal suite covers the WS/SSE clear path. |
 | `terminal.close` | WS `terminal.close` (`src/ws.rs` → `pty::close_with_history`: `deleteHistory:false` keeps the final scrollback for a later observe/attach, otherwise it is dropped); also session `{operation:close}` | Exercised | 2026-12-09 close was exercised; `tests/http.rs terminal_close_keep_history_serves_the_final_scrollback` now verifies that a kept shell marker survives close with an `exited` status, and a later `deleteHistory:true` removes it. |
 | `preview.open` | WS and the Browser surface in a thread (`src/preview.rs`, `src/preview/chromium.rs`, `assets/workbench-browser.js`) | Partial | 2026-12-09 Chromium opened a loopback development fixture and streamed live JPEG frames. The WS sweep opens and lists a desktop-runtime registry entry. Native desktop hosting, browser availability/setup error variants, saved profiles and popup handling are pending. |
@@ -974,7 +988,7 @@ Rust analogues: forge panels + `/api/v1/threads/{id}/forge*`
 | `vcs.refreshBranch` | git panel | Partial |
 | `subscribeWorktreeSetup` | WS stream (`src/ws.rs`: emits `null` (no active attempt) then holds; worktree creation here is synchronous so no attempt is ever active) | Partial | Exercised 2026-12-09 by the ws-sweep test (null chunk, Interrupt stops). Gaps: no staged setup pipeline (fetch/checkout/submodules/setup-script/agent stages) exists to report |
 | `worktreeSetup.cancel` | WS (`src/ws.rs` → `{cancelled:false}` always) | Partial | Same test. Gap as subscribeWorktreeSetup |
-| `subscribeTerminalMetadata` | WS `subscribeTerminalMetadata` (`src/ws.rs`: snapshot chunk + 2s-polled upsert/remove from `pty::summaries`) | Partial | Exercised 2026-12-09 over a real websocket (reopened terminal appears in snapshot). Gaps: one terminal per thread (terminalId always "default"), hasRunningSubprocess mirrors liveness only |
+| `subscribeTerminalMetadata` | WS `subscribeTerminalMetadata` (`src/ws.rs`: snapshot chunk + upsert/remove diffed from `pty::Terminals::session_snapshots`, keyed `(threadId, terminalId)`) | Exercised | 2026-12-09 over a real websocket, updated 2026-12-10 with the keyed multi-terminal suite (real terminalIds, status/pid/exit codes, `hasRunningSubprocess` from live child processes on Linux). Polling transport (2s tick) rather than event-driven upserts; event shapes identical |
 | `subscribePreviewEvents` | WS broadcast of opened, navigated, resized, failed, and closed events from `src/preview.rs` | Partial | The WS sweep checks the opened event and uses Interrupt on the subscription. Upstream desktop/gateway emitters are pending. |
 | `subscribeHtmlPreviewTheme` | WS stream (`src/ws.rs`: validates appearance/colors, stores per-thread theme in `App.html_preview_themes`, acks `true`, holds open) | Partial | Exercised 2026-12-09 by the ws-sweep test. Gaps: stored themes have no desktop-preview consumer (no interactive previews), color validation is pattern-level |
 | `subscribeDiscoveredLocalServers` | WS stream and Linux TCP listener discovery for running terminal descendants (`src/local_servers.rs`) | Partial | 2026-12-09 live websocket received an empty snapshot, a scratch PTY-owned HTTP listener with thread attribution, then removal after terminal shutdown. A separate listener stayed out of the results. Configured URL probing, agent attribution, other interfaces, and non-Linux discovery remain pending. |

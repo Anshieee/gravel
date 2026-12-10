@@ -13338,6 +13338,249 @@ async fn task_folder_add_repository_creates_multi_repo_worktrees() -> Result<()>
 }
 
 #[tokio::test]
+async fn terminal_multiple_ids_run_isolated_shells_over_websocket() -> Result<()> {
+    use futures_util::{SinkExt as _, StreamExt as _};
+
+    type Socket =
+        tokio_tungstenite::WebSocketStream<tokio_tungstenite::MaybeTlsStream<tokio::net::TcpStream>>;
+
+    async fn send(socket: &mut Socket, id: u64, tag: &str, payload: Value) -> Result<()> {
+        socket
+            .send(tokio_tungstenite::tungstenite::Message::Text(
+                json!({"_tag": "Request", "id": id, "tag": tag, "payload": payload, "headers": []})
+                    .to_string()
+                    .into(),
+            ))
+            .await?;
+        Ok(())
+    }
+
+    async fn collect_until<F: Fn(&Value) -> bool>(
+        socket: &mut Socket,
+        max_frames: usize,
+        done: F,
+    ) -> Result<Vec<Value>> {
+        let mut frames = Vec::new();
+        for _ in 0..max_frames {
+            let frame = socket.next().await.expect("frame")?;
+            let reply: Value = serde_json::from_str(&frame.into_text()?)?;
+            let finished = done(&reply);
+            frames.push(reply);
+            if finished {
+                break;
+            }
+        }
+        Ok(frames)
+    }
+
+    fn chunk_values<'a>(frames: &'a [Value], request_id: u64) -> Vec<&'a Value> {
+        frames
+            .iter()
+            .filter(|f| f["requestId"] == json!(request_id))
+            .filter_map(|f| f["values"].as_array())
+            .flatten()
+            .collect()
+    }
+
+    let directory = tempfile::tempdir()?;
+    let store = Store::open(Path::new(":memory:"))?;
+    let project = store.add_project(directory.path().to_str().unwrap(), "Terms")?;
+    let thread = store.add_thread(
+        project.id,
+        &project.path,
+        &workbench::store::ThreadSettings {
+            title: "Terms thread".into(),
+            provider: "codex".into(),
+            model: None,
+            writable: true,
+        },
+    )?;
+    let server = Server::new(store.clone(), directory.path().join("wt"), None, None)?;
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
+    let addr = listener.local_addr()?;
+    let serve_router = server.router();
+    let serve = tokio::spawn(async move {
+        let _ = axum::serve(listener, serve_router).await;
+    });
+    let (mut socket, _) =
+        tokio_tungstenite::connect_async(format!("ws://{addr}/ws?orchestrationProtocol=2"))
+            .await?;
+    let tid = thread.id.to_string();
+
+    send(
+        &mut socket,
+        1,
+        "terminal.open",
+        json!({"threadId": tid, "terminalId": "term-1", "cwd": directory.path(), "cols": 100, "rows": 40}),
+    )
+    .await?;
+    let frames = collect_until(&mut socket, 5, |f| f["requestId"] == json!(1)).await?;
+    let opened = &frames.last().expect("open reply")["exit"]["value"];
+    assert_eq!(opened["terminalId"], "term-1");
+    assert_eq!(opened["status"], "running");
+    assert_eq!(opened["cols"], 100);
+    assert_eq!(opened["rows"], 40);
+    assert!(opened["pid"].as_i64().is_some_and(|pid| pid > 0), "{opened}");
+    assert!(opened["sequence"].as_u64().is_some());
+    assert!(opened["sessionGeneration"].as_str().is_some_and(|s| !s.is_empty()));
+    let pid1 = opened["pid"].clone();
+
+    send(
+        &mut socket,
+        2,
+        "terminal.open",
+        json!({"threadId": tid, "terminalId": "term-2", "cwd": directory.path()}),
+    )
+    .await?;
+    let frames = collect_until(&mut socket, 5, |f| f["requestId"] == json!(2)).await?;
+    let opened2 = &frames.last().expect("open2 reply")["exit"]["value"];
+    assert_ne!(opened2["pid"], pid1, "second terminal must be its own shell");
+
+    send(
+        &mut socket,
+        3,
+        "terminal.attach",
+        json!({"threadId": tid, "terminalId": "term-1"}),
+    )
+    .await?;
+    let frames = collect_until(&mut socket, 5, |f| {
+        f["requestId"] == json!(3) && f["values"][0]["type"] == "snapshot"
+    })
+    .await?;
+    let snap = &chunk_values(&frames, 3)[0]["snapshot"];
+    assert_eq!(snap["pid"], pid1);
+    assert_eq!(snap["terminalId"], "term-1");
+
+    send(
+        &mut socket,
+        4,
+        "terminal.write",
+        json!({"threadId": tid, "terminalId": "term-1", "data": "echo one-111\n"}),
+    )
+    .await?;
+    send(
+        &mut socket,
+        5,
+        "terminal.write",
+        json!({"threadId": tid, "terminalId": "term-2", "data": "echo two-222\n"}),
+    )
+    .await?;
+    let frames = collect_until(&mut socket, 40, |f| {
+        f["requestId"] == json!(3)
+            && f["values"][0]["data"].as_str().is_some_and(|d| d.contains("one-111"))
+    })
+    .await?;
+    let output: String = chunk_values(&frames, 3)
+        .iter()
+        .filter(|v| v["type"] == "output")
+        .filter_map(|v| v["data"].as_str())
+        .collect();
+    assert!(output.contains("one-111"), "term-1 output: {output:?}");
+    assert!(
+        !output.contains("two-222"),
+        "term-1 must not see term-2 output: {output:?}"
+    );
+    assert!(
+        chunk_values(&frames, 3)
+            .iter()
+            .filter(|v| v["type"] == "output")
+            .all(|v| v["sequence"].as_u64().is_some()),
+        "output events carry sequences"
+    );
+
+    // Env overlay reaches the spawned shell; exit surfaces code + event.
+    send(
+        &mut socket,
+        6,
+        "terminal.open",
+        json!({"threadId": tid, "terminalId": "term-env", "cwd": directory.path(), "env": {"WB_WS": "ws-overlay"}}),
+    )
+    .await?;
+    let _ = collect_until(&mut socket, 5, |f| f["requestId"] == json!(6)).await?;
+    send(
+        &mut socket,
+        7,
+        "terminal.attach",
+        json!({"threadId": tid, "terminalId": "term-env"}),
+    )
+    .await?;
+    let _ = collect_until(&mut socket, 5, |f| {
+        f["requestId"] == json!(7) && f["values"][0]["type"] == "snapshot"
+    })
+    .await?;
+    send(
+        &mut socket,
+        8,
+        "terminal.write",
+        json!({"threadId": tid, "terminalId": "term-env", "data": "echo env=$WB_WS\n"}),
+    )
+    .await?;
+    let frames = collect_until(&mut socket, 40, |f| {
+        f["requestId"] == json!(7)
+            && f["values"][0]["data"].as_str().is_some_and(|d| d.contains("env=ws-overlay"))
+    })
+    .await?;
+    assert!(frames.iter().any(|f| f["requestId"] == json!(8)
+        && f["exit"]["_tag"] == "Success"));
+
+    send(
+        &mut socket,
+        9,
+        "terminal.write",
+        json!({"threadId": tid, "terminalId": "term-env", "data": "exit 7\n"}),
+    )
+    .await?;
+    let frames = collect_until(&mut socket, 60, |f| {
+        f["requestId"] == json!(7) && f["values"][0]["type"] == "exited"
+    })
+    .await?;
+    let binding = chunk_values(&frames, 7);
+    let exited = binding
+        .iter()
+        .find(|v| v["type"] == "exited")
+        .expect("exited event");
+    assert_eq!(exited["exitCode"], 7);
+
+    // Closing one terminal leaves the others; reopening starts a new shell.
+    send(
+        &mut socket,
+        10,
+        "terminal.close",
+        json!({"threadId": tid, "terminalId": "term-1"}),
+    )
+    .await?;
+    let _ = collect_until(&mut socket, 5, |f| f["requestId"] == json!(10)).await?;
+    send(
+        &mut socket,
+        11,
+        "terminal.open",
+        json!({"threadId": tid, "terminalId": "term-1", "cwd": directory.path()}),
+    )
+    .await?;
+    let frames = collect_until(&mut socket, 5, |f| f["requestId"] == json!(11)).await?;
+    let reopened = &frames.last().expect("reopen reply")["exit"]["value"];
+    assert_ne!(reopened["pid"], pid1);
+
+    // Omitted terminalId closes every terminal of the thread.
+    send(&mut socket, 12, "terminal.close", json!({"threadId": tid})).await?;
+    let _ = collect_until(&mut socket, 5, |f| f["requestId"] == json!(12)).await?;
+    send(
+        &mut socket,
+        13,
+        "terminal.observe",
+        json!({"threadId": tid, "terminalId": "term-2"}),
+    )
+    .await?;
+    let frames = collect_until(&mut socket, 5, |f| f["requestId"] == json!(13)).await?;
+    assert_eq!(
+        frames.last().expect("observe reply")["exit"]["_tag"],
+        "Failure"
+    );
+    serve.abort();
+    Ok(())
+}
+
+#[tokio::test]
 async fn filesystem_browse_lists_folders_naturally_and_filters_hidden() -> Result<()> {
     use futures_util::{SinkExt as _, StreamExt as _};
 

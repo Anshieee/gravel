@@ -1668,7 +1668,7 @@ async fn terminal_events(
     RoutePath(id): RoutePath<i64>,
 ) -> PanelResult<impl IntoResponse> {
     app.thread(id)?;
-    let (snapshot, mut updates, mut cleared) = app
+    let (snapshot, mut updates, mut cleared, _activity) = app
         .terminals
         .subscribe(id)
         .await
@@ -1697,7 +1697,7 @@ async fn terminal_events(
                 result = updates.recv() => result,
             };
             match update {
-                Ok(bytes) => {
+                Ok((_sequence, bytes)) => {
                     if let Ok(event) = Event::default().event("output").json_data(bytes) {
                         yield Ok(event);
                     }

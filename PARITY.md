@@ -906,7 +906,7 @@ Rust analogues: forge panels + `/api/v1/threads/{id}/forge*`
 | `issues.setState` | WS `issues.setState` (→ set-state drivers by state name); `POST .../issues/{key}/state` | Partial | Same driver path |
 | `issues.react` | WS `issues.react` (Linear only → `linear_set_reaction`); `POST .../issues/{key}/reaction` | Partial | Same driver path; Jira reacts are a defect (no Jira reaction API in our driver) |
 | `issues.linkedThreads` | WS `issues.linkedThreads` (`src/ws.rs` store scan by tracker/scope/key) | Partial | Exercised 2026-12-09 over a real websocket (store-linked thread found). Gap: `host` payload ignored |
-| `issueTrackers.list` | `GET /api/v1/issue-trackers` | Unverified (`tests/http.rs issue_tracker_catalogue_and_panel_are_available_without_a_network_probe`) |
+| `issueTrackers.list` | `GET /api/v1/issue-trackers` (`src/tracker_panel.rs`: Linear/Jira/GitHub catalogue and `/issues` panel without a network probe) | Exercised | `tests/http.rs issue_tracker_catalogue_and_panel_are_available_without_a_network_probe`: the catalogue and issue panel render without contacting a tracker. |
 | `issueTrackers.connect` | env-token configuration (no connect flow) | Partial |
 | `issueTrackers.bindProject` | issue↔thread link (project binding differs) | Partial |
 | `sourceControl.lookupRepository` | WS `sourceControl.lookupRepository` (`src/ws.rs`: cwd forge detect/origin parse, else provider-host construction) | Partial | Exercised 2026-12-09 (github owner/repo construction). Gaps: no live host verification, azure sshUrl is approximate, provider payload wins over detected kind only on the fallback path |

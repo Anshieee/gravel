@@ -423,6 +423,7 @@ pub(crate) fn parse_codex_toml(text: &str) -> Vec<Found> {
     let mut order: Vec<String> = Vec::new();
     let mut tables: std::collections::HashMap<String, Map<String, Value>> =
         std::collections::HashMap::new();
+    let mut section_order: Vec<String> = Vec::new();
     let mut current: Option<String> = None;
     for raw_line in text.lines() {
         let line = raw_line.trim();
@@ -431,6 +432,9 @@ pub(crate) fn parse_codex_toml(text: &str) -> Vec<Found> {
         }
         if let Some(header) = line.strip_prefix('[').and_then(|l| l.strip_suffix(']')) {
             let header = header.trim();
+            if !section_order.iter().any(|seen| seen == header) {
+                section_order.push(header.to_string());
+            }
             current = Some(header.to_string());
             continue;
         }
@@ -448,7 +452,7 @@ pub(crate) fn parse_codex_toml(text: &str) -> Vec<Found> {
             .or_default()
             .insert(key.trim().to_string(), value);
     }
-    for section in tables.keys() {
+    for section in &section_order {
         if let Some(rest) = section.strip_prefix("mcp_servers.") {
             let name = rest
                 .split('.')
@@ -711,9 +715,160 @@ pub(crate) fn list_servers() -> Vec<Value> {
     merged.into_iter().map(|(_, server, _)| server).collect()
 }
 
+/// Skill discovery for `tools.list`: SKILL.md folders under each
+/// provider's skills directory (one nesting level also covers
+/// Codex's `.system` bundle). Frontmatter `name`/`description` win;
+/// the folder name is the fallback name. Merged by skill name with
+/// every providing instance attached; `disabled` names (the
+/// environment's `disabledSkills` setting) flip both enabled flags.
+pub(crate) fn discover_skills(home: &std::path::Path, disabled: &[String]) -> Vec<Value> {
+    let roots: [(&str, std::path::PathBuf); 3] = [
+        ("claude", home.join(".claude/skills")),
+        ("codex", home.join(".codex/skills")),
+        ("opencode", home.join(".config/opencode/skills")),
+    ];
+    let mut by_name: std::collections::BTreeMap<String, (Option<String>, Vec<&'static str>)> =
+        std::collections::BTreeMap::new();
+    let scan_root = |root: &std::path::Path,
+                     provider: &'static str,
+                     by_name: &mut std::collections::BTreeMap<
+                         String,
+                         (Option<String>, Vec<&'static str>),
+                     >| {
+        let Ok(entries) = std::fs::read_dir(root) else {
+            return;
+        };
+        let mut candidates: Vec<std::path::PathBuf> = Vec::new();
+        for entry in entries.flatten() {
+            let path = entry.path();
+            if !path.is_dir() {
+                continue;
+            }
+            if path.join("SKILL.md").is_file() {
+                candidates.push(path.clone());
+            }
+            // One extra level (e.g. Codex `.system/<skill>` bundles).
+            if let Ok(inner) = std::fs::read_dir(&path) {
+                for inner_entry in inner.flatten() {
+                    let inner_path = inner_entry.path();
+                    if inner_path.is_dir() && inner_path.join("SKILL.md").is_file() {
+                        candidates.push(inner_path);
+                    }
+                }
+            }
+        }
+        for dir in candidates {
+            let Ok(text) = std::fs::read_to_string(dir.join("SKILL.md")) else {
+                continue;
+            };
+            let (mut name, mut description) = (None::<String>, None::<String>);
+            let mut in_frontmatter = false;
+            let mut seen_fence = false;
+            for line in text.lines() {
+                if line.trim() == "---" {
+                    if !seen_fence {
+                        seen_fence = true;
+                        in_frontmatter = true;
+                        continue;
+                    }
+                    break;
+                }
+                if !in_frontmatter {
+                    continue;
+                }
+                if let Some((key, value)) = line.split_once(':') {
+                    let value = value.trim().trim_matches('"').trim_matches('\'');
+                    match key.trim() {
+                        "name" if !value.is_empty() => name = Some(value.to_string()),
+                        "description" if !value.is_empty() => {
+                            description = Some(value.to_string())
+                        }
+                        _ => {}
+                    }
+                }
+            }
+            let name = name.or_else(|| {
+                dir.file_name()
+                    .map(|value| value.to_string_lossy().into_owned())
+            });
+            let Some(name) = name.filter(|name| !name.is_empty()) else {
+                continue;
+            };
+            let entry = by_name.entry(name).or_insert_with(|| (None, Vec::new()));
+            if entry.0.is_none() {
+                entry.0 = description;
+            }
+            if !entry.1.contains(&provider) {
+                entry.1.push(provider);
+            }
+        }
+    };
+    for (provider, root) in &roots {
+        scan_root(root, provider, &mut by_name);
+    }
+    by_name
+        .into_iter()
+        .map(|(name, (description, providers))| {
+            let enabled = !disabled.iter().any(|entry| entry == &name);
+            let mut skill = json!({
+                "name": name,
+                "providers": providers,
+                "settingsEnabled": enabled,
+                "enabled": enabled,
+            });
+            if let Some(description) = description {
+                skill["description"] = json!(description);
+            }
+            skill
+        })
+        .collect()
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn discovers_skills_from_provider_dirs_merging_providers() {
+        let home = tempfile::tempdir().unwrap();
+        let write_skill = |root: &std::path::Path, dir: &str, body: &str| {
+            let path = root.join(dir);
+            std::fs::create_dir_all(&path).unwrap();
+            std::fs::write(path.join("SKILL.md"), body).unwrap();
+        };
+        write_skill(
+            &home.path().join(".claude/skills"),
+            "reviewer",
+            "---\nname: reviewer\ndescription: Reviews code carefully\n---\nBody\n",
+        );
+        write_skill(
+            &home.path().join(".codex/skills/.system"),
+            "reviewer",
+            "---\nname: reviewer\ndescription: Other copy\n---\nBody\n",
+        );
+        write_skill(
+            &home.path().join(".codex/skills"),
+            "deploy",
+            "No frontmatter here\n",
+        );
+        let skills = discover_skills(home.path(), &["deploy".to_string()]);
+        assert_eq!(skills.len(), 2, "{skills:?}");
+        let reviewer = skills
+            .iter()
+            .find(|skill| skill["name"] == "reviewer")
+            .expect("reviewer skill");
+        assert_eq!(reviewer["description"], "Reviews code carefully");
+        assert_eq!(reviewer["providers"], json!(["claude", "codex"]));
+        assert_eq!(reviewer["enabled"], true);
+        let deploy = skills
+            .iter()
+            .find(|skill| skill["name"] == "deploy")
+            .expect("deploy skill");
+        assert_eq!(deploy["providers"], json!(["codex"]));
+        assert_eq!(deploy["settingsEnabled"], false);
+        assert_eq!(deploy["enabled"], false);
+        assert!(deploy.get("description").is_none());
+    }
 
     #[test]
     fn parses_claude_json_user_and_project_servers() {

@@ -717,7 +717,7 @@ async fn handle_unary(
             let search = serde_json::from_value(payload.clone()).map_err(|error| error.to_string())?;
             to_json_value(&app.acp_catalog.search(&search).await?)
         }
-        "tools.list" => Ok(json!({ "mcpServers": [], "skills": [] })),
+        "tools.list" => tools_list(app),
         "projects.listEntries" => projects_list_entries(payload).await,
         "projects.readFile" => projects_read_file(payload).await,
         "projects.writeFile" => projects_write_file(payload).await,
@@ -1216,6 +1216,28 @@ fn payload_str<'a>(payload: &'a Value, field: &str) -> Result<&'a str, String> {
         .map(str::trim)
         .filter(|value| !value.is_empty())
         .ok_or_else(|| format!("{field} required"))
+}
+
+/// `tools.list`: T3-configured MCP servers (none configured here —
+/// the gateway registry is empty) plus skills discovered from the
+/// providers' own skills directories.
+fn tools_list(app: &App) -> Result<Value, String> {
+    let settings = merged_server_settings(app)?;
+    let disabled: Vec<String> = settings
+        .get("disabledSkills")
+        .and_then(Value::as_array)
+        .map(|items| {
+            items
+                .iter()
+                .filter_map(Value::as_str)
+                .map(str::to_string)
+                .collect()
+        })
+        .unwrap_or_default();
+    let skills = dirs_home().map_or_else(Vec::new, |home| {
+        crate::agent_mcp::discover_skills(&home, &disabled)
+    });
+    Ok(json!({ "mcpServers": [], "skills": skills }))
 }
 
 /// `server.refreshProviders` success (`{providers: ServerProviders}`).
@@ -13306,6 +13328,33 @@ type AgentHistoryProjects = std::collections::BTreeMap<
     (std::collections::BTreeSet<&'static str>, u64, i64),
 >;
 
+/// Pi's session directory (upstream `resolvePiSessionsDir`):
+/// `$PI_CODING_AGENT_SESSION_DIR`, else `$PI_CODING_AGENT_DIR/sessions`,
+/// else `~/.pi/agent/sessions`. `~` expands against `home`.
+fn pi_sessions_root(home: &std::path::Path) -> std::path::PathBuf {
+    let expand = |value: &str| -> std::path::PathBuf {
+        let value = value.trim();
+        if value == "~" {
+            home.to_path_buf()
+        } else if let Some(rest) = value.strip_prefix("~/") {
+            home.join(rest)
+        } else {
+            std::path::PathBuf::from(value)
+        }
+    };
+    if let Ok(dir) = std::env::var("PI_CODING_AGENT_SESSION_DIR")
+        && !dir.trim().is_empty()
+    {
+        return expand(&dir);
+    }
+    if let Ok(dir) = std::env::var("PI_CODING_AGENT_DIR")
+        && !dir.trim().is_empty()
+    {
+        return expand(&dir).join("sessions");
+    }
+    home.join(".pi/agent/sessions")
+}
+
 fn scan_agent_histories(home: &std::path::Path) -> (AgentHistoryProjects, bool) {
     let mut by_path = AgentHistoryProjects::new();
     let mut truncated = false;
@@ -13358,6 +13407,13 @@ fn scan_agent_histories(home: &std::path::Path) -> (AgentHistoryProjects, bool) 
         &mut budget,
         &mut truncated,
     );
+    scan_dir(
+        &pi_sessions_root(home),
+        "pi",
+        &mut by_path,
+        &mut budget,
+        &mut truncated,
+    );
     // Codex sessions nest by date: sessions/YYYY/MM/DD/*.jsonl — walk those.
     let codex_root = home.join(".codex/sessions");
     if let Ok(years) = std::fs::read_dir(&codex_root) {
@@ -13390,12 +13446,55 @@ fn agent_history_discovery_includes_dated_codex_and_claude_sessions() {
     std::fs::write(codex.join("session.jsonl"), json!({"payload": {"cwd": project}}).to_string()).unwrap();
     std::fs::write(claude.join("session.jsonl"), json!({"cwd": project}).to_string()).unwrap();
     std::fs::write(claude.join("invalid.jsonl"), r#"{"cwd":"relative/path"}"#).unwrap();
+    let pi = home.path().join(".pi/agent/sessions/--fixture--");
+    std::fs::create_dir_all(&pi).unwrap();
+    std::fs::write(
+        pi.join("pi-session.jsonl"),
+        format!(
+            "{{\"type\":\"session\",\"id\":\"pi-uuid-1\",\"cwd\":{}}}\n",
+            serde_json::to_string(project.to_str().unwrap()).unwrap()
+        ),
+    )
+    .unwrap();
     let (projects, truncated) = scan_agent_histories(home.path());
     assert!(!truncated);
     assert_eq!(projects.len(), 1);
     let (sources, count, _) = projects.get(project.to_str().unwrap()).unwrap();
-    assert_eq!(*count, 2);
-    assert_eq!(sources.iter().copied().collect::<Vec<_>>(), ["claudeAgent", "codex"]);
+    assert_eq!(*count, 3);
+    assert_eq!(
+        sources.iter().copied().collect::<Vec<_>>(),
+        ["claudeAgent", "codex", "pi"]
+    );
+}
+
+#[cfg(test)]
+#[test]
+fn pi_session_messages_follow_active_branch_and_latest_title() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("session.jsonl");
+    let lines = [
+        json!({"type":"session","id":"pi-1","cwd":"/repo"}).to_string(),
+        json!({"type":"message","id":"a1","parentId":null,"message":{"role":"user","content":[{"type":"text","text":"first prompt"}]}}).to_string(),
+        json!({"type":"message","id":"a2","parentId":"a1","message":{"role":"assistant","content":[{"type":"text","text":"first answer"}]}}).to_string(),
+        // Abandoned branch entry (not on the active chain from the leaf).
+        json!({"type":"message","id":"b1","parentId":"a1","message":{"role":"assistant","content":[{"type":"text","text":"abandoned branch"}]}}).to_string(),
+        json!({"type":"session_info","id":"s1","parentId":"b1","name":"Abandoned title"}).to_string(),
+        json!({"type":"message","id":"a3","parentId":"a2","message":{"role":"user","content":[{"type":"text","text":"second prompt"}]}}).to_string(),
+        json!({"type":"session_info","id":"s2","parentId":"a3","name":"Active title"}).to_string(),
+    ];
+    std::fs::write(&path, lines.join("\n")).unwrap();
+    let messages = pi_session_messages(&path);
+    assert_eq!(
+        messages,
+        vec![
+            ("user".to_string(), "first prompt".to_string()),
+            ("assistant".to_string(), "first answer".to_string()),
+            ("user".to_string(), "second prompt".to_string()),
+        ],
+        "active branch excludes the abandoned b1 entry"
+    );
+    assert_eq!(pi_session_id(&path).as_deref(), Some("pi-1"));
+    assert_eq!(pi_session_title(&path).as_deref(), Some("Active title"));
 }
 
 pub(crate) async fn agent_sessions_scan(app: &App) -> Value {
@@ -16226,6 +16325,125 @@ fn codex_session_messages(path: &Path) -> Vec<(String, String)> {
     messages
 }
 
+/// Pi session messages from the active branch: Pi keeps abandoned
+/// branches in the file as an id/parentId tree; the active branch runs
+/// from the last entry to the root (upstream `activePiBranch`).
+fn pi_session_messages(path: &Path) -> Vec<(String, String)> {
+    use std::io::{BufRead, BufReader, Read};
+    let Ok(file) = std::fs::File::open(path) else {
+        return Vec::new();
+    };
+    let reader = BufReader::new(file.take(8 * 1024 * 1024));
+    let mut records: Vec<Value> = Vec::new();
+    for line in reader.lines() {
+        let Ok(line) = line else { continue };
+        let Ok(value) = serde_json::from_str::<Value>(&line) else {
+            continue;
+        };
+        records.push(value);
+        if records.len() >= 10_000 {
+            break;
+        }
+    }
+    let entries: Vec<&Value> = records
+        .iter()
+        .filter(|record| record.get("type").and_then(Value::as_str) != Some("session"))
+        .collect();
+    let branch: Vec<&Value> = if entries.last().and_then(|e| e.get("id")).is_none() {
+        entries.clone()
+    } else {
+        let by_id: std::collections::HashMap<&str, &Value> = entries
+            .iter()
+            .filter_map(|entry| {
+                let id = entry.get("id").and_then(Value::as_str)?;
+                Some((id, *entry))
+            })
+            .collect();
+        let mut chain: Vec<&Value> = Vec::new();
+        let mut current = entries.last().copied();
+        while let Some(entry) = current {
+            if chain.len() >= entries.len() {
+                break;
+            }
+            chain.push(entry);
+            current = entry
+                .get("parentId")
+                .and_then(Value::as_str)
+                .and_then(|parent| by_id.get(parent).copied());
+        }
+        chain.reverse();
+        chain
+    };
+    let mut messages = Vec::new();
+    for entry in branch {
+        if entry.get("type").and_then(Value::as_str) != Some("message") {
+            continue;
+        }
+        let Some(message) = entry.get("message") else {
+            continue;
+        };
+        let role = message.get("role").and_then(Value::as_str).unwrap_or_default();
+        if role != "user" && role != "assistant" {
+            continue;
+        }
+        let Some(content) = message.get("content") else {
+            continue;
+        };
+        let text = truncate_chars(session_text_parts(content).trim(), 100_000);
+        if !text.is_empty() {
+            messages.push((role.to_string(), text));
+        }
+        if messages.len() >= 1000 {
+            break;
+        }
+    }
+    messages
+}
+
+/// Pi session id from the header record (upstream: the file's session
+/// UUID names the imported thread; Pi resumes by file path).
+fn pi_session_id(path: &Path) -> Option<String> {
+    use std::io::{BufRead, BufReader, Read};
+    let file = std::fs::File::open(path).ok()?;
+    let reader = BufReader::new(file.take(1024 * 1024));
+    for line in reader.lines().take(5) {
+        let Ok(line) = line else { continue };
+        let Ok(value) = serde_json::from_str::<Value>(&line) else {
+            continue;
+        };
+        if value.get("type").and_then(Value::as_str) == Some("session")
+            && let Some(id) = value.get("id").and_then(Value::as_str)
+            && !id.trim().is_empty()
+        {
+            return Some(id.trim().to_string());
+        }
+    }
+    None
+}
+
+/// Latest `session_info` name on any branch (upstream title rule;
+/// an empty name clears it).
+fn pi_session_title(path: &Path) -> Option<String> {
+    use std::io::{BufRead, BufReader, Read};
+    let file = std::fs::File::open(path).ok()?;
+    let reader = BufReader::new(file.take(8 * 1024 * 1024));
+    let mut title: Option<String> = None;
+    for line in reader.lines() {
+        let Ok(line) = line else { continue };
+        let Ok(value) = serde_json::from_str::<Value>(&line) else {
+            continue;
+        };
+        if value.get("type").and_then(Value::as_str) == Some("session_info") {
+            title = value
+                .get("name")
+                .and_then(Value::as_str)
+                .map(|name| name.trim().to_string())
+                .filter(|name| !name.is_empty());
+        }
+    }
+    title
+}
+
 fn codex_session_id(path: &Path) -> Option<String> {
     use std::io::{BufRead, BufReader, Read};
     let file = std::fs::File::open(path).ok()?;
@@ -16293,6 +16511,10 @@ fn agent_sessions_import(app: &App, payload: &Value) -> Result<Value, String> {
     let mut codex_files = Vec::new();
     collect_session_files(&codex_root, 6, &mut codex_files);
     session_files.extend(codex_files.into_iter().map(|path| ("codex", path)));
+    let pi_root = pi_sessions_root(&home);
+    let mut pi_files = Vec::new();
+    collect_session_files(&pi_root, 2, &mut pi_files);
+    session_files.extend(pi_files.into_iter().map(|path| ("pi", path)));
 
     let existing: std::collections::HashSet<String> = app
         .store
@@ -16317,6 +16539,8 @@ fn agent_sessions_import(app: &App, payload: &Value) -> Result<Value, String> {
         let session_id = match source {
             "codex" => codex_session_id(&path)
                 .or_else(|| path.file_stem().map(|s| s.to_string_lossy().into_owned())),
+            "pi" => pi_session_id(&path)
+                .or_else(|| path.file_stem().map(|s| s.to_string_lossy().into_owned())),
             _ => path.file_stem().map(|s| s.to_string_lossy().into_owned()),
         };
         let Some(session_id) = session_id.filter(|s| !s.trim().is_empty()) else {
@@ -16329,6 +16553,8 @@ fn agent_sessions_import(app: &App, payload: &Value) -> Result<Value, String> {
         }
         let messages = if source == "codex" {
             codex_session_messages(&path)
+        } else if source == "pi" {
+            pi_session_messages(&path)
         } else {
             claude_session_messages(&path)
         };
@@ -16336,19 +16562,30 @@ fn agent_sessions_import(app: &App, payload: &Value) -> Result<Value, String> {
             skipped += 1;
             continue;
         }
-        let title = messages
-            .iter()
-            .find(|(role, _)| role == "user")
-            .and_then(|(_, text)| text.lines().next())
-            .map(|line| truncate_chars(line.trim(), 80))
-            .filter(|title| !title.is_empty())
-            .unwrap_or_else(|| {
-                std::path::Path::new(&project.path)
-                    .file_name()
-                    .map(|n| n.to_string_lossy().into_owned())
-                    .unwrap_or_else(|| project.path.clone())
-            });
-        let provider = if source == "codex" { "codex" } else { "claude" };
+        let title = if source == "pi" {
+            pi_session_title(&path)
+        } else {
+            None
+        }
+        .unwrap_or_else(|| {
+            messages
+                .iter()
+                .find(|(role, _)| role == "user")
+                .and_then(|(_, text)| text.lines().next())
+                .map(|line| truncate_chars(line.trim(), 80))
+                .filter(|title| !title.is_empty())
+                .unwrap_or_else(|| {
+                    std::path::Path::new(&project.path)
+                        .file_name()
+                        .map(|n| n.to_string_lossy().into_owned())
+                        .unwrap_or_else(|| project.path.clone())
+                })
+        });
+        let provider = match source {
+            "codex" => "codex",
+            "pi" => "pi",
+            _ => "claude",
+        };
         let thread = app
             .store
             .add_thread(

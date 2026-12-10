@@ -1738,7 +1738,10 @@ async fn websocket_rpc_probe_projection_subscribe_and_launch() -> Result<()> {
     )
     .await?;
     let reply = recv_json(&mut socket).await?;
-    assert_eq!(reply["exit"]["value"], json!({ "mcpServers": [], "skills": [] }));
+    assert_eq!(reply["exit"]["value"]["mcpServers"], json!([]), "{reply}");
+    // Skills are discovered from the host's provider dirs (contents
+    // vary by machine; the shape is stable).
+    assert!(reply["exit"]["value"]["skills"].is_array(), "{reply}");
 
     // projects.* over the temp workspace.
     std::fs::create_dir(directory.path().join("notes"))?;

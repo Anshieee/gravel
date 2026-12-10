@@ -2,8 +2,8 @@
 
 ## Handoff (2026-12-10, project-model + terminal batches)
 
-Current exact status-column counts: **89 Exercised / 396 Partial / 27
-Pending / 0 Unverified**. `cargo test` is green (378 unit + 89 HTTP,
+Current exact status-column counts: **90 Exercised / 395 Partial / 27
+Pending / 0 Unverified**. `cargo test` is green (379 unit + 89 HTTP,
 mobile/desktop suites included) and `cargo build` succeeds; the worktree is
 clean at the commit that records this handoff. No provider cap was hit and
 no new externally blocked dependency surfaced.
@@ -106,9 +106,17 @@ live zoom adjust → live cookie clear + hard reload → clearProfile
 deletes the dir). `preview.list`/`reportStatus` stay Partial: there is
 no desktop browser host to own desktop-runtime surfaces.
 
+Just finished in the shared-grid batch: terminal viewers are keyed by
+WS connection, the PTY grid is the per-axis minimum over attached
+viewers, attached resizes update the shared grid, unattached resizes
+are ignored while viewers exist, and detach re-applies the remaining
+grid (`pty::tests::attached_viewers_share_the_minimum_grid`).
+`terminal.resize` moves to Exercised (90/395/27).
+
 Next three batches:
 
-1. Shared terminal resize grid (viewer-keyed minimum per axis).
+1. Retained history closure (telemetry ring, trace aggregation,
+   recorded usage) — see the batch-3 plan in the handoff history.
 2. Forge/PR residuals: PR `reportState` overlay on detail reads,
    non-GitHub detail/checks depth, review-guide stage B (needs the
    text-generation drivers), live-credential forge verification.
@@ -838,7 +846,7 @@ snapshots instead of domain events/patches. Method strings are the raw
 | `terminal.attach` | WS `terminal.attach` stream (`src/ws.rs`: snapshot chunk, then sequenced output/exited/cleared/activity/closed events from PTY broadcast; opens if absent unless `resume`; `restartIfNotRunning` honoured) | Exercised | Same 2026-12-10 WS test (snapshot carries the opened pid; live output events carry `sequence`; attached `term-env` stream receives the `exited` event with `exitCode: 7`) plus `pty::tests::history_persists_across_restart_and_cursors_go_incremental` (incremental cursor returns only the delta with `incremental:true`; stale generation falls back to full). A terminal restarted mid-attach ends the stream with `closed` (re-attach gets the fresh snapshot) rather than upstream's in-stream `restarted` event |
 | `terminal.observe` | WS `terminal.observe` stream (same loop, never auto-opens); also `GET .../terminal/output` + SSE | Exercised | 2026-12-10 same WS suite (observe after close-all is a Failure exit; observe of a kept-history terminal serves the exited snapshot — `terminal_close_keep_history_serves_the_final_scrollback`); mid-stream close emits the `closed` event |
 | `terminal.write` | WS `terminal.write` (`src/ws.rs` → `pty::Terminals::write_terminal`/`write_phase_note`); also session `{operation:input}` | Exercised | Same suites plus `pty` lifecycle tests: plain and binary (byte-per-code-unit) writes round-trip, `expectedPid` guard refuses a changed process, bracketed-paste/plain-write phase sequencing is enforced (`start`/`continue`/`end`/`abort`, abort discards). Single-owner `reply` routing is not implemented |
-| `terminal.resize` | WS `terminal.resize` (`src/ws.rs` → `pty::Terminals::resize_terminal`, per `(threadId, terminalId)`); also session `{operation:resize}` | Partial | Exercised 2026-12-09 and 2026-12-10 (`terminal_multiple_ids_run_isolated_shells_over_websocket` resizes a named terminal; resize broadcasts sequenced `activity{cols,rows}` to attached viewers). Gap: the PTY grid is still last-writer-wins per terminal, not upstream's shared per-axis-minimum across attached viewers |
+| `terminal.resize` | WS `terminal.resize` (`src/ws.rs` → `pty::Terminals::resize_terminal_viewer`, viewer-keyed by WS connection; also session `{operation:resize}`) | Exercised | 2026-12-10 `pty::tests::attached_viewers_share_the_minimum_grid` (two attached viewers share the per-axis-minimum grid, attached resize updates the min, unattached/stranger resizes are ignored while viewers exist, detach re-applies the remaining grid, plain resize resumes after the last viewer leaves) plus the WS suites (`terminal_multiple_ids_run_isolated_shells_over_websocket`, probe resize). Grid changes broadcast as sequenced `activity{cols,rows}` |
 | `terminal.clear` | WS `terminal.clear` (`src/ws.rs` → `pty::clear` resets scrollback and signals watchers; the WS output stream emits a `cleared` event and the SSE stream emits `cleared`) | Exercised | `cargo test --lib pty::tests::clear_signals_observers_and_resets_scrollback`: a subscriber receives the clear signal and the marker is gone from the snapshot; the existing terminal suite covers the WS/SSE clear path. |
 | `terminal.close` | WS `terminal.close` (`src/ws.rs` → `pty::close_with_history`: `deleteHistory:false` keeps the final scrollback for a later observe/attach, otherwise it is dropped); also session `{operation:close}` | Exercised | 2026-12-09 close was exercised; `tests/http.rs terminal_close_keep_history_serves_the_final_scrollback` now verifies that a kept shell marker survives close with an `exited` status, and a later `deleteHistory:true` removes it. |
 | `preview.open` | WS and the Browser surface in a thread (`src/preview.rs`, `src/preview/chromium.rs` shared-browser core, `assets/workbench-browser.js`); profiles resolve by id or case-insensitive name from the reported catalog | Exercised | 2026-12-10 `tests/http.rs preview_profiles_persist_and_adjust_clears_cookies_with_real_chromium` (real Chromium: name-resolved profile open, second tab attached to the same profile browser, unknown profile refused) plus the 2026-12-09 loopback streaming run and WS sweep desktop-runtime registry open. Desktop-runtime tabs remain registry entries (no desktop browser host exists — the §2 desktop preview row) |

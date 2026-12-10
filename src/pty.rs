@@ -200,6 +200,9 @@ type TerminalKey = (i64, String);
 #[derive(Default)]
 struct Inner {
     sessions: Mutex<HashMap<TerminalKey, Arc<Session>>>,
+    /// Attached viewers per terminal: viewer id (WS connection) → grid.
+    /// The PTY grid is the per-axis minimum over attached viewers.
+    viewers: Mutex<HashMap<TerminalKey, HashMap<String, (u16, u16)>>>,
     /// Final scrollback kept after a close that asked to keep history.
     histories: Mutex<HashMap<TerminalKey, TerminalSnapshot>>,
     /// Serializes concurrent `open` calls so two racing callers for the
@@ -379,6 +382,13 @@ fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
     mutex
         .lock()
         .unwrap_or_else(|poisoned| poisoned.into_inner())
+}
+
+/// Per-axis minimum grid over attached viewers `(rows, cols)`.
+fn shared_grid<'a>(grids: impl Iterator<Item = &'a (u16, u16)>) -> (u16, u16) {
+    grids.fold((u16::MAX, u16::MAX), |(rows, cols), (r, c)| {
+        (rows.min(*r), cols.min(*c))
+    })
 }
 
 fn epoch_secs() -> u64 {
@@ -632,10 +642,105 @@ impl Terminals {
         rows: u16,
         cols: u16,
     ) -> Result<()> {
+        self.resize_terminal_viewer(thread_id, terminal_id, rows, cols, None)
+            .await
+            .map(|_| ())
+    }
+
+    /// Resize with viewer semantics: while viewers are attached, only an
+    /// attached viewer's resize applies (updating its grid; the PTY takes
+    /// the per-axis minimum over viewers). Unattached callers are ignored
+    /// while any viewer grid exists; with no viewers the size applies
+    /// directly. Returns whether a size was applied.
+    pub(crate) async fn resize_terminal_viewer(
+        &self,
+        thread_id: i64,
+        terminal_id: &str,
+        rows: u16,
+        cols: u16,
+        viewer: Option<&str>,
+    ) -> Result<bool> {
         if rows == 0 || cols == 0 {
             bail!("terminal resize requires at least 1 row and 1 column");
         }
+        let key: TerminalKey = (thread_id, terminal_id.to_string());
         let session = self.live_session(thread_id, terminal_id)?;
+        let shared: Option<(u16, u16)> = {
+            let mut viewers = lock(&self.inner.viewers);
+            let attached = viewers.entry(key.clone()).or_default();
+            if attached.is_empty() {
+                None
+            } else {
+                match viewer {
+                    Some(viewer_id) if attached.contains_key(viewer_id) => {
+                        attached.insert(viewer_id.to_string(), (rows, cols));
+                        Some(shared_grid(attached.values()))
+                    }
+                    _ => return Ok(false),
+                }
+            }
+        };
+        let (rows, cols) = shared.unwrap_or((rows, cols));
+        self.apply_size(&session, rows, cols).await?;
+        Ok(true)
+    }
+
+    /// Register a viewer (attach/observe stream start) with its first
+    /// grid; returns the shared grid now in effect.
+    pub(crate) async fn register_viewer(
+        &self,
+        thread_id: i64,
+        terminal_id: &str,
+        viewer: &str,
+        rows: u16,
+        cols: u16,
+    ) -> Result<(u16, u16)> {
+        let key: TerminalKey = (thread_id, terminal_id.to_string());
+        let session = self.live_session(thread_id, terminal_id)?;
+        let shared = {
+            let mut viewers = lock(&self.inner.viewers);
+            let attached = viewers.entry(key).or_default();
+            attached.entry(viewer.to_string()).or_insert((rows, cols));
+            shared_grid(attached.values())
+        };
+        self.apply_size(&session, shared.0, shared.1).await?;
+        Ok(shared)
+    }
+
+    /// Drop a viewer (stream end) and re-apply the shared grid of the
+    /// remaining viewers, if any.
+    pub(crate) async fn unregister_viewer(
+        &self,
+        thread_id: i64,
+        terminal_id: &str,
+        viewer: &str,
+    ) -> Result<()> {
+        let key: TerminalKey = (thread_id, terminal_id.to_string());
+        let shared: Option<(u16, u16)> = {
+            let mut viewers = lock(&self.inner.viewers);
+            match viewers.get_mut(&key) {
+                Some(attached) => {
+                    attached.remove(viewer);
+                    if attached.is_empty() {
+                        viewers.remove(&key);
+                        None
+                    } else {
+                        Some(shared_grid(attached.values()))
+                    }
+                }
+                None => None,
+            }
+        };
+        if let Some((rows, cols)) = shared
+            && let Ok(session) = self.live_session(thread_id, terminal_id)
+        {
+            self.apply_size(&session, rows, cols).await?;
+        }
+        Ok(())
+    }
+
+    async fn apply_size(&self, session: &Arc<Session>, rows: u16, cols: u16) -> Result<()> {
+        let thread_id = session.thread_id;
         if session.size_rows.load(Ordering::SeqCst) == rows
             && session.size_cols.load(Ordering::SeqCst) == cols
         {
@@ -2426,6 +2531,84 @@ mod tests {
                 .is_none()
         );
         restarted.shutdown().await;
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn attached_viewers_share_the_minimum_grid() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let terminals = Terminals::default();
+        let thread_id = 9201;
+        terminals
+            .open(thread_id, dir.path().to_path_buf())
+            .await
+            .expect("open");
+        // No viewers: a plain resize applies directly.
+        terminals
+            .resize(thread_id, 24, 80)
+            .await
+            .expect("unattached resize");
+        let snap = terminals.snapshot(thread_id).await.expect("snapshot");
+        assert_eq!((snap.rows, snap.cols), (24, 80));
+
+        // Two viewers with different grids: PTY takes the per-axis min.
+        terminals
+            .register_viewer(thread_id, "default", "viewer-a", 40, 120)
+            .await
+            .expect("register a");
+        terminals
+            .register_viewer(thread_id, "default", "viewer-b", 30, 90)
+            .await
+            .expect("register b");
+        let snap = terminals.snapshot(thread_id).await.expect("snapshot");
+        assert_eq!((snap.rows, snap.cols), (30, 90));
+
+        // An attached viewer's resize updates its grid and the shared min.
+        terminals
+            .resize_terminal_viewer(thread_id, "default", 50, 70, Some("viewer-b"))
+            .await
+            .expect("viewer resize");
+        let snap = terminals.snapshot(thread_id).await.expect("snapshot");
+        assert_eq!((snap.rows, snap.cols), (40, 70));
+
+        // Unattached resize is ignored while viewers exist.
+        let applied = terminals
+            .resize(thread_id, 10, 200)
+            .await
+            .expect("unattached resize while viewed");
+        let snap = terminals.snapshot(thread_id).await.expect("snapshot");
+        assert_eq!((snap.rows, snap.cols), (40, 70));
+        let _ = applied;
+
+        // A resize from a connection that never attached is also ignored.
+        let applied = terminals
+            .resize_terminal_viewer(thread_id, "default", 10, 200, Some("stranger"))
+            .await
+            .expect("stranger resize");
+        assert!(!applied);
+        let snap = terminals.snapshot(thread_id).await.expect("snapshot");
+        assert_eq!((snap.rows, snap.cols), (40, 70));
+
+        // Dropping the smallest viewer re-applies the remaining grid.
+        terminals
+            .unregister_viewer(thread_id, "default", "viewer-b")
+            .await
+            .expect("unregister b");
+        let snap = terminals.snapshot(thread_id).await.expect("snapshot");
+        assert_eq!((snap.rows, snap.cols), (40, 120));
+
+        // With no viewers left, plain resize applies again.
+        terminals
+            .unregister_viewer(thread_id, "default", "viewer-a")
+            .await
+            .expect("unregister a");
+        terminals
+            .resize(thread_id, 33, 111)
+            .await
+            .expect("resize after viewers left");
+        let snap = terminals.snapshot(thread_id).await.expect("snapshot");
+        assert_eq!((snap.rows, snap.cols), (33, 111));
+        terminals.shutdown().await;
     }
 
 }

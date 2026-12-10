@@ -253,6 +253,11 @@ fn parse_id(value: Option<&Value>) -> Option<i64> {
 }
 
 async fn handle_socket(socket: WebSocket, app: App, principal: Principal) {
+    // One viewer identity per connection (upstream terminal viewer id).
+    let conn_id = format!(
+        "conn-{}",
+        crate::server::random_hex::<8>().unwrap_or_else(|_| "unknown".to_string())
+    );
     let (mut sink, mut stream) = socket.split();
     let (tx, mut rx) = mpsc::channel::<String>(64);
     let writer = tokio::spawn(async move {
@@ -296,7 +301,7 @@ async fn handle_socket(socket: WebSocket, app: App, principal: Principal) {
                     }
                 }
                 Some("Request") => {
-                    dispatch(&app, principal, &tx, &mut streams, frame).await;
+                    dispatch(&app, principal, &tx, &mut streams, &conn_id, frame).await;
                 }
                 Some(other) => {
                     let _ = tx
@@ -326,6 +331,7 @@ async fn dispatch(
     principal: Principal,
     tx: &mpsc::Sender<String>,
     streams: &mut HashMap<String, tokio::task::AbortHandle>,
+    conn_id: &str,
     frame: Value,
 ) {
     let id = frame.get("id").cloned().unwrap_or(Value::Null);
@@ -364,12 +370,13 @@ async fn dispatch(
             let tx = tx.clone();
             let stream_id = id.clone();
             let stream_tag = tag.clone();
+            let stream_conn_id = conn_id.to_string();
             let handle = tokio::spawn(async move {
                 if silent {
                     return;
                 }
                 if let Err(defect) =
-                    stream_loop(&app, principal, &stream_tag, &payload, &stream_id, &tx).await
+                    stream_loop(&app, principal, &stream_tag, &payload, &stream_id, &tx, &stream_conn_id).await
                 {
                     let _ = tx.send(exit_die(&stream_id, &defect)).await;
                 }
@@ -626,8 +633,9 @@ async fn dispatch(
             let tx = tx.clone();
             let req_id = id.clone();
             let known = tag.clone();
+            let unary_conn_id = conn_id.to_string();
             let join = tokio::spawn(async move {
-                let result = handle_unary(&app, principal, &known, &payload).await;
+                let result = handle_unary(&app, principal, &known, &payload, &unary_conn_id).await;
                 if silent {
                     return;
                 }
@@ -658,6 +666,7 @@ async fn handle_unary(
     principal: Principal,
     tag: &str,
     payload: &Value,
+    conn_id: &str,
 ) -> Result<Value, String> {
     match tag {
         "server.probe" => {
@@ -878,9 +887,9 @@ async fn handle_unary(
         "projects.ensureScratch" => projects_ensure_scratch(app).await,
         "projects.createFromThread" => projects_create_from_thread(app, payload).await,
         "orchestration.getNativeChildWork" => native_child_work(app, principal, payload).await,
-        "terminal.open" => terminal_open(app, payload).await,
+        "terminal.open" => terminal_open(app, payload, conn_id).await,
         "terminal.write" => terminal_write(app, payload).await,
-        "terminal.resize" => terminal_resize(app, payload).await,
+        "terminal.resize" => terminal_resize(app, payload, conn_id).await,
         "terminal.clear" => terminal_clear(app, payload).await,
         "terminal.close" => terminal_close(app, payload).await,
         "orchestration.getThreadTitles" => Ok(thread_titles(app, payload, false)),
@@ -985,9 +994,10 @@ async fn stream_loop(
     payload: &Value,
     id: &Value,
     tx: &mpsc::Sender<String>,
+    conn_id: &str,
 ) -> Result<(), String> {
     if tag.starts_with("terminal.") {
-        return terminal_stream(app, tag, payload, id, tx).await;
+        return terminal_stream(app, tag, payload, id, tx, conn_id).await;
     }
     if tag == "subscribeVcsStatus" {
         return vcs_status_stream(app, payload, id, tx).await;
@@ -1553,7 +1563,7 @@ fn terminal_size(payload: &Value) -> Option<(u16, u16)> {
     Some((cols.clamp(1, 1000) as u16, rows.clamp(1, 500) as u16))
 }
 
-async fn terminal_open(app: &App, payload: &Value) -> Result<Value, String> {
+async fn terminal_open(app: &App, payload: &Value, conn_id: &str) -> Result<Value, String> {
     let (thread_id, terminal_id) = terminal_thread_id(payload)?;
     let has_cwd = ["cwd", "worktreePath"]
         .iter()
@@ -1569,7 +1579,7 @@ async fn terminal_open(app: &App, payload: &Value) -> Result<Value, String> {
     if let Some((cols, rows)) = terminal_size(payload) {
         let _ = app
             .terminals
-            .resize_terminal(thread_id, &terminal_id, rows, cols)
+            .resize_terminal_viewer(thread_id, &terminal_id, rows, cols, Some(conn_id))
             .await;
     }
     let snapshot = app
@@ -1633,11 +1643,11 @@ async fn terminal_write(app: &App, payload: &Value) -> Result<Value, String> {
     Ok(Value::Null)
 }
 
-async fn terminal_resize(app: &App, payload: &Value) -> Result<Value, String> {
+async fn terminal_resize(app: &App, payload: &Value, conn_id: &str) -> Result<Value, String> {
     let (thread_id, terminal_id) = terminal_thread_id(payload)?;
     let (cols, rows) = terminal_size(payload).ok_or_else(|| "cols and rows required".to_string())?;
     app.terminals
-        .resize_terminal(thread_id, &terminal_id, rows, cols)
+        .resize_terminal_viewer(thread_id, &terminal_id, rows, cols, Some(conn_id))
         .await
         .map_err(|error| format!("{error:#}"))?;
     Ok(Value::Null)
@@ -1674,6 +1684,26 @@ async fn terminal_stream(
     payload: &Value,
     id: &Value,
     tx: &mpsc::Sender<String>,
+    conn_id: &str,
+) -> Result<(), String> {
+    let parsed = terminal_thread_id(payload);
+    let result = terminal_stream_inner(app, tag, payload, id, tx, conn_id).await;
+    if let Ok((thread_id, terminal_id)) = parsed {
+        let _ = app
+            .terminals
+            .unregister_viewer(thread_id, &terminal_id, conn_id)
+            .await;
+    }
+    result
+}
+
+async fn terminal_stream_inner(
+    app: &App,
+    tag: &str,
+    payload: &Value,
+    id: &Value,
+    tx: &mpsc::Sender<String>,
+    conn_id: &str,
 ) -> Result<(), String> {
     let (thread_id, terminal_id) = terminal_thread_id(payload)?;
     if tag == "terminal.attach" {
@@ -1727,6 +1757,17 @@ async fn terminal_stream(
         .subscribe_terminal_cursor(thread_id, &terminal_id, cursor)
         .await
         .map_err(|error| format!("{error:#}"))?;
+    // Register this connection as a viewer: its first grid sticks, and
+    // the shared (minimum) grid applies to the PTY.
+    let _ = app
+        .terminals
+        .register_viewer(thread_id, &terminal_id, conn_id, snapshot.rows, snapshot.cols)
+        .await;
+    let snapshot = app
+        .terminals
+        .snapshot_terminal(thread_id, &terminal_id)
+        .await
+        .unwrap_or(snapshot);
     let snapshot_event = json!({
         "type": "snapshot",
         "snapshot": terminal_snapshot_value(thread_id, &terminal_id, &cwd, &snapshot),

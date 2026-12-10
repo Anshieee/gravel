@@ -7473,6 +7473,178 @@ fn apply_settings_patch(
     }
 }
 
+/// Canonical JSON (sorted keys) per upstream `canonicalJsonDigest`:
+/// FNV-1a 64 over UTF-16 code units, two little-endian bytes each.
+fn canonical_json_digest(value: &Value) -> String {
+    fn canonicalize(value: &Value, out: &mut String) {
+        match value {
+            Value::Null => out.push_str("null"),
+            Value::Bool(b) => out.push_str(if *b { "true" } else { "false" }),
+            Value::Number(number) => {
+                // JS JSON.stringify renders integral floats without ".0".
+                if let Some(i) = number.as_i64() {
+                    out.push_str(&i.to_string());
+                } else if let Some(u) = number.as_u64() {
+                    out.push_str(&u.to_string());
+                } else if let Some(f) = number.as_f64()
+                    && f.fract() == 0.0
+                    && f.abs() < 9_007_199_254_740_992.0
+                {
+                    out.push_str(&format!("{}", f as i64));
+                } else {
+                    out.push_str(&number.to_string());
+                }
+            }
+            Value::String(text) => {
+                out.push_str(&serde_json::to_string(text).unwrap_or_else(|_| "\"\"".into()));
+            }
+            Value::Array(items) => {
+                out.push('[');
+                for (index, item) in items.iter().enumerate() {
+                    if index > 0 {
+                        out.push(',');
+                    }
+                    canonicalize(item, out);
+                }
+                out.push(']');
+            }
+            Value::Object(map) => {
+                let mut keys: Vec<&String> = map.keys().collect();
+                keys.sort();
+                out.push('{');
+                for (index, key) in keys.iter().enumerate() {
+                    if index > 0 {
+                        out.push(',');
+                    }
+                    out.push_str(&serde_json::to_string(key).unwrap_or_else(|_| "\"\"".into()));
+                    out.push(':');
+                    canonicalize(&map[*key], out);
+                }
+                out.push('}');
+            }
+        }
+    }
+    let mut canonical = String::new();
+    canonicalize(value, &mut canonical);
+    let mut hash: u64 = 0xcbf2_9ce4_8422_2325;
+    for unit in canonical.encode_utf16() {
+        hash ^= u64::from(unit as u8);
+        hash = hash.wrapping_mul(0x100_0000_01b3);
+        hash ^= u64::from((unit >> 8) as u8);
+        hash = hash.wrapping_mul(0x100_0000_01b3);
+    }
+    format!("{hash:016x}")
+}
+
+const SPARSE_NESTED_SETTINGS_KEYS: [&str; 5] = [
+    "storageCleanup",
+    "agentFeedback",
+    "cloudSpeechCredentials",
+    "observability",
+    "sourceControlWritingStyle",
+];
+const LEGACY_PROJECT_OVERRIDE_KEYS: [&str; 3] = [
+    "projectAgentBrowserAccessOverrides",
+    "projectAutoPullOverrides",
+    "projectScriptOverrides",
+];
+
+/// Digest gating sparse wire replies (upstream
+/// `SERVER_SETTINGS_DEFAULTS_DIGEST`): canonical digest of the encoded
+/// defaults plus the nested/legacy key lists.
+fn server_settings_defaults_digest() -> String {
+    let mut nested: Vec<Value> = SPARSE_NESTED_SETTINGS_KEYS
+        .iter()
+        .map(|key| json!(*key))
+        .collect();
+    nested.sort_by(|a, b| a.as_str().cmp(&b.as_str()));
+    canonical_json_digest(&json!({
+        "defaults": Value::Object(default_server_settings()),
+        "nested": nested,
+        "legacy": LEGACY_PROJECT_OVERRIDE_KEYS.iter().map(|key| json!(*key)).collect::<Vec<_>>(),
+    }))
+}
+
+fn derive_legacy_project_overrides(encoded: &Value) -> serde_json::Map<String, Value> {
+    let mut browser: serde_json::Map<String, Value> = serde_json::Map::new();
+    let mut auto_pull: serde_json::Map<String, Value> = serde_json::Map::new();
+    let mut scripts: serde_json::Map<String, Value> = serde_json::Map::new();
+    if let Some(overrides) = encoded
+        .get("projectSettingsOverrides")
+        .and_then(Value::as_object)
+    {
+        for (project_id, entry) in overrides {
+            let Some(entry) = entry.as_object() else {
+                continue;
+            };
+            if let Some(value) = entry.get("enableAgentBrowserAccess") {
+                browser.insert(project_id.clone(), value.clone());
+            }
+            if let Some(value) = entry.get("defaultAutoPull") {
+                auto_pull.insert(project_id.clone(), value.clone());
+            }
+            if let Some(value) = entry.get("defaultProjectScripts") {
+                scripts.insert(project_id.clone(), value.clone());
+            }
+        }
+    }
+    let mut derived = serde_json::Map::new();
+    derived.insert(
+        "projectAgentBrowserAccessOverrides".to_string(),
+        Value::Object(browser),
+    );
+    derived.insert(
+        "projectAutoPullOverrides".to_string(),
+        Value::Object(auto_pull),
+    );
+    derived.insert(
+        "projectScriptOverrides".to_string(),
+        Value::Object(scripts),
+    );
+    derived
+}
+
+/// Upstream `stripDefaultEncodedServerSettings`: drop top-level fields
+/// equal to defaults (nested keys strip per-subkey), legacy override
+/// maps strip when they equal the derived-from-overrides value.
+fn strip_default_settings(encoded: &Value) -> Value {
+    let defaults = Value::Object(default_server_settings());
+    let derived = derive_legacy_project_overrides(encoded);
+    let mut sparse = serde_json::Map::new();
+    let Some(map) = encoded.as_object() else {
+        return encoded.clone();
+    };
+    for (key, value) in map {
+        if LEGACY_PROJECT_OVERRIDE_KEYS.contains(&key.as_str()) {
+            if derived.get(key) != Some(value) {
+                sparse.insert(key.clone(), value.clone());
+            }
+            continue;
+        }
+        let default_value = defaults.get(key);
+        if SPARSE_NESTED_SETTINGS_KEYS.contains(&key.as_str())
+            && let (Some(value_map), Some(default_map)) =
+                (value.as_object(), default_value.and_then(Value::as_object))
+        {
+            let nested: serde_json::Map<String, Value> = value_map
+                .iter()
+                .filter(|(sub_key, sub_value)| {
+                    default_map.get(*sub_key) != Some(*sub_value)
+                })
+                .map(|(sub_key, sub_value)| (sub_key.clone(), sub_value.clone()))
+                .collect();
+            if !nested.is_empty() {
+                sparse.insert(key.clone(), Value::Object(nested));
+            }
+            continue;
+        }
+        if default_value != Some(value) {
+            sparse.insert(key.clone(), value.clone());
+        }
+    }
+    Value::Object(sparse)
+}
+
 pub(crate) async fn server_update_settings(app: &App, payload: &Value) -> Result<Value, String> {
     if payload
         .get("providerInstanceMutation")
@@ -7490,7 +7662,21 @@ pub(crate) async fn server_update_settings(app: &App, payload: &Value) -> Result
     app.store
         .set_server_settings_json(&text)
         .map_err(|error| error.to_string())?;
-    merged_server_settings(app)
+    let merged = merged_server_settings(app)?;
+    // Sparse wire reply (upstream): only when the client proves its
+    // defaults match ours via the compiled digest.
+    if payload.get("sparseResult") == Some(&Value::Bool(true))
+        && payload
+            .get("settingsDefaultsDigest")
+            .and_then(Value::as_str)
+            == Some(server_settings_defaults_digest().as_str())
+    {
+        return Ok(json!({
+            "_tag": "SparseServerSettings",
+            "settings": strip_default_settings(&merged),
+        }));
+    }
+    Ok(merged)
 }
 
 pub(crate) fn data_base(app: &App) -> std::path::PathBuf {

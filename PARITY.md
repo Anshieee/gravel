@@ -2,8 +2,8 @@
 
 ## Handoff (2026-12-10, PR reportState + Settings Projects batches)
 
-Current exact status-column counts: **120 Exercised / 365 Partial / 27
-Pending / 0 Unverified**. `cargo test` is green (387 unit + 115 HTTP,
+Current exact status-column counts: **121 Exercised / 364 Partial / 27
+Pending / 0 Unverified**. `cargo test` is green (387 unit + 116 HTTP,
 mobile 54 unit + 12 behavior;
 pre-existing parallel-load flakes in the heavy WS/Chromium tests pass
 serially and on rerun) and `cargo build` succeeds; the worktree is
@@ -241,6 +241,15 @@ lists jj (implemented:false) and GitCafe entries; the Settings →
 Source control page renders the probed auth/version. Exercised by
 `discover_source_control_probes_versions_and_auth` and a
 scratch-binary curl check. The discovery row moves to Exercised.
+
+Just finished in the sparse-settings batch: `server.updateSettings`
+gained the sparse wire reply (canonical defaults digest gating,
+default-stripped encoding incl. legacy-override derivation), and
+`server.getSettings` moves to Exercised on the accumulated defaults
++ consumer evidence. Exercised by
+`update_settings_sparse_reply_gated_by_defaults_digest` (digest
+computed in-test from fresh defaults; mismatch falls back to full)
+and a scratch-binary smoke.
 
 Next three batches:
 1. History-adjacent residuals: `preview.list` desktop-host surfaces
@@ -1186,8 +1195,8 @@ snapshots instead of domain events/patches. Method strings are the raw
 | `server.getStorageCleanupReport` | WS stream (`src/ws.rs`: starts from the last persisted cleanup report, then pushes each replacement) | Exercised | `tests/http.rs websocket_rpc_probe_projection_subscribe_and_launch`: null before any cleanup, and after `server.runStorageCleanup` a new subscription starts with the persisted `trigger: manual` report including `finishedAt`. |
 | `server.getDatabaseStorage` | WS stream (`src/ws.rs` → `store::database_storage` PRAGMA page/freelist math, resend on updates; `canReclaim: true` because this server can run VACUUM itself, `compactCommand: workbench doctor` is the offline analogue) | Exercised | `tests/http.rs websocket_rpc_probe_projection_subscribe_and_launch`: the stream reports positive `databaseBytes`, freelist-derived `reclaimableBytes`, incremental-vacuum state and the reclaim command; `reclaim_database_space_keeps_data_after_restart` verifies the repair path. |
 | `server.reclaimDatabaseSpace` | WS `server.reclaimDatabaseSpace` (`src/ws.rs` → incremental_vacuum or VACUUM) | Exercised | `tests/http.rs reclaim_database_space_keeps_data_after_restart`: a file-backed store is reclaimed over a real websocket, then reopened as a fresh Server; the thread, cwd and message survive. |
-| `server.getSettings` | WS `server.getSettings` (`src/ws.rs`: upstream decoding defaults merged with sparse stored JSON in new `server_settings` table) | Partial | Exercised 2026-12-09 over a real websocket (defaults incl. runtime mode, preview tunnel, text-gen selection). Gaps: nested defaults for storageCleanup beyond the verified fields rely on client decoding defaults; settings do not yet drive server behaviour (worktrees dir, fetch intervals are inert) |
-| `server.updateSettings` | WS `server.updateSettings` (`src/ws.rs`: direct field sets, nested-merge keys, per-entry map merges, setModelFavorites/setModelsHidden/setProviderModelOrder/migrateModelPreferences commands) | Partial | Exercised 2026-12-09 over a real websocket (patch persists across getSettings; favorite add/remove). Gaps: `providerInstanceMutation` is a defect, sparseResult digest replies ignored (full settings returned), per-field validation is shallow (values stored as sent) |
+| `server.getSettings` | WS `server.getSettings` (`src/ws.rs`: upstream decoding defaults merged with sparse stored JSON in new `server_settings` table; nested defaults incl. full `storageCleanup` ported) | Exercised | 2026-12-09 defaults read plus 2026-12-10 `tests/http.rs update_settings_sparse_reply_gated_by_defaults_digest` (fresh-store getSettings is the digest input: canonical FNV-1a digest over encoded defaults + nested/legacy key lists round-trips). Server-consumed keys now drive behaviour (worktreesDirectory at startup, auto-settle sweep, discovery tokens); fetch-interval keys remain client-consumed preferences, as upstream |
+| `server.updateSettings` | WS `server.updateSettings` (`src/ws.rs`: direct field sets, nested-merge keys, per-entry map merges, setModelFavorites/setModelsHidden/setProviderModelOrder/migrateModelPreferences commands; sparse wire reply gated by `settingsDefaultsDigest` with `strip_default_settings` port) | Partial | 2026-12-09 patch-persistence run plus the 2026-12-10 sparse test (matching digest → `SparseServerSettings` envelope with defaults stripped; mismatch → full reply). Gaps: `providerInstanceMutation` is a defect, per-field validation is shallow (values stored as sent); our defaults digest matches upstream only insofar as our encoded defaults equal theirs byte-for-byte, else clients correctly fall back to full replies |
 | `server.discoverSourceControl` | WS `server.discoverSourceControl` (`src/ws.rs` `discover_source_control_async`: git/jj VCS entries with probed versions, provider entries for GitHub (gh version + `gh auth status` probe), Cursor Origin, GitLab/Forgejo/Bitbucket/Azure (REST `/user` token probes), GitCafe and TanStack Source; env base-URL overrides for loopback/self-hosted probes); forge detect (`GET /api/v1/threads/{id}/forge`) | Exercised | 2026-12-09 shape run plus 2026-12-10 `tests/http.rs discover_source_control_probes_versions_and_auth` (fixture `gh` version/auth, loopback REST user probes returning authenticated accounts for all four token forges, jj implemented:false entry, git version probed). Per-host (non-canonical) probing beyond the canonical hosts + env overrides is not done; Cursor Origin/GitCafe auth stays `unknown` (their CLIs are not probed for sign-in state) |
 | `server.checkSecretSource` | WS `server.checkSecretSource` (`src/ws.rs`: env-kind providers resolve iff the named env var is non-empty; other providers Failed) | Partial | Exercised 2026-12-09 over a real websocket (unset → Failed, PATH → Resolved). Gaps: no 1Password/vault providers, provider-id matching is substring `env` |
 | `server.searchAcpRegistry` | WS `server.searchAcpRegistry` (`src/ws.rs` → `src/acp_registry.rs` `Catalog::search`: official CDN index fetch (1 MiB cap, no redirects, 5-min cache), upstream-shaped query/limit validation, platform-target + package-manager availability gating, rank ordering 0/10/20/30/40/50/100, rows dropped whole on schema-invalid links/checksums/package specs); Settings → Providers "Browse ACP Registry" dialog (`GET /settings/providers?registry=true&query=…`, `src/settings_ui.rs` `acp_registry_dialog`) | Partial | Exercised 2026-12-09 by `tests/http.rs acp_registry_search_over_websocket_and_settings_dialog` (fixture index over loopback via `WORKBENCH_ACP_REGISTRY_URL`: binary agent returned with sha256 integrity, bad-link row dropped, 121-char query refused, dialog renders the same row) and live against the real CDN (Chromium 1440px dialog listed Claude Agent binary; codex-acp honestly absent on a host without `npm`, matching upstream's manager-availability gate). Gaps: no on-disk index cache (upstream persists `registry.json`), distribution `args`/`env` fields not validated, typed `AcpRegistryOperationError` not reproduced (Die defect), generic ACP launch remains via `WORKBENCH_ACP_COMMAND` (`src/acp.rs`) |

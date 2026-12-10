@@ -13491,6 +13491,178 @@ async fn scheduled_task_fixed_time_upsert_computes_next_run() -> Result<()> {
     Ok(())
 }
 
+/// `server.updateSettings` sparse wire reply: matching defaults
+/// digest yields the SparseServerSettings envelope with defaults
+/// stripped; mismatched/missing digest falls back to full settings.
+#[tokio::test]
+async fn update_settings_sparse_reply_gated_by_defaults_digest() -> Result<()> {
+    use futures_util::{SinkExt as _, StreamExt as _};
+
+    fn canonicalize(value: &Value, out: &mut String) {
+        match value {
+            Value::Null => out.push_str("null"),
+            Value::Bool(b) => out.push_str(if *b { "true" } else { "false" }),
+            Value::Number(number) => {
+                if let Some(i) = number.as_i64() {
+                    out.push_str(&i.to_string());
+                } else if let Some(u) = number.as_u64() {
+                    out.push_str(&u.to_string());
+                } else if let Some(f) = number.as_f64()
+                    && f.fract() == 0.0
+                    && f.abs() < 9_007_199_254_740_992.0
+                {
+                    out.push_str(&format!("{}", f as i64));
+                } else {
+                    out.push_str(&number.to_string());
+                }
+            }
+            Value::String(text) => {
+                out.push_str(&serde_json::to_string(text).unwrap_or_else(|_| "\"\"".into()));
+            }
+            Value::Array(items) => {
+                out.push('[');
+                for (index, item) in items.iter().enumerate() {
+                    if index > 0 {
+                        out.push(',');
+                    }
+                    canonicalize(item, out);
+                }
+                out.push(']');
+            }
+            Value::Object(map) => {
+                let mut keys: Vec<&String> = map.keys().collect();
+                keys.sort();
+                out.push('{');
+                for (index, key) in keys.iter().enumerate() {
+                    if index > 0 {
+                        out.push(',');
+                    }
+                    out.push_str(&serde_json::to_string(key).unwrap_or_else(|_| "\"\"".into()));
+                    out.push(':');
+                    canonicalize(&map[*key], out);
+                }
+                out.push('}');
+            }
+        }
+    }
+    fn canonical_digest(value: &Value) -> String {
+        let mut canonical = String::new();
+        canonicalize(value, &mut canonical);
+        let mut hash: u64 = 0xcbf2_9ce4_8422_2325;
+        for unit in canonical.encode_utf16() {
+            hash ^= u64::from(unit as u8);
+            hash = hash.wrapping_mul(0x100_0000_01b3);
+            hash ^= u64::from((unit >> 8) as u8);
+            hash = hash.wrapping_mul(0x100_0000_01b3);
+        }
+        format!("{hash:016x}")
+    }
+
+    let directory = tempfile::tempdir()?;
+    let store = Store::open(Path::new(":memory:"))?;
+    let server = Server::new(store, directory.path().join("wt"), None, None)?;
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
+    let addr = listener.local_addr()?;
+    let serve_router = server.router();
+    let serve = tokio::spawn(async move {
+        let _ = axum::serve(listener, serve_router).await;
+    });
+    let (mut socket, _) =
+        tokio_tungstenite::connect_async(format!("ws://{addr}/ws?orchestrationProtocol=2"))
+            .await?;
+    type ClientSocket = tokio_tungstenite::WebSocketStream<
+        tokio_tungstenite::MaybeTlsStream<tokio::net::TcpStream>,
+    >;
+    async fn recv_json(socket: &mut ClientSocket) -> Result<Value> {
+        let message = tokio::time::timeout(Duration::from_secs(10), socket.next())
+            .await?
+            .expect("frame")?;
+        Ok(serde_json::from_str(&message.into_text()?)?)
+    }
+    async fn request(
+        socket: &mut ClientSocket,
+        id: i64,
+        tag: &str,
+        payload: Value,
+    ) -> Result<Value> {
+        socket
+            .send(tokio_tungstenite::tungstenite::Message::Text(
+                json!({"_tag": "Request", "id": id, "tag": tag, "payload": payload, "headers": []})
+                    .to_string()
+                    .into(),
+            ))
+            .await?;
+        recv_json(socket).await
+    }
+
+    // Fresh-store defaults; digest over the canonical input shape.
+    let reply = request(&mut socket, 1, "server.getSettings", json!({})).await?;
+    assert_eq!(reply["exit"]["_tag"], "Success", "{reply}");
+    let defaults = reply["exit"]["value"].clone();
+    let mut nested: Vec<Value> = [
+        "storageCleanup",
+        "agentFeedback",
+        "cloudSpeechCredentials",
+        "observability",
+        "sourceControlWritingStyle",
+    ]
+    .iter()
+    .map(|key| json!(*key))
+    .collect();
+    nested.sort_by(|a, b| a.as_str().cmp(&b.as_str()));
+    let digest = canonical_digest(&json!({
+        "defaults": defaults,
+        "nested": nested,
+        "legacy": [
+            "projectAgentBrowserAccessOverrides",
+            "projectAutoPullOverrides",
+            "projectScriptOverrides",
+        ],
+    }));
+
+    let reply = request(
+        &mut socket,
+        2,
+        "server.updateSettings",
+        json!({
+            "patch": { "defaultAutoPull": true },
+            "sparseResult": true,
+            "settingsDefaultsDigest": digest,
+        }),
+    )
+    .await?;
+    assert_eq!(reply["exit"]["_tag"], "Success", "{reply}");
+    let value = &reply["exit"]["value"];
+    assert_eq!(value["_tag"], "SparseServerSettings", "{value}");
+    assert_eq!(value["settings"]["defaultAutoPull"], true, "{value}");
+    assert!(
+        value["settings"].get("language").is_none(),
+        "default-equal fields stripped: {value}"
+    );
+
+    // Mismatched digest falls back to the full settings reply.
+    let reply = request(
+        &mut socket,
+        3,
+        "server.updateSettings",
+        json!({
+            "patch": { "defaultAutoPull": true },
+            "sparseResult": true,
+            "settingsDefaultsDigest": "ffffffffffffffff",
+        }),
+    )
+    .await?;
+    assert_eq!(reply["exit"]["_tag"], "Success", "{reply}");
+    let value = &reply["exit"]["value"];
+    assert!(value.get("_tag").is_none(), "{value}");
+    assert_eq!(value["defaultAutoPull"], true);
+    assert!(value.get("language").is_some(), "{value}");
+
+    drop(socket);
+    serve.abort();
+    Ok(())
+}
+
 /// `server.discoverSourceControl` probing over a real websocket:
 /// fixture `gh` (version + auth status) and loopback REST user
 /// endpoints for GitLab/Forgejo/Bitbucket/Azure token probes.

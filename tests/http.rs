@@ -13179,3 +13179,141 @@ async fn workspace_list_folders_reports_whether_git_folders_have_commits() -> Re
     serve.abort();
     Ok(())
 }
+
+#[tokio::test]
+async fn preview_stop_local_server_signals_a_live_terminal_listener() -> Result<()> {
+    use futures_util::{SinkExt as _, StreamExt as _};
+
+    async fn call(
+        socket: &mut tokio_tungstenite::WebSocketStream<
+            tokio_tungstenite::MaybeTlsStream<tokio::net::TcpStream>,
+        >,
+        id: u64,
+        tag: &str,
+        payload: Value,
+    ) -> Result<Value> {
+        socket
+            .send(tokio_tungstenite::tungstenite::Message::Text(
+                json!({"_tag": "Request", "id": id, "tag": tag, "payload": payload, "headers": []})
+                    .to_string()
+                    .into(),
+            ))
+            .await?;
+        loop {
+            let frame = socket.next().await.expect("frame")?;
+            let reply: Value = serde_json::from_str(&frame.into_text()?)?;
+            if reply["requestId"] == json!(id) {
+                return Ok(reply);
+            }
+        }
+    }
+
+    let directory = tempfile::tempdir()?;
+    let probe = std::net::TcpListener::bind(("127.0.0.1", 0))?;
+    let port = probe.local_addr()?.port();
+    drop(probe);
+    let store = Store::open(Path::new(":memory:"))?;
+    let project = store.add_project(directory.path().to_str().unwrap(), "Preview")?;
+    let thread = store.add_thread(
+        project.id,
+        &project.path,
+        &workbench::store::ThreadSettings {
+            title: "Preview".into(),
+            provider: "codex".into(),
+            model: None,
+            writable: true,
+        },
+    )?;
+    let server = Server::new(store, directory.path().join("wt"), None, None)?;
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
+    let addr = listener.local_addr()?;
+    let serve_router = server.router();
+    let serve = tokio::spawn(async move {
+        let _ = axum::serve(listener, serve_router).await;
+    });
+    let (mut socket, _) =
+        tokio_tungstenite::connect_async(format!("ws://{addr}/ws?orchestrationProtocol=2"))
+            .await?;
+
+    let reply = call(
+        &mut socket,
+        1,
+        "terminal.open",
+        json!({"threadId": thread.id.to_string(), "terminalId": "default", "cwd": directory.path(), "cols": 80, "rows": 24}),
+    )
+    .await?;
+    assert_eq!(reply["exit"]["_tag"], "Success", "{reply}");
+    let script = format!(
+        "python3 -u -c 'import signal,socket,time; signal.signal(signal.SIGINT, signal.SIG_IGN); s=socket.socket(); s.setsockopt(socket.SOL_SOCKET,socket.SO_REUSEADDR,1); s.bind((\"127.0.0.1\",{port})); s.listen(); time.sleep(120)'\n"
+    );
+    let reply = call(
+        &mut socket,
+        2,
+        "terminal.write",
+        json!({"threadId": thread.id.to_string(), "terminalId": "default", "data": script}),
+    )
+    .await?;
+    assert_eq!(reply["exit"]["_tag"], "Success", "{reply}");
+
+    // Subscribe until discovery finds the listener started inside the PTY.
+    socket
+        .send(tokio_tungstenite::tungstenite::Message::Text(
+            json!({"_tag": "Request", "id": 3, "tag": "subscribeDiscoveredLocalServers", "payload": {}, "headers": []})
+                .to_string()
+                .into(),
+        ))
+        .await?;
+    let mut found: Option<Value> = None;
+    for _ in 0..20 {
+        let frame = tokio::time::timeout(Duration::from_secs(10), socket.next())
+            .await?
+            .expect("frame")?;
+        let reply: Value = serde_json::from_str(&frame.into_text()?)?;
+        let Some(servers) = reply["values"][0]["servers"].as_array() else {
+            continue;
+        };
+        if let Some(server) = servers
+            .iter()
+            .find(|server| server["port"] == json!(port))
+        {
+            found = Some(server.clone());
+            break;
+        }
+    }
+    let server = found.expect("discovered local server");
+    let pid = server["pid"].as_u64().expect("pid");
+    assert_eq!(server["terminal"]["threadId"], thread.id.to_string());
+
+    let reply = call(
+        &mut socket,
+        4,
+        "preview.stopLocalServer",
+        json!({"pid": pid, "port": port}),
+    )
+    .await?;
+    assert_eq!(reply["exit"]["_tag"], "Success", "{reply}");
+    let stopped = tokio::time::timeout(Duration::from_secs(8), async {
+        loop {
+            if tokio::net::TcpStream::connect(("127.0.0.1", port)).await.is_err() {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(100)).await;
+        }
+    })
+    .await;
+    assert!(stopped.is_ok(), "listener on port {port} kept running");
+    socket
+        .send(tokio_tungstenite::tungstenite::Message::Text(
+            json!({"_tag": "Interrupt", "requestId": 3}).to_string().into(),
+        ))
+        .await?;
+    let _ = call(
+        &mut socket,
+        5,
+        "terminal.close",
+        json!({"threadId": thread.id.to_string(), "terminalId": "default"}),
+    )
+    .await?;
+    serve.abort();
+    Ok(())
+}

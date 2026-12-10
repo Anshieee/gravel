@@ -9115,14 +9115,44 @@ async fn preview_stop_local_server(app: &App, payload: &Value) -> Result<Value, 
     let Some(start_time_ms) = crate::diagnostics::process_start_time_ms(pid) else {
         return Err("not-found: This server is no longer running".to_string());
     };
-    crate::diagnostics::signal(crate::diagnostics::SignalInput {
-        pid,
-        start_time_ms,
-        signal: crate::diagnostics::ProcessSignal::Interrupt,
-    })
-    .await
-    .map_err(|error| format!("signal-failed: {error}"))?;
+    let send = |signal| {
+        crate::diagnostics::signal(crate::diagnostics::SignalInput {
+            pid,
+            start_time_ms,
+            signal,
+        })
+    };
+    send(crate::diagnostics::ProcessSignal::Interrupt)
+        .await
+        .map_err(|error| format!("signal-failed: {error}"))?;
+    // A listener can ignore SIGINT (many dev servers trap it). Escalate so
+    // the stop action actually frees the port, matching a terminal Ctrl-C
+    // followed by the OS's own termination.
+    for signal in [
+        crate::diagnostics::ProcessSignal::Terminate,
+        crate::diagnostics::ProcessSignal::Kill,
+    ] {
+        if !wait_for_exit(pid, start_time_ms, std::time::Duration::from_secs(2)).await {
+            send(signal)
+                .await
+                .map_err(|error| format!("signal-failed: {error}"))?;
+        }
+    }
+    let _ = wait_for_exit(pid, start_time_ms, std::time::Duration::from_secs(2)).await;
     Ok(Value::Null)
+}
+
+async fn wait_for_exit(pid: u32, start_time_ms: u64, limit: std::time::Duration) -> bool {
+    let deadline = tokio::time::Instant::now() + limit;
+    loop {
+        if crate::diagnostics::process_start_time_ms(pid) != Some(start_time_ms) {
+            return true;
+        }
+        if tokio::time::Instant::now() >= deadline {
+            return false;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+    }
 }
 
 fn stop_workflow(payload: &Value) -> Result<Value, String> {

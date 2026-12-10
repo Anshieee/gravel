@@ -50,6 +50,8 @@ pub(crate) enum ProcessSignal {
     Interrupt,
     #[serde(rename = "SIGKILL")]
     Kill,
+    #[serde(rename = "SIGTERM")]
+    Terminate,
 }
 
 #[derive(Deserialize)]
@@ -337,6 +339,7 @@ mod platform {
         }
         let signal = match input.signal {
             ProcessSignal::Interrupt => libc::SIGINT,
+            ProcessSignal::Terminate => libc::SIGTERM,
             ProcessSignal::Kill => libc::SIGKILL,
         };
         // A null siginfo pointer requests the kernel's default metadata.

@@ -12160,3 +12160,272 @@ async fn review_diff_preview_serves_both_sources_files_and_commit_diffs() -> Res
     serve.abort();
     Ok(())
 }
+
+#[tokio::test]
+async fn projects_read_file_truncates_and_marks_outside_symlinks_read_only() -> Result<()> {
+    use futures_util::{SinkExt as _, StreamExt as _};
+
+    async fn call(
+        socket: &mut tokio_tungstenite::WebSocketStream<
+            tokio_tungstenite::MaybeTlsStream<tokio::net::TcpStream>,
+        >,
+        id: u64,
+        payload: Value,
+    ) -> Result<Value> {
+        socket
+            .send(tokio_tungstenite::tungstenite::Message::Text(
+                json!({"_tag": "Request", "id": id, "tag": "projects.readFile", "payload": payload, "headers": []})
+                    .to_string()
+                    .into(),
+            ))
+            .await?;
+        loop {
+            let frame = socket.next().await.expect("frame")?;
+            let reply: Value = serde_json::from_str(&frame.into_text()?)?;
+            if reply["requestId"] == json!(id) {
+                return Ok(reply);
+            }
+        }
+    }
+
+    let directory = tempfile::tempdir()?;
+    let root = directory.path().join("workspace");
+    std::fs::create_dir_all(&root)?;
+    std::fs::write(root.join("small.txt"), "hello\n")?;
+    std::fs::write(root.join("large.txt"), "a".repeat(1_500_000))?;
+    std::fs::write(root.join("binary.dat"), [0u8, 1, 2, 3])?;
+    let outside = directory.path().join("outside.txt");
+    std::fs::write(&outside, "outside secret\n")?;
+    let link = root.join("link.txt");
+    let _ = std::fs::remove_file(&link);
+    std::os::unix::fs::symlink(&outside, &link)?;
+
+    let store = Store::open(Path::new(":memory:"))?;
+    let project = store.add_project(root.to_str().unwrap(), "Workspace")?;
+    store.add_thread(
+        project.id,
+        &project.path,
+        &workbench::store::ThreadSettings {
+            title: "Read".into(),
+            provider: "codex".into(),
+            model: None,
+            writable: true,
+        },
+    )?;
+    let server = Server::new(store, directory.path().join("wt"), None, None)?;
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
+    let addr = listener.local_addr()?;
+    let serve_router = server.router();
+    let serve = tokio::spawn(async move {
+        let _ = axum::serve(listener, serve_router).await;
+    });
+    let (mut socket, _) =
+        tokio_tungstenite::connect_async(format!("ws://{addr}/ws?orchestrationProtocol=2"))
+            .await?;
+
+    let reply = call(&mut socket, 1, json!({"cwd": root, "relativePath": "small.txt"})).await?;
+    assert_eq!(reply["exit"]["_tag"], "Success", "{reply}");
+    assert_eq!(reply["exit"]["value"]["contents"], "hello\n");
+    assert_eq!(reply["exit"]["value"]["byteLength"], json!(6));
+    assert_eq!(reply["exit"]["value"]["truncated"], false);
+    assert_eq!(reply["exit"]["value"]["readOnly"], false);
+
+    let reply = call(&mut socket, 2, json!({"cwd": root, "relativePath": "large.txt"})).await?;
+    assert_eq!(reply["exit"]["_tag"], "Success", "{reply}");
+    assert_eq!(reply["exit"]["value"]["truncated"], true);
+    assert_eq!(reply["exit"]["value"]["byteLength"], json!(1_500_000));
+    assert_eq!(
+        reply["exit"]["value"]["contents"].as_str().unwrap().len(),
+        1_048_576
+    );
+
+    let reply = call(&mut socket, 3, json!({"cwd": root, "relativePath": "link.txt"})).await?;
+    assert_eq!(reply["exit"]["_tag"], "Success", "{reply}");
+    assert_eq!(reply["exit"]["value"]["contents"], "outside secret\n");
+    assert_eq!(reply["exit"]["value"]["readOnly"], true);
+
+    let reply = call(&mut socket, 4, json!({"cwd": root, "relativePath": "binary.dat"})).await?;
+    assert_eq!(reply["exit"]["_tag"], "Failure", "{reply}");
+
+    let reply = call(
+        &mut socket,
+        5,
+        json!({"cwd": root, "relativePath": "missing.txt", "allowMissing": true}),
+    )
+    .await?;
+    assert_eq!(reply["exit"]["_tag"], "Success", "{reply}");
+    assert_eq!(reply["exit"]["value"]["exists"], false);
+    assert_eq!(reply["exit"]["value"]["contents"], "");
+    serve.abort();
+    Ok(())
+}
+
+#[tokio::test]
+async fn projects_list_ignored_files_skips_wholly_ignored_folders() -> Result<()> {
+    use futures_util::{SinkExt as _, StreamExt as _};
+
+    let directory = tempfile::tempdir()?;
+    let repo = directory.path().join("repo");
+    std::fs::create_dir_all(repo.join("node_modules"))?;
+    for args in [
+        &["init", "-q", "-b", "main"][..],
+        &["config", "user.email", "test@example.com"][..],
+        &["config", "user.name", "Test"][..],
+    ] {
+        assert!(std::process::Command::new("git")
+            .args(args)
+            .current_dir(&repo)
+            .status()?
+            .success());
+    }
+    std::fs::write(repo.join(".gitignore"), "*.log\nnode_modules/\n")?;
+    std::fs::write(repo.join("ignored.log"), "0123456789\n")?;
+    std::fs::write(repo.join("node_modules/pkg.js"), "module\n")?;
+
+    let store = Store::open(Path::new(":memory:"))?;
+    let project = store.add_project(repo.to_str().unwrap(), "Repo")?;
+    store.add_thread(
+        project.id,
+        &project.path,
+        &workbench::store::ThreadSettings {
+            title: "Ignored".into(),
+            provider: "codex".into(),
+            model: None,
+            writable: true,
+        },
+    )?;
+    let server = Server::new(store, directory.path().join("wt"), None, None)?;
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
+    let addr = listener.local_addr()?;
+    let serve_router = server.router();
+    let serve = tokio::spawn(async move {
+        let _ = axum::serve(listener, serve_router).await;
+    });
+    let (mut socket, _) =
+        tokio_tungstenite::connect_async(format!("ws://{addr}/ws?orchestrationProtocol=2"))
+            .await?;
+    socket
+        .send(tokio_tungstenite::tungstenite::Message::Text(
+            json!({
+                "_tag": "Request", "id": 1, "tag": "projects.listIgnoredFiles",
+                "payload": {"cwd": repo}, "headers": []
+            })
+            .to_string()
+            .into(),
+        ))
+        .await?;
+    let frame = socket.next().await.expect("frame")?;
+    let reply: Value = serde_json::from_str(&frame.into_text()?)?;
+    assert_eq!(reply["exit"]["_tag"], "Success", "{reply}");
+    let files = reply["exit"]["value"]["files"].as_array().unwrap();
+    assert_eq!(files.len(), 1, "{files:?}");
+    assert_eq!(files[0]["path"], "ignored.log");
+    assert_eq!(files[0]["byteLength"], json!(11));
+    assert_eq!(reply["exit"]["value"]["truncated"], false);
+
+    socket
+        .send(tokio_tungstenite::tungstenite::Message::Text(
+            json!({
+                "_tag": "Request", "id": 2, "tag": "projects.listIgnoredFiles",
+                "payload": {"cwd": repo, "query": "LOG"}, "headers": []
+            })
+            .to_string()
+            .into(),
+        ))
+        .await?;
+    let frame = socket.next().await.expect("frame")?;
+    let reply: Value = serde_json::from_str(&frame.into_text()?)?;
+    assert_eq!(reply["exit"]["value"]["files"].as_array().unwrap().len(), 1);
+    serve.abort();
+    Ok(())
+}
+
+#[tokio::test]
+async fn projects_write_file_creates_parents_and_keeps_a_bom() -> Result<()> {
+    use futures_util::{SinkExt as _, StreamExt as _};
+
+    async fn call(
+        socket: &mut tokio_tungstenite::WebSocketStream<
+            tokio_tungstenite::MaybeTlsStream<tokio::net::TcpStream>,
+        >,
+        id: u64,
+        payload: Value,
+    ) -> Result<Value> {
+        socket
+            .send(tokio_tungstenite::tungstenite::Message::Text(
+                json!({"_tag": "Request", "id": id, "tag": "projects.writeFile", "payload": payload, "headers": []})
+                    .to_string()
+                    .into(),
+            ))
+            .await?;
+        loop {
+            let frame = socket.next().await.expect("frame")?;
+            let reply: Value = serde_json::from_str(&frame.into_text()?)?;
+            if reply["requestId"] == json!(id) {
+                return Ok(reply);
+            }
+        }
+    }
+
+    let directory = tempfile::tempdir()?;
+    let root = directory.path().join("workspace");
+    std::fs::create_dir_all(&root)?;
+    std::fs::write(root.join("bom.txt"), b"\xef\xbb\xbfhello\n")?;
+
+    let store = Store::open(Path::new(":memory:"))?;
+    let project = store.add_project(root.to_str().unwrap(), "Workspace")?;
+    store.add_thread(
+        project.id,
+        &project.path,
+        &workbench::store::ThreadSettings {
+            title: "Write".into(),
+            provider: "codex".into(),
+            model: None,
+            writable: true,
+        },
+    )?;
+    let server = Server::new(store, directory.path().join("wt"), None, None)?;
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
+    let addr = listener.local_addr()?;
+    let serve_router = server.router();
+    let serve = tokio::spawn(async move {
+        let _ = axum::serve(listener, serve_router).await;
+    });
+    let (mut socket, _) =
+        tokio_tungstenite::connect_async(format!("ws://{addr}/ws?orchestrationProtocol=2"))
+            .await?;
+
+    let reply = call(
+        &mut socket,
+        1,
+        json!({"cwd": root, "relativePath": "nested/deep/new.txt", "contents": "hi\n"}),
+    )
+    .await?;
+    assert_eq!(reply["exit"]["_tag"], "Success", "{reply}");
+    assert_eq!(
+        std::fs::read_to_string(root.join("nested/deep/new.txt"))?,
+        "hi\n"
+    );
+
+    let reply = call(
+        &mut socket,
+        2,
+        json!({"cwd": root, "relativePath": "bom.txt", "contents": "changed\n"}),
+    )
+    .await?;
+    assert_eq!(reply["exit"]["_tag"], "Success", "{reply}");
+    let bytes = std::fs::read(root.join("bom.txt"))?;
+    assert!(bytes.starts_with(&[0xEF, 0xBB, 0xBF]), "{bytes:?}");
+    assert_eq!(&bytes[3..], b"changed\n");
+
+    let reply = call(
+        &mut socket,
+        3,
+        json!({"cwd": root, "relativePath": "../escape.txt", "contents": "no\n"}),
+    )
+    .await?;
+    assert_eq!(reply["exit"]["_tag"], "Failure", "{reply}");
+    assert!(!directory.path().join("escape.txt").exists());
+    serve.abort();
+    Ok(())
+}

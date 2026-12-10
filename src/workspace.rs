@@ -1221,25 +1221,47 @@ pub(crate) async fn clone_repo(url: &str, dest: &Path) -> Result<()> {
 
 /// Untracked files git ignores (one relative path per line).
 pub(crate) async fn ignored_files(cwd: &Path) -> Result<Vec<String>> {
-    let out = run_git_text(
-        cwd,
-        "git ls-files ignored",
-        &[
+    let list = |directory: bool| {
+        let mut args = vec![
             "ls-files".to_string(),
             "--others".to_string(),
             "--ignored".to_string(),
             "--exclude-standard".to_string(),
             "-z".to_string(),
-        ],
-        GIT_TIMEOUT,
-    )
-    .await?;
-    Ok(out
+        ];
+        if directory {
+            args.push("--directory".to_string());
+        }
+        args
+    };
+    let out = run_git_text(cwd, "git ls-files ignored", &list(false), GIT_TIMEOUT).await?;
+    let files: Vec<String> = out
         .stdout
         .split('\0')
-        .map(str::trim)
         .filter(|path| !path.is_empty())
         .map(str::to_string)
+        .collect();
+    if files.is_empty() {
+        return Ok(files);
+    }
+    // Wholly ignored folders (node_modules/) are left out of the picker, so
+    // drop the files inside them while keeping directly ignored files.
+    let dirs = run_git_text(cwd, "git ls-files ignored dirs", &list(true), GIT_TIMEOUT)
+        .await
+        .map(|out| {
+            out.stdout
+                .split('\0')
+                .filter(|path| path.ends_with('/'))
+                .map(str::to_string)
+                .collect::<Vec<_>>()
+        })
+        .unwrap_or_default();
+    if dirs.is_empty() {
+        return Ok(files);
+    }
+    Ok(files
+        .into_iter()
+        .filter(|path| !dirs.iter().any(|dir| path.starts_with(dir.as_str())))
         .collect())
 }
 
@@ -1452,6 +1474,77 @@ pub async fn read(root: &Path, relative: &str) -> Result<String> {
     String::from_utf8(buf).context("file is not valid UTF-8 text".to_string())
 }
 
+/// Result of the read-only project read used by `projects.readFile`.
+pub(crate) struct ProjectFileRead {
+    pub contents: String,
+    pub byte_length: u64,
+    pub truncated: bool,
+    pub read_only: bool,
+}
+
+/// Read a project file for the RPC surface. Unlike [`read`], a symlink that
+/// leaves the workspace is still readable but flagged `read_only`, and a file
+/// larger than [`MAX_READ_BYTES`] is truncated instead of rejected, matching
+/// upstream. Binary files are refused.
+pub(crate) async fn read_project_file(
+    root: &Path,
+    relative: &str,
+) -> Result<ProjectFileRead> {
+    let relative_path = Path::new(relative);
+    let target = if relative_path.is_absolute() {
+        relative_path.to_path_buf()
+    } else {
+        let normalised = normalise_relative(relative)?;
+        root.join(normalised)
+    };
+    let metadata = tokio::fs::metadata(&target)
+        .await
+        .with_context(|| format!("cannot stat {}", target.display()))?;
+    if !metadata.is_file() {
+        bail!("not a regular file: {relative:?}");
+    }
+    let real_root = tokio::fs::canonicalize(root)
+        .await
+        .unwrap_or_else(|_| root.to_path_buf());
+    let real_target = tokio::fs::canonicalize(&target).await.unwrap_or(target.clone());
+    let read_only = !real_target.starts_with(&real_root);
+
+    let file = tokio::fs::File::open(&target)
+        .await
+        .with_context(|| format!("cannot open {}", target.display()))?;
+    let mut buf = Vec::new();
+    file.take(MAX_READ_BYTES)
+        .read_to_end(&mut buf)
+        .await
+        .context("failed reading file")?;
+    let truncated = metadata.len() > MAX_READ_BYTES;
+    if buf.contains(&0) {
+        bail!("not a text file (contains NUL bytes): {relative:?}");
+    }
+    let contents = match String::from_utf8(buf) {
+        Ok(text) => text,
+        Err(error) if truncated => {
+            // The byte cap can split a multi-byte character; upstream's
+            // streaming decode drops that partial character.
+            let bytes = error.into_bytes();
+            let mut end = bytes.len();
+            let floor = end.saturating_sub(3);
+            while end > floor && std::str::from_utf8(&bytes[..end]).is_err() {
+                end -= 1;
+            }
+            String::from_utf8(bytes[..end].to_vec())
+                .map_err(|_| anyhow::anyhow!("file is not valid UTF-8 text: {relative:?}"))?
+        }
+        Err(_) => bail!("file is not valid UTF-8 text: {relative:?}"),
+    };
+    Ok(ProjectFileRead {
+        contents,
+        byte_length: metadata.len(),
+        truncated,
+        read_only,
+    })
+}
+
 pub(crate) fn revision(text: &str) -> String {
     use std::fmt::Write;
     let digest = ring::digest::digest(&ring::digest::SHA256, text.as_bytes());
@@ -1567,6 +1660,11 @@ pub(crate) async fn write_new(root: &Path, relative: &str, text: &str) -> Result
             }
         },
     );
+    // Creating the parents is safe because `normalise_relative` already
+    // refused traversal; the resolver below still verifies the real parent.
+    tokio::fs::create_dir_all(root.join(&parent_relative))
+        .await
+        .with_context(|| format!("creating parent directories for {relative:?}"))?;
     let parent = resolve_within_root(root, &parent_relative.to_string_lossy()).await?;
     let target = parent.target.join(&name);
     if let Ok(meta) = tokio::fs::symlink_metadata(&target).await {
@@ -1574,7 +1672,14 @@ pub(crate) async fn write_new(root: &Path, relative: &str, text: &str) -> Result
             bail!("refusing to write through a symlink or directory: {relative:?}");
         }
     }
-    let text = text.to_string();
+    let mut text = text.to_string();
+    // readFile decodes a UTF-8 BOM away, so an editor save must put it back.
+    if let Ok(existing) = tokio::fs::read(&target).await
+        && existing.starts_with(&[0xEF, 0xBB, 0xBF])
+        && !text.starts_with('\u{feff}')
+    {
+        text.insert(0, '\u{feff}');
+    }
     tokio::task::spawn_blocking(move || -> Result<()> {
         use std::io::Write as _;
         let mut temp = tempfile::NamedTempFile::new_in(&parent.target)?;

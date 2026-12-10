@@ -1219,13 +1219,14 @@ async fn projects_read_file(payload: &Value) -> Result<Value, String> {
     let cwd = payload_str(payload, "cwd")?;
     let relative = payload_str(payload, "relativePath")?;
     let allow_missing = payload.get("allowMissing") == Some(&Value::Bool(true));
-    match crate::workspace::read(std::path::Path::new(cwd), relative).await {
-        Ok(contents) => Ok(json!({
+    match crate::workspace::read_project_file(std::path::Path::new(cwd), relative).await {
+        Ok(file) => Ok(json!({
             "relativePath": relative,
-            "contents": contents,
-            "byteLength": contents.len(),
-            "truncated": false,
+            "contents": file.contents,
+            "byteLength": file.byte_length,
+            "truncated": file.truncated,
             "exists": true,
+            "readOnly": file.read_only,
         })),
         Err(error) if allow_missing => {
             let _ = error;
@@ -1235,6 +1236,7 @@ async fn projects_read_file(payload: &Value) -> Result<Value, String> {
                 "byteLength": 0,
                 "truncated": false,
                 "exists": false,
+                "readOnly": false,
             }))
         }
         Err(error) => Err(format!("{error:#}")),

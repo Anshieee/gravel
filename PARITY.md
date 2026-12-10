@@ -1,5 +1,24 @@
 # Workbench parity tracker
 
+## Handoff (2026-12-10, Partial sweep)
+
+Worked the largest user-visible Partial rows with real UI/behaviour:
+web General now has the upstream Notifications section (thread mode,
+in-app toggle) and `workbench-notifications.js` delivers OS
+notifications/sound/toasts from the agent-awareness inbox; the thread
+composer has an inline provider/model picker; workspace files preview
+PDFs/images/audio/video through a capped raw-file endpoint (and mobile
+previews PNGs with a media ticket); `/search` searches file contents
+with line links; `/usage` sums provider-reported token counts; the
+interactive browser can copy its selection to the client; and mobile has
+a thread-settings editor. Verified with headless Chromium screenshots:
+notifications side-by-side General (`workbench-notification-verification/`),
+media preview (`workbench-media-verification/image-preview.png`), file
+search (`file-search.png`), usage (`workbench-usage.png`). Final state:
+`cargo test` green 374 unit + 49 HTTP, mobile 52 unit + 10 behavior,
+desktop 8. The `Needs owner input` table below is the one ask list for
+externally blocked work.
+
 ## Needs owner input
 
 One ask per externally blocked item. These rows stay Pending/Partial until the input exists; nothing here is faked.

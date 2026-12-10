@@ -1267,6 +1267,34 @@ pub async fn set_thread_archived(
     .await
 }
 
+/// `POST /api/v1/threads/{id}` — title/provider/model/writable thread
+/// settings, the same contract the web inspector edits.
+pub async fn update_thread_settings(
+    client: &Client,
+    origin: &Url,
+    token: Option<&str>,
+    thread_id: i64,
+    title: &str,
+    provider: &str,
+    model: &str,
+    writable: bool,
+) -> Result<Thread, ApiError> {
+    request_json(
+        client,
+        Method::POST,
+        origin,
+        token,
+        &format!("/threads/{thread_id}"),
+        Some(serde_json::json!({
+            "title": title,
+            "provider": provider,
+            "model": if model.trim().is_empty() { None } else { Some(model.trim()) },
+            "writable": writable,
+        })),
+    )
+    .await
+}
+
 /// Local usage counts derived from the lists the client already caches
 /// (providers/projects/threads), mirroring the web Usage panel's local
 /// counts. The server records no token usage, so this never estimates

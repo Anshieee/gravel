@@ -39,7 +39,7 @@ use crate::{
     browse_filter_for_path, build_agent_awareness_registration, build_new_thread_request,
     cancel_thread, clean_issue_scope, clean_new_project_name,
     close_device, decode_png_rgba, device_action, device_screenshot, fetch_devices, key_payload,
-    open_device, tap_payload, text_payload,
+    open_device, tap_payload, text_payload, update_thread_settings,
     clone_and_register_project, clone_destination_path, create_new_project, create_task,
     decide_approval, discover_source_control, fetch_archived_threads, fetch_folder_browse,
     fetch_agent_awareness_activity, fetch_agent_awareness_deliveries, fetch_agent_awareness_devices,
@@ -107,6 +107,7 @@ enum Screen {
     ThreadTerminal(i64),
     ThreadPullRequests(i64),
     ThreadDevices(i64),
+    ThreadSettings(i64),
     Diagnostics,
     AgentAwareness,
 }
@@ -366,6 +367,16 @@ enum Command {
         device_id: String,
         generation: u64,
     },
+    ThreadSettingsSave {
+        origin: Url,
+        token: Option<String>,
+        thread_id: i64,
+        title: String,
+        provider: String,
+        model: String,
+        writable: bool,
+        generation: u64,
+    },
     ServerConfig {
         origin: Url,
         token: Option<String>,
@@ -566,6 +577,11 @@ enum Msg {
         device_id: String,
         generation: u64,
         result: Result<(usize, usize, Vec<u8>), ApiError>,
+    },
+    ThreadSettingsSaved {
+        thread_id: i64,
+        generation: u64,
+        result: Result<Thread, ApiError>,
     },
     ServerConfig {
         generation: u64,
@@ -1150,6 +1166,33 @@ fn spawn_command(
                     result,
                 }
             }
+            Command::ThreadSettingsSave {
+                origin,
+                token,
+                thread_id,
+                title,
+                provider,
+                model,
+                writable,
+                generation,
+            } => {
+                let result = update_thread_settings(
+                    &client,
+                    &origin,
+                    token.as_deref(),
+                    thread_id,
+                    &title,
+                    &provider,
+                    &model,
+                    writable,
+                )
+                .await;
+                Msg::ThreadSettingsSaved {
+                    thread_id,
+                    generation,
+                    result,
+                }
+            }
             Command::ServerConfig {
                 origin,
                 token,
@@ -1392,6 +1435,11 @@ pub struct MobileApp {
     device_frame_error: Option<String>,
     last_devices_at: Option<Instant>,
     device_text: String,
+    // Thread settings editor (title/provider/model/writable).
+    settings_title: String,
+    settings_provider: String,
+    settings_model: String,
+    settings_writable: bool,
     workflow_definitions: Option<WorkflowDefinitionsView>,
     workflows_loaded: bool,
     workflows_error: Option<String>,
@@ -1564,6 +1612,10 @@ impl MobileApp {
             device_frame_error: None,
             last_devices_at: None,
             device_text: String::new(),
+            settings_title: String::new(),
+            settings_provider: String::new(),
+            settings_model: String::new(),
+            settings_writable: false,
             workflow_definitions: None,
             workflows_loaded: false,
             workflows_error: None,
@@ -2167,6 +2219,58 @@ impl MobileApp {
         self.terminal_loaded_for = None;
         self.terminal_error = None;
         self.last_terminal_at = None;
+    }
+
+    /// Load the current thread values into the settings editor.
+    fn open_thread_settings(&mut self, thread_id: i64) {
+        let thread = self
+            .snapshot
+            .as_ref()
+            .filter(|snapshot| snapshot.thread.id == thread_id)
+            .map(|snapshot| snapshot.thread.clone())
+            .or_else(|| {
+                self.threads
+                    .iter()
+                    .find(|thread| thread.id == thread_id)
+                    .cloned()
+            });
+        if let Some(thread) = thread {
+            self.settings_title = thread.title;
+            self.settings_provider = thread.provider;
+            self.settings_model = thread.model.unwrap_or_default();
+            self.settings_writable = thread.writable;
+        }
+        self.error = None;
+        self.notice = None;
+        self.screen = Screen::ThreadSettings(thread_id);
+    }
+
+    fn save_thread_settings(&mut self) {
+        let Screen::ThreadSettings(thread_id) = self.screen else {
+            return;
+        };
+        if self.busy("thread-settings") || self.read_only() || !self.ready() {
+            return;
+        }
+        if self.settings_title.trim().is_empty() {
+            self.error = Some("Thread title is required.".into());
+            return;
+        }
+        if self.settings_provider.trim().is_empty() {
+            self.error = Some("Choose a provider.".into());
+            return;
+        }
+        self.pending.insert("thread-settings".into());
+        self.spawn(Command::ThreadSettingsSave {
+            origin: self.origin.clone().expect("ready implies origin"),
+            token: self.token.clone(),
+            thread_id,
+            title: self.settings_title.trim().to_string(),
+            provider: self.settings_provider.clone(),
+            model: self.settings_model.trim().to_string(),
+            writable: self.settings_writable,
+            generation: self.generation,
+        });
     }
 
     fn reset_devices_state(&mut self) {
@@ -5132,6 +5236,41 @@ impl MobileApp {
                         }
                     }
                 }
+                Msg::ThreadSettingsSaved {
+                    thread_id,
+                    generation,
+                    result,
+                } => {
+                    self.pending.remove("thread-settings");
+                    if generation != self.generation {
+                        continue;
+                    }
+                    match result {
+                        Ok(updated) => {
+                            if let Some(snapshot) = &mut self.snapshot
+                                && snapshot.thread.id == thread_id
+                            {
+                                snapshot.thread = updated.clone();
+                            }
+                            if let Some(thread) =
+                                self.threads.iter_mut().find(|thread| thread.id == thread_id)
+                            {
+                                *thread = updated;
+                            }
+                            self.notice = Some("Thread settings saved.".into());
+                            self.error = None;
+                            self.screen = Screen::Thread(thread_id);
+                            self.fetch_snapshot(thread_id);
+                        }
+                        Err(error) => {
+                            if error.unauthorized {
+                                self.on_unauthorized(error);
+                            } else {
+                                self.error = Some(error.message.clone());
+                            }
+                        }
+                    }
+                }
                 Msg::ServerConfig { generation, result } => {
                     self.pending.remove("server-config");
                     if generation != self.generation {
@@ -5275,6 +5414,7 @@ impl MobileApp {
                     self.fetch_threads();
                 }
             }
+            Screen::ThreadSettings(_) => {}
             Screen::ThreadDevices(thread_id) => {
                 // Re-list on the idle cadence so sessions opened/closed on
                 // another client show up; frames refresh from the UI.
@@ -5484,6 +5624,7 @@ impl eframe::App for MobileApp {
                     self.show_thread_pull_requests(ui, thread_id)
                 }
                 Screen::ThreadDevices(thread_id) => self.show_thread_devices(ui, thread_id),
+                Screen::ThreadSettings(thread_id) => self.show_thread_settings(ui, thread_id),
                 Screen::Diagnostics => self.show_diagnostics(ui),
                 Screen::AgentAwareness => self.show_agent_awareness(ui),
             }
@@ -5984,6 +6125,7 @@ impl MobileApp {
                 ("Terminal", Screen::ThreadTerminal(thread_id)),
                 ("Pull requests", Screen::ThreadPullRequests(thread_id)),
                 ("Devices", Screen::ThreadDevices(thread_id)),
+                ("Settings", Screen::ThreadSettings(thread_id)),
             ] {
                 if ui
                     .add(egui::Button::new(label).min_size(egui::vec2(110.0, 48.0)))
@@ -5999,6 +6141,8 @@ impl MobileApp {
                 self.open_terminal(thread_id);
             } else if target == Screen::ThreadDevices(thread_id) {
                 self.open_devices(thread_id);
+            } else if target == Screen::ThreadSettings(thread_id) {
+                self.open_thread_settings(thread_id);
             } else {
                 self.error = None;
                 self.notice = None;
@@ -7032,7 +7176,8 @@ impl MobileApp {
             | Screen::ThreadFiles(id)
             | Screen::ThreadTerminal(id)
             | Screen::ThreadPullRequests(id)
-            | Screen::ThreadDevices(id) => Screen::Thread(id),
+            | Screen::ThreadDevices(id)
+            | Screen::ThreadSettings(id) => Screen::Thread(id),
             Screen::Diagnostics => Screen::MobileSettings,
         };
     }
@@ -7135,6 +7280,74 @@ impl MobileApp {
         if close {
             self.palette_open = false;
             self.palette_query.clear();
+        }
+    }
+
+    fn show_thread_settings(&mut self, ui: &mut egui::Ui, thread_id: i64) {
+        let (back, _) = self.top_bar(
+            ui,
+            Some(&format!("‹ {}", self.tr("thread"))),
+            "Thread settings",
+            false,
+        );
+        if back {
+            self.screen = Screen::Thread(thread_id);
+            return;
+        }
+        let read_only = self.read_only();
+        ui.label("Title");
+        ui.add(
+            egui::TextEdit::singleline(&mut self.settings_title)
+                .desired_width(f32::INFINITY),
+        );
+        ui.add_space(6.0);
+        ui.label(self.tr("provider"));
+        ui.horizontal_wrapped(|ui| {
+            for provider in &self.providers {
+                let selected = provider.id == self.settings_provider;
+                let label = format!(
+                    "{}{}",
+                    provider.label,
+                    if provider.available { "" } else { " · unavailable" }
+                );
+                if ui.selectable_label(selected, label).clicked() {
+                    self.settings_provider = provider.id.clone();
+                }
+            }
+        });
+        ui.add_space(6.0);
+        let model_label = self.tr("model");
+        let model_hint = self.tr("provider_default");
+        ui.label(model_label);
+        ui.add(
+            egui::TextEdit::singleline(&mut self.settings_model)
+                .hint_text(model_hint)
+                .desired_width(f32::INFINITY),
+        );
+        ui.add_space(6.0);
+        ui.checkbox(&mut self.settings_writable, "Writable workspace");
+        ui.label(
+            "Provider and model changes apply to the next turn; the current run \
+             must be idle for the host to accept them.",
+        );
+        ui.add_space(10.0);
+        if let Some(error) = &self.error {
+            ui.colored_label(Color32::from_rgb(230, 90, 70), error);
+        }
+        if self.busy("thread-settings") {
+            ui.horizontal(|ui| {
+                ui.spinner();
+                ui.label("Saving…");
+            });
+        }
+        if big_button(ui, self.tr("save"), !read_only && !self.busy("thread-settings")) {
+            self.save_thread_settings();
+        }
+        if read_only {
+            ui.colored_label(
+                Color32::from_rgb(230, 170, 60),
+                "Read-only session — thread settings cannot be changed here.",
+            );
         }
     }
 

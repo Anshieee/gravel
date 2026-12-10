@@ -21,7 +21,7 @@ use workbench_mobile::{
     fetch_thread_pull_requests, fetch_terminal_session, fetch_tracker_probe, fetch_workflow_definitions, http_client,
     redeem_pairing, register_agent_awareness_device, register_project, run_terminal_command, send_prompt,
     set_thread_archived, strip_ansi_escapes, terminal_action, thread_id_from_deep_link,
-    unregister_agent_awareness_device,
+    unregister_agent_awareness_device, update_thread_settings,
 };
 
 const DEVICE_TOKEN: &str = "wbd_0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef";
@@ -162,6 +162,13 @@ fn handle(
             "200 OK",
             "application/json",
             r#"[{"id":7,"project_id":1,"title":"Review","provider":"codex","model":null,"status":"idle","writable":true,"cwd":"/repo","archived":false,"pinned":false}]"#,
+        );
+    } else if path == "/api/v1/threads/7" && method == "POST" {
+        respond(
+            stream,
+            "200 OK",
+            "application/json",
+            r#"{"id":7,"project_id":1,"title":"Edited","provider":"claude","model":"sonnet","status":"idle","writable":false,"cwd":"/repo","archived":false,"pinned":false}"#,
         );
     } else if path == "/api/v1/threads/7" {
         respond(
@@ -1189,5 +1196,43 @@ async fn agent_awareness_register_deliveries_activity_and_unregister_hit_endpoin
             "{call:?}"
         );
     }
+    stub.shutdown();
+}
+
+#[tokio::test]
+async fn thread_settings_post_title_provider_model_and_writable() {
+    let stub = start_stub();
+    let client = http_client().unwrap();
+    let updated = update_thread_settings(
+        &client,
+        &stub.base,
+        Some(DEVICE_TOKEN),
+        7,
+        "Edited",
+        "claude",
+        "sonnet",
+        false,
+    )
+    .await
+    .unwrap();
+    assert_eq!(updated.title, "Edited");
+    assert_eq!(updated.provider, "claude");
+    assert_eq!(updated.model.as_deref(), Some("sonnet"));
+    assert!(!updated.writable);
+
+    let seen = stub.recorded();
+    let call = seen
+        .iter()
+        .find(|call| call.method == "POST" && call.path == "/api/v1/threads/7")
+        .expect("settings POST");
+    assert_eq!(
+        call.authorization.as_deref(),
+        Some(format!("Bearer {DEVICE_TOKEN}").as_str())
+    );
+    let body: serde_json::Value = serde_json::from_str(&call.body).unwrap();
+    assert_eq!(body["title"], "Edited");
+    assert_eq!(body["provider"], "claude");
+    assert_eq!(body["model"], "sonnet");
+    assert_eq!(body["writable"], false);
     stub.shutdown();
 }

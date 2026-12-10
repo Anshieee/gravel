@@ -130,12 +130,17 @@ pub struct SearchHit {
 pub struct Schedule {
     pub id: i64,
     pub thread_id: i64,
+    pub title: String,
     pub prompt: String,
     pub next_at: i64,
     pub interval_seconds: Option<i64>,
     pub enabled: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub webhook_token: Option<String>,
+    pub created_at: i64,
+    pub updated_at: i64,
+    pub last_run_at: Option<i64>,
+    pub run_count: i64,
 }
 
 /// One recorded webhook delivery for a schedule.
@@ -349,11 +354,16 @@ impl Store {
             CREATE TABLE IF NOT EXISTS schedules (
                 id INTEGER PRIMARY KEY AUTOINCREMENT,
                 thread_id INTEGER NOT NULL REFERENCES threads(id),
+                title TEXT NOT NULL DEFAULT '',
                 prompt TEXT NOT NULL,
                 next_at INTEGER NOT NULL,
                 interval_seconds INTEGER,
                 enabled INTEGER NOT NULL DEFAULT 1,
-                webhook_token TEXT
+                webhook_token TEXT,
+                created_at INTEGER NOT NULL DEFAULT 0,
+                updated_at INTEGER NOT NULL DEFAULT 0,
+                last_run_at INTEGER,
+                run_count INTEGER NOT NULL DEFAULT 0
             );
             CREATE TABLE IF NOT EXISTS oauth_clients (
                 client_id TEXT PRIMARY KEY,
@@ -594,6 +604,25 @@ impl Store {
         };
         if !has_webhook_token {
             conn.execute("ALTER TABLE schedules ADD COLUMN webhook_token TEXT", [])?;
+        }
+        for column in [
+            "title TEXT NOT NULL DEFAULT ''",
+            "created_at INTEGER NOT NULL DEFAULT 0",
+            "updated_at INTEGER NOT NULL DEFAULT 0",
+            "last_run_at INTEGER",
+            "run_count INTEGER NOT NULL DEFAULT 0",
+        ] {
+            let name = column.split(' ').next().unwrap_or_default();
+            let exists = {
+                let mut stmt = conn.prepare("PRAGMA table_info(schedules)")?;
+                let cols = stmt
+                    .query_map([], |row| row.get::<_, String>(1))?
+                    .collect::<rusqlite::Result<Vec<_>>>()?;
+                cols.iter().any(|col| col == name)
+            };
+            if !exists {
+                conn.execute(&format!("ALTER TABLE schedules ADD COLUMN {column}"), [])?;
+            }
         }
         // Older databases: device sessions gained a DPoP proof-key binding.
         let has_proof_key = {
@@ -1512,7 +1541,7 @@ impl Store {
     pub fn schedules(&self, thread_id: i64) -> Result<Vec<Schedule>> {
         self.query(|conn| {
             let mut stmt = conn.prepare(
-                "SELECT id, thread_id, prompt, next_at, interval_seconds, enabled, webhook_token
+                "SELECT id, thread_id, title, prompt, next_at, interval_seconds, enabled, webhook_token, created_at, updated_at, last_run_at, run_count
                 FROM schedules WHERE thread_id = ?1 ORDER BY enabled DESC, next_at DESC",
             )?;
             Ok(stmt
@@ -1528,19 +1557,39 @@ impl Store {
         delay_seconds: i64,
         interval_seconds: Option<i64>,
     ) -> Result<Schedule> {
+        let title = schedule_title(prompt);
+        self.add_schedule_titled(thread_id, &title, prompt, delay_seconds, interval_seconds)
+    }
+
+    pub fn add_schedule_titled(
+        &self,
+        thread_id: i64,
+        title: &str,
+        prompt: &str,
+        delay_seconds: i64,
+        interval_seconds: Option<i64>,
+    ) -> Result<Schedule> {
         self.query(|conn| {
+            let now = timestamp() / 1000;
+            let title = if title.trim().is_empty() {
+                schedule_title(prompt)
+            } else {
+                title.trim().to_string()
+            };
             conn.execute(
-                "INSERT INTO schedules (thread_id, prompt, next_at, interval_seconds)
-                VALUES (?1, ?2, ?3, ?4)",
+                "INSERT INTO schedules (thread_id, title, prompt, next_at, interval_seconds, created_at, updated_at)
+                VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?6)",
                 params![
                     thread_id,
+                    title,
                     prompt,
-                    timestamp() / 1000 + delay_seconds,
-                    interval_seconds
+                    now + delay_seconds,
+                    interval_seconds,
+                    now
                 ],
             )?;
             Ok(conn.query_row(
-                "SELECT id, thread_id, prompt, next_at, interval_seconds, enabled, webhook_token
+                "SELECT id, thread_id, title, prompt, next_at, interval_seconds, enabled, webhook_token, created_at, updated_at, last_run_at, run_count
                 FROM schedules WHERE id = ?1",
                 [conn.last_insert_rowid()],
                 schedule_row,
@@ -1594,16 +1643,42 @@ impl Store {
         interval_seconds: Option<i64>,
         enabled: bool,
     ) -> Result<Option<Schedule>> {
+        let title = schedule_title(prompt);
+        self.update_schedule_titled(id, &title, prompt, next_at, interval_seconds, enabled)
+    }
+
+    pub fn update_schedule_titled(
+        &self,
+        id: i64,
+        title: &str,
+        prompt: &str,
+        next_at: i64,
+        interval_seconds: Option<i64>,
+        enabled: bool,
+    ) -> Result<Option<Schedule>> {
         self.query(|conn| {
+            let title = if title.trim().is_empty() {
+                schedule_title(prompt)
+            } else {
+                title.trim().to_string()
+            };
             let updated = conn.execute(
-                "UPDATE schedules SET prompt = ?2, next_at = ?3, interval_seconds = ?4, enabled = ?5 WHERE id = ?1",
-                params![id, prompt, next_at, interval_seconds, enabled as i64],
+                "UPDATE schedules SET title = ?2, prompt = ?3, next_at = ?4, interval_seconds = ?5, enabled = ?6, updated_at = ?7 WHERE id = ?1",
+                params![
+                    id,
+                    title,
+                    prompt,
+                    next_at,
+                    interval_seconds,
+                    enabled as i64,
+                    timestamp() / 1000
+                ],
             )? == 1;
             if !updated {
                 return Ok(None);
             }
             Ok(Some(conn.query_row(
-                "SELECT id, thread_id, prompt, next_at, interval_seconds, enabled, webhook_token
+                "SELECT id, thread_id, title, prompt, next_at, interval_seconds, enabled, webhook_token, created_at, updated_at, last_run_at, run_count
                 FROM schedules WHERE id = ?1",
                 [id],
                 schedule_row,
@@ -1615,7 +1690,7 @@ impl Store {
     pub fn all_schedules(&self) -> Result<Vec<Schedule>> {
         self.query(|conn| {
             let mut stmt = conn.prepare(
-                "SELECT id, thread_id, prompt, next_at, interval_seconds, enabled, webhook_token
+                "SELECT id, thread_id, title, prompt, next_at, interval_seconds, enabled, webhook_token, created_at, updated_at, last_run_at, run_count
                 FROM schedules ORDER BY enabled DESC, next_at ASC, id ASC",
             )?;
             Ok(stmt
@@ -1690,6 +1765,17 @@ impl Store {
                 "UPDATE threads SET project_id = COALESCE(?2, project_id), cwd = ?3, updated_at = ?4 WHERE id = ?1",
                 params![thread_id, project_id, cwd, timestamp() / 1000],
             )? == 1)
+        })
+    }
+
+    pub fn record_schedule_run(&self, id: i64) -> Result<()> {
+        self.query(|conn| {
+            let now = timestamp() / 1000;
+            conn.execute(
+                "UPDATE schedules SET last_run_at = ?2, run_count = run_count + 1, updated_at = ?2 WHERE id = ?1",
+                params![id, now],
+            )?;
+            Ok(())
         })
     }
 
@@ -1913,7 +1999,7 @@ impl Store {
             let now = timestamp() / 1000;
             let due = {
                 let mut stmt = tx.prepare(
-                    "SELECT s.id, s.thread_id, s.prompt, s.next_at, s.interval_seconds, s.enabled, s.webhook_token
+                    "SELECT s.id, s.thread_id, s.title, s.prompt, s.next_at, s.interval_seconds, s.enabled, s.webhook_token, s.created_at, s.updated_at, s.last_run_at, s.run_count
                     FROM schedules s JOIN threads t ON t.id = s.thread_id
                     WHERE s.enabled AND s.next_at <= ?1 AND NOT t.archived
                         AND (SELECT COUNT(*) FROM prompt_queue q WHERE q.thread_id = t.id) < 20
@@ -1935,12 +2021,16 @@ impl Store {
                     "INSERT INTO scheduled_dispatches (prompt_id, schedule_id) VALUES (?1, ?2)",
                     params![tx.last_insert_rowid(), item.id],
                 )?;
+                tx.execute(
+                    "UPDATE schedules SET last_run_at = ?2, run_count = run_count + 1, updated_at = ?2 WHERE id = ?1",
+                    params![item.id, now],
+                )?;
                 if let Some(interval) = item.interval_seconds.filter(|value| *value > 0) {
                     let intervals = (now - item.next_at) / interval + 1;
                     let next = item.next_at.saturating_add(intervals.saturating_mul(interval));
                     tx.execute("UPDATE schedules SET next_at = ?1 WHERE id = ?2", params![next, item.id])?;
                 } else {
-                    tx.execute("UPDATE schedules SET enabled = 0 WHERE id = ?1", [item.id])?;
+                    tx.execute("UPDATE schedules SET enabled = 0, updated_at = ?2 WHERE id = ?1", params![item.id, now])?;
                 }
                 changed.push(item.thread_id);
             }
@@ -2194,12 +2284,28 @@ fn schedule_row(row: &Row<'_>) -> rusqlite::Result<Schedule> {
     Ok(Schedule {
         id: row.get(0)?,
         thread_id: row.get(1)?,
-        prompt: row.get(2)?,
-        next_at: row.get(3)?,
-        interval_seconds: row.get(4)?,
-        enabled: row.get(5)?,
-        webhook_token: row.get(6)?,
+        title: row.get(2)?,
+        prompt: row.get(3)?,
+        next_at: row.get(4)?,
+        interval_seconds: row.get(5)?,
+        enabled: row.get(6)?,
+        webhook_token: row.get(7)?,
+        created_at: row.get(8)?,
+        updated_at: row.get(9)?,
+        last_run_at: row.get(10)?,
+        run_count: row.get(11)?,
     })
+}
+
+fn schedule_title(prompt: &str) -> String {
+    prompt
+        .lines()
+        .map(str::trim)
+        .find(|line| !line.is_empty())
+        .unwrap_or("Scheduled prompt")
+        .chars()
+        .take(200)
+        .collect()
 }
 
 fn legacy_provider(provider: &str) -> &str {

@@ -1200,19 +1200,34 @@ async fn projects_list_entries(payload: &Value) -> Result<Value, String> {
         .get("directoryPath")
         .and_then(Value::as_str)
         .unwrap_or("");
-    let entries = crate::workspace::list(std::path::Path::new(cwd), directory)
+    let listing = crate::workspace::list_entries(std::path::Path::new(cwd), directory)
         .await
         .map_err(|error| format!("{error:#}"))?;
-    let entries: Vec<Value> = entries
+    let paths: Vec<String> = listing
+        .entries
+        .iter()
+        .map(|entry| entry.path.clone())
+        .collect();
+    let ignored = crate::workspace::ignored_entry_paths(
+        std::path::Path::new(cwd),
+        &paths,
+    )
+    .await;
+    let entries: Vec<Value> = listing
+        .entries
         .iter()
         .map(|entry| {
-            json!({
+            let mut value = json!({
                 "path": entry.path,
                 "kind": if entry.directory { "directory" } else { "file" },
-            })
+            });
+            if ignored.contains(&entry.path) {
+                value["ignored"] = json!(true);
+            }
+            value
         })
         .collect();
-    Ok(json!({ "entries": entries, "truncated": false }))
+    Ok(json!({ "entries": entries, "truncated": listing.truncated }))
 }
 
 async fn projects_read_file(payload: &Value) -> Result<Value, String> {
@@ -3140,16 +3155,20 @@ fn scheduled_task_value(
     schedule: &crate::store::Schedule,
 ) -> Option<Value> {
     let thread = app.store.thread(schedule.thread_id).ok().flatten()?;
-    let title = schedule
-        .prompt
-        .lines()
-        .next()
-        .map(str::trim)
-        .filter(|line| !line.is_empty())
-        .unwrap_or("Scheduled prompt")
-        .chars()
-        .take(200)
-        .collect::<String>();
+    let title = if schedule.title.trim().is_empty() {
+        schedule
+            .prompt
+            .lines()
+            .next()
+            .map(str::trim)
+            .filter(|line| !line.is_empty())
+            .unwrap_or("Scheduled prompt")
+            .chars()
+            .take(200)
+            .collect::<String>()
+    } else {
+        schedule.title.clone()
+    };
     let schedule_value = if let Some(_token) = &schedule.webhook_token {
         json!({ "type": "webhook", "signature": null })
     } else {
@@ -3174,13 +3193,13 @@ fn scheduled_task_value(
         "interactionMode": "default",
         "createdBy": "user",
         "creationSource": "web",
-        "createdAt": iso_utc(0),
-        "updatedAt": iso_utc(0),
+        "createdAt": iso_utc(schedule.created_at),
+        "updatedAt": iso_utc(schedule.updated_at),
         "nextRunAt": if schedule.enabled { json!(iso_utc(schedule.next_at)) } else { Value::Null },
-        "lastRunAt": null,
-        "lastRunStatus": "never",
+        "lastRunAt": schedule.last_run_at.map(iso_utc),
+        "lastRunStatus": if schedule.last_run_at.is_some() { "succeeded" } else { "never" },
         "lastRunError": null,
-        "runCount": 0,
+        "runCount": schedule.run_count,
     });
     if let Some(token) = &schedule.webhook_token {
         value["webhook"] = json!({
@@ -3343,7 +3362,7 @@ async fn scheduled_tasks_upsert(app: &App, payload: &Value) -> Result<Value, Str
         if target_thread == existing.thread_id {
             let mut updated = app
                 .store
-                .update_schedule(existing_id, &prompt, now + delay, interval, enabled)
+                .update_schedule_titled(existing_id, &title, &prompt, now + delay, interval, enabled)
                 .map_err(|error| error.to_string())?
                 .ok_or_else(|| "Scheduled task not found".to_string())?;
             if is_webhook && updated.webhook_token.is_none() {
@@ -3426,7 +3445,7 @@ async fn scheduled_tasks_upsert(app: &App, payload: &Value) -> Result<Value, Str
     };
     let schedule = app
         .store
-        .add_schedule(thread_id, &prompt, delay, interval)
+        .add_schedule_titled(thread_id, &title, &prompt, delay, interval)
         .map_err(|error| error.to_string())?;
     if !enabled {
         app.store
@@ -3482,6 +3501,16 @@ async fn scheduled_tasks_run_now(app: &App, payload: &Value) -> Result<Value, St
     app.send(schedule.thread_id, schedule.prompt.clone())
         .await
         .map_err(|error| error.message().to_string())?;
+    app.store
+        .record_schedule_run(schedule.id)
+        .map_err(|error| error.to_string())?;
+    let schedule = app
+        .store
+        .all_schedules()
+        .map_err(|error| error.to_string())?
+        .into_iter()
+        .find(|entry| entry.id == schedule.id)
+        .unwrap_or(schedule);
     let value = scheduled_task_value(app, &schedule)
         .ok_or_else(|| "Scheduled task not found".to_string())?;
     Ok(json!({ "task": value }))

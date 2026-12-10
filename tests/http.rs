@@ -12513,3 +12513,206 @@ async fn projects_mutate_force_delete_cascades_threads() -> Result<()> {
     serve.abort();
     Ok(())
 }
+
+#[tokio::test]
+async fn projects_list_entries_labels_ignored_paths_and_truncates() -> Result<()> {
+    use futures_util::{SinkExt as _, StreamExt as _};
+
+    let directory = tempfile::tempdir()?;
+    let root = directory.path().join("workspace");
+    std::fs::create_dir_all(root.join("node_modules"))?;
+    std::fs::create_dir_all(root.join("many"))?;
+    for args in [
+        &["init", "-q", "-b", "main"][..],
+        &["config", "user.email", "test@example.com"][..],
+        &["config", "user.name", "Test"][..],
+    ] {
+        assert!(std::process::Command::new("git")
+            .args(args)
+            .current_dir(&root)
+            .status()?
+            .success());
+    }
+    std::fs::write(root.join(".gitignore"), "*.log\nnode_modules/\n")?;
+    std::fs::write(root.join("ignored.log"), "log\n")?;
+    std::fs::write(root.join("normal.txt"), "ok\n")?;
+    for index in 0..10_001 {
+        std::fs::File::create(root.join(format!("many/f{index:05}.txt")))?;
+    }
+
+    let store = Store::open(Path::new(":memory:"))?;
+    let project = store.add_project(root.to_str().unwrap(), "Entries")?;
+    store.add_thread(
+        project.id,
+        &project.path,
+        &workbench::store::ThreadSettings {
+            title: "Entries".into(),
+            provider: "codex".into(),
+            model: None,
+            writable: true,
+        },
+    )?;
+    let server = Server::new(store, directory.path().join("wt"), None, None)?;
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
+    let addr = listener.local_addr()?;
+    let serve_router = server.router();
+    let serve = tokio::spawn(async move {
+        let _ = axum::serve(listener, serve_router).await;
+    });
+    let (mut socket, _) =
+        tokio_tungstenite::connect_async(format!("ws://{addr}/ws?orchestrationProtocol=2"))
+            .await?;
+
+    let mut payload = json!({"cwd": root});
+    socket
+        .send(tokio_tungstenite::tungstenite::Message::Text(
+            json!({"_tag": "Request", "id": 1, "tag": "projects.listEntries", "payload": payload, "headers": []})
+                .to_string()
+                .into(),
+        ))
+        .await?;
+    let mut reply = Value::Null;
+    while reply["requestId"] != json!(1) {
+        let frame = socket.next().await.expect("frame")?;
+        reply = serde_json::from_str(&frame.into_text()?)?;
+    }
+    assert_eq!(reply["exit"]["_tag"], "Success", "{reply}");
+    assert_eq!(reply["exit"]["value"]["truncated"], false);
+    let entries = reply["exit"]["value"]["entries"].as_array().unwrap();
+    let ignored: Vec<&Value> = entries
+        .iter()
+        .filter(|entry| entry["ignored"] == json!(true))
+        .collect();
+    assert_eq!(ignored.len(), 2, "{ignored:?}");
+    assert!(ignored.iter().any(|entry| entry["path"] == "ignored.log"));
+    assert!(ignored.iter().any(|entry| entry["path"] == "node_modules"));
+    assert!(entries
+        .iter()
+        .any(|entry| entry["path"] == "normal.txt" && entry.get("ignored").is_none()));
+
+    payload["directoryPath"] = json!("many");
+    socket
+        .send(tokio_tungstenite::tungstenite::Message::Text(
+            json!({"_tag": "Request", "id": 2, "tag": "projects.listEntries", "payload": payload, "headers": []})
+                .to_string()
+                .into(),
+        ))
+        .await?;
+    let mut reply = Value::Null;
+    while reply["requestId"] != json!(2) {
+        let frame = socket.next().await.expect("frame")?;
+        reply = serde_json::from_str(&frame.into_text()?)?;
+    }
+    assert_eq!(reply["exit"]["_tag"], "Success", "{reply}");
+    assert_eq!(reply["exit"]["value"]["truncated"], true);
+    assert_eq!(
+        reply["exit"]["value"]["entries"].as_array().unwrap().len(),
+        10_000
+    );
+    serve.abort();
+    Ok(())
+}
+
+#[tokio::test]
+async fn scheduled_task_metadata_tracks_title_creation_and_runs() -> Result<()> {
+    use futures_util::{SinkExt as _, StreamExt as _};
+
+    let directory = tempfile::tempdir()?;
+    let repo = directory.path().join("repo");
+    std::fs::create_dir_all(&repo)?;
+    let store = Store::open(Path::new(":memory:"))?;
+    let project = store.add_project(repo.to_str().unwrap(), "Schedules")?;
+    let thread = store.add_thread(
+        project.id,
+        &project.path,
+        &workbench::store::ThreadSettings {
+            title: "Schedule host".into(),
+            provider: "codex".into(),
+            model: None,
+            writable: true,
+        },
+    )?;
+    let schedule = store.add_schedule_titled(
+        thread.id,
+        "Named task",
+        "first line\nsecond line",
+        0,
+        Some(3600),
+    )?;
+    assert_eq!(schedule.title, "Named task");
+    assert!(schedule.created_at > 0);
+    let (changed, _) = store.dispatch_schedules()?;
+    assert!(changed.contains(&thread.id));
+    let after_run = store
+        .schedules(thread.id)?
+        .into_iter()
+        .find(|entry| entry.id == schedule.id)
+        .expect("schedule");
+    assert_eq!(after_run.run_count, 1);
+    assert!(after_run.last_run_at.is_some());
+    assert_eq!(after_run.title, "Named task");
+
+    let server = Server::new(store, directory.path().join("wt"), None, None)?;
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
+    let addr = listener.local_addr()?;
+    let serve_router = server.router();
+    let serve = tokio::spawn(async move {
+        let _ = axum::serve(listener, serve_router).await;
+    });
+    let (mut socket, _) =
+        tokio_tungstenite::connect_async(format!("ws://{addr}/ws?orchestrationProtocol=2"))
+            .await?;
+
+    socket
+        .send(tokio_tungstenite::tungstenite::Message::Text(
+            json!({"_tag": "Request", "id": 1, "tag": "scheduledTasks.subscribe", "payload": {}, "headers": []})
+                .to_string()
+                .into(),
+        ))
+        .await?;
+    let frame = socket.next().await.expect("frame")?;
+    let chunk: Value = serde_json::from_str(&frame.into_text()?)?;
+    let task = chunk["values"][0]["tasks"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|task| task["id"] == json!(schedule.id.to_string()))
+        .expect("task");
+    assert_eq!(task["title"], "Named task");
+    assert_eq!(task["runCount"], 1);
+    assert!(task["lastRunAt"].as_str().is_some());
+    assert_eq!(task["lastRunStatus"], "succeeded");
+    assert!(task["createdAt"]
+        .as_str()
+        .is_some_and(|value| !value.starts_with("1970")));
+
+    socket
+        .send(tokio_tungstenite::tungstenite::Message::Text(
+            json!({
+                "_tag": "Request", "id": 2, "tag": "scheduledTasks.upsert",
+                "payload": {
+                    "id": schedule.id.to_string(), "title": "Renamed task",
+                    "prompt": "first line\nsecond line", "enabled": true,
+                    "schedule": {"type": "interval", "everyMs": 3600000},
+                    "projectId": project.id.to_string(), "threadId": thread.id.to_string(),
+                    "workspaceStrategy": {"type": "root"},
+                    "modelSelection": {"instanceId": "codex", "model": "gpt-5-codex"},
+                    "runtimeMode": "full-access", "interactionMode": "default"
+                },
+                "headers": []
+            })
+            .to_string()
+            .into(),
+        ))
+        .await?;
+    let mut reply = Value::Null;
+    while reply["requestId"] != json!(2) {
+        let frame = socket.next().await.expect("frame")?;
+        reply = serde_json::from_str(&frame.into_text()?)?;
+    }
+    assert_eq!(reply["exit"]["_tag"], "Success", "{reply}");
+    assert_eq!(reply["exit"]["value"]["task"]["title"], "Renamed task");
+    assert_eq!(reply["exit"]["value"]["task"]["runCount"], 1);
+    serve.abort();
+    Ok(())
+}

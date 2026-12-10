@@ -1420,6 +1420,112 @@ pub async fn list(root: &Path, relative: &str) -> Result<Vec<Entry>> {
     Ok(entries)
 }
 
+/// Directory listing for `projects.listEntries`: bounded at
+/// [`MAX_LIST_ENTRIES`] with a truncation flag.
+pub(crate) struct EntryListing {
+    pub entries: Vec<Entry>,
+    pub truncated: bool,
+}
+
+pub(crate) async fn list_entries(
+    root: &Path,
+    relative: &str,
+) -> Result<EntryListing> {
+    let resolved = resolve_within_root(root, relative).await?;
+    let metadata = tokio::fs::metadata(&resolved.target)
+        .await
+        .with_context(|| format!("cannot stat {}", resolved.target.display()))?;
+    if !metadata.is_dir() {
+        bail!("not a directory: {relative:?}");
+    }
+    let prefix = if resolved.relative.as_os_str().is_empty() {
+        String::new()
+    } else {
+        format!("{}/", path_to_slash(&resolved.relative))
+    };
+    let mut read_dir = tokio::fs::read_dir(&resolved.target)
+        .await
+        .with_context(|| format!("cannot read directory {}", resolved.target.display()))?;
+    let mut entries = Vec::new();
+    let mut truncated = false;
+    while let Some(entry) = read_dir
+        .next_entry()
+        .await
+        .context("failed reading directory entry")?
+    {
+        if entries.len() >= MAX_LIST_ENTRIES {
+            truncated = true;
+            break;
+        }
+        let name = entry.file_name().to_string_lossy().into_owned();
+        let directory = match entry.metadata().await {
+            Ok(m) => m.is_dir(),
+            Err(_) => tokio::fs::symlink_metadata(entry.path())
+                .await
+                .map(|m| m.file_type().is_dir())
+                .unwrap_or(false),
+        };
+        entries.push(Entry {
+            path: format!("{prefix}{name}"),
+            name,
+            directory,
+        });
+    }
+    entries.sort_by(|a, b| {
+        b.directory
+            .cmp(&a.directory)
+            .then_with(|| a.name.cmp(&b.name))
+    });
+    Ok(EntryListing {
+        entries,
+        truncated,
+    })
+}
+
+/// Paths among `paths` (relative to `cwd`) that Git ignores, including
+/// children of wholly ignored folders.
+pub(crate) async fn ignored_entry_paths(
+    cwd: &Path,
+    paths: &[String],
+) -> std::collections::HashSet<String> {
+    use std::collections::HashSet;
+    let mut ignored: HashSet<String> = HashSet::new();
+    for batch in paths.chunks(500) {
+        let mut args = vec![
+            "status".to_string(),
+            "--porcelain=v1".to_string(),
+            "-z".to_string(),
+            "--no-renames".to_string(),
+            "--ignored=matching".to_string(),
+            "--untracked-files=normal".to_string(),
+            "--".to_string(),
+        ];
+        args.extend(batch.iter().cloned());
+        let Ok(out) = run_git_text(cwd, "git status ignored", &args, GIT_TIMEOUT).await else {
+            continue;
+        };
+        let records: Vec<&str> = out.stdout.split('\0').collect();
+        let mut folders: Vec<String> = Vec::new();
+        for record in &records {
+            if let Some(path) = record.strip_prefix("!! ") {
+                if path.ends_with('/') {
+                    folders.push(path.to_string());
+                }
+                ignored.insert(path.trim_end_matches('/').to_string());
+            }
+        }
+        for path in batch {
+            if folders
+                .iter()
+                .any(|folder| format!("{path}/").starts_with(folder.as_str()))
+            {
+                ignored.insert(path.clone());
+            }
+        }
+    }
+    ignored
+}
+
 /// Read a UTF-8 text file inside `root`. Rejects paths escaping the root
 /// (including via symlinks), directories, binary/non-UTF-8 content, and
 /// files larger than [`MAX_READ_BYTES`].

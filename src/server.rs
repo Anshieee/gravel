@@ -1882,7 +1882,9 @@ async fn webhook_hook(
         format!("{}\n\n{capped_body}", schedule.prompt)
     };
     match app.send(schedule.thread_id, rendered.clone()).await {
-        Ok(_) => match record("accepted", Some(rendered), None) {
+        Ok(_) => {
+            let _ = app.store.record_schedule_run(schedule.id);
+            match record("accepted", Some(rendered), None) {
             Ok(id) => hook_json(
                 StatusCode::ACCEPTED,
                 json!({ "deliveryId": id.to_string() }),
@@ -1895,7 +1897,8 @@ async fn webhook_hook(
                 "error",
                 &[],
             ),
-        },
+            }
+        }
         Err(error) => {
             let _ = record("dispatch_failed", Some(rendered), Some(error.message().to_string()));
             hook_json(

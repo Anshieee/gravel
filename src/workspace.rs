@@ -516,6 +516,26 @@ pub(crate) struct RefInfo {
     pub worktree_path: Option<String>,
 }
 
+/// Whether `cwd` is the checkout root itself rather than a subdirectory of it.
+/// Upstream compares physical paths so project aliases resolve first.
+pub(crate) async fn is_at_repository_root(cwd: &Path) -> Option<bool> {
+    let out = run_git_text(
+        cwd,
+        "git rev-parse",
+        &[
+            "rev-parse".to_string(),
+            "--show-toplevel".to_string(),
+        ],
+        GIT_TIMEOUT,
+    )
+    .await
+    .ok()?;
+    let top = Path::new(out.stdout.trim());
+    let physical_cwd = std::fs::canonicalize(cwd).ok()?;
+    let physical_top = std::fs::canonicalize(top).ok()?;
+    Some(physical_cwd == physical_top)
+}
+
 pub(crate) async fn list_refs(cwd: &Path, include_remote: bool) -> Result<Vec<RefInfo>> {
     let mut patterns = vec!["refs/heads".to_string()];
     if include_remote {
@@ -616,27 +636,92 @@ pub(crate) async fn pull(cwd: &Path) -> Result<PullOutcome> {
     .stdout
     .trim()
     .to_string();
-    let args = if upstream.is_empty() {
-        vec![
-            "pull".to_string(),
-            "--ff-only".to_string(),
-            "origin".to_string(),
-            branch.clone(),
-        ]
+    let upstream_ref = if !upstream.is_empty() {
+        Some(upstream)
     } else {
-        vec!["pull".to_string(), "--ff-only".to_string()]
+        // `@{upstream}` needs the tracking ref, which `git pull` would fetch later (an
+        // unborn branch's first pull, or a deleted/pruned ref). Fall back to the
+        // configured branch upstream, as upstream does.
+        let remote = run_git_text(
+            cwd,
+            "git config",
+            &[
+                "config".into(),
+                "--get".into(),
+                format!("branch.{branch}.remote"),
+            ],
+            GIT_TIMEOUT,
+        )
+        .await
+        .ok()
+        .map(|out| out.stdout.trim().to_string())
+        .filter(|remote| !remote.is_empty());
+        let merge = run_git_text(
+            cwd,
+            "git config",
+            &[
+                "config".into(),
+                "--get".into(),
+                format!("branch.{branch}.merge"),
+            ],
+            GIT_TIMEOUT,
+        )
+        .await
+        .ok()
+        .map(|out| out.stdout.trim().to_string())
+        .filter(|merge| !merge.is_empty());
+        match (remote, merge) {
+            (Some(remote), Some(merge)) => {
+                let merge_branch = merge.strip_prefix("refs/heads/").unwrap_or(&merge);
+                Some(if remote == "." {
+                    merge_branch.to_string()
+                } else {
+                    format!("{remote}/{merge_branch}")
+                })
+            }
+            _ => None,
+        }
     };
-    let out = run_git_text(cwd, "git pull", &args, GIT_TIMEOUT).await?;
-    let combined = format!("{}\n{}", out.stdout, out.stderr);
-    let status = if combined.contains("Already up to date") {
-        "skipped_up_to_date"
-    } else {
-        "pulled"
+    let Some(upstream_ref) = upstream_ref else {
+        bail!("Current branch has no upstream configured. Push with upstream first.");
+    };
+    let before = run_git_text(
+        cwd,
+        "git rev-parse",
+        &["rev-parse".to_string(), "HEAD".to_string()],
+        GIT_TIMEOUT,
+    )
+    .await
+    .ok()
+    .map(|out| out.stdout.trim().to_string())
+    .filter(|sha| !sha.is_empty());
+    // A fast-forward's diffstat can exceed the output cap, which must not fail a pull
+    // git already applied, so status comes from HEAD movement instead of stdout.
+    let _ = run_git_text(
+        cwd,
+        "git pull",
+        &["pull".to_string(), "--ff-only".to_string()],
+        GIT_TIMEOUT,
+    )
+    .await?;
+    let after = run_git_text(
+        cwd,
+        "git rev-parse",
+        &["rev-parse".to_string(), "HEAD".to_string()],
+        GIT_TIMEOUT,
+    )
+    .await
+    .ok()
+    .map(|out| out.stdout.trim().to_string())
+    .filter(|sha| !sha.is_empty());
+    let status = match (&before, &after) {
+        (Some(before), Some(after)) if before == after => "skipped_up_to_date",
+        _ => "pulled",
     };
     Ok(PullOutcome {
         status,
         ref_name: branch,
-        upstream_ref: (!upstream.is_empty()).then_some(upstream),
+        upstream_ref: Some(upstream_ref),
     })
 }
 
@@ -690,6 +775,23 @@ pub(crate) async fn init_repo(cwd: &Path) -> Result<()> {
         "git init",
         &["init".to_string(), "--quiet".to_string()],
         GIT_TIMEOUT,
+    )
+    .await?;
+    Ok(())
+}
+
+/// Fetch and prune every configured remote (the `refresh` option on
+/// `vcs.listRefs`). Network failures surface as git errors.
+pub(crate) async fn fetch_all(cwd: &Path) -> Result<()> {
+    run_git_text(
+        cwd,
+        "git fetch",
+        &[
+            "fetch".to_string(),
+            "--all".to_string(),
+            "--prune".to_string(),
+        ],
+        Duration::from_secs(60),
     )
     .await?;
     Ok(())

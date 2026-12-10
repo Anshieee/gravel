@@ -11445,3 +11445,405 @@ async fn vcs_create_worktree_honors_the_requested_base() -> Result<()> {
     serve.abort();
     Ok(())
 }
+
+#[tokio::test]
+async fn vcs_list_refs_refreshes_remotes_and_reports_root() -> Result<()> {
+    use futures_util::{SinkExt as _, StreamExt as _};
+
+    fn git(dir: &std::path::Path, args: &[&str]) -> Result<String> {
+        let output = std::process::Command::new("git")
+            .args(args)
+            .current_dir(dir)
+            .output()?;
+        assert!(
+            output.status.success(),
+            "git {args:?}: {}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        Ok(String::from_utf8(output.stdout)?.trim().to_string())
+    }
+
+    let directory = tempfile::tempdir()?;
+    let remote = directory.path().join("remote.git");
+    std::fs::create_dir_all(&remote)?;
+    git(&remote, &["init", "--bare", "-q", "-b", "main"])?;
+    let work = directory.path().join("work");
+    git(directory.path(), &["clone", "-q", remote.to_str().unwrap(), "work"])?;
+    git(&work, &["config", "user.email", "test@example.com"])?;
+    git(&work, &["config", "user.name", "Test"])?;
+    std::fs::write(work.join("a.txt"), "one\n")?;
+    git(&work, &["add", "a.txt"])?;
+    git(&work, &["commit", "-qm", "base"])?;
+    git(&work, &["push", "-q", "origin", "main"])?;
+    // A branch known only to the remote until refresh runs.
+    let other = directory.path().join("other");
+    git(directory.path(), &["clone", "-q", remote.to_str().unwrap(), "other"])?;
+    git(&other, &["config", "user.email", "test@example.com"])?;
+    git(&other, &["config", "user.name", "Test"])?;
+    git(&other, &["checkout", "-qb", "remote-only"])?;
+    std::fs::write(other.join("b.txt"), "two\n")?;
+    git(&other, &["add", "b.txt"])?;
+    git(&other, &["commit", "-qm", "remote branch"])?;
+    git(&other, &["push", "-q", "origin", "remote-only"])?;
+    let nested = work.join("nested");
+    std::fs::create_dir_all(&nested)?;
+
+    let store = Store::open(Path::new(":memory:"))?;
+    let project = store.add_project(work.to_str().unwrap(), "Repo")?;
+    store.add_thread(
+        project.id,
+        &project.path,
+        &workbench::store::ThreadSettings {
+            title: "Refs".into(),
+            provider: "codex".into(),
+            model: None,
+            writable: true,
+        },
+    )?;
+    let server = Server::new(store, directory.path().join("wt"), None, None)?;
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
+    let addr = listener.local_addr()?;
+    let serve_router = server.router();
+    let serve = tokio::spawn(async move {
+        let _ = axum::serve(listener, serve_router).await;
+    });
+    let (mut socket, _) =
+        tokio_tungstenite::connect_async(format!("ws://{addr}/ws?orchestrationProtocol=2"))
+            .await?;
+    let request = |id: u64, cwd: &std::path::Path, refresh: bool| {
+        let payload = json!({
+            "cwd": cwd,
+            "refKind": "all",
+            "refresh": refresh,
+            "limit": 500
+        });
+        let message = json!({
+            "_tag": "Request", "id": id, "tag": "vcs.listRefs",
+            "payload": payload, "headers": []
+        });
+        (message, id)
+    };
+
+    let (message, id) = request(1, &work, true);
+    socket
+        .send(tokio_tungstenite::tungstenite::Message::Text(
+            message.to_string().into(),
+        ))
+        .await?;
+    let mut reply = Value::Null;
+    while reply["requestId"] != json!(id) {
+        let frame = socket.next().await.expect("frame")?;
+        reply = serde_json::from_str(&frame.into_text()?)?;
+    }
+    assert_eq!(reply["exit"]["_tag"], "Success", "{reply}");
+    let value = &reply["exit"]["value"];
+    assert_eq!(value["isAtRepositoryRoot"], json!(true));
+    let refs = value["refs"].as_array().expect("refs");
+    assert!(
+        refs.iter().any(|entry| entry["name"] == "remote-only"
+            && entry["isRemote"] == json!(true)),
+        "refreshed refs: {refs:?}"
+    );
+
+    let (message, id) = request(2, &nested, false);
+    socket
+        .send(tokio_tungstenite::tungstenite::Message::Text(
+            message.to_string().into(),
+        ))
+        .await?;
+    let mut reply = Value::Null;
+    while reply["requestId"] != json!(id) {
+        let frame = socket.next().await.expect("frame")?;
+        reply = serde_json::from_str(&frame.into_text()?)?;
+    }
+    assert_eq!(reply["exit"]["_tag"], "Success", "{reply}");
+    assert_eq!(
+        reply["exit"]["value"]["isAtRepositoryRoot"],
+        json!(false),
+        "{reply}"
+    );
+
+    // Query, cursor and limit page through the same ref list.
+    socket
+        .send(tokio_tungstenite::tungstenite::Message::Text(
+            json!({
+                "_tag": "Request", "id": 3, "tag": "vcs.listRefs",
+                "payload": {"cwd": work, "refKind": "all", "query": "REMOTE", "limit": 1},
+                "headers": []
+            })
+            .to_string()
+            .into(),
+        ))
+        .await?;
+    let mut reply = Value::Null;
+    while reply["requestId"] != json!(3) {
+        let frame = socket.next().await.expect("frame")?;
+        reply = serde_json::from_str(&frame.into_text()?)?;
+    }
+    assert_eq!(reply["exit"]["_tag"], "Success", "{reply}");
+    assert_eq!(reply["exit"]["value"]["totalCount"], json!(1), "{reply}");
+    assert_eq!(reply["exit"]["value"]["refs"][0]["name"], "remote-only");
+    assert_eq!(reply["exit"]["value"]["nextCursor"], Value::Null);
+
+    socket
+        .send(tokio_tungstenite::tungstenite::Message::Text(
+            json!({
+                "_tag": "Request", "id": 4, "tag": "vcs.listRefs",
+                "payload": {"cwd": work, "refKind": "all", "cursor": 1, "limit": 1},
+                "headers": []
+            })
+            .to_string()
+            .into(),
+        ))
+        .await?;
+    let mut reply = Value::Null;
+    while reply["requestId"] != json!(4) {
+        let frame = socket.next().await.expect("frame")?;
+        reply = serde_json::from_str(&frame.into_text()?)?;
+    }
+    assert_eq!(reply["exit"]["_tag"], "Success", "{reply}");
+    assert_eq!(reply["exit"]["value"]["totalCount"], json!(3), "{reply}");
+    assert_eq!(reply["exit"]["value"]["refs"].as_array().unwrap().len(), 1);
+    assert_eq!(reply["exit"]["value"]["nextCursor"], json!(2), "{reply}");
+    serve.abort();
+    Ok(())
+}
+
+#[tokio::test]
+async fn vcs_switch_ref_refuses_dirty_conflicts_and_init_creates_a_repo() -> Result<()> {
+    use futures_util::{SinkExt as _, StreamExt as _};
+
+    async fn call(
+        socket: &mut tokio_tungstenite::WebSocketStream<
+            tokio_tungstenite::MaybeTlsStream<tokio::net::TcpStream>,
+        >,
+        id: u64,
+        tag: &str,
+        payload: Value,
+    ) -> Result<Value> {
+        socket
+            .send(tokio_tungstenite::tungstenite::Message::Text(
+                json!({"_tag": "Request", "id": id, "tag": tag, "payload": payload, "headers": []})
+                    .to_string()
+                    .into(),
+            ))
+            .await?;
+        loop {
+            let frame = socket.next().await.expect("frame")?;
+            let reply: Value = serde_json::from_str(&frame.into_text()?)?;
+            if reply["requestId"] == json!(id) {
+                return Ok(reply);
+            }
+        }
+    }
+
+    fn git(dir: &std::path::Path, args: &[&str]) -> Result<()> {
+        assert!(std::process::Command::new("git")
+            .args(args)
+            .current_dir(dir)
+            .status()?
+            .success());
+        Ok(())
+    }
+
+    let directory = tempfile::tempdir()?;
+    let repo = directory.path().join("repo");
+    std::fs::create_dir_all(&repo)?;
+    for args in [
+        &["init", "-q", "-b", "main"][..],
+        &["config", "user.email", "test@example.com"][..],
+        &["config", "user.name", "Test"][..],
+    ] {
+        git(&repo, args)?;
+    }
+    std::fs::write(repo.join("a.txt"), "one\n")?;
+    git(&repo, &["add", "a.txt"])?;
+    git(&repo, &["commit", "-qm", "base"])?;
+    git(&repo, &["checkout", "-qb", "other"])?;
+    std::fs::write(repo.join("a.txt"), "two\n")?;
+    git(&repo, &["commit", "-qam", "other"])?;
+    git(&repo, &["checkout", "-q", "main"])?;
+    std::fs::write(repo.join("a.txt"), "dirty\n")?;
+
+    let store = Store::open(Path::new(":memory:"))?;
+    let project = store.add_project(repo.to_str().unwrap(), "Repo")?;
+    store.add_thread(
+        project.id,
+        &project.path,
+        &workbench::store::ThreadSettings {
+            title: "Switch".into(),
+            provider: "codex".into(),
+            model: None,
+            writable: true,
+        },
+    )?;
+    let server = Server::new(store, directory.path().join("wt"), None, None)?;
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
+    let addr = listener.local_addr()?;
+    let serve_router = server.router();
+    let serve = tokio::spawn(async move {
+        let _ = axum::serve(listener, serve_router).await;
+    });
+    let (mut socket, _) =
+        tokio_tungstenite::connect_async(format!("ws://{addr}/ws?orchestrationProtocol=2"))
+            .await?;
+
+    // A dirty file that differs between the branches blocks the checkout.
+    let reply = call(
+        &mut socket,
+        1,
+        "vcs.switchRef",
+        json!({"cwd": repo, "refName": "other"}),
+    )
+    .await?;
+    assert_eq!(reply["exit"]["_tag"], "Failure", "{reply}");
+
+    // Once cleaned the same switch succeeds and reports the new branch.
+    git(&repo, &["checkout", "--", "a.txt"])?;
+    let reply = call(
+        &mut socket,
+        2,
+        "vcs.switchRef",
+        json!({"cwd": repo, "refName": "other"}),
+    )
+    .await?;
+    assert_eq!(reply["exit"]["_tag"], "Success", "{reply}");
+    assert_eq!(reply["exit"]["value"]["refName"], "other");
+
+    let fresh = directory.path().join("fresh");
+    let reply = call(
+        &mut socket,
+        3,
+        "vcs.init",
+        json!({"cwd": fresh, "kind": "git"}),
+    )
+    .await?;
+    assert_eq!(reply["exit"]["_tag"], "Success", "{reply}");
+    assert!(fresh.join(".git").exists());
+    let reply = call(
+        &mut socket,
+        4,
+        "vcs.init",
+        json!({"cwd": directory.path().join("jj"), "kind": "jj"}),
+    )
+    .await?;
+    assert_eq!(reply["exit"]["_tag"], "Failure", "{reply}");
+    serve.abort();
+    Ok(())
+}
+
+#[tokio::test]
+async fn vcs_pull_fast_forwards_and_reports_the_upstream() -> Result<()> {
+    use futures_util::{SinkExt as _, StreamExt as _};
+
+    async fn call(
+        socket: &mut tokio_tungstenite::WebSocketStream<
+            tokio_tungstenite::MaybeTlsStream<tokio::net::TcpStream>,
+        >,
+        id: u64,
+        cwd: &std::path::Path,
+    ) -> Result<Value> {
+        socket
+            .send(tokio_tungstenite::tungstenite::Message::Text(
+                json!({
+                    "_tag": "Request", "id": id, "tag": "vcs.pull",
+                    "payload": {"cwd": cwd}, "headers": []
+                })
+                .to_string()
+                .into(),
+            ))
+            .await?;
+        loop {
+            let frame = socket.next().await.expect("frame")?;
+            let reply: Value = serde_json::from_str(&frame.into_text()?)?;
+            if reply["requestId"] == json!(id) {
+                return Ok(reply);
+            }
+        }
+    }
+
+    fn git(dir: &std::path::Path, args: &[&str]) -> Result<String> {
+        let output = std::process::Command::new("git")
+            .args(args)
+            .current_dir(dir)
+            .output()?;
+        assert!(
+            output.status.success(),
+            "git {args:?}: {}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        Ok(String::from_utf8(output.stdout)?.trim().to_string())
+    }
+
+    let directory = tempfile::tempdir()?;
+    let remote = directory.path().join("remote.git");
+    std::fs::create_dir_all(&remote)?;
+    git(&remote, &["init", "--bare", "-q", "-b", "main"])?;
+    let work = directory.path().join("work");
+    git(directory.path(), &["clone", "-q", remote.to_str().unwrap(), "work"])?;
+    git(&work, &["config", "user.email", "test@example.com"])?;
+    git(&work, &["config", "user.name", "Test"])?;
+    std::fs::write(work.join("a.txt"), "one\n")?;
+    git(&work, &["add", "a.txt"])?;
+    git(&work, &["commit", "-qm", "base"])?;
+    git(&work, &["push", "-q", "-u", "origin", "main"])?;
+    let other = directory.path().join("other");
+    git(directory.path(), &["clone", "-q", remote.to_str().unwrap(), "other"])?;
+    git(&other, &["config", "user.email", "test@example.com"])?;
+    git(&other, &["config", "user.name", "Test"])?;
+    std::fs::write(other.join("b.txt"), "two\n")?;
+    git(&other, &["add", "b.txt"])?;
+    git(&other, &["commit", "-qm", "remote advance"])?;
+    git(&other, &["push", "-q", "origin", "main"])?;
+    let remote_head = git(&other, &["rev-parse", "HEAD"])?;
+
+    let store = Store::open(Path::new(":memory:"))?;
+    let project = store.add_project(work.to_str().unwrap(), "Repo")?;
+    store.add_thread(
+        project.id,
+        &project.path,
+        &workbench::store::ThreadSettings {
+            title: "Pull".into(),
+            provider: "codex".into(),
+            model: None,
+            writable: true,
+        },
+    )?;
+    let server = Server::new(store, directory.path().join("wt"), None, None)?;
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
+    let addr = listener.local_addr()?;
+    let serve_router = server.router();
+    let serve = tokio::spawn(async move {
+        let _ = axum::serve(listener, serve_router).await;
+    });
+    let (mut socket, _) =
+        tokio_tungstenite::connect_async(format!("ws://{addr}/ws?orchestrationProtocol=2"))
+            .await?;
+
+    let reply = call(&mut socket, 1, &work).await?;
+    assert_eq!(reply["exit"]["_tag"], "Success", "{reply}");
+    assert_eq!(reply["exit"]["value"]["status"], "pulled");
+    assert_eq!(reply["exit"]["value"]["refName"], "main");
+    assert_eq!(reply["exit"]["value"]["upstreamRef"], "origin/main");
+    assert_eq!(git(&work, &["rev-parse", "HEAD"])?, remote_head);
+
+    let reply = call(&mut socket, 2, &work).await?;
+    assert_eq!(reply["exit"]["_tag"], "Success", "{reply}");
+    assert_eq!(reply["exit"]["value"]["status"], "skipped_up_to_date");
+
+    git(&work, &["checkout", "-q", "--detach"])?;
+    let reply = call(&mut socket, 3, &work).await?;
+    assert_eq!(reply["exit"]["_tag"], "Failure", "{reply}");
+
+    let bare_local = directory.path().join("no-upstream");
+    git(directory.path(), &["init", "-q", "-b", "main", "no-upstream"])?;
+    git(&bare_local, &["config", "user.email", "test@example.com"])?;
+    git(&bare_local, &["config", "user.name", "Test"])?;
+    std::fs::write(bare_local.join("c.txt"), "three\n")?;
+    git(&bare_local, &["add", "c.txt"])?;
+    git(&bare_local, &["commit", "-qm", "local only"])?;
+    let reply = call(&mut socket, 4, &bare_local).await?;
+    assert_eq!(reply["exit"]["_tag"], "Failure", "{reply}");
+    serve.abort();
+    Ok(())
+}

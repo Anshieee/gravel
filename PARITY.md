@@ -16,8 +16,12 @@ Implementation work behind those closures: transactional archived-thread
 delete, SQLite-persisted websocket tickets, real runtime-mode limits,
 default-branch commit ranges with a local main/master fallback, MIME
 metadata, persisted cleanup reports, and a reclaim restart check.
-Current exact status-column counts: 17 Exercised / 459 Partial / 27
-Pending / 7 Unverified. `cargo test` green; worktree clean.
+Current exact status-column counts: 28 Exercised / 448 Partial / 27
+Pending / 7 Unverified. `cargo test` green; worktree clean. The latest
+batch closed `vcs.listRefs`, `vcs.switchRef`, `vcs.init`, and `vcs.pull`
+with real websocket checks (remote refresh/root detection/paging, dirty
+checkout refusal, a fresh `git init`, and a fast-forward pull against a
+bare origin).
 
 ## Handoff (2026-12-10, Partial sweep)
 
@@ -720,14 +724,14 @@ snapshots instead of domain events/patches. Method strings are the raw
 
 | WS method | Rust analogue | Status |
 |---|---|---|
-| `vcs.pull` | WS `vcs.pull` (`src/ws.rs` → `workspace::pull`, ff-only); git panel actions | Partial | Exercised 2026-12-09 over a real websocket against a local git repo (no-remote pull is an honest defect). Gaps: no upstream divergence handling beyond ff-only, no PR linkage |
+| `vcs.pull` | WS `vcs.pull` (`src/ws.rs` → `workspace::pull`: `git pull --ff-only` on the current branch, upstream from the tracking ref or the configured branch remote/merge, status from HEAD movement, detached HEAD and missing upstream are defects); git panel actions | Exercised | `tests/http.rs vcs_pull_fast_forwards_and_reports_the_upstream`: a branch advanced on a bare origin pulls to the remote HEAD with `status:"pulled"` and `upstreamRef:"origin/main"`, a second call is `skipped_up_to_date`, detached HEAD and a local branch with no upstream are refused. |
 | `vcs.refreshStatus` | WS `vcs.refreshStatus` (`src/ws.rs` → `workspace::status_detail`: porcelain + numstat + ahead/behind); `GET /api/v1/threads/{id}/git` | Partial | Exercised 2026-12-09 (isRepo/refName/working-tree changes on a dirty repo). Gaps: `pr` always null (no forge lookup in status), `sourceControlProvider` omitted, `omitResult` returns `{omitted:true}` without refsDigest |
-| `vcs.listRefs` | WS `vcs.listRefs` (`src/ws.rs` → `workspace::list_refs`: for-each-ref + worktree map, query/cursor/limit); git panel | Partial | Exercised 2026-12-09 (current branch flagged). Gaps: remote refs only when requested, no fetch/refresh of remotes |
+| `vcs.listRefs` | WS `vcs.listRefs` (`src/ws.rs` → `workspace::list_refs`: for-each-ref + worktree map, query/cursor/limit, `refKind`, `includeMatchingRemoteRefs`; `refresh` fetches/prunes remotes; `isAtRepositoryRoot` compares physical paths); git panel | Exercised | `tests/http.rs vcs_list_refs_refreshes_remotes_and_reports_root`: a clone with a bare origin gains a branch pushed from elsewhere only after `refresh:true`; the same call reports `isAtRepositoryRoot:true` at the root and `false` from a nested directory, and query/limit/cursor page over the same list. |
 | `vcs.createWorktree` | WS `vcs.createWorktree` (`src/ws.rs` → `workspace::worktree` under managed worktrees dir; optional `baseRefName` starts a new branch from that ref); thread branch→worktree | Exercised | `tests/http.rs vcs_create_worktree_honors_the_requested_base`: a repo with two commits, `newRefName: from-base`, `baseRefName: base-tag` creates a worktree whose HEAD is the tagged base commit. Multi-repo task folders are a separate feature (`workspace.addTaskFolderRepository`, still Pending). |
 | `vcs.removeWorktree` | WS `vcs.removeWorktree` (`src/ws.rs` → `git worktree remove [--force]`) | Exercised | 2026-12-10 `tests/http.rs vcs_remove_worktree_over_websocket_removes_the_checkout`: real git repo + `git worktree add`, WS call returns `Success null`, and the checkout directory is gone. |
 | `vcs.createRef` | WS `vcs.createRef` (`src/ws.rs` → `git branch` [+checkout]) | Exercised | `tests/http.rs websocket_rpc_probe_projection_subscribe_and_launch`: creates `ws-test-branch` from HEAD with `switchRef:true` and the reply names the branch; upstream's `VcsCreateRefInput` has no start-point field, so HEAD is the contract. |
-| `vcs.switchRef` | WS `vcs.switchRef` (`src/ws.rs` → `git checkout`) | Partial | Exercised 2026-12-09 over a real websocket (switch back to main). Gap: dirty-tree conflicts surface as raw git defects |
-| `vcs.init` | WS `vcs.init` (`src/ws.rs` → `git init` in cwd, creating it) | Partial | Wired 2026-12-09; jj/unknown kinds other than git are defects. Not separately websocket-exercised (createNew covers initRepo) |
+| `vcs.switchRef` | WS `vcs.switchRef` (`src/ws.rs` → `git checkout`, reply names the now-current branch) | Exercised | `tests/http.rs vcs_switch_ref_refuses_dirty_conflicts_and_init_creates_a_repo`: a dirty file that differs between branches makes the switch fail with the git defect, and after cleaning the same call succeeds and reports the new branch. |
+| `vcs.init` | WS `vcs.init` (`src/ws.rs` → `git init` in cwd, creating it; only git/unknown kinds accepted) | Exercised | `tests/http.rs vcs_switch_ref_refuses_dirty_conflicts_and_init_creates_a_repo`: `kind:"git"` creates a fresh repository (`.git` exists, `Success null`), while `kind:"jj"` is refused as unsupported. |
 | `git.runStackedAction` | WS stream (`src/ws.rs` `git_stacked_action_stream`: action_started/phase_started/action_finished|failed events over `workspace::stage/commit/push` + `forge::create_pull_request`; feature-branch naming by slugified commit message, expectedBranch/detached-HEAD guards with upstream messages) | Partial | Exercised 2026-12-09 by the ws-sweep test (commit_push_pr against a local bare remote + fixture `gh`: event sequence, created sha, pushed, PR #77 created, toast CTA). Gaps: no git hooks run (hook_* events never emitted), commit/PR text is user-supplied only (upstream text-generation suggestions absent), PR creation GitHub-only |
 | `git.resolvePullRequest` | WS (`src/ws.rs`: number/URL references via `forge::pr_summary` (GitHub) or forge listing; branch references via head-branch listing) | Partial | Same test (by number 42 and by head branch `fix/frob`). Gaps: typed GitManager errors not reproduced |
 | `git.preparePullRequestThread` | WS `git.preparePullRequestThread` (`src/ws.rs`: resolve via forge list by number/branch, local checkout or managed worktree); forge "create review" | Partial | Exercised 2026-12-09 over a real websocket (remote-less defect path). Gaps: `threadId` bind ignored, isOnPullRequestHead always true on success paths, no fetch of unknown branches |

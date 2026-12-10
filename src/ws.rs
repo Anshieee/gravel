@@ -1581,6 +1581,11 @@ async fn vcs_list_refs(payload: &Value) -> Result<Value, String> {
             "totalCount": 0,
         }));
     }
+    if payload.get("refresh") == Some(&Value::Bool(true)) {
+        crate::workspace::fetch_all(root)
+            .await
+            .map_err(|error| format!("{error:#}"))?;
+    }
     let kind = payload.get("refKind").and_then(Value::as_str).unwrap_or("all");
     let include_remote = kind != "local"
         || payload.get("includeMatchingRemoteRefs") == Some(&Value::Bool(true));
@@ -1627,9 +1632,11 @@ async fn vcs_list_refs(payload: &Value) -> Result<Value, String> {
     } else {
         Value::Null
     };
+    let is_at_repository_root = crate::workspace::is_at_repository_root(root).await;
     Ok(json!({
         "refs": page,
         "isRepo": true,
+        "isAtRepositoryRoot": is_at_repository_root,
         "hasPrimaryRemote": detail.has_primary_remote,
         "nextCursor": next_cursor,
         "totalCount": total,

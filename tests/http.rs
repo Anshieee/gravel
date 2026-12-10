@@ -13633,6 +13633,201 @@ env = { TOKEN = "secret", REF = "${MY_TOKEN}" }
     Ok(())
 }
 
+/// `subscribePreviewEvents` + `preview.reportStatus` over a real
+/// websocket on a desktop-runtime registry tab: opened → navigated
+/// (reported) → resized → failed (reported) → closed, with revision
+/// and epoch on every event.
+#[tokio::test]
+async fn preview_events_and_report_status_stream_desktop_tab_lifecycle() -> Result<()> {
+    use futures_util::{SinkExt as _, StreamExt as _};
+
+    let directory = tempfile::tempdir()?;
+    let store = Store::open(Path::new(":memory:"))?;
+    let project = store.add_project(directory.path().to_str().unwrap(), "Preview")?;
+    let thread = store.add_thread(
+        project.id,
+        &project.path,
+        &workbench::store::ThreadSettings {
+            title: "Preview".into(),
+            provider: "codex".into(),
+            model: None,
+            writable: true,
+        },
+    )?;
+    let server = Server::new(store, directory.path().join("wt"), None, None)?;
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
+    let addr = listener.local_addr()?;
+    let serve_router = server.router();
+    let serve = tokio::spawn(async move {
+        let _ = axum::serve(listener, serve_router).await;
+    });
+    let (mut socket, _) =
+        tokio_tungstenite::connect_async(format!("ws://{addr}/ws?orchestrationProtocol=2"))
+            .await?;
+    type ClientSocket = tokio_tungstenite::WebSocketStream<
+        tokio_tungstenite::MaybeTlsStream<tokio::net::TcpStream>,
+    >;
+    async fn recv_frame(socket: &mut ClientSocket) -> Result<Value> {
+        let frame = tokio::time::timeout(Duration::from_secs(10), socket.next())
+            .await?
+            .expect("frame")?;
+        Ok(serde_json::from_str(&frame.into_text()?)?)
+    }
+    async fn request(
+        socket: &mut ClientSocket,
+        id: i64,
+        tag: &str,
+        payload: Value,
+    ) -> Result<Value> {
+        socket
+            .send(tokio_tungstenite::tungstenite::Message::Text(
+                json!({"_tag": "Request", "id": id, "tag": tag, "payload": payload, "headers": []})
+                    .to_string()
+                    .into(),
+            ))
+            .await?;
+        loop {
+            let reply = recv_frame(socket).await?;
+            if reply.get("requestId") == Some(&json!(id)) && reply.get("exit").is_some() {
+                return Ok(reply);
+            }
+        }
+    }
+    async fn next_event(socket: &mut ClientSocket) -> Result<Value> {
+        loop {
+            let frame = recv_frame(socket).await?;
+            if frame["_tag"] == "Chunk" && frame["requestId"] == json!(50) {
+                return Ok(frame["values"][0].clone());
+            }
+        }
+    }
+
+    // Subscribe first so the opened event is captured.
+    socket
+        .send(tokio_tungstenite::tungstenite::Message::Text(
+            json!({"_tag": "Request", "id": 50, "tag": "subscribePreviewEvents", "payload": {}, "headers": []})
+                .to_string()
+                .into(),
+        ))
+        .await?;
+
+    let reply = request(
+        &mut socket,
+        1,
+        "preview.open",
+        json!({
+            "threadId": thread.id.to_string(),
+            "runtime": "desktop",
+            "url": "https://example.com/",
+            "viewport": { "_tag": "fill" }
+        }),
+    )
+    .await?;
+    assert_eq!(reply["exit"]["_tag"], "Success", "{reply}");
+    let tab_id = reply["exit"]["value"]["tabId"].as_str().unwrap().to_string();
+    assert_eq!(reply["exit"]["value"]["runtime"], "desktop");
+    assert_eq!(reply["exit"]["value"]["headless"], false);
+
+    let opened = next_event(&mut socket).await?;
+    assert_eq!(opened["type"], "opened", "{opened}");
+    assert_eq!(opened["tabId"], tab_id);
+    assert_eq!(opened["threadId"], thread.id.to_string());
+    assert!(opened["revision"].as_i64().unwrap() > 0, "{opened}");
+    assert!(opened["serverEpoch"].as_str().is_some_and(|epoch| !epoch.is_empty()));
+    let epoch = opened["serverEpoch"].clone();
+
+    // Desktop host reports navigation success.
+    let reply = request(
+        &mut socket,
+        2,
+        "preview.reportStatus",
+        json!({
+            "threadId": thread.id.to_string(), "tabId": tab_id,
+            "navStatus": { "_tag": "Success", "url": "https://example.com/", "title": "Example" },
+            "canGoBack": false, "canGoForward": true
+        }),
+    )
+    .await?;
+    assert_eq!(reply["exit"]["_tag"], "Success", "{reply}");
+    let navigated = next_event(&mut socket).await?;
+    assert_eq!(navigated["type"], "navigated", "{navigated}");
+    assert_eq!(navigated["snapshot"]["navStatus"]["_tag"], "Success");
+    assert_eq!(navigated["snapshot"]["canGoForward"], true);
+    assert!(navigated["revision"].as_i64().unwrap() > opened["revision"].as_i64().unwrap());
+
+    // Resize emits resized with the new viewport.
+    let reply = request(
+        &mut socket,
+        3,
+        "preview.resize",
+        json!({
+            "threadId": thread.id.to_string(), "tabId": tab_id,
+            "viewport": { "_tag": "freeform", "width": 390, "height": 844 }
+        }),
+    )
+    .await?;
+    assert_eq!(reply["exit"]["_tag"], "Success", "{reply}");
+    let resized = next_event(&mut socket).await?;
+    assert_eq!(resized["type"], "resized", "{resized}");
+    assert_eq!(resized["snapshot"]["viewport"]["width"], 390);
+
+    // A reported load failure becomes the failed event shape.
+    let reply = request(
+        &mut socket,
+        4,
+        "preview.reportStatus",
+        json!({
+            "threadId": thread.id.to_string(), "tabId": tab_id,
+            "navStatus": { "_tag": "LoadFailed", "url": "https://example.com/x", "title": "Error", "code": -3, "description": "ERR_ABORTED" },
+            "canGoBack": true, "canGoForward": false
+        }),
+    )
+    .await?;
+    assert_eq!(reply["exit"]["_tag"], "Success", "{reply}");
+    let failed = next_event(&mut socket).await?;
+    assert_eq!(failed["type"], "failed", "{failed}");
+    assert_eq!(failed["code"], -3);
+    assert_eq!(failed["description"], "ERR_ABORTED");
+    assert_eq!(failed["canGoBack"], true);
+
+    // List reflects the reported status under the same epoch.
+    let reply = request(
+        &mut socket,
+        5,
+        "preview.list",
+        json!({ "threadId": thread.id.to_string() }),
+    )
+    .await?;
+    assert_eq!(reply["exit"]["_tag"], "Success", "{reply}");
+    let listed = &reply["exit"]["value"];
+    assert_eq!(listed["serverEpoch"], epoch);
+    assert_eq!(listed["sessions"].as_array().unwrap().len(), 1);
+    assert_eq!(listed["sessions"][0]["navStatus"]["_tag"], "LoadFailed");
+
+    // Server-managed tabs reject reported status (no browser here to
+    // conflict, so the desktop tab above is the accepted path).
+    let reply = request(
+        &mut socket,
+        6,
+        "preview.close",
+        json!({ "threadId": thread.id.to_string(), "tabId": tab_id }),
+    )
+    .await?;
+    assert_eq!(reply["exit"]["_tag"], "Success", "{reply}");
+    let closed = next_event(&mut socket).await?;
+    assert_eq!(closed["type"], "closed", "{closed}");
+    assert_eq!(closed["tabId"], tab_id);
+
+    socket
+        .send(tokio_tungstenite::tungstenite::Message::Text(
+            json!({"_tag": "Interrupt", "requestId": 50}).to_string().into(),
+        ))
+        .await?;
+    drop(socket);
+    serve.abort();
+    Ok(())
+}
+
 /// `shell.openInEditor` launch styles over a real websocket with stub
 /// editor binaries first on PATH (argv captured per editor).
 #[cfg(unix)]

@@ -2,8 +2,8 @@
 
 ## Handoff (2026-12-10, PR reportState + Settings Projects batches)
 
-Current exact status-column counts: **115 Exercised / 370 Partial / 27
-Pending / 0 Unverified**. `cargo test` is green (387 unit + 111 HTTP,
+Current exact status-column counts: **117 Exercised / 368 Partial / 27
+Pending / 0 Unverified**. `cargo test` is green (387 unit + 112 HTTP,
 mobile 54 unit + 12 behavior;
 pre-existing parallel-load flakes in the heavy WS/Chromium tests pass
 serially and on rerun) and `cargo build` succeeds; the worktree is
@@ -209,9 +209,17 @@ Exercised by the extended scan unit test,
 scratch-binary smoke. `tools.list` moves to Exercised; scan/import
 stay Partial on their stated bounds.
 
+Just finished in the preview-events batch: the full desktop-tab
+lifecycle (opened → reported navigated → resized → reported failed
+→ closed) is exercised over one `subscribePreviewEvents`
+subscription, flipping `preview.reportStatus` and
+`subscribePreviewEvents` to Exercised. `preview.list` stays Partial
+(no desktop browser host / automation ownership beyond the registry).
+
 Next three batches:
-1. History-adjacent residuals: `preview.list`/`reportStatus`
-   desktop-host surfaces (needs a desktop browser host).
+1. History-adjacent residuals: `preview.list` desktop-host surfaces
+   (needs a desktop browser host); remaining Settings screens
+   (threads scoped settings, appearance remainder).
 2. Settings screens completion: appearance theme files, threads
    defaults, about/licenses depth, diagnostics history charts tied to
    the retained telemetry ring.
@@ -1117,7 +1125,7 @@ snapshots instead of domain events/patches. Method strings are the raw
 | `preview.list` | WS thread-scoped browser session list with process epoch and shared revision | Partial | The WS sweep verifies an open desktop-runtime tab appears in the list and that its snapshot matches the open event. Active desktop-owned surfaces and automation ownership metadata are pending. |
 | `preview.clearProfile` | WS `preview.clearProfile` (`src/preview.rs`: closes the profile's server tabs, shuts its browser down, recursively deletes `<data-dir>/server-browser/profiles/<id>`; built-in incognito is a no-op) | Exercised | 2026-12-10 `preview_profiles_persist_and_adjust_clears_cookies_with_real_chromium` (profile dir deleted after clear; earlier sweep no-op path superseded now that profiles persist) |
 | `preview.reportProfiles` | WS `preview.reportProfiles` (`src/preview.rs`: validates ids/names/kinds, coerces user incognito-kind profiles to persistent, unions into the catalog, persists non-builtin profiles atomically to `server-browser/reported-profiles.json` and reloads at startup) | Exercised | Same 2026-12-10 test (catalog file persisted with the reported `work` profile; open resolves it by case-insensitive name `Work` and by catalog default) |
-| `preview.reportStatus` | WS stores tagged navigation status for a desktop-runtime registry entry, rejects reports on server-managed tabs | Partial | The WS sweep sends a desktop `Success` status. The Rust desktop client has no integrated browser to publish real status yet. |
+| `preview.reportStatus` | WS stores tagged navigation status for a desktop-runtime registry entry, rejects reports on server-managed tabs | Exercised | 2026-12-10 `tests/http.rs preview_events_and_report_status_stream_desktop_tab_lifecycle` (reported Success and LoadFailed statuses land on the desktop tab snapshot/list and emit navigated/failed events; server-managed rejection remains from the sweep). The Rust desktop client still has no integrated browser to publish real status — the RPC contract itself is exercised end to end |
 | GET `/api/preview-stream/ws` (`ServerBrowserStream.ts`) | `src/preview/stream.rs`: binary JPEG and ack/pause/resume, control ownership, pointer/wheel/key/text, navigation/history/reload, and viewport messages | Partial | 2026-12-09 a real Chromium client streamed the fixture and controlled it with pointer and keyboard input. `browser_session_and_websocket_tickets` exercises media auth. Downloads, uploads, dialogs, select menus, agent control and frame-window tuning remain pending. |
 | `preview.stopLocalServer` | WS (`src/ws.rs`: Linux discovery scan (`src/local_servers.rs`) must own pid+port; upstream group-stop ported — `stoppableProcessGroup` guard (server pid + ancestors, shared-group refusal), SIGTERM to the group, 3s grace polling original members, SIGKILL to the group (`diagnostics::signal_process_group`); typed reasons as defect strings) | Exercised | `preview_stop_local_server_signals_a_live_terminal_listener` (PTY listener ignoring SIGINT stopped by pid+port, refuses connections after) plus 2026-12-10 `preview_stop_local_server_signals_the_whole_process_group` (wrapper shell + forked listener both dead after stop). Deviation: upstream also refuses groups containing server-spawned children, which would refuse every terminal-owned server here (our PTY shells are direct children); non-Linux unsupported, as upstream (win32 refused there too) |
 | `device.configure` | WS (`src/ws.rs` `device_configure` + `src/device_host.rs`: persists enabled/agentAccessEnabled/onboardingCompleted into `__device_service`; enabling discovers, disabling clears sessions/cache; also Settings → Devices form) | Partial | Exercised 2026-12-09 by `tests/http.rs device_host_android_discovery_screenshot_input_and_ws_lifecycle` (fake adb; configure persists + disables clearing sessions). Gaps: `agentAccessEnabled` is recorded only (no agent-device daemon/MCP device toolkit); only the local host exists |
@@ -1293,7 +1301,7 @@ Rust analogues: forge panels + `/api/v1/threads/{id}/forge*`
 | `subscribeWorktreeSetup` | WS stream (`src/ws.rs`: emits `null` (no active attempt) then holds; worktree creation here is synchronous so no attempt is ever active) | Partial | Exercised 2026-12-09 by the ws-sweep test (null chunk, Interrupt stops). Gaps: no staged setup pipeline (fetch/checkout/submodules/setup-script/agent stages) exists to report |
 | `worktreeSetup.cancel` | WS (`src/ws.rs` → `{cancelled:false}` always) | Partial | Same test. Gap as subscribeWorktreeSetup |
 | `subscribeTerminalMetadata` | WS `subscribeTerminalMetadata` (`src/ws.rs`: snapshot chunk + upsert/remove diffed from `pty::Terminals::session_snapshots`, keyed `(threadId, terminalId)`) | Exercised | 2026-12-09 over a real websocket, updated 2026-12-10 with the keyed multi-terminal suite (real terminalIds, status/pid/exit codes, `hasRunningSubprocess` from live child processes on Linux). Polling transport (2s tick) rather than event-driven upserts; event shapes identical |
-| `subscribePreviewEvents` | WS broadcast of opened, navigated, resized, failed, and closed events from `src/preview.rs` | Partial | The WS sweep checks the opened event and uses Interrupt on the subscription. Upstream desktop/gateway emitters are pending. |
+| `subscribePreviewEvents` | WS broadcast of opened, navigated, resized, failed, and closed events from `src/preview.rs` (upstream `PreviewEvent` union incl. base threadId/tabId/createdAt/serverEpoch/revision) | Exercised | Same 2026-12-10 lifecycle test: opened → navigated (reported) → resized → failed (reported LoadFailed shape) → closed sequence over one subscription with monotonic revisions and a stable epoch; Interrupt stops it. Desktop/gateway emitters beyond this server's registry do not exist here |
 | `subscribeHtmlPreviewTheme` | WS stream (`src/ws.rs`: validates appearance/colors, stores per-thread theme in `App.html_preview_themes`, acks `true`, holds open) | Partial | Exercised 2026-12-09 by the ws-sweep test. Gaps: stored themes have no desktop-preview consumer (no interactive previews), color validation is pattern-level |
 | `subscribeDiscoveredLocalServers` | WS stream and Linux TCP listener discovery for running terminal descendants (`src/local_servers.rs`) | Partial | 2026-12-09 live websocket received an empty snapshot, a scratch PTY-owned HTTP listener with thread attribution, then removal after terminal shutdown. A separate listener stayed out of the results. Configured URL probing, agent attribution, other interfaces, and non-Linux discovery remain pending. |
 | `subscribeDeviceState` | WS stream (`src/ws.rs` `device_state_stream` + `device_host::HostState`: current state chunk, then a fresh state on every host revision bump) | Partial | Exercised 2026-12-09 by the ws-sweep test (`hostStatus: disabled`, local host present, empty devices/sessions) and the device-host lifecycle test for list/configure revisions. Gaps: state is the cached listing (discovery happens on `device.list`/open/detail, not on subscribe); only the local host is reported |

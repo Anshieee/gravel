@@ -274,6 +274,31 @@ impl Devices {
         })
     }
 
+    /// Load one still-active session by id (used to resolve persisted
+    /// websocket tickets after a restart).
+    pub(crate) fn session_by_id(&self, id: i64) -> Result<Option<DeviceSession>> {
+        let cutoff = now() - SESSION_SECONDS;
+        self.store.query(|conn| {
+            let row: Option<(i64, String, Option<String>)> = conn
+                .query_row(
+                    "SELECT id, access, proof_key_thumbprint FROM device_sessions
+                     WHERE id = ?1 AND last_seen_at > ?2",
+                    params![id, cutoff],
+                    |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
+                )
+                .optional()?;
+            let Some((id, access, proof)) = row else {
+                return Ok(None);
+            };
+            Ok(Some(DeviceSession {
+                id,
+                access: Access::parse(&access)?,
+                refreshed: false,
+                proof_key: proof.as_deref().and_then(proof_key_bytes),
+            }))
+        })
+    }
+
     pub(crate) fn list(&self) -> Result<Vec<Device>> {
         let cutoff = now() - SESSION_SECONDS;
         self.store.query(|conn| {

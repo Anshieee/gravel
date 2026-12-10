@@ -71,9 +71,9 @@ pub(crate) struct Auth {
     token: Option<Arc<str>>,
     pub(crate) devices: Devices,
     store: Store,
-    /// Single-use websocket tickets: ticket -> (principal, use, expires_unix).
+    /// Single-use websocket tickets live in SQLite so a restart does not
+    /// invalidate a client that already minted one.
     csrf_tokens: Arc<Mutex<HashMap<String, (String, i64)>>>,
-    tickets: Arc<Mutex<HashMap<String, (Principal, String, i64)>>>,
 }
 
 impl Auth {
@@ -125,7 +125,6 @@ impl Auth {
             token: token.map(Arc::from),
             devices: Devices::new(store.clone()),
             store,
-            tickets: Arc::default(),
             csrf_tokens: Arc::default(),
         })
     }
@@ -192,17 +191,16 @@ impl Auth {
     pub(crate) fn mint_ticket(&self, principal: Principal, use_: &str) -> Result<(String, i64), ApiError> {
         let ticket = random_hex::<32>().map_err(ApiError::from)?;
         let expires = Self::now_unix() + 300;
-        let mut tickets = self
-            .tickets
-            .lock()
-            .map_err(|_| ApiError::from(anyhow::anyhow!("ticket lock poisoned")))?;
-        if tickets.len() > 1024 {
-            tickets.retain(|_, (_, _, expiry)| *expiry > Self::now_unix());
-        }
-        tickets.insert(
-            ticket.clone(),
-            (principal, use_.to_string(), expires),
-        );
+        let digest = ring::digest::digest(&ring::digest::SHA256, ticket.as_bytes());
+        self.store
+            .insert_ws_ticket(
+                digest.as_ref(),
+                use_,
+                principal.device.map(|device| device.id),
+                principal.device.is_none(),
+                expires,
+            )
+            .map_err(ApiError::from)?;
         Ok((ticket, expires))
     }
 
@@ -218,42 +216,48 @@ impl Auth {
         proof: Option<&str>,
         target: &str,
     ) -> Option<Principal> {
-        let mut tickets = self.tickets.lock().ok()?;
-        let (mut principal, use_, expires) = tickets.get(ticket)?.clone();
-        if expires <= Self::now_unix() {
-            return None;
-        }
+        let digest = ring::digest::digest(&ring::digest::SHA256, ticket.as_bytes());
+        let (use_, device_id, admin, _expires) = self
+            .store
+            .peek_ws_ticket(digest.as_ref(), Self::now_unix())
+            .ok()??;
         if !use_.is_empty() && use_ != required_use {
             return None;
         }
-        if let Some(device) = &mut principal.device {
-            if !self.devices.is_session_active(device.id) {
+        let principal = if admin {
+            Principal::ADMIN
+        } else {
+            let device = self.devices.session_by_id(device_id?).ok()??;
+            Principal {
+                access: device.access,
+                device: Some(device),
+            }
+        };
+        if let Some(device) = &principal.device
+            && required_use == "rpc"
+            && let Some(bound) = device.proof_key_thumbprint()
+        {
+            let mut headers = HeaderMap::new();
+            headers.insert("dpop", HeaderValue::from_str(proof?).ok()?);
+            let proof = crate::dpop::verify(
+                &headers,
+                "GET",
+                target,
+                Self::now_unix(),
+                Some(bound),
+                Some(ticket),
+            )?;
+            if !self
+                .store
+                .consume_dpop_replay(&proof.replay_key, proof.expires_at)
+                .ok()?
+            {
                 return None;
             }
-            if required_use == "rpc"
-                && let Some(bound) = device.proof_key_thumbprint()
-            {
-                let mut headers = HeaderMap::new();
-                headers.insert("dpop", HeaderValue::from_str(proof?).ok()?);
-                let proof = crate::dpop::verify(
-                    &headers,
-                    "GET",
-                    target,
-                    Self::now_unix(),
-                    Some(bound),
-                    Some(ticket),
-                )?;
-                if !self
-                    .store
-                    .consume_dpop_replay(&proof.replay_key, proof.expires_at)
-                    .ok()?
-                {
-                    return None;
-                }
-            }
-            device.refreshed = false;
         }
-        tickets.remove(ticket);
+        if !self.store.delete_ws_ticket(digest.as_ref()).ok()? {
+            return None;
+        }
         Some(principal)
     }
 

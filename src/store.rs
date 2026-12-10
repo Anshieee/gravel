@@ -391,6 +391,13 @@ impl Store {
                 replay_key TEXT PRIMARY KEY,
                 expires_at INTEGER NOT NULL
             );
+            CREATE TABLE IF NOT EXISTS ws_tickets (
+                digest BLOB PRIMARY KEY,
+                use_ TEXT NOT NULL,
+                device_id INTEGER,
+                admin INTEGER NOT NULL DEFAULT 0,
+                expires_at INTEGER NOT NULL
+            );
             CREATE TABLE IF NOT EXISTS workflow_runs (
                 run_id TEXT PRIMARY KEY,
                 workflow TEXT NOT NULL,
@@ -1810,6 +1817,55 @@ impl Store {
                 "INSERT OR IGNORE INTO dpop_replays (replay_key, expires_at) VALUES (?1, ?2)",
                 params![replay_key, expires_at],
             )? != 0)
+        })
+    }
+
+    pub(crate) fn insert_ws_ticket(
+        &self,
+        digest: &[u8],
+        use_: &str,
+        device_id: Option<i64>,
+        admin: bool,
+        expires_at: i64,
+    ) -> Result<()> {
+        self.query(|conn| {
+            conn.execute("DELETE FROM ws_tickets WHERE expires_at <= ?1", [expires_at])?;
+            conn.execute(
+                "INSERT INTO ws_tickets (digest, use_, device_id, admin, expires_at)
+                 VALUES (?1, ?2, ?3, ?4, ?5)",
+                params![digest, use_, device_id, admin as i64, expires_at],
+            )?;
+            Ok(())
+        })
+    }
+
+    pub(crate) fn peek_ws_ticket(
+        &self,
+        digest: &[u8],
+        now: i64,
+    ) -> Result<Option<(String, Option<i64>, bool, i64)>> {
+        self.query(|conn| {
+            conn.execute("DELETE FROM ws_tickets WHERE expires_at <= ?1", [now])?;
+            Ok(conn
+                .query_row(
+                    "SELECT use_, device_id, admin, expires_at FROM ws_tickets WHERE digest = ?1",
+                    [digest],
+                    |row| {
+                        Ok((
+                            row.get(0)?,
+                            row.get(1)?,
+                            row.get::<_, i64>(2)? != 0,
+                            row.get(3)?,
+                        ))
+                    },
+                )
+                .optional()?)
+        })
+    }
+
+    pub(crate) fn delete_ws_ticket(&self, digest: &[u8]) -> Result<bool> {
+        self.query(|conn| {
+            Ok(conn.execute("DELETE FROM ws_tickets WHERE digest = ?1", [digest])? != 0)
         })
     }
 

@@ -11081,3 +11081,68 @@ async fn scheduler_persists_schedules_and_queue_across_store_restart() -> Result
     assert!(schedules[0].next_at > now);
     Ok(())
 }
+
+#[tokio::test]
+async fn websocket_tickets_survive_a_server_restart() -> Result<()> {
+    use futures_util::{SinkExt as _, StreamExt as _};
+
+    let directory = tempfile::tempdir()?;
+    let token = "c".repeat(64);
+    let store = Store::open(&directory.path().join("tickets.sqlite"))?;
+    let first = Server::new(
+        store.clone(),
+        directory.path().join("wt"),
+        None,
+        Some(token.clone()),
+    )?;
+    let response = auth_request(
+        &first.router(),
+        Method::POST,
+        "/api/auth/websocket-ticket",
+        Some(&token),
+        None,
+    )
+    .await?;
+    assert_eq!(response.status(), StatusCode::OK);
+    let minted: Value = serde_json::from_str(&text(response).await?)?;
+    let ticket = minted["ticket"].as_str().expect("ticket").to_string();
+    drop(first);
+
+    // A fresh Server (as after a process restart) shares only the database.
+    let second = Server::new(
+        store,
+        directory.path().join("wt"),
+        None,
+        Some(token),
+    )?;
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
+    let addr = listener.local_addr()?;
+    let serve_router = second.router();
+    let serve = tokio::spawn(async move {
+        let _ = axum::serve(listener, serve_router).await;
+    });
+    let (mut socket, _) = tokio_tungstenite::connect_async(format!(
+        "ws://{addr}/ws?orchestrationProtocol=2&ticket={ticket}"
+    ))
+    .await?;
+    socket
+        .send(tokio_tungstenite::tungstenite::Message::Text(
+            json!({"_tag": "Request", "id": 1, "tag": "server.probe", "payload": {}, "headers": []})
+                .to_string()
+                .into(),
+        ))
+        .await?;
+    let frame = socket.next().await.expect("frame")?;
+    let reply: Value = serde_json::from_str(&frame.into_text()?)?;
+    assert_eq!(reply["exit"]["_tag"], "Success", "{reply}");
+    drop(socket);
+
+    // Still single-use after the restart.
+    let reused = tokio_tungstenite::connect_async(format!(
+        "ws://{addr}/ws?orchestrationProtocol=2&ticket={ticket}"
+    ))
+    .await;
+    assert!(reused.is_err(), "ticket must remain single-use");
+    serve.abort();
+    Ok(())
+}

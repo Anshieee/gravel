@@ -86,6 +86,95 @@ pub(crate) fn process_start_time_ms(_pid: u32) -> Option<u64> {
     None
 }
 
+/// One `/proc` process-table row for stoppable-group decisions.
+#[derive(Debug, Clone, Copy)]
+pub(crate) struct ProcTableRow {
+    pub ppid: u32,
+    pub pgid: u32,
+    pub start_time_ms: u64,
+}
+
+/// Snapshot of the Linux process table keyed by pid (empty elsewhere).
+#[cfg(target_os = "linux")]
+pub(crate) fn process_table() -> std::collections::HashMap<u32, ProcTableRow> {
+    let boot_secs: u64 = std::fs::read_to_string("/proc/stat")
+        .ok()
+        .and_then(|text| {
+            text.lines()
+                .find_map(|line| line.strip_prefix("btime "))
+                .and_then(|value| value.trim().parse().ok())
+        })
+        .unwrap_or(0);
+    let mut table = std::collections::HashMap::new();
+    let Ok(entries) = std::fs::read_dir("/proc") else {
+        return table;
+    };
+    for entry in entries.flatten() {
+        let name = entry.file_name();
+        let Ok(pid) = name.to_string_lossy().parse::<u32>() else {
+            continue;
+        };
+        let Ok(stat) = std::fs::read_to_string(format!("/proc/{pid}/stat")) else {
+            continue;
+        };
+        let Some(close) = stat.rfind(')') else {
+            continue;
+        };
+        let fields: Vec<&str> = stat[close + 2..].split_whitespace().collect();
+        let parse = |index: usize| fields.get(index).and_then(|v| v.parse::<u32>().ok());
+        let (Some(ppid), Some(pgid), Some(start_ticks)) =
+            (parse(1), parse(2), parse(19))
+        else {
+            continue;
+        };
+        table.insert(
+            pid,
+            ProcTableRow {
+                ppid,
+                pgid,
+                start_time_ms: boot_secs * 1000 + u64::from(start_ticks) * 10,
+            },
+        );
+    }
+    table
+}
+
+#[cfg(not(target_os = "linux"))]
+pub(crate) fn process_table() -> std::collections::HashMap<u32, ProcTableRow> {
+    std::collections::HashMap::new()
+}
+
+/// Signal a whole process group (`kill(-pgid)`). Refuses our own group
+/// and pid 0/1 (upstream `signalProcessGroup` guards).
+#[cfg(target_os = "linux")]
+pub(crate) fn signal_process_group(pgid: u32, signal: ProcessSignal) -> Result<(), String> {
+    if pgid <= 1 {
+        return Err(format!("kill ESRCH: not a spawned process group ({pgid})"));
+    }
+    let own_group = unsafe { libc::getpgrp() } as u32;
+    if pgid == own_group {
+        return Err("Refusing to signal this server's process group.".to_string());
+    }
+    let signal = match signal {
+        ProcessSignal::Interrupt => libc::SIGINT,
+        ProcessSignal::Terminate => libc::SIGTERM,
+        ProcessSignal::Kill => libc::SIGKILL,
+    };
+    let result = unsafe { libc::kill(-(pgid as i32), signal) };
+    if result < 0 {
+        return Err(format!(
+            "Could not signal process group {pgid}: {}",
+            std::io::Error::last_os_error()
+        ));
+    }
+    Ok(())
+}
+
+#[cfg(not(target_os = "linux"))]
+pub(crate) fn signal_process_group(_pgid: u32, _signal: ProcessSignal) -> Result<(), String> {
+    Err("unsupported: process-group signalling is not supported on this platform".to_string())
+}
+
 pub(crate) async fn signal(input: SignalInput) -> Result<(), String> {
     tokio::task::spawn_blocking(move || platform::signal(std::process::id(), input))
         .await

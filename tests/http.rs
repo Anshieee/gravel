@@ -13488,6 +13488,176 @@ async fn scheduled_task_fixed_time_upsert_computes_next_run() -> Result<()> {
     Ok(())
 }
 
+/// `shell.openInEditor` launch styles over a real websocket with stub
+/// editor binaries first on PATH (argv captured per editor).
+#[cfg(unix)]
+#[tokio::test]
+async fn open_in_editor_launches_stub_editors_with_upstream_argv() -> Result<()> {
+    use futures_util::{SinkExt as _, StreamExt as _};
+    use std::os::unix::fs::PermissionsExt as _;
+
+    struct PathGuard {
+        _lock: EnvLockGuard,
+        previous: Option<std::ffi::OsString>,
+    }
+    impl PathGuard {
+        fn prepend(dir: &Path) -> Self {
+            let lock = EnvLockGuard::acquire();
+            let previous = std::env::var_os("PATH");
+            let mut value = std::ffi::OsString::from(dir.as_os_str());
+            if let Some(old) = &previous {
+                value.push(":");
+                value.push(old);
+            }
+            // SAFETY: the env lock serializes env mutation in this binary.
+            unsafe { std::env::set_var("PATH", value) };
+            Self {
+                _lock: lock,
+                previous,
+            }
+        }
+    }
+    impl Drop for PathGuard {
+        fn drop(&mut self) {
+            // SAFETY: same serialization as `prepend`.
+            unsafe {
+                match &self.previous {
+                    Some(value) => std::env::set_var("PATH", value),
+                    None => std::env::remove_var("PATH"),
+                }
+            }
+        }
+    }
+
+    let directory = tempfile::tempdir()?;
+    let bin = directory.path().join("bin");
+    std::fs::create_dir_all(&bin)?;
+    let log = directory.path().join("argv.log");
+    for name in ["code", "zed", "idea", "cursor"] {
+        let script = bin.join(name);
+        std::fs::write(
+            &script,
+            format!("#!/bin/sh\nprintf '%s %s\\n' \"{name}\" \"$*\" >> \"{}\"\n", log.display()),
+        )?;
+        let mut perms = std::fs::metadata(&script)?.permissions();
+        perms.set_mode(0o755);
+        std::fs::set_permissions(&script, perms)?;
+    }
+    let _path_guard = PathGuard::prepend(&bin);
+    let logged = || std::fs::read_to_string(&log).unwrap_or_default();
+
+    let store = Store::open(Path::new(":memory:"))?;
+    let server = Server::new(store, directory.path().join("wt"), None, None)?;
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
+    let addr = listener.local_addr()?;
+    let serve_router = server.router();
+    let serve = tokio::spawn(async move {
+        let _ = axum::serve(listener, serve_router).await;
+    });
+    let (mut socket, _) =
+        tokio_tungstenite::connect_async(format!("ws://{addr}/ws?orchestrationProtocol=2"))
+            .await?;
+    type ClientSocket = tokio_tungstenite::WebSocketStream<
+        tokio_tungstenite::MaybeTlsStream<tokio::net::TcpStream>,
+    >;
+    async fn recv_json(socket: &mut ClientSocket) -> Result<Value> {
+        let message = tokio::time::timeout(Duration::from_secs(10), socket.next())
+            .await?
+            .expect("frame")?;
+        Ok(serde_json::from_str(&message.into_text()?)?)
+    }
+    async fn request(
+        socket: &mut ClientSocket,
+        id: i64,
+        tag: &str,
+        payload: Value,
+    ) -> Result<Value> {
+        socket
+            .send(tokio_tungstenite::tungstenite::Message::Text(
+                json!({"_tag": "Request", "id": id, "tag": tag, "payload": payload, "headers": []})
+                    .to_string()
+                    .into(),
+            ))
+            .await?;
+        recv_json(socket).await
+    }
+    let target = directory.path().join("src").join("main.rs");
+    let target = target.to_str().unwrap().to_string();
+
+    let reply = request(
+        &mut socket,
+        1,
+        "shell.openInEditor",
+        json!({ "cwd": target, "editor": "vscode", "position": { "line": 3, "column": 7 } }),
+    )
+    .await?;
+    assert_eq!(reply["exit"]["_tag"], "Success", "{reply}");
+
+    let reply = request(
+        &mut socket,
+        2,
+        "shell.openInEditor",
+        json!({ "cwd": target, "editor": "zed", "position": { "line": 3, "column": 7 } }),
+    )
+    .await?;
+    assert_eq!(reply["exit"]["_tag"], "Success", "{reply}");
+
+    let reply = request(
+        &mut socket,
+        3,
+        "shell.openInEditor",
+        json!({ "cwd": target, "editor": "idea", "position": { "line": 3, "column": 7 } }),
+    )
+    .await?;
+    assert_eq!(reply["exit"]["_tag"], "Success", "{reply}");
+
+    let reply = request(
+        &mut socket,
+        4,
+        "shell.openInEditor",
+        json!({ "cwd": target, "editor": "cursor", "position": { "line": 3, "column": 7 } }),
+    )
+    .await?;
+    assert_eq!(reply["exit"]["_tag"], "Success", "{reply}");
+
+    // Detached spawns race the log writes; give them a moment.
+    let mut all = String::new();
+    for _ in 0..20 {
+        all = logged();
+        if all.lines().count() >= 4 {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    assert!(all.contains("code --goto"), "{all}");
+    assert!(all.contains(&format!("--goto {target}:3:7")), "{all}");
+    assert!(all.contains(&format!("zed {target}:3:7")), "{all}");
+    assert!(all.contains(&format!("idea --line 3 --column 7 {target}")), "{all}");
+    assert!(all.contains(&format!("cursor --classic --goto {target}:3:7")), "{all}");
+
+    // Unknown editor and missing binary are honest defects.
+    let reply = request(
+        &mut socket,
+        5,
+        "shell.openInEditor",
+        json!({ "cwd": target, "editor": "bogus" }),
+    )
+    .await?;
+    assert_eq!(reply["exit"]["_tag"], "Failure", "{reply}");
+
+    // getConfig advertises the stubbed editors as available.
+    let reply = request(&mut socket, 6, "server.getConfig", json!({})).await?;
+    assert_eq!(reply["exit"]["_tag"], "Success", "{reply}");
+    let editors = reply["exit"]["value"]["availableEditors"].as_array().unwrap();
+    for expected in ["vscode", "zed", "idea", "cursor"] {
+        assert!(editors.contains(&json!(expected)), "{editors:?}");
+    }
+
+    drop(socket);
+    serve.abort();
+    Ok(())
+}
+
 /// Thread defaults form persists server settings; the base directory
 /// then drives `filesystem.browse` with an empty path.
 #[cfg(unix)]
@@ -17844,6 +18014,152 @@ async fn preview_stop_local_server_signals_a_live_terminal_listener() -> Result<
         json!({"threadId": thread.id.to_string(), "terminalId": "default"}),
     )
     .await?;
+    serve.abort();
+    Ok(())
+}
+
+/// Stopping a discovered server signals its whole process group:
+/// a listener forked by a shell wrapper dies with the wrapper.
+#[cfg(unix)]
+#[tokio::test]
+async fn preview_stop_local_server_signals_the_whole_process_group() -> Result<()> {
+    use futures_util::{SinkExt as _, StreamExt as _};
+
+    async fn call(
+        socket: &mut tokio_tungstenite::WebSocketStream<
+            tokio_tungstenite::MaybeTlsStream<tokio::net::TcpStream>,
+        >,
+        id: u64,
+        tag: &str,
+        payload: Value,
+    ) -> Result<Value> {
+        socket
+            .send(tokio_tungstenite::tungstenite::Message::Text(
+                json!({"_tag": "Request", "id": id, "tag": tag, "payload": payload, "headers": []})
+                    .to_string()
+                    .into(),
+            ))
+            .await?;
+        loop {
+            let frame = socket.next().await.expect("frame")?;
+            let reply: Value = serde_json::from_str(&frame.into_text()?)?;
+            if reply["requestId"] == json!(id) {
+                return Ok(reply);
+            }
+        }
+    }
+
+    let directory = tempfile::tempdir()?;
+    let probe = std::net::TcpListener::bind(("127.0.0.1", 0))?;
+    let port = probe.local_addr()?.port();
+    drop(probe);
+    let pid_file = directory.path().join("listener.pid");
+    let store = Store::open(Path::new(":memory:"))?;
+    let project = store.add_project(directory.path().to_str().unwrap(), "Preview")?;
+    let thread = store.add_thread(
+        project.id,
+        &project.path,
+        &workbench::store::ThreadSettings {
+            title: "Preview".into(),
+            provider: "codex".into(),
+            model: None,
+            writable: true,
+        },
+    )?;
+    let server = Server::new(store, directory.path().join("wt"), None, None)?;
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
+    let addr = listener.local_addr()?;
+    let serve_router = server.router();
+    let serve = tokio::spawn(async move {
+        let _ = axum::serve(listener, serve_router).await;
+    });
+    let (mut socket, _) =
+        tokio_tungstenite::connect_async(format!("ws://{addr}/ws?orchestrationProtocol=2"))
+            .await?;
+
+    let reply = call(
+        &mut socket,
+        1,
+        "terminal.open",
+        json!({"threadId": thread.id.to_string(), "terminalId": "default", "cwd": directory.path(), "cols": 80, "rows": 24}),
+    )
+    .await?;
+    assert_eq!(reply["exit"]["_tag"], "Success", "{reply}");
+    // Wrapper shell (group leader) forks the listener; record both pids.
+    let script = format!(
+        "sh -c 'echo $$ > {}; python3 -u -c \"import socket,time; s=socket.socket(); s.setsockopt(socket.SOL_SOCKET,socket.SO_REUSEADDR,1); s.bind((\\\"127.0.0.1\\\",{port})); s.listen(); time.sleep(120)\" & echo $! >> {}; wait'\n",
+        pid_file.display(),
+        pid_file.display()
+    );
+    let reply = call(
+        &mut socket,
+        2,
+        "terminal.write",
+        json!({"threadId": thread.id.to_string(), "terminalId": "default", "data": script}),
+    )
+    .await?;
+    assert_eq!(reply["exit"]["_tag"], "Success", "{reply}");
+
+    socket
+        .send(tokio_tungstenite::tungstenite::Message::Text(
+            json!({"_tag": "Request", "id": 3, "tag": "subscribeDiscoveredLocalServers", "payload": {}, "headers": []})
+                .to_string()
+                .into(),
+        ))
+        .await?;
+    let mut found: Option<Value> = None;
+    for _ in 0..20 {
+        let frame = tokio::time::timeout(Duration::from_secs(10), socket.next())
+            .await?
+            .expect("frame")?;
+        let reply: Value = serde_json::from_str(&frame.into_text()?)?;
+        let Some(servers) = reply["values"][0]["servers"].as_array() else {
+            continue;
+        };
+        if let Some(server) = servers
+            .iter()
+            .find(|server| server["port"] == json!(port))
+        {
+            found = Some(server.clone());
+            break;
+        }
+    }
+    let server = found.expect("discovered local server");
+    let listener_pid = server["pid"].as_u64().expect("pid");
+    let recorded = std::fs::read_to_string(&pid_file)?;
+    let mut pids = recorded
+        .split_whitespace()
+        .filter_map(|token| token.parse::<u32>().ok());
+    let wrapper_pid = pids.next().expect("wrapper pid");
+    let child_pid = pids.next().expect("listener pid file");
+    assert_eq!(child_pid as u64, listener_pid, "discovered pid is the forked listener");
+    assert_ne!(wrapper_pid, child_pid);
+
+    let reply = call(
+        &mut socket,
+        4,
+        "preview.stopLocalServer",
+        json!({"pid": listener_pid, "port": port}),
+    )
+    .await?;
+    assert_eq!(reply["exit"]["_tag"], "Success", "{reply}");
+
+    // Whole group gone: wrapper and listener both dead, port closed.
+    let stopped = tokio::time::timeout(Duration::from_secs(10), async {
+        loop {
+            let wrapper_gone = !Path::new(&format!("/proc/{wrapper_pid}")).exists();
+            let listener_gone = !Path::new(&format!("/proc/{child_pid}")).exists();
+            let port_closed =
+                tokio::net::TcpStream::connect(("127.0.0.1", port)).await.is_err();
+            if wrapper_gone && listener_gone && port_closed {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(100)).await;
+        }
+    })
+    .await;
+    assert!(stopped.is_ok(), "process group survived stop (wrapper {wrapper_pid}, listener {child_pid})");
+    drop(socket);
     serve.abort();
     Ok(())
 }

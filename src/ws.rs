@@ -13950,44 +13950,67 @@ async fn preview_stop_local_server(app: &App, payload: &Value) -> Result<Value, 
     let Some(start_time_ms) = crate::diagnostics::process_start_time_ms(pid) else {
         return Err("not-found: This server is no longer running".to_string());
     };
-    let send = |signal| {
-        crate::diagnostics::signal(crate::diagnostics::SignalInput {
-            pid,
-            start_time_ms,
-            signal,
-        })
+    // Upstream stop flow: signal the listener's whole process group
+    // (SIGTERM, grace, SIGKILL), refusing groups shared with this
+    // server or its ancestors. Deviation: upstream also refuses
+    // groups containing server-spawned children, but our PTY shells
+    // are direct server children, so that guard would refuse every
+    // terminal-owned server; we guard only the server + ancestors.
+    let table = crate::diagnostics::process_table();
+    let Some(row) = table.get(&pid) else {
+        return Ok(Value::Null); // exited after the scan; nothing to stop
     };
-    send(crate::diagnostics::ProcessSignal::Interrupt)
-        .await
-        .map_err(|error| format!("signal-failed: {error}"))?;
-    // A listener can ignore SIGINT (many dev servers trap it). Escalate so
-    // the stop action actually frees the port, matching a terminal Ctrl-C
-    // followed by the OS's own termination.
-    for signal in [
-        crate::diagnostics::ProcessSignal::Terminate,
-        crate::diagnostics::ProcessSignal::Kill,
-    ] {
-        if !wait_for_exit(pid, start_time_ms, std::time::Duration::from_secs(2)).await {
-            send(signal)
-                .await
-                .map_err(|error| format!("signal-failed: {error}"))?;
-        }
+    if row.start_time_ms != start_time_ms {
+        return Err("not-found: This server is no longer running".to_string());
     }
-    let _ = wait_for_exit(pid, start_time_ms, std::time::Duration::from_secs(2)).await;
-    Ok(Value::Null)
-}
-
-async fn wait_for_exit(pid: u32, start_time_ms: u64, limit: std::time::Duration) -> bool {
-    let deadline = tokio::time::Instant::now() + limit;
+    let group = row.pgid;
+    if group <= 1 {
+        return Err("shared-group: This server shares a process group with the server".to_string());
+    }
+    let server_pid = std::process::id();
+    let mut guarded: std::collections::HashSet<u32> = std::collections::HashSet::from([server_pid]);
+    let mut ancestor = table.get(&server_pid).map(|row| row.ppid).unwrap_or(0);
+    while ancestor > 1 && !guarded.contains(&ancestor) {
+        guarded.insert(ancestor);
+        ancestor = table.get(&ancestor).map(|row| row.ppid).unwrap_or(0);
+    }
+    if table
+        .iter()
+        .any(|(member_pid, member)| member.pgid == group && guarded.contains(member_pid))
+    {
+        return Err("shared-group: This server shares a process group with the server".to_string());
+    }
+    let members: Vec<u32> = table
+        .iter()
+        .filter(|(_, member)| member.pgid == group)
+        .map(|(member_pid, _)| *member_pid)
+        .collect();
+    let signal_group = |signal| {
+        crate::diagnostics::signal_process_group(group, signal)
+            .map_err(|error| format!("signal-failed: {error}"))
+    };
+    // False when the whole group already exited (ESRCH): done.
+    if signal_group(crate::diagnostics::ProcessSignal::Terminate).is_err() {
+        return Ok(Value::Null);
+    }
+    // While any original member is still in the group, the group has
+    // not been reused; after the grace, SIGKILL goes to that group.
+    let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(3);
     loop {
-        if crate::diagnostics::process_start_time_ms(pid) != Some(start_time_ms) {
-            return true;
+        let current = crate::diagnostics::process_table();
+        let still_running = members
+            .iter()
+            .any(|member| current.get(member).is_some_and(|row| row.pgid == group));
+        if !still_running {
+            break;
         }
         if tokio::time::Instant::now() >= deadline {
-            return false;
+            let _ = signal_group(crate::diagnostics::ProcessSignal::Kill);
+            break;
         }
-        tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+        tokio::time::sleep(std::time::Duration::from_millis(250)).await;
     }
+    Ok(Value::Null)
 }
 
 fn stop_workflow(payload: &Value) -> Result<Value, String> {

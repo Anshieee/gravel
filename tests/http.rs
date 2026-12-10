@@ -15101,6 +15101,178 @@ async fn threads_defaults_persist_and_drive_folder_browse() -> Result<()> {
 }
 
 #[tokio::test]
+async fn threads_general_settings_persist_validate_and_scope() -> Result<()> {
+    let directory = tempfile::tempdir()?;
+    let store = Store::open(Path::new(":memory:"))?;
+    let server = Server::new(store.clone(), directory.path().join("wt"), None, None)?;
+    let router = server.router();
+
+    let page = text(get(&router, "/settings/threads").await?).await?;
+    for needle in [
+        "Local (this server)",
+        "Clone into host folders",
+        "New threads",
+        "Fallback model",
+        "Default permissions",
+        "Workspace",
+        "Snooze",
+        "In 1 hour",
+        "Today 18:00",
+        "Usage limits",
+        "Auto-settle merged threads",
+        "Text generation",
+        "Thread title instructions",
+        "Response streaming",
+        "Show finished paragraphs",
+    ] {
+        assert!(page.contains(needle), "missing {needle}: {page}");
+    }
+
+    // Unknown environment scope: honest notice, no forms.
+    let scoped = text(
+        get(&router, "/settings/threads?environment=nope").await?,
+    )
+    .await?;
+    assert!(scoped.contains("Unknown environment"), "{scoped}");
+    assert!(!scoped.contains("name=\"section\""), "{scoped}");
+
+    let stored = |needle: &str| -> Result<bool> {
+        let saved = store.server_settings_json()?.unwrap_or_default();
+        Ok(saved.contains(needle))
+    };
+    let post = |body: String| {
+        let router = router.clone();
+        async move { form(&router, "/settings/threads/general", body).await }
+    };
+
+    // ghq clone layout.
+    let response = post("section=ghq&ghq_clone_layout=on".into()).await?;
+    assert_eq!(response.status(), StatusCode::SEE_OTHER, "{response:?}");
+    assert!(stored("\"ghqCloneLayout\":true")?);
+
+    // Default + fallback model selections.
+    let response = post("section=model&model_instance=codex&model_name=gpt-test".into()).await?;
+    assert_eq!(response.status(), StatusCode::SEE_OTHER, "{response:?}");
+    assert!(stored("\"defaultModelSelection\":{\"instanceId\":\"codex\"")?);
+    assert!(stored("\"model\":\"gpt-test\"")?);
+    let page = text(get(&router, "/settings/threads").await?).await?;
+    assert!(page.contains("value=\"gpt-test\""), "{page}");
+    let response = post("section=model&model_instance=bogus&model_name=x".into()).await?;
+    assert_eq!(response.status(), StatusCode::BAD_REQUEST, "{response:?}");
+    let response = post("section=model&model_instance=&model_name=".into()).await?;
+    assert_eq!(response.status(), StatusCode::SEE_OTHER, "{response:?}");
+    assert!(stored("\"defaultModelSelection\":null")?);
+    let response =
+        post("section=fallback&fallback_instance=claude&fallback_name=claude-test".into()).await?;
+    assert_eq!(response.status(), StatusCode::SEE_OTHER, "{response:?}");
+    assert!(stored("\"fallbackModelSelection\":{\"instanceId\":\"claude\"")?);
+
+    // Default permissions + workspace.
+    let response = post("section=permissions&default_runtime_mode=approval-required".into()).await?;
+    assert_eq!(response.status(), StatusCode::SEE_OTHER, "{response:?}");
+    assert!(stored("\"defaultRuntimeMode\":\"approval-required\"")?);
+    let response = post("section=permissions&default_runtime_mode=yolo".into()).await?;
+    assert_eq!(response.status(), StatusCode::BAD_REQUEST, "{response:?}");
+    let response = post("section=workspace&default_workspace=worktree".into()).await?;
+    assert_eq!(response.status(), StatusCode::SEE_OTHER, "{response:?}");
+    assert!(stored("\"defaultThreadEnvMode\":\"worktree\"")?);
+    let response = post("section=workspace&default_workspace=cloud".into()).await?;
+    assert_eq!(response.status(), StatusCode::BAD_REQUEST, "{response:?}");
+
+    // Usage limits + auto-settle on merge.
+    let response = post("section=usage&auto_resume_limited=on".into()).await?;
+    assert_eq!(response.status(), StatusCode::SEE_OTHER, "{response:?}");
+    assert!(stored("\"autoResumeLimitedThreads\":true")?);
+    assert!(stored("\"snoozeLimitedThreads\":false")?);
+    let response = post("section=auto-settle".into()).await?;
+    assert_eq!(response.status(), StatusCode::SEE_OTHER, "{response:?}");
+    assert!(stored("\"sidebarAutoSettleOnMerge\":false")?);
+    let response = post("section=auto-settle&auto_settle_on_merge=on".into()).await?;
+    assert_eq!(response.status(), StatusCode::SEE_OTHER, "{response:?}");
+    assert!(stored("\"sidebarAutoSettleOnMerge\":true")?);
+
+    // Text generation: same instance+model keeps stored options; a new
+    // model resets them. Title instructions trim; streaming validates.
+    let response =
+        post("section=textgen&textgen_instance=codex&textgen_model=gpt-6-luna".into()).await?;
+    assert_eq!(response.status(), StatusCode::SEE_OTHER, "{response:?}");
+    assert!(stored("reasoningEffort")?, "options kept: {:?}", store.server_settings_json()?);
+    let response =
+        post("section=textgen&textgen_instance=codex&textgen_model=gpt-other".into()).await?;
+    assert_eq!(response.status(), StatusCode::SEE_OTHER, "{response:?}");
+    assert!(stored("\"model\":\"gpt-other\"")?);
+    assert!(stored("\"options\":[]")?);
+    let response = post("section=textgen&textgen_instance=bogus&textgen_model=x".into()).await?;
+    assert_eq!(response.status(), StatusCode::BAD_REQUEST, "{response:?}");
+    let response =
+        post("section=title&thread_title_instructions=%20Keep%20short.%20".into()).await?;
+    assert_eq!(response.status(), StatusCode::SEE_OTHER, "{response:?}");
+    assert!(stored("\"threadTitleInstructions\":\"Keep short.\"")?);
+    let response = post("section=streaming&response_streaming=turn".into()).await?;
+    assert_eq!(response.status(), StatusCode::SEE_OTHER, "{response:?}");
+    assert!(stored("\"responseStreamingMode\":\"turn\"")?);
+    let response = post("section=streaming&response_streaming=fast".into()).await?;
+    assert_eq!(response.status(), StatusCode::BAD_REQUEST, "{response:?}");
+    let response = post("section=nope".into()).await?;
+    assert_eq!(response.status(), StatusCode::BAD_REQUEST, "{response:?}");
+
+    // Snooze presets: add (both kinds), validate, remove, cap at 8.
+    let response = form(
+        &router,
+        "/settings/threads/snooze",
+        "action=add&kind=after&minutes=45".into(),
+    )
+    .await?;
+    assert_eq!(response.status(), StatusCode::SEE_OTHER, "{response:?}");
+    assert!(stored("\"minutes\":45")?);
+    let page = text(get(&router, "/settings/threads").await?).await?;
+    assert!(page.contains("In 45 minutes"), "{page}");
+    let response = form(
+        &router,
+        "/settings/threads/snooze",
+        "action=add&kind=at&day=saturday&time=09:00".into(),
+    )
+    .await?;
+    assert_eq!(response.status(), StatusCode::SEE_OTHER, "{response:?}");
+    assert!(stored("\"day\":\"saturday\"")?);
+    let response = form(
+        &router,
+        "/settings/threads/snooze",
+        "action=add&kind=after&minutes=0".into(),
+    )
+    .await?;
+    assert_eq!(response.status(), StatusCode::BAD_REQUEST, "{response:?}");
+    let response = form(
+        &router,
+        "/settings/threads/snooze",
+        "action=add&kind=at&day=saturday&time=25:00".into(),
+    )
+    .await?;
+    assert_eq!(response.status(), StatusCode::BAD_REQUEST, "{response:?}");
+    let response = form(&router, "/settings/threads/snooze", "action=remove&index=0".into()).await?;
+    assert_eq!(response.status(), StatusCode::SEE_OTHER, "{response:?}");
+    assert!(!stored("\"minutes\":60")?, "first preset removed");
+    // Six presets remain; two more fill to the cap, the ninth is refused.
+    for minutes in ["15", "20"] {
+        let response = form(
+            &router,
+            "/settings/threads/snooze",
+            format!("action=add&kind=after&minutes={minutes}"),
+        )
+        .await?;
+        assert_eq!(response.status(), StatusCode::SEE_OTHER, "{response:?}");
+    }
+    let response = form(
+        &router,
+        "/settings/threads/snooze",
+        "action=add&kind=after&minutes=25".into(),
+    )
+    .await?;
+    assert_eq!(response.status(), StatusCode::BAD_REQUEST, "{response:?}");
+    Ok(())
+}
+
+#[tokio::test]
 async fn diagnostics_page_shows_retained_history_and_traces() -> Result<()> {
     let directory = tempfile::tempdir()?;
     let store = Store::open(Path::new(":memory:"))?;

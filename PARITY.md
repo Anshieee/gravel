@@ -1,5 +1,57 @@
 # Workbench parity tracker
 
+## Handoff (2026-12-10, Settings Threads batch)
+
+Current exact status-column counts: **132 Exercised / 353 Partial / 27
+Pending / 0 Unverified** (counted from the status column after this
+batch's edits). `cargo test` is green (388 unit passed + 2 ignored,
+120 HTTP, 3 i18n; mobile 54 unit + 12 behavior) and `cargo build`
+succeeds; the worktree is clean at the commit that records this
+handoff. One heavy WS test (`ws_sweep_setup_layout_preview_stacked_action_and_streams`)
+failed once under parallel load in the full run and passes alone and
+on the full-suite rerun (120 HTTP green) — the documented pre-existing
+flake. No provider cap was hit.
+
+Just finished (batch 2, Settings → Threads): `_chat.settings.threads.tsx`
+moves Partial → Exercised. The page gained an environment scope row
+(single `local` environment; unknown scopes answer a notice with no
+forms, as on Projects), the New projects ghq clone-layout toggle, the
+New threads defaults (default + fallback model selections validated
+against the provider catalog, default permissions
+Supervised/Auto-accept/Auto/Full access, workspace
+Current checkout/New worktree), a Snooze presets editor (validated
+list, add/remove, 8-preset cap), Usage limits toggles (auto-resume,
+snooze-limited), Auto-settle on merge, and the Text generation section
+(model selection with options kept only when instance+model are
+unchanged, thread-title instructions, response streaming) — each an
+operator-gated form over `patch_server_settings`, with upstream copy.
+Exercised by `threads_general_settings_persist_validate_and_scope`
+(all sections render, scope refusal, every section persists +
+validates, snooze add/remove/cap) alongside the pre-existing
+`threads_defaults_persist_and_drive_folder_browse`, and side-by-side
+scratch Chromium at 1440×1000 against upstream 3773 Settings → Threads
+(same sections and copy; inline forms stand in for upstream's
+pickers/switches/steppers,
+`/home/t3code/workbench-threadsbatch-verification/{workbench,upstream}-settings-threads.png`).
+Stated simplifications are in the row (single-environment scope;
+text-generation selection stored, no drivers run; auto-settle 0 = off).
+
+Mid-flight: none.
+
+Next three batches:
+1. Settings screens completion: Appearance remainder (contrast,
+   HTML-preview width, effort display, math rendering, panel animation,
+   environment identification, typography font sizes/families) as
+   validated cookie preferences applied in both shells.
+2. Forge/PR residuals continued: `pullRequests.runAction` Bitbucket/Azure
+   actions and GitHub revert; `preview.list` desktop-host surfaces
+   (needs a desktop browser host).
+3. Issues workspace listing: project→tracker bindings
+   (`issueTrackers.connect`/`bindProject` over stored credentials) so
+   `issues.list` reads bound scopes instead of answering empty.
+
+The `Needs owner input` table below remains the single ask list.
+
 ## Handoff (2026-12-10, Issues WS batch)
 
 Current exact status-column counts: **131 Exercised / 354 Partial / 27
@@ -901,7 +953,7 @@ Archive, Providers (catalog status), Access (link to `/access`), About
 | `_chat.settings.snap-shot.tsx` | `/settings/snap-shot` (pending) | Pending | No SnapShots |
 | `_chat.settings.providers.tsx` | `/settings/providers` + ACP Registry search dialog (`?registry=true`, live CDN search 2026-12-09 Chromium) | Partial | Catalog status from `provider::providers()`; no per-instance setup/auth/install, registry prepare pending (§5d) |
 | `_chat.settings.tools.tsx` | `/settings/tools` (`src/settings_ui.rs`: read-only gateway flag, stored MCP-server count, `/mcp` endpoint link from merged server settings) | Partial | Same test (page renders gateway row). Gaps: no MCP client subsystem (sign-in/server management/editing would be dead controls — see §7/§9) |
-| `_chat.settings.threads.tsx` | `/settings/threads` (`src/settings_ui.rs`: Thread defaults section — Add project base directory + auto-settle idle days/keep-PR form persisting server settings consumed by `filesystem.browse` and the scheduler sweep — above the real thread rows) | Partial | 2026-12-10 `tests/http.rs threads_defaults_persist_and_drive_folder_browse` (form persists + prefills, empty-path browse opens the configured base), store unit `auto_settle_sweeps_idle_threads_and_keeps_linked_prs`, scratch Chromium (`/home/t3code/workbench-batch13-verification/workbench-settings-threads.png`). Gaps: scoped multi-environment/project settings, snooze/auto-resume (usage limits are the separate Pending row), text-generation selection (no drivers), response-streaming/provider-update/keep-awake rows |
+| `_chat.settings.threads.tsx` | `/settings/threads` (`src/settings_ui.rs`: environment scope row + Thread defaults form (Add project base directory + auto-settle idle days/keep-PR, consumed by `filesystem.browse` and the scheduler sweep) + New projects ghq toggle + New threads defaults (model/fallback selects validated against the provider catalog, default permissions, workspace) + Snooze presets list/add/remove + Usage limits toggles + Auto-settle on merge + Text generation (model selection, title instructions, response streaming), each an operator-gated form posting to `/settings/threads/general` or `/settings/threads/snooze` over `patch_server_settings`; thread rows below as before) | Exercised | 2026-12-10 `tests/http.rs threads_defaults_persist_and_drive_folder_browse` (defaults form persists + prefills, empty-path browse opens the configured base), store unit `auto_settle_sweeps_idle_threads_and_keeps_linked_prs`, plus `threads_general_settings_persist_validate_and_scope` (all sections render with upstream copy, unknown environment scope answers a notice with no forms, ghq/model/fallback/permissions/workspace/usage/auto-settle-on-merge/text-generation/title/streaming persist and validate, snooze add/remove/cap-8 and invalid minutes/time refused), and side-by-side scratch Chromium at 1440×1000 vs upstream 3773 Settings → Threads (`/home/t3code/workbench-threadsbatch-verification/{workbench,upstream}-settings-threads.png`). Stated simplifications: single-environment scope (unknown scopes refused, as on Projects) rather than upstream's multi-target mixed scopes; inline forms stand in for the provider/model pickers, switches and snooze steppers; the text-generation selection is stored (options kept only when instance+model are unchanged) but no generation drivers are run by this host; auto-settle idle days keep this server's 0 = off convention (upstream null) |
 | `_chat.settings.browser.tsx` | `/settings/browser` (read-only: detected capture binary via `browser::browser_binary()` + capture limits) | Partial | Same test (page renders) and Chromium. Gaps: interactive browser preferences need interactive sessions (§9) |
 | `_chat.settings.devices.tsx` | Local enable/access preferences and discovered Android controls; paired-device and pairing revocation for administrators | Partial | 2026-12-09 compared the reference screenshot and exercised enabling adb discovery in Chromium with a fixture phone. Separate source configuration, project/environment routing, hub/agent-device installation, and the exact upstream switches and rows are pending. |
 | `_chat.settings.scheduled-tasks.tsx` | `/settings/scheduled-tasks` (`src/settings_ui.rs`: global list over `Store::all_schedules` with thread links, enable/disable + delete forms, create form with thread picker; mutations operator-gated) | Partial | Exercised 2026-12-09 by the settings integration test (list/toggle/create/delete against the store) and Chromium 1440px with a seeded schedule. Gaps: signature secrets refused at upsert, no filters/coalescing/dedupe, schedules pin to an existing thread (no new-thread-per-run destinations), run history absent — see §5e/§8 |

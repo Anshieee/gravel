@@ -57,6 +57,8 @@ pub fn routes() -> Router<App> {
         )
         .route("/settings/threads", get(threads_page))
         .route("/settings/threads/defaults", axum::routing::post(threads_defaults_form))
+        .route("/settings/threads/general", axum::routing::post(threads_general_form))
+        .route("/settings/threads/snooze", axum::routing::post(threads_snooze_form))
         .route("/settings/archived", get(archived_page))
         .route("/settings/providers", get(providers_page))
         .route("/settings/access", get(access_page))
@@ -1080,15 +1082,51 @@ fn render_thread_list(
     label: &'static str,
     can_operate: bool,
     archived_page: bool,
+    environment_scope: Option<&str>,
 ) -> SettingsResult {
     let threads = app.store.threads(archived_page)?;
     let projects = app.store.projects()?;
+    // Environment scope (upstream's scoped settings): this server hosts
+    // one environment (`local`); any other scope answers an honest
+    // unknown-scope notice with no rows or forms, as on Projects.
+    let scope = environment_scope.map(str::trim).filter(|text| !text.is_empty());
+    let scope_known = scope.is_none_or(|text| text == "local");
+    let scope_row = if archived_page {
+        String::new()
+    } else {
+        settings_row(
+            "Environment",
+            Some("local · this server hosts one environment"),
+            Some(
+                "<form class=\"inline-form\" method=\"get\" action=\"/settings/threads\">\
+                 <select name=\"environment\" aria-label=\"Environment scope\">\
+                 <option value=\"local\" selected>Local (this server)</option></select> \
+                 <button class=\"btn\" type=\"submit\">Scope</button></form>",
+            ),
+        )
+    };
+    if !scope_known {
+        let notice = settings_row(
+            "No threads in this environment",
+            Some(&format!(
+                "Unknown environment “{}” — this server hosts only the local environment.",
+                esc(scope.unwrap_or_default())
+            )),
+            None,
+        );
+        let content = format!(
+            "{}{}",
+            scope_row,
+            settings_section("threads-scope", &tr(locale, label), true, &notice)
+        );
+        return Ok(Html(render_shell(app, theme, locale, path, label, &content)));
+    }
     let defaults = if archived_page {
         String::new()
     } else {
         threads_defaults_section(app, can_operate)
     };
-    let content = format!("{defaults}{}", if threads.is_empty() {
+    let content = format!("{scope_row}{defaults}{}", if threads.is_empty() {
         let (title, description) = if archived_page {
             (
                 tr(locale, "no_archived_threads"),
@@ -1129,8 +1167,8 @@ fn render_thread_list(
 
 /// Thread defaults (upstream ThreadsSettingsPanel subset with local
 /// consumers): the Add Project base directory, and the auto-settle
-/// idle window. Text-generation and usage-limit rows have no backend
-/// on this host and are not offered.
+/// idle window, followed by the general server-scoped sections
+/// (`threads_general_sections`).
 fn threads_defaults_section(app: &App, can_operate: bool) -> String {
     let settings = ws::merged_server_settings(app).unwrap_or(serde_json::Value::Null);
     let base = settings
@@ -1173,7 +1211,11 @@ fn threads_defaults_section(app: &App, can_operate: bool) -> String {
             if can_operate { None } else { Some(&days_label) },
         ),
     );
-    settings_section("thread-defaults", "Thread defaults", true, &rows)
+    format!(
+        "{}{}",
+        settings_section("thread-defaults", "Thread defaults", true, &rows),
+        threads_general_sections(app, can_operate)
+    )
 }
 
 #[derive(Deserialize)]
@@ -1192,7 +1234,7 @@ async fn threads_defaults_form(
     let theme = theme_from_headers(&headers);
     let locale = locale_for_request(&app, &headers);
     if !principal.operates() {
-        return match render_thread_list(&app, theme, locale, "/settings/threads", "settings_threads", false, false) {
+        return match render_thread_list(&app, theme, locale, "/settings/threads", "settings_threads", false, false, None) {
             Ok(html) => (StatusCode::FORBIDDEN, html).into_response(),
             Err(error) => error.into_response(),
         };
@@ -1227,10 +1269,749 @@ async fn threads_defaults_form(
     }
 }
 
+// ---------------------------------------------------------------------------
+// Threads: general sections (upstream ThreadsSettingsPanel rows that are
+// server-scoped: New projects ghq layout, New threads defaults, Snooze
+// presets, Usage limits, Auto-settle on merge, Text generation). This
+// server hosts one environment, so scoped rows apply to it directly.
+// ---------------------------------------------------------------------------
+
+const THREADS_RUNTIME_MODES: [(&str, &str); 4] = [
+    ("approval-required", "Supervised"),
+    ("auto-accept-edits", "Auto-accept edits"),
+    ("auto", "Auto"),
+    ("full-access", "Full access"),
+];
+const SNOOZE_DAYS: [&str; 9] = [
+    "today",
+    "tomorrow",
+    "monday",
+    "tuesday",
+    "wednesday",
+    "thursday",
+    "friday",
+    "saturday",
+    "sunday",
+];
+
+fn threads_bool(settings: &serde_json::Value, key: &str, default: bool) -> bool {
+    settings.get(key).and_then(serde_json::Value::as_bool).unwrap_or(default)
+}
+
+fn threads_str(settings: &serde_json::Value, key: &str) -> String {
+    settings.get(key).and_then(serde_json::Value::as_str).unwrap_or_default().to_string()
+}
+
+fn provider_catalog_ids() -> Vec<String> {
+    crate::provider::providers().iter().map(|p| p.id.to_string()).collect()
+}
+
+fn provider_instance_options(selected: &str, empty_label: Option<&str>) -> String {
+    let mut out = String::new();
+    if let Some(label) = empty_label {
+        let mark = if selected.is_empty() { " selected" } else { "" };
+        out.push_str(&format!("<option value=\"\"{mark}>{label}</option>"));
+    }
+    for provider in crate::provider::providers() {
+        let mark = if provider.id == selected { " selected" } else { "" };
+        out.push_str(&format!(
+            "<option value=\"{}\"{}>{}</option>",
+            esc(provider.id),
+            mark,
+            esc(provider.label)
+        ));
+    }
+    out
+}
+
+fn model_selection_parts(settings: &serde_json::Value, key: &str) -> (String, String) {
+    let Some(selection) = settings.get(key).filter(|v| !v.is_null()) else {
+        return (String::new(), String::new());
+    };
+    (
+        selection.get("instanceId").and_then(serde_json::Value::as_str).unwrap_or_default().to_string(),
+        selection.get("model").and_then(serde_json::Value::as_str).unwrap_or_default().to_string(),
+    )
+}
+
+fn snooze_time_valid(time: &str) -> bool {
+    let Some((hour, minute)) = time.split_once(':') else {
+        return false;
+    };
+    hour.len() == 2
+        && minute.len() == 2
+        && hour.bytes().all(|b| b.is_ascii_digit())
+        && minute.bytes().all(|b| b.is_ascii_digit())
+        && hour.parse::<u32>().is_ok_and(|h| h <= 23)
+        && minute.parse::<u32>().is_ok_and(|m| m <= 59)
+}
+
+fn snooze_presets_from(settings: &serde_json::Value) -> Vec<serde_json::Value> {
+    let Some(items) = settings.get("snoozePresets").and_then(serde_json::Value::as_array) else {
+        return Vec::new();
+    };
+    items
+        .iter()
+        .filter_map(|item| match item.get("kind").and_then(serde_json::Value::as_str) {
+            Some("after") => {
+                let minutes = item.get("minutes").and_then(serde_json::Value::as_i64)?;
+                (1..=43_200).contains(&minutes).then(|| {
+                    serde_json::json!({ "kind": "after", "minutes": minutes })
+                })
+            }
+            Some("at") => {
+                let day = item.get("day").and_then(serde_json::Value::as_str)?;
+                let time = item.get("time").and_then(serde_json::Value::as_str)?;
+                (SNOOZE_DAYS.contains(&day) && snooze_time_valid(time)).then(|| {
+                    serde_json::json!({ "kind": "at", "day": day, "time": time })
+                })
+            }
+            _ => None,
+        })
+        .collect()
+}
+
+fn snooze_preset_label(preset: &serde_json::Value) -> String {
+    match preset.get("kind").and_then(serde_json::Value::as_str) {
+        Some("after") => {
+            let minutes = preset.get("minutes").and_then(serde_json::Value::as_i64).unwrap_or(0);
+            if minutes > 0 && minutes % (24 * 60) == 0 {
+                let days = minutes / (24 * 60);
+                format!("In {days} {}", if days == 1 { "day" } else { "days" })
+            } else if minutes > 0 && minutes % 60 == 0 {
+                let hours = minutes / 60;
+                format!("In {hours} {}", if hours == 1 { "hour" } else { "hours" })
+            } else {
+                format!("In {minutes} {}", if minutes == 1 { "minute" } else { "minutes" })
+            }
+        }
+        Some("at") => {
+            let day = preset.get("day").and_then(serde_json::Value::as_str).unwrap_or_default();
+            let label = match day {
+                "today" => "Today".to_string(),
+                "tomorrow" => "Tomorrow".to_string(),
+                other => {
+                    let mut chars = other.chars();
+                    match chars.next() {
+                        Some(first) => first.to_ascii_uppercase().to_string() + chars.as_str(),
+                        None => String::new(),
+                    }
+                }
+            };
+            format!("{label} {}", preset.get("time").and_then(serde_json::Value::as_str).unwrap_or_default())
+        }
+        _ => "Preset".to_string(),
+    }
+}
+
+fn threads_gate(app: &App, principal: &Principal, headers: &HeaderMap) -> Option<Response> {
+    if principal.operates() {
+        return None;
+    }
+    let theme = theme_from_headers(headers);
+    let locale = locale_for_request(app, headers);
+    match render_thread_list(app, theme, locale, "/settings/threads", "settings_threads", false, false, None) {
+        Ok(html) => Some((StatusCode::FORBIDDEN, html).into_response()),
+        Err(error) => Some(error.into_response()),
+    }
+}
+
+fn threads_patch(app: &App, patch: serde_json::Map<String, serde_json::Value>) -> Response {
+    match app.store.patch_server_settings(&patch) {
+        Ok(()) => Redirect::to("/settings/threads").into_response(),
+        Err(error) => (
+            StatusCode::INTERNAL_SERVER_ERROR,
+            Html(format!("Could not save thread settings: {error}")),
+        )
+            .into_response(),
+    }
+}
+
+fn threads_bad_request(message: &str) -> Response {
+    (StatusCode::BAD_REQUEST, Html(message.to_string())).into_response()
+}
+
+fn threads_general_sections(app: &App, can_operate: bool) -> String {
+    let settings = ws::merged_server_settings(app).unwrap_or(serde_json::Value::Null);
+    let checked = |on: bool| if on { " checked" } else { "" };
+    let form_open = "<form class=\"inline-form\" method=\"post\" action=\"/settings/threads/general\">";
+    let mut out = String::new();
+
+    // New projects: ghq clone layout.
+    let ghq = threads_bool(&settings, "ghqCloneLayout", false);
+    let ghq_control = if can_operate {
+        Some(format!(
+            "{form_open}<input type=\"hidden\" name=\"section\" value=\"ghq\">\
+             <label><input type=\"checkbox\" name=\"ghq_clone_layout\"{}> Clone into host folders</label> \
+             <button class=\"btn\" type=\"submit\">Save</button></form>",
+            checked(ghq)
+        ))
+    } else {
+        Some(format!("<code>{}</code>", if ghq { "on" } else { "off" }))
+    };
+    out.push_str(&settings_section(
+        "new-projects",
+        "New projects",
+        true,
+        &settings_row(
+            "Clone into host folders",
+            Some("Clones go to github.com/owner/repo under the folder above, like ghq."),
+            ghq_control.as_deref(),
+        ),
+    ));
+
+    // New threads defaults (upstream ProjectDefaultsSettings, general).
+    let (model_instance, model_name) = model_selection_parts(&settings, "defaultModelSelection");
+    let (fallback_instance, fallback_name) = model_selection_parts(&settings, "fallbackModelSelection");
+    let runtime_mode = threads_str(&settings, "defaultRuntimeMode");
+    let runtime_mode = if runtime_mode.is_empty() { "full-access".to_string() } else { runtime_mode };
+    let workspace = threads_str(&settings, "defaultThreadEnvMode");
+    let model_row = |title: &str,
+                     description: &str,
+                     section: &str,
+                     instance_field: &str,
+                     name_field: &str,
+                     instance: &str,
+                     model: &str,
+                     empty_label: &str|
+     -> String {
+        let control = if can_operate {
+            Some(format!(
+                "{form_open}<input type=\"hidden\" name=\"section\" value=\"{section}\">\
+                 <select name=\"{instance_field}\" aria-label=\"{title} provider\">{}</select>\
+                 <input name=\"{name_field}\" value=\"{}\" placeholder=\"Model\" aria-label=\"{title}\">\
+                 <button class=\"btn\" type=\"submit\">Save</button></form>",
+                provider_instance_options(instance, Some(empty_label)),
+                esc(model),
+            ))
+        } else if model.is_empty() {
+            Some(format!("<code>{empty_label}</code>"))
+        } else {
+            Some(format!("<code>{} · {}</code>", esc(instance), esc(model)))
+        };
+        settings_row(title, Some(description), control.as_deref())
+    };
+    let permissions_options = THREADS_RUNTIME_MODES
+        .iter()
+        .map(|(value, label)| {
+            let mark = if *value == runtime_mode { " selected" } else { "" };
+            format!("<option value=\"{value}\"{mark}>{label}</option>")
+        })
+        .collect::<String>();
+    let permissions_control = if can_operate {
+        Some(format!(
+            "{form_open}<input type=\"hidden\" name=\"section\" value=\"permissions\">\
+             <select name=\"default_runtime_mode\" aria-label=\"Default permissions\">{permissions_options}</select>\
+             <button class=\"btn\" type=\"submit\">Save</button></form>"
+        ))
+    } else {
+        Some(format!("<code>{runtime_mode}</code>"))
+    };
+    let workspace_options = [
+        ("", "Current checkout (default)"),
+        ("local", "Current checkout"),
+        ("worktree", "New worktree"),
+    ]
+        .iter()
+        .map(|(value, label)| {
+            let mark = if *value == workspace { " selected" } else { "" };
+            format!("<option value=\"{value}\"{mark}>{label}</option>")
+        })
+        .collect::<String>();
+    let workspace_control = if can_operate {
+        Some(format!(
+            "{form_open}<input type=\"hidden\" name=\"section\" value=\"workspace\">\
+             <select name=\"default_workspace\" aria-label=\"Default workspace\">{workspace_options}</select>\
+             <button class=\"btn\" type=\"submit\">Save</button></form>"
+        ))
+    } else if workspace.is_empty() {
+        Some("<code>Current checkout (default)</code>".to_string())
+    } else if workspace == "local" {
+        Some("<code>Current checkout</code>".to_string())
+    } else {
+        Some("<code>New worktree</code>".to_string())
+    };
+    out.push_str(&settings_section(
+        "new-threads",
+        "New threads",
+        true,
+        &format!(
+            "{}{}{}{}",
+            model_row(
+                "Model",
+                "Default model for new threads, selected automatically when unset. Projects can override it.",
+                "model",
+                "model_instance",
+                "model_name",
+                &model_instance,
+                &model_name,
+                "Automatic (default)",
+            ),
+            model_row(
+                "Fallback model",
+                "Used for new threads when the default model's provider is out of usage.",
+                "fallback",
+                "fallback_instance",
+                "fallback_name",
+                &fallback_instance,
+                &fallback_name,
+                "None",
+            ),
+            settings_row(
+                "Default permissions",
+                Some("Default permissions for new threads. Projects can override them."),
+                permissions_control.as_deref(),
+            ),
+            settings_row(
+                "Workspace",
+                Some("Where new threads start. Projects and their t3.json can override it."),
+                workspace_control.as_deref(),
+            ),
+        ),
+    ));
+
+    // Snooze presets.
+    let presets = snooze_presets_from(&settings);
+    let mut snooze_rows = String::new();
+    for (index, preset) in presets.iter().enumerate() {
+        let label = snooze_preset_label(preset);
+        let control = if can_operate {
+            Some(format!(
+                "<form class=\"inline-form\" method=\"post\" action=\"/settings/threads/snooze\">\
+                 <input type=\"hidden\" name=\"action\" value=\"remove\">\
+                 <input type=\"hidden\" name=\"index\" value=\"{index}\">\
+                 <button class=\"btn\" type=\"submit\">Remove</button></form>"
+            ))
+        } else {
+            None
+        };
+        snooze_rows.push_str(&settings_row(&esc(&label), None, control.as_deref()));
+    }
+    if can_operate {
+        let day_options = SNOOZE_DAYS
+            .iter()
+            .map(|day| format!("<option value=\"{day}\">{}</option>", esc(&snooze_preset_label(&serde_json::json!({"kind":"at","day":day,"time":""})) .trim())))
+            .collect::<String>();
+        snooze_rows.push_str(&settings_row(
+            "Add a preset",
+            Some("Up to 8 presets. “In …” snoozes for a duration; a weekday/time snoozes until that local time."),
+            Some(&format!(
+                "<form class=\"inline-form\" method=\"post\" action=\"/settings/threads/snooze\">\
+                 <input type=\"hidden\" name=\"action\" value=\"add\">\
+                 <select name=\"kind\" aria-label=\"Preset kind\">\
+                 <option value=\"after\">In</option><option value=\"at\">At</option></select>\
+                 <input name=\"minutes\" type=\"number\" min=\"1\" max=\"43200\" placeholder=\"Minutes\" aria-label=\"Snooze minutes\">\
+                 <select name=\"day\" aria-label=\"Snooze day\">{day_options}</select>\
+                 <input name=\"time\" placeholder=\"18:00\" aria-label=\"Snooze time\">\
+                 <button class=\"btn\" type=\"submit\">Add preset</button></form>"
+            )),
+        ));
+    }
+    out.push_str(&settings_section("snooze", "Snooze", true, &snooze_rows));
+
+    // Usage limits.
+    let auto_resume = threads_bool(&settings, "autoResumeLimitedThreads", false);
+    let snooze_limited = threads_bool(&settings, "snoozeLimitedThreads", false);
+    let usage_control = if can_operate {
+        Some(format!(
+            "{form_open}<input type=\"hidden\" name=\"section\" value=\"usage\">\
+             <label><input type=\"checkbox\" name=\"auto_resume_limited\"{}> Resume after usage limits</label>\
+             <label><input type=\"checkbox\" name=\"snooze_limited\"{}> Snooze until limits reset</label>\
+             <button class=\"btn\" type=\"submit\">Save</button></form>",
+            checked(auto_resume),
+            checked(snooze_limited),
+        ))
+    } else {
+        Some(format!(
+            "<code>resume: {}, snooze: {}</code>",
+            if auto_resume { "on" } else { "off" },
+            if snooze_limited { "on" } else { "off" },
+        ))
+    };
+    out.push_str(&settings_section(
+        "usage-limits",
+        "Usage limits",
+        true,
+        &settings_row(
+            "Limited threads",
+            Some("Automatically resume threads when their usage limits reset, and snooze limited threads until the reset. You can cancel auto-resume in each thread."),
+            usage_control.as_deref(),
+        ),
+    ));
+
+    // Auto-settle on merge (the idle window itself is the form above).
+    let on_merge = threads_bool(&settings, "sidebarAutoSettleOnMerge", true);
+    let on_merge_control = if can_operate {
+        Some(format!(
+            "{form_open}<input type=\"hidden\" name=\"section\" value=\"auto-settle\">\
+             <label><input type=\"checkbox\" name=\"auto_settle_on_merge\"{}> Auto-settle merged threads</label> \
+             <button class=\"btn\" type=\"submit\">Save</button></form>",
+            checked(on_merge)
+        ))
+    } else {
+        Some(format!("<code>{}</code>", if on_merge { "on" } else { "off" }))
+    };
+    out.push_str(&settings_section(
+        "auto-settle",
+        "Auto-settle",
+        true,
+        &settings_row(
+            "Auto-settle merged threads",
+            Some("Settle a thread when its pull request merges. Closed pull requests still settle automatically."),
+            on_merge_control.as_deref(),
+        ),
+    ));
+
+    // Text generation.
+    let (textgen_instance, textgen_model) =
+        model_selection_parts(&settings, "textGenerationModelSelection");
+    let textgen_control = if can_operate {
+        Some(format!(
+            "{form_open}<input type=\"hidden\" name=\"section\" value=\"textgen\">\
+             <select name=\"textgen_instance\" aria-label=\"Text generation provider\">{}</select>\
+             <input name=\"textgen_model\" value=\"{}\" placeholder=\"Model\" aria-label=\"Text generation model\">\
+             <button class=\"btn\" type=\"submit\">Save</button></form>",
+            provider_instance_options(&textgen_instance, None),
+            esc(&textgen_model),
+        ))
+    } else {
+        Some(format!("<code>{} · {}</code>", esc(&textgen_instance), esc(&textgen_model)))
+    };
+    let title_instructions = threads_str(&settings, "threadTitleInstructions");
+    let title_control = if can_operate {
+        Some(format!(
+            "{form_open}<input type=\"hidden\" name=\"section\" value=\"title\">\
+             <textarea name=\"thread_title_instructions\" rows=\"4\" placeholder=\"Keep titles to a few words. Lead with the main subject.\" aria-label=\"Thread title instructions\">{}</textarea>\
+             <button class=\"btn\" type=\"submit\">Save</button></form>",
+            esc(&title_instructions),
+        ))
+    } else if title_instructions.is_empty() {
+        None
+    } else {
+        Some(format!("<code>{}</code>", esc(&title_instructions)))
+    };
+    let streaming = threads_str(&settings, "responseStreamingMode");
+    let streaming = if streaming == "turn" { "turn" } else { "paragraph" };
+    let streaming_description = if streaming == "turn" {
+        "Text appears once the agent finishes its turn."
+    } else {
+        "Each paragraph or code block appears as soon as it is complete."
+    };
+    let streaming_options = [("turn", "Wait for the full response"), ("paragraph", "Show finished paragraphs")]
+        .iter()
+        .map(|(value, label)| {
+            let mark = if *value == streaming { " selected" } else { "" };
+            format!("<option value=\"{value}\"{mark}>{label}</option>")
+        })
+        .collect::<String>();
+    let streaming_control = if can_operate {
+        Some(format!(
+            "{form_open}<input type=\"hidden\" name=\"section\" value=\"streaming\">\
+             <select name=\"response_streaming\" aria-label=\"Response streaming\">{streaming_options}</select>\
+             <button class=\"btn\" type=\"submit\">Save</button></form>"
+        ))
+    } else {
+        Some(format!("<code>{streaming}</code>"))
+    };
+    out.push_str(&settings_section(
+        "text-generation",
+        "Text generation",
+        true,
+        &format!(
+            "{}{}{}",
+            settings_row(
+                "Text generation model",
+                Some("For thread titles and other generated text. Workbench stores the selection here; generation drivers are not run by this host."),
+                textgen_control.as_deref(),
+            ),
+            settings_row(
+                "Thread title instructions",
+                Some("Appended to the prompt for new and regenerated thread titles."),
+                title_control.as_deref(),
+            ),
+            settings_row("Response streaming", Some(streaming_description), streaming_control.as_deref()),
+        ),
+    ));
+    out
+}
+
+#[derive(Deserialize)]
+struct ThreadsGeneralForm {
+    section: Option<String>,
+    ghq_clone_layout: Option<String>,
+    model_instance: Option<String>,
+    model_name: Option<String>,
+    fallback_instance: Option<String>,
+    fallback_name: Option<String>,
+    default_runtime_mode: Option<String>,
+    default_workspace: Option<String>,
+    auto_resume_limited: Option<String>,
+    snooze_limited: Option<String>,
+    auto_settle_on_merge: Option<String>,
+    textgen_instance: Option<String>,
+    textgen_model: Option<String>,
+    thread_title_instructions: Option<String>,
+    response_streaming: Option<String>,
+}
+
+/// Build a `{instanceId, model}` selection (or null when both fields are
+/// empty), validating the instance against the provider catalog.
+fn build_model_selection(
+    instance: Option<&str>,
+    model: Option<&str>,
+    empty_is_null: bool,
+) -> Result<serde_json::Value, String> {
+    let instance = instance.unwrap_or_default().trim();
+    let model = model.unwrap_or_default().trim();
+    if instance.is_empty() && model.is_empty() {
+        if empty_is_null {
+            return Ok(serde_json::Value::Null);
+        }
+        return Err("Choose a provider instance and a model.".to_string());
+    }
+    if model.is_empty() {
+        return Err("Choose a model, or clear both fields to unset it.".to_string());
+    }
+    if instance.is_empty() {
+        return Err("Choose a provider instance for this model.".to_string());
+    }
+    if !provider_catalog_ids().iter().any(|id| id == instance) {
+        return Err(format!("Unknown provider instance “{instance}”."));
+    }
+    Ok(serde_json::json!({ "instanceId": instance, "model": model }))
+}
+
+async fn threads_general_form(
+    State(app): State<App>,
+    Extension(principal): Extension<Principal>,
+    headers: HeaderMap,
+    Form(form): Form<ThreadsGeneralForm>,
+) -> Response {
+    if let Some(forbidden) = threads_gate(&app, &principal, &headers) {
+        return forbidden;
+    }
+    let section = form.section.as_deref().unwrap_or_default().trim();
+    let mut patch = serde_json::Map::new();
+    match section {
+        "ghq" => {
+            patch.insert(
+                "ghqCloneLayout".to_string(),
+                serde_json::Value::Bool(form.ghq_clone_layout.is_some()),
+            );
+        }
+        "model" | "fallback" => {
+            let (instance, model, key) = if section == "model" {
+                (form.model_instance.as_deref(), form.model_name.as_deref(), "defaultModelSelection")
+            } else {
+                (
+                    form.fallback_instance.as_deref(),
+                    form.fallback_name.as_deref(),
+                    "fallbackModelSelection",
+                )
+            };
+            match build_model_selection(instance, model, true) {
+                Ok(selection) => {
+                    patch.insert(key.to_string(), selection);
+                }
+                Err(message) => return threads_bad_request(&message),
+            }
+        }
+        "permissions" => {
+            let mode = form.default_runtime_mode.as_deref().unwrap_or_default().trim();
+            if !THREADS_RUNTIME_MODES.iter().any(|(value, _)| *value == mode) {
+                return threads_bad_request("Choose a default permission mode.");
+            }
+            patch.insert("defaultRuntimeMode".to_string(), serde_json::Value::String(mode.to_string()));
+        }
+        "workspace" => {
+            let workspace = form.default_workspace.as_deref().unwrap_or_default().trim();
+            let value = match workspace {
+                "" => serde_json::Value::Null,
+                "local" | "worktree" => serde_json::Value::String(workspace.to_string()),
+                _ => return threads_bad_request("Choose Current checkout or New worktree workspace."),
+            };
+            patch.insert("defaultThreadEnvMode".to_string(), value);
+        }
+        "usage" => {
+            patch.insert(
+                "autoResumeLimitedThreads".to_string(),
+                serde_json::Value::Bool(form.auto_resume_limited.is_some()),
+            );
+            patch.insert(
+                "snoozeLimitedThreads".to_string(),
+                serde_json::Value::Bool(form.snooze_limited.is_some()),
+            );
+        }
+        "auto-settle" => {
+            patch.insert(
+                "sidebarAutoSettleOnMerge".to_string(),
+                serde_json::Value::Bool(form.auto_settle_on_merge.is_some()),
+            );
+        }
+        "textgen" => {
+            let selection = match build_model_selection(
+                form.textgen_instance.as_deref(),
+                form.textgen_model.as_deref(),
+                false,
+            ) {
+                Ok(selection) => selection,
+                Err(message) => return threads_bad_request(&message),
+            };
+            // Keep the stored trait options only when the same
+            // instance+model stays selected (upstream's picker rewrites
+            // them through its traits control; there is none here).
+            let settings = ws::merged_server_settings(&app).unwrap_or(serde_json::Value::Null);
+            let (current_instance, current_model) =
+                model_selection_parts(&settings, "textGenerationModelSelection");
+            let mut selection = selection;
+            let keep_options = settings
+                .get("textGenerationModelSelection")
+                .filter(|_| {
+                    current_instance == selection["instanceId"].as_str().unwrap_or_default()
+                        && current_model == selection["model"].as_str().unwrap_or_default()
+                })
+                .and_then(|current| current.get("options").cloned())
+                .unwrap_or_else(|| serde_json::json!([]));
+            selection["options"] = keep_options;
+            patch.insert("textGenerationModelSelection".to_string(), selection);
+        }
+        "title" => {
+            patch.insert(
+                "threadTitleInstructions".to_string(),
+                serde_json::Value::String(
+                    form.thread_title_instructions.unwrap_or_default().trim().to_string(),
+                ),
+            );
+        }
+        "streaming" => {
+            let mode = form.response_streaming.as_deref().unwrap_or_default().trim();
+            if !matches!(mode, "turn" | "paragraph") {
+                return threads_bad_request("Choose a response streaming mode.");
+            }
+            patch.insert(
+                "responseStreamingMode".to_string(),
+                serde_json::Value::String(mode.to_string()),
+            );
+        }
+        _ => return threads_bad_request("Unknown thread settings section."),
+    }
+    threads_patch(&app, patch)
+}
+
+#[derive(Deserialize)]
+struct ThreadsSnoozeForm {
+    action: Option<String>,
+    kind: Option<String>,
+    minutes: Option<String>,
+    day: Option<String>,
+    time: Option<String>,
+    index: Option<String>,
+}
+
+async fn threads_snooze_form(
+    State(app): State<App>,
+    Extension(principal): Extension<Principal>,
+    headers: HeaderMap,
+    Form(form): Form<ThreadsSnoozeForm>,
+) -> Response {
+    if let Some(forbidden) = threads_gate(&app, &principal, &headers) {
+        return forbidden;
+    }
+    let settings = ws::merged_server_settings(&app).unwrap_or(serde_json::Value::Null);
+    let mut presets = snooze_presets_from(&settings);
+    match form.action.as_deref().unwrap_or_default().trim() {
+        "add" => {
+            if presets.len() >= 8 {
+                return threads_bad_request("Snooze presets are capped at 8.");
+            }
+            let preset = match form.kind.as_deref().unwrap_or_default().trim() {
+                "after" => {
+                    let minutes = form
+                        .minutes
+                        .as_deref()
+                        .unwrap_or_default()
+                        .trim()
+                        .parse::<i64>()
+                        .map_err(|_| "Snooze minutes must be a whole number between 1 and 43200.".to_string());
+                    match minutes {
+                        Ok(minutes) if (1..=43_200).contains(&minutes) => {
+                            serde_json::json!({ "kind": "after", "minutes": minutes })
+                        }
+                        _ => {
+                            return threads_bad_request(
+                                "Snooze minutes must be a whole number between 1 and 43200.",
+                            )
+                        }
+                    }
+                }
+                "at" => {
+                    let day = form.day.as_deref().unwrap_or_default().trim();
+                    let time = form.time.as_deref().unwrap_or_default().trim();
+                    if !SNOOZE_DAYS.contains(&day) {
+                        return threads_bad_request("Choose a snooze day.");
+                    }
+                    if !snooze_time_valid(time) {
+                        return threads_bad_request("Snooze time must be HH:MM within one day.");
+                    }
+                    serde_json::json!({ "kind": "at", "day": day, "time": time })
+                }
+                _ => return threads_bad_request("Choose an “In …” or “At …” preset."),
+            };
+            presets.push(preset);
+        }
+        "remove" => {
+            let index = match form.index.as_deref().unwrap_or_default().trim().parse::<usize>() {
+                Ok(index) if index < presets.len() => index,
+                _ => return threads_bad_request("No snooze preset at that position."),
+            };
+            presets.remove(index);
+        }
+        _ => return threads_bad_request("Unknown snooze action."),
+    }
+    let mut patch = serde_json::Map::new();
+    patch.insert(
+        "snoozePresets".to_string(),
+        serde_json::Value::Array(presets),
+    );
+    threads_patch(&app, patch)
+}
+
+/// One percent-decoded query parameter (`+` reads as a space), mirroring
+/// the Projects page scope parse.
+fn query_param(req: &Request, name: &str) -> Option<String> {
+    req.uri().query().and_then(|query| {
+        query.split('&').find_map(|pair| {
+            let (key, value) = pair.split_once('=')?;
+            (key == name).then(|| {
+                let mut decoded = String::new();
+                let mut chars = value.chars().peekable();
+                while let Some(c) = chars.next() {
+                    if c == '+' {
+                        decoded.push(' ');
+                    } else if c == '%' {
+                        let hex: String = chars.by_ref().take(2).collect();
+                        match u8::from_str_radix(&hex, 16) {
+                            Ok(byte) => decoded.push(byte as char),
+                            Err(_) => {
+                                decoded.push('%');
+                                decoded.push_str(&hex);
+                            }
+                        }
+                    } else {
+                        decoded.push(c);
+                    }
+                }
+                decoded
+            })
+        })
+    })
+}
+
 async fn threads_page(State(app): State<App>, req: Request) -> SettingsResult {
     let theme = theme_from_headers(req.headers());
     let locale = locale_for_request(&app, req.headers());
     let can_operate = principal(&req).is_some_and(Principal::operates);
+    let scope = query_param(&req, "environment");
     render_thread_list(
         &app,
         theme,
@@ -1239,6 +2020,7 @@ async fn threads_page(State(app): State<App>, req: Request) -> SettingsResult {
         "settings_threads",
         can_operate,
         false,
+        scope.as_deref(),
     )
 }
 
@@ -1254,6 +2036,7 @@ async fn archived_page(State(app): State<App>, req: Request) -> SettingsResult {
         "settings_archive",
         can_operate,
         true,
+        None,
     )
 }
 

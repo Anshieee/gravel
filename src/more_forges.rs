@@ -512,6 +512,313 @@ pub(crate) async fn azure_detail(repo: &Repo, number: i64) -> Result<AzureDetail
     })
 }
 
+/// Run one pull-request lifecycle action (upstream `changeRequestActions`).
+///
+/// Bitbucket Cloud offers merge + close (decline) only, mirroring the
+/// upstream driver's action set and merge-strategy mapping. Azure
+/// DevOps is driven over REST (this module's documented deviation from
+/// upstream's `az repos pr update`): status completions/abandons/
+/// reactivations, draft flags, and auto-complete via the signed-in
+/// profile id. Revert, workflow approval and branch deletion are
+/// refused, as upstream refuses them for Azure.
+pub(crate) async fn run_action(
+    repo: &Repo,
+    number: i64,
+    action: &str,
+    merge_method: Option<&str>,
+) -> Result<()> {
+    anyhow::ensure!(number > 0, "pull request number must be positive");
+    let validated = validate_repo(repo)?;
+    let env_fn = |name: &str| std::env::var(name).ok();
+    let credential = resolve_credential(repo, &env_fn);
+    let client = http_client()?;
+    match validated.kind {
+        ForgeKind::BitbucketCloud => {
+            let base = format!("{}/pullrequests/{number}", bitbucket_repo_path(&validated));
+            let (path, body) = match action {
+                "merge" => {
+                    let strategy = match merge_method {
+                        Some("squash") => "squash",
+                        Some("rebase") => "rebase_fast_forward",
+                        _ => "merge_commit",
+                    };
+                    (
+                        format!("{base}/merge"),
+                        Some(serde_json::json!({ "merge_strategy": strategy })),
+                    )
+                }
+                "close" => (format!("{base}/decline"), None),
+                other => bail!("Bitbucket pull request action {other} is unsupported"),
+            };
+            send_bounded(
+                &client,
+                &validated,
+                Method::POST,
+                &path,
+                body.as_ref(),
+                "application/json",
+                credential.as_ref(),
+                MAX_RESPONSE_BYTES,
+                "Bitbucket pull request action",
+            )
+            .await?;
+            Ok(())
+        }
+        ForgeKind::AzureDevOpsServices => {
+            let default_params = azure_default_query();
+            let params: Vec<(&str, &str)> = default_params
+                .iter()
+                .map(|(k, v)| (*k, v.as_str()))
+                .collect();
+            let query = query_string(&params);
+            let suffix = format!(
+                "/_apis/git/repositories/{}/pullrequests/{number}{query}",
+                encode_segment(validated.name()),
+            );
+            let patch = |client: &Client,
+                         validated: &ValidatedRepo,
+                         credential: Option<&Credential>,
+                         value: Value| {
+                let client = client.clone();
+                let validated = validated.clone();
+                let credential = credential.cloned();
+                let suffix = suffix.clone();
+                async move {
+                    send_bounded(
+                        &client,
+                        &validated,
+                        Method::PATCH,
+                        &format!("{}{suffix}", azure_project_path(&validated)),
+                        Some(&value),
+                        "application/json",
+                        credential.as_ref(),
+                        MAX_RESPONSE_BYTES,
+                        "Azure DevOps pull request action",
+                    )
+                    .await
+                    .map(|_| ())
+                }
+            };
+            match action {
+                "merge" => {
+                    patch(
+                        &client,
+                        &validated,
+                        credential.as_ref(),
+                        serde_json::json!({
+                            "status": "completed",
+                            "completionOptions": {
+                                "squashMerge": merge_method == Some("squash"),
+                            },
+                        }),
+                    )
+                    .await
+                }
+                "close" => {
+                    patch(
+                        &client,
+                        &validated,
+                        credential.as_ref(),
+                        serde_json::json!({ "status": "abandoned" }),
+                    )
+                    .await
+                }
+                "reopen" => {
+                    patch(
+                        &client,
+                        &validated,
+                        credential.as_ref(),
+                        serde_json::json!({ "status": "active" }),
+                    )
+                    .await
+                }
+                "draft" => {
+                    patch(
+                        &client,
+                        &validated,
+                        credential.as_ref(),
+                        serde_json::json!({ "isDraft": true }),
+                    )
+                    .await
+                }
+                "ready" => {
+                    patch(
+                        &client,
+                        &validated,
+                        credential.as_ref(),
+                        serde_json::json!({ "isDraft": false }),
+                    )
+                    .await
+                }
+                "enable-auto-merge" => {
+                    let profile_query = query_string(&params);
+                    let profile_path = format!("_apis/profile/profiles/me{profile_query}");
+                    let bytes = send_bounded(
+                        &client,
+                        &validated,
+                        Method::GET,
+                        &profile_path,
+                        None,
+                        "application/json",
+                        credential.as_ref(),
+                        MAX_RESPONSE_BYTES,
+                        "Azure DevOps profile read",
+                    )
+                    .await?;
+                    let profile: Value = serde_json::from_slice(&bytes)
+                        .context("Azure DevOps returned unexpected profile output")?;
+                    let user_id = profile
+                        .get("id")
+                        .and_then(Value::as_str)
+                        .map(str::trim)
+                        .filter(|text| !text.is_empty())
+                        .ok_or_else(|| anyhow::anyhow!("Azure DevOps profile has no id"))?
+                        .to_string();
+                    let mut completion = serde_json::Map::new();
+                    if let Some(method) = merge_method {
+                        completion.insert(
+                            "squashMerge".to_string(),
+                            Value::Bool(method == "squash"),
+                        );
+                    }
+                    patch(
+                        &client,
+                        &validated,
+                        credential.as_ref(),
+                        serde_json::json!({
+                            "autoCompleteSetBy": { "id": user_id },
+                            "completionOptions": Value::Object(completion),
+                        }),
+                    )
+                    .await
+                }
+                "disable-auto-merge" => {
+                    patch(
+                        &client,
+                        &validated,
+                        credential.as_ref(),
+                        serde_json::json!({ "autoCompleteSetBy": Value::Null }),
+                    )
+                    .await
+                }
+                // Upstream's actionArgs for update-branch are empty: the
+                // `pr update` call carries no fields. Over REST there is
+                // no field to send, so this is a truthful no-op.
+                "update-branch" => Ok(()),
+                other => bail!("Azure DevOps pull request action {other} is unsupported"),
+            }
+        }
+    }
+}
+
+/// Edit a pull request's title/body (present fields only, as upstream).
+/// Bitbucket is a partial PUT; Azure is a PATCH of the same fields.
+pub(crate) async fn update_review(
+    repo: &Repo,
+    number: i64,
+    title: Option<&str>,
+    body: Option<&str>,
+) -> Result<()> {
+    anyhow::ensure!(number > 0, "pull request number must be positive");
+    let validated = validate_repo(repo)?;
+    let env_fn = |name: &str| std::env::var(name).ok();
+    let credential = resolve_credential(repo, &env_fn);
+    let client = http_client()?;
+    match validated.kind {
+        ForgeKind::BitbucketCloud => {
+            let mut payload = serde_json::Map::new();
+            if let Some(title) = title {
+                payload.insert("title".to_string(), Value::String(title.to_string()));
+            }
+            if let Some(body) = body {
+                payload.insert("description".to_string(), Value::String(body.to_string()));
+            }
+            let path = format!("{}/pullrequests/{number}", bitbucket_repo_path(&validated));
+            send_bounded(
+                &client,
+                &validated,
+                Method::PUT,
+                &path,
+                Some(&Value::Object(payload)),
+                "application/json",
+                credential.as_ref(),
+                MAX_RESPONSE_BYTES,
+                "Bitbucket pull request update",
+            )
+            .await?;
+            Ok(())
+        }
+        ForgeKind::AzureDevOpsServices => {
+            let mut payload = serde_json::Map::new();
+            if let Some(title) = title {
+                payload.insert("title".to_string(), Value::String(title.to_string()));
+            }
+            if let Some(body) = body {
+                payload.insert("description".to_string(), Value::String(body.to_string()));
+            }
+            let default_params = azure_default_query();
+            let params: Vec<(&str, &str)> = default_params
+                .iter()
+                .map(|(k, v)| (*k, v.as_str()))
+                .collect();
+            let path = format!(
+                "{}/_apis/git/repositories/{}/pullrequests/{number}{}",
+                azure_project_path(&validated),
+                encode_segment(validated.name()),
+                query_string(&params),
+            );
+            send_bounded(
+                &client,
+                &validated,
+                Method::PATCH,
+                &path,
+                Some(&Value::Object(payload)),
+                "application/json",
+                credential.as_ref(),
+                MAX_RESPONSE_BYTES,
+                "Azure DevOps pull request update",
+            )
+            .await?;
+            Ok(())
+        }
+    }
+}
+
+/// Comment on a pull request. Bitbucket only: Azure thread creation is
+/// not ported (the Azure detail capabilities already report no comment).
+pub(crate) async fn comment_review(repo: &Repo, number: i64, comment: &str) -> Result<()> {
+    anyhow::ensure!(number > 0, "pull request number must be positive");
+    anyhow::ensure!(
+        !comment.trim().is_empty(),
+        "comment body must not be empty"
+    );
+    let validated = validate_repo(repo)?;
+    anyhow::ensure!(
+        validated.kind == ForgeKind::BitbucketCloud,
+        "commenting is Bitbucket-only in this module"
+    );
+    let env_fn = |name: &str| std::env::var(name).ok();
+    let credential = resolve_credential(repo, &env_fn);
+    let client = http_client()?;
+    let path = format!(
+        "{}/pullrequests/{number}/comments",
+        bitbucket_repo_path(&validated)
+    );
+    send_bounded(
+        &client,
+        &validated,
+        Method::POST,
+        &path,
+        Some(&serde_json::json!({ "content": { "raw": comment } })),
+        "application/json",
+        credential.as_ref(),
+        MAX_RESPONSE_BYTES,
+        "Bitbucket pull request comment",
+    )
+    .await?;
+    Ok(())
+}
+
 /// List open issues for `repo` (one bounded page). For Azure DevOps
 /// Services these are open work items; for Bitbucket Cloud this fails
 /// explicitly (see [`Capabilities`]).

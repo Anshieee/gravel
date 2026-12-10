@@ -648,9 +648,72 @@ pub(crate) async fn pr_run_action(
             gh_api(cwd, "DELETE", &path, None).await?;
             Ok(())
         }
-        "revert" => bail!("reverting pull requests is not supported from this server"),
+        "revert" => {
+            // Upstream: GraphQL `revertPullRequest` on the PR node id,
+            // opening a revert pull request for a merged PR.
+            let node_id = pr_node_id(cwd, repository, number).await?;
+            gh_api_graphql(
+                cwd,
+                "mutation RevertPullRequest($pullRequestId: ID!) \
+                 { revertPullRequest(input: { pullRequestId: $pullRequestId }) { revertPullRequest { id } } }",
+                serde_json::json!({ "pullRequestId": node_id }),
+            )
+            .await?;
+            Ok(())
+        }
         "approve-workflows" => {
-            bail!("approving workflow runs is not supported from this server")
+            // Upstream lists action-required runs for the PR head and
+            // approves each, re-verifying the head between runs. This
+            // port lists once for the current head and approves those
+            // runs (no unique-head recheck or per-run re-read).
+            let summary = pr_summary(cwd, number).await?;
+            let head_sha = summary
+                .head_sha
+                .as_deref()
+                .map(str::trim)
+                .filter(|text| !text.is_empty())
+                .ok_or_else(|| anyhow::anyhow!("pull request head unavailable for workflow approval"))?
+                .to_string();
+            let head_branch = summary.head_ref_name.trim().to_string();
+            anyhow::ensure!(
+                !head_branch.is_empty(),
+                "pull request head branch unavailable for workflow approval"
+            );
+            let (owner, name) = split_repository(repository)?;
+            let mut run_ids: Vec<i64> = Vec::new();
+            let mut page = 1u32;
+            loop {
+                let path = format!(
+                    "repos/{owner}/{name}/actions/runs?head_sha={}&branch={}&event=pull_request&status=action_required&per_page=100&page={page}",
+                    encode_segment(&head_sha),
+                    encode_segment(&head_branch),
+                );
+                let listed = gh_api(cwd, "GET", &path, None).await?;
+                let runs = listed
+                    .get("workflow_runs")
+                    .and_then(serde_json::Value::as_array)
+                    .cloned()
+                    .unwrap_or_default();
+                let count = runs.len();
+                for run in &runs {
+                    if let Some(id) = run.get("id").and_then(serde_json::Value::as_i64) {
+                        run_ids.push(id);
+                    }
+                }
+                if run_ids.len() > 1000 || count < 100 {
+                    break;
+                }
+                page += 1;
+            }
+            anyhow::ensure!(
+                run_ids.len() <= 1000,
+                "too many workflow runs requiring approval to approve safely"
+            );
+            for id in run_ids {
+                let path = format!("repos/{owner}/{name}/actions/runs/{id}/approve");
+                gh_api(cwd, "POST", &path, None).await?;
+            }
+            Ok(())
         }
         other => bail!("invalid pull request action: {other}"),
     }
@@ -2865,6 +2928,20 @@ async fn pr_all_files(cwd: &Path, repository: &str, number: i64) -> Result<Vec<R
         }
     }
     Ok(all)
+}
+
+/// Percent-encode one query value (everything but unreserved chars).
+fn encode_segment(value: &str) -> String {
+    let mut out = String::new();
+    for byte in value.bytes() {
+        match byte {
+            b'A'..=b'Z' | b'a'..=b'z' | b'0'..=b'9' | b'-' | b'_' | b'.' | b'~' => {
+                out.push(byte as char)
+            }
+            _ => out.push_str(&format!("%{byte:02X}")),
+        }
+    }
+    out
 }
 
 fn encode_path_segments(path: &str) -> String {

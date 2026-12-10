@@ -12702,6 +12702,37 @@ async fn pull_requests_run_action(app: &App, payload: &Value) -> Result<Value, S
             .await
             .map_err(|error| format!("{error:#}"))?;
         }
+        "bitbucket" | "azure-devops" => {
+            let Some(repo) = crate::more_forges::detect(cwd)
+                .await
+                .map_err(|error| format!("{error:#}"))?
+            else {
+                return Err("no Bitbucket/Azure repository detected".to_string());
+            };
+            if let Some(expected) = expected_head_sha {
+                let actual = if repo.kind == crate::more_forges::ForgeKind::BitbucketCloud {
+                    crate::more_forges::bitbucket_detail(&repo, resolved.number)
+                        .await
+                        .map_err(|error| format!("{error:#}"))?
+                        .head_sha
+                } else {
+                    crate::more_forges::azure_detail(&repo, resolved.number)
+                        .await
+                        .map_err(|error| format!("{error:#}"))?
+                        .head_sha
+                };
+                if let Some(actual) = actual.as_deref() {
+                    if expected != actual {
+                        return Err(format!(
+                            "head commit has changed (expected {expected}, got {actual})"
+                        ));
+                    }
+                }
+            }
+            crate::more_forges::run_action(&repo, resolved.number, action, merge_method)
+                .await
+                .map_err(|error| format!("{error:#}"))?;
+        }
         other => {
             return Err(format!("unsupported provider for this action: {other}"));
         }
@@ -18791,6 +18822,17 @@ async fn pull_requests_comment(app: &App, payload: &Value) -> Result<Value, Stri
                 .await
                 .map_err(|error| format!("{error:#}"))?;
         }
+        "bitbucket" => {
+            let Some(repo) = crate::more_forges::detect(cwd)
+                .await
+                .map_err(|error| format!("{error:#}"))?
+            else {
+                return Err("no Bitbucket repository detected".to_string());
+            };
+            crate::more_forges::comment_review(&repo, target.number, body)
+                .await
+                .map_err(|error| format!("{error:#}"))?;
+        }
         other => return Err(format!("unsupported provider for this action: {other}")),
     }
     emit_pr_refresh(
@@ -18838,6 +18880,17 @@ async fn pull_requests_update(app: &App, payload: &Value) -> Result<Value, Strin
                 return Err("no GitLab/Forgejo repository detected".to_string());
             };
             crate::extra_forges::update_review(&repo, target.number, title, body)
+                .await
+                .map_err(|error| format!("{error:#}"))?;
+        }
+        "bitbucket" | "azure-devops" => {
+            let Some(repo) = crate::more_forges::detect(cwd)
+                .await
+                .map_err(|error| format!("{error:#}"))?
+            else {
+                return Err("no Bitbucket/Azure repository detected".to_string());
+            };
+            crate::more_forges::update_review(&repo, target.number, title, body)
                 .await
                 .map_err(|error| format!("{error:#}"))?;
         }

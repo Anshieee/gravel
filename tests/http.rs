@@ -16700,18 +16700,26 @@ printf '%s\n' "$*" >> "{cap}/args.log"
 for a in "$@"; do
   case "$a" in
     --body-file=*) cat "${{a#--body-file=}}" >> "{cap}/body.log" 2>/dev/null || true ;;
-    --input=*) cat "${{a#--input=}}" >> "{cap}/graphql.log" 2>/dev/null || true ;;
+    --input=*) cat "${{a#--input=}}" > "{cap}/graphql.log" 2>/dev/null || true ;;
   esac
 done
 if [ "$1" = "api" ] && [ "$2" = "graphql" ]; then
   q=$(cat "{cap}/graphql.log")
   case "$q" in
     *disablePullRequestAutoMerge*) printf '{{"data":{{"disablePullRequestAutoMerge":{{"pullRequest":{{"id":"PR_node42"}}}}}}}}\n' ;;
+    *revertPullRequest*) printf '{{"data":{{"revertPullRequest":{{"revertPullRequest":{{"id":"PR_revert1"}}}}}}}}\n' ;;
     *) printf '{{"data":{{"repository":{{"pullRequest":{{"id":"PR_node42"}}}}}}}}\n' ;;
   esac
   exit 0
 fi
-if [ "$1" = "api" ]; then printf '{{}}\n'; exit 0; fi
+if [ "$1" = "api" ]; then
+  case "$*" in
+    *actions/runs/777/approve*) printf '{{}}\n' ;;
+    *actions/runs?head_sha=*) printf '{{"total_count":1,"workflow_runs":[{{"id":777,"name":"CI","status":"action_required"}}]}}\n' ;;
+    *) printf '{{}}\n' ;;
+  esac
+  exit 0
+fi
 if [ "$1" = "pr" ] && [ "$2" = "view" ]; then
   case "$3" in
     42) printf '{{"number":42,"title":"Fix the frobnicate","url":"https://github.com/example/repo/pull/42","state":"OPEN","isDraft":false,"author":{{"login":"hubot"}},"headRefName":"fix/frob","baseRefName":"main","headRefOid":"abc123","additions":10,"deletions":2,"changedFiles":1,"mergeable":"MERGEABLE","statusCheckRollup":[],"createdAt":"2026-12-01T10:00:00Z","updatedAt":"2026-12-03T10:00:00Z","closedAt":null,"mergedAt":null}}\n'; exit 0 ;;
@@ -16857,8 +16865,20 @@ exit 1
         reference(42, json!({ "action": "revert" })),
     )
     .await?;
-    assert_eq!(reply["exit"]["_tag"], "Failure", "{reply}");
-    assert!(reply.to_string().contains("reverting"), "{reply}");
+    assert_eq!(reply["exit"]["_tag"], "Success", "{reply}");
+    assert!(captured("graphql.log").contains("revertPullRequest"), "{}", captured("graphql.log"));
+    assert!(captured("graphql.log").contains("PR_node42"), "{}", captured("graphql.log"));
+
+    let reply = request(
+        &mut socket,
+        101,
+        "pullRequests.runAction",
+        reference(42, json!({ "action": "approve-workflows" })),
+    )
+    .await?;
+    assert_eq!(reply["exit"]["_tag"], "Success", "{reply}");
+    assert!(captured("args.log").contains("status=action_required"), "{}", captured("args.log"));
+    assert!(captured("args.log").contains("actions/runs/777/approve"), "{}", captured("args.log"));
 
     let reply = request(
         &mut socket,
@@ -16941,7 +16961,44 @@ async fn bitbucket_detail_checks_and_summary_over_websocket_with_loopback_fixtur
         }
     }
 
+    let bitbucket_recorded: std::sync::Arc<std::sync::Mutex<Vec<String>>> =
+        std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
     let bitbucket_router = axum::Router::new()
+        .route(
+            "/repositories/{ws}/{slug}/pullrequests/{id}/merge",
+            axum::routing::post(
+                |axum::extract::Extension(rec): axum::extract::Extension<
+                    std::sync::Arc<std::sync::Mutex<Vec<String>>>,
+                >,
+                 axum::extract::Json(body): axum::extract::Json<Value>| async move {
+                    rec.lock().unwrap().push(format!("POST merge {body}"));
+                    axum::Json(json!({}))
+                },
+            ),
+        )
+        .route(
+            "/repositories/{ws}/{slug}/pullrequests/{id}/decline",
+            axum::routing::post(
+                |axum::extract::Extension(rec): axum::extract::Extension<
+                    std::sync::Arc<std::sync::Mutex<Vec<String>>>,
+                >| async move {
+                    rec.lock().unwrap().push("POST decline".to_string());
+                    axum::Json(json!({}))
+                },
+            ),
+        )
+        .route(
+            "/repositories/{ws}/{slug}/pullrequests/{id}/comments",
+            axum::routing::post(
+                |axum::extract::Extension(rec): axum::extract::Extension<
+                    std::sync::Arc<std::sync::Mutex<Vec<String>>>,
+                >,
+                 axum::extract::Json(body): axum::extract::Json<Value>| async move {
+                    rec.lock().unwrap().push(format!("POST comments {body}"));
+                    axum::Json(json!({}))
+                },
+            ),
+        )
         .route(
             "/repositories/{ws}/{slug}/pullrequests/{id}/diffstat",
             axum::routing::get(|_: axum::extract::Path<(String, String, String)>| async {
@@ -16980,14 +17037,24 @@ async fn bitbucket_detail_checks_and_summary_over_websocket_with_loopback_fixtur
                     "source": { "branch": { "name": "fix/frob" }, "commit": { "hash": "head42" } },
                     "destination": { "branch": { "name": "main" }, "commit": { "hash": "base1" } }
                 }))
-            }),
+            })
+            .put(
+                |axum::extract::Extension(rec): axum::extract::Extension<
+                    std::sync::Arc<std::sync::Mutex<Vec<String>>>,
+                >,
+                 axum::extract::Json(body): axum::extract::Json<Value>| async move {
+                    rec.lock().unwrap().push(format!("PUT pr {body}"));
+                    axum::Json(json!({}))
+                },
+            ),
         )
         .route(
             "/repositories/{ws}/{slug}",
             axum::routing::get(|_: axum::extract::Path<(String, String)>| async {
                 axum::Json(json!({ "permissions": { "read": true, "write": true, "admin": false } }))
             }),
-        );
+        )
+        .layer(axum::Extension(bitbucket_recorded.clone()));
     let bitbucket_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
     let bitbucket_port = bitbucket_listener.local_addr()?.port();
     let bitbucket_serve = tokio::spawn(async move {
@@ -17096,6 +17163,59 @@ async fn bitbucket_detail_checks_and_summary_over_websocket_with_loopback_fixtur
     assert_eq!(stats[0]["additions"], 55);
     assert_eq!(stats[0]["deletions"], 12);
 
+    // Writes: merge with strategy, decline, partial PUT update, comment.
+    let with_action = |action: &str, extra: Value| {
+        let mut value = reference.clone();
+        value["action"] = json!(action);
+        value.as_object_mut().unwrap().extend(extra.as_object().unwrap().clone());
+        value
+    };
+    let reply = request(
+        &mut socket,
+        6,
+        "pullRequests.runAction",
+        with_action("merge", json!({ "mergeMethod": "squash" })),
+    )
+    .await?;
+    assert_eq!(reply["exit"]["_tag"], "Success", "{reply}");
+    let reply = request(
+        &mut socket,
+        7,
+        "pullRequests.runAction",
+        with_action("close", json!({})),
+    )
+    .await?;
+    assert_eq!(reply["exit"]["_tag"], "Success", "{reply}");
+    let reply = request(
+        &mut socket,
+        8,
+        "pullRequests.runAction",
+        with_action("draft", json!({})),
+    )
+    .await?;
+    assert_eq!(reply["exit"]["_tag"], "Failure", "{reply}");
+    let recorded = bitbucket_recorded.lock().unwrap().clone();
+    let recorded_text = recorded.join("\n");
+    assert!(recorded_text.contains("POST merge"), "{recorded_text}");
+    assert!(recorded_text.contains("\"merge_strategy\":\"squash\""), "{recorded_text}");
+    assert!(recorded_text.contains("POST decline"), "{recorded_text}");
+    assert!(!recorded_text.contains("POST merge") || !recorded_text.contains("draft"), "{recorded_text}");
+
+    let mut update_payload = reference.clone();
+    update_payload["title"] = json!("Renamed work");
+    let reply = request(&mut socket, 9, "pullRequests.update", update_payload).await?;
+    assert_eq!(reply["exit"]["_tag"], "Success", "{reply}");
+    let mut comment_payload = reference.clone();
+    comment_payload["body"] = json!("Nice work");
+    let reply = request(&mut socket, 10, "pullRequests.comment", comment_payload).await?;
+    assert_eq!(reply["exit"]["_tag"], "Success", "{reply}");
+    let recorded_text = bitbucket_recorded.lock().unwrap().join("\n");
+    assert!(recorded_text.contains("PUT pr"), "{recorded_text}");
+    assert!(recorded_text.contains("\"title\":\"Renamed work\""), "{recorded_text}");
+    assert!(!recorded_text.contains("description"), "title-only PUT: {recorded_text}");
+    assert!(recorded_text.contains("POST comments"), "{recorded_text}");
+    assert!(recorded_text.contains("Nice work"), "{recorded_text}");
+
     drop(socket);
     serve.abort();
     bitbucket_serve.abort();
@@ -17138,27 +17258,46 @@ async fn azure_detail_and_summary_over_websocket_with_loopback_fixture() -> Resu
         }
     }
 
-    let azure_router = axum::Router::new().route(
-        "/{project}/_apis/git/repositories/{repo}/pullrequests/{id}",
-        axum::routing::get(|_: axum::extract::Path<(String, String, String)>| async {
-            axum::Json(json!({
-                "pullRequestId": 42,
-                "title": "Azure PR work",
-                "description": "PR body text",
-                "status": "active",
-                "isDraft": false,
-                "mergeStatus": "succeeded",
-                "creationDate": "2026-12-01T10:00:00Z",
-                "closedDate": null,
-                "createdBy": { "displayName": "Hubot", "uniqueName": "hubot@example.com" },
-                "reviewers": [{ "displayName": "Mona", "uniqueName": "mona@example.com", "vote": 10 }],
-                "sourceRefName": "refs/heads/fix/frob",
-                "targetRefName": "refs/heads/main",
-                "lastMergeSourceCommit": { "commitId": "head42" },
-                "labels": [{ "name": "bug" }]
-            }))
-        }),
-    );
+    let azure_recorded: std::sync::Arc<std::sync::Mutex<Vec<String>>> =
+        std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+    let azure_router = axum::Router::new()
+        .route(
+            "/_apis/profile/profiles/me",
+            axum::routing::get(|| async {
+                axum::Json(json!({ "id": "user-1", "displayName": "Hubot" }))
+            }),
+        )
+        .route(
+            "/{project}/_apis/git/repositories/{repo}/pullrequests/{id}",
+            axum::routing::get(|_: axum::extract::Path<(String, String, String)>| async {
+                axum::Json(json!({
+                    "pullRequestId": 42,
+                    "title": "Azure PR work",
+                    "description": "PR body text",
+                    "status": "active",
+                    "isDraft": false,
+                    "mergeStatus": "succeeded",
+                    "creationDate": "2026-12-01T10:00:00Z",
+                    "closedDate": null,
+                    "createdBy": { "displayName": "Hubot", "uniqueName": "hubot@example.com" },
+                    "reviewers": [{ "displayName": "Mona", "uniqueName": "mona@example.com", "vote": 10 }],
+                    "sourceRefName": "refs/heads/fix/frob",
+                    "targetRefName": "refs/heads/main",
+                    "lastMergeSourceCommit": { "commitId": "head42" },
+                    "labels": [{ "name": "bug" }]
+                }))
+            })
+            .patch(
+                |axum::extract::Extension(rec): axum::extract::Extension<
+                    std::sync::Arc<std::sync::Mutex<Vec<String>>>,
+                >,
+                 axum::extract::Json(body): axum::extract::Json<Value>| async move {
+                    rec.lock().unwrap().push(format!("PATCH pr {body}"));
+                    axum::Json(json!({}))
+                },
+            ),
+        )
+        .layer(axum::Extension(azure_recorded.clone()));
     let azure_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
     let azure_port = azure_listener.local_addr()?.port();
     let azure_serve = tokio::spawn(async move {
@@ -17243,9 +17382,62 @@ async fn azure_detail_and_summary_over_websocket_with_loopback_fixture() -> Resu
     assert_eq!(reply["exit"]["value"]["headSha"], "head42");
     assert_eq!(reply["exit"]["value"]["additions"], 0);
 
-    let reply = request(&mut socket, 3, "pullRequests.preview", reference).await?;
+    let reply = request(&mut socket, 3, "pullRequests.preview", reference.clone()).await?;
     assert_eq!(reply["exit"]["_tag"], "Success", "{reply}");
     assert_eq!(reply["exit"]["value"]["createdAt"], "2026-12-01T10:00:00Z", "{reply}");
+
+    // Writes: merge/close/reopen/draft status PATCHes, auto-complete
+    // via the profile id, and title update.
+    let with_action = |action: &str, extra: Value| {
+        let mut value = reference.clone();
+        value["action"] = json!(action);
+        value.as_object_mut().unwrap().extend(extra.as_object().unwrap().clone());
+        value
+    };
+    for (id, action, extra) in [
+        (4, "merge", json!({ "mergeMethod": "squash" })),
+        (5, "close", json!({})),
+        (6, "reopen", json!({})),
+        (7, "draft", json!({})),
+        (8, "ready", json!({})),
+        (9, "enable-auto-merge", json!({ "mergeMethod": "squash" })),
+        (10, "disable-auto-merge", json!({})),
+    ] {
+        let reply = request(
+            &mut socket,
+            id,
+            "pullRequests.runAction",
+            with_action(action, extra),
+        )
+        .await?;
+        assert_eq!(reply["exit"]["_tag"], "Success", "{reply}");
+    }
+    let recorded_text = azure_recorded.lock().unwrap().join("\n");
+    assert!(recorded_text.contains("\"status\":\"completed\""), "{recorded_text}");
+    assert!(recorded_text.contains("\"squashMerge\":true"), "{recorded_text}");
+    assert!(recorded_text.contains("\"status\":\"abandoned\""), "{recorded_text}");
+    assert!(recorded_text.contains("\"status\":\"active\""), "{recorded_text}");
+    assert!(recorded_text.contains("\"isDraft\":true"), "{recorded_text}");
+    assert!(recorded_text.contains("\"isDraft\":false"), "{recorded_text}");
+    assert!(recorded_text.contains("\"autoCompleteSetBy\":{\"id\":\"user-1\"}"), "{recorded_text}");
+    assert!(recorded_text.contains("\"autoCompleteSetBy\":null"), "{recorded_text}");
+
+    let reply = request(
+        &mut socket,
+        11,
+        "pullRequests.runAction",
+        with_action("revert", json!({})),
+    )
+    .await?;
+    assert_eq!(reply["exit"]["_tag"], "Failure", "{reply}");
+    assert!(reply.to_string().contains("unsupported"), "{reply}");
+
+    let mut update_payload = reference.clone();
+    update_payload["title"] = json!("Renamed Azure work");
+    let reply = request(&mut socket, 12, "pullRequests.update", update_payload).await?;
+    assert_eq!(reply["exit"]["_tag"], "Success", "{reply}");
+    let recorded_text = azure_recorded.lock().unwrap().join("\n");
+    assert!(recorded_text.contains("\"title\":\"Renamed Azure work\""), "{recorded_text}");
 
     drop(socket);
     serve.abort();

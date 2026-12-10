@@ -241,6 +241,22 @@ fn guest_message_row(row: &Row<'_>) -> rusqlite::Result<GuestMessage> {
     })
 }
 
+/// One pull request linked to a thread, with the latest provider
+/// snapshot synced onto it (upstream `ThreadPullRequestLink`): the
+/// snapshot is refreshed by `pullRequests.reportState`'s consumer
+/// re-reading the provider summary, never from the reported state
+/// itself.
+#[derive(Debug, Clone, Serialize)]
+pub struct ThreadPullRequestLink {
+    pub host: String,
+    pub repository: String,
+    pub number: i64,
+    pub url: String,
+    pub source: String,
+    pub linked_at: i64,
+    pub snapshot_json: Option<String>,
+}
+
 #[derive(Debug, Clone, Serialize)]
 pub struct Snapshot {
     pub thread: Thread,
@@ -251,6 +267,7 @@ pub struct Snapshot {
     pub children: Vec<i64>,
     pub approvals: Vec<ApprovalRequest>,
     pub issues: Vec<ThreadIssue>,
+    pub pull_requests: Vec<ThreadPullRequestLink>,
 }
 
 const THREAD_COLUMNS: &str =
@@ -392,6 +409,10 @@ impl Store {
                 host TEXT NOT NULL,
                 repository TEXT NOT NULL,
                 number INTEGER NOT NULL,
+                url TEXT NOT NULL DEFAULT '',
+                source TEXT NOT NULL DEFAULT 'created',
+                linked_at INTEGER NOT NULL DEFAULT 0,
+                snapshot_json TEXT,
                 UNIQUE (thread_id, host, repository, number)
             );
             CREATE TABLE IF NOT EXISTS pull_request_review_guides (
@@ -754,6 +775,29 @@ impl Store {
             if !has_host {
                 conn.execute(
                     "ALTER TABLE thread_issues ADD COLUMN host TEXT NOT NULL DEFAULT ''",
+                    [],
+                )?;
+            }
+        }
+        // Older databases: thread pull requests gained the upstream
+        // link fields (url/source/linkedAt) plus the synced snapshot.
+        for column in [
+            "url TEXT NOT NULL DEFAULT ''",
+            "source TEXT NOT NULL DEFAULT 'created'",
+            "linked_at INTEGER NOT NULL DEFAULT 0",
+            "snapshot_json TEXT",
+        ] {
+            let name = column.split(' ').next().unwrap_or_default();
+            let exists = {
+                let mut stmt = conn.prepare("PRAGMA table_info(thread_pull_requests)")?;
+                let cols = stmt
+                    .query_map([], |row| row.get::<_, String>(1))?
+                    .collect::<rusqlite::Result<Vec<_>>>()?;
+                cols.iter().any(|col| col == name)
+            };
+            if !exists {
+                conn.execute(
+                    &format!("ALTER TABLE thread_pull_requests ADD COLUMN {column}"),
                     [],
                 )?;
             }
@@ -1634,6 +1678,21 @@ impl Store {
                     key: row.get(3)?, title: row.get(4)?, host: row.get(5)?,
                 })
             })?.collect::<rusqlite::Result<_>>()?;
+            let mut stmt = conn.prepare(
+                "SELECT host, repository, number, url, source, linked_at, snapshot_json \
+                 FROM thread_pull_requests WHERE thread_id = ?1 ORDER BY linked_at, id",
+            )?;
+            let pull_requests = stmt.query_map([id], |row| {
+                Ok(ThreadPullRequestLink {
+                    host: row.get(0)?,
+                    repository: row.get(1)?,
+                    number: row.get(2)?,
+                    url: row.get(3)?,
+                    source: row.get(4)?,
+                    linked_at: row.get(5)?,
+                    snapshot_json: row.get(6)?,
+                })
+            })?.collect::<rusqlite::Result<_>>()?;
             Ok(Some(Snapshot {
                 thread,
                 messages,
@@ -1643,6 +1702,7 @@ impl Store {
                 children,
                 approvals: Vec::new(),
                 issues,
+                pull_requests,
             }))
         })
     }
@@ -1688,13 +1748,81 @@ impl Store {
         repository: &str,
         number: i64,
     ) -> Result<bool> {
+        self.link_pull_request_with_url(thread_id, host, repository, number, "")
+    }
+
+    /// Like `link_pull_request`, recording the pull request's URL (the
+    /// `created` source: this thread's own review creation).
+    pub fn link_pull_request_with_url(
+        &self,
+        thread_id: i64,
+        host: &str,
+        repository: &str,
+        number: i64,
+        url: &str,
+    ) -> Result<bool> {
         self.query(|conn| {
             Ok(conn.execute(
-                "INSERT INTO thread_pull_requests (thread_id, host, repository, number)
-                 VALUES (?1, ?2, ?3, ?4)
+                "INSERT INTO thread_pull_requests \
+                    (thread_id, host, repository, number, url, source, linked_at) \
+                 VALUES (?1, ?2, ?3, ?4, ?5, 'created', ?6) \
                  ON CONFLICT(thread_id, host, repository, number) DO NOTHING",
-                params![thread_id, host, repository, number],
+                params![thread_id, host, repository, number, url, now_secs()],
             )? != 0)
+        })
+    }
+
+    /// Store a freshly read provider snapshot on every link of one pull
+    /// request, returning the thread ids whose snapshot actually changed
+    /// (compared field-wise, ignoring `syncedAt`, like upstream's
+    /// `snapshotFieldsEqual`). Unchanged links keep their old row so
+    /// `syncedAt` does not churn on identical re-reads.
+    pub fn sync_pull_request_snapshot(
+        &self,
+        host: &str,
+        repository: &str,
+        number: i64,
+        snapshot_json: &str,
+    ) -> Result<Vec<i64>> {
+        let next: serde_json::Value = serde_json::from_str(snapshot_json)
+            .unwrap_or(serde_json::Value::Null);
+        self.query(|conn| {
+            let mut stmt = conn.prepare(
+                "SELECT thread_id, snapshot_json FROM thread_pull_requests \
+                 WHERE host = ?1 COLLATE NOCASE AND repository = ?2 COLLATE NOCASE \
+                   AND number = ?3",
+            )?;
+            let rows = stmt
+                .query_map(params![host, repository, number], |row| {
+                    Ok((row.get::<_, i64>(0)?, row.get::<_, Option<String>>(1)?))
+                })?
+                .collect::<rusqlite::Result<Vec<_>>>()?;
+            drop(stmt);
+            let mut changed = Vec::new();
+            for (thread_id, existing) in rows {
+                let previous: serde_json::Value = existing
+                    .as_deref()
+                    .and_then(|text| serde_json::from_str(text).ok())
+                    .unwrap_or(serde_json::Value::Null);
+                let mut a = previous.clone();
+                let mut b = next.clone();
+                if let serde_json::Value::Object(map) = &mut a {
+                    map.remove("syncedAt");
+                }
+                if let serde_json::Value::Object(map) = &mut b {
+                    map.remove("syncedAt");
+                }
+                if a != b {
+                    conn.execute(
+                        "UPDATE thread_pull_requests SET snapshot_json = ?1 \
+                         WHERE thread_id = ?2 AND host = ?3 COLLATE NOCASE \
+                           AND repository = ?4 COLLATE NOCASE AND number = ?5",
+                        params![snapshot_json, thread_id, host, repository, number],
+                    )?;
+                    changed.push(thread_id);
+                }
+            }
+            Ok(changed)
         })
     }
 

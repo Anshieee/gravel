@@ -5542,6 +5542,283 @@ exit 1
     Ok(())
 }
 
+/// `pullRequests.reportState` consumer: a non-deduped report (valid
+/// from a read-only device, upstream's read scope) publishes a state
+/// change and syncs the linked threads' snapshots from a fresh provider
+/// summary read — the reported state itself never overlays detail or
+/// summary reads. The fixture `gh` counts `pr view` calls in a file.
+#[cfg(unix)]
+#[tokio::test]
+async fn pull_requests_report_state_syncs_linked_snapshot_without_overriding_reads(
+) -> Result<()> {
+    use futures_util::{SinkExt as _, StreamExt as _};
+    use std::os::unix::fs::PermissionsExt as _;
+
+    let directory = tempfile::tempdir()?;
+    for arguments in [
+        ["init", "--quiet"].as_slice(),
+        &["remote", "add", "origin", "https://github.com/example/repo.git"],
+    ] {
+        anyhow::ensure!(
+            std::process::Command::new("git")
+                .args(arguments)
+                .current_dir(directory.path())
+                .status()?
+                .success(),
+            "could not prepare test Git repository"
+        );
+    }
+    let counter = directory.path().join("pr-view-count");
+    let fixture = directory.path().join("fixture-gh");
+    std::fs::write(
+        &fixture,
+        format!(
+            r#"#!/bin/sh
+case "$1" in
+  api)
+    case "$2" in
+      graphql)
+        for a in "$@"; do case "$a" in --input=*) f=${{a#--input=}} ;; esac; done
+        q=$(cat "$f")
+        case "$q" in
+          *mergeCommitAllowed*)
+            printf '{{"data":{{"repository":{{"mergeCommitAllowed":true,"squashMergeAllowed":true,"rebaseMergeAllowed":true,"autoMergeAllowed":true,"viewerPermission":"WRITE","pullRequest":{{"viewerCanUpdate":true,"viewerDidAuthor":false,"viewerCanUpdateBranch":true,"maintainerCanModify":true,"mergeStateStatus":"CLEAN","isCrossRepository":false,"autoMergeRequest":null,"baseRef":{{"compare":{{"behindBy":0}}}},"headRef":{{"name":"fix/frob"}},"headRepository":{{"nameWithOwner":"example/repo","viewerPermission":"WRITE"}},"headRepositoryOwner":{{"__typename":"User"}},"mergedBy":null,"mergeCommit":null,"reviewRequests":{{"nodes":[]}}}}}}}}}}\n'
+            exit 0 ;;
+        esac ;;
+    esac ;;
+  pr)
+    if [ "$2" = "view" ]; then
+      COUNTER="{counter}"
+      c=$(cat "$COUNTER" 2>/dev/null || echo 0)
+      c=$((c + 1)); printf %s "$c" > "$COUNTER"
+      case "$3" in
+        42) cat <<'JSON'
+{{"number": 42, "title": "Fix the frobnicate", "url": "https://github.com/example/repo/pull/42", "state": "OPEN", "isDraft": false, "author": {{"login": "octocat", "name": "The Octocat", "avatarUrl": "https://avatars.example/octocat.png"}}, "headRefName": "fix/frob", "baseRefName": "main", "headRefOid": "abc123def456", "additions": 120, "deletions": 30, "changedFiles": 4, "reviewDecision": "REVIEW_REQUIRED", "mergeable": "MERGEABLE", "statusCheckRollup": [], "createdAt": "2026-12-01T10:00:00Z", "updatedAt": "2026-12-02T11:00:00Z", "closedAt": null, "mergedAt": null, "body": "PR body text", "labels": []}}
+JSON
+          exit 0 ;;
+      esac
+    fi ;;
+esac
+echo "fixture gh: unsupported command: $*" >&2
+exit 1
+"#,
+            counter = counter.display(),
+        ),
+    )?;
+    let mut perms = std::fs::metadata(&fixture)?.permissions();
+    perms.set_mode(0o755);
+    std::fs::set_permissions(&fixture, perms)?;
+    let _gh_guard = GhBinGuard::set(&fixture);
+    let views = || {
+        std::fs::read_to_string(&counter)
+            .ok()
+            .and_then(|text| text.trim().parse::<i64>().ok())
+            .unwrap_or(0)
+    };
+
+    let store = Store::open(Path::new(":memory:"))?;
+    let project = store.add_project(directory.path().to_str().unwrap(), "Demo")?;
+    let thread = store.add_thread(
+        project.id,
+        &project.path,
+        &workbench::store::ThreadSettings {
+            title: "PR thread".into(),
+            provider: "codex".into(),
+            model: None,
+            writable: true,
+        },
+    )?;
+    anyhow::ensure!(
+        store.link_pull_request_with_url(
+            thread.id,
+            "github.com",
+            "example/repo",
+            42,
+            "https://github.com/example/repo/pull/42",
+        )?,
+        "link seed failed"
+    );
+    let host_token = "a".repeat(64);
+    let server = Server::new(
+        store.clone(),
+        directory.path().join("worktrees"),
+        None,
+        Some(host_token.clone()),
+    )?;
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
+    let addr = listener.local_addr()?;
+    let router = server.router();
+    let serve_router = router.clone();
+    let serve = tokio::spawn(async move {
+        let _ = axum::serve(listener, serve_router).await;
+    });
+
+    // A read-only device pairing for the reportState calls.
+    let response = auth_request(
+        &router,
+        Method::POST,
+        "/api/auth/pairing-token",
+        Some(&host_token),
+        Some(json!({ "label": "Phone", "access": "read-only" })),
+    )
+    .await?;
+    assert_eq!(response.status(), StatusCode::OK);
+    let minted: Value = serde_json::from_str(&text(response).await?)?;
+    let code = minted["credential"].as_str().unwrap().to_string();
+    let response = auth_request(
+        &router,
+        Method::POST,
+        "/api/v1/auth/pair/redeem",
+        None,
+        Some(json!({ "code": code })),
+    )
+    .await?;
+    assert_eq!(response.status(), StatusCode::CREATED);
+    let paired: Value = serde_json::from_str(&text(response).await?)?;
+    let read_token = paired["token"].as_str().unwrap().to_string();
+
+    type ClientSocket = tokio_tungstenite::WebSocketStream<
+        tokio_tungstenite::MaybeTlsStream<tokio::net::TcpStream>,
+    >;
+    async fn connect(addr: std::net::SocketAddr, token: &str) -> Result<ClientSocket> {
+        use tokio_tungstenite::tungstenite::client::IntoClientRequest as _;
+        let mut request = format!("ws://{addr}/ws?orchestrationProtocol=2")
+            .into_client_request()?;
+        request.headers_mut().insert(
+            header::AUTHORIZATION,
+            format!("Bearer {token}").parse()?,
+        );
+        Ok(tokio_tungstenite::connect_async(request).await?.0)
+    }
+    async fn recv_json(socket: &mut ClientSocket) -> Result<Value> {
+        let message = tokio::time::timeout(Duration::from_secs(10), socket.next())
+            .await?
+            .expect("frame")?;
+        Ok(serde_json::from_str(&message.into_text()?)?)
+    }
+    async fn request(
+        socket: &mut ClientSocket,
+        id: i64,
+        tag: &str,
+        payload: Value,
+    ) -> Result<Value> {
+        socket
+            .send(tokio_tungstenite::tungstenite::Message::Text(
+                json!({"_tag": "Request", "id": id, "tag": tag, "payload": payload, "headers": []})
+                    .to_string()
+                    .into(),
+            ))
+            .await?;
+        recv_json(socket).await
+    }
+    let mut admin = connect(addr, &host_token).await?;
+    let mut reader = connect(addr, &read_token).await?;
+
+    let reference = json!({
+        "projectId": project.id.to_string(),
+        "repository": "example/repo",
+        "number": 42,
+    });
+    // Before any report the link is present with a null snapshot.
+    let reply = request(
+        &mut admin,
+        1,
+        "orchestration.getThreadProjection",
+        json!({ "threadId": thread.id.to_string() }),
+    )
+    .await?;
+    assert_eq!(reply["exit"]["_tag"], "Success", "{reply}");
+    let links = &reply["exit"]["value"]["thread"]["pullRequests"];
+    assert_eq!(links.as_array().unwrap().len(), 1, "{reply}");
+    assert_eq!(links[0]["url"], "https://github.com/example/repo/pull/42");
+    assert_eq!(links[0]["source"], "created");
+    assert_eq!(links[0]["snapshot"], Value::Null);
+
+    // A read-only device reports `merged`; the provider still says open.
+    // The sync consumer re-reads the summary (one `pr view`) and stores
+    // the provider snapshot — the report does not outrank the read.
+    let reply = request(
+        &mut reader,
+        1,
+        "pullRequests.reportState",
+        json!({ "reference": reference, "state": "merged", "isDraft": false }),
+    )
+    .await?;
+    assert_eq!(reply["exit"]["_tag"], "Success", "{reply}");
+    assert_eq!(views(), 1, "one summary re-read for the sync");
+    let reply = request(
+        &mut admin,
+        2,
+        "orchestration.getThreadProjection",
+        json!({ "threadId": thread.id.to_string() }),
+    )
+    .await?;
+    let snapshot = &reply["exit"]["value"]["thread"]["pullRequests"][0]["snapshot"];
+    assert_eq!(snapshot["state"], "open", "{reply}");
+    assert_eq!(snapshot["title"], "Fix the frobnicate");
+    assert_eq!(snapshot["headBranch"], "fix/frob");
+    assert_eq!(snapshot["baseBranch"], "main");
+    assert_eq!(snapshot["additions"], 120);
+    assert_eq!(snapshot["reviewDecision"], "review-required");
+    let synced_at = snapshot["syncedAt"].clone();
+    assert!(synced_at.as_str().is_some_and(|text| !text.is_empty()));
+
+    // Detail reads stay provider-fresh: no overlay from the report.
+    let reply = request(&mut admin, 3, "pullRequests.detail", reference.clone()).await?;
+    assert_eq!(reply["exit"]["_tag"], "Success", "{reply}");
+    assert_eq!(reply["exit"]["value"]["state"], "open", "{reply}");
+    assert_eq!(views(), 2);
+
+    // An identical report inside the dedupe window re-reads nothing and
+    // leaves the synced snapshot untouched.
+    let reply = request(
+        &mut reader,
+        2,
+        "pullRequests.reportState",
+        json!({ "reference": reference, "state": "merged", "isDraft": false }),
+    )
+    .await?;
+    assert_eq!(reply["exit"]["_tag"], "Success", "{reply}");
+    assert_eq!(views(), 2, "deduped report must not re-read");
+    let reply = request(
+        &mut admin,
+        4,
+        "orchestration.getThreadProjection",
+        json!({ "threadId": thread.id.to_string() }),
+    )
+    .await?;
+    assert_eq!(
+        reply["exit"]["value"]["thread"]["pullRequests"][0]["snapshot"]["syncedAt"],
+        synced_at,
+        "{reply}"
+    );
+
+    // A draft change is not deduped (upstream's dedupe sequence), so it
+    // syncs again; an invalid state literal is refused.
+    let reply = request(
+        &mut reader,
+        3,
+        "pullRequests.reportState",
+        json!({ "reference": reference, "state": "merged", "isDraft": true }),
+    )
+    .await?;
+    assert_eq!(reply["exit"]["_tag"], "Success", "{reply}");
+    assert_eq!(views(), 3, "draft change must re-read");
+    let reply = request(
+        &mut reader,
+        4,
+        "pullRequests.reportState",
+        json!({ "reference": reference, "state": "banana" }),
+    )
+    .await?;
+    assert_eq!(reply["exit"]["_tag"], "Failure", "{reply}");
+
+    drop(admin);
+    drop(reader);
+    serve.abort();
+    Ok(())
+}
+
 /// `pullRequests.updateComment/submitReview/replyToThread/
 /// setThreadResolution/setReaction/reviewGuide/generateReviewGuide`
 /// over a real websocket against a fixture `gh`: GraphQL mutations are

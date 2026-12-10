@@ -113,6 +113,8 @@ const READ_METHODS: &[&str] = &[
     "pullRequests.reviewerCandidates",
     "pullRequests.labelCandidates",
     "pullRequests.linkedThreads",
+    "pullRequests.reportState",
+    "pullRequests.invalidate",
     "pullRequests.activity",
     "pullRequests.threadComments",
     "pullRequests.reviewGuide",
@@ -8758,6 +8760,39 @@ async fn pull_requests_invalidate(app: &App, payload: &Value) -> Result<Value, S
     Ok(Value::Null)
 }
 
+/// Upstream `snapshotFieldsOf` (PullRequestSyncReactor) applied to our
+/// summary value: the fields a thread link snapshot carries, plus
+/// `syncedAt`. Fields the provider read did not report stay absent.
+fn pr_snapshot_from_summary(summary: &Value) -> Value {
+    let mut snapshot = json!({
+        "state": summary.get("state").cloned().unwrap_or(Value::Null),
+        "title": summary.get("title").cloned().unwrap_or(Value::Null),
+        "headBranch": summary.get("headBranch").cloned().unwrap_or(Value::Null),
+        "baseBranch": summary.get("baseBranch").cloned().unwrap_or(Value::Null),
+        "isDraft": summary.get("isDraft").and_then(Value::as_bool).unwrap_or(false),
+        "updatedAt": summary.get("updatedAt").cloned().unwrap_or(Value::Null),
+        "closedAt": summary.get("closedAt").cloned().unwrap_or(Value::Null),
+        "mergedAt": summary.get("mergedAt").cloned().unwrap_or(Value::Null),
+        "syncedAt": iso_utc((now_millis() / 1000).max(0)),
+    });
+    for field in [
+        "author",
+        "additions",
+        "deletions",
+        "changedFiles",
+        "reviewDecision",
+        "checksState",
+        "mergeability",
+    ] {
+        if let Some(value) = summary.get(field)
+            && !value.is_null()
+        {
+            snapshot[field] = value.clone();
+        }
+    }
+    snapshot
+}
+
 async fn pull_requests_report_state(app: &App, payload: &Value) -> Result<Value, String> {
     let Some(reference) = payload.get("reference") else {
         return Err("reference required".to_string());
@@ -8770,34 +8805,84 @@ async fn pull_requests_report_state(app: &App, payload: &Value) -> Result<Value,
         .filter(|text| !text.is_empty())
         .ok_or_else(|| "state required".to_string())?
         .to_string();
+    // Upstream `PullRequestState` is exactly these three literals.
+    if !matches!(state.as_str(), "open" | "closed" | "merged") {
+        return Err(format!("invalid state: {state}"));
+    }
     let is_draft = payload.get("isDraft").and_then(Value::as_bool);
+    let host = resolved.identity.host.to_ascii_lowercase();
+    let repository = resolved.repository.to_ascii_lowercase();
     let key = format!(
         "{}|{}|{}|{}",
-        resolved.project.id, resolved.identity.host, resolved.repository, resolved.number
+        resolved.project.id, host, repository, resolved.number
     );
     let now = now_millis();
-    let mut refresh_state = app
-        .pr_refresh_state
-        .lock()
-        .unwrap_or_else(|poisoned| poisoned.into_inner());
-    // Five-minute dedupe, upstream-style: an identical (state, isDraft)
-    // report inside the window changes nothing.
-    if let Some((prev_state, prev_draft, at)) = refresh_state.reported.get(&key)
-        && *prev_state == state
-        && *prev_draft == is_draft
-        && now.saturating_sub(*at) < 300_000
-    {
+    let deduped = {
+        let mut refresh_state = app
+            .pr_refresh_state
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        // Five-minute dedupe, upstream-style: an identical (state, isDraft)
+        // report inside the window changes nothing and emits nothing.
+        if let Some((prev_state, prev_draft, at)) = refresh_state.reported.get(&key)
+            && *prev_state == state
+            && *prev_draft == is_draft
+            && now.saturating_sub(*at) < 300_000
+        {
+            true
+        } else {
+            // Insertion-order eviction at the same cap upstream uses for
+            // its epoch maps keeps the store bounded.
+            if !refresh_state.reported.contains_key(&key)
+                && refresh_state.reported.len() >= 4096
+                && let Some(oldest) = refresh_state.reported.keys().next().cloned()
+            {
+                refresh_state.reported.remove(&oldest);
+            }
+            refresh_state.reported.insert(key, (state, is_draft, now));
+            false
+        }
+    };
+    if deduped {
         return Ok(Value::Null);
     }
-    // Insertion-order eviction at the same cap upstream uses for its
-    // epoch maps keeps the store bounded.
-    if !refresh_state.reported.contains_key(&key)
-        && refresh_state.reported.len() >= 4096
-        && let Some(oldest) = refresh_state.reported.keys().next().cloned()
-    {
-        refresh_state.reported.remove(&oldest);
+    // Unverified reports never outrank this environment's reads (upstream
+    // keeps `reportedStates` separate for exactly this reason): instead
+    // the report publishes a state-change key for the sync consumer, and
+    // that consumer re-reads the provider summary. Reports whose
+    // canonical ref carries no host publish nothing, like upstream.
+    if host.is_empty() {
+        return Ok(Value::Null);
     }
-    refresh_state.reported.insert(key, (state, is_draft, now));
+    let _ = app.pr_state_changes.send(json!({
+        "host": resolved.identity.host,
+        "repository": resolved.repository,
+        "number": resolved.number,
+    }));
+    // Sync consumer (PullRequestSyncReactor.requestSync analogue): when
+    // threads are linked to this pull request, re-read its summary from
+    // the provider and store the snapshot on the links, waking their
+    // thread subscribers when it changed. A failed re-read is logged
+    // upstream-side and never fails the report itself.
+    let linked = app
+        .store
+        .pull_request_threads(&resolved.identity.host, &resolved.repository, resolved.number)
+        .unwrap_or_default();
+    if !linked.is_empty() {
+        if let Ok(summary) = pull_requests_summary(app, reference).await {
+            let snapshot = pr_snapshot_from_summary(&summary);
+            if let Ok(changed) = app.store.sync_pull_request_snapshot(
+                &resolved.identity.host,
+                &resolved.repository,
+                resolved.number,
+                &snapshot.to_string(),
+            ) {
+                for thread_id in changed {
+                    let _ = app.updates.send(thread_id);
+                }
+            }
+        }
+    }
     Ok(Value::Null)
 }
 

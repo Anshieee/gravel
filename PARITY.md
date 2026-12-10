@@ -1,5 +1,58 @@
 # Workbench parity tracker
 
+## Handoff (2026-12-10, PR reportState sync batch)
+
+Current exact status-column counts: **97 Exercised / 388 Partial / 27
+Pending / 0 Unverified**. `cargo test` is green (379 unit + 93 HTTP;
+two pre-existing parallel-load flakes, `ws_sweep_…` and
+`terminal_multiple_ids_…`, pass serially and on rerun) and
+`cargo build` succeeds; the worktree is clean at the commit that
+records this handoff (on top of 28c4291). No provider cap was hit.
+
+Just finished (batch 1, Forge/PR residuals): `pullRequests.reportState`
+now has its upstream consumer. Reports validate the
+`open|closed|merged` literal, dedupe identically for five minutes,
+publish `{host, repository, number}` on every non-deduped report, and
+the sync consumer re-reads the provider summary for linked threads and
+stores the snapshot (upstream `snapshotFieldsOf` fields + `syncedAt`)
+on their `thread_pull_requests` links — waking changed threads via
+`App.updates`. The reported state itself never overlays detail/summary
+reads (upstream keeps `reportedStates` separate so unverified reports
+cannot outrank this environment's reads; the earlier "overlay" phrasing
+in this handoff meant the consumer, and upstream source confirms it).
+Links now store url/source/linkedAt/snapshot (`link_pull_request_with_url`
+from the panels creation writer) and surface as `pullRequests` on thread
+projections and shell rows. `pullRequests.reportState` and
+`pullRequests.invalidate` are read-scope (`READ_METHODS`), matching
+upstream `RpcAuthorization.ts`. Exercised by
+`pull_requests_report_state_syncs_linked_snapshot_without_overriding_reads`
+(read-only device report → one provider re-read → projection snapshot;
+detail stays provider-fresh; dedupe and draft-change sequences; invalid
+literal refused), a scratch-binary smoke (fresh data dir + seeded link,
+thread page render at 1440×1000,
+`/home/t3code/workbench-batch1-verification/workbench-thread.png`;
+upstream at 3773 shows its pair screen in a fresh profile). Known
+deliberate deviation: sync-sweep stack sibling-linking is not modelled
+(link `stack` stays null).
+
+Mid-flight: none.
+
+Next three batches:
+1. Settings → Projects completion: icon picker (monogram/emoji/lucide
+   forms over the existing `projects.mutate` icon union), checkouts
+   list per project, single-environment scope row, project-actions UI.
+2. Forge/PR residuals continued: non-GitHub detail/checks depth
+   (GitLab/Forgejo pipelines and counts), `pullRequests.list`
+   filters/cursors, activity review threads; review-guide stage B
+   still needs a text-generation backend (owner-input cloud key) and
+   live forge verification needs owner credentials.
+3. History-adjacent Partial clusters: `preview.list`/`reportStatus`
+   desktop-host surfaces, `vcs.refreshStatus` PR field,
+   `scheduledTasks` fixed_time schedules, mobile Usage reading
+   `server.getUsageSummary`.
+
+The `Needs owner input` table below remains the single ask list.
+
 ## Handoff (2026-12-10, project-model + terminal batches)
 
 Current exact status-column counts: **96 Exercised / 389 Partial / 27
@@ -1001,7 +1054,7 @@ Rust analogues: forge panels + `/api/v1/threads/{id}/forge*`
 | `pullRequests.routingIdentity` | WS (`src/ws.rs` `pull_requests_routing_identity` → `forge::pr_routing_identity` via `gh api user --hostname=<host>`; first GitHub project on the host wins, none → `provider-unsupported` defect mirroring upstream's reason) | Partial | Exercised 2026-12-09 over a real websocket by `tests/http.rs pull_requests_read_depth_over_websocket_with_fixture_gh` (fixture `gh api user` → accountId/viewer; unknown host refused). Gaps: GraphQL viewer fallback on 403 not ported, 10-min identity cache absent, typed `PullRequestUnavailableError` not reproduced (Die defect) |
 | `pullRequests.routing` | WS (`src/ws.rs` `pull_requests_routing`: `resolve_ref` validation + routing identity + project title/root) | Partial | Same fixture test 2026-12-09. Gaps as routingIdentity; credential routing (`expectedAccountId`) ignored |
 | `pullRequests.stack` | WS (`src/ws.rs` `pull_requests_stack` → `forge::pr_stack` via `gh api repos/{repo}/stacks?pull_request=…` + detail read, github.com only; 404/empty → null like upstream) | Partial | Same fixture test 2026-12-09 (two layers with headSha/draft; 404 → success null). Gaps: non-github.com hosts always null (upstream reads stacks where the provider offers them), typed errors not reproduced |
-| `pullRequests.linkedThreads` | WS (`src/ws.rs` `pull_requests_linked_threads` → `store::pull_request_threads` over the new `thread_pull_requests` table; unresolvable refs answer `{threads: []}` like upstream; writers: `store::link_pull_request` called by the panels review-creation routes on success) | Partial | Exercised 2026-12-09 by `tests/http.rs pull_requests_refresh_linked_activity_and_thread_comments_with_fixture_gh` (seeded link listed, other number/unknown project empty, panels-created PR #99 linked by the writer). Gaps: `archivedAt` derived from last message time (no archived-at stored, same approximation as `issues.linkedThreads`); projection-JSON links from upstream imports not read |
+| `pullRequests.linkedThreads` | WS (`src/ws.rs` `pull_requests_linked_threads` → `store::pull_request_threads` over the `thread_pull_requests` table (url/source/linkedAt/snapshot columns since 2026-12-10); unresolvable refs answer `{threads: []}` like upstream; writers: `store::link_pull_request_with_url` called by the panels review-creation routes on success, snapshots synced by the `reportState` consumer) | Partial | Exercised 2026-12-09 by `tests/http.rs pull_requests_refresh_linked_activity_and_thread_comments_with_fixture_gh` (seeded link listed, other number/unknown project empty, panels-created PR #99 linked by the writer) and 2026-12-10 by `pull_requests_report_state_syncs_linked_snapshot_without_overriding_reads` (link surfaces in the thread projection with its synced snapshot). Gaps: `archivedAt` derived from last message time (no archived-at stored, same approximation as `issues.linkedThreads`); projection-JSON links from upstream imports not read |
 | `pullRequests.detail` | WS `pullRequests.detail` (`src/ws.rs` `github_pr_detail_value` over `forge::pr_detail`: `gh pr view` core for any state + one GraphQL access read; Cursor Origin keeps its own detail; other providers keep the list-mapped shape) | Exercised | 2026-12-10 `pull_requests_detail_checks_and_diff_file_contents_with_fixture_gh` (#42: additions/deletions/changedFiles 120/30/4, static GitHub capabilities verbatim, viewer permissions ported from `gitHubViewerPermissions` incl. action list, merge capabilities from repo settings with squash refused, user/bot/team reviewers, labels with color/description, per-check rows, `behindBy`/`baseComparison`/`maintainerCanModify`; merged #7 resolves with real `mergedAt`). Non-GitHub providers still return the list-mapped detail with empty capabilities |
 | `pullRequests.preview` | WS (`src/ws.rs` `pull_requests_preview` → `forge::pr_preview` (summary read + `createdAt`); non-GitHub mapped from the listed row via `find_pr`) | Partial | Exercised 2026-12-09 by the fixture-gh websocket test (subset fields only — no `updatedAt`/`observedAt`, matching upstream `previewFields`; wrong-repository ref refused). Gaps: no read cache (`allowStale` ignored), typed errors not reproduced |
 | `pullRequests.checks` | WS `pullRequests.checks` (GitHub: `forge::pr_detail` checks mapped to upstream `PullRequestCheck` rows + roll-up state; Cursor Origin reads its head commit checks; other forges keep the roll-up placeholder/null) | Exercised | Same 2026-12-10 fixture test (`ci` success with URL and `lint` failure rows, state `failing`). Non-GitHub forges have no per-check reads, as before |
@@ -1021,8 +1074,8 @@ Rust analogues: forge panels + `/api/v1/threads/{id}/forge*`
 | `pullRequests.replyToThread` | WS (`src/ws.rs` → `forge::pr_reply_to_thread`: belongs check + `addPullRequestReviewThreadReply`) | Partial | Same fixture test (mutation captured). Gaps as updateComment |
 | `pullRequests.setThreadResolution` | WS (`src/ws.rs` → `forge::pr_set_thread_resolution`: belongs check + resolve/unresolve mutation by `resolved`) | Partial | Same fixture test (both mutation names captured). Gaps as updateComment |
 | `pullRequests.setReaction` | WS (`src/ws.rs` → `forge::pr_set_reaction`: content-table mapping to GraphQL enums, PR node-id subject when none given, belongs check for explicit subjects) | Partial | Same fixture test (add THUMBS_UP on the PR node, remove HEART on a thread subject). Gaps as updateComment |
-| `pullRequests.invalidate` | WS (`src/ws.rs` `pull_requests_invalidate` + `emit_pr_refresh`: global emit, or scoped to the resolved/raw reference on resolution failure, upstream-style; `filesViewedOnly` is a no-op success) | Partial | Exercised 2026-12-09 by the fixture-gh websocket test (unscoped subscriber saw revision 1; scoped replay carried reason `invalidate`). Gaps: no read cache exists to forget (every read re-fetches), files-viewed epochs not modelled, operator-gated here (upstream permission for the method not verified) |
-| `pullRequests.reportState` | WS (`src/ws.rs` `pull_requests_report_state`: canonical key from the resolved ref, 5-minute identical-report dedupe, capped store in `App.pr_refresh_state`) | Partial | Same fixture test (repeated identical reports accepted). Gaps: reported states do not overlay `pullRequests.detail`/`summary` reads (no consumer yet), operator-gated |
+| `pullRequests.invalidate` | WS (`src/ws.rs` `pull_requests_invalidate` + `emit_pr_refresh`: global emit, or scoped to the resolved/raw reference on resolution failure, upstream-style; `filesViewedOnly` is a no-op success) | Partial | Exercised 2026-12-09 by the fixture-gh websocket test (unscoped subscriber saw revision 1; scoped replay carried reason `invalidate`). Read-scope since 2026-12-10 (upstream `RpcAuthorization.ts` lists invalidate/reportState as orchestration-read; both added to `READ_METHODS` and the reportState test drives it from a read-only device). Gaps: no read cache exists to forget (every read re-fetches), files-viewed epochs not modelled |
+| `pullRequests.reportState` | WS (`src/ws.rs` `pull_requests_report_state`: canonical key from the resolved ref, `PullRequestState` literal validation, 5-minute identical-report dedupe in `App.pr_refresh_state`; non-deduped reports publish `{host, repository, number}` on `App.pr_state_changes` and the sync consumer re-reads the provider summary via `pull_requests_summary`, storing the snapshot (`pr_snapshot_from_summary`, upstream `snapshotFieldsOf`) on every linked thread row with `store::sync_pull_request_snapshot` and waking changed threads; links carry url/source/linkedAt/snapshot into the thread projection and shell rows (`server::pull_request_links_value`)) | Exercised | 2026-12-10 `tests/http.rs pull_requests_report_state_syncs_linked_snapshot_without_overriding_reads` (read-only device reports `merged` while fixture `gh` says open: exactly one summary re-read, projection snapshot = provider state/title/branches/counts with `syncedAt`, `pullRequests.detail` still open — reports never outrank reads, per upstream's separate `reportedStates`; identical re-report deduped with no re-read and unchanged `syncedAt`; draft change re-syncs; invalid state literal refused) plus the refresh/linked fixture test's repeated-report acceptance. Read-scope like upstream (`READ_METHODS`, `RpcAuthorization.ts`). Stack sibling-linking in the sync sweep is not modelled (link `stack` stays null) |
 | `pullRequests.subscribeRefreshes` | WS stream (`src/ws.rs` `pull_requests_refresh_stream`: unscoped bare revisions, scoped full events with latest-event replay and lag coalescing; mutation handlers emit reason `mutation`) | Partial | Exercised 2026-12-09 by the fixture-gh websocket test (unscoped revision chunk, scoped replay with streamId/reason, Interrupt stops). Gaps: `turn`/`turn-pushed`/`checks-rerun` reasons unwired (no turn→PR linkage model), no sibling-project scope matching |
 | `pullRequests.subscribeLinkedThreadRefreshes` | WS stream (`src/ws.rs` `pull_requests_linked_refresh_stream` over the App watch counter; current value replayed when >0, then increments; panels PR-creation writer bumps it) | Partial | Same fixture test (creation through the HTTP route produced chunk `1`). Gaps: reorder/link-change detector of upstream (projection diffing) not modelled — bumps only on local link creation |
 | `pullRequests.requestReviewers` | WS (`src/ws.rs` → `gh pr edit --add-reviewer/--remove-reviewer`, GitHub only) | Partial | Wired 2026-12-09 (same defect path as comment; no live GitHub exercised). Gap: reviewer kind (user/team) not distinguished |

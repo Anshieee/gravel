@@ -60,6 +60,11 @@ pub(crate) struct App {
     /// replay, and broadcasts it to subscribers.
     pub(crate) pr_refresh: broadcast::Sender<serde_json::Value>,
     pub(crate) pr_refresh_state: Arc<SyncMutex<PrRefreshState>>,
+    /// Pull-request state changes (`pullRequests.reportState` consumer,
+    /// upstream's internal `subscribeStateChanges`): `{host, repository,
+    /// number}` keys published on every non-deduped report. The sync
+    /// consumer re-reads the provider summary per key; see ws.rs.
+    pub(crate) pr_state_changes: broadcast::Sender<serde_json::Value>,
     /// Linked-thread change counter (`pullRequests.subscribeLinkedThreadRefreshes`).
     pub(crate) pr_linked: tokio::sync::watch::Sender<i64>,
     /// In-flight review-guide generation runs, keyed by
@@ -148,6 +153,7 @@ impl Server {
                 workers: TaskTracker::new(),
                 pr_refresh: broadcast::channel(64).0,
                 pr_refresh_state: Arc::default(),
+                pr_state_changes: broadcast::channel(64).0,
                 pr_linked: tokio::sync::watch::channel(0).0,
                 guide_runs: Arc::default(),
                 html_preview_themes: Arc::default(),
@@ -2355,19 +2361,60 @@ pub(crate) fn thread_runtime_mode(thread: &Thread) -> &'static str {
     }
 }
 
+/// Upstream `ThreadPullRequestLink` rows for a thread projection/shell
+/// (optional field there; omitted here while the thread has no links).
+/// Legacy links stored without a URL get the synthesized display URL
+/// upstream also falls back to; `stack` is always null (no stack sync
+/// model here) and `snapshot` is the last provider-synced snapshot.
+pub(crate) fn pull_request_links_value(
+    links: &[crate::store::ThreadPullRequestLink],
+) -> serde_json::Value {
+    serde_json::Value::Array(
+        links
+            .iter()
+            .map(|link| {
+                let url = if link.url.trim().is_empty() {
+                    format!(
+                        "https://{}/{}/pull/{}",
+                        link.host, link.repository, link.number
+                    )
+                } else {
+                    link.url.clone()
+                };
+                let snapshot = link
+                    .snapshot_json
+                    .as_deref()
+                    .and_then(|text| serde_json::from_str::<serde_json::Value>(text).ok())
+                    .unwrap_or(serde_json::Value::Null);
+                json!({
+                    "host": link.host,
+                    "repository": link.repository,
+                    "number": link.number,
+                    "url": url,
+                    "source": link.source,
+                    "linkedAt": iso_utc(link.linked_at),
+                    "snapshot": snapshot,
+                    "stack": serde_json::Value::Null,
+                })
+            })
+            .collect(),
+    )
+}
+
 fn app_thread(
     thread: &Thread,
     parent_id: Option<i64>,
     project_path: Option<&str>,
     created_ts: i64,
     updated_ts: i64,
+    pull_requests: &[crate::store::ThreadPullRequestLink],
 ) -> serde_json::Value {
     let selection = model_selection(thread);
     let worktree_path = match project_path {
         Some(path) if path == thread.cwd => serde_json::Value::Null,
         _ => json!(thread.cwd),
     };
-    json!({
+    let mut value = json!({
         "createdBy": "user",
         "creationSource": "web",
         "id": id_str(thread.id),
@@ -2393,7 +2440,11 @@ fn app_thread(
         "settledAt": null,
         "lastVisitedAt": null,
         "deletedAt": null,
-    })
+    });
+    if !pull_requests.is_empty() {
+        value["pullRequests"] = pull_request_links_value(pull_requests);
+    }
+    value
 }
 
 pub(crate) fn projection(
@@ -2418,7 +2469,7 @@ pub(crate) fn projection(
     let created_ts = snapshot.messages.first().map_or(0, |m| m.created_at);
     let updated_ts = snapshot.messages.last().map_or(0, |m| m.created_at);
     json!({
-        "thread": app_thread(thread, snapshot.parent_id, project_path, created_ts, updated_ts),
+        "thread": app_thread(thread, snapshot.parent_id, project_path, created_ts, updated_ts, &snapshot.pull_requests),
         "runs": [],
         "attempts": [],
         "nodes": [],
@@ -2651,6 +2702,9 @@ fn thread_shell(snapshot: &Snapshot, project_path: Option<&str>) -> serde_json::
         if let Some(ended_at) = run.ended_at {
             shell["latestRunCompletedAt"] = json!(iso_utc(ended_at));
         }
+    }
+    if !snapshot.pull_requests.is_empty() {
+        shell["pullRequests"] = pull_request_links_value(&snapshot.pull_requests);
     }
     shell
 }

@@ -2113,7 +2113,7 @@ async fn link_created_pull_request(app: &App, thread: &Thread, url: &str) {
     }
     if app
         .store
-        .link_pull_request(thread.id, &identity.host, &identity.repository, number)
+        .link_pull_request_with_url(thread.id, &identity.host, &identity.repository, number, url)
         .unwrap_or(false)
     {
         app.pr_linked.send_modify(|value| *value += 1);

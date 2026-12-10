@@ -616,6 +616,12 @@ async fn browser_forms_round_trip_to_json_and_escape_workspace_content() -> Resu
         text(response).await?
     );
 
+    let projects: Value =
+        serde_json::from_str(&text(get(&app, "/api/v1/projects").await?).await?)?;
+    assert_eq!(projects[0]["id"], 1);
+    assert_eq!(projects[0]["name"], "<My Project>");
+    assert_eq!(projects[0]["path"], repo.to_str().unwrap());
+
     let response = form(
         &app,
         "/thread",
@@ -11030,5 +11036,48 @@ async fn vcs_remove_worktree_over_websocket_removes_the_checkout() -> Result<()>
     assert_eq!(reply["exit"]["value"], Value::Null, "{reply}");
     assert!(!worktree.exists());
     serve.abort();
+    Ok(())
+}
+
+#[tokio::test]
+async fn scheduler_persists_schedules_and_queue_across_store_restart() -> Result<()> {
+    let directory = tempfile::tempdir()?;
+    let path = directory.path().join("scheduler.sqlite");
+    let thread_id;
+    {
+        let store = Store::open(&path)?;
+        let project = store.add_project(directory.path().to_str().unwrap(), "Scheduler")?;
+        let thread = store.add_thread(
+            project.id,
+            &project.path,
+            &workbench::store::ThreadSettings {
+                title: "Nightly".into(),
+                provider: "codex".into(),
+                model: None,
+                writable: true,
+            },
+        )?;
+        thread_id = thread.id;
+        store.add_schedule(thread.id, "check the build", 0, Some(3600))?;
+    }
+
+    // Reopen the database as a restarted server would.
+    let store = Store::open(&path)?;
+    let (changed, ready) = store.dispatch_schedules()?;
+    assert!(changed.contains(&thread_id), "{changed:?}");
+    assert!(ready.contains(&thread_id), "{ready:?}");
+    let queued = store.snapshot(thread_id)?.expect("thread").queue;
+    assert_eq!(queued.len(), 1);
+    assert_eq!(queued[0].prompt, "check the build");
+
+    // The recurring schedule moved forward, so a second tick does not duplicate.
+    let (changed, _) = store.dispatch_schedules()?;
+    assert!(!changed.contains(&thread_id), "{changed:?}");
+    let schedules = store.schedules(thread_id)?;
+    assert_eq!(schedules.len(), 1);
+    let now = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)?
+        .as_secs() as i64;
+    assert!(schedules[0].next_at > now);
     Ok(())
 }

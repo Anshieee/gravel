@@ -2,8 +2,8 @@
 
 ## Handoff (2026-12-10, project-model + terminal batches)
 
-Current exact status-column counts: **90 Exercised / 395 Partial / 27
-Pending / 0 Unverified**. `cargo test` is green (379 unit + 89 HTTP,
+Current exact status-column counts: **92 Exercised / 393 Partial / 27
+Pending / 0 Unverified**. `cargo test` is green (379 unit + 90 HTTP,
 mobile/desktop suites included) and `cargo build` succeeds; the worktree is
 clean at the commit that records this handoff. No provider cap was hit and
 no new externally blocked dependency surfaced.
@@ -112,6 +112,14 @@ viewers, attached resizes update the shared grid, unattached resizes
 are ignored while viewers exist, and detach re-applies the remaining
 grid (`pty::tests::attached_viewers_share_the_minimum_grid`).
 `terminal.resize` moves to Exercised (90/395/27).
+
+Just finished in the telemetry-history batch: a lazily-started 1s
+sampler retains process samples for an hour; both history RPCs serve
+real aligned buckets and per-process summaries built from
+cumulative-counter interval deltas (legacy filtered view included),
+and the live telemetry stream now reports real cpuTimeMs/io/peak
+counters from the ring. Exercised by
+`resource_telemetry_history_retains_sampler_buckets`.
 
 Next three batches:
 
@@ -909,7 +917,7 @@ snapshots instead of domain events/patches. Method strings are the raw
 | `server.getTraceDiagnostics` | WS (`src/ws.rs`: zero-count result over the logs dir; stderr tracing only) | Partial | Exercised 2026-12-09 over a real websocket. Gaps: no span files are scanned (counts always zero), slowSpanThresholdMs 0 = unconfigured |
 | `server.getProcessDiagnostics` | WS (`src/ws.rs` → `diagnostics::sample`: Linux live descendants with parent/child IDs, CPU, RSS, elapsed time and start time) | Partial | 2026-12-09 real websocket and `diagnostics::tests::collects_a_live_descendant_and_excludes_the_server_from_child_totals`; scratch Chromium showed the server's PTY subprocess. Commands show executable names. Non-Linux collection and the native sidecar are pending. |
 | `server.getHostResources` | WS (`src/ws.rs` → `diagnostics::sample`: Linux /proc memory totals and two-sample CPU utilization) | Partial | 2026-12-09 `websocket_rpc_probe_projection_subscribe_and_launch` checked the CPU fraction contract and positive memory values. Cgroup accounting, disk fields, and non-Linux counters are pending. |
-| `server.getProcessResourceHistory` / `server.getResourceTelemetryHistory` | WS (`src/ws.rs`: empty buckets/topProcesses echoing window inputs; telemetry health unavailable) | Partial | Exercised 2026-12-09. Gaps: no sampling retention exists (all counts zero) |
+| `server.getProcessResourceHistory` / `server.getResourceTelemetryHistory` | WS (lazy in-process sampler retaining 1s samples for 1h in `App.telemetry_ring`; upstream bucket aggregation ported in `build_telemetry_history`: aligned buckets, per-identity summaries from cumulative-counter interval deltas with boundary fraction, legacy filtered view for process history) | Exercised | 2026-12-10 `tests/http.rs resource_telemetry_history_retains_sampler_buckets` (sampler retains ≥2 samples; buckets non-empty; topProcesses carries the server process with category `server`; legacy view drops io bucket fields and shapes `cpuSecondsApprox`/`isServerRoot`) and the probe's history calls. Health still reports the native sidecar unavailable (there is none; collection is in-process) |
 | `server.retryResourceTelemetry` | WS honest defect (`src/ws.rs`: "sampled on demand … no collector to retry") | Partial | Exercised 2026-12-09 by the ws-sweep test. Gap: retrying upstream's native sidecar write is impossible here by construction |
 | `server.checkOtlpEndpoint` | WS (`src/ws.rs`: validated `trace`/`metrics`/`logs` signal, JSON OTLP empty envelope and content type, real POST probe with 5s timeout/no redirects → Accepted/Rejected/Unreachable) | Exercised | `tests/http.rs check_otlp_endpoint_posts_the_signal_envelope`: a loopback listener receives `POST /v1/traces` with `content-type: application/json` and `{"resourceSpans":[]}`, the check returns Accepted, and an unknown signal is refused. The earlier ws-sweep covers a refused connection as Unreachable. |
 | `server.listTextGeneratorModels` | WS (`src/ws.rs`: known catalog instances → empty models; unknown instance/test=true are defects) | Partial | Exercised 2026-12-09 over a real websocket. Gaps: no text-generation drivers exist (no model listing or probe runs) |
@@ -1039,7 +1047,7 @@ Rust analogues: forge panels + `/api/v1/threads/{id}/forge*`
 | `subscribeServerConfig` | WS `subscribeServerConfig` (`src/ws.rs`: snapshot chunk, then full snapshot resend per store update) | Partial | Exercised 2026-12-09 over a real websocket. Gaps: no settingsPatched/provider-delta events, subscribe options (digests/omit flags) ignored |
 | `subscribeServerLifecycle` | WS `subscribeServerLifecycle` (`src/ws.rs`: welcome+ready chunks, then held open) | Partial | Exercised 2026-12-09 over a real websocket. Gaps: bootstrap fields static (`complete`, no project/thread ids), no legacy-migration or update-outcome events |
 | `subscribeAuthAccess` | WS stream (`src/ws.rs`: snapshot events from device pairings/sessions, resent on change) | Partial | Exercised 2026-12-09 over a real websocket. Gaps: no per-link/session upsert events (full snapshots only), client metadata is `{deviceType:"unknown"}`, connected always false |
-| `subscribeResourceTelemetry` | WS stream (`src/ws.rs`: 5s-polled snapshots from on-demand `diagnostics::sample` mapped to telemetry processes (server/server-child), aggregate groups, unknown power, health `degraded`/`unavailable`) | Partial | Exercised 2026-12-09 by the ws-sweep test (first snapshot shape + degraded native health). Gaps: cpuTimeMs/io/peak counters are 0 (not collected), power is honestly unknown/stale, no retention/history beyond the sample |
+| `subscribeResourceTelemetry` | WS stream (`src/ws.rs`: 5s snapshots from the retained ring — real cumulative cpuTimeMs, io totals/rates, peak RSS per identity, server/server-child/provider/terminal categories; power honestly unknown/stale) | Exercised | 2026-12-09 ws-sweep shape check, upgraded 2026-12-10 to ring-backed counters (same sampler as the history RPCs, exercised by `resource_telemetry_history_retains_sampler_buckets`). No native sidecar exists, so health stays `degraded`/`unavailable` by design |
 
 ### 5h. Orchestration v2 (`ORCHESTRATION_V2_WS_METHODS`, `orchestrationV2.ts:4533`)
 

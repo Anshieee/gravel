@@ -732,8 +732,8 @@ async fn handle_unary(
         }
         "server.getHostResources" => serde_json::to_value(crate::diagnostics::sample().await.host)
             .map_err(|error| error.to_string()),
-        "server.getProcessResourceHistory" => Ok(process_resource_history_value(payload)),
-        "server.getResourceTelemetryHistory" => Ok(resource_telemetry_history_value(payload)),
+        "server.getProcessResourceHistory" => Ok(process_resource_history_value(app, payload).await),
+        "server.getResourceTelemetryHistory" => Ok(resource_telemetry_history_value(app, payload).await),
         "server.listTextGeneratorModels" => list_text_generator_models(payload),
         "server.getNpmRelease" => get_npm_release(payload).await,
         "server.prepareTriage" => prepare_triage(app, payload),
@@ -9950,18 +9950,382 @@ pub(crate) fn trace_diagnostics_value() -> Value {
     })
 }
 
-fn process_resource_history_value(payload: &Value) -> Value {
-    json!({
-        "readAt": now_iso(),
-        "windowMs": payload.get("windowMs").and_then(Value::as_i64).unwrap_or(0),
-        "bucketMs": payload.get("bucketMs").and_then(Value::as_i64).unwrap_or(0),
-        "sampleIntervalMs": 0,
-        "retainedSampleCount": 0,
-        "totalCpuSecondsApprox": 0,
-        "buckets": [],
-        "topProcesses": [],
-        "error": null,
-    })
+/// One process row in a retained telemetry sample.
+#[derive(Debug, Clone)]
+pub(crate) struct RingProcess {
+    pub pid: u32,
+    pub start_time_ms: u64,
+    pub ppid: u32,
+    pub depth: usize,
+    pub name: String,
+    pub command: String,
+    pub cpu_percent: f64,
+    /// Cumulative counters at sample time (interval deltas are derived
+    /// between consecutive samples, as upstream's merged deltas do).
+    pub cpu_time_ms: Option<u64>,
+    pub rss_bytes: u64,
+    pub io_read_bytes: Option<u64>,
+    pub io_write_bytes: Option<u64>,
+}
+
+/// One retained sampler snapshot (`sampledAt` epoch ms).
+#[derive(Debug, Clone)]
+pub(crate) struct RingSample {
+    pub at_ms: i64,
+    pub processes: Vec<RingProcess>,
+}
+
+const TELEMETRY_SAMPLE_INTERVAL_MS: i64 = 1000;
+const TELEMETRY_MAX_WINDOW_MS: i64 = 60 * 60_000;
+
+/// Lazily start the in-process sampler (first history read starts it, so
+/// test servers that never read history never spawn it).
+/// Convert one diagnostics snapshot into ring process rows (server row
+/// included from cumulative totals).
+fn ring_processes_from_snapshot(snapshot: &crate::diagnostics::Snapshot) -> Vec<RingProcess> {
+    let totals: std::collections::HashMap<u32, &crate::diagnostics::ProcessTotal> =
+        snapshot.process_totals.iter().map(|t| (t.pid, t)).collect();
+    let mut processes: Vec<RingProcess> = Vec::new();
+    let server_pid = snapshot.processes.server_pid;
+    if let Some(total) = totals.get(&server_pid) {
+        processes.push(RingProcess {
+            pid: server_pid,
+            start_time_ms: total.start_time_ms,
+            ppid: 0,
+            depth: 0,
+            name: "workbench".to_string(),
+            command: "workbench".to_string(),
+            cpu_percent: snapshot.server_cpu_percent.unwrap_or(0.0),
+            cpu_time_ms: Some(total.cpu_time_ms),
+            rss_bytes: snapshot.server_rss_bytes.unwrap_or(0),
+            io_read_bytes: total.io_read_bytes,
+            io_write_bytes: total.io_write_bytes,
+        });
+    }
+    for proc in &snapshot.processes.processes {
+        let total = totals.get(&proc.pid);
+        let name = proc
+            .command
+            .split_whitespace()
+            .next()
+            .unwrap_or("unknown")
+            .rsplit('/')
+            .next()
+            .unwrap_or("unknown")
+            .to_string();
+        processes.push(RingProcess {
+            pid: proc.pid,
+            start_time_ms: total.map_or(proc.start_time_ms, |t| t.start_time_ms),
+            ppid: proc.ppid,
+            depth: proc.depth,
+            name,
+            command: proc.command.clone(),
+            cpu_percent: proc.cpu_percent,
+            cpu_time_ms: total.map(|t| t.cpu_time_ms),
+            rss_bytes: proc.rss_bytes,
+            io_read_bytes: total.and_then(|t| t.io_read_bytes),
+            io_write_bytes: total.and_then(|t| t.io_write_bytes),
+        });
+    }
+    processes
+}
+
+fn ensure_telemetry_sampler(app: &App) {
+    use std::sync::atomic::Ordering;
+    if app.telemetry_started.swap(true, Ordering::SeqCst) {
+        return;
+    }
+    let app = app.clone();
+    tokio::spawn(async move {
+        let mut tick = tokio::time::interval(std::time::Duration::from_millis(
+            TELEMETRY_SAMPLE_INTERVAL_MS as u64,
+        ));
+        tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+        loop {
+            tokio::select! {
+                _ = app.shutdown.cancelled() => return,
+                _ = tick.tick() => {}
+            }
+            let snapshot = crate::diagnostics::sample().await;
+            let processes = ring_processes_from_snapshot(&snapshot);
+            let at_ms = i64::try_from(
+                std::time::SystemTime::now()
+                    .duration_since(std::time::UNIX_EPOCH)
+                    .unwrap_or_default()
+                    .as_millis(),
+            )
+            .unwrap_or(0);
+            let mut ring = app
+                .telemetry_ring
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            ring.push_back(RingSample { at_ms, processes });
+            let cutoff = at_ms - TELEMETRY_MAX_WINDOW_MS;
+            while ring.front().is_some_and(|s| s.at_ms < cutoff) {
+                ring.pop_front();
+            }
+            while ring.len() > 3600 {
+                ring.pop_front();
+            }
+        }
+    });
+}
+
+fn telemetry_category(pid: u32, server_pid: u32, depth: usize, command: &str) -> &'static str {
+    if pid == server_pid {
+        return "server";
+    }
+    let base = command
+        .split_whitespace()
+        .next()
+        .unwrap_or_default()
+        .rsplit('/')
+        .next()
+        .unwrap_or_default();
+    if depth <= 1 {
+        if matches!(base, "sh" | "bash" | "zsh" | "fish" | "dash" | "ksh") {
+            return "terminal-root";
+        }
+        if matches!(
+            base,
+            "codex" | "claude" | "opencode" | "cursor" | "pi" | "kiro" | "muse" | "fx"
+                | "gemini" | "aider" | "amp"
+        ) {
+            return "provider-root";
+        }
+    }
+    "server-child"
+}
+
+struct BuiltHistory {
+    buckets: Vec<Value>,
+    summaries: Vec<Value>,
+    retained: usize,
+}
+
+/// Port of upstream `buildResourceTelemetryHistory` over the retained
+/// ring: aligned buckets from window start, per-identity process
+/// summaries from cumulative-counter interval deltas (boundary sample
+/// fraction-scaled), sorted by cpuTimeMs then peak RSS.
+fn build_telemetry_history(
+    samples: &[RingSample],
+    read_at_ms: i64,
+    raw_window_ms: i64,
+    raw_bucket_ms: i64,
+    since_timestamp: Option<i64>,
+    server_pid: u32,
+    legacy_only: bool,
+) -> BuiltHistory {
+    let window_ms = raw_window_ms.clamp(1000, TELEMETRY_MAX_WINDOW_MS);
+    let bucket_ms = raw_bucket_ms.clamp(1000, window_ms);
+    let window_start = read_at_ms - window_ms;
+    let eligible: Vec<&RingSample> = samples
+        .iter()
+        .filter(|s| s.at_ms <= read_at_ms)
+        .collect();
+    let preceding = eligible.iter().rev().find(|s| s.at_ms < window_start);
+    let in_window: Vec<&RingSample> = eligible
+        .iter()
+        .copied()
+        .filter(|s| s.at_ms >= window_start)
+        .collect();
+    let mut ordered: Vec<&RingSample> = Vec::new();
+    if let Some(pre) = preceding {
+        ordered.push(pre);
+    }
+    ordered.extend(in_window.iter().copied());
+    let keep = |proc: &RingProcess| {
+        !legacy_only
+            || matches!(
+                telemetry_category(proc.pid, server_pid, proc.depth, &proc.command),
+                "server" | "server-child" | "provider-root" | "terminal-root"
+            )
+    };
+    // Per-identity cumulative baselines + interval deltas.
+    #[derive(Default)]
+    struct Agg {
+        cpu_ms: i64,
+        io_read: i64,
+        io_write: i64,
+    }
+    let mut previous: std::collections::HashMap<(u32, u64), (Option<u64>, Option<u64>, Option<u64>)> =
+        Default::default();
+    let mut aggregate: Vec<(i64, f64, u64, usize, i64, i64)> = Vec::new();
+    let mut summaries: std::collections::HashMap<(u32, u64), (Vec<(i64, &RingProcess)>, Agg)> =
+        Default::default();
+    let mut previous_at: Option<i64> = None;
+    for sample in &ordered {
+        let in_window = sample.at_ms >= window_start;
+        let fraction: f64 = match previous_at {
+            Some(prev) if prev < window_start && sample.at_ms > prev => {
+                ((sample.at_ms - window_start) as f64 / (sample.at_ms - prev) as f64)
+                    .clamp(0.0, 1.0)
+            }
+            _ => 1.0,
+        };
+        previous_at = Some(sample.at_ms);
+        let mut cpu_percent = 0.0;
+        let mut rss_total: u64 = 0;
+        let mut count: usize = 0;
+        let mut io_read_delta: i64 = 0;
+        let mut io_write_delta: i64 = 0;
+        for proc in &sample.processes {
+            if !keep(proc) {
+                continue;
+            }
+            let key = (proc.pid, proc.start_time_ms);
+            let prev = previous.get(&key).copied();
+            let delta = |now: Option<u64>, before: Option<u64>| -> i64 {
+                match (now, before) {
+                    (Some(n), Some(b)) => (n as i64 - b as i64).max(0),
+                    _ => 0,
+                }
+            };
+            let d_cpu = delta(proc.cpu_time_ms, prev.map(|p| p.0).flatten());
+            let d_read = delta(proc.io_read_bytes, prev.map(|p| p.1).flatten());
+            let d_write = delta(proc.io_write_bytes, prev.map(|p| p.2).flatten());
+            previous.insert(
+                key,
+                (proc.cpu_time_ms, proc.io_read_bytes, proc.io_write_bytes),
+            );
+            if in_window {
+                cpu_percent += proc.cpu_percent;
+                rss_total += proc.rss_bytes;
+                count += 1;
+                io_read_delta += (d_read as f64 * fraction) as i64;
+                io_write_delta += (d_write as f64 * fraction) as i64;
+                let entry = summaries.entry(key).or_default();
+                entry.0.push((sample.at_ms, proc));
+                entry.1.cpu_ms += (d_cpu as f64 * fraction) as i64;
+                entry.1.io_read += (d_read as f64 * fraction) as i64;
+                entry.1.io_write += (d_write as f64 * fraction) as i64;
+            }
+        }
+        if in_window {
+            aggregate.push((
+                sample.at_ms,
+                cpu_percent,
+                rss_total,
+                count,
+                io_read_delta,
+                io_write_delta,
+            ));
+        }
+    }
+    // Aligned buckets (upstream buildBuckets cursor walk).
+    let mut buckets: Vec<Value> = Vec::new();
+    {
+        let mut index = 0usize;
+        let mut started = window_start;
+        while started < read_at_ms {
+            let next_grid = (started.div_euclid(bucket_ms)) * bucket_ms + bucket_ms;
+            let ended = next_grid.min(read_at_ms);
+            let is_last = ended == read_at_ms;
+            while index < aggregate.len() && aggregate[index].0 < started {
+                index += 1;
+            }
+            let (mut count, mut cpu_total, mut max_cpu, mut max_rss, mut max_processes) =
+                (0usize, 0.0f64, 0.0f64, 0u64, 0usize);
+            let (mut io_read, mut io_write) = (0i64, 0i64);
+            while index < aggregate.len() {
+                let s = &aggregate[index];
+                if if is_last { s.0 > ended } else { s.0 >= ended } {
+                    break;
+                }
+                count += 1;
+                cpu_total += s.1;
+                max_cpu = max_cpu.max(s.1);
+                max_rss = max_rss.max(s.2);
+                max_processes = max_processes.max(s.3);
+                io_read += s.4;
+                io_write += s.5;
+                index += 1;
+            }
+            let mut bucket = json!({
+                "startedAt": iso_utc(started / 1000),
+                "endedAt": iso_utc(ended / 1000),
+                "avgCpuPercent": if count == 0 { 0.0 } else { cpu_total / count as f64 },
+                "maxCpuPercent": if count == 0 { 0.0 } else { max_cpu },
+                "maxRssBytes": if count == 0 { 0 } else { max_rss },
+                "ioReadBytes": io_read.max(0),
+                "ioWriteBytes": io_write.max(0),
+                "maxProcessCount": if count == 0 { 0 } else { max_processes },
+            });
+            if legacy_only {
+                bucket.as_object_mut().map(|o| {
+                    o.remove("ioReadBytes");
+                    o.remove("ioWriteBytes");
+                });
+            }
+            buckets.push(bucket);
+            started = ended;
+        }
+    }
+    if let Some(since) = since_timestamp {
+        buckets.retain(|b| {
+            let ended_text = b.get("endedAt").and_then(Value::as_str).unwrap_or_default();
+            // ISO strings compare lexicographically at second precision;
+            // compare against the since instant rendered the same way.
+            ended_text > iso_utc(since / 1000).as_str()
+        });
+    }
+    let mut summary_values: Vec<(i64, u64, Value)> = summaries
+        .into_iter()
+        .map(|((pid, start_time_ms), (samples_in, agg))| {
+            let first = &samples_in[0];
+            let latest = &samples_in[samples_in.len() - 1];
+            let proc = latest.1;
+            let cpu_total: f64 = samples_in.iter().map(|(_, p)| p.cpu_percent).sum();
+            let summary = if legacy_only {
+                json!({
+                        "processKey": format!("{pid}:{start_time_ms}"),
+                        "pid": pid,
+                        "ppid": proc.ppid,
+                        "command": if proc.command.is_empty() { proc.name.clone() } else { proc.command.clone() },
+                        "depth": proc.depth,
+                        "isServerRoot": pid == server_pid,
+                        "firstSeenAt": iso_utc(first.0 / 1000),
+                        "lastSeenAt": iso_utc(latest.0 / 1000),
+                        "currentCpuPercent": proc.cpu_percent,
+                        "avgCpuPercent": cpu_total / samples_in.len() as f64,
+                        "maxCpuPercent": samples_in.iter().map(|(_, p)| p.cpu_percent).fold(0.0f64, f64::max),
+                        "cpuSecondsApprox": agg.cpu_ms as f64 / 1000.0,
+                        "currentRssBytes": proc.rss_bytes,
+                        "maxRssBytes": samples_in.iter().map(|(_, p)| p.rss_bytes).max().unwrap_or(0),
+                        "sampleCount": samples_in.len(),
+                    })
+            } else {
+                json!({
+                        "identity": { "pid": pid, "startTimeMs": start_time_ms },
+                        "ppid": proc.ppid,
+                        "depth": proc.depth,
+                        "name": proc.name,
+                        "command": proc.command,
+                        "category": telemetry_category(pid, server_pid, proc.depth, &proc.command),
+                        "firstSeenAt": iso_utc(first.0 / 1000),
+                        "lastSeenAt": iso_utc(latest.0 / 1000),
+                        "currentCpuPercent": proc.cpu_percent,
+                        "avgCpuPercent": cpu_total / samples_in.len() as f64,
+                        "maxCpuPercent": samples_in.iter().map(|(_, p)| p.cpu_percent).fold(0.0f64, f64::max),
+                        "cpuTimeMs": agg.cpu_ms.max(0),
+                        "currentRssBytes": proc.rss_bytes,
+                        "peakRssBytes": samples_in.iter().map(|(_, p)| p.rss_bytes).max().unwrap_or(0),
+                        "ioReadBytes": agg.io_read.max(0),
+                        "ioWriteBytes": agg.io_write.max(0),
+                        "ioSemantics": "cumulative-delta",
+                        "sampleCount": samples_in.len(),
+                    })
+            };
+            let peak = samples_in.iter().map(|(_, p)| p.rss_bytes).max().unwrap_or(0);
+            (agg.cpu_ms, peak, summary)
+        })
+        .collect();
+    summary_values.sort_by(|a, b| b.0.cmp(&a.0).then(b.1.cmp(&a.1)));
+    BuiltHistory {
+        buckets,
+        summaries: summary_values.into_iter().map(|(_, _, v)| v).collect(),
+        retained: in_window.len(),
+    }
 }
 
 fn telemetry_health_value() -> Value {
@@ -9979,17 +10343,96 @@ fn telemetry_health_value() -> Value {
     })
 }
 
-fn resource_telemetry_history_value(payload: &Value) -> Value {
-    json!({
+fn normalize_history_window(payload: &Value) -> (i64, i64, Option<i64>) {
+    let window = payload.get("windowMs").and_then(Value::as_i64).unwrap_or(0);
+    let bucket = payload.get("bucketMs").and_then(Value::as_i64).unwrap_or(0);
+    let window_ms = window.clamp(1000, TELEMETRY_MAX_WINDOW_MS);
+    let bucket_ms = bucket.clamp(1000, window_ms);
+    let since = payload.get("sinceTimestamp").and_then(Value::as_i64);
+    (window_ms, bucket_ms, since)
+}
+
+fn ring_snapshot(app: &App) -> Vec<RingSample> {
+    app.telemetry_ring
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
+        .iter()
+        .cloned()
+        .collect()
+}
+
+fn now_ms_i64() -> i64 {
+    i64::try_from(
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap_or_default()
+            .as_millis(),
+    )
+    .unwrap_or(0)
+}
+
+async fn process_resource_history_value(app: &App, payload: &Value) -> Value {
+    ensure_telemetry_sampler(app);
+    let samples = ring_snapshot(app);
+    let (window_ms, bucket_ms, since) = normalize_history_window(payload);
+    let built = build_telemetry_history(
+        &samples,
+        now_ms_i64(),
+        window_ms,
+        bucket_ms,
+        since,
+        std::process::id(),
+        true,
+    );
+    let total_cpu_seconds: f64 = built
+        .summaries
+        .iter()
+        .filter_map(|s| s.get("cpuSecondsApprox").and_then(Value::as_f64))
+        .sum();
+    let mut result = json!({
         "readAt": now_iso(),
-        "windowMs": payload.get("windowMs").and_then(Value::as_i64).unwrap_or(0),
-        "bucketMs": payload.get("bucketMs").and_then(Value::as_i64).unwrap_or(0),
-        "sampleIntervalMs": 0,
-        "retainedSampleCount": 0,
-        "buckets": [],
-        "topProcesses": [],
+        "windowMs": window_ms,
+        "bucketMs": bucket_ms,
+        "sampleIntervalMs": TELEMETRY_SAMPLE_INTERVAL_MS,
+        "retainedSampleCount": built.retained,
+        "totalCpuSecondsApprox": total_cpu_seconds,
+        "buckets": built.buckets,
+        "topProcesses": built.summaries,
+        "error": null,
+    });
+    if since.is_some() {
+        result["incremental"] = json!(true);
+    }
+    result
+}
+
+async fn resource_telemetry_history_value(app: &App, payload: &Value) -> Value {
+    ensure_telemetry_sampler(app);
+    let samples = ring_snapshot(app);
+    let (window_ms, bucket_ms, since) = normalize_history_window(payload);
+    let built = build_telemetry_history(
+        &samples,
+        now_ms_i64(),
+        window_ms,
+        bucket_ms,
+        since,
+        std::process::id(),
+        false,
+    );
+    let mut result = json!({
+        "readAt": now_iso(),
+        "windowMs": window_ms,
+        "bucketMs": bucket_ms,
+        "sampleIntervalMs": TELEMETRY_SAMPLE_INTERVAL_MS,
+        "retainedSampleCount": built.retained,
+        "buckets": built.buckets,
+        "topProcesses": built.summaries,
         "health": telemetry_health_value(),
-    })
+    });
+    if since.is_some() {
+        result["incremental"] = json!(true);
+    }
+    result
 }
 
 fn list_text_generator_models(payload: &Value) -> Result<Value, String> {
@@ -10870,68 +11313,114 @@ fn telemetry_zero_aggregate() -> Value {
     })
 }
 
-async fn resource_telemetry_snapshot_value() -> Value {
-    let snapshot = crate::diagnostics::sample().await;
+async fn resource_telemetry_snapshot_value(app: &App) -> Value {
+    ensure_telemetry_sampler(app);
+    let ring = ring_snapshot(app);
+    let (latest_processes, previous_processes, read_at_ms): (
+        Vec<RingProcess>,
+        Vec<RingProcess>,
+        i64,
+    ) = match ring.last() {
+        Some(latest) => {
+            let prev = if ring.len() >= 2 {
+                ring[ring.len() - 2].processes.clone()
+            } else {
+                Vec::new()
+            };
+            (latest.processes.clone(), prev, latest.at_ms)
+        }
+        None => {
+            let snapshot = crate::diagnostics::sample().await;
+            let at = now_ms_i64();
+            (ring_processes_from_snapshot(&snapshot), Vec::new(), at)
+        }
+    };
+    let read_at = iso_utc(read_at_ms / 1000);
     let server_pid = std::process::id();
-    let read_at = snapshot.processes.read_at.clone();
-    let processes: Vec<Value> = snapshot
-        .processes
-        .processes
+    // Peak RSS per identity over the retained ring.
+    let mut peak_rss: std::collections::HashMap<(u32, u64), u64> = Default::default();
+    for sample in &ring {
+        for proc in &sample.processes {
+            let entry = peak_rss.entry((proc.pid, proc.start_time_ms)).or_insert(0);
+            *entry = (*entry).max(proc.rss_bytes);
+        }
+    }
+    let total_cpu_span_secs = 1.0f64;
+    let _ = total_cpu_span_secs;
+    let processes: Vec<Value> = latest_processes
         .iter()
-        .map(|process| {
+        .map(|proc| {
+            let prev = previous_processes
+                .iter()
+                .find(|p| p.pid == proc.pid && p.start_time_ms == proc.start_time_ms);
+            let io_rate = |now: Option<u64>, before: Option<u64>| -> f64 {
+                match (now, before) {
+                    (Some(n), Some(b)) => (n.saturating_sub(b)) as f64
+                        / (TELEMETRY_SAMPLE_INTERVAL_MS as f64 / 1000.0),
+                    _ => 0.0,
+                }
+            };
             json!({
                 "identity": {
-                    "pid": process.pid.max(1),
-                    "startTimeMs": process.start_time_ms,
+                    "pid": proc.pid.max(1),
+                    "startTimeMs": proc.start_time_ms,
                 },
-                "ppid": process.ppid,
-                "childPids": process.child_pids,
-                "depth": process.depth,
-                "name": process.command,
-                "command": process.command,
-                "status": process.status,
-                "category": if process.pid == server_pid { "server" } else { "server-child" },
-                "cpuPercent": process.cpu_percent,
-                "cpuTimeMs": 0,
-                "residentBytes": process.rss_bytes,
-                "peakResidentBytes": process.rss_bytes,
+                "ppid": proc.ppid,
+                "childPids": [],
+                "depth": proc.depth,
+                "name": proc.name,
+                "command": proc.command,
+                "status": "running",
+                "category": telemetry_category(proc.pid, server_pid, proc.depth, &proc.command),
+                "cpuPercent": proc.cpu_percent,
+                "cpuTimeMs": proc.cpu_time_ms.unwrap_or(0),
+                "residentBytes": proc.rss_bytes,
+                "peakResidentBytes": peak_rss
+                    .get(&(proc.pid, proc.start_time_ms))
+                    .copied()
+                    .unwrap_or(proc.rss_bytes),
                 "virtualBytes": 0,
-                "ioReadBytes": 0,
-                "ioWriteBytes": 0,
-                "ioReadBytesPerSecond": 0.0,
-                "ioWriteBytesPerSecond": 0.0,
+                "ioReadBytes": proc.io_read_bytes.unwrap_or(0),
+                "ioWriteBytes": proc.io_write_bytes.unwrap_or(0),
+                "ioReadBytesPerSecond": io_rate(proc.io_read_bytes, prev.and_then(|p| p.io_read_bytes)),
+                "ioWriteBytesPerSecond": io_rate(proc.io_write_bytes, prev.and_then(|p| p.io_write_bytes)),
             })
         })
         .collect();
-    let total_rss: u64 = snapshot.processes.processes.iter().map(|p| p.rss_bytes).sum();
-    let total_cpu: f64 = snapshot.processes.processes.iter().map(|p| p.cpu_percent).sum();
+    let total_rss: u64 = latest_processes.iter().map(|p| p.rss_bytes).sum();
+    let total_cpu: f64 = latest_processes.iter().map(|p| p.cpu_percent).sum();
+    let total_cpu_time: u64 = latest_processes.iter().filter_map(|p| p.cpu_time_ms).sum();
+    let total_peak: u64 = latest_processes
+        .iter()
+        .map(|p| peak_rss.get(&(p.pid, p.start_time_ms)).copied().unwrap_or(p.rss_bytes))
+        .sum();
+    let total_io_read: u64 = latest_processes.iter().filter_map(|p| p.io_read_bytes).sum();
+    let total_io_write: u64 = latest_processes.iter().filter_map(|p| p.io_write_bytes).sum();
     let mut backend = telemetry_zero_aggregate();
-    backend["processCount"] = json!(snapshot.processes.processes.len());
+    backend["processCount"] = json!(latest_processes.len());
     backend["currentCpuPercent"] = json!(total_cpu);
+    backend["cpuTimeMs"] = json!(total_cpu_time);
     backend["currentRssBytes"] = json!(total_rss);
-    backend["peakRssBytes"] = json!(total_rss);
+    backend["peakRssBytes"] = json!(total_peak);
+    backend["ioReadBytes"] = json!(total_io_read);
+    backend["ioWriteBytes"] = json!(total_io_write);
     let zero = telemetry_zero_aggregate();
-    let last_error = snapshot
-        .processes
-        .error
-        .as_ref()
-        .map(|error| error.message.clone());
     json!({
         "readAt": read_at,
-        "sampleIntervalMs": 5000,
+        "sampleIntervalMs": TELEMETRY_SAMPLE_INTERVAL_MS,
         "processes": processes,
         "groups": {
             "backend": backend,
             "electron": zero.clone(),
             "monitor": zero.clone(),
             "allT3": {
-                "processCount": snapshot.processes.processes.len(),
+                "processCount": latest_processes.len(),
                 "currentCpuPercent": total_cpu,
-                "cpuTimeMs": 0,
+                "cpuTimeMs": total_cpu_time,
                 "currentRssBytes": total_rss,
-                "peakRssBytes": total_rss,
-                "ioReadBytes": 0,
-                "ioWriteBytes": 0,
+                "peakRssBytes": total_peak,
+                "ioReadBytes": total_io_read,
+                "ioWriteBytes": total_io_write,
                 "ioReadBytesPerSecond": 0.0,
                 "ioWriteBytesPerSecond": 0.0,
                 "processStarts": 0,
@@ -10956,7 +11445,7 @@ async fn resource_telemetry_snapshot_value() -> Value {
             "native": {
                 "status": "degraded",
                 "lastSampleAt": read_at,
-                "lastError": last_error,
+                "lastError": Value::Null,
             },
             "desktop": {
                 "status": "unavailable",
@@ -10967,8 +11456,8 @@ async fn resource_telemetry_snapshot_value() -> Value {
             "sidecarPid": Value::Null,
             "restartCount": 0,
             "collectionDurationMicros": 0,
-            "scannedProcessCount": snapshot.processes.process_count,
-            "retainedProcessCount": 0,
+            "scannedProcessCount": latest_processes.len(),
+            "retainedProcessCount": latest_processes.len(),
             "inaccessibleProcessCount": 0,
         },
     })
@@ -10985,7 +11474,7 @@ async fn resource_telemetry_stream(
     let mut tick = tokio::time::interval(std::time::Duration::from_secs(5));
     tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
     loop {
-        let snapshot = resource_telemetry_snapshot_value().await;
+        let snapshot = resource_telemetry_snapshot_value(app).await;
         tx.send(chunk_frame(id, vec![snapshot]))
             .await
             .map_err(|_| "connection closed".to_string())?;

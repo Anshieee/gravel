@@ -109,6 +109,18 @@ pub(crate) struct Snapshot {
     pub read_bytes_per_second: Option<f64>,
     pub write_bytes_per_second: Option<f64>,
     pub host: HostResources,
+    /// Cumulative per-process counters (including the server itself,
+    /// which `processes` excludes) for the telemetry history ring.
+    pub process_totals: Vec<ProcessTotal>,
+}
+
+#[derive(Debug, Clone)]
+pub(crate) struct ProcessTotal {
+    pub pid: u32,
+    pub start_time_ms: u64,
+    pub cpu_time_ms: u64,
+    pub io_read_bytes: Option<u64>,
+    pub io_write_bytes: Option<u64>,
 }
 
 #[derive(Default)]
@@ -231,6 +243,17 @@ fn snapshot_from_samples(
     }
 
     let server = current.processes.get(&server_pid);
+    let process_totals: Vec<ProcessTotal> = current
+        .processes
+        .values()
+        .map(|row| ProcessTotal {
+            pid: row.pid,
+            start_time_ms: process_start_ms(&current, row).unwrap_or(now),
+            cpu_time_ms: (row.cpu_ticks as f64 * 1000.0 / ticks_per_second) as u64,
+            io_read_bytes: row.io.map(|(read, _)| read),
+            io_write_bytes: row.io.map(|(_, write)| write),
+        })
+        .collect();
     let processes: Vec<_> = current
         .processes
         .values()
@@ -274,6 +297,7 @@ fn snapshot_from_samples(
         server_rss_bytes: server.map(|row| row.rss_bytes),
         read_bytes_per_second: rates.map(|rate| rate.0),
         write_bytes_per_second: rates.map(|rate| rate.1),
+        process_totals,
         host: HostResources {
             sampled_at: now,
             cpu_utilization,

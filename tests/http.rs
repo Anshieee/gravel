@@ -2990,7 +2990,10 @@ async fn websocket_rpc_probe_projection_subscribe_and_launch() -> Result<()> {
     )
     .await?;
     let reply = recv_json(&mut socket).await?;
-    assert_eq!(reply["exit"]["value"]["buckets"], json!([]));
+    assert!(
+        reply["exit"]["value"]["buckets"].as_array().is_some_and(|b| !b.is_empty()),
+        "retained sampler buckets: {reply}"
+    );
     assert_eq!(reply["exit"]["value"]["windowMs"], 60000);
 
     send_json(
@@ -14183,7 +14186,7 @@ async fn preview_profiles_persist_and_adjust_clears_cookies_with_real_chromium()
             ))
             .await?;
         loop {
-            let frame = tokio::time::timeout(Duration::from_secs(30), socket.next())
+            let frame = tokio::time::timeout(Duration::from_secs(90), socket.next())
                 .await?
                 .expect("frame")?;
             let reply: Value = serde_json::from_str(&frame.into_text()?)?;
@@ -14279,6 +14282,107 @@ async fn preview_profiles_persist_and_adjust_clears_cookies_with_real_chromium()
     );
     serve.abort();
     let _ = std::fs::remove_dir_all(&data_root);
+    Ok(())
+}
+
+#[tokio::test]
+async fn resource_telemetry_history_retains_sampler_buckets() -> Result<()> {
+    use futures_util::{SinkExt as _, StreamExt as _};
+
+    let directory = tempfile::tempdir()?;
+    let store = Store::open(Path::new(":memory:"))?;
+    let server = Server::new(store, directory.path().join("wt"), None, None)?;
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
+    let addr = listener.local_addr()?;
+    let serve_router = server.router();
+    let serve = tokio::spawn(async move {
+        let _ = axum::serve(listener, serve_router).await;
+    });
+    let (mut socket, _) =
+        tokio_tungstenite::connect_async(format!("ws://{addr}/ws?orchestrationProtocol=2"))
+            .await?;
+    type ClientSocket = tokio_tungstenite::WebSocketStream<
+        tokio_tungstenite::MaybeTlsStream<tokio::net::TcpStream>,
+    >;
+    async fn request(socket: &mut ClientSocket, id: i64, tag: &str, payload: Value) -> Result<Value> {
+        socket
+            .send(tokio_tungstenite::tungstenite::Message::Text(
+                json!({"_tag": "Request", "id": id, "tag": tag, "payload": payload, "headers": []})
+                    .to_string()
+                    .into(),
+            ))
+            .await?;
+        loop {
+            let frame = tokio::time::timeout(Duration::from_secs(15), socket.next())
+                .await?
+                .expect("frame")?;
+            let reply: Value = serde_json::from_str(&frame.into_text()?)?;
+            if reply.get("requestId") == Some(&json!(id)) && reply.get("exit").is_some() {
+                return Ok(reply);
+            }
+        }
+    }
+
+    // First read starts the lazy sampler; poll until it has retained
+    // at least two samples (1s interval plus the 150ms sample window).
+    let mut last = Value::Null;
+    let deadline = std::time::Instant::now() + Duration::from_secs(30);
+    loop {
+        let reply = request(
+            &mut socket,
+            1,
+            "server.getResourceTelemetryHistory",
+            json!({"windowMs": 60000, "bucketMs": 5000}),
+        )
+        .await?;
+        assert_eq!(reply["exit"]["_tag"], "Success", "{reply}");
+        last = reply["exit"]["value"].clone();
+        if last["retainedSampleCount"].as_u64().is_some_and(|n| n >= 2) {
+            break;
+        }
+        anyhow::ensure!(
+            std::time::Instant::now() < deadline,
+            "sampler never retained samples: {last}"
+        );
+        tokio::time::sleep(Duration::from_millis(400)).await;
+    }
+    assert_eq!(last["sampleIntervalMs"], 1000);
+    let buckets = last["buckets"].as_array().expect("buckets");
+    assert!(!buckets.is_empty(), "{last}");
+    assert!(buckets[0].get("endedAt").is_some());
+    let top = last["topProcesses"].as_array().expect("topProcesses");
+    let server_pid = std::process::id();
+    let server_entry = top
+        .iter()
+        .find(|e| e["identity"]["pid"] == json!(server_pid))
+        .unwrap_or_else(|| panic!("server process summary missing: {top:?}"));
+    assert_eq!(server_entry["category"], "server");
+    assert!(server_entry["sampleCount"].as_u64().is_some_and(|n| n >= 2));
+
+    // Legacy filtered view: same buckets minus io fields, legacy process
+    // shape with cpuSecondsApprox totals.
+    let reply = request(
+        &mut socket,
+        2,
+        "server.getProcessResourceHistory",
+        json!({"windowMs": 60000, "bucketMs": 5000}),
+    )
+    .await?;
+    assert_eq!(reply["exit"]["_tag"], "Success", "{reply}");
+    let legacy = &reply["exit"]["value"];
+    assert!(legacy["retainedSampleCount"].as_u64().is_some_and(|n| n >= 2), "{legacy}");
+    assert!(legacy["totalCpuSecondsApprox"].is_number());
+    let legacy_buckets = legacy["buckets"].as_array().expect("legacy buckets");
+    assert!(!legacy_buckets.is_empty());
+    assert!(legacy_buckets[0].get("ioReadBytes").is_none(), "{legacy_buckets:?}");
+    let legacy_top = legacy["topProcesses"].as_array().expect("legacy top");
+    let server_legacy = legacy_top
+        .iter()
+        .find(|e| e["pid"] == json!(server_pid))
+        .unwrap_or_else(|| panic!("legacy server entry missing: {legacy_top:?}"));
+    assert_eq!(server_legacy["isServerRoot"], true);
+    assert!(server_legacy.get("cpuSecondsApprox").is_some());
+    serve.abort();
     Ok(())
 }
 

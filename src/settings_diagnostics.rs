@@ -264,7 +264,7 @@ async fn render_diagnostics(app: &App, headers: &HeaderMap, notice: Option<&str>
         None,
         r#"<p class="diagnostic-notice">No process resource samples are retained.</p>"#,
     );
-    let trace = ws::trace_diagnostics_value();
+    let trace = ws::trace_diagnostics_value(app);
     section(
         &mut content,
         "Trace Diagnostics",

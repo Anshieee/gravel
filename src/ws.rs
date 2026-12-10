@@ -375,9 +375,21 @@ async fn dispatch(
                 if silent {
                     return;
                 }
-                if let Err(defect) =
-                    stream_loop(&app, principal, &stream_tag, &payload, &stream_id, &tx, &stream_conn_id).await
-                {
+                let trace_start_ns = trace_unix_nano();
+                let trace_started = std::time::Instant::now();
+                let stream_result =
+                    stream_loop(&app, principal, &stream_tag, &payload, &stream_id, &tx, &stream_conn_id).await;
+                emit_trace_span(
+                    &app,
+                    &stream_tag,
+                    trace_start_ns,
+                    trace_started.elapsed().as_secs_f64() * 1000.0,
+                    match &stream_result {
+                        Ok(()) => TraceOutcome::Interrupted,
+                        Err(defect) => TraceOutcome::Failure(defect.clone()),
+                    },
+                );
+                if let Err(defect) = stream_result {
                     let _ = tx.send(exit_die(&stream_id, &defect)).await;
                 }
             });
@@ -635,7 +647,19 @@ async fn dispatch(
             let known = tag.clone();
             let unary_conn_id = conn_id.to_string();
             let join = tokio::spawn(async move {
+                let trace_start_ns = trace_unix_nano();
+                let trace_started = std::time::Instant::now();
                 let result = handle_unary(&app, principal, &known, &payload, &unary_conn_id).await;
+                emit_trace_span(
+                    &app,
+                    &known,
+                    trace_start_ns,
+                    trace_started.elapsed().as_secs_f64() * 1000.0,
+                    match &result {
+                        Ok(_) => TraceOutcome::Success,
+                        Err(defect) => TraceOutcome::Failure(defect.clone()),
+                    },
+                );
                 if silent {
                     return;
                 }
@@ -712,7 +736,7 @@ async fn handle_unary(
             workspace_add_task_folder_repository(app, payload).await
         }
         "server.getProviderRuntimeModeLimits" => provider_runtime_mode_limits(payload),
-        "server.getTraceDiagnostics" => Ok(trace_diagnostics_value()),
+        "server.getTraceDiagnostics" => Ok(trace_diagnostics_value(app)),
         "server.getProcessDiagnostics" => serde_json::to_value(crate::diagnostics::sample().await.processes)
             .map_err(|error| error.to_string()),
         "server.signalProcess" => {
@@ -9923,31 +9947,483 @@ async fn prepare_pull_request_thread(app: &App, payload: &Value) -> Result<Value
     }))
 }
 
-pub(crate) fn trace_diagnostics_value() -> Value {
-    let cwd = std::env::current_dir()
-        .map(|path| path.to_string_lossy().into_owned())
-        .unwrap_or_else(|_| ".".to_string());
-    json!({
-        "traceFilePath": format!("{cwd}/logs"),
-        "scannedFilePaths": [],
-        "readAt": now_iso(),
-        "recordCount": 0,
-        "parseErrorCount": 0,
-        "firstSpanAt": null,
-        "lastSpanAt": null,
-        "failureCount": 0,
-        "interruptionCount": 0,
-        "slowSpanThresholdMs": 0,
-        "slowSpanCount": 0,
-        "logLevelCounts": {},
-        "topSpansByCount": [],
-        "slowestSpans": [],
-        "commonFailures": [],
-        "latestFailures": [],
-        "latestWarningAndErrorLogs": [],
-        "partialFailure": null,
-        "error": null,
-    })
+const TRACE_MAX_BYTES: u64 = 10 * 1024 * 1024;
+const TRACE_MAX_FILES: usize = 10;
+const TRACE_SLOW_THRESHOLD_MS: f64 = 1000.0;
+
+fn trace_unix_nano() -> u128 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0, |d| d.as_nanos())
+}
+
+pub(crate) fn trace_file_path(app: &App) -> std::path::PathBuf {
+    data_base(app).join("logs/server.trace.ndjson")
+}
+
+/// Rotated paths oldest-first: `<path>.<maxFiles>` … `<path>.1`, `<path>`
+/// (upstream `toRotatedTracePaths`).
+fn trace_rotated_paths(main: &std::path::Path) -> Vec<std::path::PathBuf> {
+    let mut paths: Vec<std::path::PathBuf> = (1..=TRACE_MAX_FILES)
+        .rev()
+        .map(|i| {
+            let mut text = main.to_string_lossy().into_owned();
+            text.push_str(&format!(".{i}"));
+            std::path::PathBuf::from(text)
+        })
+        .collect();
+    paths.push(main.to_path_buf());
+    paths
+}
+
+enum TraceOutcome {
+    Success,
+    Failure(String),
+    Interrupted,
+}
+
+/// Append one NDJSON span record for a completed RPC (unary success /
+/// failure, or a stream closing), rotating at 10 MiB like upstream's
+/// file tracer. Best-effort: tracing never breaks request handling.
+fn emit_trace_span(
+    app: &App,
+    name: &str,
+    start_ns: u128,
+    duration_ms: f64,
+    outcome: TraceOutcome,
+) {
+    let end_ns = start_ns.saturating_add((duration_ms * 1_000_000.0) as u128);
+    let trace_id = crate::server::random_hex::<16>().unwrap_or_default();
+    let span_id = crate::server::random_hex::<8>().unwrap_or_default();
+    let (exit, status, interrupted) = match &outcome {
+        TraceOutcome::Success => (
+            json!({ "_tag": "Success" }),
+            json!({ "code": "0" }),
+            false,
+        ),
+        TraceOutcome::Failure(cause) => (
+            json!({ "_tag": "Failure", "cause": cause }),
+            json!({ "code": "2", "message": cause }),
+            false,
+        ),
+        TraceOutcome::Interrupted => (
+            json!({ "_tag": "Interrupted" }),
+            json!({ "code": "1", "message": "Interrupted" }),
+            true,
+        ),
+    };
+    let mut attributes = json!({ "rpc.method": name });
+    if interrupted {
+        attributes["effect.fiber.interrupted"] = json!(true);
+    }
+    let record = json!({
+        "name": name,
+        "traceId": trace_id,
+        "spanId": span_id,
+        "startTimeUnixNano": start_ns.to_string(),
+        "endTimeUnixNano": end_ns.to_string(),
+        "durationMs": duration_ms,
+        "exit": exit,
+        "status": status,
+        "attributes": attributes,
+        "events": [],
+    });
+    let path = trace_file_path(app);
+    if let Some(parent) = path.parent() {
+        let _ = std::fs::create_dir_all(parent);
+    }
+    if let Ok(meta) = std::fs::metadata(&path)
+        && meta.len() >= TRACE_MAX_BYTES
+    {
+        for i in (1..=TRACE_MAX_FILES).rev() {
+            let from = std::path::PathBuf::from(format!("{}.{}", path.display(), i));
+            if from.exists() {
+                let to = std::path::PathBuf::from(format!("{}.{}", path.display(), i + 1));
+                let _ = std::fs::rename(&from, &to);
+            }
+        }
+        let first_backup = std::path::PathBuf::from(format!("{}.1", path.display()));
+        let _ = std::fs::rename(&path, &first_backup);
+    }
+    use std::io::Write as _;
+    if let Ok(mut file) = std::fs::OpenOptions::new().create(true).append(true).open(&path) {
+        let _ = writeln!(file, "{record}");
+    }
+}
+
+#[derive(Clone)]
+struct SpanOccurrence {
+    name: String,
+    duration_ms: f64,
+    ended_ms: i64,
+    trace_id: String,
+    span_id: String,
+}
+
+#[derive(Clone)]
+struct RecentFailure {
+    occurrence: SpanOccurrence,
+    cause: String,
+}
+
+#[derive(Clone)]
+struct LogEvent {
+    span_name: String,
+    level: String,
+    message: String,
+    seen_ms: i64,
+    trace_id: String,
+    span_id: String,
+}
+
+fn insert_bounded<T>(items: &mut Vec<T>, item: T, limit: usize, order: impl Fn(&T, &T) -> std::cmp::Ordering) {
+    use std::cmp::Ordering;
+    if items.len() >= limit
+        && let Some(last) = items.last()
+        && order(&item, last) != Ordering::Less
+    {
+        return;
+    }
+    items.push(item);
+    items.sort_by(order);
+    items.truncate(limit);
+}
+
+fn nano_to_ms(value: Option<&str>) -> Option<i64> {
+    let text = value?.trim();
+    if text.is_empty() {
+        return None;
+    }
+    text.parse::<u128>().ok().map(|n| (n / 1_000_000) as i64)
+}
+
+fn json_text(value: Option<&Value>) -> Option<String> {
+    value
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_string)
+}
+
+/// Port of upstream `makeTraceDiagnosticsAggregator` + rotated-file read
+/// (`TraceDiagnostics.ts`): counts, top-10 by count, slowest-10 (closed
+/// subscriptions excluded), common/recent failures, warning/error logs.
+pub(crate) fn trace_diagnostics_value(app: &App) -> Value {
+    let main = trace_file_path(app);
+    let paths = trace_rotated_paths(&main);
+    let scanned: Vec<String> = paths.iter().map(|p| p.to_string_lossy().into_owned()).collect();
+    let read_at = now_iso();
+
+    let mut parse_error_count = 0usize;
+    let mut record_count = 0usize;
+    let mut failure_count = 0usize;
+    let mut interruption_count = 0usize;
+    let mut slow_span_count = 0usize;
+    let mut first_span_ms: Option<i64> = None;
+    let mut last_span_ms: Option<i64> = None;
+    let mut spans_by_name: std::collections::HashMap<String, (usize, usize, f64, f64)> =
+        Default::default();
+    let mut failures_by_key: std::collections::HashMap<
+        String,
+        (String, String, usize, i64, String, String),
+    > = Default::default();
+    let mut latest_failures: Vec<RecentFailure> = Vec::new();
+    let mut slowest: Vec<SpanOccurrence> = Vec::new();
+    let mut latest_logs: Vec<LogEvent> = Vec::new();
+    let mut log_level_counts: std::collections::BTreeMap<String, usize> = Default::default();
+
+    let mut found_file = false;
+    let mut read_failure: Option<String> = None;
+    for path in &paths {
+        let bytes = match std::fs::read(path) {
+            Ok(bytes) => {
+                found_file = true;
+                bytes
+            }
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => continue,
+            Err(error) => {
+                if read_failure.is_none() {
+                    read_failure = Some(format!(
+                        "Failed to read local trace file '{}': {error}",
+                        path.display()
+                    ));
+                }
+                continue;
+            }
+        };
+        let text = String::from_utf8_lossy(&bytes);
+        for line in text.lines() {
+            if line.trim().is_empty() {
+                continue;
+            }
+            let Ok(parsed) = serde_json::from_str::<Value>(line) else {
+                parse_error_count += 1;
+                continue;
+            };
+            if !parsed.is_object() {
+                parse_error_count += 1;
+                continue;
+            }
+            let name = json_text(parsed.get("name"));
+            let trace_id = json_text(parsed.get("traceId"));
+            let span_id = json_text(parsed.get("spanId"));
+            let duration_ms = parsed.get("durationMs").and_then(Value::as_f64).filter(|n| n.is_finite());
+            let ended_ms = nano_to_ms(parsed.get("endTimeUnixNano").and_then(Value::as_str));
+            let started_ms = nano_to_ms(parsed.get("startTimeUnixNano").and_then(Value::as_str));
+            let (Some(name), Some(trace_id), Some(span_id), Some(duration_ms), Some(ended_ms)) =
+                (name, trace_id, span_id, duration_ms, ended_ms)
+            else {
+                parse_error_count += 1;
+                continue;
+            };
+            record_count += 1;
+            if let Some(started) = started_ms {
+                first_span_ms = Some(first_span_ms.map_or(started, |f: i64| f.min(started)));
+            }
+            last_span_ms = Some(last_span_ms.map_or(ended_ms, |l: i64| l.max(ended_ms)));
+            let exit = parsed.get("exit");
+            let exit_tag = exit
+                .and_then(|e| e.get("_tag"))
+                .and_then(Value::as_str)
+                .unwrap_or_default();
+            let status = parsed.get("status").cloned().unwrap_or(Value::Null);
+            let attributes = parsed.get("attributes").cloned().unwrap_or(Value::Null);
+            let status_code = status.get("code").and_then(Value::as_str).unwrap_or_default();
+            let is_failure = exit_tag == "Failure" || status_code == "2";
+            let is_interrupted = exit_tag == "Interrupted"
+                || attributes.get("effect.fiber.interrupted") == Some(&Value::Bool(true))
+                || (status_code == "1"
+                    && status.get("message").and_then(Value::as_str) == Some("Interrupted"));
+            if is_failure {
+                failure_count += 1;
+            }
+            if is_interrupted {
+                interruption_count += 1;
+            }
+            let entry = spans_by_name.entry(name.clone()).or_default();
+            entry.0 += 1;
+            entry.2 += duration_ms;
+            entry.3 = entry.3.max(duration_ms);
+            if is_failure {
+                entry.1 += 1;
+            }
+            let occurrence = SpanOccurrence {
+                name: name.clone(),
+                duration_ms,
+                ended_ms,
+                trace_id: trace_id.clone(),
+                span_id: span_id.clone(),
+            };
+            let rpc_method = attributes
+                .get("rpc.method")
+                .and_then(Value::as_str)
+                .unwrap_or_default();
+            let is_closed_subscription =
+                is_interrupted && STREAM_METHODS.contains(&rpc_method);
+            if !is_closed_subscription {
+                if duration_ms >= TRACE_SLOW_THRESHOLD_MS {
+                    slow_span_count += 1;
+                }
+                insert_bounded(&mut slowest, occurrence.clone(), 10, |a, b| {
+                    b.duration_ms.partial_cmp(&a.duration_ms).unwrap_or(std::cmp::Ordering::Equal)
+                });
+            }
+            if is_failure {
+                let cause = if exit_tag == "Failure" {
+                    exit
+                        .and_then(|e| e.get("cause"))
+                        .and_then(Value::as_str)
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty())
+                        .unwrap_or("Failure")
+                        .to_string()
+                } else {
+                    status
+                        .get("message")
+                        .and_then(Value::as_str)
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty())
+                        .unwrap_or("Failure")
+                        .to_string()
+                };
+                insert_bounded(&mut latest_failures, RecentFailure { occurrence: occurrence.clone(), cause: cause.clone() }, 20, |a, b| {
+                    b.occurrence.ended_ms.cmp(&a.occurrence.ended_ms)
+                });
+                let key = format!("{name}\0{cause}");
+                let existing = failures_by_key.get(&key);
+                let is_latest = existing.is_none_or(|e| ended_ms > e.3);
+                let next = match existing {
+                    Some(e) => (
+                        name.clone(),
+                        cause.clone(),
+                        e.2 + 1,
+                        if is_latest { ended_ms } else { e.3 },
+                        if is_latest { trace_id.clone() } else { e.4.clone() },
+                        if is_latest { span_id.clone() } else { e.5.clone() },
+                    ),
+                    None => (name.clone(), cause.clone(), 1, ended_ms, trace_id.clone(), span_id.clone()),
+                };
+                failures_by_key.insert(key, next);
+            }
+            if let Some(events) = parsed.get("events").and_then(Value::as_array) {
+                for event in events {
+                    let Some(level) = event
+                        .get("attributes")
+                        .and_then(|a| a.get("effect.logLevel"))
+                        .and_then(Value::as_str)
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty())
+                    else {
+                        continue;
+                    };
+                    *log_level_counts.entry(level.to_string()).or_default() += 1;
+                    let normalized = level.to_ascii_lowercase();
+                    if !matches!(normalized.as_str(), "warning" | "warn" | "error" | "fatal") {
+                        continue;
+                    }
+                    let seen_ms = nano_to_ms(event.get("timeUnixNano").and_then(Value::as_str))
+                        .unwrap_or(ended_ms);
+                    let message = event
+                        .get("name")
+                        .and_then(Value::as_str)
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty())
+                        .unwrap_or("Log event")
+                        .to_string();
+                    insert_bounded(&mut latest_logs, LogEvent {
+                        span_name: name.clone(),
+                        level: level.to_string(),
+                        message,
+                        seen_ms,
+                        trace_id: trace_id.clone(),
+                        span_id: span_id.clone(),
+                    }, 20, |a, b| b.seen_ms.cmp(&a.seen_ms));
+                }
+            }
+        }
+    }
+
+    let trace_file_path = main.to_string_lossy().into_owned();
+    if !found_file {
+        let (kind, message) = match &read_failure {
+            Some(message) => ("trace-file-read-failed", message.clone()),
+            None => ("trace-file-not-found", "No local trace files were found.".to_string()),
+        };
+        return json!({
+            "traceFilePath": trace_file_path,
+            "scannedFilePaths": scanned,
+            "readAt": read_at,
+            "recordCount": 0,
+            "parseErrorCount": 0,
+            "firstSpanAt": Value::Null,
+            "lastSpanAt": Value::Null,
+            "failureCount": 0,
+            "interruptionCount": 0,
+            "slowSpanThresholdMs": TRACE_SLOW_THRESHOLD_MS as i64,
+            "slowSpanCount": 0,
+            "logLevelCounts": {},
+            "topSpansByCount": [],
+            "slowestSpans": [],
+            "commonFailures": [],
+            "latestFailures": [],
+            "latestWarningAndErrorLogs": [],
+            "partialFailure": Value::Null,
+            "error": { "kind": kind, "message": message },
+        });
+    }
+
+    let mut top: Vec<Value> = spans_by_name
+        .into_iter()
+        .map(|(name, (count, failures, total, max))| {
+            json!({
+                "name": name,
+                "count": count,
+                "failureCount": failures,
+                "totalDurationMs": total,
+                "averageDurationMs": if count > 0 { total / count as f64 } else { 0.0 },
+                "maxDurationMs": max,
+            })
+        })
+        .collect();
+    top.sort_by(|a, b| {
+        let count_cmp = b["count"].as_u64().cmp(&a["count"].as_u64());
+        if count_cmp != std::cmp::Ordering::Equal {
+            return count_cmp;
+        }
+        b["maxDurationMs"]
+            .as_f64()
+            .partial_cmp(&a["maxDurationMs"].as_f64())
+            .unwrap_or(std::cmp::Ordering::Equal)
+    });
+    top.truncate(10);
+    let mut common: Vec<Value> = failures_by_key
+        .into_values()
+        .map(|(name, cause, count, last_seen, trace_id, span_id)| {
+            json!({
+                "name": name,
+                "cause": cause,
+                "count": count,
+                "lastSeenAt": iso_utc(last_seen / 1000),
+                "traceId": trace_id,
+                "spanId": span_id,
+            })
+        })
+        .collect();
+    common.sort_by(|a, b| {
+        let count_cmp = b["count"].as_u64().cmp(&a["count"].as_u64());
+        if count_cmp != std::cmp::Ordering::Equal {
+            return count_cmp;
+        }
+        b["lastSeenAt"].as_str().cmp(&a["lastSeenAt"].as_str())
+    });
+    common.truncate(10);
+
+    let mut result = json!({
+        "traceFilePath": trace_file_path,
+        "scannedFilePaths": scanned,
+        "readAt": read_at,
+        "recordCount": record_count,
+        "parseErrorCount": parse_error_count,
+        "firstSpanAt": first_span_ms.map(|ms| Value::String(iso_utc(ms / 1000))),
+        "lastSpanAt": last_span_ms.map(|ms| Value::String(iso_utc(ms / 1000))),
+        "failureCount": failure_count,
+        "interruptionCount": interruption_count,
+        "slowSpanThresholdMs": TRACE_SLOW_THRESHOLD_MS as i64,
+        "slowSpanCount": slow_span_count,
+        "logLevelCounts": log_level_counts,
+        "topSpansByCount": top,
+        "slowestSpans": slowest.iter().map(|o| json!({
+            "name": o.name,
+            "durationMs": o.duration_ms,
+            "endedAt": iso_utc(o.ended_ms / 1000),
+            "traceId": o.trace_id,
+            "spanId": o.span_id,
+        })).collect::<Vec<_>>(),
+        "commonFailures": common,
+        "latestFailures": latest_failures.iter().map(|f| json!({
+            "name": f.occurrence.name,
+            "cause": f.cause,
+            "durationMs": f.occurrence.duration_ms,
+            "endedAt": iso_utc(f.occurrence.ended_ms / 1000),
+            "traceId": f.occurrence.trace_id,
+            "spanId": f.occurrence.span_id,
+        })).collect::<Vec<_>>(),
+        "latestWarningAndErrorLogs": latest_logs.iter().map(|l| json!({
+            "spanName": l.span_name,
+            "level": l.level,
+            "message": l.message,
+            "seenAt": iso_utc(l.seen_ms / 1000),
+            "traceId": l.trace_id,
+            "spanId": l.span_id,
+        })).collect::<Vec<_>>(),
+        "partialFailure": Value::Null,
+        "error": Value::Null,
+    });
+    if let Some(message) = read_failure {
+        result["partialFailure"] = json!(true);
+        result["error"] = json!({ "kind": "trace-file-read-failed", "message": message });
+    }
+    result
 }
 
 /// One process row in a retained telemetry sample.

@@ -14387,6 +14387,100 @@ async fn resource_telemetry_history_retains_sampler_buckets() -> Result<()> {
 }
 
 #[tokio::test]
+async fn trace_diagnostics_aggregates_seeded_and_live_spans() -> Result<()> {
+    use futures_util::{SinkExt as _, StreamExt as _};
+
+    let directory = tempfile::tempdir()?;
+    let logs = directory.path().join("logs");
+    std::fs::create_dir_all(&logs)?;
+    let base_ms: i64 = 1_767_225_600_000;
+    let nano = |ms_offset: i64| ((base_ms + ms_offset) * 1_000_000).to_string();
+    let seeded = format!(
+        "{{\"name\":\"seeded.slow\",\"traceId\":\"t1\",\"spanId\":\"s1\",\"startTimeUnixNano\":\"{}\",\"endTimeUnixNano\":\"{}\",\"durationMs\":1500,\"exit\":{{\"_tag\":\"Success\"}},\"status\":{{\"code\":\"0\"}},\"attributes\":{{\"rpc.method\":\"seeded.slow\"}},\"events\":[{{\"name\":\"careful now\",\"timeUnixNano\":\"{}\",\"attributes\":{{\"effect.logLevel\":\"Warning\"}}}}]}}\n{{\"name\":\"seeded.fail\",\"traceId\":\"t2\",\"spanId\":\"s2\",\"startTimeUnixNano\":\"{}\",\"endTimeUnixNano\":\"{}\",\"durationMs\":5,\"exit\":{{\"_tag\":\"Failure\",\"cause\":\"boom\"}},\"status\":{{\"code\":\"2\",\"message\":\"boom\"}},\"attributes\":{{}}}}\nnot json{{\n",
+        nano(0),
+        nano(1500),
+        nano(100),
+        nano(2000),
+        nano(2005),
+    );
+    std::fs::write(logs.join("server.trace.ndjson"), seeded)?;
+    let backup = format!(
+        "{{\"name\":\"seeded.slow\",\"traceId\":\"t0\",\"spanId\":\"s0\",\"startTimeUnixNano\":\"{}\",\"endTimeUnixNano\":\"{}\",\"durationMs\":2500,\"exit\":{{\"_tag\":\"Success\"}},\"status\":{{\"code\":\"0\"}},\"attributes\":{{}}}}\n",
+        nano(-5000),
+        nano(-2500),
+    );
+    std::fs::write(logs.join("server.trace.ndjson.1"), backup)?;
+
+    let store = Store::open(Path::new(":memory:"))?;
+    let server = Server::new(store, directory.path().join("wt"), None, None)?;
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
+    let addr = listener.local_addr()?;
+    let serve_router = server.router();
+    let serve = tokio::spawn(async move {
+        let _ = axum::serve(listener, serve_router).await;
+    });
+    let (mut socket, _) =
+        tokio_tungstenite::connect_async(format!("ws://{addr}/ws?orchestrationProtocol=2"))
+            .await?;
+    type ClientSocket = tokio_tungstenite::WebSocketStream<
+        tokio_tungstenite::MaybeTlsStream<tokio::net::TcpStream>,
+    >;
+    async fn request(socket: &mut ClientSocket, id: i64, tag: &str, payload: Value) -> Result<Value> {
+        socket
+            .send(tokio_tungstenite::tungstenite::Message::Text(
+                json!({"_tag": "Request", "id": id, "tag": tag, "payload": payload, "headers": []})
+                    .to_string()
+                    .into(),
+            ))
+            .await?;
+        loop {
+            let frame = tokio::time::timeout(Duration::from_secs(15), socket.next())
+                .await?
+                .expect("frame")?;
+            let reply: Value = serde_json::from_str(&frame.into_text()?)?;
+            if reply.get("requestId") == Some(&json!(id)) && reply.get("exit").is_some() {
+                return Ok(reply);
+            }
+        }
+    }
+
+    // Live spans: one success (probe), one failure (terminal.open w/o ids).
+    let reply = request(&mut socket, 1, "server.probe", json!({})).await?;
+    assert_eq!(reply["exit"]["_tag"], "Success", "{reply}");
+    let reply = request(&mut socket, 2, "terminal.open", json!({})).await?;
+    assert_eq!(reply["exit"]["_tag"], "Failure", "{reply}");
+
+    let reply = request(&mut socket, 3, "server.getTraceDiagnostics", json!({})).await?;
+    assert_eq!(reply["exit"]["_tag"], "Success", "{reply}");
+    let value = &reply["exit"]["value"];
+    assert!(
+        value["traceFilePath"].as_str().unwrap().ends_with("logs/server.trace.ndjson"),
+        "{value}"
+    );
+    assert_eq!(value["scannedFilePaths"].as_array().unwrap().len(), 11);
+    assert_eq!(value["recordCount"], 5, "{value}");
+    assert_eq!(value["parseErrorCount"], 1);
+    assert_eq!(value["failureCount"], 2, "{value}");
+    assert_eq!(value["slowSpanThresholdMs"], 1000);
+    assert_eq!(value["slowSpanCount"], 2);
+    assert_eq!(value["topSpansByCount"][0]["name"], "seeded.slow");
+    assert_eq!(value["topSpansByCount"][0]["count"], 2);
+    assert_eq!(value["slowestSpans"][0]["durationMs"], 2500.0);
+    let common = value["commonFailures"].as_array().unwrap();
+    assert!(
+        common.iter().any(|f| f["name"] == "seeded.fail" && f["cause"] == "boom" && f["count"] == 1),
+        "{common:?}"
+    );
+    let logs_out = value["latestWarningAndErrorLogs"].as_array().unwrap();
+    assert_eq!(logs_out.len(), 1, "{logs_out:?}");
+    assert_eq!(logs_out[0]["message"], "careful now");
+    assert_eq!(logs_out[0]["level"], "Warning");
+    assert_eq!(value["logLevelCounts"]["Warning"], 1);
+    serve.abort();
+    Ok(())
+}
+
+#[tokio::test]
 async fn filesystem_browse_lists_folders_naturally_and_filters_hidden() -> Result<()> {
     use futures_util::{SinkExt as _, StreamExt as _};
 

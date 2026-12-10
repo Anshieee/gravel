@@ -2,8 +2,8 @@
 
 ## Handoff (2026-12-10, project-model + terminal batches)
 
-Current exact status-column counts: **92 Exercised / 393 Partial / 27
-Pending / 0 Unverified**. `cargo test` is green (379 unit + 90 HTTP,
+Current exact status-column counts: **93 Exercised / 392 Partial / 27
+Pending / 0 Unverified**. `cargo test` is green (379 unit + 91 HTTP,
 mobile/desktop suites included) and `cargo build` succeeds; the worktree is
 clean at the commit that records this handoff. No provider cap was hit and
 no new externally blocked dependency surfaced.
@@ -120,6 +120,15 @@ cumulative-counter interval deltas (legacy filtered view included),
 and the live telemetry stream now reports real cpuTimeMs/io/peak
 counters from the ring. Exercised by
 `resource_telemetry_history_retains_sampler_buckets`.
+
+Just finished in the trace batch: every unary/stream RPC now emits an
+NDJSON span (success/failure/interrupted) to
+`<data-dir>/logs/server.trace.ndjson` with upstream 10 MiB ×10
+rotation, and `server.getTraceDiagnostics` aggregates rotated files
+with the upstream rules (top/slowest/common failures, closed-
+subscription exclusion, warning/error logs, not-found/read-failed
+errors). Exercised by
+`trace_diagnostics_aggregates_seeded_and_live_spans`.
 
 Next three batches:
 
@@ -914,7 +923,7 @@ snapshots instead of domain events/patches. Method strings are the raw
 | `server.setAcpRegistryProvider` | WS honest defect (requires a provider instance) | Partial | Implemented alongside |
 | `server.disableAcpRegistryProvider` | WS honest defect (same) | Partial | Implemented alongside |
 | `server.logoutAcpRegistry` | WS honest defect (same) | Partial | Implemented alongside |
-| `server.getTraceDiagnostics` | WS (`src/ws.rs`: zero-count result over the logs dir; stderr tracing only) | Partial | Exercised 2026-12-09 over a real websocket. Gaps: no span files are scanned (counts always zero), slowSpanThresholdMs 0 = unconfigured |
+| `server.getTraceDiagnostics` | WS (`src/ws.rs`: NDJSON spans emitted per unary/stream RPC to `<data-dir>/logs/server.trace.ndjson` with 10 MiB rotation ×10 backups; aggregator ported from upstream `TraceDiagnostics.ts` — counts, top-10, slowest-10 excluding closed subscriptions, common/recent failures, warning/error log events) | Exercised | 2026-12-10 `tests/http.rs trace_diagnostics_aggregates_seeded_and_live_spans` (seeded rotated files + live probe/failure spans aggregate to 5 records, 1 parse error, 2 failures, 2 slow spans, seeded warning log surfaced; missing files yield the upstream `trace-file-not-found` empty result) |
 | `server.getProcessDiagnostics` | WS (`src/ws.rs` → `diagnostics::sample`: Linux live descendants with parent/child IDs, CPU, RSS, elapsed time and start time) | Partial | 2026-12-09 real websocket and `diagnostics::tests::collects_a_live_descendant_and_excludes_the_server_from_child_totals`; scratch Chromium showed the server's PTY subprocess. Commands show executable names. Non-Linux collection and the native sidecar are pending. |
 | `server.getHostResources` | WS (`src/ws.rs` → `diagnostics::sample`: Linux /proc memory totals and two-sample CPU utilization) | Partial | 2026-12-09 `websocket_rpc_probe_projection_subscribe_and_launch` checked the CPU fraction contract and positive memory values. Cgroup accounting, disk fields, and non-Linux counters are pending. |
 | `server.getProcessResourceHistory` / `server.getResourceTelemetryHistory` | WS (lazy in-process sampler retaining 1s samples for 1h in `App.telemetry_ring`; upstream bucket aggregation ported in `build_telemetry_history`: aligned buckets, per-identity summaries from cumulative-counter interval deltas with boundary fraction, legacy filtered view for process history) | Exercised | 2026-12-10 `tests/http.rs resource_telemetry_history_retains_sampler_buckets` (sampler retains ≥2 samples; buckets non-empty; topProcesses carries the server process with category `server`; legacy view drops io bucket fields and shapes `cpuSecondsApprox`/`isServerRoot`) and the probe's history calls. Health still reports the native sidecar unavailable (there is none; collection is in-process) |

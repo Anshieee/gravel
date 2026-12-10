@@ -10472,6 +10472,11 @@ async fn general_notifications_preferences_persist_and_drive_the_client_script()
     assert!(script.contains("hidden = true"), "{script}");
     assert!(script.contains("workbench_confirm_archive"), "{script}");
     assert!(script.contains("Archive this thread?"), "{script}");
+
+    let script = text(get(&router, "/workbench-settings.js").await?).await?;
+    assert!(script.contains("settings-row"), "{script}");
+    assert!(script.contains("data-settings-no-match"), "{script}");
+    assert!(script.contains("No settings match"), "{script}");
     Ok(())
 }
 

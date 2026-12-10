@@ -3581,53 +3581,199 @@ async fn terminal_metadata_stream(
 
 async fn review_diff_preview(payload: &Value) -> Result<Value, String> {
     let cwd = payload_str(payload, "cwd")?.to_string();
-    if payload.get("commitSha").is_some_and(|v| !v.is_null()) {
-        return Err("commitSha diffs are not supported".to_string());
-    }
-    let source_kind = payload
+    let root = std::path::Path::new(&cwd);
+    let ignore_whitespace = payload.get("ignoreWhitespace") == Some(&Value::Bool(true));
+    let metadata_only = payload.get("metadataOnly") == Some(&Value::Bool(true));
+    let include_fingerprints =
+        payload.get("includeFileFingerprints") == Some(&Value::Bool(true));
+    let requested_kind = payload
         .get("sourceKind")
         .and_then(Value::as_str)
-        .unwrap_or("working-tree");
-    let root = std::path::Path::new(&cwd);
-    let (diff, base_ref, title) = match source_kind {
-        "branch-range" => {
-            let base = payload_str(payload, "baseRef")?.to_string();
-            (
-                crate::workspace::branch_diff(root, &base)
-                    .await
-                    .map_err(|error| format!("{error:#}"))?,
-                json!(base.clone()),
-                base,
-            )
-        }
-        "working-tree" => (
-            crate::workspace::diff(root)
-                .await
-                .map_err(|error| format!("{error:#}"))?,
-            Value::Null,
-            "Working tree".to_string(),
-        ),
-        other => return Err(format!("unsupported sourceKind: {other}")),
+        .map(str::to_string);
+    let file_path = payload
+        .get("file")
+        .and_then(|file| file.get("path"))
+        .and_then(Value::as_str)
+        .map(str::to_string);
+    let files_value = |stats: &[crate::workspace::DiffStat]| -> Value {
+        Value::Array(
+            stats
+                .iter()
+                .filter(|stat| file_path.as_deref().is_none_or(|path| stat.path == path))
+                .map(|stat| {
+                    let mut entry = json!({
+                        "path": stat.path,
+                        "previousPath": Value::Null,
+                        "additions": stat.additions,
+                        "deletions": stat.deletions,
+                    });
+                    if include_fingerprints
+                        && let Some(fingerprint) = &stat.fingerprint
+                    {
+                        entry["fingerprint"] = json!(fingerprint);
+                    }
+                    entry
+                })
+                .collect(),
+        )
     };
+
+    if let Some(rev) = payload
+        .get("commitSha")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|rev| !rev.is_empty())
+    {
+        let (sha, subject, parent) = crate::workspace::resolve_review_commit(root, rev)
+            .await
+            .map_err(|error| format!("{error:#}"))?;
+        let Some(parent) = parent else {
+            return Err("commit has no parent to diff against".to_string());
+        };
+        let range = format!("{parent}..{sha}");
+        let stats = crate::workspace::diff_stats(root, &range, ignore_whitespace, &sha)
+            .await
+            .map_err(|error| format!("{error:#}"))?;
+        let diff = if metadata_only && file_path.is_none() {
+            String::new()
+        } else {
+            crate::workspace::diff_range_opts(
+                root,
+                &range,
+                ignore_whitespace,
+                file_path.as_deref(),
+            )
+            .await
+            .map_err(|error| format!("{error:#}"))?
+        };
+        let truncated = diff.contains("[output truncated]");
+        let hash = crate::workspace::revision(&diff);
+        let mut source = json!({
+            "id": sha,
+            "kind": "commit",
+            "title": format!("Commit {}", &sha[..sha.len().min(7)]),
+            "baseRef": parent,
+            "headRef": sha,
+            "diff": diff,
+            "diffHash": hash,
+            "truncated": truncated,
+            "files": files_value(&stats),
+        });
+        if !subject.is_empty() {
+            source["commitSubject"] = json!(subject);
+        }
+        if metadata_only && file_path.is_none() {
+            source["patchesDeferred"] = json!(true);
+        }
+        return Ok(json!({
+            "cwd": cwd,
+            "generatedAt": now_iso(),
+            "sources": [source],
+        }));
+    }
+
     let head_ref = crate::workspace::current_branch(root)
         .await
         .ok()
-        .map(|branch| json!(branch));
-    let truncated = diff.contains("[output truncated]");
-    let hash = crate::workspace::revision(&diff);
-    Ok(json!({
-        "cwd": cwd,
-        "generatedAt": now_iso(),
-        "sources": [{
-            "id": source_kind,
-            "kind": source_kind,
+        .map(|branch| json!(branch))
+        .unwrap_or(Value::Null);
+
+    // Uncommitted changes.
+    let working_diff = crate::workspace::diff_range_opts(
+        root,
+        "HEAD",
+        ignore_whitespace,
+        file_path.as_deref(),
+    )
+    .await
+    .map_err(|error| format!("{error:#}"))?;
+    let working_stats = crate::workspace::diff_stats(root, "HEAD", ignore_whitespace, "HEAD")
+        .await
+        .map_err(|error| format!("{error:#}"))?;
+
+    // Changes against the base branch (explicit, or the checkout's default).
+    let base = match payload.get("baseRef").and_then(Value::as_str) {
+        Some(base) if !base.trim().is_empty() => base.trim().to_string(),
+        _ => crate::workspace::default_branch(root)
+            .await
+            .ok_or_else(|| "baseRef required (no default branch found)".to_string())?,
+    };
+    let branch_range = format!("{base}...HEAD");
+    let branch_diff = crate::workspace::diff_range_opts(
+        root,
+        &branch_range,
+        ignore_whitespace,
+        file_path.as_deref(),
+    )
+    .await
+    .map_err(|error| format!("{error:#}"))?;
+    let branch_stats =
+        crate::workspace::diff_stats(root, &branch_range, ignore_whitespace, "HEAD")
+            .await
+            .map_err(|error| format!("{error:#}"))?;
+
+    let source = |id: &str,
+                  kind: &str,
+                  title: String,
+                  base_ref: Value,
+                  head_ref: Value,
+                  diff: String,
+                  stats: &[crate::workspace::DiffStat]|
+     -> Value {
+        let truncated = diff.contains("[output truncated]");
+        let hash = crate::workspace::revision(&diff);
+        let (diff, deferred) = if metadata_only && file_path.is_none() {
+            (String::new(), true)
+        } else {
+            (diff, false)
+        };
+        let mut value = json!({
+            "id": id,
+            "kind": kind,
             "title": title,
             "baseRef": base_ref,
             "headRef": head_ref,
             "diff": diff,
             "diffHash": hash,
             "truncated": truncated,
-        }],
+            "files": files_value(stats),
+        });
+        if deferred {
+            value["patchesDeferred"] = json!(true);
+        }
+        value
+    };
+
+    let mut sources = vec![
+        source(
+            "working-tree",
+            "working-tree",
+            "Uncommitted".to_string(),
+            json!("HEAD"),
+            Value::Null,
+            working_diff,
+            &working_stats,
+        ),
+        source(
+            "branch-range",
+            "branch-range",
+            format!("Changes vs {base}"),
+            json!(base),
+            head_ref,
+            branch_diff,
+            &branch_stats,
+        ),
+    ];
+    if let Some(kind) = requested_kind {
+        sources.retain(|source| source["kind"] == json!(kind));
+        if sources.is_empty() {
+            return Err(format!("unsupported sourceKind: {kind}"));
+        }
+    }
+    Ok(json!({
+        "cwd": cwd,
+        "generatedAt": now_iso(),
+        "sources": sources,
     }))
 }
 
@@ -3667,6 +3813,24 @@ async fn review_diff_file_contents(payload: &Value) -> Result<Value, String> {
                 .await
                 .unwrap_or_default();
             (old, new)
+        }
+        "commit" => {
+            let head = payload
+                .get("headRef")
+                .and_then(Value::as_str)
+                .ok_or_else(|| "headRef required for commit".to_string())?;
+            let base = payload
+                .get("baseRef")
+                .and_then(Value::as_str)
+                .ok_or_else(|| "baseRef required for commit".to_string())?;
+            (
+                crate::workspace::show_file(root, base, old_path)
+                    .await
+                    .map_err(|error| format!("{error:#}"))?,
+                crate::workspace::show_file(root, head, new_path)
+                    .await
+                    .map_err(|error| format!("{error:#}"))?,
+            )
         }
         other => return Err(format!("unsupported sourceKind: {other}")),
     };
@@ -4687,17 +4851,19 @@ fn server_config_value(app: &App) -> Result<Value, String> {
         .map(|path| path.to_string_lossy().into_owned())
         .unwrap_or_else(|_| ".".to_string());
     let base = data_base(app);
+    let keybindings_config_path = base.join("keybindings.json");
+    let logs_directory_path = base.join("logs");
     Ok(json!({
         "environment": crate::auth::environment_descriptor_value(&app.store),
         "auth": crate::auth::auth_descriptor_value(&app.auth),
         "cwd": cwd,
-        "keybindingsConfigPath": format!("{cwd}/keybindings.json"),
+        "keybindingsConfigPath": keybindings_config_path.to_string_lossy(),
         "keybindings": keybindings_value(app),
         "issues": [],
         "providers": refresh_providers_value()["providers"],
         "availableEditors": available_editor_ids(),
         "observability": {
-            "logsDirectoryPath": format!("{cwd}/logs"),
+            "logsDirectoryPath": logs_directory_path.to_string_lossy(),
             "localTracingEnabled": false,
             "otlpTracesEnabled": false,
             "otlpMetricsEnabled": false,

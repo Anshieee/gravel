@@ -11847,3 +11847,200 @@ async fn vcs_pull_fast_forwards_and_reports_the_upstream() -> Result<()> {
     serve.abort();
     Ok(())
 }
+
+#[tokio::test]
+async fn linked_thread_route_redirects_to_the_local_thread() -> Result<()> {
+    let directory = tempfile::tempdir()?;
+    let store = Store::open(Path::new(":memory:"))?;
+    let project = store.add_project(directory.path().to_str().unwrap(), "Linked")?;
+    let thread = store.add_thread(
+        project.id,
+        &project.path,
+        &workbench::store::ThreadSettings {
+            title: "Linked".into(),
+            provider: "codex".into(),
+            model: None,
+            writable: true,
+        },
+    )?;
+    let server = Server::new(store, directory.path().join("wt"), None, None)?;
+    let router = server.router();
+
+    let response = get(&router, &format!("/linked/host/env/{}", thread.id)).await?;
+    assert_eq!(response.status(), StatusCode::SEE_OTHER);
+    assert_eq!(
+        response.headers()[header::LOCATION],
+        format!("/?thread={}", thread.id)
+    );
+    let response = get(&router, "/linked/host/env/999999").await?;
+    assert_eq!(response.status(), StatusCode::NOT_FOUND);
+    let response = get(&router, "/linked/host/env/not-a-thread").await?;
+    assert_eq!(response.status(), StatusCode::NOT_FOUND);
+    Ok(())
+}
+
+#[tokio::test]
+async fn review_diff_preview_serves_both_sources_files_and_commit_diffs() -> Result<()> {
+    use futures_util::{SinkExt as _, StreamExt as _};
+
+    async fn call(
+        socket: &mut tokio_tungstenite::WebSocketStream<
+            tokio_tungstenite::MaybeTlsStream<tokio::net::TcpStream>,
+        >,
+        id: u64,
+        payload: Value,
+    ) -> Result<Value> {
+        socket
+            .send(tokio_tungstenite::tungstenite::Message::Text(
+                json!({"_tag": "Request", "id": id, "tag": "review.getDiffPreview", "payload": payload, "headers": []})
+                    .to_string()
+                    .into(),
+            ))
+            .await?;
+        loop {
+            let frame = socket.next().await.expect("frame")?;
+            let reply: Value = serde_json::from_str(&frame.into_text()?)?;
+            if reply["requestId"] == json!(id) {
+                return Ok(reply);
+            }
+        }
+    }
+
+    fn git(dir: &std::path::Path, args: &[&str]) -> Result<String> {
+        let output = std::process::Command::new("git")
+            .args(args)
+            .current_dir(dir)
+            .output()?;
+        assert!(
+            output.status.success(),
+            "git {args:?}: {}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        Ok(String::from_utf8(output.stdout)?.trim().to_string())
+    }
+
+    let directory = tempfile::tempdir()?;
+    let repo = directory.path().join("repo");
+    std::fs::create_dir_all(&repo)?;
+    for args in [
+        &["init", "-q", "-b", "main"][..],
+        &["config", "user.email", "test@example.com"][..],
+        &["config", "user.name", "Test"][..],
+    ] {
+        git(&repo, args)?;
+    }
+    std::fs::write(repo.join("a.txt"), "one\n")?;
+    std::fs::write(repo.join("gone.txt"), "bye\n")?;
+    git(&repo, &["add", "."])?;
+    git(&repo, &["commit", "-qm", "base"])?;
+    let main_sha = git(&repo, &["rev-parse", "HEAD"])?;
+    git(&repo, &["checkout", "-qb", "feature"])?;
+    std::fs::write(repo.join("a.txt"), "one\ntwo\n")?;
+    std::fs::write(repo.join("b.txt"), "brand new\n")?;
+    std::fs::remove_file(repo.join("gone.txt"))?;
+    git(&repo, &["add", "-A"])?;
+    git(&repo, &["commit", "-qm", "feature work"])?;
+    let feature_sha = git(&repo, &["rev-parse", "HEAD"])?;
+    // Leave a tracked edit in the working tree too.
+    std::fs::write(repo.join("b.txt"), "brand new\ndirty\n")?;
+
+    let store = Store::open(Path::new(":memory:"))?;
+    let project = store.add_project(repo.to_str().unwrap(), "Repo")?;
+    store.add_thread(
+        project.id,
+        &project.path,
+        &workbench::store::ThreadSettings {
+            title: "Review".into(),
+            provider: "codex".into(),
+            model: None,
+            writable: true,
+        },
+    )?;
+    let server = Server::new(store, directory.path().join("wt"), None, None)?;
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
+    let addr = listener.local_addr()?;
+    let serve_router = server.router();
+    let serve = tokio::spawn(async move {
+        let _ = axum::serve(listener, serve_router).await;
+    });
+    let (mut socket, _) =
+        tokio_tungstenite::connect_async(format!("ws://{addr}/ws?orchestrationProtocol=2"))
+            .await?;
+
+    let reply = call(
+        &mut socket,
+        1,
+        json!({"cwd": repo, "baseRef": "main", "includeFileFingerprints": true}),
+    )
+    .await?;
+    assert_eq!(reply["exit"]["_tag"], "Success", "{reply}");
+    let sources = reply["exit"]["value"]["sources"].as_array().unwrap();
+    assert_eq!(sources.len(), 2, "{sources:?}");
+    let working = &sources[0];
+    assert_eq!(working["kind"], "working-tree");
+    assert!(working["diff"].as_str().unwrap().contains("+dirty"));
+    let working_files = working["files"].as_array().unwrap();
+    assert!(working_files.iter().any(|file| {
+        file["path"] == "b.txt"
+            && file["additions"] == json!(1)
+            && file["deletions"] == json!(0)
+            && file["fingerprint"].as_str().is_some_and(|fp| !fp.is_empty())
+    }), "{working_files:?}");
+    let branch = &sources[1];
+    assert_eq!(branch["kind"], "branch-range");
+    assert_eq!(branch["baseRef"], "main");
+    assert_eq!(branch["headRef"], "feature");
+    let branch_files = branch["files"].as_array().unwrap();
+    assert!(branch_files.iter().any(|file| file["path"] == "a.txt"
+        && file["additions"] == json!(1)));
+    assert!(branch_files.iter().any(|file| file["path"] == "gone.txt"
+        && file["deletions"] == json!(1)));
+    assert!(branch_files.iter().any(|file| file["path"] == "b.txt"
+        && file["additions"] == json!(1)));
+
+    // metadataOnly skips the patch but still lists the changed files.
+    let reply = call(
+        &mut socket,
+        2,
+        json!({"cwd": repo, "baseRef": "main", "metadataOnly": true, "sourceKind": "branch-range"}),
+    )
+    .await?;
+    assert_eq!(reply["exit"]["_tag"], "Success", "{reply}");
+    let sources = reply["exit"]["value"]["sources"].as_array().unwrap();
+    assert_eq!(sources.len(), 1, "{sources:?}");
+    assert_eq!(sources[0]["diff"], "");
+    assert_eq!(sources[0]["patchesDeferred"], true);
+    assert_eq!(sources[0]["files"].as_array().unwrap().len(), 3);
+
+    // A single-file preview narrows both the patch and the files list.
+    let reply = call(
+        &mut socket,
+        3,
+        json!({"cwd": repo, "sourceKind": "working-tree", "file": {"path": "b.txt"}}),
+    )
+    .await?;
+    assert_eq!(reply["exit"]["_tag"], "Success", "{reply}");
+    let sources = reply["exit"]["value"]["sources"].as_array().unwrap();
+    assert_eq!(sources.len(), 1, "{sources:?}");
+    let diff = sources[0]["diff"].as_str().unwrap();
+    assert!(diff.contains("b.txt") && !diff.contains("a.txt"), "{diff}");
+    assert_eq!(sources[0]["files"].as_array().unwrap().len(), 1);
+
+    // Commit previews diff the selected commit against its parent.
+    let reply = call(&mut socket, 4, json!({"cwd": repo, "commitSha": feature_sha})).await?;
+    assert_eq!(reply["exit"]["_tag"], "Success", "{reply}");
+    let source = &reply["exit"]["value"]["sources"][0];
+    assert_eq!(source["kind"], "commit");
+    assert_eq!(source["headRef"], feature_sha);
+    assert_eq!(source["baseRef"], main_sha);
+    assert_eq!(source["commitSubject"], "feature work");
+    assert!(source["title"].as_str().unwrap().starts_with("Commit "));
+    assert!(source["diff"].as_str().unwrap().contains("+brand new"));
+    assert!(source["files"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .any(|file| file["path"] == "gone.txt" && file["deletions"] == json!(1)));
+    serve.abort();
+    Ok(())
+}

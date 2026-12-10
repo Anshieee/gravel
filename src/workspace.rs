@@ -976,6 +976,198 @@ pub(crate) async fn branch_diff(cwd: &Path, base: &str) -> Result<String> {
     Ok(finish_text(out))
 }
 
+/// One file's additions/deletions in a review diff.
+#[derive(Debug, Clone)]
+pub(crate) struct DiffStat {
+    pub path: String,
+    pub additions: u64,
+    pub deletions: u64,
+    pub fingerprint: Option<String>,
+}
+
+/// Diff of one revision expression (`HEAD`, `base...HEAD`, `parent..sha`)
+/// with upstream's stable options, optionally narrowed to one path.
+pub(crate) async fn diff_range_opts(
+    cwd: &Path,
+    range: &str,
+    ignore_whitespace: bool,
+    path: Option<&str>,
+) -> Result<String> {
+    let diff = |range: String| {
+        let mut args = vec![
+            "diff".to_string(),
+            "--no-ext-diff".to_string(),
+            "--no-textconv".to_string(),
+        ];
+        if ignore_whitespace {
+            args.push("--ignore-all-space".to_string());
+        }
+        args.push(range);
+        if let Some(path) = path {
+            args.push("--".to_string());
+            args.push(path.to_string());
+        }
+        args
+    };
+    match run_git_text(cwd, "git diff", &diff(range.to_string()), GIT_TIMEOUT).await {
+        Ok(out) => Ok(finish_text(out)),
+        Err(error) if range == "HEAD" => {
+            // A repository without commits has no HEAD; staged changes are the review.
+            match run_git_text(cwd, "git diff --cached", &diff("--cached".to_string()), GIT_TIMEOUT)
+                .await
+            {
+                Ok(out) => Ok(finish_text(out)),
+                Err(_) => Err(error),
+            }
+        }
+        Err(error) => Err(error),
+    }
+}
+
+/// Per-file additions/deletions for a review range (`--no-renames` keeps the
+/// parse simple; optional fingerprints identify the new file content).
+pub(crate) async fn diff_stats(
+    cwd: &Path,
+    range: &str,
+    ignore_whitespace: bool,
+    fingerprint_rev: &str,
+) -> Result<Vec<DiffStat>> {
+    let mut args = vec![
+        "diff".to_string(),
+        "--numstat".to_string(),
+        "--no-renames".to_string(),
+        "-z".to_string(),
+    ];
+    if ignore_whitespace {
+        args.push("--ignore-all-space".to_string());
+    }
+    if range == "HEAD" {
+        args.push("HEAD".to_string());
+    } else {
+        args.push(range.to_string());
+    }
+    let out = match run_git_text(cwd, "git diff --numstat", &args, GIT_TIMEOUT).await {
+        Ok(out) => out,
+        Err(error) if range == "HEAD" => {
+            let mut cached = args;
+            *cached.last_mut().expect("range arg") = "--cached".to_string();
+            run_git_text(cwd, "git diff --numstat", &cached, GIT_TIMEOUT)
+                .await
+                .map_err(|_| error)?
+        }
+        Err(error) => return Err(error),
+    };
+    let mut stats = Vec::new();
+    for record in out.stdout.split('\0') {
+        if record.is_empty() {
+            continue;
+        }
+        let mut fields = record.splitn(3, '\t');
+        let (Some(additions), Some(deletions), Some(path)) =
+            (fields.next(), fields.next(), fields.next())
+        else {
+            continue;
+        };
+        if additions == "-" && deletions == "-" {
+            // Binary files report `-`; keep the path with zero counts.
+        }
+        stats.push(DiffStat {
+            path: path.to_string(),
+            additions: additions.parse().unwrap_or(0),
+            deletions: deletions.parse().unwrap_or(0),
+            fingerprint: None,
+        });
+    }
+    for stat in &mut stats {
+        stat.fingerprint = file_fingerprint(cwd, fingerprint_rev, &stat.path).await;
+    }
+    Ok(stats)
+}
+
+/// Content identity for `path` at `rev`, falling back to the working copy
+/// (a newly added tracked file has no blob in `rev` yet).
+pub(crate) async fn file_fingerprint(cwd: &Path, rev: &str, path: &str) -> Option<String> {
+    let spec = format!("{rev}:{path}");
+    if let Ok(out) = run_git_text(
+        cwd,
+        "git rev-parse",
+        &["rev-parse".to_string(), spec],
+        GIT_TIMEOUT,
+    )
+    .await
+    {
+        let oid = out.stdout.trim();
+        if !oid.is_empty() {
+            return Some(oid.to_string());
+        }
+    }
+    let out = run_git_text(
+        cwd,
+        "git hash-object",
+        &["hash-object".to_string(), "--".to_string(), path.to_string()],
+        GIT_TIMEOUT,
+    )
+    .await
+    .ok()?;
+    let oid = out.stdout.trim().to_string();
+    (!oid.is_empty()).then_some(oid)
+}
+
+/// Resolve `rev` to a commit id, its subject and its first parent.
+pub(crate) async fn resolve_review_commit(
+    cwd: &Path,
+    rev: &str,
+) -> Result<(String, String, Option<String>)> {
+    let rev = rev.trim();
+    if rev.is_empty() || rev.starts_with('-') {
+        bail!("invalid commit reference");
+    }
+    let sha = run_git_text(
+        cwd,
+        "git rev-parse",
+        &[
+            "rev-parse".to_string(),
+            "--verify".to_string(),
+            format!("{rev}^{{commit}}"),
+        ],
+        GIT_TIMEOUT,
+    )
+    .await?
+    .stdout
+    .trim()
+    .to_string();
+    let subject = run_git_text(
+        cwd,
+        "git log",
+        &[
+            "log".to_string(),
+            "-1".to_string(),
+            "--format=%s".to_string(),
+            sha.clone(),
+        ],
+        GIT_TIMEOUT,
+    )
+    .await?
+    .stdout
+    .trim()
+    .to_string();
+    let parent = run_git_text(
+        cwd,
+        "git rev-parse",
+        &[
+            "rev-parse".to_string(),
+            "--verify".to_string(),
+            format!("{sha}^"),
+        ],
+        GIT_TIMEOUT,
+    )
+    .await
+    .ok()
+    .map(|out| out.stdout.trim().to_string())
+    .filter(|parent| !parent.is_empty());
+    Ok((sha, subject, parent))
+}
+
 /// File contents at `rev:path`, or empty when the path does not exist there.
 pub(crate) async fn show_file(cwd: &Path, rev: &str, path: &str) -> Result<String> {
     match run_git_text(

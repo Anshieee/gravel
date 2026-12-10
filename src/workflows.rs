@@ -2644,6 +2644,13 @@ fn require_operator(principal: &Principal) -> Result<(), ApiError> {
     }
 }
 
+fn answered_by_session_label(principal: &Principal) -> String {
+    match principal.device_id() {
+        Some(id) => format!("device-session-{id}"),
+        None => "local-session".to_string(),
+    }
+}
+
 fn answered_by_label(principal: &Principal) -> String {
     match principal.device_id() {
         Some(id) => format!("device {id}"),
@@ -2845,7 +2852,7 @@ async fn run_answer_json(
         &body.choice,
         body.reason.as_deref(),
         Some(&answered_by_label(&principal)),
-        None,
+        Some(&answered_by_session_label(&principal)),
     )
     .await
     .map_err(ApiError::bad)?;
@@ -3067,7 +3074,7 @@ async fn run_answer_form(
         &form.choice,
         reason,
         Some(&answered_by_label(&principal)),
-        None,
+        Some(&answered_by_session_label(&principal)),
     )
     .await
     .map_err(ApiError::bad)?;

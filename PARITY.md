@@ -2,7 +2,7 @@
 
 ## Handoff (2026-12-10, project-model + terminal batches)
 
-Current exact status-column counts: **94 Exercised / 391 Partial / 27
+Current exact status-column counts: **96 Exercised / 389 Partial / 27
 Pending / 0 Unverified**. `cargo test` is green (379 unit + 92 HTTP,
 mobile/desktop suites included) and `cargo build` succeeds; the worktree is
 clean at the commit that records this handoff. No provider cap was hit and
@@ -140,6 +140,11 @@ legacy status-line fallback. Exercised by
 `usage_summary_aggregates_records_and_live_provider_turns` (seeded
 buckets, retention, hour resolution, filter, revision, and a live
 fake-codex turn recorded end to end).
+
+Also closed: `workflows.answer` stamps `answeredBySession` (WS
+connection id; device/local session label on HTTP paths), and
+`issues.linkedThreads` honours the upstream `host` key (host column
+captured at link time, public-host default for legacy rows).
 
 Next three batches:
 
@@ -969,7 +974,7 @@ snapshots instead of domain events/patches. Method strings are the raw
 | `workflows.getDefinition` / `workflows.saveDefinition` / `workflows.deleteDefinition` | WS (`src/ws.rs` → `src/workflows.rs`: persisted files under `<data>/workflows` — `WORKBENCH_WORKFLOWS_DIR`/`T3CODE_WORKFLOWS` override, single-file targets supported — with upstream file-name rule, single-file refusal, misnamed-file and cross-file `name@version` clash problems, last-good held versions, `workflowsEnabled` gate/off shape); web forms + `GET/POST /api/v1/workflows/definitions*` share the core | Partial | Exercised 2026-12-09 over a real websocket and a scratch binary (raw-socket client): save writes the real file, invalid `daily("9am")` refused unwritten with line + file, duplicate `release@1` across files refused, off gate blocks writes. Gaps: definitions are additionally loaded by executing the file top level on the workflow interpreter (`src/wf_js.rs`), whose load failures are appended as problems with last-good versions kept — but the interpreter is a subset (no classes, no `fetch`, regex matching, or enums; helper imports resolve relative files but shared-helper workflows are attributed to the importing file) and load-time constants are not type-checked, so some body errors still only surface at run time; delete has no unfinished-run guard |
 | `workflows.get` | WS (`src/ws.rs` → `wf_engine::get_run_value`: run, steps in start order, references, open questions, child runs; `retired`/`resumesAt`/`progress`-less detail per contracts) | Partial | Exercised 2026-12-09 by `tests/http.rs workflow_engine_runs_steps_asks_and_persists_across_restart` + `workflow_engine_agent_invoke_and_webhook_trigger` (children/steps) and the scratch-binary CLI `workflow show` smoke. Gaps: `progress` is list-only like upstream; step `ahead` is computed from live pool rows only |
 | `workflows.about` | WS (`src/ws.rs` → `wf_engine::about_value`: runs whose subject or recorded references match the subject string / issue / pull request, newest first, with their open questions) | Partial | Exercised 2026-12-09 by the definitions websocket test (empty for an unknown subject). Gaps: subject matching is key/url/text containment, not upstream's kind+key addressing |
-| `workflows.answer` | WS (`src/ws.rs` → `wf_engine::answer_run`: validates choice + `requireReason` against the stored request, stamps `answeredBy`/`answeredAt`, signals the wait; silent no-op when the question is not open, like upstream) | Partial | Exercised 2026-12-09 by `workflow_engine_runs_steps_asks_and_persists_across_restart` (answer after a real process restart) + scratch-binary CLI signal smoke. Gaps: `answeredBySession` not stamped from WS sessions |
+| `workflows.answer` | WS (`src/ws.rs` → `wf_engine::answer_run`: validates choice + `requireReason` against the stored request, stamps `answeredBy`/`answeredAt`/`answeredBySession` (WS connection id; device/local session label on HTTP paths), signals the wait; silent no-op when the question is not open, like upstream) | Exercised | 2026-12-09 by `workflow_engine_runs_steps_asks_and_persists_across_restart` (answer after a real process restart) + scratch-binary CLI signal smoke; 2026-12-10 the run's ask result asserts `answeredBySession` is stamped |
 | `workflows.resume` | WS (`src/ws.rs` → `wf_engine::resume_run`: unpauses and re-drives; the failed step re-runs from its journal position; ended runs are a no-op like upstream) | Partial | Exercised 2026-12-09 by `workflow_engine_pauses_on_step_failure_and_resume_reruns_it` (attempts 1→2). Gaps: pool places are re-acquired at the back of the queue (upstream restores them ahead), auto-resume rests follow `resumeAfter` via the sweep |
 | `workflows.cancel` | WS (`src/ws.rs` → `wf_engine::cancel_run`: cancels child runs first, stops agent threads, runs `onEnd`, ends the run `cancelled` with the reason) | Partial | Exercised 2026-12-09 by `workflow_engine_cancel_runs_on_end_and_records_it` (detail + `onEnd` store write `"cancelled"`). Gaps: cancelled `onEnd` failure retries use upstream's 5m–5h rests, so the run stays unfinished across restarts until they succeed |
 | `scheduledTasks.subscribe` / `scheduledTasks.upsert` / `scheduledTasks.setEnabled` / `scheduledTasks.delete` / `scheduledTasks.runNow` | WS implementations (`src/ws.rs` over per-thread store schedules + new store set/delete/update/all fns; subscribe stream = list chunks on broadcast/5s poll; titles, created/updated timestamps, last run time and run count are persisted and advance on interval/once dispatch, webhook delivery and run-now) | Partial | Exercised 2026-12-09 over a real websocket (interval upsert, disable, subscribe chunk, runNow-on-archived defect, delete) and 2026-12-10 `tests/http.rs scheduled_task_metadata_tracks_title_creation_and_runs` (named title/creation time, dispatch increments run count + last run, rename keeps history). Gaps: fixed_time schedules are defects, signature secrets refused at upsert, threadMode/workspaceStrategy beyond root+worktree approximated |
@@ -1034,7 +1039,7 @@ Rust analogues: forge panels + `/api/v1/threads/{id}/forge*`
 | `issues.update` | WS `issues.update` (present-fields patch → tracker update drivers); `POST .../issues/{key}/update` | Partial | Same driver path; empty patch is a defect |
 | `issues.setState` | WS `issues.setState` (→ set-state drivers by state name); `POST .../issues/{key}/state` | Partial | Same driver path |
 | `issues.react` | WS `issues.react` (Linear only → `linear_set_reaction`); `POST .../issues/{key}/reaction` | Partial | Same driver path; Jira reacts are a defect (no Jira reaction API in our driver) |
-| `issues.linkedThreads` | WS `issues.linkedThreads` (`src/ws.rs` store scan by tracker/scope/key) | Partial | Exercised 2026-12-09 over a real websocket (store-linked thread found). Gap: `host` payload ignored |
+| `issues.linkedThreads` | WS (`src/ws.rs`: threads linked to `(tracker, host, scope, key)`; `host` column captured at link time via `link_issue_with_host`, legacy rows resolve to the tracker public host) | Exercised | 2026-12-10 `websocket_rpc_probe_projection_subscribe_and_launch` (public-host `linear.app` query finds the thread; a non-public host returns no threads) |
 | `issueTrackers.list` | `GET /api/v1/issue-trackers` (`src/tracker_panel.rs`: Linear/Jira/GitHub catalogue and `/issues` panel without a network probe) | Exercised | `tests/http.rs issue_tracker_catalogue_and_panel_are_available_without_a_network_probe`: the catalogue and issue panel render without contacting a tracker. |
 | `issueTrackers.connect` | env-token configuration (no connect flow) | Partial |
 | `issueTrackers.bindProject` | issue↔thread link (project binding differs) | Partial |

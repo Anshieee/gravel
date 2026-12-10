@@ -2139,6 +2139,15 @@ async fn websocket_rpc_probe_projection_subscribe_and_launch() -> Result<()> {
         .iter()
         .any(|t| t["id"] == json!(thread.id.to_string())));
 
+    // A non-public host does not match the public-host link.
+    send_json(
+        &mut socket,
+        json!({"_tag": "Request", "id": 461, "tag": "issues.linkedThreads", "payload": {"tracker": "linear", "host": "other.example", "scope": "ENG", "key": "ENG-1"}, "headers": []}),
+    )
+    .await?;
+    let reply = recv_json(&mut socket).await?;
+    assert_eq!(reply["exit"]["value"]["threads"], json!([]), "{reply}");
+
     // Discovery / usage / lookup (no network, no bindings).
     send_json(
         &mut socket,
@@ -9865,6 +9874,7 @@ workflow(
         ship["result"]["answeredAt"].is_string(),
         "answer is stamped: {ship}"
     );
+    assert_eq!(ship["result"]["answeredBySession"], "local-session", "{ship}");
 
     // The web workspace shows the finished run and its steps.
     let page = text(get(&router2, &format!("/workflows?run={run_id}")).await?).await?;

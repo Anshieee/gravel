@@ -203,6 +203,10 @@ pub struct ThreadIssue {
     pub scope: String,
     pub key: String,
     pub title: String,
+    /// Tracker host the link was read through (upstream `ThreadIssueKey.host`);
+    /// empty for rows predating host capture.
+    #[serde(default)]
+    pub host: String,
 }
 
 #[derive(Debug, Clone)]
@@ -379,6 +383,7 @@ impl Store {
                 scope TEXT NOT NULL,
                 issue_key TEXT NOT NULL,
                 title TEXT NOT NULL,
+                host TEXT NOT NULL DEFAULT '',
                 UNIQUE (thread_id, tracker, scope, issue_key)
             );
             CREATE TABLE IF NOT EXISTS thread_pull_requests (
@@ -735,6 +740,22 @@ impl Store {
             };
             if !exists {
                 conn.execute(&format!("ALTER TABLE projects ADD COLUMN {column}"), [])?;
+            }
+        }
+        // Older databases: thread issues gained a host column.
+        {
+            let has_host = {
+                let mut stmt = conn.prepare("PRAGMA table_info(thread_issues)")?;
+                let cols = stmt
+                    .query_map([], |row| row.get::<_, String>(1))?
+                    .collect::<rusqlite::Result<Vec<_>>>()?;
+                cols.iter().any(|col| col == "host")
+            };
+            if !has_host {
+                conn.execute(
+                    "ALTER TABLE thread_issues ADD COLUMN host TEXT NOT NULL DEFAULT ''",
+                    [],
+                )?;
             }
         }
         // Backfill creation timestamps for rows that predate the columns and
@@ -1605,12 +1626,12 @@ impl Store {
                 .query_map([id], |row| row.get(0))?
                 .collect::<rusqlite::Result<_>>()?;
             let mut stmt = conn.prepare(
-                "SELECT id, tracker, scope, issue_key, title FROM thread_issues WHERE thread_id = ?1 ORDER BY id",
+                "SELECT id, tracker, scope, issue_key, title, host FROM thread_issues WHERE thread_id = ?1 ORDER BY id",
             )?;
             let issues = stmt.query_map([id], |row| {
                 Ok(ThreadIssue {
                     id: row.get(0)?, tracker: row.get(1)?, scope: row.get(2)?,
-                    key: row.get(3)?, title: row.get(4)?,
+                    key: row.get(3)?, title: row.get(4)?, host: row.get(5)?,
                 })
             })?.collect::<rusqlite::Result<_>>()?;
             Ok(Some(Snapshot {
@@ -1634,14 +1655,26 @@ impl Store {
         key: &str,
         title: &str,
     ) -> Result<bool> {
+        self.link_issue_with_host(thread_id, tracker, "", scope, key, title)
+    }
+
+    pub fn link_issue_with_host(
+        &self,
+        thread_id: i64,
+        tracker: &str,
+        host: &str,
+        scope: &str,
+        key: &str,
+        title: &str,
+    ) -> Result<bool> {
         self.query(|conn| Ok(conn.execute(
-            "INSERT INTO thread_issues (thread_id, tracker, scope, issue_key, title)
-             SELECT ?1, ?2, ?3, ?4, ?5
+            "INSERT INTO thread_issues (thread_id, tracker, scope, issue_key, title, host)
+             SELECT ?1, ?2, ?3, ?4, ?5, ?6
              WHERE (SELECT COUNT(*) FROM thread_issues WHERE thread_id = ?1) < 100
                 OR EXISTS (SELECT 1 FROM thread_issues
                            WHERE thread_id = ?1 AND tracker = ?2 AND scope = ?3 AND issue_key = ?4)
-             ON CONFLICT(thread_id, tracker, scope, issue_key) DO UPDATE SET title = excluded.title",
-            params![thread_id, tracker, scope, key, title],
+             ON CONFLICT(thread_id, tracker, scope, issue_key) DO UPDATE SET title = excluded.title, host = excluded.host",
+            params![thread_id, tracker, scope, key, title, host],
         )? != 0))
     }
 

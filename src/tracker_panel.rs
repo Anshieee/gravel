@@ -816,9 +816,10 @@ async fn link_issue(app: &App, thread_id: i64, form: IssueLink) -> Result<()> {
         .detail(&form.key)
         .await?
         .summary;
-    if !app.store.link_issue(
+    if !app.store.link_issue_with_host(
         thread_id,
         form.kind.as_str(),
+        &detail.host,
         &detail.scope,
         &detail.key,
         &detail.title,

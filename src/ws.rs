@@ -992,7 +992,7 @@ async fn handle_unary(
         "scheduledTasks.getWebhookDelivery" => scheduled_tasks_get_delivery(app, payload).await,
         "workflows.get" => workflows_get(app, payload),
         "workflows.about" => workflows_about(app, payload),
-        "workflows.answer" => workflows_answer(app, &principal, payload).await,
+        "workflows.answer" => workflows_answer(app, &principal, payload, conn_id).await,
         "workflows.resume" => workflows_resume(app, payload).await,
         "workflows.cancel" => workflows_cancel(app, payload).await,
         "workflows.getDefinition" => Ok(crate::workflows::definition_value(app)),
@@ -2955,6 +2955,12 @@ fn issues_linked_threads(app: &App, payload: &Value) -> Result<Value, String> {
         .to_ascii_lowercase();
     let scope = payload_str(payload, "scope")?.to_string();
     let key = payload_str(payload, "key")?.to_string();
+    let host_filter = payload
+        .get("host")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|h| !h.is_empty())
+        .map(|h| h.to_ascii_lowercase());
     let mut threads = Vec::new();
     for archived in [false, true] {
         for thread in app
@@ -2966,7 +2972,20 @@ fn issues_linked_threads(app: &App, payload: &Value) -> Result<Value, String> {
                 continue;
             };
             if snapshot.issues.iter().any(|issue| {
-                issue.tracker == tracker && issue.scope == scope && issue.key == key
+                if !(issue.tracker == tracker && issue.scope == scope && issue.key == key) {
+                    return false;
+                }
+                match &host_filter {
+                    None => true,
+                    Some(want) => {
+                        let effective = if issue.host.trim().is_empty() {
+                            if issue.tracker == "linear" { "linear.app" } else { "" }
+                        } else {
+                            issue.host.trim()
+                        };
+                        effective.eq_ignore_ascii_case(want)
+                    }
+                }
             }) {
                 let updated = snapshot.messages.last().map_or(0, |m| m.created_at);
                 threads.push(json!({
@@ -6524,7 +6543,12 @@ fn workflows_answered_by(principal: &Principal) -> String {
     }
 }
 
-async fn workflows_answer(app: &App, principal: &Principal, payload: &Value) -> Result<Value, String> {
+async fn workflows_answer(
+    app: &App,
+    principal: &Principal,
+    payload: &Value,
+    conn_id: &str,
+) -> Result<Value, String> {
     if !crate::workflows::enabled(app) {
         return Err(crate::workflows::OFF.to_string());
     }
@@ -6548,7 +6572,7 @@ async fn workflows_answer(app: &App, principal: &Principal, payload: &Value) -> 
         choice,
         reason,
         Some(&workflows_answered_by(principal)),
-        None,
+        Some(conn_id),
     )
     .await?;
     Ok(Value::Null)

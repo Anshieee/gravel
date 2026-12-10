@@ -16,10 +16,13 @@ notifications side-by-side General (`workbench-notification-verification/`),
 media preview (`workbench-media-verification/image-preview.png`), file
 search (`file-search.png`), usage (`workbench-usage.png`). General also
 gained the sidebar navigation-entry and confirmation toggles, and the
-settings search now filters rows as well as section names. Final state:
-`cargo test` green 374 unit + 49 HTTP, mobile 52 unit + 10 behavior,
-desktop 8. The `Needs owner input` table below is the one ask list for
-externally blocked work.
+settings search now filters rows as well as section names. The mobile
+Settings stack gained Appearance (persisted theme), Keyboard and Client
+storage screens, mobile thread settings and PNG file previews; the send
+shortcut now applies to thread composers; the desktop client has a
+Cmd/Ctrl+K command palette. Final state: `cargo test` green 374 unit +
+49 HTTP, mobile 52 unit + 10 behavior, desktop 9. The `Needs owner
+input` table below is the one ask list for externally blocked work.
 
 ## Needs owner input
 

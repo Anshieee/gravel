@@ -2037,25 +2037,7 @@ async fn vcs_refresh_status(payload: &Value) -> Result<Value, String> {
     // (no remote, driver unavailable) answers `pr: null`, as upstream's
     // local-only reads do.
     let pr = match &detail.ref_name {
-        Some(branch) => match list_forge_prs(root).await {
-            Ok(list) => list
-                .prs
-                .iter()
-                .find(|entry| entry.head_ref_name.as_deref() == Some(branch.as_str()))
-                .map(|entry| {
-                    json!({
-                        "number": entry.number,
-                        "title": entry.title,
-                        "url": entry.url,
-                        "baseRef": entry.base_ref_name.clone().unwrap_or_default(),
-                        "headRef": entry.head_ref_name.clone().unwrap_or_default(),
-                        "state": pr_state(&entry.state),
-                        "isDraft": entry.is_draft,
-                        "updatedAt": entry.updated_at,
-                    })
-                }),
-            Err(_) => None,
-        },
+        Some(branch) => branch_pr_value(root, branch).await,
         None => None,
     };
     let mut value = json!({
@@ -2552,7 +2534,32 @@ async fn force_stop_thread(app: &App, payload: &Value) -> Result<Value, String> 
     Ok(json!({ "outcome": "killed", "sharedWithThreadIds": [] }))
 }
 
-fn vcs_local_value(detail: &crate::workspace::StatusDetail, omit_files: bool) -> Value {
+/// The open change request for `branch` resolved through the forge
+/// listing (shared by `vcs.refreshStatus` and the status stream).
+async fn branch_pr_value(root: &std::path::Path, branch: &str) -> Option<Value> {
+    let list = list_forge_prs(root).await.ok()?;
+    list.prs
+        .iter()
+        .find(|entry| entry.head_ref_name.as_deref() == Some(branch))
+        .map(|entry| {
+            json!({
+                "number": entry.number,
+                "title": entry.title,
+                "url": entry.url,
+                "baseRef": entry.base_ref_name.clone().unwrap_or_default(),
+                "headRef": entry.head_ref_name.clone().unwrap_or_default(),
+                "state": pr_state(&entry.state),
+                "isDraft": entry.is_draft,
+                "updatedAt": entry.updated_at,
+            })
+        })
+}
+
+fn vcs_local_value(
+    detail: &crate::workspace::StatusDetail,
+    omit_files: bool,
+    provider: &Option<Value>,
+) -> Value {
     let files: Vec<Value> = if omit_files {
         Vec::new()
     } else {
@@ -2573,23 +2580,38 @@ fn vcs_local_value(detail: &crate::workspace::StatusDetail, omit_files: bool) ->
         working_tree["filesOmitted"] = json!(true);
         working_tree["fileCount"] = json!(detail.files.len());
     }
-    json!({
+    let mut value = json!({
         "isRepo": detail.is_repo,
         "hasPrimaryRemote": detail.has_primary_remote,
         "isDefaultRef": detail.is_default_ref,
         "refName": detail.ref_name,
         "hasWorkingTreeChanges": !detail.files.is_empty(),
         "workingTree": working_tree,
-    })
+    });
+    if let Some(provider) = provider {
+        value["sourceControlProvider"] = provider.clone();
+    }
+    value
 }
 
-fn vcs_remote_value(detail: &crate::workspace::StatusDetail) -> Value {
+fn vcs_remote_value(
+    detail: &crate::workspace::StatusDetail,
+    pr: &Option<Value>,
+    refs_revision: i64,
+) -> Value {
     json!({
         "hasUpstream": detail.has_upstream,
         "aheadCount": detail.ahead,
         "behindCount": detail.behind,
-        "pr": null,
+        "pr": pr,
+        "refsRevision": refs_revision,
     })
+}
+
+async fn vcs_refs_digest(root: &std::path::Path) -> Option<String> {
+    crate::workspace::refs_snapshot(root)
+        .await
+        .map(|snapshot| sha256_hex(&snapshot)[..32].to_string())
 }
 
 fn vcs_digest(detail: &crate::workspace::StatusDetail) -> String {
@@ -2623,11 +2645,34 @@ async fn vcs_status_stream(
     let mut last = crate::workspace::status_detail(root)
         .await
         .map_err(|error| format!("{error:#}"))?;
+    let provider = if last.has_primary_remote {
+        forge_identity(root)
+            .await
+            .ok()
+            .filter(|identity| !identity.host.is_empty())
+            .map(|identity| source_control_provider_value(&identity))
+    } else {
+        None
+    };
     let mut last_digest = vcs_digest(&last);
+    let mut refs_revision: i64 = 0;
+    let mut last_refs_digest = vcs_refs_digest(root).await;
+    let mut current_pr: Option<Value> = if include_remote {
+        match &last.ref_name {
+            Some(branch) => branch_pr_value(root, branch).await,
+            None => None,
+        }
+    } else {
+        None
+    };
     let snapshot_event = json!({
         "_tag": "snapshot",
-        "local": vcs_local_value(&last, omit_files),
-        "remote": if include_remote { vcs_remote_value(&last) } else { Value::Null },
+        "local": vcs_local_value(&last, omit_files, &provider),
+        "remote": if include_remote {
+            vcs_remote_value(&last, &current_pr, refs_revision)
+        } else {
+            Value::Null
+        },
     });
     tx.send(chunk_frame(id, vec![snapshot_event]))
         .await
@@ -2642,21 +2687,40 @@ async fn vcs_status_stream(
         let Ok(detail) = crate::workspace::status_detail(root).await else {
             continue;
         };
-        let digest = vcs_digest(&detail);
-        if digest == last_digest {
-            continue;
+        let refs_digest = vcs_refs_digest(root).await;
+        let refs_changed = refs_digest != last_refs_digest && last_refs_digest.is_some();
+        if refs_changed {
+            refs_revision += 1;
+            last_refs_digest = refs_digest;
         }
+        let branch_changed = detail.ref_name != last.ref_name;
+        let digest = vcs_digest(&detail);
         let local_changed = detail.ref_name != last.ref_name
             || detail.files != last.files
             || detail.insertions != last.insertions
             || detail.deletions != last.deletions;
-        let remote_changed = detail.ahead != last.ahead || detail.behind != last.behind;
+        let remote_changed = detail.ahead != last.ahead
+            || detail.behind != last.behind
+            || detail.has_upstream != last.has_upstream
+            || refs_changed
+            || branch_changed;
+        if digest == last_digest && !refs_changed && !branch_changed {
+            continue;
+        }
+        // Re-resolve the branch PR only when refs or the branch moved;
+        // the listing is a forge round-trip.
+        if include_remote && (refs_changed || branch_changed) {
+            current_pr = match &detail.ref_name {
+                Some(branch) => branch_pr_value(root, branch).await,
+                None => None,
+            };
+        }
         last_digest = digest;
         last = detail;
         if local_changed {
             let event = json!({
                 "_tag": "localUpdated",
-                "local": vcs_local_value(&last, omit_files),
+                "local": vcs_local_value(&last, omit_files, &provider),
             });
             tx.send(chunk_frame(id, vec![event]))
                 .await
@@ -2665,7 +2729,7 @@ async fn vcs_status_stream(
         if include_remote && remote_changed {
             let event = json!({
                 "_tag": "remoteUpdated",
-                "remote": vcs_remote_value(&last),
+                "remote": vcs_remote_value(&last, &current_pr, refs_revision),
             });
             tx.send(chunk_frame(id, vec![event]))
                 .await
@@ -4971,6 +5035,15 @@ fn scheduled_task_value(
     };
     let schedule_value = if let Some(_token) = &schedule.webhook_token {
         json!({ "type": "webhook", "signature": null })
+    } else if schedule.schedule_type == "fixed_time" {
+        let mut fixed = json!({
+            "type": "fixed_time",
+            "timeOfDay": schedule.time_of_day,
+        });
+        if !schedule.weekdays.is_empty() {
+            fixed["weekdays"] = json!(schedule.weekdays);
+        }
+        fixed
     } else {
         match schedule.interval_seconds {
             Some(seconds) if seconds > 0 => {
@@ -5119,7 +5192,11 @@ async fn scheduled_tasks_upsert(app: &App, payload: &Value) -> Result<Value, Str
     let now = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
         .map_or(0, |d| d.as_secs() as i64);
-    let (delay, interval): (i64, Option<i64>) = match schedule_type {
+    enum ScheduleKind {
+        Timed(i64, Option<i64>),
+        Fixed { time_of_day: String, weekdays: Vec<i64> },
+    }
+    let kind: ScheduleKind = match schedule_type {
         "interval" => {
             let every_ms = schedule
                 .get("everyMs")
@@ -5128,7 +5205,7 @@ async fn scheduled_tasks_upsert(app: &App, payload: &Value) -> Result<Value, Str
             if every_ms < 60_000 {
                 return Err("interval minimum is 60000ms".to_string());
             }
-            (every_ms / 1000, Some(every_ms / 1000))
+            ScheduleKind::Timed(every_ms / 1000, Some(every_ms / 1000))
         }
         "once" => {
             let run_at_raw = schedule
@@ -5137,13 +5214,55 @@ async fn scheduled_tasks_upsert(app: &App, payload: &Value) -> Result<Value, Str
                 .ok_or_else(|| "runAt required".to_string())?;
             let run_at = parse_iso_offset(run_at_raw)
                 .ok_or_else(|| "runAt must be an ISO date and time with an offset".to_string())?;
-            ((run_at - now).max(0), None)
+            ScheduleKind::Timed((run_at - now).max(0), None)
+        }
+        "fixed_time" => {
+            let time_of_day = schedule
+                .get("timeOfDay")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|text| !text.is_empty())
+                .ok_or_else(|| "timeOfDay required".to_string())?
+                .to_string();
+            let (hour_text, minute_text) = time_of_day
+                .split_once(':')
+                .ok_or_else(|| "timeOfDay must be HH:MM".to_string())?;
+            let hour: i64 = hour_text.parse().map_err(|_| "timeOfDay must be HH:MM".to_string())?;
+            let minute: i64 = minute_text
+                .parse()
+                .map_err(|_| "timeOfDay must be HH:MM".to_string())?;
+            if !(0..=23).contains(&hour)
+                || hour_text.len() > 2
+                || !(0..=59).contains(&minute)
+                || minute_text.len() != 2
+            {
+                return Err("timeOfDay must be HH:MM".to_string());
+            }
+            let mut weekdays: Vec<i64> = Vec::new();
+            if let Some(days) = schedule.get("weekdays") {
+                let Some(days) = days.as_array() else {
+                    return Err("weekdays must be an array of integers 0-6".to_string());
+                };
+                for day in days {
+                    let Some(day) = day.as_i64().filter(|day| (0..=6).contains(day)) else {
+                        return Err("weekdays must be integers between 0 and 6".to_string());
+                    };
+                    if !weekdays.contains(&day) {
+                        weekdays.push(day);
+                    }
+                }
+                weekdays.sort_unstable();
+            }
+            ScheduleKind::Fixed {
+                time_of_day,
+                weekdays,
+            }
         }
         "webhook" => {
             if schedule.get("signature").is_some_and(|v| !v.is_null()) {
                 return Err("webhook signatures are not supported".to_string());
             }
-            (0, None)
+            ScheduleKind::Timed(0, None)
         }
         other => return Err(format!("unsupported schedule type: {other}")),
     };
@@ -5160,11 +5279,34 @@ async fn scheduled_tasks_upsert(app: &App, payload: &Value) -> Result<Value, Str
             .ok_or_else(|| "Scheduled task not found".to_string())?;
         let target_thread = parse_id(payload.get("threadId")).unwrap_or(existing.thread_id);
         if target_thread == existing.thread_id {
-            let mut updated = app
-                .store
-                .update_schedule_titled(existing_id, &title, &prompt, now + delay, interval, enabled)
-                .map_err(|error| error.to_string())?
-                .ok_or_else(|| "Scheduled task not found".to_string())?;
+            let mut updated = match &kind {
+                ScheduleKind::Fixed {
+                    time_of_day,
+                    weekdays,
+                } => app
+                    .store
+                    .update_schedule_fixed_titled(
+                        existing_id,
+                        &title,
+                        &prompt,
+                        time_of_day,
+                        weekdays,
+                        enabled,
+                    )
+                    .map_err(|error| error.to_string())?,
+                ScheduleKind::Timed(delay, interval) => app
+                    .store
+                    .update_schedule_titled(
+                        existing_id,
+                        &title,
+                        &prompt,
+                        now + delay,
+                        *interval,
+                        enabled,
+                    )
+                    .map_err(|error| error.to_string())?,
+            }
+            .ok_or_else(|| "Scheduled task not found".to_string())?;
             if is_webhook && updated.webhook_token.is_none() {
                 let token =
                     crate::server::random_hex::<24>().map_err(|e| e.to_string())?;
@@ -5243,10 +5385,19 @@ async fn scheduled_tasks_upsert(app: &App, payload: &Value) -> Result<Value, Str
             thread.id
         }
     };
-    let schedule = app
-        .store
-        .add_schedule_titled(thread_id, &title, &prompt, delay, interval)
-        .map_err(|error| error.to_string())?;
+    let schedule = match &kind {
+        ScheduleKind::Fixed {
+            time_of_day,
+            weekdays,
+        } => app
+            .store
+            .add_schedule_fixed_titled(thread_id, &title, &prompt, time_of_day, weekdays)
+            .map_err(|error| error.to_string())?,
+        ScheduleKind::Timed(delay, interval) => app
+            .store
+            .add_schedule_titled(thread_id, &title, &prompt, *delay, *interval)
+            .map_err(|error| error.to_string())?,
+    };
     if !enabled {
         app.store
             .set_schedule_enabled(thread_id, schedule.id, false)

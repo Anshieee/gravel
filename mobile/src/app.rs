@@ -326,6 +326,11 @@ enum Command {
         token: Option<String>,
         generation: u64,
     },
+    UsageSummary {
+        origin: Url,
+        token: Option<String>,
+        generation: u64,
+    },
     Schedules {
         origin: Url,
         token: Option<String>,
@@ -581,6 +586,10 @@ enum Msg {
     WorkflowDefinitions {
         generation: u64,
         result: Result<WorkflowDefinitionsView, ApiError>,
+    },
+    UsageSummary {
+        generation: u64,
+        result: Result<crate::UsageTotals, ApiError>,
     },
     Schedules {
         generation: u64,
@@ -1094,6 +1103,14 @@ fn spawn_command(
                 let result = fetch_workflow_definitions(&client, &origin, token.as_deref()).await;
                 Msg::WorkflowDefinitions { generation, result }
             }
+            Command::UsageSummary {
+                origin,
+                token,
+                generation,
+            } => {
+                let result = crate::fetch_usage_summary(&origin, token.as_deref()).await;
+                Msg::UsageSummary { generation, result }
+            }
             Command::Schedules {
                 origin,
                 token,
@@ -1581,6 +1598,7 @@ pub struct MobileApp {
     settings_writable: bool,
     workflow_definitions: Option<WorkflowDefinitionsView>,
     workflows_loaded: bool,
+    usage_totals: Option<crate::UsageTotals>,
     workflows_error: Option<String>,
     schedules: Vec<ScheduleView>,
     schedules_loaded: bool,
@@ -1771,6 +1789,7 @@ impl MobileApp {
             settings_writable: false,
             workflow_definitions: None,
             workflows_loaded: false,
+            usage_totals: None,
             workflows_error: None,
             schedules: Vec::new(),
             schedules_loaded: false,
@@ -2471,6 +2490,19 @@ impl MobileApp {
     fn refresh_workflows(&mut self) {
         self.workflows_loaded = false;
         self.fetch_workflows();
+    }
+
+    fn fetch_usage(&mut self) {
+        if self.busy("usage") || !self.ready() {
+            return;
+        }
+        let generation = self.generation;
+        self.pending.insert("usage".into());
+        self.spawn(Command::UsageSummary {
+            origin: self.origin.clone().expect("ready implies origin"),
+            token: self.token.clone(),
+            generation,
+        });
     }
 
     /// Host-derived terminal data belongs to the connected server/thread,
@@ -5308,6 +5340,23 @@ impl MobileApp {
                         }
                     }
                 }
+                Msg::UsageSummary { generation, result } => {
+                    self.pending.remove("usage");
+                    if generation != self.generation {
+                        continue;
+                    }
+                    match result {
+                        Ok(totals) => {
+                            self.usage_totals = Some(totals);
+                        }
+                        Err(error) => {
+                            if error.unauthorized {
+                                self.on_unauthorized(error);
+                            }
+                            // Best-effort totals: keep the local counts.
+                        }
+                    }
+                }
                 Msg::Schedules { generation, result } => {
                     self.pending.remove("schedules");
                     if generation != self.generation {
@@ -6760,10 +6809,16 @@ impl MobileApp {
     }
 
     fn show_usage(&mut self, ui: &mut egui::Ui) {
-        let (back, _refresh) = self.top_bar(ui, Some(&format!("‹ {}", self.tr("projects"))), &self.tr("usage"), false);
+        let (back, refresh) = self.top_bar(ui, Some(&format!("‹ {}", self.tr("projects"))), &self.tr("usage"), true);
         if back {
             self.screen = Screen::Projects;
             return;
+        }
+        if refresh {
+            self.usage_totals = None;
+        }
+        if self.usage_totals.is_none() && !self.busy("usage") {
+            self.fetch_usage();
         }
         let counts = usage_counts(&self.providers, &self.projects, &self.threads);
         ui.label(format!("Projects: {}", counts.projects));
@@ -6782,10 +6837,31 @@ impl MobileApp {
             }
         }
         ui.add_space(8.0);
+        ui.strong("Token usage (recorded, last ~92 days)");
+        match &self.usage_totals {
+            Some(totals) => {
+                if totals.providers.is_empty() {
+                    ui.label("No recorded provider usage yet.");
+                } else {
+                    for (provider, input, output, records) in &totals.providers {
+                        ui.label(format!(
+                            "{provider}: {input} input · {output} output tokens ({records} turns)"
+                        ));
+                    }
+                    ui.label(format!(
+                        "Total: {} input · {} output tokens",
+                        totals.total_input, totals.total_output
+                    ));
+                }
+            }
+            None => {
+                ui.label("Loading recorded usage…");
+            }
+        }
+        ui.add_space(8.0);
         ui.label(
-            "These counts are recorded locally on this host. The host does \
-             not track provider token usage or pricing, so no billing \
-             estimate is shown.",
+            "Token counts are recorded on this host from provider reports. \
+             Pricing, limits and reset credits are not shown here.",
         );
     }
 

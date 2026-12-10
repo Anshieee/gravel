@@ -1405,6 +1405,96 @@ pub struct UsageCounts {
     pub by_provider: Vec<(String, usize)>,
 }
 
+/// Recorded token usage summed per provider from
+/// `server.getUsageSummary` buckets (last ~92 days, the server's
+/// retention window). Input folds uncached + cached + cache-creation.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct UsageTotals {
+    pub providers: Vec<(String, i64, i64, i64)>,
+    pub total_input: i64,
+    pub total_output: i64,
+}
+
+/// Fold a `server.getUsageSummary` value into per-provider totals.
+pub fn parse_usage_summary(value: &Value) -> UsageTotals {
+    let mut totals: UsageTotals = UsageTotals::default();
+    let Some(buckets) = value.get("buckets").and_then(Value::as_array) else {
+        return totals;
+    };
+    for bucket in buckets {
+        let provider = bucket
+            .get("provider")
+            .and_then(Value::as_str)
+            .unwrap_or_default()
+            .to_string();
+        let tokens = bucket.get("totals").cloned().unwrap_or(Value::Null);
+        let input = ["uncachedInputTokens", "cachedInputTokens", "cacheCreationTokens"]
+            .iter()
+            .filter_map(|key| tokens.get(key).and_then(Value::as_i64))
+            .sum::<i64>();
+        let output = tokens
+            .get("outputTokens")
+            .and_then(Value::as_i64)
+            .unwrap_or(0);
+        let records = bucket.get("records").and_then(Value::as_i64).unwrap_or(0);
+        totals.total_input += input;
+        totals.total_output += output;
+        match totals
+            .providers
+            .iter_mut()
+            .find(|(name, ..)| name == &provider)
+        {
+            Some((_, i, o, r)) => {
+                *i += input;
+                *o += output;
+                *r += records;
+            }
+            None => totals.providers.push((provider, input, output, records)),
+        }
+    }
+    totals.providers.sort_by(|a, b| a.0.cmp(&b.0));
+    totals
+}
+
+fn usage_day_string(days_since_epoch: i64) -> String {
+    // civil-from-days (Howard Hinnant's algorithm).
+    let z = days_since_epoch + 719_468;
+    let era = z.div_euclid(146_097);
+    let doe = z.rem_euclid(146_097) as u64;
+    let yoe = (doe - doe / 1460 + doe / 36_524 - doe / 146_096) / 365;
+    let y = yoe as i64 + era * 400;
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+    let mp = (5 * doy + 2) / 153;
+    let d = doy - (153 * mp + 2) / 5 + 1;
+    let m = if mp < 10 { mp + 3 } else { mp - 9 };
+    let year = if m <= 2 { y + 1 } else { y };
+    format!("{year:04}-{m:02}-{d:02}")
+}
+
+/// `server.getUsageSummary` over WS for the trailing 92-day window
+/// (the server's default retention), folded into per-provider totals.
+pub async fn fetch_usage_summary(
+    origin: &Url,
+    token: Option<&str>,
+) -> Result<UsageTotals, ApiError> {
+    let today_days = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0, |d| (d.as_secs() / 86_400) as i64);
+    let value = ws_rpc_call(
+        origin,
+        token,
+        "server.getUsageSummary",
+        serde_json::json!({
+            "sinceDay": usage_day_string(today_days - 91),
+            "untilDay": usage_day_string(today_days),
+            "timeZone": "UTC",
+        }),
+        WS_OVERALL_TIMEOUT,
+    )
+    .await?;
+    Ok(parse_usage_summary(&value))
+}
+
 pub fn usage_counts(
     providers: &[ProviderInfo],
     projects: &[Project],
@@ -5334,6 +5424,35 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn fetch_usage_summary_posts_window_and_folds_totals() {
+        let (origin, server) = ws_stub_reply(serde_json::json!({
+            "buckets": [
+                { "provider": "codex", "totals": { "uncachedInputTokens": 100, "cachedInputTokens": 40, "cacheCreationTokens": 10, "outputTokens": 25 }, "records": 2 }
+            ]
+        }))
+        .await;
+        let totals = tokio::time::timeout(
+            Duration::from_secs(10),
+            fetch_usage_summary(&origin, Some("tok_test123")),
+        )
+        .await
+        .expect("timed out")
+        .unwrap();
+        let (request, tag) = server.await.unwrap();
+        assert_eq!(tag, "server.getUsageSummary");
+        let payload = &request["payload"];
+        let since = payload["sinceDay"].as_str().unwrap();
+        let until = payload["untilDay"].as_str().unwrap();
+        assert_eq!(payload["timeZone"], "UTC");
+        assert_eq!(since.len(), 10);
+        assert_eq!(until.len(), 10);
+        assert!(until > since, "{since}..{until}");
+        assert_eq!(totals.total_input, 150);
+        assert_eq!(totals.total_output, 25);
+        assert_eq!(totals.providers, vec![("codex".to_string(), 150, 25, 2)]);
+    }
+
+    #[tokio::test]
     async fn create_new_project_posts_name_and_parses_reply() {
         let (origin, server) = ws_stub_reply(serde_json::json!({
             "projectId": "9",
@@ -5620,6 +5739,31 @@ mod tests {
                 by_provider: Vec::new(),
             }
         );
+    }
+
+    #[test]
+    fn usage_summary_folds_buckets_per_provider() {
+        let value = serde_json::json!({
+            "buckets": [
+                { "provider": "codex", "totals": { "uncachedInputTokens": 100, "cachedInputTokens": 40, "cacheCreationTokens": 10, "outputTokens": 25 }, "records": 2 },
+                { "provider": "codex", "totals": { "uncachedInputTokens": 50, "cachedInputTokens": 0, "cacheCreationTokens": 0, "outputTokens": 5 }, "records": 1 },
+                { "provider": "claude", "totals": { "uncachedInputTokens": 200, "cachedInputTokens": 0, "cacheCreationTokens": 0, "outputTokens": 80 }, "records": 1 }
+            ]
+        });
+        let totals = parse_usage_summary(&value);
+        assert_eq!(totals.total_input, 400);
+        assert_eq!(totals.total_output, 110);
+        assert_eq!(
+            totals.providers,
+            vec![
+                ("claude".to_string(), 200, 80, 1),
+                ("codex".to_string(), 200, 30, 3),
+            ]
+        );
+        assert_eq!(parse_usage_summary(&serde_json::json!({})), UsageTotals::default());
+        // Day formatting round-trips the epoch day for 2026-12-13.
+        assert_eq!(usage_day_string(20_800), "2026-12-13");
+        assert_eq!(usage_day_string(0), "1970-01-01");
     }
 
     #[test]

@@ -169,6 +169,15 @@ pub struct Schedule {
     pub updated_at: i64,
     pub last_run_at: Option<i64>,
     pub run_count: i64,
+    /// Upstream schedule type beyond interval/once/webhook:
+    /// `"fixed_time"` for daily/weekly wall-clock schedules (UTC on
+    /// this host), empty for the derived interval/once/webhook kinds.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub schedule_type: String,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub time_of_day: String,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub weekdays: Vec<i64>,
 }
 
 /// One recorded webhook delivery for a schedule.
@@ -460,7 +469,10 @@ impl Store {
                 created_at INTEGER NOT NULL DEFAULT 0,
                 updated_at INTEGER NOT NULL DEFAULT 0,
                 last_run_at INTEGER,
-                run_count INTEGER NOT NULL DEFAULT 0
+                run_count INTEGER NOT NULL DEFAULT 0,
+                schedule_type TEXT NOT NULL DEFAULT '',
+                time_of_day TEXT NOT NULL DEFAULT '',
+                weekdays_json TEXT NOT NULL DEFAULT '[]'
             );
             CREATE TABLE IF NOT EXISTS oauth_clients (
                 client_id TEXT PRIMARY KEY,
@@ -719,6 +731,27 @@ impl Store {
             };
             if !exists {
                 conn.execute(&format!("ALTER TABLE schedules ADD COLUMN {column}"), [])?;
+            }
+        }
+        // Older databases: schedules gained fixed-time recurrence fields.
+        for column in [
+            "schedule_type TEXT NOT NULL DEFAULT ''",
+            "time_of_day TEXT NOT NULL DEFAULT ''",
+            "weekdays_json TEXT NOT NULL DEFAULT '[]'",
+        ] {
+            let name = column.split(' ').next().unwrap_or_default();
+            let exists = {
+                let mut stmt = conn.prepare("PRAGMA table_info(schedules)")?;
+                let cols = stmt
+                    .query_map([], |row| row.get::<_, String>(1))?
+                    .collect::<rusqlite::Result<Vec<_>>>()?;
+                cols.iter().any(|col| col == name)
+            };
+            if !exists {
+                conn.execute(
+                    &format!("ALTER TABLE schedules ADD COLUMN {column}"),
+                    [],
+                )?;
             }
         }
         // Older databases: device sessions gained a DPoP proof-key binding.
@@ -2147,7 +2180,7 @@ impl Store {
     pub fn schedules(&self, thread_id: i64) -> Result<Vec<Schedule>> {
         self.query(|conn| {
             let mut stmt = conn.prepare(
-                "SELECT id, thread_id, title, prompt, next_at, interval_seconds, enabled, webhook_token, created_at, updated_at, last_run_at, run_count
+                "SELECT id, thread_id, title, prompt, next_at, interval_seconds, enabled, webhook_token, created_at, updated_at, last_run_at, run_count, schedule_type, time_of_day, weekdays_json
                 FROM schedules WHERE thread_id = ?1 ORDER BY enabled DESC, next_at DESC",
             )?;
             Ok(stmt
@@ -2195,11 +2228,95 @@ impl Store {
                 ],
             )?;
             Ok(conn.query_row(
-                "SELECT id, thread_id, title, prompt, next_at, interval_seconds, enabled, webhook_token, created_at, updated_at, last_run_at, run_count
+                "SELECT id, thread_id, title, prompt, next_at, interval_seconds, enabled, webhook_token, created_at, updated_at, last_run_at, run_count, schedule_type, time_of_day, weekdays_json
                 FROM schedules WHERE id = ?1",
                 [conn.last_insert_rowid()],
                 schedule_row,
             )?)
+        })
+    }
+
+    /// Create a fixed-time (daily/weekly wall-clock, UTC) schedule.
+    pub fn add_schedule_fixed_titled(
+        &self,
+        thread_id: i64,
+        title: &str,
+        prompt: &str,
+        time_of_day: &str,
+        weekdays: &[i64],
+    ) -> Result<Schedule> {
+        self.query(|conn| {
+            let now = timestamp() / 1000;
+            let next_at = next_fixed_time_epoch(time_of_day, weekdays, now)
+                .ok_or_else(|| anyhow::anyhow!("invalid fixed time of day: {time_of_day}"))?;
+            let title = if title.trim().is_empty() {
+                schedule_title(prompt)
+            } else {
+                title.trim().to_string()
+            };
+            conn.execute(
+                "INSERT INTO schedules (thread_id, title, prompt, next_at, interval_seconds, created_at, updated_at, schedule_type, time_of_day, weekdays_json)
+                VALUES (?1, ?2, ?3, ?4, NULL, ?5, ?5, 'fixed_time', ?6, ?7)",
+                params![
+                    thread_id,
+                    title,
+                    prompt,
+                    next_at,
+                    now,
+                    time_of_day,
+                    serde_json::to_string(weekdays).unwrap_or_else(|_| "[]".into())
+                ],
+            )?;
+            Ok(conn.query_row(
+                "SELECT id, thread_id, title, prompt, next_at, interval_seconds, enabled, webhook_token, created_at, updated_at, last_run_at, run_count, schedule_type, time_of_day, weekdays_json
+                FROM schedules WHERE id = ?1",
+                [conn.last_insert_rowid()],
+                schedule_row,
+            )?)
+        })
+    }
+
+    /// Retarget an existing schedule onto a fixed-time recurrence.
+    pub fn update_schedule_fixed_titled(
+        &self,
+        id: i64,
+        title: &str,
+        prompt: &str,
+        time_of_day: &str,
+        weekdays: &[i64],
+        enabled: bool,
+    ) -> Result<Option<Schedule>> {
+        self.query(|conn| {
+            let now = timestamp() / 1000;
+            let next_at = next_fixed_time_epoch(time_of_day, weekdays, now)
+                .ok_or_else(|| anyhow::anyhow!("invalid fixed time of day: {time_of_day}"))?;
+            let title = if title.trim().is_empty() {
+                schedule_title(prompt)
+            } else {
+                title.trim().to_string()
+            };
+            let updated = conn.execute(
+                "UPDATE schedules SET title = ?2, prompt = ?3, next_at = ?4, interval_seconds = NULL, enabled = ?5, updated_at = ?6, schedule_type = 'fixed_time', time_of_day = ?7, weekdays_json = ?8 WHERE id = ?1",
+                params![
+                    id,
+                    title,
+                    prompt,
+                    next_at,
+                    enabled as i64,
+                    now,
+                    time_of_day,
+                    serde_json::to_string(weekdays).unwrap_or_else(|_| "[]".into())
+                ],
+            )? == 1;
+            if !updated {
+                return Ok(None);
+            }
+            Ok(Some(conn.query_row(
+                "SELECT id, thread_id, title, prompt, next_at, interval_seconds, enabled, webhook_token, created_at, updated_at, last_run_at, run_count, schedule_type, time_of_day, weekdays_json
+                FROM schedules WHERE id = ?1",
+                [id],
+                schedule_row,
+            )?))
         })
     }
 
@@ -2269,7 +2386,7 @@ impl Store {
                 title.trim().to_string()
             };
             let updated = conn.execute(
-                "UPDATE schedules SET title = ?2, prompt = ?3, next_at = ?4, interval_seconds = ?5, enabled = ?6, updated_at = ?7 WHERE id = ?1",
+                "UPDATE schedules SET title = ?2, prompt = ?3, next_at = ?4, interval_seconds = ?5, enabled = ?6, updated_at = ?7, schedule_type = '', time_of_day = '', weekdays_json = '[]' WHERE id = ?1",
                 params![
                     id,
                     title,
@@ -2284,7 +2401,7 @@ impl Store {
                 return Ok(None);
             }
             Ok(Some(conn.query_row(
-                "SELECT id, thread_id, title, prompt, next_at, interval_seconds, enabled, webhook_token, created_at, updated_at, last_run_at, run_count
+                "SELECT id, thread_id, title, prompt, next_at, interval_seconds, enabled, webhook_token, created_at, updated_at, last_run_at, run_count, schedule_type, time_of_day, weekdays_json
                 FROM schedules WHERE id = ?1",
                 [id],
                 schedule_row,
@@ -2296,7 +2413,7 @@ impl Store {
     pub fn all_schedules(&self) -> Result<Vec<Schedule>> {
         self.query(|conn| {
             let mut stmt = conn.prepare(
-                "SELECT id, thread_id, title, prompt, next_at, interval_seconds, enabled, webhook_token, created_at, updated_at, last_run_at, run_count
+                "SELECT id, thread_id, title, prompt, next_at, interval_seconds, enabled, webhook_token, created_at, updated_at, last_run_at, run_count, schedule_type, time_of_day, weekdays_json
                 FROM schedules ORDER BY enabled DESC, next_at ASC, id ASC",
             )?;
             Ok(stmt
@@ -2605,7 +2722,7 @@ impl Store {
             let now = timestamp() / 1000;
             let due = {
                 let mut stmt = tx.prepare(
-                    "SELECT s.id, s.thread_id, s.title, s.prompt, s.next_at, s.interval_seconds, s.enabled, s.webhook_token, s.created_at, s.updated_at, s.last_run_at, s.run_count
+                    "SELECT s.id, s.thread_id, s.title, s.prompt, s.next_at, s.interval_seconds, s.enabled, s.webhook_token, s.created_at, s.updated_at, s.last_run_at, s.run_count, s.schedule_type, s.time_of_day, s.weekdays_json
                     FROM schedules s JOIN threads t ON t.id = s.thread_id
                     WHERE s.enabled AND s.next_at <= ?1 AND NOT t.archived
                         AND (SELECT COUNT(*) FROM prompt_queue q WHERE q.thread_id = t.id) < 20
@@ -2631,7 +2748,16 @@ impl Store {
                     "UPDATE schedules SET last_run_at = ?2, run_count = run_count + 1, updated_at = ?2 WHERE id = ?1",
                     params![item.id, now],
                 )?;
-                if let Some(interval) = item.interval_seconds.filter(|value| *value > 0) {
+                if item.schedule_type == "fixed_time" {
+                    match next_fixed_time_epoch(&item.time_of_day, &item.weekdays, item.next_at) {
+                        Some(next) => {
+                            tx.execute("UPDATE schedules SET next_at = ?1 WHERE id = ?2", params![next, item.id])?;
+                        }
+                        None => {
+                            tx.execute("UPDATE schedules SET enabled = 0, updated_at = ?2 WHERE id = ?1", params![item.id, now])?;
+                        }
+                    }
+                } else if let Some(interval) = item.interval_seconds.filter(|value| *value > 0) {
                     let intervals = (now - item.next_at) / interval + 1;
                     let next = item.next_at.saturating_add(intervals.saturating_mul(interval));
                     tx.execute("UPDATE schedules SET next_at = ?1 WHERE id = ?2", params![next, item.id])?;
@@ -2902,6 +3028,8 @@ fn webhook_delivery_row(row: &Row<'_>) -> rusqlite::Result<WebhookDelivery> {
 }
 
 fn schedule_row(row: &Row<'_>) -> rusqlite::Result<Schedule> {
+    let weekdays_json: String = row.get(14)?;
+    let weekdays: Vec<i64> = serde_json::from_str(&weekdays_json).unwrap_or_default();
     Ok(Schedule {
         id: row.get(0)?,
         thread_id: row.get(1)?,
@@ -2915,7 +3043,40 @@ fn schedule_row(row: &Row<'_>) -> rusqlite::Result<Schedule> {
         updated_at: row.get(9)?,
         last_run_at: row.get(10)?,
         run_count: row.get(11)?,
+        schedule_type: row.get(12)?,
+        time_of_day: row.get(13)?,
+        weekdays,
     })
+}
+
+/// Next UTC epoch at which `time_of_day` (`HH:MM`) falls strictly after
+/// `after`, restricted to `weekdays` (0 = Sunday; empty = every day).
+pub(crate) fn next_fixed_time_epoch(
+    time_of_day: &str,
+    weekdays: &[i64],
+    after: i64,
+) -> Option<i64> {
+    let (hour, minute) = time_of_day.split_once(':')?;
+    let hour: i64 = hour.trim().parse().ok()?;
+    let minute: i64 = minute.trim().parse().ok()?;
+    if !(0..=23).contains(&hour) || !(0..=59).contains(&minute) {
+        return None;
+    }
+    let offset = hour * 3600 + minute * 60;
+    let first_day = after.div_euclid(86_400);
+    for add in 0..8 {
+        let day = first_day + add;
+        // 1970-01-01 was a Thursday (weekday 4, Sunday-first numbering).
+        let weekday = (day + 4).rem_euclid(7);
+        if !weekdays.is_empty() && !weekdays.contains(&weekday) {
+            continue;
+        }
+        let candidate = day * 86_400 + offset;
+        if candidate > after {
+            return Some(candidate);
+        }
+    }
+    None
 }
 
 fn schedule_title(prompt: &str) -> String {
@@ -3068,6 +3229,74 @@ mod tests {
         assert!(store.unlink_issue(first, issue.id)?);
         assert!(store.snapshot(first)?.unwrap().issues.is_empty());
         assert_eq!(store.snapshot(second)?.unwrap().issues.len(), 1);
+        Ok(())
+    }
+
+    #[test]
+    fn fixed_time_next_occurrence_honors_weekdays() {
+        // 2026-12-13 is a Sunday (epoch day 20800; weekday (20800+4)%7=0).
+        let sunday_midnight = 20_800 * 86_400;
+        // Next Sunday 09:30 strictly after Sunday 09:30:00 sharp.
+        assert_eq!(
+            next_fixed_time_epoch("09:30", &[0], sunday_midnight + 9 * 3600 + 30 * 60),
+            Some(sunday_midnight + 7 * 86_400 + 9 * 3600 + 30 * 60)
+        );
+        // Weekdays [Mon, Wed]: after Sunday, the next hit is Monday.
+        assert_eq!(
+            next_fixed_time_epoch("08:00", &[1, 3], sunday_midnight),
+            Some(sunday_midnight + 86_400 + 8 * 3600)
+        );
+        // Empty = daily: later today still counts.
+        assert_eq!(
+            next_fixed_time_epoch("23:59", &[], sunday_midnight + 100),
+            Some(sunday_midnight + 23 * 3600 + 59 * 60)
+        );
+        assert_eq!(next_fixed_time_epoch("24:00", &[], 0), None);
+        assert_eq!(next_fixed_time_epoch("9am", &[], 0), None);
+    }
+
+    #[test]
+    fn fixed_time_schedule_dispatches_and_advances_to_next_weekday() -> Result<()> {
+        let store = Store::open(Path::new(":memory:"))?;
+        let project = store.add_project("/repo", "Repo")?;
+        let thread = store.add_thread(
+            project.id,
+            "/repo",
+            &ThreadSettings {
+                title: "Thread".into(),
+                provider: "codex".into(),
+                model: None,
+                writable: false,
+            },
+        )?;
+        let fixed =
+            store.add_schedule_fixed_titled(thread.id, "Weekday", "Ping", "09:30", &[1, 3, 5])?;
+        assert_eq!(fixed.schedule_type, "fixed_time");
+        assert_eq!(fixed.time_of_day, "09:30");
+        assert_eq!(fixed.weekdays, vec![1, 3, 5]);
+        // Force the stored occurrence into the past, then dispatch.
+        let past = fixed.next_at - 3 * 86_400;
+        store.query(|conn| {
+            conn.execute(
+                "UPDATE schedules SET next_at = ?1 WHERE id = ?2",
+                params![past, fixed.id],
+            )?;
+            Ok(())
+        })?;
+        let (changed, _ready) = store.dispatch_schedules()?;
+        assert_eq!(changed, vec![thread.id]);
+        let after = store
+            .schedules(thread.id)?
+            .into_iter()
+            .find(|item| item.id == fixed.id)
+            .expect("schedule");
+        assert_eq!(after.run_count, 1);
+        assert!(after.enabled);
+        // Advanced strictly past the dispatched occurrence to a Mon/Wed/Fri.
+        let weekday = (after.next_at.div_euclid(86_400) + 4).rem_euclid(7);
+        assert!([1, 3, 5].contains(&weekday), "next weekday {weekday}");
+        assert_eq!(after.next_at % 86_400, 9 * 3600 + 30 * 60);
+        assert!(after.next_at > past);
         Ok(())
     }
 

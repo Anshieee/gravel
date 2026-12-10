@@ -13269,6 +13269,173 @@ async fn scheduled_task_metadata_tracks_title_creation_and_runs() -> Result<()> 
 }
 
 #[tokio::test]
+async fn scheduled_task_fixed_time_upsert_computes_next_run() -> Result<()> {
+    use futures_util::{SinkExt as _, StreamExt as _};
+
+    fn civil_from_days(days: i64) -> (i64, u32, u32) {
+        let z = days + 719_468;
+        let era = z.div_euclid(146_097);
+        let doe = z.rem_euclid(146_097) as u64;
+        let yoe = (doe - doe / 1460 + doe / 36_524 - doe / 146_096) / 365;
+        let y = yoe as i64 + era * 400;
+        let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+        let mp = (5 * doy + 2) / 153;
+        let d = (doy - (153 * mp + 2) / 5 + 1) as u32;
+        let m = if mp < 10 { mp + 3 } else { mp - 9 } as u32;
+        (if m <= 2 { y + 1 } else { y }, m, d)
+    }
+
+    let directory = tempfile::tempdir()?;
+    let repo = directory.path().join("repo");
+    std::fs::create_dir_all(&repo)?;
+    let store = Store::open(Path::new(":memory:"))?;
+    let project = store.add_project(repo.to_str().unwrap(), "Schedules")?;
+    let thread = store.add_thread(
+        project.id,
+        &project.path,
+        &workbench::store::ThreadSettings {
+            title: "Schedule host".into(),
+            provider: "codex".into(),
+            model: None,
+            writable: true,
+        },
+    )?;
+    let server = Server::new(store.clone(), directory.path().join("wt"), None, None)?;
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
+    let addr = listener.local_addr()?;
+    let serve_router = server.router();
+    let serve = tokio::spawn(async move {
+        let _ = axum::serve(listener, serve_router).await;
+    });
+    let (mut socket, _) =
+        tokio_tungstenite::connect_async(format!("ws://{addr}/ws?orchestrationProtocol=2"))
+            .await?;
+    type ClientSocket = tokio_tungstenite::WebSocketStream<
+        tokio_tungstenite::MaybeTlsStream<tokio::net::TcpStream>,
+    >;
+    async fn request(
+        socket: &mut ClientSocket,
+        id: i64,
+        tag: &str,
+        payload: Value,
+    ) -> Result<Value> {
+        socket
+            .send(tokio_tungstenite::tungstenite::Message::Text(
+                json!({"_tag": "Request", "id": id, "tag": tag, "payload": payload, "headers": []})
+                    .to_string()
+                    .into(),
+            ))
+            .await?;
+        loop {
+            let frame = tokio::time::timeout(Duration::from_secs(10), socket.next())
+                .await?
+                .expect("frame")?;
+            let reply: Value = serde_json::from_str(&frame.into_text()?)?;
+            if reply.get("requestId") == Some(&json!(id)) && reply.get("exit").is_some() {
+                return Ok(reply);
+            }
+        }
+    }
+
+    // A time two hours from now today (rolling to tomorrow past 22:00).
+    let now = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap()
+        .as_secs() as i64;
+    let target = (now + 7200) % 86_400;
+    let tod = format!("{:02}:{:02}", target / 3600, (target % 3600) / 60);
+    let mut expected = now - (now % 86_400) + target;
+    if expected <= now {
+        expected += 86_400;
+    }
+    let (ey, em, ed) = civil_from_days(expected.div_euclid(86_400));
+    let expected_iso = format!("{ey:04}-{em:02}-{ed:02}T{tod}:00Z");
+
+    let reply = request(
+        &mut socket,
+        1,
+        "scheduledTasks.upsert",
+        json!({
+            "title": "Daily ping", "prompt": "ping", "enabled": true,
+            "schedule": { "type": "fixed_time", "timeOfDay": tod },
+            "projectId": project.id.to_string(), "threadId": thread.id.to_string(),
+            "workspaceStrategy": { "type": "root" },
+            "modelSelection": { "instanceId": "codex", "model": "gpt-5-codex" },
+            "runtimeMode": "full-access", "interactionMode": "default"
+        }),
+    )
+    .await?;
+    assert_eq!(reply["exit"]["_tag"], "Success", "{reply}");
+    let task = &reply["exit"]["value"]["task"];
+    assert_eq!(task["schedule"]["type"], "fixed_time", "{task}");
+    assert_eq!(task["schedule"]["timeOfDay"], tod);
+    assert!(task["schedule"].get("weekdays").is_none(), "{task}");
+    assert_eq!(task["nextRunAt"], expected_iso, "{task}");
+
+    // Weekdays round-trip sorted/deduped and narrow the next run.
+    let task_id = task["id"].as_str().unwrap().to_string();
+    let reply = request(
+        &mut socket,
+        2,
+        "scheduledTasks.upsert",
+        json!({
+            "id": task_id, "title": "Daily ping", "prompt": "ping", "enabled": true,
+            "schedule": { "type": "fixed_time", "timeOfDay": tod, "weekdays": [5, 1, 5] },
+            "projectId": project.id.to_string(), "threadId": thread.id.to_string(),
+            "workspaceStrategy": { "type": "root" },
+            "modelSelection": { "instanceId": "codex", "model": "gpt-5-codex" },
+            "runtimeMode": "full-access", "interactionMode": "default"
+        }),
+    )
+    .await?;
+    assert_eq!(reply["exit"]["_tag"], "Success", "{reply}");
+    let task = &reply["exit"]["value"]["task"];
+    assert_eq!(task["schedule"]["weekdays"], json!([1, 5]), "{task}");
+    // nextRunAt weekday is Monday(1) or Friday(5): derive from its date.
+    let next = task["nextRunAt"].as_str().unwrap().to_string();
+    let (y, mo, d) = (
+        next[0..4].parse::<i64>().unwrap(),
+        next[5..7].parse::<i64>().unwrap(),
+        next[8..10].parse::<i64>().unwrap(),
+    );
+    // days-from-civil
+    let yy = if mo <= 2 { y - 1 } else { y };
+    let era = yy.div_euclid(400);
+    let yoe = yy - era * 400;
+    let mp = if mo > 2 { mo - 3 } else { mo + 9 };
+    let doy = (153 * mp + 2) / 5 + d - 1;
+    let days = era * 146_097 + yoe * 365 + yoe / 4 - yoe / 100 + doy - 719_468;
+    let weekday = (days + 4).rem_euclid(7);
+    assert!([1, 5].contains(&weekday), "nextRunAt {next} weekday {weekday}");
+
+    // Invalid time/weekdays are defects.
+    for (id, schedule) in [
+        (3, json!({ "type": "fixed_time", "timeOfDay": "25:00" })),
+        (4, json!({ "type": "fixed_time", "timeOfDay": tod, "weekdays": [7] })),
+    ] {
+        let reply = request(
+            &mut socket,
+            id,
+            "scheduledTasks.upsert",
+            json!({
+                "title": "Bogus", "prompt": "ping", "enabled": true,
+                "schedule": schedule,
+                "projectId": project.id.to_string(), "threadId": thread.id.to_string(),
+                "workspaceStrategy": { "type": "root" },
+                "modelSelection": { "instanceId": "codex", "model": "gpt-5-codex" },
+                "runtimeMode": "full-access", "interactionMode": "default"
+            }),
+        )
+        .await?;
+        assert_eq!(reply["exit"]["_tag"], "Failure", "{reply}");
+    }
+
+    drop(socket);
+    serve.abort();
+    Ok(())
+}
+
+#[tokio::test]
 async fn new_thread_route_redirects_to_a_working_draft() -> Result<()> {
     let directory = tempfile::tempdir()?;
     let store = Store::open(Path::new(":memory:"))?;
@@ -15347,6 +15514,131 @@ exit 1
     let reply = recv_json(&mut socket).await?;
     assert_eq!(reply["exit"]["_tag"], "Failure", "{reply}");
 
+    drop(socket);
+    serve.abort();
+    Ok(())
+}
+
+/// `subscribeVcsStatus` remote half: snapshot carries the branch PR,
+/// provider info and refsRevision 0; a ref move bumps the revision
+/// and emits `remoteUpdated`.
+#[cfg(unix)]
+#[tokio::test]
+async fn subscribe_vcs_status_streams_remote_pr_and_refs_revision() -> Result<()> {
+    use futures_util::{SinkExt as _, StreamExt as _};
+    use std::os::unix::fs::PermissionsExt as _;
+
+    let directory = tempfile::tempdir()?;
+    let repo = directory.path().join("repo");
+    std::fs::create_dir(&repo)?;
+    for args in [
+        &["init", "--quiet", "-b", "main"][..],
+        &["config", "user.email", "ws@test.dev"][..],
+        &["config", "user.name", "WS Test"][..],
+    ] {
+        assert!(std::process::Command::new("git")
+            .args(args)
+            .current_dir(&repo)
+            .status()?
+            .success());
+    }
+    std::fs::write(repo.join("a.txt"), "one\n")?;
+    for args in [&["add", "a.txt"][..], &["commit", "--quiet", "-m", "init"][..]] {
+        assert!(std::process::Command::new("git")
+            .args(args)
+            .current_dir(&repo)
+            .status()?
+            .success());
+    }
+    for args in [
+        &["checkout", "--quiet", "-b", "fix/frob"][..],
+        &["remote", "add", "origin", "https://github.com/example/repo.git"][..],
+    ] {
+        assert!(std::process::Command::new("git")
+            .args(args)
+            .current_dir(&repo)
+            .status()?
+            .success());
+    }
+    let fixture = directory.path().join("fixture-gh");
+    std::fs::write(
+        &fixture,
+        r#"#!/bin/sh
+if [ "$1" = "pr" ] && [ "$2" = "list" ]; then
+  cat <<'JSON'
+[{"number":42,"title":"Fix the frobnicate","url":"https://github.com/example/repo/pull/42","state":"OPEN","isDraft":false,"author":{"login":"octocat"},"headRefName":"fix/frob","baseRefName":"main","createdAt":"2026-12-01T10:00:00Z","updatedAt":"2026-12-02T11:00:00Z","labels":[]}]
+JSON
+  exit 0
+fi
+echo "fixture gh: unsupported command: $*" >&2
+exit 1
+"#,
+    )?;
+    let mut perms = std::fs::metadata(&fixture)?.permissions();
+    perms.set_mode(0o755);
+    std::fs::set_permissions(&fixture, perms)?;
+    let _gh_guard = GhBinGuard::set(&fixture);
+
+    let store = Store::open(Path::new(":memory:"))?;
+    let server = Server::new(store, directory.path().join("wt"), None, None)?;
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
+    let addr = listener.local_addr()?;
+    let serve_router = server.router();
+    let serve = tokio::spawn(async move {
+        let _ = axum::serve(listener, serve_router).await;
+    });
+    let (mut socket, _) =
+        tokio_tungstenite::connect_async(format!("ws://{addr}/ws?orchestrationProtocol=2"))
+            .await?;
+    type ClientSocket = tokio_tungstenite::WebSocketStream<
+        tokio_tungstenite::MaybeTlsStream<tokio::net::TcpStream>,
+    >;
+    async fn recv_json(socket: &mut ClientSocket) -> Result<Value> {
+        let message = tokio::time::timeout(Duration::from_secs(15), socket.next())
+            .await?
+            .expect("frame")?;
+        Ok(serde_json::from_str(&message.into_text()?)?)
+    }
+
+    socket
+        .send(tokio_tungstenite::tungstenite::Message::Text(
+            json!({"_tag": "Request", "id": 40, "tag": "subscribeVcsStatus", "payload": {"cwd": repo.to_str().unwrap(), "includeRemote": true}, "headers": []})
+                .to_string()
+                .into(),
+        ))
+        .await?;
+    let frame = recv_json(&mut socket).await?;
+    assert_eq!(frame["_tag"], "Chunk", "{frame}");
+    let snapshot = &frame["values"][0];
+    assert_eq!(snapshot["_tag"], "snapshot", "{frame}");
+    assert_eq!(snapshot["local"]["sourceControlProvider"]["kind"], "github", "{frame}");
+    assert_eq!(snapshot["remote"]["pr"]["number"], 42, "{frame}");
+    assert_eq!(snapshot["remote"]["pr"]["headRef"], "fix/frob");
+    assert_eq!(snapshot["remote"]["refsRevision"], 0, "{frame}");
+
+    // A new ref bumps refsRevision and emits remoteUpdated.
+    assert!(std::process::Command::new("git")
+        .args(["branch", "another"])
+        .current_dir(&repo)
+        .status()?
+        .success());
+    let mut saw_revision_one = false;
+    for _ in 0..10 {
+        let frame = recv_json(&mut socket).await?;
+        if frame["values"][0]["_tag"] == "remoteUpdated"
+            && frame["values"][0]["remote"]["refsRevision"] == 1
+        {
+            assert_eq!(frame["values"][0]["remote"]["pr"]["number"], 42, "{frame}");
+            saw_revision_one = true;
+            break;
+        }
+    }
+    assert!(saw_revision_one, "expected remoteUpdated with refsRevision 1");
+    socket
+        .send(tokio_tungstenite::tungstenite::Message::Text(
+            json!({"_tag": "Interrupt", "requestId": 40}).to_string().into(),
+        ))
+        .await?;
     drop(socket);
     serve.abort();
     Ok(())

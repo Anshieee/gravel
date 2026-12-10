@@ -455,6 +455,83 @@ async fn main() -> Result<()> {
     }
 }
 
+/// Managed-worktrees root: the `worktreesDirectory` server setting
+/// when configured (empty means the default under the data dir),
+/// with `~` expanded against HOME; relative values resolve under
+/// the data directory.
+fn resolve_worktrees_dir(store: &workbench::store::Store, data_dir: &Path) -> PathBuf {
+    let configured = store
+        .server_settings_json()
+        .ok()
+        .flatten()
+        .and_then(|text| serde_json::from_str::<serde_json::Value>(&text).ok())
+        .and_then(|value| {
+            value
+                .get("worktreesDirectory")
+                .and_then(serde_json::Value::as_str)
+                .map(str::to_string)
+        });
+    let Some(configured) = configured.map(|value| value.trim().to_string()).filter(|value| !value.is_empty()) else {
+        return data_dir.join("worktrees");
+    };
+    let path = PathBuf::from(&configured);
+    if path.is_absolute() {
+        return path;
+    }
+    if configured == "~" {
+        return std::env::var_os("HOME")
+            .map(PathBuf::from)
+            .unwrap_or_else(|| data_dir.join("worktrees"));
+    }
+    if let Some(rest) = configured.strip_prefix("~/") {
+        if let Some(home) = std::env::var_os("HOME").map(PathBuf::from) {
+            return home.join(rest);
+        }
+    }
+    data_dir.join(path)
+}
+
+#[cfg(test)]
+mod worktrees_dir_tests {
+    use super::*;
+
+    #[test]
+    fn resolve_worktrees_dir_honors_setting_and_default() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = workbench::store::Store::open(&dir.path().join("state.sqlite")).unwrap();
+        // Unset: default under the data dir.
+        assert_eq!(
+            resolve_worktrees_dir(&store, dir.path()),
+            dir.path().join("worktrees")
+        );
+        // Absolute override wins.
+        let custom = dir.path().join("custom-wts");
+        store
+            .set_server_settings_json(&format!(
+                "{{\"worktreesDirectory\":{}}}",
+                serde_json::to_string(custom.to_str().unwrap()).unwrap()
+            ))
+            .unwrap();
+        assert_eq!(resolve_worktrees_dir(&store, dir.path()), custom);
+        // Relative resolves under the data dir.
+        store
+            .set_server_settings_json("{\"worktreesDirectory\":\"rel-wts\"}")
+            .unwrap();
+        assert_eq!(
+            resolve_worktrees_dir(&store, dir.path()),
+            dir.path().join("rel-wts")
+        );
+        // Blank falls back to the default.
+        store
+            .set_server_settings_json("{\"worktreesDirectory\":\"  \"}")
+            .unwrap();
+        assert_eq!(
+            resolve_worktrees_dir(&store, dir.path()),
+            dir.path().join("worktrees")
+        );
+    }
+}
+
 fn data_dir(configured: Option<PathBuf>) -> Result<PathBuf> {
     if let Some(path) = configured {
         return Ok(path);
@@ -484,9 +561,10 @@ async fn serve(options: Serve, data_dir: &Path, token_file: &Path) -> Result<()>
             None
         };
     store.recover_interrupted_runs()?;
+    let worktrees_dir = resolve_worktrees_dir(&store, &data_dir);
     let mut server = Server::new(
         store,
-        data_dir.join("worktrees"),
+        worktrees_dir,
         options.public_origin.as_deref(),
         token,
     )?;

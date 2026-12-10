@@ -2624,13 +2624,31 @@ fn render_worktrees(
         .to_string();
     let alert = settings_alert(error);
     let mut rows = String::new();
+    let configured_dir = settings
+        .get("worktreesDirectory")
+        .and_then(Value::as_str)
+        .unwrap_or_default()
+        .to_string();
+    let directory_control = if operate {
+        Some(format!(
+            "<form method=\"post\" action=\"/settings/worktrees\">\
+             <input type=\"hidden\" name=\"worktree_after_days\" value=\"{after_days}\">\
+             <input type=\"hidden\" name=\"worktree_keep_when\" value=\"{}\">\
+             <input name=\"worktrees_directory\" value=\"{}\" placeholder=\"Default\" aria-label=\"Worktrees directory\">\
+             <button class=\"btn\" type=\"submit\">Save directory</button></form>",
+            esc(&keep_when),
+            esc(&configured_dir),
+        ))
+    } else {
+        None
+    };
     rows.push_str(&settings_row(
         "Worktrees directory",
         Some(&format!(
-            "Managed worktrees live under <code>{}</code>.",
+            "Managed worktrees live under <code>{}</code>. A custom directory (~/ allowed) applies from the next server start.",
             esc(&app.worktrees.to_string_lossy())
         )),
-        None,
+        directory_control.as_deref(),
     ));
     // Existing managed worktree checkouts (project dir → worktree dirs).
     let mut managed: Vec<String> = Vec::new();
@@ -2717,6 +2735,8 @@ struct WorktreesForm {
     #[serde(default)]
     worktree_after_days: String,
     worktree_keep_when: String,
+    #[serde(default)]
+    worktrees_directory: Option<String>,
 }
 
 async fn worktrees_form(
@@ -2750,12 +2770,17 @@ async fn worktrees_form(
             _ => return fail(&app, "Retention days must be blank or between 0 and 3650.".to_string()),
         }
     };
-    let patch = json!({
+    let mut patch = json!({
         "storageCleanup": {
             "worktreeAfterDays": after_days,
             "worktreeKeepWhen": form.worktree_keep_when,
         }
     });
+    // Only the directory form posts this field; retention-only saves
+    // must not clear a configured directory.
+    if let Some(directory) = form.worktrees_directory.as_deref() {
+        patch["worktreesDirectory"] = json!(directory.trim());
+    }
     match crate::ws::server_update_settings(&app, &json!({ "patch": patch })).await {
         Ok(_) => Redirect::to("/settings/worktrees").into_response(),
         Err(error) => fail(&app, format!("Could not save retention: {error}")),

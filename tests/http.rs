@@ -14143,6 +14143,49 @@ async fn maintenance_retention_cleanup_and_reclaim() -> Result<()> {
     Ok(())
 }
 
+/// Worktrees settings: directory persists separately from the
+/// retention-only save (which must not clear it).
+#[tokio::test]
+async fn worktrees_directory_setting_persists_without_retention_clearing_it() -> Result<()> {
+    let directory = tempfile::tempdir()?;
+    let store = Store::open(Path::new(":memory:"))?;
+    let server = Server::new(store.clone(), directory.path().join("wt"), None, None)?;
+    let router = server.router();
+
+    let page = text(get(&router, "/settings/worktrees").await?).await?;
+    assert!(page.contains("Worktrees directory"), "{page}");
+
+    let custom = directory.path().join("custom-wts");
+    let response = form(
+        &router,
+        "/settings/worktrees",
+        format!(
+            "worktree_after_days=5&worktree_keep_when=tracked-changes&worktrees_directory={}",
+            custom.display()
+        ),
+    )
+    .await?;
+    assert_eq!(response.status(), StatusCode::SEE_OTHER, "{response:?}");
+    let saved = store.server_settings_json()?.expect("settings saved");
+    assert!(saved.contains("worktreesDirectory"), "{saved}");
+    assert!(saved.contains("custom-wts"), "{saved}");
+
+    let page = text(get(&router, "/settings/worktrees").await?).await?;
+    assert!(page.contains(&custom.display().to_string()), "{page}");
+
+    // Retention-only save (no directory field) keeps the directory.
+    let response = form(
+        &router,
+        "/settings/worktrees",
+        "worktree_after_days=9&worktree_keep_when=any-local-files".to_string(),
+    )
+    .await?;
+    assert_eq!(response.status(), StatusCode::SEE_OTHER, "{response:?}");
+    let saved = store.server_settings_json()?.expect("settings saved");
+    assert!(saved.contains("custom-wts"), "directory cleared by retention save: {saved}");
+    Ok(())
+}
+
 #[tokio::test]
 async fn new_thread_route_redirects_to_a_working_draft() -> Result<()> {
     let directory = tempfile::tempdir()?;

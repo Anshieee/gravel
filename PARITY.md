@@ -2,8 +2,8 @@
 
 ## Handoff (2026-12-10, PR reportState + Settings Projects batches)
 
-Current exact status-column counts: **118 Exercised / 367 Partial / 27
-Pending / 0 Unverified**. `cargo test` is green (387 unit + 113 HTTP,
+Current exact status-column counts: **119 Exercised / 366 Partial / 27
+Pending / 0 Unverified**. `cargo test` is green (387 unit + 114 HTTP,
 mobile 54 unit + 12 behavior;
 pre-existing parallel-load flakes in the heavy WS/Chromium tests pass
 serially and on rerun) and `cargo build` succeeds; the worktree is
@@ -224,6 +224,15 @@ over the existing WS/store backends. Exercised by
 screenshot
 (`/home/t3code/workbench-batch18-verification/workbench-maintenance.png`).
 The maintenance row moves to Exercised.
+
+Just finished in the worktrees batch: the `worktreesDirectory`
+setting gained a form on Settings → Worktrees and a startup
+consumer (`main::resolve_worktrees_dir`: configured absolute/`~`/
+relative-under-data-dir, blank = default). Exercised by
+`worktrees_directory_setting_persists_without_retention_clearing_it`,
+the `resolve_worktrees_dir` unit test, and a scratch Chromium
+screenshot (`/home/t3code/workbench-batch19-verification/workbench-worktrees.png`).
+The worktrees row moves to Exercised.
 
 Next three batches:
 1. History-adjacent residuals: `preview.list` desktop-host surfaces
@@ -816,7 +825,7 @@ Archive, Providers (catalog status), Access (link to `/access`), About
 | `_chat.settings.scheduled-tasks.tsx` | `/settings/scheduled-tasks` (`src/settings_ui.rs`: global list over `Store::all_schedules` with thread links, enable/disable + delete forms, create form with thread picker; mutations operator-gated) | Partial | Exercised 2026-12-09 by the settings integration test (list/toggle/create/delete against the store) and Chromium 1440px with a seeded schedule. Gaps: signature secrets refused at upsert, no filters/coalescing/dedupe, schedules pin to an existing thread (no new-thread-per-run destinations), run history absent — see §5e/§8 |
 | `_chat.settings.projects.tsx` | `/settings/projects` (`src/settings_ui.rs`: environment scope row + project rows with paths/thread counts/checkouts/actions, rename form, pin/archive/auto-pull/new-thread-env/default-model/icon form (`/settings/projects/update`, icon validated by the `projects.mutate` core), project-actions add/remove forms (`/settings/projects/scripts/add|remove` over `validate_scripts_json`), delete form surfacing the has-threads refusal) | Partial | Same tests (rename persists, delete-with-threads refused verbatim, delete-empty succeeds; pin/auto-pull/env-mode/default model persist and clear) and Chromium; 2026-12-10 `tests/http.rs settings_projects_icon_actions_checkouts_and_environment_scope` (environment scope row lists the local environment and refuses unknown scopes with no rows, extra thread-worktree checkout listed, monogram/emoji/lucide icons persist + prefill + refuse over-long monograms + clear on empty kind, actions add with slug id + duplicate refused + remove) and a scratch-binary Chromium run at 1440×1000 (`/home/t3code/workbench-batch2-verification/workbench-settings-projects.png`). Gaps: multi-environment catalogues beyond this server's single local environment, checkout grouping-rule/remove-checkout controls, script edit/import-from-`t3.json` dialog and favicon picker dialog (inline forms stand in for the upstream dialogs); archived projects are filtered from the web new-thread picker |
 | `_chat.settings.source-control.tsx` | `/settings/source-control` (`src/settings_ui.rs`: read-only scan reusing `ws::discover_source_control` + per-project forge identities) | Partial | Same test (page renders GitHub row + project identity) and Chromium. Gaps: offered-provider toggles have no consumer, auth status always `unknown` (read-only page by design), forge tokens env-only |
-| `_chat.settings.worktrees.tsx` | `/settings/worktrees` (`src/settings_ui.rs`: managed root + existing checkouts list, retention form writing `storageCleanup.worktreeAfterDays/worktreeKeepWhen` through the WS settings patch path) | Partial | Same test (form persists 30/tracked-changes into the settings store; page re-renders them). Gaps: directory/from-origin/fast-checkout/branch-naming controls are inert upstream keys with no consumer here — not offered; root is fixed at startup |
+| `_chat.settings.worktrees.tsx` | `/settings/worktrees` (`src/settings_ui.rs`: managed root + existing checkouts list, directory form writing `worktreesDirectory`, retention form writing `storageCleanup.worktreeAfterDays/worktreeKeepWhen` through the WS settings patch path; startup consumer `main::resolve_worktrees_dir`) | Exercised | Retention persistence test plus 2026-12-10 `tests/http.rs worktrees_directory_setting_persists_without_retention_clearing_it` (directory persists + prefills, retention-only save does not clear it), `worktrees_dir_tests::resolve_worktrees_dir_honors_setting_and_default` (absolute/relative/blank resolution at startup), and a scratch Chromium screenshot (`/home/t3code/workbench-batch19-verification/workbench-worktrees.png`). From-origin/fast-checkout/branch-naming remain un-offered upstream-inert keys; a directory change applies from the next server start (stated on the page) |
 | `_chat.settings.connections.tsx` | `/settings/connections` (`src/settings_ui.rs`: single-environment descriptor + auth policy rows, device-access link) | Partial | Same test (environment id rendered). Gaps: no multi-environment catalog, network exposure/Tailscale/WSL controls, or authorized-client management here (device admin lives at `/access`) |
 | `_chat.settings.access.tsx` | `/settings/access` → links `/access` | Partial | Pairing/device admin exists at `/access` (`src/auth.rs:339`) |
 | `_chat.settings.secrets.tsx` | `/settings/secrets` (read-only: stored secret-provider count + per-integration env-var presence from the host environment, never values) | Partial | Same test (env table renders, count 0). Gaps: no secret-provider registry/resolver/sign-in (§9); writing values into settings JSON would store plaintext secrets and is deliberately not offered |

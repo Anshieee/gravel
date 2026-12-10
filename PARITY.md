@@ -10,12 +10,13 @@ status cells to **Exercised** with named end-to-end checks:
 `projects.get snapshot`, scheduler persistence,
 `auth.post webSocketTicket`, `auth.post webSocketTicketFor`,
 `server.getProviderRuntimeModeLimits`, `review.getBranchCommits`,
-`filesystem.getMetadata`, and `server.getStorageCleanupReport`.
+`filesystem.getMetadata`, `server.getStorageCleanupReport`, and
+`server.reclaimDatabaseSpace`.
 Implementation work behind those closures: transactional archived-thread
 delete, SQLite-persisted websocket tickets, real runtime-mode limits,
 default-branch commit ranges with a local main/master fallback, MIME
-metadata, persisted cleanup reports, and the tests named on each row.
-Current exact status-column counts: 16 Exercised / 460 Partial / 27
+metadata, persisted cleanup reports, and a reclaim restart check.
+Current exact status-column counts: 17 Exercised / 459 Partial / 27
 Pending / 7 Unverified. `cargo test` green; worktree clean.
 
 ## Handoff (2026-12-10, Partial sweep)

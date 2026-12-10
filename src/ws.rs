@@ -1790,6 +1790,9 @@ async fn thread_family(
 
 fn worktree_thread_ids(app: &App, payload: &Value) -> Result<Value, String> {
     let path = payload_str(payload, "worktreePath")?;
+    let requested = std::fs::canonicalize(path)
+        .map(|path| path.to_string_lossy().into_owned())
+        .unwrap_or_else(|_| path.to_string());
     let mut ids = Vec::new();
     for archived in [false, true] {
         for thread in app
@@ -1797,7 +1800,10 @@ fn worktree_thread_ids(app: &App, payload: &Value) -> Result<Value, String> {
             .threads(archived)
             .map_err(|error| error.to_string())?
         {
-            if thread.cwd == path {
+            let cwd = std::fs::canonicalize(&thread.cwd)
+                .map(|path| path.to_string_lossy().into_owned())
+                .unwrap_or_else(|_| thread.cwd.clone());
+            if cwd == requested {
                 ids.push(thread.id.to_string());
             }
         }

@@ -13624,3 +13624,54 @@ printf '%s\n' '{"version":"1.2.3","t3code":{"databaseMigration":42}}'
     serve.abort();
     Ok(())
 }
+
+#[tokio::test]
+async fn get_worktree_thread_ids_matches_through_a_symlinked_path() -> Result<()> {
+    use futures_util::{SinkExt as _, StreamExt as _};
+
+    let directory = tempfile::tempdir()?;
+    let worktree = directory.path().join("worktree");
+    std::fs::create_dir_all(&worktree)?;
+    let alias = directory.path().join("alias");
+    std::os::unix::fs::symlink(&worktree, &alias)?;
+    let store = Store::open(Path::new(":memory:"))?;
+    let project = store.add_project(worktree.to_str().unwrap(), "Worktree")?;
+    let thread = store.add_thread(
+        project.id,
+        worktree.to_str().unwrap(),
+        &workbench::store::ThreadSettings {
+            title: "Worktree".into(),
+            provider: "codex".into(),
+            model: None,
+            writable: true,
+        },
+    )?;
+    let server = Server::new(store, directory.path().join("wt"), None, None)?;
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
+    let addr = listener.local_addr()?;
+    let serve_router = server.router();
+    let serve = tokio::spawn(async move {
+        let _ = axum::serve(listener, serve_router).await;
+    });
+    let (mut socket, _) =
+        tokio_tungstenite::connect_async(format!("ws://{addr}/ws?orchestrationProtocol=2"))
+            .await?;
+    for (id, path) in [(1, alias.to_string_lossy().into_owned()), (2, worktree.to_string_lossy().into_owned())] {
+        socket
+            .send(tokio_tungstenite::tungstenite::Message::Text(
+                json!({
+                    "_tag": "Request", "id": id, "tag": "orchestration.getWorktreeThreadIds",
+                    "payload": {"worktreePath": path}, "headers": []
+                })
+                .to_string()
+                .into(),
+            ))
+            .await?;
+        let frame = socket.next().await.expect("frame")?;
+        let reply: Value = serde_json::from_str(&frame.into_text()?)?;
+        assert_eq!(reply["exit"]["_tag"], "Success", "{reply}");
+        assert_eq!(reply["exit"]["value"]["threadIds"], json!([thread.id.to_string()]), "{reply}");
+    }
+    serve.abort();
+    Ok(())
+}

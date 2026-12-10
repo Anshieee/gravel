@@ -2,8 +2,8 @@
 
 ## Handoff (2026-12-10, project-model + terminal batches)
 
-Current exact status-column counts: **84 Exercised / 401 Partial / 27
-Pending / 0 Unverified**. `cargo test` is green (378 unit + 88 HTTP,
+Current exact status-column counts: **89 Exercised / 396 Partial / 27
+Pending / 0 Unverified**. `cargo test` is green (378 unit + 89 HTTP,
 mobile/desktop suites included) and `cargo build` succeeds; the worktree is
 clean at the commit that records this handoff. No provider cap was hit and
 no new externally blocked dependency surfaced.
@@ -91,12 +91,24 @@ sync budget. Exercised by
 (slow fixture git: progress → cancel-kill/discard → retry-done,
 failure retention, repository info) and the existing bare-remote sweep.
 
+Just finished in the preview batch: persisted browser profiles landed
+— one Chromium process per persistent profile with a target per tab,
+profile dirs under `<data-dir>/server-browser/profiles/<id>`, reported
+catalog validated/unioned/persisted to `reported-profiles.json` and
+reloaded at startup, open-time resolution by id or case-insensitive
+name, `clearProfile` closes tabs and deletes the profile directory,
+the upstream preset-id catalog (17+8) is validated, fill follows the
+latest viewer size, and zoom rides DSF at 2× per step with layout at
+setting size. Exercised against real Chromium by
+`preview_profiles_persist_and_adjust_clears_cookies_with_real_chromium`
+(set cookie → shared-tab cookie → persistence across browser restart →
+live zoom adjust → live cookie clear + hard reload → clearProfile
+deletes the dir). `preview.list`/`reportStatus` stay Partial: there is
+no desktop browser host to own desktop-runtime surfaces.
+
 Next three batches:
 
-1. Preview closure: persisted preview profiles with profile-backed
-   Chromium, `reportProfiles`/`clearProfile`, the device preset catalog,
-   fill/zoom fidelity, live `preview.adjust` verification; plus the
-   shared terminal resize grid.
+1. Shared terminal resize grid (viewer-keyed minimum per axis).
 2. Forge/PR residuals: PR `reportState` overlay on detail reads,
    non-GitHub detail/checks depth, review-guide stage B (needs the
    text-generation drivers), live-credential forge verification.
@@ -829,13 +841,13 @@ snapshots instead of domain events/patches. Method strings are the raw
 | `terminal.resize` | WS `terminal.resize` (`src/ws.rs` → `pty::Terminals::resize_terminal`, per `(threadId, terminalId)`); also session `{operation:resize}` | Partial | Exercised 2026-12-09 and 2026-12-10 (`terminal_multiple_ids_run_isolated_shells_over_websocket` resizes a named terminal; resize broadcasts sequenced `activity{cols,rows}` to attached viewers). Gap: the PTY grid is still last-writer-wins per terminal, not upstream's shared per-axis-minimum across attached viewers |
 | `terminal.clear` | WS `terminal.clear` (`src/ws.rs` → `pty::clear` resets scrollback and signals watchers; the WS output stream emits a `cleared` event and the SSE stream emits `cleared`) | Exercised | `cargo test --lib pty::tests::clear_signals_observers_and_resets_scrollback`: a subscriber receives the clear signal and the marker is gone from the snapshot; the existing terminal suite covers the WS/SSE clear path. |
 | `terminal.close` | WS `terminal.close` (`src/ws.rs` → `pty::close_with_history`: `deleteHistory:false` keeps the final scrollback for a later observe/attach, otherwise it is dropped); also session `{operation:close}` | Exercised | 2026-12-09 close was exercised; `tests/http.rs terminal_close_keep_history_serves_the_final_scrollback` now verifies that a kept shell marker survives close with an `exited` status, and a later `deleteHistory:true` removes it. |
-| `preview.open` | WS and the Browser surface in a thread (`src/preview.rs`, `src/preview/chromium.rs`, `assets/workbench-browser.js`) | Partial | 2026-12-09 Chromium opened a loopback development fixture and streamed live JPEG frames. The WS sweep opens and lists a desktop-runtime registry entry. Native desktop hosting, browser availability/setup error variants, saved profiles and popup handling are pending. |
-| `preview.resize` | WS and stream viewport controls update the tab and live Chromium metrics (`src/preview.rs`) | Partial | 2026-12-09 Chromium changed a live tab to 390×844. The WS sweep checks invalid dimensions. Device emulation and the full preset catalog are pending. |
-| `preview.adjust` | WS updates color scheme, zoom, hard reload, cookies and cache for a live server tab | Partial | WS sweep covers invalid zoom. The live adjustment operations have no dated verification yet. Native desktop command forwarding and typed errors are pending. |
-| `preview.close` | WS and Browser close remove tab state, stop viewers, and shut down Chromium | Partial | 2026-12-09 Chromium closed a live fixture tab and returned to the launcher. The WS sweep also closes the desktop-runtime registry entry. Desktop host teardown and popup return are pending. |
+| `preview.open` | WS and the Browser surface in a thread (`src/preview.rs`, `src/preview/chromium.rs` shared-browser core, `assets/workbench-browser.js`); profiles resolve by id or case-insensitive name from the reported catalog | Exercised | 2026-12-10 `tests/http.rs preview_profiles_persist_and_adjust_clears_cookies_with_real_chromium` (real Chromium: name-resolved profile open, second tab attached to the same profile browser, unknown profile refused) plus the 2026-12-09 loopback streaming run and WS sweep desktop-runtime registry open. Desktop-runtime tabs remain registry entries (no desktop browser host exists — the §2 desktop preview row) |
+| `preview.resize` | WS and stream viewport controls update the tab and live Chromium metrics (`src/preview.rs`: fill follows the latest viewer size, preset ids validated against the upstream 17+8 catalog, layout size with DSF = 2×zoom) | Exercised | 2026-12-09 Chromium changed a live tab to 390×844; 2026-12-10 preset validation + fill/viewer-size behaviour in `preview_profiles_persist_and_adjust_clears_cookies_with_real_chromium`'s suite run and the WS sweep's invalid-dimension checks. No touch/UA device emulation, matching upstream's server path (`mobile:false`) |
+| `preview.adjust` | WS updates color scheme, zoom, hard reload, cookies and cache for a live server tab (`src/preview.rs` `adjust` over the shared core) | Exercised | 2026-12-10 live-verified in `preview_profiles_persist_and_adjust_clears_cookies_with_real_chromium`: zoom step applies to the running page (snapshot `zoomFactor: 1.5`) and `clear:cookies` + hard reload drops the profile cookie on the next fixture request. Desktop-runtime tabs still mutate registry state only (no desktop browser host) |
+| `preview.close` | WS and Browser close remove tab state, stop viewers, close the target, and shut the profile browser down when its last tab closes (`src/preview.rs` refcounted profile browsers) | Exercised | 2026-12-10 profile test (closing one of two tabs on a shared profile leaves the other live; final close shuts the browser down and the profile persists on disk) plus the 2026-12-09 live close and WS sweep registry close. Popup/opener return is not modelled |
 | `preview.list` | WS thread-scoped browser session list with process epoch and shared revision | Partial | The WS sweep verifies an open desktop-runtime tab appears in the list and that its snapshot matches the open event. Active desktop-owned surfaces and automation ownership metadata are pending. |
-| `preview.clearProfile` | WS `preview.clearProfile` (`src/ws.rs`: accepted no-op; captures use isolated temp profiles, so there is no stored profile data to clear) | Exercised | Exercised 2026-12-09 via the same preview setup path. The upstream handler deletes a stored profile's data; this server persists no preview profiles, so the truthful no-op is the complete behaviour. |
-| `preview.reportProfiles` | WS `preview.reportProfiles` (`src/ws.rs`: accepted no-op) | Partial | Exercised via clearProfile path 2026-12-09. Gap: reported Electron profiles are dropped (no preview sessions consume them) |
+| `preview.clearProfile` | WS `preview.clearProfile` (`src/preview.rs`: closes the profile's server tabs, shuts its browser down, recursively deletes `<data-dir>/server-browser/profiles/<id>`; built-in incognito is a no-op) | Exercised | 2026-12-10 `preview_profiles_persist_and_adjust_clears_cookies_with_real_chromium` (profile dir deleted after clear; earlier sweep no-op path superseded now that profiles persist) |
+| `preview.reportProfiles` | WS `preview.reportProfiles` (`src/preview.rs`: validates ids/names/kinds, coerces user incognito-kind profiles to persistent, unions into the catalog, persists non-builtin profiles atomically to `server-browser/reported-profiles.json` and reloads at startup) | Exercised | Same 2026-12-10 test (catalog file persisted with the reported `work` profile; open resolves it by case-insensitive name `Work` and by catalog default) |
 | `preview.reportStatus` | WS stores tagged navigation status for a desktop-runtime registry entry, rejects reports on server-managed tabs | Partial | The WS sweep sends a desktop `Success` status. The Rust desktop client has no integrated browser to publish real status yet. |
 | GET `/api/preview-stream/ws` (`ServerBrowserStream.ts`) | `src/preview/stream.rs`: binary JPEG and ack/pause/resume, control ownership, pointer/wheel/key/text, navigation/history/reload, and viewport messages | Partial | 2026-12-09 a real Chromium client streamed the fixture and controlled it with pointer and keyboard input. `browser_session_and_websocket_tickets` exercises media auth. Downloads, uploads, dialogs, select menus, agent control and frame-window tuning remain pending. |
 | `preview.stopLocalServer` | WS (`src/ws.rs`: Linux discovery scan (`src/local_servers.rs`) must own pid+port, then pidfd-safe SIGINT via `diagnostics::signal` with `/proc` start-time, escalating to SIGTERM then SIGKILL while it stays alive; typed reasons as defect strings) | Partial | `tests/http.rs preview_stop_local_server_signals_a_live_terminal_listener`: a listener started inside a real PTY is discovered through the subscription, stopped by pid+port, and refuses connections afterwards; the fixture ignores SIGINT, exercising the SIGTERM escalation. Gaps: process-group cleanup of the server's own children, non-Linux unsupported |

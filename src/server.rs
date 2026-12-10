@@ -118,6 +118,9 @@ impl Server {
         let history_dir = worktrees
             .parent()
             .map(|parent| parent.join("terminal-history"));
+        let preview_dir = worktrees
+            .parent()
+            .map(|parent| parent.join("server-browser"));
         Ok(Self {
             app: App {
                 auth: Auth::new(public_origin, token, store.clone())?,
@@ -133,7 +136,10 @@ impl Server {
                 mcp_delegation: false,
                 file_writes: Arc::default(),
                 capture_slots: Arc::new(tokio::sync::Semaphore::new(2)),
-                previews: crate::preview::Previews::default(),
+                previews: preview_dir.map_or_else(
+                    crate::preview::Previews::default,
+                    crate::preview::Previews::with_data_dir,
+                ),
                 approvals: Arc::default(),
                 workers: TaskTracker::new(),
                 pr_refresh: broadcast::channel(64).0,

@@ -234,6 +234,7 @@ async fn apply_input(
                 dimensions(input)?
             };
             let zoom = page_zoom(&page);
+            page.viewer_size = Some(size);
             page.resize(size, zoom).await?;
             if changed_setting {
                 page.snapshot["viewport"] = input["setting"].clone();

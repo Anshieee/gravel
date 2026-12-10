@@ -14027,6 +14027,262 @@ exit 0
 }
 
 #[tokio::test]
+async fn preview_profiles_persist_and_adjust_clears_cookies_with_real_chromium() -> Result<()> {
+    use futures_util::{SinkExt as _, StreamExt as _};
+    use std::io::{Read as _, Write as _};
+    use std::sync::{Arc, Mutex as SyncMutex};
+
+    // Gate on a real Chromium binary (the ignored-test pattern in
+    // src/browser.rs): without one this exercises nothing, so skip.
+    let binary = std::env::var_os("WORKBENCH_BROWSER_BIN")
+        .map(std::path::PathBuf::from)
+        .filter(|p| p.is_file())
+        .or_else(|| {
+            [
+                "/snap/bin/chromium",
+                "/usr/bin/chromium",
+                "/usr/bin/google-chrome",
+                "/usr/bin/chromium-browser",
+            ]
+            .iter()
+            .map(std::path::PathBuf::from)
+            .find(|p| p.is_file())
+        });
+    let Some(binary) = binary else {
+        return Ok(());
+    };
+    struct BrowserGuard {
+        _lock: EnvLockGuard,
+        previous: Option<std::ffi::OsString>,
+    }
+    impl BrowserGuard {
+        fn set(path: &Path) -> Self {
+            let lock = EnvLockGuard::acquire();
+            let previous = std::env::var_os("WORKBENCH_BROWSER_BIN");
+            // SAFETY: env lock serializes mutation in this test binary.
+            unsafe { std::env::set_var("WORKBENCH_BROWSER_BIN", path) };
+            Self { _lock: lock, previous }
+        }
+    }
+    impl Drop for BrowserGuard {
+        fn drop(&mut self) {
+            // SAFETY: same serialization as `set`.
+            unsafe {
+                match &self.previous {
+                    Some(v) => std::env::set_var("WORKBENCH_BROWSER_BIN", v),
+                    None => std::env::remove_var("WORKBENCH_BROWSER_BIN"),
+                }
+            }
+        }
+    }
+    let _browser_guard = BrowserGuard::set(&binary);
+
+    // Loopback fixture: `/` sets a cookie then fetches `/echo`; `/check`
+    // only fetches. Every `/echo` request's Cookie header is recorded.
+    let seen_cookies: Arc<SyncMutex<Vec<String>>> = Arc::default();
+    let fixture_listener = std::net::TcpListener::bind("127.0.0.1:0")?;
+    let fixture_port = fixture_listener.local_addr()?.port();
+    let seen_task = Arc::clone(&seen_cookies);
+    std::thread::spawn(move || {
+        for stream in fixture_listener.incoming() {
+            let Ok(mut stream) = stream else { continue };
+            let mut buf = [0_u8; 8192];
+            let Ok(n) = stream.read(&mut buf) else { continue };
+            let request = String::from_utf8_lossy(&buf[..n]).into_owned();
+            let path = request
+                .split_whitespace()
+                .nth(1)
+                .unwrap_or("/")
+                .to_string();
+            let cookie = request
+                .lines()
+                .find(|l| l.to_ascii_lowercase().starts_with("cookie:"))
+                .map(|l| l[7..].trim().to_string())
+                .unwrap_or_else(|| "<none>".to_string());
+            let body: String = if path == "/echo" {
+                seen_task.lock().unwrap().push(cookie);
+                "echo-ok".into()
+            } else if path == "/check" {
+                "<html><body><script>fetch('/echo')</script></body></html>".into()
+            } else {
+                "<html><body><script>document.cookie='wb-profile=alive; path=/; max-age=3600';fetch('/echo')</script></body></html>".into()
+            };
+            let response = format!(
+                "HTTP/1.1 200 OK\r\nContent-Type: text/html\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                body.len(),
+                body
+            );
+            let _ = stream.write_all(response.as_bytes());
+        }
+    });
+    let fixture_url = format!("http://127.0.0.1:{fixture_port}/");
+    let check_url = format!("http://127.0.0.1:{fixture_port}/check");
+
+    async fn wait_for_cookie(
+        seen: &Arc<SyncMutex<Vec<String>>>,
+        predicate: impl Fn(&[String]) -> bool,
+        what: &str,
+    ) -> Result<()> {
+        let deadline = std::time::Instant::now() + Duration::from_secs(30);
+        loop {
+            if predicate(&seen.lock().unwrap()) {
+                return Ok(());
+            }
+            anyhow::ensure!(
+                std::time::Instant::now() < deadline,
+                "timed out waiting for {what}; saw {:?}",
+                seen.lock().unwrap()
+            );
+            tokio::time::sleep(Duration::from_millis(100)).await;
+        }
+    }
+
+    let directory = tempfile::tempdir()?;
+    // The server data root (and thus the browser profile dirs) must live
+    // under $HOME: snap-packaged Chromium cannot write profiles in /tmp.
+    let data_root = std::env::home_dir()
+        .expect("home dir")
+        .join("snap/chromium/common")
+        .join(format!("workbench-preview-test-{}-{}", std::process::id(), {
+            let mut bytes = [0u8; 4];
+            getrandom::fill(&mut bytes).expect("random");
+            bytes.iter().map(|b| format!("{b:02x}")).collect::<String>()
+        }));
+    std::fs::create_dir_all(data_root.join("wt"))?;
+    let store = Store::open(Path::new(":memory:"))?;
+    let project = store.add_project(directory.path().to_str().unwrap(), "Preview")?;
+    let thread = store.add_thread(
+        project.id,
+        &project.path,
+        &workbench::store::ThreadSettings {
+            title: "Preview thread".into(),
+            provider: "codex".into(),
+            model: None,
+            writable: true,
+        },
+    )?;
+    let server = Server::new(store.clone(), data_root.join("wt"), None, None)?;
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
+    let addr = listener.local_addr()?;
+    let serve_router = server.router();
+    let serve = tokio::spawn(async move {
+        let _ = axum::serve(listener, serve_router).await;
+    });
+    let (mut socket, _) =
+        tokio_tungstenite::connect_async(format!("ws://{addr}/ws?orchestrationProtocol=2"))
+            .await?;
+    type ClientSocket = tokio_tungstenite::WebSocketStream<
+        tokio_tungstenite::MaybeTlsStream<tokio::net::TcpStream>,
+    >;
+    async fn request(socket: &mut ClientSocket, id: i64, tag: &str, payload: Value) -> Result<Value> {
+        socket
+            .send(tokio_tungstenite::tungstenite::Message::Text(
+                json!({"_tag": "Request", "id": id, "tag": tag, "payload": payload, "headers": []})
+                    .to_string()
+                    .into(),
+            ))
+            .await?;
+        loop {
+            let frame = tokio::time::timeout(Duration::from_secs(30), socket.next())
+                .await?
+                .expect("frame")?;
+            let reply: Value = serde_json::from_str(&frame.into_text()?)?;
+            if reply.get("requestId") == Some(&json!(id)) && reply.get("exit").is_some() {
+                return Ok(reply);
+            }
+        }
+    }
+    let tid = thread.id.to_string();
+
+    let reply = request(&mut socket, 1, "preview.reportProfiles", json!({
+        "profiles": [{"id": "work", "name": "Work", "kind": "persistent"}],
+        "defaultProfileId": "work",
+    })).await?;
+    assert_eq!(reply["exit"]["_tag"], "Success", "{reply}");
+    let catalog_path = data_root.join("server-browser/reported-profiles.json");
+    assert!(catalog_path.is_file(), "reported catalog persisted");
+    let catalog_text = std::fs::read_to_string(&catalog_path)?;
+    assert!(catalog_text.contains("\"work\""), "{catalog_text}");
+
+    let reply = request(&mut socket, 2, "preview.open", json!({
+        "threadId": tid, "runtime": "server", "url": fixture_url, "profileId": "Work",
+    })).await?;
+    assert_eq!(reply["exit"]["_tag"], "Success", "{reply}");
+    let tab1 = reply["exit"]["value"]["tabId"].as_str().unwrap().to_string();
+    assert_eq!(reply["exit"]["value"]["profileId"], "work");
+    wait_for_cookie(&seen_cookies, |seen| seen.iter().any(|c| c.contains("wb-profile=alive")), "cookie set").await?;
+
+    // Second tab on the same (default-named) profile shares the browser
+    // context live: its /echo request already carries the cookie.
+    let cookies_before = seen_cookies.lock().unwrap().len();
+    let reply = request(&mut socket, 3, "preview.open", json!({
+        "threadId": tid, "runtime": "server", "url": check_url,
+    })).await?;
+    assert_eq!(reply["exit"]["_tag"], "Success", "{reply}");
+    let tab2 = reply["exit"]["value"]["tabId"].as_str().unwrap().to_string();
+    assert_eq!(reply["exit"]["value"]["profileId"], "work");
+    wait_for_cookie(&seen_cookies, |seen| {
+        seen.len() > cookies_before && seen[cookies_before..].iter().any(|c| c.contains("wb-profile=alive"))
+    }, "cookie shared with second tab").await?;
+
+    // Closing one tab leaves the shared profile browser for the other.
+    let reply = request(&mut socket, 4, "preview.close", json!({"threadId": tid, "tabId": tab1})).await?;
+    assert_eq!(reply["exit"]["_tag"], "Success", "{reply}");
+    let reply = request(&mut socket, 5, "preview.list", json!({"threadId": tid})).await?;
+    let sessions = reply["exit"]["value"]["sessions"].as_array().unwrap();
+    assert!(sessions.iter().any(|s| s["tabId"] == tab2), "{sessions:?}");
+    let reply = request(&mut socket, 6, "preview.close", json!({"threadId": tid, "tabId": tab2})).await?;
+    assert_eq!(reply["exit"]["_tag"], "Success", "{reply}");
+
+    // Reopening after the browser process exited still sees the cookie:
+    // the profile directory persisted it.
+    let cookies_before = seen_cookies.lock().unwrap().len();
+    let reply = request(&mut socket, 7, "preview.open", json!({
+        "threadId": tid, "runtime": "server", "url": check_url, "profileId": "work",
+    })).await?;
+    assert_eq!(reply["exit"]["_tag"], "Success", "{reply}");
+    let tab3 = reply["exit"]["value"]["tabId"].as_str().unwrap().to_string();
+    wait_for_cookie(&seen_cookies, |seen| {
+        seen.len() > cookies_before && seen[cookies_before..].iter().any(|c| c.contains("wb-profile=alive"))
+    }, "cookie persisted across reopen").await?;
+
+    // Live adjust: zoom applies to the running page (snapshot + resized event).
+    let reply = request(&mut socket, 77, "preview.adjust", json!({
+        "threadId": tid, "tabId": tab3, "zoomFactor": 1.5,
+    })).await?;
+    assert_eq!(reply["exit"]["_tag"], "Success", "{reply}");
+    assert_eq!(reply["exit"]["value"]["zoomFactor"], 1.5);
+
+    // Live adjust: clearing cookies + hard reload drops it.
+    let cookies_before = seen_cookies.lock().unwrap().len();
+    let reply = request(&mut socket, 8, "preview.adjust", json!({
+        "threadId": tid, "tabId": tab3, "clear": "cookies", "hardReload": true,
+    })).await?;
+    assert_eq!(reply["exit"]["_tag"], "Success", "{reply}");
+    wait_for_cookie(&seen_cookies, |seen| {
+        seen.len() > cookies_before && seen[cookies_before..].iter().all(|c| !c.contains("wb-profile"))
+    }, "cookie cleared by adjust + hard reload").await?;
+
+    // Unknown profiles refuse, listing what exists.
+    let reply = request(&mut socket, 9, "preview.open", json!({
+        "threadId": tid, "runtime": "server", "profileId": "nope",
+    })).await?;
+    assert_eq!(reply["exit"]["_tag"], "Failure", "{reply}");
+    assert!(reply.to_string().contains("Unknown browser profile"), "{reply}");
+
+    // clearProfile deletes the persisted profile directory.
+    let reply = request(&mut socket, 10, "preview.clearProfile", json!({"profileId": "work"})).await?;
+    assert_eq!(reply["exit"]["_tag"], "Success", "{reply}");
+    assert!(
+        !data_root.join("server-browser/profiles/work").exists(),
+        "profile directory deleted"
+    );
+    serve.abort();
+    let _ = std::fs::remove_dir_all(&data_root);
+    Ok(())
+}
+
+#[tokio::test]
 async fn filesystem_browse_lists_folders_naturally_and_filters_hidden() -> Result<()> {
     use futures_util::{SinkExt as _, StreamExt as _};
 

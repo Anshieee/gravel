@@ -728,8 +728,19 @@ async fn handle_unary(
         "server.listTextGeneratorModels" => list_text_generator_models(payload),
         "server.getNpmRelease" => get_npm_release(payload).await,
         "server.prepareTriage" => prepare_triage(app, payload),
-        "preview.clearProfile" => Ok(Value::Null),
-        "preview.reportProfiles" => Ok(Value::Null),
+        "preview.clearProfile" => {
+            app.previews
+                .clear_profile(payload)
+                .await
+                .map_err(|error| format!("{error:#}"))?;
+            Ok(Value::Null)
+        }
+        "preview.reportProfiles" => {
+            app.previews
+                .report_profiles(payload)
+                .map_err(|error| format!("{error:#}"))?;
+            Ok(Value::Null)
+        }
         "preview.list" | "preview.open" | "preview.resize" | "preview.adjust"
         | "preview.close" | "preview.reportStatus" => preview_rpc(app, tag, payload).await,
         "preview.stopLocalServer" => preview_stop_local_server(app, payload).await,

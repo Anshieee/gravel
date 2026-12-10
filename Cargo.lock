@@ -4224,6 +4224,7 @@ dependencies = [
  "libc",
  "portable-pty",
  "pulldown-cmark",
+ "regex-automata",
  "reqwest",
  "ring",
  "rusqlite",

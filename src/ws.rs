@@ -1277,7 +1277,8 @@ async fn projects_search_contents(payload: &Value) -> Result<Value, String> {
         .get("query")
         .and_then(Value::as_str)
         .filter(|q| !q.is_empty())
-        .ok_or_else(|| "query required".to_string())?;
+        .ok_or_else(|| "query required".to_string())?
+        .to_string();
     let limit = payload
         .get("limit")
         .and_then(Value::as_u64)
@@ -1287,68 +1288,75 @@ async fn projects_search_contents(payload: &Value) -> Result<Value, String> {
     let whole_word = payload.get("wholeWord") == Some(&Value::Bool(true));
     let use_regex = payload.get("useRegex") == Some(&Value::Bool(true));
     let root = std::path::Path::new(cwd);
-    let needle = if case_sensitive {
-        query.to_string()
+
+    let literal_pattern = escape_regex(&query);
+    let mut regex_fallback_error: Option<String> = None;
+    let pattern = if use_regex {
+        query.clone()
     } else {
-        query.to_lowercase()
+        literal_pattern
     };
-    let is_word = |c: char| c.is_alphanumeric() || c == '_';
-    let mut matches: Vec<Value> = Vec::new();
-    let mut truncated = false;
-    let mut stack: Vec<String> = vec![String::new()];
-    let mut files_seen = 0usize;
-    'outer: while let Some(dir) = stack.pop() {
-        let entries = match crate::workspace::list(root, &dir).await {
-            Ok(entries) => entries,
-            Err(_) => continue,
-        };
-        for entry in entries {
-            if entry.directory {
-                stack.push(entry.path.clone());
-                continue;
-            }
-            files_seen += 1;
-            if files_seen > 1000 {
-                truncated = true;
-                break 'outer;
-            }
-            let Ok(contents) = crate::workspace::read(root, &entry.path).await else {
-                continue;
-            };
-            for (line_index, line) in contents.lines().enumerate() {
-                let haystack = if case_sensitive {
-                    line.to_string()
-                } else {
-                    line.to_lowercase()
+    let regex = match build_search_regex(&pattern, case_sensitive, whole_word) {
+        Ok(regex) => regex,
+        Err(error) if use_regex => {
+            regex_fallback_error = Some(format!("{error}; literal search used"));
+            build_search_regex(&escape_regex(&query), case_sensitive, whole_word)
+                .map_err(|error| error.to_string())?
+        }
+        Err(error) => return Err(error.to_string()),
+    };
+
+    // Git's index honours .gitignore and excludes `.git`; without a repository
+    // fall back to the directory walk.
+    let files: Vec<String> = match crate::workspace::indexed_paths(root).await {
+        Ok(paths) => paths
+            .into_iter()
+            .filter(|path| root.join(path).is_file())
+            .collect(),
+        Err(_) => {
+            let mut files = Vec::new();
+            let mut stack: Vec<String> = vec![String::new()];
+            while let Some(dir) = stack.pop() {
+                let Ok(listed) = crate::workspace::list(root, &dir).await else {
+                    continue;
                 };
-                let mut ranges = Vec::new();
-                let mut from = 0usize;
-                while let Some(found) = haystack[from..].find(&needle) {
-                    let start = from + found;
-                    let end = start + needle.len();
-                    let before_ok = start == 0
-                        || !haystack[..start].chars().next_back().is_some_and(is_word);
-                    let after_ok = end >= haystack.len()
-                        || !haystack[end..].chars().next().is_some_and(is_word);
-                    if !whole_word || (before_ok && after_ok) {
-                        ranges.push(json!({ "start": start, "end": end }));
-                    }
-                    from = start + needle.len().max(1);
-                    if from > haystack.len() {
-                        break;
+                for entry in listed {
+                    if entry.directory {
+                        stack.push(entry.path);
+                    } else {
+                        files.push(entry.path);
                     }
                 }
-                if !ranges.is_empty() {
-                    matches.push(json!({
-                        "path": entry.path,
-                        "lineNumber": line_index + 1,
-                        "lineContent": line,
-                        "matchRanges": ranges,
-                    }));
-                    if matches.len() >= limit {
-                        truncated = true;
-                        break 'outer;
-                    }
+            }
+            files
+        }
+    };
+
+    let mut matches: Vec<Value> = Vec::new();
+    let mut truncated = false;
+    'outer: for path in files {
+        let Ok(contents) = crate::workspace::read(root, &path).await else {
+            continue;
+        };
+        for (line_index, line) in contents.lines().enumerate() {
+            let mut ranges: Vec<Value> = Vec::new();
+            for found in regex.find_iter(line.as_bytes()) {
+                let start = line[..found.start()].encode_utf16().count();
+                let end = line[..found.end()].encode_utf16().count();
+                if end > start {
+                    ranges.push(json!({ "start": start, "end": end }));
+                }
+            }
+            if !ranges.is_empty() {
+                matches.push(json!({
+                    "path": path,
+                    "lineNumber": line_index + 1,
+                    "lineContent": line,
+                    "matchRanges": ranges,
+                }));
+                if matches.len() >= limit {
+                    truncated = true;
+                    break 'outer;
                 }
             }
         }
@@ -1357,11 +1365,44 @@ async fn projects_search_contents(payload: &Value) -> Result<Value, String> {
         "matches": matches,
         "truncated": truncated,
     });
-    if use_regex {
-        result["regexFallbackError"] =
-            json!("regex search is not supported; literal search used");
+    if let Some(error) = regex_fallback_error {
+        result["regexFallbackError"] = json!(error);
     }
     Ok(result)
+}
+
+fn escape_regex(text: &str) -> String {
+    let mut escaped = String::with_capacity(text.len());
+    for character in text.chars() {
+        if matches!(
+            character,
+            '\\' | '.' | '+' | '*' | '?' | '(' | ')' | '|' | '[' | ']' | '{' | '}' | '^' | '$' | '#'
+                | '&' | '-'
+        ) {
+            escaped.push('\\');
+        }
+        escaped.push(character);
+    }
+    escaped
+}
+
+fn build_search_regex(
+    pattern: &str,
+    case_sensitive: bool,
+    whole_word: bool,
+) -> Result<regex_automata::meta::Regex, regex_automata::meta::BuildError> {
+    let pattern = if whole_word {
+        format!(r"\b(?:{pattern})\b")
+    } else {
+        pattern.to_string()
+    };
+    let syntax = regex_automata::util::syntax::Config::new()
+        .case_insensitive(!case_sensitive)
+        .multi_line(false)
+        .dot_matches_new_line(false);
+    regex_automata::meta::Regex::builder()
+        .syntax(syntax)
+        .build(&pattern)
 }
 
 fn now_iso() -> String {

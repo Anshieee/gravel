@@ -13317,3 +13317,134 @@ async fn preview_stop_local_server_signals_a_live_terminal_listener() -> Result<
     serve.abort();
     Ok(())
 }
+
+#[tokio::test]
+async fn projects_search_contents_supports_regex_unicode_ranges_and_gitignore() -> Result<()> {
+    use futures_util::{SinkExt as _, StreamExt as _};
+
+    async fn call(
+        socket: &mut tokio_tungstenite::WebSocketStream<
+            tokio_tungstenite::MaybeTlsStream<tokio::net::TcpStream>,
+        >,
+        id: u64,
+        payload: Value,
+    ) -> Result<Value> {
+        socket
+            .send(tokio_tungstenite::tungstenite::Message::Text(
+                json!({"_tag": "Request", "id": id, "tag": "projects.searchContents", "payload": payload, "headers": []})
+                    .to_string()
+                    .into(),
+            ))
+            .await?;
+        loop {
+            let frame = socket.next().await.expect("frame")?;
+            let reply: Value = serde_json::from_str(&frame.into_text()?)?;
+            if reply["requestId"] == json!(id) {
+                return Ok(reply);
+            }
+        }
+    }
+
+    let directory = tempfile::tempdir()?;
+    let repo = directory.path().join("repo");
+    std::fs::create_dir_all(repo.join("src"))?;
+    std::fs::create_dir_all(repo.join("node_modules/pkg"))?;
+    for args in [
+        &["init", "-q", "-b", "main"][..],
+        &["config", "user.email", "test@example.com"][..],
+        &["config", "user.name", "Test"][..],
+    ] {
+        assert!(std::process::Command::new("git")
+            .args(args)
+            .current_dir(&repo)
+            .status()?
+            .success());
+    }
+    std::fs::write(repo.join(".gitignore"), "node_modules/\n")?;
+    std::fs::write(
+        repo.join("src/notes.txt"),
+        "first line\né needle needle\nregex needle\n",
+    )?;
+    std::fs::write(repo.join("node_modules/pkg/ignored.txt"), "needle\n")?;
+    assert!(std::process::Command::new("git")
+        .args(["add", ".gitignore", "src"])
+        .current_dir(&repo)
+        .status()?
+        .success());
+
+    let store = Store::open(Path::new(":memory:"))?;
+    let project = store.add_project(repo.to_str().unwrap(), "Search")?;
+    store.add_thread(
+        project.id,
+        &project.path,
+        &workbench::store::ThreadSettings {
+            title: "Search".into(),
+            provider: "codex".into(),
+            model: None,
+            writable: true,
+        },
+    )?;
+    let server = Server::new(store, directory.path().join("wt"), None, None)?;
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
+    let addr = listener.local_addr()?;
+    let serve_router = server.router();
+    let serve = tokio::spawn(async move {
+        let _ = axum::serve(listener, serve_router).await;
+    });
+    let (mut socket, _) =
+        tokio_tungstenite::connect_async(format!("ws://{addr}/ws?orchestrationProtocol=2"))
+            .await?;
+
+    let reply = call(
+        &mut socket,
+        1,
+        json!({"cwd": repo, "query": "needle", "limit": 10, "caseSensitive": true, "wholeWord": false, "useRegex": false}),
+    )
+    .await?;
+    assert_eq!(reply["exit"]["_tag"], "Success", "{reply}");
+    let matches = reply["exit"]["value"]["matches"].as_array().unwrap();
+    assert_eq!(matches.len(), 2, "{matches:?}");
+    assert!(matches.iter().all(|m| m["path"] == "src/notes.txt"));
+    assert!(reply["exit"]["value"].get("regexFallbackError").is_none());
+
+    let reply = call(
+        &mut socket,
+        2,
+        json!({"cwd": repo, "query": "n[a-z]+dle", "limit": 10, "caseSensitive": true, "wholeWord": false, "useRegex": true}),
+    )
+    .await?;
+    assert_eq!(reply["exit"]["_tag"], "Success", "{reply}");
+    let matches = reply["exit"]["value"]["matches"].as_array().unwrap();
+    assert_eq!(matches.len(), 2, "{matches:?}");
+    assert!(reply["exit"]["value"].get("regexFallbackError").is_none());
+
+    let reply = call(
+        &mut socket,
+        3,
+        json!({"cwd": repo, "query": "needle", "limit": 10, "caseSensitive": true, "wholeWord": true, "useRegex": false}),
+    )
+    .await?;
+    let matches = reply["exit"]["value"]["matches"].as_array().unwrap();
+    let unicode_line = matches
+        .iter()
+        .find(|m| m["lineNumber"] == 2)
+        .expect("unicode line");
+    let ranges = unicode_line["matchRanges"].as_array().unwrap();
+    assert_eq!(ranges.len(), 2, "{ranges:?}");
+    // UTF-16 indices: "é " is two units, so the first match starts at 2, not byte 3.
+    assert_eq!(ranges[0]["start"], 2, "{ranges:?}");
+
+    let reply = call(
+        &mut socket,
+        4,
+        json!({"cwd": repo, "query": "[", "limit": 10, "caseSensitive": true, "wholeWord": false, "useRegex": true}),
+    )
+    .await?;
+    assert_eq!(reply["exit"]["_tag"], "Success", "{reply}");
+    assert!(reply["exit"]["value"]["regexFallbackError"]
+        .as_str()
+        .is_some_and(|error| error.contains("literal search used")));
+    assert!(reply["exit"]["value"]["matches"].as_array().unwrap().is_empty());
+    serve.abort();
+    Ok(())
+}

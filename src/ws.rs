@@ -11738,36 +11738,107 @@ async fn get_npm_release(payload: &Value) -> Result<Value, String> {
         .get("spec")
         .and_then(Value::as_str)
         .unwrap_or("latest")
-        .trim();
+        .trim()
+        .to_string();
     let valid = spec == "latest"
         || spec == "nightly"
         || {
-            let base = spec.split('-').next().unwrap_or(spec);
+            let base = spec.split('-').next().unwrap_or(&spec);
             let parts: Vec<&str> = base.split('.').collect();
-            parts.len() == 3 && parts.iter().all(|p| p.chars().all(|c| c.is_ascii_digit()) && !p.is_empty())
+            parts.len() == 3
+                && parts
+                    .iter()
+                    .all(|p| !p.is_empty() && p.chars().all(|c| c.is_ascii_digit()))
         };
     if !valid {
         return Err(format!("invalid spec: {spec}"));
     }
+
+    // `npm view` honours the user's configured registry, so prefer it when npm is installed.
+    if let Some(npm) = npm_program() {
+        let output = tokio::time::timeout(
+            std::time::Duration::from_secs(15),
+            tokio::process::Command::new(&npm)
+                .args([
+                    "view",
+                    "--global",
+                    "--json",
+                    &format!("t3@{spec}"),
+                    "version",
+                    "t3code",
+                ])
+                .stdin(std::process::Stdio::null())
+                .output(),
+        )
+        .await;
+        match output {
+            Ok(Ok(output)) if output.status.success() => {
+                let stdout = String::from_utf8_lossy(&output.stdout);
+                return npm_manifest_value(&spec, stdout.trim())
+                    .ok_or_else(|| "npm returned invalid release metadata".to_string());
+            }
+            Ok(Ok(output)) => {
+                let stdout = String::from_utf8_lossy(&output.stdout);
+                if let Ok(error) = serde_json::from_str::<Value>(stdout.trim())
+                    && error.pointer("/error/code").and_then(Value::as_str) == Some("E404")
+                {
+                    return Ok(Value::Null);
+                }
+                return Err("npm could not read release metadata".to_string());
+            }
+            Ok(Err(error)) if error.kind() == std::io::ErrorKind::NotFound => {}
+            Ok(Err(error)) => return Err(format!("npm could not complete the lookup: {error}")),
+            Err(_) => return Err("npm lookup timed out".to_string()),
+        }
+    }
+
     let url = format!("https://registry.npmjs.org/t3/{spec}");
     let client = reqwest::Client::builder()
-        .timeout(std::time::Duration::from_secs(10))
+        .timeout(std::time::Duration::from_secs(15))
         .build()
         .map_err(|error| error.to_string())?;
-    let response = client.get(&url).send().await;
-    match response {
+    match client.get(&url).send().await {
         Ok(response) if response.status().is_success() => {
-            let body: Value = response
-                .json()
-                .await
-                .map_err(|error| error.to_string())?;
-            match body.get("version").and_then(Value::as_str) {
-                Some(version) => Ok(json!({ "version": version })),
-                None => Ok(Value::Null),
-            }
+            let text = response.text().await.map_err(|error| error.to_string())?;
+            npm_manifest_value(&spec, text.trim())
+                .ok_or_else(|| "npm returned invalid release metadata".to_string())
         }
-        _ => Ok(Value::Null),
+        Ok(response) if response.status() == reqwest::StatusCode::NOT_FOUND => Ok(Value::Null),
+        _ => Err("the public npm registry could not be reached".to_string()),
     }
+}
+
+fn npm_program() -> Option<String> {
+    for variable in ["T3_NPM_BIN", "WORKBENCH_NPM_BIN"] {
+        if let Some(program) = std::env::var_os(variable)
+            && !program.is_empty()
+        {
+            return Some(program.to_string_lossy().into_owned());
+        }
+    }
+    Some("npm".to_string())
+}
+
+/// Parse npm's object/array/bare-version manifests and lift `t3code.databaseMigration`.
+fn npm_manifest_value(spec: &str, text: &str) -> Option<Value> {
+    let parsed: Value = serde_json::from_str(text).ok()?;
+    let manifest = match parsed {
+        Value::String(version) => return Some(json!({ "version": version })),
+        Value::Array(items) => items.into_iter().next()?,
+        other => other,
+    };
+    let version = manifest.get("version")?.as_str()?.to_string();
+    if spec != "latest" && spec != "nightly" && version != spec {
+        return None;
+    }
+    let mut value = json!({ "version": version });
+    if let Some(migration) = manifest
+        .pointer("/t3code/databaseMigration")
+        .and_then(Value::as_i64)
+    {
+        value["databaseMigration"] = json!(migration);
+    }
+    Some(value)
 }
 
 fn prepare_triage(app: &App, payload: &Value) -> Result<Value, String> {

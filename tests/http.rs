@@ -13551,3 +13551,76 @@ async fn check_otlp_endpoint_posts_the_signal_envelope() -> Result<()> {
     serve.abort();
     Ok(())
 }
+
+#[tokio::test]
+async fn get_npm_release_uses_npm_metadata_and_database_migration() -> Result<()> {
+    use futures_util::{SinkExt as _, StreamExt as _};
+    use std::os::unix::fs::PermissionsExt as _;
+
+    async fn call(
+        socket: &mut tokio_tungstenite::WebSocketStream<
+            tokio_tungstenite::MaybeTlsStream<tokio::net::TcpStream>,
+        >,
+        id: u64,
+        payload: Value,
+    ) -> Result<Value> {
+        socket
+            .send(tokio_tungstenite::tungstenite::Message::Text(
+                json!({"_tag": "Request", "id": id, "tag": "server.getNpmRelease", "payload": payload, "headers": []})
+                    .to_string()
+                    .into(),
+            ))
+            .await?;
+        loop {
+            let frame = socket.next().await.expect("frame")?;
+            let reply: Value = serde_json::from_str(&frame.into_text()?)?;
+            if reply["requestId"] == json!(id) {
+                return Ok(reply);
+            }
+        }
+    }
+
+    let directory = tempfile::tempdir()?;
+    let npm = directory.path().join("fake-npm");
+    std::fs::write(
+        &npm,
+        r#"#!/bin/sh
+case "$4" in
+  t3@nightly)
+    printf '%s\n' '{"error":{"code":"E404"}}'
+    exit 1
+    ;;
+esac
+printf '%s\n' '{"version":"1.2.3","t3code":{"databaseMigration":42}}'
+"#,
+    )?;
+    std::fs::set_permissions(&npm, std::fs::Permissions::from_mode(0o700))?;
+    unsafe { std::env::set_var("T3_NPM_BIN", &npm) };
+
+    let store = Store::open(Path::new(":memory:"))?;
+    let server = Server::new(store, directory.path().join("wt"), None, None)?;
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
+    let addr = listener.local_addr()?;
+    let serve_router = server.router();
+    let serve = tokio::spawn(async move {
+        let _ = axum::serve(listener, serve_router).await;
+    });
+    let (mut socket, _) =
+        tokio_tungstenite::connect_async(format!("ws://{addr}/ws?orchestrationProtocol=2"))
+            .await?;
+
+    let reply = call(&mut socket, 1, json!({"spec": "1.2.3"})).await?;
+    assert_eq!(reply["exit"]["_tag"], "Success", "{reply}");
+    assert_eq!(reply["exit"]["value"]["version"], "1.2.3");
+    assert_eq!(reply["exit"]["value"]["databaseMigration"], 42);
+
+    let reply = call(&mut socket, 2, json!({"spec": "nightly"})).await?;
+    assert_eq!(reply["exit"]["_tag"], "Success", "{reply}");
+    assert_eq!(reply["exit"]["value"], Value::Null);
+
+    let reply = call(&mut socket, 3, json!({"spec": "not-a-version"})).await?;
+    assert_eq!(reply["exit"]["_tag"], "Failure", "{reply}");
+    unsafe { std::env::remove_var("T3_NPM_BIN") };
+    serve.abort();
+    Ok(())
+}

@@ -700,7 +700,7 @@ async fn handle_unary(
         "workspace.addTaskFolderRepository" => Err(
             "multi-repository task folders are not supported".to_string(),
         ),
-        "server.getProviderRuntimeModeLimits" => Ok(json!({ "limits": [] })),
+        "server.getProviderRuntimeModeLimits" => provider_runtime_mode_limits(payload),
         "server.getTraceDiagnostics" => Ok(trace_diagnostics_value()),
         "server.getProcessDiagnostics" => serde_json::to_value(crate::diagnostics::sample().await.processes)
             .map_err(|error| error.to_string()),
@@ -11131,6 +11131,29 @@ fn device_test_host(payload: &Value) -> Result<Value, String> {
     Err(format!(
         "{label} is unavailable: SSH device hosts are not available on this server; only the local device host is supported."
     ))
+}
+
+/// Runtime modes this host cannot run for a provider. `auto` is not a
+/// Workbench runtime mode at all; providers without a full-access path also
+/// limit `full-access`.
+fn provider_runtime_mode_limits(payload: &Value) -> Result<Value, String> {
+    let instance = payload
+        .get("instanceId")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|value| !value.is_empty())
+        .ok_or_else(|| "instanceId required".to_string())?;
+    if !crate::provider::providers()
+        .iter()
+        .any(|provider| provider.id == instance)
+    {
+        return Err(format!("Unknown provider instance: {instance}"));
+    }
+    let mut limits = vec![json!({ "mode": "auto", "reason": "settings" })];
+    if !crate::provider::supports_full_access(instance) {
+        limits.push(json!({ "mode": "full-access", "reason": "settings" }));
+    }
+    Ok(json!({ "limits": limits }))
 }
 
 fn server_update_provider(payload: &Value) -> Result<Value, String> {

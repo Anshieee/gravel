@@ -2500,7 +2500,29 @@ async fn websocket_rpc_probe_projection_subscribe_and_launch() -> Result<()> {
     )
     .await?;
     let reply = recv_json(&mut socket).await?;
-    assert_eq!(reply["exit"]["value"], json!({ "limits": [] }));
+    assert_eq!(reply["exit"]["value"]["limits"][0]["mode"], "auto", "{reply}");
+    assert!(
+        reply["exit"]["value"]["limits"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .all(|limit| limit["mode"] != "full-access"),
+        "codex supports full access: {reply}"
+    );
+    send_json(
+        &mut socket,
+        json!({"_tag": "Request", "id": 175, "tag": "server.getProviderRuntimeModeLimits", "payload": {"instanceId": "opencode", "cwd": repo_cwd}, "headers": []}),
+    )
+    .await?;
+    let reply = recv_json(&mut socket).await?;
+    assert!(
+        reply["exit"]["value"]["limits"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|limit| limit["mode"] == "full-access"),
+        "{reply}"
+    );
 
     send_json(
         &mut socket,

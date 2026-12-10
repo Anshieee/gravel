@@ -88,6 +88,7 @@ pub(crate) fn routes() -> Router<App> {
                 .post(save_file_json)
                 .layer(DefaultBodyLimit::max(4 * 1024 * 1024)),
         )
+        .route("/api/v1/threads/{id}/file", get(file_bytes))
         .route(
             "/api/v1/threads/{id}/preview/capture",
             post(preview_capture_json),

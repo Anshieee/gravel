@@ -10499,6 +10499,18 @@ async fn workspace_media_previews_stream_bytes_and_reject_escapes() -> Result<()
         "application/pdf"
     );
 
+    // The same bytes are available over the mobile/desktop JSON API prefix.
+    let response = get(
+        &router,
+        &format!("/api/v1/threads/{}/file?path=pixel.png", thread.id),
+    )
+    .await?;
+    assert_eq!(response.status(), StatusCode::OK);
+    assert_eq!(
+        response.headers().get(header::CONTENT_TYPE).unwrap(),
+        "image/png"
+    );
+
     // Text files keep the editor path, and non-previewable/traversal paths
     // are refused.
     let page = text(

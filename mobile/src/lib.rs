@@ -1371,6 +1371,58 @@ pub async fn fetch_thread_files(
     request_json(client, Method::GET, origin, token, &route, None).await
 }
 
+/// Whether the file browser can render this file as an inline PNG.
+pub fn is_png_path(path: &str) -> bool {
+    path.rsplit_once('.')
+        .is_some_and(|(_, extension)| extension.eq_ignore_ascii_case("png"))
+}
+
+/// Fetch a PNG from the workspace file endpoint (bearer clients mint the
+/// same single-use media ticket as device screenshots).
+pub async fn fetch_thread_png(
+    client: &Client,
+    origin: &Url,
+    token: Option<&str>,
+    thread_id: i64,
+    path: &str,
+) -> Result<(usize, usize, Vec<u8>), ApiError> {
+    let mut url = origin.clone();
+    url.set_path(&format!("/api/v1/threads/{thread_id}/file"));
+    url.set_query(Some(&format!("path={}", encode_query_value(path))));
+    if let Some(token) = token {
+        let mut ticket_url = origin.clone();
+        ticket_url.set_path("/api/auth/websocket-ticket/media");
+        let response = client
+            .post(ticket_url)
+            .bearer_auth(token)
+            .send()
+            .await
+            .map_err(|e| api_err(format!("Could not mint a media ticket: {e}")))?;
+        let (status, bytes) = read_body_capped(response).await?;
+        if !status.is_success() {
+            return Err(server_error_detail(status, &bytes));
+        }
+        let body: Value = serde_json::from_slice(&bytes)
+            .map_err(|e| api_err(format!("Media ticket response was not JSON: {e}")))?;
+        let ticket = body
+            .get("ticket")
+            .and_then(Value::as_str)
+            .ok_or_else(|| api_err("The server returned no media ticket."))?;
+        let mut pairs = url.query_pairs_mut();
+        pairs.append_pair("ticket", ticket);
+    }
+    let response = client
+        .get(url)
+        .send()
+        .await
+        .map_err(|e| api_err(format!("Could not fetch the file: {e}")))?;
+    let (status, bytes) = read_body_capped(response).await?;
+    if !status.is_success() {
+        return Err(server_error_detail(status, &bytes));
+    }
+    decode_png_rgba(&bytes)
+}
+
 /// One workflow definition problem (`{message, file?, line?}`).
 #[derive(Debug, Clone, Deserialize)]
 pub struct WorkflowProblemView {
@@ -5638,6 +5690,14 @@ mod tests {
         );
         assert_eq!(key_payload("home"), json!({"type":"key","key":"home"}));
         assert_eq!(text_payload("hi"), json!({"type":"text","text":"hi"}));
+    }
+
+    #[test]
+    fn png_paths_are_detected_case_insensitively() {
+        assert!(is_png_path("assets/icon.png"));
+        assert!(is_png_path("ICON.PNG"));
+        assert!(!is_png_path("photo.jpg"));
+        assert!(!is_png_path("png"));
     }
 
     #[test]

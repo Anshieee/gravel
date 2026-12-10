@@ -47,7 +47,8 @@ use crate::{
     fetch_new_projects_root, fetch_process_diagnostics,
     fetch_older_issue_comments, fetch_project_branches, fetch_scope_issues,
     fetch_server_config_summary, fetch_snapshot, fetch_thread_files, fetch_thread_forge,
-    fetch_thread_git, fetch_thread_pull_requests, fetch_terminal_session, fetch_threads, fetch_tracker_probe,
+    fetch_thread_git, fetch_thread_png, fetch_thread_pull_requests, fetch_terminal_session, fetch_threads, fetch_tracker_probe,
+    is_png_path,
     fetch_workflow_definitions, filter_branches, filter_projects, get_clone_directory_name,
     issue_state_filter_label, lookup_repository, models_for_provider, new_project_slug,
     normalize_clone_url, normalize_terminal_input, path_parent, redeem_pairing,
@@ -308,6 +309,13 @@ enum Command {
         file: bool,
         generation: u64,
     },
+    ThreadPng {
+        origin: Url,
+        token: Option<String>,
+        thread_id: i64,
+        path: String,
+        generation: u64,
+    },
     WorkflowDefinitions {
         origin: Url,
         token: Option<String>,
@@ -532,6 +540,12 @@ enum Msg {
         file: bool,
         generation: u64,
         result: Result<ThreadFilesView, ApiError>,
+    },
+    ThreadPng {
+        thread_id: i64,
+        path: String,
+        generation: u64,
+        result: Result<(usize, usize, Vec<u8>), ApiError>,
     },
     WorkflowDefinitions {
         generation: u64,
@@ -1005,6 +1019,22 @@ fn spawn_command(
                     result,
                 }
             }
+            Command::ThreadPng {
+                origin,
+                token,
+                thread_id,
+                path,
+                generation,
+            } => {
+                let result =
+                    fetch_thread_png(&client, &origin, token.as_deref(), thread_id, &path).await;
+                Msg::ThreadPng {
+                    thread_id,
+                    path,
+                    generation,
+                    result,
+                }
+            }
             Command::WorkflowDefinitions {
                 origin,
                 token,
@@ -1414,6 +1444,8 @@ pub struct MobileApp {
     files_text: Option<String>,
     files_error: Option<String>,
     files_loaded_for: Option<i64>,
+    files_png: Option<egui::TextureHandle>,
+    files_png_path: Option<String>,
     terminal_input: String,
     terminal_for: Option<i64>,
     terminal_session: Option<TerminalSessionView>,
@@ -1593,6 +1625,8 @@ impl MobileApp {
             files_text: None,
             files_error: None,
             files_loaded_for: None,
+            files_png: None,
+            files_png_path: None,
             terminal_input: String::new(),
             terminal_for: None,
             terminal_session: None,
@@ -2107,6 +2141,8 @@ impl MobileApp {
         self.files_text = None;
         self.files_error = None;
         self.files_loaded_for = None;
+        self.files_png = None;
+        self.files_png_path = None;
         self.reset_terminal_state();
         self.pr_forge = None;
         self.pr_items.clear();
@@ -2177,6 +2213,25 @@ impl MobileApp {
 
     fn fetch_thread_files(&mut self, thread_id: i64, path: String, file: bool) {
         if self.busy("thread-files") || !self.ready() {
+            return;
+        }
+        if file && is_png_path(&path) {
+            if self.busy("thread-png") {
+                return;
+            }
+            self.files_path = path.clone();
+            self.files_text = None;
+            self.files_png = None;
+            self.files_png_path = Some(path.clone());
+            self.files_error = None;
+            self.pending.insert("thread-png".into());
+            self.spawn(Command::ThreadPng {
+                origin: self.origin.clone().expect("ready implies origin"),
+                token: self.token.clone(),
+                thread_id,
+                path,
+                generation: self.generation,
+            });
             return;
         }
         let generation = self.generation;
@@ -4993,6 +5048,37 @@ impl MobileApp {
                     }
                     let _ = file;
                 }
+                Msg::ThreadPng {
+                    thread_id,
+                    path,
+                    generation,
+                    result,
+                } => {
+                    self.pending.remove("thread-png");
+                    if generation != self.generation || self.files_png_path.as_deref() != Some(&path)
+                    {
+                        continue;
+                    }
+                    let _ = thread_id;
+                    match result {
+                        Ok((width, height, rgba)) => {
+                            let image =
+                                egui::ColorImage::from_rgba_unmultiplied([width, height], &rgba);
+                            self.files_png = Some(self.ctx.load_texture(
+                                format!("file-{path}-{}", self.generation),
+                                image,
+                                egui::TextureOptions::LINEAR,
+                            ));
+                            self.files_error = None;
+                        }
+                        Err(error) => {
+                            self.files_error = Some(error.message.clone());
+                            if error.unauthorized {
+                                self.on_unauthorized(error);
+                            }
+                        }
+                    }
+                }
                 Msg::WorkflowDefinitions { generation, result } => {
                     self.pending.remove("workflows");
                     if generation != self.generation {
@@ -6603,6 +6689,28 @@ impl MobileApp {
         }
         if let Some(error) = &self.files_error {
             ui.colored_label(Color32::from_rgb(230, 90, 70), RichText::new(error).size(17.0));
+            return;
+        }
+        if self.files_png_path.as_deref() == Some(self.files_path.as_str()) {
+            ui.strong(self.files_path.clone());
+            if big_button(ui, "‹ Back to listing", true) {
+                self.files_png = None;
+                self.files_png_path = None;
+                let parent = path_parent(&self.files_path).unwrap_or_default();
+                self.fetch_thread_files(thread_id, parent, false);
+                return;
+            }
+            if let Some(texture) = &self.files_png {
+                let available = ui.available_width().max(120.0);
+                let size = texture.size_vec2();
+                let scale = (available / size.x).min(1.0);
+                ui.add(egui::Image::new((texture.id(), size * scale)));
+            } else if self.busy("thread-png") {
+                ui.horizontal(|ui| {
+                    ui.spinner();
+                    ui.label("Loading image…");
+                });
+            }
             return;
         }
         if let Some(text) = self.files_text.clone() {

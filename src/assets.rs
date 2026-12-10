@@ -244,6 +244,36 @@ pub(crate) fn delete_upload(app: &App, attachment_id: &str) -> bool {
     std::fs::remove_dir_all(&dir).is_ok()
 }
 
+/// Delete every persisted chat image with this attachment id across
+/// threads/messages. Returns whether anything was removed.
+pub(crate) fn delete_chat_attachment(app: &App, attachment_id: &str) -> bool {
+    if !attachment_id_valid(attachment_id) {
+        return false;
+    }
+    fn visit(dir: &Path, prefix: &str) -> bool {
+        let Ok(entries) = std::fs::read_dir(dir) else {
+            return false;
+        };
+        let mut removed = false;
+        for entry in entries.flatten() {
+            let path = entry.path();
+            if path.is_dir() {
+                removed |= visit(&path, prefix);
+                let _ = std::fs::remove_dir(&path);
+            } else if path
+                .file_name()
+                .and_then(|name| name.to_str())
+                .is_some_and(|name| name.starts_with(prefix))
+            {
+                removed |= std::fs::remove_file(&path).is_ok();
+            }
+        }
+        removed
+    }
+    let prefix = format!("{attachment_id}-");
+    visit(&chat_attachments_root(app), &prefix)
+}
+
 /// Persist one decoded chat image under
 /// `chat-attachments/{threadId}/{messageId}/` and return its path.
 pub(crate) fn store_chat_image(

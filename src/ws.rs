@@ -10013,7 +10013,9 @@ fn attachments_delete(app: &App, payload: &Value) -> Result<Value, String> {
         .map(str::trim)
         .filter(|text| !text.is_empty())
         .ok_or_else(|| "attachmentId required".to_string())?;
-    crate::assets::delete_upload(app, attachment_id);
+    let uploads = crate::assets::delete_upload(app, attachment_id);
+    let chat = crate::assets::delete_chat_attachment(app, attachment_id);
+    let _ = (uploads, chat);
     Ok(Value::Null)
 }
 

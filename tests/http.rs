@@ -6518,6 +6518,18 @@ async fn assets_signed_urls_uploads_and_persisted_chat_images() -> Result<()> {
     walk(&stored_dir, &mut found);
     assert_eq!(found.len(), 1, "{found:?}");
     assert_eq!(std::fs::read(&found[0])?, b"\x89PNG".to_vec());
+    let chat_attachment_id = persisted["id"].as_str().unwrap().to_string();
+    let reply = request(
+        &mut socket,
+        9,
+        "attachments.delete",
+        json!({ "attachmentId": chat_attachment_id }),
+    )
+    .await?;
+    assert_eq!(reply["exit"]["_tag"], "Success", "{reply}");
+    let mut remaining = Vec::new();
+    walk(&stored_dir, &mut remaining);
+    assert!(remaining.is_empty(), "{remaining:?}");
     let reply = request(
         &mut socket,
         10,

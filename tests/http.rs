@@ -13906,9 +13906,248 @@ async fn gitlab_detail_checks_and_summary_over_websocket_with_loopback_fixture()
         .unwrap()
         .contains(&json!("merge")));
 
+    // Preview carries only the preview subset.
+    let reply = request(&mut socket, 5, "pullRequests.preview", reference(42)).await?;
+    assert_eq!(reply["exit"]["_tag"], "Success", "{reply}");
+    let preview = &reply["exit"]["value"];
+    assert_eq!(preview["createdAt"], "2026-12-01T10:00:00Z", "{preview}");
+    assert!(preview.get("additions").is_none(), "{preview}");
+    assert!(preview.get("observedAt").is_none(), "{preview}");
+
+    // ListStats reads the same MR diff stats.
+    let reply = request(
+        &mut socket,
+        6,
+        "pullRequests.listStats",
+        json!({ "refs": [reference(42)] }),
+    )
+    .await?;
+    assert_eq!(reply["exit"]["_tag"], "Success", "{reply}");
+    let stats = &reply["exit"]["value"]["stats"];
+    assert_eq!(stats.as_array().unwrap().len(), 1, "{reply}");
+    assert_eq!(stats[0]["additions"], 120);
+    assert_eq!(stats[0]["deletions"], 30);
+
     drop(socket);
     serve.abort();
     gitlab_serve.abort();
+    Ok(())
+}
+
+/// Forgejo detail/checks/summary/preview/listStats over a real
+/// websocket against a loopback Forgejo REST fixture.
+#[cfg(unix)]
+#[tokio::test]
+async fn forgejo_detail_checks_and_summary_over_websocket_with_loopback_fixture() -> Result<()> {
+    use futures_util::{SinkExt as _, StreamExt as _};
+
+    struct ForgejoBaseGuard {
+        _lock: EnvLockGuard,
+        previous: Option<std::ffi::OsString>,
+    }
+    impl ForgejoBaseGuard {
+        fn set(value: &str) -> Self {
+            let lock = EnvLockGuard::acquire();
+            let previous = std::env::var_os("WORKBENCH_FORGEJO_BASE_URL");
+            // SAFETY: the env lock serializes env mutation in this binary.
+            unsafe { std::env::set_var("WORKBENCH_FORGEJO_BASE_URL", value) };
+            Self {
+                _lock: lock,
+                previous,
+            }
+        }
+    }
+    impl Drop for ForgejoBaseGuard {
+        fn drop(&mut self) {
+            // SAFETY: same serialization as `set`.
+            unsafe {
+                match &self.previous {
+                    Some(value) => std::env::set_var("WORKBENCH_FORGEJO_BASE_URL", value),
+                    None => std::env::remove_var("WORKBENCH_FORGEJO_BASE_URL"),
+                }
+            }
+        }
+    }
+
+    let forgejo_router = axum::Router::new()
+        .route(
+            "/api/v1/repos/{owner}/{repo}/pulls/{index}",
+            axum::routing::get(|_: axum::extract::Path<(String, String, String)>| async {
+                axum::Json(json!({
+                    "number": 42,
+                    "title": "Forgejo PR work",
+                    "html_url": "https://forgejo.example.com/acme/web/pulls/42",
+                    "state": "open",
+                    "draft": false,
+                    "body": "PR body text",
+                    "user": { "login": "hubot" },
+                    "labels": [{ "name": "bug" }],
+                    "mergeable": true,
+                    "base": { "ref": "main", "sha": "base1" },
+                    "head": { "ref": "fix/frob", "sha": "head42" },
+                    "created_at": "2026-12-01T10:00:00Z",
+                    "updated_at": "2026-12-03T10:00:00Z",
+                    "additions": 55,
+                    "deletions": 12,
+                    "changed_files": 3,
+                    "merged_at": null,
+                    "requested_reviewers": [{ "login": "mona" }],
+                    "merge_base": "base1"
+                }))
+            }),
+        )
+        .route(
+            "/api/v1/repos/{owner}/{repo}/statuses/{sha}",
+            axum::routing::get(|_: axum::extract::Path<(String, String, String)>| async {
+                axum::Json(json!([
+                    { "id": 1, "context": "ci", "status": "failure", "description": "build broke", "target_url": "https://ci.example/1", "updated_at": "2026-12-01T09:00:00Z" },
+                    { "id": 2, "context": "ci", "status": "success", "description": "fixed", "target_url": "https://ci.example/2", "updated_at": "2026-12-02T09:00:00Z" },
+                    { "id": 3, "context": "lint", "status": "warning", "description": "style nits", "target_url": null, "updated_at": "2026-12-02T10:00:00Z" }
+                ]))
+            }),
+        )
+        .route(
+            "/api/v1/repos/{owner}/{repo}",
+            axum::routing::get(|_: axum::extract::Path<(String, String)>| async {
+                axum::Json(json!({
+                    "archived": false,
+                    "permissions": { "admin": false, "push": true, "pull": true },
+                    "allow_merge_commits": true,
+                    "allow_squash_merge": true,
+                    "allow_rebase": true,
+                    "allow_rebase_update": true
+                }))
+            }),
+        )
+        .route(
+            "/api/v1/user",
+            axum::routing::get(|| async { axum::Json(json!({ "login": "octocat" })) }),
+        );
+    let forgejo_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
+    let forgejo_port = forgejo_listener.local_addr()?.port();
+    let forgejo_serve = tokio::spawn(async move {
+        let _ = axum::serve(forgejo_listener, forgejo_router).await;
+    });
+    let _base_guard =
+        ForgejoBaseGuard::set(&format!("http://127.0.0.1:{forgejo_port}"));
+
+    let directory = tempfile::tempdir()?;
+    for arguments in [
+        ["init", "--quiet"].as_slice(),
+        &[
+            "remote",
+            "add",
+            "origin",
+            &format!("http://127.0.0.1:{forgejo_port}/acme/web.git"),
+        ],
+    ] {
+        assert!(std::process::Command::new("git")
+            .args(arguments)
+            .current_dir(directory.path())
+            .status()?
+            .success());
+    }
+
+    let store = Store::open(Path::new(":memory:"))?;
+    let project = store.add_project(directory.path().to_str().unwrap(), "Demo")?;
+    let server = Server::new(store, directory.path().join("wt"), None, None)?;
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
+    let addr = listener.local_addr()?;
+    let serve_router = server.router();
+    let serve = tokio::spawn(async move {
+        let _ = axum::serve(listener, serve_router).await;
+    });
+    let (mut socket, _) =
+        tokio_tungstenite::connect_async(format!("ws://{addr}/ws?orchestrationProtocol=2"))
+            .await?;
+    type ClientSocket = tokio_tungstenite::WebSocketStream<
+        tokio_tungstenite::MaybeTlsStream<tokio::net::TcpStream>,
+    >;
+    async fn recv_json(socket: &mut ClientSocket) -> Result<Value> {
+        let message = tokio::time::timeout(Duration::from_secs(10), socket.next())
+            .await?
+            .expect("frame")?;
+        Ok(serde_json::from_str(&message.into_text()?)?)
+    }
+    async fn request(
+        socket: &mut ClientSocket,
+        id: i64,
+        tag: &str,
+        payload: Value,
+    ) -> Result<Value> {
+        socket
+            .send(tokio_tungstenite::tungstenite::Message::Text(
+                json!({"_tag": "Request", "id": id, "tag": tag, "payload": payload, "headers": []})
+                    .to_string()
+                    .into(),
+            ))
+            .await?;
+        recv_json(socket).await
+    }
+    let reference = json!({
+        "projectId": project.id.to_string(),
+        "repository": "acme/web",
+        "number": 42,
+    });
+
+    let reply = request(&mut socket, 1, "pullRequests.detail", reference.clone()).await?;
+    assert_eq!(reply["exit"]["_tag"], "Success", "{reply}");
+    let detail = &reply["exit"]["value"];
+    assert_eq!(detail["provider"], "forgejo", "{detail}");
+    assert_eq!(detail["additions"], 55);
+    assert_eq!(detail["deletions"], 12);
+    assert_eq!(detail["changedFiles"], 3);
+    assert_eq!(detail["headSha"], "head42");
+    assert_eq!(detail["baseComparison"], "up-to-date");
+    assert_eq!(detail["capabilities"]["search"], false);
+    assert_eq!(detail["capabilities"]["mergeMethods"], json!(["merge", "squash", "rebase", "fast-forward"]));
+    assert!(detail["viewerPermissions"]["actions"]
+        .as_array()
+        .unwrap()
+        .contains(&json!("merge")));
+    assert_eq!(detail["viewerPermissions"]["updateMethods"], json!(["merge", "rebase"]));
+    assert_eq!(detail["mergeCapabilities"]["fast-forward"], false);
+    assert_eq!(detail["reviewers"][0]["login"], "mona");
+    // Statuses deduped by context keeping the latest row; warning = neutral.
+    let checks = detail["checks"].as_array().unwrap();
+    assert_eq!(checks.len(), 2, "{detail}");
+    assert_eq!(checks[0]["name"], "lint");
+    assert_eq!(checks[0]["status"], "neutral");
+    assert_eq!(checks[1]["name"], "ci");
+    assert_eq!(checks[1]["status"], "success");
+    assert_eq!(detail["checksState"], "passing");
+
+    let reply = request(&mut socket, 2, "pullRequests.checks", reference.clone()).await?;
+    assert_eq!(reply["exit"]["_tag"], "Success", "{reply}");
+    assert_eq!(reply["exit"]["value"]["state"], "open", "{reply}");
+    assert_eq!(reply["exit"]["value"]["checks"].as_array().unwrap().len(), 2);
+
+    let reply = request(&mut socket, 3, "pullRequests.summary", reference.clone()).await?;
+    assert_eq!(reply["exit"]["_tag"], "Success", "{reply}");
+    assert_eq!(reply["exit"]["value"]["additions"], 55);
+    assert_eq!(reply["exit"]["value"]["headSha"], "head42");
+
+    let reply = request(&mut socket, 4, "pullRequests.preview", reference.clone()).await?;
+    assert_eq!(reply["exit"]["_tag"], "Success", "{reply}");
+    assert_eq!(reply["exit"]["value"]["createdAt"], "2026-12-01T10:00:00Z", "{reply}");
+    assert!(reply["exit"]["value"].get("additions").is_none());
+
+    let reply = request(
+        &mut socket,
+        5,
+        "pullRequests.listStats",
+        json!({ "refs": [reference] }),
+    )
+    .await?;
+    assert_eq!(reply["exit"]["_tag"], "Success", "{reply}");
+    let stats = &reply["exit"]["value"]["stats"];
+    assert_eq!(stats.as_array().unwrap().len(), 1, "{reply}");
+    assert_eq!(stats[0]["additions"], 55);
+    assert_eq!(stats[0]["deletions"], 12);
+
+    drop(socket);
+    serve.abort();
+    forgejo_serve.abort();
     Ok(())
 }
 

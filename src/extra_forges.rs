@@ -325,6 +325,223 @@ fn parse_gitlab_mr_detail(bytes: &[u8]) -> Result<GitlabMrDetail> {
     })
 }
 
+/// One check row from a Forgejo combined-status read.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ForgejoCheck {
+    pub name: String,
+    pub status: String,
+    pub description: Option<String>,
+    pub url: Option<String>,
+}
+
+/// Detail read for one Forgejo pull request (upstream
+/// `getChangeRequest` analogue): the PR row plus repo merge settings,
+/// the viewer, and combined-status checks for the head SHA (deduped by
+/// context keeping the latest row, like upstream `dedupeChecks`).
+/// Required-check marking from branch protection is not ported.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ForgejoDetail {
+    pub review: Review,
+    pub additions: i64,
+    pub deletions: i64,
+    pub changed_files: i64,
+    pub reviewers: Vec<crate::forge::Author>,
+    pub checks: Vec<ForgejoCheck>,
+    pub merged_at: Option<String>,
+    pub merged_by: Option<String>,
+    pub merge_commit_sha: Option<String>,
+    pub head_sha: Option<String>,
+    pub base_comparison: &'static str,
+    pub is_locked: bool,
+    pub archived: bool,
+    pub viewer_login: Option<String>,
+    pub viewer_can_write: bool,
+    pub allow_rebase_update: bool,
+    pub merge_methods: (bool, bool, bool, bool),
+}
+
+/// Read one Forgejo pull request by index, with repo/viewer/statuses.
+pub(crate) async fn forgejo_detail(repo: &Repo, number: i64) -> Result<ForgejoDetail> {
+    anyhow::ensure!(number > 0, "pull request number must be positive");
+    let validated = validate_repo(repo)?;
+    anyhow::ensure!(
+        validated.kind == ForgeKind::Forgejo,
+        "pull request detail is Forgejo-only"
+    );
+    let env_fn = |name: &str| std::env::var(name).ok();
+    let token = resolve_token(repo, &env_fn);
+    let client = http_client()?;
+    let get = |path: String| {
+        let client = client.clone();
+        let validated = validated.clone();
+        let token = token.clone();
+        async move {
+            send_bounded(
+                &client,
+                &validated,
+                (Method::GET, &path),
+                None,
+                token.as_deref(),
+                MAX_RESPONSE_BYTES,
+                "Forgejo pull request detail",
+            )
+            .await
+        }
+    };
+    let pr_bytes = get(api_path(&validated, &format!("pulls/{number}"))).await?;
+    // The bare repo path has no trailing slash (Forgejo 404s it).
+    let repo_bytes = get(api_path(&validated, "").trim_end_matches('/').to_string())
+        .await
+        .unwrap_or_default();
+    let viewer_bytes = get("api/v1/user".to_string()).await.unwrap_or_default();
+    let text = std::str::from_utf8(&pr_bytes)
+        .context("Forgejo returned non-UTF-8 pull request output")?;
+    let raw: RawForgejoPullRequest = serde_json::from_slice(&pr_bytes).context(
+        "Forgejo returned unexpected pull request output (expected a JSON object)",
+    )?;
+    let review = parse_forgejo_reviews(format!("[{text}]").as_bytes())?
+        .into_iter()
+        .next()
+        .ok_or_else(|| anyhow::anyhow!("Forgejo pull request detail had no pull request"))?;
+    let head_sha = raw.head.as_ref().and_then(|head| nonempty(head.sha.clone()));
+    let mut checks = Vec::new();
+    if let Some(sha) = &head_sha {
+        let statuses_path = api_path(
+            &validated,
+            &format!("statuses/{}?sort=recentupdate", encode_segment(sha)),
+        );
+        if let Ok(bytes) = get(statuses_path).await {
+            checks = parse_forgejo_statuses(&bytes);
+        }
+    }
+    let repo_value: Value = serde_json::from_slice(&repo_bytes).unwrap_or(Value::Null);
+    let viewer_login = serde_json::from_slice::<Value>(&viewer_bytes)
+        .ok()
+        .and_then(|user| {
+            user.get("login")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|text| !text.is_empty())
+                .map(str::to_string)
+        });
+    let reviewers = raw
+        .requested_reviewers
+        .as_deref()
+        .unwrap_or(&[])
+        .iter()
+        .filter_map(|user| {
+            let login = nonempty(user.login.clone())?;
+            Some(crate::forge::Author { login, name: None })
+        })
+        .collect();
+    let base_sha = raw.base.as_ref().and_then(|base| base.sha.clone());
+    let base_comparison = match (raw.merge_base.as_deref(), base_sha.as_deref()) {
+        (Some(merge_base), Some(base_sha)) if !merge_base.is_empty() => {
+            if merge_base == base_sha {
+                "up-to-date"
+            } else {
+                "behind"
+            }
+        }
+        _ => "unknown",
+    };
+    let flag = |key: &str, default: bool| {
+        repo_value
+            .get(key)
+            .and_then(Value::as_bool)
+            .unwrap_or(default)
+    };
+    Ok(ForgejoDetail {
+        review,
+        additions: raw.additions.unwrap_or(0).max(0),
+        deletions: raw.deletions.unwrap_or(0).max(0),
+        changed_files: raw.changed_files.unwrap_or(0).max(0),
+        reviewers,
+        checks,
+        merged_at: nonempty(raw.merged_at.clone()),
+        merged_by: raw
+            .merged_by
+            .as_ref()
+            .and_then(|user| nonempty(user.login.clone())),
+        merge_commit_sha: nonempty(raw.merge_commit_sha.clone()),
+        head_sha,
+        base_comparison,
+        is_locked: raw.is_locked,
+        archived: repo_value
+            .get("archived")
+            .and_then(Value::as_bool)
+            .unwrap_or(false),
+        viewer_login,
+        viewer_can_write: repo_value
+            .pointer("/permissions/push")
+            .and_then(Value::as_bool)
+            .unwrap_or(false),
+        allow_rebase_update: flag("allow_rebase_update", false),
+        merge_methods: (
+            flag("allow_merge_commits", true),
+            flag("allow_squash_merge", true),
+            flag("allow_rebase", true),
+            flag("allow_fast_forward_only_merge", false),
+        ),
+    })
+}
+
+fn parse_forgejo_statuses(bytes: &[u8]) -> Vec<ForgejoCheck> {
+    #[derive(Debug, Deserialize)]
+    struct RawStatus {
+        #[serde(default)]
+        id: Option<i64>,
+        #[serde(default)]
+        context: Option<String>,
+        #[serde(default)]
+        description: Option<String>,
+        #[serde(default)]
+        status: Option<String>,
+        #[serde(default, rename = "target_url")]
+        target_url: Option<String>,
+        #[serde(default, rename = "updated_at")]
+        updated_at: Option<String>,
+    }
+    let Ok(mut rows) = serde_json::from_slice::<Vec<RawStatus>>(bytes) else {
+        return Vec::new();
+    };
+    // Dedupe by context keeping the latest row (updated_at, then id).
+    rows.sort_by(|a, b| {
+        b.updated_at
+            .cmp(&a.updated_at)
+            .then_with(|| b.id.cmp(&a.id))
+    });
+    let mut seen: Vec<String> = Vec::new();
+    let mut checks = Vec::new();
+    for row in rows {
+        let name = row
+            .context
+            .as_deref()
+            .map(str::trim)
+            .filter(|text| !text.is_empty())
+            .unwrap_or("check")
+            .to_string();
+        if seen.contains(&name) {
+            continue;
+        }
+        seen.push(name.clone());
+        let status = match row.status.as_deref().unwrap_or_default().trim() {
+            "success" => "success",
+            "failure" | "error" => "failure",
+            "skipped" => "skipped",
+            "warning" => "neutral",
+            _ => "pending",
+        };
+        checks.push(ForgejoCheck {
+            name,
+            status: status.to_string(),
+            description: row.description.filter(|text| !text.trim().is_empty()),
+            url: row.target_url.filter(|text| !text.trim().is_empty()),
+        });
+    }
+    checks
+}
+
 /// List open issues for `repo` (one bounded page).
 pub(crate) async fn issues(repo: &Repo) -> Result<Vec<Issue>> {
     let validated = validate_repo(repo)?;
@@ -1722,6 +1939,8 @@ struct RawForgejoBranch {
     #[serde(rename = "ref", default)]
     ref_name: String,
     #[serde(default)]
+    sha: Option<String>,
+    #[serde(default)]
     label: Option<String>,
     /// Present (and non-null) on a live head repository; only its
     /// presence matters for the deleted-head-branch rule.
@@ -1758,6 +1977,24 @@ struct RawForgejoPullRequest {
     created_at: Option<String>,
     #[serde(default)]
     updated_at: Option<String>,
+    #[serde(default)]
+    additions: Option<i64>,
+    #[serde(default)]
+    deletions: Option<i64>,
+    #[serde(default, rename = "changed_files")]
+    changed_files: Option<i64>,
+    #[serde(default, rename = "merged_at")]
+    merged_at: Option<String>,
+    #[serde(default, rename = "merged_by")]
+    merged_by: Option<RawForgejoUser>,
+    #[serde(default, rename = "merge_commit_sha")]
+    merge_commit_sha: Option<String>,
+    #[serde(default, rename = "requested_reviewers")]
+    requested_reviewers: Option<Vec<RawForgejoUser>>,
+    #[serde(default, rename = "merge_base")]
+    merge_base: Option<String>,
+    #[serde(default, rename = "is_locked")]
+    is_locked: bool,
 }
 
 #[derive(Debug, Deserialize)]

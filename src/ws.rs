@@ -8186,6 +8186,171 @@ fn gitlab_pr_detail_value(
     value
 }
 
+/// Upstream Forgejo `CAPABILITIES` (definition actions, no stacks keys).
+fn forgejo_pr_capabilities() -> Value {
+    json!({
+        "diff": true,
+        "comment": true,
+        "actions": ["merge", "close", "reopen", "update-branch",
+                    "enable-auto-merge", "disable-auto-merge"],
+        "mergeMethods": ["merge", "squash", "rebase", "fast-forward"],
+        "updateMethods": ["merge", "rebase"],
+        "search": false,
+        "reactions": true,
+        "mentions": true,
+        "viewedFiles": "environment",
+        "review": {
+            "inlineComment": true,
+            "reply": false,
+            "resolve": false,
+            "verdicts": ["comment", "approve", "request-changes"],
+        },
+        "reviewers": { "request": true, "listCandidates": true, "searchCandidates": false },
+        "labels": true,
+        "edit": { "changeRequest": true, "comment": true },
+    })
+}
+
+/// Port of upstream Forgejo `permissions(repo, pr, viewer)`.
+fn forgejo_viewer_permissions(detail: &crate::extra_forges::ForgejoDetail) -> Value {
+    let can_write = detail.viewer_can_write;
+    let viewer = detail.viewer_login.as_deref().unwrap_or_default();
+    let author_login = detail
+        .review
+        .author
+        .as_ref()
+        .map(|author| author.login.as_str())
+        .unwrap_or_default();
+    let can_edit = can_write || (!viewer.is_empty() && author_login == viewer);
+    let active = !detail.archived;
+    const WRITE_ACTIONS: [&str; 4] = [
+        "merge",
+        "update-branch",
+        "enable-auto-merge",
+        "disable-auto-merge",
+    ];
+    let actions: Vec<&str> = if active {
+        ["merge", "close", "reopen", "update-branch", "enable-auto-merge", "disable-auto-merge"]
+            .into_iter()
+            .filter(|action| {
+                if WRITE_ACTIONS.contains(action) {
+                    can_write
+                } else {
+                    can_edit
+                }
+            })
+            .collect()
+    } else {
+        Vec::new()
+    };
+    let verdicts: Vec<&str> = if !active {
+        Vec::new()
+    } else if !viewer.is_empty() && author_login == viewer {
+        vec!["comment"]
+    } else {
+        vec!["comment", "approve", "request-changes"]
+    };
+    let mut permissions = json!({
+        "actions": actions,
+        "comment": active && (!detail.is_locked || can_write),
+        "resolve": false,
+        "verdicts": verdicts,
+        "requestReviewers": active && can_edit,
+        "labels": active && can_write,
+    });
+    if active && can_write {
+        permissions["updateMethods"] = if detail.allow_rebase_update {
+            json!(["merge", "rebase"])
+        } else {
+            json!(["merge"])
+        };
+    }
+    permissions
+}
+
+fn forgejo_pr_detail_value(
+    project: &crate::store::Project,
+    repository: &str,
+    detail: &crate::extra_forges::ForgejoDetail,
+) -> Value {
+    let pr = &detail.review;
+    let title = if project.name.trim().is_empty() {
+        project.path.clone()
+    } else {
+        project.name.clone()
+    };
+    let checks_state = if detail.checks.iter().any(|c| c.status == "failure") {
+        Some("failing")
+    } else if detail.checks.iter().any(|c| c.status == "pending") {
+        Some("pending")
+    } else if detail.checks.iter().any(|c| c.status == "success") {
+        Some("passing")
+    } else {
+        None
+    };
+    let mut value = json!({
+        "provider": "forgejo",
+        "capabilities": forgejo_pr_capabilities(),
+        "viewerPermissions": forgejo_viewer_permissions(detail),
+        "projectId": project.id.to_string(),
+        "projectTitle": title,
+        "workspaceRoot": project.path,
+        "repository": repository,
+        "number": pr.number,
+        "title": pr.title,
+        "body": pr.body.clone().unwrap_or_default(),
+        "url": pr.url,
+        "author": pr_actor(&pr.author),
+        "state": pr_state(&pr.state),
+        "isDraft": pr.is_draft,
+        "mergeability": pr_mergeability(&pr.mergeable),
+        "additions": detail.additions,
+        "deletions": detail.deletions,
+        "changedFiles": detail.changed_files,
+        "headBranch": pr.head_ref_name.clone().unwrap_or_default(),
+        "baseBranch": pr.base_ref_name.clone().unwrap_or_default(),
+        "createdAt": pr.created_at.clone().unwrap_or_else(|| pr.updated_at.clone().unwrap_or_else(|| iso_utc(0))),
+        "updatedAt": pr.updated_at.clone().unwrap_or_else(|| iso_utc(0)),
+        "observedAt": now_millis(),
+        "mergedAt": detail.merged_at,
+        "closedAt": if pr_state(&pr.state) == "closed" { pr.updated_at.clone() } else { None },
+        "reviewers": detail.reviewers.iter().map(|reviewer| {
+            json!({
+                "login": reviewer.login,
+                "name": reviewer.name,
+                "avatarUrl": Value::Null,
+            })
+        }).collect::<Vec<_>>(),
+        "labels": pr.labels.iter().map(|name| json!({ "name": name })).collect::<Vec<_>>(),
+        "checks": detail.checks.iter().map(|check| json!({
+            "name": check.name,
+            "status": check.status,
+            "description": check.description,
+            "url": check.url,
+        })).collect::<Vec<_>>(),
+        "mergeCapabilities": {
+            "merge": detail.merge_methods.0,
+            "squash": detail.merge_methods.1,
+            "rebase": detail.merge_methods.2,
+            "fast-forward": detail.merge_methods.3,
+        },
+        "baseComparison": detail.base_comparison,
+    });
+    if let Some(head_sha) = &detail.head_sha {
+        value["headSha"] = json!(head_sha);
+    }
+    if let Some(sha) = &detail.merge_commit_sha {
+        value["mergeCommitSha"] = json!(sha);
+    }
+    if let Some(login) = &detail.merged_by {
+        value["mergedBy"] = json!({ "login": login, "name": null, "avatarUrl": null });
+    }
+    if let Some(checks_state) = checks_state {
+        value["checksState"] = json!(checks_state);
+    }
+    value
+}
+
 async fn pull_requests_detail(app: &App, payload: &Value) -> Result<Value, String> {
     if let Some(value) = cursor_origin_detail_value(app, payload).await? {
         return Ok(value);
@@ -8216,6 +8381,24 @@ async fn pull_requests_detail(app: &App, payload: &Value) -> Result<Value, Strin
                 .await
                 .map_err(|error| format!("{error:#}"))?;
             return Ok(gitlab_pr_detail_value(
+                &resolved.project,
+                &resolved.repository,
+                &detail,
+            ));
+        }
+    }
+    // Forgejo: REST detail read (counts, reviewers, combined statuses).
+    if let Ok(resolved) = resolve_ref(app, payload).await
+        && resolved.identity.kind == "forgejo"
+    {
+        let cwd = std::path::Path::new(&resolved.project.path);
+        if let Ok(Some(repo)) = crate::extra_forges::detect(cwd).await
+            && repo.kind == crate::extra_forges::ForgeKind::Forgejo
+        {
+            let detail = crate::extra_forges::forgejo_detail(&repo, resolved.number)
+                .await
+                .map_err(|error| format!("{error:#}"))?;
+            return Ok(forgejo_pr_detail_value(
                 &resolved.project,
                 &resolved.repository,
                 &detail,
@@ -8551,6 +8734,29 @@ async fn pull_requests_checks(app: &App, payload: &Value) -> Result<Value, Strin
                     }
                 }
             }
+        }
+    }
+    // Forgejo: combined statuses of the head SHA; upstream reports the
+    // PR state alongside them.
+    if let Ok(resolved) = resolve_ref(app, payload).await
+        && resolved.identity.kind == "forgejo"
+    {
+        let cwd = std::path::Path::new(&resolved.project.path);
+        if let Ok(Some(repo)) = crate::extra_forges::detect(cwd).await
+            && repo.kind == crate::extra_forges::ForgeKind::Forgejo
+        {
+            let detail = crate::extra_forges::forgejo_detail(&repo, resolved.number)
+                .await
+                .map_err(|error| format!("{error:#}"))?;
+            return Ok(json!({
+                "state": pr_state(&detail.review.state),
+                "checks": detail.checks.iter().map(|check| json!({
+                    "name": check.name,
+                    "status": check.status,
+                    "description": check.description,
+                    "url": check.url,
+                })).collect::<Vec<_>>(),
+            }));
         }
     }
     // GitLab: the head-pipeline row from the same detail read.
@@ -8919,6 +9125,48 @@ async fn pull_requests_summary(app: &App, payload: &Value) -> Result<Value, Stri
         }
         return Ok(value);
     }
+    if identity.kind == "forgejo"
+        && let Ok(Some(repo)) = crate::extra_forges::detect(cwd).await
+        && repo.kind == crate::extra_forges::ForgeKind::Forgejo
+    {
+        // One REST read for any state, carrying the PR's own counts.
+        let detail = crate::extra_forges::forgejo_detail(&repo, number)
+            .await
+            .map_err(|error| format!("{error:#}"))?;
+        let pr = &detail.review;
+        let mut value = json!({
+            "provider": "forgejo",
+            "projectId": project.id.to_string(),
+            "repository": output_repository,
+            "number": pr.number,
+            "title": pr.title,
+            "url": pr.url,
+            "state": pr_state(&pr.state),
+            "isDraft": pr.is_draft,
+            "headBranch": pr.head_ref_name.clone().unwrap_or_default(),
+            "baseBranch": pr.base_ref_name.clone().unwrap_or_default(),
+            "closedAt": if pr_state(&pr.state) == "closed" { pr.updated_at.clone() } else { None },
+            "mergedAt": detail.merged_at,
+            "updatedAt": pr.updated_at.clone().unwrap_or_else(|| iso_utc(0)),
+            "observedAt": now_millis(),
+            "author": match &pr.author {
+                Some(author) => json!({
+                    "login": author.login,
+                    "name": author.name,
+                    "avatarUrl": Value::Null,
+                }),
+                None => Value::Null,
+            },
+            "additions": detail.additions,
+            "deletions": detail.deletions,
+            "changedFiles": detail.changed_files,
+            "mergeability": pr_mergeability(&pr.mergeable),
+        });
+        if let Some(head_sha) = &detail.head_sha {
+            value["headSha"] = json!(head_sha);
+        }
+        return Ok(value);
+    }
     // Other forges: the drivers expose only the listing shape, so the
     // summary is mapped from the listed row (open rows only, as with
     // `pullRequests.detail`). Counts, timestamps, stack, auto-merge, and
@@ -9019,6 +9267,42 @@ async fn pull_requests_preview(app: &App, payload: &Value) -> Result<Value, Stri
             "isDraft": preview.is_draft,
             "createdAt": preview.created_at.unwrap_or_else(|| iso_utc(0)),
         }));
+    }
+    // GitLab/Forgejo previews read the same REST detail as summary.
+    let preview_from = |pr: &crate::forge::PullRequest| {
+        json!({
+            "projectId": project.id.to_string(),
+            "repository": resolved.repository.clone(),
+            "number": pr.number,
+            "title": pr.title,
+            "url": pr.url,
+            "author": pr_actor(&pr.author),
+            "state": pr_state(&pr.state),
+            "isDraft": pr.is_draft,
+            "createdAt": pr.created_at.clone().unwrap_or_else(|| pr.updated_at.clone().unwrap_or_else(|| iso_utc(0))),
+        })
+    };
+    if resolved.identity.kind == "gitlab" {
+        let cwd = std::path::Path::new(&project.path);
+        if let Ok(Some(repo)) = crate::extra_forges::detect(cwd).await
+            && repo.kind == crate::extra_forges::ForgeKind::Gitlab
+        {
+            let detail = crate::extra_forges::mr_detail(&repo, resolved.number)
+                .await
+                .map_err(|error| format!("{error:#}"))?;
+            return Ok(preview_from(&detail.review));
+        }
+    }
+    if resolved.identity.kind == "forgejo" {
+        let cwd = std::path::Path::new(&project.path);
+        if let Ok(Some(repo)) = crate::extra_forges::detect(cwd).await
+            && repo.kind == crate::extra_forges::ForgeKind::Forgejo
+        {
+            let detail = crate::extra_forges::forgejo_detail(&repo, resolved.number)
+                .await
+                .map_err(|error| format!("{error:#}"))?;
+            return Ok(preview_from(&detail.review));
+        }
     }
     let (_project, list, pr) = find_pr(app, payload).await?;
     let author = match &pr.author {
@@ -10506,9 +10790,14 @@ async fn pull_requests_list_stats(app: &App, payload: &Value) -> Result<Value, S
             continue;
         };
         // Only drivers with a stats read report counts (GitHub via
-        // `gh pr view`, Cursor Origin via its detail read, whose rows carry
-        // additions/deletions); other forges' refs are skipped, upstream-style.
-        if identity.kind != "github" && identity.kind != "cursor-origin" {
+        // `gh pr view`, Cursor Origin via its detail read, GitLab via
+        // MR `diff_stats`, Forgejo via the PR row's own counts); other
+        // forges' refs are skipped, upstream-style.
+        if identity.kind != "github"
+            && identity.kind != "cursor-origin"
+            && identity.kind != "gitlab"
+            && identity.kind != "forgejo"
+        {
             continue;
         }
         if !identity.repository.is_empty() && !identity.repository.eq_ignore_ascii_case(repository)
@@ -10547,6 +10836,22 @@ async fn pull_requests_list_stats(app: &App, payload: &Value) -> Result<Value, S
             let repo = cursor_origin_repo(&identity, &repository);
             match crate::cursor_origin::summary(cwd, &repo, number).await {
                 Ok(summary) => (summary.additions, summary.deletions),
+                Err(_) => continue,
+            }
+        } else if identity.kind == "gitlab" {
+            let Some(repo) = crate::extra_forges::detect(cwd).await.ok().flatten() else {
+                continue;
+            };
+            match crate::extra_forges::mr_detail(&repo, number).await {
+                Ok(detail) => (detail.additions, detail.deletions),
+                Err(_) => continue,
+            }
+        } else if identity.kind == "forgejo" {
+            let Some(repo) = crate::extra_forges::detect(cwd).await.ok().flatten() else {
+                continue;
+            };
+            match crate::extra_forges::forgejo_detail(&repo, number).await {
+                Ok(detail) => (detail.additions, detail.deletions),
                 Err(_) => continue,
             }
         } else {

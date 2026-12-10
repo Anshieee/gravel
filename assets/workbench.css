@@ -1738,6 +1738,14 @@ body.workspace-app .draft-view .composer-form { min-height: 112px; margin-bottom
   min-width: 18px; text-align: center; border-radius: 4px; padding: 1px 4px;
   background: var(--sidebar-row-hover); font-size: 12px;
 }
+.settings-scope { display: flex; align-items: center; gap: 8px; margin-left: auto; color: var(--muted-foreground); font-size: 13px; }
+.settings-scope label { display: inline-flex; align-items: center; gap: 6px; white-space: nowrap; }
+.settings-scope select { max-width: 10rem; padding: 4px 6px; border: 1px solid var(--border); border-radius: 6px; background: var(--card); color: var(--foreground); font: inherit; font-size: 13px; }
+.settings-cross-results { padding: 0 8px 10px; }
+.settings-cross-results h3 { margin: 4px 0 6px; color: var(--sidebar-muted-foreground); font-size: 11px; font-weight: 600; letter-spacing: 0.02em; text-transform: uppercase; }
+.settings-cross-results ul { display: flex; flex-direction: column; gap: 2px; margin: 0; padding: 0; list-style: none; }
+.settings-cross-results a { display: block; padding: 4px 8px; border-radius: 6px; color: var(--sidebar-foreground); font-size: 13px; text-decoration: none; }
+.settings-cross-results a:hover { background: var(--sidebar-row-hover); }
 .settings-overlay .settings-nav { flex: 1; padding-top: 0; }
 .settings-nav [hidden] { display: none; }
 .settings-overlay .settings-nav-item { gap: 9px; min-height: 32px; margin-bottom: 4px; }

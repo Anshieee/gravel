@@ -1849,6 +1849,111 @@ async fn appearance_remainder_preferences_persist_and_apply() -> Result<()> {
 }
 
 #[tokio::test]
+async fn settings_search_scope_thread_details_and_project_filter() -> Result<()> {
+    let directory = tempfile::tempdir()?;
+    let demo_dir = directory.path().join("demo");
+    let other_dir = directory.path().join("other");
+    std::fs::create_dir_all(&demo_dir)?;
+    std::fs::create_dir_all(&other_dir)?;
+    let store = Store::open(Path::new(":memory:"))?;
+    let project = store.add_project(demo_dir.to_str().unwrap(), "Demo")?;
+    let other = store.add_project(other_dir.to_str().unwrap(), "Other")?;
+    assert_ne!(project.id, other.id);
+    let make_thread = |project_id: i64, cwd: &str, title: &str| -> Result<()> {
+        let _thread = store.add_thread(
+            project_id,
+            cwd,
+            &workbench::store::ThreadSettings {
+                title: title.to_string(),
+                provider: "codex".to_string(),
+                model: None,
+                writable: true,
+            },
+        )?;
+        Ok(())
+    };
+    let _thread_a = make_thread(project.id, demo_dir.to_str().unwrap(), "Alpha thread")?;
+    let _thread_b = make_thread(other.id, other_dir.to_str().unwrap(), "Beta thread")?;
+    let server = Server::new(store.clone(), directory.path().join("wt"), None, None)?;
+    let router = server.router();
+
+    // Shell: cross-page search index + scope form on every page.
+    let page = text(get(&router, "/settings/general").await?).await?;
+    assert!(page.contains("id=\"settings-search-index\""), "{page}");
+    assert!(page.contains("\"href\":\"/settings/appearance\""), "{page}");
+    assert!(page.contains("\"title\":\"Contrast\""), "{page}");
+    assert!(page.contains("class=\"settings-scope\""), "{page}");
+    assert!(page.contains("name=\"environment\""), "{page}");
+    assert!(page.contains("name=\"project\""), "{page}");
+    assert!(page.contains(">Demo</option>"), "{page}");
+
+    let script = text(get(&router, "/workbench-settings.js").await?).await?;
+    assert!(script.contains("settings-search-index"), "{script}");
+    assert!(script.contains("Other settings pages"), "{script}");
+    assert!(script.contains("initialQuery"), "{script}");
+
+    // Project scope narrows the Threads page rows.
+    let page = text(
+        get(
+            &router,
+            &format!("/settings/threads?project={}", other.id),
+        )
+        .await?,
+    )
+    .await?;
+    assert!(page.contains("Beta thread"), "{page}");
+    assert!(!page.contains("Alpha thread"), "{page}");
+    let page = text(get(&router, "/settings/threads").await?).await?;
+    assert!(page.contains("Alpha thread") && page.contains("Beta thread"), "{page}");
+
+    // Thread-details visibility persists as a cookie (enabled ids only).
+    let changed = form(
+        &router,
+        "/settings/appearance",
+        "appearance_row=thread-details&td_environment=on&td_changes=on".into(),
+    )
+    .await?;
+    assert_eq!(changed.status(), StatusCode::SEE_OTHER, "{changed:?}");
+    let cookie = changed.headers()[header::SET_COOKIE].to_str()?.to_string();
+    assert!(
+        cookie.contains("workbench_thread_details=environment,changes"),
+        "{cookie}"
+    );
+    let changed = form(&router, "/settings/appearance", "appearance_row=thread-details".into()).await?;
+    assert_eq!(changed.status(), StatusCode::SEE_OTHER, "{changed:?}");
+    let cookie = changed.headers()[header::SET_COOKIE].to_str()?.to_string();
+    assert!(cookie.contains("workbench_thread_details=;"), "{cookie}");
+
+    // The draft inspector honours it: scripts hidden, environment shown.
+    let draft = get(&router, &format!("/new?project={}", project.id)).await?;
+    assert_eq!(draft.status(), StatusCode::SEE_OTHER, "{draft:?}");
+    let location = draft.headers()[header::LOCATION].to_str()?.to_string();
+    let response = router
+        .clone()
+        .oneshot(
+            Request::get(&location)
+                .header(header::HOST, "127.0.0.1:7878")
+                .header(header::COOKIE, "workbench_thread_details=environment")
+                .body(Body::empty())?,
+        )
+        .await?;
+    let page = text(response).await?;
+    assert!(!page.contains("Add project script"), "{page}");
+    assert!(page.contains("inspector-path"), "{page}");
+    let response = router
+        .clone()
+        .oneshot(
+            Request::get(&location)
+                .header(header::HOST, "127.0.0.1:7878")
+                .body(Body::empty())?,
+        )
+        .await?;
+    let page = text(response).await?;
+    assert!(page.contains("Add project script"), "{page}");
+    Ok(())
+}
+
+#[tokio::test]
 async fn browser_settings_search_engine_agent_access_and_desktop_rows() -> Result<()> {
     let directory = tempfile::tempdir()?;
     let store = Store::open(Path::new(":memory:"))?;
@@ -18966,7 +19071,11 @@ async fn settings_projects_icon_actions_checkouts_and_environment_scope() -> Res
     )
     .await?;
     assert!(page.contains("Unknown environment"), "{page}");
-    assert!(!page.contains("Scope Project"), "{page}");
+    // No project rows (the header scope select may still name projects).
+    assert!(
+        !page.contains("<h3 class=\"settings-row-title\">Scope Project</h3>"),
+        "{page}"
+    );
     Ok(())
 }
 

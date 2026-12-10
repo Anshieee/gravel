@@ -1,6 +1,49 @@
 const search = document.querySelector(".settings-search input");
 const navigation = document.querySelector(".settings-nav");
 
+// Cross-page results from the shell's embedded search index: sections
+// and curated rows on other pages, linked back with the query applied.
+const indexEl = document.querySelector("#settings-search-index");
+let searchIndex = [];
+try { searchIndex = JSON.parse(indexEl?.textContent || "[]"); } catch (e) { searchIndex = []; }
+let crossBox = null;
+function renderCrossResults(words) {
+  const sidebar = document.querySelector(".settings-sidebar");
+  if (!sidebar) return;
+  crossBox?.remove();
+  crossBox = null;
+  if (!words.length) return;
+  const matches = searchIndex.filter(entry => {
+    if (entry.href === location.pathname) return false;
+    const haystack = `${entry.section} ${entry.title} ${entry.terms || ""}`.toLocaleLowerCase();
+    return words.every(word => haystack.includes(word));
+  }).slice(0, 8);
+  if (!matches.length) return;
+  crossBox = document.createElement("div");
+  crossBox.className = "settings-cross-results";
+  const heading = document.createElement("h3");
+  heading.textContent = "Other settings pages";
+  crossBox.append(heading);
+  const list = document.createElement("ul");
+  const params = new URLSearchParams(location.search);
+  for (const entry of matches) {
+    const li = document.createElement("li");
+    const a = document.createElement("a");
+    const url = new URL(entry.href, location.origin);
+    url.searchParams.set("q", words.join(" "));
+    for (const key of ["environment", "project"]) {
+      const value = params.get(key);
+      if (value) url.searchParams.set(key, value);
+    }
+    a.href = url.pathname + url.search;
+    a.textContent = `${entry.title} · ${entry.section}`;
+    li.append(a);
+    list.append(li);
+  }
+  crossBox.append(list);
+  sidebar.insertBefore(crossBox, navigation);
+}
+
 function applySettingsSearch() {
   if (!search) return;
   const words = search.value.trim().toLocaleLowerCase().split(/\s+/).filter(Boolean);
@@ -46,16 +89,45 @@ function applySettingsSearch() {
   } else {
     empty?.remove();
   }
+  renderCrossResults(words);
 }
 
 search?.addEventListener("input", applySettingsSearch);
 
 search?.addEventListener("keydown", event => {
   if (event.key === "Enter") {
-    const firstMatch = navigation.querySelector("li:not([hidden]) a");
+    const firstMatch = navigation.querySelector("li:not([hidden]) a") || crossBox?.querySelector("a");
     firstMatch?.click();
   }
 });
+
+// Scope persistence + initial query from the URL: the scope form's
+// selects reflect ?environment=/?project=, nav links carry them to
+// other pages, and ?q= pre-fills the search (cross-page results land
+// here filtered to the matching row).
+const urlParams = new URLSearchParams(location.search);
+for (const select of document.querySelectorAll(".settings-scope select")) {
+  const value = urlParams.get(select.name);
+  if (value) select.value = value;
+}
+for (const key of ["environment", "project"]) {
+  const value = urlParams.get(key);
+  if (!value) continue;
+  for (const link of navigation.querySelectorAll("a[href^='/settings/']")) {
+    try {
+      const url = new URL(link.getAttribute("href"), location.origin);
+      if (!url.searchParams.has(key)) {
+        url.searchParams.set(key, value);
+        link.setAttribute("href", url.pathname + url.search);
+      }
+    } catch (e) {}
+  }
+}
+const initialQuery = urlParams.get("q");
+if (initialQuery && search) {
+  search.value = initialQuery;
+  applySettingsSearch();
+}
 
 document.addEventListener("keydown", event => {
   if (event.defaultPrevented || event.ctrlKey || event.altKey || event.metaKey) return;

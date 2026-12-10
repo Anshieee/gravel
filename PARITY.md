@@ -1,5 +1,53 @@
 # Workbench parity tracker
 
+## Handoff (2026-12-10, Settings layout batch)
+
+Current exact status-column counts: **138 Exercised / 347 Partial / 27
+Pending / 0 Unverified** (counted from the status column after this
+batch's edits). `cargo test` is green (388 unit passed + 2 ignored,
+124 HTTP, 3 i18n; mobile 54 unit + 12 behavior) and `cargo build`
+succeeds; the worktree is clean at the commit that records this
+handoff. No provider cap was hit.
+
+Just finished (batch 6, Settings layout): `_chat.settings.tsx` moves
+Partial → Exercised. The settings shell gained cross-page search
+(upstream's searchable registry reduced to a curated index rendered
+into every shell: searching "contrast" on General now offers
+"Contrast · Appearance", linking to `/settings/appearance?q=contrast`
+where the query pre-filters rows, with scope params carried) and
+scoped controls (header environment + project selects; the project
+scope narrows the Threads page by project, scope params persist
+across nav links via the settings script, unknown environments keep
+the honest notice). ThreadDetailsItemsRow also landed for the six
+items this shell's draft inspector renders (environment, open-in,
+scripts, branch, git actions, changes): checkboxes on Appearance
+persist `workbench_thread_details` and `draft_inspector` skips
+disabled sections — Appearance stays Partial (theme library,
+sidebar-row layout, the other nine detail items with no card surface
+here, drag/reorder). Exercised by
+`settings_search_scope_thread_details_and_project_filter` (index +
+scope form in shell, JS cross-page logic, project-filtered threads,
+thread-details cookie round-trip through the draft inspector's
+scripts block) and scratch Chromium at 1440×1000
+(`/home/t3code/workbench-settingsbatch-verification/`:
+cross-search results on General, Thread details row checked on
+Appearance, one-line scope header). One existing assertion tightened:
+the Projects unknown-scope test now asserts no project ROW (the
+header scope select legitimately names projects).
+
+Mid-flight: none.
+
+Next three batches:
+1. Appearance completion: ThemeLibrary built-in theme cards +
+   custom theme import/files, SidebarRowLayoutRow controls.
+2. `preview.list` desktop-host surfaces + automation ownership
+   (needs a desktop browser host and the agent-control subsystem).
+3. Forge/PR residuals continued: stack auto-merge `includeStack`,
+   Forgejo draft/update-branch/delete-branch, Azure comment threads,
+   web action controls on the forge panels.
+
+The `Needs owner input` table below remains the single ask list.
+
 ## Handoff (2026-12-10, Forge residuals batch)
 
 Current exact status-column counts: **137 Exercised / 348 Partial / 27
@@ -1117,9 +1165,9 @@ Archive, Providers (catalog status), Access (link to `/access`), About
 
 | Upstream settings file | Rust `/settings/...` | Status | Evidence / gap |
 |---|---|---|---|
-| `_chat.settings.tsx` (layout) | Settings modal shell across `/settings/*`, blurred workspace backdrop, section links, keyboard search and close | Partial | 2026-12-09 compared 1440×900 Devices settings with live 0.1.15, then used /, typed Browser, and opened the matching section with Enter. Search now filters both navigation labels and the visible page's `.settings-row` bodies with a "No settings match" state (`assets/workbench-settings.js`, asserted by `general_notifications_preferences_persist_and_drive_the_client_script`). Gaps: no cross-page search results, scoped project/environment controls. |
+| `_chat.settings.tsx` (layout) | Settings modal shell across `/settings/*`, blurred workspace backdrop, section links, keyboard search and close, header scope form (environment + project selects), embedded search index (`settings_search_index` JSON: nav sections + curated rows) consumed by `assets/workbench-settings.js` for cross-page results | Exercised | 2026-12-09 compared 1440×900 Devices settings with live 0.1.15, then used /, typed Browser, and opened the matching section with Enter. Search filters navigation labels and the visible page's `.settings-row` bodies with a "No settings match" state (asserted by `general_notifications_preferences_persist_and_drive_the_client_script`), and since 2026-12-10 also renders cross-page results ("Contrast · Appearance" while searching General) linking to the target page with `?q=` applied, carries `?environment=`/`?project=` across nav links, and scopes the Threads page by project — all asserted by `tests/http.rs settings_search_scope_thread_details_and_project_filter`, with scratch Chromium at 1440×1000 (`/home/t3code/workbench-settingsbatch-verification/workbench-settings-cross-search.png`). Stated simplification: one environment only (unknown scopes answer the honest notice on scoped pages), and the index's curated rows cover the rows this shell renders rather than upstream's full searchable registry |
 | `_chat.settings.general.tsx` | `/settings/general` (`src/settings_ui.rs`: language, timestamp-format, thread-notification mode and in-app-toggle preferences persisting `workbench_language` / `workbench_timestamp_format` / `workbench_notification_mode` / `workbench_in_app_notifications`) | Partial | Exercised 2026-12-09 by `tests/http.rs settings_pages_batch2_preferences_and_readonly_pages` (12-hour transcript), `language_preference_negotiates_persists_and_localizes_web_and_ws_settings`, and `general_notifications_preferences_persist_and_drive_the_client_script` (section renders, mode cookie + selected state, unchecked checkbox writes 0, bad mode 400, script served). Side-by-side Chromium at 1440×1000: upstream `/settings/general` Notifications/Sidebar sections vs Workbench (`/home/t3code/workbench-notification-verification/{upstream-settings-general,workbench-general-nav}.png`). `assets/workbench-notifications.js` polls the agent-awareness inbox every 15 s, fires OS notifications/sound/in-app toasts per the cookies, and `assets/workbench-nav.js` hides unchecked footer entries (cookie `workbench_nav_entries`). Both are loaded in the workspace and settings shells. Confirmations are now offered too (unpin/archive/delete/terminal-close cookies, with upstream defaults and a submit interceptor in `workbench-nav.js`; delete has no web form yet). Gaps: project-grouping/order and the Working-section control are not offered; upstream's per-thread OS notification suppression while focused is not implemented; browser permission is requested through `Notification.requestPermission()` only when the mode is saved from a permission-capable page (the Workbench page does not yet prompt inline) |
-| `_chat.settings.appearance.tsx` | `/settings/appearance` (`src/settings_ui.rs`: theme tiles + Interface section (contrast 50–200, glass opacity, chat width comfortable/wide/full, HTML preview width, effort display, math rendering, panel animation 0–400ms, environment identification, composer context) + Typography section (interface/prompt/code/terminal font sizes + families, smoothing), persisted as validated cookies and applied by `web::APPEARANCE_SCRIPT` in both shells as upstream's contrast vars (border/input color-mix consumers), root/prompt/code/terminal font vars and stacks, preview-frame width, skip-link panel-duration transition, and sidebar version pill in pill mode) | Partial | 2026-12-10 `tests/http.rs appearance_width_and_glass_preferences_persist_and_about_rows_render` (wide/95% persist + prefill, invalid values 400), `appearance_remainder_preferences_persist_and_apply` (every new control persists + validates + prefills; CSS consumers present), and side-by-side scratch Chromium at 1440×1000 vs upstream 3773 Settings → Appearance (`/home/t3code/workbench-appearance-verification/{workbench,upstream}-appearance.png`; scratch run predates the Contrast-first row reorder, since applied). Gaps: ThemeLibrary (built-in theme cards/artwork and custom theme create/import/edit files), ThreadDetailsItemsRow and SidebarRowLayoutRow controls, the math typesetting render path itself (toggle + data attribute only, no TeX renderer), an effort-display consumer (no composer effort picker yet), and environment artwork modes beyond the version pill (Latest channel shows none for artwork/none upstream too) |
+| `_chat.settings.appearance.tsx` | `/settings/appearance` (`src/settings_ui.rs`: theme tiles + Interface section (contrast 50–200, glass opacity, chat width comfortable/wide/full, HTML preview width, effort display, math rendering, panel animation 0–400ms, environment identification, composer context) + Typography section (interface/prompt/code/terminal font sizes + families, smoothing), persisted as validated cookies and applied by `web::APPEARANCE_SCRIPT` in both shells as upstream's contrast vars (border/input color-mix consumers), root/prompt/code/terminal font vars and stacks, preview-frame width, skip-link panel-duration transition, and sidebar version pill in pill mode) | Partial | 2026-12-10 `tests/http.rs appearance_width_and_glass_preferences_persist_and_about_rows_render` (wide/95% persist + prefill, invalid values 400), `appearance_remainder_preferences_persist_and_apply` (every new control persists + validates + prefills; CSS consumers present), and side-by-side scratch Chromium at 1440×1000 vs upstream 3773 Settings → Appearance (`/home/t3code/workbench-appearance-verification/{workbench,upstream}-appearance.png`; scratch run predates the Contrast-first row reorder, since applied). ThreadDetailsItemsRow landed 2026-12-10 for the six items this shell's draft inspector renders (environment/openIn/scripts/branch/gitActions/changes checkboxes → `workbench_thread_details` cookie consumed in `draft_inspector`; asserted by `settings_search_scope_thread_details_and_project_filter`, screenshot `/home/t3code/workbench-settingsbatch-verification/workbench-appearance-thread-details.png`). Gaps: ThemeLibrary (built-in theme cards/artwork and custom theme create/import/edit files), SidebarRowLayoutRow controls, the other nine thread-detail items (no card surface here) and drag/reorder, the math typesetting render path itself (toggle + data attribute only, no TeX renderer), an effort-display consumer (no composer effort picker yet), and environment artwork modes beyond the version pill (Latest channel shows none for artwork/none upstream too) |
 | `_chat.settings.chat.tsx` | `/settings/chat` (send-shortcut select → `workbench_send_shortcut` cookie consumed by `assets/workbench-composer.js`) | Partial | Same test (cookie persisted). The preference now applies to both the draft and existing-thread composers, with Ctrl/⌘+Enter always sending and Shift+Enter keeping a newline (`command_palette_asset_is_served_to_workspace_and_settings_shells` asserts the thread-composer branch). Gaps: no keybinding-system resolution; rich-text/slash/follow-up keys not offered |
 | `_chat.settings.diffs.tsx` | `/settings/diffs` (ignore-whitespace select → `workbench_diff_ignore_ws` cookie consumed by `panels::git_view` → `workspace::diff_opts` `git diff -w`) | Partial | Same test (whitespace-only change hidden with `-w`, shown with `=0`) and Chromium. The Git and run-diff pages now render a grouped, colour-coded unified diff component (`panels::render_diff_html`; `tests/http.rs git_panel_renders_colour_coded_file_diffs`; screenshot `/home/t3code/workbench-media-verification/diff-view.png`) with file headers, hunks, add/del lines and escaped content. Gaps: no per-file collapse/expand, side-by-side/inline-review comments, proactive diff panels, or upstream diff typography; default ignore=true matches via cookie absence. |
 | `_chat.settings.keybindings.tsx` | `/settings/keybindings` (`src/settings_ui.rs`: list/add/remove over the persisted rule store shared with WS `server.upsertKeybinding/removeKeybinding`) | Partial | Exercised 2026-12-09 by `tests/http.rs settings_pages_render_real_data_and_mutations_apply` (add → list → remove round-trip) and Chromium (seeded rule rendered). Gaps: no upstream default command catalogue/conflict detection or shortcut recorder; this web UI executes no bindings (clients reading `server.getConfig.keybindings` do) — see §11 |

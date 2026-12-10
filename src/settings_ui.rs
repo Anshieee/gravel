@@ -218,6 +218,33 @@ pub const FONT_SMOOTHING_COOKIE: &str = "workbench_font_smoothing";
 /// literal and the custom search URL template (percent-encoded).
 pub const BROWSER_SEARCH_ENGINE_COOKIE: &str = "workbench_browser_search_engine";
 pub const BROWSER_CUSTOM_SEARCH_URL_COOKIE: &str = "workbench_browser_custom_search_url";
+/// Thread-details visibility cookie: comma-joined enabled item ids
+/// (upstream `threadDetailsItems`). Only the items this shell's draft
+/// inspector actually renders are offered; the rest have no card
+/// surface here.
+pub const THREAD_DETAILS_COOKIE: &str = "workbench_thread_details";
+pub const THREAD_DETAIL_ITEMS: [(&str, &str); 6] = [
+    ("environment", "Environment and worktree"),
+    ("openIn", "Open in editor"),
+    ("scripts", "Project scripts"),
+    ("branch", "Branch and pull request"),
+    ("gitActions", "Git actions"),
+    ("changes", "Changes"),
+];
+
+/// Enabled thread-detail items from the cookie: absent cookie reads as
+/// upstream's defaults (all six on); a present cookie lists exactly
+/// the enabled known ids (empty value = all off).
+pub(crate) fn thread_details_from_headers(headers: &HeaderMap) -> Vec<&'static str> {
+    match cookie_value(headers, THREAD_DETAILS_COOKIE) {
+        None => THREAD_DETAIL_ITEMS.iter().map(|(id, _)| *id).collect(),
+        Some(value) => THREAD_DETAIL_ITEMS
+            .iter()
+            .map(|(id, _)| *id)
+            .filter(|id| value.split(',').any(|part| part.trim() == *id))
+            .collect(),
+    }
+}
 
 pub(crate) fn chat_width_from_headers(headers: &HeaderMap) -> &'static str {
     match cookie_value(headers, CHAT_WIDTH_COOKIE).as_deref() {
@@ -685,6 +712,72 @@ pub(crate) fn tr(locale: &str, id: &str) -> String {
     crate::i18n::t(locale, id)
 }
 
+/// Curated cross-page search rows (href, title, extra terms): the
+/// section entries come from `NAV_GROUPS`; these rows let the settings
+/// search find a control on another page (upstream's searchable
+/// settings registry, reduced to the rows this shell renders).
+const SETTINGS_SEARCH_ROWS: &[(&str, &str, &str)] = &[
+    ("/settings/appearance", "Contrast", "colors borders"),
+    ("/settings/appearance", "Glass opacity", "solid menus dialogs composer"),
+    ("/settings/appearance", "Chat width", "messages grow wide full"),
+    ("/settings/appearance", "HTML preview width", "previews chat wider"),
+    ("/settings/appearance", "Effort display", "reasoning bars word"),
+    ("/settings/appearance", "Math rendering", "latex tex equations"),
+    ("/settings/appearance", "Panel animation duration", "fast panels open close"),
+    ("/settings/appearance", "Environment identification", "artwork pill version sidebar"),
+    ("/settings/appearance", "Composer context", "branch worktree controls"),
+    ("/settings/appearance", "Thread details", "card shows items"),
+    ("/settings/appearance", "Interface font", "font size family"),
+    ("/settings/appearance", "Prompt font", "composer font size family"),
+    ("/settings/appearance", "Code font", "code blocks diffs font"),
+    ("/settings/appearance", "Terminal font", "terminal font size"),
+    ("/settings/appearance", "Font smoothing", "grayscale text thinning"),
+    ("/settings/threads", "Add project base directory", "folder browser starts"),
+    ("/settings/threads", "Clone into host folders", "ghq github owner repo"),
+    ("/settings/threads", "Model", "default model new threads"),
+    ("/settings/threads", "Fallback model", "usage provider out"),
+    ("/settings/threads", "Default permissions", "supervised full access"),
+    ("/settings/threads", "Workspace", "current checkout new worktree"),
+    ("/settings/threads", "Add a preset", "snooze presets remind later"),
+    ("/settings/threads", "Limited threads", "usage limits resume snooze"),
+    ("/settings/threads", "Auto-settle merged threads", "settle merge pull request"),
+    ("/settings/threads", "Text generation model", "titles generated text"),
+    ("/settings/threads", "Thread title instructions", "titles prompt"),
+    ("/settings/threads", "Response streaming", "paragraph turn"),
+    ("/settings/browser", "Agent browser access", "agents shared browser"),
+    ("/settings/browser", "Search engine", "address bar duckduckgo google"),
+    ("/settings/browser", "Custom search URL", "template percent s"),
+    ("/settings/browser", "Headless browser capture", "chromium binary capture"),
+    ("/settings/appearance", "Color scheme", "theme system light dark"),
+];
+
+/// Cross-page settings search index as JSON (sections + curated rows),
+/// embedded in the shell for `workbench-settings.js`.
+fn settings_search_index(locale: &str) -> String {
+    let mut entries: Vec<Value> = Vec::new();
+    for (_heading, _hidden, items) in NAV_GROUPS {
+        for item in items.iter().filter(|item| item.supported) {
+            let label = tr(locale, item.label);
+            entries.push(json!({
+                "href": item.path,
+                "section": label,
+                "title": label,
+                "terms": "",
+            }));
+        }
+    }
+    for (href, title, terms) in SETTINGS_SEARCH_ROWS {
+        let section = section_label(href).map(|id| tr(locale, id)).unwrap_or_default();
+        entries.push(json!({
+            "href": href,
+            "section": section,
+            "title": title,
+            "terms": terms,
+        }));
+    }
+    serde_json::Value::Array(entries).to_string().replace("</", "<\\/")
+}
+
 fn settings_nav(locale: &str, active_path: &str) -> String {
     let mut out = format!(
         r#"<nav class="settings-nav" aria-label="{}">"#,
@@ -808,6 +901,40 @@ fn render_shell_with_dialog(
         r#"<label class="settings-search">{}<input type="search" aria-label="{search_label}" placeholder="{search_label}" autocomplete="off"><kbd aria-hidden="true">/</kbd></label>"#,
         crate::web::symbol("search")
     );
+    // Scope controls (upstream's settings scope): this server hosts one
+    // environment; the project scope narrows the Threads page today and
+    // is carried across pages by the settings script.
+    let project_options = app
+        .store
+        .projects()
+        .map(|projects| {
+            projects
+                .iter()
+                .map(|project| {
+                    let name = if project.name.trim().is_empty() {
+                        project.path.clone()
+                    } else {
+                        project.name.clone()
+                    };
+                    format!(
+                        "<option value=\"{}\">{}</option>",
+                        project.id,
+                        esc(&name)
+                    )
+                })
+                .collect::<String>()
+        })
+        .unwrap_or_default();
+    let scope_form = format!(
+        r#"<form class="settings-scope" method="get" action="{active_path}">
+<label>Environment <select name="environment" aria-label="Environment scope"><option value="local" selected>Local (this server)</option></select></label>
+<label>Project <select name="project" aria-label="Project scope"><option value="">All projects</option>{project_options}</select></label>
+<button class="btn" type="submit">Scope</button></form>"#
+    );
+    let search_index = format!(
+        r#"<script type="application/json" id="settings-search-index">{}</script>"#,
+        settings_search_index(locale)
+    );
     let sign_out = if app.auth.requires_token() {
         format!(
             r#"<div class="settings-sidebar-footer"><form method="post" action="/logout"><button class="btn" type="submit">{}</button></form></div>"#,
@@ -828,13 +955,14 @@ fn render_shell_with_dialog(
 <aside class="settings-sidebar">{search}{nav}{sign_out}</aside>
 <main class="settings-main" id="settings-content"><header class="settings-header">
 <nav class="settings-breadcrumb" aria-label="Settings breadcrumb"><ol><li>{settings}</li><li aria-hidden="true">/</li><li aria-current="page">{label}</li></ol></nav>
+{scope_form}
 {close}
 </header><div class="settings-content">
 {content}
 </div></main>
 </div>
 {dialog}
-<script src="/workbench-settings.js" defer></script><script src="/workbench-palette.js" defer></script><script src="/workbench-notifications.js" defer></script><script src="/workbench-nav.js" defer></script>
+{search_index}<script src="/workbench-settings.js" defer></script><script src="/workbench-palette.js" defer></script><script src="/workbench-notifications.js" defer></script><script src="/workbench-nav.js" defer></script>
 <div class="workbench-toasts" data-workbench-toasts aria-live="polite"></div>
 </body></html>"##,
         lang = esc(locale),
@@ -848,6 +976,8 @@ fn render_shell_with_dialog(
         inert = if dialog.is_some() { " inert" } else { "" },
         dialog = dialog.unwrap_or_default(),
         appearance_script = crate::web::APPEARANCE_SCRIPT,
+        scope_form = scope_form,
+        search_index = search_index,
     )
 }
 
@@ -1039,7 +1169,7 @@ fn render_appearance(
     let interface_rows = format!(
         concat!(
             "{contrast_row}{glass_row}{chat_row}{html_row}{effort_row}",
-            "{math_row}{anim_row}{env_row}{composer_row}",
+            "{math_row}{anim_row}{env_row}{composer_row}{details_row}",
         ),
         chat_row = settings_row(
             "Chat width",
@@ -1120,6 +1250,27 @@ fn render_appearance(
                 checked(composer_context)
             )),
         ),
+        details_row = {
+            let enabled = thread_details_from_headers(headers);
+            let checkboxes = THREAD_DETAIL_ITEMS
+                .iter()
+                .map(|(id, label)| {
+                    format!(
+                        "<label><input type=\"checkbox\" name=\"td_{id}\"{checked}> {label}</label>",
+                        checked = checked(enabled.contains(id)),
+                    )
+                })
+                .collect::<String>();
+            settings_row(
+                "Thread details",
+                Some("Choose what the thread details card shows."),
+                Some(&format!(
+                    "{form_open}<input type=\"hidden\" name=\"appearance_row\" value=\"thread-details\">\
+                     {checkboxes} \
+                     <button class=\"btn\" type=\"submit\">Save</button></form>"
+                )),
+            )
+        },
     );
     // Typography (upstream TypographySection): font size + family per
     // surface, plus smoothing. The family fields prepend to the default
@@ -1244,6 +1395,12 @@ struct AppearanceForm {
     font_family_code: Option<String>,
     font_family_terminal: Option<String>,
     font_smoothing: Option<String>,
+    td_environment: Option<String>,
+    td_open_in: Option<String>,
+    td_scripts: Option<String>,
+    td_branch: Option<String>,
+    td_git_actions: Option<String>,
+    td_changes: Option<String>,
 }
 
 async fn appearance_form(
@@ -1358,6 +1515,26 @@ async fn appearance_form(
             if form.font_smoothing.is_some() { "1" } else { "0" },
             secure,
         )),
+        Some("thread-details") => {
+            let submitted = [
+                ("environment", form.td_environment.is_some()),
+                ("openIn", form.td_open_in.is_some()),
+                ("scripts", form.td_scripts.is_some()),
+                ("branch", form.td_branch.is_some()),
+                ("gitActions", form.td_git_actions.is_some()),
+                ("changes", form.td_changes.is_some()),
+            ];
+            let enabled: Vec<&str> = submitted
+                .iter()
+                .filter(|(_, on)| *on)
+                .map(|(id, _)| *id)
+                .collect();
+            cookies.push(pref_set_cookie(
+                THREAD_DETAILS_COOKIE,
+                &enabled.join(","),
+                secure,
+            ));
+        }
         _ => {}
     }
     // Typography size+family rows: each posts only its own pair.
@@ -1558,9 +1735,16 @@ fn render_thread_list(
     can_operate: bool,
     archived_page: bool,
     environment_scope: Option<&str>,
+    project_scope: Option<i64>,
 ) -> SettingsResult {
-    let threads = app.store.threads(archived_page)?;
+    let threads: Vec<Thread> = app
+        .store
+        .threads(archived_page)?
+        .into_iter()
+        .filter(|thread| project_scope.is_none_or(|id| thread.project_id == id))
+        .collect();
     let projects = app.store.projects()?;
+    let threads = &threads;
     // Environment scope (upstream's scoped settings): this server hosts
     // one environment (`local`); any other scope answers an honest
     // unknown-scope notice with no rows or forms, as on Projects.
@@ -1709,7 +1893,7 @@ async fn threads_defaults_form(
     let theme = theme_from_headers(&headers);
     let locale = locale_for_request(&app, &headers);
     if !principal.operates() {
-        return match render_thread_list(&app, theme, locale, "/settings/threads", "settings_threads", false, false, None) {
+        return match render_thread_list(&app, theme, locale, "/settings/threads", "settings_threads", false, false, None, None) {
             Ok(html) => (StatusCode::FORBIDDEN, html).into_response(),
             Err(error) => error.into_response(),
         };
@@ -1885,7 +2069,7 @@ fn threads_gate(app: &App, principal: &Principal, headers: &HeaderMap) -> Option
     }
     let theme = theme_from_headers(headers);
     let locale = locale_for_request(app, headers);
-    match render_thread_list(app, theme, locale, "/settings/threads", "settings_threads", false, false, None) {
+    match render_thread_list(app, theme, locale, "/settings/threads", "settings_threads", false, false, None, None) {
         Ok(html) => Some((StatusCode::FORBIDDEN, html).into_response()),
         Err(error) => Some(error.into_response()),
     }
@@ -2487,6 +2671,7 @@ async fn threads_page(State(app): State<App>, req: Request) -> SettingsResult {
     let locale = locale_for_request(&app, req.headers());
     let can_operate = principal(&req).is_some_and(Principal::operates);
     let scope = query_param(&req, "environment");
+    let project_scope = query_param(&req, "project").and_then(|text| text.trim().parse::<i64>().ok());
     render_thread_list(
         &app,
         theme,
@@ -2496,6 +2681,7 @@ async fn threads_page(State(app): State<App>, req: Request) -> SettingsResult {
         can_operate,
         false,
         scope.as_deref(),
+        project_scope,
     )
 }
 
@@ -2511,6 +2697,7 @@ async fn archived_page(State(app): State<App>, req: Request) -> SettingsResult {
         "settings_archive",
         can_operate,
         true,
+        None,
         None,
     )
 }

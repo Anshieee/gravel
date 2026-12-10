@@ -90,6 +90,9 @@ pub struct Page<'a> {
     /// Boring-sidebar lab: group the main thread list into project
     /// folders (pinned stay on top, Working/Settled shelves below).
     pub boring_sidebar: bool,
+    /// Enabled thread-detail items (Settings → Appearance); `None`
+    /// means the upstream defaults (all offered items on).
+    pub thread_details: Option<Vec<&'static str>>,
     pub timestamp_format: &'static str,
     pub locale: &'static str,
     pub guest_pending: &'a [crate::store::GuestMessage],
@@ -1373,31 +1376,42 @@ fn draft_inspector(
 ) -> String {
     let id = project.id;
     let query = draft_action_query(page);
-    let mut out = format!(
-        r#"<aside class="inspector" aria-label="Project details"><section class="inspector-card draft-inspector">
-<details><summary class="inspector-row">{}<span>{}</span>{}{}</summary><p class="inspector-path"><code>{}</code></p>"#,
-        symbol("cloud"),
-        esc(page.environment_label),
-        symbol("folder"),
-        symbol("chevron"),
-        esc(&project.path),
+    // Thread-details visibility (Settings → Appearance): each card
+    // section renders only when its item is enabled.
+    let detail_on = |item: &str| {
+        page.thread_details
+            .as_ref()
+            .is_none_or(|items| items.contains(&item))
+    };
+    let mut out = String::from(
+        r#"<aside class="inspector" aria-label="Project details"><section class="inspector-card draft-inspector">"#,
     );
-    if page.projects.len() > 1 {
-        out.push_str(r#"<nav aria-label="Projects" class="draft-inspector-form">"#);
-        for other in page.projects.iter().filter(|other| other.id != id) {
-            write!(
-                out,
-                r#"<a href="{}">{}</a>"#,
-                esc(&draft_context_url(page, Some(other.id), false)),
-                esc(&other.name)
-            )
-            .unwrap();
+    if detail_on("environment") {
+        out.push_str(&format!(
+            r#"<details><summary class="inspector-row">{}<span>{}</span>{}{}</summary><p class="inspector-path"><code>{}</code></p>"#,
+            symbol("cloud"),
+            esc(page.environment_label),
+            symbol("folder"),
+            symbol("chevron"),
+            esc(&project.path),
+        ));
+        if page.projects.len() > 1 {
+            out.push_str(r#"<nav aria-label="Projects" class="draft-inspector-form">"#);
+            for other in page.projects.iter().filter(|other| other.id != id) {
+                write!(
+                    out,
+                    r#"<a href="{}">{}</a>"#,
+                    esc(&draft_context_url(page, Some(other.id), false)),
+                    esc(&other.name)
+                )
+                .unwrap();
+            }
+            out.push_str("</nav>");
         }
-        out.push_str("</nav>");
+        out.push_str("</details>");
     }
-    out.push_str("</details>");
     let open_in_editor_label = esc(&tr(page, "open_in_editor"));
-    if page.can_operate {
+    if page.can_operate && detail_on("openIn") {
         if workspace.editors.is_empty() {
             write!(out, r#"<div class="inspector-row inspector-unavailable" title="No supported editor is installed on this environment">{}<span>{open_in_editor_label}</span>{}</div>"#,
                 symbol("external"), symbol("chevron")).unwrap();
@@ -1427,6 +1441,8 @@ fn draft_inspector(
             )
             .unwrap();
         }
+    }
+    if page.can_operate && detail_on("scripts") {
         for script in &workspace.scripts {
             write!(out, r#"<details><summary class="inspector-row">{}<span>{}</span>{}</summary>
 <div class="draft-inspector-form"><code>{}</code><form method="post" action="/project/{id}/scripts/{}/delete{query}">
@@ -1446,9 +1462,9 @@ fn draft_inspector(
         .unwrap();
     }
     out.push_str(r#"<div class="inspector-footer">"#);
-    if page.can_operate {
+    if detail_on("branch") && page.can_operate {
         branch_picker(page, &mut out, id, workspace, branch, true, &query);
-    } else {
+    } else if detail_on("branch") {
         write!(
             out,
             r#"<div class="inspector-row">{}<span>{}</span></div>"#,
@@ -1459,7 +1475,11 @@ fn draft_inspector(
     }
     if let Some(status) = &workspace.status {
         let publish_label = esc(&tr(page, "publish_repository"));
-        if page.can_operate && !status.has_primary_remote && status.ref_name.is_some() {
+        if page.can_operate
+            && detail_on("gitActions")
+            && !status.has_primary_remote
+            && status.ref_name.is_some()
+        {
             write!(out, r#"<details><summary class="inspector-row">{}<span>{publish_label}</span>{}</summary>
 <form method="post" action="/project/{id}/publish{query}" class="draft-inspector-form">
 <label>GitHub repository <input name="name" placeholder="owner/repository" required maxlength="200"></label>
@@ -1467,6 +1487,7 @@ fn draft_inspector(
 <button class="btn" type="submit">{publish_push_label}</button></form></details>"#,
                 symbol("upload"), symbol("chevron"), visibility_label = esc(&tr(page, "visibility")), private_label = esc(&tr(page, "private")), public_label = esc(&tr(page, "public")), publish_push_label = esc(&tr(page, "local.publish_and_push"))).unwrap();
         }
+        if detail_on("changes") {
         let change_state = if status.files.is_empty() {
             tr(page, "clean")
         } else {
@@ -1493,6 +1514,7 @@ fn draft_inspector(
             .unwrap();
         } else {
             write!(out, r#"<div class="inspector-row">{row}</div>"#).unwrap();
+        }
         }
     }
     out.push_str("</div></section></aside>");
@@ -1859,6 +1881,7 @@ mod tests {
             devices_enabled: false,
             appearance: "system",
             boring_sidebar: false,
+            thread_details: None,
             timestamp_format: "locale",
             locale: "en",
             guest_pending: &[],

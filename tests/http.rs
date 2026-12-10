@@ -12716,3 +12716,108 @@ async fn scheduled_task_metadata_tracks_title_creation_and_runs() -> Result<()> 
     serve.abort();
     Ok(())
 }
+
+#[tokio::test]
+async fn new_thread_route_redirects_to_a_working_draft() -> Result<()> {
+    let directory = tempfile::tempdir()?;
+    let store = Store::open(Path::new(":memory:"))?;
+    let project = store.add_project(directory.path().to_str().unwrap(), "Draft")?;
+    let server = Server::new(store, directory.path().join("wt"), None, None)?;
+    let router = server.router();
+
+    let response = get(&router, "/new").await?;
+    assert_eq!(response.status(), StatusCode::SEE_OTHER);
+    let location = response.headers()[header::LOCATION]
+        .to_str()
+        .expect("location")
+        .to_string();
+    assert!(location.starts_with("/draft/"), "{location}");
+    let draft_id = location
+        .trim_start_matches("/draft/")
+        .split('?')
+        .next()
+        .unwrap();
+    assert_eq!(draft_id.len(), 36, "{draft_id}");
+    assert_eq!(draft_id.matches('-').count(), 4, "{draft_id}");
+
+    let response = get(&router, &format!("/new?project={}", project.id)).await?;
+    assert_eq!(response.status(), StatusCode::SEE_OTHER);
+    let location = response.headers()[header::LOCATION]
+        .to_str()
+        .expect("location")
+        .to_string();
+    assert!(location.starts_with("/draft/"), "{location}");
+    assert!(location.ends_with(&format!("?project={}", project.id)), "{location}");
+
+    let response = get(&router, "/new?scratch=true").await?;
+    assert_eq!(response.status(), StatusCode::SEE_OTHER);
+    let location = response.headers()[header::LOCATION]
+        .to_str()
+        .expect("location")
+        .to_string();
+    assert!(location.ends_with("?scratch=true"), "{location}");
+
+    let response = get(&router, &location).await?;
+    assert_eq!(response.status(), StatusCode::OK);
+    let body = text(response).await?;
+    assert!(body.contains("draft"), "{}", &body[..body.len().min(200)]);
+    Ok(())
+}
+
+#[tokio::test]
+async fn thread_queue_preserves_enqueue_order_and_removes_prompts() -> Result<()> {
+    let directory = tempfile::tempdir()?;
+    let store = Store::open(Path::new(":memory:"))?;
+    let project = store.add_project(directory.path().to_str().unwrap(), "Queue")?;
+    let thread = store.add_thread(
+        project.id,
+        &project.path,
+        &workbench::store::ThreadSettings {
+            title: "Queue".into(),
+            provider: "codex".into(),
+            model: None,
+            writable: true,
+        },
+    )?;
+    let first = store.enqueue(thread.id, "first prompt")?.expect("first");
+    let second = store.enqueue(thread.id, "second prompt")?.expect("second");
+    assert!(first < second);
+    let (started_thread, run_id, prompt) = store
+        .start_queued_run(thread.id, false)?
+        .expect("start queued run");
+    assert_eq!(started_thread.id, thread.id);
+    assert_eq!(prompt, "first prompt");
+    assert!(run_id > 0);
+    let remaining = store.snapshot(thread.id)?.expect("snapshot").queue;
+    assert_eq!(remaining.len(), 1, "{remaining:?}");
+    assert_eq!(remaining[0].id, second);
+
+    let server = Server::new(store.clone(), directory.path().join("wt"), None, None)?;
+    let router = server.router();
+    let response = router
+        .clone()
+        .oneshot(
+            Request::post(format!(
+                "/api/v1/threads/{}/queue/{}/remove",
+                thread.id, second
+            ))
+            .header(header::HOST, "127.0.0.1:7878")
+            .body(Body::empty())?,
+        )
+        .await?;
+    assert_eq!(response.status(), StatusCode::NO_CONTENT);
+    assert!(store.snapshot(thread.id)?.expect("snapshot").queue.is_empty());
+
+    let response = router
+        .oneshot(
+            Request::post(format!(
+                "/api/v1/threads/{}/queue/{}/remove",
+                thread.id, second
+            ))
+            .header(header::HOST, "127.0.0.1:7878")
+            .body(Body::empty())?,
+        )
+        .await?;
+    assert_eq!(response.status(), StatusCode::NOT_FOUND);
+    Ok(())
+}

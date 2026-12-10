@@ -299,6 +299,7 @@ impl Server {
             .route("/linked/{via}/{env}/{thread}", get(linked_thread_route))
             .route("/api/projects", get(projects_snapshot_json))
             .route("/api/projects/mutate", post(project_mutate_json))
+            .route("/api/pull-requests/diff", post(pull_requests_diff_json))
             .route(
                 "/api/v1/providers",
                 get(|| async { Json(provider::providers()) }),
@@ -2079,6 +2080,16 @@ async fn project_mutate_json(
     Json(payload): Json<serde_json::Value>,
 ) -> WebResult<Json<serde_json::Value>> {
     let value = crate::ws::projects_mutate(&app, &payload)
+        .await
+        .map_err(ApiError::bad)?;
+    Ok(Json(value))
+}
+
+async fn pull_requests_diff_json(
+    State(app): State<App>,
+    Json(payload): Json<serde_json::Value>,
+) -> WebResult<Json<serde_json::Value>> {
+    let value = crate::ws::pull_requests_diff(&app, &payload)
         .await
         .map_err(ApiError::bad)?;
     Ok(Json(value))

@@ -4997,6 +4997,227 @@ exit 1
 /// linked-thread writer in the panels route).
 #[cfg(unix)]
 #[tokio::test]
+async fn pull_requests_detail_checks_and_diff_file_contents_with_fixture_gh() -> Result<()> {
+    use futures_util::{SinkExt as _, StreamExt as _};
+    use std::os::unix::fs::PermissionsExt as _;
+
+    let directory = tempfile::tempdir()?;
+    for arguments in [
+        ["init", "--quiet"].as_slice(),
+        &["remote", "add", "origin", "https://github.com/example/repo.git"],
+    ] {
+        anyhow::ensure!(
+            std::process::Command::new("git")
+                .args(arguments)
+                .current_dir(directory.path())
+                .status()?
+                .success(),
+            "could not prepare test Git repository"
+        );
+    }
+    let fixture = directory.path().join("fixture-gh");
+    std::fs::write(
+        &fixture,
+        r#"#!/bin/sh
+for a in "$@"; do
+  case "$a" in --input=*) f=${a#--input=} ;; esac
+done
+case "$1" in
+  api)
+    case "$2" in
+      user) printf '{"id":12345,"login":"octocat"}\n'; exit 0 ;;
+      graphql)
+        q=$(cat "$f")
+        case "$q" in
+          *mergeCommitAllowed*)
+            printf '{"data":{"repository":{"mergeCommitAllowed":true,"squashMergeAllowed":false,"rebaseMergeAllowed":true,"autoMergeAllowed":true,"viewerPermission":"WRITE","pullRequest":{"viewerCanUpdate":true,"viewerDidAuthor":false,"viewerCanUpdateBranch":true,"maintainerCanModify":true,"mergeStateStatus":"CLEAN","isCrossRepository":false,"autoMergeRequest":null,"baseRef":{"compare":{"behindBy":3}},"headRef":{"name":"fix/frob"},"headRepository":{"nameWithOwner":"example/repo","viewerPermission":"WRITE"},"headRepositoryOwner":{"__typename":"User"},"mergedBy":null,"mergeCommit":null,"reviewRequests":{"nodes":[{"requestedReviewer":{"__typename":"User","login":"mona"}},{"requestedReviewer":{"__typename":"Bot","login":"dependabot"}},{"requestedReviewer":{"__typename":"Team","slug":"platform","name":"Platform","organization":{"login":"example"}}}]}}}}}\n'
+            exit 0 ;;
+        esac
+        echo "fixture gh: unhandled graphql" >&2; exit 1 ;;
+      "repos/example/repo/pulls/42/files"*)
+        printf '[{"filename":"src/main.rs","previous_filename":"src/old.rs","status":"renamed","additions":10,"deletions":2,"patch":"@@ -1 +1 @@\\n-old line\\n+new line\\n"},{"filename":"notes.txt","status":"modified","additions":1,"deletions":1,"patch":"@@ -1 +1 @@\\n-a\\n+b\\n"},{"filename":"img.png","status":"added","additions":0,"deletions":0}]\n'
+        exit 0 ;;
+      "repos/example/repo/pulls/42")
+        printf '{"number":42,"base":{"sha":"base123"},"head":{"sha":"head456"}}\n'; exit 0 ;;
+      "repos/example/repo/compare/"*)
+        printf '{"merge_base_commit":{"sha":"merge789"}}\n'; exit 0 ;;
+      "repos/example/repo/contents/src/main.rs"*)
+        case "$2" in *ref=merge789*) printf 'old main contents\n' ;; *) printf 'new main contents\n' ;; esac
+        exit 0 ;;
+      "repos/example/repo/contents/src/old.rs"*)
+        printf 'old main contents\n'; exit 0 ;;
+      "repos/example/repo/contents/notes.txt"*)
+        printf 'note contents\n'; exit 0 ;;
+      "repos/example/repo/contents/img.png"*)
+        printf 'PNG\000binary'; exit 0 ;;
+    esac ;;
+  pr)
+    if [ "$2" = "view" ]; then
+      case "$3" in
+        42) cat <<'JSON'
+{"number": 42, "title": "Fix the frobnicate", "url": "https://github.com/example/repo/pull/42", "state": "OPEN", "isDraft": false, "author": {"login": "octocat", "name": "The Octocat", "avatarUrl": "https://avatars.example/octocat.png"}, "headRefName": "fix/frob", "baseRefName": "main", "headRefOid": "abc123def456", "additions": 120, "deletions": 30, "changedFiles": 4, "reviewDecision": "REVIEW_REQUIRED", "mergeable": "MERGEABLE", "statusCheckRollup": [{"__typename": "CheckRun", "name": "ci", "status": "COMPLETED", "conclusion": "SUCCESS", "detailsUrl": "https://example.com/ci/1"}, {"__typename": "StatusContext", "name": "lint", "state": "FAILURE", "targetUrl": "https://example.com/lint"}], "createdAt": "2026-12-01T10:00:00Z", "updatedAt": "2026-12-02T11:00:00Z", "closedAt": null, "mergedAt": null, "body": "PR body text", "labels": [{"name": "bug", "color": "d73a4a", "description": "Something broke"}]}
+JSON
+          exit 0 ;;
+        7) cat <<'JSON'
+{"number": 7, "title": "Merged cleanup", "url": "https://github.com/example/repo/pull/7", "state": "CLOSED", "isDraft": false, "author": {"login": "hubot"}, "headRefName": "cleanup", "baseRefName": "main", "additions": 5, "deletions": 2, "changedFiles": 1, "statusCheckRollup": [], "createdAt": "2026-11-01T10:00:00Z", "updatedAt": "2026-12-03T10:00:00Z", "mergedAt": "2026-12-03T10:00:00Z", "body": "", "labels": []}
+JSON
+          exit 0 ;;
+      esac
+    fi ;;
+esac
+echo "fixture gh: unsupported command: $*" >&2
+exit 1
+"#,
+    )?;
+    let mut perms = std::fs::metadata(&fixture)?.permissions();
+    perms.set_mode(0o755);
+    std::fs::set_permissions(&fixture, perms)?;
+    let _gh_guard = GhBinGuard::set(&fixture);
+
+    let store = Store::open(Path::new(":memory:"))?;
+    let project = store.add_project(directory.path().to_str().unwrap(), "Demo")?;
+    let server = Server::new(store.clone(), directory.path().join("worktrees"), None, None)?;
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
+    let addr = listener.local_addr()?;
+    let serve_router = server.router();
+    let http_router = serve_router.clone();
+    let serve = tokio::spawn(async move {
+        let _ = axum::serve(listener, serve_router).await;
+    });
+    let (mut socket, _) =
+        tokio_tungstenite::connect_async(format!("ws://{addr}/ws?orchestrationProtocol=2")).await?;
+    type ClientSocket = tokio_tungstenite::WebSocketStream<
+        tokio_tungstenite::MaybeTlsStream<tokio::net::TcpStream>,
+    >;
+    async fn recv_json(socket: &mut ClientSocket) -> Result<Value> {
+        let message = tokio::time::timeout(Duration::from_secs(10), socket.next())
+            .await?
+            .expect("frame")?;
+        Ok(serde_json::from_str(&message.into_text()?)?)
+    }
+    async fn request(socket: &mut ClientSocket, id: i64, tag: &str, payload: Value) -> Result<Value> {
+        socket
+            .send(tokio_tungstenite::tungstenite::Message::Text(
+                json!({"_tag": "Request", "id": id, "tag": tag, "payload": payload, "headers": []})
+                    .to_string()
+                    .into(),
+            ))
+            .await?;
+        recv_json(socket).await
+    }
+
+    let reference = |number: i64| {
+        json!({
+            "projectId": project.id.to_string(),
+            "repository": "example/repo",
+            "number": number,
+        })
+    };
+
+    // Detail: real counts, capabilities, permissions, reviewers, checks.
+    let reply = request(&mut socket, 1, "pullRequests.detail", reference(42)).await?;
+    assert_eq!(reply["exit"]["_tag"], "Success", "{reply}");
+    let detail = &reply["exit"]["value"];
+    assert_eq!(detail["additions"], 120);
+    assert_eq!(detail["deletions"], 30);
+    assert_eq!(detail["changedFiles"], 4);
+    assert_eq!(detail["body"], "PR body text");
+    assert_eq!(detail["headSha"], "abc123def456");
+    assert_eq!(detail["capabilities"]["diff"], true);
+    assert_eq!(detail["capabilities"]["mergeMethods"], json!(["merge", "squash", "rebase"]));
+    assert_eq!(detail["capabilities"]["review"]["verdicts"], json!(["comment", "approve", "request-changes"]));
+    assert_eq!(detail["capabilities"]["reviewers"]["searchCandidates"], true);
+    assert_eq!(detail["capabilities"]["viewedFiles"], "host");
+    let permissions = &detail["viewerPermissions"];
+    assert_eq!(permissions["comment"], true);
+    assert_eq!(permissions["resolve"], true);
+    assert_eq!(permissions["requestReviewers"], true);
+    assert_eq!(permissions["labels"], true);
+    assert_eq!(permissions["verdicts"], json!(["comment", "approve", "request-changes"]));
+    let actions = permissions["actions"].as_array().unwrap();
+    assert!(actions.contains(&json!("merge")), "{actions:?}");
+    assert!(actions.contains(&json!("delete-branch")), "{actions:?}");
+    assert!(actions.contains(&json!("update-branch")), "{actions:?}");
+    assert!(!actions.contains(&json!("enable-auto-merge")), "{actions:?}");
+    assert_eq!(detail["mergeCapabilities"]["merge"], true);
+    assert_eq!(detail["mergeCapabilities"]["squash"], false);
+    assert_eq!(detail["mergeCapabilities"]["rebase"], true);
+    let reviewers = detail["reviewers"].as_array().unwrap();
+    assert_eq!(reviewers.len(), 3, "{reviewers:?}");
+    assert!(reviewers.iter().any(|r| r["login"] == "mona"));
+    assert!(reviewers.iter().any(|r| r["login"] == "dependabot" && r["isBot"] == true));
+    assert!(reviewers.iter().any(|r| r["login"] == "example/platform"));
+    assert_eq!(detail["labels"][0]["name"], "bug");
+    assert_eq!(detail["labels"][0]["color"], "d73a4a");
+    assert_eq!(detail["labels"][0]["description"], "Something broke");
+    let checks = detail["checks"].as_array().unwrap();
+    assert_eq!(checks.len(), 2, "{checks:?}");
+    assert!(checks.iter().any(|c| c["name"] == "ci" && c["status"] == "success" && c["url"] == "https://example.com/ci/1"));
+    assert!(checks.iter().any(|c| c["name"] == "lint" && c["status"] == "failure"));
+    assert_eq!(detail["behindBy"], 3);
+    assert_eq!(detail["baseComparison"], "behind");
+    assert_eq!(detail["maintainerCanModify"], true);
+    assert_eq!(detail["autoMergeEnabled"], false);
+
+    // Checks RPC carries the same per-check rows.
+    let reply = request(&mut socket, 2, "pullRequests.checks", reference(42)).await?;
+    assert_eq!(reply["exit"]["_tag"], "Success", "{reply}");
+    assert_eq!(reply["exit"]["value"]["state"], "failing");
+    assert_eq!(reply["exit"]["value"]["checks"].as_array().unwrap().len(), 2);
+
+    // Merged PR detail resolves through the any-state read.
+    let reply = request(&mut socket, 3, "pullRequests.detail", reference(7)).await?;
+    assert_eq!(reply["exit"]["_tag"], "Success", "{reply}");
+    assert_eq!(reply["exit"]["value"]["state"], "merged");
+    assert_eq!(reply["exit"]["value"]["mergedAt"], "2026-12-03T10:00:00Z");
+    assert_eq!(reply["exit"]["value"]["additions"], 5);
+
+    // diffFileContents: renamed file expands at merge-base and head.
+    let mut renamed = reference(42);
+    renamed["changeType"] = json!("rename-changed");
+    renamed["oldPath"] = json!("src/old.rs");
+    renamed["newPath"] = json!("src/main.rs");
+    let reply = request(&mut socket, 4, "pullRequests.diffFileContents", renamed).await?;
+    assert_eq!(reply["exit"]["_tag"], "Success", "{reply}");
+    assert_eq!(reply["exit"]["value"]["oldContents"], "old main contents\n");
+    assert_eq!(reply["exit"]["value"]["newContents"], "new main contents\n");
+
+    // Unchanged paths are refused (no arbitrary repo reads through a PR).
+    let mut unchanged = reference(42);
+    unchanged["changeType"] = json!("change");
+    unchanged["oldPath"] = json!("README.md");
+    unchanged["newPath"] = json!("README.md");
+    let reply = request(&mut socket, 5, "pullRequests.diffFileContents", unchanged).await?;
+    assert_eq!(reply["exit"]["_tag"], "Failure", "{reply}");
+    assert!(reply.to_string().contains("not part of the change request"), "{reply}");
+
+    // Binary contents are refused.
+    let mut binary = reference(42);
+    binary["changeType"] = json!("new");
+    binary["oldPath"] = json!("img.png");
+    binary["newPath"] = json!("img.png");
+    let reply = request(&mut socket, 6, "pullRequests.diffFileContents", binary).await?;
+    assert_eq!(reply["exit"]["_tag"], "Failure", "{reply}");
+
+    // HTTP POST /api/pull-requests/diff serves the assembled patch page.
+    let response = json_post(
+        &http_router,
+        "/api/pull-requests/diff",
+        reference(42),
+    )
+    .await?;
+    assert_eq!(response.status(), StatusCode::OK);
+    let diff: Value = serde_json::from_str(&text(response).await?)?;
+    assert!(diff["patch"].as_str().unwrap().contains("new line"), "{diff}");
+    assert!(diff["patch"].as_str().unwrap().contains("+b"), "{diff}");
+    assert_eq!(diff["nextCursor"], Value::Null);
+    // img.png has no patch upstream either, so the page reports truncated.
+    assert_eq!(diff["truncated"], true);
+    serve.abort();
+    Ok(())
+}
+
+#[tokio::test]
 async fn pull_requests_refresh_linked_activity_and_thread_comments_with_fixture_gh(
 ) -> Result<()> {
     use futures_util::{SinkExt as _, StreamExt as _};

@@ -78,6 +78,15 @@ const PR_VIEW_FIELDS: &str = "number,title,url,state,isDraft,headRefName,baseRef
 /// listings omit counts because they cost a separate read upstream; the
 /// same separation applies here.
 const PR_STATS_FIELDS: &str = "additions,deletions";
+/// Fields for `gh pr view` detail reads: the summary selection plus body,
+/// labels (name/color/description) — checks ride the roll-up already in
+/// `PR_VIEW_FIELDS`. Reviewers/access come from one GraphQL read.
+const PR_DETAIL_FIELDS: &str =
+    "number,title,url,state,isDraft,headRefName,baseRefName,author,additions,deletions,changedFiles,reviewDecision,mergeable,statusCheckRollup,createdAt,updatedAt,closedAt,mergedAt,headRefOid,body,labels";
+/// GraphQL supplement for detail reads, mirroring upstream's
+/// `PullRequestCore` selections (repo merge settings, viewer access,
+/// review requests, base comparison, merged-by).
+const PR_DETAIL_GRAPHQL: &str = "query($owner: String!, $name: String!, $number: Int!, $headRef: String!) { repository(owner: $owner, name: $name) { mergeCommitAllowed squashMergeAllowed rebaseMergeAllowed autoMergeAllowed viewerPermission pullRequest(number: $number) { viewerCanUpdate viewerDidAuthor viewerCanUpdateBranch maintainerCanModify mergeStateStatus isCrossRepository autoMergeRequest { mergeMethod } baseRef { compare(head: $headRef) { behindBy } } headRef { name } headRepository { nameWithOwner viewerPermission } headRepositoryOwner { __typename } mergedBy { login } mergeCommit { oid } reviewRequests(first: 100) { nodes { requestedReviewer { __typename ... on User { login } ... on Bot { login } ... on Team { slug name organization { login } } } } } } } }";
 const ISSUE_FIELDS: &str =
     "number,title,url,state,author,createdAt,updatedAt,labels,assignees,body";
 
@@ -203,6 +212,74 @@ pub struct PrSummary {
     pub head_sha: Option<String>,
 }
 
+/// One label on a pull request detail read (upstream `PullRequestLabel`).
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct PrDetailLabel {
+    pub name: String,
+    pub color: Option<String>,
+    #[serde(default)]
+    pub description: Option<String>,
+}
+
+/// One status check on a pull request detail read (upstream
+/// `PullRequestCheck`): `status` is the upstream literal vocabulary.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct PrDetailCheck {
+    pub name: String,
+    pub status: String,
+    pub description: Option<String>,
+    pub url: Option<String>,
+}
+
+/// One requested reviewer (upstream `PullRequestActor`).
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct PrDetailReviewer {
+    pub login: String,
+    pub name: Option<String>,
+    pub avatar_url: Option<String>,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub is_bot: bool,
+}
+
+/// Viewer access facts behind upstream `gitHubViewerPermissions` and the
+/// detail merge capabilities, from one GraphQL read.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct PrDetailAccess {
+    pub merge_allowed: bool,
+    pub squash_allowed: bool,
+    pub rebase_allowed: bool,
+    pub auto_merge_allowed: bool,
+    pub viewer_permission: Option<String>,
+    pub head_viewer_permission: Option<String>,
+    pub viewer_can_update: bool,
+    pub viewer_did_author: bool,
+    pub viewer_can_update_branch: bool,
+    pub maintainer_can_modify: Option<bool>,
+    pub can_edit_maintainer_edits: bool,
+    pub can_merge_now: bool,
+    pub auto_merge_enabled: bool,
+    pub auto_merge_method: Option<String>,
+    pub behind_by: Option<i64>,
+    pub head_repository_name_with_owner: Option<String>,
+    pub merge_commit_sha: Option<String>,
+    pub merged_by_login: Option<String>,
+}
+
+/// Full pull request detail: the `gh pr view` core (any state, real counts)
+/// plus body/labels/checks from the same read and the GraphQL access facts.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PrDetail {
+    pub summary: PrSummary,
+    pub body: String,
+    pub labels: Vec<PrDetailLabel>,
+    pub checks: Vec<PrDetailCheck>,
+    pub reviewers: Vec<PrDetailReviewer>,
+    pub access: PrDetailAccess,
+}
+
 /// Line counts for one pull request from `gh pr view`.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct PrStats {
@@ -257,6 +334,17 @@ pub(crate) async fn issues(cwd: &Path) -> anyhow::Result<Vec<Issue>> {
 /// GitHub repository at `cwd`, via a single read-only `gh pr view`.
 pub(crate) async fn pr_summary(cwd: &Path, number: i64) -> Result<PrSummary> {
     pr_summary_with_program(cwd, &gh_program(), number).await
+}
+
+/// Full detail for pull request `number` (any state) in `repository`
+/// (`owner/name`): counts/summary from `gh pr view`, access facts and
+/// reviewers from one GraphQL read.
+pub(crate) async fn pr_detail(
+    cwd: &Path,
+    number: i64,
+    repository: &str,
+) -> Result<PrDetail> {
+    pr_detail_with_program(cwd, &gh_program(), number, repository).await
 }
 
 /// Addition/deletion counts for pull request `number` via `gh pr view`.
@@ -2067,6 +2155,500 @@ async fn pr_stats_with_program(cwd: &Path, gh: &Path, number: i64) -> Result<PrS
     parse_pr_stats(&raw.stdout)
 }
 
+async fn pr_detail_with_program(
+    cwd: &Path,
+    gh: &Path,
+    number: i64,
+    repository: &str,
+) -> Result<PrDetail> {
+    let raw = run_gh(
+        cwd,
+        gh,
+        "gh pr view",
+        &pr_view_args(number, PR_DETAIL_FIELDS)?,
+        LIST_TIMEOUT,
+        MAX_LIST_OUTPUT_BYTES,
+    )
+    .await?;
+    ensure_not_truncated("gh pr view", &raw, MAX_LIST_OUTPUT_BYTES)?;
+    let parsed: RawPrView = serde_json::from_slice(&raw.stdout).context(
+        "GitHub CLI returned unexpected pull request output (expected a JSON object \
+         with number, title, and url for the pull request)",
+    )?;
+    if parsed.number != number {
+        bail!(
+            "GitHub CLI returned pull request {} for the requested pull request {number} \
+             (expected a single pull request object)",
+            parsed.number
+        );
+    }
+    let summary = summary_from_raw(&parsed)?;
+    let labels = parsed
+        .labels
+        .as_deref()
+        .unwrap_or(&[])
+        .iter()
+        .filter_map(|label| {
+            let name = label.name.as_deref().map(str::trim).filter(|n| !n.is_empty())?;
+            Some(PrDetailLabel {
+                name: name.to_string(),
+                color: label.color.clone(),
+                description: label.description.clone(),
+            })
+        })
+        .collect();
+    let checks = parsed
+        .status_check_rollup
+        .as_deref()
+        .unwrap_or(&[])
+        .iter()
+        .filter_map(|check| {
+            let name = check.name.as_deref().map(str::trim).filter(|n| !n.is_empty())?;
+            Some(PrDetailCheck {
+                name: name.to_string(),
+                status: check_status(check).to_string(),
+                description: check.description.clone(),
+                url: check.details_url.clone().or_else(|| check.target_url.clone()),
+            })
+        })
+        .collect();
+    let (access, reviewers) =
+        pr_detail_access(cwd, repository, number, &summary.head_ref_name, &summary.state).await?;
+    Ok(PrDetail {
+        summary,
+        body: parsed.body.unwrap_or_default(),
+        labels,
+        checks,
+        reviewers,
+        access,
+    })
+}
+
+fn permission_at_least(permission: Option<&str>, levels: &[&str]) -> bool {
+    permission.is_some_and(|p| levels.contains(&p))
+}
+
+/// `true` when the GraphQL repository permission grants write access.
+pub(crate) fn permission_can_write(permission: Option<&str>) -> bool {
+    permission_at_least(permission, &["WRITE", "MAINTAIN", "ADMIN"])
+}
+
+/// `true` when the GraphQL repository permission grants triage access.
+pub(crate) fn permission_can_triage(permission: Option<&str>) -> bool {
+    permission_at_least(permission, &["TRIAGE", "WRITE", "MAINTAIN", "ADMIN"])
+}
+
+async fn pr_detail_access(
+    cwd: &Path,
+    repository: &str,
+    number: i64,
+    head_ref_name: &str,
+    state: &str,
+) -> Result<(PrDetailAccess, Vec<PrDetailReviewer>)> {
+    let mut parts = repository.trim().trim_matches('/').split('/');
+    let (owner, name) = match (parts.next(), parts.next(), parts.next()) {
+        (Some(owner), Some(name), None) if !owner.is_empty() && !name.is_empty() => {
+            (owner.to_string(), name.trim_end_matches(".git").to_string())
+        }
+        _ => bail!("repository must be an owner/name pair: {repository}"),
+    };
+    let data = gh_api_graphql(
+        cwd,
+        PR_DETAIL_GRAPHQL,
+        serde_json::json!({
+            "owner": owner,
+            "name": name,
+            "number": number,
+            "headRef": head_ref_name,
+        }),
+    )
+    .await?;
+    let repo = data.get("repository").cloned().unwrap_or(serde_json::Value::Null);
+    let pr = repo.get("pullRequest").cloned().unwrap_or(serde_json::Value::Null);
+    let flag = |value: &serde_json::Value, key: &str| {
+        value.get(key).and_then(serde_json::Value::as_bool).unwrap_or(false)
+    };
+    let text = |value: &serde_json::Value, key: &str| {
+        value
+            .get(key)
+            .and_then(serde_json::Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_string)
+    };
+    let head_repository = pr.get("headRepository").cloned().unwrap_or(serde_json::Value::Null);
+    let head_ref_present = pr
+        .get("headRef")
+        .and_then(|h| h.get("name"))
+        .and_then(serde_json::Value::as_str)
+        .is_some_and(|n| !n.is_empty());
+    let is_cross = flag(&pr, "isCrossRepository");
+    let viewer_did_author = flag(&pr, "viewerDidAuthor");
+    let head_owner_typename = pr
+        .get("headRepositoryOwner")
+        .and_then(|o| o.get("__typename"))
+        .and_then(serde_json::Value::as_str)
+        .unwrap_or_default()
+        .to_string();
+    let can_edit_maintainer_edits = state == "open"
+        && is_cross
+        && viewer_did_author
+        && head_owner_typename == "User"
+        && !head_repository.is_null()
+        && head_ref_present;
+    let auto_merge_request = pr.get("autoMergeRequest").cloned().unwrap_or(serde_json::Value::Null);
+    let auto_merge_method = auto_merge_request
+        .get("mergeMethod")
+        .and_then(serde_json::Value::as_str)
+        .map(|m| m.to_ascii_lowercase());
+    let behind_by = pr
+        .get("baseRef")
+        .and_then(|b| b.get("compare"))
+        .and_then(|c| c.get("behindBy"))
+        .and_then(serde_json::Value::as_i64);
+    let access = PrDetailAccess {
+        merge_allowed: flag(&repo, "mergeCommitAllowed"),
+        squash_allowed: flag(&repo, "squashMergeAllowed"),
+        rebase_allowed: flag(&repo, "rebaseMergeAllowed"),
+        auto_merge_allowed: flag(&repo, "autoMergeAllowed"),
+        viewer_permission: text(&repo, "viewerPermission"),
+        head_viewer_permission: text(&head_repository, "viewerPermission"),
+        viewer_can_update: flag(&pr, "viewerCanUpdate"),
+        viewer_did_author,
+        viewer_can_update_branch: flag(&pr, "viewerCanUpdateBranch"),
+        maintainer_can_modify: pr.get("maintainerCanModify").and_then(serde_json::Value::as_bool),
+        can_edit_maintainer_edits,
+        can_merge_now: text(&pr, "mergeStateStatus").as_deref() == Some("CLEAN"),
+        auto_merge_enabled: !auto_merge_request.is_null(),
+        auto_merge_method,
+        behind_by: if state == "open" { behind_by } else { None },
+        head_repository_name_with_owner: text(&head_repository, "nameWithOwner"),
+        merge_commit_sha: pr
+            .get("mergeCommit")
+            .and_then(|m| m.get("oid"))
+            .and_then(serde_json::Value::as_str)
+            .map(str::to_string),
+        merged_by_login: pr
+            .get("mergedBy")
+            .and_then(|m| m.get("login"))
+            .and_then(serde_json::Value::as_str)
+            .map(str::to_string),
+    };
+    let mut reviewers = Vec::new();
+    if let Some(nodes) = pr
+        .get("reviewRequests")
+        .and_then(|r| r.get("nodes"))
+        .and_then(serde_json::Value::as_array)
+    {
+        for node in nodes {
+            let Some(reviewer) = node.get("requestedReviewer") else {
+                continue;
+            };
+            let typename = reviewer
+                .get("__typename")
+                .and_then(serde_json::Value::as_str)
+                .unwrap_or_default();
+            let login = match typename {
+                "Team" => {
+                    let slug = reviewer
+                        .get("slug")
+                        .and_then(serde_json::Value::as_str)
+                        .unwrap_or_default();
+                    let org = reviewer
+                        .get("organization")
+                        .and_then(|o| o.get("login"))
+                        .and_then(serde_json::Value::as_str)
+                        .unwrap_or_default();
+                    if slug.is_empty() {
+                        continue;
+                    }
+                    if org.is_empty() {
+                        slug.to_string()
+                    } else {
+                        format!("{org}/{slug}")
+                    }
+                }
+                _ => {
+                    let login = reviewer
+                        .get("login")
+                        .and_then(serde_json::Value::as_str)
+                        .map(str::trim)
+                        .filter(|l| !l.is_empty());
+                    match login {
+                        Some(login) => login.to_string(),
+                        None => continue,
+                    }
+                }
+            };
+            reviewers.push(PrDetailReviewer {
+                login,
+                name: if typename == "Team" {
+                    text(reviewer, "name")
+                } else {
+                    None
+                },
+                avatar_url: None,
+                is_bot: typename == "Bot",
+            });
+        }
+    }
+    Ok((access, reviewers))
+}
+
+/// One file entry from the REST pulls-files endpoint.
+#[derive(Debug, Clone, Default)]
+struct RawPrFile {
+    filename: String,
+    previous_filename: Option<String>,
+    status: String,
+    patch: Option<String>,
+}
+
+/// Page through `repos/{repo}/pulls/{n}/files` (100/page, at most 5 pages
+/// like upstream's bounded walks).
+async fn pr_files_list(
+    cwd: &Path,
+    repository: &str,
+    number: i64,
+    page: u32,
+) -> Result<Vec<RawPrFile>> {
+    let value = gh_api(
+        cwd,
+        "GET",
+        &format!("repos/{repository}/pulls/{number}/files?per_page=100&page={page}"),
+        None,
+    )
+    .await?;
+    let Some(rows) = value.as_array() else {
+        bail!("unexpected pull request files response (expected a JSON array)");
+    };
+    Ok(rows
+        .iter()
+        .map(|row| RawPrFile {
+            filename: row
+                .get("filename")
+                .and_then(serde_json::Value::as_str)
+                .unwrap_or_default()
+                .to_string(),
+            previous_filename: row
+                .get("previous_filename")
+                .and_then(serde_json::Value::as_str)
+                .map(str::to_string),
+            status: row
+                .get("status")
+                .and_then(serde_json::Value::as_str)
+                .unwrap_or_default()
+                .to_string(),
+            patch: row
+                .get("patch")
+                .and_then(serde_json::Value::as_str)
+                .map(str::to_string),
+        })
+        .collect())
+}
+
+async fn pr_all_files(cwd: &Path, repository: &str, number: i64) -> Result<Vec<RawPrFile>> {
+    let mut all = Vec::new();
+    for page in 1..=5u32 {
+        let files = pr_files_list(cwd, repository, number, page).await?;
+        let count = files.len();
+        all.extend(files);
+        if count < 100 {
+            break;
+        }
+    }
+    Ok(all)
+}
+
+fn encode_path_segments(path: &str) -> String {
+    path.split('/')
+        .map(|segment| {
+            let mut out = String::new();
+            for byte in segment.bytes() {
+                match byte {
+                    b'A'..=b'Z' | b'a'..=b'z' | b'0'..=b'9' | b'-' | b'_' | b'.' | b'~' => {
+                        out.push(byte as char)
+                    }
+                    _ => out.push_str(&format!("%{byte:02X}")),
+                }
+            }
+            out
+        })
+        .collect::<Vec<_>>()
+        .join("/")
+}
+
+/// Fetch raw bytes through `gh api` with an explicit `Accept` header
+/// (contents reads ask for `application/vnd.github.raw+json`).
+pub(crate) async fn gh_api_raw(cwd: &Path, path: &str, accept: &str) -> Result<Vec<u8>> {
+    let raw = run_gh(
+        cwd,
+        &gh_program(),
+        "gh api raw",
+        &[
+            "api".to_string(),
+            path.to_string(),
+            "-X".to_string(),
+            "GET".to_string(),
+            "-H".to_string(),
+            format!("Accept: {accept}"),
+        ],
+        LIST_TIMEOUT,
+        MAX_LIST_OUTPUT_BYTES,
+    )
+    .await?;
+    ensure_not_truncated("gh api", &raw, MAX_LIST_OUTPUT_BYTES)?;
+    Ok(raw.stdout.to_vec())
+}
+
+const MAX_CONTENT_BYTES: usize = 1024 * 1024;
+
+async fn pr_file_contents(
+    cwd: &Path,
+    repository: &str,
+    path: &str,
+    git_ref: &str,
+) -> Result<String> {
+    let api_path = format!(
+        "repos/{repository}/contents/{}?ref={}",
+        encode_path_segments(path),
+        git_ref
+    );
+    let bytes = gh_api_raw(cwd, &api_path, "application/vnd.github.raw+json").await?;
+    if bytes.len() > MAX_CONTENT_BYTES {
+        bail!("file contents exceed the 1 MiB expansion limit");
+    }
+    if bytes.contains(&0) {
+        bail!("binary file contents are unavailable");
+    }
+    String::from_utf8(bytes).map_err(|_| anyhow::anyhow!("file contents are not valid UTF-8"))
+}
+
+/// Upstream `pullRequests.diffFileContents`: expand one changed file at
+/// its old (merge-base) and new (head) revisions. Unchanged paths are
+/// refused so a PR read cannot become an arbitrary repository read.
+pub(crate) async fn pr_diff_file_contents(
+    cwd: &Path,
+    repository: &str,
+    number: i64,
+    commit: Option<&str>,
+    change_type: &str,
+    old_path: &str,
+    new_path: &str,
+) -> Result<(String, String)> {
+    anyhow::ensure!(
+        matches!(
+            change_type,
+            "change" | "rename-pure" | "rename-changed" | "new" | "deleted"
+        ),
+        "invalid changeType: {change_type}"
+    );
+    let files = pr_all_files(cwd, repository, number).await?;
+    let matched = files.iter().any(|file| {
+        file.filename == new_path
+            && file.previous_filename.as_deref().unwrap_or(&file.filename) == old_path
+    });
+    anyhow::ensure!(matched, "This file is not part of the change request.");
+
+    let (base_sha, head_ref) = match commit.filter(|s| !s.trim().is_empty()) {
+        Some(sha) => {
+            let object = gh_api(cwd, "GET", &format!("repos/{repository}/commits/{sha}"), None)
+                .await?;
+            let parent = object
+                .get("parents")
+                .and_then(serde_json::Value::as_array)
+                .and_then(|parents| parents.first())
+                .and_then(|p| p.get("sha"))
+                .and_then(serde_json::Value::as_str)
+                .ok_or_else(|| anyhow::anyhow!("commit {sha} has no parent to diff against"))?
+                .to_string();
+            (parent, sha.to_string())
+        }
+        None => {
+            let pull = gh_api(cwd, "GET", &format!("repos/{repository}/pulls/{number}"), None)
+                .await?;
+            let base = pull
+                .get("base")
+                .and_then(|b| b.get("sha"))
+                .and_then(serde_json::Value::as_str)
+                .ok_or_else(|| anyhow::anyhow!("pull request {number} has no base sha"))?
+                .to_string();
+            let head = pull
+                .get("head")
+                .and_then(|b| b.get("sha"))
+                .and_then(serde_json::Value::as_str)
+                .ok_or_else(|| anyhow::anyhow!("pull request {number} has no head sha"))?
+                .to_string();
+            (base, head)
+        }
+    };
+    let compare =
+        gh_api(cwd, "GET", &format!("repos/{repository}/compare/{base_sha}...{head_ref}"), None)
+            .await?;
+    let old_ref = compare
+        .get("merge_base_commit")
+        .and_then(|m| m.get("sha"))
+        .and_then(serde_json::Value::as_str)
+        .unwrap_or(&base_sha)
+        .to_string();
+    let old_contents = if change_type == "new" {
+        String::new()
+    } else {
+        pr_file_contents(cwd, repository, old_path, &old_ref).await?
+    };
+    let new_contents = if change_type == "deleted" {
+        String::new()
+    } else {
+        pr_file_contents(cwd, repository, new_path, &head_ref).await?
+    };
+    Ok((old_contents, new_contents))
+}
+
+/// One page of the upstream `POST /api/pull-requests/diff` result.
+#[derive(Debug, Clone, Default)]
+pub struct PrDiffPatch {
+    pub patch: String,
+    pub truncated: bool,
+    pub next_cursor: Option<String>,
+}
+
+/// Assemble the PR patch for one 100-file page (optionally one path) from
+/// the REST files endpoint's per-file patches.
+pub(crate) async fn pr_diff_patch(
+    cwd: &Path,
+    repository: &str,
+    number: i64,
+    cursor: Option<&str>,
+    path: Option<&str>,
+) -> Result<PrDiffPatch> {
+    let page: u32 = cursor
+        .and_then(|c| c.trim().parse().ok())
+        .unwrap_or(1)
+        .max(1);
+    let files = pr_files_list(cwd, repository, number, page).await?;
+    let total_on_page = files.len();
+    let mut truncated = false;
+    let mut parts = Vec::new();
+    for file in &files {
+        if let Some(want) = path
+            && file.filename != want
+        {
+            continue;
+        }
+        match &file.patch {
+            Some(patch) => parts.push(patch.trim_end_matches('\n').to_string()),
+            // Binary/oversized files carry no patch upstream; the page is
+            // reported truncated rather than silently incomplete.
+            None => truncated = true,
+        }
+    }
+    Ok(PrDiffPatch {
+        patch: parts.join("\n"),
+        truncated,
+        next_cursor: (total_on_page >= 100).then(|| (page + 1).to_string()),
+    })
+}
+
 fn pr_view_args(number: i64, fields: &str) -> Result<Vec<String>> {
     anyhow::ensure!(number > 0, "pull request number must be positive");
     Ok(vec![
@@ -2283,7 +2865,7 @@ fn extract_gh_item_url(stdout: &str, item: &str) -> Option<String> {
 // JSON parsing of `gh --json` output
 // ---------------------------------------------------------------------------
 
-#[derive(Debug, Deserialize)]
+#[derive(Debug, Clone, Deserialize)]
 struct RawAuthor {
     #[serde(default)]
     login: Option<String>,
@@ -2297,6 +2879,10 @@ struct RawAuthor {
 struct RawLabel {
     #[serde(default)]
     name: Option<String>,
+    #[serde(default)]
+    color: Option<String>,
+    #[serde(default)]
+    description: Option<String>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -2309,6 +2895,14 @@ struct RawCheck {
     conclusion: Option<String>,
     #[serde(default)]
     state: Option<String>,
+    #[serde(default)]
+    name: Option<String>,
+    #[serde(default, rename = "detailsUrl")]
+    details_url: Option<String>,
+    #[serde(default, rename = "targetUrl")]
+    target_url: Option<String>,
+    #[serde(default)]
+    description: Option<String>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -2422,6 +3016,10 @@ struct RawPrView {
     closed_at: Option<String>,
     #[serde(default, rename = "mergedAt")]
     merged_at: Option<String>,
+    #[serde(default)]
+    body: Option<String>,
+    #[serde(default)]
+    labels: Option<Vec<RawLabel>>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -2444,34 +3042,38 @@ fn parse_pr_summary(stdout: &[u8]) -> Result<PrSummary> {
         "GitHub CLI returned unexpected pull request output (expected a JSON object \
          with number, title, and url for the pull request)",
     )?;
-    let updated_at = trimmed_nonempty(raw.updated_at).ok_or_else(|| {
+    summary_from_raw(&raw)
+}
+
+fn summary_from_raw(raw: &RawPrView) -> Result<PrSummary> {
+    let updated_at = trimmed_nonempty(raw.updated_at.clone()).ok_or_else(|| {
         anyhow::anyhow!("GitHub CLI returned unexpected pull request output (missing updatedAt)")
     })?;
-    let head_ref_name = trimmed_nonempty(raw.head_ref_name).ok_or_else(|| {
+    let head_ref_name = trimmed_nonempty(raw.head_ref_name.clone()).ok_or_else(|| {
         anyhow::anyhow!("GitHub CLI returned unexpected pull request output (missing headRefName)")
     })?;
-    let base_ref_name = trimmed_nonempty(raw.base_ref_name).ok_or_else(|| {
+    let base_ref_name = trimmed_nonempty(raw.base_ref_name.clone()).ok_or_else(|| {
         anyhow::anyhow!("GitHub CLI returned unexpected pull request output (missing baseRefName)")
     })?;
     if raw.title.trim().is_empty() || raw.url.trim().is_empty() {
         bail!("GitHub CLI returned unexpected pull request output (empty title or url)");
     }
-    let merged_at = trimmed_nonempty(raw.merged_at);
+    let merged_at = trimmed_nonempty(raw.merged_at.clone());
     Ok(PrSummary {
         number: raw.number,
-        title: raw.title,
-        url: raw.url,
+        title: raw.title.clone(),
+        url: raw.url.clone(),
         // Upstream `toState`: a merged timestamp settles the state even
         // when the host's own state field says something else.
         state: summary_state(raw.state.as_deref(), merged_at.as_deref()).to_string(),
         is_draft: raw.is_draft,
         head_ref_name,
         base_ref_name,
-        closed_at: trimmed_nonempty(raw.closed_at),
+        closed_at: trimmed_nonempty(raw.closed_at.clone()),
         merged_at,
-        created_at: trimmed_nonempty(raw.created_at),
+        created_at: trimmed_nonempty(raw.created_at.clone()),
         updated_at,
-        author: raw.author.and_then(pr_summary_author),
+        author: raw.author.clone().and_then(pr_summary_author),
         additions: raw.additions.unwrap_or_default().max(0),
         deletions: raw.deletions.unwrap_or_default().max(0),
         changed_files: raw.changed_files.unwrap_or_default().max(0),
@@ -2482,8 +3084,8 @@ fn parse_pr_summary(stdout: &[u8]) -> Result<PrSummary> {
             .map(str::to_string),
         checks_state: checks_state(raw.status_check_rollup.as_deref().unwrap_or(&[]))
             .map(str::to_string),
-        mergeable: raw.mergeable,
-        head_sha: trimmed_nonempty(raw.head_ref_oid),
+        mergeable: raw.mergeable.clone(),
+        head_sha: trimmed_nonempty(raw.head_ref_oid.clone()),
     })
 }
 
@@ -3800,6 +4402,10 @@ mod tests {
             status: Some(status.to_string()),
             conclusion: Some(conclusion.to_string()),
             state: Some(state.to_string()),
+            name: None,
+            details_url: None,
+            target_url: None,
+            description: None,
         };
         assert_eq!(checks_state(&[]), None);
         assert_eq!(

@@ -102,6 +102,7 @@ const READ_METHODS: &[&str] = &[
     "pullRequests.detail",
     "pullRequests.checks",
     "pullRequests.summary",
+    "pullRequests.diffFileContents",
     "pullRequests.listStats",
     "pullRequests.preview",
     "pullRequests.routing",
@@ -487,6 +488,7 @@ async fn dispatch(
         | "pullRequests.detail"
         | "pullRequests.checks"
         | "pullRequests.summary"
+        | "pullRequests.diffFileContents"
         | "pullRequests.listStats"
         | "pullRequests.preview"
         | "pullRequests.routing"
@@ -897,6 +899,9 @@ async fn handle_unary(
         "pullRequests.detail" => pull_requests_detail(app, payload).await,
         "pullRequests.checks" => pull_requests_checks(app, payload).await,
         "pullRequests.summary" => pull_requests_summary(app, payload).await,
+        "pullRequests.diffFileContents" => {
+            pull_requests_diff_file_contents(app, payload).await
+        }
         "pullRequests.listStats" => pull_requests_list_stats(app, payload).await,
         "pullRequests.preview" => pull_requests_preview(app, payload).await,
         "pullRequests.routing" => pull_requests_routing(app, payload).await,
@@ -7295,6 +7300,20 @@ async fn pull_requests_detail(app: &App, payload: &Value) -> Result<Value, Strin
     if let Some(value) = cursor_origin_detail_value(app, payload).await? {
         return Ok(value);
     }
+    // GitHub: full detail (any state, real counts/reviewers/checks/access).
+    if let Ok(resolved) = resolve_ref(app, payload).await
+        && resolved.identity.kind == "github"
+    {
+        let cwd = std::path::Path::new(&resolved.project.path);
+        let detail = crate::forge::pr_detail(cwd, resolved.number, &resolved.repository)
+            .await
+            .map_err(|error| format!("{error:#}"))?;
+        return Ok(github_pr_detail_value(
+            &resolved.project,
+            &resolved.repository,
+            &detail,
+        ));
+    }
     let (project, list, pr) = find_pr(app, payload).await?;
     let title = if project.name.trim().is_empty() {
         project.path.clone()
@@ -7349,6 +7368,253 @@ async fn pull_requests_detail(app: &App, payload: &Value) -> Result<Value, Strin
     }))
 }
 
+/// Static GitHub capabilities, verbatim from upstream's
+/// `GitHubPullRequestProvider` CAPABILITIES.
+fn github_pr_capabilities() -> Value {
+    json!({
+        "diff": true,
+        "comment": true,
+        "actions": ["merge", "ready", "draft", "close", "reopen", "delete-branch",
+                    "update-branch", "enable-auto-merge", "disable-auto-merge",
+                    "revert", "approve-workflows"],
+        "mergeMethods": ["merge", "squash", "rebase"],
+        "deleteBranch": true,
+        "updateMethods": ["merge", "rebase"],
+        "search": true,
+        "reactions": true,
+        "mentions": true,
+        "referenceSigils": ["#"],
+        "viewedFiles": "host",
+        "review": {
+            "inlineComment": true,
+            "rangeComment": true,
+            "reply": true,
+            "resolve": true,
+            "verdicts": ["comment", "approve", "request-changes"],
+        },
+        "reviewers": { "request": true, "listCandidates": true, "searchCandidates": true },
+        "edit": { "changeRequest": true, "comment": true, "maintainerEdits": true },
+        "stacks": true,
+        "stackActions": true,
+        "stackAutoMerge": true,
+        "labels": true,
+        "checksAlwaysReport": true,
+        "withheldFileDiff": true,
+    })
+}
+
+fn github_pr_detail_value(
+    project: &crate::store::Project,
+    repository: &str,
+    detail: &crate::forge::PrDetail,
+) -> Value {
+    let s = &detail.summary;
+    let a = &detail.access;
+    let title = if project.name.trim().is_empty() {
+        project.path.clone()
+    } else {
+        project.name.clone()
+    };
+    let author = match &s.author {
+        Some(author) => json!({
+            "login": author.login,
+            "name": author.name,
+            "avatarUrl": author.avatar_url,
+        }),
+        None => Value::Null,
+    };
+    // Upstream `gitHubViewerPermissions` port.
+    let can_write = crate::forge::permission_can_write(a.viewer_permission.as_deref());
+    let can_triage = crate::forge::permission_can_triage(a.viewer_permission.as_deref());
+    let can_delete_branch = crate::forge::permission_can_write(a.head_viewer_permission.as_deref())
+        && !s.head_ref_name.is_empty();
+    let can_update_branch = a.viewer_can_update_branch && a.behind_by.is_some();
+    let mut actions: Vec<&str> = Vec::new();
+    if can_delete_branch {
+        actions.push("delete-branch");
+    }
+    if can_write {
+        actions.push("merge");
+        if a.auto_merge_allowed && !a.can_merge_now {
+            actions.push("enable-auto-merge");
+        }
+        actions.push("disable-auto-merge");
+        actions.push("revert");
+        actions.push("approve-workflows");
+    }
+    if a.viewer_can_update {
+        actions.extend(["ready", "draft", "close", "reopen"]);
+    }
+    if can_update_branch {
+        actions.push("update-branch");
+    }
+    let mut permissions = json!({
+        "actions": actions,
+        "comment": true,
+        "resolve": can_write || a.viewer_did_author,
+        "verdicts": if a.viewer_did_author {
+            json!(["comment"])
+        } else {
+            json!(["comment", "approve", "request-changes"])
+        },
+        "requestReviewers": can_write,
+        "labels": can_triage,
+        "maintainerEdits": a.can_edit_maintainer_edits,
+    });
+    if can_write {
+        permissions["stackRebase"] = json!(true);
+    }
+    if can_update_branch {
+        permissions["updateMethods"] = json!(["merge", "rebase"]);
+    }
+    let base_comparison = if s.state != "open" {
+        "unknown"
+    } else {
+        match a.behind_by {
+            Some(behind) if behind > 0 => "behind",
+            Some(_) => "up-to-date",
+            None => "unknown",
+        }
+    };
+    let mut value = json!({
+        "provider": "github",
+        "capabilities": github_pr_capabilities(),
+        "viewerPermissions": permissions,
+        "projectId": project.id.to_string(),
+        "projectTitle": title,
+        "workspaceRoot": project.path,
+        "repository": repository,
+        "number": s.number,
+        "title": s.title,
+        "body": detail.body,
+        "url": s.url,
+        "author": author,
+        "state": s.state,
+        "isDraft": s.is_draft,
+        "mergeability": pr_mergeability(&s.mergeable),
+        "additions": s.additions,
+        "deletions": s.deletions,
+        "changedFiles": s.changed_files,
+        "headBranch": s.head_ref_name,
+        "baseBranch": s.base_ref_name,
+        "createdAt": s.created_at.clone().unwrap_or_else(|| s.updated_at.clone()),
+        "updatedAt": s.updated_at,
+        "observedAt": now_millis(),
+        "mergedAt": s.merged_at,
+        "closedAt": s.closed_at,
+        "reviewers": detail.reviewers.iter().map(|r| {
+            let mut actor = json!({
+                "login": r.login,
+                "name": r.name,
+                "avatarUrl": r.avatar_url,
+            });
+            if r.is_bot {
+                actor["isBot"] = json!(true);
+            }
+            actor
+        }).collect::<Vec<_>>(),
+        "labels": detail.labels.iter().map(|l| {
+            let mut label = json!({ "name": l.name, "color": l.color });
+            if let Some(description) = &l.description {
+                label["description"] = json!(description);
+            }
+            label
+        }).collect::<Vec<_>>(),
+        "checks": detail.checks.iter().map(|c| json!({
+            "name": c.name,
+            "status": c.status,
+            "description": c.description,
+            "url": c.url,
+        })).collect::<Vec<_>>(),
+        "mergeCapabilities": {
+            "merge": a.merge_allowed,
+            "squash": a.squash_allowed,
+            "rebase": a.rebase_allowed,
+        },
+        "baseComparison": base_comparison,
+        "autoMergeEnabled": a.auto_merge_enabled,
+    });
+    if let Some(head_sha) = &s.head_sha {
+        value["headSha"] = json!(head_sha);
+    }
+    if let Some(name_with_owner) = &a.head_repository_name_with_owner {
+        value["headRepositoryNameWithOwner"] = json!(name_with_owner);
+    }
+    if let Some(sha) = &a.merge_commit_sha {
+        value["mergeCommitSha"] = json!(sha);
+    }
+    if let Some(login) = &a.merged_by_login {
+        value["mergedBy"] = json!({ "login": login, "name": null, "avatarUrl": null });
+    }
+    if let Some(behind_by) = a.behind_by {
+        value["behindBy"] = json!(behind_by);
+    }
+    if let Some(method) = &a.auto_merge_method {
+        value["autoMergeMethod"] = json!(method);
+    }
+    if let Some(maintainer) = a.maintainer_can_modify {
+        value["maintainerCanModify"] = json!(maintainer);
+    }
+    value
+}
+
+async fn pull_requests_diff_file_contents(app: &App, payload: &Value) -> Result<Value, String> {
+    let resolved = resolve_ref(app, payload).await?;
+    require_github_identity(&resolved.identity)?;
+    let old_path = payload_str(payload, "oldPath")?.trim().to_string();
+    let new_path = payload_str(payload, "newPath")?.trim().to_string();
+    if old_path.is_empty() || new_path.is_empty() {
+        return Err("oldPath and newPath must be non-empty".to_string());
+    }
+    let change_type = payload_str(payload, "changeType")?.trim().to_string();
+    let commit = payload
+        .get("commit")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
+    let cwd = std::path::Path::new(&resolved.project.path);
+    let (old_contents, new_contents) = crate::forge::pr_diff_file_contents(
+        cwd,
+        &resolved.repository,
+        resolved.number,
+        commit,
+        &change_type,
+        &old_path,
+        &new_path,
+    )
+    .await
+    .map_err(|error| format!("{error:#}"))?;
+    Ok(json!({ "oldContents": old_contents, "newContents": new_contents }))
+}
+
+/// Shared core for upstream `POST /api/pull-requests/diff`.
+pub(crate) async fn pull_requests_diff(app: &App, payload: &Value) -> Result<Value, String> {
+    let resolved = resolve_ref(app, payload).await?;
+    require_github_identity(&resolved.identity)?;
+    let cursor = payload.get("cursor").and_then(Value::as_str);
+    let path = payload
+        .get("path")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
+    let cwd = std::path::Path::new(&resolved.project.path);
+    let diff = crate::forge::pr_diff_patch(
+        cwd,
+        &resolved.repository,
+        resolved.number,
+        cursor,
+        path,
+    )
+    .await
+    .map_err(|error| format!("{error:#}"))?;
+    Ok(json!({
+        "patch": diff.patch,
+        "truncated": diff.truncated,
+        "nextCursor": diff.next_cursor,
+        "withheldFilesReadable": true,
+    }))
+}
+
 async fn pull_requests_checks(app: &App, payload: &Value) -> Result<Value, String> {
     // Cursor Origin reads its head commit's real check runs.
     {
@@ -7378,6 +7644,28 @@ async fn pull_requests_checks(app: &App, payload: &Value) -> Result<Value, Strin
                 }
             }
         }
+    }
+    if let Ok(resolved) = resolve_ref(app, payload).await
+        && resolved.identity.kind == "github"
+    {
+        let cwd = std::path::Path::new(&resolved.project.path);
+        let detail = crate::forge::pr_detail(cwd, resolved.number, &resolved.repository)
+            .await
+            .map_err(|error| format!("{error:#}"))?;
+        let state = detail
+            .summary
+            .checks_state
+            .clone()
+            .unwrap_or_else(|| "passing".to_string());
+        return Ok(json!({
+            "state": state,
+            "checks": detail.checks.iter().map(|c| json!({
+                "name": c.name,
+                "status": c.status,
+                "description": c.description,
+                "url": c.url,
+            })).collect::<Vec<_>>(),
+        }));
     }
     let (_project, _list, pr) = find_pr(app, payload).await?;
     let Some(summary) = pr.check_summary else {

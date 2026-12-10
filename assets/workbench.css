@@ -1866,6 +1866,79 @@ body.workspace-app .draft-view .composer-form { min-height: 112px; margin-bottom
 .appearance-preview-line { height: 8px; width: 68%; }
 .appearance-preview-inspector { height: 32px; width: 26%; position: absolute; right: 4px; top: 4px; }
 .appearance-preview-composer { height: 24px; width: 63%; position: absolute; bottom: 5px; }
+/* Themes library (Settings → Appearance): cards with gradient orbs. */
+.themes-head { display: flex; align-items: center; justify-content: space-between; gap: 12px; flex-wrap: wrap; margin-bottom: 10px; }
+.themes-head .settings-section-title { margin: 0; }
+.themes-head-actions { display: flex; gap: 8px; }
+.theme-grid { display: grid; grid-template-columns: repeat(3,minmax(0,1fr)); gap: 10px; }
+.theme-card { border: 1px solid var(--border); border-radius: 12px; background: var(--card); padding: 14px 12px 10px; display: grid; gap: 12px; }
+.theme-card-orbs { display: flex; justify-content: center; gap: 10px; }
+.theme-orb-form { display: contents; }
+.theme-orb { position: relative; width: 56px; height: 56px; border-radius: 999px; border: 2px solid transparent; background: transparent; padding: 3px; cursor: pointer; display: grid; place-items: center; }
+.theme-orb.is-active { border-color: var(--ring); }
+.theme-orb-swatch { display: block; width: 100%; height: 100%; border-radius: 999px; overflow: hidden; }
+.thread-details-controls { display: flex; flex-wrap: wrap; gap: 6px 14px; align-items: center; }
+.thread-details-controls label { display: inline-flex; align-items: center; gap: 5px; white-space: nowrap; }
+.thread-details-controls input[type="number"] { width: 52px; }
+.settings-row > div:first-child { min-width: 190px; }
+.sidebar-token-row select { width: auto; }
+.theme-orb-badge { position: absolute; right: -2px; bottom: -2px; width: 16px; height: 16px; border-radius: 999px; background: var(--popover); color: var(--foreground); border: 1px solid var(--border); font-size: 10px; line-height: 14px; display: grid; place-items: center; }
+.theme-card-foot { display: flex; align-items: center; gap: 4px; }
+.theme-card-label { font-size: 13px; font-weight: 500; margin-right: auto; }
+.theme-card-action { display: contents; }
+.theme-action-btn { display: inline-grid; place-items: center; width: 24px; height: 24px; border-radius: 6px; border: 0; background: transparent; color: var(--muted-foreground); font-size: 13px; cursor: pointer; text-decoration: none; }
+.theme-action-btn:hover { background: var(--accent); color: var(--foreground); }
+.theme-action-btn.is-danger:hover { color: var(--error-foreground); }
+.theme-editor { margin-top: 12px; border: 1px solid var(--border); border-radius: 12px; background: var(--card); padding: 10px 14px; }
+.theme-editor > summary { cursor: pointer; font-weight: 600; font-size: 14px; }
+.theme-editor-form { display: grid; gap: 10px; margin-top: 12px; }
+.theme-field { display: grid; gap: 4px; font-size: 13px; }
+.theme-field input, .theme-field select, .theme-field textarea { width: 100%; }
+.theme-css-field textarea { font-family: var(--font-mono); font-size: 12px; }
+.theme-editor-actions { display: flex; justify-content: flex-end; gap: 8px; }
+.theme-field-hint { color: var(--muted-foreground); font-size: 12px; margin: 0; }
+.theme-import-divider { text-align: center; color: var(--muted-foreground); font-size: 11px; letter-spacing: .08em; margin: 16px 0 4px; }
+.theme-file-hint { color: var(--muted-foreground); font-size: 12px; }
+.theme-vsx-search { display: flex; gap: 8px; }
+.theme-vsx-search input { flex: 1; }
+.theme-vsx-popular { display: flex; align-items: center; gap: 6px; flex-wrap: wrap; font-size: 12px; color: var(--muted-foreground); }
+.theme-chip { padding: 2px 8px; font-size: 12px; }
+.theme-vsx-result { display: flex; align-items: center; justify-content: space-between; gap: 8px; padding: 6px 0; border-bottom: 1px solid var(--border); font-size: 13px; }
+/* Sidebar thread rows (layout tokens + customize preview). */
+.sidebar-spacer { flex: 1 1 auto; min-width: 8px; }
+.sidebar-token { display: inline-flex; align-items: center; gap: 4px; white-space: nowrap; }
+.sidebar-token .ui-icon { width: 14px; height: 14px; }
+.sidebar-line-middle { display: flex; min-width: 0; }
+.thread-item-title.is-wrap { white-space: normal; display: -webkit-box; -webkit-line-clamp: 2; -webkit-box-orient: vertical; }
+.sidebar-rows-same .thread-item { min-height: 4.25rem; }
+.sidebar-customize { border-top: 1px solid var(--border); margin-top: 16px; padding-top: 14px; display: grid; gap: 10px; }
+.sidebar-customize h4 { margin: 0; font-size: 14px; }
+.sidebar-preview { border: 1px solid var(--border); border-radius: 12px; background: var(--card); padding: 10px; display: grid; gap: 4px; max-width: 420px; }
+.sidebar-preview-row { pointer-events: none; }
+.sidebar-token-row { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; padding: 5px 0; border-bottom: 1px solid color-mix(in srgb, var(--border) 60%, transparent); font-size: 13px; }
+.sidebar-token-label { min-width: 150px; font-weight: 500; }
+.sidebar-token-row input[type="number"] { width: 64px; }
+.sidebar-height { border: 0; display: flex; gap: 16px; align-items: center; margin: 0; padding: 0; }
+.sidebar-height legend { font-size: 13px; font-weight: 500; margin-right: 4px; }
+/* Effort display in the composer (Settings → Appearance). */
+.effort-bars { display: none; align-items: flex-end; gap: 2px; margin-left: 6px; }
+.effort-bars > span { display: block; width: 4px; border-radius: 2px; background: var(--muted-foreground); opacity: .35; }
+.effort-bars > span:nth-child(1) { height: 6px; }
+.effort-bars > span:nth-child(2) { height: 9px; }
+.effort-bars > span:nth-child(3) { height: 12px; }
+.effort-bars > span:nth-child(4) { height: 15px; }
+html[data-effort-display="bars"] .effort-bars { display: inline-flex; }
+html[data-effort-display="bars"] .reasoning-label { display: none; }
+.effort-bars[data-effort-level="low"] > span:nth-child(1),
+.effort-bars[data-effort-level="medium"] > span:nth-child(-n+2),
+.effort-bars[data-effort-level="high"] > span:nth-child(-n+3),
+.effort-bars[data-effort-level="xhigh"] > span { background: var(--primary); opacity: 1; }
+/* Math rendering (Settings → Appearance) typeset spans. */
+.math { font-family: Georgia, "Times New Roman", serif; font-style: italic; }
+.math-display { display: block; text-align: center; margin: .75em 0; font-size: 1.08em; }
+/* Thread-details sections in the inspector card. */
+.inspector-detail-section h2 { font-size: 13px; margin: 0 0 6px; }
+@media (max-width: 650px) { .theme-grid { grid-template-columns: repeat(2,minmax(0,1fr)); } }
 @media (max-width: 650px) {
   .settings-shell { grid-template-columns: 1fr; }
   .settings-nav { grid-template-columns: repeat(2,minmax(0,1fr)); padding-top: 0; }

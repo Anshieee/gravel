@@ -93,8 +93,20 @@ pub struct Thread {
     pub cwd: String,
     pub archived: bool,
     pub pinned: bool,
+    pub updated_at: i64,
     #[serde(skip)]
     pub session_id: Option<String>,
+}
+
+/// Per-thread sidebar-row extras (Settings → Appearance sidebar thread
+/// rows): linked-issue count, first linked pull request number and
+/// child-agent (subagent) count. Branch and running-terminal counts are
+/// host facts the web layer adds at render time.
+#[derive(Debug, Clone, Default)]
+pub struct ThreadSidebarExtra {
+    pub issues: usize,
+    pub pull_request: Option<i64>,
+    pub subagents: usize,
 }
 
 #[derive(Clone)]
@@ -281,7 +293,7 @@ pub struct Snapshot {
 
 const THREAD_COLUMNS: &str =
     "id, project_id, title, provider, model, status, writable, cwd, archived, session_id,
-    EXISTS(SELECT 1 FROM thread_pins WHERE thread_id = threads.id) AS pinned";
+    EXISTS(SELECT 1 FROM thread_pins WHERE thread_id = threads.id) AS pinned, updated_at";
 
 impl Store {
     pub fn open(path: &Path) -> Result<Self> {
@@ -1386,6 +1398,70 @@ impl Store {
         })
     }
 
+    /// Sidebar-row extras for every thread (linked issues, first linked
+    /// pull request, child-agent count) in three grouped queries.
+    pub(crate) fn sidebar_extras(
+        &self,
+    ) -> Result<std::collections::HashMap<i64, ThreadSidebarExtra>> {
+        self.query(|conn| {
+            let mut extras: std::collections::HashMap<i64, ThreadSidebarExtra> =
+                std::collections::HashMap::new();
+            {
+                let mut stmt = conn.prepare(
+                    "SELECT thread_id, COUNT(*) FROM thread_issues GROUP BY thread_id",
+                )?;
+                let rows = stmt
+                    .query_map([], |row| Ok((row.get::<_, i64>(0)?, row.get::<_, i64>(1)?)))?
+                    .collect::<rusqlite::Result<Vec<_>>>()?;
+                for (thread_id, count) in rows {
+                    extras.entry(thread_id).or_default().issues = count.max(0) as usize;
+                }
+            }
+            {
+                let mut stmt = conn.prepare(
+                    "SELECT thread_id, number FROM thread_pull_requests \
+                     ORDER BY thread_id, linked_at, id",
+                )?;
+                let rows = stmt
+                    .query_map([], |row| Ok((row.get::<_, i64>(0)?, row.get::<_, i64>(1)?)))?
+                    .collect::<rusqlite::Result<Vec<_>>>()?;
+                for (thread_id, number) in rows {
+                    let entry = extras.entry(thread_id).or_default();
+                    if entry.pull_request.is_none() {
+                        entry.pull_request = Some(number);
+                    }
+                }
+            }
+            {
+                let mut stmt = conn.prepare(
+                    "SELECT parent_id, COUNT(*) FROM delegations GROUP BY parent_id",
+                )?;
+                let rows = stmt
+                    .query_map([], |row| Ok((row.get::<_, i64>(0)?, row.get::<_, i64>(1)?)))?
+                    .collect::<rusqlite::Result<Vec<_>>>()?;
+                for (thread_id, count) in rows {
+                    extras.entry(thread_id).or_default().subagents = count.max(0) as usize;
+                }
+            }
+            Ok(extras)
+        })
+    }
+
+    /// Total recorded provider tokens for one thread (the thread-details
+    /// Usage limits / Context window surfaces).
+    pub(crate) fn thread_token_total(&self, thread_id: i64) -> Result<i64> {
+        self.query(|conn| {
+            let total: i64 = conn.query_row(
+                "SELECT COALESCE(SUM(uncached_input_tokens + cached_input_tokens \
+                 + cache_creation_tokens + output_tokens + reasoning_tokens), 0) \
+                 FROM usage_records WHERE thread_id = ?1",
+                [thread_id],
+                |row| row.get(0),
+            )?;
+            Ok(total)
+        })
+    }
+
     pub(crate) fn set_thread_settled(&self, id: i64, settled: bool) -> Result<bool> {
         self.query(|conn| {
             let tx = conn.transaction()?;
@@ -1924,7 +2000,8 @@ impl Store {
             let mut stmt = conn.prepare(
                 "SELECT t.id, t.project_id, t.title, t.provider, t.model, t.status,
                         t.writable, t.cwd, t.archived, t.session_id,
-                        EXISTS(SELECT 1 FROM thread_pins WHERE thread_id = t.id) AS pinned
+                        EXISTS(SELECT 1 FROM thread_pins WHERE thread_id = t.id) AS pinned,
+                        t.updated_at
                  FROM threads t
                  JOIN thread_pull_requests l ON l.thread_id = t.id
                  WHERE l.host = ?1 COLLATE NOCASE AND l.repository = ?2 COLLATE NOCASE
@@ -3028,6 +3105,7 @@ fn thread_row(row: &Row<'_>) -> rusqlite::Result<Thread> {
         archived: row.get(8)?,
         session_id: row.get(9)?,
         pinned: row.get(10)?,
+        updated_at: row.get(11).unwrap_or(0),
     })
 }
 

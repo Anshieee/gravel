@@ -1687,7 +1687,16 @@ async fn appearance_width_and_glass_preferences_persist_and_about_rows_render() 
     let page = text(get(&router, "/settings/appearance").await?).await?;
     assert!(page.contains("Chat width"), "{page}");
     assert!(page.contains("Glass opacity"), "{page}");
-    assert!(page.contains("workbench_chat_width"), "appearance script: {page}");
+    assert!(
+        page.contains("src=\"/workbench-appearance.js\""),
+        "appearance script tag: {page}"
+    );
+    let appearance_js = text(get(&router, "/workbench-appearance.js").await?).await?;
+    assert!(
+        appearance_js.contains("workbench_chat_width")
+            && appearance_js.contains("workbench_theme_halves"),
+        "{appearance_js}"
+    );
     assert!(page.contains("<option value=\"wide\""), "{page}");
 
     let changed = form(&router, "/settings/appearance", "chat_width=wide".into()).await?;
@@ -1754,11 +1763,18 @@ async fn appearance_remainder_preferences_persist_and_apply() -> Result<()> {
         "Terminal font",
         "Font smoothing",
         "<option value=\"full\"",
+    ] {
+        assert!(page.contains(needle), "missing {needle}: {page}");
+    }
+    // The appearance script is external (the shells' CSP refuses
+    // inline scripts); its consumers ride the served asset.
+    let appearance_js = text(get(&router, "/workbench-appearance.js").await?).await?;
+    for needle in [
         "workbench_appearance_contrast",
         "workbench_font_size_interface",
         "envIdentification",
     ] {
-        assert!(page.contains(needle), "missing {needle}: {page}");
+        assert!(appearance_js.contains(needle), "missing {needle}: {appearance_js}");
     }
 
     let post = |body: String| {
@@ -1845,6 +1861,549 @@ async fn appearance_remainder_preferences_persist_and_apply() -> Result<()> {
     assert!(css.contains("env-version-pill"), "{css}");
     assert!(css.contains("--appearance-contrast-border-boost"), "{css}");
     assert!(css.contains("--html-preview-max-width"), "{css}");
+    Ok(())
+}
+
+#[tokio::test]
+async fn appearance_theme_library_sidebar_layout_effort_and_math() -> Result<()> {
+    fn pct(value: &str) -> String {
+        let mut out = String::new();
+        for byte in value.bytes() {
+            if byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'_' | b'.') {
+                out.push(byte as char);
+            } else {
+                out.push_str(&format!("%{byte:02X}"));
+            }
+        }
+        out
+    }
+    fn cookie_pair(response: &Response, name: &str) -> Option<String> {
+        response
+            .headers()
+            .get_all(header::SET_COOKIE)
+            .iter()
+            .filter_map(|value| value.to_str().ok())
+            .filter_map(|cookie| cookie.split(';').next())
+            .find(|pair| pair.starts_with(&format!("{name}=")))
+            .map(str::to_string)
+    }
+    async fn get_cookies(router: &Router, path: &str, cookies: &[String]) -> Result<Response> {
+        Ok(router
+            .clone()
+            .oneshot(
+                Request::get(path)
+                    .header(header::HOST, "127.0.0.1:7878")
+                    .header(header::COOKIE, cookies.join("; "))
+                    .body(Body::empty())?,
+            )
+            .await?)
+    }
+    async fn post_cookies(
+        router: &Router,
+        path: &str,
+        body: String,
+        cookies: &[String],
+    ) -> Result<Response> {
+        Ok(router
+            .clone()
+            .oneshot(
+                Request::post(path)
+                    .header(header::HOST, "127.0.0.1:7878")
+                    .header(header::ORIGIN, "http://127.0.0.1:7878")
+                    .header(header::CONTENT_TYPE, "application/x-www-form-urlencoded")
+                    .header(header::COOKIE, cookies.join("; "))
+                    .body(Body::from(body))?,
+            )
+            .await?)
+    }
+
+    let directory = tempfile::tempdir()?;
+    let store = Store::open(Path::new(":memory:"))?;
+    let project = store.add_project(directory.path().to_str().unwrap(), "Demo")?;
+    let thread = store.add_thread(
+        project.id,
+        &project.path,
+        &workbench::store::ThreadSettings {
+            title: "Theme thread".into(),
+            provider: "codex".into(),
+            model: Some("gpt-test".into()),
+            writable: true,
+        },
+    )?;
+    store.link_pull_request_with_url(
+        thread.id,
+        "github.com",
+        "o/r",
+        42,
+        "https://example.com/pr/42",
+    )?;
+    let router = Server::new(store, directory.path().join("worktrees"), None, None)?.router();
+
+    // --- Theme library renders with upstream's cards -------------------
+    let page = text(get(&router, "/settings/appearance").await?).await?;
+    for needle in [
+        "Themes",
+        "Create theme",
+        "Add theme",
+        "T3 Code",
+        "T3 Chat",
+        "Grove",
+        "Ocean",
+        "Ember",
+        "Iris",
+        "data-theme-library-card",
+        "Sidebar thread rows",
+        "Customize",
+        "Fit each thread",
+        "Same height",
+        "Add dynamic workflows to mobile",
+        "Search community themes",
+        "OR IMPORT A FILE",
+        "Drop T3 Code or VS Code .json files",
+        "Theme JSON",
+        "Dracula",
+        "Catppuccin",
+        "Tokyo Night",
+    ] {
+        assert!(page.contains(needle), "missing {needle}: {page}");
+    }
+    assert_eq!(page.matches("data-theme-library-card").count(), 6, "{page}");
+    let appearance_js = text(get(&router, "/workbench-appearance.js").await?).await?;
+    assert!(appearance_js.contains("workbench_theme_halves"), "{appearance_js}");
+    assert!(appearance_js.contains("workbench_custom_themes"), "{appearance_js}");
+    assert!(appearance_js.contains("\"grove\""), "{appearance_js}");
+
+    // --- Selecting a built-in half persists ---------------------------
+    let response = form(
+        &router,
+        "/settings/appearance",
+        "appearance_row=theme-half&theme_id=grove&theme_half=dark".into(),
+    )
+    .await?;
+    assert_eq!(response.status(), StatusCode::SEE_OTHER, "{response:?}");
+    assert_eq!(
+        cookie_pair(&response, "workbench_theme_halves").as_deref(),
+        Some("workbench_theme_halves=light:default,dark:grove")
+    );
+    let response = form(
+        &router,
+        "/settings/appearance",
+        "appearance_row=theme-half&theme_id=nope&theme_half=dark".into(),
+    )
+    .await?;
+    assert_eq!(response.status(), StatusCode::BAD_REQUEST);
+
+    // --- Create a custom theme -----------------------------------------
+    let response = form(
+        &router,
+        "/settings/appearance",
+        "appearance_row=theme-create&theme_name=Rosewood&theme_appearance=light&theme_background=%23fcfcfc&theme_accent=%231b4ed8"
+            .into(),
+    )
+    .await?;
+    assert_eq!(response.status(), StatusCode::SEE_OTHER, "{response:?}");
+    let customs_cookie = cookie_pair(&response, "workbench_custom_themes")
+        .expect("custom themes cookie");
+    assert!(customs_cookie.contains("rosewood"), "{customs_cookie}");
+    assert!(customs_cookie.contains("Rosewood"), "{customs_cookie}");
+    assert_eq!(
+        cookie_pair(&response, "workbench_theme_halves").as_deref(),
+        Some("workbench_theme_halves=light:rosewood,dark:default")
+    );
+    let response = form(
+        &router,
+        "/settings/appearance",
+        "appearance_row=theme-create&theme_name=&theme_appearance=light&theme_background=%23ffffff&theme_accent=%23000000"
+            .into(),
+    )
+    .await?;
+    assert_eq!(response.status(), StatusCode::BAD_REQUEST);
+    let body = text(response).await?;
+    assert!(body.contains("Name your theme first."), "{body}");
+    let response = form(
+        &router,
+        "/settings/appearance",
+        "appearance_row=theme-create&theme_name=Bad&theme_appearance=light&theme_background=url(x)&theme_accent=%23000000"
+            .into(),
+    )
+    .await?;
+    assert_eq!(response.status(), StatusCode::BAD_REQUEST);
+
+    // The new card renders, with an edit link that prefills the form.
+    let page = text(
+        get_cookies(&router, "/settings/appearance", &[customs_cookie.clone()]).await?,
+    )
+    .await?;
+    assert!(page.contains("data-theme-id=\"rosewood\""), "{page}");
+    assert!(page.contains("?edit=rosewood"), "{page}");
+    let page = text(
+        get_cookies(&router, "/settings/appearance?edit=rosewood", &[customs_cookie.clone()])
+            .await?,
+    )
+    .await?;
+    assert!(page.contains("Update theme"), "{page}");
+    assert!(page.contains("value=\"Rosewood\""), "{page}");
+
+    // --- Import T3 and VS Code theme files ------------------------------
+    let t3_json = r##"{"version":1,"name":"Imported Pine","appearance":"dark","colors":{"background":"#101418","accent":"#22c55e","foreground":"#e2e8f0"}}"##;
+    let response = post_cookies(
+        &router,
+        "/settings/appearance",
+        format!("appearance_row=theme-import&theme_json={}", pct(t3_json)),
+        &[customs_cookie.clone()],
+    )
+    .await?;
+    assert_eq!(response.status(), StatusCode::SEE_OTHER, "{response:?}");
+    let customs_cookie =
+        cookie_pair(&response, "workbench_custom_themes").expect("custom themes cookie");
+    assert!(customs_cookie.contains("imported-pine"), "{customs_cookie}");
+
+    let vscode_json = r##"{"name":"night-owl-theme","type":"dark","colors":{"editor.background":"#0b1220","editor.foreground":"#d6deeb","sideBar.background":"#0d1526","button.background":"#7fdbca"}}"##;
+    let response = post_cookies(
+        &router,
+        "/settings/appearance",
+        format!("appearance_row=theme-import&theme_json={}", pct(vscode_json)),
+        &[customs_cookie.clone()],
+    )
+    .await?;
+    assert_eq!(response.status(), StatusCode::SEE_OTHER, "{response:?}");
+    let customs_cookie =
+        cookie_pair(&response, "workbench_custom_themes").expect("custom themes cookie");
+    assert!(customs_cookie.contains("night-owl-theme-vscode"), "{customs_cookie}");
+    assert!(customs_cookie.contains("Night%20Owl%20Theme"), "{customs_cookie}");
+
+    for (json, needle) in [
+        ("not json", "That theme file is not valid JSON."),
+        ("[1,2]", "Theme files must contain a JSON object."),
+        (
+            r##"{"name":"x","colors":{"editor.foreground":"#ffffff"}}"##,
+            "editor.background",
+        ),
+    ] {
+        let response = post_cookies(
+            &router,
+            "/settings/appearance",
+            format!("appearance_row=theme-import&theme_json={}", pct(json)),
+            &[customs_cookie.clone()],
+        )
+        .await?;
+        assert_eq!(response.status(), StatusCode::BAD_REQUEST, "{json}");
+        let body = text(response).await?;
+        assert!(body.contains(needle), "{needle}: {body}");
+    }
+
+    // --- Duplicate, update, export, remove -------------------------------
+    let response = post_cookies(
+        &router,
+        "/settings/appearance",
+        "appearance_row=theme-duplicate&theme_id=ocean".into(),
+        &[customs_cookie.clone()],
+    )
+    .await?;
+    assert_eq!(response.status(), StatusCode::SEE_OTHER, "{response:?}");
+    let customs_cookie =
+        cookie_pair(&response, "workbench_custom_themes").expect("custom themes cookie");
+    assert!(customs_cookie.contains("ocean-1"), "{customs_cookie}");
+
+    let response = get_cookies(
+        &router,
+        "/settings/appearance/theme-export?id=grove",
+        &[customs_cookie.clone()],
+    )
+    .await?;
+    assert_eq!(response.status(), StatusCode::OK);
+    assert!(response
+        .headers()[header::CONTENT_DISPOSITION]
+        .to_str()?
+        .contains("grove.json"));
+    let exported = text(response).await?;
+    assert!(exported.contains("\"Grove\""), "{exported}");
+    assert!(exported.contains("oklch"), "{exported}");
+
+    let response = post_cookies(
+        &router,
+        "/settings/appearance",
+        "appearance_row=theme-update&theme_edit_id=rosewood&theme_name=Rosewood%20Two&theme_appearance=dark&theme_background=%23111111&theme_accent=%23ff0000".into(),
+        &[customs_cookie.clone()],
+    )
+    .await?;
+    assert_eq!(response.status(), StatusCode::SEE_OTHER, "{response:?}");
+    let customs_cookie =
+        cookie_pair(&response, "workbench_custom_themes").expect("custom themes cookie");
+    assert!(customs_cookie.contains("Rosewood%20Two"), "{customs_cookie}");
+
+    let response = post_cookies(
+        &router,
+        "/settings/appearance",
+        "appearance_row=theme-remove&theme_id=rosewood".into(),
+        &[customs_cookie.clone()],
+    )
+    .await?;
+    assert_eq!(response.status(), StatusCode::SEE_OTHER, "{response:?}");
+    let customs_cookie =
+        cookie_pair(&response, "workbench_custom_themes").expect("custom themes cookie");
+    assert!(!customs_cookie.contains("rosewood"), "{customs_cookie}");
+
+    // --- Sidebar layout: move branch visible, title wrap, same height ----
+    let sidebar_body = concat!(
+        "appearance_row=sidebar-layout&sidebar_row_height=same",
+        "&sbl_project_icon=top&sbp_project_icon=1",
+        "&sbl_project_name=top&sbp_project_name=2",
+        "&sbl_time_status=top&sbp_time_status=3",
+        "&sbl_title=middle&sbf_title=wrap&sbp_title=1",
+        "&sbl_environment=bottom&sbf_environment=compact&sbp_environment=1",
+        "&sbl_terminals=bottom&sbp_terminals=2",
+        "&sbl_subagents=bottom&sbp_subagents=3",
+        "&sbl_pull_request=bottom&sbp_pull_request=4",
+        "&sbl_issues=bottom&sbp_issues=5",
+        "&sbl_provider=bottom&sbp_provider=6",
+        "&sbl_branch=bottom&sbf_branch=wide&sbp_branch=7",
+    );
+    let response = form(&router, "/settings/appearance", sidebar_body.into()).await?;
+    assert_eq!(response.status(), StatusCode::SEE_OTHER, "{response:?}");
+    let layout_cookie =
+        cookie_pair(&response, "workbench_sidebar_row_layout").expect("layout cookie");
+    let thread_page = text(
+        get_cookies(&router, &format!("/?thread={}", thread.id), &[layout_cookie.clone()])
+            .await?,
+    )
+    .await?;
+    assert!(thread_page.contains("sidebar-rows-same"), "{thread_page}");
+    assert!(thread_page.contains("thread-item-title is-wrap"), "{thread_page}");
+    assert!(thread_page.contains("data-sidebar-token=\"pullRequest\""), "{thread_page}");
+    assert!(thread_page.contains(">42<") || thread_page.contains("42"), "{thread_page}");
+    assert!(thread_page.contains("data-sidebar-token=\"environment\""), "{thread_page}");
+
+    let response = form(
+        &router,
+        "/settings/appearance",
+        "appearance_row=sidebar-layout&sbl_title=sideways".into(),
+    )
+    .await?;
+    assert_eq!(response.status(), StatusCode::BAD_REQUEST);
+
+    let response = post_cookies(
+        &router,
+        "/settings/appearance",
+        "appearance_row=sidebar-reset".into(),
+        &[layout_cookie.clone()],
+    )
+    .await?;
+    assert_eq!(response.status(), StatusCode::SEE_OTHER);
+    assert_eq!(
+        cookie_pair(&response, "workbench_sidebar_row_layout").as_deref(),
+        Some("workbench_sidebar_row_layout=")
+    );
+
+    // --- Effort picker + bars consumer ----------------------------------
+    let response = form(
+        &router,
+        &format!("/thread/{}/settings", thread.id),
+        "title=Theme+thread&provider=codex&model=gpt-test&effort=high".into(),
+    )
+    .await?;
+    assert_eq!(response.status(), StatusCode::SEE_OTHER, "{response:?}");
+    let thread_page = text(get(&router, &format!("/?thread={}", thread.id)).await?).await?;
+    assert!(thread_page.contains("data-effort-level=\"high\""), "{thread_page}");
+    assert!(thread_page.contains("value=\"gpt-test\""), "{thread_page}");
+    assert!(thread_page.contains("<option value=\"high\" selected>"), "{thread_page}");
+    let css = text(get(&router, "/workbench.css").await?).await?;
+    assert!(css.contains("[data-effort-level=\"high\"]"), "{css}");
+    assert!(css.contains("data-effort-display=\"bars\""), "{css}");
+    let response = form(
+        &router,
+        &format!("/thread/{}/settings", thread.id),
+        "title=Theme+thread&provider=codex&model=gpt-test&effort=turbo".into(),
+    )
+    .await?;
+    assert_eq!(response.status(), StatusCode::BAD_REQUEST, "{response:?}");
+
+    // --- Thread-details sections follow the toggles ----------------------
+    let page = text(
+        get_cookies(
+            &router,
+            &format!("/?thread={}", thread.id),
+            &["workbench_thread_details=environment,tasks,machineLoad".to_string()],
+        )
+        .await?,
+    )
+    .await?;
+    assert!(page.contains("data-thread-detail=\"tasks\""), "{page}");
+    assert!(page.contains("data-thread-detail=\"machineLoad\""), "{page}");
+    assert!(!page.contains("data-thread-detail=\"servers\""), "{page}");
+    let page = text(
+        get_cookies(
+            &router,
+            &format!("/?thread={}", thread.id),
+            &["workbench_thread_details=environment".to_string()],
+        )
+        .await?,
+    )
+    .await?;
+    assert!(!page.contains("data-thread-detail=\"tasks\""), "{page}");
+
+    Ok(())
+}
+
+#[tokio::test]
+async fn appearance_vsx_search_and_import_over_loopback_stub() -> Result<()> {
+    fn crc32(data: &[u8]) -> u32 {
+        let mut table = [0u32; 256];
+        for (index, entry) in table.iter_mut().enumerate() {
+            let mut crc = index as u32;
+            for _ in 0..8 {
+                crc = if crc & 1 != 0 { 0xedb8_8320 ^ (crc >> 1) } else { crc >> 1 };
+            }
+            *entry = crc;
+        }
+        let mut crc = 0xffff_ffffu32;
+        for byte in data {
+            crc = table[((crc ^ u32::from(*byte)) & 0xff) as usize] ^ (crc >> 8);
+        }
+        crc ^ 0xffff_ffff
+    }
+    fn stored_zip(entries: &[(&str, &[u8])]) -> Vec<u8> {
+        let mut out: Vec<u8> = Vec::new();
+        let mut central: Vec<u8> = Vec::new();
+        for (name, data) in entries {
+            let crc = crc32(data);
+            let offset = out.len() as u32;
+            let push_u16 = |buffer: &mut Vec<u8>, value: u16| buffer.extend_from_slice(&value.to_le_bytes());
+            let push_u32 = |buffer: &mut Vec<u8>, value: u32| buffer.extend_from_slice(&value.to_le_bytes());
+            push_u32(&mut out, 0x0403_4b50);
+            push_u16(&mut out, 20);
+            push_u16(&mut out, 0);
+            push_u16(&mut out, 0);
+            push_u16(&mut out, 0);
+            push_u16(&mut out, 0);
+            push_u32(&mut out, crc);
+            push_u32(&mut out, data.len() as u32);
+            push_u32(&mut out, data.len() as u32);
+            push_u16(&mut out, name.len() as u16);
+            push_u16(&mut out, 0);
+            out.extend_from_slice(name.as_bytes());
+            out.extend_from_slice(data);
+            push_u32(&mut central, 0x0201_4b50);
+            push_u16(&mut central, 20);
+            push_u16(&mut central, 20);
+            push_u16(&mut central, 0);
+            push_u16(&mut central, 0);
+            push_u16(&mut central, 0);
+            push_u16(&mut central, 0);
+            push_u32(&mut central, crc);
+            push_u32(&mut central, data.len() as u32);
+            push_u32(&mut central, data.len() as u32);
+            push_u16(&mut central, name.len() as u16);
+            push_u16(&mut central, 0);
+            push_u16(&mut central, 0);
+            push_u16(&mut central, 0);
+            push_u16(&mut central, 0);
+            push_u32(&mut central, 0);
+            push_u32(&mut central, offset);
+            central.extend_from_slice(name.as_bytes());
+        }
+        let cd_offset = out.len() as u32;
+        out.extend_from_slice(&central);
+        let push_u16 = |buffer: &mut Vec<u8>, value: u16| buffer.extend_from_slice(&value.to_le_bytes());
+        let push_u32 = |buffer: &mut Vec<u8>, value: u32| buffer.extend_from_slice(&value.to_le_bytes());
+        push_u32(&mut out, 0x0605_4b50);
+        push_u16(&mut out, 0);
+        push_u16(&mut out, 0);
+        push_u16(&mut out, entries.len() as u16);
+        push_u16(&mut out, entries.len() as u16);
+        push_u32(&mut out, central.len() as u32);
+        push_u32(&mut out, cd_offset);
+        push_u16(&mut out, 0);
+        out
+    }
+
+    let manifest = br#"{"contributes":{"themes":[{"label":"Dracula X","path":"./themes/dracula.json"}]}}"#;
+    let dracula = br##"{"include":"./base.json","colors":{"editor.background":"#282a36","editor.foreground":"#f8f8f2","button.background":"#bd93f9"}}"##;
+    let base = br##"{"colors":{"sideBar.background":"#21222c","editorWidget.background":"#21222c"}}"##;
+    let vsix = stored_zip(&[
+        ("extension/package.json", manifest.as_slice()),
+        ("extension/themes/dracula.json", dracula.as_slice()),
+        ("extension/themes/base.json", base.as_slice()),
+    ]);
+
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
+    let base_url = format!("http://{}", listener.local_addr()?);
+    let stub = Router::new()
+        .route(
+            "/api/-/search",
+            axum::routing::get(axum::Json(json!({
+                "extensions": [{
+                    "namespace": "acme",
+                    "name": "dracula-x",
+                    "displayName": "Dracula X",
+                    "downloadCount": 5
+                }]
+            }))),
+        )
+        .route(
+            "/api/acme/dracula-x",
+            axum::routing::get({
+                let base_url = base_url.clone();
+                move || {
+                    let base_url = base_url.clone();
+                    async move {
+                        axum::Json(json!({
+                            "license": "MIT",
+                            "files": { "download": format!("{base_url}/dl/theme.vsix") }
+                        }))
+                    }
+                }
+            }),
+        )
+        .route(
+            "/dl/theme.vsix",
+            axum::routing::get({
+                let vsix = vsix.clone();
+                move || async move { vsix }
+            }),
+        );
+    tokio::spawn(async move {
+        let _ = axum::serve(listener, stub).await;
+    });
+
+    // SAFETY: this test is the only writer of this variable, and it
+    // removes it again before returning.
+    unsafe {
+        std::env::set_var("WORKBENCH_OPENVSX_BASE_URL", &base_url);
+    }
+    let directory = tempfile::tempdir()?;
+    let router = app(&directory, None, None)?;
+
+    let response = get(&router, "/settings/appearance/vsx-search?q=Dracula").await?;
+    assert_eq!(response.status(), StatusCode::OK, "{response:?}");
+    let found = text(response).await?;
+    assert!(found.contains("acme.dracula-x"), "{found}");
+    assert!(found.contains("Dracula X"), "{found}");
+
+    let response = form(
+        &router,
+        "/settings/appearance",
+        "appearance_row=theme-import-vsx&theme_vsx_id=acme.dracula-x".into(),
+    )
+    .await?;
+    assert_eq!(response.status(), StatusCode::SEE_OTHER, "{response:?}");
+    let cookies: Vec<String> = response
+        .headers()
+        .get_all(header::SET_COOKIE)
+        .iter()
+        .filter_map(|value| value.to_str().ok())
+        .filter_map(|cookie| cookie.split(';').next().map(str::to_string))
+        .collect();
+    assert!(cookies.iter().any(|cookie| cookie.contains("Dracula%20X")), "{cookies:?}");
+    assert!(
+        cookies.iter().any(|cookie| cookie.contains("%2321222c")),
+        "include-resolved sidebar color missing: {cookies:?}"
+    );
+    // SAFETY: see the set_var above; no other thread reads the
+    // variable concurrently in this suite.
+    unsafe {
+        std::env::remove_var("WORKBENCH_OPENVSX_BASE_URL");
+    }
     Ok(())
 }
 

@@ -129,6 +129,89 @@ if (initialQuery && search) {
   applySettingsSearch();
 }
 
+// Theme import (Settings → Appearance → Add theme): a chosen or
+// dropped .json file is read into the Theme JSON textarea (256 KB
+// client-side cap, upstream's file limit); the server re-validates.
+const themeFileInput = document.querySelector("#theme-file-input");
+const themeJson = document.querySelector("#theme-json");
+const themeImportNote = document.querySelector("#theme-import-note");
+function loadThemeFile(file) {
+  if (!file || !themeJson) return;
+  if (file.size > 262144) {
+    if (themeImportNote) themeImportNote.textContent = `That file is ${file.size} bytes. Theme files are only a few KB, so this one was not read (limit 256 KB).`;
+    return;
+  }
+  file.text().then(text => { themeJson.value = text; if (themeImportNote) themeImportNote.textContent = ""; }).catch(() => {});
+}
+themeFileInput?.addEventListener("change", () => loadThemeFile(themeFileInput.files?.[0]));
+const themeAddDetails = document.querySelector("#theme-add");
+themeAddDetails?.addEventListener("dragover", event => event.preventDefault());
+themeAddDetails?.addEventListener("drop", event => {
+  event.preventDefault();
+  loadThemeFile(event.dataTransfer?.files?.[0]);
+});
+
+// Community theme search (Open VSX): results render as named import
+// forms posting back to the appearance handler.
+const vsxQuery = document.querySelector("#theme-vsx-query");
+const vsxResults = document.querySelector("#theme-vsx-results");
+async function searchCommunityThemes(term) {
+  if (!vsxResults) return;
+  vsxResults.textContent = "Searching themes...";
+  try {
+    const response = await fetch(`/settings/appearance/vsx-search?q=${encodeURIComponent(term || "")}`);
+    const data = await response.json();
+    vsxResults.textContent = "";
+    if (data.error) {
+      const note = document.createElement("p");
+      note.className = "form-hint";
+      note.textContent = data.error;
+      vsxResults.append(note);
+      return;
+    }
+    if (!data.themes?.length) {
+      vsxResults.textContent = "No themes found.";
+      return;
+    }
+    for (const theme of data.themes) {
+      const row = document.createElement("div");
+      row.className = "theme-vsx-result";
+      const label = document.createElement("span");
+      label.textContent = `${theme.name} · ${theme.publisher}`;
+      const form = document.createElement("form");
+      form.method = "post";
+      form.action = "/settings/appearance";
+      const rowInput = document.createElement("input");
+      rowInput.type = "hidden";
+      rowInput.name = "appearance_row";
+      rowInput.value = "theme-import-vsx";
+      const idInput = document.createElement("input");
+      idInput.type = "hidden";
+      idInput.name = "theme_vsx_id";
+      idInput.value = theme.id;
+      const button = document.createElement("button");
+      button.className = "btn";
+      button.type = "submit";
+      button.textContent = "Add theme";
+      form.append(rowInput, idInput, button);
+      row.append(label, form);
+      vsxResults.append(row);
+    }
+  } catch (e) {
+    vsxResults.textContent = "Open VSX search is unavailable right now.";
+  }
+}
+document.querySelector("#theme-vsx-button")?.addEventListener("click", () => searchCommunityThemes(vsxQuery?.value || ""));
+vsxQuery?.addEventListener("keydown", event => {
+  if (event.key === "Enter") { event.preventDefault(); searchCommunityThemes(vsxQuery.value); }
+});
+for (const chip of document.querySelectorAll("[data-theme-query]")) {
+  chip.addEventListener("click", () => {
+    if (vsxQuery) vsxQuery.value = chip.dataset.themeQuery;
+    searchCommunityThemes(chip.dataset.themeQuery);
+  });
+}
+
 document.addEventListener("keydown", event => {
   if (event.defaultPrevented || event.ctrlKey || event.altKey || event.metaKey) return;
   const target = event.target;

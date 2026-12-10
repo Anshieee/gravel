@@ -243,6 +243,15 @@ impl Server {
                 }),
             )
             .route(
+                "/workbench-appearance.js",
+                get(|| async {
+                    (
+                        [(header::CONTENT_TYPE, "text/javascript; charset=utf-8")],
+                        include_str!("../assets/workbench-appearance.js"),
+                    )
+                }),
+            )
+            .route(
                 "/workbench-palette.js",
                 get(|| async {
                     (
@@ -592,6 +601,7 @@ impl App {
             title: form.title,
             provider,
             model,
+            effort: None,
             writable: form.writable,
         }
         .validate()?;
@@ -1157,6 +1167,10 @@ pub(crate) struct Settings {
     pub(crate) title: String,
     pub(crate) provider: String,
     pub(crate) model: Option<String>,
+    /// Composer effort picker: `Some("")` clears the encoded
+    /// `model#effort` suffix, `None` (other settings forms) keeps it.
+    #[serde(default)]
+    pub(crate) effort: Option<String>,
     #[serde(default)]
     pub(crate) writable: bool,
 }
@@ -1178,6 +1192,25 @@ impl Settings {
                 "Enter a provider model identifier without whitespace",
             ));
         }
+        let model = match self.effort.as_deref().map(str::trim) {
+            None => model,
+            Some("") => model.map(|model| {
+                model
+                    .rsplit_once('#')
+                    .map_or(model.clone(), |(base, _)| base.to_string())
+            }),
+            Some(effort @ ("low" | "medium" | "high" | "xhigh")) => model.map(|model| {
+                let base = model
+                    .rsplit_once('#')
+                    .map_or(model.as_str(), |(base, _)| base);
+                format!("{base}#{effort}")
+            }),
+            Some(_) => {
+                return Err(ApiError::bad(
+                    "Choose Default, Low, Medium, High or Extra high effort",
+                ));
+            }
+        };
         Ok(ThreadSettings {
             title,
             provider: provider.into(),
@@ -1215,6 +1248,7 @@ impl From<ThreadForm> for NewThread {
                 title: form.title,
                 provider: form.provider,
                 model: form.model,
+                effort: None,
                 writable: form.writable,
             },
         }
@@ -1309,6 +1343,59 @@ async fn new_draft(Query(query): Query<Selection>) -> WebResult<Redirect> {
         query.project,
         query.scratch,
     )))
+}
+
+/// The current git branch of a thread checkout (the sidebar branch
+/// token); detached HEADs and non-repositories read as no branch.
+fn git_branch(cwd: &str) -> Option<String> {
+    let output = std::process::Command::new("git")
+        .args(["-C", cwd, "rev-parse", "--abbrev-ref", "HEAD"])
+        .output()
+        .ok()?;
+    if !output.status.success() {
+        return None;
+    }
+    let branch = String::from_utf8_lossy(&output.stdout).trim().to_string();
+    (!branch.is_empty() && branch != "HEAD").then_some(branch)
+}
+
+/// One-line host load summary for the Machine load thread-details
+/// section (Linux `/proc` facts; unavailable elsewhere).
+fn machine_load_summary() -> Option<String> {
+    #[cfg(target_os = "linux")]
+    {
+        let load = std::fs::read_to_string("/proc/loadavg")
+            .ok()
+            .and_then(|text| text.split_whitespace().next().map(str::to_string));
+        let memory = std::fs::read_to_string("/proc/meminfo").ok().and_then(|text| {
+            let mut total = None;
+            let mut available = None;
+            for line in text.lines() {
+                let mut parts = line.split_whitespace();
+                match (parts.next(), parts.next().and_then(|value| value.parse::<u64>().ok())) {
+                    (Some("MemTotal:"), Some(value)) => total = Some(value),
+                    (Some("MemAvailable:"), Some(value)) => available = Some(value),
+                    _ => {}
+                }
+            }
+            match (total, available) {
+                (Some(total), Some(available)) if total > 0 => {
+                    Some(100 - (available * 100 / total))
+                }
+                _ => None,
+            }
+        });
+        return match (load, memory) {
+            (Some(load), Some(used)) => Some(format!("Load average {load} \u{b7} Memory {used}% used")),
+            (Some(load), None) => Some(format!("Load average {load}")),
+            (None, Some(used)) => Some(format!("Memory {used}% used")),
+            (None, None) => None,
+        };
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        None
+    }
 }
 
 pub(crate) fn valid_draft_id(id: &str) -> bool {
@@ -1411,6 +1498,69 @@ async fn render_workspace(
                 .unwrap_or_default()
         })
         .unwrap_or_default();
+    // Sidebar-row extras (Settings → Appearance layout tokens):
+    // store counts plus each thread's git branch (per distinct cwd)
+    // and running-terminal count.
+    let sidebar_extras: std::collections::HashMap<i64, web::SidebarThreadExtra> = {
+        let mut extras: std::collections::HashMap<i64, web::SidebarThreadExtra> =
+            std::collections::HashMap::new();
+        if let Ok(store_extras) = app.store.sidebar_extras() {
+            for (thread_id, extra) in store_extras {
+                extras.insert(
+                    thread_id,
+                    web::SidebarThreadExtra {
+                        issues: extra.issues,
+                        pull_request: extra.pull_request,
+                        subagents: extra.subagents,
+                        ..Default::default()
+                    },
+                );
+            }
+        }
+        let mut branch_cache: std::collections::HashMap<String, Option<String>> =
+            std::collections::HashMap::new();
+        for thread in &threads {
+            let branch = branch_cache
+                .entry(thread.cwd.clone())
+                .or_insert_with(|| git_branch(&thread.cwd))
+                .clone();
+            extras.entry(thread.id).or_default().branch = branch;
+        }
+        for (thread_id, _, running, _) in app.terminals.summaries().await {
+            if running {
+                extras.entry(thread_id).or_default().terminals += 1;
+            }
+        }
+        extras
+    };
+    let detail_servers: Vec<String> = match selected.as_ref() {
+        Some(snapshot) => crate::local_servers::scan(&app, Some(snapshot.thread.id))
+            .await
+            .into_iter()
+            .map(|server| server.url)
+            .collect(),
+        None => Vec::new(),
+    };
+    let detail_schedules: Vec<crate::store::Schedule> = selected
+        .as_ref()
+        .map(|snapshot| {
+            app.store
+                .schedules(snapshot.thread.id)
+                .unwrap_or_default()
+        })
+        .unwrap_or_default();
+    let detail_tokens: i64 = selected
+        .as_ref()
+        .map(|snapshot| app.store.thread_token_total(snapshot.thread.id).unwrap_or(0))
+        .unwrap_or(0);
+    let detail_machine_load = if selected.is_some()
+        && crate::settings_ui::thread_details_from_headers(&headers)
+            .contains(&"machineLoad")
+    {
+        machine_load_summary()
+    } else {
+        None
+    };
     let page = web::Page {
         projects: &projects,
         threads: &threads,
@@ -1458,6 +1608,20 @@ async fn render_workspace(
         boring_sidebar: crate::settings_ui::boring_sidebar_from_headers(&headers),
         thread_details: Some(
             crate::settings_ui::thread_details_from_headers(&headers),
+        ),
+        thread_details_order: Some(
+            crate::settings_ui::thread_details_order_from_headers(&headers),
+        ),
+        sidebar_layout: Some(crate::settings_ui::sidebar_layout_from_headers(&headers)),
+        sidebar_extras,
+        detail_servers,
+        detail_schedules,
+        detail_tokens,
+        detail_machine_load,
+        math_rendering: crate::settings_ui::bool_cookie(
+            &headers,
+            crate::settings_ui::MATH_RENDERING_COOKIE,
+            false,
         ),
         timestamp_format: crate::settings_ui::timestamp_format_from_headers(&headers),
         locale: crate::settings_ui::locale_for_request(&app, &headers),
@@ -1509,6 +1673,11 @@ async fn transcript(
         crate::settings_ui::theme_from_headers(&headers).as_str(),
         crate::settings_ui::timestamp_format_from_headers(&headers),
         crate::settings_ui::locale_for_request(&app, &headers),
+        crate::settings_ui::bool_cookie(
+            &headers,
+            crate::settings_ui::MATH_RENDERING_COOKIE,
+            false,
+        ),
     )))
 }
 
@@ -1617,6 +1786,7 @@ async fn draft_form(State(app): State<App>, request: Request) -> Response {
                 title,
                 provider,
                 model,
+                effort: None,
                 writable,
             },
         };

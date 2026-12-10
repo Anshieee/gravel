@@ -30,7 +30,7 @@ use axum::{
     response::{Html, IntoResponse, Redirect, Response},
     routing::get,
 };
-use serde::Deserialize;
+use serde::{Deserialize, Serialize};
 
 use serde_json::{Value, json};
 
@@ -55,6 +55,8 @@ pub fn routes() -> Router<App> {
             "/settings/appearance",
             get(appearance_page).post(appearance_form),
         )
+        .route("/settings/appearance/theme-export", get(theme_export))
+        .route("/settings/appearance/vsx-search", get(vsx_search))
         .route("/settings/threads", get(threads_page))
         .route("/settings/threads/defaults", axum::routing::post(threads_defaults_form))
         .route("/settings/threads/general", axum::routing::post(threads_general_form))
@@ -219,31 +221,757 @@ pub const FONT_SMOOTHING_COOKIE: &str = "workbench_font_smoothing";
 pub const BROWSER_SEARCH_ENGINE_COOKIE: &str = "workbench_browser_search_engine";
 pub const BROWSER_CUSTOM_SEARCH_URL_COOKIE: &str = "workbench_browser_custom_search_url";
 /// Thread-details visibility cookie: comma-joined enabled item ids
-/// (upstream `threadDetailsItems`). Only the items this shell's draft
-/// inspector actually renders are offered; the rest have no card
-/// surface here.
+/// (upstream `threadDetailsItems`, all fourteen registry items).
 pub const THREAD_DETAILS_COOKIE: &str = "workbench_thread_details";
-pub const THREAD_DETAIL_ITEMS: [(&str, &str); 6] = [
-    ("environment", "Environment and worktree"),
-    ("openIn", "Open in editor"),
-    ("scripts", "Project scripts"),
-    ("branch", "Branch and pull request"),
-    ("gitActions", "Git actions"),
-    ("changes", "Changes"),
+/// Thread-details card order cookie: comma-joined item ids
+/// (upstream `threadDetailsOrder`).
+pub const THREAD_DETAILS_ORDER_COOKIE: &str = "workbench_thread_details_order";
+/// (id, label, default-visible) — upstream `threadDetailsItems` registry:
+/// the first ten default on, tasks/usage/context/machineLoad default off.
+pub const THREAD_DETAIL_ITEMS: [(&str, &str, bool); 14] = [
+    ("environment", "Environment and worktree", true),
+    ("openIn", "Open in editor", true),
+    ("scripts", "Project scripts", true),
+    ("branch", "Branch and pull request", true),
+    ("gitActions", "Git actions", true),
+    ("changes", "Changes", true),
+    ("servers", "Servers", true),
+    ("automations", "Automations", true),
+    ("lineage", "Lineage", true),
+    ("sideChats", "Side chats", true),
+    ("tasks", "Agent tasks", false),
+    ("usage", "Usage limits", false),
+    ("context", "Context window", false),
+    ("machineLoad", "Machine load", false),
 ];
 
+pub(crate) fn thread_detail_default_on(id: &str) -> bool {
+    THREAD_DETAIL_ITEMS
+        .iter()
+        .find(|(item, _, _)| *item == id)
+        .is_some_and(|(_, _, on)| *on)
+}
+
 /// Enabled thread-detail items from the cookie: absent cookie reads as
-/// upstream's defaults (all six on); a present cookie lists exactly
-/// the enabled known ids (empty value = all off).
+/// upstream's defaults (ten on); a present cookie lists exactly the
+/// enabled known ids (empty value = all off).
 pub(crate) fn thread_details_from_headers(headers: &HeaderMap) -> Vec<&'static str> {
     match cookie_value(headers, THREAD_DETAILS_COOKIE) {
-        None => THREAD_DETAIL_ITEMS.iter().map(|(id, _)| *id).collect(),
+        None => THREAD_DETAIL_ITEMS
+            .iter()
+            .filter(|(_, _, on)| *on)
+            .map(|(id, _, _)| *id)
+            .collect(),
         Some(value) => THREAD_DETAIL_ITEMS
             .iter()
-            .map(|(id, _)| *id)
+            .map(|(id, _, _)| *id)
             .filter(|id| value.split(',').any(|part| part.trim() == *id))
             .collect(),
     }
+}
+
+/// Card order for the thread-details sections: the saved order first
+/// (unknown ids dropped, duplicates removed), then any missing known
+/// items in registry order.
+pub(crate) fn thread_details_order_from_headers(headers: &HeaderMap) -> Vec<&'static str> {
+    let mut out: Vec<&'static str> = Vec::new();
+    if let Some(value) = cookie_value(headers, THREAD_DETAILS_ORDER_COOKIE) {
+        for part in value.split(',') {
+            let part = part.trim();
+            if let Some((id, _, _)) = THREAD_DETAIL_ITEMS.iter().find(|(id, _, _)| *id == part)
+                && !out.contains(id)
+            {
+                out.push(id);
+            }
+        }
+    }
+    for (id, _, _) in THREAD_DETAIL_ITEMS {
+        if !out.contains(&id) {
+            out.push(id);
+        }
+    }
+    out
+}
+
+/// Sidebar thread-row layout cookie (upstream `sidebarRowLayout`).
+pub const SIDEBAR_ROW_LAYOUT_COOKIE: &str = "workbench_sidebar_row_layout";
+/// Theme halves cookie: `light:<themeId>,dark:<themeId>` (upstream
+/// `t3code:theme-halves:v1`).
+pub const THEME_HALVES_COOKIE: &str = "workbench_theme_halves";
+/// Stored custom themes cookie: percent-encoded JSON array of
+/// `{id,label,appearance,colors,variants?,css?}` (upstream
+/// `t3code:themes:v1` local-storage array, cookie-backed here like the
+/// other appearance preferences).
+pub const CUSTOM_THEMES_COOKIE: &str = "workbench_custom_themes";
+
+/// One sidebar token placement: a catalog id plus its form (`wide` /
+/// `compact` for icon+name items, `truncate` / `wrap` for the title).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SidebarToken {
+    pub id: &'static str,
+    pub form: Option<&'static str>,
+}
+
+/// The sidebar thread-row layout: ordered tokens per line plus the
+/// row-height mode (`same_height` = upstream "Same height", otherwise
+/// "Fit each thread").
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SidebarRowLayout {
+    pub lines: Vec<(&'static str, Vec<SidebarToken>)>,
+    pub same_height: bool,
+}
+
+pub const SIDEBAR_LINE_IDS: [&str; 4] = ["top", "middle", "bottom", "hidden"];
+/// Sidebar token catalog: (id, label, default form). `spacer` is the
+/// flexible empty space token and may repeat within a line.
+pub const SIDEBAR_TOKENS: [(&str, &str, Option<&str>); 12] = [
+    ("projectIcon", "Project icon", None),
+    ("projectName", "Project name", None),
+    ("timeStatus", "Time and status", None),
+    ("title", "Thread title", Some("truncate")),
+    ("environment", "Environment", Some("wide")),
+    ("terminals", "Running terminals", None),
+    ("subagents", "Running subagents", None),
+    ("pullRequest", "Pull request", None),
+    ("issues", "Linked issues", None),
+    ("provider", "Provider", None),
+    ("branch", "Branch and worktree", Some("wide")),
+    ("spacer", "space", None),
+];
+
+fn sidebar_token(id: &str, form: Option<&str>) -> Option<SidebarToken> {
+    let (canonical, _, default_form) = SIDEBAR_TOKENS.iter().find(|(known, _, _)| *known == id)?;
+    let allowed: &[&str] = match *canonical {
+        "environment" | "branch" => &["wide", "compact"],
+        "title" => &["truncate", "wrap"],
+        _ => &[],
+    };
+    let form = match form {
+        Some(value) if allowed.contains(&value) => Some(
+            allowed.iter().find(|candidate| **candidate == value).copied().unwrap(),
+        ),
+        _ => default_form.map(|value| {
+            allowed.iter().find(|candidate| **candidate == value).copied().unwrap_or(value)
+        }).filter(|_| !allowed.is_empty()),
+    };
+    Some(SidebarToken { id: canonical, form })
+}
+
+impl SidebarRowLayout {
+    /// Upstream's default layout (empty stored `sidebarRowLayout`).
+    pub fn default_layout() -> Self {
+        let tok = |id: &'static str, form: Option<&'static str>| SidebarToken { id, form };
+        Self {
+            lines: vec![
+                (
+                    "top",
+                    vec![
+                        tok("projectIcon", None),
+                        tok("projectName", None),
+                        tok("spacer", None),
+                        tok("timeStatus", None),
+                    ],
+                ),
+                ("middle", vec![tok("title", Some("truncate"))]),
+                (
+                    "bottom",
+                    vec![
+                        tok("environment", Some("wide")),
+                        tok("spacer", None),
+                        tok("terminals", None),
+                        tok("subagents", None),
+                        tok("pullRequest", None),
+                        tok("issues", None),
+                        tok("provider", None),
+                    ],
+                ),
+                ("hidden", vec![tok("branch", Some("wide"))]),
+            ],
+            same_height: false,
+        }
+    }
+
+    pub fn line(&self, line: &str) -> Vec<SidebarToken> {
+        self.lines
+            .iter()
+            .find(|(id, _)| *id == line)
+            .map(|(_, tokens)| tokens.clone())
+            .unwrap_or_default()
+    }
+
+    pub fn has_token(&self, line: &str, id: &str) -> bool {
+        self.line(line).iter().any(|token| token.id == id)
+    }
+
+    pub fn token_form(&self, line: &str, id: &str) -> Option<&'static str> {
+        self.line(line)
+            .iter()
+            .find(|token| token.id == id)
+            .and_then(|token| token.form)
+    }
+
+    /// Compact cookie encoding (before percent-encoding):
+    /// `v1|fit|top:id,id:form|middle:...|bottom:...|hidden:...`.
+    pub fn encode(&self) -> String {
+        let mut out = format!("v1|{}|", if self.same_height { "same" } else { "fit" });
+        for (index, (line, tokens)) in self.lines.iter().enumerate() {
+            if index > 0 {
+                out.push('|');
+            }
+            out.push_str(line);
+            out.push(':');
+            let parts: Vec<String> = tokens
+                .iter()
+                .map(|token| match token.form {
+                    Some(form) => format!("{}:{form}", token.id),
+                    None => token.id.to_string(),
+                })
+                .collect();
+            out.push_str(&parts.join(","));
+        }
+        out
+    }
+
+    /// Parses the decoded cookie value; anything malformed falls back
+    /// to the upstream default (unknown tokens dropped, non-spacer
+    /// duplicates keep their first placement).
+    pub fn parse(value: &str) -> Self {
+        let default = Self::default_layout();
+        let mut parts = value.split('|');
+        if parts.next() != Some("v1") {
+            return default;
+        }
+        let same_height = parts.next() == Some("same");
+        let mut seen: Vec<&'static str> = Vec::new();
+        let mut lines: Vec<(&'static str, Vec<SidebarToken>)> = Vec::new();
+        for part in parts {
+            let Some((line, rest)) = part.split_once(':') else {
+                continue;
+            };
+            let Some(line_id) = SIDEBAR_LINE_IDS.iter().find(|candidate| **candidate == line)
+            else {
+                continue;
+            };
+            let mut tokens = Vec::new();
+            for raw in rest.split(',').filter(|raw| !raw.trim().is_empty()) {
+                let (id, form) = match raw.split_once(':') {
+                    Some((id, form)) => (id.trim(), Some(form.trim())),
+                    None => (raw.trim(), None),
+                };
+                let Some(token) = sidebar_token(id, form) else {
+                    continue;
+                };
+                if token.id != "spacer" {
+                    if seen.contains(&token.id) {
+                        continue;
+                    }
+                    seen.push(token.id);
+                }
+                tokens.push(token);
+            }
+            if let Some((_, existing)) =
+                lines.iter_mut().find(|(id, _)| id == line_id)
+            {
+                existing.extend(tokens);
+            } else {
+                lines.push((line_id, tokens));
+            }
+        }
+        for line_id in SIDEBAR_LINE_IDS {
+            if !lines.iter().any(|(id, _)| id == &line_id) {
+                lines.push((line_id, Vec::new()));
+            }
+        }
+        lines.sort_by_key(|(id, _)| {
+            SIDEBAR_LINE_IDS.iter().position(|candidate| candidate == id).unwrap_or(usize::MAX)
+        });
+        Self { lines, same_height }
+    }
+
+    pub fn is_default(&self) -> bool {
+        *self == Self::default_layout()
+    }
+}
+
+/// The saved sidebar layout, or upstream's default when the cookie is
+/// absent/malformed.
+pub(crate) fn sidebar_layout_from_headers(headers: &HeaderMap) -> SidebarRowLayout {
+    match cookie_value(headers, SIDEBAR_ROW_LAYOUT_COOKIE) {
+        Some(value) if !value.trim().is_empty() => {
+            SidebarRowLayout::parse(&cookie_decode(&value))
+        }
+        _ => SidebarRowLayout::default_layout(),
+    }
+}
+
+/// Strict percent-encoding for JSON/structured cookie values: every
+/// byte outside `[A-Za-z0-9._-]` becomes `%XX` (so a literal `%` in a
+/// custom theme's CSS cannot be misread on the way back).
+pub(crate) fn cookie_encode_strict(value: &str) -> String {
+    let mut out = String::new();
+    for byte in value.bytes() {
+        if byte.is_ascii_alphanumeric() || matches!(byte, b'.' | b'_' | b'-') {
+            out.push(byte as char);
+        } else {
+            out.push_str(&format!("%{byte:02X}"));
+        }
+    }
+    out
+}
+
+/// One theme palette (upstream's per-appearance color roles). Only
+/// `canvas` and `accent` are required; the rest derive in the
+/// appearance script when absent, as upstream derives its full
+/// palette from the stored roles.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+pub struct ThemeColors {
+    pub canvas: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub foreground: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub sidebar: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub surface: Option<String>,
+    pub accent: String,
+    #[serde(default, skip_serializing_if = "Option::is_none", rename = "accentSurface")]
+    pub accent_surface: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none", rename = "messageSurface")]
+    pub message_surface: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none", rename = "messageAction")]
+    pub message_action: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub border: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none", rename = "codeBackground")]
+    pub code_background: Option<String>,
+}
+
+impl ThemeColors {
+    pub fn message_action_or_accent(&self) -> &str {
+        self.message_action.as_deref().unwrap_or(&self.accent)
+    }
+
+    fn role_values(&self) -> Vec<Option<&str>> {
+        vec![
+            Some(self.canvas.as_str()),
+            self.foreground.as_deref(),
+            self.sidebar.as_deref(),
+            self.surface.as_deref(),
+            Some(self.accent.as_str()),
+            self.accent_surface.as_deref(),
+            self.message_surface.as_deref(),
+            self.message_action.as_deref(),
+            self.border.as_deref(),
+            self.code_background.as_deref(),
+        ]
+    }
+
+    pub fn is_valid(&self) -> bool {
+        if !is_literal_color(&self.canvas) || !is_literal_color(&self.accent) {
+            return false;
+        }
+        self.role_values()
+            .iter()
+            .all(|value| value.is_none_or(|color| is_literal_color(color) && color.len() <= 64))
+    }
+}
+
+/// A stored custom theme (upstream `t3code:themes:v1` entry): one
+/// appearance's colors plus an optional variant for the other mode.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+pub struct CustomTheme {
+    pub id: String,
+    pub label: String,
+    pub appearance: String,
+    pub colors: ThemeColors,
+    #[serde(default, skip_serializing_if = "std::collections::BTreeMap::is_empty")]
+    pub variants: std::collections::BTreeMap<String, ThemeColors>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub css: Option<String>,
+}
+
+impl CustomTheme {
+    pub fn is_valid(&self) -> bool {
+        is_theme_id(&self.id)
+            && !RESERVED_THEME_IDS.contains(&self.id.as_str())
+            && is_theme_label(&self.label)
+            && matches!(self.appearance.as_str(), "light" | "dark")
+            && self.colors.is_valid()
+            && self.variants.iter().all(|(mode, colors)| {
+                matches!(mode.as_str(), "light" | "dark") && colors.is_valid()
+            })
+            && self
+                .css
+                .as_deref()
+                .is_none_or(|css| css.len() <= 1500 && sanitize_theme_css(css).len() == css.len())
+    }
+
+    /// Colors for a mode: the base colors when the mode matches the
+    /// theme's appearance, else its variant for that mode.
+    pub fn colors_for(&self, mode: &str) -> Option<&ThemeColors> {
+        if mode == self.appearance {
+            Some(&self.colors)
+        } else {
+            self.variants.get(mode)
+        }
+    }
+}
+
+/// Upstream's reserved theme ids (boot-script `RESERVED_THEME_IDS`).
+pub const RESERVED_THEME_IDS: [&str; 13] = [
+    "system",
+    "light",
+    "dark",
+    "t3-chat",
+    "grove",
+    "ocean",
+    "ember",
+    "iris",
+    "t3-chat-dark",
+    "t3-grove",
+    "t3-ocean",
+    "t3-ember",
+    "t3-iris",
+];
+
+pub fn is_theme_id(value: &str) -> bool {
+    !value.is_empty()
+        && value.len() <= 48
+        && value
+            .bytes()
+            .all(|byte| byte.is_ascii_lowercase() || byte.is_ascii_digit() || byte == b'-')
+        && value.as_bytes()[0].is_ascii_alphanumeric()
+}
+
+pub fn is_theme_label(value: &str) -> bool {
+    let trimmed = value.trim();
+    !trimmed.is_empty() && trimmed.chars().count() <= 48
+}
+
+/// Slugifies a theme name into an upstream-shaped id
+/// (`^[a-z0-9][a-z0-9-]{0,47}$`), falling back to `theme`.
+pub fn theme_id_from_label(label: &str) -> String {
+    let mut out = String::new();
+    let mut last_dash = true; // suppresses leading dashes
+    for ch in label.trim().to_lowercase().chars() {
+        if ch.is_ascii_alphanumeric() {
+            out.push(ch);
+            last_dash = false;
+        } else if !last_dash {
+            out.push('-');
+            last_dash = true;
+        }
+        if out.len() >= 48 {
+            break;
+        }
+    }
+    let out = out.trim_end_matches('-').to_string();
+    if out.is_empty() { "theme".to_string() } else { out }
+}
+
+/// Whether a value is a literal CSS color upstream's theme store
+/// accepts (no `var()`/`calc()`/system keywords/contextual colors).
+pub fn is_literal_color(value: &str) -> bool {
+    let color = value.trim();
+    if color.is_empty() || color.len() > 64 {
+        return false;
+    }
+    let lower = color.to_ascii_lowercase();
+    if [
+        "currentcolor", "inherit", "initial", "revert", "revert-layer", "unset", "transparent",
+    ]
+    .contains(&lower.as_str())
+    {
+        return false;
+    }
+    if lower.contains("var(")
+        || lower.contains("env(")
+        || lower.contains("calc(")
+        || lower.contains("url(")
+        || lower.contains(";")
+        || lower.contains('{')
+        || lower.contains('}')
+        || lower.contains('<')
+        || lower.contains('"')
+        || lower.contains('\'')
+    {
+        return false;
+    }
+    let hex = lower.strip_prefix('#');
+    if let Some(hex) = hex {
+        return matches!(hex.len(), 3 | 4 | 6 | 8)
+            && hex.bytes().all(|byte| byte.is_ascii_hexdigit());
+    }
+    if color.chars().all(|ch| ch.is_ascii_alphabetic()) {
+        return true;
+    }
+    ["rgb(", "rgba(", "hsl(", "hsla(", "hwb(", "lab(", "lch(", "oklab(", "oklch(", "color("]
+        .iter()
+        .any(|prefix| lower.starts_with(prefix))
+        && lower.ends_with(')')
+        && !lower.contains("*/")
+}
+
+/// Removes the constructs custom CSS must never carry into the page:
+/// closing style tags, HTML comments and `expression(`/javascript
+/// URLs. Returns the sanitized stylesheet (also the validity check:
+/// `fsanitize(x) == x` means the input was already clean).
+pub fn sanitize_theme_css(css: &str) -> String {
+    let lower = css.to_ascii_lowercase();
+    let mut out = String::with_capacity(css.len());
+    let mut rest = css;
+    let mut low = lower.as_str();
+    loop {
+        let cut = ["</style", "<!--", "expression(", "javascript:"]
+            .iter()
+            .filter_map(|needle| low.find(needle).map(|index| (index, needle.len())))
+            .min_by_key(|(index, _)| *index);
+        match cut {
+            Some((index, len)) => {
+                out.push_str(&rest[..index]);
+                rest = &rest[index + len..];
+                low = &low[index + len..];
+            }
+            None => {
+                out.push_str(rest);
+                break;
+            }
+        }
+    }
+    out
+}
+
+/// One built-in theme's light/dark palettes.
+#[derive(Debug, Clone)]
+pub struct BuiltinTheme {
+    pub id: &'static str,
+    pub label: &'static str,
+    pub light: ThemeColors,
+    pub dark: ThemeColors,
+}
+
+fn palette(canvas: &str, foreground: &str, accent: &str, sidebar: &str) -> ThemeColors {
+    ThemeColors {
+        canvas: canvas.to_string(),
+        foreground: Some(foreground.to_string()),
+        sidebar: Some(sidebar.to_string()),
+        surface: None,
+        accent: accent.to_string(),
+        accent_surface: None,
+        message_surface: None,
+        message_action: None,
+        border: None,
+        code_background: None,
+    }
+}
+
+/// The six built-in theme cards: upstream's default `T3 Code` palette
+/// plus the five boot-script palettes (background/foreground/accent/
+/// chrome), labels as upstream renders them.
+pub fn built_in_themes() -> Vec<BuiltinTheme> {
+    let mut default_light = palette("#fcfcfc", "#18181b", "#f4f4f5", "#fafafa");
+    default_light.surface = Some("#ffffff".to_string());
+    default_light.accent_surface = Some("#f4f4f5".to_string());
+    default_light.message_surface = Some("#e4e4e7".to_string());
+    default_light.message_action = Some("#4f46e5".to_string());
+    let mut default_dark = palette("#0a0a0a", "#f5f5f5", "#1c1c1f", "#0f0f10");
+    default_dark.surface = Some("#121212".to_string());
+    default_dark.accent_surface = Some("#27272a".to_string());
+    default_dark.message_surface = Some("#27272a".to_string());
+    default_dark.message_action = Some("#8b9cff".to_string());
+    vec![
+        BuiltinTheme { id: "default", label: "T3 Code", light: default_light, dark: default_dark },
+        BuiltinTheme {
+            id: "t3-chat",
+            label: "T3 Chat",
+            light: palette(
+                "oklch(0.982446 0.010114 325.653)",
+                "oklch(0.325698 0.116116 325.037)",
+                "oklch(0.591646 0.217985 0.584)",
+                "oklch(0.982446 0.010114 325.653)",
+            ),
+            dark: palette(
+                "oklch(0.22813 0.020366 307.469)",
+                "oklch(0.980735 0.004092 301.426)",
+                "oklch(0.460685 0.185347 4.099)",
+                "oklch(0.22813 0.020366 307.469)",
+            ),
+        },
+        BuiltinTheme {
+            id: "grove",
+            label: "Grove",
+            light: palette(
+                "oklch(0.972369 0.005497 157.15)",
+                "oklch(0.222003 0.03479 328.979)",
+                "oklch(0.523295 0.112292 158.089)",
+                "oklch(0.972369 0.005497 157.15)",
+            ),
+            dark: palette(
+                "oklch(0.260865 0.02152 162.75)",
+                "oklch(0.990339 0.008411 325.64)",
+                "oklch(0.796228 0.133058 157.319)",
+                "oklch(0.260865 0.02152 162.75)",
+            ),
+        },
+        BuiltinTheme {
+            id: "ocean",
+            label: "Ocean",
+            light: palette(
+                "oklch(0.974199 0.002856 241.597)",
+                "oklch(0.222003 0.03479 328.979)",
+                "oklch(0.536684 0.120219 247.01)",
+                "oklch(0.974199 0.002856 241.597)",
+            ),
+            dark: palette(
+                "oklch(0.242641 0.024125 250.573)",
+                "oklch(0.990339 0.008411 325.64)",
+                "oklch(0.758933 0.105833 241.548)",
+                "oklch(0.242641 0.024125 250.573)",
+            ),
+        },
+        BuiltinTheme {
+            id: "ember",
+            label: "Ember",
+            light: palette(
+                "oklch(0.976527 0.002685 60.725)",
+                "oklch(0.222003 0.03479 328.979)",
+                "oklch(0.552831 0.129438 44.656)",
+                "oklch(0.976527 0.002685 60.725)",
+            ),
+            dark: palette(
+                "oklch(0.245899 0.019144 42.044)",
+                "oklch(0.990339 0.008411 325.64)",
+                "oklch(0.762174 0.124117 52.082)",
+                "oklch(0.245899 0.019144 42.044)",
+            ),
+        },
+        BuiltinTheme {
+            id: "iris",
+            label: "Iris",
+            light: palette(
+                "oklch(0.976531 0.003855 303.226)",
+                "oklch(0.222003 0.03479 328.979)",
+                "oklch(0.525348 0.15373 294.176)",
+                "oklch(0.976531 0.003855 303.226)",
+            ),
+            dark: palette(
+                "oklch(0.225975 0.031062 293.741)",
+                "oklch(0.990339 0.008411 325.64)",
+                "oklch(0.671712 0.169136 293.929)",
+                "oklch(0.225975 0.031062 293.741)",
+            ),
+        },
+    ]
+}
+
+pub fn built_in_theme(id: &str) -> Option<BuiltinTheme> {
+    built_in_themes().into_iter().find(|theme| theme.id == id)
+}
+
+/// Stored custom themes from the cookie (invalid entries dropped,
+/// duplicate ids keep the first, like upstream's store reads).
+pub(crate) fn custom_themes_from_headers(headers: &HeaderMap) -> Vec<CustomTheme> {
+    let Some(value) = cookie_value(headers, CUSTOM_THEMES_COOKIE) else {
+        return Vec::new();
+    };
+    let decoded = cookie_decode(&value);
+    let Ok(parsed) = serde_json::from_str::<Vec<CustomTheme>>(&decoded) else {
+        return Vec::new();
+    };
+    let mut out: Vec<CustomTheme> = Vec::new();
+    for theme in parsed {
+        if theme.is_valid() && !out.iter().any(|existing| existing.id == theme.id) {
+            out.push(theme);
+        }
+    }
+    out
+}
+
+/// The selected theme id for each appearance half
+/// (`(light, dark)`), defaulting each half to `default` (T3 Code)
+/// when unset or unknown.
+pub(crate) fn theme_halves_from_headers(headers: &HeaderMap) -> (String, String) {
+    let customs = custom_themes_from_headers(headers);
+    let known = |id: &str| {
+        id == "default"
+            || built_in_theme(id).is_some()
+            || customs.iter().any(|theme| theme.id == id)
+    };
+    let mut halves = ("default".to_string(), "default".to_string());
+    if let Some(value) = cookie_value(headers, THEME_HALVES_COOKIE) {
+        for part in value.split(',') {
+            if let Some((half, id)) = part.trim().split_once(':') {
+                let id = id.trim();
+                if !known(id) {
+                    continue;
+                }
+                match half.trim() {
+                    "light" => halves.0 = id.to_string(),
+                    "dark" => halves.1 = id.to_string(),
+                    _ => {}
+                }
+            }
+        }
+    }
+    halves
+}
+
+pub(crate) fn theme_halves_encode(light: &str, dark: &str) -> String {
+    format!("light:{light},dark:{dark}")
+}
+
+/// Encodes the custom-theme library for its cookie, or `None` when it
+/// would exceed a browser cookie's size budget.
+pub(crate) fn custom_themes_cookie_value(themes: &[CustomTheme]) -> Option<String> {
+    let json = serde_json::to_string(themes).ok()?;
+    let encoded = cookie_encode_strict(&json);
+    (encoded.len() <= 3800).then_some(encoded)
+}
+
+/// The gradient-orb swatch for one preview palette as inline SVG
+/// (presentation attributes, since the shell CSP refuses inline
+/// `style` attributes), mirroring upstream's swatch derivation:
+/// radial accent + action glows blurred over the canvas blended
+/// toward the mode target.
+pub fn theme_swatch_svg(theme_id: &str, colors: &ThemeColors, mode: &str) -> String {
+    let (base_target, accent_center, accent_mid_opacity, action_center) = if mode == "dark" {
+        ("#09090b", (28, 78), 62, (82, 18))
+    } else {
+        ("#ffffff", (72, 22), 72, (18, 82))
+    };
+    let uid = format!(
+        "{}-{}",
+        theme_id
+            .chars()
+            .map(|ch| if ch.is_ascii_alphanumeric() { ch } else { '-' })
+            .collect::<String>(),
+        mode
+    );
+    let accent = esc(&colors.accent);
+    let action = esc(colors.message_action_or_accent());
+    format!(
+        "<svg class=\"theme-orb-swatch\" viewBox=\"0 0 56 56\" aria-hidden=\"true\">\
+         <defs>\
+         <radialGradient id=\"g{uid}-a\" cx=\"{}%\" cy=\"{}%\" r=\"70%\">\
+         <stop offset=\"0%\" stop-color=\"{accent}\"/>\
+         <stop offset=\"28%\" stop-color=\"{accent}\" stop-opacity=\"{}\"/>\
+         <stop offset=\"58%\" stop-color=\"{accent}\" stop-opacity=\"0\"/></radialGradient>\
+         <radialGradient id=\"g{uid}-b\" cx=\"{}%\" cy=\"{}%\" r=\"70%\">\
+         <stop offset=\"0%\" stop-color=\"{action}\"/>\
+         <stop offset=\"55%\" stop-color=\"{action}\" stop-opacity=\"0\"/></radialGradient>\
+         <filter id=\"g{uid}-blur\" x=\"-20%\" y=\"-20%\" width=\"140%\" height=\"140%\">\
+         <feGaussianBlur stdDeviation=\"3\"/></filter></defs>\
+         <rect width=\"56\" height=\"56\" fill=\"{base_target}\"/>\
+         <rect width=\"56\" height=\"56\" fill=\"{}\" opacity=\"0.8\"/>\
+         <g filter=\"url(#g{uid}-blur)\">\
+         <rect width=\"56\" height=\"56\" fill=\"url(#g{uid}-a)\"/>\
+         <rect width=\"56\" height=\"56\" fill=\"url(#g{uid}-b)\"/></g></svg>",
+        accent_center.0,
+        accent_center.1,
+        accent_mid_opacity as f64 / 100.0,
+        action_center.0,
+        action_center.1,
+        esc(&colors.canvas),
+    )
 }
 
 pub(crate) fn chat_width_from_headers(headers: &HeaderMap) -> &'static str {
@@ -749,6 +1477,10 @@ const SETTINGS_SEARCH_ROWS: &[(&str, &str, &str)] = &[
     ("/settings/browser", "Custom search URL", "template percent s"),
     ("/settings/browser", "Headless browser capture", "chromium binary capture"),
     ("/settings/appearance", "Color scheme", "theme system light dark"),
+    ("/settings/appearance", "Themes", "theme library built-in cards grove ocean ember iris"),
+    ("/settings/appearance", "Create theme", "new custom theme colors background accent css"),
+    ("/settings/appearance", "Add theme", "import theme file json vscode open vsx community"),
+    ("/settings/appearance", "Sidebar thread rows", "sidebar cards layout customize row height"),
 ];
 
 /// Cross-page settings search index as JSON (sections + curated rows),
@@ -1091,12 +1823,442 @@ fn appearance_tiles(locale: &str, current: ThemeMode) -> String {
     out
 }
 
+/// One theme-card orb: a submit button carrying the mode's gradient
+/// swatch (upstream's per-mode preview circles). Clicking it makes
+/// this theme the light (or dark) half.
+fn theme_orb(
+    theme_id: &str,
+    label: &str,
+    mode: &str,
+    colors: &ThemeColors,
+    active: bool,
+) -> String {
+    let mode_label = if mode == "dark" { "dark" } else { "light" };
+    let badge = if active {
+        format!(
+            "<span class=\"theme-orb-badge\" aria-hidden=\"true\">{}</span>",
+            if mode == "dark" { "\u{263e}" } else { "\u{2600}" }
+        )
+    } else {
+        String::new()
+    };
+    format!(
+        "<form class=\"theme-orb-form\" method=\"post\" action=\"/settings/appearance\">\
+         <input type=\"hidden\" name=\"appearance_row\" value=\"theme-half\">\
+         <input type=\"hidden\" name=\"theme_id\" value=\"{}\">\
+         <input type=\"hidden\" name=\"theme_half\" value=\"{mode}\">\
+         <button type=\"submit\" class=\"theme-orb{}\" aria-pressed=\"{}\" \
+         aria-label=\"Use {} {mode_label} mode\" title=\"Use {} for {mode_label} mode only\">\
+         {}{badge}</button></form>",
+        esc(theme_id),
+        if active { " is-active" } else { "" },
+        active,
+        esc(label),
+        esc(label),
+        theme_swatch_svg(theme_id, colors, mode),
+    )
+}
+
+fn theme_card_action(row: &str, theme_id: &str, glyph: &str, label: &str, danger: bool) -> String {
+    format!(
+        "<form class=\"theme-card-action\" method=\"post\" action=\"/settings/appearance\">\
+         <input type=\"hidden\" name=\"appearance_row\" value=\"{row}\">\
+         <input type=\"hidden\" name=\"theme_id\" value=\"{}\">\
+         <button type=\"submit\" class=\"theme-action-btn{}\" aria-label=\"{}\" title=\"{}\">{glyph}</button></form>",
+        esc(theme_id),
+        if danger { " is-danger" } else { "" },
+        esc(label),
+        esc(label),
+    )
+}
+
+/// One Themes-library card (upstream `ThemeLibrary`): light/dark
+/// gradient orbs over the label and its actions (duplicate for every
+/// theme; edit/export/remove additionally for custom themes).
+fn theme_card(
+    theme_id: &str,
+    label: &str,
+    previews: &[(&str, &ThemeColors)],
+    halves: &(String, String),
+    custom: bool,
+) -> String {
+    let orbs: String = previews
+        .iter()
+        .map(|(mode, colors)| {
+            let active = (*mode == "light" && halves.0 == theme_id)
+                || (*mode == "dark" && halves.1 == theme_id);
+            theme_orb(theme_id, label, mode, colors, active)
+        })
+        .collect();
+    let icon = |paths: &str| {
+        format!(
+            "<svg viewBox=\"0 0 24 24\" width=\"14\" height=\"14\" fill=\"none\" stroke=\"currentColor\" stroke-width=\"1.8\" stroke-linecap=\"round\" stroke-linejoin=\"round\" aria-hidden=\"true\">{paths}</svg>"
+        )
+    };
+    let mut actions = theme_card_action(
+        "theme-duplicate",
+        theme_id,
+        &icon("<rect x=\"9\" y=\"9\" width=\"12\" height=\"12\" rx=\"2\"/><path d=\"M5 15V5a2 2 0 0 1 2-2h10\"/>"),
+        "Duplicate theme",
+        false,
+    );
+    if custom {
+        actions.push_str(&format!(
+            "<a class=\"theme-action-btn\" href=\"/settings/appearance?edit={}\" aria-label=\"Edit theme\" title=\"Edit theme\">{}</a>",
+            esc(theme_id),
+            icon("<path d=\"M12 20h9\"/><path d=\"M16.5 3.5a2.1 2.1 0 0 1 3 3L7 19l-4 1 1-4Z\"/>")
+        ));
+    }
+    actions.push_str(&format!(
+        "<a class=\"theme-action-btn\" href=\"/settings/appearance/theme-export?id={}\" aria-label=\"Export theme file\" title=\"Export theme file\" download>{}</a>",
+        esc(theme_id),
+        icon("<path d=\"M12 3v12m0 0 4-4m-4 4-4-4\"/><path d=\"M4 17v2a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2v-2\"/>")
+    ));
+    if custom {
+        actions.push_str(&theme_card_action(
+            "theme-remove",
+            theme_id,
+            &icon("<path d=\"M3 6h18\"/><path d=\"M8 6V4a1 1 0 0 1 1-1h6a1 1 0 0 1 1 1v2\"/><path d=\"M19 6v14a2 2 0 0 1-2 2H7a2 2 0 0 1-2-2V6\"/>"),
+            "Remove theme",
+            true,
+        ));
+    }
+    format!(
+        "<div class=\"theme-card\" data-theme-library-card data-theme-id=\"{}\">\
+         <div class=\"theme-card-orbs\">{orbs}</div>\
+         <div class=\"theme-card-foot\"><span class=\"theme-card-label\">{}</span>{actions}</div></div>",
+        esc(theme_id),
+        esc(label),
+    )
+}
+
+fn theme_text_field(
+    name: &str,
+    label: &str,
+    value: &str,
+    placeholder: &str,
+    required: bool,
+) -> String {
+    format!(
+        "<label class=\"theme-field\"><span>{}</span>\
+         <input name=\"{name}\" value=\"{}\" placeholder=\"{}\"{}></label>",
+        esc(label),
+        esc(value),
+        esc(placeholder),
+        if required { " required" } else { "" },
+    )
+}
+
+/// The custom-theme color fields shared by the create and edit forms
+/// (upstream's editor: two colors by default, the rest under
+/// Advanced). Values come from `colors` when editing.
+fn theme_color_fields(colors: Option<&ThemeColors>) -> String {
+    let get = |pick: &dyn Fn(&ThemeColors) -> &Option<String>| -> String {
+        colors
+            .and_then(|palette| pick(palette).as_deref())
+            .unwrap_or_default()
+            .to_string()
+    };
+    let canvas = colors.map(|palette| palette.canvas.clone()).unwrap_or_default();
+    let accent = colors.map(|palette| palette.accent.clone()).unwrap_or_default();
+    format!(
+        "{}{}{}{}{}{}{}{}{}{}",
+        theme_text_field("theme_background", "Background", &canvas, "#fcfcfc", true),
+        theme_text_field("theme_accent", "Accent color", &accent, "#1b4ed8", true),
+        theme_text_field("theme_foreground", "Foreground", &get(&|p| &p.foreground), "Derived", false),
+        theme_text_field("theme_sidebar", "Sidebar", &get(&|p| &p.sidebar), "Derived", false),
+        theme_text_field("theme_surface", "Surface", &get(&|p| &p.surface), "Derived", false),
+        theme_text_field("theme_accent_surface", "Accent surface", &get(&|p| &p.accent_surface), "Derived", false),
+        theme_text_field("theme_message_surface", "Message surface", &get(&|p| &p.message_surface), "Derived", false),
+        theme_text_field("theme_message_action", "Message action", &get(&|p| &p.message_action), "Derived", false),
+        theme_text_field("theme_border", "Border", &get(&|p| &p.border), "Derived", false),
+        theme_text_field("theme_code_background", "Code background", &get(&|p| &p.code_background), "Derived", false),
+    )
+}
+
+fn appearance_options(current: &str) -> String {
+    ["light", "dark"]
+        .iter()
+        .map(|value| {
+            let selected = if *value == current { " selected" } else { "" };
+            let label = if *value == "dark" { "Dark" } else { "Light" };
+            format!("<option value=\"{value}\"{selected}>{label}</option>")
+        })
+        .collect()
+}
+
+/// The Themes section: library cards plus the create/add/edit forms
+/// (upstream's Create-theme popover and Add-theme dialog rendered as
+/// inline collapsible sections of this shell).
+fn themes_section(headers: &HeaderMap, edit_id: Option<&str>) -> String {
+    let customs = custom_themes_from_headers(headers);
+    let halves = theme_halves_from_headers(headers);
+    let mut cards = String::new();
+    for theme in built_in_themes() {
+        cards.push_str(&theme_card(
+            theme.id,
+            theme.label,
+            &[("light", &theme.light), ("dark", &theme.dark)],
+            &halves,
+            false,
+        ));
+    }
+    for theme in &customs {
+        let mut previews: Vec<(&str, &ThemeColors)> = Vec::new();
+        if let Some(colors) = theme.colors_for("light") {
+            previews.push(("light", colors));
+        }
+        if let Some(colors) = theme.colors_for("dark") {
+            previews.push(("dark", colors));
+        }
+        cards.push_str(&theme_card(&theme.id, &theme.label, &previews, &halves, true));
+    }
+    let editing = edit_id.and_then(|id| customs.iter().find(|theme| theme.id == id));
+    let edit_form = editing.map_or_else(String::new, |theme| {
+        format!(
+            "<details class=\"theme-editor\" id=\"theme-edit\" open>\
+             <summary>Edit theme</summary>\
+             <form class=\"theme-editor-form\" method=\"post\" action=\"/settings/appearance\" enctype=\"application/x-www-form-urlencoded\">\
+             <input type=\"hidden\" name=\"appearance_row\" value=\"theme-update\">\
+             <input type=\"hidden\" name=\"theme_edit_id\" value=\"{}\">\
+             {}<label class=\"theme-field\"><span>Appearance</span><select name=\"theme_appearance\">{}</select></label>\
+             {}<label class=\"theme-field theme-css-field\"><span>Custom CSS</span>\
+             <textarea name=\"theme_css\" rows=\"3\" placeholder=\":root {{ /* custom theme CSS */ }}\">{}</textarea></label>\
+             <div class=\"theme-editor-actions\"><button class=\"btn btn-primary\" type=\"submit\">Update theme</button></div>\
+             </form></details>",
+            esc(&theme.id),
+            theme_text_field("theme_name", "Theme name", &theme.label, "e.g. Rosewood", true),
+            appearance_options(&theme.appearance),
+            theme_color_fields(Some(&theme.colors)),
+            esc(theme.css.as_deref().unwrap_or_default()),
+        )
+    });
+    format!(
+        concat!(
+            "<section class=\"settings-section themes-section\" aria-labelledby=\"themes-heading\">",
+            "<div class=\"themes-head\"><h2 class=\"settings-section-title\" id=\"themes-heading\">{}</h2>",
+            "<div class=\"themes-head-actions\">",
+            "<a class=\"btn\" href=\"#theme-create\">Create theme</a>",
+            "<a class=\"btn\" href=\"#theme-add\">Add theme</a>",
+            "</div></div>",
+            "<div class=\"theme-grid\">{cards}</div>",
+            "<details class=\"theme-editor\" id=\"theme-create\">\
+             <summary>Create theme</summary>",
+            "<form class=\"theme-editor-form\" method=\"post\" action=\"/settings/appearance\">",
+            "<input type=\"hidden\" name=\"appearance_row\" value=\"theme-create\">",
+            "{name_field}",
+            "<label class=\"theme-field\"><span>Appearance</span><select name=\"theme_appearance\">{appearance}</select></label>",
+            "<p class=\"theme-field-hint\">Two colors, rest derived</p>",
+            "{color_fields}",
+            "<label class=\"theme-field theme-css-field\"><span>Custom CSS</span>",
+            "<textarea name=\"theme_css\" rows=\"3\"></textarea></label>",
+            "<div class=\"theme-editor-actions\"><button class=\"btn\" type=\"reset\">Cancel</button>",
+            "<button class=\"btn btn-primary\" type=\"submit\">Create theme</button></div>",
+            "</form></details>",
+            "{edit_form}",
+            "<details class=\"theme-editor\" id=\"theme-add\">\
+             <summary>Add a theme</summary>",
+            "<section aria-labelledby=\"theme-search-heading\">",
+            "<h4 id=\"theme-search-heading\">Search community themes</h4>",
+            "<p class=\"theme-field-hint\">Find open-source themes from Open VSX.</p>",
+            "<div class=\"theme-vsx-search\"><input id=\"theme-vsx-query\" type=\"search\" placeholder=\"Search themes...\" aria-label=\"Search themes\">",
+            "<button class=\"btn\" type=\"button\" id=\"theme-vsx-button\">Search</button></div>",
+            "<p class=\"theme-vsx-popular\">Popular ",
+            "<button class=\"btn theme-chip\" type=\"button\" data-theme-query=\"Dracula\">Dracula</button>",
+            "<button class=\"btn theme-chip\" type=\"button\" data-theme-query=\"Catppuccin\">Catppuccin</button>",
+            "<button class=\"btn theme-chip\" type=\"button\" data-theme-query=\"Nord\">Nord</button>",
+            "<button class=\"btn theme-chip\" type=\"button\" data-theme-query=\"Tokyo Night\">Tokyo Night</button></p>",
+            "<div id=\"theme-vsx-results\" aria-live=\"polite\"></div>",
+            "</section>",
+            "<p class=\"theme-import-divider\">OR IMPORT A FILE</p>",
+            "<form class=\"theme-editor-form\" method=\"post\" action=\"/settings/appearance\">",
+            "<input type=\"hidden\" name=\"appearance_row\" value=\"theme-import\">",
+            "<label class=\"theme-field\"><span>Theme file</span>",
+            "<span class=\"theme-file-hint\">Drop T3 Code or VS Code .json files</span>",
+            "<input type=\"file\" id=\"theme-file-input\" accept=\".json,application/json\" aria-label=\"Theme file\">",
+            "</label><p class=\"form-hint\" id=\"theme-import-note\" role=\"status\"></p>",
+            "<label class=\"theme-field theme-css-field\"><span>Theme JSON</span>",
+            "<textarea name=\"theme_json\" id=\"theme-json\" rows=\"8\" placeholder=\"{{&#10;  &quot;version&quot;: 1,&#10;  &quot;name&quot;: &quot;Rosewood&quot;,&#10;  &quot;appearance&quot;: &quot;light&quot;,&#10;  &quot;colors&quot;: {{ ... }}&#10;}}\"></textarea></label>",
+            "<div class=\"theme-editor-actions\"><button class=\"btn\" type=\"reset\">Cancel</button>",
+            "<button class=\"btn btn-primary\" type=\"submit\">Add theme</button></div>",
+            "</form></details></section>",
+        ),
+        "Themes",
+        cards = cards,
+        edit_form = edit_form,
+        name_field = theme_text_field("theme_name", "Theme name", "", "e.g. Rosewood", true),
+        appearance = appearance_options("light"),
+        color_fields = theme_color_fields(None),
+    )
+}
+
+/// One sidebar-customize control row for a catalog token: line
+/// select, form select (where upstream offers one) and position.
+fn sidebar_token_controls(
+    layout: &SidebarRowLayout,
+    token_id: &str,
+    label: &str,
+    default_form: Option<&str>,
+) -> String {
+    let mut placed: Option<(&str, &SidebarToken)> = None;
+    for (line, tokens) in &layout.lines {
+        if let Some(token) = tokens.iter().find(|token| token.id == token_id) {
+            placed = Some((line, token));
+            break;
+        }
+    }
+    let (line, token) = placed.unwrap_or(("hidden", &SidebarToken { id: "spacer", form: None }));
+    let position = layout
+        .line(line)
+        .iter()
+        .position(|candidate| candidate.id == token_id)
+        .map(|index| index + 1)
+        .unwrap_or(0);
+    let snake = {
+        let mut out = String::new();
+        for ch in token_id.chars() {
+            if ch.is_ascii_uppercase() {
+                out.push('_');
+                out.push(ch.to_ascii_lowercase());
+            } else {
+                out.push(ch);
+            }
+        }
+        out
+    };
+    let line_options: String = SIDEBAR_LINE_IDS
+        .iter()
+        .map(|candidate| {
+            let selected = if *candidate == line { " selected" } else { "" };
+            let label = match *candidate {
+                "top" => "Top",
+                "middle" => "Middle",
+                "bottom" => "Bottom",
+                _ => "Hidden",
+            };
+            format!("<option value=\"{candidate}\"{selected}>{label}</option>")
+        })
+        .collect();
+    let form_select = match token_id {
+        "environment" | "branch" => {
+            let current = token.form.unwrap_or("wide");
+            let opts = ["wide", "compact"]
+                .iter()
+                .map(|value| {
+                    let selected = if *value == current { " selected" } else { "" };
+                    let label = if *value == "compact" { "Icon only" } else { "Icon and name" };
+                    format!("<option value=\"{value}\"{selected}>{label}</option>")
+                })
+                .collect::<String>();
+            format!("<select name=\"sbf_{snake}\" aria-label=\"Show {label} as\">{opts}</select>")
+        }
+        "title" => {
+            let current = token.form.unwrap_or("truncate");
+            let opts = [("truncate", "One line"), ("wrap", "Wrap to two lines")]
+                .iter()
+                .map(|(value, label)| {
+                    let selected = if *value == current { " selected" } else { "" };
+                    format!("<option value=\"{value}\"{selected}>{label}</option>")
+                })
+                .collect::<String>();
+            format!("<select name=\"sbf_{snake}\" aria-label=\"Thread title:\">{opts}</select>")
+        }
+        _ => {
+            let _ = default_form;
+            String::new()
+        }
+    };
+    format!(
+        "<div class=\"sidebar-token-row\" data-sidebar-token=\"{token_id}\">\
+         <span class=\"sidebar-token-label\">{}</span>\
+         <select name=\"sbl_{snake}\" aria-label=\"{label} line\">{line_options}</select>{form_select}\
+         <input type=\"number\" name=\"sbp_{snake}\" min=\"0\" max=\"24\" value=\"{position}\" aria-label=\"{label} position\">\
+         </div>",
+        esc(label),
+    )
+}
+
+/// The Sidebar thread rows customize block (upstream's dialog:
+/// preview + per-line layout + row height), rendered inline.
+fn sidebar_customize_section(layout: &SidebarRowLayout) -> String {
+    let token_rows: String = SIDEBAR_TOKENS
+        .iter()
+        .filter(|(id, _, _)| *id != "spacer")
+        .map(|(id, label, default_form)| sidebar_token_controls(layout, id, label, *default_form))
+        .collect();
+    let spacer_rows: String = SIDEBAR_LINE_IDS
+        .iter()
+        .map(|line| {
+            let count = layout.line(line).iter().filter(|token| token.id == "spacer").count();
+            let label = match *line {
+                "top" => "Top",
+                "middle" => "Middle",
+                "bottom" => "Bottom",
+                _ => "Hidden",
+            };
+            let mut controls = format!(
+                "<div class=\"sidebar-token-row\"><span class=\"sidebar-token-label\">{label} space</span>\
+                 <span>{count}</span>"
+            );
+            for index in 0..count {
+                controls.push_str(&format!(
+                    "<form class=\"inline-form\" method=\"post\" action=\"/settings/appearance\">\
+                     <input type=\"hidden\" name=\"appearance_row\" value=\"sidebar-remove-spacer\">\
+                     <input type=\"hidden\" name=\"sidebar_line\" value=\"{line}\">\
+                     <input type=\"hidden\" name=\"sidebar_index\" value=\"{index}\">\
+                     <button class=\"btn\" type=\"submit\">Remove space</button></form>"
+                ));
+            }
+            if count < 3 {
+                controls.push_str(&format!(
+                    "<form class=\"inline-form\" method=\"post\" action=\"/settings/appearance\">\
+                     <input type=\"hidden\" name=\"appearance_row\" value=\"sidebar-add-spacer\">\
+                     <input type=\"hidden\" name=\"sidebar_line\" value=\"{line}\">\
+                     <button class=\"btn\" type=\"submit\">Spacer</button></form>"
+                ));
+            }
+            controls.push_str("</div>");
+            controls
+        })
+        .collect();
+    let fit_checked = if layout.same_height { "" } else { " checked" };
+    let same_checked = if layout.same_height { " checked" } else { "" };
+    format!(
+        concat!(
+            "<div class=\"sidebar-customize\" id=\"sidebar-thread-rows\">",
+            "<h4>Sidebar thread rows</h4>",
+            "<p class=\"theme-field-hint\">Choose what each thread row shows, and where.</p>",
+            "{preview}",
+            "<p class=\"theme-field-hint\">Layout \u{b7} drag items to move them (use the line and position controls)</p>",
+            "{spacer_rows}",
+            "<form class=\"sidebar-layout-form\" method=\"post\" action=\"/settings/appearance\">",
+            "<input type=\"hidden\" name=\"appearance_row\" value=\"sidebar-layout\">",
+            "{token_rows}",
+            "<p class=\"theme-field-hint\">A thread\'s status, such as Working or Done, shows in place of its time. With the time hidden, the status stays at the end of the top line.</p>",
+            "<fieldset class=\"sidebar-height\"><legend>Row height</legend>",
+            "<label><input type=\"radio\" name=\"sidebar_row_height\" value=\"fit\"{fit_checked}> Fit each thread</label>",
+            "<label><input type=\"radio\" name=\"sidebar_row_height\" value=\"same\"{same_checked}> Same height</label>",
+            "</fieldset>",
+            "<div class=\"theme-editor-actions\">",
+            "<button class=\"btn\" type=\"submit\" name=\"sidebar_reset\" value=\"1\">Reset</button>",
+            "<button class=\"btn btn-primary\" type=\"submit\">Done</button></div>",
+            "</form></div>",
+        ),
+        preview = crate::web::sidebar_preview_rows(layout),
+        spacer_rows = spacer_rows,
+        token_rows = token_rows,
+        fit_checked = fit_checked,
+        same_checked = same_checked,
+    )
+}
+
 fn render_appearance(
     app: &App,
     theme: ThemeMode,
     locale: &str,
     headers: &HeaderMap,
     error: Option<&str>,
+    edit_theme: Option<&str>,
 ) -> String {
     let alert = error.map_or_else(String::new, |message| {
         format!("<p class=\"form-hint\" role=\"alert\">{}</p>", esc(message))
@@ -1168,8 +2330,9 @@ fn render_appearance(
     let form_open = "<form class=\"inline-form\" method=\"post\" action=\"/settings/appearance\">";
     let interface_rows = format!(
         concat!(
-            "{contrast_row}{glass_row}{chat_row}{html_row}{effort_row}",
-            "{math_row}{anim_row}{env_row}{composer_row}{details_row}",
+            "{contrast_row}{glass_row}{chat_row}{html_row}{details_row}",
+            "{sidebar_row}{sidebar_customize}{effort_row}",
+            "{math_row}{anim_row}{env_row}{composer_row}",
         ),
         chat_row = settings_row(
             "Chat width",
@@ -1252,25 +2415,59 @@ fn render_appearance(
         ),
         details_row = {
             let enabled = thread_details_from_headers(headers);
+            let order = thread_details_order_from_headers(headers);
             let checkboxes = THREAD_DETAIL_ITEMS
                 .iter()
-                .map(|(id, label)| {
+                .map(|(id, label, _)| {
+                    let snake = {
+                        let mut out = String::new();
+                        for ch in id.chars() {
+                            if ch.is_ascii_uppercase() {
+                                out.push('_');
+                                out.push(ch.to_ascii_lowercase());
+                            } else {
+                                out.push(ch);
+                            }
+                        }
+                        out
+                    };
+                    let position = order.iter().position(|item| item == id).map(|index| index + 1).unwrap_or(0);
                     format!(
-                        "<label><input type=\"checkbox\" name=\"td_{id}\"{checked}> {label}</label>",
+                        "<label><input type=\"checkbox\" name=\"td_{snake}\"{checked}> {label} \
+                         <input type=\"number\" name=\"tdo_{snake}\" min=\"1\" max=\"14\" value=\"{position}\" aria-label=\"{label} order\"></label>",
                         checked = checked(enabled.contains(id)),
                     )
                 })
                 .collect::<String>();
             settings_row(
                 "Thread details",
-                Some("Choose what the thread details card shows."),
+                Some("Choose what the thread details card shows. On the card, right-click for this list or drag an item to move it."),
                 Some(&format!(
                     "{form_open}<input type=\"hidden\" name=\"appearance_row\" value=\"thread-details\">\
-                     {checkboxes} \
+                     <span class=\"thread-details-controls\">{checkboxes}</span> \
                      <button class=\"btn\" type=\"submit\">Save</button></form>"
                 )),
             )
         },
+        sidebar_row = {
+            let layout = sidebar_layout_from_headers(headers);
+            let reset = if layout.is_default() {
+                String::new()
+            } else {
+                format!(
+                    "{form_open}<input type=\"hidden\" name=\"appearance_row\" value=\"sidebar-reset\">\
+                     <button class=\"btn\" type=\"submit\" aria-label=\"Reset sidebar thread rows to default\" title=\"Reset sidebar thread rows to default\">Reset</button></form>"
+                )
+            };
+            settings_row(
+                "Sidebar thread rows",
+                Some("Choose what sidebar thread cards show, and where."),
+                Some(&format!(
+                    "<a class=\"btn\" href=\"#sidebar-thread-rows\">Customize</a>{reset}"
+                )),
+            )
+        },
+        sidebar_customize = sidebar_customize_section(&sidebar_layout_from_headers(headers)),
     );
     // Typography (upstream TypographySection): font size + family per
     // surface, plus smoothing. The family fields prepend to the default
@@ -1356,8 +2553,9 @@ fn render_appearance(
         ),
     );
     let content = format!(
-        "{}{}{}",
+        "{}{}{}{}",
         settings_section("color-scheme", &tr(locale, "color_scheme"), false, &body),
+        themes_section(headers, edit_theme),
         settings_section("interface", &tr(locale, "interface"), true, &interface_rows),
         settings_section("typography", "Typography", true, &typography_rows),
     );
@@ -1370,7 +2568,23 @@ type SettingsResult = Result<Html<String>, ApiError>;
 async fn appearance_page(State(app): State<App>, req: Request) -> SettingsResult {
     let theme = theme_from_headers(req.headers());
     let locale = locale_for_request(&app, req.headers());
-    Ok(Html(render_appearance(&app, theme, locale, req.headers(), None)))
+    let edit_theme = req
+        .uri()
+        .query()
+        .and_then(|query| {
+            query.split('&').find_map(|pair| {
+                let (key, value) = pair.split_once('=')?;
+                (key == "edit").then(|| value.to_string())
+            })
+        });
+    Ok(Html(render_appearance(
+        &app,
+        theme,
+        locale,
+        req.headers(),
+        None,
+        edit_theme.as_deref(),
+    )))
 }
 
 #[derive(Deserialize)]
@@ -1401,6 +2615,75 @@ struct AppearanceForm {
     td_branch: Option<String>,
     td_git_actions: Option<String>,
     td_changes: Option<String>,
+    td_servers: Option<String>,
+    td_automations: Option<String>,
+    td_lineage: Option<String>,
+    td_side_chats: Option<String>,
+    td_tasks: Option<String>,
+    td_usage: Option<String>,
+    td_context: Option<String>,
+    td_machine_load: Option<String>,
+    tdo_environment: Option<String>,
+    tdo_open_in: Option<String>,
+    tdo_scripts: Option<String>,
+    tdo_branch: Option<String>,
+    tdo_git_actions: Option<String>,
+    tdo_changes: Option<String>,
+    tdo_servers: Option<String>,
+    tdo_automations: Option<String>,
+    tdo_lineage: Option<String>,
+    tdo_side_chats: Option<String>,
+    tdo_tasks: Option<String>,
+    tdo_usage: Option<String>,
+    tdo_context: Option<String>,
+    tdo_machine_load: Option<String>,
+    theme_id: Option<String>,
+    theme_half: Option<String>,
+    theme_edit_id: Option<String>,
+    theme_name: Option<String>,
+    theme_appearance: Option<String>,
+    theme_background: Option<String>,
+    theme_accent: Option<String>,
+    theme_foreground: Option<String>,
+    theme_sidebar: Option<String>,
+    theme_surface: Option<String>,
+    theme_accent_surface: Option<String>,
+    theme_message_surface: Option<String>,
+    theme_message_action: Option<String>,
+    theme_border: Option<String>,
+    theme_code_background: Option<String>,
+    theme_css: Option<String>,
+    theme_json: Option<String>,
+    theme_vsx_id: Option<String>,
+    sidebar_reset: Option<String>,
+    sidebar_row_height: Option<String>,
+    sidebar_line: Option<String>,
+    sidebar_index: Option<String>,
+    sbl_project_icon: Option<String>,
+    sbl_project_name: Option<String>,
+    sbl_time_status: Option<String>,
+    sbl_title: Option<String>,
+    sbl_environment: Option<String>,
+    sbl_terminals: Option<String>,
+    sbl_subagents: Option<String>,
+    sbl_pull_request: Option<String>,
+    sbl_issues: Option<String>,
+    sbl_provider: Option<String>,
+    sbl_branch: Option<String>,
+    sbf_title: Option<String>,
+    sbf_environment: Option<String>,
+    sbf_branch: Option<String>,
+    sbp_project_icon: Option<String>,
+    sbp_project_name: Option<String>,
+    sbp_time_status: Option<String>,
+    sbp_title: Option<String>,
+    sbp_environment: Option<String>,
+    sbp_terminals: Option<String>,
+    sbp_subagents: Option<String>,
+    sbp_pull_request: Option<String>,
+    sbp_issues: Option<String>,
+    sbp_provider: Option<String>,
+    sbp_branch: Option<String>,
 }
 
 async fn appearance_form(
@@ -1409,6 +2692,7 @@ async fn appearance_form(
     headers: HeaderMap,
     Form(form): Form<AppearanceForm>,
 ) -> Response {
+    let edit_id = form.theme_edit_id.clone();
     let fail = |message: &str| {
         (
             StatusCode::BAD_REQUEST,
@@ -1418,6 +2702,7 @@ async fn appearance_form(
                 locale_for_request(&app, &headers),
                 &headers,
                 Some(message),
+                edit_id.as_deref(),
             )),
         )
             .into_response()
@@ -1516,22 +2801,308 @@ async fn appearance_form(
             secure,
         )),
         Some("thread-details") => {
-            let submitted = [
-                ("environment", form.td_environment.is_some()),
-                ("openIn", form.td_open_in.is_some()),
-                ("scripts", form.td_scripts.is_some()),
-                ("branch", form.td_branch.is_some()),
-                ("gitActions", form.td_git_actions.is_some()),
-                ("changes", form.td_changes.is_some()),
+            let submitted: [(&str, bool, Option<&String>); 14] = [
+                ("environment", form.td_environment.is_some(), form.tdo_environment.as_ref()),
+                ("openIn", form.td_open_in.is_some(), form.tdo_open_in.as_ref()),
+                ("scripts", form.td_scripts.is_some(), form.tdo_scripts.as_ref()),
+                ("branch", form.td_branch.is_some(), form.tdo_branch.as_ref()),
+                ("gitActions", form.td_git_actions.is_some(), form.tdo_git_actions.as_ref()),
+                ("changes", form.td_changes.is_some(), form.tdo_changes.as_ref()),
+                ("servers", form.td_servers.is_some(), form.tdo_servers.as_ref()),
+                ("automations", form.td_automations.is_some(), form.tdo_automations.as_ref()),
+                ("lineage", form.td_lineage.is_some(), form.tdo_lineage.as_ref()),
+                ("sideChats", form.td_side_chats.is_some(), form.tdo_side_chats.as_ref()),
+                ("tasks", form.td_tasks.is_some(), form.tdo_tasks.as_ref()),
+                ("usage", form.td_usage.is_some(), form.tdo_usage.as_ref()),
+                ("context", form.td_context.is_some(), form.tdo_context.as_ref()),
+                ("machineLoad", form.td_machine_load.is_some(), form.tdo_machine_load.as_ref()),
             ];
             let enabled: Vec<&str> = submitted
                 .iter()
-                .filter(|(_, on)| *on)
-                .map(|(id, _)| *id)
+                .filter(|(_, on, _)| *on)
+                .map(|(id, _, _)| *id)
                 .collect();
             cookies.push(pref_set_cookie(
                 THREAD_DETAILS_COOKIE,
                 &enabled.join(","),
+                secure,
+            ));
+            let mut positioned: Vec<(i64, usize, &str)> = submitted
+                .iter()
+                .enumerate()
+                .map(|(index, (id, _, position))| {
+                    let parsed = position
+                        .and_then(|value| value.trim().parse::<i64>().ok())
+                        .filter(|value| *value >= 1)
+                        .unwrap_or(index as i64 + 1);
+                    (parsed, index, *id)
+                })
+                .collect();
+            positioned.sort();
+            let ordered: Vec<&str> = positioned.iter().map(|(_, _, id)| *id).collect();
+            cookies.push(pref_set_cookie(
+                THREAD_DETAILS_ORDER_COOKIE,
+                &ordered.join(","),
+                secure,
+            ));
+        }
+        Some("theme-half") => {
+            let id = form.theme_id.as_deref().map(str::trim).unwrap_or_default();
+            let half = form.theme_half.as_deref().map(str::trim).unwrap_or_default();
+            let customs = custom_themes_from_headers(&headers);
+            let known = id == "default"
+                || built_in_theme(id).is_some()
+                || customs.iter().any(|theme| theme.id == id);
+            if !known || !matches!(half, "light" | "dark") {
+                return fail("Choose a theme and mode.");
+            }
+            let (mut light, mut dark) = theme_halves_from_headers(&headers);
+            if half == "light" {
+                light = id.to_string();
+            } else {
+                dark = id.to_string();
+            }
+            cookies.push(pref_set_cookie(
+                THEME_HALVES_COOKIE,
+                &theme_halves_encode(&light, &dark),
+                secure,
+            ));
+        }
+        Some("theme-create") => {
+            let theme = match theme_from_form_fields(&form, None) {
+                Ok(theme) => theme,
+                Err(message) => return fail(&message),
+            };
+            let mut customs = custom_themes_from_headers(&headers);
+            let inserted = match insert_custom_theme(&customs, theme) {
+                Ok(theme) => theme,
+                Err(message) => return fail(&message),
+            };
+            let (mut light, mut dark) = theme_halves_from_headers(&headers);
+            if inserted.appearance == "dark" {
+                dark = inserted.id.clone();
+            } else {
+                light = inserted.id.clone();
+            }
+            customs.push(inserted);
+            match custom_themes_cookie_value(&customs) {
+                Some(value) => cookies.push(pref_set_cookie(CUSTOM_THEMES_COOKIE, &value, secure)),
+                None => return fail("That theme library is too large for a browser cookie; remove a theme first."),
+            }
+            cookies.push(pref_set_cookie(
+                THEME_HALVES_COOKIE,
+                &theme_halves_encode(&light, &dark),
+                secure,
+            ));
+        }
+        Some("theme-update") => {
+            let edit = form.theme_edit_id.as_deref().map(str::trim).unwrap_or_default();
+            let mut customs = custom_themes_from_headers(&headers);
+            let Some(slot) = customs.iter_mut().find(|theme| theme.id == edit) else {
+                return fail("That theme could not be found.");
+            };
+            let replacement = match theme_from_form_fields(&form, Some(edit)) {
+                Ok(theme) => theme,
+                Err(message) => return fail(&message),
+            };
+            *slot = replacement;
+            match custom_themes_cookie_value(&customs) {
+                Some(value) => cookies.push(pref_set_cookie(CUSTOM_THEMES_COOKIE, &value, secure)),
+                None => return fail("That theme library is too large for a browser cookie; remove a theme first."),
+            }
+        }
+        Some("theme-duplicate") => {
+            let id = form.theme_id.as_deref().map(str::trim).unwrap_or_default();
+            let customs = custom_themes_from_headers(&headers);
+            let source = if let Some(theme) = built_in_theme(id) {
+                let mut variants = std::collections::BTreeMap::new();
+                variants.insert("dark".to_string(), theme.dark.clone());
+                CustomTheme {
+                    id: theme_id_from_label(theme.label),
+                    label: theme.label.to_string(),
+                    appearance: "light".to_string(),
+                    colors: theme.light,
+                    variants,
+                    css: None,
+                }
+            } else if let Some(theme) = customs.iter().find(|theme| theme.id == id) {
+                theme.clone()
+            } else {
+                return fail("That theme could not be found.");
+            };
+            let inserted = match insert_custom_theme(&customs, source) {
+                Ok(theme) => theme,
+                Err(message) => return fail(&message),
+            };
+            let mut customs = customs;
+            customs.push(inserted);
+            match custom_themes_cookie_value(&customs) {
+                Some(value) => cookies.push(pref_set_cookie(CUSTOM_THEMES_COOKIE, &value, secure)),
+                None => return fail("That theme library is too large for a browser cookie; remove a theme first."),
+            }
+        }
+        Some("theme-remove") => {
+            let id = form.theme_id.as_deref().map(str::trim).unwrap_or_default();
+            let mut customs = custom_themes_from_headers(&headers);
+            let Some(position) = customs.iter().position(|theme| theme.id == id) else {
+                return fail("Only a stored custom theme can be removed.");
+            };
+            customs.remove(position);
+            let (mut light, mut dark) = theme_halves_from_headers(&headers);
+            if light == id {
+                light = "default".to_string();
+            }
+            if dark == id {
+                dark = "default".to_string();
+            }
+            match custom_themes_cookie_value(&customs) {
+                Some(value) => cookies.push(pref_set_cookie(CUSTOM_THEMES_COOKIE, &value, secure)),
+                None => return fail("That theme library is too large for a browser cookie; remove a theme first."),
+            }
+            cookies.push(pref_set_cookie(
+                THEME_HALVES_COOKIE,
+                &theme_halves_encode(&light, &dark),
+                secure,
+            ));
+        }
+        Some("theme-import") => {
+            let text = form.theme_json.as_deref().unwrap_or_default();
+            let parsed = match parse_theme_import(text) {
+                Ok(theme) => theme,
+                Err(message) => return fail(&message),
+            };
+            let mut customs = custom_themes_from_headers(&headers);
+            let inserted = match insert_custom_theme(&customs, parsed) {
+                Ok(theme) => theme,
+                Err(message) => return fail(&message),
+            };
+            let (mut light, mut dark) = theme_halves_from_headers(&headers);
+            if inserted.appearance == "dark" {
+                dark = inserted.id.clone();
+            } else {
+                light = inserted.id.clone();
+            }
+            customs.push(inserted);
+            match custom_themes_cookie_value(&customs) {
+                Some(value) => cookies.push(pref_set_cookie(CUSTOM_THEMES_COOKIE, &value, secure)),
+                None => return fail("That theme library is too large for a browser cookie; remove a theme first."),
+            }
+            cookies.push(pref_set_cookie(
+                THEME_HALVES_COOKIE,
+                &theme_halves_encode(&light, &dark),
+                secure,
+            ));
+        }
+        Some("theme-import-vsx") => {
+            let id = form.theme_vsx_id.as_deref().map(str::trim).unwrap_or_default();
+            let imported = match import_vsx_extension(id).await {
+                Ok(themes) => themes,
+                Err(message) => return fail(&message),
+            };
+            if imported.is_empty() {
+                return fail("That extension does not contain color themes.");
+            }
+            let mut customs = custom_themes_from_headers(&headers);
+            let (mut light, mut dark) = theme_halves_from_headers(&headers);
+            for theme in imported {
+                match insert_custom_theme(&customs, theme) {
+                    Ok(inserted) => {
+                        if inserted.appearance == "dark" {
+                            dark = inserted.id.clone();
+                        } else {
+                            light = inserted.id.clone();
+                        }
+                        customs.push(inserted);
+                    }
+                    Err(message) => return fail(&message),
+                }
+            }
+            match custom_themes_cookie_value(&customs) {
+                Some(value) => cookies.push(pref_set_cookie(CUSTOM_THEMES_COOKIE, &value, secure)),
+                None => return fail("That theme library is too large for a browser cookie; remove a theme first."),
+            }
+            cookies.push(pref_set_cookie(
+                THEME_HALVES_COOKIE,
+                &theme_halves_encode(&light, &dark),
+                secure,
+            ));
+        }
+        Some("sidebar-layout") => {
+            if form.sidebar_reset.is_some() {
+                cookies.push(pref_set_cookie(SIDEBAR_ROW_LAYOUT_COOKIE, "", secure));
+            } else {
+                match sidebar_layout_from_form(&form, &headers) {
+                    Ok(layout) => cookies.push(pref_set_cookie(
+                        SIDEBAR_ROW_LAYOUT_COOKIE,
+                        &cookie_encode_strict(&layout.encode()),
+                        secure,
+                    )),
+                    Err(message) => return fail(&message),
+                }
+            }
+        }
+        Some("sidebar-reset") => {
+            cookies.push(pref_set_cookie(SIDEBAR_ROW_LAYOUT_COOKIE, "", secure));
+        }
+        Some("sidebar-add-spacer") => {
+            let line = form.sidebar_line.as_deref().map(str::trim).unwrap_or_default();
+            let Some(line_id) = SIDEBAR_LINE_IDS.iter().find(|candidate| **candidate == line) else {
+                return fail("Choose a sidebar row line.");
+            };
+            let _ = line_id;
+            let mut layout = sidebar_layout_from_headers(&headers);
+            let count = layout
+                .line(line)
+                .iter()
+                .filter(|token| token.id == "spacer")
+                .count();
+            if count < 3 {
+                if let Some((_, tokens)) =
+                    layout.lines.iter_mut().find(|(id, _)| id == &line)
+                {
+                    tokens.push(SidebarToken { id: "spacer", form: None });
+                }
+            }
+            cookies.push(pref_set_cookie(
+                SIDEBAR_ROW_LAYOUT_COOKIE,
+                &cookie_encode_strict(&layout.encode()),
+                secure,
+            ));
+        }
+        Some("sidebar-remove-spacer") => {
+            let line = form.sidebar_line.as_deref().map(str::trim).unwrap_or_default();
+            if !SIDEBAR_LINE_IDS.contains(&line) {
+                return fail("Choose a sidebar row line.");
+            }
+            let Ok(index) = form
+                .sidebar_index
+                .as_deref()
+                .unwrap_or_default()
+                .trim()
+                .parse::<usize>()
+            else {
+                return fail("Choose a space to remove.");
+            };
+            let mut layout = sidebar_layout_from_headers(&headers);
+            if let Some((_, tokens)) = layout.lines.iter_mut().find(|(id, _)| id == &line) {
+                let mut seen = 0usize;
+                let mut remove_at = None;
+                for (position, token) in tokens.iter().enumerate() {
+                    if token.id == "spacer" {
+                        if seen == index {
+                            remove_at = Some(position);
+                            break;
+                        }
+                        seen += 1;
+                    }
+                }
+                if let Some(position) = remove_at {
+                    tokens.remove(position);
+                }
+            }
+            cookies.push(pref_set_cookie(
+                SIDEBAR_ROW_LAYOUT_COOKIE,
+                &cookie_encode_strict(&layout.encode()),
                 secure,
             ));
         }
@@ -1624,6 +3195,940 @@ async fn appearance_form(
         response.headers_mut().append(header::SET_COOKIE, cookie);
     }
     response
+}
+
+/// Builds a custom theme from the create/edit form fields. `keep_id`
+/// preserves the id when editing (upstream keeps the stored id).
+fn theme_from_form_fields(
+    form: &AppearanceForm,
+    keep_id: Option<&str>,
+) -> Result<CustomTheme, String> {
+    let label = form.theme_name.as_deref().unwrap_or_default().trim().to_string();
+    if label.is_empty() {
+        return Err("Name your theme first.".to_string());
+    }
+    if !is_theme_label(&label) {
+        return Err("Theme names must be 48 characters or fewer.".to_string());
+    }
+    let appearance = form.theme_appearance.as_deref().map(str::trim).unwrap_or("light");
+    if !matches!(appearance, "light" | "dark") {
+        return Err("Choose Light or Dark for the theme appearance.".to_string());
+    }
+    let required = |value: &Option<String>, which: &str| -> Result<String, String> {
+        let value = value.as_deref().map(str::trim).unwrap_or_default();
+        if !is_literal_color(value) {
+            return Err(format!("That {which} is not a literal CSS color."));
+        }
+        Ok(value.to_string())
+    };
+    let optional = |value: &Option<String>, which: &str| -> Result<Option<String>, String> {
+        let value = value.as_deref().map(str::trim).unwrap_or_default();
+        if value.is_empty() {
+            return Ok(None);
+        }
+        if !is_literal_color(value) {
+            return Err(format!("That {which} is not a literal CSS color."));
+        }
+        Ok(Some(value.to_string()))
+    };
+    let colors = ThemeColors {
+        canvas: required(&form.theme_background, "background")?,
+        foreground: optional(&form.theme_foreground, "foreground")?,
+        sidebar: optional(&form.theme_sidebar, "sidebar")?,
+        surface: optional(&form.theme_surface, "surface")?,
+        accent: required(&form.theme_accent, "accent color")?,
+        accent_surface: optional(&form.theme_accent_surface, "accent surface")?,
+        message_surface: optional(&form.theme_message_surface, "message surface")?,
+        message_action: optional(&form.theme_message_action, "message action")?,
+        border: optional(&form.theme_border, "border")?,
+        code_background: optional(&form.theme_code_background, "code background")?,
+    };
+    let css_raw = form.theme_css.as_deref().unwrap_or_default().trim();
+    let css = if css_raw.is_empty() {
+        None
+    } else {
+        let sanitized = sanitize_theme_css(css_raw);
+        if sanitized != css_raw {
+            return Err(
+                "Custom CSS must not contain a closing style tag, HTML comments, \
+                 expression() or javascript: URLs."
+                    .to_string(),
+            );
+        }
+        if css_raw.len() > 1500 {
+            return Err("Custom CSS must be at most 1500 characters.".to_string());
+        }
+        Some(sanitized)
+    };
+    Ok(CustomTheme {
+        id: keep_id.map(str::to_string).unwrap_or_else(|| theme_id_from_label(&label)),
+        label,
+        appearance: appearance.to_string(),
+        colors,
+        variants: std::collections::BTreeMap::new(),
+        css,
+    })
+}
+
+/// Stores a new custom theme, uniquifying its id/label upstream-style
+/// (`Name (1)`, `Name (2)`, …) when they collide with a built-in,
+/// reserved id or an existing custom theme.
+fn insert_custom_theme(
+    existing: &[CustomTheme],
+    mut theme: CustomTheme,
+) -> Result<CustomTheme, String> {
+    let taken = |candidate: &CustomTheme| {
+        RESERVED_THEME_IDS.contains(&candidate.id.as_str())
+            || built_in_theme(&candidate.id).is_some()
+            || existing.iter().any(|item| item.id == candidate.id)
+    };
+    if !taken(&theme) && is_theme_id(&theme.id) {
+        return Ok(theme);
+    }
+    let base_label = theme.label.clone();
+    for number in 1..100 {
+        let label = {
+            let mut candidate = format!("{base_label} ({number})");
+            while candidate.chars().count() > 48 {
+                candidate.pop();
+            }
+            candidate.trim_end().to_string()
+        };
+        theme.label = label;
+        theme.id = theme_id_from_label(&theme.label);
+        if !taken(&theme) {
+            return Ok(theme);
+        }
+    }
+    Err(format!("Too many copies of \"{base_label}\"."))
+}
+
+fn human_size(bytes: usize) -> String {
+    if bytes < 1024 {
+        format!("{bytes} B")
+    } else if bytes < 1024 * 1024 {
+        format!("{:.1} KB", bytes as f64 / 1024.0)
+    } else {
+        format!("{:.1} MB", bytes as f64 / (1024.0 * 1024.0))
+    }
+}
+
+fn hex_rgb(value: &str) -> Option<(u32, u32, u32)> {
+    let hex = value.trim().strip_prefix('#')?;
+    let expanded = match hex.len() {
+        3 => hex.chars().flat_map(|ch| [ch, ch]).collect::<String>(),
+        4 => hex[..3].chars().flat_map(|ch| [ch, ch]).collect::<String>(),
+        6 | 8 => hex[..6].to_string(),
+        _ => return None,
+    };
+    if !expanded.bytes().all(|byte| byte.is_ascii_hexdigit()) {
+        return None;
+    }
+    Some((
+        u32::from_str_radix(&expanded[0..2], 16).ok()?,
+        u32::from_str_radix(&expanded[2..4], 16).ok()?,
+        u32::from_str_radix(&expanded[4..6], 16).ok()?,
+    ))
+}
+
+fn relative_luminance(value: &str) -> Option<f64> {
+    if let Some((red, green, blue)) = hex_rgb(value) {
+        let linear = |channel: u32| {
+            let channel = channel as f64 / 255.0;
+            if channel <= 0.04045 {
+                channel / 12.92
+            } else {
+                ((channel + 0.055) / 1.055).powf(2.4)
+            }
+        };
+        return Some(0.2126 * linear(red) + 0.7152 * linear(green) + 0.0722 * linear(blue));
+    }
+    // oklch()/lab() lightness as a coarse fallback.
+    let lower = value.trim().to_ascii_lowercase();
+    for prefix in ["oklch(", "oklab(", "lab(", "lch("] {
+        if let Some(rest) = lower.strip_prefix(prefix) {
+            if let Ok(lightness) = rest.trim().split_whitespace().next().unwrap_or("").parse::<f64>() {
+                let lightness = if rest.contains('%') { lightness / 100.0 } else { lightness };
+                return Some(lightness * lightness);
+            }
+        }
+    }
+    None
+}
+
+fn contrast_ok(candidate: &str, other: &str) -> bool {
+    match (relative_luminance(candidate), relative_luminance(other)) {
+        (Some(a), Some(b)) => {
+            let (light, dark) = if a >= b { (a, b) } else { (b, a) };
+            (light + 0.05) / (dark + 0.05) >= 1.1
+        }
+        _ => true,
+    }
+}
+
+/// Reads one role from a T3 theme file's `colors` object, accepting
+/// upstream's role names and the `background` alias for `canvas`.
+fn t3_role(colors: &Value, keys: &[&str]) -> Option<String> {
+    keys.iter()
+        .find_map(|key| colors.get(*key).and_then(Value::as_str).map(str::to_string))
+        .filter(|value| is_literal_color(value))
+}
+
+fn theme_colors_from_json(colors: &Value) -> Result<ThemeColors, String> {
+    let Some(object) = colors.as_object() else {
+        return Err("That theme file is invalid.".to_string());
+    };
+    let _ = object;
+    let canvas = t3_role(colors, &["canvas", "background"])
+        .ok_or_else(|| "That theme file is invalid.".to_string())?;
+    let accent = t3_role(colors, &["accent"])
+        .ok_or_else(|| "That theme file is invalid.".to_string())?;
+    Ok(ThemeColors {
+        canvas,
+        foreground: t3_role(colors, &["foreground", "text"]),
+        sidebar: t3_role(colors, &["sidebar", "chrome"]),
+        surface: t3_role(colors, &["surface"]),
+        accent,
+        accent_surface: t3_role(colors, &["accentSurface"]),
+        message_surface: t3_role(colors, &["messageSurface"]),
+        message_action: t3_role(colors, &["messageAction"]),
+        border: t3_role(colors, &["border"]),
+        code_background: t3_role(colors, &["codeBackground"]),
+    })
+}
+
+fn inferred_appearance(value: &Value, canvas: &str) -> String {
+    match value.get("type").and_then(Value::as_str).map(str::to_ascii_lowercase).as_deref() {
+        Some("light" | "hc-light") => return "light".to_string(),
+        Some("dark" | "hc-black") => return "dark".to_string(),
+        _ => {}
+    }
+    match relative_luminance(canvas) {
+        Some(luminance) if luminance < 0.179 => "dark".to_string(),
+        _ => "light".to_string(),
+    }
+}
+
+/// Upstream's VS Code theme name cleanup: file-ish names split on
+/// `-_.` become spaced title case, then clamp to 48 characters.
+fn vscode_theme_label(value: &Value) -> String {
+    for key in ["displayName", "name", "label"] {
+        if let Some(name) = value.get(key).and_then(Value::as_str) {
+            let name = name.trim();
+            if name.is_empty() {
+                continue;
+            }
+            let cleaned = if !name.contains(char::is_whitespace) && name.contains(['-', '_', '.']) {
+                name.split(['-', '_', '.'])
+                    .filter(|part| !part.is_empty())
+                    .map(|part| {
+                        let mut chars = part.chars();
+                        match chars.next() {
+                            Some(first) => first.to_uppercase().collect::<String>() + chars.as_str(),
+                            None => String::new(),
+                        }
+                    })
+                    .collect::<Vec<_>>()
+                    .join(" ")
+            } else {
+                name.to_string()
+            };
+            return cleaned.chars().take(48).collect::<String>().trim_end().to_string();
+        }
+    }
+    "VS Code theme".to_string()
+}
+
+/// Ports upstream's VS Code color-theme conversion (`_i` in the
+/// appearance bundle) to the roles this shell consumes.
+fn vscode_theme_from_value(
+    value: &Value,
+    label_hint: Option<&str>,
+) -> Result<CustomTheme, String> {
+    let Some(colors) = value.get("colors") else {
+        return Err(
+            "That VS Code theme has no \"editor.background\" color, so there is nothing to build a palette from."
+                .to_string(),
+        );
+    };
+    let pick = |keys: &[&str]| -> Option<String> {
+        keys.iter()
+            .find_map(|key| colors.get(*key).and_then(Value::as_str).map(str::to_string))
+            .filter(|candidate| is_literal_color(candidate))
+    };
+    let Some(canvas) = pick(&["editor.background", "editorPane.background"]) else {
+        return Err(
+            "That VS Code theme has no \"editor.background\" color, so there is nothing to build a palette from."
+                .to_string(),
+        );
+    };
+    let appearance = inferred_appearance(value, &canvas);
+    let surface = pick(&["editorWidget.background", "dropdown.background"]);
+    let mut accent_candidate: Option<String> = None;
+    for key in [
+        "focusBorder",
+        "button.background",
+        "textLink.foreground",
+        "activityBarBadge.background",
+        "progressBar.background",
+        "badge.background",
+    ] {
+        if let Some(candidate) = pick(&[key])
+            && contrast_ok(&candidate, &canvas)
+            && surface.as_deref().is_none_or(|surface| contrast_ok(&candidate, surface))
+        {
+            accent_candidate = Some(candidate);
+            break;
+        }
+    }
+    let accent = accent_candidate.unwrap_or_else(|| {
+        if appearance == "dark" { "#8b9cff".to_string() } else { "#4f46e5".to_string() }
+    });
+    let message_action = pick(&["button.background"])
+        .filter(|candidate| {
+            contrast_ok(candidate, &canvas)
+                && surface.as_deref().is_none_or(|surface| contrast_ok(candidate, surface))
+        })
+        .unwrap_or_else(|| accent.clone());
+    let label = label_hint
+        .map(str::trim)
+        .filter(|hint| !hint.is_empty() && hint.chars().count() <= 48)
+        .map(str::to_string)
+        .unwrap_or_else(|| vscode_theme_label(value));
+    Ok(CustomTheme {
+        id: format!("{}-vscode", theme_id_from_label(&label)),
+        label,
+        appearance,
+        colors: ThemeColors {
+            canvas,
+            foreground: pick(&["editor.foreground", "foreground"]),
+            sidebar: pick(&["sideBar.background", "activityBar.background"]),
+            surface,
+            accent,
+            accent_surface: pick(&["list.activeSelectionBackground", "list.hoverBackground"]),
+            message_surface: None,
+            message_action: Some(message_action),
+            border: pick(&["panel.border", "editorGroup.border", "contrastBorder"]),
+            code_background: pick(&["textCodeBlock.background"]),
+        },
+        variants: std::collections::BTreeMap::new(),
+        css: None,
+    })
+}
+
+fn is_vscode_theme(value: &Value) -> bool {
+    if value.get("version").and_then(Value::as_u64) == Some(1) {
+        return false;
+    }
+    let dotted = value
+        .get("colors")
+        .and_then(Value::as_object)
+        .is_some_and(|colors| colors.keys().any(|key| key.contains('.')));
+    dotted || value.get("tokenColors").is_some()
+}
+
+/// Parses an imported theme file's JSON text: T3 Code `version: 1`
+/// theme files and VS Code color themes (upstream `parseThemeFile`).
+pub fn parse_theme_import(text: &str) -> Result<CustomTheme, String> {
+    if text.len() > 262_144 {
+        return Err(format!(
+            "That file is {}. Theme files are only a few KB, so this one was not read (limit 256 KB).",
+            human_size(text.len())
+        ));
+    }
+    let value: Value = serde_json::from_str(text)
+        .map_err(|_| "That theme file is not valid JSON.".to_string())?;
+    if !value.is_object() {
+        return Err("Theme files must contain a JSON object.".to_string());
+    }
+    if is_vscode_theme(&value) {
+        return vscode_theme_from_value(&value, None);
+    }
+    let label = value
+        .get("name")
+        .or_else(|| value.get("label"))
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .unwrap_or_default();
+    if !is_theme_label(label) {
+        return Err("That theme file is invalid.".to_string());
+    }
+    let colors_value = value
+        .get("colors")
+        .ok_or_else(|| "That theme file is invalid.".to_string())?;
+    let colors = theme_colors_from_json(colors_value)?;
+    let appearance = value
+        .get("appearance")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .unwrap_or_default();
+    let appearance = if matches!(appearance, "light" | "dark") {
+        appearance.to_string()
+    } else {
+        inferred_appearance(&value, &colors.canvas)
+    };
+    let mut variants = std::collections::BTreeMap::new();
+    if let Some(variant_values) = value.get("variants").and_then(Value::as_object) {
+        for (mode, variant_colors) in variant_values {
+            if matches!(mode.as_str(), "light" | "dark") && mode != &appearance {
+                if let Ok(parsed) = theme_colors_from_json(variant_colors) {
+                    variants.insert(mode.clone(), parsed);
+                }
+            }
+        }
+    }
+    let css = value
+        .get("css")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|css| !css.is_empty())
+        .map(sanitize_theme_css)
+        .filter(|css| !css.is_empty());
+    let id = value
+        .get("id")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|id| is_theme_id(id) && !RESERVED_THEME_IDS.contains(id))
+        .map(str::to_string)
+        .unwrap_or_else(|| theme_id_from_label(label));
+    Ok(CustomTheme {
+        id,
+        label: label.to_string(),
+        appearance,
+        colors,
+        variants,
+        css,
+    })
+}
+
+/// Rebuilds the sidebar layout from the customize form's line, form
+/// and position selects, preserving the saved spacers' placement
+/// relative to their preceding token.
+fn sidebar_layout_from_form(
+    form: &AppearanceForm,
+    headers: &HeaderMap,
+) -> Result<SidebarRowLayout, String> {
+    let fields: [(&str, Option<&String>, Option<&String>, Option<&String>); 11] = [
+        ("projectIcon", form.sbl_project_icon.as_ref(), None, form.sbp_project_icon.as_ref()),
+        ("projectName", form.sbl_project_name.as_ref(), None, form.sbp_project_name.as_ref()),
+        ("timeStatus", form.sbl_time_status.as_ref(), None, form.sbp_time_status.as_ref()),
+        ("title", form.sbl_title.as_ref(), form.sbf_title.as_ref(), form.sbp_title.as_ref()),
+        ("environment", form.sbl_environment.as_ref(), form.sbf_environment.as_ref(), form.sbp_environment.as_ref()),
+        ("terminals", form.sbl_terminals.as_ref(), None, form.sbp_terminals.as_ref()),
+        ("subagents", form.sbl_subagents.as_ref(), None, form.sbp_subagents.as_ref()),
+        ("pullRequest", form.sbl_pull_request.as_ref(), None, form.sbp_pull_request.as_ref()),
+        ("issues", form.sbl_issues.as_ref(), None, form.sbp_issues.as_ref()),
+        ("provider", form.sbl_provider.as_ref(), None, form.sbp_provider.as_ref()),
+        ("branch", form.sbl_branch.as_ref(), form.sbf_branch.as_ref(), form.sbp_branch.as_ref()),
+    ];
+    let mut placed: Vec<(&'static str, SidebarToken, i64, usize)> = Vec::new();
+    for (index, (token_id, line_field, form_field, position_field)) in fields.iter().enumerate() {
+        let line_name = line_field.as_deref().map(|value| value.trim()).unwrap_or_default();
+        let Some(line) = SIDEBAR_LINE_IDS.iter().find(|candidate| **candidate == line_name)
+        else {
+            return Err("Choose a line for every sidebar row item.".to_string());
+        };
+        let form_value = form_field.as_deref().map(|value| value.trim());
+        let Some(token) = sidebar_token(token_id, form_value) else {
+            continue;
+        };
+        let position = position_field
+            .and_then(|value| value.trim().parse::<i64>().ok())
+            .filter(|value| (0..=24).contains(value))
+            .unwrap_or(index as i64 + 1);
+        placed.push((line, token, position, index));
+    }
+    let same_height = form.sidebar_row_height.as_deref().map(str::trim) == Some("same");
+    let current = sidebar_layout_from_headers(headers);
+    let mut lines: Vec<(&'static str, Vec<SidebarToken>)> = Vec::new();
+    for line in SIDEBAR_LINE_IDS {
+        let mut tokens: Vec<(i64, usize, SidebarToken)> = placed
+            .iter()
+            .filter(|(token_line, _, _, _)| *token_line == line)
+            .map(|(_, token, position, index)| (*position, *index, token.clone()))
+            .collect();
+        tokens.sort_by_key(|(position, index, _)| (*position, *index));
+        let mut line_tokens: Vec<SidebarToken> =
+            tokens.into_iter().map(|(_, _, token)| token).collect();
+        // Reinsert this line's saved spacers after the token that
+        // preceded them in the saved layout (or at the end).
+        let saved = current.line(line);
+        let mut preceding: Option<&'static str> = None;
+        for token in &saved {
+            if token.id == "spacer" {
+                let insert_at = preceding
+                    .and_then(|after| {
+                        line_tokens.iter().position(|candidate| candidate.id == after)
+                    })
+                    .map(|index| index + 1)
+                    .unwrap_or(line_tokens.len());
+                line_tokens.insert(
+                    insert_at,
+                    SidebarToken { id: "spacer", form: None },
+                );
+            } else {
+                preceding = Some(token.id);
+            }
+        }
+        lines.push((line, line_tokens));
+    }
+    Ok(SidebarRowLayout { lines, same_height })
+}
+
+fn vsx_base_url() -> String {
+    std::env::var("WORKBENCH_OPENVSX_BASE_URL")
+        .ok()
+        .map(|value| value.trim().trim_end_matches('/').to_string())
+        .filter(|value| !value.is_empty())
+        .unwrap_or_else(|| "https://open-vsx.org".to_string())
+}
+
+const VSX_PERMISSIVE_LICENSES: [&str; 9] = [
+    "0bsd",
+    "apache-2.0",
+    "bsd-2-clause",
+    "bsd-3-clause",
+    "cc0-1.0",
+    "isc",
+    "mit",
+    "mpl-2.0",
+    "unlicense",
+];
+
+/// Reads the entries of a zip archive: stored entries directly,
+/// deflated entries through the host `unzip` binary (VSIX files are
+/// normally deflated) when one is installed.
+fn zip_entries(bytes: &[u8]) -> Result<Vec<(String, Vec<u8>)>, String> {
+    fn u16_at(bytes: &[u8], offset: usize) -> Option<u16> {
+        bytes.get(offset..offset + 2).map(|slice| u16::from_le_bytes([slice[0], slice[1]]))
+    }
+    fn u32_at(bytes: &[u8], offset: usize) -> Option<u32> {
+        bytes
+            .get(offset..offset + 4)
+            .map(|slice| u32::from_le_bytes([slice[0], slice[1], slice[2], slice[3]]))
+    }
+    let err = || "That Open VSX theme could not be downloaded.".to_string();
+    let mut eocd = None;
+    if bytes.len() < 22 {
+        return Err(err());
+    }
+    let mut cursor = bytes.len().saturating_sub(22 + 65_535);
+    while cursor + 22 <= bytes.len() {
+        if u32_at(bytes, cursor) == Some(0x0605_4b50) {
+            eocd = Some(cursor);
+            break;
+        }
+        cursor += 1;
+    }
+    let eocd = eocd.ok_or_else(err)?;
+    let count = u16_at(bytes, eocd + 10).ok_or_else(err)? as usize;
+    let mut cursor = u32_at(bytes, eocd + 16).ok_or_else(err)? as usize;
+    let mut out: Vec<(String, Vec<u8>)> = Vec::new();
+    for _ in 0..count {
+        if u32_at(bytes, cursor) != Some(0x0201_4b50) {
+            break;
+        }
+        let method = u16_at(bytes, cursor + 10).ok_or_else(err)?;
+        let compressed = u32_at(bytes, cursor + 20).ok_or_else(err)? as usize;
+        let name_len = u16_at(bytes, cursor + 28).ok_or_else(err)? as usize;
+        let extra_len = u16_at(bytes, cursor + 30).ok_or_else(err)? as usize;
+        let comment_len = u16_at(bytes, cursor + 32).ok_or_else(err)? as usize;
+        let local = u32_at(bytes, cursor + 42).ok_or_else(err)? as usize;
+        let name = bytes
+            .get(cursor + 46..cursor + 46 + name_len)
+            .map(|slice| String::from_utf8_lossy(slice).into_owned())
+            .ok_or_else(err)?;
+        if u32_at(bytes, local) != Some(0x0403_4b50) {
+            return Err(err());
+        }
+        let local_name = u16_at(bytes, local + 26).ok_or_else(err)? as usize;
+        let local_extra = u16_at(bytes, local + 28).ok_or_else(err)? as usize;
+        let data_start = local + 30 + local_name + local_extra;
+        let data = bytes
+            .get(data_start..data_start + compressed)
+            .ok_or_else(err)?
+            .to_vec();
+        if method == 0 {
+            out.push((name, data));
+        } else if method == 8 {
+            out.push((name.clone(), unzip_entry(bytes, &name).ok_or_else(err)?));
+        } else {
+            return Err(err());
+        }
+        cursor += 46 + name_len + extra_len + comment_len;
+    }
+    Ok(out)
+}
+
+fn unzip_entry(bytes: &[u8], entry: &str) -> Option<Vec<u8>> {
+    use std::io::Write;
+    let unique = format!(
+        "workbench-vsix-{}-{}.zip",
+        std::process::id(),
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|duration| duration.as_nanos())
+            .unwrap_or_default()
+    );
+    let path = std::env::temp_dir().join(unique);
+    std::fs::File::create(&path).ok()?.write_all(bytes).ok()?;
+    let output =
+        std::process::Command::new("unzip").args(["-p", path.to_string_lossy().as_ref(), entry]).output().ok();
+    let _ = std::fs::remove_file(&path);
+    match output {
+        Some(output) if output.status.success() => Some(output.stdout),
+        _ => None,
+    }
+}
+
+fn zip_lookup<'a>(entries: &'a [(String, Vec<u8>)], normalized: &str) -> Option<&'a [u8]> {
+    entries
+        .iter()
+        .find(|(name, _)| {
+            let candidate = name.trim_start_matches("./");
+            candidate == normalized || candidate == format!("extension/{normalized}")
+        })
+        .map(|(_, data)| data.as_slice())
+}
+
+fn normalize_zip_path(base_dir: &str, relative: &str) -> String {
+    let mut parts: Vec<&str> = if base_dir.is_empty() {
+        Vec::new()
+    } else {
+        base_dir.split('/').filter(|part| !part.is_empty() && *part != ".").collect()
+    };
+    for part in relative.split('/') {
+        match part {
+            "" | "." => {}
+            ".." => {
+                parts.pop();
+            }
+            other => parts.push(other),
+        }
+    }
+    parts.join("/")
+}
+
+fn merge_json(base: Value, overlay: Value) -> Value {
+    match (base, overlay) {
+        (Value::Object(mut base_map), Value::Object(overlay_map)) => {
+            for (key, value) in overlay_map {
+                let merged = match base_map.remove(&key) {
+                    Some(existing) => merge_json(existing, value),
+                    None => value,
+                };
+                base_map.insert(key, merged);
+            }
+            Value::Object(base_map)
+        }
+        (_, overlay) => overlay,
+    }
+}
+
+/// Resolves a VS Code theme file's `include` chain inside the zip
+/// (upstream's depth/cycle guards), returning the merged document.
+fn resolve_vsx_theme_json(
+    entries: &[(String, Vec<u8>)],
+    path: &str,
+    visited: &mut Vec<String>,
+    depth: usize,
+) -> Result<Value, String> {
+    if depth > 8 {
+        return Err("Theme includes are nested too deeply.".to_string());
+    }
+    if visited.iter().any(|seen| seen == path) {
+        return Err("Theme includes contain a cycle.".to_string());
+    }
+    visited.push(path.to_string());
+    let Some(bytes) = zip_lookup(entries, path) else {
+        return Err("That Open VSX theme could not be downloaded.".to_string());
+    };
+    let value: Value = serde_json::from_slice(bytes)
+        .map_err(|_| "That theme file is not valid JSON.".to_string())?;
+    if value.is_object() {
+        if let Some(include) = value.get("include").and_then(Value::as_str) {
+            let base_dir = path.rsplit_once('/').map(|(dir, _)| dir).unwrap_or_default();
+            let included_path = normalize_zip_path(base_dir, include);
+            let included = resolve_vsx_theme_json(entries, &included_path, visited, depth + 1)?;
+            return Ok(merge_json(included, value));
+        }
+    }
+    Ok(value)
+}
+
+/// Downloads an Open VSX theme extension and converts its color
+/// themes, merging light/dark variants of one name (upstream's
+/// `addOpenVsxExtension` flow, checksum included when offered).
+async fn import_vsx_extension(id: &str) -> Result<Vec<CustomTheme>, String> {
+    let err = || "That Open VSX theme could not be downloaded.".to_string();
+    let Some((namespace, name)) = id.split_once('.') else {
+        return Err(err());
+    };
+    if namespace.is_empty() || name.is_empty() {
+        return Err(err());
+    }
+    let base = vsx_base_url();
+    let client = reqwest::Client::new();
+    let details_url = format!(
+        "{base}/api/{}/{}{}",
+        namespace,
+        name,
+        ""
+    );
+    let details: Value = client
+        .get(&details_url)
+        .timeout(std::time::Duration::from_secs(10))
+        .send()
+        .await
+        .map_err(|_| err())?
+        .error_for_status()
+        .map_err(|_| err())?
+        .json()
+        .await
+        .map_err(|_| err())?;
+    if !details.is_object() {
+        return Err("Open VSX returned malformed theme details.".to_string());
+    }
+    if let Some(license) = details.get("license").and_then(Value::as_str) {
+        let license = license.trim().to_ascii_lowercase();
+        if !license.is_empty() && !VSX_PERMISSIVE_LICENSES.contains(&license.as_str()) {
+            return Err(err());
+        }
+    }
+    let files = details.get("files").ok_or_else(err)?;
+    let download_url = files
+        .get("download")
+        .and_then(Value::as_str)
+        .filter(|url| url.starts_with("http://") || url.starts_with("https://"))
+        .ok_or_else(|| "Open VSX returned malformed theme details.".to_string())?;
+    let response = client
+        .get(download_url)
+        .timeout(std::time::Duration::from_secs(30))
+        .send()
+        .await
+        .map_err(|_| err())?
+        .error_for_status()
+        .map_err(|_| err())?;
+    // Read with the upstream 20 MiB cap.
+    let mut bytes: Vec<u8> = Vec::new();
+    let mut response = response;
+    while let Some(chunk) = response.chunk().await.map_err(|_| err())? {
+        if bytes.len() + chunk.len() > 20 * 1024 * 1024 {
+            return Err("That extension is too large to import safely.".to_string());
+        }
+        bytes.extend_from_slice(&chunk);
+    }
+    if let Some(sha_url) = files.get("sha256").and_then(Value::as_str) {
+        if let Ok(expected) = client.get(sha_url).send().await.map_err(|_| err())?.error_for_status().map_err(|_| err())?.text().await.map_err(|_| err()) {
+            let expected = expected.trim().to_ascii_lowercase();
+            let actual = hex_lower(&ring::digest::digest(&ring::digest::SHA256, &bytes).as_ref());
+            if !expected.is_empty() && actual != expected {
+                return Err("That Open VSX theme has an invalid checksum.".to_string());
+            }
+        }
+    }
+    let entries = zip_entries(&bytes)?;
+    let Some(manifest_bytes) = zip_lookup(&entries, "extension/package.json")
+        .or_else(|| zip_lookup(&entries, "package.json"))
+    else {
+        return Err("That extension does not contain color themes.".to_string());
+    };
+    let manifest: Value = serde_json::from_slice(manifest_bytes).map_err(|_| err())?;
+    let themes = manifest
+        .get("contributes")
+        .and_then(|value| value.get("themes"))
+        .and_then(Value::as_array)
+        .cloned()
+        .unwrap_or_default();
+    if themes.is_empty() {
+        return Err("That extension does not contain color themes.".to_string());
+    }
+    if themes.len() > 8 {
+        return Err("That extension contains too many color themes to import safely.".to_string());
+    }
+    let mut converted: Vec<CustomTheme> = Vec::new();
+    for theme in &themes {
+        let Some(path) = theme.get("path").and_then(Value::as_str) else {
+            continue;
+        };
+        let normalized = normalize_zip_path("", path.trim_start_matches("./"));
+        let label_hint = theme
+            .get("label")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|label| !label.is_empty());
+        let mut visited = Vec::new();
+        let document = resolve_vsx_theme_json(&entries, &normalized, &mut visited, 0)?;
+        converted.push(vscode_theme_from_value(&document, label_hint)?);
+    }
+    // Merge light/dark variants sharing a normalized label.
+    let mut merged: Vec<CustomTheme> = Vec::new();
+    for theme in converted {
+        let key = theme
+            .label
+            .to_lowercase()
+            .replace(" light", "")
+            .replace(" dark", "")
+            .replace("-light", "")
+            .replace("-dark", "")
+            .trim()
+            .to_string();
+        if let Some(existing) = merged.iter_mut().find(|candidate: &&mut CustomTheme| {
+            candidate
+                .label
+                .to_lowercase()
+                .replace(" light", "")
+                .replace(" dark", "")
+                .replace("-light", "")
+                .replace("-dark", "")
+                .trim()
+                == key
+                && candidate.appearance != theme.appearance
+                && candidate.variants.is_empty()
+        }) {
+            let appearance = theme.appearance.clone();
+            let colors = theme.colors.clone();
+            let css = theme.css.clone().or_else(|| existing.css.clone());
+            existing.variants.insert(appearance, colors);
+            if existing.css.is_none() {
+                existing.css = css;
+            }
+        } else {
+            merged.push(theme);
+        }
+    }
+    Ok(merged)
+}
+
+fn hex_lower(bytes: &[u8]) -> String {
+    bytes.iter().map(|byte| format!("{byte:02x}")).collect()
+}
+
+#[derive(Deserialize)]
+struct ThemeExportQuery {
+    id: String,
+}
+
+/// `GET /settings/appearance/theme-export?id=…` — downloads one
+/// theme as `<id>.json` in the version-1 file format.
+async fn theme_export(Query(query): Query<ThemeExportQuery>, headers: HeaderMap) -> Response {
+    let document = if let Some(theme) = built_in_theme(&query.id) {
+        let mut variants = serde_json::Map::new();
+        variants.insert("dark".to_string(), serde_json::to_value(&theme.dark).unwrap_or(Value::Null));
+        json!({
+            "version": 1,
+            "name": theme.label,
+            "appearance": "light",
+            "colors": serde_json::to_value(&theme.light).unwrap_or(Value::Null),
+            "variants": variants,
+        })
+    } else if let Some(theme) = custom_themes_from_headers(&headers)
+        .into_iter()
+        .find(|theme| theme.id == query.id)
+    {
+        let mut document = json!({
+            "version": 1,
+            "id": theme.id,
+            "name": theme.label,
+            "appearance": theme.appearance,
+            "colors": serde_json::to_value(&theme.colors).unwrap_or(Value::Null),
+        });
+        if !theme.variants.is_empty() {
+            document["variants"] =
+                serde_json::to_value(&theme.variants).unwrap_or(Value::Null);
+        }
+        if let Some(css) = &theme.css {
+            document["css"] = Value::String(css.clone());
+        }
+        document
+    } else {
+        return (StatusCode::NOT_FOUND, "Theme not found").into_response();
+    };
+    let body = serde_json::to_string_pretty(&document).unwrap_or_default();
+    Response::builder()
+        .status(StatusCode::OK)
+        .header(header::CONTENT_TYPE, "application/json")
+        .header(
+            header::CONTENT_DISPOSITION,
+            format!("attachment; filename=\"{}.json\"", query.id),
+        )
+        .body(axum::body::Body::from(body))
+        .unwrap_or_else(|_| StatusCode::INTERNAL_SERVER_ERROR.into_response())
+}
+
+#[derive(Deserialize)]
+struct VsxSearchQuery {
+    q: Option<String>,
+}
+
+/// `GET /settings/appearance/vsx-search?q=…` — proxied Open VSX
+/// theme-extension search for the Add-theme dialog.
+async fn vsx_search(Query(query): Query<VsxSearchQuery>) -> Response {
+    let base = vsx_base_url();
+    let term = query.q.as_deref().unwrap_or_default().trim();
+    let url = format!(
+        "{base}/api/-/search?query={}&category=Themes&sortBy=downloadCount&sortOrder=desc&size=16",
+        percent_query(term)
+    );
+    let client = reqwest::Client::new();
+    let result: Result<Value, String> = async {
+        let response = client
+            .get(&url)
+            .timeout(std::time::Duration::from_secs(10))
+            .send()
+            .await
+            .map_err(|_| "Open VSX search is unavailable right now.".to_string())?;
+        if !response.status().is_success() {
+            return Err("Open VSX search is unavailable right now.".to_string());
+        }
+        response
+            .json::<Value>()
+            .await
+            .map_err(|_| "Open VSX returned an unreadable search response.".to_string())
+    }
+    .await;
+    match result {
+        Ok(value) => {
+            let themes: Vec<Value> = value
+                .get("extensions")
+                .and_then(Value::as_array)
+                .map(|extensions| {
+                    extensions
+                        .iter()
+                        .filter_map(|extension| {
+                            let namespace = extension.get("namespace")?.as_str()?;
+                            let name = extension.get("name")?.as_str()?;
+                            if namespace.is_empty() || name.is_empty() {
+                                return None;
+                            }
+                            Some(json!({
+                                "id": format!("{namespace}.{name}"),
+                                "name": extension.get("displayName").and_then(Value::as_str).unwrap_or(name),
+                                "publisher": namespace,
+                                "downloads": extension.get("downloadCount").and_then(Value::as_i64).unwrap_or(0),
+                            }))
+                        })
+                        .collect()
+                })
+                .unwrap_or_default();
+            axum::Json(json!({ "themes": themes })).into_response()
+        }
+        Err(message) => {
+            axum::Json(json!({ "themes": [], "error": message })).into_response()
+        }
+    }
+}
+
+fn percent_query(term: &str) -> String {
+    let mut out = String::new();
+    for byte in term.bytes() {
+        if byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'_' | b'.' | b'~') {
+            out.push(byte as char);
+        } else {
+            out.push_str(&format!("%{byte:02X}"));
+        }
+    }
+    out
 }
 
 // ---------------------------------------------------------------------------
@@ -6320,5 +8825,144 @@ mod tests {
         assert!(!row.contains("<button"));
         assert!(!row.contains("<form"));
         assert!(!row.contains("<input"));
+    }
+
+    #[test]
+    fn sidebar_layout_default_round_trip_and_parse_guards() {
+        let default = SidebarRowLayout::default_layout();
+        assert!(default.is_default());
+        assert_eq!(
+            default.encode(),
+            "v1|fit|top:projectIcon,projectName,spacer,timeStatus|middle:title:truncate|\
+             bottom:environment:wide,spacer,terminals,subagents,pullRequest,issues,provider|\
+             hidden:branch:wide"
+        );
+        assert_eq!(SidebarRowLayout::parse(&default.encode()), default);
+        // Malformed encodings fall back to the default.
+        assert_eq!(SidebarRowLayout::parse("garbage"), SidebarRowLayout::default_layout());
+        assert_eq!(SidebarRowLayout::parse(""), SidebarRowLayout::default_layout());
+        // Unknown tokens/forms are dropped or defaulted; duplicates keep
+        // the first placement; spacers may repeat.
+        let parsed = SidebarRowLayout::parse(
+            "v1|same|top:title:bogus,unknownToken,spacer,spacer|middle:|bottom:environment:compact|hidden:branch",
+        );
+        assert!(parsed.same_height);
+        assert_eq!(parsed.line("top")[0].form, Some("truncate"));
+        assert_eq!(
+            parsed.line("top").iter().filter(|token| token.id == "spacer").count(),
+            2
+        );
+        assert_eq!(parsed.token_form("bottom", "environment"), Some("compact"));
+        assert_eq!(parsed.token_form("hidden", "branch"), Some("wide"));
+        assert!(parsed.line("middle").is_empty());
+    }
+
+    #[test]
+    fn sidebar_layout_cookie_reads_through_headers() {
+        let layout = SidebarRowLayout::parse(
+            "v1|same|top:projectIcon|middle:title:wrap|bottom:|hidden:",
+        );
+        let encoded = cookie_encode_strict(&layout.encode());
+        let headers = headers_with_cookie(&format!("workbench_sidebar_row_layout={encoded}"));
+        assert_eq!(sidebar_layout_from_headers(&headers), layout);
+        assert_eq!(
+            sidebar_layout_from_headers(&HeaderMap::new()),
+            SidebarRowLayout::default_layout()
+        );
+    }
+
+    #[test]
+    fn theme_import_parses_t3_and_vscode_files() {
+        let t3 = parse_theme_import(
+            r##"{"version":1,"name":"Rosewood","appearance":"light","colors":{"background":"#fcfcfc","accent":"#1b4ed8","foreground":"#111111"},"variants":{"dark":{"background":"#0a0a0a","accent":"#8b9cff"}}}"##,
+        )
+        .unwrap();
+        assert_eq!(t3.id, "rosewood");
+        assert_eq!(t3.appearance, "light");
+        assert_eq!(t3.colors.canvas, "#fcfcfc");
+        assert!(t3.variants.contains_key("dark"));
+
+        let vscode = parse_theme_import(
+            r##"{"name":"night-owl","type":"dark","colors":{"editor.background":"#0b1220","editor.foreground":"#d6deeb","sideBar.background":"#0d1526","button.background":"#7fdbca","editorWidget.background":"#101a2c"}}"##,
+        )
+        .unwrap();
+        assert_eq!(vscode.label, "Night Owl");
+        assert_eq!(vscode.id, "night-owl-vscode");
+        assert_eq!(vscode.appearance, "dark");
+        assert_eq!(vscode.colors.sidebar.as_deref(), Some("#0d1526"));
+        assert_eq!(vscode.colors.message_action.as_deref(), Some("#7fdbca"));
+
+        // Upstream's exact refusal strings.
+        assert_eq!(
+            parse_theme_import("not json").unwrap_err(),
+            "That theme file is not valid JSON."
+        );
+        assert_eq!(
+            parse_theme_import("[1,2]").unwrap_err(),
+            "Theme files must contain a JSON object."
+        );
+        assert_eq!(
+            parse_theme_import(r##"{"name":"x","colors":{"editor.foreground":"#ffffff"}}"##)
+                .unwrap_err(),
+            "That VS Code theme has no \"editor.background\" color, so there is nothing to build a palette from."
+        );
+    }
+
+    #[test]
+    fn custom_theme_ids_uniquify_and_css_sanitizes() {
+        let base = CustomTheme {
+            id: "grove".to_string(),
+            label: "Grove".to_string(),
+            appearance: "light".to_string(),
+            colors: ThemeColors {
+                canvas: "#ffffff".to_string(),
+                foreground: None,
+                sidebar: None,
+                surface: None,
+                accent: "#000000".to_string(),
+                accent_surface: None,
+                message_surface: None,
+                message_action: None,
+                border: None,
+                code_background: None,
+            },
+            variants: Default::default(),
+            css: None,
+        };
+        // `grove` is a built-in id, so the copy becomes Grove (1).
+        let inserted = insert_custom_theme(&[], base).unwrap();
+        assert_eq!(inserted.label, "Grove (1)");
+        assert_eq!(inserted.id, "grove-1");
+
+        assert_eq!(
+            sanitize_theme_css("a{color:red}"),
+            "a{color:red}"
+        );
+        assert_eq!(sanitize_theme_css("x</style><script>"), "x><script>");
+        assert_eq!(sanitize_theme_css("a expression(b)"), "a b)");
+        assert!(is_literal_color("oklch(0.5 0.1 20)"));
+        assert!(!is_literal_color("var(--accent)"));
+        assert!(!is_literal_color("#12345"));
+        assert!(!is_literal_color("red; background:url(x)"));
+    }
+
+    #[test]
+    fn thread_details_defaults_and_order() {
+        let defaults = thread_details_from_headers(&HeaderMap::new());
+        assert_eq!(defaults.len(), 10);
+        assert!(defaults.contains(&"servers"));
+        assert!(!defaults.contains(&"tasks"));
+        let headers = headers_with_cookie("workbench_thread_details=environment,tasks");
+        assert_eq!(
+            thread_details_from_headers(&headers),
+            vec!["environment", "tasks"]
+        );
+        let headers = headers_with_cookie(
+            "workbench_thread_details_order=machineLoad,environment,environment,bogus,tasks",
+        );
+        let order = thread_details_order_from_headers(&headers);
+        assert_eq!(order[0], "machineLoad");
+        assert_eq!(order[1], "environment");
+        assert_eq!(order.len(), 14);
     }
 }

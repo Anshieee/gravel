@@ -6674,6 +6674,7 @@ async fn scheduled_tasks_upsert(app: &App, payload: &Value) -> Result<Value, Str
                 title: title.clone(),
                 provider,
                 model,
+                effort: None,
                 writable,
             };
             let thread = match strategy.get("type").and_then(Value::as_str).unwrap_or("") {
@@ -19064,6 +19065,7 @@ async fn dispatch_command(
                 title,
                 provider,
                 model,
+                effort: None,
                 writable,
             };
             let thread = if let Some(path) = payload
@@ -19149,6 +19151,7 @@ async fn dispatch_command(
                     title: title.to_string(),
                     provider: thread.provider,
                     model: thread.model,
+                    effort: None,
                     writable: thread.writable,
                 },
             )
@@ -19171,6 +19174,7 @@ async fn dispatch_command(
                     title: thread.title,
                     provider: thread.provider,
                     model: thread.model,
+                    effort: None,
                     writable,
                 },
             )
@@ -19196,6 +19200,7 @@ async fn dispatch_command(
                     title: thread.title,
                     provider,
                     model,
+                    effort: None,
                     writable: thread.writable,
                 },
             )
@@ -19238,6 +19243,7 @@ async fn dispatch_command(
                             title: thread.title,
                             provider,
                             model,
+                            effort: None,
                             writable: thread.writable,
                         },
                     )
@@ -19348,6 +19354,7 @@ async fn launch_thread(
         title,
         provider,
         model: (!model.is_empty()).then_some(model),
+        effort: None,
         writable,
     };
     let strategy = payload.get("workspaceStrategy").cloned().unwrap_or(Value::Null);

@@ -20,41 +20,12 @@ pub const CSS: &str = include_str!("../assets/workbench.css");
 /// as CSS custom properties before first paint, mirroring upstream's
 /// `applyAppearanceContrast` / `applyAppearanceFontVariables`. Shared by
 /// the workspace shell and the settings shell.
-pub(crate) const APPEARANCE_SCRIPT: &str = r#"<script>(function(){try{
-var root=document.documentElement;var c=document.cookie;
-function pref(n){var m=c.match(new RegExp("(?:^|; )"+n+"=([^;]*)"));if(!m)return null;try{return decodeURIComponent(m[1].replace(/\+/g," "));}catch(e){return m[1];}}
-function num(n,min,max){var v=parseInt(pref(n),10);return v>=min&&v<=max?v:null;}
-var w=pref("workbench_chat_width");var widths={compact:"38rem",comfortable:"46rem",wide:"64rem"};
-if(w==="full"){root.style.removeProperty("--chat-content-max-width");}
-else if(w&&widths[w]){root.style.setProperty("--chat-content-max-width",widths[w]);}
-var g=parseInt(pref("workbench_glass_opacity"),10);
-if(g>=40&&g<=100)root.style.setProperty("--glass-opacity",g+"%");
-var ct=parseInt(pref("workbench_appearance_contrast"),10);
-if(ct>=50&&ct<=200){root.style.setProperty("--appearance-contrast-base",Math.min(ct,100)+"%");root.style.setProperty("--appearance-contrast-boost",Math.max(ct-100,0)+"%");root.style.setProperty("--appearance-contrast-border-boost",(Math.max(ct-100,0)/4)+"%");}
-var hw=pref("workbench_html_preview_width");
-if(hw==="wide")root.style.setProperty("--html-preview-max-width","64rem");
-else if(hw==="full")root.style.setProperty("--html-preview-max-width","none");
-else if(hw==="chat")root.style.setProperty("--html-preview-max-width","var(--chat-content-max-width)");
-function attr(key,cookie){var v=pref(cookie);if(v!==null)root.dataset[key]=v;}
-attr("effortDisplay","workbench_effort_display");attr("mathRendering","workbench_math_rendering");attr("composerContext","workbench_composer_context");attr("envIdentification","workbench_env_identification");attr("fontSmoothing","workbench_font_smoothing");
-var pa=num("workbench_panel_animation_ms",0,400);
-if(pa!==null)root.style.setProperty("--panel-animation-duration",pa+"ms");
-var fs=num("workbench_font_size_interface",12,20);if(fs!==null)root.style.fontSize=fs+"px";
-var fp=num("workbench_font_size_prompt",12,20);if(fp!==null)root.style.setProperty("--font-size-prompt",fp+"px");
-var fc=num("workbench_font_size_code",10,18);if(fc!==null){root.style.setProperty("--font-size-code",fc+"px");root.style.setProperty("--diffs-font-size",fc+"px");}
-var ft=num("workbench_font_size_terminal",8,20);if(ft!==null)root.style.setProperty("--font-size-terminal",ft+"px");
-function families(raw){if(!raw)return null;var parts=raw.split(",").map(function(s){s=s.trim();if(!s)return "";if(/^(['"]).*\1$/.test(s))return s;if(/^[a-zA-Z][a-zA-Z0-9-]*$/.test(s))return s;return '"'+s.replace(/"/g,"")+'"';}).filter(Boolean);return parts.length?parts.join(", "):null;}
-function stack(cookie,fallback){var f=families(pref(cookie));return f===null?null:f+", "+fallback;}
-var sans=stack("workbench_font_family_sans",'-apple-system, BlinkMacSystemFont, "Inter Variable", "Segoe UI", system-ui, sans-serif');
-if(sans)root.style.setProperty("--font-sans",sans);
-var codeS=stack("workbench_font_family_code",'ui-monospace, "SF Mono", "SFMono-Regular", Menlo, Consolas, "Liberation Mono", monospace');
-if(codeS)root.style.setProperty("--font-mono",codeS);
-var comp=stack("workbench_font_family_composer","var(--font-sans)");
-if(comp)root.style.setProperty("--font-composer",comp);
-var term=stack("workbench_font_family_terminal","var(--font-mono)");
-if(term)root.style.setProperty("--font-family-terminal",term);
-if(pref("workbench_font_smoothing")!=="0")root.style.setProperty("-webkit-font-smoothing","antialiased");
-}catch(e){}})();</script>"#;
+/// External appearance script tag. The body lives in
+/// `assets/workbench-appearance.js` (served at `/workbench-appearance.js`)
+/// because the shells' CSP (`script-src 'self'`) refuses inline
+/// scripts — the prefs/themes application must run from a
+/// same-origin file, before first paint via a blocking head script.
+pub(crate) const APPEARANCE_SCRIPT: &str = r#"<script src="/workbench-appearance.js"></script>"#;
 
 pub struct Page<'a> {
     pub projects: &'a [Project],
@@ -91,11 +62,42 @@ pub struct Page<'a> {
     /// folders (pinned stay on top, Working/Settled shelves below).
     pub boring_sidebar: bool,
     /// Enabled thread-detail items (Settings → Appearance); `None`
-    /// means the upstream defaults (all offered items on).
+    /// means upstream's defaults (ten of fourteen on).
     pub thread_details: Option<Vec<&'static str>>,
+    /// Thread-details card order (Settings → Appearance); `None`
+    /// means registry order.
+    pub thread_details_order: Option<Vec<&'static str>>,
+    /// Sidebar thread-row layout (Settings → Appearance); `None`
+    /// means upstream's default lines.
+    pub sidebar_layout: Option<crate::settings_ui::SidebarRowLayout>,
+    /// Per-thread sidebar extras (branch, running terminals, linked
+    /// issues/pull request, subagents) for the layout tokens.
+    pub sidebar_extras: std::collections::HashMap<i64, SidebarThreadExtra>,
+    /// Discovered local-server URLs for the selected thread (the
+    /// Servers thread-details section).
+    pub detail_servers: Vec<String>,
+    /// Schedules for the selected thread (the Automations section).
+    pub detail_schedules: Vec<crate::store::Schedule>,
+    /// Recorded provider-token total for the selected thread (the
+    /// Usage limits / Context window sections).
+    pub detail_tokens: i64,
+    /// One-line host load summary for the Machine load section.
+    pub detail_machine_load: Option<String>,
+    /// Math rendering preference (Settings → Appearance).
+    pub math_rendering: bool,
     pub timestamp_format: &'static str,
     pub locale: &'static str,
     pub guest_pending: &'a [crate::store::GuestMessage],
+}
+
+/// Host-fact sidebar extras merged in at page-build time.
+#[derive(Debug, Clone, Default)]
+pub struct SidebarThreadExtra {
+    pub branch: Option<String>,
+    pub terminals: usize,
+    pub issues: usize,
+    pub pull_request: Option<i64>,
+    pub subagents: usize,
 }
 
 /// Escape text for both element and double-quoted attribute contexts.
@@ -273,7 +275,12 @@ pub(crate) fn format_timestamp_mode(ts: i64, mode: &str) -> String {
     }
 }
 
-fn message_html(message: &Message, timestamp_format: &str, locale: &str) -> String {
+fn message_html(
+    message: &Message,
+    timestamp_format: &str,
+    locale: &str,
+    math_rendering: bool,
+) -> String {
     let role_token = token(&message.role);
     let (role_class, role_label) = match role_token.as_str() {
         "user" => ("message-user", message.role.trim()),
@@ -310,7 +317,7 @@ fn message_html(message: &Message, timestamp_format: &str, locale: &str) -> Stri
     let content = if role_token == "assistant" {
         format!(
             "<div class=\"message-markdown\">{}</div>",
-            markdown(&message.text)
+            markdown(&message.text, math_rendering)
         )
     } else {
         format!("<p class=\"message-text\">{}</p>", esc(&message.text))
@@ -328,11 +335,18 @@ fn message_html(message: &Message, timestamp_format: &str, locale: &str) -> Stri
     )
 }
 
-fn markdown(text: &str) -> String {
+fn markdown(text: &str, math_rendering: bool) -> String {
     use pulldown_cmark::{Event, Options, Parser, Tag, TagEnd, html};
     let mut output = String::new();
     let mut safe_links = Vec::new();
-    let events = Parser::new_ext(text, Options::ENABLE_TABLES | Options::ENABLE_STRIKETHROUGH)
+    let mut options = Options::ENABLE_TABLES | Options::ENABLE_STRIKETHROUGH;
+    if math_rendering {
+        // Settings → Appearance math rendering: pulldown-cmark's
+        // math parser emits InlineMath/DisplayMath spans (the
+        // composer keeps TeX source editable, as upstream).
+        options |= Options::ENABLE_MATH;
+    }
+    let events = Parser::new_ext(text, options)
         .filter_map(|event| match event {
             Event::Html(code) | Event::InlineHtml(code) => Some(Event::Text(code)),
             Event::Start(Tag::Image { .. }) | Event::End(TagEnd::Image) => None,
@@ -353,7 +367,12 @@ fn markdown(text: &str) -> String {
     output
 }
 
-fn messages_html(locale: &str, messages: &[Message], timestamp_format: &str) -> String {
+fn messages_html(
+    locale: &str,
+    messages: &[Message],
+    timestamp_format: &str,
+    math_rendering: bool,
+) -> String {
     if messages.is_empty() {
         return format!(
             "<p class=\"empty-note\">{}</p>",
@@ -362,7 +381,7 @@ fn messages_html(locale: &str, messages: &[Message], timestamp_format: &str) -> 
     }
     let mut out = String::from("<ol class=\"messages\">\n");
     for message in messages {
-        out.push_str(&message_html(message, timestamp_format, locale));
+        out.push_str(&message_html(message, timestamp_format, locale, math_rendering));
         out.push('\n');
     }
     out.push_str("</ol>");
@@ -397,6 +416,7 @@ pub fn transcript(
     appearance: &str,
     timestamp_format: &str,
     locale: &str,
+    math_rendering: bool,
 ) -> String {
     let active = is_active(thread);
     let title = display_title(locale, thread);
@@ -484,7 +504,7 @@ pub fn transcript(
         .unwrap();
     }
     out.push_str("<section aria-label=\"Transcript messages\">\n");
-    out.push_str(&messages_html(locale, messages, timestamp_format));
+    out.push_str(&messages_html(locale, messages, timestamp_format, math_rendering));
     out.push_str("\n</section>\n</body>\n</html>\n");
     out
 }
@@ -513,7 +533,12 @@ fn selected_thread_html(page: &Page<'_>, thread: &Thread) -> String {
     if active {
         write!(out, r#"<iframe class="transcript-frame" src="/transcript/{id}?embed=true" title="Live transcript for {}"></iframe>"#, esc(&title)).unwrap();
     } else {
-        out.push_str(&messages_html(page.locale, page.messages, page.timestamp_format));
+        out.push_str(&messages_html(
+            page.locale,
+            page.messages,
+            page.timestamp_format,
+            page.math_rendering,
+        ));
     }
     out.push_str("</section>");
 
@@ -592,6 +617,23 @@ fn selected_thread_html(page: &Page<'_>, thread: &Thread) -> String {
             .unwrap_or(("", "Default"));
         let model = esc(model.rsplit('/').next().unwrap_or(model));
         let reasoning = esc(reasoning);
+        // Effort display consumer: the encoded `model#effort` suffix
+        // drives both the word label and the bars meter (CSS shows
+        // one or the other from the `data-effort-display` setting).
+        let effort_level = match reasoning.to_ascii_lowercase().as_str() {
+            "low" => "low",
+            "medium" => "medium",
+            "high" => "high",
+            "xhigh" | "max" | "maximum" => "xhigh",
+            _ => "",
+        };
+        let effort_options = [("", "Default"), ("low", "Low"), ("medium", "Medium"), ("high", "High"), ("xhigh", "Extra high")]
+            .iter()
+            .map(|(value, label)| {
+                let selected = if *value == effort_level { " selected" } else { "" };
+                format!("<option value=\"{value}\"{selected}>{label}</option>")
+            })
+            .collect::<String>();
         let action = if active {
             tr(page, "local.queue_prompt")
         } else {
@@ -605,14 +647,21 @@ fn selected_thread_html(page: &Page<'_>, thread: &Thread) -> String {
         // after the composer so forms are never nested.
         let provider_select =
             provider_options(page.locale, page.providers, Some(thread.provider.as_str()));
-        let model_input = esc(thread.model.as_deref().unwrap_or_default());
+        let model_input = esc(
+            thread
+                .model
+                .as_deref()
+                .map(|model| model.rsplit_once('#').map_or(model, |(base, _)| base))
+                .unwrap_or_default(),
+        );
         write!(out, r#"<form id="composer" class="composer-form" method="post" action="/thread/{id}/send" enctype="multipart/form-data">
 <label class="visually-hidden" for="prompt">{prompt_label}</label>
 <textarea id="prompt" name="prompt" rows="2" placeholder="{placeholder}"{disabled}></textarea>
 <div class="composer-toolbar">{}<span class="spacer"></span>
-<details class="model-picker" id="composer-model-picker"><summary title="Change model">{} <span>{provider} {model}</span> <span class="reasoning-label">{reasoning}</span></summary>
+<details class="model-picker" id="composer-model-picker"><summary title="Change model">{} <span>{provider} {model}</span> <span class="reasoning-label">{reasoning}</span><span class="effort-bars" data-effort-level="{effort_level}" role="img" aria-label="Effort: {reasoning}"><span></span><span></span><span></span><span></span></span></summary>
 <div class="picker-fields"><label>{provider_word} <select name="provider" form="composer-settings" required>{provider_select}</select></label>
 <label>{model_word} <input name="model" form="composer-settings" value="{model_input}" placeholder="{provider_default}"></label>
+<label>Effort <select name="effort" form="composer-settings">{effort_options}</select></label>
 <button class="btn" type="submit" form="composer-settings">{save}</button></div></details>
 <button class="btn btn-primary send-button" type="submit" aria-label="{action_attr}" title="{action_attr}"{disabled}>{}</button>
 </div></form>
@@ -656,6 +705,26 @@ fn attachment_input(locale: &str, id: &str, disabled: &str) -> String {
     )
 }
 
+/// Whether a thread-details card item is enabled for this page
+/// (Settings → Appearance; `None` reads upstream's defaults).
+fn thread_detail_on(page: &Page<'_>, item: &str) -> bool {
+    match &page.thread_details {
+        Some(items) => items.contains(&item),
+        None => crate::settings_ui::thread_detail_default_on(item),
+    }
+}
+
+/// The card section order for this page (Settings → Appearance);
+/// `None` reads registry order.
+fn thread_detail_order(page: &Page<'_>) -> Vec<&'static str> {
+    page.thread_details_order.clone().unwrap_or_else(|| {
+        crate::settings_ui::THREAD_DETAIL_ITEMS
+            .iter()
+            .map(|(id, _, _)| *id)
+            .collect()
+    })
+}
+
 fn thread_inspector(page: &Page<'_>, thread: &Thread) -> String {
     let active = is_active(thread);
     let model = thread
@@ -672,14 +741,16 @@ fn thread_inspector(page: &Page<'_>, thread: &Thread) -> String {
     } else {
         project_label(page.projects, thread.project_id)
     };
-    out.push_str(&format!(
-        "<div><dt>Project</dt> <dd>{}</dd></div>\n",
-        esc(&project)
-    ));
-    out.push_str(&format!(
-        "<div class=\"meta-path\"><dt>Working directory</dt> <dd><code>{}</code></dd></div>\n",
-        esc(&thread.cwd)
-    ));
+    if thread_detail_on(page, "environment") {
+        out.push_str(&format!(
+            "<div><dt>Project</dt> <dd>{}</dd></div>\n",
+            esc(&project)
+        ));
+        out.push_str(&format!(
+            "<div class=\"meta-path\"><dt>Working directory</dt> <dd><code>{}</code></dd></div>\n",
+            esc(&thread.cwd)
+        ));
+    }
     out.push_str(&format!(
         "<div><dt>Provider</dt> <dd>{}{}</dd></div>\n",
         esc(&thread.provider),
@@ -829,36 +900,42 @@ fn thread_inspector(page: &Page<'_>, thread: &Thread) -> String {
             out.push_str("</section>");
         }
     }
-    if page.parent_id.is_some()
-        || !page.children.is_empty()
-        || (page.can_operate && !thread.archived)
+    // Ordered thread-details sections (Settings → Appearance):
+    // servers, automations, lineage (the delegation card), tasks,
+    // usage, context window and machine load render here in the
+    // saved card order when their item is enabled.
+    let mut lineage_html = String::new();
+    if thread_detail_on(page, "lineage")
+        && (page.parent_id.is_some()
+            || !page.children.is_empty()
+            || (page.can_operate && !thread.archived))
     {
         use std::fmt::Write;
         let id = thread.id;
-        out.push_str("<section class=\"panel workspace-output\"><h2>Delegation</h2>");
+        lineage_html.push_str("<section class=\"panel workspace-output\"><h2>Delegation</h2>");
         if let Some(parent) = page.parent_id {
             write!(
-                out,
+                lineage_html,
                 r#"<p><a href="/?thread={parent}">Parent thread</a></p>"#
             )
             .unwrap();
         }
         if !page.children.is_empty() {
-            out.push_str("<ul>");
+            lineage_html.push_str("<ul>");
             for child in page.children {
                 let title = page
                     .threads
                     .iter()
                     .find(|thread| thread.id == *child)
                     .map_or_else(|| format!("Thread {child}"), |thread| esc(&thread.title));
-                write!(out, r#"<li><a href="/?thread={child}">{title}</a></li>"#).unwrap();
+                write!(lineage_html, r#"<li><a href="/?thread={child}">{title}</a></li>"#).unwrap();
             }
-            out.push_str("</ul>");
+            lineage_html.push_str("</ul>");
         }
         if page.can_operate && !thread.archived {
             let providers = provider_options(page.locale, page.providers, Some("opencode"));
             write!(
-                out,
+                lineage_html,
                 r#"
 <details><summary>Delegate a task</summary>
 <form class="workspace-forms" method="post" action="/thread/{id}/delegate">
@@ -873,7 +950,123 @@ fn thread_inspector(page: &Page<'_>, thread: &Thread) -> String {
             )
             .unwrap();
         }
-        out.push_str("</section>");
+        lineage_html.push_str("</section>");
+    }
+    {
+        let mut sections: Vec<(&str, String)> = Vec::new();
+        if thread_detail_on(page, "servers") {
+            let mut html = String::from(
+                "<section class=\"panel workspace-output inspector-detail-section\" data-thread-detail=\"servers\"><h2>Servers</h2>",
+            );
+            if page.detail_servers.is_empty() {
+                html.push_str("<p class=\"empty-note\">No running local servers for this thread.</p>");
+            } else {
+                html.push_str("<ul>");
+                for server in &page.detail_servers {
+                    html.push_str(&format!(
+                        "<li><a href=\"{}\">{}</a></li>",
+                        esc(server),
+                        esc(server)
+                    ));
+                }
+                html.push_str("</ul>");
+            }
+            html.push_str("</section>");
+            sections.push(("servers", html));
+        }
+        if thread_detail_on(page, "automations") {
+            let mut html = String::from(
+                "<section class=\"panel workspace-output inspector-detail-section\" data-thread-detail=\"automations\"><h2>Automations</h2>",
+            );
+            if page.detail_schedules.is_empty() {
+                html.push_str("<p class=\"empty-note\">No automations scheduled for this thread.</p>");
+            } else {
+                html.push_str("<ul>");
+                for schedule in &page.detail_schedules {
+                    html.push_str(&format!(
+                        "<li>{} <span class=\"pill\">{}</span></li>",
+                        esc(&schedule.title),
+                        if schedule.enabled { "Enabled" } else { "Disabled" }
+                    ));
+                }
+                html.push_str("</ul>");
+            }
+            html.push_str(&format!(
+                "<p><a href=\"/thread/{}/schedules\">Manage schedules</a></p></section>",
+                thread.id
+            ));
+            sections.push(("automations", html));
+        }
+        if !lineage_html.is_empty() {
+            sections.push(("lineage", lineage_html));
+        }
+        if thread_detail_on(page, "tasks") {
+            let mut html = String::from(
+                "<section class=\"panel workspace-output inspector-detail-section\" data-thread-detail=\"tasks\"><h2>Agent tasks</h2>",
+            );
+            if page.runs.is_empty() {
+                html.push_str("<p class=\"empty-note\">No agent tasks for this thread yet.</p>");
+            } else {
+                html.push_str("<ul>");
+                for run in page.runs {
+                    html.push_str(&format!(
+                        "<li>Run #{} <span>{}</span></li>",
+                        run.id,
+                        esc(&run.status)
+                    ));
+                }
+                html.push_str("</ul>");
+            }
+            html.push_str("</section>");
+            sections.push(("tasks", html));
+        }
+        if thread_detail_on(page, "usage") {
+            let html = format!(
+                "<section class=\"panel workspace-output inspector-detail-section\" data-thread-detail=\"usage\"><h2>Usage limits</h2>{}</section>",
+                if page.detail_tokens > 0 {
+                    format!(
+                        "<p>{} recorded tokens for this thread. <a href=\"/usage\">Usage</a></p>",
+                        page.detail_tokens
+                    )
+                } else {
+                    "<p class=\"empty-note\">No recorded usage for this thread yet.</p>".to_string()
+                }
+            );
+            sections.push(("usage", html));
+        }
+        if thread_detail_on(page, "context") {
+            let model_label_text = model_label(page, thread);
+            let html = format!(
+                "<section class=\"panel workspace-output inspector-detail-section\" data-thread-detail=\"context\"><h2>Context window</h2>{}</section>",
+                if page.detail_tokens > 0 {
+                    format!(
+                        "<p>{} \u{b7} {} recorded tokens in this thread's context history.</p>",
+                        esc(&model_label_text),
+                        page.detail_tokens
+                    )
+                } else {
+                    "<p class=\"empty-note\">No context usage recorded for this thread yet.</p>".to_string()
+                }
+            );
+            sections.push(("context", html));
+        }
+        if thread_detail_on(page, "machineLoad") {
+            let html = format!(
+                "<section class=\"panel workspace-output inspector-detail-section\" data-thread-detail=\"machineLoad\"><h2>Machine load</h2>{}</section>",
+                page.detail_machine_load.as_deref().map_or_else(
+                    || "<p class=\"empty-note\">Unavailable on this host.</p>".to_string(),
+                    |load| format!("<p>{}</p>", esc(load))
+                )
+            );
+            sections.push(("machineLoad", html));
+        }
+        let order = thread_detail_order(page);
+        sections.sort_by_key(|(id, _)| {
+            order.iter().position(|candidate| candidate == id).unwrap_or(usize::MAX)
+        });
+        for (_, html) in sections {
+            out.push_str(&html);
+        }
     }
 
     out.push_str("</aside>");
@@ -998,6 +1191,216 @@ pub(crate) fn provider_avatar(provider: &str, label: &str) -> String {
     )
 }
 
+/// Short relative time for the sidebar time/status token
+/// (upstream's `4m` / `1d` style).
+fn relative_time(updated_at: i64) -> String {
+    if updated_at <= 0 {
+        return String::new();
+    }
+    let now = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|duration| duration.as_secs() as i64)
+        .unwrap_or(updated_at);
+    let diff = now - updated_at;
+    if diff < 60 {
+        "now".to_string()
+    } else if diff < 3_600 {
+        format!("{}m", diff / 60)
+    } else if diff < 86_400 {
+        format!("{}h", diff / 3_600)
+    } else {
+        format!("{}d", diff / 86_400)
+    }
+}
+
+struct SidebarRowData {
+    title: String,
+    project_badge: String,
+    project_name: String,
+    project_title: String,
+    status_kind: String,
+    status_html: String,
+    environment_label: String,
+    provider_avatar: String,
+    extra: SidebarThreadExtra,
+}
+
+/// Renders the top/middle/bottom lines of one sidebar thread row from
+/// the saved layout (Settings → Appearance → Sidebar thread rows).
+/// Hidden-line tokens do not render; a status whose time/status
+/// token is hidden stays at the end of the top line, as upstream.
+fn sidebar_row_lines(
+    data: &SidebarRowData,
+    layout: &crate::settings_ui::SidebarRowLayout,
+) -> String {
+    let token_html = |token: &crate::settings_ui::SidebarToken| -> String {
+        match token.id {
+            "spacer" => {
+                r#"<span class="sidebar-spacer" data-sidebar-token="spacer" aria-hidden="true"></span>"#
+                    .to_string()
+            }
+            "projectIcon" => {
+                if data.project_badge.is_empty() {
+                    String::new()
+                } else {
+                    format!(
+                        "<span class=\"thread-project-icon\" data-sidebar-token=\"projectIcon\">{}</span>",
+                        data.project_badge
+                    )
+                }
+            }
+            "projectName" => {
+                if data.project_name.is_empty() {
+                    String::new()
+                } else {
+                    format!(
+                        "<span class=\"thread-project\" data-sidebar-token=\"projectName\" title=\"{}\">{}</span>",
+                        esc(&data.project_title),
+                        esc(&data.project_name)
+                    )
+                }
+            }
+            "timeStatus" => {
+                if data.status_html.is_empty() {
+                    String::new()
+                } else {
+                    format!(
+                        "<span class=\"thread-row-status\" data-status=\"{}\" data-sidebar-token=\"timeStatus\">{}</span>",
+                        esc(&data.status_kind),
+                        data.status_html
+                    )
+                }
+            }
+            "title" => {
+                let class = if token.form == Some("wrap") {
+                    "thread-item-title is-wrap"
+                } else {
+                    "thread-item-title"
+                };
+                format!(
+                    "<span class=\"{class}\" data-sidebar-token=\"title\">{}</span>",
+                    esc(&data.title)
+                )
+            }
+            "environment" => {
+                if token.form == Some("compact") {
+                    format!(
+                        "<span class=\"thread-environment\" data-sidebar-token=\"environment\">{}</span>",
+                        symbol("cloud")
+                    )
+                } else {
+                    format!(
+                        "<span class=\"thread-environment\" data-sidebar-token=\"environment\">{}<span>{}</span></span>",
+                        symbol("cloud"),
+                        esc(&data.environment_label)
+                    )
+                }
+            }
+            "terminals" => {
+                if data.extra.terminals == 0 {
+                    String::new()
+                } else {
+                    format!(
+                        "<span class=\"sidebar-token\" data-sidebar-token=\"terminals\" title=\"Running terminals\">{}<span>{}</span></span>",
+                        symbol("terminal"),
+                        data.extra.terminals
+                    )
+                }
+            }
+            "subagents" => {
+                if data.extra.subagents == 0 {
+                    String::new()
+                } else {
+                    format!(
+                        "<span class=\"sidebar-token\" data-sidebar-token=\"subagents\" title=\"Running subagents\">{}<span>{}</span></span>",
+                        symbol("workflow"),
+                        data.extra.subagents
+                    )
+                }
+            }
+            "pullRequest" => data.extra.pull_request.map_or_else(String::new, |number| {
+                format!(
+                    "<span class=\"sidebar-token\" data-sidebar-token=\"pullRequest\" title=\"Pull request\">{}<span>{number}</span></span>",
+                    symbol("pull-request")
+                )
+            }),
+            "issues" => {
+                if data.extra.issues == 0 {
+                    String::new()
+                } else {
+                    format!(
+                        "<span class=\"sidebar-token\" data-sidebar-token=\"issues\" title=\"Linked issues\">{}<span>{}</span></span>",
+                        symbol("issue"),
+                        data.extra.issues
+                    )
+                }
+            }
+            "provider" => {
+                if data.provider_avatar.is_empty() {
+                    String::new()
+                } else {
+                    format!(
+                        "<span data-sidebar-token=\"provider\">{}</span>",
+                        data.provider_avatar
+                    )
+                }
+            }
+            "branch" => data.extra.branch.as_deref().map_or_else(String::new, |branch| {
+                if token.form == Some("compact") {
+                    format!(
+                        "<span class=\"sidebar-token\" data-sidebar-token=\"branch\" aria-label=\"{}\" title=\"{}\">{}</span>",
+                        esc(branch),
+                        esc(branch),
+                        symbol("git")
+                    )
+                } else {
+                    format!(
+                        "<span class=\"sidebar-token\" data-sidebar-token=\"branch\" title=\"{}\">{}<span>{}</span></span>",
+                        esc(branch),
+                        symbol("git"),
+                        esc(branch)
+                    )
+                }
+            }),
+            _ => String::new(),
+        }
+    };
+    let time_status_visible = ["top", "middle", "bottom"]
+        .iter()
+        .any(|line| layout.has_token(line, "timeStatus"));
+    let mut out = String::new();
+    for line in ["top", "middle", "bottom"] {
+        let parts: Vec<String> = layout
+            .line(line)
+            .iter()
+            .map(|token| token_html(token))
+            .filter(|part| !part.is_empty())
+            .collect();
+        let mut parts = parts;
+        if line == "top" && !time_status_visible && !data.status_html.is_empty() {
+            parts.push(format!(
+                "<span class=\"thread-row-status\" data-status=\"{}\" data-sidebar-token=\"timeStatus\">{}</span>",
+                esc(&data.status_kind),
+                data.status_html
+            ));
+        }
+        if parts.is_empty() {
+            continue;
+        }
+        let joined = parts.join("");
+        if line == "middle" {
+            out.push_str(&format!(
+                "<span class=\"sidebar-line sidebar-line-middle\" data-sidebar-line=\"middle\">{joined}</span>"
+            ));
+        } else {
+            out.push_str(&format!(
+                "<span class=\"thread-row-meta sidebar-line sidebar-line-{line}\" data-sidebar-line=\"{line}\">{joined}</span>"
+            ));
+        }
+    }
+    out
+}
+
 fn sidebar_thread(page: &Page<'_>, thread: &Thread) -> String {
     let current = if page
         .selected
@@ -1011,14 +1414,13 @@ fn sidebar_thread(page: &Page<'_>, thread: &Thread) -> String {
         .projects
         .iter()
         .find(|project| project.id == thread.project_id);
-    let project = project.map_or_else(
-        || tr(page, "no_project"),
+    let (badge, project_name, project_title) = project.map_or_else(
+        || (String::new(), tr(page, "no_project"), String::new()),
         |project| {
-            format!(
-                r#"{}<span title="{}">{}</span>"#,
+            (
                 project_badge(project),
-                esc(&project.path),
-                esc(&project.name)
+                project.name.clone(),
+                project.path.clone(),
             )
         },
     );
@@ -1037,23 +1439,129 @@ fn sidebar_thread(page: &Page<'_>, thread: &Thread) -> String {
     } else {
         tr(page, label_id)
     };
-    let avatar = provider_avatar(&thread.provider, &model_label(page, thread));
+    // Upstream shows the status in place of the time; idle threads
+    // show their relative time instead.
+    let status_html = if !label.is_empty() {
+        let icon_html = if icon.is_empty() { String::new() } else { symbol(icon) };
+        format!("{icon_html}<span>{}</span>", esc(&label))
+    } else {
+        esc(&relative_time(thread.updated_at))
+    };
+    let extra = page
+        .sidebar_extras
+        .get(&thread.id)
+        .cloned()
+        .unwrap_or_default();
+    let data = SidebarRowData {
+        title: display_title(page.locale, thread),
+        project_badge: badge,
+        project_name,
+        project_title,
+        status_kind: kind.to_string(),
+        status_html,
+        environment_label: page.environment_label.to_string(),
+        provider_avatar: provider_avatar(&thread.provider, &model_label(page, thread)),
+        extra,
+    };
+    let layout = page
+        .sidebar_layout
+        .clone()
+        .unwrap_or_else(crate::settings_ui::SidebarRowLayout::default_layout);
     format!(
-        r#"<li><a class="thread-item" href="/?thread={}"{current}>
-<span class="thread-row-meta"><span class="thread-project">{project}</span><span class="thread-row-status" data-status="{kind}">{}{label}</span></span>
-<span class="thread-item-title">{}</span>
-<span class="thread-row-meta"><span class="thread-environment">{}{}</span>{avatar}</span>
-</a></li>"#,
+        r#"<li><a class="thread-item" href="/?thread={}"{current}>{}</a></li>"#,
         thread.id,
-        if icon.is_empty() {
-            String::new()
-        } else {
-            symbol(icon)
-        },
-        esc(&display_title(page.locale, thread)),
-        symbol("cloud"),
-        esc(page.environment_label),
+        sidebar_row_lines(&data, &layout),
     )
+}
+
+/// The customize dialog's sample preview rows (upstream sample
+/// threads), rendered with the saved layout.
+pub(crate) fn sidebar_preview_rows(
+    layout: &crate::settings_ui::SidebarRowLayout,
+) -> String {
+    let sample = |title: &str,
+                  badge_text: &str,
+                  badge_color: u32,
+                  project: &str,
+                  status_kind: &str,
+                  status: &str,
+                  time: &str,
+                  environment: &str,
+                  avatar: &str,
+                  extra: SidebarThreadExtra|
+     -> String {
+        let status_html = if status.is_empty() {
+            esc(time)
+        } else {
+            format!("<span>{}</span>", esc(status))
+        };
+        let data = SidebarRowData {
+            title: title.to_string(),
+            project_badge: format!(
+                "<span class=\"project-badge\" data-color=\"{badge_color}\" aria-hidden=\"true\">{badge_text}</span>"
+            ),
+            project_name: project.to_string(),
+            project_title: project.to_string(),
+            status_kind: status_kind.to_string(),
+            status_html,
+            environment_label: environment.to_string(),
+            provider_avatar: format!(
+                "<span class=\"provider-avatar\" role=\"img\" aria-label=\"{avatar}\" title=\"{avatar}\">{avatar}</span>"
+            ),
+            extra,
+        };
+        format!(
+            "<div class=\"thread-item sidebar-preview-row\">{}</div>",
+            sidebar_row_lines(&data, layout)
+        )
+    };
+    let mut out = String::from(
+        "<div class=\"sidebar-preview\" data-sidebar-preview \
+         aria-label=\"Sidebar thread rows preview\">",
+    );
+    out.push_str(&sample(
+        "Add dynamic workflows to mobile",
+        "T3",
+        0,
+        "t3code",
+        "working",
+        "Working",
+        "4m",
+        "Oracle VM",
+        "CA",
+        SidebarThreadExtra { pull_request: Some(18642), issues: 2, ..Default::default() },
+    ));
+    out.push_str(&sample(
+        "Rename the settings sections",
+        "WS",
+        1,
+        "website",
+        "input",
+        "Input",
+        "12m",
+        "Oracle VM",
+        "CA",
+        SidebarThreadExtra::default(),
+    ));
+    out.push_str(&sample(
+        "Fix the flaky deploy check",
+        "T3",
+        0,
+        "t3code",
+        "done",
+        "Done",
+        "35m",
+        "Oracle VM",
+        "CA",
+        SidebarThreadExtra {
+            pull_request: Some(18630),
+            issues: 1,
+            terminals: 1,
+            ..Default::default()
+        },
+    ));
+    out.push_str("</div>");
+    out
 }
 
 fn sidebar(page: &Page<'_>) -> String {
@@ -1061,8 +1569,12 @@ fn sidebar(page: &Page<'_>) -> String {
     let toggle_label = esc(&tr(page, "toggle_sidebar"));
     let search_threads_label = esc(&tr(page, "search_threads"));
     let search_label = esc(&tr(page, "search"));
+    let same_height = page
+        .sidebar_layout
+        .as_ref()
+        .is_some_and(|layout| layout.same_height);
     let mut out = format!(
-        r#"<aside class="sidebar" aria-label="{threads_label}">
+        r#"<aside class="sidebar{same_height_class}" aria-label="{threads_label}">
 <header class="sidebar-header">
 <div class="sidebar-brand-row">
 <label class="icon-control sidebar-toggle" for="sidebar-closed" title="{toggle_label}">{}</label>
@@ -1075,6 +1587,7 @@ fn sidebar(page: &Page<'_>) -> String {
         symbol("sidebar"),
         env!("CARGO_PKG_VERSION"),
         symbol("search"),
+        same_height_class = if same_height { " sidebar-rows-same" } else { "" },
     );
     if page.can_operate {
         let add_project_label = esc(&tr(page, "add_project"));
@@ -1378,11 +1891,7 @@ fn draft_inspector(
     let query = draft_action_query(page);
     // Thread-details visibility (Settings → Appearance): each card
     // section renders only when its item is enabled.
-    let detail_on = |item: &str| {
-        page.thread_details
-            .as_ref()
-            .is_none_or(|items| items.contains(&item))
-    };
+    let detail_on = |item: &str| thread_detail_on(page, item);
     let mut out = String::from(
         r#"<aside class="inspector" aria-label="Project details"><section class="inspector-card draft-inspector">"#,
     );
@@ -1765,16 +2274,68 @@ mod tests {
 
     #[test]
     fn assistant_markdown_filters_active_content() {
-        let content = markdown(concat!(
-            "A **heading** with [a safe link](https://example.com).\n\n",
-            "[unsafe link](javascript:alert%281%29) ![tracking](https://example.com/t.gif)\n\n",
-            "<script>alert(1)</script>"
-        ));
+        let content = markdown(
+            concat!(
+                "A **heading** with [a safe link](https://example.com).\n\n",
+                "[unsafe link](javascript:alert%281%29) ![tracking](https://example.com/t.gif)\n\n",
+                "<script>alert(1)</script>"
+            ),
+            false,
+        );
         assert!(content.contains("<strong>heading</strong>"));
         assert!(content.contains("href=\"https://example.com\""));
         assert!(content.contains("&lt;script&gt;"));
         assert!(!content.contains("href=\"javascript:"));
         assert!(!content.contains("<img"));
+    }
+
+    #[test]
+    fn markdown_math_only_when_enabled() {
+        let on = markdown("Inline $x^2$ math.\n\n$$y^2$$", true);
+        assert!(on.contains("math"), "{on}");
+        assert!(on.contains("x^2"), "{on}");
+        let off = markdown("Inline $x^2$ math.", false);
+        assert!(!off.contains("class=\"math"), "{off}");
+    }
+
+    #[test]
+    fn sidebar_preview_and_hidden_status_rule() {
+        let preview = sidebar_preview_rows(
+            &crate::settings_ui::SidebarRowLayout::default_layout(),
+        );
+        assert!(preview.contains("Add dynamic workflows to mobile"), "{preview}");
+        assert!(preview.contains("data-sidebar-token=\"pullRequest\""), "{preview}");
+        assert!(preview.contains("18642"), "{preview}");
+
+        // With time/status hidden, the status stays at the top line end.
+        let layout = crate::settings_ui::SidebarRowLayout::parse(
+            "v1|fit|top:projectIcon,projectName|middle:title:truncate|bottom:environment:wide|hidden:timeStatus",
+        );
+        let data = SidebarRowData {
+            title: "T".to_string(),
+            project_badge: "B".to_string(),
+            project_name: "P".to_string(),
+            project_title: String::new(),
+            status_kind: "working".to_string(),
+            status_html: "Working".to_string(),
+            environment_label: "Local".to_string(),
+            provider_avatar: "A".to_string(),
+            extra: SidebarThreadExtra {
+                branch: Some("feat/x".to_string()),
+                ..Default::default()
+            },
+        };
+        let html = sidebar_row_lines(&data, &layout);
+        assert!(html.contains("sidebar-line-top"), "{html}");
+        assert!(html.contains("Working"), "{html}");
+        assert!(!html.contains("data-sidebar-token=\"branch\""), "{html}");
+        // Branch on a visible line renders with its name.
+        let layout = crate::settings_ui::SidebarRowLayout::parse(
+            "v1|fit|top:projectIcon|middle:title:truncate|bottom:branch:wide|hidden:",
+        );
+        let html = sidebar_row_lines(&data, &layout);
+        assert!(html.contains("data-sidebar-token=\"branch\""), "{html}");
+        assert!(html.contains("feat/x"), "{html}");
     }
 
     fn project() -> Project {
@@ -1811,6 +2372,7 @@ mod tests {
             cwd: "/tmp/demo".to_string(),
             archived: false,
             pinned: false,
+            updated_at: 1_700_000_000,
             session_id: None,
         }
     }
@@ -1882,6 +2444,14 @@ mod tests {
             appearance: "system",
             boring_sidebar: false,
             thread_details: None,
+            thread_details_order: None,
+            sidebar_layout: None,
+            sidebar_extras: std::collections::HashMap::new(),
+            detail_servers: Vec::new(),
+            detail_schedules: Vec::new(),
+            detail_tokens: 0,
+            detail_machine_load: None,
+            math_rendering: false,
             timestamp_format: "locale",
             locale: "en",
             guest_pending: &[],
@@ -2007,11 +2577,11 @@ mod tests {
         let idle = thread("idle");
         let messages = vec![message()];
 
-        let live = transcript(&running, &messages, &[], false, "system", "24-hour", "en");
+        let live = transcript(&running, &messages, &[], false, "system", "24-hour", "en", false);
         assert!(live.contains("http-equiv=\"refresh\" content=\"3; url=/transcript/7\""));
         assert!(live.contains("&lt;script&gt;"));
 
-        let settled = transcript(&idle, &messages, &[], false, "system", "24-hour", "en");
+        let settled = transcript(&idle, &messages, &[], false, "system", "24-hour", "en", false);
         assert!(!settled.contains("http-equiv=\"refresh\""));
         assert!(settled.contains("href=\"/workbench.css\""));
     }

@@ -2280,6 +2280,44 @@ async fn usage_panel(State(app): State<App>, headers: HeaderMap) -> PanelResult<
         }
     }
     let running = active.iter().filter(|thread| thread.status == "running").count();
+    // Provider-reported token counts (currently Codex's `turn.completed`
+    // status line). Threads whose provider reports none are simply absent
+    // rather than estimated.
+    let mut token_rows: Vec<(i64, String, String, u64, u64)> = Vec::new();
+    let mut total_input = 0u64;
+    let mut total_output = 0u64;
+    for thread in active.iter().chain(archived.iter()) {
+        let Ok(snapshot) = app.snapshot(thread.id) else {
+            continue;
+        };
+        let mut input = 0u64;
+        let mut output = 0u64;
+        for message in &snapshot.messages {
+            if message.role != "status" {
+                continue;
+            }
+            if let Some((i, o)) = parse_token_usage(&message.text) {
+                input = input.saturating_add(i);
+                output = output.saturating_add(o);
+            }
+        }
+        if input > 0 || output > 0 {
+            total_input = total_input.saturating_add(input);
+            total_output = total_output.saturating_add(output);
+            token_rows.push((
+                thread.id,
+                if thread.title.trim().is_empty() {
+                    format!("Thread #{}", thread.id)
+                } else {
+                    thread.title.clone()
+                },
+                thread.provider.clone(),
+                input,
+                output,
+            ));
+        }
+    }
+    token_rows.sort_by(|a, b| (b.3 + b.4).cmp(&(a.3 + a.4)));
     let project_word = if projects.len() == 1 {
         tr(locale, "project")
     } else {
@@ -2359,7 +2397,46 @@ async fn usage_panel(State(app): State<App>, headers: HeaderMap) -> PanelResult<
         body.push_str("</ul>");
     }
     body.push_str("</section>");
+    write!(
+        body,
+        r#"<section class="panel workspace-output"><h2>Provider-reported tokens</h2>
+<p><strong>{}</strong> input · <strong>{}</strong> output</p>"#,
+        crate::i18n::format_number(locale, total_input as i64),
+        crate::i18n::format_number(locale, total_output as i64),
+    )
+    .unwrap();
+    if token_rows.is_empty() {
+        body.push_str(
+            "<p class=\"form-hint\">No provider has reported token usage for a finished run yet. \
+             Workbench records counts a provider sends; it never estimates billing.</p>",
+        );
+    } else {
+        body.push_str("<ul>");
+        for (id, title, provider, input, output) in &token_rows {
+            write!(
+                body,
+                r#"<li><a href="/?thread={id}">{}</a> — {} · {} input / {} output</li>"#,
+                escape(title),
+                escape(provider),
+                crate::i18n::format_number(locale, *input as i64),
+                crate::i18n::format_number(locale, *output as i64),
+            )
+            .unwrap();
+        }
+        body.push_str("</ul>");
+    }
+    body.push_str("</section>");
     Ok(Html(document_localized(locale, &tr(locale, "usage"), &body)))
+}
+
+/// Parse the status line Codex emits for a finished turn:
+/// `turn completed (10 input / 4 output tokens)`.
+fn parse_token_usage(text: &str) -> Option<(u64, u64)> {
+    let (_, rest) = text.split_once("turn completed (")?;
+    let rest = rest.strip_suffix(" tokens)")?;
+    let (input, output) = rest.split_once(" input / ")?;
+    let output = output.strip_suffix(" output")?;
+    Some((input.parse().ok()?, output.parse().ok()?))
 }
 
 pub(crate) fn remote_link(body: &mut String, url: &str, label: &str) {

@@ -10527,3 +10527,32 @@ async fn workspace_media_previews_stream_bytes_and_reject_escapes() -> Result<()
     assert!(response.status().is_client_error(), "{response:?}");
     Ok(())
 }
+
+#[tokio::test]
+async fn usage_panel_reports_provider_token_counts_without_estimating() -> Result<()> {
+    let directory = tempfile::tempdir()?;
+    let store = Store::open(Path::new(":memory:"))?;
+    let project = store.add_project(directory.path().to_str().unwrap(), "Usage")?;
+    let thread = store.add_thread(
+        project.id,
+        &project.path,
+        &workbench::store::ThreadSettings {
+            title: "Token thread".into(),
+            provider: "codex".into(),
+            model: None,
+            writable: true,
+        },
+    )?;
+    store.add_message(thread.id, "status", "turn completed (10 input / 4 output tokens)")?;
+    store.add_message(thread.id, "status", "turn completed (2 input / 3 output tokens)")?;
+    store.add_message(thread.id, "status", "usage: 42/200000 tokens")?;
+    let router = Server::new(store, directory.path().join("worktrees"), None, None)?.router();
+
+    let page = text(get(&router, "/usage").await?).await?;
+    assert!(page.contains("Provider-reported tokens"), "{page}");
+    assert!(page.contains("<strong>12</strong> input"), "{page}");
+    assert!(page.contains("<strong>7</strong> output"), "{page}");
+    assert!(page.contains("Token thread"), "{page}");
+    assert!(page.contains("12 input / 7 output"), "{page}");
+    Ok(())
+}

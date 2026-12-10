@@ -10784,6 +10784,51 @@ async fn run_checkpoint_restore_reverses_the_recorded_diff_only_when_clean() -> 
 }
 
 #[tokio::test]
+async fn git_panel_renders_colour_coded_file_diffs() -> Result<()> {
+    let directory = tempfile::tempdir()?;
+    for args in [
+        &["init", "-q"][..],
+        &["config", "user.email", "test@example.com"][..],
+        &["config", "user.name", "Test"][..],
+    ] {
+        assert!(std::process::Command::new("git")
+            .args(args)
+            .current_dir(directory.path())
+            .status()?
+            .success());
+    }
+    std::fs::write(directory.path().join("a.txt"), "one\n")?;
+    for args in [&["add", "a.txt"][..], &["commit", "-qm", "base"][..]] {
+        assert!(std::process::Command::new("git")
+            .args(args)
+            .current_dir(directory.path())
+            .status()?
+            .success());
+    }
+    std::fs::write(directory.path().join("a.txt"), "one\n<two>\n")?;
+    let store = Store::open(Path::new(":memory:"))?;
+    let project = store.add_project(directory.path().to_str().unwrap(), "Diff")?;
+    let thread = store.add_thread(
+        project.id,
+        &project.path,
+        &workbench::store::ThreadSettings {
+            title: "Diff thread".into(),
+            provider: "codex".into(),
+            model: None,
+            writable: true,
+        },
+    )?;
+    let router = Server::new(store, directory.path().join("worktrees"), None, None)?.router();
+
+    let page = text(get(&router, &format!("/thread/{}/git", thread.id)).await?).await?;
+    assert!(page.contains("class=\"diff-file\""), "{page}");
+    assert!(page.contains("class=\"diff-line diff-add\""), "{page}");
+    assert!(page.contains("+&lt;two&gt;"), "{page}");
+    assert!(page.contains("a.txt"), "{page}");
+    Ok(())
+}
+
+#[tokio::test]
 async fn browser_toolbar_offers_copying_the_remote_selection() -> Result<()> {
     let directory = tempfile::tempdir()?;
     let store = Store::open(Path::new(":memory:"))?;

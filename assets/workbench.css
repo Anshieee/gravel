@@ -1974,3 +1974,14 @@ img[data-device-shot] { touch-action: none; user-select: none; cursor: pointer; 
 .workspace-pdf { width: 100%; height: 70vh; }
 .workspace-preview figcaption { color: var(--muted-foreground); font-size: 12px; }
 .settings-search-empty { margin: 8px 0 16px; color: var(--muted-foreground); }
+
+/* Rendered unified diffs (Git and per-run checkpoints). */
+.diff-view { border: 1px solid var(--border); border-radius: 8px; overflow: hidden; background: var(--background); }
+.diff-file { margin: 0; }
+.diff-file h3 { margin: 0; padding: 8px 10px; font-size: 13px; background: var(--muted); border-top: 1px solid var(--border); }
+.diff-file:first-child h3 { border-top: 0; }
+.diff-hunk { padding: 4px 10px; color: var(--muted-foreground); background: var(--muted); font-family: ui-monospace, monospace; font-size: 12px; }
+.diff-line { padding: 1px 10px; font-family: ui-monospace, monospace; font-size: 12.5px; white-space: pre-wrap; overflow-wrap: anywhere; }
+.diff-add { background: color-mix(in srgb, #22c55e 16%, transparent); }
+.diff-del { background: color-mix(in srgb, #ef4444 16%, transparent); }
+.diff-meta { padding: 1px 10px; color: var(--muted-foreground); font-family: ui-monospace, monospace; font-size: 12px; }

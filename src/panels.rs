@@ -1289,7 +1289,11 @@ async fn render_git(
                 )
                 .unwrap();
             }
-            pre(&mut body, locale, &tr(locale, "diff"), &view.diff);
+            body.push_str(&format!(
+                "<section class=\"panel workspace-output\"><h2>{}</h2>{}</section>",
+                tr(locale, "diff"),
+                render_diff_html(&view.diff)
+            ));
             pre(&mut body, locale, &tr(locale, "local.recent_commits"), &view.log);
         }
         Err(error) => {
@@ -1335,22 +1339,20 @@ async fn run_diff_panel(
     let diff = run_diff(&app, id, run_id)?;
     let mut body = format!("<p>Run {run_id}</p>");
     if diff.before.is_some() || diff.after.is_some() {
-        pre(
-            &mut body,
-            locale,
-            &tr(locale, "local.working_tree_before_run"),
-            diff.before
-                .as_deref()
-                .unwrap_or(&tr(locale, "unavailable")),
-        );
-        pre(
-            &mut body,
-            locale,
-            &tr(locale, "local.working_tree_after_run"),
-            diff.after
-                .as_deref()
-                .unwrap_or(&tr(locale, "unavailable")),
-        );
+        body.push_str(&format!(
+            "<section class=\"panel workspace-output\"><h2>{}</h2>{}</section>",
+            tr(locale, "local.working_tree_before_run"),
+            render_diff_html(
+                diff.before
+                    .as_deref()
+                    .unwrap_or(&tr(locale, "unavailable"))
+            )
+        ));
+        body.push_str(&format!(
+            "<section class=\"panel workspace-output\"><h2>{}</h2>{}</section>",
+            tr(locale, "local.working_tree_after_run"),
+            render_diff_html(diff.after.as_deref().unwrap_or(&tr(locale, "unavailable")))
+        ));
     } else {
         body.push_str("<p>Working tree snapshots are unavailable for this run.</p>");
     }
@@ -1690,6 +1692,64 @@ fn render_terminal(
     }
     output(&mut body, result, locale);
     panel(locale, &tr(locale, "terminal"), thread, &body)
+}
+
+/// Render a unified diff as escaped, colour-coded lines grouped by file.
+fn render_diff_html(diff: &str) -> String {
+    if diff.trim().is_empty() {
+        return "<p class=\"form-hint\">No working-tree changes.</p>".to_string();
+    }
+    let mut out = String::from("<div class=\"diff-view\">");
+    let mut open_file = false;
+    for line in diff.lines() {
+        if line.starts_with("diff --git ") {
+            if open_file {
+                out.push_str("</section>");
+            }
+            let file = line
+                .split_whitespace()
+                .last()
+                .unwrap_or("file")
+                .trim_start_matches("b/");
+            out.push_str(&format!(
+                "<section class=\"diff-file\"><h3>{}</h3>",
+                escape(file)
+            ));
+            open_file = true;
+            continue;
+        }
+        if line.starts_with("index ")
+            || line.starts_with("--- ")
+            || line.starts_with("+++ ")
+            || line.starts_with("new file mode ")
+            || line.starts_with("deleted file mode ")
+            || line.starts_with("similarity index ")
+            || line.starts_with("rename from ")
+            || line.starts_with("rename to ")
+        {
+            continue;
+        }
+        let class = if line.starts_with("@@") {
+            "diff-hunk"
+        } else if line.starts_with('+') {
+            "diff-line diff-add"
+        } else if line.starts_with('-') {
+            "diff-line diff-del"
+        } else if line.starts_with('\\') {
+            "diff-meta"
+        } else {
+            "diff-line"
+        };
+        out.push_str(&format!(
+            "<div class=\"{class}\">{}</div>",
+            escape(if line.is_empty() { " " } else { line })
+        ));
+    }
+    if open_file {
+        out.push_str("</section>");
+    }
+    out.push_str("</div>");
+    out
 }
 
 fn pre(body: &mut String, locale: &str, title: &str, text: &str) {

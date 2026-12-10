@@ -1002,7 +1002,7 @@ async fn handle_unary(
         "workflows.deleteDefinition" => workflows_delete_definition(app, payload),
         "review.getDiffPreview" => review_diff_preview(payload).await,
         "review.getDiffFileContents" => review_diff_file_contents(payload).await,
-        "filesystem.browse" => filesystem_browse(payload).await,
+        "filesystem.browse" => filesystem_browse(app, payload).await,
         "filesystem.getMetadata" => filesystem_get_metadata(payload).await,
         _ => Err(format!("Unknown request tag: {tag}")),
     }
@@ -5872,8 +5872,25 @@ fn expand_home(path: &str) -> std::path::PathBuf {
     std::path::PathBuf::from(path)
 }
 
-async fn filesystem_browse(payload: &Value) -> Result<Value, String> {
-    let partial = payload_str(payload, "partialPath")?.to_string();
+async fn filesystem_browse(app: &App, payload: &Value) -> Result<Value, String> {
+    // Empty/missing partialPath opens the configured base (or cwd).
+    let mut partial = payload
+        .get("partialPath")
+        .and_then(Value::as_str)
+        .unwrap_or_default()
+        .to_string();
+    // Empty path opens the Add Project base directory when configured
+    // (upstream `addProjectBaseDirectory`; empty means "~/" there too).
+    if partial.trim().is_empty()
+        && let Ok(settings) = merged_server_settings(app)
+        && let Some(base) = settings
+            .get("addProjectBaseDirectory")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|base| !base.is_empty())
+    {
+        partial = base.to_string();
+    }
     let ends_with_separator = partial.ends_with('/') || partial.ends_with('\\');
     let mut target = expand_home(if ends_with_separator {
         partial.trim_end_matches(['/', '\\'])

@@ -787,6 +787,26 @@ impl App {
         for id in ready {
             let _ = self.start_queue(id, true).await;
         }
+        // Auto-settle sweep (upstream sidebarAutoSettleAfterDays):
+        // inactive threads settle after the configured idle window,
+        // optionally keeping threads that have a linked pull request.
+        if let Ok(settings) = crate::ws::merged_server_settings(self) {
+            let days = settings
+                .get("sidebarAutoSettleAfterDays")
+                .and_then(serde_json::Value::as_i64)
+                .unwrap_or(0);
+            if days > 0 {
+                let keep_pr = settings
+                    .get("sidebarAutoSettleKeepPullRequests")
+                    .and_then(serde_json::Value::as_bool)
+                    .unwrap_or(false);
+                if let Ok(settled) = self.store.auto_settle_threads(days, keep_pr) {
+                    for id in settled {
+                        let _ = self.updates.send(id);
+                    }
+                }
+            }
+        }
     }
 
     pub(crate) async fn cancel(&self, id: i64) -> WebResult<()> {

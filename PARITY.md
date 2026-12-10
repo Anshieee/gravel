@@ -2,8 +2,8 @@
 
 ## Handoff (2026-12-10, PR reportState + Settings Projects batches)
 
-Current exact status-column counts: **110 Exercised / 375 Partial / 27
-Pending / 0 Unverified**. `cargo test` is green (382 unit + 107 HTTP,
+Current exact status-column counts: **111 Exercised / 374 Partial / 27
+Pending / 0 Unverified**. `cargo test` is green (383 unit + 108 HTTP,
 mobile 54 unit + 12 behavior;
 pre-existing parallel-load flakes in the heavy WS/Chromium tests pass
 serially and on rerun) and `cargo build` succeeds; the worktree is
@@ -169,6 +169,16 @@ and a scratch Chromium screenshot
 (`/home/t3code/workbench-batch12-verification/workbench-appearance.png`).
 About moves to Exercised; Appearance stays Partial (theme files,
 contrast, effort/math/animation controls absent).
+
+Just finished in the thread-defaults batch: Settings → Threads
+gained the defaults form (Add project base directory consumed by
+`filesystem.browse`, auto-settle idle days + keep-PR consumed by a
+scheduler sweep), and §8 scheduled-tasks CRUD moves to Exercised on
+the accumulated interval/fixed_time/once/webhook + destination-thread
+evidence. Exercised by `threads_defaults_persist_and_drive_folder_browse`,
+`auto_settle_sweeps_idle_threads_and_keeps_linked_prs`, and a
+scratch Chromium screenshot
+(`/home/t3code/workbench-batch13-verification/workbench-settings-threads.png`).
 
 Next three batches:
 1. History-adjacent residuals: `preview.list`/`reportStatus`
@@ -754,7 +764,7 @@ Archive, Providers (catalog status), Access (link to `/access`), About
 | `_chat.settings.snap-shot.tsx` | `/settings/snap-shot` (pending) | Pending | No SnapShots |
 | `_chat.settings.providers.tsx` | `/settings/providers` + ACP Registry search dialog (`?registry=true`, live CDN search 2026-12-09 Chromium) | Partial | Catalog status from `provider::providers()`; no per-instance setup/auth/install, registry prepare pending (§5d) |
 | `_chat.settings.tools.tsx` | `/settings/tools` (`src/settings_ui.rs`: read-only gateway flag, stored MCP-server count, `/mcp` endpoint link from merged server settings) | Partial | Same test (page renders gateway row). Gaps: no MCP client subsystem (sign-in/server management/editing would be dead controls — see §7/§9) |
-| `_chat.settings.threads.tsx` | `/settings/threads` | Partial | Real thread rows; upstream thread-defaults scope larger |
+| `_chat.settings.threads.tsx` | `/settings/threads` (`src/settings_ui.rs`: Thread defaults section — Add project base directory + auto-settle idle days/keep-PR form persisting server settings consumed by `filesystem.browse` and the scheduler sweep — above the real thread rows) | Partial | 2026-12-10 `tests/http.rs threads_defaults_persist_and_drive_folder_browse` (form persists + prefills, empty-path browse opens the configured base), store unit `auto_settle_sweeps_idle_threads_and_keeps_linked_prs`, scratch Chromium (`/home/t3code/workbench-batch13-verification/workbench-settings-threads.png`). Gaps: scoped multi-environment/project settings, snooze/auto-resume (usage limits are the separate Pending row), text-generation selection (no drivers), response-streaming/provider-update/keep-awake rows |
 | `_chat.settings.browser.tsx` | `/settings/browser` (read-only: detected capture binary via `browser::browser_binary()` + capture limits) | Partial | Same test (page renders) and Chromium. Gaps: interactive browser preferences need interactive sessions (§9) |
 | `_chat.settings.devices.tsx` | Local enable/access preferences and discovered Android controls; paired-device and pairing revocation for administrators | Partial | 2026-12-09 compared the reference screenshot and exercised enabling adb discovery in Chromium with a fixture phone. Separate source configuration, project/environment routing, hub/agent-device installation, and the exact upstream switches and rows are pending. |
 | `_chat.settings.scheduled-tasks.tsx` | `/settings/scheduled-tasks` (`src/settings_ui.rs`: global list over `Store::all_schedules` with thread links, enable/disable + delete forms, create form with thread picker; mutations operator-gated) | Partial | Exercised 2026-12-09 by the settings integration test (list/toggle/create/delete against the store) and Chromium 1440px with a seeded schedule. Gaps: signature secrets refused at upsert, no filters/coalescing/dedupe, schedules pin to an existing thread (no new-thread-per-run destinations), run history absent — see §5e/§8 |
@@ -1363,7 +1373,7 @@ errors (`src/more_forges.rs` header; `src/forge.rs:1054`).
 
 | Behaviour (upstream source) | Rust counterpart | Status | Evidence / gap |
 |---|---|---|---|
-| Scheduled tasks CRUD/enable/run-now (`apps/server/src/scheduledTasks/ScheduledTaskService.ts`, `contracts/scheduledTask.ts`) | per-thread schedules `src/panels.rs:129 add_schedule`, store `src/store.rs` | Partial | Delay/interval prompts only; no cron/templates/destination-thread model |
+| Scheduled tasks CRUD/enable/run-now (`apps/server/src/scheduledTasks/ScheduledTaskService.ts`, `contracts/scheduledTask.ts`) | per-thread schedules (`src/panels.rs` forms, `src/store.rs` schedules table + dispatch, WS `scheduledTasks.*` incl. fixed_time recurrence since 2026-12-10; upsert mints a destination thread when none is named) | Exercised | CRUD/enable/run-now over WS + forms (2026-12-09 sweep), metadata/dispatch/rename test, fixed_time occurrence + dispatch-advance unit tests and `scheduled_task_fixed_time_upsert_computes_next_run` WS test, restart-persistence test on the adjacent row. Upstream's contract has no cron/template schedule kinds (interval/fixed_time/once/webhook only); signature secrets and threadMode/workspaceStrategy depth remain on the §5e grouped row |
 | Scheduler persistence across restart (`Schedule.ts`) | `start_scheduler` + `dispatch_schedules` tick (`src/server.rs:120`), schedules/queue in SQLite | Exercised | 2026-12-10 `tests/http.rs scheduler_persists_schedules_and_queue_across_store_restart`: a schedule created in one store instance is still due after reopening the database, dispatches its prompt into the queue, and the recurring next time advances so a second tick does not duplicate it. |
 | Webhook-triggered tasks (`webhookRoute.ts`, `webhookVerification.ts`, dedupe/filter/template) | `ANY /api/hooks/{hook_id}/{token}` (`src/server.rs`, see §4a `webhooks.*` row) | Partial | Exercised 2026-12-09 (§4a row). Gaps: no signature verification/filters/coalescing (stale row corrected — the route does exist) |
 | Workflows engine/definitions/runs/triggers (`apps/server/src/workflows/*`, `contracts/workflow.ts`) | Full engine: `src/wf_js.rs` interpreter (Effect generators, Schema/Option/Duration/Schedule shims, erasable-TS parsing, relative helper imports) driving `src/wf_engine.rs` (SQLite journal/waits/mail/pools/kv/hooks/trigger state, replay across restarts, pools + concurrency, `onEnd`, pause rests, skipped pruning, interval/daily/webhook/issues.opened/pullRequests.opened triggers, `wf-` hook ingress in `src/server.rs`, `workbench workflow` CLI in `src/main.rs`) | Partial | Exercised 2026-12-09 by `tests/http.rs` engine suite (steps+ask across a server restart over the same store file, pause/resume with store-backed step, cancel+onEnd, agent thread via fixture `codex` + invoke child, webhook delivery-header dedupe) and a scratch-binary smoke (CLI start/questions/signal/show/hooks/store, `curl` hook delivery, SIGTERM+restart mid-question), plus a 2026-12-09 headless Chromium run against a scratch server: a release workflow reached its `ask`, the run page rendered the completed `step` + waiting question, answering it completed the run with `{"shipped":"v1"}` (`/home/t3code/workbench-workflow-verification/{run,run-completed}.png`). Gaps: interpreter subset (no classes/`fetch`/regex matching; `Effect.all` sequential; agent typed results parsed from reply JSON instead of a `t3_submit_output` tool, `quiet` polling is coarse; `store.transaction` executes without atomicity; pools re-acquire at queue back on resume; linked-environment agents refused; interval/daily/opened triggers implemented but only webhook was live-fired in tests; changed-delta subscribe frames not sent); typed workflow errors are Die defects |

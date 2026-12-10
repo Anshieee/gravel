@@ -1410,6 +1410,40 @@ impl Store {
         })
     }
 
+    /// Auto-settle sweep (upstream `sidebarAutoSettleAfterDays`):
+    /// settle inactive threads untouched for `after_days`, optionally
+    /// keeping threads that have a linked pull request. Returns the
+    /// newly settled thread ids.
+    pub fn auto_settle_threads(&self, after_days: i64, keep_pull_requests: bool) -> Result<Vec<i64>> {
+        if after_days <= 0 {
+            return Ok(Vec::new());
+        }
+        self.query(|conn| {
+            let tx = conn.transaction()?;
+            let cutoff = timestamp() / 1000 - after_days * 86_400;
+            let mut stmt = tx.prepare(
+                "SELECT t.id FROM threads t
+                 WHERE NOT t.archived AND t.status != 'running' AND t.updated_at <= ?1
+                   AND NOT EXISTS (SELECT 1 FROM thread_settlements s WHERE s.thread_id = t.id)
+                   AND (?2 = 0 OR NOT EXISTS (
+                       SELECT 1 FROM thread_pull_requests p WHERE p.thread_id = t.id))
+                 ORDER BY t.id",
+            )?;
+            let ids = stmt
+                .query_map(params![cutoff, keep_pull_requests as i64], |row| row.get::<_, i64>(0))?
+                .collect::<rusqlite::Result<Vec<_>>>()?;
+            drop(stmt);
+            for id in &ids {
+                tx.execute(
+                    "INSERT OR IGNORE INTO thread_settlements (thread_id) VALUES (?1)",
+                    params![id],
+                )?;
+            }
+            tx.commit()?;
+            Ok(ids)
+        })
+    }
+
     pub fn thread(&self, id: i64) -> Result<Option<Thread>> {
         self.query(|conn| thread_from(conn, id))
     }
@@ -2438,6 +2472,31 @@ impl Store {
         })
     }
 
+    /// Merge a sparse patch into the stored server-settings JSON
+    /// (the settings-form write path; WS `server.updateSettings`
+    /// applies its own command semantics on top of the same store).
+    pub fn patch_server_settings(&self, patch: &serde_json::Map<String, serde_json::Value>) -> Result<()> {
+        self.query(|conn| {
+            let mut merged: serde_json::Map<String, serde_json::Value> = conn
+                .query_row("SELECT json FROM server_settings WHERE id = 1", [], |row| {
+                    row.get::<_, String>(0)
+                })
+                .ok()
+                .and_then(|text| serde_json::from_str::<serde_json::Map<String, serde_json::Value>>(&text).ok())
+                .unwrap_or_default();
+            for (key, value) in patch {
+                merged.insert(key.clone(), value.clone());
+            }
+            let json = serde_json::to_string(&serde_json::Value::Object(merged))?;
+            conn.execute(
+                "INSERT INTO server_settings (id, json) VALUES (1, ?1)
+                 ON CONFLICT(id) DO UPDATE SET json = excluded.json",
+                params![json],
+            )?;
+            Ok(())
+        })
+    }
+
     pub fn set_server_settings_json(&self, json: &str) -> Result<()> {
         self.query(|conn| {
             conn.execute(
@@ -3297,6 +3356,43 @@ mod tests {
         assert!([1, 3, 5].contains(&weekday), "next weekday {weekday}");
         assert_eq!(after.next_at % 86_400, 9 * 3600 + 30 * 60);
         assert!(after.next_at > past);
+        Ok(())
+    }
+
+    #[test]
+    fn auto_settle_sweeps_idle_threads_and_keeps_linked_prs() -> Result<()> {
+        let store = Store::open(Path::new(":memory:"))?;
+        let project = store.add_project("/repo", "Repo")?;
+        let settings = || ThreadSettings {
+            title: "T".into(),
+            provider: "codex".into(),
+            model: None,
+            writable: false,
+        };
+        let idle = store.add_thread(project.id, "/repo", &settings())?;
+        let linked = store.add_thread(project.id, "/repo", &settings())?;
+        let running = store.add_thread(project.id, "/repo", &settings())?;
+        store.link_pull_request(linked.id, "github.com", "example/repo", 42)?;
+        store.start_run(running.id, "work")?;
+        // Backdate updated_at past the idle window.
+        let old = timestamp() / 1000 - 9 * 86_400;
+        store.query(|conn| {
+            conn.execute(
+                "UPDATE threads SET updated_at = ?1 WHERE id IN (?2, ?3, ?4)",
+                params![old, idle.id, linked.id, running.id],
+            )?;
+            Ok(())
+        })?;
+        // keepPR=true: only the unlinked idle thread settles.
+        assert_eq!(store.auto_settle_threads(7, true)?, vec![idle.id]);
+        let state = store.sidebar_thread_state()?;
+        assert!(state.0.contains(&idle.id));
+        assert!(!state.0.contains(&linked.id));
+        assert!(!state.0.contains(&running.id));
+        // keepPR=false: the linked thread settles too; running never does.
+        assert_eq!(store.auto_settle_threads(7, false)?, vec![linked.id]);
+        // Days=0 disables the sweep.
+        assert!(store.auto_settle_threads(0, false)?.is_empty());
         Ok(())
     }
 

@@ -13488,6 +13488,72 @@ async fn scheduled_task_fixed_time_upsert_computes_next_run() -> Result<()> {
     Ok(())
 }
 
+/// Thread defaults form persists server settings; the base directory
+/// then drives `filesystem.browse` with an empty path.
+#[cfg(unix)]
+#[tokio::test]
+async fn threads_defaults_persist_and_drive_folder_browse() -> Result<()> {
+    use futures_util::{SinkExt as _, StreamExt as _};
+
+    let directory = tempfile::tempdir()?;
+    let base = directory.path().join("base");
+    std::fs::create_dir_all(base.join("inside"))?;
+    let store = Store::open(Path::new(":memory:"))?;
+    let server = Server::new(store.clone(), directory.path().join("wt"), None, None)?;
+    let router = server.router();
+
+    let page = text(get(&router, "/settings/threads").await?).await?;
+    assert!(page.contains("Thread defaults"), "{page}");
+    assert!(page.contains("Add project base directory"), "{page}");
+
+    let response = form(
+        &router,
+        "/settings/threads/defaults",
+        format!(
+            "add_project_base={}&auto_settle_days=3&keep_pull_requests=on",
+            base.display()
+        ),
+    )
+    .await?;
+    assert_eq!(response.status(), StatusCode::SEE_OTHER, "{response:?}");
+    let saved = store.server_settings_json()?.expect("settings saved");
+    assert!(saved.contains("sidebarAutoSettleAfterDays"), "{saved}");
+    assert!(saved.contains("sidebarAutoSettleKeepPullRequests"), "{saved}");
+
+    let page = text(get(&router, "/settings/threads").await?).await?;
+    assert!(page.contains("value=\"3\""), "{page}");
+    assert!(page.contains("checked"), "{page}");
+
+    // filesystem.browse with an empty path opens the configured base.
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
+    let addr = listener.local_addr()?;
+    let serve_router = router.clone();
+    let serve = tokio::spawn(async move {
+        let _ = axum::serve(listener, serve_router).await;
+    });
+    let (mut socket, _) =
+        tokio_tungstenite::connect_async(format!("ws://{addr}/ws?orchestrationProtocol=2"))
+            .await?;
+    socket
+        .send(tokio_tungstenite::tungstenite::Message::Text(
+            json!({"_tag": "Request", "id": 1, "tag": "filesystem.browse", "payload": {"partialPath": ""}, "headers": []})
+                .to_string()
+                .into(),
+        ))
+        .await?;
+    let frame = socket.next().await.expect("frame")?;
+    let reply: Value = serde_json::from_str(&frame.into_text()?)?;
+    assert_eq!(reply["exit"]["_tag"], "Success", "{reply}");
+    let entries = reply["exit"]["value"]["entries"].as_array().expect("entries");
+    assert!(
+        entries.iter().any(|entry| entry["name"] == "inside"),
+        "browse should list the configured base: {reply}"
+    );
+    drop(socket);
+    serve.abort();
+    Ok(())
+}
+
 #[tokio::test]
 async fn diagnostics_page_shows_retained_history_and_traces() -> Result<()> {
     let directory = tempfile::tempdir()?;

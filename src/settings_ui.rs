@@ -41,6 +41,7 @@ use crate::{
     settings_diagnostics,
     store::{Project, Thread},
     web::esc,
+    ws,
 };
 
 /// Cookie carrying the appearance preference (`system` / `light` / `dark`).
@@ -55,6 +56,7 @@ pub fn routes() -> Router<App> {
             get(appearance_page).post(appearance_form),
         )
         .route("/settings/threads", get(threads_page))
+        .route("/settings/threads/defaults", axum::routing::post(threads_defaults_form))
         .route("/settings/archived", get(archived_page))
         .route("/settings/providers", get(providers_page))
         .route("/settings/access", get(access_page))
@@ -1064,7 +1066,12 @@ fn render_thread_list(
 ) -> SettingsResult {
     let threads = app.store.threads(archived_page)?;
     let projects = app.store.projects()?;
-    let content = if threads.is_empty() {
+    let defaults = if archived_page {
+        String::new()
+    } else {
+        threads_defaults_section(app, can_operate)
+    };
+    let content = format!("{defaults}{}", if threads.is_empty() {
         let (title, description) = if archived_page {
             (
                 tr(locale, "no_archived_threads"),
@@ -1098,9 +1105,109 @@ fn render_thread_list(
             ));
         }
         out
-    };
+    });
     Ok(Html(render_shell(app, theme, locale,
          path, label, &content)))
+}
+
+/// Thread defaults (upstream ThreadsSettingsPanel subset with local
+/// consumers): the Add Project base directory, and the auto-settle
+/// idle window. Text-generation and usage-limit rows have no backend
+/// on this host and are not offered.
+fn threads_defaults_section(app: &App, can_operate: bool) -> String {
+    let settings = ws::merged_server_settings(app).unwrap_or(serde_json::Value::Null);
+    let base = settings
+        .get("addProjectBaseDirectory")
+        .and_then(serde_json::Value::as_str)
+        .unwrap_or_default()
+        .to_string();
+    let days = settings
+        .get("sidebarAutoSettleAfterDays")
+        .and_then(serde_json::Value::as_i64)
+        .unwrap_or(7);
+    let keep_pr = settings
+        .get("sidebarAutoSettleKeepPullRequests")
+        .and_then(serde_json::Value::as_bool)
+        .unwrap_or(false);
+    let control = if can_operate {
+        Some(format!(
+            "<form class=\"inline-form\" method=\"post\" action=\"/settings/threads/defaults\">\
+             <input name=\"add_project_base\" value=\"{}\" placeholder=\"~/\" aria-label=\"Add project base directory\">\
+             <input name=\"auto_settle_days\" type=\"number\" min=\"0\" max=\"3650\" value=\"{days}\" aria-label=\"Auto-settle after days\">\
+             <label><input type=\"checkbox\" name=\"keep_pull_requests\"{}> Keep threads with a PR</label>\
+             <button class=\"btn\" type=\"submit\">Save defaults</button></form>",
+            esc(&base),
+            if keep_pr { " checked" } else { "" },
+        ))
+    } else {
+        None
+    };
+    let days_label = format!("<code>{days} days</code>");
+    let rows = format!(
+        "{}{}",
+        settings_row(
+            "Add project base directory",
+            Some("Leave empty to use \"~/\" when the Add Project browser opens."),
+            control.as_deref(),
+        ),
+        settings_row(
+            "Auto-settle",
+            Some("Sidebar threads with no activity for this long settle automatically. 0 turns auto-settle off; any new activity un-settles a thread."),
+            if can_operate { None } else { Some(&days_label) },
+        ),
+    );
+    settings_section("thread-defaults", "Thread defaults", true, &rows)
+}
+
+#[derive(Deserialize)]
+struct ThreadsDefaultsForm {
+    add_project_base: Option<String>,
+    auto_settle_days: Option<String>,
+    keep_pull_requests: Option<String>,
+}
+
+async fn threads_defaults_form(
+    State(app): State<App>,
+    Extension(principal): Extension<Principal>,
+    headers: HeaderMap,
+    Form(form): Form<ThreadsDefaultsForm>,
+) -> Response {
+    let theme = theme_from_headers(&headers);
+    let locale = locale_for_request(&app, &headers);
+    if !principal.operates() {
+        return match render_thread_list(&app, theme, locale, "/settings/threads", "settings_threads", false, false) {
+            Ok(html) => (StatusCode::FORBIDDEN, html).into_response(),
+            Err(error) => error.into_response(),
+        };
+    }
+    let days_text = form.auto_settle_days.as_deref().unwrap_or("7").trim();
+    let Ok(days) = days_text.parse::<i64>() else {
+        return (StatusCode::BAD_REQUEST, Html("Auto-settle days must be a whole number.")).into_response();
+    };
+    if !(0..=3650).contains(&days) {
+        return (StatusCode::BAD_REQUEST, Html("Auto-settle days must be between 0 and 3650.")).into_response();
+    }
+    let mut patch = serde_json::Map::new();
+    patch.insert(
+        "addProjectBaseDirectory".to_string(),
+        serde_json::Value::String(form.add_project_base.unwrap_or_default().trim().to_string()),
+    );
+    patch.insert(
+        "sidebarAutoSettleAfterDays".to_string(),
+        serde_json::Value::Number(days.into()),
+    );
+    patch.insert(
+        "sidebarAutoSettleKeepPullRequests".to_string(),
+        serde_json::Value::Bool(form.keep_pull_requests.is_some()),
+    );
+    match app.store.patch_server_settings(&patch) {
+        Ok(()) => Redirect::to("/settings/threads").into_response(),
+        Err(error) => (
+            StatusCode::INTERNAL_SERVER_ERROR,
+            Html(format!("Could not save thread defaults: {error}")),
+        )
+            .into_response(),
+    }
 }
 
 async fn threads_page(State(app): State<App>, req: Request) -> SettingsResult {

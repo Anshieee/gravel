@@ -420,6 +420,48 @@ struct ForgeData {
     issues: std::result::Result<Vec<ForgeIssue>, String>,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum PaletteAction {
+    Refresh,
+    Notifications,
+    Tab(WorkspaceTab),
+    Thread(i64),
+}
+
+/// Built-in desktop palette commands plus one entry per loaded thread.
+fn palette_commands(threads: &[Thread]) -> Vec<(String, PaletteAction)> {
+    let mut commands = vec![
+        ("Refresh server data".to_string(), PaletteAction::Refresh),
+        (
+            "Open notifications".to_string(),
+            PaletteAction::Notifications,
+        ),
+        ("Show chat".to_string(), PaletteAction::Tab(WorkspaceTab::Chat)),
+        ("Show Git".to_string(), PaletteAction::Tab(WorkspaceTab::Git)),
+        (
+            "Show files".to_string(),
+            PaletteAction::Tab(WorkspaceTab::Files),
+        ),
+        (
+            "Show terminal".to_string(),
+            PaletteAction::Tab(WorkspaceTab::Terminal),
+        ),
+        (
+            "Show source control".to_string(),
+            PaletteAction::Tab(WorkspaceTab::SourceControl),
+        ),
+    ];
+    for thread in threads {
+        let title = if thread.title.trim().is_empty() {
+            format!("Thread #{}", thread.id)
+        } else {
+            thread.title.clone()
+        };
+        commands.push((title, PaletteAction::Thread(thread.id)));
+    }
+    commands
+}
+
 /// Which workspace view the central panel shows for the selected thread.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 enum WorkspaceTab {
@@ -2143,6 +2185,8 @@ struct DesktopApp {
     pending: HashSet<&'static str>,
     error: Option<String>,
     notice: Option<String>,
+    palette_open: bool,
+    palette_query: String,
 
     // Managed local server (session-only enable flag; no persisted
     // setting and no relaunch-on-toggle, unlike upstream).
@@ -2289,6 +2333,8 @@ impl DesktopApp {
             pending: HashSet::new(),
             error: None,
             notice: None,
+            palette_open: false,
+            palette_query: String::new(),
             local_enabled: managed_local,
             local_status: LocalStatus::NotStarted,
             local_server: None,
@@ -3767,6 +3813,56 @@ impl DesktopApp {
         }
         if quit {
             ctx.send_viewport_cmd(egui::ViewportCommand::Close);
+        }
+    }
+
+    fn ui_palette(&mut self, ctx: &egui::Context) {
+        if !self.palette_open {
+            return;
+        }
+        let mut open = true;
+        let mut chosen: Option<PaletteAction> = None;
+        let commands = palette_commands(&self.threads);
+        egui::Window::new("Commands")
+            .open(&mut open)
+            .default_width(420.0)
+            .resizable(false)
+            .show(ctx, |ui| {
+                let response = ui.add(
+                    egui::TextEdit::singleline(&mut self.palette_query)
+                        .hint_text("Search threads and commands")
+                        .desired_width(f32::INFINITY),
+                );
+                response.request_focus();
+                if ui.input(|input| input.key_pressed(egui::Key::Escape)) {
+                    self.palette_open = false;
+                }
+                let query = self.palette_query.trim().to_lowercase();
+                ui.add_space(4.0);
+                egui::ScrollArea::vertical()
+                    .max_height(360.0)
+                    .show(ui, |ui| {
+                        for (label, action) in &commands {
+                            if !query.is_empty() && !label.to_lowercase().contains(&query) {
+                                continue;
+                            }
+                            if ui.button(label).clicked() {
+                                chosen = Some(*action);
+                            }
+                        }
+                    });
+            });
+        if !open {
+            self.palette_open = false;
+        }
+        if let Some(action) = chosen {
+            self.palette_open = false;
+            match action {
+                PaletteAction::Refresh => self.refresh_lists(ctx),
+                PaletteAction::Notifications => self.awareness_open = true,
+                PaletteAction::Tab(tab) => self.workspace_tab = tab,
+                PaletteAction::Thread(thread_id) => self.select_thread(ctx, thread_id),
+            }
         }
     }
 
@@ -5412,6 +5508,14 @@ impl eframe::App for DesktopApp {
         self.poll_local_exit();
         self.maybe_poll(ctx);
         self.poll_awareness(ctx);
+        let toggle_palette = ctx.input(|input| {
+            (input.modifiers.command || input.modifiers.ctrl)
+                && input.key_pressed(egui::Key::K)
+        });
+        if toggle_palette {
+            self.palette_open = !self.palette_open;
+            self.palette_query.clear();
+        }
 
         // Window title carries the pending-approval count (upstream's
         // notification badge, window-title edition).
@@ -5452,6 +5556,7 @@ impl eframe::App for DesktopApp {
             self.ui_central(ui, ctx);
         });
         self.ui_awareness_window(ctx);
+        self.ui_palette(ctx);
 
         if self.selected_thread.is_some()
             || self.connected
@@ -5600,6 +5705,32 @@ fn format_run_time(value: i64) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn palette_commands_include_actions_and_threads() {
+        let thread = Thread {
+            id: 7,
+            project_id: 1,
+            title: "Review the build".into(),
+            provider: "codex".into(),
+            model: None,
+            status: "idle".into(),
+            writable: true,
+            cwd: "/repo".into(),
+            archived: false,
+        };
+        let commands = palette_commands(&[thread]);
+        assert!(commands
+            .iter()
+            .any(|(label, action)| label == "Review the build"
+                && *action == PaletteAction::Thread(7)));
+        assert!(commands
+            .iter()
+            .any(|(_, action)| *action == PaletteAction::Refresh));
+        assert!(commands
+            .iter()
+            .any(|(_, action)| *action == PaletteAction::Tab(WorkspaceTab::Terminal)));
+    }
 
     #[test]
     fn server_url_rules_mirror_the_cli() {

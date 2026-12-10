@@ -16,9 +16,45 @@ use crate::store::{ApprovalRequest, Message, Project, QueuedPrompt, Thread, Thre
 pub const CSS: &str = include_str!("../assets/workbench.css");
 
 /// Applies the cookie-backed appearance preferences (chat width, glass
-/// opacity) as CSS custom properties before first paint. Shared by the
-/// workspace shell and the settings shell.
-pub(crate) const APPEARANCE_SCRIPT: &str = r#"<script>(function(){try{var c=document.cookie;var w=(c.match(/(?:^|; )workbench_chat_width=([^;]*)/)||[])[1];var widths={compact:"38rem",comfortable:"46rem",wide:"64rem"};if(w&&widths[w])document.documentElement.style.setProperty("--chat-content-max-width",widths[w]);var g=parseInt((c.match(/(?:^|; )workbench_glass_opacity=([^;]*)/)||[])[1],10);if(g>=40&&g<=100)document.documentElement.style.setProperty("--glass-opacity",g+"%");}catch(e){}})();</script>"#;
+/// opacity, contrast, HTML preview width, panel animation, typography)
+/// as CSS custom properties before first paint, mirroring upstream's
+/// `applyAppearanceContrast` / `applyAppearanceFontVariables`. Shared by
+/// the workspace shell and the settings shell.
+pub(crate) const APPEARANCE_SCRIPT: &str = r#"<script>(function(){try{
+var root=document.documentElement;var c=document.cookie;
+function pref(n){var m=c.match(new RegExp("(?:^|; )"+n+"=([^;]*)"));if(!m)return null;try{return decodeURIComponent(m[1].replace(/\+/g," "));}catch(e){return m[1];}}
+function num(n,min,max){var v=parseInt(pref(n),10);return v>=min&&v<=max?v:null;}
+var w=pref("workbench_chat_width");var widths={compact:"38rem",comfortable:"46rem",wide:"64rem"};
+if(w==="full"){root.style.removeProperty("--chat-content-max-width");}
+else if(w&&widths[w]){root.style.setProperty("--chat-content-max-width",widths[w]);}
+var g=parseInt(pref("workbench_glass_opacity"),10);
+if(g>=40&&g<=100)root.style.setProperty("--glass-opacity",g+"%");
+var ct=parseInt(pref("workbench_appearance_contrast"),10);
+if(ct>=50&&ct<=200){root.style.setProperty("--appearance-contrast-base",Math.min(ct,100)+"%");root.style.setProperty("--appearance-contrast-boost",Math.max(ct-100,0)+"%");root.style.setProperty("--appearance-contrast-border-boost",(Math.max(ct-100,0)/4)+"%");}
+var hw=pref("workbench_html_preview_width");
+if(hw==="wide")root.style.setProperty("--html-preview-max-width","64rem");
+else if(hw==="full")root.style.setProperty("--html-preview-max-width","none");
+else if(hw==="chat")root.style.setProperty("--html-preview-max-width","var(--chat-content-max-width)");
+function attr(key,cookie){var v=pref(cookie);if(v!==null)root.dataset[key]=v;}
+attr("effortDisplay","workbench_effort_display");attr("mathRendering","workbench_math_rendering");attr("composerContext","workbench_composer_context");attr("envIdentification","workbench_env_identification");attr("fontSmoothing","workbench_font_smoothing");
+var pa=num("workbench_panel_animation_ms",0,400);
+if(pa!==null)root.style.setProperty("--panel-animation-duration",pa+"ms");
+var fs=num("workbench_font_size_interface",12,20);if(fs!==null)root.style.fontSize=fs+"px";
+var fp=num("workbench_font_size_prompt",12,20);if(fp!==null)root.style.setProperty("--font-size-prompt",fp+"px");
+var fc=num("workbench_font_size_code",10,18);if(fc!==null){root.style.setProperty("--font-size-code",fc+"px");root.style.setProperty("--diffs-font-size",fc+"px");}
+var ft=num("workbench_font_size_terminal",8,20);if(ft!==null)root.style.setProperty("--font-size-terminal",ft+"px");
+function families(raw){if(!raw)return null;var parts=raw.split(",").map(function(s){s=s.trim();if(!s)return "";if(/^(['"]).*\1$/.test(s))return s;if(/^[a-zA-Z][a-zA-Z0-9-]*$/.test(s))return s;return '"'+s.replace(/"/g,"")+'"';}).filter(Boolean);return parts.length?parts.join(", "):null;}
+function stack(cookie,fallback){var f=families(pref(cookie));return f===null?null:f+", "+fallback;}
+var sans=stack("workbench_font_family_sans",'-apple-system, BlinkMacSystemFont, "Inter Variable", "Segoe UI", system-ui, sans-serif');
+if(sans)root.style.setProperty("--font-sans",sans);
+var codeS=stack("workbench_font_family_code",'ui-monospace, "SF Mono", "SFMono-Regular", Menlo, Consolas, "Liberation Mono", monospace');
+if(codeS)root.style.setProperty("--font-mono",codeS);
+var comp=stack("workbench_font_family_composer","var(--font-sans)");
+if(comp)root.style.setProperty("--font-composer",comp);
+var term=stack("workbench_font_family_terminal","var(--font-mono)");
+if(term)root.style.setProperty("--font-family-terminal",term);
+if(pref("workbench_font_smoothing")!=="0")root.style.setProperty("-webkit-font-smoothing","antialiased");
+}catch(e){}})();</script>"#;
 
 pub struct Page<'a> {
     pub projects: &'a [Project],
@@ -1028,11 +1064,13 @@ fn sidebar(page: &Page<'_>) -> String {
 <div class="sidebar-brand-row">
 <label class="icon-control sidebar-toggle" for="sidebar-closed" title="{toggle_label}">{}</label>
 <a class="sidebar-brand" href="/" aria-label="T3 Code"><strong>T3</strong> <span>Code</span></a>
+<span class="env-version-pill">v{}</span>
 </div>
 <div class="sidebar-actions">
 <form class="sidebar-search" action="/search" method="get">
 {}<input type="search" name="q" aria-label="{search_threads_label}" placeholder="{search_label}"></form>"#,
         symbol("sidebar"),
+        env!("CARGO_PKG_VERSION"),
         symbol("search"),
     );
     if page.can_operate {

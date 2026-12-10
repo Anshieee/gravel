@@ -100,7 +100,7 @@ pub fn routes() -> Router<App> {
         .route("/settings/chat", get(chat_page).post(chat_form))
         .route("/settings/diffs", get(diffs_page).post(diffs_form))
         .route("/settings/tools", get(tools_page))
-        .route("/settings/browser", get(browser_settings_page))
+        .route("/settings/browser", get(browser_settings_page).post(browser_settings_form))
         .route("/settings/secrets", get(secrets_page))
         .route("/settings/devices", get(devices_page))
         .route("/settings/devices/revoke", axum::routing::post(device_revoke))
@@ -187,18 +187,139 @@ pub const CONFIRM_UNPIN_COOKIE: &str = "workbench_confirm_unpin";
 pub const CONFIRM_ARCHIVE_COOKIE: &str = "workbench_confirm_archive";
 pub const CONFIRM_DELETE_COOKIE: &str = "workbench_confirm_delete";
 pub const CONFIRM_TERMINAL_CLOSE_COOKIE: &str = "workbench_confirm_terminal_close";
-/// Cookie carrying the chat width preference
-/// (`compact` / `comfortable` / `wide`; upstream `chatWidth`).
+/// Cookie carrying the chat width preference (upstream `chatWidth`:
+/// `comfortable` / `wide` / `full`; the legacy `compact` cookie value
+/// still reads, mapping to the narrowest lane).
 pub const CHAT_WIDTH_COOKIE: &str = "workbench_chat_width";
 /// Cookie carrying the glass opacity preference (40–100 percent;
 /// upstream `glassOpacity`).
 pub const GLASS_OPACITY_COOKIE: &str = "workbench_glass_opacity";
+/// Appearance remainder cookies (upstream client settings of the same
+/// names): contrast 50–200, HTML preview width, effort display, math
+/// rendering, panel animation duration, environment identification,
+/// composer-context persistence, typography sizes/families/smoothing.
+pub const APPEARANCE_CONTRAST_COOKIE: &str = "workbench_appearance_contrast";
+pub const HTML_PREVIEW_WIDTH_COOKIE: &str = "workbench_html_preview_width";
+pub const EFFORT_DISPLAY_COOKIE: &str = "workbench_effort_display";
+pub const MATH_RENDERING_COOKIE: &str = "workbench_math_rendering";
+pub const PANEL_ANIMATION_COOKIE: &str = "workbench_panel_animation_ms";
+pub const ENV_IDENTIFICATION_COOKIE: &str = "workbench_env_identification";
+pub const COMPOSER_CONTEXT_COOKIE: &str = "workbench_composer_context";
+pub const FONT_SIZE_INTERFACE_COOKIE: &str = "workbench_font_size_interface";
+pub const FONT_SIZE_PROMPT_COOKIE: &str = "workbench_font_size_prompt";
+pub const FONT_SIZE_CODE_COOKIE: &str = "workbench_font_size_code";
+pub const FONT_SIZE_TERMINAL_COOKIE: &str = "workbench_font_size_terminal";
+pub const FONT_FAMILY_SANS_COOKIE: &str = "workbench_font_family_sans";
+pub const FONT_FAMILY_COMPOSER_COOKIE: &str = "workbench_font_family_composer";
+pub const FONT_FAMILY_CODE_COOKIE: &str = "workbench_font_family_code";
+pub const FONT_FAMILY_TERMINAL_COOKIE: &str = "workbench_font_family_terminal";
+pub const FONT_SMOOTHING_COOKIE: &str = "workbench_font_smoothing";
+/// Browser settings cookies (upstream client settings): search engine
+/// literal and the custom search URL template (percent-encoded).
+pub const BROWSER_SEARCH_ENGINE_COOKIE: &str = "workbench_browser_search_engine";
+pub const BROWSER_CUSTOM_SEARCH_URL_COOKIE: &str = "workbench_browser_custom_search_url";
 
 pub(crate) fn chat_width_from_headers(headers: &HeaderMap) -> &'static str {
     match cookie_value(headers, CHAT_WIDTH_COOKIE).as_deref() {
         Some("compact") => "compact",
         Some("wide") => "wide",
+        Some("full") => "full",
         _ => "comfortable",
+    }
+}
+
+/// One ranged numeric cookie, clamped to its upstream range or default.
+pub(crate) fn ranged_cookie(
+    headers: &HeaderMap,
+    cookie: &str,
+    min: u32,
+    max: u32,
+    default: u32,
+) -> u32 {
+    cookie_value(headers, cookie)
+        .and_then(|value| value.trim().parse::<u32>().ok())
+        .filter(|value| (min..=max).contains(value))
+        .unwrap_or(default)
+}
+
+/// One enumerated cookie preference, defaulting outside the literal set.
+pub(crate) fn choice_cookie<'a>(
+    headers: &HeaderMap,
+    cookie: &str,
+    choices: &[&'a str],
+    default: &'a str,
+) -> &'a str {
+    match cookie_value(headers, cookie) {
+        Some(value) => choices
+            .iter()
+            .find(|choice| **choice == value)
+            .copied()
+            .unwrap_or(default),
+        None => default,
+    }
+}
+
+/// One boolean cookie preference (`1`/`0`, else the upstream default).
+pub(crate) fn bool_cookie(headers: &HeaderMap, cookie: &str, default: bool) -> bool {
+    match cookie_value(headers, cookie).as_deref() {
+        Some("1" | "true" | "on") => true,
+        Some("0" | "false" | "off") => false,
+        _ => default,
+    }
+}
+
+/// Percent-encode a cookie value (font families, search URL templates):
+/// everything outside the safe set is `%XX` so spaces, quotes and
+/// semicolons survive the cookie round-trip.
+pub(crate) fn cookie_encode(value: &str) -> String {
+    let mut out = String::new();
+    for byte in value.bytes() {
+        let safe = byte.is_ascii_alphanumeric()
+            || matches!(
+                byte,
+                b'-' | b'.' | b'_' | b'~' | b':' | b'/' | b'?' | b'#' | b'=' | b'&' | b'%' | b'\'' | b',' | b'@'
+            );
+        if safe {
+            out.push(byte as char);
+        } else {
+            out.push_str(&format!("%{byte:02X}"));
+        }
+    }
+    out
+}
+
+/// Decode a `cookie_encode`d value; malformed escapes read literally.
+pub(crate) fn cookie_decode(value: &str) -> String {
+    let bytes = value.as_bytes();
+    let mut out: Vec<u8> = Vec::with_capacity(bytes.len());
+    let mut index = 0;
+    while index < bytes.len() {
+        if bytes[index] == b'%' && index + 2 < bytes.len() {
+            let hex = std::str::from_utf8(&bytes[index + 1..index + 3]).unwrap_or_default();
+            if let Ok(byte) = u8::from_str_radix(hex, 16) {
+                out.push(byte);
+                index += 3;
+                continue;
+            }
+        }
+        out.push(bytes[index]);
+        index += 1;
+    }
+    String::from_utf8_lossy(&out).into_owned()
+}
+
+/// One free-text cookie preference (percent-encoded), capped in chars.
+pub(crate) fn text_cookie(headers: &HeaderMap, cookie: &str, max_chars: usize) -> String {
+    match cookie_value(headers, cookie) {
+        Some(value) => {
+            let decoded = cookie_decode(&value);
+            if decoded.chars().count() <= max_chars {
+                decoded
+            } else {
+                String::new()
+            }
+        }
+        None => String::new(),
     }
 }
 
@@ -853,44 +974,241 @@ fn render_appearance(
     let body = format!("{alert}{}", appearance_tiles(locale, theme));
     let chat_width = chat_width_from_headers(headers);
     let glass_opacity = glass_opacity_from_headers(headers);
-    let width_options = ["compact", "comfortable", "wide"]
+    // The legacy `compact` cookie reads as the narrowest upstream lane
+    // for prefill purposes (stored cookies are rewritten on save).
+    let chat_width_current = if chat_width == "compact" { "comfortable" } else { chat_width };
+    let width_options = ["comfortable", "wide", "full"]
         .iter()
         .map(|value| {
-            let selected = if *value == chat_width { " selected" } else { "" };
+            let selected = if *value == chat_width_current { " selected" } else { "" };
             let label = match *value {
-                "compact" => "Compact",
                 "wide" => "Wide",
+                "full" => "Full",
                 _ => "Comfortable (default)",
             };
             format!("<option value=\"{value}\"{selected}>{label}</option>")
         })
         .collect::<String>();
+    let contrast = ranged_cookie(headers, APPEARANCE_CONTRAST_COOKIE, 50, 200, 100);
+    let html_width = choice_cookie(
+        headers,
+        HTML_PREVIEW_WIDTH_COOKIE,
+        &["chat", "wide", "full"],
+        "chat",
+    );
+    let html_width_options = [("chat", "Match chat (default)"), ("wide", "Wide"), ("full", "Full")]
+        .iter()
+        .map(|(value, label)| {
+            let selected = if *value == html_width { " selected" } else { "" };
+            format!("<option value=\"{value}\"{selected}>{label}</option>")
+        })
+        .collect::<String>();
+    let effort = choice_cookie(headers, EFFORT_DISPLAY_COOKIE, &["label", "bars"], "label");
+    let effort_options = [("label", "Word (default)"), ("bars", "Bars")]
+        .iter()
+        .map(|(value, label)| {
+            let selected = if *value == effort { " selected" } else { "" };
+            format!("<option value=\"{value}\"{selected}>{label}</option>")
+        })
+        .collect::<String>();
+    let math_on = bool_cookie(headers, MATH_RENDERING_COOKIE, false);
+    let panel_ms = ranged_cookie(headers, PANEL_ANIMATION_COOKIE, 0, 400, 0);
+    let env_id = choice_cookie(
+        headers,
+        ENV_IDENTIFICATION_COOKIE,
+        &["artwork", "nightly-artwork", "dev-artwork", "pill", "none"],
+        "artwork",
+    );
+    // Latest channel: `artwork` shows nothing upstream, so it reads “None”.
+    let env_id_options = [
+        ("artwork", "None"),
+        ("nightly-artwork", "Nightly artwork"),
+        ("dev-artwork", "Dev artwork"),
+        ("pill", "Version pill"),
+        ("none", "None"),
+    ]
+    .iter()
+    .map(|(value, label)| {
+        let selected = if *value == env_id { " selected" } else { "" };
+        format!("<option value=\"{value}\"{selected}>{label}</option>")
+    })
+    .collect::<String>();
+    let composer_context = bool_cookie(headers, COMPOSER_CONTEXT_COOKIE, false);
+    let checked = |on: bool| if on { " checked" } else { "" };
+    let form_open = "<form class=\"inline-form\" method=\"post\" action=\"/settings/appearance\">";
     let interface_rows = format!(
-        "{}{}",
-        settings_row(
+        concat!(
+            "{contrast_row}{glass_row}{chat_row}{html_row}{effort_row}",
+            "{math_row}{anim_row}{env_row}{composer_row}",
+        ),
+        chat_row = settings_row(
             "Chat width",
             Some("Set how wide messages and the composer can grow on large screens."),
             Some(&format!(
-                "<form class=\"inline-form\" method=\"post\" action=\"/settings/appearance\">\
-                 <select name=\"chat_width\" aria-label=\"Chat width\">{width_options}</select>\
+                "{form_open}<select name=\"chat_width\" aria-label=\"Chat width\">{width_options}</select>\
                  <button class=\"btn\" type=\"submit\">Save</button></form>"
             )),
         ),
-        settings_row(
+        glass_row = settings_row(
             "Glass opacity",
             Some("Higher values make menus, dialogs, and the composer more solid."),
             Some(&format!(
-                "<form class=\"inline-form\" method=\"post\" action=\"/settings/appearance\">\
-                 <input type=\"range\" name=\"glass_opacity\" min=\"40\" max=\"100\" step=\"5\" value=\"{glass_opacity}\" aria-label=\"Glass opacity\">\
+                "{form_open}<input type=\"range\" name=\"glass_opacity\" min=\"40\" max=\"100\" step=\"5\" value=\"{glass_opacity}\" aria-label=\"Glass opacity\">\
                  <span>{glass_opacity}%</span>\
                  <button class=\"btn\" type=\"submit\">Save</button></form>"
             )),
         ),
+        contrast_row = settings_row(
+            "Contrast",
+            Some("Adjust the contrast of colors and borders across the interface."),
+            Some(&format!(
+                "{form_open}<input type=\"range\" name=\"appearance_contrast\" min=\"50\" max=\"200\" step=\"5\" value=\"{contrast}\" aria-label=\"Contrast\">\
+                 <span>{contrast}%</span>\
+                 <button class=\"btn\" type=\"submit\">Save</button></form>"
+            )),
+        ),
+        html_row = settings_row(
+            "HTML preview width",
+            Some("Let HTML previews in a chat grow wider than its messages, which stay centered."),
+            Some(&format!(
+                "{form_open}<select name=\"html_preview_width\" aria-label=\"HTML preview width\">{html_width_options}</select>\
+                 <button class=\"btn\" type=\"submit\">Save</button></form>"
+            )),
+        ),
+        effort_row = settings_row(
+            "Effort display",
+            Some("Show reasoning effort in the composer as its name, such as High, or as bars."),
+            Some(&format!(
+                "{form_open}<select name=\"effort_display\" aria-label=\"Effort display\">{effort_options}</select>\
+                 <button class=\"btn\" type=\"submit\">Save</button></form>"
+            )),
+        ),
+        math_row = settings_row(
+            "Math rendering",
+            Some("Typeset LaTeX math, such as $x^2$ or \\[x^2\\], in messages and Markdown previews. The composer keeps TeX source editable."),
+            Some(&format!(
+                "{form_open}<input type=\"hidden\" name=\"appearance_row\" value=\"math\">\
+                 <label><input type=\"checkbox\" name=\"math_rendering\"{}> Render math</label> \
+                 <button class=\"btn\" type=\"submit\">Save</button></form>",
+                checked(math_on)
+            )),
+        ),
+        anim_row = settings_row(
+            "Panel animation duration",
+            Some("Set how fast panels open and close."),
+            Some(&format!(
+                "{form_open}<input type=\"range\" name=\"panel_animation_ms\" min=\"0\" max=\"400\" step=\"25\" value=\"{panel_ms}\" aria-label=\"Panel animation duration\">\
+                 <span>{panel_ms} ms</span>\
+                 <button class=\"btn\" type=\"submit\">Save</button></form>"
+            )),
+        ),
+        env_row = settings_row(
+            "Environment identification",
+            Some("Show Dev or Nightly artwork in the sidebar header."),
+            Some(&format!(
+                "{form_open}<select name=\"env_identification\" aria-label=\"Environment identification\">{env_id_options}</select>\
+                 <button class=\"btn\" type=\"submit\">Save</button></form>"
+            )),
+        ),
+        composer_row = settings_row(
+            "Composer context",
+            Some("Keep branch and worktree controls below the composer after a thread starts."),
+            Some(&format!(
+                "{form_open}<input type=\"hidden\" name=\"appearance_row\" value=\"composer\">\
+                 <label><input type=\"checkbox\" name=\"composer_context\"{}> Keep composer context visible in active threads</label> \
+                 <button class=\"btn\" type=\"submit\">Save</button></form>",
+                checked(composer_context)
+            )),
+        ),
+    );
+    // Typography (upstream TypographySection): font size + family per
+    // surface, plus smoothing. The family fields prepend to the default
+    // stacks in the appearance script, as upstream.
+    let font_row = |title: &str,
+                    description: &str,
+                    size_field: &str,
+                    family_field: &str,
+                    min: u32,
+                    max: u32,
+                    size: u32,
+                    family: &str,
+                    placeholder: &str|
+     -> String {
+        settings_row(
+            title,
+            Some(description),
+            Some(&format!(
+                "{form_open}<input type=\"range\" name=\"{size_field}\" min=\"{min}\" max=\"{max}\" step=\"1\" value=\"{size}\" aria-label=\"{title} size\">\
+                 <span>{size}</span>\
+                 <input name=\"{family_field}\" value=\"{}\" placeholder=\"{placeholder}\" aria-label=\"{title} family\">\
+                 <button class=\"btn\" type=\"submit\">Save</button></form>",
+                esc(family),
+            )),
+        )
+    };
+    let smoothing = bool_cookie(headers, FONT_SMOOTHING_COOKIE, true);
+    let typography_rows = format!(
+        "{}{}{}{}{}",
+        font_row(
+            "Interface font",
+            "Everything outside code blocks and the terminal.",
+            "font_size_interface",
+            "font_family_sans",
+            12,
+            20,
+            ranged_cookie(headers, FONT_SIZE_INTERFACE_COOKIE, 12, 20, 16),
+            &text_cookie(headers, FONT_FAMILY_SANS_COOKIE, 200),
+            "System default",
+        ),
+        font_row(
+            "Prompt font",
+            "Only the box you write prompts in. Mono works well here.",
+            "font_size_prompt",
+            "font_family_composer",
+            12,
+            20,
+            ranged_cookie(headers, FONT_SIZE_PROMPT_COOKIE, 12, 20, 14),
+            &text_cookie(headers, FONT_FAMILY_COMPOSER_COOKIE, 200),
+            "System default",
+        ),
+        font_row(
+            "Code font",
+            "Code blocks, diffs, and file previews.",
+            "font_size_code",
+            "font_family_code",
+            10,
+            18,
+            ranged_cookie(headers, FONT_SIZE_CODE_COOKIE, 10, 18, 13),
+            &text_cookie(headers, FONT_FAMILY_CODE_COOKIE, 200),
+            "System monospace",
+        ),
+        font_row(
+            "Terminal font",
+            "Terminal output, independent from code blocks and diffs.",
+            "font_size_terminal",
+            "font_family_terminal",
+            8,
+            20,
+            ranged_cookie(headers, FONT_SIZE_TERMINAL_COOKIE, 8, 20, 12),
+            &text_cookie(headers, FONT_FAMILY_TERMINAL_COOKIE, 200),
+            "System monospace",
+        ),
+        settings_row(
+            "Font smoothing",
+            Some("Use thinner grayscale text smoothing instead of the macOS default."),
+            Some(&format!(
+                "{form_open}<input type=\"hidden\" name=\"appearance_row\" value=\"smoothing\">\
+                 <label><input type=\"checkbox\" name=\"font_smoothing\"{}> Font smoothing</label> \
+                 <button class=\"btn\" type=\"submit\">Save</button></form>",
+                checked(smoothing)
+            )),
+        ),
     );
     let content = format!(
-        "{}{}",
+        "{}{}{}",
         settings_section("color-scheme", &tr(locale, "color_scheme"), false, &body),
         settings_section("interface", &tr(locale, "interface"), true, &interface_rows),
+        settings_section("typography", "Typography", true, &typography_rows),
     );
     render_shell(app, theme, locale,
          "/settings/appearance", "settings_appearance", &content)
@@ -909,6 +1227,23 @@ struct AppearanceForm {
     theme: Option<String>,
     chat_width: Option<String>,
     glass_opacity: Option<String>,
+    appearance_contrast: Option<String>,
+    html_preview_width: Option<String>,
+    effort_display: Option<String>,
+    appearance_row: Option<String>,
+    math_rendering: Option<String>,
+    panel_animation_ms: Option<String>,
+    env_identification: Option<String>,
+    composer_context: Option<String>,
+    font_size_interface: Option<String>,
+    font_size_prompt: Option<String>,
+    font_size_code: Option<String>,
+    font_size_terminal: Option<String>,
+    font_family_sans: Option<String>,
+    font_family_composer: Option<String>,
+    font_family_code: Option<String>,
+    font_family_terminal: Option<String>,
+    font_smoothing: Option<String>,
 }
 
 async fn appearance_form(
@@ -949,10 +1284,150 @@ async fn appearance_form(
     }
     if let Some(width) = form.chat_width.as_deref() {
         let width = width.trim();
-        if !matches!(width, "compact" | "comfortable" | "wide") {
-            return fail("Choose Compact, Comfortable, or Wide chat width.");
-        }
+        // Upstream literals are comfortable/wide/full; the legacy
+        // `compact` cookie value still saves, as the narrowest lane.
+        let width = match width {
+            "comfortable" | "wide" | "full" => width,
+            "compact" => "comfortable",
+            _ => return fail("Choose Comfortable, Wide, or Full chat width."),
+        };
         cookies.push(pref_set_cookie(CHAT_WIDTH_COOKIE, width, secure));
+    }
+    if let Some(contrast) = form.appearance_contrast.as_deref() {
+        let Ok(contrast) = contrast.trim().parse::<i64>() else {
+            return fail("Contrast must be a whole percentage.");
+        };
+        if !(50..=200).contains(&contrast) {
+            return fail("Contrast must be between 50 and 200.");
+        }
+        cookies.push(pref_set_cookie(
+            APPEARANCE_CONTRAST_COOKIE,
+            &contrast.to_string(),
+            secure,
+        ));
+    }
+    if let Some(width) = form.html_preview_width.as_deref() {
+        let width = width.trim();
+        if !matches!(width, "chat" | "wide" | "full") {
+            return fail("Choose Match chat, Wide, or Full HTML preview width.");
+        }
+        cookies.push(pref_set_cookie(HTML_PREVIEW_WIDTH_COOKIE, width, secure));
+    }
+    if let Some(effort) = form.effort_display.as_deref() {
+        let effort = effort.trim();
+        if !matches!(effort, "label" | "bars") {
+            return fail("Choose Word or Bars effort display.");
+        }
+        cookies.push(pref_set_cookie(EFFORT_DISPLAY_COOKIE, effort, secure));
+    }
+    if let Some(duration) = form.panel_animation_ms.as_deref() {
+        let Ok(duration) = duration.trim().parse::<i64>() else {
+            return fail("Panel animation duration must be a whole number of milliseconds.");
+        };
+        if !(0..=400).contains(&duration) {
+            return fail("Panel animation duration must be between 0 and 400.");
+        }
+        cookies.push(pref_set_cookie(
+            PANEL_ANIMATION_COOKIE,
+            &duration.to_string(),
+            secure,
+        ));
+    }
+    if let Some(mode) = form.env_identification.as_deref() {
+        let mode = mode.trim();
+        if !matches!(mode, "artwork" | "nightly-artwork" | "dev-artwork" | "pill" | "none") {
+            return fail("Choose an environment identification mode.");
+        }
+        cookies.push(pref_set_cookie(ENV_IDENTIFICATION_COOKIE, mode, secure));
+    }
+    // Checkbox rows carry a marker so an unchecked box (absent field)
+    // still saves as off without touching other rows' fields.
+    match form.appearance_row.as_deref().map(str::trim) {
+        Some("math") => cookies.push(pref_set_cookie(
+            MATH_RENDERING_COOKIE,
+            if form.math_rendering.is_some() { "1" } else { "0" },
+            secure,
+        )),
+        Some("composer") => cookies.push(pref_set_cookie(
+            COMPOSER_CONTEXT_COOKIE,
+            if form.composer_context.is_some() { "1" } else { "0" },
+            secure,
+        )),
+        Some("smoothing") => cookies.push(pref_set_cookie(
+            FONT_SMOOTHING_COOKIE,
+            if form.font_smoothing.is_some() { "1" } else { "0" },
+            secure,
+        )),
+        _ => {}
+    }
+    // Typography size+family rows: each posts only its own pair.
+    let font_rows: [(
+        Option<&String>,
+        Option<&String>,
+        &str,
+        &str,
+        i64,
+        i64,
+        &str,
+    ); 4] = [
+        (
+            form.font_size_interface.as_ref(),
+            form.font_family_sans.as_ref(),
+            FONT_SIZE_INTERFACE_COOKIE,
+            FONT_FAMILY_SANS_COOKIE,
+            12,
+            20,
+            "Interface font size",
+        ),
+        (
+            form.font_size_prompt.as_ref(),
+            form.font_family_composer.as_ref(),
+            FONT_SIZE_PROMPT_COOKIE,
+            FONT_FAMILY_COMPOSER_COOKIE,
+            12,
+            20,
+            "Prompt font size",
+        ),
+        (
+            form.font_size_code.as_ref(),
+            form.font_family_code.as_ref(),
+            FONT_SIZE_CODE_COOKIE,
+            FONT_FAMILY_CODE_COOKIE,
+            10,
+            18,
+            "Code font size",
+        ),
+        (
+            form.font_size_terminal.as_ref(),
+            form.font_family_terminal.as_ref(),
+            FONT_SIZE_TERMINAL_COOKIE,
+            FONT_FAMILY_TERMINAL_COOKIE,
+            8,
+            20,
+            "Terminal font size",
+        ),
+    ];
+    for (size, family, size_cookie, family_cookie, min, max, label) in font_rows {
+        if let Some(size) = size {
+            let Ok(size) = size.trim().parse::<i64>() else {
+                return fail(&format!("{label} must be a whole number."));
+            };
+            if !(min..=max).contains(&size) {
+                return fail(&format!("{label} must be between {min} and {max}."));
+            }
+            cookies.push(pref_set_cookie(size_cookie, &size.to_string(), secure));
+        }
+        if let Some(family) = family {
+            let family = family.trim();
+            if family.chars().count() > 200 {
+                return fail("Font family must be at most 200 characters.");
+            }
+            cookies.push(pref_set_cookie(
+                family_cookie,
+                &cookie_encode(family),
+                secure,
+            ));
+        }
     }
     if let Some(opacity) = form.glass_opacity.as_deref() {
         let Ok(opacity) = opacity.trim().parse::<i64>() else {
@@ -4664,48 +5139,189 @@ async fn tools_page(State(app): State<App>, req: Request) -> SettingsResult {
     )))
 }
 
+/// Whether a custom search URL template is usable (upstream
+/// `isValidSearchUrlTemplate`): an http(s) URL containing `%s`, with
+/// the same authority for two different fill queries.
+fn browser_search_template_valid(template: &str) -> bool {
+    if !template.contains("%s") {
+        return false;
+    }
+    let Some((scheme, rest)) = template.split_once("://") else {
+        return false;
+    };
+    if !matches!(scheme, "http" | "https") {
+        return false;
+    }
+    // `%s` in the authority (host or credentials) would send the query
+    // somewhere it cannot be a search: two fills would land on
+    // different authorities (upstream's check).
+    let authority_end = rest.find(['/', '?', '#']).unwrap_or(rest.len());
+    !rest[..authority_end].contains("%s")
+}
+
 async fn browser_settings_page(State(app): State<App>, req: Request) -> SettingsResult {
     let theme = theme_from_headers(req.headers());
     let locale = locale_for_request(&app, req.headers());
+    let can_operate = principal(&req).is_some_and(Principal::operates);
+    let headers = req.headers();
+    let settings = ws::merged_server_settings(&app).unwrap_or(serde_json::Value::Null);
+    let agent_access = threads_bool(&settings, "enableAgentBrowserAccess", true);
+    let checked = if agent_access { " checked" } else { "" };
+    let form_open = "<form class=\"inline-form\" method=\"post\" action=\"/settings/browser\">";
+    let agent_control = if can_operate {
+        Some(format!(
+            "{form_open}<input type=\"hidden\" name=\"section\" value=\"agent\">\
+             <label><input type=\"checkbox\" name=\"agent_access\"{checked}> Agent browser access</label> \
+             <button class=\"btn\" type=\"submit\">Save</button></form>"
+        ))
+    } else {
+        Some(format!("<code>{}</code>", if agent_access { "on" } else { "off" }))
+    };
+    let agent_section = settings_section(
+        "browser-agent-access",
+        "Agent access",
+        true,
+        &settings_row(
+            "Agent browser access",
+            Some("Allow agents to use the shared browser. Projects can override it."),
+            agent_control.as_deref(),
+        ),
+    );
+
+    // Browsing: search engine (web-available upstream) + desktop-only rows.
+    let engine = choice_cookie(
+        headers,
+        BROWSER_SEARCH_ENGINE_COOKIE,
+        &["duckduckgo", "google", "bing", "brave", "kagi", "ecosia", "custom"],
+        "duckduckgo",
+    );
+    let engine_options = [
+        ("duckduckgo", "DuckDuckGo"),
+        ("google", "Google"),
+        ("bing", "Bing"),
+        ("brave", "Brave Search"),
+        ("kagi", "Kagi"),
+        ("ecosia", "Ecosia"),
+        ("custom", "Custom"),
+    ]
+    .iter()
+    .map(|(value, label)| {
+        let selected = if *value == engine { " selected" } else { "" };
+        format!("<option value=\"{value}\"{selected}>{label}</option>")
+    })
+    .collect::<String>();
+    let engine_control = if can_operate {
+        Some(format!(
+            "{form_open}<input type=\"hidden\" name=\"section\" value=\"search\">\
+             <select name=\"browser_search_engine\" aria-label=\"Search engine\">{engine_options}</select>\
+             <button class=\"btn\" type=\"submit\">Save</button></form>"
+        ))
+    } else {
+        Some(format!("<code>{engine}</code>"))
+    };
+    let mut browsing_rows = settings_row(
+        "Search engine",
+        Some("What the address bar searches when you type something that isn't a URL."),
+        engine_control.as_deref(),
+    );
+    if engine == "custom" {
+        let custom_url = text_cookie(headers, BROWSER_CUSTOM_SEARCH_URL_COOKIE, 2048);
+        let validity = if browser_search_template_valid(&custom_url) {
+            ""
+        } else {
+            " Enter an http or https URL containing %s. Searches use DuckDuckGo until then."
+        };
+        let custom_control = if can_operate {
+            Some(format!(
+                "{form_open}<input type=\"hidden\" name=\"section\" value=\"custom\">\
+                 <input name=\"browser_custom_search_url\" value=\"{}\" placeholder=\"https://example.com/search?q=%s\" aria-label=\"Custom search URL\">\
+                 <button class=\"btn\" type=\"submit\">Save</button></form>",
+                esc(&custom_url)
+            ))
+        } else if custom_url.is_empty() {
+            None
+        } else {
+            Some(format!("<code>{}</code>", esc(&custom_url)))
+        };
+        browsing_rows.push_str(&settings_row(
+            "Custom search URL",
+            Some(&format!("Use %s where the search terms go.{validity}")),
+            custom_control.as_deref(),
+        ));
+    }
+    // Desktop-only rows: upstream's web panel disables these with this
+    // notice (only the Electron desktop host owns them).
+    let desktop_only = Some("Only available in the desktop app.");
+    for (title, description) in [
+        (
+            "Browser profiles",
+            Some("Profiles separate cookies and logins. Incognito data is cleared when the app closes."),
+        ),
+        (
+            "Open links in",
+            Some("Where links in the chat and terminal open. Hold ⌘ or Ctrl while clicking a link to open it in your default browser either way."),
+        ),
+        (
+            "Auto-show floating preview",
+            Some("Show the floating preview when an agent opens a browser or device unless the agent says otherwise, and when you close the right panel."),
+        ),
+        (
+            "Default browser viewport",
+            Some("Tab size for you and agents. Fill fits the panel; other sizes show the device toolbar."),
+        ),
+        ("Default browser zoom", Some("Page zoom applied to new browser tabs.")),
+        (
+            "Default browser appearance",
+            Some("The color scheme pages are told to prefer. System follows your OS setting."),
+        ),
+    ] {
+        browsing_rows.push_str(&settings_row(title, description, desktop_only));
+    }
     let (status, description) = match crate::browser::browser_binary() {
         Ok(path) => (
             "available",
             format!(
                 "Headless capture uses <code>{}</code> (override with \
                  <code>WORKBENCH_BROWSER_BIN</code>). Captures are \
-                 1280×720 PNGs or ≤10s recordings from an isolated profile.",
+                 1280×720 PNGs or ≤10s recordings from an isolated profile; \
+                 interactive sessions run in the thread Browser surface.",
                 esc(&path.to_string_lossy())
             ),
         ),
         Err(_) => (
             "unavailable",
             "No Chromium/Chrome executable was found on this host \
-             (<code>WORKBENCH_BROWSER_BIN</code> can point at one). \
-             Interactive browser sessions and annotations are not part \
-             of the Rust build."
+             (<code>WORKBENCH_BROWSER_BIN</code> can point at one), so \
+             capture and interactive sessions are unavailable."
                 .to_string(),
         ),
     };
-    let row = settings_row(
+    browsing_rows.push_str(&settings_row(
         "Headless browser capture",
         Some(&description),
         Some(&status_pill(status)),
-    );
-    let unavailable = settings_row(
-        "Interactive browser",
-        Some(
-            "Viewport, zoom, recording, and agent-browser-access \
-             preferences need interactive browser sessions, which do not \
-             exist in the Rust build yet.",
+    ));
+    let browsing_section = settings_section("browser", "Browsing", true, &browsing_rows);
+    let recordings_rows = format!(
+        "{}{}{}",
+        settings_row(
+            "Browser recording frame rate",
+            Some("Maximum recording rate. 30 fps saves CPU and storage; 60 fps is smoother."),
+            desktop_only,
         ),
-        None,
+        settings_row(
+            "Show key presses in recordings",
+            Some("Show pressed keys and shortcuts in new recordings. Password fields are excluded."),
+            desktop_only,
+        ),
+        settings_row(
+            "Show mouse presses in recordings",
+            Some("Highlight mouse presses and held buttons in new recordings."),
+            desktop_only,
+        ),
     );
-    let content = settings_section(
-        "browser",
-        "Browser",
-        true,
-        &format!("{row}{unavailable}"),
-    );
+    let recordings_section = settings_section("browser-recordings", "Recordings", true, &recordings_rows);
+    let content = format!("{agent_section}{browsing_section}{recordings_section}");
     Ok(Html(render_shell(
         &app,
         theme,
@@ -4714,6 +5330,81 @@ async fn browser_settings_page(State(app): State<App>, req: Request) -> Settings
         "settings_browser",
         &content,
     )))
+}
+
+#[derive(Deserialize)]
+struct BrowserSettingsForm {
+    section: Option<String>,
+    agent_access: Option<String>,
+    browser_search_engine: Option<String>,
+    browser_custom_search_url: Option<String>,
+}
+
+async fn browser_settings_form(
+    State(app): State<App>,
+    Extension(principal): Extension<Principal>,
+    uri: Uri,
+    headers: HeaderMap,
+    Form(form): Form<BrowserSettingsForm>,
+) -> Response {
+    if !principal.operates() {
+        return (StatusCode::FORBIDDEN, Html("Browser settings require operator access."))
+            .into_response();
+    }
+    let secure = request_secure(&uri, &headers);
+    match form.section.as_deref().map(str::trim) {
+        Some("agent") => {
+            let mut patch = serde_json::Map::new();
+            patch.insert(
+                "enableAgentBrowserAccess".to_string(),
+                serde_json::Value::Bool(form.agent_access.is_some()),
+            );
+            match app.store.patch_server_settings(&patch) {
+                Ok(()) => Redirect::to("/settings/browser").into_response(),
+                Err(error) => (
+                    StatusCode::INTERNAL_SERVER_ERROR,
+                    Html(format!("Could not save browser settings: {error}")),
+                )
+                    .into_response(),
+            }
+        }
+        Some("search") => {
+            let engine = form.browser_search_engine.as_deref().unwrap_or_default().trim();
+            if !matches!(
+                engine,
+                "duckduckgo" | "google" | "bing" | "brave" | "kagi" | "ecosia" | "custom"
+            ) {
+                return (StatusCode::BAD_REQUEST, Html("Choose a search engine.")).into_response();
+            }
+            let mut response = Redirect::to("/settings/browser").into_response();
+            response.headers_mut().append(
+                header::SET_COOKIE,
+                pref_set_cookie(BROWSER_SEARCH_ENGINE_COOKIE, engine, secure),
+            );
+            response
+        }
+        Some("custom") => {
+            let url = form.browser_custom_search_url.unwrap_or_default().trim().to_string();
+            if url.chars().count() > 2048 {
+                return (
+                    StatusCode::BAD_REQUEST,
+                    Html("Custom search URL must be at most 2048 characters."),
+                )
+                    .into_response();
+            }
+            let mut response = Redirect::to("/settings/browser").into_response();
+            response.headers_mut().append(
+                header::SET_COOKIE,
+                pref_set_cookie(
+                    BROWSER_CUSTOM_SEARCH_URL_COOKIE,
+                    &cookie_encode(&url),
+                    secure,
+                ),
+            );
+            response
+        }
+        _ => (StatusCode::BAD_REQUEST, Html("Unknown browser settings section.")).into_response(),
+    }
 }
 
 fn env_present(name: &str) -> bool {

@@ -1271,6 +1271,234 @@ async fn appearance_width_and_glass_preferences_persist_and_about_rows_render() 
 }
 
 #[tokio::test]
+async fn appearance_remainder_preferences_persist_and_apply() -> Result<()> {
+    let directory = tempfile::tempdir()?;
+    let router = app(&directory, None, None)?;
+
+    let page = text(get(&router, "/settings/appearance").await?).await?;
+    for needle in [
+        "Contrast",
+        "HTML preview width",
+        "Match chat (default)",
+        "Effort display",
+        "Math rendering",
+        "Panel animation duration",
+        "Environment identification",
+        "Composer context",
+        "Typography",
+        "Interface font",
+        "Prompt font",
+        "Code font",
+        "Terminal font",
+        "Font smoothing",
+        "<option value=\"full\"",
+        "workbench_appearance_contrast",
+        "workbench_font_size_interface",
+        "envIdentification",
+    ] {
+        assert!(page.contains(needle), "missing {needle}: {page}");
+    }
+
+    let post = |body: String| {
+        let router = router.clone();
+        async move { form(&router, "/settings/appearance", body).await }
+    };
+    let cookie_of = |response: &axum::response::Response, needle: &str| -> bool {
+        response
+            .headers()
+            .get_all(header::SET_COOKIE)
+            .iter()
+            .filter_map(|value| value.to_str().ok())
+            .any(|cookie| cookie.contains(needle))
+    };
+
+    // Chat width takes upstream's full literal now.
+    let response = post("chat_width=full".into()).await?;
+    assert_eq!(response.status(), StatusCode::SEE_OTHER, "{response:?}");
+    assert!(cookie_of(&response, "workbench_chat_width=full"));
+
+    let response = post("appearance_contrast=150".into()).await?;
+    assert_eq!(response.status(), StatusCode::SEE_OTHER, "{response:?}");
+    assert!(cookie_of(&response, "workbench_appearance_contrast=150"));
+    let response = post("appearance_contrast=10".into()).await?;
+    assert_eq!(response.status(), StatusCode::BAD_REQUEST, "{response:?}");
+    let response = post("html_preview_width=wide".into()).await?;
+    assert!(cookie_of(&response, "workbench_html_preview_width=wide"));
+    let response = post("html_preview_width=huge".into()).await?;
+    assert_eq!(response.status(), StatusCode::BAD_REQUEST, "{response:?}");
+    let response = post("effort_display=bars".into()).await?;
+    assert!(cookie_of(&response, "workbench_effort_display=bars"));
+    let response = post("effort_display=stars".into()).await?;
+    assert_eq!(response.status(), StatusCode::BAD_REQUEST, "{response:?}");
+    let response = post("appearance_row=math&math_rendering=on".into()).await?;
+    assert!(cookie_of(&response, "workbench_math_rendering=1"));
+    let response = post("appearance_row=math".into()).await?;
+    assert!(cookie_of(&response, "workbench_math_rendering=0"));
+    let response = post("panel_animation_ms=250".into()).await?;
+    assert!(cookie_of(&response, "workbench_panel_animation_ms=250"));
+    let response = post("panel_animation_ms=999".into()).await?;
+    assert_eq!(response.status(), StatusCode::BAD_REQUEST, "{response:?}");
+    let response = post("env_identification=pill".into()).await?;
+    assert!(cookie_of(&response, "workbench_env_identification=pill"));
+    let response = post("env_identification=logo".into()).await?;
+    assert_eq!(response.status(), StatusCode::BAD_REQUEST, "{response:?}");
+    let response = post("appearance_row=composer&composer_context=on".into()).await?;
+    assert!(cookie_of(&response, "workbench_composer_context=1"));
+
+    // Typography: size ranges validate; families are percent-encoded
+    // (comma kept, space encoded) and capped at 200 chars upstream.
+    let response =
+        post("font_size_interface=18&font_family_sans=Georgia, serif".into()).await?;
+    assert_eq!(response.status(), StatusCode::SEE_OTHER, "{response:?}");
+    assert!(cookie_of(&response, "workbench_font_size_interface=18"));
+    assert!(cookie_of(&response, "Georgia,%20serif"));
+    let response = post("font_size_code=99&font_family_code=".into()).await?;
+    assert_eq!(response.status(), StatusCode::BAD_REQUEST, "{response:?}");
+    let long_family = "x".repeat(201);
+    let response = post(format!("font_size_code=13&font_family_code={long_family}")).await?;
+    assert_eq!(response.status(), StatusCode::BAD_REQUEST, "{response:?}");
+    let response = post("appearance_row=smoothing".into()).await?;
+    assert!(cookie_of(&response, "workbench_font_smoothing=0"));
+
+    // Prefilled values round-trip through cookies on the next render.
+    let response = router
+        .clone()
+        .oneshot(
+            Request::get("/settings/appearance")
+                .header(header::HOST, "127.0.0.1:7878")
+                .header(
+                    header::COOKIE,
+                    "workbench_appearance_contrast=150; workbench_font_size_interface=18; workbench_env_identification=pill",
+                )
+                .body(Body::empty())?,
+        )
+        .await?;
+    let page = text(response).await?;
+    assert!(page.contains("value=\"150\""), "{page}");
+    assert!(page.contains("value=\"18\""), "{page}");
+    assert!(page.contains("<option value=\"pill\" selected>"), "{page}");
+
+    // The stylesheet carries the pill + contrast consumers the script drives.
+    let css = text(get(&router, "/workbench.css").await?).await?;
+    assert!(css.contains("env-version-pill"), "{css}");
+    assert!(css.contains("--appearance-contrast-border-boost"), "{css}");
+    assert!(css.contains("--html-preview-max-width"), "{css}");
+    Ok(())
+}
+
+#[tokio::test]
+async fn browser_settings_search_engine_agent_access_and_desktop_rows() -> Result<()> {
+    let directory = tempfile::tempdir()?;
+    let store = Store::open(Path::new(":memory:"))?;
+    let server = Server::new(store.clone(), directory.path().join("wt"), None, None)?;
+    let router = server.router();
+
+    let page = text(get(&router, "/settings/browser").await?).await?;
+    for needle in [
+        "Agent browser access",
+        "Allow agents to use the shared browser. Projects can override it.",
+        "Search engine",
+        "DuckDuckGo",
+        "Brave Search",
+        "Only available in the desktop app.",
+        "Browser profiles",
+        "Open links in",
+        "Auto-show floating preview",
+        "Default browser viewport",
+        "Default browser zoom",
+        "Default browser appearance",
+        "Browser recording frame rate",
+        "Show key presses in recordings",
+        "Headless browser capture",
+    ] {
+        assert!(page.contains(needle), "missing {needle}: {page}");
+    }
+    // The stale "interactive sessions do not exist" copy is gone.
+    assert!(!page.contains("do not exist in the Rust build"), "{page}");
+
+    let post = |body: String| {
+        let router = router.clone();
+        async move { form(&router, "/settings/browser", body).await }
+    };
+    let cookie_of = |response: &axum::response::Response, needle: &str| -> bool {
+        response
+            .headers()
+            .get_all(header::SET_COOKIE)
+            .iter()
+            .filter_map(|value| value.to_str().ok())
+            .any(|cookie| cookie.contains(needle))
+    };
+
+    // Agent access persists the server setting (default on).
+    let response = post("section=agent".into()).await?;
+    assert_eq!(response.status(), StatusCode::SEE_OTHER, "{response:?}");
+    let saved = store.server_settings_json()?.unwrap_or_default();
+    assert!(saved.contains("\"enableAgentBrowserAccess\":false"), "{saved}");
+    let response = post("section=agent&agent_access=on".into()).await?;
+    assert_eq!(response.status(), StatusCode::SEE_OTHER, "{response:?}");
+    let saved = store.server_settings_json()?.unwrap_or_default();
+    assert!(saved.contains("\"enableAgentBrowserAccess\":true"), "{saved}");
+
+    // Search engine cookie + validation.
+    let response = post("section=search&browser_search_engine=google".into()).await?;
+    assert!(cookie_of(&response, "workbench_browser_search_engine=google"));
+    let response = post("section=search&browser_search_engine=bingx".into()).await?;
+    assert_eq!(response.status(), StatusCode::BAD_REQUEST, "{response:?}");
+    let response = post("section=search&browser_search_engine=custom".into()).await?;
+    assert!(cookie_of(&response, "workbench_browser_search_engine=custom"));
+
+    // Custom URL row appears for the custom engine; an empty template
+    // shows upstream's DuckDuckGo-fallback note.
+    let page = router
+        .clone()
+        .oneshot(
+            Request::get("/settings/browser")
+                .header(header::HOST, "127.0.0.1:7878")
+                .header(header::COOKIE, "workbench_browser_search_engine=custom")
+                .body(Body::empty())?,
+        )
+        .await?;
+    let page = text(page).await?;
+    assert!(page.contains("Custom search URL"), "{page}");
+    assert!(page.contains("Searches use DuckDuckGo until then"), "{page}");
+
+    let response = post(
+        "section=custom&browser_custom_search_url=https%3A%2F%2Fexample.com%2Fsearch%3Fq%3D%25s"
+            .into(),
+    )
+    .await?;
+    assert_eq!(response.status(), StatusCode::SEE_OTHER, "{response:?}");
+    assert!(cookie_of(&response, "example.com/search?q=%s"));
+    let page = router
+        .clone()
+        .oneshot(
+            Request::get("/settings/browser")
+                .header(header::HOST, "127.0.0.1:7878")
+                .header(
+                    header::COOKIE,
+                    "workbench_browser_search_engine=custom; workbench_browser_custom_search_url=https://example.com/search?q=%s",
+                )
+                .body(Body::empty())?,
+        )
+        .await?;
+    let page = text(page).await?;
+    assert!(!page.contains("Searches use DuckDuckGo until then"), "{page}");
+
+    let long_url = format!("https://example.com/{}?q=%25s", "x".repeat(2050));
+    let response = post(format!("section=custom&browser_custom_search_url={long_url}")).await?;
+    assert_eq!(response.status(), StatusCode::BAD_REQUEST, "{response:?}");
+    let response = post("section=nope".into()).await?;
+    assert_eq!(response.status(), StatusCode::BAD_REQUEST, "{response:?}");
+
+    // The browser address bar resolves the configured engine client-side.
+    let script = text(get(&router, "/workbench-browser.js").await?).await?;
+    assert!(script.contains("duckduckgo: \"https://duckduckgo.com/?q=%s\""), "{script}");
+    assert!(script.contains("validSearchTemplate"), "{script}");
+    assert!(script.contains("brave: \"https://search.brave.com/search?q=%s\""), "{script}");
+    Ok(())
+}
+
+#[tokio::test]
 async fn cli_imports_t3_backup_idempotently() -> Result<()> {
     let dir = tempfile::tempdir()?;
     let backup = dir.path().join("state.sqlite");

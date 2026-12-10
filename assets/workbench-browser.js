@@ -26,12 +26,43 @@
     if (!response.ok) throw new Error(await response.text());
     return response.json();
   }
+  // Address-bar search templates (upstream shared/preview.ts): the engine
+  // and custom template come from Settings → Browser via data attributes;
+  // an unusable custom template falls back to DuckDuckGo.
+  const SEARCH_TEMPLATES = {
+    duckduckgo: "https://duckduckgo.com/?q=%s",
+    google: "https://www.google.com/search?q=%s",
+    bing: "https://www.bing.com/search?q=%s",
+    brave: "https://search.brave.com/search?q=%s",
+    kagi: "https://kagi.com/search?q=%s",
+    ecosia: "https://www.ecosia.org/search?q=%s",
+  };
+  function validSearchTemplate(template) {
+    if (!template || !template.includes("%s")) return false;
+    try {
+      const fill = (q) => template.replaceAll("%s", encodeURIComponent(q));
+      const a = new URL(fill("a"));
+      const b = new URL(fill("b"));
+      const authority = (u) => u.username + ":" + u.password + "@" + u.host;
+      return (a.protocol === "http:" || a.protocol === "https:") && authority(a) === authority(b);
+    } catch (e) {
+      return false;
+    }
+  }
+  function searchTemplate() {
+    const engine = browser.dataset.searchEngine || "duckduckgo";
+    if (engine === "custom") {
+      const custom = (browser.dataset.customSearchUrl || "").trim();
+      return validSearchTemplate(custom) ? custom : SEARCH_TEMPLATES.duckduckgo;
+    }
+    return SEARCH_TEMPLATES[engine] || SEARCH_TEMPLATES.duckduckgo;
+  }
   form.addEventListener("submit", async event => {
     event.preventDefault();
     const input = address.value.trim();
     if (!input) return;
     const url = /\s/.test(input) || (!/[.:/]/.test(input) && input !== "localhost")
-      ? "https://duckduckgo.com/?" + new URLSearchParams({q: input}) : input;
+      ? searchTemplate().replaceAll("%s", encodeURIComponent(input)) : input;
     if (tab) {
       send({type: "navigate", url});
       return;

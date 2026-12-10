@@ -878,10 +878,30 @@ async fn preview_panel(
         } else {
             ""
         };
+        let search_engine = crate::settings_ui::choice_cookie(
+            &headers,
+            crate::settings_ui::BROWSER_SEARCH_ENGINE_COOKIE,
+            &[
+                "duckduckgo",
+                "google",
+                "bing",
+                "brave",
+                "kagi",
+                "ecosia",
+                "custom",
+            ],
+            "duckduckgo",
+        );
+        let custom_search_url = crate::settings_ui::text_cookie(
+            &headers,
+            crate::settings_ui::BROWSER_CUSTOM_SEARCH_URL_COOKIE,
+            2048,
+        );
         let mut body = format!(
-            r#"<section class="live-browser" data-browser="{id}" data-tab="{}">
+            r#"<section class="live-browser" data-browser="{id}" data-tab="{}" data-search-engine="{search_engine}" data-custom-search-url="{}">
 <div class="browser-tab-bar"><a class="btn" href="?tab=new{embed}" aria-label="{}" title="{}">{}</a>"#,
             escape(tab),
+            escape(&custom_search_url),
             tr(locale, "new_tab"),
             tr(locale, "new_tab"),
             crate::web::symbol("plus")
@@ -1645,19 +1665,26 @@ async fn terminal_output(
     let refresh = if let Some(snapshot) = app.terminals.snapshot(id).await {
         let plain = strip_ansi_escapes::strip_str(&snapshot.text);
         pre(&mut content, locale, &tr(locale, "terminal_output"), &plain);
+        // Terminal typography preferences (Settings → Appearance): the
+        // shared appearance script sets the terminal vars on this
+        // document's root (other panel documents stay script-free).
+        let style = format!(
+            "<style>pre{{font-size:var(--font-size-terminal,12px);font-family:var(--font-family-terminal,var(--font-mono))}}</style>{}",
+            crate::web::APPEARANCE_SCRIPT
+        );
         if snapshot.running {
-            r#"<meta http-equiv="refresh" content="2">"#
+            format!(r#"<meta http-equiv="refresh" content="2">{style}"#)
         } else {
-            ""
+            style
         }
     } else {
         write!(content, "<p>{}</p>", tr(locale, "terminal_closed")).unwrap();
-        ""
+        String::new()
     };
     Ok(Html(document_with_head_localized(
         locale,
         &tr(locale, "terminal_output"),
-        refresh,
+        &refresh,
         &content,
     )))
 }

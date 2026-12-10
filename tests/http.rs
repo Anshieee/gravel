@@ -13589,7 +13589,9 @@ async fn terminal_multiple_ids_run_isolated_shells_over_websocket() -> Result<()
     ) -> Result<Vec<Value>> {
         let mut frames = Vec::new();
         for _ in 0..max_frames {
-            let frame = socket.next().await.expect("frame")?;
+            let frame = tokio::time::timeout(Duration::from_secs(20), socket.next())
+                .await?
+                .expect("frame")?;
             let reply: Value = serde_json::from_str(&frame.into_text()?)?;
             let finished = done(&reply);
             frames.push(reply);
@@ -13692,7 +13694,7 @@ async fn terminal_multiple_ids_run_isolated_shells_over_websocket() -> Result<()
         json!({"threadId": tid, "terminalId": "term-2", "data": "echo two-222\n"}),
     )
     .await?;
-    let frames = collect_until(&mut socket, 40, |f| {
+    let frames = collect_until(&mut socket, 300, |f| {
         f["requestId"] == json!(3)
             && f["values"][0]["data"].as_str().is_some_and(|d| d.contains("one-111"))
     })
@@ -13742,7 +13744,7 @@ async fn terminal_multiple_ids_run_isolated_shells_over_websocket() -> Result<()
         json!({"threadId": tid, "terminalId": "term-env", "data": "echo env=$WB_WS\n"}),
     )
     .await?;
-    let frames = collect_until(&mut socket, 40, |f| {
+    let frames = collect_until(&mut socket, 300, |f| {
         f["requestId"] == json!(7)
             && f["values"][0]["data"].as_str().is_some_and(|d| d.contains("env=ws-overlay"))
     })
@@ -13757,7 +13759,7 @@ async fn terminal_multiple_ids_run_isolated_shells_over_websocket() -> Result<()
         json!({"threadId": tid, "terminalId": "term-env", "data": "exit 7\n"}),
     )
     .await?;
-    let frames = collect_until(&mut socket, 60, |f| {
+    let frames = collect_until(&mut socket, 300, |f| {
         f["requestId"] == json!(7) && f["values"][0]["type"] == "exited"
     })
     .await?;

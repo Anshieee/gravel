@@ -961,6 +961,24 @@ pub(crate) async fn branch_commits(cwd: &Path, base: Option<&str>) -> Result<Vec
     Ok(commits)
 }
 
+/// Whether a Git folder has a commit yet (`None` when Git cannot answer).
+pub(crate) async fn has_commits(cwd: &Path) -> Option<bool> {
+    let raw = run_git_raw(
+        cwd,
+        "git rev-parse HEAD",
+        &[
+            "rev-parse".to_string(),
+            "--verify".to_string(),
+            "--quiet".to_string(),
+            "HEAD^{commit}".to_string(),
+        ],
+        GIT_TIMEOUT,
+    )
+    .await
+    .ok()?;
+    (raw.status.code() == Some(1)).then_some(false).or_else(|| raw.status.success().then_some(true))
+}
+
 /// Merge base between `base` and HEAD (the comparison point for a branch range).
 pub(crate) async fn merge_base(cwd: &Path, base: &str) -> Result<String> {
     let out = run_git_text(

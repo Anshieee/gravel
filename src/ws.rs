@@ -4189,7 +4189,7 @@ async fn workspace_list_folders(app: &App, payload: &Value) -> Result<Value, Str
         .map_err(|error| error.to_string())?
         .ok_or_else(|| "Project not found".to_string())?;
     let root = std::path::Path::new(&project.path);
-    let mut folders = vec![json!({
+    let mut root_folder = json!({
         "name": if project.name.trim().is_empty() {
             root.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_else(|| project.path.clone())
         } else {
@@ -4198,7 +4198,13 @@ async fn workspace_list_folders(app: &App, payload: &Value) -> Result<Value, Str
         "path": project.path,
         "state": folder_state(root),
         "discovered": true,
-    })];
+    });
+    if root_folder["state"] == json!("git")
+        && let Some(has_commits) = crate::workspace::has_commits(root).await
+    {
+        root_folder["hasCommits"] = json!(has_commits);
+    }
+    let mut folders = vec![root_folder];
     if let Ok(entries) = crate::workspace::list(root, "").await {
         for entry in entries {
             if !entry.directory {
@@ -4206,12 +4212,16 @@ async fn workspace_list_folders(app: &App, payload: &Value) -> Result<Value, Str
             }
             let child = root.join(&entry.path);
             if child.join(".git").exists() {
-                folders.push(json!({
+                let mut folder = json!({
                     "name": entry.name,
                     "path": child.to_string_lossy(),
                     "state": "git",
                     "discovered": true,
-                }));
+                });
+                if let Some(has_commits) = crate::workspace::has_commits(&child).await {
+                    folder["hasCommits"] = json!(has_commits);
+                }
+                folders.push(folder);
             }
         }
     }

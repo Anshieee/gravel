@@ -13092,3 +13092,78 @@ async fn projects_search_entries_uses_the_git_index_fuzzy_and_images() -> Result
     serve.abort();
     Ok(())
 }
+
+#[tokio::test]
+async fn workspace_list_folders_reports_whether_git_folders_have_commits() -> Result<()> {
+    use futures_util::{SinkExt as _, StreamExt as _};
+
+    let directory = tempfile::tempdir()?;
+    let root = directory.path().join("project");
+    std::fs::create_dir_all(&root)?;
+    for args in [
+        &["init", "-q", "-b", "main"][..],
+        &["config", "user.email", "test@example.com"][..],
+        &["config", "user.name", "Test"][..],
+    ] {
+        assert!(std::process::Command::new("git")
+            .args(args)
+            .current_dir(&root)
+            .status()?
+            .success());
+    }
+    std::fs::write(root.join("a.txt"), "one\n")?;
+    for args in [&["add", "a.txt"][..], &["commit", "-qm", "base"][..]] {
+        assert!(std::process::Command::new("git")
+            .args(args)
+            .current_dir(&root)
+            .status()?
+            .success());
+    }
+    std::fs::create_dir_all(root.join("empty"))?;
+    assert!(std::process::Command::new("git")
+        .args(["init", "-q", "-b", "main"])
+        .current_dir(root.join("empty"))
+        .status()?
+        .success());
+    std::fs::create_dir_all(root.join("plain"))?;
+
+    let store = Store::open(Path::new(":memory:"))?;
+    let project = store.add_project(root.to_str().unwrap(), "Folders")?;
+    let server = Server::new(store, directory.path().join("wt"), None, None)?;
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
+    let addr = listener.local_addr()?;
+    let serve_router = server.router();
+    let serve = tokio::spawn(async move {
+        let _ = axum::serve(listener, serve_router).await;
+    });
+    let (mut socket, _) =
+        tokio_tungstenite::connect_async(format!("ws://{addr}/ws?orchestrationProtocol=2"))
+            .await?;
+    socket
+        .send(tokio_tungstenite::tungstenite::Message::Text(
+            json!({
+                "_tag": "Request", "id": 1, "tag": "workspace.listFolders",
+                "payload": {"projectId": project.id.to_string()}, "headers": []
+            })
+            .to_string()
+            .into(),
+        ))
+        .await?;
+    let frame = socket.next().await.expect("frame")?;
+    let reply: Value = serde_json::from_str(&frame.into_text()?)?;
+    assert_eq!(reply["exit"]["_tag"], "Success", "{reply}");
+    let folders = reply["exit"]["value"]["folders"].as_array().unwrap();
+    let root_folder = folders
+        .iter()
+        .find(|folder| folder["path"] == json!(root.to_string_lossy()))
+        .expect("root folder");
+    assert_eq!(root_folder["hasCommits"], true);
+    let empty = folders
+        .iter()
+        .find(|folder| folder["name"] == "empty")
+        .expect("empty repo");
+    assert_eq!(empty["state"], "git");
+    assert_eq!(empty["hasCommits"], false);
+    serve.abort();
+    Ok(())
+}

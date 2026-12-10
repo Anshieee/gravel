@@ -532,18 +532,43 @@ pub(crate) async fn pr_request_reviewers(
     Ok(())
 }
 
+/// Options for `pullRequests.runAction` beyond the action itself
+/// (upstream `PullRequestActionInput` fields this server consumes).
+#[derive(Debug, Clone, Default)]
+pub(crate) struct PrRunActionOptions {
+    /// Upstream merge-method literal (`merge`/`squash`/`rebase`/`fast-forward`).
+    pub merge_method: Option<String>,
+    /// `expectedHeadSha`: merges refuse when the head commit moved.
+    pub expected_head_sha: Option<String>,
+    /// Native stack scope (`stackNumber`); only environments advertising
+    /// stack actions send it, as upstream's contract notes.
+    pub stack_number: Option<i64>,
+    /// `expectedStackHeads`: `(number, headSha)` pins per stack layer.
+    pub expected_stack_heads: Vec<(i64, String)>,
+    /// `updateMethod` for update-branch (`merge` | `rebase`).
+    pub update_method: Option<String>,
+    /// Forge host used to build the stack-rebase remote URL when the
+    /// checkout has no usable origin URL.
+    pub host: Option<String>,
+}
+
 /// Run one upstream pull-request action on GitHub via `gh`.
 /// `merge_method` is the upstream merge-method literal; `expected_head_sha`
-/// pins a merge to the observed head. Revert and workflow approval have
-/// no `gh` surface here and refuse honestly.
+/// pins a merge to the observed head. With `stack_number` set the action
+/// runs through the upstream stack-action protocol instead.
 pub(crate) async fn pr_run_action(
     cwd: &Path,
     repository: &str,
     number: i64,
     action: &str,
-    merge_method: Option<&str>,
-    expected_head_sha: Option<&str>,
+    options: &PrRunActionOptions,
 ) -> Result<()> {
+    if let Some(stack_number) = options.stack_number {
+        return pr_run_stack_action(cwd, repository, number, action, stack_number, options)
+            .await;
+    }
+    let merge_method = options.merge_method.as_deref();
+    let expected_head_sha = options.expected_head_sha.as_deref();
     let method_flag = match merge_method {
         Some("squash") => "--squash",
         Some("rebase") => "--rebase",
@@ -661,62 +686,894 @@ pub(crate) async fn pr_run_action(
             .await?;
             Ok(())
         }
-        "approve-workflows" => {
-            // Upstream lists action-required runs for the PR head and
-            // approves each, re-verifying the head between runs. This
-            // port lists once for the current head and approves those
-            // runs (no unique-head recheck or per-run re-read).
-            let summary = pr_summary(cwd, number).await?;
-            let head_sha = summary
-                .head_sha
-                .as_deref()
-                .map(str::trim)
-                .filter(|text| !text.is_empty())
-                .ok_or_else(|| anyhow::anyhow!("pull request head unavailable for workflow approval"))?
-                .to_string();
-            let head_branch = summary.head_ref_name.trim().to_string();
-            anyhow::ensure!(
-                !head_branch.is_empty(),
-                "pull request head branch unavailable for workflow approval"
-            );
-            let (owner, name) = split_repository(repository)?;
-            let mut run_ids: Vec<i64> = Vec::new();
-            let mut page = 1u32;
-            loop {
-                let path = format!(
-                    "repos/{owner}/{name}/actions/runs?head_sha={}&branch={}&event=pull_request&status=action_required&per_page=100&page={page}",
-                    encode_segment(&head_sha),
-                    encode_segment(&head_branch),
-                );
-                let listed = gh_api(cwd, "GET", &path, None).await?;
-                let runs = listed
-                    .get("workflow_runs")
-                    .and_then(serde_json::Value::as_array)
-                    .cloned()
-                    .unwrap_or_default();
-                let count = runs.len();
-                for run in &runs {
-                    if let Some(id) = run.get("id").and_then(serde_json::Value::as_i64) {
-                        run_ids.push(id);
-                    }
-                }
-                if run_ids.len() > 1000 || count < 100 {
-                    break;
-                }
-                page += 1;
-            }
-            anyhow::ensure!(
-                run_ids.len() <= 1000,
-                "too many workflow runs requiring approval to approve safely"
-            );
-            for id in run_ids {
-                let path = format!("repos/{owner}/{name}/actions/runs/{id}/approve");
-                gh_api(cwd, "POST", &path, None).await?;
-            }
-            Ok(())
-        }
+        "approve-workflows" => approve_pull_request_workflows(cwd, repository, number).await,
         other => bail!("invalid pull request action: {other}"),
     }
+}
+
+// ---------------------------------------------------------------------------
+// Stack actions (`includeStack`) and workflow approval: ports of upstream
+// `githubStackActions.ts` / `githubStackRebase.ts` and the approve-workflows
+// branch of `GitHubPullRequestApi.runPullRequestAction`, over the same
+// `gh api` REST + GraphQL surfaces upstream uses. Error strings are
+// upstream's typed-error messages verbatim.
+// ---------------------------------------------------------------------------
+
+fn stack_changed_error() -> anyhow::Error {
+    anyhow::anyhow!("The stack changed. Refresh it before trying again.")
+}
+
+fn stack_unsupported_error() -> anyhow::Error {
+    anyhow::anyhow!("This operation is not supported for this stack.")
+}
+
+fn stack_invalid_error() -> anyhow::Error {
+    anyhow::anyhow!("GitHub returned an unreadable stack operation response.")
+}
+
+/// Read the stack for `number` and pin it against the caller's expected
+/// heads (upstream `runGitHubStackAction` validation): the stack number
+/// must match, the target layer must exist (and be the top layer for
+/// update-branch), and every open affected layer's head must equal the
+/// expected pin. Returns the stack plus its open affected layers.
+async fn pin_stack_layers(
+    cwd: &Path,
+    repository: &str,
+    number: i64,
+    action: &str,
+    stack_number: i64,
+    options: &PrRunActionOptions,
+) -> Result<(PrStack, Vec<PrStackLayer>, usize)> {
+    let Some(stack) = pr_stack(cwd, repository, number).await? else {
+        return Err(stack_changed_error());
+    };
+    let target_index = stack
+        .layers
+        .iter()
+        .position(|layer| layer.number == number)
+        .ok_or_else(stack_changed_error)?;
+    if stack.number != stack_number
+        || (action == "update-branch" && target_index + 1 != stack.layers.len())
+    {
+        return Err(stack_changed_error());
+    }
+    let affected: &[PrStackLayer] = if action == "update-branch" {
+        &stack.layers
+    } else {
+        &stack.layers[..=target_index]
+    };
+    let open: Vec<PrStackLayer> = affected
+        .iter()
+        .filter(|layer| layer.state != "merged")
+        .cloned()
+        .collect();
+    if action != "update-branch" && stack.layers[target_index].state != "open" {
+        return Err(stack_unsupported_error());
+    }
+    let expected = &options.expected_stack_heads;
+    let mut numbers: Vec<i64> = expected.iter().map(|(n, _)| *n).collect();
+    numbers.sort_unstable();
+    numbers.dedup();
+    if expected.is_empty()
+        || expected.len() != open.len()
+        || numbers.len() != expected.len()
+        || open.iter().any(|layer| {
+            layer.head_sha.is_none()
+                || !expected
+                    .iter()
+                    .any(|(n, sha)| *n == layer.number && layer.head_sha.as_deref() == Some(sha.as_str()))
+        })
+    {
+        return Err(stack_changed_error());
+    }
+    if open.is_empty() || open.iter().any(|layer| layer.state != "open") {
+        return Err(stack_unsupported_error());
+    }
+    Ok((stack, open, target_index))
+}
+
+fn ensure_no_draft_layers(open: &[PrStackLayer]) -> Result<()> {
+    if open.iter().any(|layer| layer.is_draft == Some(true)) {
+        return Err(stack_unsupported_error());
+    }
+    Ok(())
+}
+
+/// Decode a stack merge-async response body (`{status, details}`), which
+/// arrives either as a JSON object or a JSON string containing one.
+fn decode_stack_merge_response(value: &serde_json::Value) -> Result<(String, Option<String>)> {
+    let object = match value {
+        serde_json::Value::String(text) => {
+            serde_json::from_str::<serde_json::Value>(text).map_err(|_| stack_invalid_error())?
+        }
+        other => other.clone(),
+    };
+    let status = object
+        .get("status")
+        .and_then(serde_json::Value::as_str)
+        .filter(|s| matches!(*s, "pending" | "merged" | "enqueued" | "failed"))
+        .ok_or_else(stack_invalid_error)?
+        .to_string();
+    let uuid = object
+        .pointer("/details/uuid")
+        .and_then(serde_json::Value::as_str)
+        .map(str::to_string);
+    Ok((status, uuid))
+}
+
+/// The upstream stack merge: `PUT .../merge-async` on the target layer,
+/// then poll the async operation with bounded backoff until it settles.
+async fn run_stack_merge(
+    cwd: &Path,
+    repository: &str,
+    number: i64,
+    stack_number: i64,
+    options: &PrRunActionOptions,
+) -> Result<()> {
+    let (_stack, open, _target_index) =
+        pin_stack_layers(cwd, repository, number, "merge", stack_number, options).await?;
+    ensure_no_draft_layers(&open)?;
+    let target = open
+        .iter()
+        .find(|layer| layer.number == number)
+        .ok_or_else(stack_changed_error)?;
+    let sha = target.head_sha.clone().ok_or_else(stack_invalid_error)?;
+    let merge_method = match options.merge_method.as_deref() {
+        Some("squash") => "squash",
+        Some("rebase") => "rebase",
+        Some("fast-forward") => {
+            bail!("fast-forward merges are not supported for GitHub stack merges")
+        }
+        _ => "merge",
+    };
+    let body = serde_json::json!({
+        "merge_method": merge_method,
+        "merge_action": "default",
+        "sha": sha,
+    });
+    let path = format!("repos/{repository}/pulls/{number}/merge-async");
+    let response = gh_api(cwd, "PUT", &path, Some(&body)).await?;
+    let (mut status, mut uuid) = decode_stack_merge_response(&response)?;
+    let deadline = std::time::Instant::now() + Duration::from_secs(300);
+    let mut attempt: u32 = 0;
+    while status == "pending" && std::time::Instant::now() < deadline {
+        let Some(id) = uuid.take() else {
+            return Err(stack_invalid_error());
+        };
+        let backoff_ms = std::cmp::min(1_000u64 << attempt.min(10), 10_000);
+        tokio::time::sleep(Duration::from_millis(backoff_ms)).await;
+        attempt += 1;
+        let poll_path = format!("{path}/{}", encode_segment(&id));
+        let polled = gh_api(cwd, "GET", &poll_path, None).await?;
+        let (next_status, next_uuid) = decode_stack_merge_response(&polled)?;
+        status = next_status;
+        uuid = next_uuid;
+    }
+    match status.as_str() {
+        "pending" => bail!(
+            "The merge is still running on GitHub. Check its status there before submitting another request."
+        ),
+        "failed" => bail!(
+            "GitHub refused the stack merge. Check the stack's branch rules and merge requirements."
+        ),
+        _ => Ok(()),
+    }
+}
+
+/// GraphQL merge-method mapping (upstream `GRAPHQL_MERGE_METHODS`).
+fn graphql_merge_method(merge_method: Option<&str>) -> &'static str {
+    match merge_method {
+        Some("squash") => "SQUASH",
+        Some("rebase") => "REBASE",
+        _ => "MERGE",
+    }
+}
+
+async fn pr_run_stack_action(
+    cwd: &Path,
+    repository: &str,
+    number: i64,
+    action: &str,
+    stack_number: i64,
+    options: &PrRunActionOptions,
+) -> Result<()> {
+    // Disabling a stack auto-merge goes straight to the mutation with
+    // `includeStack: true`; upstream does not pin the stack first.
+    if action == "disable-auto-merge" {
+        let node_id = pr_node_id(cwd, repository, number).await?;
+        gh_api_graphql(
+            cwd,
+            "mutation($pullRequestId: ID!) { disablePullRequestAutoMerge(input: { pullRequestId: $pullRequestId, includeStack: true }) { pullRequest { id } } }",
+            serde_json::json!({ "pullRequestId": node_id }),
+        )
+        .await?;
+        return Ok(());
+    }
+    if !matches!(action, "merge" | "update-branch" | "enable-auto-merge") {
+        return Err(stack_unsupported_error());
+    }
+    if action == "update-branch" {
+        return run_stack_update_branch(cwd, repository, number, stack_number, options).await;
+    }
+    if action == "merge" {
+        return run_stack_merge(cwd, repository, number, stack_number, options).await;
+    }
+    // enable-auto-merge: pin the stack, then arm auto-merge over the whole
+    // stack with the GraphQL mutation (`includeStack: true`). A stack that
+    // is already mergeable merges now instead, like `gh pr merge --auto`.
+    let (_stack, open, _target_index) =
+        pin_stack_layers(cwd, repository, number, action, stack_number, options).await?;
+    ensure_no_draft_layers(&open)?;
+    let node_id = pr_node_id(cwd, repository, number).await?;
+    let mut input = serde_json::json!({
+        "pullRequestId": node_id,
+        "mergeMethod": graphql_merge_method(options.merge_method.as_deref()),
+        "includeStack": true,
+    });
+    if let Some((_, head_sha)) = options
+        .expected_stack_heads
+        .iter()
+        .find(|(layer_number, _)| *layer_number == number)
+    {
+        input["expectedHeadOid"] = serde_json::json!(head_sha);
+    }
+    match gh_api_graphql(
+        cwd,
+        "mutation EnablePullRequestAutoMerge($input: EnablePullRequestAutoMergeInput!) \
+         { enablePullRequestAutoMerge(input: $input) { pullRequest { id } } }",
+        serde_json::json!({ "input": input }),
+    )
+    .await
+    {
+        Ok(_) => Ok(()),
+        Err(error) if format!("{error:#}").contains("already mergeable") => {
+            run_stack_merge(cwd, repository, number, stack_number, options).await
+        }
+        Err(error) => Err(error),
+    }
+}
+
+/// The checkout's `origin` URL, used as the stack-rebase remote when it
+/// resolves (the common case: the caller's own clone of the repository).
+async fn origin_remote_url(cwd: &Path) -> Option<String> {
+    let raw = run_git_raw(
+        cwd,
+        &git_program(),
+        "git remote get-url origin",
+        &["remote".to_string(), "get-url".to_string(), "origin".to_string()],
+    )
+    .await
+    .ok()?;
+    if !raw.status.success() {
+        return None;
+    }
+    let text = String::from_utf8_lossy(&raw.stdout).trim().to_string();
+    (!text.is_empty()).then_some(text)
+}
+
+/// `owner/name` for the repository at `cwd`, parsed from its `origin`
+/// remote (https, ssh, and scp-like forms). Used by the web forge panel,
+/// which has no WS-resolved identity to read the repository from.
+pub(crate) async fn repository_name_with_owner(cwd: &Path) -> Result<String> {
+    let url = origin_remote_url(cwd)
+        .await
+        .ok_or_else(|| anyhow::anyhow!("could not determine the repository from the checkout remote"))?;
+    let trimmed = url.trim().trim_end_matches('/');
+    let path = if let Some(rest) = trimmed.split("://").nth(1) {
+        // scheme://[user@]host/owner/name
+        rest.splitn(2, '/').nth(1).unwrap_or_default().to_string()
+    } else if let Some((_, path)) = trimmed.split_once(':') {
+        // scp-like user@host:owner/name
+        path.trim_start_matches('/').to_string()
+    } else {
+        trimmed.to_string()
+    };
+    let path = path.trim_end_matches(".git");
+    anyhow::ensure!(
+        path.split('/').count() == 2 && path.split('/').all(|part| !part.is_empty()),
+        "could not determine the repository from the checkout remote"
+    );
+    Ok(path.to_string())
+}
+
+async fn run_stack_update_branch(
+    cwd: &Path,
+    repository: &str,
+    number: i64,
+    stack_number: i64,
+    options: &PrRunActionOptions,
+) -> Result<()> {
+    let (stack, open, _target_index) =
+        pin_stack_layers(cwd, repository, number, "update-branch", stack_number, options).await?;
+    let (owner, name) = split_repository(repository)?;
+    // Every open layer's head branch must be writable by the viewer,
+    // directly or through maintainerCanModify (upstream branch-access
+    // read; current layers report this even when a restack could fix them).
+    for layer in &open {
+        let data = gh_api_graphql(
+            cwd,
+            "query PullRequestBranchAccess($owner: String!, $name: String!, $number: Int!) \
+             { repository(owner: $owner, name: $name) { pullRequest(number: $number) { headRepository { viewerPermission } maintainerCanModify } } }",
+            serde_json::json!({ "owner": owner, "name": name, "number": layer.number }),
+        )
+        .await?;
+        let pr = data
+            .pointer("/repository/pullRequest")
+            .cloned()
+            .unwrap_or(serde_json::Value::Null);
+        let head_repository = pr.get("headRepository").cloned().unwrap_or(serde_json::Value::Null);
+        let maintainer = pr
+            .get("maintainerCanModify")
+            .and_then(serde_json::Value::as_bool)
+            .unwrap_or(false);
+        let permission = head_repository
+            .get("viewerPermission")
+            .and_then(serde_json::Value::as_str);
+        if head_repository.is_null() || (!maintainer && !permission_can_write(permission)) {
+            bail!(
+                "You cannot update every branch in this stack. Check write access and fork maintainer permissions before retrying."
+            );
+        }
+    }
+    let first_open_index = stack
+        .layers
+        .iter()
+        .position(|layer| Some(layer.number) == open.first().map(|layer| layer.number))
+        .unwrap_or(0);
+    let merged_head_sha = if first_open_index > 0 {
+        stack.layers[first_open_index - 1].head_sha.clone()
+    } else {
+        None
+    };
+    let layers: Vec<CascadeLayer> = open
+        .iter()
+        .map(|layer| {
+            layer
+                .head_sha
+                .clone()
+                .ok_or_else(stack_invalid_error)
+                .map(|head_sha| CascadeLayer {
+                    number: layer.number,
+                    head_branch: layer.head_branch.clone(),
+                    head_sha,
+                })
+        })
+        .collect::<Result<Vec<_>>>()?;
+    let remote = match origin_remote_url(cwd).await {
+        Some(url) => url,
+        None => {
+            let host = options.host.as_deref().unwrap_or("github.com");
+            format!("https://{}/{repository}.git", host.trim().to_lowercase())
+        }
+    };
+    // A push takes one credential up front (upstream `credentialFor`); the
+    // signed-in `gh` token is this host's equivalent. Local-path remotes
+    // need none.
+    let auth_header = if remote.starts_with("http://") || remote.starts_with("https://") {
+        match run_gh(
+            cwd,
+            &gh_program(),
+            "gh auth token",
+            &["auth".to_string(), "token".to_string()],
+            LIST_TIMEOUT,
+            MAX_LIST_OUTPUT_BYTES,
+        )
+        .await
+        {
+            Ok(raw) => {
+                let token = String::from_utf8_lossy(&raw.stdout).trim().to_string();
+                (!token.is_empty()).then(|| {
+                    // Stored only in this process's git config env, never in
+                    // URLs, argv, or logs.
+                    let encoded = base64_token(&format!("x-access-token:{token}"));
+                    format!("AUTHORIZATION: basic {encoded}")
+                })
+            }
+            Err(_) => None,
+        }
+    } else {
+        None
+    };
+    cascade_rebase_stack(&remote, auth_header.as_deref(), &stack.base, &layers, merged_head_sha.as_deref())
+        .await?;
+    Ok(())
+}
+
+fn base64_token(raw: &str) -> String {
+    const ALPHABET: &[u8] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+    let bytes = raw.as_bytes();
+    let mut out = String::with_capacity(bytes.len().div_ceil(3) * 4);
+    for chunk in bytes.chunks(3) {
+        let b0 = chunk[0] as u32;
+        let b1 = *chunk.get(1).unwrap_or(&0) as u32;
+        let b2 = *chunk.get(2).unwrap_or(&0) as u32;
+        let n = (b0 << 16) | (b1 << 8) | b2;
+        out.push(ALPHABET[(n >> 18) as usize & 63] as char);
+        out.push(ALPHABET[(n >> 12) as usize & 63] as char);
+        out.push(if chunk.len() > 1 { ALPHABET[(n >> 6) as usize & 63] as char } else { '=' });
+        out.push(if chunk.len() > 2 { ALPHABET[n as usize & 63] as char } else { '=' });
+    }
+    out
+}
+
+/// One layer of the cascade rebase (upstream `CascadeLayer`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct CascadeLayer {
+    number: i64,
+    head_branch: String,
+    head_sha: String,
+}
+
+fn cascade_git_command(dir: &Path, program: &Path, remote: &str, auth_header: Option<&str>) -> Command {
+    let mut cmd = Command::new(program);
+    cmd.current_dir(dir)
+        .stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::piped())
+        .env("GIT_TERMINAL_PROMPT", "0")
+        .env_remove("GIT_DIR")
+        .env_remove("GIT_WORK_TREE");
+    // Upstream keeps the token in a config header outside URLs, argv and
+    // git config files; the rebase identity rides the same env channel.
+    if let Some(header) = auth_header {
+        cmd.env("GIT_CONFIG_COUNT", "3")
+            .env("GIT_CONFIG_KEY_0", format!("http.{remote}.extraheader"))
+            .env("GIT_CONFIG_VALUE_0", header)
+            .env("GIT_CONFIG_KEY_1", "user.name")
+            .env("GIT_CONFIG_VALUE_1", "T3 Code")
+            .env("GIT_CONFIG_KEY_2", "user.email")
+            .env("GIT_CONFIG_VALUE_2", "noreply@t3.codes");
+    } else {
+        cmd.env("GIT_CONFIG_COUNT", "2")
+            .env("GIT_CONFIG_KEY_0", "user.name")
+            .env("GIT_CONFIG_VALUE_0", "T3 Code")
+            .env("GIT_CONFIG_KEY_1", "user.email")
+            .env("GIT_CONFIG_VALUE_1", "noreply@t3.codes");
+    }
+    #[cfg(unix)]
+    cmd.process_group(0);
+    cmd
+}
+
+/// Port of upstream `cascadeRebaseStack`: in a scratch repo, fetch the
+/// base and every layer branch, replay each layer onto the new parent
+/// (excluding the reviewed parent history), and force-push changed
+/// branches with lease pins. Returns the number of rebased layers.
+async fn cascade_rebase_stack(
+    remote: &str,
+    auth_header: Option<&str>,
+    base: &str,
+    layers: &[CascadeLayer],
+    merged_head_sha: Option<&str>,
+) -> Result<usize> {
+    let first = layers
+        .first()
+        .ok_or_else(|| anyhow::anyhow!("stack rebase has no layers to update"))?;
+    let unique = format!(
+        "workbench-stack-rebase-{}-{}",
+        std::process::id(),
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_nanos())
+            .unwrap_or_default()
+    );
+    let directory = std::env::temp_dir().join(unique);
+    std::fs::create_dir_all(&directory).with_context(|| {
+        format!(
+            "Stack rebase stopped at PR #{} while preparing. 0 layers were rebased.",
+            first.number
+        )
+    })?;
+    let result = cascade_rebase_inner(&directory, remote, auth_header, base, layers, merged_head_sha).await;
+    let _ = std::fs::remove_dir_all(&directory);
+    result
+}
+
+async fn cascade_rebase_inner(
+    directory: &Path,
+    remote: &str,
+    auth_header: Option<&str>,
+    base: &str,
+    layers: &[CascadeLayer],
+    merged_head_sha: Option<&str>,
+) -> Result<usize> {
+    let program = git_program();
+    let failed = |step: &str, number: i64, completed: usize, cause: anyhow::Error| {
+        anyhow::anyhow!(
+            "Stack rebase stopped at PR #{number} while {step}. {completed} layers were rebased.: {cause:#}"
+        )
+    };
+    async fn git(
+        dir: &Path,
+        program: &Path,
+        remote: &str,
+        auth_header: Option<&str>,
+        args: &[String],
+        label: &str,
+    ) -> Result<RawOutput> {
+        let mut cmd = cascade_git_command(dir, program, remote, auth_header);
+        cmd.args(args.iter());
+        run_bounded(cmd, label, "`git` was not found; install git and try again", Duration::from_secs(120), MAX_GIT_OUTPUT_BYTES)
+            .await
+    }
+    let run_step = |args: &[&str]| {
+        args.iter().map(|arg| arg.to_string()).collect::<Vec<String>>()
+    };
+    let first = layers[0].clone();
+    git(directory, &program, remote, auth_header, &run_step(&["init", "--quiet"]), "git init")
+        .await
+        .and_then(|raw| if raw.status.success() { Ok(()) } else { bail!("git init failed") })
+        .map_err(|e| failed("preparing", first.number, 0, e))?;
+    git(directory, &program, remote, auth_header, &run_step(&["remote", "add", "origin", remote]), "git remote add")
+        .await
+        .and_then(|raw| if raw.status.success() { Ok(()) } else { bail!("git remote add failed") })
+        .map_err(|e| failed("preparing", first.number, 0, e))?;
+    let mut fetch_args = vec![
+        "fetch".to_string(),
+        "--quiet".to_string(),
+        "--no-tags".to_string(),
+        "origin".to_string(),
+        format!("+refs/heads/{base}:refs/remotes/origin/{base}"),
+    ];
+    for layer in layers {
+        fetch_args.push(format!("+refs/heads/{}:refs/remotes/origin/{}", layer.head_branch, layer.head_branch));
+    }
+    git(directory, &program, remote, auth_header, &fetch_args, "git fetch")
+        .await
+        .and_then(|raw| if raw.status.success() { Ok(()) } else { bail!("git fetch failed") })
+        .map_err(|e| failed("fetching", first.number, 0, e))?;
+
+    let mut parent_old = format!("origin/{base}");
+    let mut parent_new = format!("origin/{base}");
+    // A squash or rebase merge leaves the merged layer's commits outside
+    // the base's history; replay from that fork point when it is one.
+    let merged_parent = match merged_head_sha {
+        Some(sha) => {
+            let raw = git(
+                directory,
+                &program,
+                remote,
+                auth_header,
+                &run_step(&["merge-base", "--is-ancestor", sha, &first.head_sha]),
+                "git merge-base --is-ancestor",
+            )
+            .await
+            .map_err(|e| failed("reading the fork point", first.number, 0, e))?;
+            raw.status.success().then(|| sha.to_string())
+        }
+        None => None,
+    };
+    let stdout_of = |raw: &RawOutput| String::from_utf8_lossy(&raw.stdout).trim().to_string();
+    for (index, layer) in layers.iter().enumerate() {
+        let upstream_ref = if index == 0 {
+            match &merged_parent {
+                Some(sha) => sha.clone(),
+                None => {
+                    let raw = git(
+                        directory,
+                        &program,
+                        remote,
+                        auth_header,
+                        &run_step(&["merge-base", &parent_old, &layer.head_sha]),
+                        "git merge-base",
+                    )
+                    .await
+                    .and_then(|raw| {
+                        if raw.status.success() { Ok(raw) } else { bail!("git merge-base failed") }
+                    })
+                    .map_err(|e| failed("reading the fork point", layer.number, index, e))?;
+                    stdout_of(&raw)
+                }
+            }
+        } else {
+            parent_old.clone()
+        };
+        git(directory, &program, remote, auth_header, &run_step(&["checkout", "--quiet", "--detach", &layer.head_sha]), "git checkout")
+            .await
+            .and_then(|raw| if raw.status.success() { Ok(()) } else { bail!("git checkout failed") })
+            .map_err(|e| failed("checking out", layer.number, index, e))?;
+        let rebase = git(
+            directory,
+            &program,
+            remote,
+            auth_header,
+            &run_step(&["rebase", "--quiet", "--onto", &parent_new, &upstream_ref]),
+            "git rebase",
+        )
+        .await
+        .map_err(|e| failed("rebasing", layer.number, index, e))?;
+        if !rebase.status.success() {
+            let _ = git(directory, &program, remote, auth_header, &run_step(&["rebase", "--abort"]), "git rebase --abort").await;
+            bail!(
+                "PR #{} conflicts with the layer below it. {index} layers were rebased; resolve #{} with `gh stack rebase` and push.",
+                layer.number,
+                layer.number
+            );
+        }
+        let rebased = {
+            let raw = git(directory, &program, remote, auth_header, &run_step(&["rev-parse", "HEAD"]), "git rev-parse")
+                .await
+                .and_then(|raw| if raw.status.success() { Ok(raw) } else { bail!("git rev-parse failed") })
+                .map_err(|e| failed("rebasing", layer.number, index, e))?;
+            stdout_of(&raw)
+        };
+        if rebased != layer.head_sha {
+            git(
+                directory,
+                &program,
+                remote,
+                auth_header,
+                &run_step(&[
+                    "push",
+                    "--quiet",
+                    &format!("--force-with-lease=refs/heads/{}:{}", layer.head_branch, layer.head_sha),
+                    "origin",
+                    &format!("{}:refs/heads/{}", rebased, layer.head_branch),
+                ]),
+                "git push",
+            )
+            .await
+            .and_then(|raw| if raw.status.success() { Ok(()) } else { bail!("git push failed") })
+            .map_err(|e| failed("pushing", layer.number, index, e))?;
+        }
+        parent_old = layer.head_sha.clone();
+        parent_new = rebased;
+    }
+    Ok(layers.len())
+}
+
+/// The head identity workflow approval pins to (upstream detail fields).
+struct WorkflowApprovalHead {
+    number: i64,
+    head_sha: String,
+    head_branch: String,
+    head_owner: String,
+    is_cross: bool,
+}
+
+fn head_unavailable(number: i64) -> anyhow::Error {
+    anyhow::anyhow!("GitHub did not report a complete head revision for #{number}.")
+}
+
+async fn workflow_approval_head(
+    cwd: &Path,
+    repository: &str,
+    number: i64,
+) -> Result<WorkflowApprovalHead> {
+    let (owner, name) = split_repository(repository)?;
+    let data = gh_api_graphql(
+        cwd,
+        "query($owner: String!, $name: String!, $number: Int!) \
+         { repository(owner: $owner, name: $name) { pullRequest(number: $number) { \
+         number headRefOid isCrossRepository headRepositoryOwner { login } headRef { name } } } }",
+        serde_json::json!({"owner": owner, "name": name, "number": number}),
+    )
+    .await?;
+    let pr = data
+        .pointer("/repository/pullRequest")
+        .cloned()
+        .unwrap_or(serde_json::Value::Null);
+    let head_sha = pr
+        .get("headRefOid")
+        .and_then(serde_json::Value::as_str)
+        .map(str::trim)
+        .filter(|text| !text.is_empty())
+        .ok_or_else(|| head_unavailable(number))?
+        .to_string();
+    let head_owner = pr
+        .pointer("/headRepositoryOwner/login")
+        .and_then(serde_json::Value::as_str)
+        .map(str::trim)
+        .filter(|text| !text.is_empty())
+        .ok_or_else(|| head_unavailable(number))?
+        .to_string();
+    Ok(WorkflowApprovalHead {
+        number,
+        head_sha,
+        head_branch: pr
+            .pointer("/headRef/name")
+            .and_then(serde_json::Value::as_str)
+            .unwrap_or_default()
+            .to_string(),
+        head_owner,
+        is_cross: pr
+            .get("isCrossRepository")
+            .and_then(serde_json::Value::as_bool)
+            .unwrap_or(false),
+    })
+}
+
+struct BranchHead {
+    number: i64,
+    head_sha: String,
+    is_cross: bool,
+    head_owner: Option<String>,
+}
+
+/// Every open pull request head on a branch (upstream `listHeadsByBranch`,
+/// paged at 100 with the 1000-head safety bound applied by the caller).
+async fn list_heads_by_branch(cwd: &Path, repository: &str, head_branch: &str) -> Result<Vec<BranchHead>> {
+    let (owner, name) = split_repository(repository)?;
+    let mut heads: Vec<BranchHead> = Vec::new();
+    let mut after: Option<String> = None;
+    loop {
+        let data = gh_api_graphql(
+            cwd,
+            "query PullRequestHeads($owner: String!, $name: String!, $head: String!, $after: String) \
+             { repository(owner: $owner, name: $name) { pullRequests(head: $head, first: 100, after: $after) { \
+             pageInfo { hasNextPage endCursor } nodes { number headRefOid isCrossRepository headRepositoryOwner { login } } } } }",
+            serde_json::json!({"owner": owner, "name": name, "head": head_branch, "after": after}),
+        )
+        .await?;
+        let connection = data
+            .pointer("/repository/pullRequests")
+            .cloned()
+            .unwrap_or(serde_json::Value::Null);
+        let nodes = connection
+            .get("nodes")
+            .and_then(serde_json::Value::as_array)
+            .cloned()
+            .unwrap_or_default();
+        for node in &nodes {
+            heads.push(BranchHead {
+                number: node.get("number").and_then(serde_json::Value::as_i64).unwrap_or_default(),
+                head_sha: node
+                    .get("headRefOid")
+                    .and_then(serde_json::Value::as_str)
+                    .unwrap_or_default()
+                    .to_string(),
+                is_cross: node
+                    .get("isCrossRepository")
+                    .and_then(serde_json::Value::as_bool)
+                    .unwrap_or(false),
+                head_owner: node
+                    .pointer("/headRepositoryOwner/login")
+                    .and_then(serde_json::Value::as_str)
+                    .map(str::to_string),
+            });
+        }
+        let page_info = connection.get("pageInfo").cloned().unwrap_or(serde_json::Value::Null);
+        let has_next = page_info
+            .get("hasNextPage")
+            .and_then(serde_json::Value::as_bool)
+            .unwrap_or(false);
+        let end_cursor = page_info
+            .get("endCursor")
+            .and_then(serde_json::Value::as_str)
+            .map(str::to_string);
+        if !has_next || heads.len() > 1000 {
+            break;
+        }
+        match end_cursor {
+            Some(cursor) if after.as_deref() != Some(cursor.as_str()) => after = Some(cursor),
+            _ => break,
+        }
+    }
+    Ok(heads)
+}
+
+struct ApprovalRun {
+    id: i64,
+    pull_request_numbers: Vec<i64>,
+}
+
+/// Action-required workflow runs for one head (upstream
+/// `listActionRequiredRuns` REST paging; the detail-read cache upstream
+/// keeps is an optimization with the same observable result).
+async fn list_action_required_runs(
+    cwd: &Path,
+    repository: &str,
+    head: &WorkflowApprovalHead,
+) -> Result<Vec<ApprovalRun>> {
+    let (owner, name) = split_repository(repository)?;
+    let mut runs: Vec<ApprovalRun> = Vec::new();
+    let mut page = 1u32;
+    loop {
+        let path = format!(
+            "repos/{owner}/{name}/actions/runs?head_sha={}&branch={}&event=pull_request&status=action_required&per_page=100&page={page}",
+            encode_segment(&head.head_sha),
+            encode_segment(&head.head_branch),
+        );
+        let listed = gh_api(cwd, "GET", &path, None).await?;
+        let page_runs = listed
+            .get("workflow_runs")
+            .and_then(serde_json::Value::as_array)
+            .cloned()
+            .unwrap_or_default();
+        let count = page_runs.len();
+        for run in &page_runs {
+            let Some(id) = run.get("id").and_then(serde_json::Value::as_i64) else {
+                continue;
+            };
+            let numbers = run
+                .get("pull_requests")
+                .and_then(serde_json::Value::as_array)
+                .map(|items| {
+                    items
+                        .iter()
+                        .filter_map(|item| item.get("number").and_then(serde_json::Value::as_i64))
+                        .collect()
+                })
+                .unwrap_or_default();
+            runs.push(ApprovalRun { id, pull_request_numbers: numbers });
+        }
+        if runs.len() > 1000 || count < 100 {
+            break;
+        }
+        page += 1;
+    }
+    Ok(runs)
+}
+
+/// Runs still requiring approval for this exact head: the head must match
+/// exactly one open pull request (this one), and runs must associate to it
+/// (upstream `listWorkflowRunsRequiringApproval`).
+async fn list_workflow_runs_requiring_approval(
+    cwd: &Path,
+    repository: &str,
+    head: &WorkflowApprovalHead,
+) -> Result<Vec<ApprovalRun>> {
+    let heads = list_heads_by_branch(cwd, repository, &head.head_branch).await?;
+    if heads.len() > 1000 {
+        bail!("GitHub returned more than 1000 pull requests for this head branch.");
+    }
+    let exact: Vec<&BranchHead> = heads
+        .iter()
+        .filter(|candidate| {
+            candidate.head_sha == head.head_sha
+                && candidate.is_cross == head.is_cross
+                && candidate
+                    .head_owner
+                    .as_deref()
+                    .is_some_and(|owner| owner.eq_ignore_ascii_case(&head.head_owner))
+        })
+        .collect();
+    if exact.len() != 1 || exact[0].number != head.number {
+        bail!(
+            "The head revision matched {} pull requests instead of uniquely matching #{}.",
+            exact.len(),
+            head.number
+        );
+    }
+    let runs = list_action_required_runs(cwd, repository, head).await?;
+    if runs.len() > 1000 {
+        bail!("GitHub returned more than 1000 workflow runs awaiting approval.");
+    }
+    if !head.is_cross && runs.iter().any(|run| run.pull_request_numbers.is_empty()) {
+        bail!("GitHub omitted workflow run pull-request associations.");
+    }
+    Ok(runs
+        .into_iter()
+        .filter(|run| {
+            run.pull_request_numbers.is_empty() && head.is_cross
+                || run.pull_request_numbers.contains(&head.number)
+        })
+        .collect())
+}
+
+/// Approve every workflow run awaiting approval for this pull request's
+/// head, re-verifying the head identity and run list before each approval
+/// (upstream `approve-workflows` action).
+async fn approve_pull_request_workflows(cwd: &Path, repository: &str, number: i64) -> Result<()> {
+    let (owner, name) = split_repository(repository)?;
+    let expected = workflow_approval_head(cwd, repository, number).await?;
+    let runs = list_workflow_runs_requiring_approval(cwd, repository, &expected).await?;
+    for run in &runs {
+        let current = workflow_approval_head(cwd, repository, number).await?;
+        if current.is_cross != expected.is_cross
+            || current.head_sha != expected.head_sha
+            || current.head_branch != expected.head_branch
+            || !current.head_owner.eq_ignore_ascii_case(&expected.head_owner)
+        {
+            bail!("The head revision of #{number} changed before its workflows could be approved.");
+        }
+        let current_runs = list_workflow_runs_requiring_approval(cwd, repository, &current).await?;
+        if current_runs.iter().any(|candidate| candidate.id == run.id) {
+            let path = format!("repos/{owner}/{name}/actions/runs/{}/approve", run.id);
+            gh_api(cwd, "POST", &path, None).await?;
+        }
+    }
+    Ok(())
 }
 
 /// Run one GraphQL operation through `gh api graphql`, returning the
@@ -5256,6 +6113,124 @@ mod tests {
         }
         let branch = "feature/test".to_string();
         (dir, branch)
+    }
+
+    /// Bare-remote stack fixture: `main` at A, `layer-1` = A+B,
+    /// `layer-2` = A+B+C, all pushed. With `conflict`, main then advances
+    /// over the same line layer-1 changed; otherwise main advances on an
+    /// unrelated file (a clean rebase onto the new base).
+    fn make_stack_remote(conflict: bool) -> (tempfile::TempDir, PathBuf, Vec<CascadeLayer>, String) {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let bare = dir.path().join("remote.git");
+        std::process::Command::new("git")
+            .args(["init", "--quiet", "--bare", "-b", "main", bare.to_str().unwrap()])
+            .output()
+            .expect("bare init");
+        let seed = dir.path().join("seed");
+        std::fs::create_dir_all(&seed).unwrap();
+        run_setup_git(&seed, &["init", "-q", "-b", "main"]);
+        run_setup_git(&seed, &["config", "user.email", "test@example.com"]);
+        run_setup_git(&seed, &["config", "user.name", "Tester"]);
+        run_setup_git(&seed, &["config", "commit.gpgsign", "false"]);
+        run_setup_git(&seed, &["config", "core.hooksPath", "/dev/null"]);
+        std::fs::write(seed.join("shared.txt"), "base\n").unwrap();
+        run_setup_git(&seed, &["add", "--", "."]);
+        run_setup_git(&seed, &["commit", "-q", "-m", "A"]);
+        run_setup_git(&seed, &["remote", "add", "origin", bare.to_str().unwrap()]);
+        run_setup_git(&seed, &["push", "-q", "origin", "main"]);
+        run_setup_git(&seed, &["checkout", "-q", "-b", "layer-1"]);
+        std::fs::write(seed.join("shared.txt"), "layer one\n").unwrap();
+        std::fs::write(seed.join("l1.txt"), "one\n").unwrap();
+        run_setup_git(&seed, &["add", "--", "."]);
+        run_setup_git(&seed, &["commit", "-q", "-m", "B"]);
+        let sha_b = rev_parse(&seed, "HEAD");
+        run_setup_git(&seed, &["checkout", "-q", "-b", "layer-2"]);
+        std::fs::write(seed.join("l2.txt"), "two\n").unwrap();
+        run_setup_git(&seed, &["add", "--", "."]);
+        run_setup_git(&seed, &["commit", "-q", "-m", "C"]);
+        let sha_c = rev_parse(&seed, "HEAD");
+        run_setup_git(&seed, &["push", "-q", "origin", "layer-1", "layer-2"]);
+        run_setup_git(&seed, &["checkout", "-q", "main"]);
+        if conflict {
+            std::fs::write(seed.join("shared.txt"), "main two\n").unwrap();
+        } else {
+            std::fs::write(seed.join("main2.txt"), "main advance\n").unwrap();
+        }
+        run_setup_git(&seed, &["add", "--", "."]);
+        run_setup_git(&seed, &["commit", "-q", "-m", "D"]);
+        let sha_d = rev_parse(&seed, "HEAD");
+        run_setup_git(&seed, &["push", "-q", "origin", "main"]);
+        (
+            dir,
+            bare,
+            vec![
+                CascadeLayer {
+                    number: 41,
+                    head_branch: "layer-1".to_string(),
+                    head_sha: sha_b,
+                },
+                CascadeLayer {
+                    number: 42,
+                    head_branch: "layer-2".to_string(),
+                    head_sha: sha_c,
+                },
+            ],
+            sha_d,
+        )
+    }
+
+    fn rev_parse(dir: &Path, rev: &str) -> String {
+        let output = std::process::Command::new("git")
+            .args(["rev-parse", rev])
+            .current_dir(dir)
+            .output()
+            .expect("rev-parse");
+        assert!(output.status.success(), "rev-parse {rev} failed");
+        String::from_utf8_lossy(&output.stdout).trim().to_string()
+    }
+
+    fn remote_ref(bare: &Path, branch: &str) -> String {
+        rev_parse(bare, &format!("refs/heads/{branch}"))
+    }
+
+    fn is_ancestor(bare: &Path, ancestor: &str, descendant: &str) -> bool {
+        std::process::Command::new("git")
+            .args(["merge-base", "--is-ancestor", ancestor, descendant])
+            .current_dir(bare)
+            .status()
+            .expect("merge-base")
+            .success()
+    }
+
+    #[tokio::test]
+    async fn cascade_rebase_replays_layers_onto_new_base_and_pushes_with_lease() {
+        let (_dir, bare, layers, main_sha) = make_stack_remote(false);
+        let remote = bare.to_str().unwrap().to_string();
+        let done = cascade_rebase_stack(&remote, None, "main", &layers, None)
+            .await
+            .expect("cascade rebase");
+        assert_eq!(done, 2);
+        let new_l1 = remote_ref(&bare, "layer-1");
+        let new_l2 = remote_ref(&bare, "layer-2");
+        assert_ne!(new_l1, layers[0].head_sha, "layer-1 was rebased");
+        assert_ne!(new_l2, layers[1].head_sha, "layer-2 was rebased");
+        assert!(is_ancestor(&bare, &main_sha, &new_l1), "layer-1 sits on the new base");
+        assert!(is_ancestor(&bare, &new_l1, &new_l2), "layer-2 sits on the rebased layer-1");
+    }
+
+    #[tokio::test]
+    async fn cascade_rebase_conflict_aborts_without_pushing() {
+        let (_dir, bare, layers, _main_sha) = make_stack_remote(true);
+        let remote = bare.to_str().unwrap().to_string();
+        let error = cascade_rebase_stack(&remote, None, "main", &layers, None)
+            .await
+            .expect_err("conflicting layer must refuse");
+        assert!(
+            format!("{error:#}").contains("conflicts with the layer below it"),
+            "{error:#}"
+        );
+        assert_eq!(remote_ref(&bare, "layer-1"), layers[0].head_sha);
+        assert_eq!(remote_ref(&bare, "layer-2"), layers[1].head_sha);
     }
 
     #[cfg(unix)]

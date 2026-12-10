@@ -17370,6 +17370,13 @@ done
 if [ "$1" = "api" ] && [ "$2" = "graphql" ]; then
   q=$(cat "{cap}/graphql.log")
   case "$q" in
+    *PullRequestHeads*) printf '{{"data":{{"repository":{{"pullRequests":{{"pageInfo":{{"hasNextPage":false,"endCursor":null}},"nodes":[{{"number":42,"headRefOid":"abc123","isCrossRepository":false,"headRepositoryOwner":{{"login":"example"}}}}]}}}}}}}}\n' ;;
+    *headRefOid*)
+      n=$(cat "{cap}/headcount" 2>/dev/null || echo 0); n=$((n+1)); echo $n > "{cap}/headcount"
+      if [ $n -le 3 ]; then sha=abc123; else sha=def999; fi
+      printf '{{"data":{{"repository":{{"pullRequest":{{"number":42,"headRefOid":"%s","isCrossRepository":false,"headRepositoryOwner":{{"login":"example"}},"headRef":{{"name":"fix/frob"}}}}}}}}}}\n' "$sha" ;;
+    *PullRequestBranchAccess*) printf '{{"data":{{"repository":{{"pullRequest":{{"headRepository":{{"viewerPermission":"READ"}},"maintainerCanModify":false}}}}}}}}\n' ;;
+    *enablePullRequestAutoMerge*) printf '{{"data":{{"enablePullRequestAutoMerge":{{"pullRequest":{{"id":"PR_node42"}}}}}}}}\n' ;;
     *disablePullRequestAutoMerge*) printf '{{"data":{{"disablePullRequestAutoMerge":{{"pullRequest":{{"id":"PR_node42"}}}}}}}}\n' ;;
     *revertPullRequest*) printf '{{"data":{{"revertPullRequest":{{"revertPullRequest":{{"id":"PR_revert1"}}}}}}}}\n' ;;
     *) printf '{{"data":{{"repository":{{"pullRequest":{{"id":"PR_node42"}}}}}}}}\n' ;;
@@ -17378,8 +17385,12 @@ if [ "$1" = "api" ] && [ "$2" = "graphql" ]; then
 fi
 if [ "$1" = "api" ]; then
   case "$*" in
+    *stacks?pull_request=42*) printf '[{{"number":77,"html_url":"https://github.com/example/repo/stacks/77","base":"main","pull_requests":[{{"number":41,"title":"Base of stack","draft":false,"state":"open","merged_at":null,"head":{{"ref":"base-branch","sha":"sha41"}}}},{{"number":42,"title":"Fix the frobnicate","draft":false,"state":"open","merged_at":null,"head":{{"ref":"fix/frob","sha":"abc123"}}}}]}}]\n' ;;
+    *stacks/77*) printf '{{"id":77,"number":77,"html_url":"https://github.com/example/repo/stacks/77","base":{{"ref":"main"}},"pull_requests":[{{"number":41,"title":"Base of stack","draft":false,"state":"open","merged_at":null,"head":{{"ref":"base-branch","sha":"sha41"}}}},{{"number":42,"title":"Fix the frobnicate","draft":false,"state":"open","merged_at":null,"head":{{"ref":"fix/frob","sha":"abc123"}}}}]}}\n' ;;
+    *merge-async/u1*) printf '{{"status":"merged","details":{{}}}}\n' ;;
+    *merge-async*) printf '{{"status":"pending","details":{{"uuid":"u1"}}}}\n' ;;
     *actions/runs/777/approve*) printf '{{}}\n' ;;
-    *actions/runs?head_sha=*) printf '{{"total_count":1,"workflow_runs":[{{"id":777,"name":"CI","status":"action_required"}}]}}\n' ;;
+    *actions/runs?head_sha=*) printf '{{"total_count":1,"workflow_runs":[{{"id":777,"name":"CI","status":"action_required","pull_requests":[{{"number":42}}]}}]}}\n' ;;
     *) printf '{{}}\n' ;;
   esac
   exit 0
@@ -17543,6 +17554,122 @@ exit 1
     assert_eq!(reply["exit"]["_tag"], "Success", "{reply}");
     assert!(captured("args.log").contains("status=action_required"), "{}", captured("args.log"));
     assert!(captured("args.log").contains("actions/runs/777/approve"), "{}", captured("args.log"));
+
+    // Stack merge: pinned against both layer heads, then the async merge
+    // PUT + poll on the target layer.
+    let stack_heads = json!([
+        { "number": 41, "headSha": "sha41" },
+        { "number": 42, "headSha": "abc123" },
+    ]);
+    let reply = request(
+        &mut socket,
+        102,
+        "pullRequests.runAction",
+        reference(42, json!({
+            "action": "merge", "mergeMethod": "squash", "stackNumber": 77,
+            "expectedStackHeads": stack_heads,
+        })),
+    )
+    .await?;
+    assert_eq!(reply["exit"]["_tag"], "Success", "{reply}");
+    assert!(captured("args.log").contains("pulls/42/merge-async"), "{}", captured("args.log"));
+    assert!(captured("graphql.log").contains("\"merge_method\":\"squash\""), "{}", captured("graphql.log"));
+    assert!(captured("graphql.log").contains("\"sha\":\"abc123\""), "{}", captured("graphql.log"));
+
+    // A moved layer head refuses before any merge-async write.
+    let merges_before = captured("args.log").matches("merge-async").count();
+    let reply = request(
+        &mut socket,
+        103,
+        "pullRequests.runAction",
+        reference(42, json!({
+            "action": "merge", "stackNumber": 77,
+            "expectedStackHeads": [
+                { "number": 41, "headSha": "moved-on" },
+                { "number": 42, "headSha": "abc123" },
+            ],
+        })),
+    )
+    .await?;
+    assert_eq!(reply["exit"]["_tag"], "Failure", "{reply}");
+    assert_eq!(captured("args.log").matches("merge-async").count(), merges_before);
+
+    // Stack merge without pinned heads is refused at the service gate.
+    let reply = request(
+        &mut socket,
+        104,
+        "pullRequests.runAction",
+        reference(42, json!({ "action": "merge", "stackNumber": 77 })),
+    )
+    .await?;
+    assert_eq!(reply["exit"]["_tag"], "Failure", "{reply}");
+
+    // Stack auto-merge arms the whole stack via the GraphQL mutation.
+    let reply = request(
+        &mut socket,
+        105,
+        "pullRequests.runAction",
+        reference(42, json!({
+            "action": "enable-auto-merge", "mergeMethod": "squash", "stackNumber": 77,
+            "expectedStackHeads": stack_heads,
+        })),
+    )
+    .await?;
+    assert_eq!(reply["exit"]["_tag"], "Success", "{reply}");
+    assert!(captured("graphql.log").contains("enablePullRequestAutoMerge"), "{}", captured("graphql.log"));
+    assert!(captured("graphql.log").contains("\"includeStack\":true"), "{}", captured("graphql.log"));
+    assert!(captured("graphql.log").contains("\"SQUASH\""), "{}", captured("graphql.log"));
+    assert!(captured("graphql.log").contains("abc123"), "{}", captured("graphql.log"));
+
+    // Stack disable needs no pins and carries includeStack too.
+    let reply = request(
+        &mut socket,
+        106,
+        "pullRequests.runAction",
+        reference(42, json!({ "action": "disable-auto-merge", "stackNumber": 77 })),
+    )
+    .await?;
+    assert_eq!(reply["exit"]["_tag"], "Success", "{reply}");
+    assert!(captured("graphql.log").contains("includeStack: true"), "{}", captured("graphql.log"));
+
+    // Stack update-branch is rebase-only at the gate, and refuses when the
+    // viewer cannot write a layer head branch.
+    let reply = request(
+        &mut socket,
+        107,
+        "pullRequests.runAction",
+        reference(42, json!({
+            "action": "update-branch", "stackNumber": 77,
+            "expectedStackHeads": stack_heads,
+        })),
+    )
+    .await?;
+    assert_eq!(reply["exit"]["_tag"], "Failure", "{reply}");
+    let reply = request(
+        &mut socket,
+        108,
+        "pullRequests.runAction",
+        reference(42, json!({
+            "action": "update-branch", "updateMethod": "rebase", "stackNumber": 77,
+            "expectedStackHeads": stack_heads,
+        })),
+    )
+    .await?;
+    assert_eq!(reply["exit"]["_tag"], "Failure", "{reply}");
+    assert!(captured("graphql.log").contains("PullRequestBranchAccess"), "{}", captured("graphql.log"));
+
+    // Approve-workflows re-reads the head per run: the fixture's head
+    // moves after the third read, so approval stops before any POST.
+    let approvals_before = captured("args.log").matches("actions/runs/777/approve").count();
+    let reply = request(
+        &mut socket,
+        109,
+        "pullRequests.runAction",
+        reference(42, json!({ "action": "approve-workflows" })),
+    )
+    .await?;
+    assert_eq!(reply["exit"]["_tag"], "Failure", "{reply}");
+    assert_eq!(captured("args.log").matches("actions/runs/777/approve").count(), approvals_before);
 
     let reply = request(
         &mut socket,
@@ -18096,6 +18223,15 @@ async fn azure_detail_and_summary_over_websocket_with_loopback_fixture() -> Resu
     assert_eq!(reply["exit"]["_tag"], "Failure", "{reply}");
     assert!(reply.to_string().contains("unsupported"), "{reply}");
 
+    // Upstream's Azure driver reports comment: false and refuses the
+    // comment operation outright; this port refuses the same way rather
+    // than inventing thread creation upstream does not have.
+    let mut comment_payload = reference.clone();
+    comment_payload["body"] = json!("Azure PR note");
+    let reply = request(&mut socket, 13, "pullRequests.comment", comment_payload).await?;
+    assert_eq!(reply["exit"]["_tag"], "Failure", "{reply}");
+    assert!(reply.to_string().contains("unsupported provider"), "{reply}");
+
     let mut update_payload = reference.clone();
     update_payload["title"] = json!("Renamed Azure work");
     let reply = request(&mut socket, 12, "pullRequests.update", update_payload).await?;
@@ -18546,8 +18682,44 @@ async fn forgejo_detail_checks_and_summary_over_websocket_with_loopback_fixture(
                     records
                         .lock()
                         .unwrap()
-                        .push(format!("merge {index} {body}"));
+                        .push(format!("merge POST {index} {body}"));
                     axum::Json(json!({ "merged": true }))
+                },
+            )
+            .delete(
+                |axum::extract::State(records): axum::extract::State<
+                        std::sync::Arc<std::sync::Mutex<Vec<String>>>>,
+                    axum::extract::Path((_owner, _repo, index)): axum::extract::Path<(
+                        String,
+                        String,
+                        String,
+                    )>| async move {
+                    records
+                        .lock()
+                        .unwrap()
+                        .push(format!("merge DELETE {index}"));
+                    axum::Json(json!({}))
+                },
+            ),
+        )
+        .route(
+            "/api/v1/repos/{owner}/{repo}/pulls/{index}/update",
+            axum::routing::post(
+                |axum::extract::State(records): axum::extract::State<
+                        std::sync::Arc<std::sync::Mutex<Vec<String>>>>,
+                    axum::extract::Path((_owner, _repo, index)): axum::extract::Path<(
+                        String,
+                        String,
+                        String,
+                    )>,
+                    axum::extract::Query(query): axum::extract::Query<
+                        std::collections::HashMap<String, String>,
+                    >| async move {
+                    records.lock().unwrap().push(format!(
+                        "update {index} style={}",
+                        query.get("style").map(String::as_str).unwrap_or_default()
+                    ));
+                    axum::Json(json!({}))
                 },
             ),
         )
@@ -18630,7 +18802,8 @@ async fn forgejo_detail_checks_and_summary_over_websocket_with_loopback_fixture(
                     "allow_merge_commits": true,
                     "allow_squash_merge": true,
                     "allow_rebase": true,
-                    "allow_rebase_update": true
+                    "allow_rebase_update": true,
+                    "default_delete_branch_after_merge": true
                 }))
             }),
         )
@@ -18779,14 +18952,143 @@ async fn forgejo_detail_checks_and_summary_over_websocket_with_loopback_fixture(
     let reply = request(&mut socket, 9, "pullRequests.comment", payload).await?;
     assert_eq!(reply["exit"]["_tag"], "Success", "{reply}");
     let recorded = forgejo_records.lock().unwrap().join("\n");
-    assert!(recorded.contains("merge 42") && recorded.contains("\"Do\":\"merge\""), "{recorded}");
+    assert!(recorded.contains("merge POST 42") && recorded.contains("\"Do\":\"merge\""), "{recorded}");
+    assert!(recorded.contains("\"delete_branch_after_merge\":true"), "{recorded}");
     assert!(recorded.contains("patch 42") && recorded.contains("\"state\":\"closed\""), "{recorded}");
     assert!(recorded.contains("\"title\":\"Renamed PR\""), "{recorded}");
     assert!(recorded.contains("comment 42") && recorded.contains("PR note"), "{recorded}");
 
+    // Auto-merge arm carries the expected head; disable deletes the
+    // scheduled merge; update-branch posts the requested style.
+    let mut payload = reference.clone();
+    payload["action"] = json!("enable-auto-merge");
+    payload["expectedHeadSha"] = json!("head42");
+    let reply = request(&mut socket, 10, "pullRequests.runAction", payload).await?;
+    assert_eq!(reply["exit"]["_tag"], "Success", "{reply}");
+    let mut payload = reference.clone();
+    payload["action"] = json!("disable-auto-merge");
+    let reply = request(&mut socket, 11, "pullRequests.runAction", payload).await?;
+    assert_eq!(reply["exit"]["_tag"], "Success", "{reply}");
+    let mut payload = reference.clone();
+    payload["action"] = json!("update-branch");
+    payload["updateMethod"] = json!("rebase");
+    let reply = request(&mut socket, 12, "pullRequests.runAction", payload).await?;
+    assert_eq!(reply["exit"]["_tag"], "Success", "{reply}");
+    let recorded = forgejo_records.lock().unwrap().join("\n");
+    assert!(recorded.contains("\"merge_when_checks_succeed\":true"), "{recorded}");
+    assert!(recorded.contains("\"head_commit_id\":\"head42\""), "{recorded}");
+    assert!(recorded.contains("merge DELETE 42"), "{recorded}");
+    assert!(recorded.contains("update 42 style=rebase"), "{recorded}");
+
+    // Forgejo exposes no draft conversion or branch deletion, and stack
+    // scope is GitHub-only: all refuse at the provider/service gate.
+    for (id, extra) in [
+        (13, json!({ "action": "draft" })),
+        (14, json!({ "action": "delete-branch" })),
+        (
+            15,
+            json!({
+                "action": "merge", "stackNumber": 77,
+                "expectedStackHeads": [{ "number": 42, "headSha": "head42" }],
+            }),
+        ),
+    ] {
+        let mut payload = reference.clone();
+        payload
+            .as_object_mut()
+            .unwrap()
+            .extend(extra.as_object().unwrap().clone());
+        let reply = request(&mut socket, id, "pullRequests.runAction", payload).await?;
+        assert_eq!(reply["exit"]["_tag"], "Failure", "{reply}");
+    }
+
     drop(socket);
     serve.abort();
     forgejo_serve.abort();
+    Ok(())
+}
+
+/// Web forge panel action controls: the per-PR action form renders the
+/// backend's action set and posts through the same dispatch as WS
+/// `pullRequests.runAction` (fixture `gh` records the calls).
+#[cfg(unix)]
+#[tokio::test]
+async fn forge_panel_action_controls_run_through_fixture_gh() -> Result<()> {
+    use std::os::unix::fs::PermissionsExt as _;
+
+    let directory = tempfile::tempdir()?;
+    for arguments in [
+        ["init", "--quiet"].as_slice(),
+        &["remote", "add", "origin", "https://github.com/example/repo.git"],
+    ] {
+        assert!(std::process::Command::new("git")
+            .args(arguments)
+            .current_dir(directory.path())
+            .status()?
+            .success());
+    }
+    let capture_dir = directory.path().join("capture");
+    std::fs::create_dir_all(&capture_dir)?;
+    let fixture = directory.path().join("fixture-gh");
+    std::fs::write(
+        &fixture,
+        format!(
+            r#"#!/bin/sh
+printf '%s\n' "$*" >> "{cap}/args.log"
+if [ "$1" = "pr" ] && [ "$2" = "list" ]; then
+  printf '[{{"number":42,"title":"Fix the frobnicate","url":"https://github.com/example/repo/pull/42","state":"OPEN","isDraft":false,"author":{{"login":"hubot"}},"headRefName":"fix/frob","baseRefName":"main","labels":[],"statusCheckRollup":[],"createdAt":"2026-12-01T10:00:00Z","updatedAt":"2026-12-03T10:00:00Z"}}]\n'; exit 0;
+fi
+if [ "$1" = "pr" ]; then exit 0; fi
+echo "fixture gh: unsupported command: $*" >&2
+exit 1
+"#,
+            cap = capture_dir.display(),
+        ),
+    )?;
+    let mut perms = std::fs::metadata(&fixture)?.permissions();
+    perms.set_mode(0o755);
+    std::fs::set_permissions(&fixture, perms)?;
+    let _gh_guard = GhBinGuard::set(&fixture);
+
+    let store = Store::open(Path::new(":memory:"))?;
+    let project = store.add_project(directory.path().to_str().unwrap(), "Demo")?;
+    let thread = store.add_thread(
+        project.id,
+        &project.path,
+        &workbench::store::ThreadSettings {
+            title: "Panel PRs".into(),
+            provider: "codex".into(),
+            model: None,
+            writable: true,
+        },
+    )?;
+    let server = Server::new(store, directory.path().join("wt"), None, None)?;
+    let app = server.router();
+    let action_path = format!("/thread/{}/source-control/action", thread.id);
+
+    let page = text(get(&app, &format!("/thread/{}/source-control", thread.id)).await?).await?;
+    assert!(page.contains(&action_path), "{page}");
+    assert!(page.contains("Pull request actions"), "{page}");
+    assert!(page.contains("<option value=\"close\">"), "{page}");
+    assert!(page.contains("<option value=\"approve-workflows\">"), "{page}");
+    assert!(page.contains("Run action"), "{page}");
+
+    let response = form(&app, &action_path, "number=42&action=close&merge_method=merge".into()).await?;
+    assert_eq!(response.status(), StatusCode::OK);
+    let body = text(response).await?;
+    assert!(body.contains("Pull request action completed."), "{body}");
+    let args = std::fs::read_to_string(capture_dir.join("args.log"))?;
+    assert!(args.contains("pr close 42"), "{args}");
+
+    let response = form(&app, &action_path, "number=42&action=merge&merge_method=squash".into()).await?;
+    assert_eq!(response.status(), StatusCode::OK);
+    let args = std::fs::read_to_string(capture_dir.join("args.log"))?;
+    assert!(args.contains("pr merge 42 --squash"), "{args}");
+
+    let response = form(&app, &action_path, "number=42&action=bogus".into()).await?;
+    assert_eq!(response.status(), StatusCode::OK);
+    let body = text(response).await?;
+    assert!(body.contains("Could not run the pull request action"), "{body}");
     Ok(())
 }
 

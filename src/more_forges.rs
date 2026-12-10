@@ -784,8 +784,10 @@ pub(crate) async fn update_review(
     }
 }
 
-/// Comment on a pull request. Bitbucket only: Azure thread creation is
-/// not ported (the Azure detail capabilities already report no comment).
+/// Comment on a pull request. Bitbucket only: upstream's Azure driver
+/// reports `comment: false` and refuses the comment operation by design,
+/// so Azure refuses here too (verified against the pinned upstream
+/// `AzureDevOpsPullRequestProvider`).
 pub(crate) async fn comment_review(repo: &Repo, number: i64, comment: &str) -> Result<()> {
     anyhow::ensure!(number > 0, "pull request number must be positive");
     anyhow::ensure!(

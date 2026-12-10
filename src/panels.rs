@@ -82,6 +82,10 @@ pub(crate) fn routes() -> Router<App> {
             post(create_issue_form),
         )
         .route(
+            "/thread/{id}/source-control/action",
+            post(pr_action_form),
+        )
+        .route(
             "/thread/{id}/terminal",
             get(terminal_panel).post(terminal_form),
         )
@@ -1881,6 +1885,16 @@ struct CreatedPullRequest {
 }
 
 #[derive(Deserialize)]
+struct PrActionForm {
+    number: i64,
+    action: String,
+    #[serde(default)]
+    merge_method: Option<String>,
+    #[serde(default)]
+    update_method: Option<String>,
+}
+
+#[derive(Deserialize)]
 struct NewIssue {
     title: String,
     #[serde(default)]
@@ -2047,6 +2061,172 @@ impl RemoteForge {
         }
         .map_err(ApiError::operation)?;
         Ok(CreatedPullRequest { url })
+    }
+}
+
+impl RemoteForge {
+    /// Lifecycle actions this panel offers for one backend: the upstream
+    /// capability action set, minus actions with no backend here (GitLab
+    /// revert, every GitCafe action). The WS `runAction` dispatch carries
+    /// the same sets plus stack scope for GitHub.
+    fn actions(&self) -> &'static [&'static str] {
+        match self {
+            Self::GitHub => &[
+                "merge", "ready", "draft", "close", "reopen", "delete-branch",
+                "update-branch", "enable-auto-merge", "disable-auto-merge", "revert",
+                "approve-workflows",
+            ],
+            Self::Alternate(Repo {
+                kind: ForgeKind::Gitlab,
+                ..
+            }) => &[
+                "merge", "ready", "draft", "close", "reopen", "update-branch",
+                "enable-auto-merge", "disable-auto-merge", "delete-branch",
+            ],
+            Self::Alternate(Repo {
+                kind: ForgeKind::Forgejo,
+                ..
+            }) => &[
+                "merge", "close", "reopen", "update-branch", "enable-auto-merge",
+                "disable-auto-merge",
+            ],
+            Self::Cloud(repo) => match repo.kind {
+                more_forges::ForgeKind::BitbucketCloud => &["merge", "close"],
+                more_forges::ForgeKind::AzureDevOpsServices => &[
+                    "merge", "ready", "draft", "close", "reopen", "enable-auto-merge",
+                    "disable-auto-merge",
+                ],
+            },
+            Self::Gitcafe(_) => &[],
+            Self::CursorOrigin(_) => &["merge", "ready", "draft", "close", "reopen"],
+            Self::TanStackSource(_) => &[
+                "merge", "ready", "draft", "close", "reopen", "update-branch",
+                "enable-auto-merge", "disable-auto-merge", "revert",
+            ],
+        }
+    }
+
+    fn merge_methods(&self) -> &'static [&'static str] {
+        match self {
+            Self::GitHub | Self::Alternate(Repo { kind: ForgeKind::Forgejo, .. }) => {
+                &["merge", "squash", "rebase", "fast-forward"]
+            }
+            Self::Cloud(repo) if repo.kind == more_forges::ForgeKind::AzureDevOpsServices => {
+                &["merge", "squash"]
+            }
+            _ => &["merge", "squash", "rebase"],
+        }
+    }
+
+    fn update_methods(&self) -> &'static [&'static str] {
+        match self {
+            Self::Alternate(Repo {
+                kind: ForgeKind::Gitlab,
+                ..
+            }) => &["rebase"],
+            Self::GitHub
+            | Self::Alternate(Repo {
+                kind: ForgeKind::Forgejo,
+                ..
+            })
+            | Self::TanStackSource(_) => &["merge", "rebase"],
+            _ => &[],
+        }
+    }
+
+    /// Run one lifecycle action through the same backend dispatch the WS
+    /// `pullRequests.runAction` uses (minus stack scope, which the web
+    /// panel does not offer).
+    async fn run_action(
+        &self,
+        thread: &Thread,
+        number: i64,
+        action: &str,
+        merge_method: Option<&str>,
+        update_method: Option<&str>,
+    ) -> PanelResult<()> {
+        if number <= 0 {
+            return Err(ApiError::bad("pull request number must be positive"));
+        }
+        if !self.actions().contains(&action) {
+            return Err(ApiError::bad(format!(
+                "action {action} is not supported for this provider"
+            )));
+        }
+        let cwd = Path::new(&thread.cwd);
+        let merge_method = merge_method.map(str::trim).filter(|text| !text.is_empty());
+        let update_method = update_method.map(str::trim).filter(|text| !text.is_empty());
+        match self {
+            Self::GitHub => {
+                let repository = forge::repository_name_with_owner(cwd)
+                    .await
+                    .map_err(ApiError::operation)?;
+                let options = forge::PrRunActionOptions {
+                    merge_method: merge_method.map(str::to_string),
+                    expected_head_sha: None,
+                    stack_number: None,
+                    expected_stack_heads: Vec::new(),
+                    update_method: update_method.map(str::to_string),
+                    host: None,
+                };
+                forge::pr_run_action(cwd, &repository, number, action, &options)
+                    .await
+                    .map_err(ApiError::operation)
+            }
+            Self::Alternate(repo) => {
+                let (title, head_branch) = if repo.kind == ForgeKind::Gitlab {
+                    let detail = extra_forges::mr_detail(repo, number)
+                        .await
+                        .map_err(ApiError::operation)?;
+                    (Some(detail.review.title.clone()), detail.review.head_ref_name.clone())
+                } else {
+                    let detail = extra_forges::forgejo_detail(repo, number)
+                        .await
+                        .map_err(ApiError::operation)?;
+                    (Some(detail.review.title.clone()), detail.review.head_ref_name.clone())
+                };
+                extra_forges::run_action(
+                    repo,
+                    number,
+                    action,
+                    merge_method,
+                    update_method,
+                    None,
+                    title.as_deref(),
+                    head_branch.as_deref(),
+                )
+                .await
+                .map_err(ApiError::operation)
+            }
+            Self::Cloud(repo) => more_forges::run_action(repo, number, action, merge_method)
+                .await
+                .map_err(ApiError::operation),
+            Self::Gitcafe(_) => Err(ApiError::bad(
+                "pull request actions are not supported for this provider from the web panel",
+            )),
+            Self::CursorOrigin(repo) => {
+                crate::cursor_origin::run_action(cwd, repo, number, action, merge_method)
+                    .await
+                    .map_err(ApiError::operation)
+            }
+            Self::TanStackSource(repository) => {
+                let mut payload = serde_json::json!({ "action": action });
+                if let Some(method) = merge_method {
+                    payload["mergeMethod"] = serde_json::json!(method);
+                }
+                if let Some(method) = update_method {
+                    payload["updateMethod"] = serde_json::json!(method);
+                }
+                Box::pin(crate::tanstack_source::run_action(
+                    repository,
+                    number,
+                    action,
+                    &payload,
+                ))
+                .await
+                .map_err(ApiError::operation)
+            }
+        }
     }
 }
 
@@ -2236,6 +2416,47 @@ async fn create_issue_form(
     )))
 }
 
+async fn pr_action_form(
+    State(app): State<App>,
+    RoutePath(id): RoutePath<i64>,
+    headers: HeaderMap,
+    Form(form): Form<PrActionForm>,
+) -> PanelResult<Html<String>> {
+    let thread = app.thread(id)?;
+    let locale = locale(&app, &headers);
+    ensure_forge_edit(&thread)?;
+    let backend = RemoteForge::detect(Path::new(&thread.cwd)).await?;
+    let result = backend
+        .run_action(
+            &thread,
+            form.number,
+            form.action.trim(),
+            form.merge_method.as_deref(),
+            form.update_method.as_deref(),
+        )
+        .await;
+    let mut body = String::new();
+    match result {
+        Ok(()) => {
+            write!(body, "<p>{}</p>", tr(locale, "local.pull_request_action_done")).unwrap();
+        }
+        Err(error) => pre(
+            &mut body,
+            locale,
+            &tr(locale, "local.could_not_run_pull_request_action"),
+            error.message(),
+        ),
+    }
+    write!(
+        body,
+        r#"<p><a href="/thread/{}/source-control">{}</a></p>"#,
+        thread.id,
+        tr(locale, "local.open_source_control_for_thread")
+    )
+    .unwrap();
+    Ok(Html(panel(locale, backend.label(), &thread, &body)))
+}
+
 fn render_forge_result(
     locale: &str,
     thread: &Thread,
@@ -2410,6 +2631,56 @@ async fn render_forge_panel(
             for pr in prs {
                 body.push_str("<div>");
                 remote_link(&mut body, &pr.url, &format!("#{} {}", pr.number, pr.title));
+                if !thread.archived
+                    && thread.status != "running"
+                    && !backend.actions().is_empty()
+                {
+                    let action_options = backend
+                        .actions()
+                        .iter()
+                        .map(|action| {
+                            format!(
+                                "<option value=\"{}\">{}</option>",
+                                escape(action),
+                                escape(&pr_action_label(locale, action))
+                            )
+                        })
+                        .collect::<String>();
+                    let merge_options = backend
+                        .merge_methods()
+                        .iter()
+                        .map(|method| format!("<option value=\"{}\">{method}</option>", escape(method)))
+                        .collect::<String>();
+                    let update_field = if backend.update_methods().is_empty() {
+                        String::new()
+                    } else {
+                        let update_options = backend
+                            .update_methods()
+                            .iter()
+                            .map(|method| {
+                                format!("<option value=\"{}\">{method}</option>", escape(method))
+                            })
+                            .collect::<String>();
+                        format!(
+                            "<label>{} <select name=\"update_method\">{update_options}</select></label>",
+                            escape(&tr(locale, "local.update_branch"))
+                        )
+                    };
+                    write!(
+                        body,
+                        r#"<form class="workspace-forms" method="post" action="/thread/{id}/source-control/action">
+<input type="hidden" name="number" value="{}">
+<label>{} <select name="action">{action_options}</select></label>
+<label>{} <select name="merge_method">{merge_options}</select></label>
+{update_field}
+<button class="btn" type="submit">{}</button></form>"#,
+                        pr.number,
+                        escape(&tr(locale, "local.pr_actions")),
+                        escape(&tr(locale, "local.merge_method")),
+                        escape(&tr(locale, "local.run_action")),
+                    )
+                    .unwrap();
+                }
                 body.push_str("</div>");
             }
             body.push_str("</section>");
@@ -2780,6 +3051,26 @@ fn parse_token_usage(text: &str) -> Option<(u64, u64)> {
     let (input, output) = rest.split_once(" input / ")?;
     let output = output.strip_suffix(" output")?;
     Some((input.parse().ok()?, output.parse().ok()?))
+}
+
+/// Display label for one pull-request lifecycle action (upstream web
+/// action names; the literal action id stays the option value).
+fn pr_action_label(locale: &str, action: &str) -> String {
+    let id = match action {
+        "merge" => "local.merge_pull_request",
+        "ready" => "local.mark_ready_for_review",
+        "draft" => "local.convert_to_draft",
+        "close" => "close",
+        "reopen" => "local.reopen_pull_request",
+        "delete-branch" => "local.delete_branch",
+        "update-branch" => "local.update_branch",
+        "enable-auto-merge" => "local.enable_auto_merge",
+        "disable-auto-merge" => "local.disable_auto_merge",
+        "revert" => "local.revert_pull_request",
+        "approve-workflows" => "local.approve_workflows",
+        _ => return action.to_string(),
+    };
+    tr(locale, id)
 }
 
 pub(crate) fn remote_link(body: &mut String, url: &str, label: &str) {

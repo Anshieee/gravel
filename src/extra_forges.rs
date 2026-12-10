@@ -633,13 +633,17 @@ pub(crate) async fn comment_review(repo: &Repo, number: i64, body: &str) -> Resu
 
 /// Run one upstream pull-request action on GitLab or Forgejo.
 /// `title`/`head_branch` come from the caller's detail read (draft
-/// toggles and branch deletion need them). Actions a host cannot
+/// toggles and branch deletion need them); `update_method` selects the
+/// Forgejo update-branch style and `expected_head_sha` pins a Forgejo
+/// merge to the observed head (`head_commit_id`). Actions a host cannot
 /// perform refuse honestly instead of being faked.
 pub(crate) async fn run_action(
     repo: &Repo,
     number: i64,
     action: &str,
     merge_method: Option<&str>,
+    update_method: Option<&str>,
+    expected_head_sha: Option<&str>,
     title: Option<&str>,
     head_branch: Option<&str>,
 ) -> Result<()> {
@@ -760,22 +764,102 @@ async fn send_action(
             .await
         }
         (ForgeKind::Forgejo, "merge") | (ForgeKind::Forgejo, "enable-auto-merge") => {
+            // Upstream merge(): the repository default decides whether the
+            // head branch is deleted after merging, and the expected head
+            // rides along as `head_commit_id`. Forgejo merges before it
+            // deletes the branch, so a refused deletion still merged.
+            let delete_branch = {
+                let repo_bytes = send_bounded(
+                    &client,
+                    &validated,
+                    (Method::GET, &api_path(&validated, "")),
+                    None,
+                    token.as_deref(),
+                    MAX_RESPONSE_BYTES,
+                    "read repository for pull request merge",
+                )
+                .await?;
+                let repo_json: Value = serde_json::from_slice(&repo_bytes)
+                    .context("Forgejo returned unexpected repository output")?;
+                repo_json
+                    .get("default_delete_branch_after_merge")
+                    .and_then(Value::as_bool)
+                    .unwrap_or(false)
+            };
             let do_method = match merge_method {
                 Some("squash") => "squash",
                 Some("rebase") => "rebase",
                 Some("fast-forward") => "fast-forward-only",
                 _ => "merge",
             };
-            let mut payload = serde_json::json!({ "Do": do_method });
+            let mut payload = serde_json::json!({
+                "Do": do_method,
+                "delete_branch_after_merge": delete_branch,
+            });
+            if let Some(expected) = expected_head_sha.filter(|text| !text.trim().is_empty()) {
+                payload["head_commit_id"] = Value::String(expected.to_string());
+            }
             if action == "enable-auto-merge" {
                 payload["merge_when_checks_succeed"] = Value::Bool(true);
             }
-            send_action(&client, &validated, token.as_deref(), 
+            match send_action(&client, &validated, token.as_deref(),
                 Method::POST,
                 api_path(&validated, &format!("pulls/{number}/merge")),
                 Some(payload),
             )
             .await
+            {
+                Ok(()) => Ok(()),
+                Err(error) if delete_branch => {
+                    let pr_bytes = send_bounded(
+                        &client,
+                        &validated,
+                        (
+                            Method::GET,
+                            &api_path(&validated, &format!("pulls/{number}")),
+                        ),
+                        None,
+                        token.as_deref(),
+                        MAX_RESPONSE_BYTES,
+                        "re-read pull request after merge refusal",
+                    )
+                    .await?;
+                    let pr_json: Value = serde_json::from_slice(&pr_bytes)
+                        .context("Forgejo returned unexpected pull request output")?;
+                    if pr_json.get("merged").and_then(Value::as_bool).unwrap_or(false) {
+                        Ok(())
+                    } else {
+                        Err(error)
+                    }
+                }
+                Err(error) => Err(error),
+            }
+        }
+        (ForgeKind::Forgejo, "disable-auto-merge") => {
+            send_action(&client, &validated, token.as_deref(),
+                Method::DELETE,
+                api_path(&validated, &format!("pulls/{number}/merge")),
+                None,
+            )
+            .await
+        }
+        (ForgeKind::Forgejo, "update-branch") => {
+            let style = update_method.unwrap_or("merge");
+            anyhow::ensure!(
+                matches!(style, "merge" | "rebase"),
+                "invalid update method: {style}"
+            );
+            send_action(&client, &validated, token.as_deref(),
+                Method::POST,
+                api_path(&validated, &format!("pulls/{number}/update?style={style}")),
+                Some(serde_json::json!({})),
+            )
+            .await
+        }
+        // Forgejo's public API has no draft conversion endpoint and no
+        // branch deletion in its action set (upstream refuses these too).
+        (ForgeKind::Forgejo, "ready" | "draft" | "delete-branch") => {
+            bail!("Forgejo does not expose {action} through its API.")
         }
         (ForgeKind::Forgejo, "close") => {
             send_action(&client, &validated, token.as_deref(), 
@@ -1669,7 +1753,13 @@ fn forgejo_repo_path(repo: &ValidatedRepo) -> String {
 fn api_path(repo: &ValidatedRepo, tail: &str) -> String {
     match repo.kind {
         ForgeKind::Gitlab => format!("api/v4/projects/{}/{tail}", gitlab_project_path(repo)),
-        ForgeKind::Forgejo => format!("api/v1/repos/{}/{tail}", forgejo_repo_path(repo)),
+        ForgeKind::Forgejo => {
+            if tail.is_empty() {
+                format!("api/v1/repos/{}", forgejo_repo_path(repo))
+            } else {
+                format!("api/v1/repos/{}/{tail}", forgejo_repo_path(repo))
+            }
+        }
     }
 }
 

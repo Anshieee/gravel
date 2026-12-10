@@ -12625,6 +12625,63 @@ async fn pull_requests_run_action(app: &App, payload: &Value) -> Result<Value, S
         .and_then(Value::as_str)
         .map(str::trim)
         .filter(|text| !text.is_empty());
+    let update_method = payload
+        .get("updateMethod")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|text| !text.is_empty());
+    if let Some(method) = update_method
+        && !matches!(method, "merge" | "rebase")
+    {
+        return Err(format!("invalid pull request update method: {method}"));
+    }
+    // Stack scope (`stackNumber` + `expectedStackHeads`), gated as upstream
+    // `PullRequestService.runAction` gates it: GitHub stack actions and
+    // stack auto-merge capabilities only, merge/update-branch (or the
+    // auto-merge pair), expected heads pinned (except disabling), and
+    // stack update-branch is always a rebase.
+    let stack_number = payload
+        .get("stackNumber")
+        .and_then(Value::as_i64)
+        .filter(|number| *number > 0);
+    if payload.get("stackNumber").is_some() && stack_number.is_none() {
+        return Err("invalid pull request stack number".to_string());
+    }
+    let expected_stack_heads: Vec<(i64, String)> = match payload.get("expectedStackHeads") {
+        None => Vec::new(),
+        Some(Value::Array(items)) => {
+            let mut parsed = Vec::with_capacity(items.len());
+            for item in items {
+                let number = item.get("number").and_then(Value::as_i64).filter(|n| *n > 0);
+                let head_sha = item
+                    .get("headSha")
+                    .and_then(Value::as_str)
+                    .map(str::trim)
+                    .filter(|text| !text.is_empty());
+                match (number, head_sha) {
+                    (Some(number), Some(head_sha)) => {
+                        parsed.push((number, head_sha.to_string()));
+                    }
+                    _ => return Err("invalid expected stack heads".to_string()),
+                }
+            }
+            parsed
+        }
+        Some(_) => return Err("invalid expected stack heads".to_string()),
+    };
+    if stack_number.is_some() {
+        let stack_auto_merge = matches!(action, "enable-auto-merge" | "disable-auto-merge");
+        if resolved.identity.kind != "github"
+            || !(matches!(action, "merge" | "update-branch") || stack_auto_merge)
+            || (expected_stack_heads.is_empty() && action != "disable-auto-merge")
+            || (action == "update-branch" && update_method != Some("rebase"))
+        {
+            return Err(
+                "This stack action is not supported or has no expected head revision."
+                    .to_string(),
+            );
+        }
+    }
     let cwd = std::path::Path::new(&resolved.project.path);
     match resolved.identity.kind.as_str() {
         "cursor-origin" => {
@@ -12644,16 +12701,17 @@ async fn pull_requests_run_action(app: &App, payload: &Value) -> Result<Value, S
             .map_err(|error| format!("{error:#}"))?;
         }
         "github" => {
-            crate::forge::pr_run_action(
-                cwd,
-                &resolved.repository,
-                resolved.number,
-                action,
-                merge_method,
-                expected_head_sha,
-            )
-            .await
-            .map_err(|error| format!("{error:#}"))?;
+            let options = crate::forge::PrRunActionOptions {
+                merge_method: merge_method.map(str::to_string),
+                expected_head_sha: expected_head_sha.map(str::to_string),
+                stack_number,
+                expected_stack_heads: expected_stack_heads.clone(),
+                update_method: update_method.map(str::to_string),
+                host: Some(resolved.identity.host.clone()),
+            };
+            crate::forge::pr_run_action(cwd, &resolved.repository, resolved.number, action, &options)
+                .await
+                .map_err(|error| format!("{error:#}"))?;
         }
         "gitlab" | "forgejo" => {
             let Some(repo) = crate::extra_forges::detect(cwd)
@@ -12697,6 +12755,8 @@ async fn pull_requests_run_action(app: &App, payload: &Value) -> Result<Value, S
                 resolved.number,
                 action,
                 merge_method,
+                update_method,
+                expected_head_sha,
                 current_title.as_deref(),
                 head_branch.as_deref(),
             )

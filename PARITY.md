@@ -1,5 +1,88 @@
 # Workbench parity tracker
 
+## Handoff (2026-12-10, Forge/PR residuals batch)
+
+Current exact status-column counts: **140 Exercised / 345 Partial / 27
+Pending / 0 Unverified** (counted from the status column after this
+batch's edits; total unchanged at 512). `cargo test` is green (397 unit
+passed + 2 ignored, 127 HTTP, 3 i18n; mobile 54 unit + 12 behavior) and
+`cargo build` succeeds; the worktree is clean at the commit that records
+this handoff. No provider cap was hit.
+
+Batch-order note: this batch ran the handoff's item 2 before item 1
+(batch-4 precedent), because `preview.list` cannot honestly close yet:
+its named gaps need the agent-control subsystem (upstream ServerBrowser
+automation — `automationOwner`, per-agent limits, opener/reveal plumbing,
+~4,200 lines plus the MCP preview toolkit) and a desktop webview host
+this eframe desktop does not have, so Exercised could not move on it
+this batch. It stays first below with that prerequisite arc stated.
+
+Just finished (Forge/PR residuals): `pullRequests.runAction` moves
+Partial → Exercised. GitHub stack actions landed (`includeStack`):
+stack pin validation ported from `githubStackActions.ts` (stack number,
+top-layer rule for update-branch, expected-head pins per open layer,
+draft refusal), merge via `PUT pulls/{n}/merge-async` + polled uuid
+with upstream backoff/deadline and its pending/failed error texts,
+enable-auto-merge via the `includeStack: true` GraphQL mutation with
+the already-mergeable fallback to stack merge, disable-auto-merge with
+`includeStack: true`, and update-branch through the branch-access check
+plus a ported cascade rebase (`githubStackRebase.ts`: scratch-repo
+fetch, per-layer replay onto the new parent, force-with-lease pushes,
+conflict abort). `approve-workflows` now ports upstream's full
+rechecks: unique-head filtering over `PullRequestHeads`, run-list
+bounds and PR-association filtering, and a per-run head re-read +
+re-list before each approval (head-changed refusal). Forgejo gained
+disable-auto-merge (`DELETE pulls/{n}/merge`), update-branch
+(`POST .../update?style=`), and upstream's merge body
+(`delete_branch_after_merge` from the repo default, `head_commit_id`
+pin, merged-recheck when a deletion refusal follows a landed merge);
+draft/delete-branch refuse with upstream's unsupported message —
+upstream's Forgejo API has no draft conversion endpoint and its action
+set has no delete-branch, so the earlier "Forgejo draft/delete-branch"
+framing is narrowed to those refusals. Azure comment threads were
+verified against pinned upstream: its driver reports `comment: false`
+and refuses the comment operation by design, so this port's refusal is
+parity, not a gap (asserted in the Azure fixture test; the comment
+row's wording corrected). Web action controls landed on the forge
+panels: per-PR action forms (backend action set, merge/update methods)
+posting to `/thread/{id}/source-control/action` through the same
+dispatch as WS runAction, with new `local.*` strings in all 11 catalogs.
+Exercised by the extended `pull_requests_run_action..._with_fixture_gh`
+(stack PUT/poll captured, moved-pin refusal before any write,
+enable/disable `includeStack` captured, update-branch gate + access
+refusal, approve head-changed refusal), the Forgejo/Azure fixture
+extensions, new unit tests
+`cascade_rebase_replays_layers_onto_new_base_and_pushes_with_lease` +
+`cascade_rebase_conflict_aborts_without_pushing` (real git against a
+bare remote), new `forge_panel_action_controls_run_through_fixture_gh`,
+and a scratch-binary Chromium run at 1440×1000 side-by-side with
+upstream 3773 (`/home/t3code/workbench-forge2-verification/`: workbench
+source-control panel with action controls applied live, a real POST
+recorded `pr close 42` at the fixture, upstream pull-requests inbox).
+Stated simplifications are in the row (Azure auto-complete REST
+analogue with live acceptance needing owner credentials, cascade
+remote via checkout origin + `gh auth token`, REST-only run listing,
+no stack scope on the web panel, WS stack update-branch exercised
+through gates/access with rebase mechanics unit-proven).
+
+Mid-flight: none.
+
+Next three batches:
+1. `preview.list` arc: automation ownership metadata on open/list
+   (internal `automationOwner` param, per-agent/server tab limits,
+   `openerTabId`/`revealRequest`, sorted-by-`updatedAt` list) behind a
+   scoped agent-control slice, then desktop-host surfaces
+   (markHeadless/announce equivalents) — needs a desktop browser host
+   for the last piece; the MCP preview toolkit scope decision comes
+   first.
+2. Settings → General completion: project-grouping/order and the
+   Working-section control, per-thread OS notification suppression
+   while focused, and the inline browser-permission prompt.
+3. `_chat.pull-requests.tsx` global inbox completion: filters/stacks/
+   detail/checks parity on the web panel (WS reads already exercised).
+
+The `Needs owner input` table below remains the single ask list.
+
 ## Handoff (2026-12-10, Appearance completion batch)
 
 Current exact status-column counts: **139 Exercised / 346 Partial / 27
@@ -1687,9 +1770,9 @@ Rust analogues: forge panels + `/api/v1/threads/{id}/forge*`
 | `pullRequests.filesViewed` | WS (`src/ws.rs` → `forge::pr_files_viewed`: paged GraphQL `viewerViewedState`, 5-page cap → `truncated`, VIEWED/DISMISSED mapping ported; non-GitHub → upstream's "does not track" defect) | Partial | Exercised 2026-12-09 by the fixture-gh websocket test (viewed/unviewed/dismissed rows). Gaps: environment-local viewed store not implemented (GitHub host store only), typed errors not reproduced |
 | `pullRequests.setFilesViewed` | WS (`src/ws.rs` → `forge::pr_set_files_viewed`: PR node-id read, then one aliased mark/unmark GraphQL mutation, last-toggle-wins per path; ≤500 files validated) | Partial | Same fixture test (captured mutation document + node id + paths). Gaps as filesViewed; `revision` ignored (host store has no revision concept upstream either) |
 | `pullRequests.changeBreakdown` | WS (`src/ws.rs` → `forge::pr_file_stats` paged GraphQL + `forge::classify_changed_file`/`summarize_changed_files` ported from upstream `changedFileKind.ts`) | Partial | Exercised 2026-12-09 by the fixture-gh websocket test (all five buckets) and `forge::tests::classify_changed_file_matches_upstream_buckets`. Gaps: truncated (>5 pages) → null like upstream; non-GitHub → null (no file-stats driver) |
-| `pullRequests.runAction` | WS routes actions per provider: Cursor Origin (`cursor_origin::run_action`), TanStack Source, GitHub (`forge::pr_run_action`: merge with method + expected-head pin, ready/draft/close/reopen, enable/disable auto-merge, update-branch, delete-branch, revert via the GraphQL `revertPullRequest` mutation on the PR node id, approve-workflows listing action-required runs for the head and approving each), GitLab/Forgejo REST (`extra_forges::run_action`), Bitbucket Cloud REST (`more_forges::run_action`: merge with upstream merge-strategy mapping, decline; other actions refused per its action set), Azure DevOps REST (`more_forges::run_action`: completed/abandoned/active status, draft flags, auto-complete via profile id + completionOptions, update-branch no-op as upstream's empty-args update); `replyWithSummary` returns the post-action summary | Partial | Cursor Origin + TanStack fixtures, 2026-12-10 `pull_requests_run_action_update_and_comment_with_fixture_gh` extended (revert mutation captured with the node id; approve-workflows lists `status=action_required` runs for the head sha/branch and POSTs each approve), loopback-recorded GitLab/Forgejo writes, and 2026-12-10 recorded writes in `bitbucket_detail_checks_and_summary_over_websocket_with_loopback_fixture` (merge squash strategy, decline, draft refused) and `azure_detail_and_summary_over_websocket_with_loopback_fixture` (completed+squashMerge, abandoned, active, isDraft both ways, autoCompleteSetBy set/cleared, revert refused). Writes require an operator. Gaps: approve-workflows omits upstream's unique-head + per-run re-read rechecks; Azure auto-complete is the REST analogue of upstream's `az` flags (live acceptance unverified, needs owner credentials); stack auto-merge `includeStack` behaviour, Forgejo draft/update-branch/delete-branch, and web action controls |
+| `pullRequests.runAction` | WS routes actions per provider: Cursor Origin (`cursor_origin::run_action`), TanStack Source, GitHub (`forge::pr_run_action`: merge with method + expected-head pin, ready/draft/close/reopen, enable/disable auto-merge, update-branch, delete-branch, revert via the GraphQL `revertPullRequest` mutation on the PR node id, approve-workflows with upstream's unique-head check + per-run head re-read/re-list; native stack actions when `stackNumber`+`expectedStackHeads` are sent — pin validation, `merge-async` PUT + poll, enable/disable auto-merge with GraphQL `includeStack: true`, update-branch branch-access check + cascade rebase), GitLab/Forgejo REST (`extra_forges::run_action`: Forgejo merge carries `delete_branch_after_merge` from the repo default + `head_commit_id` pin with merged-recheck on refusal, disable-auto-merge `DELETE pulls/{n}/merge`, update-branch `POST pulls/{n}/update?style=`; draft/delete-branch refused as upstream refuses them), Bitbucket Cloud REST (`more_forges::run_action`: merge with upstream merge-strategy mapping, decline; other actions refused per its action set), Azure DevOps REST (`more_forges::run_action`: completed/abandoned/active status, draft flags, auto-complete via profile id + completionOptions, update-branch no-op as upstream's empty-args update); `replyWithSummary` returns the post-action summary; the web forge panels (`panels.rs` `RemoteForge::run_action` + per-PR action form) dispatch the same backends | Exercised | Cursor Origin + TanStack fixtures, 2026-12-10 `pull_requests_run_action_update_and_comment_with_fixture_gh` extended (revert mutation captured with the node id; approve-workflows unique-head/head-changed refusals with the fixture head moving mid-approval; stack merge PUT+poll captured, moved-head pin refused before any write, stack enable/disable `includeStack: true` captured, stack update-branch rebase gate + branch-access refusal), loopback-recorded GitLab writes, Forgejo writes in `forgejo_detail_checks_and_summary_over_websocket_with_loopback_fixture` (delete-branch-after-merge default + head_commit_id in the merge body, DELETE merge for disable, `update?style=rebase`, draft/delete-branch/stackNumber refused), recorded Bitbucket writes in `bitbucket_detail_checks_and_summary_over_websocket_with_loopback_fixture` (merge squash strategy, decline, draft refused) and recorded Azure writes in `azure_detail_and_summary_over_websocket_with_loopback_fixture` (completed+squashMerge, abandoned, active, isDraft both ways, autoCompleteSetBy set+cleared, revert refused), cascade-rebase unit tests `cascade_rebase_replays_layers_onto_new_base_and_pushes_with_lease` + `cascade_rebase_conflict_aborts_without_pushing` (real git against a local bare remote), web controls in `forge_panel_action_controls_run_through_fixture_gh` plus a live scratch-server POST (`pr close 42` captured; screenshots `/home/t3code/workbench-forge2-verification/{workbench-source-control,upstream-pull-requests}.png`). Writes require an operator. Stated simplifications: Azure auto-complete is the REST analogue of upstream's `az` flags (live acceptance unverified — owner credentials); the cascade rebase pushes through the checkout's origin URL when resolvable (token via `gh auth token` in git-config env, upstream's `credentialFor` role) and its WS path is exercised through the gates/access refusal (no live GitHub stack exists here — the rebase mechanics are unit-exercised against a bare remote); approve-workflows always lists runs over REST (upstream's detail-read run cache is an optimization with the same result); the web panel offers no stack scope (stack actions ride WS, as upstream gates them to stack-aware clients) |
 | `pullRequests.update` | WS (`src/ws.rs` via `pr_write_target`: full refs resolve any state, repository-less refs fall back to the listed row; GitHub `forge::pr_update` via `gh pr edit`, GitLab PUT / Forgejo PATCH via `extra_forges::update_review`, Bitbucket partial PUT / Azure PATCH via `more_forges::update_review`, Cursor Origin existing path; maintainerCanModify refused) | Exercised | 2026-12-09 defect path plus 2026-12-10 `pull_requests_run_action_update_and_comment_with_fixture_gh` (captured `pr edit 42 --title=…` + body file; maintainerCanModify refused), loopback-recorded GitLab/Forgejo title updates, and 2026-12-10 recorded Bitbucket PUT (title-only, no description key) and Azure PATCH title writes in their loopback detail tests |
-| `pullRequests.comment` | WS (`src/ws.rs` via `pr_write_target`: GitHub `forge::pr_comment` via `gh pr comment --body-file`, GitLab MR notes / Forgejo issue comments via `extra_forges::comment_review`, Bitbucket `content.raw` comments via `more_forges::comment_review`, Cursor Origin existing path) | Exercised | 2026-12-09 defect path plus the same 2026-12-10 fixture test (captured `pr comment 42` + body file), loopback-recorded GitLab note / Forgejo comment writes, the Cursor Origin loopback fixture, and the 2026-12-10 recorded Bitbucket comment write. Azure comments remain unsupported (thread creation not ported; the Azure detail capabilities already report `comment: false`) |
+| `pullRequests.comment` | WS (`src/ws.rs` via `pr_write_target`: GitHub `forge::pr_comment` via `gh pr comment --body-file`, GitLab MR notes / Forgejo issue comments via `extra_forges::comment_review`, Bitbucket `content.raw` comments via `more_forges::comment_review`, Cursor Origin existing path) | Exercised | 2026-12-09 defect path plus the same 2026-12-10 fixture test (captured `pr comment 42` + body file), loopback-recorded GitLab note / Forgejo comment writes, the Cursor Origin loopback fixture, and the 2026-12-10 recorded Bitbucket comment write. Azure comments refuse exactly as upstream refuses them (its driver reports `comment: false` and its comment operation is unsupported by design — verified in the pinned upstream provider and asserted in `azure_detail_and_summary_over_websocket_with_loopback_fixture`: detail `capabilities.comment == false` and a comment attempt fails); the earlier 'thread creation not ported' framing is withdrawn |
 | `pullRequests.updateComment` | WS (`src/ws.rs` → `forge::pr_update_comment`: belongs-to-PR subject check, then `UpdateIssueComment`/`UpdatePullRequestReviewComment` mutation by kind) | Partial | Exercised 2026-12-09 by the fixture-gh websocket test (both kinds captured; wrong-PR subject refused). Gaps: capability/viewer-permission gating replaced by GitHub-only + belongs check; typed errors not reproduced |
 | `pullRequests.submitReview` | WS (`src/ws.rs` → `forge::pr_submit_review` via REST `POST …/pulls/{n}/reviews`, porting `buildReviewSubmission`: verdict events, added/deleted/context sides, one-line range collapse; `expectedHeadSha` pinned against the summary read with upstream's exact refusal) | Partial | Same fixture test (APPROVE + commit_id, collapsed range, LEFT context line, stale-head refusal). Gaps: GitHub only; viewer verdict permission not checked |
 | `pullRequests.replyToThread` | WS (`src/ws.rs` → `forge::pr_reply_to_thread`: belongs check + `addPullRequestReviewThreadReply`) | Partial | Same fixture test (mutation captured). Gaps as updateComment |

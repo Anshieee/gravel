@@ -14,7 +14,9 @@ interactive browser can copy its selection to the client; and mobile has
 a thread-settings editor. Verified with headless Chromium screenshots:
 notifications side-by-side General (`workbench-notification-verification/`),
 media preview (`workbench-media-verification/image-preview.png`), file
-search (`file-search.png`), usage (`workbench-usage.png`). Final state:
+search (`file-search.png`), usage (`workbench-usage.png`). General also
+gained the sidebar navigation-entry and confirmation toggles, and the
+settings search now filters rows as well as section names. Final state:
 `cargo test` green 374 unit + 49 HTTP, mobile 52 unit + 10 behavior,
 desktop 8. The `Needs owner input` table below is the one ask list for
 externally blocked work.

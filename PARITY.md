@@ -1,5 +1,23 @@
 # Workbench parity tracker
 
+## Handoff (2026-12-10, row-close sweep)
+
+After the tracker-quality correction, stopped adding rows and closed 14
+status cells to **Exercised** with named end-to-end checks:
+`_chat.settings.archived.tsx`, `auth.post revokeClient`,
+`mcpOAuth.get mcpProtectedResource`, `mcpOAuth.post revoke`,
+`vcs.removeWorktree`, `server.removeKeybinding`,
+`projects.get snapshot`, scheduler persistence,
+`auth.post webSocketTicket`, `auth.post webSocketTicketFor`,
+`server.getProviderRuntimeModeLimits`, `review.getBranchCommits`,
+`filesystem.getMetadata`, and `server.getStorageCleanupReport`.
+Implementation work behind those closures: transactional archived-thread
+delete, SQLite-persisted websocket tickets, real runtime-mode limits,
+default-branch commit ranges with a local main/master fallback, MIME
+metadata, persisted cleanup reports, and the tests named on each row.
+Current exact status-column counts: 16 Exercised / 460 Partial / 27
+Pending / 7 Unverified. `cargo test` green; worktree clean.
+
 ## Handoff (2026-12-10, Partial sweep)
 
 Worked the largest user-visible Partial rows with real UI/behaviour:

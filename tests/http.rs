@@ -13180,6 +13180,213 @@ async fn general_notifications_preferences_persist_and_drive_the_client_script()
     Ok(())
 }
 
+/// General → Sidebar (project grouping/order, Working section) persists
+/// as cookies and drives the workspace sidebar: the new-thread picker and
+/// the boring-sidebar folders merge projects by repository identity, and
+/// the notifications script gates delivery on app focus/active thread
+/// with an inline browser-permission prompt.
+#[tokio::test]
+async fn general_sidebar_grouping_order_working_shelf_and_notification_focus() -> Result<()> {
+    fn git(dir: &std::path::Path, args: &[&str]) -> Result<()> {
+        let output = std::process::Command::new("git")
+            .args(args)
+            .current_dir(dir)
+            .output()?;
+        assert!(
+            output.status.success(),
+            "git {args:?}: {}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        Ok(())
+    }
+
+    let directory = tempfile::tempdir()?;
+    let root = directory.path().join("repo-a");
+    let sub = root.join("packages").join("web");
+    std::fs::create_dir_all(&sub)?;
+    git(&root, &["init", "-q", "-b", "main"])?;
+    git(
+        &root,
+        &["remote", "add", "origin", "https://github.com/acme/demo.git"],
+    )?;
+
+    let store = Store::open(Path::new(":memory:"))?;
+    let root_project = store.add_project(root.to_str().unwrap(), "Demo root")?;
+    let sub_project = store.add_project(sub.to_str().unwrap(), "Demo web")?;
+    let mut root_thread_id = 0;
+    for (project, title) in [
+        (&root_project, "Root thread"),
+        (&sub_project, "Web thread"),
+    ] {
+        let thread = store.add_thread(
+            project.id,
+            &project.path,
+            &workbench::store::ThreadSettings {
+                title: title.into(),
+                provider: "codex".into(),
+                model: None,
+                writable: true,
+            },
+        )?;
+        if project.id == root_project.id {
+            root_thread_id = thread.id;
+        }
+    }
+    let router = Server::new(store, directory.path().join("worktrees"), None, None)?.router();
+
+    // The Sidebar section renders the upstream rows with upstream
+    // defaults selected (repository grouping, last-user-message order,
+    // Working section on), and the notification form carries the
+    // inline-permission message slot.
+    let page = text(get(&router, "/settings/general").await?).await?;
+    for needle in [
+        "Project grouping",
+        "Combine matching repositories across environments.",
+        "Group by repository",
+        "Group by repository path",
+        "Keep separate",
+        "Project order",
+        "Order of projects in the sidebar project picker and command palette.",
+        "Last user message",
+        "Created at",
+        "Working section",
+        "Fold working and monitoring threads into a Working section.",
+        "The boring sidebar in Labs has no Working section.",
+        "notification-permission-message",
+    ] {
+        assert!(page.contains(needle), "missing {needle}: {page}");
+    }
+    assert!(page.contains("value=\"repository\" selected"), "{page}");
+    assert!(page.contains("value=\"updated_at\" selected"), "{page}");
+    assert!(page.contains("name=\"working_shelf\" value=\"1\" checked"), "{page}");
+
+    // Grouping/order persist as cookies, reflect back selected, and
+    // refuse unknown literals.
+    let response = form(
+        &router,
+        "/settings/general",
+        "project_grouping=separate".to_string(),
+    )
+    .await?;
+    assert_eq!(response.status(), StatusCode::SEE_OTHER);
+    let cookie = response.headers()[header::SET_COOKIE].to_str()?.to_string();
+    assert!(cookie.starts_with("workbench_project_grouping=separate"), "{cookie}");
+    let response = form(
+        &router,
+        "/settings/general",
+        "project_sort=created_at".to_string(),
+    )
+    .await?;
+    let cookie = response.headers()[header::SET_COOKIE].to_str()?.to_string();
+    assert!(cookie.starts_with("workbench_project_sort=created_at"), "{cookie}");
+    for body in ["project_grouping=bogus", "project_sort=bogus"] {
+        let response = form(&router, "/settings/general", body.to_string()).await?;
+        assert_eq!(response.status(), StatusCode::BAD_REQUEST, "{body}");
+    }
+
+    // The Working-section checkbox is its own form: unchecked writes 0
+    // without touching the in-app-notification cookie.
+    let response = form(
+        &router,
+        "/settings/general",
+        "working_shelf_form=1".to_string(),
+    )
+    .await?;
+    let cookies: Vec<String> = response
+        .headers()
+        .get_all(header::SET_COOKIE)
+        .iter()
+        .filter_map(|value| value.to_str().ok())
+        .map(str::to_string)
+        .collect();
+    assert!(
+        cookies.iter().any(|cookie| cookie.starts_with("workbench_working_shelf=0")),
+        "{cookies:?}"
+    );
+    assert!(
+        !cookies.iter().any(|cookie| cookie.starts_with("workbench_in_app_notifications")),
+        "working-shelf save must not flip in-app notifications: {cookies:?}"
+    );
+    let response = form(
+        &router,
+        "/settings/general",
+        "working_shelf_form=1&working_shelf=1".to_string(),
+    )
+    .await?;
+    let cookie = response.headers()[header::SET_COOKIE].to_str()?.to_string();
+    assert!(cookie.starts_with("workbench_working_shelf=1"), "{cookie}");
+
+    async fn workspace_with_cookies(
+        router: &axum::Router,
+        cookies: &str,
+    ) -> Result<String> {
+        let response = router
+            .clone()
+            .oneshot(
+                Request::get("/")
+                    .header(header::HOST, "127.0.0.1:7878")
+                    .header(header::COOKIE, cookies)
+                    .body(Body::empty())?,
+            )
+            .await?;
+        text(response).await
+    }
+
+    let root_link = format!("/new?project={}", root_project.id);
+    let sub_link = format!("/new?project={}", sub_project.id);
+
+    // Picker: default (repository) grouping merges the subfolder project
+    // into the repository group anchored at the root project;
+    // repository_path and separate keep both entries.
+    let page = text(get(&router, "/").await?).await?;
+    assert!(page.contains(&root_link), "picker offers the group root: {page}");
+    assert!(!page.contains(&sub_link), "repository grouping merges the subfolder: {page}");
+    for mode in ["repository_path", "separate"] {
+        let page = workspace_with_cookies(
+            &router,
+            &format!("workbench_project_grouping={mode}"),
+        )
+        .await?;
+        assert!(page.contains(&root_link), "{mode} picker root: {page}");
+        assert!(page.contains(&sub_link), "{mode} picker keeps the subfolder: {page}");
+    }
+
+    // Boring-sidebar folders follow the same grouping.
+    let folders = |page: &str| page.matches("class=\"sidebar-folder\"").count();
+    let page = workspace_with_cookies(&router, "workbench_boring_sidebar=1").await?;
+    assert_eq!(folders(&page), 1, "repository grouping folds to one folder: {page}");
+    assert!(page.contains("Demo root"), "{page}");
+    for mode in ["repository_path", "separate"] {
+        let page = workspace_with_cookies(
+            &router,
+            &format!("workbench_boring_sidebar=1; workbench_project_grouping={mode}"),
+        )
+        .await?;
+        assert_eq!(folders(&page), 2, "{mode} keeps two folders: {page}");
+    }
+
+    // The notifications script carries the focused-thread gate and the
+    // inline permission prompt (upstream NotificationSettings copy).
+    let script = text(get(&router, "/workbench-notifications.js").await?).await?;
+    for needle in [
+        "document.hasFocus()",
+        "isActiveThread",
+        "deliveryPlan",
+        "isSecureContext",
+        "Notifications need a supported browser over HTTPS, or the desktop app. Sound only is still available.",
+        "Allow notifications in your browser or system settings, then choose this option again. Sound only is still available.",
+        "Notifications are unavailable in this browser. Sound only is still available.",
+    ] {
+        assert!(script.contains(needle), "missing {needle}: {script}");
+    }
+
+    // The suppression gate only matters where a thread is open, so the
+    // notifications script must load on thread pages too.
+    let page = text(get(&router, &format!("/?thread={root_thread_id}")).await?).await?;
+    assert!(page.contains("/workbench-notifications.js"), "{page}");
+    Ok(())
+}
+
 #[tokio::test]
 async fn thread_composer_has_an_inline_provider_model_picker() -> Result<()> {
     let directory = tempfile::tempdir()?;

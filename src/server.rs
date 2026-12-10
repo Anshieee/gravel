@@ -1606,6 +1606,9 @@ async fn render_workspace(
         devices_enabled: crate::ws::device_prefs(&app).enabled,
         appearance: crate::settings_ui::theme_from_headers(&headers).as_str(),
         boring_sidebar: crate::settings_ui::boring_sidebar_from_headers(&headers),
+        project_grouping: crate::settings_ui::project_grouping_from_headers(&headers),
+        project_sort: crate::settings_ui::project_sort_from_headers(&headers),
+        working_shelf: crate::settings_ui::working_shelf_from_headers(&headers),
         thread_details: Some(
             crate::settings_ui::thread_details_from_headers(&headers),
         ),

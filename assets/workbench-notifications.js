@@ -33,9 +33,23 @@
 
   let audio = null;
 
-  function beep() {
+  // Called from a gesture so browsers allow later background playback
+  // (upstream `unlockNotificationAudio`).
+  function unlockAudio() {
     try {
       audio = audio || new (window.AudioContext || window.webkitAudioContext)();
+      if (audio.state === "suspended") void audio.resume().catch(() => {});
+    } catch {
+      /* sound is best-effort */
+    }
+  }
+  document.addEventListener("pointerdown", unlockAudio);
+  document.addEventListener("keydown", unlockAudio);
+
+  function beep() {
+    try {
+      unlockAudio();
+      if (!audio || audio.state !== "running") return;
       const oscillator = audio.createOscillator();
       const gain = audio.createGain();
       oscillator.frequency.value = 880;
@@ -87,10 +101,44 @@
     }
   }
 
+  // The thread open in this window (`?thread=<id>` in the workspace
+  // shell), mirroring upstream's active-route thread.
+  function activeThreadId() {
+    return new URLSearchParams(window.location.search).get("thread") || "";
+  }
+
+  function isActiveThread(delivery) {
+    const active = activeThreadId();
+    return active !== "" && String(delivery.threadId ?? "") === active;
+  }
+
+  function appFocused() {
+    return document.visibilityState === "visible" && document.hasFocus();
+  }
+
+  // Upstream `ThreadNotificationCoordinator.present` gating: sound plays
+  // regardless; a toast only shows while the app is focused and the
+  // delivery is for another thread; an OS notification is suppressed
+  // while the app is focused (the open thread needs no alert) — so the
+  // focused thread itself only ever gets the sound.
+  function deliveryPlan(delivery) {
+    const focused = appFocused();
+    const toast = inAppEnabled() && focused && !isActiveThread(delivery);
+    return {
+      sound: wantsSound(),
+      toast,
+      os: wantsNotifications() && !focused && !toast,
+    };
+  }
+
   function deliver(delivery) {
-    if (inAppEnabled()) toast(delivery);
-    osNotify(delivery);
-    if (wantsSound()) beep();
+    const plan = deliveryPlan(delivery);
+    if (plan.sound) beep();
+    if (plan.toast) {
+      toast(delivery);
+      return;
+    }
+    if (plan.os) osNotify(delivery);
   }
 
   async function poll() {
@@ -123,7 +171,47 @@
     requestPermission: () => (typeof Notification === "undefined"
       ? Promise.resolve("unsupported")
       : Notification.requestPermission()),
+    isActiveThread,
+    deliveryPlan,
   };
+
+  // Inline browser-permission prompt (upstream `NotificationSettings`):
+  // choosing a mode with desktop notifications asks the browser first;
+  // the save only proceeds when permission is granted, and the row
+  // explains itself otherwise. Sound modes unlock audio on the gesture.
+  document.addEventListener("submit", (event) => {
+    const form = event.target;
+    if (!(form instanceof HTMLFormElement)) return;
+    const select = form.querySelector('select[name="notification_mode"]');
+    if (!select) return;
+    const value = select.value;
+    if (value === "sound" || value === "notifications-and-sound") unlockAudio();
+    if (value !== "notifications" && value !== "notifications-and-sound") return;
+    const message = form.querySelector(".notification-permission-message");
+    const show = (text) => {
+      if (message) {
+        message.textContent = text;
+        message.hidden = false;
+      }
+    };
+    if (typeof Notification === "undefined" || !window.isSecureContext) {
+      event.preventDefault();
+      show("Notifications need a supported browser over HTTPS, or the desktop app. Sound only is still available.");
+      return;
+    }
+    if (Notification.permission === "granted") return;
+    event.preventDefault();
+    Promise.resolve()
+      .then(() => Notification.requestPermission())
+      .then((permission) => {
+        if (permission === "granted") {
+          form.submit();
+        } else {
+          show("Allow notifications in your browser or system settings, then choose this option again. Sound only is still available.");
+        }
+      })
+      .catch(() => show("Notifications are unavailable in this browser. Sound only is still available."));
+  });
 
   if (document.readyState === "loading") {
     document.addEventListener("DOMContentLoaded", () => {

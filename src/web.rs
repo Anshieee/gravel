@@ -61,6 +61,18 @@ pub struct Page<'a> {
     /// Boring-sidebar lab: group the main thread list into project
     /// folders (pinned stay on top, Working/Settled shelves below).
     pub boring_sidebar: bool,
+    /// Sidebar project grouping mode (Settings → General; upstream
+    /// `sidebarProjectGroupingMode`): `repository` (default),
+    /// `repository_path`, or `separate`.
+    pub project_grouping: &'static str,
+    /// Sidebar project sort order (Settings → General; upstream
+    /// `sidebarProjectSortOrder`): `updated_at` (default), `created_at`,
+    /// or `manual`.
+    pub project_sort: &'static str,
+    /// Working-section preference (Settings → General; upstream
+    /// `sidebarWorkingShelfEnabled`, default on). The boring sidebar
+    /// has no Working section regardless.
+    pub working_shelf: bool,
     /// Enabled thread-detail items (Settings → Appearance); `None`
     /// means upstream's defaults (ten of fourteen on).
     pub thread_details: Option<Vec<&'static str>>,
@@ -1564,6 +1576,261 @@ pub(crate) fn sidebar_preview_rows(
     out
 }
 
+/// Repository identity facts for one project, for sidebar grouping
+/// (Settings → General project grouping): the canonical key derived from
+/// the `origin` remote and the git top-level. Either is `None` when the
+/// path is not a git checkout with a usable origin — grouping then falls
+/// back to the physical path, mirroring upstream's
+/// `derivePhysicalProjectKey` fallback in `projectGrouping.ts`.
+struct ProjectIdentity {
+    canonical: Option<String>,
+    toplevel: Option<String>,
+}
+
+fn git_capture(root: &str, args: &[&str]) -> Option<String> {
+    let output = std::process::Command::new("git")
+        .arg("-C")
+        .arg(root)
+        .args(args)
+        .output()
+        .ok()?;
+    let text = String::from_utf8_lossy(&output.stdout).trim().to_string();
+    (!text.is_empty() && output.status.success()).then_some(text)
+}
+
+/// Canonical repository key (`host/owner/name`, lowercased) from a git
+/// remote URL — the same derivation as upstream's
+/// `repositoryIdentity.canonicalKey` (`ws::repository_identity_value`).
+fn repository_canonical_key(remote_url: &str) -> Option<String> {
+    let (host, path) = if let Some((_, rest)) = remote_url.split_once("://") {
+        let host_part = rest.split('/').next().unwrap_or_default();
+        let host = host_part
+            .rsplit('@')
+            .next()
+            .unwrap_or(host_part)
+            .split(':')
+            .next()
+            .unwrap_or(host_part);
+        (host, rest.splitn(2, '/').nth(1).unwrap_or_default())
+    } else if let Some(rest) = remote_url.rsplit('@').next().filter(|_| remote_url.contains('@')) {
+        let (host, path) = rest.split_once(':')?;
+        (host, path)
+    } else if let Some((host, path)) = remote_url.split_once(':') {
+        (host, path)
+    } else {
+        return None;
+    };
+    let segments: Vec<&str> = path.trim_matches('/').split('/').filter(|s| !s.is_empty()).collect();
+    if host.is_empty() || segments.len() < 2 {
+        return None;
+    }
+    let owner = segments[segments.len() - 2];
+    let name = segments[segments.len() - 1].trim_end_matches(".git");
+    if owner.is_empty() || name.is_empty() {
+        return None;
+    }
+    Some(format!("{host}/{owner}/{name}").to_lowercase())
+}
+
+fn project_identity(path: &str) -> ProjectIdentity {
+    ProjectIdentity {
+        canonical: git_capture(path, &["remote", "get-url", "origin"])
+            .and_then(|url| repository_canonical_key(&url)),
+        toplevel: git_capture(path, &["rev-parse", "--show-toplevel"]),
+    }
+}
+
+fn normalize_sidebar_path(path: &str) -> String {
+    let trimmed = path.trim().trim_end_matches('/');
+    if trimmed.is_empty() {
+        "/".to_string()
+    } else {
+        trimmed.to_string()
+    }
+}
+
+/// Upstream-relative project path inside its repository: `""` for the
+/// repository root, the sub-path for a nested project, `None` when the
+/// project path is not under the top-level.
+fn repository_relative_path(project_path: &str, toplevel: &str) -> Option<String> {
+    let project = normalize_sidebar_path(project_path);
+    let root = normalize_sidebar_path(toplevel);
+    if project == root {
+        return Some(String::new());
+    }
+    let prefix = format!("{root}/");
+    project.strip_prefix(&prefix).map(str::to_string)
+}
+
+/// Logical sidebar group key for a project under a grouping mode,
+/// mirroring upstream `deriveLogicalProjectKey` (single-environment:
+/// physical keys are path-based).
+fn project_group_key(
+    mode: &str,
+    project: &Project,
+    identity: Option<&ProjectIdentity>,
+) -> String {
+    let physical = format!("path:{}", normalize_sidebar_path(&project.path));
+    match mode {
+        "separate" => format!("id:{}", project.id),
+        "repository_path" => {
+            let Some(canonical) = identity.and_then(|i| i.canonical.as_deref()) else {
+                return physical;
+            };
+            let relative = identity
+                .and_then(|i| i.toplevel.as_deref())
+                .and_then(|top| repository_relative_path(&project.path, top));
+            match relative {
+                Some(relative) if !relative.is_empty() => format!("{canonical}::{relative}"),
+                _ => canonical.to_string(),
+            }
+        }
+        _ => identity
+            .and_then(|i| i.canonical.clone())
+            .unwrap_or(physical),
+    }
+}
+
+/// One sidebar project group: the projects merged under a grouping mode
+/// plus the representative a picker/folder starts threads from (the
+/// repository-root member when there is one, else the first member —
+/// upstream `selectGroupDefaultProject`).
+struct SidebarProjectGroup {
+    key: String,
+    project_ids: Vec<i64>,
+    representative_id: i64,
+}
+
+fn build_sidebar_project_groups(
+    mode: &str,
+    projects: &[&Project],
+    identities: &std::collections::HashMap<i64, ProjectIdentity>,
+) -> Vec<SidebarProjectGroup> {
+    let mut groups: Vec<SidebarProjectGroup> = Vec::new();
+    for project in projects {
+        let key = project_group_key(mode, project, identities.get(&project.id));
+        if let Some(group) = groups.iter_mut().find(|group| group.key == key) {
+            group.project_ids.push(project.id);
+        } else {
+            groups.push(SidebarProjectGroup {
+                key,
+                project_ids: vec![project.id],
+                representative_id: project.id,
+            });
+        }
+    }
+    for group in &mut groups {
+        let root_member = group.project_ids.iter().copied().find(|id| {
+            projects
+                .iter()
+                .find(|project| project.id == *id)
+                .is_some_and(|project| {
+                    identities.get(id).is_some_and(|identity| {
+                        identity.toplevel.as_deref().is_some_and(|top| {
+                            repository_relative_path(&project.path, top).as_deref() == Some("")
+                        })
+                    })
+                })
+        });
+        if let Some(root_member) = root_member {
+            group.representative_id = root_member;
+        }
+    }
+    groups
+}
+
+/// Identity facts for the given projects. `separate` grouping needs none
+/// (and must not pay for git subprocesses per render).
+fn sidebar_project_identities(
+    mode: &str,
+    projects: &[&Project],
+) -> std::collections::HashMap<i64, ProjectIdentity> {
+    let mut identities = std::collections::HashMap::new();
+    if mode != "separate" {
+        for project in projects {
+            identities.insert(project.id, project_identity(&project.path));
+        }
+    }
+    identities
+}
+
+/// Sort timestamp for a group under a project sort order, mirroring
+/// upstream `getProjectSortTimestamp`: the latest activity over the
+/// group's threads, falling back to the member projects' own timestamps.
+/// This store carries no thread `created_at`, so `created_at` falls back
+/// to the projects' timestamps upstream uses for thread-less groups.
+fn sidebar_group_timestamp(
+    sort: &str,
+    group: &SidebarProjectGroup,
+    projects: &[&Project],
+    threads: &[&Thread],
+) -> i64 {
+    match sort {
+        "created_at" => projects
+            .iter()
+            .filter(|project| group.project_ids.contains(&project.id))
+            .map(|project| project.created_at)
+            .max()
+            .unwrap_or(0),
+        "manual" => 0,
+        _ => threads
+            .iter()
+            .filter(|thread| !thread.archived && group.project_ids.contains(&thread.project_id))
+            .map(|thread| thread.updated_at)
+            .max()
+            .unwrap_or_else(|| {
+                projects
+                    .iter()
+                    .filter(|project| group.project_ids.contains(&project.id))
+                    .map(|project| {
+                        if project.updated_at != 0 {
+                            project.updated_at
+                        } else {
+                            project.created_at
+                        }
+                    })
+                    .max()
+                    .unwrap_or(0)
+            }),
+    }
+}
+
+/// Order project groups by the project sort order (upstream
+/// `sortProjectsByActivity`): newest activity first, ties broken by
+/// representative title then group key. `manual` keeps the given order.
+fn sort_sidebar_project_groups(
+    groups: &mut [SidebarProjectGroup],
+    sort: &str,
+    projects: &[&Project],
+    threads: &[&Thread],
+) {
+    if sort == "manual" {
+        return;
+    }
+    let title_of = |id: i64| -> String {
+        projects
+            .iter()
+            .find(|project| project.id == id)
+            .map_or_else(String::new, |project| {
+                if project.name.trim().is_empty() {
+                    project.path.clone()
+                } else {
+                    project.name.clone()
+                }
+                .to_lowercase()
+            })
+    };
+    groups.sort_by(|left, right| {
+        let by_timestamp = sidebar_group_timestamp(sort, right, projects, threads)
+            .cmp(&sidebar_group_timestamp(sort, left, projects, threads));
+        by_timestamp
+            .then_with(|| {
+                title_of(left.representative_id).cmp(&title_of(right.representative_id))
+            })
+            .then_with(|| left.key.cmp(&right.key))
+    });
+}
+
 fn sidebar(page: &Page<'_>) -> String {
     let threads_label = esc(&tr(page, "threads"));
     let toggle_label = esc(&tr(page, "toggle_sidebar"));
@@ -1609,7 +1876,31 @@ fn sidebar(page: &Page<'_>) -> String {
             let projects_label = esc(&tr(page, "projects"));
             write!(out, r#"<details class="new-thread-picker"><summary class="icon-control" title="{new_thread_label}" aria-label="{new_thread_label}">{}</summary><nav class="draft-popover" aria-label="{projects_label}">"#,
                 symbol("edit")).unwrap();
-            for project in page.projects.iter().filter(|p| p.archived_at.is_none()) {
+            // The picker offers project *groups* (the grouping mode
+            // decides what merges), ordered by the project sort order.
+            let picker_projects: Vec<&Project> = page
+                .projects
+                .iter()
+                .filter(|project| project.archived_at.is_none())
+                .collect();
+            let identities = sidebar_project_identities(page.project_grouping, &picker_projects);
+            let mut picker_groups =
+                build_sidebar_project_groups(page.project_grouping, &picker_projects, &identities);
+            let picker_threads: Vec<&Thread> =
+                page.threads.iter().filter(|thread| !thread.archived).collect();
+            sort_sidebar_project_groups(
+                &mut picker_groups,
+                page.project_sort,
+                &picker_projects,
+                &picker_threads,
+            );
+            for group in &picker_groups {
+                let Some(project) = picker_projects
+                    .iter()
+                    .find(|project| project.id == group.representative_id)
+                else {
+                    continue;
+                };
                 write!(
                     out,
                     r#"<a href="/new?project={}">{}{}</a>"#,
@@ -1640,8 +1931,13 @@ fn sidebar(page: &Page<'_>) -> String {
     let mut settled = Vec::new();
     let mut others: Vec<&Thread> = Vec::new();
     out.push_str(r#"<ul class="thread-list sidebar-inbox">"#);
+    // The Working section only exists when the preference is on and the
+    // boring sidebar is off (upstream copy: "The boring sidebar in Labs
+    // has no Working section."). Otherwise working threads stay in the
+    // inbox with everything else.
+    let working_shelf_enabled = page.working_shelf && !page.boring_sidebar;
     for thread in page.threads {
-        if !thread.pinned && !thread.archived && is_active(thread) {
+        if !thread.pinned && !thread.archived && working_shelf_enabled && is_active(thread) {
             working.push(thread);
         } else if !thread.pinned && !thread.archived && page.settled_threads.contains(&thread.id) {
             settled.push(thread);
@@ -1650,30 +1946,56 @@ fn sidebar(page: &Page<'_>) -> String {
         }
     }
     if page.boring_sidebar {
-        // Pinned stay on top; the rest group into project folders.
+        // Pinned stay on top; the rest group into project folders. Folder
+        // membership follows the project grouping mode, folder order the
+        // project sort order.
         for thread in others.iter().filter(|thread| thread.pinned) {
             out.push_str(&sidebar_thread(page, thread));
         }
-        let mut folder_ids: Vec<i64> = Vec::new();
+        let folder_projects: Vec<&Project> = page
+            .projects
+            .iter()
+            .filter(|project| {
+                others
+                    .iter()
+                    .any(|thread| !thread.pinned && thread.project_id == project.id)
+            })
+            .collect();
+        let identities = sidebar_project_identities(page.project_grouping, &folder_projects);
+        let mut groups =
+            build_sidebar_project_groups(page.project_grouping, &folder_projects, &identities);
+        let folder_threads: Vec<&Thread> = others.iter().copied().filter(|thread| !thread.pinned).collect();
+        sort_sidebar_project_groups(
+            &mut groups,
+            page.project_sort,
+            &folder_projects,
+            &folder_threads,
+        );
+        // Orphan project ids (threads whose project row is gone) keep
+        // their own folders after the known projects.
+        let mut orphan_ids: Vec<i64> = Vec::new();
         for thread in &others {
-            if !thread.pinned && !folder_ids.contains(&thread.project_id) {
-                folder_ids.push(thread.project_id);
+            if !thread.pinned
+                && !folder_projects.iter().any(|project| project.id == thread.project_id)
+                && !orphan_ids.contains(&thread.project_id)
+            {
+                orphan_ids.push(thread.project_id);
             }
         }
-        // Projects first (page order), then any orphan project ids.
-        folder_ids.sort_by_key(|id| {
-            page.projects
-                .iter()
-                .position(|project| project.id == *id)
-                .unwrap_or(usize::MAX)
-        });
-        for project_id in folder_ids {
+        let mut folder_groups: Vec<(i64, Vec<i64>)> = groups
+            .into_iter()
+            .map(|group| (group.representative_id, group.project_ids))
+            .collect();
+        for orphan_id in orphan_ids {
+            folder_groups.push((orphan_id, vec![orphan_id]));
+        }
+        for (representative_id, project_ids) in &folder_groups {
             let title = page
                 .projects
                 .iter()
-                .find(|project| project.id == project_id)
+                .find(|project| project.id == *representative_id)
                 .map_or_else(
-                    || format!("Project #{project_id}"),
+                    || format!("Project #{representative_id}"),
                     |project| {
                         if project.name.trim().is_empty() {
                             project.path.clone()
@@ -1684,7 +2006,7 @@ fn sidebar(page: &Page<'_>) -> String {
                 );
             let count = others
                 .iter()
-                .filter(|thread| thread.project_id == project_id && !thread.pinned)
+                .filter(|thread| project_ids.contains(&thread.project_id) && !thread.pinned)
                 .count();
             write!(
                 out,
@@ -1696,7 +2018,7 @@ fn sidebar(page: &Page<'_>) -> String {
             .unwrap();
             for thread in others
                 .iter()
-                .filter(|thread| thread.project_id == project_id && !thread.pinned)
+                .filter(|thread| project_ids.contains(&thread.project_id) && !thread.pinned)
             {
                 out.push_str(&sidebar_thread(page, thread));
             }
@@ -2232,7 +2554,11 @@ pub fn render(page: Page<'_>) -> String {
         ),
         1,
     );
-    if (page.selected.is_none() && page.can_operate) || page.sent_draft.is_some() {
+    // The workspace scripts run on thread pages too: the composer and
+    // palette enhance the selected-thread composer, nav entries apply
+    // everywhere, and thread notifications must suppress alerts for the
+    // thread open in this window — which only exists on a thread page.
+    if page.can_operate || page.selected.is_some() {
         out = out.replacen(
             "</head>",
             r#"<script src="/workbench-composer.js" defer></script><script src="/workbench-palette.js" defer></script><script src="/workbench-notifications.js" defer></script><script src="/workbench-nav.js" defer></script></head>"#,
@@ -2336,6 +2662,130 @@ mod tests {
         let html = sidebar_row_lines(&data, &layout);
         assert!(html.contains("data-sidebar-token=\"branch\""), "{html}");
         assert!(html.contains("feat/x"), "{html}");
+    }
+
+    #[test]
+    fn repository_canonical_key_parses_https_and_scp_remotes() {
+        assert_eq!(
+            repository_canonical_key("https://github.com/Acme/Demo.git").as_deref(),
+            Some("github.com/acme/demo")
+        );
+        assert_eq!(
+            repository_canonical_key("git@github.com:acme/demo.git").as_deref(),
+            Some("github.com/acme/demo")
+        );
+        assert_eq!(repository_canonical_key("https://github.com/onlyowner"), None);
+        assert_eq!(repository_canonical_key("/local/path"), None);
+    }
+
+    fn grouping_project(id: i64, name: &str, path: &str) -> Project {
+        let mut project = project();
+        project.id = id;
+        project.name = name.to_string();
+        project.path = path.to_string();
+        project
+    }
+
+    #[test]
+    fn project_grouping_modes_merge_by_repository_root_and_relative_path() {
+        let root = grouping_project(1, "Demo root", "/tmp/repo-a");
+        let sub = grouping_project(2, "Demo web", "/tmp/repo-a/packages/web");
+        let other = grouping_project(3, "Other", "/tmp/repo-b");
+        let projects: Vec<&Project> = vec![&root, &sub, &other];
+        let mut identities = std::collections::HashMap::new();
+        identities.insert(
+            1,
+            ProjectIdentity {
+                canonical: Some("github.com/acme/demo".to_string()),
+                toplevel: Some("/tmp/repo-a".to_string()),
+            },
+        );
+        identities.insert(
+            2,
+            ProjectIdentity {
+                canonical: Some("github.com/acme/demo".to_string()),
+                toplevel: Some("/tmp/repo-a".to_string()),
+            },
+        );
+        identities.insert(
+            3,
+            ProjectIdentity {
+                canonical: Some("github.com/acme/other".to_string()),
+                toplevel: Some("/tmp/repo-b".to_string()),
+            },
+        );
+
+        let merged = build_sidebar_project_groups("repository", &projects, &identities);
+        assert_eq!(merged.len(), 2, "repository mode merges root + subfolder");
+        assert_eq!(merged[0].project_ids, vec![1, 2]);
+        assert_eq!(merged[0].representative_id, 1, "root project represents the group");
+
+        let by_path = build_sidebar_project_groups("repository_path", &projects, &identities);
+        assert_eq!(by_path.len(), 3, "repository_path keeps the subfolder separate");
+        assert!(by_path.iter().any(|group| group.key == "github.com/acme/demo::packages/web"));
+
+        let separate = build_sidebar_project_groups("separate", &projects, &identities);
+        assert_eq!(separate.len(), 3);
+        assert!(separate.iter().all(|group| group.key.starts_with("id:")));
+    }
+
+    #[test]
+    fn project_sort_orders_groups_by_latest_thread_activity() {
+        let mut older = grouping_project(1, "Older", "/tmp/older");
+        let mut newer = grouping_project(2, "Newer", "/tmp/newer");
+        older.created_at = 100;
+        newer.created_at = 200;
+        let base = thread("idle");
+        let mut old_thread = base.clone();
+        old_thread.project_id = 1;
+        old_thread.updated_at = 1_000;
+        let mut new_thread = base;
+        new_thread.project_id = 2;
+        new_thread.updated_at = 2_000;
+        let projects: Vec<&Project> = vec![&older, &newer];
+        let threads: Vec<&Thread> = vec![&old_thread, &new_thread];
+        let identities = std::collections::HashMap::new();
+
+        let mut groups = build_sidebar_project_groups("separate", &projects, &identities);
+        sort_sidebar_project_groups(&mut groups, "updated_at", &projects, &threads);
+        assert_eq!(groups[0].representative_id, 2, "latest user message first");
+
+        let mut groups = build_sidebar_project_groups("separate", &projects, &identities);
+        sort_sidebar_project_groups(&mut groups, "created_at", &projects, &threads);
+        assert_eq!(groups[0].representative_id, 2, "newest created project first");
+
+        let mut groups = build_sidebar_project_groups("separate", &projects, &identities);
+        sort_sidebar_project_groups(&mut groups, "manual", &projects, &threads);
+        assert_eq!(groups[0].representative_id, 1, "manual keeps the given order");
+    }
+
+    #[test]
+    fn working_shelf_preference_moves_running_threads_back_to_the_inbox() {
+        let projects = vec![project()];
+        let threads = vec![thread("running")];
+        let providers = providers();
+        let title = "Fix &lt;b&gt;bug&lt;/b&gt; &amp; ship";
+
+        let page = sample_page(&projects, &threads, None, &[], &providers);
+        let shelved = render(page);
+        let shelf_at = shelved.find("sidebar-shelf").expect("working shelf renders");
+        let title_at = shelved.find(title).expect("thread renders");
+        assert!(title_at > shelf_at, "running thread folds into the Working shelf: {shelved}");
+
+        let mut page = sample_page(&projects, &threads, None, &[], &providers);
+        page.working_shelf = false;
+        let unshelved = render(page);
+        let shelf_at = unshelved.find("sidebar-shelf").expect("settled shelf renders");
+        let title_at = unshelved.find(title).expect("thread renders");
+        assert!(title_at < shelf_at, "working section off keeps the thread in the inbox: {unshelved}");
+
+        let mut page = sample_page(&projects, &threads, None, &[], &providers);
+        page.boring_sidebar = true;
+        let boring = render(page);
+        assert!(boring.contains("sidebar-folder"), "{boring}");
+        let shelf_at = boring.find("sidebar-shelf").expect("settled shelf renders");
+        let title_at = boring.find(title).expect("thread renders");
+        assert!(title_at < shelf_at, "the boring sidebar has no Working section: {boring}");
     }
 
     fn project() -> Project {
@@ -2443,6 +2893,9 @@ mod tests {
             devices_enabled: false,
             appearance: "system",
             boring_sidebar: false,
+            project_grouping: "repository",
+            project_sort: "updated_at",
+            working_shelf: true,
             thread_details: None,
             thread_details_order: None,
             sidebar_layout: None,

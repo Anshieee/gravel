@@ -189,6 +189,17 @@ pub const CONFIRM_UNPIN_COOKIE: &str = "workbench_confirm_unpin";
 pub const CONFIRM_ARCHIVE_COOKIE: &str = "workbench_confirm_archive";
 pub const CONFIRM_DELETE_COOKIE: &str = "workbench_confirm_delete";
 pub const CONFIRM_TERMINAL_CLOSE_COOKIE: &str = "workbench_confirm_terminal_close";
+/// Cookie carrying the sidebar project grouping mode (`repository`,
+/// `repository_path`, `separate`; upstream `sidebarProjectGroupingMode`,
+/// default `repository`).
+pub const PROJECT_GROUPING_COOKIE: &str = "workbench_project_grouping";
+/// Cookie carrying the sidebar project sort order (`updated_at`,
+/// `created_at`, `manual`; upstream `sidebarProjectSortOrder`, default
+/// `updated_at`).
+pub const PROJECT_SORT_COOKIE: &str = "workbench_project_sort";
+/// Cookie carrying the Working-section preference (`1`/`0`; upstream
+/// `sidebarWorkingShelfEnabled`, default on).
+pub const WORKING_SHELF_COOKIE: &str = "workbench_working_shelf";
 /// Cookie carrying the chat width preference (upstream `chatWidth`:
 /// `comfortable` / `wide` / `full`; the legacy `compact` cookie value
 /// still reads, mapping to the narrowest lane).
@@ -1124,6 +1135,35 @@ pub(crate) fn notification_mode_from_headers(headers: &HeaderMap) -> &'static st
         Some("notifications-and-sound") => "notifications-and-sound",
         _ => "off",
     }
+}
+
+/// Sidebar project grouping mode (upstream `sidebarProjectGroupingMode`):
+/// invalid or absent cookies read as the upstream default `repository`.
+pub(crate) fn project_grouping_from_headers(headers: &HeaderMap) -> &'static str {
+    match cookie_value(headers, PROJECT_GROUPING_COOKIE).as_deref() {
+        Some("repository_path") => "repository_path",
+        Some("separate") => "separate",
+        _ => "repository",
+    }
+}
+
+/// Sidebar project sort order (upstream `sidebarProjectSortOrder`):
+/// invalid or absent cookies read as the upstream default `updated_at`.
+pub(crate) fn project_sort_from_headers(headers: &HeaderMap) -> &'static str {
+    match cookie_value(headers, PROJECT_SORT_COOKIE).as_deref() {
+        Some("created_at") => "created_at",
+        Some("manual") => "manual",
+        _ => "updated_at",
+    }
+}
+
+/// Working-section preference (upstream `sidebarWorkingShelfEnabled`):
+/// default on; only an explicit `0`/`false`/`off` cookie turns it off.
+pub(crate) fn working_shelf_from_headers(headers: &HeaderMap) -> bool {
+    !matches!(
+        cookie_value(headers, WORKING_SHELF_COOKIE).as_deref(),
+        Some("0" | "false" | "off")
+    )
 }
 
 pub(crate) fn in_app_notifications_from_headers(headers: &HeaderMap) -> bool {
@@ -7379,7 +7419,8 @@ async fn general_page(State(app): State<App>, req: Request) -> SettingsResult {
     let mode_control = format!(
         "<form method=\"post\" action=\"/settings/general\">\
          <select name=\"notification_mode\" aria-label=\"Thread notifications\">{mode_options}</select> \
-         <button class=\"btn\" type=\"submit\">{}</button></form>",
+         <button class=\"btn\" type=\"submit\">{}</button>\
+         <p class=\"notification-permission-message\" role=\"alert\" hidden></p></form>",
         esc(&tr(locale, "save"))
     );
     let notifications_row = settings_row(
@@ -7463,13 +7504,78 @@ async fn general_page(State(app): State<App>, req: Request) -> SettingsResult {
         ),
         Some(&confirmations_control),
     );
-    let unavailable = settings_row(
+    // Project grouping (upstream General → Sidebar → Project grouping):
+    // a switch in upstream (on = last enabled mode, off = separate); this
+    // shell offers the mode itself. Consumed by the workspace sidebar's
+    // project folders (boring sidebar) and new-thread project picker.
+    let grouping = project_grouping_from_headers(req.headers());
+    let grouping_options = [
+        ("repository", "Group by repository"),
+        ("repository_path", "Group by repository path"),
+        ("separate", "Keep separate"),
+    ]
+    .into_iter()
+    .map(|(value, label)| {
+        format!(
+            "<option value=\"{value}\"{}>{label}</option>",
+            if value == grouping { " selected" } else { "" }
+        )
+    })
+    .collect::<String>();
+    let grouping_control = format!(
+        "<form method=\"post\" action=\"/settings/general\">\
+         <select name=\"project_grouping\" aria-label=\"Project grouping\">{grouping_options}</select> \
+         <button class=\"btn\" type=\"submit\">{}</button></form>",
+        esc(&tr(locale, "save"))
+    );
+    let grouping_row = settings_row(
         "Project grouping",
+        Some("Combine matching repositories across environments."),
+        Some(&grouping_control),
+    );
+    // Project order (upstream General → Sidebar → Project order).
+    let sort = project_sort_from_headers(req.headers());
+    let sort_options = [
+        ("updated_at", "Last user message"),
+        ("created_at", "Created at"),
+        ("manual", "Manual"),
+    ]
+    .into_iter()
+    .map(|(value, label)| {
+        format!(
+            "<option value=\"{value}\"{}>{label}</option>",
+            if value == sort { " selected" } else { "" }
+        )
+    })
+    .collect::<String>();
+    let sort_control = format!(
+        "<form method=\"post\" action=\"/settings/general\">\
+         <select name=\"project_sort\" aria-label=\"Project order\">{sort_options}</select> \
+         <button class=\"btn\" type=\"submit\">{}</button></form>",
+        esc(&tr(locale, "save"))
+    );
+    let sort_row = settings_row(
+        "Project order",
+        Some("Order of projects in the sidebar project picker and command palette."),
+        Some(&sort_control),
+    );
+    // Working section (upstream General → Sidebar → Working section).
+    let working = working_shelf_from_headers(req.headers());
+    let working_control = format!(
+        "<form method=\"post\" action=\"/settings/general\">\
+         <input type=\"hidden\" name=\"working_shelf_form\" value=\"1\">\
+         <label class=\"settings-toggle\"><input type=\"checkbox\" name=\"working_shelf\" value=\"1\"{}> \
+         Working section</label> <button class=\"btn\" type=\"submit\">{}</button></form>",
+        if working { " checked" } else { "" },
+        esc(&tr(locale, "save"))
+    );
+    let working_row = settings_row(
+        "Working section",
         Some(
-            "Project grouping/order and the Working section have no consumer \
-             in the Rust sidebar yet and are not offered as dead controls.",
+            "Fold working and monitoring threads into a Working section. They return to the top of \
+             the inbox when they need you. The boring sidebar in Labs has no Working section.",
         ),
-        None,
+        Some(&working_control),
     );
     let content = settings_section(
         "general",
@@ -7479,7 +7585,7 @@ async fn general_page(State(app): State<App>, req: Request) -> SettingsResult {
             "{language_row}{row}\
              <h3 class=\"settings-subsection-title\">Notifications</h3>\
              {notifications_row}{in_app_row}\
-             <h3 class=\"settings-subsection-title\">Sidebar</h3>{nav_row}{unavailable}\
+             <h3 class=\"settings-subsection-title\">Sidebar</h3>{nav_row}{grouping_row}{sort_row}{working_row}\
              <h3 class=\"settings-subsection-title\">Confirmations</h3>{confirmations_row}"
         ),
     );
@@ -7521,6 +7627,14 @@ struct GeneralForm {
     confirm_delete: Option<String>,
     #[serde(default)]
     confirm_terminal_close: Option<String>,
+    #[serde(default)]
+    project_grouping: Option<String>,
+    #[serde(default)]
+    project_sort: Option<String>,
+    #[serde(default)]
+    working_shelf_form: Option<String>,
+    #[serde(default)]
+    working_shelf: Option<String>,
 }
 
 async fn general_form(
@@ -7548,6 +7662,16 @@ async fn general_form(
         )
     {
         return (StatusCode::BAD_REQUEST, "Choose a notification mode.").into_response();
+    }
+    if let Some(grouping) = form.project_grouping.as_deref()
+        && !matches!(grouping, "repository" | "repository_path" | "separate")
+    {
+        return (StatusCode::BAD_REQUEST, "Choose a project grouping.").into_response();
+    }
+    if let Some(sort) = form.project_sort.as_deref()
+        && !matches!(sort, "updated_at" | "created_at" | "manual")
+    {
+        return (StatusCode::BAD_REQUEST, "Choose a project order.").into_response();
     }
     // The cookie is device-local (upstream client settings). The shared
     // server-settings store is only updated by callers allowed to operate
@@ -7589,6 +7713,9 @@ async fn general_form(
         && form.language.is_none()
         && form.nav_entries_form.is_none()
         && form.confirmations_form.is_none()
+        && form.project_grouping.is_none()
+        && form.project_sort.is_none()
+        && form.working_shelf_form.is_none()
     {
         // The checkbox has its own form; an unchecked submit arrives with
         // no field at all, which means "turn it off".
@@ -7611,6 +7738,28 @@ async fn general_form(
         response.headers_mut().append(
             header::SET_COOKIE,
             pref_set_cookie(NAV_ENTRIES_COOKIE, &entries.join(","), secure),
+        );
+    }
+    if let Some(grouping) = form.project_grouping.as_deref() {
+        response.headers_mut().append(
+            header::SET_COOKIE,
+            pref_set_cookie(PROJECT_GROUPING_COOKIE, grouping, secure),
+        );
+    }
+    if let Some(sort) = form.project_sort.as_deref() {
+        response.headers_mut().append(
+            header::SET_COOKIE,
+            pref_set_cookie(PROJECT_SORT_COOKIE, sort, secure),
+        );
+    }
+    if form.working_shelf_form.is_some() {
+        response.headers_mut().append(
+            header::SET_COOKIE,
+            pref_set_cookie(
+                WORKING_SHELF_COOKIE,
+                if form.working_shelf.is_some() { "1" } else { "0" },
+                secure,
+            ),
         );
     }
     if form.confirmations_form.is_some() {

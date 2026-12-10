@@ -1,5 +1,85 @@
 # Workbench parity tracker
 
+## Handoff (2026-12-10, Settings → General completion batch)
+
+Current exact status-column counts: **141 Exercised / 344 Partial /
+27 Pending / 0 Unverified** (counted from the status column after this
+batch's edits; total unchanged at 512). `cargo test` is green (401
+unit passed + 2 ignored, 128 HTTP, 3 i18n; mobile 54 unit + 12
+behavior) and `cargo build` succeeds; the worktree is clean at the
+commit that records this handoff. One full-run parallel-load flake
+(`project_clone_progress_…`) failed once on a deadline and passes
+alone; no provider cap was hit.
+
+Batch-order note: this batch ran the handoff's item 2 before item 1
+(batch-4/Forge-PR precedent), because `preview.list` still cannot
+honestly close: its named gaps need the agent-control subsystem
+(upstream ServerBrowser automation — `automationOwner`, per-agent
+limits, opener/reveal plumbing, ~4,200 lines plus the MCP preview
+toolkit) and a desktop webview host this eframe desktop does not
+have, so Exercised could not move on it this batch. It stays first
+below with that prerequisite arc stated.
+
+Just finished (Settings → General completion):
+`_chat.settings.general.tsx` moves Partial → Exercised. Project
+grouping (upstream `sidebarProjectGroupingMode`, default
+`repository`), project order (`sidebarProjectSortOrder`, default
+`updated_at` = "Last user message") and the Working section
+(`sidebarWorkingShelfEnabled`, default on) landed as device-local
+cookies with upstream copy and validation, consumed by
+`web::sidebar`: grouping merges same-repository projects (canonical
+key from the origin remote; `repository_path` splits by relative
+path from the git top-level; `separate` keeps per-project groups;
+physical-path fallback for non-git projects) in both the new-thread
+project picker and the boring-sidebar folders, order sorts groups by
+latest thread activity with upstream tie-breaks, and the Working
+section folds running threads only when enabled and the boring
+sidebar is off (upstream copy: the boring sidebar has none).
+Focused-thread notification suppression ported from upstream
+`ThreadNotificationCoordinator.present`: sound plays regardless,
+in-app toasts only while visible+focused and for another thread, OS
+notifications suppressed while focused — verified live in Chromium
+(active thread → sound only; other thread → sound+toast). The
+inline browser-permission prompt landed with upstream
+`NotificationSettings` behaviour/copy (unsupported/insecure,
+request-failure and not-granted refusals shown in-row; the save
+proceeds only on grant; sound modes unlock audio on the gesture).
+Load-bearing find in passing: the workspace scripts
+(composer/palette/notifications/nav) were only injected on draft
+pages, so they never ran on thread pages — the notifications gate
+could not have worked there; they now load in every workspace shell
+that can operate or has a thread selected. Exercised by
+`general_sidebar_grouping_order_working_shelf_and_notification_focus`
+(real git repos: picker + folder merges in all three modes, cookie
+persistence/refusals, scripts on thread pages), four new web unit
+tests (canonical-key parsing, grouping modes, sort order, working
+shelf), and a scratch-binary Chromium run at 1440×1000 side-by-side
+with upstream 3773 (`/home/t3code/workbench-general2-verification/`:
+workbench General with the three Sidebar rows, workspace with the
+running thread folded into Working, live `deliveryPlan` gate, live
+permission-denied inline message; upstream-general capture there).
+Stated simplifications are in the row (mode select instead of
+switch + per-project overrides, `created_at` from project
+timestamps, palette ordering has no project list, git-at-render
+identities with physical fallback).
+
+Mid-flight: none.
+
+Next three batches:
+1. `preview.list` arc: automation ownership metadata on open/list
+   (internal `automationOwner` param, per-agent/server tab limits,
+   `openerTabId`/`revealRequest`, sorted-by-`updatedAt` list) behind a
+   scoped agent-control slice, then desktop-host surfaces
+   (markHeadless/announce equivalents) — needs a desktop browser host
+   for the last piece; the MCP preview toolkit scope decision comes
+   first.
+2. `_chat.pull-requests.tsx` global inbox completion: filters/stacks/
+   detail/checks parity on the web panel (WS reads already exercised).
+3. `_chat.issues.tsx` workspace detail/edit surfaces (tracker browse
+   exists; upstream issue detail/edit larger).
+
+The `Needs owner input` table below remains the single ask list.
+
 ## Handoff (2026-12-10, Forge/PR residuals batch)
 
 Current exact status-column counts: **140 Exercised / 345 Partial / 27
@@ -1313,7 +1393,7 @@ Archive, Providers (catalog status), Access (link to `/access`), About
 | Upstream settings file | Rust `/settings/...` | Status | Evidence / gap |
 |---|---|---|---|
 | `_chat.settings.tsx` (layout) | Settings modal shell across `/settings/*`, blurred workspace backdrop, section links, keyboard search and close, header scope form (environment + project selects), embedded search index (`settings_search_index` JSON: nav sections + curated rows) consumed by `assets/workbench-settings.js` for cross-page results | Exercised | 2026-12-09 compared 1440×900 Devices settings with live 0.1.15, then used /, typed Browser, and opened the matching section with Enter. Search filters navigation labels and the visible page's `.settings-row` bodies with a "No settings match" state (asserted by `general_notifications_preferences_persist_and_drive_the_client_script`), and since 2026-12-10 also renders cross-page results ("Contrast · Appearance" while searching General) linking to the target page with `?q=` applied, carries `?environment=`/`?project=` across nav links, and scopes the Threads page by project — all asserted by `tests/http.rs settings_search_scope_thread_details_and_project_filter`, with scratch Chromium at 1440×1000 (`/home/t3code/workbench-settingsbatch-verification/workbench-settings-cross-search.png`). Stated simplification: one environment only (unknown scopes answer the honest notice on scoped pages), and the index's curated rows cover the rows this shell renders rather than upstream's full searchable registry |
-| `_chat.settings.general.tsx` | `/settings/general` (`src/settings_ui.rs`: language, timestamp-format, thread-notification mode and in-app-toggle preferences persisting `workbench_language` / `workbench_timestamp_format` / `workbench_notification_mode` / `workbench_in_app_notifications`) | Partial | Exercised 2026-12-09 by `tests/http.rs settings_pages_batch2_preferences_and_readonly_pages` (12-hour transcript), `language_preference_negotiates_persists_and_localizes_web_and_ws_settings`, and `general_notifications_preferences_persist_and_drive_the_client_script` (section renders, mode cookie + selected state, unchecked checkbox writes 0, bad mode 400, script served). Side-by-side Chromium at 1440×1000: upstream `/settings/general` Notifications/Sidebar sections vs Workbench (`/home/t3code/workbench-notification-verification/{upstream-settings-general,workbench-general-nav}.png`). `assets/workbench-notifications.js` polls the agent-awareness inbox every 15 s, fires OS notifications/sound/in-app toasts per the cookies, and `assets/workbench-nav.js` hides unchecked footer entries (cookie `workbench_nav_entries`). Both are loaded in the workspace and settings shells. Confirmations are now offered too (unpin/archive/delete/terminal-close cookies, with upstream defaults and a submit interceptor in `workbench-nav.js`; delete has no web form yet). Gaps: project-grouping/order and the Working-section control are not offered; upstream's per-thread OS notification suppression while focused is not implemented; browser permission is requested through `Notification.requestPermission()` only when the mode is saved from a permission-capable page (the Workbench page does not yet prompt inline) |
+| `_chat.settings.general.tsx` | `/settings/general` (`src/settings_ui.rs`: language, timestamp-format, thread-notification mode and in-app-toggle preferences persisting `workbench_language` / `workbench_timestamp_format` / `workbench_notification_mode` / `workbench_in_app_notifications`; Sidebar project grouping (`workbench_project_grouping`: `repository`/`repository_path`/`separate`), project order (`workbench_project_sort`: `updated_at`/`created_at`/`manual`) and Working section (`workbench_working_shelf`, default on) consumed by `web::sidebar` boring folders + new-thread picker via origin-remote canonical keys / git top-levels with physical-path fallback) | Exercised | Exercised 2026-12-09 by `tests/http.rs settings_pages_batch2_preferences_and_readonly_pages` (12-hour transcript), `language_preference_negotiates_persists_and_localizes_web_and_ws_settings`, and `general_notifications_preferences_persist_and_drive_the_client_script` (section renders, mode cookie + selected state, unchecked checkbox writes 0, bad mode 400, script served). Side-by-side Chromium at 1440×1000: upstream `/settings/general` Notifications/Sidebar sections vs Workbench (`/home/t3code/workbench-notification-verification/{upstream-settings-general,workbench-general-nav}.png`). `assets/workbench-notifications.js` polls the agent-awareness inbox every 15 s, fires OS notifications/sound/in-app toasts per the cookies, and `assets/workbench-nav.js` hides unchecked footer entries (cookie `workbench_nav_entries`). Both are loaded in the workspace and settings shells. Confirmations are now offered too (unpin/archive/delete/terminal-close cookies, with upstream defaults and a submit interceptor in `workbench-nav.js`; delete has no web form yet). Completed 2026-12-10: project grouping/order and the Working-section control landed with real sidebar consumers (grouping merges same-repository projects in the picker and boring folders, order sorts groups by latest thread activity, Working off returns running threads to the inbox and the boring sidebar never shows the section), focused-thread notification suppression ported from upstream `ThreadNotificationCoordinator.present` (sound always; toast only while focused and for another thread; OS suppressed while focused — verified live in Chromium: active thread → sound only, other thread → sound+toast), and the inline browser-permission prompt (`NotificationSettings` copy/behaviour: unsupported/insecure and not-granted refusals shown in-row, save proceeds only on grant; exercised live with headless permission denied). Exercised by `tests/http.rs general_sidebar_grouping_order_working_shelf_and_notification_focus` (rows/defaults render, cookies persist + validate, working-shelf save does not flip in-app notifications, picker + boring-folder merges over real git repos in all three modes, notifications asset gating + scripts load on thread pages), unit tests `project_grouping_modes_merge_by_repository_root_and_relative_path`, `project_sort_orders_groups_by_latest_thread_activity`, `working_shelf_preference_moves_running_threads_back_to_the_inbox`, `repository_canonical_key_parses_https_and_scp_remotes`, and scratch-binary Chromium at 1440×1000 vs upstream 3773 (`/home/t3code/workbench-general2-verification/`: upstream-general, workbench-general, workbench-workspace, workbench-notifications-plan, workbench-permission). Fixed in passing: the workspace scripts were only injected on draft pages, so notifications/nav/composer/palette never ran on thread pages — now injected for every workspace shell that can operate or has a thread selected. Stated simplifications: grouping is offered as a mode select rather than upstream's switch + per-project overrides (single-environment server: cross-environment combining collapses to same-repository projects here); `created_at` order uses member projects' timestamps (this store has no thread `created_at`); the copy's command-palette ordering has no project list to order (picker and folders are ordered); grouping identities are read from git at render time with physical-path fallback for non-git projects
 | `_chat.settings.appearance.tsx` | `/settings/appearance` (`src/settings_ui.rs`: theme tiles + Interface section (contrast 50–200, glass opacity, chat width comfortable/wide/full, HTML preview width, effort display, math rendering, panel animation 0–400ms, environment identification, composer context) + Typography section (interface/prompt/code/terminal font sizes + families, smoothing), persisted as validated cookies and applied by the external `/workbench-appearance.js` (`web::APPEARANCE_SCRIPT` tag; externalized this batch because the shells' CSP `script-src 'self'` refused the previous inline script, so the preferences now actually apply — verified live in Chromium with Grove-dark computed vars) in both shells as upstream's contrast vars (border/input color-mix consumers), root/prompt/code/terminal font vars and stacks, preview-frame width, skip-link panel-duration transition, and sidebar version pill in pill mode; ThemeLibrary (six built-in cards, halves, custom create/import/edit/duplicate/export/remove + Open VSX search) and Sidebar thread rows customize (preview, token lines/forms/positions, spacers, row height) — applied by the external `/workbench-appearance.js` script in both shells) | Exercised | 2026-12-10 `tests/http.rs appearance_width_and_glass_preferences_persist_and_about_rows_render` (wide/95% persist + prefill, invalid values 400), `appearance_remainder_preferences_persist_and_apply` (every new control persists + validates + prefills; CSS consumers present), and side-by-side scratch Chromium at 1440×1000 vs upstream 3773 Settings → Appearance (`/home/t3code/workbench-appearance-verification/{workbench,upstream}-appearance.png`; scratch run predates the Contrast-first row reorder, since applied). ThreadDetailsItemsRow landed 2026-12-10 for the six items this shell's draft inspector renders (environment/openIn/scripts/branch/gitActions/changes checkboxes → `workbench_thread_details` cookie consumed in `draft_inspector`; asserted by `settings_search_scope_thread_details_and_project_filter`, screenshot `/home/t3code/workbench-settingsbatch-verification/workbench-appearance-thread-details.png`). ThemeLibrary + SidebarRowLayoutRow landed 2026-12-10: six built-in cards (T3 Code/T3 Chat/Grove/Ocean/Ember/Iris) with per-mode gradient orbs (inline-SVG swatches mirroring upstream's radial derivation, since inline `style` is CSP-blocked), light/dark halves in `workbench_theme_halves` applied by the appearance script (upstream boot palettes + derived roles); custom themes (create with name/appearance/background/accent/advanced roles/custom CSS, edit, duplicate with upstream `(1)` uniquification, export `<id>.json`, remove resetting halves) stored cookie-side; import accepts T3 `version:1` files and VS Code color themes (upstream `editor.background` refusal, type/luminance appearance inference, include-chain merging) via paste, file picker/drag-drop (256 KB client cap), or Open VSX search + extension download (checksum verified when the registry offers one). Sidebar thread rows: customize section with upstream-sample preview, per-token line/form/position controls, spacers and Fit/Same row height, consumed by `web::sidebar_thread` tokens with store/git/terminal extras. Thread details offers all fourteen registry items with card-order positions, consumed in both inspectors (Servers/Automations/Tasks/Usage/Context/Machine-load sections render on the selected-thread card in saved order). Effort display gained its consumer (composer effort select storing `model#effort`, bars meter under `data-effort-display=bars`); math rendering typesets via pulldown-cmark math spans in messages/transcripts. Exercised by `tests/http.rs appearance_theme_library_sidebar_layout_effort_and_math` and `appearance_vsx_search_and_import_over_loopback_stub`, unit tests `sidebar_layout_default_round_trip_and_parse_guards`, `sidebar_layout_cookie_reads_through_headers`, `theme_import_parses_t3_and_vscode_files`, `custom_theme_ids_uniquify_and_css_sanitizes`, `thread_details_defaults_and_order`, `markdown_math_only_when_enabled`, and `sidebar_preview_and_hidden_status_rule`, plus scratch Chromium at 1440×1000 vs upstream 3773 (`/home/t3code/workbench-appearance2-verification/`: workbench themes grid, Grove-dark applied shell (`workbench-settings-grove-dark.png`); upstream appearance/create-theme/add-theme/sidebar-dialog captures there). Stated simplifications: inline collapsible forms stand in for upstream's create popover (no visual inspector), add dialog and sidebar dialog (drag becomes line/position controls; static preview samples, no Randomize or one/multiple-environment preview modes); custom-theme storage is a size-capped browser cookie (upstream localStorage) carrying only the roles this shell consumes (VS Code `tokenColors`/syntax styles are not carried); Side chats has no distinct card surface here (child threads render under Lineage); Usage/Context sections show recorded-token surfaces rather than live provider limits or a context gauge; math typesetting is pulldown-cmark spans, not KaTeX; environment artwork modes show nothing on this stable channel upstream too (the pill is implemented). |
 | `_chat.settings.chat.tsx` | `/settings/chat` (send-shortcut select → `workbench_send_shortcut` cookie consumed by `assets/workbench-composer.js`) | Partial | Same test (cookie persisted). The preference now applies to both the draft and existing-thread composers, with Ctrl/⌘+Enter always sending and Shift+Enter keeping a newline (`command_palette_asset_is_served_to_workspace_and_settings_shells` asserts the thread-composer branch). Gaps: no keybinding-system resolution; rich-text/slash/follow-up keys not offered |
 | `_chat.settings.diffs.tsx` | `/settings/diffs` (ignore-whitespace select → `workbench_diff_ignore_ws` cookie consumed by `panels::git_view` → `workspace::diff_opts` `git diff -w`) | Partial | Same test (whitespace-only change hidden with `-w`, shown with `=0`) and Chromium. The Git and run-diff pages now render a grouped, colour-coded unified diff component (`panels::render_diff_html`; `tests/http.rs git_panel_renders_colour_coded_file_diffs`; screenshot `/home/t3code/workbench-media-verification/diff-view.png`) with file headers, hunks, add/del lines and escaped content. Gaps: no per-file collapse/expand, side-by-side/inline-review comments, proactive diff panels, or upstream diff typography; default ignore=true matches via cookie absence. |

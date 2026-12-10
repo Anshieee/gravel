@@ -10305,6 +10305,9 @@ async fn general_notifications_preferences_persist_and_drive_the_client_script()
         "Notifications and sound",
         "workbench-notifications.js",
         "data-workbench-toasts",
+        "Navigation entries",
+        "nav_pull_requests",
+        "workbench-nav.js",
     ] {
         assert!(page.contains(needle), "missing {needle}: {page}");
     }
@@ -10376,6 +10379,42 @@ async fn general_notifications_preferences_persist_and_drive_the_client_script()
         "{cookies:?}"
     );
 
+    // Navigation entries: only the checked links survive.
+    let response = form(
+        &router,
+        "/settings/general",
+        "nav_entries_form=1&nav_issues=1".to_string(),
+    )
+    .await?;
+    let cookie = response
+        .headers()
+        .get(header::SET_COOKIE)
+        .unwrap()
+        .to_str()?
+        .to_string();
+    assert!(
+        cookie.starts_with("workbench_nav_entries=issues"),
+        "{cookie}"
+    );
+    let response = router
+        .clone()
+        .oneshot(
+            Request::get("/settings/general")
+                .header(header::HOST, "127.0.0.1:7878")
+                .header(header::COOKIE, "workbench_nav_entries=issues")
+                .body(Body::empty())?,
+        )
+        .await?;
+    let page = text(response).await?;
+    assert!(
+        page.contains("name=\"nav_issues\" value=\"1\" checked"),
+        "{page}"
+    );
+    assert!(
+        !page.contains("name=\"nav_usage\" value=\"1\" checked"),
+        "{page}"
+    );
+
     // Bad mode is refused.
     let response = form(
         &router,
@@ -10395,6 +10434,11 @@ async fn general_notifications_preferences_persist_and_drive_the_client_script()
     assert!(script.contains("agent-awareness/deliveries"), "{script}");
     assert!(script.contains("Notification.requestPermission"), "{script}");
     assert!(script.contains("workbench_notification_mode"), "{script}");
+
+    let script = text(get(&router, "/workbench-nav.js").await?).await?;
+    assert!(script.contains("workbench_nav_entries"), "{script}");
+    assert!(script.contains("/pull-requests"), "{script}");
+    assert!(script.contains("hidden = true"), "{script}");
     Ok(())
 }
 

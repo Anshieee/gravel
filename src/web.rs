@@ -1575,7 +1575,7 @@ pub fn render(page: Page<'_>) -> String {
     if (page.selected.is_none() && page.can_operate) || page.sent_draft.is_some() {
         out = out.replacen(
             "</head>",
-            r#"<script src="/workbench-composer.js" defer></script><script src="/workbench-palette.js" defer></script><script src="/workbench-notifications.js" defer></script></head>"#,
+            r#"<script src="/workbench-composer.js" defer></script><script src="/workbench-palette.js" defer></script><script src="/workbench-notifications.js" defer></script><script src="/workbench-nav.js" defer></script></head>"#,
             1,
         );
     }

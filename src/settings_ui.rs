@@ -164,6 +164,20 @@ pub const NOTIFICATION_MODE_COOKIE: &str = "workbench_notification_mode";
 /// Cookie carrying the in-app toast preference (`1`/`0`; upstream
 /// `inAppNotificationsEnabled`).
 pub const IN_APP_NOTIFICATIONS_COOKIE: &str = "workbench_in_app_notifications";
+/// Cookie carrying the visible sidebar navigation entries
+/// (`pull_requests,issues,usage`; Settings is always visible).
+pub const NAV_ENTRIES_COOKIE: &str = "workbench_nav_entries";
+
+pub(crate) fn nav_entries_from_headers(headers: &HeaderMap) -> Vec<&'static str> {
+    const ALL: [&str; 3] = ["pull_requests", "issues", "usage"];
+    match cookie_value(headers, NAV_ENTRIES_COOKIE) {
+        None => ALL.to_vec(),
+        Some(value) => ALL
+            .into_iter()
+            .filter(|entry| value.split(',').any(|item| item.trim() == *entry))
+            .collect(),
+    }
+}
 
 pub(crate) fn notification_mode_from_headers(headers: &HeaderMap) -> &'static str {
     match cookie_value(headers, NOTIFICATION_MODE_COOKIE).as_deref() {
@@ -637,7 +651,7 @@ fn render_shell_with_dialog(
 </div></main>
 </div>
 {dialog}
-<script src="/workbench-settings.js" defer></script><script src="/workbench-palette.js" defer></script><script src="/workbench-notifications.js" defer></script>
+<script src="/workbench-settings.js" defer></script><script src="/workbench-palette.js" defer></script><script src="/workbench-notifications.js" defer></script><script src="/workbench-nav.js" defer></script>
 <div class="workbench-toasts" data-workbench-toasts aria-live="polite"></div>
 </body></html>"##,
         lang = esc(locale),
@@ -2352,10 +2366,34 @@ async fn general_page(State(app): State<App>, req: Request) -> SettingsResult {
         ),
         Some(&in_app_control),
     );
-    let unavailable = settings_row(
-        "Sidebar grouping and confirmations",
+    let enabled_entries = nav_entries_from_headers(req.headers());
+    let nav_checkbox = |id: &str, label: &str| {
+        format!(
+            "<label class=\"settings-toggle\"><input type=\"checkbox\" name=\"nav_{id}\" value=\"1\"{}> {label}</label>",
+            if enabled_entries.contains(&id) { " checked" } else { "" }
+        )
+    };
+    let nav_control = format!(
+        "<form method=\"post\" action=\"/settings/general\">\
+         <input type=\"hidden\" name=\"nav_entries_form\" value=\"1\">\
+         {} {} {} <button class=\"btn\" type=\"submit\">{}</button></form>",
+        nav_checkbox("pull_requests", "Pull requests"),
+        nav_checkbox("issues", "Issues"),
+        nav_checkbox("usage", "Usage"),
+        esc(&tr(locale, "save"))
+    );
+    let nav_row = settings_row(
+        "Navigation entries",
         Some(
-            "Navigation entries, project grouping/order and confirmation \
+            "Choose which links appear in the sidebar footer. Settings always \
+             stays visible. Saved on this device.",
+        ),
+        Some(&nav_control),
+    );
+    let unavailable = settings_row(
+        "Project grouping and confirmations",
+        Some(
+            "Project grouping/order, the Working section and confirmation \
              prompts have no consumer in the Rust sidebar yet and are not \
              offered as dead controls.",
         ),
@@ -2368,7 +2406,8 @@ async fn general_page(State(app): State<App>, req: Request) -> SettingsResult {
         &format!(
             "{language_row}{row}\
              <h3 class=\"settings-subsection-title\">Notifications</h3>\
-             {notifications_row}{in_app_row}{unavailable}"
+             {notifications_row}{in_app_row}\
+             <h3 class=\"settings-subsection-title\">Sidebar</h3>{nav_row}{unavailable}"
         ),
     );
     Ok(Html(render_shell(
@@ -2391,6 +2430,14 @@ struct GeneralForm {
     notification_mode: Option<String>,
     #[serde(default)]
     in_app_notifications: Option<String>,
+    #[serde(default)]
+    nav_entries_form: Option<String>,
+    #[serde(default)]
+    nav_pull_requests: Option<String>,
+    #[serde(default)]
+    nav_issues: Option<String>,
+    #[serde(default)]
+    nav_usage: Option<String>,
 }
 
 async fn general_form(
@@ -2457,12 +2504,29 @@ async fn general_form(
     } else if form.notification_mode.is_none()
         && form.timestamp_format.is_none()
         && form.language.is_none()
+        && form.nav_entries_form.is_none()
     {
         // The checkbox has its own form; an unchecked submit arrives with
         // no field at all, which means "turn it off".
         response.headers_mut().append(
             header::SET_COOKIE,
             pref_set_cookie(IN_APP_NOTIFICATIONS_COOKIE, "0", secure),
+        );
+    }
+    if form.nav_entries_form.is_some() {
+        let mut entries = Vec::new();
+        if form.nav_pull_requests.is_some() {
+            entries.push("pull_requests");
+        }
+        if form.nav_issues.is_some() {
+            entries.push("issues");
+        }
+        if form.nav_usage.is_some() {
+            entries.push("usage");
+        }
+        response.headers_mut().append(
+            header::SET_COOKIE,
+            pref_set_cookie(NAV_ENTRIES_COOKIE, &entries.join(","), secure),
         );
     }
     response

@@ -10556,3 +10556,56 @@ async fn usage_panel_reports_provider_token_counts_without_estimating() -> Resul
     assert!(page.contains("12 input / 7 output"), "{page}");
     Ok(())
 }
+
+#[tokio::test]
+async fn search_includes_workspace_file_contents_with_line_links() -> Result<()> {
+    let directory = tempfile::tempdir()?;
+    assert!(std::process::Command::new("git")
+        .args(["init", "-q"])
+        .current_dir(directory.path())
+        .status()?
+        .success());
+    std::fs::write(
+        directory.path().join("needle.txt"),
+        "first line\nthe needle is here\nlast\n",
+    )?;
+    assert!(std::process::Command::new("git")
+        .args(["add", "needle.txt"])
+        .current_dir(directory.path())
+        .status()?
+        .success());
+    let store = Store::open(Path::new(":memory:"))?;
+    let project = store.add_project(directory.path().to_str().unwrap(), "Search")?;
+    let thread = store.add_thread(
+        project.id,
+        &project.path,
+        &workbench::store::ThreadSettings {
+            title: "Search thread".into(),
+            provider: "codex".into(),
+            model: None,
+            writable: true,
+        },
+    )?;
+    let router = Server::new(store, directory.path().join("worktrees"), None, None)?.router();
+
+    let page = text(get(&router, "/search?q=needle").await?).await?;
+    assert!(page.contains("File contents"), "{page}");
+    assert!(page.contains("needle.txt:2"), "{page}");
+    assert!(page.contains("the needle is here"), "{page}");
+    assert!(
+        page.contains(&format!("/thread/{}/files", thread.id)),
+        "{page}"
+    );
+
+    let response = get(&router, "/api/v1/search/files?q=needle").await?;
+    assert_eq!(response.status(), StatusCode::OK);
+    let hits: Value = serde_json::from_str(&text(response).await?)?;
+    assert_eq!(hits[0]["path"], "needle.txt");
+    assert_eq!(hits[0]["line"], 2);
+    assert_eq!(hits[0]["projectId"], project.id);
+    assert_eq!(hits[0]["threadId"], thread.id);
+
+    let page = text(get(&router, "/search?q=absent-string").await?).await?;
+    assert!(page.contains("File contents") == false, "{page}");
+    Ok(())
+}

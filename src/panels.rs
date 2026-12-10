@@ -42,6 +42,7 @@ pub(crate) fn routes() -> Router<App> {
         .route("/usage", get(usage_panel))
         .route("/search", get(search_panel))
         .route("/api/v1/search", get(search_json))
+        .route("/api/v1/search/files", get(search_files_json))
         .route(
             "/thread/{id}/files",
             get(files_panel)
@@ -304,12 +305,110 @@ async fn search_json(
     Ok(Json(search(&app, &query.q)?))
 }
 
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+struct FileSearchHit {
+    project_id: i64,
+    project: String,
+    path: String,
+    line: usize,
+    text: String,
+    thread_id: Option<i64>,
+}
+
+async fn search_files(app: &App, query: &str) -> PanelResult<Vec<FileSearchHit>> {
+    if query.len() > 256 || query.chars().any(char::is_control) {
+        return Err(ApiError::bad(
+            "Search text must fit on one line and contain at most 256 bytes",
+        ));
+    }
+    if query.trim().is_empty() {
+        return Ok(Vec::new());
+    }
+    let projects = app.store.projects()?;
+    let threads = app.store.threads(false)?;
+    let mut hits = Vec::new();
+    for project in projects {
+        if hits.len() >= 50 {
+            break;
+        }
+        let root = Path::new(&project.path);
+        if !root.is_dir() {
+            continue;
+        }
+        let command = tokio::process::Command::new("git")
+            .args([
+                "grep",
+                "-n",
+                "-I",
+                "-F",
+                "--no-color",
+                "--max-count=20",
+                "-e",
+                query.trim(),
+                "--",
+                ".",
+            ])
+            .current_dir(root)
+            .kill_on_drop(true)
+            .output();
+        let Ok(Ok(output)) = tokio::time::timeout(std::time::Duration::from_secs(5), command).await
+        else {
+            continue;
+        };
+        if !output.status.success() && output.stdout.is_empty() {
+            continue;
+        }
+        let thread_id = threads
+            .iter()
+            .find(|thread| thread.project_id == project.id)
+            .map(|thread| thread.id);
+        for line in String::from_utf8_lossy(&output.stdout).lines() {
+            if hits.len() >= 50 {
+                break;
+            }
+            // `path:line:text`; paths may contain colons on exotic hosts, so
+            // split from the right after the first numeric field.
+            let mut parts = line.splitn(3, ':');
+            let (Some(path), Some(number), Some(text)) =
+                (parts.next(), parts.next(), parts.next())
+            else {
+                continue;
+            };
+            let Ok(number) = number.parse::<usize>() else {
+                continue;
+            };
+            hits.push(FileSearchHit {
+                project_id: project.id,
+                project: if project.name.trim().is_empty() {
+                    project.path.clone()
+                } else {
+                    project.name.clone()
+                },
+                path: path.trim_start_matches("./").to_string(),
+                line: number,
+                text: text.chars().take(240).collect(),
+                thread_id,
+            });
+        }
+    }
+    Ok(hits)
+}
+
+async fn search_files_json(
+    State(app): State<App>,
+    Query(query): Query<Search>,
+) -> PanelResult<Json<Vec<FileSearchHit>>> {
+    Ok(Json(search_files(&app, &query.q).await?))
+}
+
 async fn search_panel(
     State(app): State<App>,
     headers: HeaderMap,
     Query(query): Query<Search>,
 ) -> PanelResult<Html<String>> {
     let matches = search(&app, &query.q)?;
+    let file_matches = search_files(&app, &query.q).await?;
     let locale = locale(&app, &headers);
     let value = escape(&query.q);
     let mut body = format!(
@@ -323,7 +422,7 @@ async fn search_panel(
         tr(locale, "local.search_thread_titles"),
         tr(locale, "search"),
     );
-    if !query.q.trim().is_empty() && matches.is_empty() {
+    if !query.q.trim().is_empty() && matches.is_empty() && file_matches.is_empty() {
         write!(body, "<p>{}</p>", tr(locale, "local.no_matching_titles")).unwrap();
     }
     for result in matches {
@@ -345,6 +444,31 @@ async fn search_panel(
 <p>{project}{archived}</p><p>{excerpt}</p></article>"#
         )
         .unwrap();
+    }
+    if !file_matches.is_empty() {
+        body.push_str("<h2>File contents</h2>");
+        for hit in file_matches {
+            let project = escape(&hit.project);
+            let path = escape(&hit.path);
+            let text = escape(&hit.text);
+            let open = hit.thread_id.map_or_else(
+                || format!("/?project={}", hit.project_id),
+                |thread_id| {
+                    escape(&path_url(
+                        &format!("/thread/{thread_id}/files"),
+                        &hit.path,
+                        Some(true),
+                    ))
+                },
+            );
+            write!(
+                body,
+                r#"<article class="panel workspace-output"><h2><a href="{open}">{path}:{line}</a></h2>
+<p>{project}</p><p><code>{text}</code></p></article>"#,
+                line = hit.line
+            )
+            .unwrap();
+        }
     }
     Ok(Html(document_localized(locale, &tr(locale, "search"), &body)))
 }

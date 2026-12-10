@@ -8154,6 +8154,13 @@ fn mcp_gateway_servers(app: &App) -> Result<Value, String> {
 
 async fn check_otlp_endpoint(payload: &Value) -> Result<Value, String> {
     let url = payload_str(payload, "url")?.to_string();
+    let signal = payload_str(payload, "signal")?.to_string();
+    let body = match signal.as_str() {
+        "traces" => json!({ "resourceSpans": [] }),
+        "metrics" => json!({ "resourceMetrics": [] }),
+        "logs" => json!({ "resourceLogs": [] }),
+        other => return Err(format!("unsupported OTLP signal: {other}")),
+    };
     let parsed = reqwest::Url::parse(&url).map_err(|error| error.to_string())?;
     if !matches!(parsed.scheme(), "http" | "https") {
         return Err("url must be http(s)".to_string());
@@ -8164,7 +8171,13 @@ async fn check_otlp_endpoint(payload: &Value) -> Result<Value, String> {
         .build()
         .map_err(|error| error.to_string())?;
     let started = std::time::Instant::now();
-    match client.post(parsed).send().await {
+    match client
+        .post(parsed)
+        .header(reqwest::header::CONTENT_TYPE, "application/json")
+        .body(body.to_string())
+        .send()
+        .await
+    {
         Ok(response) => {
             let status = response.status().as_u16();
             if (200..300).contains(&status) {

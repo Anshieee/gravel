@@ -13448,3 +13448,106 @@ async fn projects_search_contents_supports_regex_unicode_ranges_and_gitignore() 
     serve.abort();
     Ok(())
 }
+
+#[tokio::test]
+async fn check_otlp_endpoint_posts_the_signal_envelope() -> Result<()> {
+    use futures_util::{SinkExt as _, StreamExt as _};
+    use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
+
+    async fn call(
+        socket: &mut tokio_tungstenite::WebSocketStream<
+            tokio_tungstenite::MaybeTlsStream<tokio::net::TcpStream>,
+        >,
+        id: u64,
+        payload: Value,
+    ) -> Result<Value> {
+        socket
+            .send(tokio_tungstenite::tungstenite::Message::Text(
+                json!({"_tag": "Request", "id": id, "tag": "server.checkOtlpEndpoint", "payload": payload, "headers": []})
+                    .to_string()
+                    .into(),
+            ))
+            .await?;
+        loop {
+            let frame = socket.next().await.expect("frame")?;
+            let reply: Value = serde_json::from_str(&frame.into_text()?)?;
+            if reply["requestId"] == json!(id) {
+                return Ok(reply);
+            }
+        }
+    }
+
+    let probe = tokio::net::TcpListener::bind(("127.0.0.1", 0)).await?;
+    let probe_addr = probe.local_addr()?;
+    let capture = tokio::spawn(async move {
+        let (mut stream, _) = probe.accept().await?;
+        let mut request = Vec::new();
+        loop {
+            let mut chunk = [0u8; 1024];
+            let read = tokio::time::timeout(Duration::from_millis(500), stream.read(&mut chunk)).await;
+            match read {
+                Ok(Ok(0)) | Err(_) => break,
+                Ok(Ok(count)) => {
+                    request.extend_from_slice(&chunk[..count]);
+                    if let Some(end) = request.windows(4).position(|window| window == b"\r\n\r\n") {
+                        let header_end = end + 4;
+                        let headers = String::from_utf8_lossy(&request[..header_end]);
+                        let length = headers
+                            .lines()
+                            .find_map(|line| {
+                                line.to_ascii_lowercase()
+                                    .strip_prefix("content-length:")
+                                    .and_then(|value| value.trim().parse::<usize>().ok())
+                            })
+                            .unwrap_or(0);
+                        if request.len() >= header_end + length {
+                            break;
+                        }
+                    }
+                }
+                Ok(Err(error)) => return Err(error),
+            }
+        }
+        stream
+            .write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 0\r\n\r\n")
+            .await?;
+        Ok::<Vec<u8>, std::io::Error>(request)
+    });
+
+    let directory = tempfile::tempdir()?;
+    let store = Store::open(Path::new(":memory:"))?;
+    let server = Server::new(store, directory.path().join("wt"), None, None)?;
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
+    let addr = listener.local_addr()?;
+    let serve_router = server.router();
+    let serve = tokio::spawn(async move {
+        let _ = axum::serve(listener, serve_router).await;
+    });
+    let (mut socket, _) =
+        tokio_tungstenite::connect_async(format!("ws://{addr}/ws?orchestrationProtocol=2"))
+            .await?;
+
+    let reply = call(
+        &mut socket,
+        1,
+        json!({"signal": "traces", "url": format!("http://{probe_addr}/v1/traces")}),
+    )
+    .await?;
+    assert_eq!(reply["exit"]["_tag"], "Success", "{reply}");
+    assert_eq!(reply["exit"]["value"]["_tag"], "Accepted", "{reply}");
+    let request = capture.await??;
+    let text = String::from_utf8_lossy(&request);
+    assert!(text.starts_with("POST /v1/traces"), "{text}");
+    assert!(text.to_ascii_lowercase().contains("content-type: application/json"), "{text}");
+    assert!(text.contains("\"resourceSpans\":[]"), "{text}");
+
+    let reply = call(
+        &mut socket,
+        2,
+        json!({"signal": "bogus", "url": format!("http://{probe_addr}/v1/traces")}),
+    )
+    .await?;
+    assert_eq!(reply["exit"]["_tag"], "Failure", "{reply}");
+    serve.abort();
+    Ok(())
+}

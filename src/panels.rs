@@ -867,6 +867,7 @@ async fn preview_panel(
 <button class="visually-hidden" type="submit">Go</button></form>"#, tr(locale, "local.browser_address"), tr(locale, "search_or_enter_url"), escape(url)).unwrap();
         if selected.is_some() {
             write!(body, r#"<select data-browser-size aria-label="{}"><option value="">Fill</option><option>390x844</option><option>768x1024</option><option>1440x900</option></select>
+<button class="btn" type="button" data-browser-command="copySelection" title="Copy the browser's current selection to this device">Copy selection</button>
 <button class="btn" type="button" data-browser-command="takeControl" hidden>{}</button>
 <button class="icon-control" type="button" data-browser-command="close" aria-label="{}" title="{}">{}</button>"#,
                 tr(locale, "local.viewport_size"), tr(locale, "take_control"), tr(locale, "close_tab"), tr(locale, "close_tab"), crate::web::symbol("close")).unwrap();

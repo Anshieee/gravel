@@ -146,8 +146,12 @@ async fn run(
                         let _ = tab.control.compare_exchange(viewer.id, 0, Relaxed, Relaxed);
                     }
                     _ if tab.control.load(Relaxed) == viewer.id => {
-                        if let Err(error) = apply_input(app, &viewer, &message).await {
-                            send_json(&mut socket, json!({"type":"inputError", "message":error.to_string()})).await?;
+                        match apply_input(app, &viewer, &message).await {
+                            Ok(Some(reply)) => send_json(&mut socket, reply).await?,
+                            Ok(None) => {}
+                            Err(error) => {
+                                send_json(&mut socket, json!({"type":"inputError", "message":error.to_string()})).await?;
+                            }
                         }
                     }
                     _ => {}
@@ -202,11 +206,15 @@ async fn run(
     }
 }
 
-async fn apply_input(app: &App, viewer: &Viewer<'_>, input: &Value) -> Result<()> {
+async fn apply_input(
+    app: &App,
+    viewer: &Viewer<'_>,
+    input: &Value,
+) -> Result<Option<Value>> {
     let tab = viewer.tab;
     let mut page = tab.page.lock().await;
     if tab.closed.is_cancelled() || tab.control.load(Relaxed) != viewer.id {
-        return Ok(());
+        return Ok(None);
     }
     match input["type"].as_str() {
         Some("navigate") => {
@@ -272,10 +280,48 @@ async fn apply_input(app: &App, viewer: &Viewer<'_>, input: &Value) -> Result<()
             }
         }
         Some("mouse" | "wheel" | "key" | "text") => dispatch(&mut page, input).await?,
-        _ => return Ok(()),
+        Some("clipboardRead") => {
+            // Copy the browser's current selection through the server-side
+            // Chromium clipboard to the controlling client.
+            let browser = page.browser.as_mut().context("tab closed")?;
+            let result = browser
+                .call(
+                    "Runtime.evaluate",
+                    json!({
+                        "expression": "navigator.clipboard.readText()",
+                        "awaitPromise": true,
+                        "returnByValue": true,
+                        "userGesture": true,
+                    }),
+                )
+                .await?;
+            let text = result
+                .pointer("/result/value")
+                .and_then(Value::as_str)
+                .unwrap_or_default()
+                .to_string();
+            return Ok(Some(json!({"type":"clipboard", "text":text})));
+        }
+        Some("clipboardWrite") => {
+            let text = input["text"].as_str().context("text required")?;
+            let encoded = serde_json::to_string(text)?;
+            let browser = page.browser.as_mut().context("tab closed")?;
+            browser
+                .call(
+                    "Runtime.evaluate",
+                    json!({
+                        "expression": format!("navigator.clipboard.writeText({encoded})"),
+                        "awaitPromise": true,
+                        "returnByValue": true,
+                        "userGesture": true,
+                    }),
+                )
+                .await?;
+        }
+        _ => return Ok(None),
     }
     page.last_frame = None;
-    Ok(())
+    Ok(None)
 }
 
 async fn dispatch(page: &mut Page, input: &Value) -> Result<()> {

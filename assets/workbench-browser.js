@@ -102,6 +102,14 @@
       canOperate = message.canOperate;
       controller = message.controller;
       updateControls();
+    } else if (message.type === "clipboard") {
+      if (message.text) {
+        navigator.clipboard?.writeText(message.text)
+          .then(() => { notice.textContent = "Copied selection"; })
+          .catch(() => { notice.textContent = "The browser selection could not be copied"; });
+      } else {
+        notice.textContent = "Nothing is selected in the browser";
+      }
     } else if (message.type === "inputError" || message.type === "unavailable") {
       notice.textContent = message.message;
     }
@@ -126,6 +134,8 @@
       }
     } else if (command === "back" || command === "forward") {
       send({type: "history", delta: command === "back" ? -1 : 1});
+    } else if (command === "copySelection") {
+      send({type: "clipboardRead"});
     } else {
       send({type: command});
     }

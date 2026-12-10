@@ -103,6 +103,14 @@ impl Chromium {
         browser
             .call("Browser.setDownloadBehavior", json!({"behavior":"deny"}))
             .await?;
+        // Let the remote page's clipboard APIs work without a native prompt;
+        // the harness only exposes them to a controlling viewer.
+        let _ = browser
+            .call(
+                "Browser.grantPermissions",
+                json!({"permissions":["clipboardReadWrite","clipboardSanitizedWrite"]}),
+            )
+            .await;
         Ok(browser)
     }
 

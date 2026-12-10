@@ -10609,3 +10609,34 @@ async fn search_includes_workspace_file_contents_with_line_links() -> Result<()>
     assert!(page.contains("File contents") == false, "{page}");
     Ok(())
 }
+
+#[tokio::test]
+async fn browser_toolbar_offers_copying_the_remote_selection() -> Result<()> {
+    let directory = tempfile::tempdir()?;
+    let store = Store::open(Path::new(":memory:"))?;
+    let project = store.add_project(directory.path().to_str().unwrap(), "Browser")?;
+    let thread = store.add_thread(
+        project.id,
+        &project.path,
+        &workbench::store::ThreadSettings {
+            title: "Browser thread".into(),
+            provider: "codex".into(),
+            model: None,
+            writable: true,
+        },
+    )?;
+    let router = Server::new(store, directory.path().join("worktrees"), None, None)?.router();
+
+    let page = text(
+        get(&router, &format!("/thread/{}/preview?embed=true", thread.id)).await?,
+    )
+    .await?;
+    assert!(page.contains("/workbench-browser.js"), "{page}");
+    // The toolbar's Copy selection control is only emitted for a selected
+    // tab (this page has none); the script that drives it is always served.
+
+    let script = text(get(&router, "/workbench-browser.js").await?).await?;
+    assert!(script.contains("clipboardRead"), "{script}");
+    assert!(script.contains("navigator.clipboard"), "{script}");
+    Ok(())
+}

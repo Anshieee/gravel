@@ -37,6 +37,10 @@ One ask per externally blocked item. These rows stay Pending/Partial until the i
 | A Windows or WSL2 host reachable from this box. | `ipc/methods/wsl.ts` environment onboarding and WSL-backed projects. |
 | A desktop OS session that can grant Screen Recording and Accessibility permissions (or an owner-run desktop). | SnapShots capture/annotation setup and permission flow. |
 | An MDM/managed-policy profile (or a sample managed settings document) and its trust key. | Managed policy/managed settings parity and policy-refusal testing. |
+| Provider account logins/API keys for the ACP/CLI providers used by the desktop auth and install flows. | Live desktop provider sign-in/install flows and provider-specific auth-state parity. |
+| A browser profile export (Chrome/Arc/Edge) that may be imported. | `preview/BrowserImport` profile-import parity. |
+| An upload endpoint and credentials for agent feedback/diagnostics. | External feedback submission and diagnostics-upload parity. |
+| Provider usage/account API credentials (OpenAI/Anthropic/OpenRouter organization keys). | Usage-limit sources, pooled-account views and reset-credit parity. |
 | A publishing target/domain and release credentials for the marketing/docs sites and signed update artifacts. | Marketing/docs site parity and end-to-end update install verification. |
 
 ## Handoff (2026-12-09, workflow engine merge)

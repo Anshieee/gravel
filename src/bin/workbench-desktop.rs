@@ -257,6 +257,13 @@ struct Snapshot {
 }
 
 #[derive(Debug, Clone, Deserialize)]
+struct RunDiffData {
+    run_id: i64,
+    before: Option<String>,
+    after: Option<String>,
+}
+
+#[derive(Debug, Clone, Deserialize)]
 struct PendingApproval {
     request_id: String,
     title: String,
@@ -905,6 +912,18 @@ enum Command {
         token: Option<String>,
         thread_id: i64,
     },
+    RunDiff {
+        origin: Url,
+        token: Option<String>,
+        thread_id: i64,
+        run_id: i64,
+    },
+    RestoreRun {
+        origin: Url,
+        token: Option<String>,
+        thread_id: i64,
+        run_id: i64,
+    },
     WorkspaceMutate {
         origin: Url,
         token: Option<String>,
@@ -952,6 +971,16 @@ enum Msg {
     ForgeList {
         thread_id: i64,
         result: std::result::Result<ForgeData, String>,
+    },
+    RunDiff {
+        thread_id: i64,
+        run_id: i64,
+        result: std::result::Result<RunDiffData, String>,
+    },
+    RestoreRun {
+        thread_id: i64,
+        run_id: i64,
+        result: std::result::Result<String, String>,
     },
     WorkspaceMutation {
         kind: WorkspaceKind,
@@ -1237,6 +1266,63 @@ fn spawn_command(
                 Msg::ForgeList {
                     thread_id,
                     result: result.map_err(|error| format!("{error:#}")),
+                }
+            }
+            Command::RunDiff {
+                origin,
+                token,
+                thread_id,
+                run_id,
+            } => {
+                let result = match send_request(
+                    &client,
+                    Method::GET,
+                    &origin,
+                    token.as_deref(),
+                    format!("/threads/{thread_id}/runs/{run_id}/diff"),
+                    None,
+                    None,
+                )
+                .await
+                {
+                    Ok(response) => body_json::<RunDiffData>(response)
+                        .await
+                        .map_err(|error| format!("{error:#}")),
+                    Err(error) => Err(format!("{error:#}")),
+                };
+                Msg::RunDiff {
+                    thread_id,
+                    run_id,
+                    result,
+                }
+            }
+            Command::RestoreRun {
+                origin,
+                token,
+                thread_id,
+                run_id,
+            } => {
+                let result = match send_request(
+                    &client,
+                    Method::POST,
+                    &origin,
+                    token.as_deref(),
+                    format!("/threads/{thread_id}/runs/{run_id}/restore"),
+                    None,
+                    Some(serde_json::json!({})),
+                )
+                .await
+                {
+                    Ok(response) => body_ok(response)
+                        .await
+                        .map(|_| format!("Restored workspace to before run #{run_id}."))
+                        .map_err(|error| format!("{error:#}")),
+                    Err(error) => Err(format!("{error:#}")),
+                };
+                Msg::RestoreRun {
+                    thread_id,
+                    run_id,
+                    result,
                 }
             }
             Command::WorkspaceMutate {
@@ -2212,6 +2298,9 @@ struct DesktopApp {
     snapshot: Option<Snapshot>,
     last_snapshot_at: Option<Instant>,
     last_threads_at: Option<Instant>,
+    run_diff: Option<RunDiffData>,
+    run_diff_for: Option<(i64, i64)>,
+    run_diff_error: Option<String>,
 
     // Agent-awareness inbox (local notifications). Delivery rows are read
     // from the server; "seen" is device-local and only clears the badge.
@@ -2352,6 +2441,9 @@ impl DesktopApp {
             snapshot: None,
             last_snapshot_at: None,
             last_threads_at: None,
+            run_diff: None,
+            run_diff_for: None,
+            run_diff_error: None,
             awareness: Vec::new(),
             awareness_seen_id: 0,
             awareness_initialized: false,
@@ -2650,6 +2742,44 @@ impl DesktopApp {
                 origin,
                 token: self.token.clone(),
                 thread_id,
+            },
+        );
+    }
+
+    fn fetch_run_diff(&mut self, ctx: &egui::Context, thread_id: i64, run_id: i64) {
+        if self.busy("run_diff") || !self.ready() {
+            return;
+        }
+        let Some(origin) = self.origin.clone() else {
+            return;
+        };
+        self.pending.insert("run_diff");
+        self.spawn(
+            ctx,
+            Command::RunDiff {
+                origin,
+                token: self.token.clone(),
+                thread_id,
+                run_id,
+            },
+        );
+    }
+
+    fn restore_run(&mut self, ctx: &egui::Context, thread_id: i64, run_id: i64) {
+        if self.busy("restore_run") || !self.ready() {
+            return;
+        }
+        let Some(origin) = self.origin.clone() else {
+            return;
+        };
+        self.pending.insert("restore_run");
+        self.spawn(
+            ctx,
+            Command::RestoreRun {
+                origin,
+                token: self.token.clone(),
+                thread_id,
+                run_id,
             },
         );
     }
@@ -3112,6 +3242,46 @@ impl DesktopApp {
                             self.forge_loaded_thread = Some(thread_id);
                         }
                         Err(message) => self.set_error(message),
+                    }
+                }
+                Msg::RunDiff {
+                    thread_id,
+                    run_id,
+                    result,
+                } => {
+                    self.pending.remove("run_diff");
+                    if self.selected_thread != Some(thread_id) {
+                        continue;
+                    }
+                    match result {
+                        Ok(diff) => {
+                            self.run_diff = Some(diff);
+                            self.run_diff_for = Some((thread_id, run_id));
+                            self.run_diff_error = None;
+                        }
+                        Err(message) => {
+                            self.run_diff = None;
+                            self.run_diff_error = Some(message);
+                        }
+                    }
+                }
+                Msg::RestoreRun {
+                    thread_id,
+                    run_id,
+                    result,
+                } => {
+                    self.pending.remove("restore_run");
+                    if self.selected_thread != Some(thread_id) {
+                        continue;
+                    }
+                    match result {
+                        Ok(note) => {
+                            self.notice = Some(note);
+                            self.run_diff = None;
+                            self.run_diff_for = None;
+                            self.fetch_snapshot(ctx, thread_id);
+                        }
+                        Err(message) => self.run_diff_error = Some(message),
                     }
                 }
                 Msg::WorkspaceMutation {
@@ -3816,6 +3986,72 @@ impl DesktopApp {
         }
     }
 
+    fn ui_run_diff_window(&mut self, ctx: &egui::Context) {
+        let Some(diff) = self.run_diff.clone() else {
+            if let Some(error) = &self.run_diff_error {
+                let mut open = true;
+                egui::Window::new("Run diff")
+                    .open(&mut open)
+                    .show(ctx, |ui| {
+                        ui.colored_label(Color32::from_rgb(220, 38, 38), error);
+                    });
+                if !open {
+                    self.run_diff_error = None;
+                }
+            }
+            return;
+        };
+        let (selected_thread, run_id) = match self.run_diff_for {
+            Some(pair) => pair,
+            None => return,
+        };
+        let mut open = true;
+        let mut restore = false;
+        egui::Window::new(format!("Run #{run_id} diff"))
+            .open(&mut open)
+            .default_width(760.0)
+            .resizable(true)
+            .show(ctx, |ui| {
+                ui.label("Before this run");
+                ui_code_block(
+                    ui,
+                    "run-diff-before",
+                    "Working tree before",
+                    diff.before.as_deref().unwrap_or("No changes."),
+                    180.0,
+                );
+                ui.label("After this run");
+                ui_code_block(
+                    ui,
+                    "run-diff-after",
+                    "Working tree after",
+                    diff.after.as_deref().unwrap_or("No changes."),
+                    260.0,
+                );
+                ui.horizontal(|ui| {
+                    restore = ui
+                        .add_enabled(diff.after.is_some(), egui::Button::new("Restore workspace"))
+                        .clicked();
+                    if self.busy("restore_run") {
+                        ui.spinner();
+                        ui.label("Restoring…");
+                    }
+                });
+                ui.small("Restore is refused if the tree changed after this run.");
+                if let Some(error) = &self.run_diff_error {
+                    ui.colored_label(Color32::from_rgb(220, 38, 38), error);
+                }
+            });
+        if restore {
+            self.restore_run(ctx, selected_thread, run_id);
+        }
+        if !open {
+            self.run_diff = None;
+            self.run_diff_for = None;
+            self.run_diff_error = None;
+        }
+    }
+
     fn ui_palette(&mut self, ctx: &egui::Context) {
         if !self.palette_open {
             return;
@@ -4472,6 +4708,7 @@ impl DesktopApp {
         let mut queue_start_clicked = false;
         let mut refresh_clicked = false;
         let mut remove_queue_id: Option<i64> = None;
+        let mut run_diff_clicked: Option<i64> = None;
         let mut approval_decision = None;
 
         ui.horizontal_wrapped(|ui| {
@@ -4586,8 +4823,17 @@ impl DesktopApp {
                     if let Some(ended) = run.ended_at {
                         ui.label(format!("ended {}", format_run_time(ended)));
                     }
+                    if ui.small_button("Diff / restore").clicked() {
+                        run_diff_clicked = Some(run.id);
+                    }
                 });
             }
+        }
+        if let Some(run_id) = run_diff_clicked {
+            self.run_diff = None;
+            self.run_diff_error = None;
+            self.run_diff_for = Some((selected_id, run_id));
+            self.fetch_run_diff(ctx, selected_id, run_id);
         }
 
         ui.separator();
@@ -5557,6 +5803,7 @@ impl eframe::App for DesktopApp {
         });
         self.ui_awareness_window(ctx);
         self.ui_palette(ctx);
+        self.ui_run_diff_window(ctx);
 
         if self.selected_thread.is_some()
             || self.connected

@@ -78,6 +78,9 @@ const PR_FIELDS_WITH_REVIEW: &str = "number,title,url,state,isDraft,author,creat
 /// optional `headSha`). Stack fields are not requested: `gh` exposes no
 /// stack membership, and upstream only reads them on github.com.
 const PR_VIEW_FIELDS: &str = "number,title,url,state,isDraft,headRefName,baseRefName,author,additions,deletions,changedFiles,reviewDecision,mergeable,statusCheckRollup,createdAt,updatedAt,closedAt,mergedAt,headRefOid";
+/// Summary fields plus `latestReviews` for the review-decision
+/// fallback; summary reads retry with `PR_VIEW_FIELDS` on older `gh`.
+const PR_VIEW_FIELDS_WITH_REVIEWS: &str = "number,title,url,state,isDraft,headRefName,baseRefName,author,additions,deletions,changedFiles,reviewDecision,mergeable,statusCheckRollup,createdAt,updatedAt,closedAt,mergedAt,headRefOid,latestReviews";
 /// Fields for `gh pr view` line-stat reads, mirroring the upstream
 /// `PullRequestStats` GraphQL selection (additions/deletions only). GitHub
 /// listings omit counts because they cost a separate read upstream; the
@@ -2383,11 +2386,23 @@ async fn pull_requests_list_once(
 }
 
 async fn pr_summary_with_program(cwd: &Path, gh: &Path, number: i64) -> Result<PrSummary> {
+    match pr_summary_once(cwd, gh, number, PR_VIEW_FIELDS_WITH_REVIEWS).await {
+        Ok(summary) => Ok(summary),
+        Err(_) => pr_summary_once(cwd, gh, number, PR_VIEW_FIELDS).await,
+    }
+}
+
+async fn pr_summary_once(
+    cwd: &Path,
+    gh: &Path,
+    number: i64,
+    fields: &str,
+) -> Result<PrSummary> {
     let raw = run_gh(
         cwd,
         gh,
         "gh pr view",
-        &pr_view_args(number, PR_VIEW_FIELDS)?,
+        &pr_view_args(number, fields)?,
         LIST_TIMEOUT,
         MAX_LIST_OUTPUT_BYTES,
     )
@@ -3293,6 +3308,17 @@ struct RawPrView {
     body: Option<String>,
     #[serde(default)]
     labels: Option<Vec<RawLabel>>,
+    /// `gh` `latestReviews` entries for the review-decision fallback.
+    #[serde(default, rename = "latestReviews")]
+    latest_reviews: Option<Vec<RawLatestReview>>,
+}
+
+#[derive(Debug, Deserialize)]
+struct RawLatestReview {
+    #[serde(default)]
+    state: Option<String>,
+    #[serde(default, rename = "isMinimized")]
+    is_minimized: bool,
 }
 
 #[derive(Debug, Deserialize)]
@@ -3350,11 +3376,17 @@ fn summary_from_raw(raw: &RawPrView) -> Result<PrSummary> {
         additions: raw.additions.unwrap_or_default().max(0),
         deletions: raw.deletions.unwrap_or_default().max(0),
         changed_files: raw.changed_files.unwrap_or_default().max(0),
-        review_decision: raw
-            .review_decision
-            .as_deref()
-            .and_then(summary_review_decision)
-            .map(str::to_string),
+        review_decision: review_decision_with_reviews(
+            raw.review_decision.as_deref(),
+            &raw.latest_reviews
+                .as_deref()
+                .unwrap_or(&[])
+                .iter()
+                .filter(|review| !review.is_minimized)
+                .filter_map(|review| review.state.clone())
+                .collect::<Vec<_>>(),
+        )
+        .map(str::to_string),
         checks_state: checks_state(raw.status_check_rollup.as_deref().unwrap_or(&[]))
             .map(str::to_string),
         mergeable: raw.mergeable.clone(),
@@ -3403,10 +3435,7 @@ fn summary_state(state: Option<&str>, merged_at: Option<&str>) -> &'static str {
     }
 }
 
-/// Upstream `toReviewDecision` on the host-reported decision. The upstream
-/// latest-reviews fallback (`toReviewDecisionWithReviews`) needs review
-/// nodes `gh pr view` does not reliably expose, so an absent/unknown
-/// decision stays `None` here rather than being guessed from reviews.
+/// Upstream `toReviewDecision` on the host-reported decision.
 fn summary_review_decision(value: &str) -> Option<&'static str> {
     match value.trim().to_ascii_uppercase().as_str() {
         "APPROVED" => Some("approved"),
@@ -3414,6 +3443,32 @@ fn summary_review_decision(value: &str) -> Option<&'static str> {
         "REVIEW_REQUIRED" => Some("review-required"),
         _ => None,
     }
+}
+
+/// Upstream `toReviewDecisionWithReviews`: the host decision wins when
+/// it is approved/changes-requested; a non-minimized changes-requested
+/// latest review always surfaces; an approval from latest reviews only
+/// fills an absent host decision (e.g. bot approvals). `states` are the
+/// already non-minimized latest-review states, upper-case or mixed.
+fn review_decision_with_reviews(
+    host_value: Option<&str>,
+    states: &[String],
+) -> Option<&'static str> {
+    let summarized = host_value.and_then(summary_review_decision);
+    if matches!(summarized, Some("approved") | Some("changes-requested")) {
+        return summarized;
+    }
+    let upper: Vec<String> = states
+        .iter()
+        .map(|state| state.trim().to_ascii_uppercase())
+        .collect();
+    if upper.iter().any(|state| state == "CHANGES_REQUESTED") {
+        return Some("changes-requested");
+    }
+    if summarized.is_none() && upper.iter().any(|state| state == "APPROVED") {
+        return Some("approved");
+    }
+    summarized
 }
 
 /// Upstream `toCheckStatus` for one roll-up entry.
@@ -3511,7 +3566,30 @@ impl From<RawPullRequest> for PullRequest {
             base_ref_name: raw.base_ref_name,
             labels: label_names(raw.labels),
             mergeable: raw.mergeable,
-            review_decision: raw.review_decision,
+            review_decision: {
+                let states: Vec<String> = raw
+                    .latest_reviews
+                    .as_deref()
+                    .unwrap_or(&[])
+                    .iter()
+                    .filter(|review| {
+                        !review
+                            .get("isMinimized")
+                            .and_then(serde_json::Value::as_bool)
+                            .unwrap_or(false)
+                    })
+                    .filter_map(|review| {
+                        review
+                            .get("state")
+                            .and_then(serde_json::Value::as_str)
+                            .map(str::to_string)
+                    })
+                    .collect();
+                // Stored raw-style (upper-case, underscore) like the
+                // host-reported values this field carried before.
+                review_decision_with_reviews(raw.review_decision.as_deref(), &states)
+                    .map(|decision| decision.to_ascii_uppercase().replace('-', "_"))
+            },
             check_summary: summarize_checks(raw.status_check_rollup.as_deref().unwrap_or(&[])),
             body: raw.body,
             review_request_logins: login_values(raw.review_requests.as_deref().unwrap_or(&[])),
@@ -4378,6 +4456,35 @@ mod tests {
     }
 
     #[test]
+    fn review_decision_fallback_matches_upstream_precedence() {
+        let states = |items: &[&str]| items.iter().map(|s| s.to_string()).collect::<Vec<_>>();
+        // Host verdicts approved/changes-requested always win.
+        assert_eq!(
+            review_decision_with_reviews(Some("APPROVED"), &states(&["CHANGES_REQUESTED"])),
+            Some("approved")
+        );
+        assert_eq!(
+            review_decision_with_reviews(Some("CHANGES_REQUESTED"), &states(&["APPROVED"])),
+            Some("changes-requested")
+        );
+        // A changes-requested latest review surfaces over review-required.
+        assert_eq!(
+            review_decision_with_reviews(Some("REVIEW_REQUIRED"), &states(&["CHANGES_REQUESTED"])),
+            Some("changes-requested")
+        );
+        // Approval fills only an absent host decision (bot approvals).
+        assert_eq!(
+            review_decision_with_reviews(None, &states(&["APPROVED"])),
+            Some("approved")
+        );
+        assert_eq!(
+            review_decision_with_reviews(Some("REVIEW_REQUIRED"), &states(&["APPROVED"])),
+            Some("review-required")
+        );
+        assert_eq!(review_decision_with_reviews(None, &states(&[])), None);
+    }
+
+    #[test]
     fn parse_issues_reads_fields() {
         let issues = parse_issues(ISSUE_JSON.as_bytes()).expect("parse");
         assert_eq!(issues.len(), 1);
@@ -4745,7 +4852,7 @@ mod tests {
         );
         assert!(
             args.iter()
-                .any(|a| *a == format!("--json={PR_VIEW_FIELDS}")),
+                .any(|a| *a == format!("--json={PR_VIEW_FIELDS_WITH_REVIEWS}")),
             "{args:?}"
         );
         assert!(

@@ -7767,20 +7767,31 @@ async fn pull_requests_list(app: &App, payload: &Value) -> Result<Value, String>
 }
 
 async fn pull_requests_filter_options(app: &App, payload: &Value) -> Result<Value, String> {
-    let _kind = payload
+    let kind = payload
         .get("kind")
         .and_then(Value::as_str)
-        .unwrap_or("labels");
+        .unwrap_or("labels")
+        .trim();
+    if !matches!(kind, "labels" | "authors" | "references") {
+        return Err(format!("invalid filterOptions kind: {kind}"));
+    }
     let query = payload
         .get("query")
         .and_then(Value::as_str)
         .unwrap_or("")
         .trim()
         .to_lowercase();
+    let sigil = payload
+        .get("sigil")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|text| !text.is_empty());
     let mut labels: Vec<String> = Vec::new();
     let mut authors: Vec<Value> = Vec::new();
+    let mut references: Vec<Value> = Vec::new();
     for project in filtered_projects(app, payload)? {
-        let Ok(list) = list_forge_prs(std::path::Path::new(&project.path)).await else {
+        let cwd = std::path::Path::new(&project.path);
+        let Ok(list) = list_forge_prs(cwd).await else {
             continue;
         };
         for pr in &list.prs {
@@ -7796,6 +7807,40 @@ async fn pull_requests_filter_options(app: &App, payload: &Value) -> Result<Valu
             {
                 authors.push(pr_actor(&pr.author));
             }
+            // Change-request reference candidates. GitLab MRs use the
+            // `!` sigil; every other kind here uses `#`.
+            let want_pr = sigil != Some("#") || list.kind != "gitlab";
+            if want_pr {
+                let reference = if list.kind == "gitlab" {
+                    format!("!{}", pr.number)
+                } else {
+                    format!("#{}", pr.number)
+                };
+                references.push(json!({
+                    "reference": reference,
+                    "kind": "change-request",
+                    "number": pr.number,
+                    "title": pr.title,
+                    "state": pr_state(&pr.state),
+                    "_updatedAt": pr.updated_at.clone().unwrap_or_default(),
+                }));
+            }
+        }
+        // Issue reference candidates: the GitHub driver lists issues;
+        // other drivers' issue listings stay with their panels.
+        if list.kind == "github" && sigil != Some("!") {
+            if let Ok(issues) = crate::forge::issues(cwd).await {
+                for issue in issues {
+                    references.push(json!({
+                        "reference": format!("#{}", issue.number),
+                        "kind": "issue",
+                        "number": issue.number,
+                        "title": issue.title,
+                        "state": pr_state(&issue.state),
+                        "_updatedAt": issue.updated_at.clone().unwrap_or_default(),
+                    }));
+                }
+            }
         }
     }
     labels.sort();
@@ -7808,13 +7853,36 @@ async fn pull_requests_filter_options(app: &App, payload: &Value) -> Result<Valu
                 .to_lowercase()
                 .contains(&query)
         });
+        references.retain(|candidate| {
+            candidate["title"]
+                .as_str()
+                .unwrap_or_default()
+                .to_lowercase()
+                .contains(&query)
+                || candidate["number"].to_string() == query
+        });
+    }
+    // References rank by recency (upstream `rankFilterOptions` with
+    // host order); the sort key is stripped from the wire shape.
+    references.sort_by(|a, b| {
+        b["_updatedAt"]
+            .as_str()
+            .unwrap_or_default()
+            .cmp(a["_updatedAt"].as_str().unwrap_or_default())
+    });
+    let truncated = references.len() > 100;
+    references.truncate(100);
+    for candidate in &mut references {
+        if let Value::Object(map) = candidate {
+            map.remove("_updatedAt");
+        }
     }
     let labels: Vec<Value> = labels.iter().map(|name| json!({ "name": name })).collect();
     Ok(json!({
-        "labels": labels,
-        "authors": authors,
-        "references": [],
-        "truncated": false,
+        "labels": if kind == "labels" { labels } else { Vec::new() },
+        "authors": if kind == "authors" { authors } else { Vec::new() },
+        "references": if kind == "references" { references } else { Vec::new() },
+        "truncated": truncated,
     }))
 }
 

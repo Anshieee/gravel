@@ -13707,6 +13707,175 @@ async fn settings_project_update_form_persists_pin_archive_model_and_env() -> Re
     Ok(())
 }
 
+/// `pullRequests.filterOptions` references + kind dispatch, and the
+/// latest-reviews reviewDecision fallback on summary/list reads.
+#[cfg(unix)]
+#[tokio::test]
+async fn pull_requests_filter_options_references_and_review_fallback_with_fixture_gh(
+) -> Result<()> {
+    use futures_util::{SinkExt as _, StreamExt as _};
+    use std::os::unix::fs::PermissionsExt as _;
+
+    let directory = tempfile::tempdir()?;
+    for arguments in [
+        ["init", "--quiet"].as_slice(),
+        &["remote", "add", "origin", "https://github.com/example/repo.git"],
+    ] {
+        assert!(std::process::Command::new("git")
+            .args(arguments)
+            .current_dir(directory.path())
+            .status()?
+            .success());
+    }
+    let fixture = directory.path().join("fixture-gh");
+    std::fs::write(
+        &fixture,
+        r#"#!/bin/sh
+if [ "$1" = "api" ] && [ "$2" = "user" ]; then
+  printf '{"id":12345,"login":"octocat"}\n'; exit 0
+fi
+if [ "$1" = "pr" ] && [ "$2" = "list" ]; then
+  cat <<'JSON'
+[{"number":42,"title":"Fix the frobnicate","url":"https://github.com/example/repo/pull/42","state":"OPEN","isDraft":false,"author":{"login":"hubot"},"headRefName":"fix/frob","baseRefName":"main","labels":[{"name":"bug"}],"statusCheckRollup":[],"createdAt":"2026-12-01T10:00:00Z","updatedAt":"2026-12-03T10:00:00Z","reviewRequests":[],"latestReviews":[{"state":"APPROVED","author":{"login":"mona"}}]},{"number":43,"title":"Needs changes","url":"https://github.com/example/repo/pull/43","state":"OPEN","isDraft":false,"author":{"login":"hubot"},"headRefName":"needs","baseRefName":"main","labels":[],"reviewDecision":"REVIEW_REQUIRED","statusCheckRollup":[],"createdAt":"2026-12-01T10:00:00Z","updatedAt":"2026-12-02T10:00:00Z","reviewRequests":[],"latestReviews":[{"state":"CHANGES_REQUESTED","author":{"login":"mona"}}]}]
+JSON
+  exit 0
+fi
+if [ "$1" = "issue" ] && [ "$2" = "list" ]; then
+  cat <<'JSON'
+[{"number":3,"title":"Something is broken","url":"https://github.com/example/repo/issues/3","state":"OPEN","author":{"login":"mona"},"labels":[],"createdAt":"2026-12-01T09:00:00Z","updatedAt":"2026-12-04T09:00:00Z","body":"it broke"}]
+JSON
+  exit 0
+fi
+if [ "$1" = "pr" ] && [ "$2" = "view" ]; then
+  case "$3" in
+    42) printf '{"number":42,"title":"Fix the frobnicate","url":"https://github.com/example/repo/pull/42","state":"OPEN","isDraft":false,"author":{"login":"hubot"},"headRefName":"fix/frob","baseRefName":"main","headRefOid":"abc123","additions":10,"deletions":2,"changedFiles":1,"mergeable":"MERGEABLE","statusCheckRollup":[],"createdAt":"2026-12-01T10:00:00Z","updatedAt":"2026-12-03T10:00:00Z","closedAt":null,"mergedAt":null,"latestReviews":[{"state":"APPROVED","isMinimized":false}]}\n'; exit 0 ;;
+    43) printf '{"number":43,"title":"Needs changes","url":"https://github.com/example/repo/pull/43","state":"OPEN","isDraft":false,"author":{"login":"hubot"},"headRefName":"needs","baseRefName":"main","headRefOid":"def456","additions":5,"deletions":1,"changedFiles":1,"reviewDecision":"REVIEW_REQUIRED","mergeable":"MERGEABLE","statusCheckRollup":[],"createdAt":"2026-12-01T10:00:00Z","updatedAt":"2026-12-02T10:00:00Z","closedAt":null,"mergedAt":null,"latestReviews":[{"state":"CHANGES_REQUESTED","isMinimized":false}]}\n'; exit 0 ;;
+  esac
+fi
+echo "fixture gh: unsupported command: $*" >&2
+exit 1
+"#,
+    )?;
+    let mut perms = std::fs::metadata(&fixture)?.permissions();
+    perms.set_mode(0o755);
+    std::fs::set_permissions(&fixture, perms)?;
+    let _gh_guard = GhBinGuard::set(&fixture);
+
+    let store = Store::open(Path::new(":memory:"))?;
+    let project = store.add_project(directory.path().to_str().unwrap(), "Demo")?;
+    let server = Server::new(store, directory.path().join("wt"), None, None)?;
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
+    let addr = listener.local_addr()?;
+    let serve_router = server.router();
+    let serve = tokio::spawn(async move {
+        let _ = axum::serve(listener, serve_router).await;
+    });
+    let (mut socket, _) =
+        tokio_tungstenite::connect_async(format!("ws://{addr}/ws?orchestrationProtocol=2"))
+            .await?;
+    type ClientSocket = tokio_tungstenite::WebSocketStream<
+        tokio_tungstenite::MaybeTlsStream<tokio::net::TcpStream>,
+    >;
+    async fn recv_json(socket: &mut ClientSocket) -> Result<Value> {
+        let message = tokio::time::timeout(Duration::from_secs(10), socket.next())
+            .await?
+            .expect("frame")?;
+        Ok(serde_json::from_str(&message.into_text()?)?)
+    }
+    async fn request(
+        socket: &mut ClientSocket,
+        id: i64,
+        tag: &str,
+        payload: Value,
+    ) -> Result<Value> {
+        socket
+            .send(tokio_tungstenite::tungstenite::Message::Text(
+                json!({"_tag": "Request", "id": id, "tag": tag, "payload": payload, "headers": []})
+                    .to_string()
+                    .into(),
+            ))
+            .await?;
+        recv_json(socket).await
+    }
+    let scope = json!({ "projectId": project.id.to_string() });
+    let reference = |number: i64| {
+        json!({
+            "projectId": project.id.to_string(),
+            "repository": "example/repo",
+            "number": number,
+        })
+    };
+
+    // References: PRs and issues, newest first, kind-dispatched.
+    let mut payload = scope.clone();
+    payload["kind"] = json!("references");
+    let reply = request(&mut socket, 1, "pullRequests.filterOptions", payload).await?;
+    assert_eq!(reply["exit"]["_tag"], "Success", "{reply}");
+    let value = &reply["exit"]["value"];
+    assert_eq!(value["labels"], json!([]));
+    assert_eq!(value["authors"], json!([]));
+    let refs = value["references"].as_array().unwrap();
+    assert_eq!(refs.len(), 3, "{value}");
+    assert_eq!(refs[0]["reference"], "#3");
+    assert_eq!(refs[0]["kind"], "issue");
+    assert_eq!(refs[1]["reference"], "#42");
+    assert_eq!(refs[1]["kind"], "change-request");
+    assert_eq!(refs[1]["state"], "open");
+    assert!(refs[0].get("_updatedAt").is_none(), "sort key must not leak: {refs:?}");
+
+    let mut payload = scope.clone();
+    payload["kind"] = json!("references");
+    payload["query"] = json!("frobnicate");
+    let reply = request(&mut socket, 2, "pullRequests.filterOptions", payload).await?;
+    let refs = reply["exit"]["value"]["references"].as_array().unwrap();
+    assert_eq!(refs.len(), 1, "{reply}");
+    assert_eq!(refs[0]["number"], 42);
+
+    let mut payload = scope.clone();
+    payload["kind"] = json!("references");
+    payload["query"] = json!("3");
+    let reply = request(&mut socket, 3, "pullRequests.filterOptions", payload).await?;
+    let refs = reply["exit"]["value"]["references"].as_array().unwrap();
+    assert_eq!(refs.len(), 1, "{reply}");
+    assert_eq!(refs[0]["kind"], "issue");
+
+    // Labels/authors kinds populate only their own slice.
+    let mut payload = scope.clone();
+    payload["kind"] = json!("labels");
+    let reply = request(&mut socket, 4, "pullRequests.filterOptions", payload).await?;
+    let value = &reply["exit"]["value"];
+    assert_eq!(value["labels"][0]["name"], "bug");
+    assert_eq!(value["references"], json!([]));
+    let mut payload = scope.clone();
+    payload["kind"] = json!("authors");
+    let reply = request(&mut socket, 5, "pullRequests.filterOptions", payload).await?;
+    let value = &reply["exit"]["value"];
+    assert_eq!(value["authors"][0]["login"], "hubot");
+    assert_eq!(value["labels"], json!([]));
+
+    let mut payload = scope.clone();
+    payload["kind"] = json!("bogus");
+    let reply = request(&mut socket, 6, "pullRequests.filterOptions", payload).await?;
+    assert_eq!(reply["exit"]["_tag"], "Failure", "{reply}");
+
+    // Review-decision fallback on summary and list reads.
+    let reply = request(&mut socket, 7, "pullRequests.summary", reference(42)).await?;
+    assert_eq!(reply["exit"]["_tag"], "Success", "{reply}");
+    assert_eq!(reply["exit"]["value"]["reviewDecision"], "approved", "{reply}");
+    let reply = request(&mut socket, 8, "pullRequests.summary", reference(43)).await?;
+    assert_eq!(reply["exit"]["value"]["reviewDecision"], "changes-requested", "{reply}");
+    let mut payload = scope.clone();
+    payload["state"] = json!("open");
+    let reply = request(&mut socket, 9, "pullRequests.list", payload).await?;
+    let entries = reply["exit"]["value"]["entries"].as_array().unwrap();
+    assert_eq!(entries[0]["reviewDecision"], "approved", "{reply}");
+    assert_eq!(entries[1]["reviewDecision"], "changes-requested", "{reply}");
+
+    drop(socket);
+    serve.abort();
+    Ok(())
+}
+
 /// `pullRequests.list` depth: state-aware GitHub listing, viewer
 /// resolution, involvement (authored/reviewing), row filters
 /// (draft/review/checks/labels/author), entry completeness and

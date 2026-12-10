@@ -2204,7 +2204,8 @@ async fn websocket_rpc_probe_projection_subscribe_and_launch() -> Result<()> {
     .await?;
     let reply = recv_json(&mut socket).await?;
     assert_eq!(reply["exit"]["_tag"], "Success", "{reply}");
-    assert_eq!(reply["exit"]["value"]["commits"][0]["subject"], "init");
+    // No baseRef means the default branch; this checkout is on main.
+    assert_eq!(reply["exit"]["value"]["commits"], json!([]), "{reply}");
 
     send_json(
         &mut socket,
@@ -11165,6 +11166,90 @@ async fn websocket_tickets_survive_a_server_restart() -> Result<()> {
     ))
     .await;
     assert!(reused.is_err(), "ticket must remain single-use");
+    serve.abort();
+    Ok(())
+}
+
+#[tokio::test]
+async fn review_branch_commits_defaults_to_the_default_branch() -> Result<()> {
+    use futures_util::{SinkExt as _, StreamExt as _};
+
+    let directory = tempfile::tempdir()?;
+    let repo = directory.path().join("repo");
+    std::fs::create_dir_all(&repo)?;
+    for args in [
+        &["init", "-q", "-b", "main"][..],
+        &["config", "user.email", "test@example.com"][..],
+        &["config", "user.name", "Test"][..],
+    ] {
+        assert!(std::process::Command::new("git")
+            .args(args)
+            .current_dir(&repo)
+            .status()?
+            .success());
+    }
+    std::fs::write(repo.join("a.txt"), "one\n")?;
+    for args in [&["add", "a.txt"][..], &["commit", "-qm", "init"][..]] {
+        assert!(std::process::Command::new("git")
+            .args(args)
+            .current_dir(&repo)
+            .status()?
+            .success());
+    }
+    assert!(std::process::Command::new("git")
+        .args(["checkout", "-qb", "feature"])
+        .current_dir(&repo)
+        .status()?
+        .success());
+    std::fs::write(repo.join("b.txt"), "two\n")?;
+    for args in [&["add", "b.txt"][..], &["commit", "-qm", "feature work"][..]] {
+        std::process::Command::new("git")
+            .args(args)
+            .current_dir(&repo)
+            .status()?;
+    }
+
+    let store = Store::open(Path::new(":memory:"))?;
+    let project = store.add_project(repo.to_str().unwrap(), "Review")?;
+    store.add_thread(
+        project.id,
+        &project.path,
+        &workbench::store::ThreadSettings {
+            title: "Feature".into(),
+            provider: "codex".into(),
+            model: None,
+            writable: true,
+        },
+    )?;
+    let server = Server::new(store, directory.path().join("wt"), None, None)?;
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
+    let addr = listener.local_addr()?;
+    let serve_router = server.router();
+    let serve = tokio::spawn(async move {
+        let _ = axum::serve(listener, serve_router).await;
+    });
+    let (mut socket, _) =
+        tokio_tungstenite::connect_async(format!("ws://{addr}/ws?orchestrationProtocol=2"))
+            .await?;
+    for (id, payload) in [
+        (1, json!({ "cwd": repo })),
+        (2, json!({ "cwd": repo, "baseRef": "main" })),
+    ] {
+        socket
+            .send(tokio_tungstenite::tungstenite::Message::Text(
+                json!({"_tag": "Request", "id": id, "tag": "review.getBranchCommits", "payload": payload, "headers": []})
+                    .to_string()
+                    .into(),
+            ))
+            .await?;
+        let frame = socket.next().await.expect("frame")?;
+        let reply: Value = serde_json::from_str(&frame.into_text()?)?;
+        assert_eq!(reply["exit"]["_tag"], "Success", "{reply}");
+        assert_eq!(
+            reply["exit"]["value"]["commits"][0]["subject"], "feature work",
+            "{reply}"
+        );
+    }
     serve.abort();
     Ok(())
 }

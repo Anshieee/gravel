@@ -2880,7 +2880,19 @@ async fn vcs_remove_worktree(payload: &Value) -> Result<Value, String> {
 
 async fn review_branch_commits(payload: &Value) -> Result<Value, String> {
     let cwd = payload_str(payload, "cwd")?;
-    let base = payload.get("baseRef").and_then(Value::as_str);
+    let base = payload
+        .get("baseRef")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|base| !base.is_empty());
+    let default;
+    let base = match base {
+        Some(base) => Some(base),
+        None => {
+            default = crate::workspace::default_branch(std::path::Path::new(cwd)).await;
+            default.as_deref()
+        }
+    };
     let commits = crate::workspace::branch_commits(std::path::Path::new(cwd), base)
         .await
         .map_err(|error| format!("{error:#}"))?;

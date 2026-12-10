@@ -457,8 +457,8 @@ pub(crate) async fn status_detail(cwd: &Path) -> Result<StatusDetail> {
     })
 }
 
-async fn default_branch(cwd: &Path) -> Option<String> {
-    let out = run_git_text(
+pub(crate) async fn default_branch(cwd: &Path) -> Option<String> {
+    if let Ok(out) = run_git_text(
         cwd,
         "git symbolic-ref",
         &[
@@ -469,9 +469,32 @@ async fn default_branch(cwd: &Path) -> Option<String> {
         GIT_TIMEOUT,
     )
     .await
-    .ok()?;
-    let short = out.stdout.trim().trim_start_matches("origin/").to_string();
-    (!short.is_empty()).then_some(short)
+    {
+        let short = out.stdout.trim().trim_start_matches("origin/").to_string();
+        if !short.is_empty() {
+            return Some(short);
+        }
+    }
+    // Local-only checkouts have no origin/HEAD; use the conventional trunk.
+    for candidate in ["main", "master"] {
+        if run_git_text(
+            cwd,
+            "git rev-parse",
+            &[
+                "rev-parse".to_string(),
+                "--verify".to_string(),
+                "--quiet".to_string(),
+                format!("refs/heads/{candidate}"),
+            ],
+            GIT_TIMEOUT,
+        )
+        .await
+        .is_ok()
+        {
+            return Some(candidate.to_string());
+        }
+    }
+    None
 }
 
 /// One branch/ref row for the upstream `vcs.listRefs` projection.

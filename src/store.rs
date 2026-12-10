@@ -1173,6 +1173,22 @@ impl Store {
         })
     }
 
+    /// Every managed task-folder checkout recorded for one project
+    /// (Settings → Projects checkouts list).
+    pub(crate) fn task_folders_for_project(&self, project_id: i64) -> Result<Vec<TaskFolder>> {
+        self.query(|conn| {
+            let mut stmt = conn.prepare(
+                "SELECT root, real_root, project_id, project_root, anchor, project_path, \
+                 project_is_worktree, repositories_json, created_at FROM task_folders \
+                 WHERE project_id = ?1 ORDER BY root",
+            )?;
+            let folders = stmt
+                .query_map([project_id], task_folder_row)?
+                .collect::<rusqlite::Result<Vec<_>>>()?;
+            Ok(folders)
+        })
+    }
+
     pub(crate) fn delete_task_folder(&self, root: &str) -> Result<()> {
         self.query(|conn| {
             conn.execute("DELETE FROM task_folders WHERE root = ?1", [root])?;

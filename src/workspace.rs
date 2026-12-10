@@ -350,6 +350,28 @@ pub(crate) async fn branch_upstream(cwd: &Path, branch: &str) -> Result<Option<S
     Ok((!upstream.is_empty()).then_some(upstream))
 }
 
+/// Stable textual snapshot of the repository's refs (name + object id +
+/// symref target), or `None` outside a repository. `vcs.refreshStatus`
+/// hashes this into its `refsDigest` (sha256, first 32 hex chars),
+/// upstream-style: clients compare digests for change, never parse them.
+pub(crate) async fn refs_snapshot(cwd: &Path) -> Option<String> {
+    run_git_text(
+        cwd,
+        "git for-each-ref",
+        &[
+            "for-each-ref".to_string(),
+            "--format=%(refname) %(objectname) %(symref)".to_string(),
+            "refs/heads".to_string(),
+            "refs/remotes".to_string(),
+            "refs/tags".to_string(),
+        ],
+        GIT_TIMEOUT,
+    )
+    .await
+    .ok()
+    .map(|out| out.stdout)
+}
+
 pub(crate) async fn status_detail(cwd: &Path) -> Result<StatusDetail> {
     let inside = run_git_text(
         cwd,

@@ -1,13 +1,12 @@
 # Workbench parity tracker
 
-## Handoff (2026-12-10, PR reportState sync batch)
+## Handoff (2026-12-10, PR reportState + Settings Projects batches)
 
-Current exact status-column counts: **97 Exercised / 388 Partial / 27
-Pending / 0 Unverified**. `cargo test` is green (379 unit + 93 HTTP;
-two pre-existing parallel-load flakes, `ws_sweep_…` and
-`terminal_multiple_ids_…`, pass serially and on rerun) and
-`cargo build` succeeds; the worktree is clean at the commit that
-records this handoff (on top of 28c4291). No provider cap was hit.
+Current exact status-column counts: **98 Exercised / 387 Partial / 27
+Pending / 0 Unverified**. `cargo test` is green (379 unit + 95 HTTP;
+pre-existing parallel-load flakes in the heavy WS/Chromium tests pass
+serially and on rerun) and `cargo build` succeeds; the worktree is
+clean at the commit that records this handoff. No provider cap was hit.
 
 Just finished (batch 1, Forge/PR residuals): `pullRequests.reportState`
 now has its upstream consumer. Reports validate the
@@ -35,21 +34,42 @@ upstream at 3773 shows its pair screen in a fresh profile). Known
 deliberate deviation: sync-sweep stack sibling-linking is not modelled
 (link `stack` stays null).
 
+Just finished in the Settings Projects batch: the page gained an
+environment scope row (this server's single `local` environment;
+unknown scopes answer an honest notice with no rows), a per-project
+checkouts list (managed task-folder roots plus distinct thread
+worktree cwds), an icon picker (monogram/emoji/lucide + 18 colors,
+validated by the same core as `projects.mutate`, prefilled from the
+stored icon, cleared by the empty kind), and project-actions UI
+(add/remove scripts over `validate_scripts_json` with slug ids).
+Exercised by `settings_projects_icon_actions_checkouts_and_environment_scope`
+and a scratch-binary Chromium run at 1440×1000
+(`/home/t3code/workbench-batch2-verification/workbench-settings-projects.png`).
+The row stays Partial: checkout grouping-rule/remove controls, the
+script editor/import dialog and the favicon picker dialog remain.
+
+Also closed in this batch: `vcs.refreshStatus` resolves the current
+branch's PR through the forge listing, reports
+`sourceControlProvider`, and carries a `refsDigest` (sha256 of the
+refs snapshot, 32 hex chars) on full and `omitResult` replies.
+Exercised by `vcs_refresh_status_resolves_branch_pr_provider_and_refs_digest`.
+The `subscribeVcsStatus` stream remote half still reports `pr: null`.
+
 Mid-flight: none.
 
 Next three batches:
-1. Settings → Projects completion: icon picker (monogram/emoji/lucide
-   forms over the existing `projects.mutate` icon union), checkouts
-   list per project, single-environment scope row, project-actions UI.
-2. Forge/PR residuals continued: non-GitHub detail/checks depth
+1. Forge/PR residuals continued: non-GitHub detail/checks depth
    (GitLab/Forgejo pipelines and counts), `pullRequests.list`
    filters/cursors, activity review threads; review-guide stage B
    still needs a text-generation backend (owner-input cloud key) and
    live forge verification needs owner credentials.
-3. History-adjacent Partial clusters: `preview.list`/`reportStatus`
-   desktop-host surfaces, `vcs.refreshStatus` PR field,
-   `scheduledTasks` fixed_time schedules, mobile Usage reading
-   `server.getUsageSummary`.
+2. History-adjacent Partial clusters: `preview.list`/`reportStatus`
+   desktop-host surfaces, `scheduledTasks` fixed_time schedules,
+   mobile Usage reading `server.getUsageSummary`, `subscribeVcsStatus`
+   remote PR/refsRevision.
+3. Settings screens completion: appearance theme files, threads
+   defaults, about/licenses depth, diagnostics history charts tied to
+   the retained telemetry ring.
 
 The `Needs owner input` table below remains the single ask list.
 
@@ -622,7 +642,7 @@ Archive, Providers (catalog status), Access (link to `/access`), About
 | `_chat.settings.browser.tsx` | `/settings/browser` (read-only: detected capture binary via `browser::browser_binary()` + capture limits) | Partial | Same test (page renders) and Chromium. Gaps: interactive browser preferences need interactive sessions (§9) |
 | `_chat.settings.devices.tsx` | Local enable/access preferences and discovered Android controls; paired-device and pairing revocation for administrators | Partial | 2026-12-09 compared the reference screenshot and exercised enabling adb discovery in Chromium with a fixture phone. Separate source configuration, project/environment routing, hub/agent-device installation, and the exact upstream switches and rows are pending. |
 | `_chat.settings.scheduled-tasks.tsx` | `/settings/scheduled-tasks` (`src/settings_ui.rs`: global list over `Store::all_schedules` with thread links, enable/disable + delete forms, create form with thread picker; mutations operator-gated) | Partial | Exercised 2026-12-09 by the settings integration test (list/toggle/create/delete against the store) and Chromium 1440px with a seeded schedule. Gaps: signature secrets refused at upsert, no filters/coalescing/dedupe, schedules pin to an existing thread (no new-thread-per-run destinations), run history absent — see §5e/§8 |
-| `_chat.settings.projects.tsx` | `/settings/projects` (`src/settings_ui.rs`: project rows with paths + thread counts, rename form, pin/archive/auto-pull/new-thread-env/default-model form (`/settings/projects/update`), delete form surfacing the has-threads refusal) | Partial | Same test (rename persists, delete-with-threads refused verbatim, delete-empty succeeds) and Chromium; 2026-12-10 `tests/http.rs settings_project_update_form_persists_pin_archive_model_and_env` (pin/auto-pull/env-mode/default model persist and clear) with side-by-side Chromium against live 0.1.15 Settings → Projects at 1440×1000 (`/home/t3code/workbench-project-verification/{upstream-settings-projects,workbench-settings-projects}.png`). Gaps: no multi-environment/project scope selectors, icon picker, checkouts or project-actions UI (the underlying project fields are complete — see `projects.mutate`); archived projects are filtered from the web new-thread picker |
+| `_chat.settings.projects.tsx` | `/settings/projects` (`src/settings_ui.rs`: environment scope row + project rows with paths/thread counts/checkouts/actions, rename form, pin/archive/auto-pull/new-thread-env/default-model/icon form (`/settings/projects/update`, icon validated by the `projects.mutate` core), project-actions add/remove forms (`/settings/projects/scripts/add|remove` over `validate_scripts_json`), delete form surfacing the has-threads refusal) | Partial | Same tests (rename persists, delete-with-threads refused verbatim, delete-empty succeeds; pin/auto-pull/env-mode/default model persist and clear) and Chromium; 2026-12-10 `tests/http.rs settings_projects_icon_actions_checkouts_and_environment_scope` (environment scope row lists the local environment and refuses unknown scopes with no rows, extra thread-worktree checkout listed, monogram/emoji/lucide icons persist + prefill + refuse over-long monograms + clear on empty kind, actions add with slug id + duplicate refused + remove) and a scratch-binary Chromium run at 1440×1000 (`/home/t3code/workbench-batch2-verification/workbench-settings-projects.png`). Gaps: multi-environment catalogues beyond this server's single local environment, checkout grouping-rule/remove-checkout controls, script edit/import-from-`t3.json` dialog and favicon picker dialog (inline forms stand in for the upstream dialogs); archived projects are filtered from the web new-thread picker |
 | `_chat.settings.source-control.tsx` | `/settings/source-control` (`src/settings_ui.rs`: read-only scan reusing `ws::discover_source_control` + per-project forge identities) | Partial | Same test (page renders GitHub row + project identity) and Chromium. Gaps: offered-provider toggles have no consumer, auth status always `unknown` (read-only page by design), forge tokens env-only |
 | `_chat.settings.worktrees.tsx` | `/settings/worktrees` (`src/settings_ui.rs`: managed root + existing checkouts list, retention form writing `storageCleanup.worktreeAfterDays/worktreeKeepWhen` through the WS settings patch path) | Partial | Same test (form persists 30/tracked-changes into the settings store; page re-renders them). Gaps: directory/from-origin/fast-checkout/branch-naming controls are inert upstream keys with no consumer here — not offered; root is fixed at startup |
 | `_chat.settings.connections.tsx` | `/settings/connections` (`src/settings_ui.rs`: single-environment descriptor + auth policy rows, device-access link) | Partial | Same test (environment id rendered). Gaps: no multi-environment catalog, network exposure/Tailscale/WSL controls, or authorized-client management here (device admin lives at `/access`) |
@@ -915,7 +935,7 @@ snapshots instead of domain events/patches. Method strings are the raw
 | WS method | Rust analogue | Status |
 |---|---|---|
 | `vcs.pull` | WS `vcs.pull` (`src/ws.rs` → `workspace::pull`: `git pull --ff-only` on the current branch, upstream from the tracking ref or the configured branch remote/merge, status from HEAD movement, detached HEAD and missing upstream are defects); git panel actions | Exercised | `tests/http.rs vcs_pull_fast_forwards_and_reports_the_upstream`: a branch advanced on a bare origin pulls to the remote HEAD with `status:"pulled"` and `upstreamRef:"origin/main"`, a second call is `skipped_up_to_date`, detached HEAD and a local branch with no upstream are refused. |
-| `vcs.refreshStatus` | WS `vcs.refreshStatus` (`src/ws.rs` → `workspace::status_detail`: porcelain + numstat + ahead/behind); `GET /api/v1/threads/{id}/git` | Partial | Exercised 2026-12-09 (isRepo/refName/working-tree changes on a dirty repo). Gaps: `pr` always null (no forge lookup in status), `sourceControlProvider` omitted, `omitResult` returns `{omitted:true}` without refsDigest |
+| `vcs.refreshStatus` | WS `vcs.refreshStatus` (`src/ws.rs` → `workspace::status_detail` + `workspace::refs_snapshot`: porcelain + numstat + ahead/behind, branch PR resolved via `list_forge_prs`, `sourceControlProvider` from `forge_identity` (`source_control_provider_value`), `refsDigest` = sha256 of the refs snapshot sliced to 32 hex chars included on both full and `omitResult` replies); `GET /api/v1/threads/{id}/git` | Exercised | 2026-12-09 dirty-repo read plus 2026-12-10 `tests/http.rs vcs_refresh_status_resolves_branch_pr_provider_and_refs_digest` (fixture `gh pr list`: current branch `fix/frob` resolves PR #42 open/not-draft with head/base refs, provider `{github, GitHub, https://github.com}`, digest stable across reads and changes after `git branch` moves refs, `omitResult` keeps the digest without the body, non-repo answers `isRepo:false` with null PR and no provider/digest). The `subscribeVcsStatus` stream's remote half still reports `pr: null` (its own row) |
 | `vcs.listRefs` | WS `vcs.listRefs` (`src/ws.rs` → `workspace::list_refs`: for-each-ref + worktree map, query/cursor/limit, `refKind`, `includeMatchingRemoteRefs`; `refresh` fetches/prunes remotes; `isAtRepositoryRoot` compares physical paths); git panel | Exercised | `tests/http.rs vcs_list_refs_refreshes_remotes_and_reports_root`: a clone with a bare origin gains a branch pushed from elsewhere only after `refresh:true`; the same call reports `isAtRepositoryRoot:true` at the root and `false` from a nested directory, and query/limit/cursor page over the same list. |
 | `vcs.createWorktree` | WS `vcs.createWorktree` (`src/ws.rs` → `workspace::worktree` under managed worktrees dir; optional `baseRefName` starts a new branch from that ref); thread branch→worktree | Exercised | `tests/http.rs vcs_create_worktree_honors_the_requested_base`: a repo with two commits, `newRefName: from-base`, `baseRefName: base-tag` creates a worktree whose HEAD is the tagged base commit. Multi-repo task folders are a separate feature (`workspace.addTaskFolderRepository`, still Pending). |
 | `vcs.removeWorktree` | WS `vcs.removeWorktree` (`src/ws.rs` → `git worktree remove [--force]`) | Exercised | 2026-12-10 `tests/http.rs vcs_remove_worktree_over_websocket_removes_the_checkout`: real git repo + `git worktree add`, WS call returns `Success null`, and the checkout directory is gone. |

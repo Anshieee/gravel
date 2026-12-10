@@ -74,6 +74,11 @@ pub fn routes() -> Router<App> {
         .route("/settings/projects", get(projects_page))
         .route("/settings/projects/rename", axum::routing::post(project_rename))
         .route("/settings/projects/update", axum::routing::post(project_update))
+        .route("/settings/projects/scripts/add", axum::routing::post(project_script_add))
+        .route(
+            "/settings/projects/scripts/remove",
+            axum::routing::post(project_script_remove),
+        )
         .route("/settings/projects/delete", axum::routing::post(project_delete))
         .route("/settings/source-control", get(source_control_page))
         .route("/settings/worktrees", get(worktrees_page).post(worktrees_form))
@@ -1575,19 +1580,50 @@ fn render_projects(
     operate: bool,
     error: Option<&str>,
 ) -> SettingsResult {
+    render_projects_scoped(app, theme, locale, operate, error, None)
+}
+
+/// `render_projects` with an environment scope filter. This server hosts
+/// exactly one environment (`local`), so the scope selector offers that
+/// one environment and any other scope answers an honest unknown-scope
+/// notice with no project rows (upstream's machine/checkout selection
+/// narrows its multi-environment catalog the same way).
+fn render_projects_scoped(
+    app: &App,
+    theme: ThemeMode,
+    locale: &str,
+    operate: bool,
+    error: Option<&str>,
+    environment_scope: Option<&str>,
+) -> SettingsResult {
+    let scope = environment_scope.map(str::trim).filter(|text| !text.is_empty());
+    let scope_known = scope.is_none_or(|text| text == "local");
     let projects = app.store.projects()?;
     let active = app.store.threads(false)?;
     let archived = app.store.threads(true)?;
     let alert = settings_alert(error);
     let mut rows = String::new();
-    if projects.is_empty() {
+    if !scope_known {
+        rows.push_str(&settings_row(
+            "No projects in this environment",
+            Some(&format!(
+                "Unknown environment “{}” — this server hosts only the local environment.",
+                esc(scope.unwrap_or_default())
+            )),
+            None,
+        ));
+    } else if projects.is_empty() {
         rows.push_str(&settings_row(
             "No projects",
             Some("Projects you add to the workspace will appear here."),
             None,
         ));
     }
-    for project in &projects {
+    for project in if scope_known {
+        &projects[..]
+    } else {
+        &[][..]
+    } {
         let active_count = active.iter().filter(|t| t.project_id == project.id).count();
         let archived_count = archived.iter().filter(|t| t.project_id == project.id).count();
         let total = active_count + archived_count;
@@ -1642,6 +1678,125 @@ fn render_projects(
                 esc(&model_name)
             ));
         }
+        // Checkouts beyond the project root: managed task-folder roots
+        // plus distinct thread working directories for this project.
+        let mut checkouts: Vec<String> = Vec::new();
+        for folder in app.store.task_folders_for_project(project.id)? {
+            if folder.root != project.path && !checkouts.contains(&folder.root) {
+                checkouts.push(folder.root);
+            }
+        }
+        for thread in active.iter().chain(archived.iter()) {
+            if thread.project_id == project.id
+                && thread.cwd != project.path
+                && !checkouts.contains(&thread.cwd)
+            {
+                checkouts.push(thread.cwd.clone());
+            }
+        }
+        if !checkouts.is_empty() {
+            description.push_str(&format!(
+                "<br>Checkouts: {}",
+                esc(&format!(
+                    "{} · {}",
+                    project.path,
+                    checkouts.join(" · ")
+                ))
+            ));
+        }
+        // Project actions (scripts) stored on the project record.
+        let scripts: Vec<serde_json::Value> = serde_json::from_str(&project.scripts_json)
+            .ok()
+            .and_then(|value: serde_json::Value| value.as_array().cloned())
+            .unwrap_or_default();
+        if scripts.is_empty() {
+            description.push_str("<br>Actions: none");
+        } else {
+            let labels: Vec<String> = scripts
+                .iter()
+                .map(|script| {
+                    let script_name =
+                        script.get("name").and_then(serde_json::Value::as_str).unwrap_or_default();
+                    let script_icon =
+                        script.get("icon").and_then(serde_json::Value::as_str).unwrap_or_default();
+                    if script_icon.is_empty() {
+                        script_name.to_string()
+                    } else {
+                        format!("{script_name} ({script_icon})")
+                    }
+                })
+                .collect();
+            description.push_str(&format!("<br>Actions: {}", esc(&labels.join(" · "))));
+        }
+        // Current icon state, prefilled into the update form below.
+        let (icon_kind, icon_text, icon_color) = project
+            .project_icon_json
+            .as_deref()
+            .and_then(|text| serde_json::from_str::<serde_json::Value>(text).ok())
+            .map(|value| {
+                let kind = value
+                    .get("kind")
+                    .and_then(serde_json::Value::as_str)
+                    .unwrap_or_default()
+                    .to_string();
+                let text = match kind.as_str() {
+                    "monogram" => value
+                        .get("text")
+                        .and_then(serde_json::Value::as_str)
+                        .unwrap_or_default()
+                        .to_string(),
+                    "emoji" => value
+                        .get("emoji")
+                        .and_then(serde_json::Value::as_str)
+                        .unwrap_or_default()
+                        .to_string(),
+                    "lucide" => value
+                        .get("name")
+                        .and_then(serde_json::Value::as_str)
+                        .unwrap_or_default()
+                        .to_string(),
+                    _ => String::new(),
+                };
+                let color = value
+                    .get("color")
+                    .and_then(serde_json::Value::as_str)
+                    .unwrap_or_default()
+                    .to_string();
+                (kind, text, color)
+            })
+            .unwrap_or_default();
+        let icon_kind_selected = |kind: &str| {
+            if icon_kind == kind { " selected" } else { "" }
+        };
+        let icon_color_options = crate::ws::ICON_COLORS
+            .iter()
+            .map(|color| {
+                let selected = if icon_color == *color { " selected" } else { "" };
+                format!("<option value=\"{color}\"{selected}>{color}</option>")
+            })
+            .collect::<String>();
+        let script_icon_options = crate::ws::SCRIPT_ICONS
+            .iter()
+            .map(|icon| format!("<option value=\"{icon}\">{icon}</option>"))
+            .collect::<String>();
+        let script_remove_forms = scripts
+            .iter()
+            .map(|script| {
+                let script_id =
+                    script.get("id").and_then(serde_json::Value::as_str).unwrap_or_default();
+                let script_name =
+                    script.get("name").and_then(serde_json::Value::as_str).unwrap_or_default();
+                format!(
+                    "<form class=\"inline-form\" method=\"post\" action=\"/settings/projects/scripts/remove\">\
+                     <input type=\"hidden\" name=\"project_id\" value=\"{pid}\">\
+                     <input type=\"hidden\" name=\"script_id\" value=\"{sid}\">\
+                     <button class=\"btn\" type=\"submit\">Remove action {sname}</button></form> ",
+                    pid = project.id,
+                    sid = esc(script_id),
+                    sname = esc(script_name),
+                )
+            })
+            .collect::<String>();
         let checked = |on: bool| if on { " checked" } else { "" };
         let env_selected = |mode: &str| {
             if project.default_thread_env_mode.as_deref() == Some(mode) {
@@ -1667,7 +1822,22 @@ fn render_projects(
                  <option value=\"worktree\"{env_worktree}>Worktree</option></select></label> \
                  <input name=\"model_instance\" value=\"{model_instance}\" placeholder=\"Model instance\" aria-label=\"Default model instance for {name}\"> \
                  <input name=\"model_name\" value=\"{model_name}\" placeholder=\"Model\" aria-label=\"Default model for {name}\"> \
+                 <label>Icon <select name=\"icon_kind\" aria-label=\"Icon kind for {name}\">\
+                 <option value=\"\"{icon_none}>No icon</option>\
+                 <option value=\"monogram\"{icon_monogram}>Monogram</option>\
+                 <option value=\"emoji\"{icon_emoji}>Emoji</option>\
+                 <option value=\"lucide\"{icon_lucide}>Lucide</option></select></label> \
+                 <input name=\"icon_text\" value=\"{icon_text}\" placeholder=\"Icon text, emoji or lucide name\" aria-label=\"Icon text for {name}\"> \
+                 <select name=\"icon_color\" aria-label=\"Icon color for {name}\">{icon_colors}</select> \
                  <button class=\"btn\" type=\"submit\">Save project settings</button></form> \
+                 <form class=\"project-update-form\" method=\"post\" action=\"/settings/projects/scripts/add\">\
+                 <input type=\"hidden\" name=\"project_id\" value=\"{id}\">\
+                 <input name=\"name\" placeholder=\"Action name\" aria-label=\"New action name for {name}\" required> \
+                 <input name=\"command\" placeholder=\"Command\" aria-label=\"New action command for {name}\" required> \
+                 <select name=\"icon\" aria-label=\"New action icon for {name}\">{script_icons}</select> \
+                 <label><input type=\"checkbox\" name=\"run_on_create\"> Run on worktree create</label> \
+                 <button class=\"btn\" type=\"submit\">Add action</button></form> \
+                 {script_remove} \
                  <form class=\"inline-form\" method=\"post\" action=\"/settings/projects/delete\">\
                  <input type=\"hidden\" name=\"project_id\" value=\"{id}\">\
                  <button class=\"btn\" type=\"submit\">Delete project</button></form>",
@@ -1681,6 +1851,14 @@ fn render_projects(
                 env_worktree = env_selected("worktree"),
                 model_instance = esc(&model_instance),
                 model_name = esc(&model_name),
+                icon_none = icon_kind_selected(""),
+                icon_monogram = icon_kind_selected("monogram"),
+                icon_emoji = icon_kind_selected("emoji"),
+                icon_lucide = icon_kind_selected("lucide"),
+                icon_text = esc(&icon_text),
+                icon_colors = icon_color_options,
+                script_icons = script_icon_options,
+                script_remove = script_remove_forms,
             ))
         } else {
             None
@@ -1690,9 +1868,20 @@ fn render_projects(
     let hint = "<p class=\"form-hint\">To import or clone a project, use \
                 <a href=\"/welcome\">Welcome</a>. Deleting a project with \
                 threads is refused; archive or delete its threads first.</p>";
+    let scope_row = settings_row(
+        "Environment",
+        Some("local · this server hosts one environment"),
+        Some(
+            "<form class=\"inline-form\" method=\"get\" action=\"/settings/projects\">\
+             <select name=\"environment\" aria-label=\"Environment scope\">\
+             <option value=\"local\" selected>Local (this server)</option></select> \
+             <button class=\"btn\" type=\"submit\">Scope</button></form>",
+        ),
+    );
     let content = format!(
-        "{}{}{hint}",
+        "{}{}{}{hint}",
         alert,
+        scope_row,
         settings_section("projects", "Projects", true, &rows)
     );
     Ok(Html(render_shell(
@@ -1708,7 +1897,40 @@ fn render_projects(
 async fn projects_page(State(app): State<App>, req: Request) -> SettingsResult {
     let theme = theme_from_headers(req.headers());
     let locale = locale_for_request(&app, req.headers());
-    render_projects(&app, theme, locale, can_operate(&req), None)
+    let scope = req.uri().query().and_then(|query| {
+        query.split('&').find_map(|pair| {
+            let (key, value) = pair.split_once('=')?;
+            (key == "environment").then(|| {
+                let mut decoded = String::new();
+                let mut chars = value.chars().peekable();
+                while let Some(c) = chars.next() {
+                    if c == '+' {
+                        decoded.push(' ');
+                    } else if c == '%' {
+                        let hex: String = chars.by_ref().take(2).collect();
+                        match u8::from_str_radix(&hex, 16) {
+                            Ok(byte) => decoded.push(byte as char),
+                            Err(_) => {
+                                decoded.push('%');
+                                decoded.push_str(&hex);
+                            }
+                        }
+                    } else {
+                        decoded.push(c);
+                    }
+                }
+                decoded
+            })
+        })
+    }).filter(|text| !text.trim().is_empty());
+    render_projects_scoped(
+        &app,
+        theme,
+        locale,
+        can_operate(&req),
+        None,
+        scope.as_deref(),
+    )
 }
 
 #[derive(Deserialize)]
@@ -1765,6 +1987,9 @@ struct ProjectUpdateForm {
     env_mode: Option<String>,
     model_instance: Option<String>,
     model_name: Option<String>,
+    icon_kind: Option<String>,
+    icon_text: Option<String>,
+    icon_color: Option<String>,
 }
 
 async fn project_update(
@@ -1811,6 +2036,40 @@ async fn project_update(
         let selection = serde_json::json!({ "instanceId": instance, "model": model });
         Some(Some(selection.to_string()))
     };
+    // Icon picker: an absent kind field leaves the stored icon alone
+    // (programmatic posts); an explicit empty kind clears it; the kinds
+    // validate through the same core as `projects.mutate`.
+    if let Some(kind_raw) = form.icon_kind.as_deref() {
+        let kind = kind_raw.trim();
+        if kind.is_empty() {
+            patch.project_icon_json = Some(None);
+        } else {
+            let text = form.icon_text.as_deref().map(str::trim).unwrap_or_default();
+            let color = form
+                .icon_color
+                .as_deref()
+                .map(str::trim)
+                .filter(|text| !text.is_empty())
+                .unwrap_or("gray");
+            let value = match kind {
+                "monogram" => serde_json::json!({ "kind": "monogram", "text": text, "color": color }),
+                "emoji" => serde_json::json!({ "kind": "emoji", "emoji": text }),
+                "lucide" => serde_json::json!({ "kind": "lucide", "name": text, "color": color }),
+                other => {
+                    return fail(
+                        &app,
+                        theme,
+                        locale,
+                        format!("Invalid project icon kind: {other}"),
+                    );
+                }
+            };
+            match crate::ws::validate_project_icon_json(&value) {
+                Ok(normalized) => patch.project_icon_json = Some(Some(normalized)),
+                Err(error) => return fail(&app, theme, locale, error),
+            }
+        }
+    }
     match app.store.update_project_full(form.project_id, &patch) {
         Ok(_) => Redirect::to("/settings/projects").into_response(),
         Err(error) => fail(
@@ -1819,6 +2078,182 @@ async fn project_update(
             locale,
             format!("Could not update the project: {error:#}"),
         ),
+    }
+}
+
+#[derive(Deserialize)]
+struct ProjectScriptAddForm {
+    project_id: i64,
+    name: String,
+    command: String,
+    icon: Option<String>,
+    run_on_create: Option<String>,
+}
+
+#[derive(Deserialize)]
+struct ProjectScriptRemoveForm {
+    project_id: i64,
+    script_id: String,
+}
+
+fn project_scripts_or_default(app: &App, project_id: i64) -> Result<Vec<serde_json::Value>, String> {
+    let project = app
+        .store
+        .project(project_id)
+        .map_err(|error| error.to_string())?
+        .ok_or_else(|| "Project not found".to_string())?;
+    Ok(serde_json::from_str(&project.scripts_json)
+        .ok()
+        .and_then(|value: serde_json::Value| value.as_array().cloned())
+        .unwrap_or_default())
+}
+
+fn persist_project_scripts(
+    app: &App,
+    project_id: i64,
+    scripts: Vec<serde_json::Value>,
+    grandfathered: &std::collections::HashSet<String>,
+) -> Result<(), String> {
+    let normalized =
+        crate::ws::validate_scripts_json(&serde_json::Value::Array(scripts), grandfathered)?;
+    let mut patch = crate::store::ProjectPatch::default();
+    patch.scripts_json = Some(normalized);
+    app.store
+        .update_project_full(project_id, &patch)
+        .map_err(|error| error.to_string())?;
+    Ok(())
+}
+
+async fn project_script_add(
+    State(app): State<App>,
+    headers: HeaderMap,
+    Extension(principal): Extension<Principal>,
+    Form(form): Form<ProjectScriptAddForm>,
+) -> Response {
+    let theme = theme_from_headers(&headers);
+    let locale = locale_for_request(&app, &headers);
+    if !principal.operates() {
+        return operate_forbidden(&app, theme, locale, "/settings/projects", "settings_projects", |a, t, locale, op, e| {
+            render_projects(a, t, locale, op, e)
+        });
+    }
+    let fail = |app: &App, theme: ThemeMode, locale: &str, message: String| {
+        match render_projects(app, theme, locale, true, Some(&message)) {
+            Ok(html) => html.into_response(),
+            Err(error) => error.into_response(),
+        }
+    };
+    let name = form.name.trim();
+    let command = form.command.trim();
+    if name.is_empty() || command.is_empty() {
+        return fail(
+            &app,
+            theme,
+            locale,
+            "An action needs both a name and a command.".to_string(),
+        );
+    }
+    let mut scripts = match project_scripts_or_default(&app, form.project_id) {
+        Ok(scripts) => scripts,
+        Err(error) => return fail(&app, theme, locale, error),
+    };
+    let id = crate::store::slugify_script_id(name);
+    if id.is_empty() {
+        return fail(
+            &app,
+            theme,
+            locale,
+            "Could not derive an action id from that name.".to_string(),
+        );
+    }
+    if scripts
+        .iter()
+        .any(|script| script.get("id").and_then(serde_json::Value::as_str) == Some(id.as_str()))
+    {
+        return fail(
+            &app,
+            theme,
+            locale,
+            format!("An action with id “{id}” already exists for this project."),
+        );
+    }
+    let grandfathered: std::collections::HashSet<String> = scripts
+        .iter()
+        .filter_map(|script| {
+            script
+                .get("id")
+                .and_then(serde_json::Value::as_str)
+                .map(str::to_string)
+        })
+        .collect();
+    let icon = form
+        .icon
+        .as_deref()
+        .map(str::trim)
+        .filter(|text| !text.is_empty())
+        .unwrap_or("play");
+    scripts.push(serde_json::json!({
+        "id": id,
+        "name": name,
+        "command": command,
+        "icon": icon,
+        "runOnWorktreeCreate": form.run_on_create.is_some(),
+    }));
+    match persist_project_scripts(&app, form.project_id, scripts, &grandfathered) {
+        Ok(()) => Redirect::to("/settings/projects").into_response(),
+        Err(error) => fail(&app, theme, locale, format!("Could not add the action: {error}")),
+    }
+}
+
+async fn project_script_remove(
+    State(app): State<App>,
+    headers: HeaderMap,
+    Extension(principal): Extension<Principal>,
+    Form(form): Form<ProjectScriptRemoveForm>,
+) -> Response {
+    let theme = theme_from_headers(&headers);
+    let locale = locale_for_request(&app, &headers);
+    if !principal.operates() {
+        return operate_forbidden(&app, theme, locale, "/settings/projects", "settings_projects", |a, t, locale, op, e| {
+            render_projects(a, t, locale, op, e)
+        });
+    }
+    let fail = |app: &App, theme: ThemeMode, locale: &str, message: String| {
+        match render_projects(app, theme, locale, true, Some(&message)) {
+            Ok(html) => html.into_response(),
+            Err(error) => error.into_response(),
+        }
+    };
+    let mut scripts = match project_scripts_or_default(&app, form.project_id) {
+        Ok(scripts) => scripts,
+        Err(error) => return fail(&app, theme, locale, error),
+    };
+    let grandfathered: std::collections::HashSet<String> = scripts
+        .iter()
+        .filter_map(|script| {
+            script
+                .get("id")
+                .and_then(serde_json::Value::as_str)
+                .map(str::to_string)
+        })
+        .collect();
+    let before = scripts.len();
+    scripts.retain(|script| {
+        script.get("id").and_then(serde_json::Value::as_str) != Some(form.script_id.trim())
+    });
+    if scripts.len() == before {
+        return fail(
+            &app,
+            theme,
+            locale,
+            format!("No action with id “{}” on this project.", form.script_id.trim()),
+        );
+    }
+    match persist_project_scripts(&app, form.project_id, scripts, &grandfathered) {
+        Ok(()) => Redirect::to("/settings/projects").into_response(),
+        Err(error) => {
+            fail(&app, theme, locale, format!("Could not remove the action: {error}"))
+        }
     }
 }
 

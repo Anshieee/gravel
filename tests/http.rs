@@ -13686,6 +13686,345 @@ async fn settings_project_update_form_persists_pin_archive_model_and_env() -> Re
     Ok(())
 }
 
+/// `vcs.refreshStatus` remote half: the current branch's open PR
+/// resolved through the forge listing, the source-control provider
+/// info, and a refs digest that tracks ref changes (including on the
+/// `omitResult` response).
+#[cfg(unix)]
+#[tokio::test]
+async fn vcs_refresh_status_resolves_branch_pr_provider_and_refs_digest() -> Result<()> {
+    use futures_util::{SinkExt as _, StreamExt as _};
+    use std::os::unix::fs::PermissionsExt as _;
+
+    let directory = tempfile::tempdir()?;
+    let repo = directory.path().join("repo");
+    std::fs::create_dir(&repo)?;
+    for args in [
+        &["init", "--quiet", "-b", "main"][..],
+        &["config", "user.email", "ws@test.dev"][..],
+        &["config", "user.name", "WS Test"][..],
+    ] {
+        assert!(std::process::Command::new("git")
+            .args(args)
+            .current_dir(&repo)
+            .status()?
+            .success());
+    }
+    std::fs::write(repo.join("a.txt"), "one\n")?;
+    for args in [&["add", "a.txt"][..], &["commit", "--quiet", "-m", "init"][..]] {
+        assert!(std::process::Command::new("git")
+            .args(args)
+            .current_dir(&repo)
+            .status()?
+            .success());
+    }
+    for args in [
+        &["checkout", "--quiet", "-b", "fix/frob"][..],
+        &["remote", "add", "origin", "https://github.com/example/repo.git"][..],
+    ] {
+        assert!(std::process::Command::new("git")
+            .args(args)
+            .current_dir(&repo)
+            .status()?
+            .success());
+    }
+
+    let fixture = directory.path().join("fixture-gh");
+    std::fs::write(
+        &fixture,
+        r#"#!/bin/sh
+if [ "$1" = "pr" ] && [ "$2" = "list" ]; then
+  cat <<'JSON'
+[{"number": 42, "title": "Fix the frobnicate", "url": "https://github.com/example/repo/pull/42", "state": "OPEN", "isDraft": false, "author": {"login": "octocat"}, "headRefName": "fix/frob", "baseRefName": "main", "createdAt": "2026-12-01T10:00:00Z", "updatedAt": "2026-12-02T11:00:00Z", "labels": []}, {"number": 7, "title": "Other branch work", "url": "https://github.com/example/repo/pull/7", "state": "OPEN", "isDraft": true, "author": {"login": "hubot"}, "headRefName": "other", "baseRefName": "main", "createdAt": "2026-12-01T10:00:00Z", "updatedAt": "2026-12-02T11:00:00Z", "labels": []}]
+JSON
+  exit 0
+fi
+echo "fixture gh: unsupported command: $*" >&2
+exit 1
+"#,
+    )?;
+    let mut perms = std::fs::metadata(&fixture)?.permissions();
+    perms.set_mode(0o755);
+    std::fs::set_permissions(&fixture, perms)?;
+    let _gh_guard = GhBinGuard::set(&fixture);
+
+    let store = Store::open(Path::new(":memory:"))?;
+    let server = Server::new(store, directory.path().join("wt"), None, None)?;
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
+    let addr = listener.local_addr()?;
+    let serve_router = server.router();
+    let serve = tokio::spawn(async move {
+        let _ = axum::serve(listener, serve_router).await;
+    });
+    let (mut socket, _) =
+        tokio_tungstenite::connect_async(format!("ws://{addr}/ws?orchestrationProtocol=2"))
+            .await?;
+    type ClientSocket = tokio_tungstenite::WebSocketStream<
+        tokio_tungstenite::MaybeTlsStream<tokio::net::TcpStream>,
+    >;
+    async fn recv_json(socket: &mut ClientSocket) -> Result<Value> {
+        let message = tokio::time::timeout(Duration::from_secs(10), socket.next())
+            .await?
+            .expect("frame")?;
+        Ok(serde_json::from_str(&message.into_text()?)?)
+    }
+    async fn request(
+        socket: &mut ClientSocket,
+        id: i64,
+        tag: &str,
+        payload: Value,
+    ) -> Result<Value> {
+        socket
+            .send(tokio_tungstenite::tungstenite::Message::Text(
+                json!({"_tag": "Request", "id": id, "tag": tag, "payload": payload, "headers": []})
+                    .to_string()
+                    .into(),
+            ))
+            .await?;
+        recv_json(socket).await
+    }
+
+    let cwd = repo.to_str().unwrap().to_string();
+    let reply = request(
+        &mut socket,
+        1,
+        "vcs.refreshStatus",
+        json!({ "cwd": cwd }),
+    )
+    .await?;
+    assert_eq!(reply["exit"]["_tag"], "Success", "{reply}");
+    let value = &reply["exit"]["value"];
+    assert_eq!(value["isRepo"], true);
+    assert_eq!(value["refName"], "fix/frob");
+    assert_eq!(value["pr"]["number"], 42, "{reply}");
+    assert_eq!(value["pr"]["state"], "open");
+    assert_eq!(value["pr"]["title"], "Fix the frobnicate");
+    assert_eq!(value["pr"]["headRef"], "fix/frob");
+    assert_eq!(value["pr"]["baseRef"], "main");
+    assert_eq!(value["pr"]["isDraft"], false);
+    assert_eq!(value["sourceControlProvider"]["kind"], "github");
+    assert_eq!(value["sourceControlProvider"]["name"], "GitHub");
+    assert_eq!(value["sourceControlProvider"]["baseUrl"], "https://github.com");
+    let digest = value["refsDigest"].as_str().expect("refsDigest").to_string();
+    assert_eq!(digest.len(), 32, "{digest}");
+    assert!(digest.chars().all(|c| c.is_ascii_hexdigit()), "{digest}");
+
+    // Stable across identical reads, changes when a ref moves.
+    let reply = request(
+        &mut socket,
+        2,
+        "vcs.refreshStatus",
+        json!({ "cwd": cwd }),
+    )
+    .await?;
+    assert_eq!(reply["exit"]["value"]["refsDigest"], digest, "{reply}");
+    assert!(std::process::Command::new("git")
+        .args(["branch", "another"])
+        .current_dir(&repo)
+        .status()?
+        .success());
+    let reply = request(
+        &mut socket,
+        3,
+        "vcs.refreshStatus",
+        json!({ "cwd": cwd }),
+    )
+    .await?;
+    let moved = reply["exit"]["value"]["refsDigest"].as_str().unwrap().to_string();
+    assert_ne!(moved, digest);
+
+    // omitResult keeps the digest and drops the body.
+    let reply = request(
+        &mut socket,
+        4,
+        "vcs.refreshStatus",
+        json!({ "cwd": cwd, "omitResult": true }),
+    )
+    .await?;
+    assert_eq!(reply["exit"]["_tag"], "Success", "{reply}");
+    assert_eq!(reply["exit"]["value"]["omitted"], true);
+    assert_eq!(reply["exit"]["value"]["refsDigest"], moved, "{reply}");
+    assert!(reply["exit"]["value"].get("refName").is_none(), "{reply}");
+
+    // A non-repository answers isRepo:false with no PR, no provider and
+    // no digest.
+    let plain = directory.path().join("plain");
+    std::fs::create_dir(&plain)?;
+    let reply = request(
+        &mut socket,
+        5,
+        "vcs.refreshStatus",
+        json!({ "cwd": plain.to_str().unwrap() }),
+    )
+    .await?;
+    assert_eq!(reply["exit"]["_tag"], "Success", "{reply}");
+    assert_eq!(reply["exit"]["value"]["isRepo"], false);
+    assert_eq!(reply["exit"]["value"]["pr"], Value::Null);
+    assert!(reply["exit"]["value"].get("sourceControlProvider").is_none());
+    assert!(reply["exit"]["value"].get("refsDigest").is_none());
+
+    drop(socket);
+    serve.abort();
+    Ok(())
+}
+
+#[tokio::test]
+async fn settings_projects_icon_actions_checkouts_and_environment_scope() -> Result<()> {
+    let directory = tempfile::tempdir()?;
+    let store = Store::open(Path::new(":memory:"))?;
+    let project = store.add_project(directory.path().to_str().unwrap(), "Scope Project")?;
+    let worktree = directory.path().join("feature-checkout");
+    store.add_thread(
+        project.id,
+        worktree.to_str().unwrap(),
+        &workbench::store::ThreadSettings {
+            title: "Checkout thread".into(),
+            provider: "codex".into(),
+            model: None,
+            writable: true,
+        },
+    )?;
+    let server = Server::new(store.clone(), directory.path().join("wt"), None, None)?;
+    let router = server.router();
+
+    // The page renders the environment scope row, the extra checkout
+    // (the thread's worktree cwd), and the empty actions list.
+    let page = text(get(&router, "/settings/projects").await?).await?;
+    assert!(page.contains("Environment"), "{page}");
+    assert!(page.contains("local · this server hosts one environment"), "{page}");
+    assert!(page.contains("Checkouts:"), "{page}");
+    assert!(page.contains("feature-checkout"), "{page}");
+    assert!(page.contains("Actions: none"), "{page}");
+
+    // Icon picker: monogram persists through the update form and is
+    // prefilled on the next render.
+    let response = form(
+        &router,
+        "/settings/projects/update",
+        format!(
+            "project_id={}&env_mode=&model_instance=&model_name=&icon_kind=monogram&icon_text=DP&icon_color=violet",
+            project.id
+        ),
+    )
+    .await?;
+    assert_eq!(response.status(), StatusCode::SEE_OTHER, "{response:?}");
+    let stored = store.project(project.id)?.expect("project");
+    let icon: Value =
+        serde_json::from_str(stored.project_icon_json.as_deref().unwrap())?;
+    assert_eq!(icon["kind"], "monogram");
+    assert_eq!(icon["text"], "DP");
+    assert_eq!(icon["color"], "violet");
+    let page = text(get(&router, "/settings/projects").await?).await?;
+    assert!(page.contains("value=\"DP\""), "{page}");
+    assert!(page.contains("<option value=\"violet\" selected>"), "{page}");
+
+    // An invalid monogram is refused with the validator's message and
+    // leaves the stored icon untouched; an explicit empty kind clears.
+    let response = form(
+        &router,
+        "/settings/projects/update",
+        format!(
+            "project_id={}&env_mode=&model_instance=&model_name=&icon_kind=monogram&icon_text=TOOLONG&icon_color=violet",
+            project.id
+        ),
+    )
+    .await?;
+    assert_eq!(response.status(), StatusCode::OK);
+    let page = text(response).await?;
+    assert!(page.contains("exceeds 2 characters"), "{page}");
+    let stored = store.project(project.id)?.expect("project");
+    assert!(stored.project_icon_json.is_some());
+    let response = form(
+        &router,
+        "/settings/projects/update",
+        format!(
+            "project_id={}&env_mode=&model_instance=&model_name=&icon_kind=&icon_text=&icon_color=gray",
+            project.id
+        ),
+    )
+    .await?;
+    assert_eq!(response.status(), StatusCode::SEE_OTHER);
+    let stored = store.project(project.id)?.expect("project");
+    assert!(stored.project_icon_json.is_none());
+
+    // Emoji and lucide kinds round-trip through the same validator.
+    for (kind, text) in [("emoji", "%F0%9F%9A%80"), ("lucide", "rocket")] {
+        let response = form(
+            &router,
+            "/settings/projects/update",
+            format!(
+                "project_id={}&env_mode=&model_instance=&model_name=&icon_kind={kind}&icon_text={text}&icon_color=teal",
+                project.id
+            ),
+        )
+        .await?;
+        assert_eq!(response.status(), StatusCode::SEE_OTHER, "{kind}");
+        let stored = store.project(project.id)?.expect("project");
+        let icon: Value =
+            serde_json::from_str(stored.project_icon_json.as_deref().unwrap())?;
+        assert_eq!(icon["kind"], kind);
+    }
+
+    // Project actions: add (slug id), duplicate refused, remove.
+    let response = form(
+        &router,
+        "/settings/projects/scripts/add",
+        format!(
+            "project_id={}&name=Run+tests&command=cargo+test&icon=test",
+            project.id
+        ),
+    )
+    .await?;
+    assert_eq!(response.status(), StatusCode::SEE_OTHER, "{response:?}");
+    let stored = store.project(project.id)?.expect("project");
+    let scripts: Value = serde_json::from_str(&stored.scripts_json)?;
+    assert_eq!(scripts[0]["id"], "run-tests");
+    assert_eq!(scripts[0]["name"], "Run tests");
+    assert_eq!(scripts[0]["command"], "cargo test");
+    assert_eq!(scripts[0]["icon"], "test");
+    assert_eq!(scripts[0]["runOnWorktreeCreate"], false);
+    let page = text(get(&router, "/settings/projects").await?).await?;
+    assert!(page.contains("Actions: Run tests (test)"), "{page}");
+
+    let response = form(
+        &router,
+        "/settings/projects/scripts/add",
+        format!(
+            "project_id={}&name=Run+tests&command=cargo+test&icon=test",
+            project.id
+        ),
+    )
+    .await?;
+    assert_eq!(response.status(), StatusCode::OK);
+    let page = text(response).await?;
+    assert!(page.contains("already exists"), "{page}");
+
+    let response = form(
+        &router,
+        "/settings/projects/scripts/remove",
+        format!("project_id={}&script_id=run-tests", project.id),
+    )
+    .await?;
+    assert_eq!(response.status(), StatusCode::SEE_OTHER);
+    let stored = store.project(project.id)?.expect("project");
+    assert_eq!(stored.scripts_json, "[]");
+
+    // Environment scope: local lists projects; anything else is an
+    // honest unknown-scope notice with no project rows.
+    let page = text(
+        get(&router, "/settings/projects?environment=local").await?,
+    )
+    .await?;
+    assert!(page.contains("Scope Project"), "{page}");
+    let page = text(
+        get(&router, "/settings/projects?environment=remote-1").await?,
+    )
+    .await?;
+    assert!(page.contains("Unknown environment"), "{page}");
+    assert!(!page.contains("Scope Project"), "{page}");
+    Ok(())
+}
+
 #[tokio::test]
 async fn task_folder_add_repository_creates_multi_repo_worktrees() -> Result<()> {
     use futures_util::{SinkExt as _, StreamExt as _};

@@ -1980,14 +1980,51 @@ async fn terminal_stream_inner(
     }
 }
 
+/// Upstream `SourceControlProviderInfo` for a checkout's forge identity.
+fn source_control_provider_value(identity: &ForgeIdentity) -> Value {
+    let name = match identity.kind.as_str() {
+        "github" => "GitHub",
+        "gitlab" => "GitLab",
+        "forgejo" => {
+            if identity.host == "codeberg.org" {
+                "Codeberg"
+            } else {
+                "Forgejo"
+            }
+        }
+        "bitbucket" => "Bitbucket",
+        "azure-devops" => "Azure DevOps",
+        "gitcafe" => "GitCafe",
+        "cursor-origin" => "Cursor Origin",
+        "tanstack-source" => "TanStack Source",
+        _ => identity.host.as_str(),
+    };
+    json!({
+        "kind": identity.kind,
+        "name": name,
+        "baseUrl": format!("https://{}", identity.host),
+    })
+}
+
 async fn vcs_refresh_status(payload: &Value) -> Result<Value, String> {
     let cwd = payload_str(payload, "cwd")?;
-    if payload.get("omitResult") == Some(&Value::Bool(true)) {
-        return Ok(json!({ "omitted": true }));
-    }
-    let detail = crate::workspace::status_detail(std::path::Path::new(cwd))
+    let root = std::path::Path::new(cwd);
+    let detail = crate::workspace::status_detail(root)
         .await
         .map_err(|error| format!("{error:#}"))?;
+    // Digest of the repository's refs after the refresh (sha256 hex,
+    // first 32 chars, like upstream's `withRefsDigest`); absent when the
+    // refs cannot be read (not a repository).
+    let refs_digest = crate::workspace::refs_snapshot(root)
+        .await
+        .map(|snapshot| sha256_hex(&snapshot)[..32].to_string());
+    if payload.get("omitResult") == Some(&Value::Bool(true)) {
+        let mut value = json!({ "omitted": true });
+        if let Some(digest) = refs_digest {
+            value["refsDigest"] = json!(digest);
+        }
+        return Ok(value);
+    }
     let files: Vec<Value> = detail
         .files
         .iter()
@@ -1995,7 +2032,33 @@ async fn vcs_refresh_status(payload: &Value) -> Result<Value, String> {
             json!({ "path": path, "insertions": insertions, "deletions": deletions })
         })
         .collect();
-    Ok(json!({
+    // The open change request for the current branch, resolved through
+    // the same forge listing the PR surfaces use. Any read failure
+    // (no remote, driver unavailable) answers `pr: null`, as upstream's
+    // local-only reads do.
+    let pr = match &detail.ref_name {
+        Some(branch) => match list_forge_prs(root).await {
+            Ok(list) => list
+                .prs
+                .iter()
+                .find(|entry| entry.head_ref_name.as_deref() == Some(branch.as_str()))
+                .map(|entry| {
+                    json!({
+                        "number": entry.number,
+                        "title": entry.title,
+                        "url": entry.url,
+                        "baseRef": entry.base_ref_name.clone().unwrap_or_default(),
+                        "headRef": entry.head_ref_name.clone().unwrap_or_default(),
+                        "state": pr_state(&entry.state),
+                        "isDraft": entry.is_draft,
+                        "updatedAt": entry.updated_at,
+                    })
+                }),
+            Err(_) => None,
+        },
+        None => None,
+    };
+    let mut value = json!({
         "isRepo": detail.is_repo,
         "hasPrimaryRemote": detail.has_primary_remote,
         "isDefaultRef": detail.is_default_ref,
@@ -2009,8 +2072,18 @@ async fn vcs_refresh_status(payload: &Value) -> Result<Value, String> {
         "hasUpstream": detail.has_upstream,
         "aheadCount": detail.ahead,
         "behindCount": detail.behind,
-        "pr": null,
-    }))
+        "pr": pr,
+    });
+    if detail.has_primary_remote
+        && let Ok(identity) = forge_identity(root).await
+        && !identity.host.is_empty()
+    {
+        value["sourceControlProvider"] = source_control_provider_value(&identity);
+    }
+    if let Some(digest) = refs_digest {
+        value["refsDigest"] = json!(digest);
+    }
+    Ok(value)
 }
 
 async fn vcs_list_refs(payload: &Value) -> Result<Value, String> {
@@ -4125,8 +4198,8 @@ pub(crate) fn project_shell_value(app: &App, project: &crate::store::Project) ->
     project_json(app, project, true)
 }
 
-const SCRIPT_ICONS: [&str; 6] = ["play", "test", "lint", "configure", "build", "debug"];
-const ICON_COLORS: [&str; 18] = [
+pub(crate) const SCRIPT_ICONS: [&str; 6] = ["play", "test", "lint", "configure", "build", "debug"];
+pub(crate) const ICON_COLORS: [&str; 18] = [
     "gray", "red", "orange", "amber", "yellow", "lime", "green", "emerald", "teal", "cyan",
     "sky", "blue", "indigo", "violet", "purple", "fuchsia", "pink", "rose",
 ];
@@ -4140,7 +4213,7 @@ fn valid_script_id(id: &str) -> bool {
 
 /// Validate a `scripts` payload; returns the normalized JSON array string.
 /// Ids already persisted on the project are grandfathered (upstream).
-fn validate_scripts_json(
+pub(crate) fn validate_scripts_json(
     value: &Value,
     grandfathered: &std::collections::HashSet<String>,
 ) -> Result<String, String> {
@@ -4212,7 +4285,7 @@ fn grapheme_count_approx(text: &str) -> usize {
 
 /// Validate a `projectIcon` payload; returns normalized JSON (legacy lucide
 /// monogram fields decode to the monogram kind, as upstream).
-fn validate_project_icon_json(value: &Value) -> Result<String, String> {
+pub(crate) fn validate_project_icon_json(value: &Value) -> Result<String, String> {
     let obj = value
         .as_object()
         .ok_or_else(|| "projectIcon must be an object".to_string())?;

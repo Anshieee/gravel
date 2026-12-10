@@ -1668,7 +1668,7 @@ async fn terminal_events(
     RoutePath(id): RoutePath<i64>,
 ) -> PanelResult<impl IntoResponse> {
     app.thread(id)?;
-    let (snapshot, mut updates) = app
+    let (snapshot, mut updates, mut cleared) = app
         .terminals
         .subscribe(id)
         .await
@@ -1690,6 +1690,10 @@ async fn terminal_events(
                 biased;
                 _ = app.shutdown.cancelled() => break,
                 _ = &mut ended => break,
+                _ = cleared.recv() => {
+                    yield Ok(Event::default().event("cleared").data("scrollback cleared"));
+                    continue;
+                }
                 result = updates.recv() => result,
             };
             match update {

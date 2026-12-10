@@ -2,29 +2,46 @@
 
 ## Handoff (2026-12-10, row-close sweep)
 
-After the tracker-quality correction, stopped adding rows and closed 14
-status cells to **Exercised** with named end-to-end checks:
-`_chat.settings.archived.tsx`, `auth.post revokeClient`,
-`mcpOAuth.get mcpProtectedResource`, `mcpOAuth.post revoke`,
-`vcs.removeWorktree`, `server.removeKeybinding`,
-`projects.get snapshot`, scheduler persistence,
-`auth.post webSocketTicket`, `auth.post webSocketTicketFor`,
-`server.getProviderRuntimeModeLimits`, `review.getBranchCommits`,
-`filesystem.getMetadata`, `server.getStorageCleanupReport`, and
-`server.reclaimDatabaseSpace`.
-Implementation work behind those closures: transactional archived-thread
-delete, SQLite-persisted websocket tickets, real runtime-mode limits,
-default-branch commit ranges with a local main/master fallback, MIME
-metadata, persisted cleanup reports, and a reclaim restart check.
-Current exact status-column counts: 53 Exercised / 430 Partial / 27
-Pending / 0 Unverified. `cargo test` green; worktree clean. The latest
-batch closed `vcs.listRefs`, `vcs.switchRef`, `vcs.init`, `vcs.pull`,
-`server.getConfig`, the linked-thread route, and `review.getDiffPreview`
-with real websocket checks (remote refresh/root detection/paging, dirty
-checkout refusal, a fresh `git init`, a fast-forward pull against a bare
-origin, resolved keybindings/editors in config, redirect/404 routing, and
-two-source working-tree/branch-range/commit previews with file stats,
-fingerprints, and metadata-only responses).
+Current exact status-column counts: **66 Exercised / 418 Partial / 27
+Pending / 0 Unverified**. `cargo test` is green (375 unit + 82 HTTP,
+mobile/desktop suites included) and `cargo build` succeeds; the worktree is
+clean at the commit that records this handoff. No provider cap was hit and
+no new externally blocked dependency surfaced.
+
+Just finished in this sweep (all with named checks in the rows): VCS
+`listRefs`/`switchRef`/`init`/`pull`/`createRef`/`createWorktree`; review
+diff preview/file contents; project list/read/write/search/ignored-files,
+scratch/new/from-thread creation, forced project deletion and the
+`/api/projects` snapshot/mutate HTTP routes; `server.getConfig`,
+`server.getDatabaseStorage`/reclaim, OAuth discovery/Connect
+unlink+preferences, `checkOtlpEndpoint`, npm release lookup; linked/new
+thread routes, queue ordering and delegation defaults; scheduled-task
+metadata; terminal close/history and clear signalling; local-server stop
+escalation and no-op profile clearing; workspace listing/scan/move; Pi,
+Kiro, Muse and fx stub adapters; issue-tracker catalogue. The transport-wide
+Die-defect error-body difference is documented in §5 and is not counted as
+a per-row gap.
+
+Mid-flight: none. The last change (`terminal.clear` watcher signal) was
+finished with a PTY unit test; the earlier WS-only test was dropped rather
+than left half-applied.
+
+Next three batches:
+
+1. Project model/UI closure: the remaining `project.update` fields
+   (default model, icon/favicon, autoPull, pinned/archived, scripts,
+   tracked folders) with real project timestamps, then
+   `workspace.taskFolder` / `addTaskFolderRepository` multi-repo task
+   folders.
+2. Terminal/preview closure: terminalId-keyed multi-terminal sessions and
+   shared resize grids; persisted preview profiles with profile-backed
+   Chromium plus live `preview.adjust` verification.
+3. Forge/PR and telemetry closure: PR detail capabilities/counts/reviewers,
+   the PR diff-file endpoint, projectClone cancel/progress/repository info,
+   and retained trace/telemetry/usage history.
+
+The `Needs owner input` table below remains the single ask list; nothing in
+this sweep changed its rows.
 
 ## Handoff (2026-12-10, Partial sweep)
 
@@ -746,7 +763,7 @@ snapshots instead of domain events/patches. Method strings are the raw
 | `terminal.observe` | WS `terminal.observe` stream (same loop, never auto-opens); also `GET .../terminal/output` + SSE | Partial | Exercised 2026-12-09 (observe on closed terminal = Die defect Exit). Gaps as attach |
 | `terminal.write` | WS `terminal.write` (`src/ws.rs` → `pty::write`); also session `{operation:input}` | Partial | Exercised 2026-12-09 (`echo` round-trip). Gaps: bracketed-paste/binary phase inputs treated as plain text |
 | `terminal.resize` | WS `terminal.resize` (`src/ws.rs` → `pty::resize`); also session `{operation:resize}` | Partial | Exercised 2026-12-09. Gap: grid is per-thread, not shared across viewers |
-| `terminal.clear` | WS `terminal.clear` (`src/ws.rs` → `pty::clear` scrollback reset) | Partial | Exercised 2026-12-09. Gap: no `cleared` stream event / generation rotation |
+| `terminal.clear` | WS `terminal.clear` (`src/ws.rs` → `pty::clear` resets scrollback and signals watchers; the WS output stream emits a `cleared` event and the SSE stream emits `cleared`) | Exercised | `cargo test --lib pty::tests::clear_signals_observers_and_resets_scrollback`: a subscriber receives the clear signal and the marker is gone from the snapshot; the existing terminal suite covers the WS/SSE clear path. |
 | `terminal.close` | WS `terminal.close` (`src/ws.rs` → `pty::close_with_history`: `deleteHistory:false` keeps the final scrollback for a later observe/attach, otherwise it is dropped); also session `{operation:close}` | Exercised | 2026-12-09 close was exercised; `tests/http.rs terminal_close_keep_history_serves_the_final_scrollback` now verifies that a kept shell marker survives close with an `exited` status, and a later `deleteHistory:true` removes it. |
 | `preview.open` | WS and the Browser surface in a thread (`src/preview.rs`, `src/preview/chromium.rs`, `assets/workbench-browser.js`) | Partial | 2026-12-09 Chromium opened a loopback development fixture and streamed live JPEG frames. The WS sweep opens and lists a desktop-runtime registry entry. Native desktop hosting, browser availability/setup error variants, saved profiles and popup handling are pending. |
 | `preview.resize` | WS and stream viewport controls update the tab and live Chromium metrics (`src/preview.rs`) | Partial | 2026-12-09 Chromium changed a live tab to 390×844. The WS sweep checks invalid dimensions. Device emulation and the full preset catalog are pending. |

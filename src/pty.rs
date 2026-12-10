@@ -135,6 +135,7 @@ struct Session {
     killer: Arc<Mutex<Option<Box<dyn ChildKiller + Send + Sync>>>>,
     scrollback: Arc<Mutex<Scrollback>>,
     chunks: broadcast::Sender<Vec<u8>>,
+    clears: broadcast::Sender<()>,
     running: Arc<AtomicBool>,
     closing: Arc<AtomicBool>,
     exited: Arc<AtomicBool>,
@@ -396,14 +397,20 @@ impl Terminals {
     pub(crate) async fn subscribe(
         &self,
         thread_id: i64,
-    ) -> Result<(TerminalSnapshot, broadcast::Receiver<Vec<u8>>)> {
+    ) -> Result<(
+        TerminalSnapshot,
+        broadcast::Receiver<Vec<u8>>,
+        broadcast::Receiver<()>,
+    )> {
         let Some(session) = self.session(thread_id) else {
             if let Some(history) = lock(&self.inner.histories).get(&thread_id).cloned() {
                 // A closed terminal with kept history has no live output; the
                 // sender is dropped so the caller's stream completes.
                 let (sender, receiver) = broadcast::channel(1);
+                let (clear_sender, clear_receiver) = broadcast::channel(1);
                 drop(sender);
-                return Ok((history, receiver));
+                drop(clear_sender);
+                return Ok((history, receiver, clear_receiver));
             }
             bail!("terminal for thread {thread_id} is not open");
         };
@@ -412,12 +419,13 @@ impl Terminals {
         // missed by both): the reader broadcasts while holding this lock.
         let scrollback = lock(&session.scrollback);
         let receiver = session.chunks.subscribe();
+        let clear_receiver = session.clears.subscribe();
         let snapshot = TerminalSnapshot {
             text: scrollback.text(),
             running: session.is_live(),
         };
         drop(scrollback);
-        Ok((snapshot, receiver))
+        Ok((snapshot, receiver, clear_receiver))
     }
 
     /// (thread_id, running, pid) for every known terminal session.
@@ -434,6 +442,7 @@ impl Terminals {
             bail!("terminal for thread {thread_id} is not open");
         };
         lock(&session.scrollback).buffer.clear();
+        let _ = session.clears.send(());
         Ok(())
     }
 
@@ -587,6 +596,7 @@ fn create_session(thread_id: i64, cwd: PathBuf) -> Result<Arc<Session>> {
 
     let scrollback = Arc::new(Mutex::new(Scrollback::default()));
     let (chunks, _) = broadcast::channel(BROADCAST_CAPACITY);
+    let (clears, _) = broadcast::channel(8);
     let running = Arc::new(AtomicBool::new(true));
     let closing = Arc::new(AtomicBool::new(false));
     let exited = Arc::new(AtomicBool::new(false));
@@ -636,6 +646,7 @@ fn create_session(thread_id: i64, cwd: PathBuf) -> Result<Arc<Session>> {
         killer: Arc::new(Mutex::new(Some(killer))),
         scrollback,
         chunks,
+        clears,
         running,
         closing,
         exited,
@@ -1388,6 +1399,33 @@ mod tests {
 
     #[cfg(unix)]
     #[tokio::test]
+    async fn clear_signals_observers_and_resets_scrollback() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let terminals = Terminals::default();
+        let thread_id = 5101;
+        terminals
+            .open(thread_id, dir.path().to_path_buf())
+            .await
+            .expect("open terminal");
+        let (_snapshot, _output, mut cleared) = terminals
+            .subscribe(thread_id)
+            .await
+            .expect("subscribe to terminal");
+        write_str(&terminals, thread_id, "echo clear-marker-5101\n").await;
+        wait_for_text(&terminals, thread_id, "clear-marker-5101").await;
+        terminals.clear(thread_id).await.expect("clear scrollback");
+        tokio::time::timeout(Duration::from_secs(2), cleared.recv())
+            .await
+            .expect("cleared signal timed out")
+            .expect("cleared signal");
+        let snapshot = terminals.snapshot(thread_id).await.expect("snapshot");
+        assert!(!snapshot.text.contains("clear-marker-5101"));
+        terminals.close(thread_id).await.expect("close terminal");
+        terminals.shutdown().await;
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
     async fn subscribe_delivers_output_chunks_after_the_snapshot() {
         let dir = tempfile::tempdir().expect("tempdir");
         let terminals = Terminals::default();
@@ -1397,7 +1435,7 @@ mod tests {
             .await
             .expect("open terminal");
 
-        let (snapshot, mut receiver) = terminals
+        let (snapshot, mut receiver, _clears) = terminals
             .subscribe(thread_id)
             .await
             .expect("subscribe to terminal");

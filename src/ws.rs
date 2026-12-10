@@ -1545,7 +1545,7 @@ async fn terminal_stream(
             .map_err(|error| format!("{error:#}"))?;
     }
     let cwd = terminal_cwd(app, thread_id, payload);
-    let (snapshot, mut receiver) = app
+    let (snapshot, mut receiver, mut cleared) = app
         .terminals
         .subscribe(thread_id)
         .await
@@ -1560,6 +1560,22 @@ async fn terminal_stream(
     loop {
         tokio::select! {
             _ = app.shutdown.cancelled() => return Ok(()),
+            cleared_signal = cleared.recv() => {
+                match cleared_signal {
+                    Ok(()) => {
+                        let event = json!({
+                            "type": "cleared",
+                            "threadId": thread_id.to_string(),
+                            "terminalId": terminal_id,
+                        });
+                        tx.send(chunk_frame(id, vec![event]))
+                            .await
+                            .map_err(|_| "connection closed".to_string())?;
+                    }
+                    Err(broadcast::error::RecvError::Lagged(_)) => {}
+                    Err(broadcast::error::RecvError::Closed) => return Ok(()),
+                }
+            }
             chunk = receiver.recv() => {
                 match chunk {
                     Ok(bytes) => {

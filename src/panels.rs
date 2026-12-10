@@ -60,6 +60,10 @@ pub(crate) fn routes() -> Router<App> {
         )
         .route("/thread/{id}/git", get(git_panel).post(git_form))
         .route("/thread/{id}/runs/{run_id}/diff", get(run_diff_panel))
+        .route(
+            "/thread/{id}/runs/{run_id}/restore",
+            post(restore_run_form),
+        )
         .route("/thread/{id}/preview", get(preview_panel))
         .route("/thread/{id}/preview-content", get(preview_content))
         .route("/thread/{id}/preview/capture", post(preview_capture_form))
@@ -1350,6 +1354,14 @@ async fn run_diff_panel(
     } else {
         body.push_str("<p>Working tree snapshots are unavailable for this run.</p>");
     }
+    if diff.after.is_some() && thread.status != "running" && !thread.archived {
+        write!(
+            body,
+            r#"<form method="post" action="/thread/{id}/runs/{run_id}/restore" class="workspace-forms"><button class="btn" type="submit">Restore workspace to before this run</button></form>
+<p class="form-hint">This reverses the run's working-tree diff. It is refused if the tree changed after the run.</p>"#
+        )
+        .unwrap();
+    }
     Ok(Html(panel(
         locale,
         &tr(locale, "local.run_changes"),
@@ -1363,6 +1375,41 @@ async fn run_diff_json(
     RoutePath((id, run_id)): RoutePath<(i64, i64)>,
 ) -> PanelResult<Json<RunDiff>> {
     Ok(Json(run_diff(&app, id, run_id)?))
+}
+
+async fn restore_run_form(
+    State(app): State<App>,
+    RoutePath((id, run_id)): RoutePath<(i64, i64)>,
+) -> PanelResult<Response> {
+    let thread = app.thread(id)?;
+    if thread.status == "running" {
+        return Err(ApiError::conflict(
+            "Wait for the run to finish before restoring a checkpoint",
+        ));
+    }
+    if thread.archived {
+        return Err(ApiError::conflict(
+            "Restore this thread before restoring a checkpoint",
+        ));
+    }
+    let recorded = run_diff(&app, id, run_id)?;
+    let after = recorded
+        .after
+        .as_deref()
+        .ok_or_else(|| ApiError::conflict("This run has no recorded working-tree diff"))?;
+    let current = workspace::diff(Path::new(&thread.cwd))
+        .await
+        .map_err(ApiError::operation)?;
+    if current.trim_end() != after.trim_end() {
+        return Err(ApiError::conflict(
+            "The working tree changed after this run; restoring would overwrite newer work",
+        ));
+    }
+    workspace::restore_diff(Path::new(&thread.cwd), after)
+        .await
+        .map_err(ApiError::operation)?;
+    let _ = app.updates.send(id);
+    Ok(Redirect::to(&format!("/thread/{id}/runs/{run_id}/diff")).into_response())
 }
 
 #[derive(Deserialize)]

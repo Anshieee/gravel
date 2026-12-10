@@ -10709,6 +10709,81 @@ async fn search_includes_workspace_file_contents_with_line_links() -> Result<()>
 }
 
 #[tokio::test]
+async fn run_checkpoint_restore_reverses_the_recorded_diff_only_when_clean() -> Result<()> {
+    let directory = tempfile::tempdir()?;
+    for args in [
+        &["init", "-q"][..],
+        &["config", "user.email", "test@example.com"][..],
+        &["config", "user.name", "Test"][..],
+    ] {
+        assert!(std::process::Command::new("git")
+            .args(args)
+            .current_dir(directory.path())
+            .status()?
+            .success());
+    }
+    std::fs::write(directory.path().join("a.txt"), "one\n")?;
+    for args in [&["add", "a.txt"][..], &["commit", "-qm", "base"][..]] {
+        assert!(std::process::Command::new("git")
+            .args(args)
+            .current_dir(directory.path())
+            .status()?
+            .success());
+    }
+    let store = Store::open(Path::new(":memory:"))?;
+    let project = store.add_project(directory.path().to_str().unwrap(), "Checkpoint")?;
+    let thread = store.add_thread(
+        project.id,
+        &project.path,
+        &workbench::store::ThreadSettings {
+            title: "Checkpoint thread".into(),
+            provider: "codex".into(),
+            model: None,
+            writable: true,
+        },
+    )?;
+    let router = Server::new(store.clone(), directory.path().join("worktrees"), None, None)?
+        .router();
+
+    let (_, run_id) = store.start_run(thread.id, "edit the file")?.expect("run");
+    std::fs::write(directory.path().join("a.txt"), "one\ntwo\n")?;
+    let after = workbench::workspace::diff(directory.path()).await?;
+    store.store_run_diff(run_id, None, Some(&after))?;
+    store.finish_run(thread.id, run_id, "completed", None)?;
+
+    let response = form(
+        &router,
+        &format!("/thread/{}/runs/{}/restore", thread.id, run_id),
+        String::new(),
+    )
+    .await?;
+    let status = response.status();
+    let body = text(response).await?;
+    assert_eq!(status, StatusCode::SEE_OTHER, "{body}");
+    assert_eq!(std::fs::read_to_string(directory.path().join("a.txt"))?, "one\n");
+
+    // A later change makes the recorded diff unsafe to reverse.
+    let (_, second) = store.start_run(thread.id, "edit again")?.expect("run");
+    std::fs::write(directory.path().join("a.txt"), "one\nthree\n")?;
+    let after = workbench::workspace::diff(directory.path()).await?;
+    store.store_run_diff(second, None, Some(&after))?;
+    store.finish_run(thread.id, second, "completed", None)?;
+    std::fs::write(directory.path().join("a.txt"), "one\nfour\n")?;
+    let response = form(
+        &router,
+        &format!("/thread/{}/runs/{}/restore", thread.id, second),
+        String::new(),
+    )
+    .await?;
+    assert_eq!(response.status(), StatusCode::CONFLICT);
+    assert_eq!(
+        std::fs::read_to_string(directory.path().join("a.txt"))?,
+        "one\nfour\n"
+    );
+    Ok(())
+}
+
+#[tokio::test]
 async fn browser_toolbar_offers_copying_the_remote_selection() -> Result<()> {
     let directory = tempfile::tempdir()?;
     let store = Store::open(Path::new(":memory:"))?;

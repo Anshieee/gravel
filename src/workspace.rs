@@ -1255,6 +1255,35 @@ struct ResolvedPath {
 
 /// Resolve an existing file inside `root` (traversal- and
 /// symlink-escape-checked), returning its canonical absolute path.
+/// Reverse a recorded working-tree diff. The caller is responsible for
+/// checking that the current tree still matches the diff's `after` state.
+pub(crate) async fn restore_diff(cwd: &Path, diff: &str) -> Result<()> {
+    if diff.trim().is_empty() {
+        return Ok(());
+    }
+    use std::io::Write as _;
+    let mut text = diff.to_string();
+    // Recorded diffs are trimmed; `git apply` needs a final newline.
+    if !text.ends_with('\n') {
+        text.push('\n');
+    }
+    let mut patch = tempfile::NamedTempFile::new().context("Could not create a patch file")?;
+    patch
+        .write_all(text.as_bytes())
+        .context("Could not write the patch")?;
+    patch.flush().context("Could not flush the patch")?;
+    let path = patch.path().to_string_lossy().to_string();
+    let args = vec![
+        "apply".to_string(),
+        "--reverse".to_string(),
+        "--whitespace=nowarn".to_string(),
+        "--recount".to_string(),
+        path,
+    ];
+    run_git_text(cwd, "git apply --reverse", &args, Duration::from_secs(30)).await?;
+    Ok(())
+}
+
 pub(crate) async fn resolve_existing_within(root: &Path, relative: &str) -> Result<PathBuf> {
     Ok(resolve_within_root(root, relative).await?.target)
 }

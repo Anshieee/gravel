@@ -51,6 +51,9 @@ pub struct Page<'a> {
     pub devices: bool,
     pub devices_enabled: bool,
     pub appearance: &'static str,
+    /// Boring-sidebar lab: group the main thread list into project
+    /// folders (pinned stay on top, Working/Settled shelves below).
+    pub boring_sidebar: bool,
     pub timestamp_format: &'static str,
     pub locale: &'static str,
     pub guest_pending: &'a [crate::store::GuestMessage],
@@ -1081,6 +1084,7 @@ fn sidebar(page: &Page<'_>) -> String {
     }
     let mut working = Vec::new();
     let mut settled = Vec::new();
+    let mut others: Vec<&Thread> = Vec::new();
     out.push_str(r#"<ul class="thread-list sidebar-inbox">"#);
     for thread in page.threads {
         if !thread.pinned && !thread.archived && is_active(thread) {
@@ -1088,6 +1092,63 @@ fn sidebar(page: &Page<'_>) -> String {
         } else if !thread.pinned && !thread.archived && page.settled_threads.contains(&thread.id) {
             settled.push(thread);
         } else {
+            others.push(thread);
+        }
+    }
+    if page.boring_sidebar {
+        // Pinned stay on top; the rest group into project folders.
+        for thread in others.iter().filter(|thread| thread.pinned) {
+            out.push_str(&sidebar_thread(page, thread));
+        }
+        let mut folder_ids: Vec<i64> = Vec::new();
+        for thread in &others {
+            if !thread.pinned && !folder_ids.contains(&thread.project_id) {
+                folder_ids.push(thread.project_id);
+            }
+        }
+        // Projects first (page order), then any orphan project ids.
+        folder_ids.sort_by_key(|id| {
+            page.projects
+                .iter()
+                .position(|project| project.id == *id)
+                .unwrap_or(usize::MAX)
+        });
+        for project_id in folder_ids {
+            let title = page
+                .projects
+                .iter()
+                .find(|project| project.id == project_id)
+                .map_or_else(
+                    || format!("Project #{project_id}"),
+                    |project| {
+                        if project.name.trim().is_empty() {
+                            project.path.clone()
+                        } else {
+                            project.name.clone()
+                        }
+                    },
+                );
+            let count = others
+                .iter()
+                .filter(|thread| thread.project_id == project_id && !thread.pinned)
+                .count();
+            write!(
+                out,
+                r#"<li class="sidebar-folder" aria-label="{}"><span>{}</span><span>{}</span></li>"#,
+                esc(&title),
+                esc(&title),
+                count
+            )
+            .unwrap();
+            for thread in others
+                .iter()
+                .filter(|thread| thread.project_id == project_id && !thread.pinned)
+            {
+                out.push_str(&sidebar_thread(page, thread));
+            }
+        }
+    } else {
+        for thread in &others {
             out.push_str(&sidebar_thread(page, thread));
         }
     }
@@ -1759,6 +1820,7 @@ mod tests {
             devices: false,
             devices_enabled: false,
             appearance: "system",
+            boring_sidebar: false,
             timestamp_format: "locale",
             locale: "en",
             guest_pending: &[],

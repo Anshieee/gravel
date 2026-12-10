@@ -71,6 +71,9 @@ pub fn routes() -> Router<App> {
             get(settings_diagnostics::confirm_signal).post(settings_diagnostics::send_signal),
         )
         .route("/settings/labs", get(labs_page))
+        .route("/settings/labs/toggle", axum::routing::post(labs_toggle_form))
+        .route("/settings/labs/skipped-runs", axum::routing::post(labs_skipped_runs_form))
+        .route("/settings/connections/revoke", axum::routing::post(connections_revoke_form))
         .route("/settings/beta", get(beta_redirect))
         .route("/settings/scheduled-tasks", get(scheduled_tasks_page))
         .route("/settings/scheduled-tasks/toggle", axum::routing::post(scheduled_task_toggle))
@@ -195,6 +198,17 @@ pub(crate) fn chat_width_from_headers(headers: &HeaderMap) -> &'static str {
         Some("wide") => "wide",
         _ => "comfortable",
     }
+}
+
+/// Cookie carrying the boring-sidebar lab preference (`1`/`0`;
+/// upstream client setting `boringSidebarEnabled`, default off).
+pub const BORING_SIDEBAR_COOKIE: &str = "workbench_boring_sidebar";
+
+pub(crate) fn boring_sidebar_from_headers(headers: &HeaderMap) -> bool {
+    matches!(
+        cookie_value(headers, BORING_SIDEBAR_COOKIE).as_deref(),
+        Some("1" | "true" | "on")
+    )
 }
 
 pub(crate) fn glass_opacity_from_headers(headers: &HeaderMap) -> u32 {
@@ -1385,12 +1399,84 @@ async fn labs_page(State(app): State<App>, req: Request) -> SettingsResult {
     let row = settings_row(
         &tr(locale, "workflows"),
         Some(
-            "Definition files under <a href=\"/workflows?definitions=true\">Definitions</a> \
-             are stored and checked on this server. Runs are not executed yet.",
+            "Run multi-step workflows from files in the <a href=\"/workflows?definitions=true\">workflows folder</a> \
+             of this server's home. While off, nothing in that folder runs; runs wait until it is on again.",
         ),
         control.as_deref(),
     );
-    let content = settings_section("labs", &tr(locale, "settings_labs"), true, &row);
+    let admin = principal(&req).is_some_and(Principal::administers);
+    let settings = ws::merged_server_settings(&app).unwrap_or(serde_json::Value::Null);
+    let toggle_row = |title: &str, description: &str, key: &str, enabled: bool| {
+        let control = if admin {
+            let (true_selected, false_selected) = if enabled {
+                (" selected", "")
+            } else {
+                ("", " selected")
+            };
+            Some(format!(
+                "<form method=\"post\" action=\"/settings/labs/toggle\">\
+                 <input type=\"hidden\" name=\"key\" value=\"{key}\">\
+                 <select name=\"enabled\" aria-label=\"{}\">\
+                 <option value=\"true\"{true_selected}>On</option>\
+                 <option value=\"false\"{false_selected}>Off</option></select>\
+                 <button type=\"submit\">Save</button></form>",
+                esc(title)
+            ))
+        } else {
+            None
+        };
+        settings_row(title, Some(description), control.as_deref())
+    };
+    let boring = boring_sidebar_from_headers(req.headers());
+    let guest_on = settings
+        .get("guestSharingEnabled")
+        .and_then(Value::as_bool)
+        .unwrap_or(false);
+    let gateway_on = settings
+        .get("mcpGatewayEnabled")
+        .and_then(Value::as_bool)
+        .unwrap_or(false);
+    let skipped_kept = settings
+        .get("workflowSkippedRunsKept")
+        .and_then(Value::as_i64)
+        .unwrap_or(500);
+    let skipped_control = if admin {
+        Some(format!(
+            "<form method=\"post\" action=\"/settings/labs/skipped-runs\">\
+             <input type=\"number\" name=\"kept\" min=\"0\" max=\"10000\" value=\"{skipped_kept}\" aria-label=\"Skipped runs kept\">\
+             <button type=\"submit\">Save</button></form>"
+        ))
+    } else {
+        None
+    };
+    let rows = format!(
+        "{}{}{}{}{}",
+        toggle_row(
+            "Boring sidebar",
+            "Group sidebar threads into project folders. Pinned threads stay on top, and Working and Settled stay below the folders.",
+            "boring",
+            boring,
+        ),
+        toggle_row(
+            "Guest links",
+            "Share a thread with a guest who watches it live in a browser and sends messages you approve.",
+            "guest",
+            guest_on,
+        ),
+        toggle_row(
+            "MCP gateway",
+            "Agents reach HTTP MCP servers through this server, which signs them in and keeps the sign-in out of the agent's config.",
+            "gateway",
+            gateway_on,
+        ),
+        row,
+        settings_row(
+            "Workflow skipped runs kept",
+            Some("How many skipped runs each workflow keeps in its history. Older skipped runs are deleted; runs that did something are always kept."),
+            skipped_control.as_deref(),
+        ),
+    );
+    let content = settings_section("labs", &tr(locale, "settings_labs"), true, &rows);
     Ok(Html(render_shell(
         &app,
         theme,
@@ -1399,6 +1485,124 @@ async fn labs_page(State(app): State<App>, req: Request) -> SettingsResult {
         "settings_labs",
         &content,
     )))
+}
+
+#[derive(Deserialize)]
+struct LabsToggleForm {
+    key: String,
+    enabled: String,
+}
+
+async fn labs_toggle_form(
+    State(app): State<App>,
+    uri: Uri,
+    headers: HeaderMap,
+    Extension(principal): Extension<Principal>,
+    Form(form): Form<LabsToggleForm>,
+) -> Response {
+    if !principal.administers() {
+        return (StatusCode::FORBIDDEN, "Administrator access required").into_response();
+    }
+    let enabled = match form.enabled.trim() {
+        "true" => true,
+        "false" => false,
+        _ => return (StatusCode::BAD_REQUEST, "enabled must be true or false").into_response(),
+    };
+    let secure = uri.scheme_str() == Some("https")
+        || headers
+            .get("x-forwarded-proto")
+            .and_then(|value| value.to_str().ok())
+            .is_some_and(|value| {
+                value
+                    .split(',')
+                    .next()
+                    .is_some_and(|proto| proto.trim() == "https")
+            });
+    let mut response = Redirect::to("/settings/labs").into_response();
+    match form.key.as_str() {
+        "boring" => {
+            response.headers_mut().append(
+                header::SET_COOKIE,
+                pref_set_cookie(BORING_SIDEBAR_COOKIE, if enabled { "1" } else { "0" }, secure),
+            );
+        }
+        "guest" | "gateway" => {
+            let key = if form.key == "guest" {
+                "guestSharingEnabled"
+            } else {
+                "mcpGatewayEnabled"
+            };
+            let mut patch = serde_json::Map::new();
+            patch.insert(key.to_string(), serde_json::Value::Bool(enabled));
+            if let Err(error) = app.store.patch_server_settings(&patch) {
+                return (
+                    StatusCode::INTERNAL_SERVER_ERROR,
+                    format!("Could not save the lab toggle: {error:#}"),
+                )
+                    .into_response();
+            }
+        }
+        _ => return (StatusCode::BAD_REQUEST, "unknown lab toggle").into_response(),
+    }
+    response
+}
+
+#[derive(Deserialize)]
+struct SkippedRunsForm {
+    kept: String,
+}
+
+async fn labs_skipped_runs_form(
+    State(app): State<App>,
+    Extension(principal): Extension<Principal>,
+    Form(form): Form<SkippedRunsForm>,
+) -> Response {
+    if !principal.administers() {
+        return (StatusCode::FORBIDDEN, "Administrator access required").into_response();
+    }
+    let Ok(kept) = form.kept.trim().parse::<i64>() else {
+        return (StatusCode::BAD_REQUEST, "kept must be a whole number").into_response();
+    };
+    if !(0..=10_000).contains(&kept) {
+        return (StatusCode::BAD_REQUEST, "kept must be between 0 and 10000").into_response();
+    }
+    let mut patch = serde_json::Map::new();
+    patch.insert(
+        "workflowSkippedRunsKept".to_string(),
+        serde_json::Value::Number(kept.into()),
+    );
+    match app.store.patch_server_settings(&patch) {
+        Ok(()) => Redirect::to("/settings/labs").into_response(),
+        Err(error) => (
+            StatusCode::INTERNAL_SERVER_ERROR,
+            format!("Could not save skipped-runs retention: {error:#}"),
+        )
+            .into_response(),
+    }
+}
+
+#[derive(Deserialize)]
+struct ConnectionRevokeForm {
+    session_id: i64,
+}
+
+async fn connections_revoke_form(
+    State(app): State<App>,
+    Extension(principal): Extension<Principal>,
+    Form(form): Form<ConnectionRevokeForm>,
+) -> Response {
+    if !principal.administers() {
+        return (StatusCode::FORBIDDEN, "Administrator access required").into_response();
+    }
+    match app.auth.devices.revoke(form.session_id) {
+        Ok(true) => Redirect::to("/settings/connections").into_response(),
+        Ok(false) => (StatusCode::NOT_FOUND, "Device session not found").into_response(),
+        Err(error) => (
+            StatusCode::INTERNAL_SERVER_ERROR,
+            format!("Could not revoke the session: {error:#}"),
+        )
+            .into_response(),
+    }
 }
 
 async fn access_page(State(app): State<App>, req: Request) -> SettingsResult {
@@ -2889,6 +3093,44 @@ async fn connections_page(State(app): State<App>, req: Request) -> SettingsResul
         device_control,
     ));
     let content = settings_section("connections", "Environments", true, &rows);
+    // Authorized clients (device sessions) for this environment.
+    let is_admin = principal(&req).is_some_and(Principal::administers);
+    let clients = if is_admin {
+        match app.auth.devices.list() {
+            Ok(devices) if devices.is_empty() => {
+                "<p class=\"form-hint\">No authorized clients.</p>".to_string()
+            }
+            Ok(devices) => {
+                let mut out = String::new();
+                for device in &devices {
+                    let control = format!(
+                        "<form class=\"inline-form\" method=\"post\" action=\"/settings/connections/revoke\">\
+                         <input type=\"hidden\" name=\"session_id\" value=\"{}\">\
+                         <button class=\"btn\" type=\"submit\">Revoke</button></form>",
+                        device.id
+                    );
+                    out.push_str(&settings_row(
+                        &esc(&device.label),
+                        Some(&format!(
+                            "{} · last seen {}",
+                            esc(device.access.as_str()),
+                            esc(&iso_utc(device.last_seen_at))
+                        )),
+                        Some(&control),
+                    ));
+                }
+                out
+            }
+            Err(_) => "<p class=\"form-hint\">Could not load authorized clients.</p>".to_string(),
+        }
+    } else {
+        "<p class=\"form-hint\">Authorized clients require administrator access.</p>".to_string()
+    };
+    let content = format!(
+        "{}{}",
+        content,
+        settings_section("authorized-clients", "Authorized clients", true, &clients)
+    );
     Ok(Html(render_shell(
         &app,
         theme,

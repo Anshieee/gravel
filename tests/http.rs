@@ -14544,6 +14544,152 @@ async fn worktrees_directory_setting_persists_without_retention_clearing_it() ->
     Ok(())
 }
 
+/// Labs toggles persist (boring-sidebar cookie gates the workspace
+/// folder grouping; guest/gateway/skipped-runs land in server settings).
+#[tokio::test]
+async fn labs_toggles_bounding_sidebar_and_skipped_runs_persist() -> Result<()> {
+    let directory = tempfile::tempdir()?;
+    let store = Store::open(Path::new(":memory:"))?;
+    let project = store.add_project(directory.path().to_str().unwrap(), "Folders")?;
+    store.add_thread(
+        project.id,
+        &project.path,
+        &workbench::store::ThreadSettings {
+            title: "Grouped thread".into(),
+            provider: "codex".into(),
+            model: None,
+            writable: true,
+        },
+    )?;
+    let server = Server::new(store.clone(), directory.path().join("wt"), None, None)?;
+    let router = server.router();
+
+    let page = text(get(&router, "/settings/labs").await?).await?;
+    for needle in ["Boring sidebar", "Guest links", "MCP gateway", "Workflow skipped runs kept"] {
+        assert!(page.contains(needle), "{page}");
+    }
+
+    let response = form(
+        &router,
+        "/settings/labs/toggle",
+        "key=boring&enabled=true".to_string(),
+    )
+    .await?;
+    assert_eq!(response.status(), StatusCode::SEE_OTHER, "{response:?}");
+    let cookie = response.headers()[header::SET_COOKIE].to_str()?.to_string();
+    assert!(cookie.contains("workbench_boring_sidebar=1"), "{cookie}");
+
+    // Workspace with the cookie groups threads into project folders.
+    let response = router
+        .clone()
+        .oneshot(
+            Request::get("/")
+                .header(header::HOST, "127.0.0.1:7878")
+                .header(header::COOKIE, "workbench_boring_sidebar=1")
+                .body(Body::empty())?,
+        )
+        .await?;
+    let page = text(response).await?;
+    assert!(page.contains("sidebar-folder"), "{page}");
+    assert!(page.contains("Folders"), "{page}");
+    let response = router
+        .clone()
+        .oneshot(
+            Request::get("/")
+                .header(header::HOST, "127.0.0.1:7878")
+                .body(Body::empty())?,
+        )
+        .await?;
+    let page = text(response).await?;
+    assert!(!page.contains("sidebar-folder"), "{page}");
+
+    let response = form(
+        &router,
+        "/settings/labs/toggle",
+        "key=guest&enabled=true".to_string(),
+    )
+    .await?;
+    assert_eq!(response.status(), StatusCode::SEE_OTHER, "{response:?}");
+    let response = form(
+        &router,
+        "/settings/labs/skipped-runs",
+        "kept=250".to_string(),
+    )
+    .await?;
+    assert_eq!(response.status(), StatusCode::SEE_OTHER, "{response:?}");
+    let saved = store.server_settings_json()?.expect("settings saved");
+    assert!(saved.contains("\"guestSharingEnabled\":true"), "{saved}");
+    assert!(saved.contains("\"workflowSkippedRunsKept\":250"), "{saved}");
+
+    let rejected = form(&router, "/settings/labs/skipped-runs", "kept=99999".to_string()).await?;
+    assert_eq!(rejected.status(), StatusCode::BAD_REQUEST);
+    let rejected = form(&router, "/settings/labs/toggle", "key=nope&enabled=true".to_string()).await?;
+    assert_eq!(rejected.status(), StatusCode::BAD_REQUEST);
+    Ok(())
+}
+
+/// Connections page lists authorized device sessions and revokes them.
+#[tokio::test]
+async fn connections_page_lists_and_revokes_device_sessions() -> Result<()> {
+    let directory = tempfile::tempdir()?;
+    let token = "a".repeat(64);
+    let store = Store::open(Path::new(":memory:"))?;
+    let server = Server::new(store, directory.path().join("wt"), None, Some(token.clone()))?;
+    let router = server.router();
+
+    // Mint + redeem a read-only device pairing for the admin bearer.
+    let response = auth_request(
+        &router,
+        Method::POST,
+        "/api/auth/pairing-token",
+        Some(&token),
+        Some(json!({ "label": "Phone", "access": "read-only" })),
+    )
+    .await?;
+    assert_eq!(response.status(), StatusCode::OK);
+    let minted: Value = serde_json::from_str(&text(response).await?)?;
+    let code = minted["credential"].as_str().unwrap().to_string();
+    let response = auth_request(
+        &router,
+        Method::POST,
+        "/api/v1/auth/pair/redeem",
+        None,
+        Some(json!({ "code": code })),
+    )
+    .await?;
+    assert_eq!(response.status(), StatusCode::CREATED);
+    let paired: Value = serde_json::from_str(&text(response).await?)?;
+    let session_id = paired["id"].as_i64().expect("session id");
+
+    let page = text(
+        auth_request(&router, Method::GET, "/settings/connections", Some(&token), None).await?,
+    )
+    .await?;
+    assert!(page.contains("Authorized clients"), "{page}");
+    assert!(page.contains("Phone"), "{page}");
+    assert!(page.contains("read-only"), "{page}");
+
+    // Revoke as admin via the form route (bearer-authenticated).
+    let response = router
+        .clone()
+        .oneshot(
+            Request::post("/settings/connections/revoke")
+                .header(header::HOST, "127.0.0.1:7878")
+                .header(header::AUTHORIZATION, format!("Bearer {token}"))
+                .header(header::CONTENT_TYPE, "application/x-www-form-urlencoded")
+                .body(Body::from(format!("session_id={session_id}")))?,
+        )
+        .await?;
+    assert_eq!(response.status(), StatusCode::SEE_OTHER, "{response:?}");
+
+    let page = text(
+        auth_request(&router, Method::GET, "/settings/connections", Some(&token), None).await?,
+    )
+    .await?;
+    assert!(page.contains("No authorized clients"), "{page}");
+    Ok(())
+}
+
 #[tokio::test]
 async fn new_thread_route_redirects_to_a_working_draft() -> Result<()> {
     let directory = tempfile::tempdir()?;

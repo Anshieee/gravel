@@ -11340,3 +11340,108 @@ async fn reclaim_database_space_keeps_data_after_restart() -> Result<()> {
     assert_eq!(snapshot.messages[0].text, "hello after vacuum");
     Ok(())
 }
+
+#[tokio::test]
+async fn vcs_create_worktree_honors_the_requested_base() -> Result<()> {
+    use futures_util::{SinkExt as _, StreamExt as _};
+
+    let directory = tempfile::tempdir()?;
+    let repo = directory.path().join("repo");
+    std::fs::create_dir_all(&repo)?;
+    for args in [
+        &["init", "-q", "-b", "main"][..],
+        &["config", "user.email", "test@example.com"][..],
+        &["config", "user.name", "Test"][..],
+    ] {
+        assert!(std::process::Command::new("git")
+            .args(args)
+            .current_dir(&repo)
+            .status()?
+            .success());
+    }
+    std::fs::write(repo.join("a.txt"), "one\n")?;
+    for args in [&["add", "a.txt"][..], &["commit", "-qm", "base"][..]] {
+        assert!(std::process::Command::new("git")
+            .args(args)
+            .current_dir(&repo)
+            .status()?
+            .success());
+    }
+    let base = String::from_utf8(
+        std::process::Command::new("git")
+            .args(["rev-parse", "HEAD"])
+            .current_dir(&repo)
+            .output()?
+            .stdout,
+    )?
+    .trim()
+    .to_string();
+    assert!(std::process::Command::new("git")
+        .args(["tag", "base-tag", &base])
+        .current_dir(&repo)
+        .status()?
+        .success());
+    std::fs::write(repo.join("b.txt"), "two\n")?;
+    for args in [&["add", "b.txt"][..], &["commit", "-qm", "later"][..]] {
+        assert!(std::process::Command::new("git")
+            .args(args)
+            .current_dir(&repo)
+            .status()?
+            .success());
+    }
+
+    let store = Store::open(Path::new(":memory:"))?;
+    let project = store.add_project(repo.to_str().unwrap(), "Repo")?;
+    store.add_thread(
+        project.id,
+        &project.path,
+        &workbench::store::ThreadSettings {
+            title: "Worktree".into(),
+            provider: "codex".into(),
+            model: None,
+            writable: true,
+        },
+    )?;
+    let server = Server::new(store, directory.path().join("wt"), None, None)?;
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
+    let addr = listener.local_addr()?;
+    let serve_router = server.router();
+    let serve = tokio::spawn(async move {
+        let _ = axum::serve(listener, serve_router).await;
+    });
+    let (mut socket, _) =
+        tokio_tungstenite::connect_async(format!("ws://{addr}/ws?orchestrationProtocol=2"))
+            .await?;
+    socket
+        .send(tokio_tungstenite::tungstenite::Message::Text(
+            json!({
+                "_tag": "Request", "id": 1, "tag": "vcs.createWorktree",
+                "payload": {
+                    "cwd": repo, "refName": "from-base", "newRefName": "from-base",
+                    "baseRefName": "base-tag", "path": null
+                },
+                "headers": []
+            })
+            .to_string()
+            .into(),
+        ))
+        .await?;
+    let frame = socket.next().await.expect("frame")?;
+    let reply: Value = serde_json::from_str(&frame.into_text()?)?;
+    assert_eq!(reply["exit"]["_tag"], "Success", "{reply}");
+    let worktree = reply["exit"]["value"]["worktree"]["path"]
+        .as_str()
+        .expect("worktree path");
+    let head = String::from_utf8(
+        std::process::Command::new("git")
+            .args(["rev-parse", "HEAD"])
+            .current_dir(worktree)
+            .output()?
+            .stdout,
+    )?
+    .trim()
+    .to_string();
+    assert_eq!(head, base);
+    serve.abort();
+    Ok(())
+}

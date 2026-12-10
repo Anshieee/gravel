@@ -537,7 +537,7 @@ impl App {
         let cwd = destination
             .to_str()
             .ok_or_else(|| ApiError::bad("Worktree path must be UTF-8"))?;
-        workspace::worktree(Path::new(&project.path), &destination, branch)
+        workspace::worktree(Path::new(&project.path), &destination, branch, None)
             .await
             .map_err(ApiError::operation)?;
         Ok(cwd.into())

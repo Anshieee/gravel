@@ -215,7 +215,12 @@ pub async fn push(cwd: &Path) -> Result<String> {
 
 /// Create a linked worktree at `destination`. If `branch` already exists it
 /// is checked out; otherwise a new branch with that name is created.
-pub async fn worktree(cwd: &Path, destination: &Path, branch: &str) -> Result<()> {
+pub async fn worktree(
+    cwd: &Path,
+    destination: &Path,
+    branch: &str,
+    base: Option<&str>,
+) -> Result<()> {
     validate_branch_name(branch)?;
     if destination.as_os_str().is_empty() {
         bail!("worktree destination must not be empty");
@@ -248,14 +253,18 @@ pub async fn worktree(cwd: &Path, destination: &Path, branch: &str) -> Result<()
             branch.to_string(),
         ]
     } else {
-        vec![
+        let mut args = vec![
             "worktree".to_string(),
             "add".to_string(),
             "-b".to_string(),
             branch.to_string(),
             "--".to_string(),
             destination,
-        ]
+        ];
+        if let Some(base) = base.map(str::trim).filter(|base| !base.is_empty()) {
+            args.push(base.to_string());
+        }
+        args
     };
     run_git_text(cwd, "git worktree add", &args, GIT_TIMEOUT).await?;
     Ok(())
@@ -1696,7 +1705,7 @@ mod tests {
         let holder = tempfile::tempdir().expect("holder");
 
         let dest_new = holder.path().join("wt-feature");
-        worktree(repo.path(), &dest_new, "feature/test")
+        worktree(repo.path(), &dest_new, "feature/test", None)
             .await
             .expect("worktree new branch");
         assert_eq!(
@@ -1710,23 +1719,23 @@ mod tests {
 
         run_setup_git(repo.path(), &["branch", "side"]);
         let dest_existing = holder.path().join("wt-side");
-        worktree(repo.path(), &dest_existing, "side")
+        worktree(repo.path(), &dest_existing, "side", None)
             .await
             .expect("worktree existing branch");
         assert!(dest_existing.join("tracked.txt").exists());
 
         assert!(
-            worktree(repo.path(), &holder.path().join("x"), "bad..name")
+            worktree(repo.path(), &holder.path().join("x"), "bad..name", None)
                 .await
                 .is_err()
         );
         assert!(
-            worktree(repo.path(), &holder.path().join("y"), "-evil")
+            worktree(repo.path(), &holder.path().join("y"), "-evil", None)
                 .await
                 .is_err()
         );
         assert!(
-            worktree(repo.path(), &holder.path().join("z"), "bad name")
+            worktree(repo.path(), &holder.path().join("z"), "bad name", None)
                 .await
                 .is_err()
         );

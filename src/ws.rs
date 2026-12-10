@@ -2838,6 +2838,11 @@ async fn vcs_create_worktree(app: &App, payload: &Value) -> Result<Value, String
         .filter(|name| !name.is_empty())
         .ok_or_else(|| "refName required".to_string())?
         .to_string();
+    let base = payload
+        .get("baseRefName")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|base| !base.is_empty());
     let project_dir = app
         .store
         .projects()
@@ -2857,6 +2862,7 @@ async fn vcs_create_worktree(app: &App, payload: &Value) -> Result<Value, String
         std::path::Path::new(&cwd),
         &destination,
         &branch,
+        base,
     )
     .await
     .map_err(|error| format!("{error:#}"))?;
@@ -7602,7 +7608,7 @@ async fn prepare_pull_request_thread(app: &App, payload: &Value) -> Result<Value
             tokio::fs::create_dir_all(app.worktrees.clone())
                 .await
                 .map_err(|error| error.to_string())?;
-            crate::workspace::worktree(root, &destination, &branch)
+            crate::workspace::worktree(root, &destination, &branch, None)
                 .await
                 .map_err(|error| format!("{error:#}"))?;
             (json!(destination.to_string_lossy()), true)

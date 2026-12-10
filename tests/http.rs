@@ -13436,6 +13436,28 @@ async fn scheduled_task_fixed_time_upsert_computes_next_run() -> Result<()> {
 }
 
 #[tokio::test]
+async fn diagnostics_page_shows_retained_history_and_traces() -> Result<()> {
+    let directory = tempfile::tempdir()?;
+    let store = Store::open(Path::new(":memory:"))?;
+    let server = Server::new(store, directory.path().join("wt"), None, None)?;
+    let router = server.router();
+
+    // First render starts the sampler (warming-up notice is honest).
+    let page = text(get(&router, "/settings/diagnostics").await?).await?;
+    assert!(page.contains("Resource History"), "{page}");
+    assert!(page.contains("Trace Diagnostics"), "{page}");
+
+    // After samples accumulate on the 1s sampler tick, the history
+    // section renders retained buckets instead of the empty notice.
+    tokio::time::sleep(Duration::from_millis(1_300)).await;
+    let page = text(get(&router, "/settings/diagnostics").await?).await?;
+    assert!(page.contains("Retained samples"), "{page}");
+    assert!(page.contains("Bucket start"), "{page}");
+    assert!(!page.contains("No process resource samples are retained"), "{page}");
+    Ok(())
+}
+
+#[tokio::test]
 async fn new_thread_route_redirects_to_a_working_draft() -> Result<()> {
     let directory = tempfile::tempdir()?;
     let store = Store::open(Path::new(":memory:"))?;

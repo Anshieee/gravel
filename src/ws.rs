@@ -12817,7 +12817,7 @@ async fn process_resource_history_value(app: &App, payload: &Value) -> Value {
     result
 }
 
-async fn resource_telemetry_history_value(app: &App, payload: &Value) -> Value {
+pub(crate) async fn resource_telemetry_history_value(app: &App, payload: &Value) -> Value {
     ensure_telemetry_sampler(app);
     let samples = ring_snapshot(app);
     let (window_ms, bucket_ms, since) = normalize_history_window(payload);

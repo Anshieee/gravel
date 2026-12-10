@@ -262,9 +262,49 @@ async fn render_diagnostics(app: &App, headers: &HeaderMap, notice: Option<&str>
         "activity",
         None,
         None,
-        r#"<p class="diagnostic-notice">No process resource samples are retained.</p>"#,
+        &resource_history(app).await,
     );
     let trace = ws::trace_diagnostics_value(app);
+    let trace_notice = if trace["recordCount"].as_u64().unwrap_or(0) == 0 {
+        r#"<p class="diagnostic-notice">No local spans have been recorded.</p>"#.to_string()
+    } else {
+        let top: Vec<String> = trace["topSpansByCount"]
+            .as_array()
+            .map(|items| {
+                items
+                    .iter()
+                    .take(5)
+                    .filter_map(|item| {
+                        let name = item["name"].as_str()?;
+                        let count = item["count"].as_u64()?;
+                        Some(format!("{name} ×{count}"))
+                    })
+                    .collect()
+            })
+            .unwrap_or_default();
+        let failures: Vec<String> = trace["commonFailures"]
+            .as_array()
+            .map(|items| {
+                items
+                    .iter()
+                    .take(5)
+                    .filter_map(|item| {
+                        let name = item["name"].as_str()?;
+                        let count = item["count"].as_u64()?;
+                        Some(format!("{name} ×{count}"))
+                    })
+                    .collect()
+            })
+            .unwrap_or_default();
+        let mut note = String::new();
+        if !top.is_empty() {
+            write!(note, "<p class=\"diagnostic-notice\">Top spans: {}</p>", esc(&top.join(" · "))).unwrap();
+        }
+        if !failures.is_empty() {
+            write!(note, "<p class=\"diagnostic-notice\">Common failures: {}</p>", esc(&failures.join(" · "))).unwrap();
+        }
+        note
+    };
     section(
         &mut content,
         "Trace Diagnostics",
@@ -272,7 +312,7 @@ async fn render_diagnostics(app: &App, headers: &HeaderMap, notice: Option<&str>
         Some("traces"),
         None,
         &format!(
-            r#"<div class="diagnostic-grid">{}</div><p class="diagnostic-notice">No local spans have been recorded.</p>"#,
+            r#"<div class="diagnostic-grid">{}</div>{trace_notice}"#,
             [
                 ("Spans", "recordCount"),
                 ("Failures", "failureCount"),
@@ -295,6 +335,77 @@ async fn render_diagnostics(app: &App, headers: &HeaderMap, notice: Option<&str>
         "settings_diagnostics",
         &content,
     ))
+}
+
+/// Retained-history section from the same ring the
+/// `server.getResourceTelemetryHistory` RPC serves: recent aligned
+/// buckets plus the top processes by sampled CPU.
+async fn resource_history(app: &App) -> String {
+    let history = ws::resource_telemetry_history_value(app, &serde_json::json!({})).await;
+    let retained = history["retainedSampleCount"].as_u64().unwrap_or(0);
+    if retained == 0 {
+        return r#"<p class="diagnostic-notice">Sampler warming up — samples are retained for the last hour once collected.</p>"#
+            .to_string();
+    }
+    let mut out = format!(
+        r#"<div class="diagnostic-grid">{}</div>"#,
+        [
+            metric("Retained samples", &retained.to_string(), "activity"),
+            metric(
+                "Window",
+                &format!("{} min", history["windowMs"].as_i64().unwrap_or(0) / 60_000),
+                "activity",
+            ),
+            metric(
+                "Bucket",
+                &format!("{}s", history["bucketMs"].as_i64().unwrap_or(0) / 1000),
+                "activity",
+            ),
+        ]
+        .concat()
+    );
+    if let Some(buckets) = history["buckets"].as_array() {
+        let recent: Vec<&serde_json::Value> = buckets.iter().rev().take(12).collect();
+        if !recent.is_empty() {
+            out.push_str(r#"<div class="diagnostic-table"><table><thead><tr><th scope="col">Bucket start</th><th scope="col">Avg CPU</th><th scope="col">Peak memory</th><th scope="col">Processes</th></tr></thead><tbody>"#);
+            for bucket in recent.iter().rev() {
+                let _ = write!(
+                    out,
+                    "<tr><td>{}</td><td>{}</td><td>{}</td><td>{}</td></tr>",
+                    esc(bucket["startedAt"].as_str().unwrap_or_default()),
+                    percent(bucket["avgCpuPercent"].as_f64()),
+                    memory(bucket["maxRssBytes"].as_u64()),
+                    bucket["maxProcessCount"].as_u64().unwrap_or(0),
+                );
+            }
+            out.push_str("</tbody></table></div>");
+        }
+    }
+    if let Some(processes) = history["topProcesses"].as_array() {
+        if !processes.is_empty() {
+            out.push_str(r#"<p class="diagnostic-caption">Top processes</p><dl>"#);
+            for process in processes.iter().take(5) {
+                let name = process["command"]
+                    .as_str()
+                    .filter(|text| !text.is_empty())
+                    .or_else(|| process["name"].as_str())
+                    .unwrap_or_default();
+                let category = process["category"].as_str().unwrap_or_default();
+                let avg = percent(process["avgCpuPercent"].as_f64());
+                let rss = memory(process["currentRssBytes"].as_u64());
+                let _ = write!(
+                    out,
+                    "<div><dt>{}</dt><dd>{} · {} · {}</dd></div>",
+                    esc(name),
+                    esc(category),
+                    avg,
+                    rss
+                );
+            }
+            out.push_str("</dl>");
+        }
+    }
+    out
 }
 
 fn section(

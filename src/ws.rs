@@ -8049,6 +8049,143 @@ async fn cursor_origin_detail_value(app: &App, payload: &Value) -> Result<Option
     Ok(Some(value))
 }
 
+/// Upstream GitLab `CAPABILITIES` (provider definition actions).
+fn gitlab_pr_capabilities() -> Value {
+    json!({
+        "diff": true,
+        "comment": true,
+        "actions": ["merge", "ready", "draft", "close", "reopen",
+                    "update-branch", "enable-auto-merge", "disable-auto-merge",
+                    "revert", "delete-branch"],
+        "mergeMethods": ["merge", "squash", "rebase"],
+        "deleteBranch": true,
+        "updateMethods": ["rebase"],
+        "search": true,
+        "reactions": true,
+        "mentions": true,
+        "referenceSigils": ["#", "!"],
+        "viewedFiles": "environment",
+        "review": {
+            "inlineComment": true,
+            "rangeComment": false,
+            "reply": true,
+            "resolve": true,
+            "verdicts": ["comment", "approve", "request-changes"],
+        },
+        "reviewers": { "request": true, "listCandidates": true, "searchCandidates": true },
+        "labels": true,
+        "edit": { "changeRequest": true, "comment": true, "maintainerEdits": true },
+        "withheldFileDiff": true,
+    })
+}
+
+/// Port of upstream `gitLabViewerPermissions`: merge-class actions gate
+/// on `user.can_merge`; delete-branch/labels/maintainer-edits have no
+/// REST signal in our read and stay off.
+fn gitlab_viewer_permissions(detail: &crate::extra_forges::GitlabMrDetail) -> Value {
+    let mut actions: Vec<&str> = vec!["ready", "draft", "close", "reopen"];
+    if detail.viewer_can_merge {
+        actions.extend([
+            "merge",
+            "update-branch",
+            "enable-auto-merge",
+            "disable-auto-merge",
+            "revert",
+        ]);
+    }
+    let mut permissions = json!({
+        "actions": actions,
+        "comment": true,
+        "resolve": true,
+        "verdicts": ["comment", "approve", "request-changes"],
+        "requestReviewers": true,
+        "labels": false,
+        "maintainerEdits": false,
+    });
+    if detail.viewer_can_merge {
+        permissions["updateMethods"] = json!(["rebase"]);
+    }
+    permissions
+}
+
+fn gitlab_checks_state(checks: &[crate::extra_forges::GitlabCheck]) -> Option<&'static str> {
+    if checks.iter().any(|check| check.status == "failure" || check.status == "cancelled") {
+        Some("failing")
+    } else if checks.iter().any(|check| check.status == "pending") {
+        Some("pending")
+    } else if checks.iter().any(|check| check.status == "success") {
+        Some("passing")
+    } else {
+        None
+    }
+}
+
+fn gitlab_pr_detail_value(
+    project: &crate::store::Project,
+    repository: &str,
+    detail: &crate::extra_forges::GitlabMrDetail,
+) -> Value {
+    let pr = &detail.review;
+    let title = if project.name.trim().is_empty() {
+        project.path.clone()
+    } else {
+        project.name.clone()
+    };
+    let mut value = json!({
+        "provider": "gitlab",
+        "capabilities": gitlab_pr_capabilities(),
+        "viewerPermissions": gitlab_viewer_permissions(detail),
+        "projectId": project.id.to_string(),
+        "projectTitle": title,
+        "workspaceRoot": project.path,
+        "repository": repository,
+        "number": pr.number,
+        "title": pr.title,
+        "body": pr.body.clone().unwrap_or_default(),
+        "url": pr.url,
+        "author": pr_actor(&pr.author),
+        "state": pr_state(&pr.state),
+        "isDraft": pr.is_draft,
+        "mergeability": pr_mergeability(&pr.mergeable),
+        "additions": detail.additions,
+        "deletions": detail.deletions,
+        "changedFiles": detail.changed_files,
+        "headBranch": pr.head_ref_name.clone().unwrap_or_default(),
+        "baseBranch": pr.base_ref_name.clone().unwrap_or_default(),
+        "createdAt": pr.created_at.clone().unwrap_or_else(|| pr.updated_at.clone().unwrap_or_else(|| iso_utc(0))),
+        "updatedAt": pr.updated_at.clone().unwrap_or_else(|| iso_utc(0)),
+        "observedAt": now_millis(),
+        "mergedAt": detail.merged_at,
+        "closedAt": detail.closed_at,
+        "reviewers": detail.reviewers.iter().map(|reviewer| {
+            json!({
+                "login": reviewer.login,
+                "name": reviewer.name,
+                "avatarUrl": Value::Null,
+            })
+        }).collect::<Vec<_>>(),
+        "labels": pr.labels.iter().map(|name| json!({ "name": name })).collect::<Vec<_>>(),
+        "checks": detail.checks.iter().map(|check| json!({
+            "name": check.name,
+            "status": check.status,
+            "description": check.description,
+            "url": check.url,
+        })).collect::<Vec<_>>(),
+        "mergeCapabilities": {
+            "merge": detail.viewer_can_merge,
+            "squash": detail.viewer_can_merge,
+            "rebase": detail.viewer_can_merge,
+        },
+    });
+    if let Some(head_sha) = &detail.head_sha {
+        value["headSha"] = json!(head_sha);
+    }
+    if let Some(checks_state) = gitlab_checks_state(&detail.checks) {
+        value["checksState"] = json!(checks_state);
+    }
+    value
+}
+
 async fn pull_requests_detail(app: &App, payload: &Value) -> Result<Value, String> {
     if let Some(value) = cursor_origin_detail_value(app, payload).await? {
         return Ok(value);
@@ -8066,6 +8203,24 @@ async fn pull_requests_detail(app: &App, payload: &Value) -> Result<Value, Strin
             &resolved.repository,
             &detail,
         ));
+    }
+    // GitLab: REST detail read (diff stats, reviewers, pipeline check).
+    if let Ok(resolved) = resolve_ref(app, payload).await
+        && resolved.identity.kind == "gitlab"
+    {
+        let cwd = std::path::Path::new(&resolved.project.path);
+        if let Ok(Some(repo)) = crate::extra_forges::detect(cwd).await
+            && repo.kind == crate::extra_forges::ForgeKind::Gitlab
+        {
+            let detail = crate::extra_forges::mr_detail(&repo, resolved.number)
+                .await
+                .map_err(|error| format!("{error:#}"))?;
+            return Ok(gitlab_pr_detail_value(
+                &resolved.project,
+                &resolved.repository,
+                &detail,
+            ));
+        }
     }
     let (project, list, pr) = find_pr(app, payload).await?;
     let title = if project.name.trim().is_empty() {
@@ -8398,6 +8553,31 @@ async fn pull_requests_checks(app: &App, payload: &Value) -> Result<Value, Strin
             }
         }
     }
+    // GitLab: the head-pipeline row from the same detail read.
+    if let Ok(resolved) = resolve_ref(app, payload).await
+        && resolved.identity.kind == "gitlab"
+    {
+        let cwd = std::path::Path::new(&resolved.project.path);
+        if let Ok(Some(repo)) = crate::extra_forges::detect(cwd).await
+            && repo.kind == crate::extra_forges::ForgeKind::Gitlab
+        {
+            let detail = crate::extra_forges::mr_detail(&repo, resolved.number)
+                .await
+                .map_err(|error| format!("{error:#}"))?;
+            let state = gitlab_checks_state(&detail.checks)
+                .map(str::to_string)
+                .unwrap_or_else(|| pr_state(&detail.review.state).to_string());
+            return Ok(json!({
+                "state": state,
+                "checks": detail.checks.iter().map(|check| json!({
+                    "name": check.name,
+                    "status": check.status,
+                    "description": check.description,
+                    "url": check.url,
+                })).collect::<Vec<_>>(),
+            }));
+        }
+    }
     if let Ok(resolved) = resolve_ref(app, payload).await
         && resolved.identity.kind == "github"
     {
@@ -8660,9 +8840,82 @@ async fn pull_requests_summary(app: &App, payload: &Value) -> Result<Value, Stri
             "reviewDecision": summary.review_decision,
             "checksState": summary.checks_state,
             "mergeability": pr_mergeability(&summary.mergeable),
+            "autoMergeEnabled": summary.auto_merge_enabled,
         });
         if let Some(head_sha) = &summary.head_sha {
             value["headSha"] = json!(head_sha);
+        }
+        if let Some(method) = &summary.auto_merge_method {
+            value["autoMergeMethod"] = json!(method);
+        }
+        // Stack membership is read only on github.com (upstream gates
+        // stacks there); a null stack means "in no stack", absent
+        // elsewhere means "not asked".
+        if identity.host.eq_ignore_ascii_case("github.com") {
+            let stack = crate::forge::pr_stack(cwd, &output_repository, number)
+                .await
+                .ok()
+                .flatten()
+                .and_then(|stack| {
+                    let position = stack
+                        .layers
+                        .iter()
+                        .position(|layer| layer.number == number)
+                        .map(|index| index + 1)?;
+                    Some(json!({
+                        "number": stack.number,
+                        "position": position,
+                        "size": stack.layers.len(),
+                        "base": stack.base,
+                    }))
+                });
+            value["stack"] = stack.unwrap_or(Value::Null);
+        }
+        return Ok(value);
+    }
+    if identity.kind == "gitlab"
+        && let Ok(Some(repo)) = crate::extra_forges::detect(cwd).await
+        && repo.kind == crate::extra_forges::ForgeKind::Gitlab
+    {
+        // One REST read for any state, carrying diff stats and the
+        // pipeline roll-up the listing omits.
+        let detail = crate::extra_forges::mr_detail(&repo, number)
+            .await
+            .map_err(|error| format!("{error:#}"))?;
+        let pr = &detail.review;
+        let mut value = json!({
+            "provider": "gitlab",
+            "projectId": project.id.to_string(),
+            "repository": output_repository,
+            "number": pr.number,
+            "title": pr.title,
+            "url": pr.url,
+            "state": pr_state(&pr.state),
+            "isDraft": pr.is_draft,
+            "headBranch": pr.head_ref_name.clone().unwrap_or_default(),
+            "baseBranch": pr.base_ref_name.clone().unwrap_or_default(),
+            "closedAt": detail.closed_at,
+            "mergedAt": detail.merged_at,
+            "updatedAt": pr.updated_at.clone().unwrap_or_else(|| iso_utc(0)),
+            "observedAt": now_millis(),
+            "author": match &pr.author {
+                Some(author) => json!({
+                    "login": author.login,
+                    "name": author.name,
+                    "avatarUrl": Value::Null,
+                }),
+                None => Value::Null,
+            },
+            "additions": detail.additions,
+            "deletions": detail.deletions,
+            "changedFiles": detail.changed_files,
+            "mergeability": pr_mergeability(&pr.mergeable),
+        });
+        if let Some(head_sha) = &detail.head_sha {
+            value["headSha"] = json!(head_sha);
+        }
+        if let Some(checks_state) = gitlab_checks_state(&detail.checks) {
+            value["checksState"] = json!(checks_state);
         }
         return Ok(value);
     }

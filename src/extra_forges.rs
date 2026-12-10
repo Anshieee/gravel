@@ -155,6 +155,176 @@ pub(crate) async fn reviews(repo: &Repo) -> Result<Vec<Review>> {
     reviews_with(&validated, &client, token.as_deref(), MAX_RESPONSE_BYTES).await
 }
 
+/// One check row derived from a GitLab head pipeline (upstream
+/// `toChecks`: a single `Pipeline` row from the REST read).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct GitlabCheck {
+    pub name: String,
+    pub status: String,
+    pub description: Option<String>,
+    pub url: Option<String>,
+}
+
+/// Detail read for one GitLab merge request: the listed-row fields
+/// plus body, diff stats, changed-file count, reviewers, merged/closed
+/// timestamps, head SHA and the head-pipeline check. Additions/deletions
+/// come from `diff_stats` when GitLab reports them (older payloads
+/// leave them at zero, like upstream's list item).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct GitlabMrDetail {
+    pub review: Review,
+    pub additions: i64,
+    pub deletions: i64,
+    pub changed_files: i64,
+    pub reviewers: Vec<crate::forge::Author>,
+    pub checks: Vec<GitlabCheck>,
+    pub merged_at: Option<String>,
+    pub closed_at: Option<String>,
+    pub head_sha: Option<String>,
+    /// `user.can_merge` from the MR payload; absent means true
+    /// (upstream `viewerCanMerge: raw.user?.can_merge !== false`).
+    pub viewer_can_merge: bool,
+}
+
+/// Read one GitLab merge request by iid.
+pub(crate) async fn mr_detail(repo: &Repo, number: i64) -> Result<GitlabMrDetail> {
+    anyhow::ensure!(number > 0, "merge request number must be positive");
+    let validated = validate_repo(repo)?;
+    anyhow::ensure!(
+        validated.kind == ForgeKind::Gitlab,
+        "merge request detail is GitLab-only"
+    );
+    let env_fn = |name: &str| std::env::var(name).ok();
+    let token = resolve_token(repo, &env_fn);
+    let client = http_client()?;
+    let path = api_path(&validated, &format!("merge_requests/{number}"));
+    let bytes = send_bounded(
+        &client,
+        &validated,
+        (Method::GET, &path),
+        None,
+        token.as_deref(),
+        MAX_RESPONSE_BYTES,
+        "GitLab merge request detail",
+    )
+    .await?;
+    parse_gitlab_mr_detail(&bytes)
+}
+
+fn parse_gitlab_mr_detail(bytes: &[u8]) -> Result<GitlabMrDetail> {
+    let value: Value = serde_json::from_slice(bytes)
+        .context("GitLab returned unexpected merge request output (expected a JSON object)")?;
+    // Reuse the list mapper for the shared row fields.
+    let text = std::str::from_utf8(bytes).unwrap_or("{}");
+    let wrapped = format!("[{text}]");
+    let review = parse_gitlab_reviews(wrapped.as_bytes())?
+        .into_iter()
+        .next()
+        .ok_or_else(|| anyhow::anyhow!("GitLab merge request detail had no merge request"))?;
+    let pipeline_status = |raw: Option<&str>| match raw.unwrap_or_default().trim().to_ascii_lowercase().as_str() {
+        "success" => "success",
+        "failed" => "failure",
+        "canceled" | "canceling" => "cancelled",
+        "skipped" => "skipped",
+        "manual" => "neutral",
+        _ => "pending",
+    };
+    let checks = value
+        .get("head_pipeline")
+        .filter(|pipeline| !pipeline.is_null())
+        .map(|pipeline| {
+            GitlabCheck {
+                name: "Pipeline".to_string(),
+                status: pipeline_status(
+                    pipeline.get("status").and_then(Value::as_str),
+                )
+                .to_string(),
+                description: pipeline
+                    .get("source")
+                    .and_then(Value::as_str)
+                    .map(str::trim)
+                    .filter(|text| !text.is_empty())
+                    .map(str::to_string),
+                url: pipeline
+                    .get("web_url")
+                    .and_then(Value::as_str)
+                    .map(str::trim)
+                    .filter(|text| !text.is_empty())
+                    .map(str::to_string),
+            }
+        })
+        .into_iter()
+        .collect();
+    let reviewers = value
+        .get("reviewers")
+        .and_then(Value::as_array)
+        .map(|users| {
+            users
+                .iter()
+                .filter_map(|user| {
+                    let login = user
+                        .get("username")
+                        .and_then(Value::as_str)
+                        .unwrap_or_default()
+                        .trim()
+                        .to_string();
+                    let name = user
+                        .get("name")
+                        .and_then(Value::as_str)
+                        .map(str::trim)
+                        .filter(|text| !text.is_empty())
+                        .map(str::to_string);
+                    (!login.is_empty()).then_some(crate::forge::Author { login, name })
+                })
+                .collect()
+        })
+        .unwrap_or_default();
+    let changed_files_raw = value
+        .get("changes_count")
+        .and_then(Value::as_str)
+        .and_then(|text| text.trim().parse::<i64>().ok())
+        .unwrap_or(0)
+        .max(0);
+    Ok(GitlabMrDetail {
+        review,
+        additions: value
+            .pointer("/diff_stats/additions")
+            .and_then(Value::as_i64)
+            .unwrap_or(0)
+            .max(0),
+        deletions: value
+            .pointer("/diff_stats/deletions")
+            .and_then(Value::as_i64)
+            .unwrap_or(0)
+            .max(0),
+        changed_files: changed_files_raw,
+        reviewers,
+        checks,
+        merged_at: nonempty(
+            value
+                .get("merged_at")
+                .and_then(Value::as_str)
+                .map(str::to_string),
+        ),
+        closed_at: nonempty(
+            value
+                .get("closed_at")
+                .and_then(Value::as_str)
+                .map(str::to_string),
+        ),
+        head_sha: nonempty(
+            value
+                .get("sha")
+                .and_then(Value::as_str)
+                .map(str::to_string),
+        ),
+        viewer_can_merge: value
+            .pointer("/user/can_merge")
+            .and_then(Value::as_bool)
+            != Some(false),
+    })
+}
+
 /// List open issues for `repo` (one bounded page).
 pub(crate) async fn issues(repo: &Repo) -> Result<Vec<Issue>> {
     let validated = validate_repo(repo)?;

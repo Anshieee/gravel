@@ -13707,6 +13707,211 @@ async fn settings_project_update_form_persists_pin_archive_model_and_env() -> Re
     Ok(())
 }
 
+/// GitLab detail/checks/summary depth over a real websocket against a
+/// loopback GitLab REST fixture (base URL overridden to the fixture
+/// server, origin remote pointing at the same authority).
+#[cfg(unix)]
+#[tokio::test]
+async fn gitlab_detail_checks_and_summary_over_websocket_with_loopback_fixture() -> Result<()> {
+    use futures_util::{SinkExt as _, StreamExt as _};
+
+    struct GitlabBaseGuard {
+        _lock: EnvLockGuard,
+        previous: Option<std::ffi::OsString>,
+    }
+    impl GitlabBaseGuard {
+        fn set(value: &str) -> Self {
+            let lock = EnvLockGuard::acquire();
+            let previous = std::env::var_os("WORKBENCH_GITLAB_BASE_URL");
+            // SAFETY: the env lock serializes env mutation in this binary.
+            unsafe { std::env::set_var("WORKBENCH_GITLAB_BASE_URL", value) };
+            Self {
+                _lock: lock,
+                previous,
+            }
+        }
+    }
+    impl Drop for GitlabBaseGuard {
+        fn drop(&mut self) {
+            // SAFETY: same serialization as `set`.
+            unsafe {
+                match &self.previous {
+                    Some(value) => std::env::set_var("WORKBENCH_GITLAB_BASE_URL", value),
+                    None => std::env::remove_var("WORKBENCH_GITLAB_BASE_URL"),
+                }
+            }
+        }
+    }
+
+    // Loopback GitLab REST fixture: one MR detail shape, success for
+    // iid 42 and a merged/failed-pipeline variant for iid 43.
+    let gitlab_router = axum::Router::new().route(
+        "/api/v4/projects/{project}/merge_requests/{iid}",
+        axum::routing::get(
+            |axum::extract::Path((_project, iid)): axum::extract::Path<(String, String)>| async move {
+                let (state, status, can_merge, merged_at) = if iid == "43" {
+                    ("merged", "failed", false, Some("2026-12-05T10:00:00Z"))
+                } else {
+                    ("opened", "success", true, None)
+                };
+                axum::Json(json!({
+                    "iid": iid.parse::<i64>().unwrap_or(0),
+                    "title": "GitLab MR work",
+                    "web_url": format!("https://gitlab.example.com/group/repo/-/merge_requests/{iid}"),
+                    "state": state,
+                    "draft": false,
+                    "description": "MR body text",
+                    "author": { "username": "hubot", "name": "Hubot" },
+                    "reviewers": [{ "username": "mona", "name": "Mona" }],
+                    "labels": ["bug"],
+                    "created_at": "2026-12-01T10:00:00Z",
+                    "updated_at": "2026-12-03T10:00:00Z",
+                    "source_branch": "fix/frob",
+                    "target_branch": "main",
+                    "merge_status": "can_be_merged",
+                    "detailed_merge_status": "mergeable",
+                    "sha": "abc123def456",
+                    "merged_at": merged_at,
+                    "closed_at": null,
+                    "changes_count": "4",
+                    "diff_stats": { "additions": 120, "deletions": 30 },
+                    "head_pipeline": {
+                        "id": 99,
+                        "status": status,
+                        "source": "push",
+                        "web_url": "https://gitlab.example.com/group/repo/-/pipelines/99"
+                    },
+                    "user": { "can_merge": can_merge }
+                }))
+            },
+        ),
+    );
+    let gitlab_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
+    let gitlab_port = gitlab_listener.local_addr()?.port();
+    let gitlab_serve = tokio::spawn(async move {
+        let _ = axum::serve(gitlab_listener, gitlab_router).await;
+    });
+    let _base_guard =
+        GitlabBaseGuard::set(&format!("http://127.0.0.1:{gitlab_port}"));
+
+    let directory = tempfile::tempdir()?;
+    for arguments in [
+        ["init", "--quiet"].as_slice(),
+        &[
+            "remote",
+            "add",
+            "origin",
+            &format!("http://127.0.0.1:{gitlab_port}/group/repo.git"),
+        ],
+    ] {
+        assert!(std::process::Command::new("git")
+            .args(arguments)
+            .current_dir(directory.path())
+            .status()?
+            .success());
+    }
+
+    let store = Store::open(Path::new(":memory:"))?;
+    let project = store.add_project(directory.path().to_str().unwrap(), "Demo")?;
+    let server = Server::new(store, directory.path().join("wt"), None, None)?;
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
+    let addr = listener.local_addr()?;
+    let serve_router = server.router();
+    let serve = tokio::spawn(async move {
+        let _ = axum::serve(listener, serve_router).await;
+    });
+    let (mut socket, _) =
+        tokio_tungstenite::connect_async(format!("ws://{addr}/ws?orchestrationProtocol=2"))
+            .await?;
+    type ClientSocket = tokio_tungstenite::WebSocketStream<
+        tokio_tungstenite::MaybeTlsStream<tokio::net::TcpStream>,
+    >;
+    async fn recv_json(socket: &mut ClientSocket) -> Result<Value> {
+        let message = tokio::time::timeout(Duration::from_secs(10), socket.next())
+            .await?
+            .expect("frame")?;
+        Ok(serde_json::from_str(&message.into_text()?)?)
+    }
+    async fn request(
+        socket: &mut ClientSocket,
+        id: i64,
+        tag: &str,
+        payload: Value,
+    ) -> Result<Value> {
+        socket
+            .send(tokio_tungstenite::tungstenite::Message::Text(
+                json!({"_tag": "Request", "id": id, "tag": tag, "payload": payload, "headers": []})
+                    .to_string()
+                    .into(),
+            ))
+            .await?;
+        recv_json(socket).await
+    }
+    let reference = |number: i64| {
+        json!({
+            "projectId": project.id.to_string(),
+            "repository": "group/repo",
+            "number": number,
+        })
+    };
+
+    // Detail: real counts, reviewers, pipeline check, capabilities.
+    let reply = request(&mut socket, 1, "pullRequests.detail", reference(42)).await?;
+    assert_eq!(reply["exit"]["_tag"], "Success", "{reply}");
+    let detail = &reply["exit"]["value"];
+    assert_eq!(detail["provider"], "gitlab", "{detail}");
+    assert_eq!(detail["additions"], 120);
+    assert_eq!(detail["deletions"], 30);
+    assert_eq!(detail["changedFiles"], 4);
+    assert_eq!(detail["body"], "MR body text");
+    assert_eq!(detail["headSha"], "abc123def456");
+    assert_eq!(detail["capabilities"]["referenceSigils"], json!(["#", "!"]));
+    assert_eq!(detail["capabilities"]["viewedFiles"], "environment");
+    assert!(detail["viewerPermissions"]["actions"]
+        .as_array()
+        .unwrap()
+        .contains(&json!("merge")));
+    assert_eq!(detail["viewerPermissions"]["updateMethods"], json!(["rebase"]));
+    assert_eq!(detail["mergeCapabilities"]["merge"], true);
+    assert_eq!(detail["reviewers"][0]["login"], "mona");
+    assert_eq!(detail["labels"][0]["name"], "bug");
+    assert_eq!(detail["checks"][0]["name"], "Pipeline");
+    assert_eq!(detail["checks"][0]["status"], "success");
+    assert_eq!(detail["checksState"], "passing");
+
+    // Checks RPC: pipeline row + roll-up.
+    let reply = request(&mut socket, 2, "pullRequests.checks", reference(42)).await?;
+    assert_eq!(reply["exit"]["_tag"], "Success", "{reply}");
+    assert_eq!(reply["exit"]["value"]["state"], "passing", "{reply}");
+    assert_eq!(reply["exit"]["value"]["checks"][0]["status"], "success");
+
+    // Summary: counts + roll-up without the detail-only fields.
+    let reply = request(&mut socket, 3, "pullRequests.summary", reference(42)).await?;
+    assert_eq!(reply["exit"]["_tag"], "Success", "{reply}");
+    assert_eq!(reply["exit"]["value"]["provider"], "gitlab");
+    assert_eq!(reply["exit"]["value"]["additions"], 120);
+    assert_eq!(reply["exit"]["value"]["changedFiles"], 4);
+    assert_eq!(reply["exit"]["value"]["checksState"], "passing");
+    assert_eq!(reply["exit"]["value"]["headSha"], "abc123def456");
+
+    // Merged MR with a failed pipeline and no merge permission.
+    let reply = request(&mut socket, 4, "pullRequests.detail", reference(43)).await?;
+    let detail = &reply["exit"]["value"];
+    assert_eq!(detail["state"], "merged", "{detail}");
+    assert_eq!(detail["mergedAt"], "2026-12-05T10:00:00Z");
+    assert_eq!(detail["checksState"], "failing");
+    assert_eq!(detail["mergeCapabilities"]["merge"], false);
+    assert!(!detail["viewerPermissions"]["actions"]
+        .as_array()
+        .unwrap()
+        .contains(&json!("merge")));
+
+    drop(socket);
+    serve.abort();
+    gitlab_serve.abort();
+    Ok(())
+}
+
 /// `pullRequests.filterOptions` references + kind dispatch, and the
 /// latest-reviews reviewDecision fallback on summary/list reads.
 #[cfg(unix)]
@@ -13731,6 +13936,11 @@ async fn pull_requests_filter_options_references_and_review_fallback_with_fixtur
     std::fs::write(
         &fixture,
         r#"#!/bin/sh
+case "$2" in
+  "repos/example/repo/stacks?pull_request=42") printf '[{"number":77,"html_url":"https://github.com/example/repo/stacks/77","base":"main","pull_requests":[]}]\n'; exit 0 ;;
+  "repos/example/repo/stacks/77") printf '{"id":77,"number":77,"html_url":"https://github.com/example/repo/stacks/77","base":{"ref":"main"},"pull_requests":[{"number":41,"title":"Base of stack","draft":false,"state":"open","merged_at":null,"head":{"ref":"base-branch","sha":"sha41"}},{"number":42,"title":"Fix the frobnicate","draft":false,"state":"open","merged_at":null,"head":{"ref":"fix/frob","sha":"abc123"}}]}\n'; exit 0 ;;
+  "repos/example/repo/stacks?pull_request=43") echo "gh: Not Found (HTTP 404)" >&2; exit 1 ;;
+esac
 if [ "$1" = "api" ] && [ "$2" = "user" ]; then
   printf '{"id":12345,"login":"octocat"}\n'; exit 0
 fi
@@ -13748,7 +13958,7 @@ JSON
 fi
 if [ "$1" = "pr" ] && [ "$2" = "view" ]; then
   case "$3" in
-    42) printf '{"number":42,"title":"Fix the frobnicate","url":"https://github.com/example/repo/pull/42","state":"OPEN","isDraft":false,"author":{"login":"hubot"},"headRefName":"fix/frob","baseRefName":"main","headRefOid":"abc123","additions":10,"deletions":2,"changedFiles":1,"mergeable":"MERGEABLE","statusCheckRollup":[],"createdAt":"2026-12-01T10:00:00Z","updatedAt":"2026-12-03T10:00:00Z","closedAt":null,"mergedAt":null,"latestReviews":[{"state":"APPROVED","isMinimized":false}]}\n'; exit 0 ;;
+    42) printf '{"number":42,"title":"Fix the frobnicate","url":"https://github.com/example/repo/pull/42","state":"OPEN","isDraft":false,"author":{"login":"hubot"},"headRefName":"fix/frob","baseRefName":"main","headRefOid":"abc123","additions":10,"deletions":2,"changedFiles":1,"mergeable":"MERGEABLE","statusCheckRollup":[],"createdAt":"2026-12-01T10:00:00Z","updatedAt":"2026-12-03T10:00:00Z","closedAt":null,"mergedAt":null,"latestReviews":[{"state":"APPROVED","isMinimized":false}],"autoMergeRequest":{"mergeMethod":"SQUASH"}}\n'; exit 0 ;;
     43) printf '{"number":43,"title":"Needs changes","url":"https://github.com/example/repo/pull/43","state":"OPEN","isDraft":false,"author":{"login":"hubot"},"headRefName":"needs","baseRefName":"main","headRefOid":"def456","additions":5,"deletions":1,"changedFiles":1,"reviewDecision":"REVIEW_REQUIRED","mergeable":"MERGEABLE","statusCheckRollup":[],"createdAt":"2026-12-01T10:00:00Z","updatedAt":"2026-12-02T10:00:00Z","closedAt":null,"mergedAt":null,"latestReviews":[{"state":"CHANGES_REQUESTED","isMinimized":false}]}\n'; exit 0 ;;
   esac
 fi
@@ -13862,8 +14072,17 @@ exit 1
     let reply = request(&mut socket, 7, "pullRequests.summary", reference(42)).await?;
     assert_eq!(reply["exit"]["_tag"], "Success", "{reply}");
     assert_eq!(reply["exit"]["value"]["reviewDecision"], "approved", "{reply}");
+    assert_eq!(reply["exit"]["value"]["autoMergeEnabled"], true, "{reply}");
+    assert_eq!(reply["exit"]["value"]["autoMergeMethod"], "squash", "{reply}");
+    assert_eq!(
+        reply["exit"]["value"]["stack"],
+        json!({ "number": 77, "position": 2, "size": 2, "base": "main" }),
+        "{reply}"
+    );
     let reply = request(&mut socket, 8, "pullRequests.summary", reference(43)).await?;
     assert_eq!(reply["exit"]["value"]["reviewDecision"], "changes-requested", "{reply}");
+    assert_eq!(reply["exit"]["value"]["autoMergeEnabled"], false, "{reply}");
+    assert_eq!(reply["exit"]["value"]["stack"], Value::Null, "{reply}");
     let mut payload = scope.clone();
     payload["state"] = json!("open");
     let reply = request(&mut socket, 9, "pullRequests.list", payload).await?;

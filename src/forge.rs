@@ -80,7 +80,7 @@ const PR_FIELDS_WITH_REVIEW: &str = "number,title,url,state,isDraft,author,creat
 const PR_VIEW_FIELDS: &str = "number,title,url,state,isDraft,headRefName,baseRefName,author,additions,deletions,changedFiles,reviewDecision,mergeable,statusCheckRollup,createdAt,updatedAt,closedAt,mergedAt,headRefOid";
 /// Summary fields plus `latestReviews` for the review-decision
 /// fallback; summary reads retry with `PR_VIEW_FIELDS` on older `gh`.
-const PR_VIEW_FIELDS_WITH_REVIEWS: &str = "number,title,url,state,isDraft,headRefName,baseRefName,author,additions,deletions,changedFiles,reviewDecision,mergeable,statusCheckRollup,createdAt,updatedAt,closedAt,mergedAt,headRefOid,latestReviews";
+const PR_VIEW_FIELDS_WITH_REVIEWS: &str = "number,title,url,state,isDraft,headRefName,baseRefName,author,additions,deletions,changedFiles,reviewDecision,mergeable,statusCheckRollup,createdAt,updatedAt,closedAt,mergedAt,headRefOid,latestReviews,autoMergeRequest";
 /// Fields for `gh pr view` line-stat reads, mirroring the upstream
 /// `PullRequestStats` GraphQL selection (additions/deletions only). GitHub
 /// listings omit counts because they cost a separate read upstream; the
@@ -225,6 +225,11 @@ pub struct PrSummary {
     pub mergeable: Option<String>,
     #[serde(default)]
     pub head_sha: Option<String>,
+    /// Auto-merge state from `autoMergeRequest` (upstream summary fields).
+    #[serde(default)]
+    pub auto_merge_enabled: bool,
+    #[serde(default)]
+    pub auto_merge_method: Option<String>,
 }
 
 /// One label on a pull request detail read (upstream `PullRequestLabel`).
@@ -3311,6 +3316,8 @@ struct RawPrView {
     /// `gh` `latestReviews` entries for the review-decision fallback.
     #[serde(default, rename = "latestReviews")]
     latest_reviews: Option<Vec<RawLatestReview>>,
+    #[serde(default, rename = "autoMergeRequest")]
+    auto_merge_request: Option<serde_json::Value>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -3391,6 +3398,16 @@ fn summary_from_raw(raw: &RawPrView) -> Result<PrSummary> {
             .map(str::to_string),
         mergeable: raw.mergeable.clone(),
         head_sha: trimmed_nonempty(raw.head_ref_oid.clone()),
+        auto_merge_enabled: raw
+            .auto_merge_request
+            .as_ref()
+            .is_some_and(|request| !request.is_null()),
+        auto_merge_method: raw
+            .auto_merge_request
+            .as_ref()
+            .and_then(|request| request.get("mergeMethod"))
+            .and_then(serde_json::Value::as_str)
+            .map(|method| method.trim().to_ascii_lowercase()),
     })
 }
 

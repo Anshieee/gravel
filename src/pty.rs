@@ -88,6 +88,8 @@ pub(crate) struct Terminals {
 #[derive(Default)]
 struct Inner {
     sessions: Mutex<HashMap<i64, Arc<Session>>>,
+    /// Final scrollback kept after a close that asked to keep history.
+    histories: Mutex<HashMap<i64, TerminalSnapshot>>,
     /// Serializes concurrent `open` calls so two racing callers for the
     /// same thread cannot both spawn a shell.
     open_gate: AsyncMutex<()>,
@@ -206,6 +208,7 @@ impl Terminals {
         if self.inner.shutting_down.load(Ordering::SeqCst) {
             bail!("terminal manager is shutting down");
         }
+        lock(&self.inner.histories).remove(&thread_id);
 
         if let Some(existing) = self.session(thread_id) {
             if existing.is_live() {
@@ -237,6 +240,7 @@ impl Terminals {
         if self.inner.shutting_down.load(Ordering::SeqCst) {
             bail!("terminal manager is shutting down");
         }
+        lock(&self.inner.histories).remove(&thread_id);
 
         let session = tokio::task::spawn_blocking(move || create_session(thread_id, cwd))
             .await
@@ -370,7 +374,10 @@ impl Terminals {
     /// returns `Some` snapshot with `running == false`, so callers can show
     /// the final output before reopening.
     pub(crate) async fn snapshot(&self, thread_id: i64) -> Option<TerminalSnapshot> {
-        self.session(thread_id).map(|session| session.snapshot())
+        if let Some(session) = self.session(thread_id) {
+            return Some(session.snapshot());
+        }
+        lock(&self.inner.histories).get(&thread_id).cloned()
     }
 
     /// Subscribe to the terminal's raw output stream.
@@ -391,6 +398,13 @@ impl Terminals {
         thread_id: i64,
     ) -> Result<(TerminalSnapshot, broadcast::Receiver<Vec<u8>>)> {
         let Some(session) = self.session(thread_id) else {
+            if let Some(history) = lock(&self.inner.histories).get(&thread_id).cloned() {
+                // A closed terminal with kept history has no live output; the
+                // sender is dropped so the caller's stream completes.
+                let (sender, receiver) = broadcast::channel(1);
+                drop(sender);
+                return Ok((history, receiver));
+            }
             bail!("terminal for thread {thread_id} is not open");
         };
         // Hold the scrollback lock while subscribing so no chunk can be
@@ -430,10 +444,32 @@ impl Terminals {
     /// browser client disconnects if the application wants disconnect to
     /// end the terminal (terminals otherwise survive disconnects).
     pub(crate) async fn close(&self, thread_id: i64) -> Result<()> {
+        self.close_with_history(thread_id, false).await
+    }
+
+    /// Close the terminal, optionally keeping its final scrollback for a
+    /// later attach (`deleteHistory: false`).
+    pub(crate) async fn close_with_history(
+        &self,
+        thread_id: i64,
+        keep_history: bool,
+    ) -> Result<()> {
         let session = {
             let mut sessions = lock(&self.inner.sessions);
             sessions.remove(&thread_id)
         };
+        let snapshot = session.as_ref().map(|session| {
+            let mut snapshot = session.snapshot();
+            snapshot.running = false;
+            snapshot
+        });
+        if keep_history {
+            if let Some(snapshot) = snapshot {
+                lock(&self.inner.histories).insert(thread_id, snapshot);
+            }
+        } else {
+            lock(&self.inner.histories).remove(&thread_id);
+        }
         let Some(session) = session else {
             return Ok(());
         };

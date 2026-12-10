@@ -13675,3 +13675,153 @@ async fn get_worktree_thread_ids_matches_through_a_symlinked_path() -> Result<()
     serve.abort();
     Ok(())
 }
+
+#[tokio::test]
+async fn terminal_close_keep_history_serves_the_final_scrollback() -> Result<()> {
+    use futures_util::{SinkExt as _, StreamExt as _};
+
+    async fn recv_until(
+        socket: &mut tokio_tungstenite::WebSocketStream<
+            tokio_tungstenite::MaybeTlsStream<tokio::net::TcpStream>,
+        >,
+        id: u64,
+    ) -> Result<Value> {
+        loop {
+            let frame = socket.next().await.expect("frame")?;
+            let reply: Value = serde_json::from_str(&frame.into_text()?)?;
+            if reply["requestId"] == json!(id) {
+                return Ok(reply);
+            }
+        }
+    }
+
+    async fn send(
+        socket: &mut tokio_tungstenite::WebSocketStream<
+            tokio_tungstenite::MaybeTlsStream<tokio::net::TcpStream>,
+        >,
+        id: u64,
+        tag: &str,
+        payload: Value,
+    ) -> Result<()> {
+        socket
+            .send(tokio_tungstenite::tungstenite::Message::Text(
+                json!({"_tag": "Request", "id": id, "tag": tag, "payload": payload, "headers": []})
+                    .to_string()
+                    .into(),
+            ))
+            .await?;
+        Ok(())
+    }
+
+    let directory = tempfile::tempdir()?;
+    let store = Store::open(Path::new(":memory:"))?;
+    let project = store.add_project(directory.path().to_str().unwrap(), "Terminal")?;
+    let thread = store.add_thread(
+        project.id,
+        &project.path,
+        &workbench::store::ThreadSettings {
+            title: "Terminal".into(),
+            provider: "codex".into(),
+            model: None,
+            writable: true,
+        },
+    )?;
+    let server = Server::new(store, directory.path().join("wt"), None, None)?;
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
+    let addr = listener.local_addr()?;
+    let serve_router = server.router();
+    let serve = tokio::spawn(async move {
+        let _ = axum::serve(listener, serve_router).await;
+    });
+    let (mut socket, _) =
+        tokio_tungstenite::connect_async(format!("ws://{addr}/ws?orchestrationProtocol=2"))
+            .await?;
+    let thread_id = thread.id.to_string();
+    send(
+        &mut socket,
+        1,
+        "terminal.open",
+        json!({"threadId": thread_id, "terminalId": "default", "cwd": directory.path()}),
+    )
+    .await?;
+    let reply = recv_until(&mut socket, 1).await?;
+    assert_eq!(reply["exit"]["_tag"], "Success", "{reply}");
+    send(
+        &mut socket,
+        2,
+        "terminal.write",
+        json!({"threadId": thread_id, "terminalId": "default", "data": "echo kept-marker-42\n"}),
+    )
+    .await?;
+    let reply = recv_until(&mut socket, 2).await?;
+    assert_eq!(reply["exit"]["_tag"], "Success", "{reply}");
+    tokio::time::sleep(Duration::from_millis(250)).await;
+    send(
+        &mut socket,
+        3,
+        "terminal.attach",
+        json!({"threadId": thread_id, "terminalId": "default"}),
+    )
+    .await?;
+    let reply = recv_until(&mut socket, 3).await?;
+    assert!(reply["values"][0]["snapshot"]["history"]
+        .as_str()
+        .unwrap()
+        .contains("kept-marker-42"), "{reply}");
+    socket
+        .send(tokio_tungstenite::tungstenite::Message::Text(
+            json!({"_tag": "Interrupt", "requestId": 3}).to_string().into(),
+        ))
+        .await?;
+
+    send(
+        &mut socket,
+        4,
+        "terminal.close",
+        json!({"threadId": thread_id, "terminalId": "default", "deleteHistory": false}),
+    )
+    .await?;
+    let reply = recv_until(&mut socket, 4).await?;
+    assert_eq!(reply["exit"]["_tag"], "Success", "{reply}");
+
+    // History survives close and is served by observe with an exited status.
+    send(
+        &mut socket,
+        5,
+        "terminal.observe",
+        json!({"threadId": thread_id, "terminalId": "default"}),
+    )
+    .await?;
+    let reply = recv_until(&mut socket, 5).await?;
+    assert_eq!(reply["_tag"], "Chunk", "{reply}");
+    let snapshot = &reply["values"][0]["snapshot"];
+    assert!(snapshot["history"].as_str().unwrap().contains("kept-marker-42"));
+    assert_eq!(snapshot["status"], "exited");
+    socket
+        .send(tokio_tungstenite::tungstenite::Message::Text(
+            json!({"_tag": "Interrupt", "requestId": 5}).to_string().into(),
+        ))
+        .await?;
+
+    // deleteHistory=true drops the kept history.
+    send(
+        &mut socket,
+        6,
+        "terminal.close",
+        json!({"threadId": thread_id, "terminalId": "default", "deleteHistory": true}),
+    )
+    .await?;
+    let reply = recv_until(&mut socket, 6).await?;
+    assert_eq!(reply["exit"]["_tag"], "Success", "{reply}");
+    send(
+        &mut socket,
+        7,
+        "terminal.observe",
+        json!({"threadId": thread_id, "terminalId": "default"}),
+    )
+    .await?;
+    let reply = recv_until(&mut socket, 7).await?;
+    assert_eq!(reply["exit"]["_tag"], "Failure", "{reply}");
+    serve.abort();
+    Ok(())
+}

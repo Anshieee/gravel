@@ -1521,8 +1521,9 @@ async fn terminal_clear(app: &App, payload: &Value) -> Result<Value, String> {
 
 async fn terminal_close(app: &App, payload: &Value) -> Result<Value, String> {
     let (thread_id, _terminal_id) = terminal_thread_id(payload)?;
+    let keep_history = payload.get("deleteHistory") == Some(&Value::Bool(false));
     app.terminals
-        .close(thread_id)
+        .close_with_history(thread_id, keep_history)
         .await
         .map_err(|error| format!("{error:#}"))?;
     Ok(Value::Null)

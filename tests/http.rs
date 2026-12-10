@@ -3848,6 +3848,11 @@ async fn browser_session_and_websocket_tickets() -> Result<()> {
         "http://127.0.0.1:7878/oauth/mcp/token"
     );
     assert_eq!(body["grant_types_supported"], json!(["authorization_code"]));
+    assert_eq!(
+        body["revocation_endpoint"],
+        "http://127.0.0.1:7878/oauth/mcp/revoke"
+    );
+    assert!(!body["scopes_supported"].as_array().unwrap().is_empty());
 
     // Pairing credential mint → redeem → revoke lifecycle.
     let response = auth_request(

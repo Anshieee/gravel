@@ -1099,6 +1099,7 @@ async fn oauth_authorization_server(
         "authorization_endpoint": format!("{issuer}/oauth/mcp/authorize"),
         "token_endpoint": format!("{issuer}/oauth/mcp/token"),
         "registration_endpoint": format!("{issuer}/oauth/mcp/register"),
+        "revocation_endpoint": format!("{issuer}/oauth/mcp/revoke"),
         "response_types_supported": ["code"],
         "grant_types_supported": ["authorization_code"],
         "code_challenge_methods_supported": ["S256"],

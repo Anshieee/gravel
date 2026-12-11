@@ -35,6 +35,7 @@ use crate::{
     ProjectBranches, ProviderInfo, PullRequestView, RepositoryLookup, ServerConfigSummary,
     ScheduleView, SessionStore, Snapshot, SourceProviderInfo, TerminalCommand, TerminalSessionView, Thread, ThreadFilesView,
     ThreadGitView, TrackerAvailability, TrackerProbe, WorkflowDefinitionsView,
+    WorkflowQuestionView, WorkflowRunDetailView, WorkflowRunSummaryView,
     access_allows_mutation, add_local_project, agent_awareness_device_id, browse_directory_path,
     browse_filter_for_path, build_agent_awareness_registration, build_new_thread_request,
     cancel_thread, clean_issue_scope, clean_new_project_name,
@@ -49,7 +50,9 @@ use crate::{
     fetch_server_config_summary, fetch_snapshot, fetch_thread_files, fetch_thread_forge,
     fetch_run_diff, fetch_schedules, fetch_thread_git, fetch_thread_png, fetch_thread_pull_requests, fetch_terminal_session, fetch_threads, fetch_tracker_probe,
     is_png_path,
-    fetch_workflow_definitions, filter_branches, filter_projects, get_clone_directory_name,
+    answer_workflow_question, cancel_workflow_run, fetch_workflow_definitions, fetch_workflow_questions,
+    fetch_workflow_run, fetch_workflow_runs, filter_branches, filter_projects, get_clone_directory_name,
+    resume_workflow_run, start_workflow_run,
     issue_state_filter_label, lookup_repository, models_for_provider, new_project_slug,
     normalize_clone_url, normalize_terminal_input, path_parent, redeem_pairing,
     register_agent_awareness_device, resolve_add_project_path, restore_run_checkpoint,
@@ -100,6 +103,7 @@ enum Screen {
     ArchivedThreads,
     Usage,
     Workflows,
+    WorkflowRun,
     ScheduledTasks,
     MobileSettings,
     Appearance,
@@ -324,6 +328,50 @@ enum Command {
     WorkflowDefinitions {
         origin: Url,
         token: Option<String>,
+        generation: u64,
+    },
+    WorkflowRuns {
+        origin: Url,
+        token: Option<String>,
+        generation: u64,
+    },
+    WorkflowQuestions {
+        origin: Url,
+        token: Option<String>,
+        generation: u64,
+    },
+    WorkflowRunDetail {
+        origin: Url,
+        token: Option<String>,
+        run_id: String,
+        generation: u64,
+    },
+    WorkflowRunStart {
+        origin: Url,
+        token: Option<String>,
+        workflow: String,
+        input: Option<serde_json::Value>,
+        generation: u64,
+    },
+    WorkflowRunAnswer {
+        origin: Url,
+        token: Option<String>,
+        run_id: String,
+        name: String,
+        choice: String,
+        reason: Option<String>,
+        generation: u64,
+    },
+    WorkflowRunResume {
+        origin: Url,
+        token: Option<String>,
+        run_id: String,
+        generation: u64,
+    },
+    WorkflowRunCancel {
+        origin: Url,
+        token: Option<String>,
+        run_id: String,
         generation: u64,
     },
     UsageSummary {
@@ -586,6 +634,28 @@ enum Msg {
     WorkflowDefinitions {
         generation: u64,
         result: Result<WorkflowDefinitionsView, ApiError>,
+    },
+    WorkflowRuns {
+        generation: u64,
+        result: Result<Vec<WorkflowRunSummaryView>, ApiError>,
+    },
+    WorkflowQuestions {
+        generation: u64,
+        result: Result<Vec<WorkflowQuestionView>, ApiError>,
+    },
+    WorkflowRunDetail {
+        run_id: String,
+        generation: u64,
+        result: Result<WorkflowRunDetailView, ApiError>,
+    },
+    WorkflowRunStarted {
+        generation: u64,
+        result: Result<String, ApiError>,
+    },
+    WorkflowRunAction {
+        run_id: String,
+        generation: u64,
+        result: Result<(), ApiError>,
     },
     UsageSummary {
         generation: u64,
@@ -1103,6 +1173,98 @@ fn spawn_command(
                 let result = fetch_workflow_definitions(&client, &origin, token.as_deref()).await;
                 Msg::WorkflowDefinitions { generation, result }
             }
+            Command::WorkflowRuns {
+                origin,
+                token,
+                generation,
+            } => {
+                let result = fetch_workflow_runs(&client, &origin, token.as_deref()).await;
+                Msg::WorkflowRuns { generation, result }
+            }
+            Command::WorkflowQuestions {
+                origin,
+                token,
+                generation,
+            } => {
+                let result = fetch_workflow_questions(&client, &origin, token.as_deref()).await;
+                Msg::WorkflowQuestions { generation, result }
+            }
+            Command::WorkflowRunDetail {
+                origin,
+                token,
+                run_id,
+                generation,
+            } => {
+                let result =
+                    fetch_workflow_run(&client, &origin, token.as_deref(), &run_id).await;
+                Msg::WorkflowRunDetail {
+                    run_id,
+                    generation,
+                    result,
+                }
+            }
+            Command::WorkflowRunStart {
+                origin,
+                token,
+                workflow,
+                input,
+                generation,
+            } => {
+                let result =
+                    start_workflow_run(&client, &origin, token.as_deref(), &workflow, input).await;
+                Msg::WorkflowRunStarted { generation, result }
+            }
+            Command::WorkflowRunAnswer {
+                origin,
+                token,
+                run_id,
+                name,
+                choice,
+                reason,
+                generation,
+            } => {
+                let result = answer_workflow_question(
+                    &client,
+                    &origin,
+                    token.as_deref(),
+                    &run_id,
+                    &name,
+                    &choice,
+                    reason.as_deref(),
+                )
+                .await;
+                Msg::WorkflowRunAction {
+                    run_id,
+                    generation,
+                    result,
+                }
+            }
+            Command::WorkflowRunResume {
+                origin,
+                token,
+                run_id,
+                generation,
+            } => {
+                let result = resume_workflow_run(&client, &origin, token.as_deref(), &run_id).await;
+                Msg::WorkflowRunAction {
+                    run_id,
+                    generation,
+                    result,
+                }
+            }
+            Command::WorkflowRunCancel {
+                origin,
+                token,
+                run_id,
+                generation,
+            } => {
+                let result = cancel_workflow_run(&client, &origin, token.as_deref(), &run_id).await;
+                Msg::WorkflowRunAction {
+                    run_id,
+                    generation,
+                    result,
+                }
+            }
             Command::UsageSummary {
                 origin,
                 token,
@@ -1600,6 +1762,17 @@ pub struct MobileApp {
     workflows_loaded: bool,
     usage_totals: Option<crate::UsageTotals>,
     workflows_error: Option<String>,
+    workflow_runs: Option<Vec<WorkflowRunSummaryView>>,
+    workflow_runs_loaded: bool,
+    workflow_runs_error: Option<String>,
+    workflow_questions: Vec<WorkflowQuestionView>,
+    workflow_questions_loaded: bool,
+    selected_workflow_run: Option<String>,
+    workflow_run_detail: Option<WorkflowRunDetailView>,
+    workflow_run_error: Option<String>,
+    workflow_run_notice: Option<String>,
+    workflow_answer_reason: String,
+    workflow_run_input: String,
     schedules: Vec<ScheduleView>,
     schedules_loaded: bool,
     schedules_error: Option<String>,
@@ -1791,6 +1964,17 @@ impl MobileApp {
             workflows_loaded: false,
             usage_totals: None,
             workflows_error: None,
+            workflow_runs: None,
+            workflow_runs_loaded: false,
+            workflow_runs_error: None,
+            workflow_questions: Vec::new(),
+            workflow_questions_loaded: false,
+            selected_workflow_run: None,
+            workflow_run_detail: None,
+            workflow_run_error: None,
+            workflow_run_notice: None,
+            workflow_answer_reason: String::new(),
+            workflow_run_input: String::new(),
             schedules: Vec::new(),
             schedules_loaded: false,
             schedules_error: None,
@@ -2308,6 +2492,15 @@ impl MobileApp {
         self.workflow_definitions = None;
         self.workflows_loaded = false;
         self.workflows_error = None;
+        self.workflow_runs = None;
+        self.workflow_runs_loaded = false;
+        self.workflow_runs_error = None;
+        self.workflow_questions.clear();
+        self.workflow_questions_loaded = false;
+        self.selected_workflow_run = None;
+        self.workflow_run_detail = None;
+        self.workflow_run_error = None;
+        self.workflow_run_notice = None;
         self.schedules.clear();
         self.schedules_loaded = false;
         self.schedules_error = None;
@@ -2443,16 +2636,58 @@ impl MobileApp {
     }
 
     fn fetch_workflows(&mut self) {
-        if self.workflows_loaded || self.busy("workflows") || !self.ready() {
+        if !self.ready() {
             return;
         }
         let generation = self.generation;
-        self.pending.insert("workflows".into());
-        self.spawn(Command::WorkflowDefinitions {
+        if !self.workflows_loaded && !self.busy("workflows") {
+            self.pending.insert("workflows".into());
+            self.spawn(Command::WorkflowDefinitions {
+                origin: self.origin.clone().expect("ready implies origin"),
+                token: self.token.clone(),
+                generation,
+            });
+        }
+        if !self.workflow_runs_loaded && !self.busy("workflow-runs") {
+            self.pending.insert("workflow-runs".into());
+            self.spawn(Command::WorkflowRuns {
+                origin: self.origin.clone().expect("ready implies origin"),
+                token: self.token.clone(),
+                generation,
+            });
+        }
+        if !self.workflow_questions_loaded && !self.busy("workflow-questions") {
+            self.pending.insert("workflow-questions".into());
+            self.spawn(Command::WorkflowQuestions {
+                origin: self.origin.clone().expect("ready implies origin"),
+                token: self.token.clone(),
+                generation,
+            });
+        }
+    }
+
+    fn fetch_workflow_run_detail(&mut self, run_id: &str) {
+        if self.busy("workflow-run") || !self.ready() {
+            return;
+        }
+        let generation = self.generation;
+        self.pending.insert("workflow-run".into());
+        self.spawn(Command::WorkflowRunDetail {
             origin: self.origin.clone().expect("ready implies origin"),
             token: self.token.clone(),
+            run_id: run_id.to_string(),
             generation,
         });
+    }
+
+    fn open_workflow_run(&mut self, run_id: &str) {
+        self.selected_workflow_run = Some(run_id.to_string());
+        self.workflow_run_detail = None;
+        self.workflow_run_error = None;
+        self.workflow_run_notice = None;
+        self.workflow_answer_reason.clear();
+        self.screen = Screen::WorkflowRun;
+        self.fetch_workflow_run_detail(run_id);
     }
 
     fn fetch_schedules_now(&mut self) {
@@ -2489,6 +2724,8 @@ impl MobileApp {
 
     fn refresh_workflows(&mut self) {
         self.workflows_loaded = false;
+        self.workflow_runs_loaded = false;
+        self.workflow_questions_loaded = false;
         self.fetch_workflows();
     }
 
@@ -5340,6 +5577,110 @@ impl MobileApp {
                         }
                     }
                 }
+                Msg::WorkflowRuns { generation, result } => {
+                    self.pending.remove("workflow-runs");
+                    if generation != self.generation {
+                        continue;
+                    }
+                    self.workflow_runs_loaded = true;
+                    match result {
+                        Ok(runs) => {
+                            self.workflow_runs = Some(runs);
+                            self.workflow_runs_error = None;
+                        }
+                        Err(error) => {
+                            if error.unauthorized {
+                                self.on_unauthorized(error);
+                            } else {
+                                self.workflow_runs_error =
+                                    Some(format!("Workflow runs unavailable: {}", error.message));
+                            }
+                        }
+                    }
+                }
+                Msg::WorkflowQuestions { generation, result } => {
+                    self.pending.remove("workflow-questions");
+                    if generation != self.generation {
+                        continue;
+                    }
+                    self.workflow_questions_loaded = true;
+                    if let Ok(questions) = result {
+                        self.workflow_questions = questions;
+                    }
+                }
+                Msg::WorkflowRunDetail {
+                    run_id,
+                    generation,
+                    result,
+                } => {
+                    self.pending.remove("workflow-run");
+                    if generation != self.generation {
+                        continue;
+                    }
+                    match result {
+                        Ok(detail) => {
+                            self.workflow_run_detail = Some(detail);
+                            self.workflow_run_error = None;
+                        }
+                        Err(error) => {
+                            if error.unauthorized {
+                                self.on_unauthorized(error);
+                            } else {
+                                self.workflow_run_error =
+                                    Some(format!("Could not load the run: {}", error.message));
+                            }
+                        }
+                    }
+                    let _ = run_id;
+                }
+                Msg::WorkflowRunStarted { generation, result } => {
+                    self.pending.remove("workflow-run-action");
+                    if generation != self.generation {
+                        continue;
+                    }
+                    match result {
+                        Ok(run_id) => {
+                            self.workflow_runs_loaded = false;
+                            self.open_workflow_run(&run_id);
+                        }
+                        Err(error) => {
+                            if error.unauthorized {
+                                self.on_unauthorized(error);
+                            } else {
+                                self.workflow_run_notice =
+                                    Some(format!("Could not start the run: {}", error.message));
+                            }
+                        }
+                    }
+                }
+                Msg::WorkflowRunAction {
+                    run_id,
+                    generation,
+                    result,
+                } => {
+                    self.pending.remove("workflow-run-action");
+                    if generation != self.generation {
+                        continue;
+                    }
+                    match result {
+                        Ok(()) => {
+                            self.workflow_run_notice = Some("Done".to_string());
+                            self.workflow_run_error = None;
+                            self.workflow_runs_loaded = false;
+                            self.workflow_questions_loaded = false;
+                            self.fetch_workflow_run_detail(&run_id);
+                            self.fetch_workflows();
+                        }
+                        Err(error) => {
+                            if error.unauthorized {
+                                self.on_unauthorized(error);
+                            } else {
+                                self.workflow_run_error =
+                                    Some(format!("The action failed: {}", error.message));
+                            }
+                        }
+                    }
+                }
                 Msg::UsageSummary { generation, result } => {
                     self.pending.remove("usage");
                     if generation != self.generation {
@@ -5899,6 +6240,7 @@ impl MobileApp {
             | Screen::ArchivedThreads
             | Screen::Usage
             | Screen::Workflows
+            | Screen::WorkflowRun
             | Screen::MobileSettings
             | Screen::ThreadDiff(_)
             | Screen::ThreadFiles(_)
@@ -6059,6 +6401,7 @@ impl eframe::App for MobileApp {
                 Screen::ArchivedThreads => self.show_archived_threads(ui),
                 Screen::Usage => self.show_usage(ui),
                 Screen::Workflows => self.show_workflows(ui),
+                Screen::WorkflowRun => self.show_workflow_run(ui),
                 Screen::MobileSettings => self.show_mobile_settings(ui),
                 Screen::ScheduledTasks => self.show_scheduled_tasks(ui),
                 Screen::Appearance => self.show_appearance(ui),
@@ -6388,7 +6731,7 @@ impl MobileApp {
             self.screen = Screen::Usage;
         }
         ui.add_space(6.0);
-        if big_button(ui, "Workflows\nDefinitions stored on this host", true) {
+        if big_button(ui, "Workflows\nRuns and definitions on this host", true) {
             self.error = None;
             self.notice = None;
             self.screen = Screen::Workflows;
@@ -6878,10 +7221,10 @@ impl MobileApp {
         if !self.workflows_loaded && !self.busy("workflows") {
             self.fetch_workflows();
         }
-        if self.busy("workflows") {
+        if self.busy("workflows") || self.busy("workflow-runs") || self.busy("workflow-questions") {
             ui.horizontal(|ui| {
                 ui.spinner();
-                ui.label("Loading workflow definitions…");
+                ui.label("Loading workflows…");
             });
         }
         if let Some(error) = &self.workflows_error {
@@ -6890,20 +7233,101 @@ impl MobileApp {
                 self.workflows_error = None;
                 self.refresh_workflows();
             }
-            return;
         }
+        if let Some(error) = &self.workflow_runs_error {
+            ui.colored_label(Color32::from_rgb(230, 90, 70), RichText::new(error).size(17.0));
+        }
+        if let Some(notice) = &self.workflow_run_notice {
+            ui.label(notice.clone());
+        }
+
+        // Needs you: open questions first (upstream's first tab).
+        if !self.workflow_questions.is_empty() {
+            ui.add_space(8.0);
+            ui.strong("Needs you");
+            let questions = self.workflow_questions.clone();
+            for question in &questions {
+                let run_id = question.run_id.clone();
+                if big_button(
+                    ui,
+                    &format!("{} — {}", question.title(), question.name),
+                    true,
+                ) {
+                    self.open_workflow_run(&run_id);
+                    return;
+                }
+            }
+        }
+
+        ui.add_space(8.0);
+        ui.strong("Runs");
+        match &self.workflow_runs {
+            Some(runs) if !runs.is_empty() => {
+                let runs = runs.clone();
+                for run in &runs {
+                    let title = run
+                        .title
+                        .clone()
+                        .filter(|text| !text.trim().is_empty())
+                        .unwrap_or_else(|| run.workflow.clone());
+                    if big_button(ui, &format!("{title} · {}", run.status), true) {
+                        let run_id = run.run_id.clone();
+                        self.open_workflow_run(&run_id);
+                        return;
+                    }
+                }
+            }
+            Some(_) => {
+                ui.label("No runs yet.");
+            }
+            None => {}
+        }
+
         let Some(view) = self.workflow_definitions.clone() else {
             return;
         };
         if !view.directory.is_empty() {
             ui.small(&view.directory);
         }
-        ui.label("Runs are not executed by this server yet; definitions are stored and checked on the host.");
+        ui.add_space(8.0);
+        ui.strong("Definitions");
+        ui.label("Optional JSON input for the next run:");
+        ui.add(
+            egui::TextEdit::singleline(&mut self.workflow_run_input)
+                .hint_text("{}")
+                .desired_width(f32::INFINITY),
+        );
         if view.files.is_empty() {
             ui.label("No workflow definition files.");
         }
         for file in &view.files {
             ui.strong(&file.name);
+            for workflow_name in file.workflow_names() {
+                if big_button(ui, &format!("Run {workflow_name}"), !self.read_only()) {
+                    let input = if self.workflow_run_input.trim().is_empty() {
+                        None
+                    } else {
+                        match serde_json::from_str::<serde_json::Value>(&self.workflow_run_input) {
+                            Ok(value) => Some(value),
+                            Err(error) => {
+                                self.workflow_run_notice =
+                                    Some(format!("Input is not valid JSON: {error}"));
+                                None
+                            }
+                        }
+                    };
+                    if self.workflow_run_notice.is_none() || input.is_some() {
+                        self.pending.insert("workflow-run-action".into());
+                        self.spawn(Command::WorkflowRunStart {
+                            origin: self.origin.clone().expect("ready implies origin"),
+                            token: self.token.clone(),
+                            workflow: workflow_name.clone(),
+                            input,
+                            generation: self.generation,
+                        });
+                    }
+                }
+            }
             for problem in &file.problems {
                 ui.label(format!(
                     "• {}{}",
@@ -6925,6 +7349,169 @@ impl MobileApp {
                     _ => String::new(),
                 };
                 ui.label(format!("• {}{location}", problem.message));
+            }
+        }
+    }
+
+    fn show_workflow_run(&mut self, ui: &mut egui::Ui) {
+        let (back, refresh) =
+            self.top_bar(ui, Some(&format!("‹ {}", self.tr("workflows"))), "Run", true);
+        if back {
+            self.screen = Screen::Workflows;
+            self.workflow_runs_loaded = false;
+            self.workflow_questions_loaded = false;
+            self.fetch_workflows();
+            return;
+        }
+        let Some(run_id) = self.selected_workflow_run.clone() else {
+            ui.label("No run selected.");
+            return;
+        };
+        if refresh {
+            self.workflow_run_detail = None;
+            self.fetch_workflow_run_detail(&run_id);
+            return;
+        }
+        let detail_ready = self
+            .workflow_run_detail
+            .as_ref()
+            .is_some_and(|detail| detail.run.run_id == run_id);
+        if !detail_ready && !self.busy("workflow-run") {
+            self.fetch_workflow_run_detail(&run_id);
+        }
+        if self.busy("workflow-run") && !detail_ready {
+            ui.horizontal(|ui| {
+                ui.spinner();
+                ui.label("Loading the run…");
+            });
+        }
+        if let Some(error) = &self.workflow_run_error {
+            ui.colored_label(Color32::from_rgb(230, 90, 70), RichText::new(error).size(17.0));
+            if big_button(ui, "Retry", true) {
+                self.workflow_run_error = None;
+                self.fetch_workflow_run_detail(&run_id);
+            }
+        }
+        if let Some(notice) = &self.workflow_run_notice {
+            ui.label(notice.clone());
+        }
+        let Some(detail) = self.workflow_run_detail.clone() else {
+            return;
+        };
+        let run = &detail.run;
+        ui.strong(run.workflow.clone());
+        if let Some(title) = &run.title {
+            ui.label(title);
+        }
+        ui.label(format!("Status: {}", run.status));
+        if let Some(detail_text) = &run.detail {
+            ui.label(detail_text);
+        }
+        if let Some(started) = &run.started_at {
+            ui.small(format!("Started {started}"));
+        }
+
+        // Open questions with choice buttons.
+        if !detail.questions.is_empty() {
+            ui.add_space(8.0);
+            ui.strong("Questions");
+            ui.label("Reason (optional):");
+            ui.add(
+                egui::TextEdit::singleline(&mut self.workflow_answer_reason)
+                    .desired_width(f32::INFINITY),
+            );
+            for question in &detail.questions {
+                ui.separator();
+                ui.strong(question.title());
+                for (value, description, require_reason) in question.choices() {
+                    let label = match &description {
+                        Some(text) => format!("{value} — {text}"),
+                        None => value.clone(),
+                    };
+                    if big_button(ui, &label, !self.read_only() && !self.busy("workflow-run-action")) {
+                        let reason = if require_reason || !self.workflow_answer_reason.trim().is_empty() {
+                            Some(self.workflow_answer_reason.clone())
+                        } else {
+                            None
+                        };
+                        self.pending.insert("workflow-run-action".into());
+                        self.spawn(Command::WorkflowRunAnswer {
+                            origin: self.origin.clone().expect("ready implies origin"),
+                            token: self.token.clone(),
+                            run_id: question.run_id.clone(),
+                            name: question.name.clone(),
+                            choice: value.clone(),
+                            reason,
+                            generation: self.generation,
+                        });
+                    }
+                }
+            }
+        }
+
+        // Actions.
+        let terminal = matches!(
+            run.status.as_str(),
+            "completed" | "failed" | "cancelled" | "interrupted" | "skipped"
+        );
+        if !terminal && !self.read_only() {
+            ui.add_space(8.0);
+            if run.status == "paused" && big_button(ui, "Resume", !self.busy("workflow-run-action")) {
+                self.pending.insert("workflow-run-action".into());
+                self.spawn(Command::WorkflowRunResume {
+                    origin: self.origin.clone().expect("ready implies origin"),
+                    token: self.token.clone(),
+                    run_id: run.run_id.clone(),
+                    generation: self.generation,
+                });
+            }
+            if big_button(ui, "Cancel run", !self.busy("workflow-run-action")) {
+                self.pending.insert("workflow-run-action".into());
+                self.spawn(Command::WorkflowRunCancel {
+                    origin: self.origin.clone().expect("ready implies origin"),
+                    token: self.token.clone(),
+                    run_id: run.run_id.clone(),
+                    generation: self.generation,
+                });
+            }
+        }
+
+        if !detail.steps.is_empty() {
+            ui.add_space(8.0);
+            ui.strong("Steps");
+            for step in &detail.steps {
+                ui.label(format!("• {} · {} · {}", step.name, step.kind, step.status));
+                if let Some(said) = &step.said {
+                    ui.small(said);
+                }
+                if let Some(text) = &step.detail {
+                    ui.small(text);
+                }
+            }
+        }
+        if !detail.references.is_empty() {
+            ui.add_space(8.0);
+            ui.strong("References");
+            for reference in &detail.references {
+                let text = reference
+                    .get("title")
+                    .or_else(|| reference.get("name"))
+                    .or_else(|| reference.get("url"))
+                    .and_then(serde_json::Value::as_str)
+                    .map(str::to_string)
+                    .unwrap_or_else(|| reference.to_string());
+                ui.label(format!("• {text}"));
+            }
+        }
+        if !detail.children.is_empty() {
+            ui.add_space(8.0);
+            ui.strong("Child runs");
+            for child in &detail.children {
+                let run_id = child.run_id.clone();
+                if big_button(ui, &format!("{} · {}", child.workflow, child.status), true) {
+                    self.open_workflow_run(&run_id);
+                    return;
+                }
             }
         }
     }
@@ -7789,6 +8376,7 @@ impl MobileApp {
             Screen::Issues => Screen::Threads(None),
             Screen::IssueList => Screen::Issues,
             Screen::IssueDetail => Screen::IssueList,
+            Screen::WorkflowRun => Screen::Workflows,
             Screen::ArchivedThreads | Screen::Usage | Screen::Workflows | Screen::MobileSettings => {
                 Screen::Threads(None)
             }

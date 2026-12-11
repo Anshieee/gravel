@@ -17,10 +17,11 @@ use workbench_mobile::{
     cancel_thread, decide_approval, extract_agent_notification_deep_link, fetch_agent_awareness_activity,
     fetch_agent_awareness_deliveries, fetch_agent_awareness_devices, fetch_archived_threads,
     fetch_issue_detail, fetch_issue_trackers, fetch_lists, fetch_older_issue_comments,
-    fetch_run_diff, fetch_schedules, fetch_scope_issues, fetch_snapshot, fetch_thread_files, fetch_thread_forge,
+    answer_workflow_question, cancel_workflow_run, fetch_run_diff, fetch_schedules, fetch_scope_issues, fetch_snapshot,
+    fetch_thread_files, fetch_thread_forge, fetch_workflow_questions, fetch_workflow_run, fetch_workflow_runs,
     fetch_thread_pull_requests, fetch_terminal_session, fetch_tracker_probe, fetch_workflow_definitions, http_client,
     redeem_pairing, register_agent_awareness_device, register_project, restore_run_checkpoint, run_terminal_command, send_prompt,
-    stop_schedule,
+    resume_workflow_run, start_workflow_run, stop_schedule,
     set_thread_archived, strip_ansi_escapes, terminal_action, thread_id_from_deep_link,
     unregister_agent_awareness_device, update_thread_settings,
 };
@@ -330,12 +331,46 @@ fn handle(
             "application/json",
             r#"[{"number":42,"title":"Fix the frobnicate","url":"https://github.com/example/repo/pull/42","state":"OPEN","isDraft":false,"author":{"login":"octocat"},"headRefName":"fix/frob","baseRefName":"main","labels":["bug"],"mergeable":"MERGEABLE","reviewDecision":null,"checkSummary":null,"body":"Details"}]"#,
         );
+    } else if path == "/api/v1/workflows/runs" && method == "GET" {
+        respond(
+            stream,
+            "200 OK",
+            "application/json",
+            r#"{"runs":[{"runId":"run-1","workflow":"nightly","version":1,"title":"Nightly check","status":"paused","detail":"waiting","startedAt":"2026-12-01T10:00:00Z","updatedAt":"2026-12-01T10:05:00Z","endedAt":null}]}"#,
+        );
+    } else if path == "/api/v1/workflows/runs" && method == "POST" {
+        respond(
+            stream,
+            "200 OK",
+            "application/json",
+            r#"{"runId":"run-2"}"#,
+        );
+    } else if path == "/api/v1/workflows/runs/run-1" && method == "GET" {
+        respond(
+            stream,
+            "200 OK",
+            "application/json",
+            r#"{"run":{"runId":"run-1","workflow":"nightly","version":1,"title":"Nightly check","status":"paused","startedAt":"2026-12-01T10:00:00Z"},"steps":[{"name":"build","kind":"step","status":"completed","attempts":1,"detail":"built","startedAt":"2026-12-01T10:00:00Z","endedAt":"2026-12-01T10:02:00Z"}],"references":[],"questions":[{"runId":"run-1","name":"ship_it","request":{"title":"Ship it?","choices":[{"value":"yes","description":"Ship now"},{"value":"no","requireReason":true}]},"askedAt":"2026-12-01T10:03:00Z","kind":"ask"}],"children":[]}"#,
+        );
+    } else if path == "/api/v1/workflows/runs/run-1/answer" && method == "POST" {
+        respond(stream, "200 OK", "application/json", r#"{"runId":"run-1"}"#);
+    } else if path == "/api/v1/workflows/runs/run-1/resume" && method == "POST" {
+        respond(stream, "200 OK", "application/json", r#"{"runId":"run-1"}"#);
+    } else if path == "/api/v1/workflows/runs/run-1/cancel" && method == "POST" {
+        respond(stream, "200 OK", "application/json", r#"{"runId":"run-1"}"#);
+    } else if path == "/api/v1/workflows/questions" && method == "GET" {
+        respond(
+            stream,
+            "200 OK",
+            "application/json",
+            r#"{"questions":[{"runId":"run-1","name":"ship_it","request":{"title":"Ship it?","choices":[{"value":"yes","description":"Ship now"},{"value":"no","requireReason":true}]},"askedAt":"2026-12-01T10:03:00Z","kind":"ask"}]}"#,
+        );
     } else if path == "/api/v1/workflows/definitions" {
         respond(
             stream,
             "200 OK",
             "application/json",
-            r#"{"directory":"/data/workflows","single":false,"files":[{"name":"nightly.ts","source":"T3.workflow({})","workflows":[{"name":"nightly"}],"problems":[]}],"problems":[],"revision":3,"problem":null}"#,
+            r#"{"directory":"/data/workflows","single":false,"files":[{"name":"nightly.ts","source":"T3.workflow({})","workflows":["nightly@1"],"problems":[]}],"problems":[],"revision":3,"problem":null}"#,
         );
     } else if path == "/api/v1/threads/7/terminal/session" {
         let snapshot = |state: &StubTerminal| {
@@ -1319,4 +1354,85 @@ async fn schedules_list_and_stop_hit_documented_endpoints() {
         Some(format!("Bearer {DEVICE_TOKEN}").as_str())
     );
     stub.shutdown();
+}
+
+#[tokio::test]
+async fn workflow_runs_questions_and_actions_hit_documented_endpoints() {
+    let stub = start_stub();
+    let client = http_client().unwrap();
+    let token = Some("tok_test123");
+
+    let runs = fetch_workflow_runs(&client, &stub.base, token).await.unwrap();
+    assert_eq!(runs.len(), 1);
+    assert_eq!(runs[0].run_id, "run-1");
+    assert_eq!(runs[0].workflow, "nightly");
+    assert_eq!(runs[0].status, "paused");
+
+    let questions = fetch_workflow_questions(&client, &stub.base, token).await.unwrap();
+    assert_eq!(questions.len(), 1);
+    assert_eq!(questions[0].title(), "Ship it?");
+    let choices = questions[0].choices();
+    assert_eq!(choices.len(), 2);
+    assert_eq!(choices[0].0, "yes");
+    assert_eq!(choices[0].1.as_deref(), Some("Ship now"));
+    assert!(!choices[0].2);
+    assert_eq!(choices[1].0, "no");
+    assert!(choices[1].2, "requireReason parsed");
+
+    let detail = fetch_workflow_run(&client, &stub.base, token, "run-1").await.unwrap();
+    assert_eq!(detail.run.workflow, "nightly");
+    assert_eq!(detail.steps.len(), 1);
+    assert_eq!(detail.steps[0].name, "build");
+    assert_eq!(detail.steps[0].status, "completed");
+    assert_eq!(detail.questions.len(), 1);
+
+    let started = start_workflow_run(
+        &client,
+        &stub.base,
+        token,
+        "nightly",
+        Some(serde_json::json!({ "x": 1 })),
+    )
+    .await
+    .unwrap();
+    assert_eq!(started, "run-2");
+
+    answer_workflow_question(&client, &stub.base, token, "run-1", "ship_it", "yes", None)
+        .await
+        .unwrap();
+    resume_workflow_run(&client, &stub.base, token, "run-1").await.unwrap();
+    cancel_workflow_run(&client, &stub.base, token, "run-1").await.unwrap();
+
+    let seen = stub.recorded();
+    let paths: Vec<&str> = seen.iter().map(|r| r.path.as_str()).collect();
+    for expected in [
+        "/api/v1/workflows/runs",
+        "/api/v1/workflows/questions",
+        "/api/v1/workflows/runs/run-1",
+        "/api/v1/workflows/runs/run-1/answer",
+        "/api/v1/workflows/runs/run-1/resume",
+        "/api/v1/workflows/runs/run-1/cancel",
+    ] {
+        assert!(paths.contains(&expected), "missing {expected}; saw {paths:?}");
+    }
+    for request in &seen {
+        assert_eq!(
+            request.authorization.as_deref(),
+            Some("Bearer tok_test123"),
+            "{}",
+            request.path
+        );
+    }
+    let start = seen
+        .iter()
+        .find(|r| r.path == "/api/v1/workflows/runs" && r.method == "POST")
+        .unwrap();
+    assert!(start.body.contains("\"nightly\""), "{}", start.body);
+    assert!(start.body.contains("\"x\":1"), "{}", start.body);
+    let answer = seen
+        .iter()
+        .find(|r| r.path == "/api/v1/workflows/runs/run-1/answer")
+        .unwrap();
+    assert!(answer.body.contains("\"ship_it\""), "{}", answer.body);
+    assert!(answer.body.contains("\"yes\""), "{}", answer.body);
 }

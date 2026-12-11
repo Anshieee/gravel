@@ -1,5 +1,47 @@
 # Workbench parity tracker
 
+## Handoff (2026-12-10, Mobile Workflows run route batch)
+
+Current exact status-column counts: **149 Exercised / 336 Partial /
+27 Pending / 0 Unverified** (counted from the status column after
+this batch's edits; total unchanged at 512). `cargo test` is green
+(407 unit passed + 2 ignored, 136 HTTP, 3 i18n; mobile 54 unit + 13
+behavior) and `cargo build` succeeds for both crates; the worktree
+is clean at the commit that records this handoff. No provider cap
+was hit and no flake fired this run.
+
+Just finished (Mobile Workflows run route):
+`WorkflowsScreen`/`WorkflowRunRouteScreen` moves Partial →
+Exercised. The mobile client now drives the server workflow engine
+end to end: Needs-you questions, runs list, per-definition Run
+actions with optional JSON input, and a run detail screen (status,
+questions with choice buttons + reason, Resume/Cancel, steps,
+references, child runs) over new lib transport
+(`fetch_workflow_runs/questions/run`, `start/answer/resume/cancel`).
+Real bug caught live: the server emits definition workflow refs as
+`name@version` strings, not objects — the type now handles the
+real shape (behavior stub corrected to match). Exercised by the
+new behavior test `workflow_runs_questions_and_actions_hit_documented_endpoints`
+and a Linux Xvfb GUI run against a scratch token-required server
+(`/home/t3code/workbench-mobilewf-verification/`: connected
+Projects, Workflows with Needs-you + waiting run + Definitions,
+run detail with Ship/Hold choices and steps; tapped Ship and the
+run completed server-side with `{shipped: v1}`). Stated
+simplifications are in the row (no mobile definition editor,
+single JSON input field, Android/iOS unverified).
+
+Mid-flight: none.
+
+Next three batches:
+1. `preview.list` arc (still blocked as restated in its row; MCP
+   preview toolkit scope decision first when unblocked).
+2. `_chat.tsx` workspace layout drag/split panes (scoped honestly
+   or left Partial with the reason restated), or the Files mobile
+   previews (JPEG/WebP/zip/EPUB) — take whichever scopes first.
+3. Next Partial cluster by user-visible weight.
+
+The `Needs owner input` table below remains the single ask list.
+
 ## Handoff (2026-12-10, SidebarThreadRow residuals batch)
 
 Current exact status-column counts: **148 Exercised / 337 Partial /
@@ -1929,7 +1971,7 @@ Pending unless noted.
 | Terminal (`features/terminal/*`) | `Screen::ThreadTerminal(i64)` over the persistent PTY session endpoint, with open, command input, Ctrl+C, close, bounded scrollback, and read-only viewing | Partial | 2026-12-09 Linux X11 mobile window opened a shell on a token-required scratch host, sent a command, interrupted a running `sleep`, and closed the PTY. `terminal_open_type_interrupt_close_and_errors_hit_session_endpoint` covers the client protocol. `device_pairing_narrows_access_persists_and_revokes` checks read-only snapshot access and rejected writes. Multiple terminals, a terminal emulator with ANSI/cursor rendering, resize, streaming instead of polling, and Android/iOS GUI checks are pending. |
 | Browser/device preview (`features/browser/*`, `features/devices/*`) | `Screen::ThreadDevices` + `fetch_devices`/`open_device`/`close_device`/`device_action`/`device_screenshot` (`mobile/src/lib.rs`), live PNG frame decoded with `decode_png_rgba`, tap/Home/Back/Recents/text controls | Partial | 2026-12-09: unit tests `device_listing_and_input_payloads_match_the_host_contract` and `png_frames_decode_to_rgba_for_the_texture`; WS methods match `device.list/open/close/action` and bearer clients mint a single-use media ticket for `/api/v1/devices/{id}/screenshot`. not navigated in the 2026-12-10 Xvfb run; interactive browser tabs still absent on mobile; MJPEG/H.264, swipe recording, and native Android/iOS builds unverified |
 | Usage (`features/usage/UsageRouteScreen.tsx`, limits) | `Screen::Usage` + pure `usage_counts(providers, projects, threads)` (`mobile/src/lib.rs`) plus recorded totals via `fetch_usage_summary` (`server.getUsageSummary` over WS, trailing 92-day window, per-provider input/output/records folded by `parse_usage_summary`) fetched on screen entry/refresh | Partial | Unit tests `usage_counts_tally_threads_by_provider_and_running`, `usage_summary_folds_buckets_per_provider` + WS stub `fetch_usage_summary_posts_window_and_folds_totals` 2026-12-10 (window payload + tag asserted). Gaps: no pricing/limits/reset credits (server records are unpriced; limit sources are the separate Pending row), GUI unverified |
-| Workflows (`features/workflows/WorkflowsScreen.tsx`, `WorkflowRunRouteScreen`) | `Screen::Workflows` + `fetch_workflow_definitions` over `GET /api/v1/workflows/definitions` (files + static-check problems, explicit "runs are not executed yet" note) | Partial | Same behavior test (definitions path/bearer + problems parse unit test). Gaps: no run screens/questions on mobile (the server engine now executes runs — §5e — but the mobile client still shows definitions only and its stale note), no definition editor, GUI unverified |
+| Workflows (`features/workflows/WorkflowsScreen.tsx`, `WorkflowRunRouteScreen`) | `Screen::Workflows` + `Screen::WorkflowRun` (`mobile/src/app.rs`), `fetch_workflow_definitions`/`fetch_workflow_runs`/`fetch_workflow_questions`/`fetch_workflow_run`/`start_workflow_run`/`answer_workflow_question`/`resume_workflow_run`/`cancel_workflow_run` (`mobile/src/lib.rs`) over `/api/v1/workflows/definitions|runs|questions` | Exercised | Definitions listing existed (files + static-check problems, stale “runs are not executed yet” note). Completed 2026-12-10: the mobile client now drives the server workflow engine end to end — Needs-you questions list, runs list, per-definition Run actions with optional JSON input, and a run detail screen (status, questions with choice buttons and reason, Resume/Cancel, steps, references, child runs). Definitions parse the server's real `name@version` workflow refs (found live: the server emits strings, not objects). Exercised by mobile behavior test `workflow_runs_questions_and_actions_hit_documented_endpoints` (runs/questions/detail parsing incl. choice requireReason flags, start/answer/resume/cancel paths+bearer+bodies) and a Linux Xvfb GUI run (`/home/t3code/workbench-mobilewf-verification/`: connected Projects, Workflows screen with Needs-you + waiting Release v1 run + Definitions/Run, run detail with Ship/Hold choices and steps, tapped Ship and the run completed server-side with `{shipped: v1}`). Stated simplifications: no definition editor on mobile (definitions are authored via web/CLI/API; the mobile client lists, runs and answers); run input is a single optional JSON text field; Android/iOS builds remain unverified (host harness GUI exercised here) |
 | Settings stack (`Settings*` in `Stack.tsx`: Environments, Appearance, Language, Keyboard, Voice(+Models), ScheduledTasks(+pickers), ProviderAccounts, Threads, Worktrees, Labs, Maintenance, Notifications, Navigation, ThreadRows, ClientStorage, Diagnostics, About, Legal, Archive, FollowUp/Chat, Usage(+Account), OpenSourceLicenses, Auth/Waitlist, ProjectGrouping/Projects) | `Screen::MobileSettings` root plus Appearance (device theme persisted in `StoredProfile.theme`), Keyboard (shortcut help), Client storage (profile/token/language/theme), Notifications, Scheduled tasks (global list/stop over `GET /api/v1/schedules` + stop POST), Diagnostics, Usage, Archived, Workflows, Connection, provider list and language picker; config via WS `server.getConfig` (`fetch_server_config_summary`) | Partial | 2026-12-10 mobile suite green (52 unit + 12 behavior), including profile round-trip with the new theme field and `schedules_list_and_stop_hit_documented_endpoints`; `server_config_summary_parses_environment_and_settings` and `global_schedules_endpoint_lists_thread_and_project_context` cover config/schedule parsing. GUI exercised on Xvfb `:191` for Connection → Projects → Settings root against a scratch server (`/home/t3code/workbench-notification-verification/mobile-native-settings.png`); the new Appearance/Keyboard/Client-storage screens are below the fold and were not navigated in that run. Gaps: no Voice, ScheduledTasks, ProviderAccounts detail, Threads defaults, Worktrees, Labs, Maintenance, Navigation, ThreadRows, FollowUp/Chat, About/Legal, Auth/Waitlist, project-grouping sections. |
 | `ComponentCatalogScreen` (dev) | — | Pending | Dev-only upstream screen |
 | Agent awareness: notifications/Live Activities (`features/agent-awareness/*`) | `Screen::AgentAwareness` Notifications in the Settings root + `register_agent_awareness_device`/`fetch_agent_awareness_devices`/`fetch_agent_awareness_deliveries`/`fetch_agent_awareness_activity`/`unregister_agent_awareness_device` and deep-link helpers ported from `notificationPayload.ts` (`mobile/src/lib.rs`), over `POST/GET/DELETE /api/v1/agent-awareness/devices`, `GET /agent-awareness/deliveries`, `GET /agent-awareness/activity` (see §4a) | Partial | 2026-12-09: mobile suite 37 unit (incl. `notification_deep_links_match_upstream_payload_rules`, `agent_awareness_registration_shape_and_device_id_are_stable`) + 9 behavior (`agent_awareness_register_deliveries_activity_and_unregister_hit_endpoints` against the stub server: register/list/deliveries/activity/unregister paths + bearer). The consumer is in-app only: this eframe client registers as the local `web` platform and polls the server's persisted inbox. **Not provisioned:** native FCM/APNs (no FCM service account/`google-services`, no APNs auth key, bundle entitlements or background modes), iOS ActivityKit (no widget extension, push-to-start, or remote Live Activity start/update/end — activity push tokens are only stored server-side), and T3 Connect relay enrollment (no Clerk/DPoP tokens, environment credential, or link proof; registration is against this authenticated local server instead). **Delivery was not exercised on physical devices**, and no live external notification was sent (loopback fixtures only). Gaps: OS push and Live Activity rendering, foreground-presentation suppression for the on-screen thread, push-token rotation listeners, and the Android native ongoing-notification module (`androidNotifications.ts`/`T3AgentNotifications`) have no counterpart here. The desktop client now has a Notifications inbox (`ui_awareness_window`, 15 s `GET /api/v1/agent-awareness/deliveries` polling, unread bell, newest alert in the notice line, Open thread) and keeps its window-title approval badge (§2); the desktop inbox was not opened in the 2026-12-10 Xvfb run, so it remains visually unexercised |

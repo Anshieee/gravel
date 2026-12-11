@@ -1619,16 +1619,34 @@ pub struct WorkflowProblemView {
 }
 
 /// One workflow definition file in the definitions listing.
+/// `workflows` carries the server's `name@version` ref strings.
 #[derive(Debug, Clone, Deserialize)]
 pub struct WorkflowFileView {
     pub name: String,
     #[serde(default)]
+    pub workflows: Vec<String>,
+    #[serde(default)]
     pub problems: Vec<WorkflowProblemView>,
 }
 
-/// `GET /api/v1/workflows/definitions` payload (read-only on mobile:
-/// definition files and their static-check problems; no runs exist on
-/// this server yet).
+impl WorkflowFileView {
+    /// Workflow names this file exports (version suffix stripped).
+    pub fn workflow_names(&self) -> Vec<String> {
+        self.workflows
+            .iter()
+            .map(|reference| {
+                reference
+                    .split('@')
+                    .next()
+                    .unwrap_or(reference)
+                    .to_string()
+            })
+            .collect()
+    }
+}
+
+/// `GET /api/v1/workflows/definitions` payload: definition files,
+/// the workflows each exports, and their static-check problems.
 #[derive(Debug, Clone, Deserialize)]
 pub struct WorkflowDefinitionsView {
     #[serde(default)]
@@ -1655,6 +1673,293 @@ pub async fn fetch_workflow_definitions(
         None,
     )
     .await
+}
+
+/// One workflow run row (`run_to_json` summary shape).
+#[derive(Debug, Clone, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct WorkflowRunSummaryView {
+    pub run_id: String,
+    pub workflow: String,
+    #[serde(default)]
+    pub version: i64,
+    #[serde(default)]
+    pub title: Option<String>,
+    pub status: String,
+    #[serde(default)]
+    pub detail: Option<String>,
+    #[serde(default)]
+    pub started_at: Option<String>,
+    #[serde(default)]
+    pub updated_at: Option<String>,
+    #[serde(default)]
+    pub ended_at: Option<String>,
+    #[serde(default)]
+    pub progress: Option<Value>,
+    #[serde(default)]
+    pub tags: Vec<String>,
+}
+
+/// One step row of a run detail.
+#[derive(Debug, Clone, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct WorkflowStepView {
+    pub name: String,
+    pub kind: String,
+    pub status: String,
+    #[serde(default)]
+    pub attempts: i64,
+    #[serde(default)]
+    pub detail: Option<String>,
+    #[serde(default)]
+    pub thread_id: Option<String>,
+    #[serde(default)]
+    pub result: Option<Value>,
+    #[serde(default)]
+    pub said: Option<String>,
+    #[serde(default)]
+    pub started_at: Option<String>,
+    #[serde(default)]
+    pub ended_at: Option<String>,
+}
+
+/// One open question on a run (`questions_for_runs` row): the ask
+/// `request` carries `{title, choices: [{value, description?,
+/// requireReason?}] | [string], links?}`.
+#[derive(Debug, Clone, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct WorkflowQuestionView {
+    pub run_id: String,
+    pub name: String,
+    #[serde(default)]
+    pub request: Value,
+    #[serde(default)]
+    pub asked_at: Option<String>,
+    #[serde(default)]
+    pub kind: Option<String>,
+}
+
+impl WorkflowQuestionView {
+    /// Display title: the ask title when present, else the step name.
+    pub fn title(&self) -> String {
+        self.request
+            .get("title")
+            .and_then(Value::as_str)
+            .filter(|text| !text.trim().is_empty())
+            .map(str::to_string)
+            .unwrap_or_else(|| self.name.clone())
+    }
+
+    /// `(value, description, requireReason)` per offered choice.
+    pub fn choices(&self) -> Vec<(String, Option<String>, bool)> {
+        let Some(choices) = self.request.get("choices").and_then(Value::as_array) else {
+            return Vec::new();
+        };
+        choices
+            .iter()
+            .filter_map(|choice| match choice {
+                Value::String(value) => Some((value.clone(), None, false)),
+                Value::Object(_) => {
+                    let value = choice.get("value")?.as_str()?.to_string();
+                    let description = choice
+                        .get("description")
+                        .and_then(Value::as_str)
+                        .map(str::to_string);
+                    let require_reason = choice
+                        .get("requireReason")
+                        .and_then(Value::as_bool)
+                        .unwrap_or(false);
+                    Some((value, description, require_reason))
+                }
+                _ => None,
+            })
+            .collect()
+    }
+}
+
+/// `GET /api/v1/workflows/runs/{id}` payload.
+#[derive(Debug, Clone, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct WorkflowRunDetailView {
+    pub run: WorkflowRunSummaryView,
+    #[serde(default)]
+    pub steps: Vec<WorkflowStepView>,
+    #[serde(default)]
+    pub references: Vec<Value>,
+    #[serde(default)]
+    pub questions: Vec<WorkflowQuestionView>,
+    #[serde(default)]
+    pub children: Vec<WorkflowRunSummaryView>,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+struct WorkflowRunsEnvelope {
+    #[serde(default)]
+    runs: Vec<WorkflowRunSummaryView>,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+struct WorkflowQuestionsEnvelope {
+    #[serde(default)]
+    questions: Vec<WorkflowQuestionView>,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct WorkflowRunIdEnvelope {
+    run_id: String,
+}
+
+/// `GET /api/v1/workflows/runs` — recent runs across definitions.
+pub async fn fetch_workflow_runs(
+    client: &Client,
+    origin: &Url,
+    token: Option<&str>,
+) -> Result<Vec<WorkflowRunSummaryView>, ApiError> {
+    let envelope: WorkflowRunsEnvelope = request_json(
+        client,
+        Method::GET,
+        origin,
+        token,
+        "/workflows/runs",
+        None,
+    )
+    .await?;
+    Ok(envelope.runs)
+}
+
+/// `GET /api/v1/workflows/questions` — open questions (Needs you).
+pub async fn fetch_workflow_questions(
+    client: &Client,
+    origin: &Url,
+    token: Option<&str>,
+) -> Result<Vec<WorkflowQuestionView>, ApiError> {
+    let envelope: WorkflowQuestionsEnvelope = request_json(
+        client,
+        Method::GET,
+        origin,
+        token,
+        "/workflows/questions",
+        None,
+    )
+    .await?;
+    Ok(envelope.questions)
+}
+
+/// `GET /api/v1/workflows/runs/{id}` — run detail with steps,
+/// references, open questions and child runs.
+pub async fn fetch_workflow_run(
+    client: &Client,
+    origin: &Url,
+    token: Option<&str>,
+    run_id: &str,
+) -> Result<WorkflowRunDetailView, ApiError> {
+    request_json(
+        client,
+        Method::GET,
+        origin,
+        token,
+        &format!("/workflows/runs/{}", encode_path_segment(run_id)),
+        None,
+    )
+    .await
+}
+
+/// `POST /api/v1/workflows/runs` — start a run of `workflow`.
+pub async fn start_workflow_run(
+    client: &Client,
+    origin: &Url,
+    token: Option<&str>,
+    workflow: &str,
+    input: Option<Value>,
+) -> Result<String, ApiError> {
+    let mut body = serde_json::json!({ "workflow": workflow });
+    if let Some(input) = input {
+        body["input"] = input;
+    }
+    let envelope: WorkflowRunIdEnvelope = request_json(
+        client,
+        Method::POST,
+        origin,
+        token,
+        "/workflows/runs",
+        Some(body),
+    )
+    .await?;
+    Ok(envelope.run_id)
+}
+
+/// `POST /api/v1/workflows/runs/{id}/answer` — answer an open ask.
+pub async fn answer_workflow_question(
+    client: &Client,
+    origin: &Url,
+    token: Option<&str>,
+    run_id: &str,
+    name: &str,
+    choice: &str,
+    reason: Option<&str>,
+) -> Result<(), ApiError> {
+    let mut body = serde_json::json!({ "name": name, "choice": choice });
+    if let Some(reason) = reason.filter(|text| !text.trim().is_empty()) {
+        body["reason"] = Value::String(reason.to_string());
+    }
+    let _: WorkflowRunIdEnvelope = request_json(
+        client,
+        Method::POST,
+        origin,
+        token,
+        &format!(
+            "/workflows/runs/{}/answer",
+            encode_path_segment(run_id)
+        ),
+        Some(body),
+    )
+    .await?;
+    Ok(())
+}
+
+/// `POST /api/v1/workflows/runs/{id}/resume` — resume a paused run.
+pub async fn resume_workflow_run(
+    client: &Client,
+    origin: &Url,
+    token: Option<&str>,
+    run_id: &str,
+) -> Result<(), ApiError> {
+    let _: WorkflowRunIdEnvelope = request_json(
+        client,
+        Method::POST,
+        origin,
+        token,
+        &format!(
+            "/workflows/runs/{}/resume",
+            encode_path_segment(run_id)
+        ),
+        Some(serde_json::json!({})),
+    )
+    .await?;
+    Ok(())
+}
+
+/// `POST /api/v1/workflows/runs/{id}/cancel` — cancel a run.
+pub async fn cancel_workflow_run(
+    client: &Client,
+    origin: &Url,
+    token: Option<&str>,
+    run_id: &str,
+) -> Result<(), ApiError> {
+    let _: WorkflowRunIdEnvelope = request_json(
+        client,
+        Method::POST,
+        origin,
+        token,
+        &format!(
+            "/workflows/runs/{}/cancel",
+            encode_path_segment(run_id)
+        ),
+        Some(serde_json::json!({})),
+    )
+    .await?;
+    Ok(())
 }
 
 /// Client-side mirror of the server's one-shot terminal command rules

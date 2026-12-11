@@ -2288,6 +2288,32 @@ impl Store {
         })
     }
 
+    /// Start one specific queued prompt (steering jumps the queue:
+    /// the steered prompt runs next, ahead of older queued prompts).
+    pub fn start_specific_queued_run(
+        &self,
+        thread_id: i64,
+        prompt_id: i64,
+    ) -> Result<Option<(Thread, i64, String)>> {
+        self.query(|conn| {
+            let tx = conn.transaction()?;
+            let entry = tx
+                .query_row(
+                    "SELECT id, prompt FROM prompt_queue WHERE thread_id = ?1 AND id = ?2",
+                    params![thread_id, prompt_id],
+                    queued_prompt_row,
+                )
+                .optional()?;
+            let Some(entry) = entry else { return Ok(None) };
+            let Some((thread, run_id)) = start_run(&tx, thread_id, &entry.prompt)? else {
+                return Ok(None)
+            };
+            tx.execute("DELETE FROM prompt_queue WHERE id = ?1", [entry.id])?;
+            tx.commit()?;
+            Ok(Some((thread, run_id, entry.prompt)))
+        })
+    }
+
     pub fn schedules(&self, thread_id: i64) -> Result<Vec<Schedule>> {
         self.query(|conn| {
             let mut stmt = conn.prepare(

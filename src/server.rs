@@ -338,6 +338,7 @@ impl Server {
             .route("/api/v1/projects", get(projects).post(project_json))
             .route("/api/v1/threads", get(threads).post(thread_json))
             .route("/api/v1/threads/{id}", get(snapshot).post(settings_json))
+            .route("/api/v1/skills", get(skills_json))
             .route("/api/v1/threads/{id}/send", post(send_json))
             .route("/api/v1/threads/{id}/delegate", post(delegate_json))
             .route("/api/v1/threads/{id}/queue/start", post(start_queue_json))
@@ -677,8 +678,20 @@ impl App {
     }
 
     pub(crate) async fn send(&self, id: i64, prompt: String) -> WebResult<AcceptedRun> {
+        self.send_with_follow_up(id, prompt, false).await
+    }
+
+    /// Send a prompt, honouring upstream's follow-up behavior:
+    /// `steer` interrupts the current run and starts this prompt
+    /// next (ahead of queued follow-ups); otherwise the prompt
+    /// queues behind the active run like before.
+    pub(crate) async fn send_with_follow_up(
+        &self,
+        id: i64,
+        prompt: String,
+        steer: bool,
+    ) -> WebResult<AcceptedRun> {
         let prompt = validate_prompt(&prompt)?;
-        let mut runs = self.runs.lock().await;
         if self.shutdown.is_cancelled() {
             return Err(ApiError(
                 StatusCode::SERVICE_UNAVAILABLE,
@@ -690,6 +703,51 @@ impl App {
             return Err(ApiError::conflict("Restore this thread to send a prompt"));
         }
         check_available(&snapshot.thread.provider)?;
+        if steer && (snapshot.thread.status == "running" || !snapshot.queue.is_empty()) {
+            let queued = self
+                .store
+                .enqueue(id, prompt)?
+                .ok_or_else(|| ApiError::conflict("The thread is archived or its queue is full"))?;
+            let _ = self.updates.send(id);
+            // Interrupt the active run (if any) and wait for its
+            // worker to release the thread before starting ours.
+            let _ = self.cancel(id).await;
+            let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+            loop {
+                let busy = {
+                    let runs = self.runs.lock().await;
+                    runs.contains_key(&id)
+                };
+                if !busy {
+                    break;
+                }
+                if std::time::Instant::now() > deadline {
+                    return Err(ApiError::conflict(
+                        "Could not interrupt the current run to steer this prompt",
+                    ));
+                }
+                tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+            }
+            let mut runs = self.runs.lock().await;
+            let snapshot = self.snapshot(id)?;
+            let (thread, run_id, prompt) = self
+                .store
+                .start_specific_queued_run(id, queued)?
+                .ok_or_else(|| ApiError::conflict("The steered prompt is no longer queued"))?;
+            self.launch(
+                &mut runs,
+                run_id,
+                run_request(thread, &snapshot, &prompt),
+                id,
+            );
+            return Ok(AcceptedRun {
+                thread_id: id,
+                run_id: Some(run_id),
+                queued_id: Some(queued),
+            });
+        }
+        let mut runs = self.runs.lock().await;
+        let snapshot = self.snapshot(id)?;
         if snapshot.thread.status == "running" || !snapshot.queue.is_empty() {
             let queued = self
                 .store
@@ -1648,6 +1706,15 @@ async fn render_workspace(
         project_sort: crate::settings_ui::project_sort_from_headers(&headers),
         working_shelf: crate::settings_ui::working_shelf_from_headers(&headers),
         proactive_panel: proactive_panel.clone(),
+        follow_up_steer: crate::settings_ui::follow_up_behavior_from_headers(&headers) == "steer",
+        tool_visibility: crate::settings_ui::tool_visibility_from_headers(&headers),
+        sr_announcements: crate::settings_ui::sr_announcements_from_headers(&headers),
+        sr_window_title: crate::settings_ui::bool_cookie(
+            &headers,
+            crate::settings_ui::SR_WINDOW_TITLE_COOKIE,
+            false,
+        ),
+        side_thread_panel: crate::settings_ui::side_thread_target_from_headers(&headers) == "panel",
         thread_details: Some(
             crate::settings_ui::thread_details_from_headers(&headers),
         ),
@@ -1720,6 +1787,7 @@ async fn transcript(
             crate::settings_ui::MATH_RENDERING_COOKIE,
             false,
         ),
+        crate::settings_ui::tool_visibility_from_headers(&headers),
     )))
 }
 
@@ -1853,16 +1921,32 @@ async fn settings_form(
     thread_response(id, app.update_thread(id, form))
 }
 
+async fn skills_json(State(app): State<App>) -> WebResult<Json<serde_json::Value>> {
+    let tools = crate::ws::tools_list(&app).map_err(ApiError::bad)?;
+    Ok(Json(tools.get("skills").cloned().unwrap_or_else(|| serde_json::json!([]))))
+}
+
 async fn send_form(
     State(app): State<App>,
     RoutePath(id): RoutePath<i64>,
     request: Request,
 ) -> Response {
     let result = async {
-        let prompt = attachments::prompt_from_request(request)
-            .await?
-            .into_prompt()?;
-        app.send(id, prompt).await
+        // Follow-up behavior (Settings → Chat): an explicit form
+        // field (the composer's modifier flip) wins over the device
+        // cookie preference.
+        let cookie_steer =
+            crate::settings_ui::follow_up_behavior_from_headers(request.headers()) == "steer";
+        let input = attachments::prompt_from_request(request).await?;
+        let steer = input
+            .extra_fields
+            .iter()
+            .rev()
+            .find(|(name, _)| name == "follow_up_behavior")
+            .map(|(_, value)| value == "steer")
+            .unwrap_or(cookie_steer);
+        let prompt = input.into_prompt()?;
+        app.send_with_follow_up(id, prompt, steer).await
     }
     .await;
     thread_response(id, result)

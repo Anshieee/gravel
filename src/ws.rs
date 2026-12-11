@@ -1228,7 +1228,7 @@ fn payload_str<'a>(payload: &'a Value, field: &str) -> Result<&'a str, String> {
 /// `tools.list`: T3-configured MCP servers (none configured here —
 /// the gateway registry is empty) plus skills discovered from the
 /// providers' own skills directories.
-fn tools_list(app: &App) -> Result<Value, String> {
+pub(crate) fn tools_list(app: &App) -> Result<Value, String> {
     let settings = merged_server_settings(app)?;
     let disabled: Vec<String> = settings
         .get("disabledSkills")
@@ -19332,7 +19332,11 @@ async fn dispatch_command(
                 .filter(|t| !t.is_empty())
                 .ok_or_else(|| err("text required"))?
                 .to_string();
-            app.send(id, text)
+            let steer = payload
+                .get("followUpBehavior")
+                .and_then(Value::as_str)
+                == Some("steer");
+            app.send_with_follow_up(id, text, steer)
                 .await
                 .map_err(|e| e.message().to_string())?;
             Ok(json!({ "sequence": sequence_for(app, principal, id).await }))

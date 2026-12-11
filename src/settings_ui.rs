@@ -171,6 +171,19 @@ pub const TIMESTAMP_COOKIE: &str = "workbench_timestamp_format";
 /// Cookie carrying the composer send shortcut
 /// (`enter` / `mod-enter` / `mod-enter-multiline`).
 pub const SEND_SHORTCUT_COOKIE: &str = "workbench_send_shortcut";
+/// Chat preference cookies (upstream client settings of the same
+/// names): rich-text composer (default on), skills in the slash menu
+/// (default on), follow-up behavior (`queue`/`steer`, default
+/// `steer`), side-thread open target (`panel` default/`main`), tool
+/// call visibility (`showAll` default), screen-reader announcements
+/// (`status` default) and screen-reader window title (default off).
+pub const COMPOSER_RICH_TEXT_COOKIE: &str = "workbench_composer_rich_text";
+pub const SKILLS_SLASH_COOKIE: &str = "workbench_skills_slash";
+pub const FOLLOW_UP_BEHAVIOR_COOKIE: &str = "workbench_follow_up_behavior";
+pub const SIDE_THREAD_TARGET_COOKIE: &str = "workbench_side_thread_target";
+pub const TOOL_VISIBILITY_COOKIE: &str = "workbench_tool_visibility";
+pub const SR_ANNOUNCEMENTS_COOKIE: &str = "workbench_sr_announcements";
+pub const SR_WINDOW_TITLE_COOKIE: &str = "workbench_sr_window_title";
 /// Cookie carrying the diff ignore-whitespace preference (`1`/`0`).
 pub const DIFF_IGNORE_WS_COOKIE: &str = "workbench_diff_ignore_ws";
 /// Cookie carrying the diff layout (`stacked` default / `split`;
@@ -1222,6 +1235,37 @@ pub(crate) fn working_shelf_from_headers(headers: &HeaderMap) -> bool {
         cookie_value(headers, WORKING_SHELF_COOKIE).as_deref(),
         Some("0" | "false" | "off")
     )
+}
+
+pub(crate) fn follow_up_behavior_from_headers(headers: &HeaderMap) -> &'static str {
+    match cookie_value(headers, FOLLOW_UP_BEHAVIOR_COOKIE).as_deref() {
+        Some("queue") => "queue",
+        _ => "steer",
+    }
+}
+
+pub(crate) fn side_thread_target_from_headers(headers: &HeaderMap) -> &'static str {
+    match cookie_value(headers, SIDE_THREAD_TARGET_COOKIE).as_deref() {
+        Some("main") => "main",
+        _ => "panel",
+    }
+}
+
+pub(crate) fn tool_visibility_from_headers(headers: &HeaderMap) -> &'static str {
+    match cookie_value(headers, TOOL_VISIBILITY_COOKIE).as_deref() {
+        Some("hideSuccessful") => "hideSuccessful",
+        Some("hideAll") => "hideAll",
+        Some("zen") => "zen",
+        _ => "showAll",
+    }
+}
+
+pub(crate) fn sr_announcements_from_headers(headers: &HeaderMap) -> &'static str {
+    match cookie_value(headers, SR_ANNOUNCEMENTS_COOKIE).as_deref() {
+        Some("messages") => "messages",
+        Some("everything") => "everything",
+        _ => "status",
+    }
 }
 
 pub(crate) fn in_app_notifications_from_headers(headers: &HeaderMap) -> bool {
@@ -7842,7 +7886,8 @@ async fn general_form(
 async fn chat_page(State(app): State<App>, req: Request) -> SettingsResult {
     let theme = theme_from_headers(req.headers());
     let locale = locale_for_request(&app, req.headers());
-    let current = cookie_value(req.headers(), SEND_SHORTCUT_COOKIE)
+    let headers = req.headers();
+    let current = cookie_value(headers, SEND_SHORTCUT_COOKIE)
         .filter(|v| matches!(v.as_str(), "enter" | "mod-enter" | "mod-enter-multiline"))
         .unwrap_or_else(|| "enter".to_string());
     let control = pref_select_form(
@@ -7851,32 +7896,166 @@ async fn chat_page(State(app): State<App>, req: Request) -> SettingsResult {
         "send_shortcut",
         &current,
         &[
-            ("enter", "Enter sends".to_string()),
-            ("mod-enter", "Ctrl/⌘+Enter sends".to_string()),
+            ("enter", "Enter".to_string()),
             (
                 "mod-enter-multiline",
-                "Enter sends single-line drafts; Ctrl/⌘+Enter for multiline".to_string(),
+                "Ctrl/⌘ + Enter for multiline prompts".to_string(),
             ),
+            ("mod-enter", "Ctrl/⌘ + Enter always".to_string()),
         ],
     );
     let row = settings_row(
         "Send shortcut",
-        Some(
-            "Whether plain Enter submits the composer, or Ctrl/⌘+Enter is \
-             required (for multiline drafts only in the third mode). \
-             Applied by the workspace composer script.",
-        ),
+        Some("Choose when Enter sends a prompt or inserts a new line"),
         Some(&control),
     );
-    let unavailable = settings_row(
-        "Rich text, slash commands, and follow-up modes",
-        Some(
-            "The Rust composer is a plain text form; these chat preferences \
-             have no consumer yet and are not offered as dead controls.",
-        ),
-        None,
+    let checkbox_form = |marker: &str, field: &str, label: &str, checked: bool| {
+        format!(
+            "<form method=\"post\" action=\"/settings/chat\">\
+             <input type=\"hidden\" name=\"{marker}\" value=\"1\">\
+             <label class=\"settings-toggle\"><input type=\"checkbox\" name=\"{field}\" value=\"1\"{}> \
+             {label}</label> <button class=\"btn\" type=\"submit\">{}</button></form>",
+            if checked { " checked" } else { "" },
+            esc(&tr(locale, "save"))
+        )
+    };
+    let rich_row = settings_row(
+        "Rich text composer",
+        Some("Show formatted Markdown as you type."),
+        Some(&checkbox_form(
+            "rich_text_form",
+            "composer_rich_text",
+            "Rich text composer",
+            bool_cookie(headers, COMPOSER_RICH_TEXT_COOKIE, true),
+        )),
     );
-    let content = settings_section("chat", "Chat", true, &format!("{row}{unavailable}"));
+    let skills_row = settings_row(
+        "Show skills in slash menu",
+        Some("Also include skills in the / command menu. Skills always appear when you type $."),
+        Some(&checkbox_form(
+            "skills_slash_form",
+            "skills_in_slash",
+            "Show skills in slash menu",
+            bool_cookie(headers, SKILLS_SLASH_COOKIE, true),
+        )),
+    );
+    let follow_up = follow_up_behavior_from_headers(headers);
+    let follow_up_select = pref_select_form(
+        locale,
+        "/settings/chat",
+        "follow_up_behavior",
+        follow_up,
+        &[
+            ("queue", "Queue".to_string()),
+            ("steer", "Steer".to_string()),
+        ],
+    );
+    let follow_up_description = match current.as_str() {
+        "mod-enter-multiline" => {
+            "Queue follow-ups while the agent runs or steer the current run. Press Ctrl/⌘ + Enter for single-line prompts or Ctrl/⌘ + Shift + Enter for multiline prompts to do the opposite for one message."
+        }
+        "mod-enter" => {
+            "Queue follow-ups while the agent runs or steer the current run. Press Ctrl/⌘ + Shift + Enter to do the opposite for one message."
+        }
+        _ => {
+            "Queue follow-ups while the agent runs or steer the current run. Press Ctrl/⌘ + Enter to do the opposite for one message."
+        }
+    };
+    let follow_up_row = settings_row(
+        "Follow-up behavior",
+        Some(follow_up_description),
+        Some(&follow_up_select),
+    );
+    let side_target = side_thread_target_from_headers(headers);
+    let side_select = pref_select_form(
+        locale,
+        "/settings/chat",
+        "side_thread_target",
+        side_target,
+        &[
+            ("panel", "Side panel".to_string()),
+            ("main", "Main view".to_string()),
+        ],
+    );
+    let side_description = if side_target == "panel" {
+        "Where a click opens a subagent, a side chat, or a thread on a linked environment. Ctrl/⌘-click or middle-click opens it in the main view instead."
+    } else {
+        "Where a click opens a subagent, a side chat, or a thread on a linked environment. Ctrl/⌘-click or middle-click opens it in the side panel instead."
+    };
+    let side_row = settings_row(
+        "Open subagents and side chats in",
+        Some(side_description),
+        Some(&side_select),
+    );
+    let visibility_select = pref_select_form(
+        locale,
+        "/settings/chat",
+        "tool_visibility",
+        tool_visibility_from_headers(headers),
+        &[
+            ("showAll", "Show all".to_string()),
+            ("hideSuccessful", "Hide successful".to_string()),
+            ("hideAll", "Hide all".to_string()),
+            ("zen", "Zen".to_string()),
+        ],
+    );
+    let visibility_row = settings_row(
+        "Tool calls in chat",
+        Some(
+            "Hide the commands, edits, and searches agents run. Hide successful keeps failures. \
+             Zen shows only final answers. Approvals, questions, and errors always show.",
+        ),
+        Some(&visibility_select),
+    );
+    let sr_select = pref_select_form(
+        locale,
+        "/settings/chat",
+        "sr_announcements",
+        sr_announcements_from_headers(headers),
+        &[
+            ("status", "Status only".to_string()),
+            ("messages", "Status and messages".to_string()),
+            ("everything", "Everything".to_string()),
+        ],
+    );
+    let sr_row = settings_row(
+        "Screen reader announcements",
+        Some(
+            "What a screen reader hears from the open thread: a turn starting, needing you, and ending. \
+             Status and messages adds what the agent writes before its last message. Everything adds each step.",
+        ),
+        Some(&sr_select),
+    );
+    let sr_title_row = settings_row(
+        "Screen reader window title",
+        Some(
+            "Start the window title with the thread's status, like Needs approval, and its name, \
+             so screen readers read them first when you switch apps. Taskbars, shared screens, and time trackers see it too.",
+        ),
+        Some(&checkbox_form(
+            "sr_title_form",
+            "sr_window_title",
+            "Screen reader window title",
+            bool_cookie(headers, SR_WINDOW_TITLE_COOKIE, false),
+        )),
+    );
+    let content = settings_section(
+        "chat",
+        "Chat",
+        true,
+        &format!(
+            "<h3 class=\"settings-subsection-title\">Composer</h3>\
+             {rich_row}{row}{skills_row}\
+             <h3 class=\"settings-subsection-title\">Follow-ups</h3>\
+             {follow_up_row}\
+             <h3 class=\"settings-subsection-title\">Subagents and side chats</h3>\
+             {side_row}\
+             <h3 class=\"settings-subsection-title\">Activity</h3>\
+             {visibility_row}\
+             <h3 class=\"settings-subsection-title\">Screen reader</h3>\
+             {sr_row}{sr_title_row}"
+        ),
+    );
     Ok(Html(render_shell(
         &app,
         theme,
@@ -7889,7 +8068,17 @@ async fn chat_page(State(app): State<App>, req: Request) -> SettingsResult {
 
 #[derive(Deserialize)]
 struct ChatForm {
-    send_shortcut: String,
+    send_shortcut: Option<String>,
+    rich_text_form: Option<String>,
+    composer_rich_text: Option<String>,
+    skills_slash_form: Option<String>,
+    skills_in_slash: Option<String>,
+    follow_up_behavior: Option<String>,
+    side_thread_target: Option<String>,
+    tool_visibility: Option<String>,
+    sr_announcements: Option<String>,
+    sr_title_form: Option<String>,
+    sr_window_title: Option<String>,
 }
 
 async fn chat_form(
@@ -7898,21 +8087,75 @@ async fn chat_form(
     headers: HeaderMap,
     Form(form): Form<ChatForm>,
 ) -> Response {
-    if !matches!(
-        form.send_shortcut.as_str(),
-        "enter" | "mod-enter" | "mod-enter-multiline"
-    ) {
+    if let Some(value) = form.send_shortcut.as_deref()
+        && !matches!(value, "enter" | "mod-enter" | "mod-enter-multiline")
+    {
         return (StatusCode::BAD_REQUEST, "Choose a send shortcut.").into_response();
     }
+    if let Some(value) = form.follow_up_behavior.as_deref()
+        && !matches!(value, "queue" | "steer")
+    {
+        return (StatusCode::BAD_REQUEST, "Choose a follow-up behavior.").into_response();
+    }
+    if let Some(value) = form.side_thread_target.as_deref()
+        && !matches!(value, "panel" | "main")
+    {
+        return (StatusCode::BAD_REQUEST, "Choose where subagents and side chats open.").into_response();
+    }
+    if let Some(value) = form.tool_visibility.as_deref()
+        && !matches!(value, "showAll" | "hideSuccessful" | "hideAll" | "zen")
+    {
+        return (StatusCode::BAD_REQUEST, "Choose tool call visibility.").into_response();
+    }
+    if let Some(value) = form.sr_announcements.as_deref()
+        && !matches!(value, "status" | "messages" | "everything")
+    {
+        return (StatusCode::BAD_REQUEST, "Choose screen reader announcements.").into_response();
+    }
+    let secure = request_secure(&uri, &headers);
     let mut response = Redirect::to("/settings/chat").into_response();
-    response.headers_mut().insert(
-        header::SET_COOKIE,
-        pref_set_cookie(
-            SEND_SHORTCUT_COOKIE,
-            &form.send_shortcut,
-            request_secure(&uri, &headers),
-        ),
-    );
+    let mut set_cookie = |cookie: &str, value: &str, response: &mut Response| {
+        response.headers_mut().append(
+            header::SET_COOKIE,
+            pref_set_cookie(cookie, value, secure),
+        );
+    };
+    if let Some(value) = form.send_shortcut.as_deref() {
+        set_cookie(SEND_SHORTCUT_COOKIE, value, &mut response);
+    }
+    if form.rich_text_form.is_some() {
+        set_cookie(
+            COMPOSER_RICH_TEXT_COOKIE,
+            if form.composer_rich_text.is_some() { "1" } else { "0" },
+            &mut response,
+        );
+    }
+    if form.skills_slash_form.is_some() {
+        set_cookie(
+            SKILLS_SLASH_COOKIE,
+            if form.skills_in_slash.is_some() { "1" } else { "0" },
+            &mut response,
+        );
+    }
+    if let Some(value) = form.follow_up_behavior.as_deref() {
+        set_cookie(FOLLOW_UP_BEHAVIOR_COOKIE, value, &mut response);
+    }
+    if let Some(value) = form.side_thread_target.as_deref() {
+        set_cookie(SIDE_THREAD_TARGET_COOKIE, value, &mut response);
+    }
+    if let Some(value) = form.tool_visibility.as_deref() {
+        set_cookie(TOOL_VISIBILITY_COOKIE, value, &mut response);
+    }
+    if let Some(value) = form.sr_announcements.as_deref() {
+        set_cookie(SR_ANNOUNCEMENTS_COOKIE, value, &mut response);
+    }
+    if form.sr_title_form.is_some() {
+        set_cookie(
+            SR_WINDOW_TITLE_COOKIE,
+            if form.sr_window_title.is_some() { "1" } else { "0" },
+            &mut response,
+        );
+    }
     response
 }
 

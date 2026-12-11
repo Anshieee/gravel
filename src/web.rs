@@ -78,6 +78,19 @@ pub struct Page<'a> {
     /// Changes for edits to at least 3 files or 50 lines. Computed
     /// by the index handler only when the preference is on.
     pub proactive_panel: Option<ProactivePanel>,
+    /// Follow-up behavior (Settings → Chat): true = steer (default).
+    pub follow_up_steer: bool,
+    /// Tool call visibility (Settings → Chat): `showAll` (default),
+    /// `hideSuccessful`, `hideAll`, or `zen`.
+    pub tool_visibility: &'static str,
+    /// Screen-reader announcement level (Settings → Chat):
+    /// `status` (default), `messages`, or `everything`.
+    pub sr_announcements: &'static str,
+    /// Screen-reader window-title prefix preference (Settings → Chat).
+    pub sr_window_title: bool,
+    /// Subagent/side-chat open target (Settings → Chat): side panel
+    /// (default) embeds transcripts; main view links plainly.
+    pub side_thread_panel: bool,
     /// Enabled thread-detail items (Settings → Appearance); `None`
     /// means upstream's defaults (ten of fourteen on).
     pub thread_details: Option<Vec<&'static str>>,
@@ -404,20 +417,53 @@ fn markdown(text: &str, math_rendering: bool) -> String {
     output
 }
 
+/// Tool-call visibility (Settings → Chat): whether a stored message
+/// shows under the preference. Tool steps are `tool`-role messages;
+/// success is inferred from failure markers in their text (the
+/// parsers' descriptions are not structured), which is the stated
+/// simplification for `hideSuccessful`. Approvals, questions and
+/// errors always show.
+fn message_visible(message: &Message, visibility: &str) -> bool {
+    let role = token(&message.role);
+    match visibility {
+        "hideAll" => role != "tool",
+        "hideSuccessful" => {
+            if role != "tool" {
+                return true;
+            }
+            let text = message.text.to_lowercase();
+            text.contains("error")
+                || text.contains("failed")
+                || text.contains("failure")
+                || text.contains("exit 1")
+                || text.contains("exit code 1")
+                || text.contains("nonzero")
+                || text.contains("panic")
+        }
+        "zen" => !matches!(role.as_str(), "tool" | "status" | "system"),
+        _ => true,
+    }
+}
+
 fn messages_html(
     locale: &str,
     messages: &[Message],
     timestamp_format: &str,
     math_rendering: bool,
+    visibility: &str,
 ) -> String {
-    if messages.is_empty() {
+    let visible: Vec<&Message> = messages
+        .iter()
+        .filter(|message| message_visible(message, visibility))
+        .collect();
+    if visible.is_empty() {
         return format!(
             "<p class=\"empty-note\">{}</p>",
             esc(&crate::i18n::t(locale, "local.no_messages_yet"))
         );
     }
     let mut out = String::from("<ol class=\"messages\">\n");
-    for message in messages {
+    for message in visible {
         out.push_str(&message_html(message, timestamp_format, locale, math_rendering));
         out.push('\n');
     }
@@ -454,6 +500,7 @@ pub fn transcript(
     timestamp_format: &str,
     locale: &str,
     math_rendering: bool,
+    visibility: &str,
 ) -> String {
     let active = is_active(thread);
     let title = display_title(locale, thread);
@@ -541,7 +588,7 @@ pub fn transcript(
         .unwrap();
     }
     out.push_str("<section aria-label=\"Transcript messages\">\n");
-    out.push_str(&messages_html(locale, messages, timestamp_format, math_rendering));
+    out.push_str(&messages_html(locale, messages, timestamp_format, math_rendering, visibility));
     out.push_str("\n</section>\n</body>\n</html>\n");
     out
 }
@@ -551,6 +598,57 @@ fn model_label(page: &Page<'_>, thread: &Thread) -> String {
         .iter()
         .find(|provider| provider.id == thread.provider)
         .map_or_else(|| tr(page, "provider"), |provider| provider.label.to_string())
+}
+
+/// Human status label shared by the window-title prefix and the
+/// screen-reader live region (mirrored in workbench-composer.js).
+pub(crate) fn thread_status_label(status: &str) -> &'static str {
+    let token = status.trim().to_ascii_lowercase();
+    if token.contains("approval") {
+        "Needs approval"
+    } else if token == "queued" || token == "pending" {
+        "Queued"
+    } else if token.contains("fail") || token.contains("error") {
+        "Failed"
+    } else if token.contains("interrupt") {
+        "Interrupted"
+    } else if is_active_status(&token) {
+        "Working"
+    } else if token == "idle" || token == "completed" || token == "done" {
+        "Done"
+    } else {
+        ""
+    }
+}
+
+fn sr_announcement_text(page: &Page<'_>, thread: &Thread) -> String {
+    let label = thread_status_label(&thread.status);
+    let title = display_title(page.locale, thread);
+    let status_text = if label.is_empty() {
+        title
+    } else {
+        format!("{label}: {title}")
+    };
+    let snippet = |message: &Message| -> String {
+        let text: String = message.text.split_whitespace().collect::<Vec<_>>().join(" ");
+        text.chars().take(160).collect()
+    };
+    match page.sr_announcements {
+        "messages" => match page
+            .messages
+            .iter()
+            .rev()
+            .find(|message| token(&message.role) == "assistant")
+        {
+            Some(message) => format!("{status_text}. {}", snippet(message)),
+            None => status_text,
+        },
+        "everything" => match page.messages.last() {
+            Some(message) => format!("{status_text}. {}", snippet(message)),
+            None => status_text,
+        },
+        _ => status_text,
+    }
 }
 
 fn selected_thread_html(page: &Page<'_>, thread: &Thread) -> String {
@@ -575,9 +673,20 @@ fn selected_thread_html(page: &Page<'_>, thread: &Thread) -> String {
             page.messages,
             page.timestamp_format,
             page.math_rendering,
+            page.tool_visibility,
         ));
     }
     out.push_str("</section>");
+    {
+        use std::fmt::Write as _;
+        let _ = write!(
+            out,
+            r#"<div class="visually-hidden" aria-live="polite" data-sr-announcements="{}" data-thread-id="{}">{}</div>"#,
+            esc(page.sr_announcements),
+            thread.id,
+            esc(&sr_announcement_text(page, thread)),
+        );
+    }
 
     if !page.runs.is_empty() {
         write!(
@@ -692,6 +801,7 @@ fn selected_thread_html(page: &Page<'_>, thread: &Thread) -> String {
                 .unwrap_or_default(),
         );
         write!(out, r#"<form id="composer" class="composer-form" method="post" action="/thread/{id}/send" enctype="multipart/form-data">
+<input type="hidden" name="follow_up_behavior" data-follow-up-default value="{follow_up}">
 <label class="visually-hidden" for="prompt">{prompt_label}</label>
 <textarea id="prompt" name="prompt" rows="2" placeholder="{placeholder}"{disabled}></textarea>
 <div class="composer-toolbar">{}<span class="spacer"></span>
@@ -710,6 +820,7 @@ fn selected_thread_html(page: &Page<'_>, thread: &Thread) -> String {
             save = esc(&tr(page, "save")),
             title = esc(&thread.title),
             writable = if thread.writable { "true" } else { "" },
+            follow_up = if page.follow_up_steer { "steer" } else { "queue" },
         ).unwrap();
         if active {
             let cancel_run_label = esc(&tr(page, "cancel_run"));
@@ -965,7 +1076,15 @@ fn thread_inspector(page: &Page<'_>, thread: &Thread) -> String {
                     .iter()
                     .find(|thread| thread.id == *child)
                     .map_or_else(|| format!("Thread {child}"), |thread| esc(&thread.title));
-                write!(lineage_html, r#"<li><a href="/?thread={child}">{title}</a></li>"#).unwrap();
+                if page.side_thread_panel {
+                    write!(
+                        lineage_html,
+                        r#"<li><details class="side-thread-panel"><summary><a href="/?thread={child}">{title}</a></summary><iframe class="transcript-frame" src="/transcript/{child}" title="{title}"></iframe></details></li>"#
+                    )
+                    .unwrap();
+                } else {
+                    write!(lineage_html, r#"<li><a href="/?thread={child}">{title}</a></li>"#).unwrap();
+                }
             }
             lineage_html.push_str("</ul>");
         }
@@ -2601,7 +2720,19 @@ fn draft_view(page: &Page<'_>) -> String {
 }
 
 pub fn render(page: Page<'_>) -> String {
-    let mut out = head_html("T3 Code", None, page.locale).replacen(
+    let mut title = "T3 Code".to_string();
+    if page.sr_window_title
+        && let Some(thread) = page.selected
+    {
+        let label = thread_status_label(&thread.status);
+        if !label.is_empty() {
+            title = format!(
+                "{label} · {} · T3 Code",
+                esc(&display_title(page.locale, thread))
+            );
+        }
+    }
+    let mut out = head_html(&title, None, page.locale).replacen(
         &format!("<html lang=\"{}\">", page.locale),
         &format!(
             "<html lang=\"{}\" data-appearance-mode=\"{}\">",
@@ -2953,6 +3084,11 @@ mod tests {
             project_sort: "updated_at",
             working_shelf: true,
             proactive_panel: None,
+            follow_up_steer: true,
+            tool_visibility: "showAll",
+            sr_announcements: "status",
+            sr_window_title: false,
+            side_thread_panel: true,
             thread_details: None,
             thread_details_order: None,
             sidebar_layout: None,
@@ -3087,11 +3223,11 @@ mod tests {
         let idle = thread("idle");
         let messages = vec![message()];
 
-        let live = transcript(&running, &messages, &[], false, "system", "24-hour", "en", false);
+        let live = transcript(&running, &messages, &[], false, "system", "24-hour", "en", false, "showAll");
         assert!(live.contains("http-equiv=\"refresh\" content=\"3; url=/transcript/7\""));
         assert!(live.contains("&lt;script&gt;"));
 
-        let settled = transcript(&idle, &messages, &[], false, "system", "24-hour", "en", false);
+        let settled = transcript(&idle, &messages, &[], false, "system", "24-hour", "en", false, "showAll");
         assert!(!settled.contains("http-equiv=\"refresh\""));
         assert!(settled.contains("href=\"/workbench.css\""));
     }

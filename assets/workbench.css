@@ -2121,3 +2121,15 @@ img[data-device-shot] { touch-action: none; user-select: none; cursor: pointer; 
 .pr-inbox-empty h2 { color: var(--foreground); }
 .pr-inbox-detail { margin: 20px 0; }
 .pr-inbox-body { white-space: pre-wrap; }
+
+/* Chat preferences (Settings → Chat): rich-text preview + skill menus. */
+.composer-rich-preview { border-top: 1px solid var(--border); padding: 6px 10px; font-size: 13px; color: var(--muted-foreground); }
+.composer-rich-preview p { margin: 2px 0; }
+.composer-rich-preview h1, .composer-rich-preview h2, .composer-rich-preview h3, .composer-rich-preview h4, .composer-rich-preview h5, .composer-rich-preview h6 { margin: 4px 0 2px; font-size: 14px; color: var(--foreground); }
+.composer-rich-preview ul { margin: 2px 0 2px 18px; padding: 0; }
+.composer-rich-preview blockquote { margin: 2px 0; padding-left: 8px; border-left: 2px solid var(--border); }
+.composer-skill-menu { display: flex; flex-direction: column; border: 1px solid var(--border); border-radius: 8px; background: var(--popover, var(--background)); max-height: 220px; overflow: auto; }
+.composer-skill-menu button { text-align: left; padding: 6px 10px; background: none; border: 0; border-bottom: 1px solid var(--border); cursor: pointer; color: var(--foreground); font: inherit; font-size: 13px; }
+.composer-skill-menu button:last-child { border-bottom: 0; }
+.composer-skill-menu button:hover { background: var(--muted); }
+.side-thread-panel iframe { width: 100%; min-height: 240px; border: 1px solid var(--border); border-radius: 8px; background: var(--background); }

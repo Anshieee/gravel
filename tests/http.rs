@@ -14098,6 +14098,355 @@ async fn git_panel_renders_colour_coded_file_diffs() -> Result<()> {
     Ok(())
 }
 
+/// Settings → Chat completion: rich-text/skills/follow-up/side-target/
+/// visibility/screen-reader preferences persist as validated cookies
+/// and drive the thread page (composer, transcript filter, live
+/// region, window title) and the skills endpoint.
+#[tokio::test]
+async fn chat_settings_preferences_persist_and_drive_thread_page() -> Result<()> {
+    let directory = tempfile::tempdir()?;
+    let store = Store::open(Path::new(":memory:"))?;
+    let project = store.add_project(directory.path().to_str().unwrap(), "Chat")?;
+    let thread = store.add_thread(
+        project.id,
+        &project.path,
+        &workbench::store::ThreadSettings {
+            title: "Chat seg thread".into(),
+            provider: "codex".into(),
+            model: None,
+            writable: true,
+        },
+    )?;
+    for (role, text) in [
+        ("user", "hello there"),
+        ("assistant", "assistant answer"),
+        ("tool", "Bash: ls (exit 0)"),
+        ("tool", "deploy failed: error boom"),
+        ("status", "status step"),
+        ("error", "something broke"),
+    ] {
+        store.add_message(thread.id, role, text)?;
+    }
+    let router = Server::new(store, directory.path().join("wt"), None, None)?.router();
+
+    async fn with_cookies(router: &axum::Router, path: &str, cookies: &str) -> Result<String> {
+        let response = router
+            .clone()
+            .oneshot(
+                Request::get(path)
+                    .header(header::HOST, "127.0.0.1:7878")
+                    .header(header::COOKIE, cookies)
+                    .body(Body::empty())?,
+            )
+            .await?;
+        text(response).await
+    }
+
+    let page = text(get(&router, "/settings/chat").await?).await?;
+    for needle in [
+        "Rich text composer",
+        "Show formatted Markdown as you type.",
+        "name=\"composer_rich_text\" value=\"1\" checked",
+        "Send shortcut",
+        "Choose when Enter sends a prompt or inserts a new line",
+        "value=\"enter\" selected",
+        "Ctrl/⌘ + Enter for multiline prompts",
+        "Show skills in slash menu",
+        "Also include skills in the / command menu. Skills always appear when you type $.",
+        "Follow-up behavior",
+        "Queue follow-ups while the agent runs or steer the current run. Press Ctrl/⌘ + Enter to do the opposite for one message.",
+        "value=\"steer\" selected",
+        "Open subagents and side chats in",
+        "Where a click opens a subagent, a side chat, or a thread on a linked environment. Ctrl/⌘-click or middle-click opens it in the main view instead.",
+        "value=\"panel\" selected",
+        "Tool calls in chat",
+        "Hide the commands, edits, and searches agents run. Hide successful keeps failures. Zen shows only final answers. Approvals, questions, and errors always show.",
+        "value=\"showAll\" selected",
+        "Screen reader announcements",
+        "value=\"status\" selected",
+        "Screen reader window title",
+        "Start the window title with the thread's status, like Needs approval, and its name, so screen readers read them first when you switch apps. Taskbars, shared screens, and time trackers see it too.",
+    ] {
+        assert!(page.contains(needle), "missing {needle}: {page}");
+    }
+
+    // The follow-up description follows the send-shortcut mode.
+    let page = with_cookies(
+        &router,
+        "/settings/chat",
+        "workbench_send_shortcut=mod-enter-multiline",
+    )
+    .await?;
+    assert!(
+        page.contains("Press Ctrl/⌘ + Enter for single-line prompts or Ctrl/⌘ + Shift + Enter for multiline prompts to do the opposite for one message."),
+        "{page}"
+    );
+
+    for body in [
+        "follow_up_behavior=nope",
+        "side_thread_target=nope",
+        "tool_visibility=nope",
+        "sr_announcements=nope",
+        "send_shortcut=nope",
+    ] {
+        let response = form(&router, "/settings/chat", body.to_string()).await?;
+        assert_eq!(response.status(), StatusCode::BAD_REQUEST, "{body}");
+    }
+    let response = form(&router, "/settings/chat", "follow_up_behavior=queue".to_string()).await?;
+    assert!(
+        response.headers()[header::SET_COOKIE]
+            .to_str()?
+            .contains("workbench_follow_up_behavior=queue"),
+        "{response:?}"
+    );
+    let response = form(&router, "/settings/chat", "rich_text_form=1".to_string()).await?;
+    assert!(
+        response.headers()[header::SET_COOKIE]
+            .to_str()?
+            .contains("workbench_composer_rich_text=0"),
+        "{response:?}"
+    );
+    let response = form(
+        &router,
+        "/settings/chat",
+        "sr_title_form=1&sr_window_title=1".to_string(),
+    )
+    .await?;
+    assert!(
+        response.headers()[header::SET_COOKIE]
+            .to_str()?
+            .contains("workbench_sr_window_title=1"),
+        "{response:?}"
+    );
+
+    // Tool-call visibility filters the thread transcript.
+    let thread_url = format!("/?thread={}", thread.id);
+    let page = text(get(&router, &thread_url).await?).await?;
+    for needle in ["Bash: ls (exit 0)", "deploy failed: error boom", "status step", "something broke"] {
+        assert!(page.contains(needle), "default shows {needle}: {page}");
+    }
+    let page = with_cookies(&router, &thread_url, "workbench_tool_visibility=hideAll").await?;
+    assert!(!page.contains("Bash: ls (exit 0)"), "{page}");
+    assert!(page.contains("assistant answer"), "{page}");
+    let page = with_cookies(&router, &thread_url, "workbench_tool_visibility=hideSuccessful").await?;
+    assert!(!page.contains("Bash: ls (exit 0)"), "successful tool hidden: {page}");
+    assert!(page.contains("deploy failed: error boom"), "failed tool kept: {page}");
+    let page = with_cookies(&router, &thread_url, "workbench_tool_visibility=zen").await?;
+    assert!(!page.contains("deploy failed: error boom"), "{page}");
+    assert!(!page.contains("status step"), "{page}");
+    assert!(page.contains("something broke"), "errors always show: {page}");
+
+    // Screen-reader live region + window title.
+    let page = text(get(&router, &thread_url).await?).await?;
+    assert!(page.contains("data-sr-announcements=\"status\""), "{page}");
+    assert!(page.contains("Done: Chat seg thread"), "{page}");
+    let page = with_cookies(&router, &thread_url, "workbench_sr_announcements=messages").await?;
+    assert!(page.contains("data-sr-announcements=\"messages\""), "{page}");
+    assert!(page.contains("assistant answer"), "{page}");
+    let page = with_cookies(&router, &thread_url, "workbench_sr_window_title=1").await?;
+    assert!(page.contains("<title>Done · Chat seg thread · T3 Code</title>"), "{page}");
+    let page = text(get(&router, &thread_url).await?).await?;
+    assert!(!page.contains("<title>Done ·"), "{page}");
+
+    // Skills endpoint answers the composer's menu fetch.
+    let response = get(&router, "/api/v1/skills").await?;
+    assert_eq!(response.status(), StatusCode::OK);
+    let skills = text(response).await?;
+    assert!(skills.trim_start().starts_with('['), "{skills}");
+    Ok(())
+}
+
+/// Follow-up steering (subprocess server): with slow first run
+/// active, a queued follow-up waits, then a steered prompt
+/// interrupts run 1 and runs next (ahead of the queue), after which
+/// the queued prompt runs. Driven over HTTP against the built
+/// binary with a fake codex (first invocation blocks until
+/// cancelled, later ones complete instantly).
+#[cfg(unix)]
+#[tokio::test]
+async fn follow_up_steer_interrupts_current_run_and_jumps_queue() -> Result<()> {
+    use std::os::unix::fs::PermissionsExt as _;
+    use tokio::io::{AsyncBufReadExt as _, BufReader};
+
+    let directory = tempfile::tempdir()?;
+    let counter = directory.path().join("count");
+    let release = directory.path().join("release");
+    let log = directory.path().join("invocations.log");
+    let bin = directory.path().join("fake-codex");
+    std::fs::write(
+        &bin,
+        format!(
+            r#"#!/bin/sh
+echo "start" >> "{}"
+cat >/dev/null || true
+count_file="{}"
+n=$(cat "$count_file" 2>/dev/null || echo 0)
+n=$((n + 1))
+printf '%s' "$n" > "$count_file"
+echo "count=$n" >> "{}"
+if [ "$n" = "1" ]; then while [ ! -f "{}" ]; do sleep 0.1; done; fi
+echo '{{"type":"thread.started","thread_id":"fake-session"}}'
+printf '%s\n' '{{"type":"item.completed","item":{{"type":"agent_message","text":"steered reply"}}}}'
+echo '{{"type":"turn.completed","usage":{{"input_tokens":1,"cached_input_tokens":0,"output_tokens":1,"reasoning_output_tokens":0}}}}'
+"#,
+            log.display(),
+            counter.display(),
+            log.display(),
+            release.display(),
+        ),
+    )?;
+    let mut perms = std::fs::metadata(&bin)?.permissions();
+    perms.set_mode(0o755);
+    std::fs::set_permissions(&bin, perms)?;
+
+    let mut server = tokio::process::Command::new(env!("CARGO_BIN_EXE_workbench"))
+        .arg("--data-dir")
+        .arg(directory.path().join("data"))
+        .args(["serve", "--listen", "127.0.0.1:0"])
+        .env("T3_CODEX_BIN", &bin)
+        .kill_on_drop(true)
+        .stdout(std::process::Stdio::piped())
+        .spawn()?;
+    let mut out = BufReader::new(server.stdout.take().unwrap()).lines();
+    let banner = tokio::time::timeout(Duration::from_secs(10), out.next_line())
+        .await??
+        .unwrap();
+    let url = banner.split_ascii_whitespace().last().unwrap().to_string();
+    let client = reqwest::Client::builder()
+        .redirect(reqwest::redirect::Policy::none())
+        .build()?;
+    let project: Value = client
+        .post(format!("{url}/api/v1/projects"))
+        .json(&json!({ "path": directory.path() }))
+        .send()
+        .await?
+        .error_for_status()?
+        .json()
+        .await?;
+    let thread: Value = client
+        .post(format!("{url}/api/v1/threads"))
+        .json(&json!({ "project_id": project["id"], "title": "Steer thread", "provider": "codex" }))
+        .send()
+        .await?
+        .error_for_status()?
+        .json()
+        .await?;
+    let thread_id = thread["id"]
+        .as_str()
+        .map(str::to_string)
+        .unwrap_or_else(|| thread["id"].to_string());
+
+    async fn snapshot(client: &reqwest::Client, url: &str, thread_id: &str) -> Result<Value> {
+        Ok(client
+            .get(format!("{url}/api/v1/threads/{thread_id}"))
+            .send()
+            .await?
+            .error_for_status()?
+            .json()
+            .await?)
+    }
+    async fn wait_for<F: Fn(&Value) -> bool>(
+        client: &reqwest::Client,
+        url: &str,
+        thread_id: &str,
+        what: &str,
+        condition: F,
+    ) -> Result<Value> {
+        for _ in 0..200 {
+            let snapshot = snapshot(client, url, thread_id).await?;
+            if condition(&snapshot) {
+                return Ok(snapshot);
+            }
+            tokio::time::sleep(Duration::from_millis(100)).await;
+        }
+        anyhow::bail!("timed out waiting for {what}");
+    }
+    let send_form = |prompt: &str, follow_up: Option<&str>| {
+        let client = client.clone();
+        let url = url.clone();
+        let thread_id = thread_id.clone();
+        let prompt = prompt.to_string();
+        let follow_up = follow_up.map(str::to_string);
+        async move {
+            let mut request = client
+                .post(format!("{url}/thread/{thread_id}/send"))
+                .header("content-type", "application/x-www-form-urlencoded");
+            if let Some(follow_up) = &follow_up {
+                request = request.header(reqwest::header::COOKIE, format!("workbench_follow_up_behavior={follow_up}"));
+            }
+            Ok::<bool, anyhow::Error>(
+                request
+                    .body(format!("prompt={}", prompt.replace(' ', "+")))
+                    .send()
+                    .await?
+                    .status()
+                    .is_redirection(),
+            )
+        }
+    };
+
+    // First (blocked) run starts.
+    assert!(send_form("slow first", None).await?);
+    wait_for(&client, &url, &thread_id, "first run running", |snapshot| {
+        snapshot["thread"]["status"] == "running"
+    })
+    .await?;
+
+    // A queued follow-up waits behind it.
+    assert!(send_form("queued change", Some("queue")).await?);
+    // Enqueue is synchronous in the send response; give the queue a
+    // beat to be visible before steering past it.
+    tokio::time::sleep(Duration::from_millis(300)).await;
+
+    // Steering interrupts run 1 and runs the new prompt next.
+    assert!(send_form("steer now", Some("steer")).await?);
+    let snapshot = wait_for(&client, &url, &thread_id, "all runs settled", |snapshot| {
+        let runs = snapshot["runs"].as_array().cloned().unwrap_or_default();
+        runs.len() >= 3
+            && runs.iter().all(|run| run["status"] != "running")
+            && snapshot["queue"].as_array().is_some_and(|queue| queue.is_empty())
+            && snapshot["thread"]["status"] != "running"
+    })
+    .await?;
+    let run_statuses: Vec<&str> = snapshot["runs"]
+        .as_array()
+        .expect("runs")
+        .iter()
+        .map(|run| run["status"].as_str().unwrap_or_default())
+        .collect();
+    assert_eq!(
+        run_statuses,
+        vec!["cancelled", "completed", "completed"],
+        "steer interrupts run 1, then steer + queued complete: {snapshot}"
+    );
+
+    let messages = snapshot["messages"].as_array().expect("messages").clone();
+    let user_texts: Vec<&str> = messages
+        .iter()
+        .filter(|message| message["role"] == "user")
+        .map(|message| message["text"].as_str().unwrap_or_default())
+        .collect();
+    assert_eq!(
+        user_texts,
+        vec!["slow first", "steer now", "queued change"],
+        "steer jumps the queue: {messages:?}"
+    );
+    assert!(
+        messages
+            .iter()
+            .any(|message| message["text"].as_str().unwrap_or_default().contains("cancelled")),
+        "first run was interrupted: {messages:?}"
+    );
+    let invocations = std::fs::read_to_string(&log).unwrap_or_default();
+    assert_eq!(
+        invocations.matches("count=").count(),
+        3,
+        "three provider runs: {invocations}"
+    );
+    server.kill().await?;
+    Ok(())
+}
+
 /// Settings → Diffs completion: layout/file-state/colors/proactive/
 /// PR-links preferences persist as validated cookies and drive the
 /// Git panel viewer and the thread page's proactive panel.

@@ -141,13 +141,51 @@
     else open();
   }
 
+  // Effective keybindings (Settings → Keybindings overrides merged
+  // over upstream defaults) drive the palette/new-thread gestures;
+  // the hardcoded chords remain the fallback while loading or on
+  // fetch failure. `when` clauses are not evaluated here (no
+  // terminal-focus context in this shell).
+  let boundShortcuts = {
+    "commandPalette.toggle": [{ key: "k", modKey: true }],
+    "chat.new": [{ key: "n", modKey: true }],
+  };
+  fetch("/api/v1/keybindings", { credentials: "same-origin" })
+    .then((response) => (response.ok ? response.json() : []))
+    .then((bindings) => {
+      if (!Array.isArray(bindings)) return;
+      // The endpoint returns the effective (merged) list; when it
+      // carries a command at all, its bindings replace the fallback.
+      for (const command of Object.keys(boundShortcuts)) {
+        const fromServer = bindings.filter((binding) => binding.command === command);
+        if (fromServer.length) boundShortcuts[command] = fromServer.map((binding) => binding.shortcut);
+      }
+    })
+    .catch(() => {});
+
+  function shortcutMatches(event, shortcut) {
+    if (!shortcut || typeof shortcut.key !== "string") return false;
+    const keyOk = event.key.toLowerCase() === shortcut.key.toLowerCase();
+    const metaOk = shortcut.metaKey || (shortcut.modKey && isMac);
+    const ctrlOk = shortcut.ctrlKey || (shortcut.modKey && !isMac);
+    return (
+      keyOk &&
+      event.metaKey === Boolean(metaOk) &&
+      event.ctrlKey === Boolean(ctrlOk) &&
+      event.shiftKey === Boolean(shortcut.shiftKey) &&
+      event.altKey === Boolean(shortcut.altKey)
+    );
+  }
+
+  const boundTo = (command, event) => (boundShortcuts[command] || []).some((shortcut) => shortcutMatches(event, shortcut));
+
   document.addEventListener("keydown", (event) => {
-    if (event[modifier] && event.key.toLowerCase() === "k") {
+    if (boundTo("commandPalette.toggle", event)) {
       event.preventDefault();
       toggle();
       return;
     }
-    if (event[modifier] && event.key.toLowerCase() === "n" && !event.shiftKey && !event.altKey) {
+    if (boundTo("chat.new", event)) {
       const target = event.target;
       const typing = target instanceof HTMLElement &&
         (target.isContentEditable || /^(INPUT|TEXTAREA|SELECT)$/.test(target.tagName));

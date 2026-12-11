@@ -224,3 +224,38 @@ document.addEventListener("keydown", event => {
     document.querySelector('.settings-header a[href="/"]')?.click();
   }
 });
+
+// Shortcut recorder (Settings → Keybindings): the next keydown
+// becomes the chord written into the sibling key input, using the
+// stored spelling (`mod+shift+k`, `space`, `esc`, …).
+for (const button of document.querySelectorAll("[data-record-shortcut]")) {
+  button.addEventListener("click", () => {
+    const input = button.closest("form")?.querySelector("input[name='key']");
+    if (!input) return;
+    const original = button.textContent;
+    button.textContent = "Press shortcut…";
+    const capture = (event) => {
+      if (["Control", "Shift", "Alt", "Meta"].includes(event.key)) return;
+      event.preventDefault();
+      event.stopPropagation();
+      document.removeEventListener("keydown", capture, true);
+      button.textContent = original;
+      if (event.key === "Escape") return;
+      const parts = [];
+      if (event.metaKey || event.ctrlKey) parts.push("mod");
+      if (event.altKey) parts.push("alt");
+      if (event.shiftKey) parts.push("shift");
+      const key = event.key === " " ? "space" : event.key === "Escape" ? "esc" : event.key.toLowerCase();
+      if (key.length === 1 || ["arrowup", "arrowdown", "arrowleft", "arrowright", "enter", "tab", "backspace", "delete", "home", "end", "pageup", "pagedown"].includes(key) || /^f\d{1,2}$/.test(key)) {
+        parts.push(key);
+        input.value = parts.join("+");
+        input.dispatchEvent(new Event("input", { bubbles: true }));
+      }
+    };
+    document.addEventListener("keydown", capture, true);
+    setTimeout(() => {
+      document.removeEventListener("keydown", capture, true);
+      button.textContent = original;
+    }, 10000);
+  });
+}

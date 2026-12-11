@@ -8770,17 +8770,17 @@ async fn settings_pages_render_real_data_and_mutations_apply() -> Result<()> {
     let response = form(
         &router,
         "/settings/keybindings/add",
-        "key=mod%2Bshift%2Bk&command=test.command&when=".to_string(),
+        "key=mod%2Bshift%2Bk&command=sidebar.toggle&when=".to_string(),
     )
     .await?;
     assert_eq!(response.status(), StatusCode::SEE_OTHER, "{response:?}");
     let page = text(get(&router, "/settings/keybindings").await?).await?;
-    assert!(page.contains("test.command"), "{page}");
+    assert!(page.contains("sidebar.toggle"), "{page}");
     assert!(page.contains("mod+shift+k"), "{page}");
     let response = form(
         &router,
         "/settings/keybindings/remove",
-        "key=mod%2Bshift%2Bk&command=test.command&when=".to_string(),
+        "key=mod%2Bshift%2Bk&command=sidebar.toggle&when=".to_string(),
     )
     .await?;
     assert_eq!(response.status(), StatusCode::SEE_OTHER, "{response:?}");
@@ -14444,6 +14444,103 @@ echo '{{"type":"turn.completed","usage":{{"input_tokens":1,"cached_input_tokens"
         "three provider runs: {invocations}"
     );
     server.kill().await?;
+    Ok(())
+}
+
+/// Keybindings catalogue: upstream defaults render grouped with
+/// Default badges, conflicts are flagged, overrides replace a
+/// command's defaults, reset restores them, unknown commands are
+/// refused, and the effective endpoint merges defaults + overrides.
+#[tokio::test]
+async fn keybindings_catalogue_defaults_conflicts_reset_and_effective_endpoint() -> Result<()> {
+    let directory = tempfile::tempdir()?;
+    let store = Store::open(Path::new(":memory:"))?;
+    let router = Server::new(store, directory.path().join("wt"), None, None)?.router();
+
+    let page = text(get(&router, "/settings/keybindings").await?).await?;
+    for needle in [
+        "Command Palette: Toggle",
+        "mod+k",
+        "Sidebar: Toggle",
+        "mod+b",
+        "Navigation",
+        "Composer",
+        "Default",
+        "data-record-shortcut",
+    ] {
+        assert!(page.contains(needle), "missing {needle}: {page}");
+    }
+
+    // Effective endpoint carries merged defaults up front.
+    let bindings: Value = serde_json::from_str(&text(get(&router, "/api/v1/keybindings").await?).await?)?;
+    let entries = bindings.as_array().expect("bindings array");
+    assert!(entries.len() >= 90, "defaults+ jumps merged: {}", entries.len());
+    let palette = entries
+        .iter()
+        .find(|entry| entry["command"] == "commandPalette.toggle")
+        .expect("palette default");
+    assert_eq!(palette["shortcut"]["key"], "k");
+    assert_eq!(palette["shortcut"]["modKey"], true);
+
+    // Unknown commands are refused with the error rendered on the page.
+    let page = text(
+        form(
+            &router,
+            "/settings/keybindings/add",
+            "key=mod%2Bq&command=bogus.command".to_string(),
+        )
+        .await?,
+    )
+    .await?;
+    assert!(page.contains("unknown keybinding command"), "{page}");
+
+    // A conflicting unconditional mod+k for chat.new is flagged.
+    let response = form(
+        &router,
+        "/settings/keybindings/add",
+        "key=mod%2Bk&command=chat.new".to_string(),
+    )
+    .await?;
+    assert_eq!(response.status(), StatusCode::SEE_OTHER, "{response:?}");
+    let page = text(get(&router, "/settings/keybindings").await?).await?;
+    assert!(page.contains("Conflicts with"), "conflict flagged: {page}");
+
+    // Overriding sidebar.toggle replaces its default everywhere.
+    let response = form(
+        &router,
+        "/settings/keybindings/add",
+        "key=mod%2Bshift%2Bk&command=sidebar.toggle".to_string(),
+    )
+    .await?;
+    assert_eq!(response.status(), StatusCode::SEE_OTHER, "{response:?}");
+    let bindings: Value = serde_json::from_str(&text(get(&router, "/api/v1/keybindings").await?).await?)?;
+    let sidebar: Vec<&Value> = bindings
+        .as_array()
+        .expect("bindings")
+        .iter()
+        .filter(|entry| entry["command"] == "sidebar.toggle")
+        .collect();
+    assert_eq!(sidebar.len(), 1, "override replaces defaults: {sidebar:?}");
+    assert_eq!(sidebar[0]["shortcut"]["key"], "k");
+    assert_eq!(sidebar[0]["shortcut"]["shiftKey"], true);
+
+    // Reset restores the default chord.
+    let response = form(
+        &router,
+        "/settings/keybindings/reset",
+        "command=sidebar.toggle".to_string(),
+    )
+    .await?;
+    assert_eq!(response.status(), StatusCode::SEE_OTHER, "{response:?}");
+    let bindings: Value = serde_json::from_str(&text(get(&router, "/api/v1/keybindings").await?).await?)?;
+    let sidebar: Vec<&Value> = bindings
+        .as_array()
+        .expect("bindings")
+        .iter()
+        .filter(|entry| entry["command"] == "sidebar.toggle")
+        .collect();
+    assert_eq!(sidebar.len(), 1, "{sidebar:?}");
+    assert_eq!(sidebar[0]["shortcut"]["key"], "b");
     Ok(())
 }
 

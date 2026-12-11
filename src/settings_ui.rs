@@ -98,6 +98,7 @@ pub fn routes() -> Router<App> {
         .route("/settings/keybindings", get(keybindings_page))
         .route("/settings/keybindings/add", axum::routing::post(keybinding_add))
         .route("/settings/keybindings/remove", axum::routing::post(keybinding_remove))
+        .route("/settings/keybindings/reset", axum::routing::post(keybinding_reset))
         .route("/settings/general", get(general_page).post(general_form))
         .route("/settings/chat", get(chat_page).post(chat_form))
         .route("/settings/diffs", get(diffs_page).post(diffs_form))
@@ -7237,6 +7238,88 @@ async fn connections_page(State(app): State<App>, req: Request) -> SettingsResul
 // Keybindings (over the persisted rule store the WS handlers already use)
 // ---------------------------------------------------------------------------
 
+/// Normalized chord for conflict detection: modifier tokens collapse
+/// mod/cmd/ctrl/meta into one class (the upstream comparison is
+/// platform-relative; this shell badge is advisory, so potential
+/// collisions across those spellings are reported).
+fn keybinding_chord_key(key: &str) -> String {
+    let mut modifiers: Vec<String> = Vec::new();
+    let mut plain: Vec<String> = Vec::new();
+    for token in key.split('+') {
+        let token = token.trim().to_lowercase();
+        match token.as_str() {
+            "mod" | "cmd" | "command" | "meta" | "ctrl" | "control" => {
+                if !modifiers.contains(&"mod".to_string()) {
+                    modifiers.push("mod".to_string());
+                }
+            }
+            "alt" | "option" => modifiers.push("alt".to_string()),
+            "shift" => modifiers.push("shift".to_string()),
+            "" => {}
+            other => plain.push(other.to_string()),
+        }
+    }
+    modifiers.sort();
+    plain.sort();
+    modifiers.into_iter().chain(plain).collect::<Vec<_>>().join("+")
+}
+
+/// Per-rule conflict labels over the effective binding list: same
+/// normalized chord whose `when` clauses overlap (equal, or either
+/// unconditional).
+fn keybinding_conflicts(rules: &[Value]) -> Vec<Vec<String>> {
+    let when_of = |rule: &Value| {
+        rule.get("when")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .unwrap_or_default()
+            .to_string()
+    };
+    let chord_of = |rule: &Value| {
+        keybinding_chord_key(rule.get("key").and_then(Value::as_str).unwrap_or_default())
+    };
+    rules
+        .iter()
+        .enumerate()
+        .map(|(index, rule)| {
+            let mut labels = Vec::new();
+            for (other_index, other) in rules.iter().enumerate() {
+                if other_index == index || chord_of(other) != chord_of(rule) {
+                    continue;
+                }
+                let (when, other_when) = (when_of(rule), when_of(other));
+                if when.is_empty() || other_when.is_empty() || when == other_when {
+                    labels.push(crate::ws::keybinding_command_label(
+                        other.get("command").and_then(Value::as_str).unwrap_or_default(),
+                    ));
+                }
+            }
+            labels
+        })
+        .collect()
+}
+
+const KEYBINDING_GROUPS: &[(&str, &[&str])] = &[
+    (
+        "Navigation",
+        &[
+            "navigation",
+            "sidebar",
+            "rightPanel",
+            "commandPalette",
+            "filePicker",
+            "projectSearch",
+            "editor",
+        ],
+    ),
+    ("Threads", &["thread", "chat", "pullRequest"]),
+    ("Composer", &["composer", "modelPicker"]),
+    ("Terminal", &["terminal"]),
+    ("Preview & diff", &["preview", "diff"]),
+    ("Appearance", &["theme", "appearance", "themeEditor"]),
+    ("Project scripts", &["script"]),
+];
+
 fn render_keybindings(
     app: &App,
     theme: ThemeMode,
@@ -7248,8 +7331,9 @@ fn render_keybindings(
     let alert = settings_alert(error);
     let mut rows = String::new();
     rows.push_str("<p class=\"form-hint\">Custom rules are stored on this \
-                    server and served to clients through the server config. \
-                    The web UI itself executes no bindings; clients that \
+                    server and replace every default for their command in \
+                    clients that read the server config. The web UI itself \
+                    executes no bindings besides the palette; clients that \
                     read the config apply them.</p>");
     if rules.is_empty() {
         rows.push_str(&settings_row(
@@ -7316,22 +7400,160 @@ fn render_keybindings(
             control.as_deref(),
         ));
     }
+
+    // Catalogue: every effective binding (defaults merged with
+    // overrides), grouped as upstream groups them.
+    let effective = crate::ws::effective_keybinding_rules(app).map_err(ApiError::bad)?;
+    let defaults = crate::ws::default_keybinding_rules();
+    let is_default = |rule: &Value| {
+        defaults.iter().any(|default| {
+            default.get("command") == rule.get("command")
+                && default.get("key") == rule.get("key")
+                && default.get("when") == rule.get("when")
+        })
+    };
+    let overridden: std::collections::HashSet<String> = rules
+        .iter()
+        .filter_map(|rule| rule.get("command").and_then(Value::as_str).map(str::to_string))
+        .collect();
+    let conflicts = keybinding_conflicts(&effective);
+    let mut catalogue = String::new();
+    for (group_title, prefixes) in KEYBINDING_GROUPS {
+        let mut group_rows: Vec<(usize, &Value)> = effective
+            .iter()
+            .enumerate()
+            .filter(|(_, rule)| {
+                let command = rule.get("command").and_then(Value::as_str).unwrap_or_default();
+                let prefix = command.split('.').next().unwrap_or_default();
+                prefixes.contains(&prefix)
+            })
+            .collect();
+        if group_rows.is_empty() {
+            continue;
+        }
+        group_rows.sort_by(|(_, left), (_, right)| {
+            let label_of = |rule: &Value| {
+                crate::ws::keybinding_command_label(
+                    rule.get("command").and_then(Value::as_str).unwrap_or_default(),
+                )
+            };
+            label_of(left)
+                .cmp(&label_of(right))
+                .then_with(|| {
+                    left.get("key")
+                        .and_then(Value::as_str)
+                        .unwrap_or_default()
+                        .cmp(right.get("key").and_then(Value::as_str).unwrap_or_default())
+                })
+        });
+        let _ = write!(
+            catalogue,
+            "<h3 class=\"settings-subsection-title\">{}</h3>",
+            esc(group_title)
+        );
+        for (index, rule) in group_rows {
+            let key = rule.get("key").and_then(Value::as_str).unwrap_or_default();
+            let command = rule.get("command").and_then(Value::as_str).unwrap_or_default();
+            let when = rule.get("when").and_then(Value::as_str).unwrap_or_default();
+            let mut description = format!(
+                "<code>{}</code> · <code>{}</code> · {}",
+                esc(command),
+                esc(key),
+                if when.is_empty() {
+                    "always".to_string()
+                } else {
+                    format!("when <code>{}</code>", esc(when))
+                },
+            );
+            if is_default(rule) {
+                description.push_str(" <span class=\"badge\">Default</span>");
+            }
+            if !conflicts[index].is_empty() {
+                let _ = write!(
+                    description,
+                    " <span class=\"badge\">Conflicts with {}</span>",
+                    esc(&conflicts[index].join(", "))
+                );
+            }
+            let control = if operate {
+                let reset = if overridden.contains(command) {
+                    format!(
+                        "<form class=\"inline-form\" method=\"post\" action=\"/settings/keybindings/reset\">\
+                         <input type=\"hidden\" name=\"command\" value=\"{}\">\
+                         <button class=\"btn\" type=\"submit\">Reset to default</button></form>",
+                        esc(command),
+                    )
+                } else {
+                    String::new()
+                };
+                Some(format!(
+                    "<form class=\"inline-form\" method=\"post\" action=\"/settings/keybindings/add\">\
+                     <input type=\"hidden\" name=\"replace_key\" value=\"{}\">\
+                     <input type=\"hidden\" name=\"replace_command\" value=\"{}\">\
+                     <input type=\"hidden\" name=\"replace_when\" value=\"{}\">\
+                     <input name=\"key\" value=\"{}\" aria-label=\"Keybinding for {}\"> \
+                     <button class=\"btn\" type=\"button\" data-record-shortcut>Record</button> \
+                     <input name=\"when\" value=\"{}\" placeholder=\"When\" aria-label=\"When expression for {}\"> \
+                     <button class=\"btn\" type=\"submit\">Save</button></form>{reset}",
+                    esc(key),
+                    esc(command),
+                    esc(when),
+                    esc(key),
+                    esc(&crate::ws::keybinding_command_label(command)),
+                    esc(when),
+                    esc(&crate::ws::keybinding_command_label(command)),
+                    reset = reset,
+                ))
+            } else {
+                None
+            };
+            catalogue.push_str(&settings_row(
+                &esc(&crate::ws::keybinding_command_label(command)),
+                Some(&description),
+                control.as_deref(),
+            ));
+        }
+    }
+    rows.push_str(&catalogue);
+
     let mut content = format!(
         "{}{}",
         alert,
         settings_section("keybindings", "Keybindings", true, &rows)
     );
     if operate {
-        let form = "<form method=\"post\" action=\"/settings/keybindings/add\">\
+        let mut options = String::new();
+        let mut catalogue_commands = crate::ws::keybinding_catalogue_commands();
+        catalogue_commands.sort_by(|left, right| {
+            crate::ws::keybinding_command_label(left)
+                .cmp(&crate::ws::keybinding_command_label(right))
+        });
+        for command in &catalogue_commands {
+            let _ = write!(
+                options,
+                "<option value=\"{}\">{}</option>",
+                esc(command),
+                esc(&format!(
+                    "{} ({})",
+                    crate::ws::keybinding_command_label(command),
+                    command
+                )),
+            );
+        }
+        let form = format!(
+            "<form method=\"post\" action=\"/settings/keybindings/add\">\
              <label>Shortcut <input name=\"key\" placeholder=\"mod+shift+k\" required></label> \
-             <label>Command <input name=\"command\" placeholder=\"command.id\" required></label> \
+             <button class=\"btn\" type=\"button\" data-record-shortcut>Record</button> \
+             <label>Command <input name=\"command\" list=\"keybinding-commands\" placeholder=\"command.id\" required></label> \
+             <datalist id=\"keybinding-commands\">{options}</datalist> \
              <label>When (optional) <input name=\"when\"></label> \
-             <button class=\"btn\" type=\"submit\">Add keybinding</button></form>";
+             <button class=\"btn\" type=\"submit\">Add keybinding</button></form>"
+        );
         content.push_str(&settings_section(
             "keybindings-new",
             &tr(locale, "new_keybinding"),
             true,
-            form,
+            &form,
         ));
     }
     Ok(Html(render_shell(
@@ -7356,6 +7578,12 @@ struct KeybindingForm {
     command: String,
     #[serde(default)]
     when: String,
+    #[serde(default)]
+    replace_key: String,
+    #[serde(default)]
+    replace_command: String,
+    #[serde(default)]
+    replace_when: String,
 }
 
 async fn keybinding_add(
@@ -7375,6 +7603,13 @@ async fn keybinding_add(
     let when = form.when.trim();
     if !when.is_empty() {
         payload["when"] = json!(when);
+    }
+    if !form.replace_command.trim().is_empty() {
+        payload["replace"] = json!({
+            "key": form.replace_key,
+            "command": form.replace_command,
+            "when": form.replace_when,
+        });
     }
     match crate::ws::upsert_keybinding(&app, &payload).await {
         Ok(_) => Redirect::to("/settings/keybindings").into_response(),
@@ -7400,6 +7635,33 @@ async fn keybinding_remove(
     }
     let payload = json!({ "key": form.key, "command": form.command, "when": form.when });
     match crate::ws::remove_keybinding(&app, &payload).await {
+        Ok(_) => Redirect::to("/settings/keybindings").into_response(),
+        Err(error) => match render_keybindings(&app, theme, locale, true, Some(&error)) {
+            Ok(html) => html.into_response(),
+            Err(error) => error.into_response(),
+        },
+    }
+}
+
+#[derive(Deserialize)]
+struct KeybindingResetForm {
+    command: String,
+}
+
+async fn keybinding_reset(
+    State(app): State<App>,
+    headers: HeaderMap,
+    Extension(principal): Extension<Principal>,
+    Form(form): Form<KeybindingResetForm>,
+) -> Response {
+    let theme = theme_from_headers(&headers);
+    let locale = locale_for_request(&app, &headers);
+    if !principal.operates() {
+        return operate_forbidden(&app, theme, locale, "/settings/keybindings", "settings_keybindings", |a, t, locale, op, e| {
+            render_keybindings(a, t, locale, op, e)
+        });
+    }
+    match crate::ws::reset_keybinding_command(&app, form.command.trim()).await {
         Ok(_) => Redirect::to("/settings/keybindings").into_response(),
         Err(error) => match render_keybindings(&app, theme, locale, true, Some(&error)) {
             Ok(html) => html.into_response(),

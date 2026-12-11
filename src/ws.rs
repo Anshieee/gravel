@@ -14596,6 +14596,280 @@ pub(crate) fn raw_keybinding_rules(app: &App) -> Result<Vec<Value>, String> {
     })
 }
 
+/// Upstream default keybindings (`DEFAULT_KEYBINDINGS` in
+/// `packages/shared/src/keybindings.ts`): `(key, command, when)`.
+/// Jump commands (`thread.jump.N` / `modelPicker.jump.N`) expand in
+/// `default_keybinding_rules`.
+const DEFAULT_KEYBINDINGS_TABLE: &[(&str, &str, Option<&str>)] = &[
+    ("mod+b", "sidebar.toggle", None),
+    ("f6", "workspace.focusNext", None),
+    ("shift+f6", "workspace.focusPrevious", None),
+    ("mod+f6", "workspace.focusNext", None),
+    ("mod+shift+f6", "workspace.focusPrevious", None),
+    ("mod+[", "navigation.back", Some("!terminalFocus")),
+    ("mod+]", "navigation.forward", Some("!terminalFocus")),
+    ("mod+j", "terminal.toggle", None),
+    ("mod+alt+b", "rightPanel.toggle", None),
+    ("mod+alt+e", "rightPanel.toggleMaximized", None),
+    ("mod+shift+b", "threadPanel.toggle", Some("!terminalFocus")),
+    ("mod+t", "rightPanel.new", Some("rightPanelOpen && !terminalFocus")),
+    ("mod+d", "terminal.split", Some("terminalFocus")),
+    ("mod+shift+d", "terminal.splitVertical", Some("terminalFocus")),
+    ("mod+shift+d", "composer.dictation", Some("!terminalFocus")),
+    ("mod+n", "terminal.new", Some("terminalFocus")),
+    ("mod+w", "terminal.close", Some("terminalFocus")),
+    ("ctrl+alt+[", "terminal.previous", Some("terminalFocus && !isMac")),
+    ("ctrl+alt+]", "terminal.next", Some("terminalFocus && !isMac")),
+    ("mod+w", "rightPanel.close", Some("!terminalFocus")),
+    ("mod+shift+t", "view.reopenClosed", None),
+    ("mod+d", "diff.toggle", Some("!terminalFocus")),
+    ("mod+shift+j", "preview.toggle", None),
+    ("mod+r", "preview.refresh", Some("previewFocus")),
+    ("mod+l", "preview.focusUrl", Some("previewFocus")),
+    ("mod+=", "preview.zoomIn", Some("previewFocus")),
+    ("mod++", "preview.zoomIn", Some("previewFocus")),
+    ("mod+-", "preview.zoomOut", Some("previewFocus")),
+    ("mod+0", "preview.resetZoom", Some("previewFocus")),
+    ("mod+f", "preview.find", Some("previewFocus")),
+    ("mod+k", "commandPalette.toggle", Some("!terminalFocus")),
+    ("mod+p", "filePicker.toggle", Some("!terminalFocus")),
+    ("mod+shift+f", "projectSearch.toggle", Some("!terminalFocus")),
+    ("mod+u", "usage.open", Some("!terminalFocus")),
+    ("mod+alt+a", "theme.select", Some("!terminalFocus")),
+    ("mod+alt+shift+a", "appearance.cycle", Some("!terminalFocus")),
+    ("mod+alt+shift+t", "themeEditor.toggle", None),
+    ("mod+s", "composer.stash", Some("!terminalFocus")),
+    ("mod+shift+enter", "thread.steerQueuedMessage", Some("!terminalFocus")),
+    ("alt+arrowup", "thread.editQueuedMessage", Some("composerFocus")),
+    ("mod+enter", "composer.sendAlternate", Some("composerFocus && turnRunning")),
+    ("mod+enter", "composer.sendBackground", Some("composerFocus && draftThreadRoute")),
+    ("mod+alt+enter", "composer.sendBackground", Some("composerFocus && draftThreadRoute")),
+    ("mod+alt+enter", "composer.sendAndNewThread", Some("composerFocus && !draftThreadRoute")),
+    ("mod+enter", "composer.sendAndNextThread", Some("composerFocus && !draftThreadRoute && !turnRunning")),
+    ("ctrl+enter", "thread.steerQueuedMessage", Some("!terminalFocus && (!editableFocus || composerFocus) && (isMac || !composerFocus || composerEmpty)")),
+    ("mod+n", "chat.new", Some("!terminalFocus")),
+    ("mod+shift+o", "chat.new", Some("!terminalFocus")),
+    ("mod+shift+n", "chat.newLocal", Some("!terminalFocus")),
+    ("mod+alt+n", "chat.newWithoutProject", Some("!terminalFocus")),
+    ("mod+f", "chat.find", Some("!terminalFocus && !previewFocus")),
+    ("mod+shift+m", "modelPicker.toggle", Some("!terminalFocus")),
+    ("mod+shift+h", "composer.host", Some("!terminalFocus")),
+    ("mod+shift+e", "composer.effort", Some("!terminalFocus")),
+    ("mod+shift+a", "composer.mode", Some("!terminalFocus")),
+    ("mod+shift+x", "composer.workspace", Some("!terminalFocus")),
+    ("mod+shift+g", "composer.branch", Some("!terminalFocus")),
+    ("mod+shift+l", "composer.previousWorktree", Some("!terminalFocus")),
+    ("mod+shift+k", "pullRequest.copyNumber", Some("!terminalFocus")),
+    ("mod+shift+arrowup", "modelPicker.previousProvider", Some("modelPickerOpen")),
+    ("mod+shift+arrowdown", "modelPicker.nextProvider", Some("modelPickerOpen")),
+    ("mod+o", "editor.openFavorite", None),
+    ("mod+shift+[", "thread.previous", None),
+    ("mod+shift+]", "thread.next", None),
+    ("cmd+shift+[", "terminal.previous", Some("terminalFocus && isMac")),
+    ("cmd+shift+]", "terminal.next", Some("terminalFocus && isMac")),
+    ("mod+shift+c", "thread.copyReference", Some("!terminalFocus")),
+    ("mod+shift+s", "thread.settle", Some("!terminalFocus")),
+    ("mod+shift+p", "thread.pin", Some("!terminalFocus")),
+    ("mod+z", "thread.undo", Some("!terminalFocus && !editableFocus")),
+    ("c", "usage.cost", Some("usagePageOpen")),
+    ("t", "usage.tokens", Some("usagePageOpen")),
+    ("l", "usage.limits", Some("usagePageOpen")),
+    ("mod+shift+1", "usage.period.day", Some("usagePageOpen")),
+    ("mod+shift+2", "usage.period.week", Some("usagePageOpen")),
+    ("mod+shift+3", "usage.period.month", Some("usagePageOpen")),
+    ("mod+shift+4", "usage.period.quarter", Some("usagePageOpen")),
+];
+
+/// The full default rule set (upstream `DEFAULT_KEYBINDINGS` plus the
+/// generated thread/model-picker jump commands) as stored-rule JSON.
+pub(crate) fn default_keybinding_rules() -> Vec<Value> {
+    let mut rules: Vec<Value> = DEFAULT_KEYBINDINGS_TABLE
+        .iter()
+        .map(|(key, command, when)| {
+            let mut rule = json!({ "key": key, "command": command });
+            if let Some(when) = when {
+                rule["when"] = json!(when);
+            }
+            rule
+        })
+        .collect();
+    for index in 1..=9 {
+        rules.push(json!({
+            "key": format!("mod+{index}"),
+            "command": format!("thread.jump.{index}"),
+            "when": "!modelPickerOpen && isDesktop",
+        }));
+        rules.push(json!({
+            "key": format!("mod+{index}"),
+            "command": format!("modelPicker.jump.{index}"),
+            "when": "modelPickerOpen && isDesktop",
+        }));
+    }
+    rules
+}
+
+/// Every command the catalogue names (static commands plus the
+/// generated jump commands), for validation and pickers.
+pub(crate) fn keybinding_catalogue_commands() -> Vec<&'static str> {
+    let mut commands: Vec<&'static str> = Vec::new();
+    for (_, command, _) in DEFAULT_KEYBINDINGS_TABLE {
+        if !commands.contains(command) {
+            commands.push(command);
+        }
+    }
+    for index in 1..=9 {
+        commands.push(match index {
+            1 => "thread.jump.1",
+            2 => "thread.jump.2",
+            3 => "thread.jump.3",
+            4 => "thread.jump.4",
+            5 => "thread.jump.5",
+            6 => "thread.jump.6",
+            7 => "thread.jump.7",
+            8 => "thread.jump.8",
+            _ => "thread.jump.9",
+        });
+        commands.push(match index {
+            1 => "modelPicker.jump.1",
+            2 => "modelPicker.jump.2",
+            3 => "modelPicker.jump.3",
+            4 => "modelPicker.jump.4",
+            5 => "modelPicker.jump.5",
+            6 => "modelPicker.jump.6",
+            7 => "modelPicker.jump.7",
+            8 => "modelPicker.jump.8",
+            _ => "modelPicker.jump.9",
+        });
+    }
+    commands
+}
+
+/// Upstream `KeybindingCommand` validity: a catalogue command, or
+/// `script.<id>.run` with a 1–24 char `[a-z0-9][a-z0-9-]*` id.
+pub(crate) fn keybinding_command_valid(command: &str) -> bool {
+    if keybinding_catalogue_commands().contains(&command) {
+        return true;
+    }
+    let Some(id) = command
+        .strip_prefix("script.")
+        .and_then(|rest| rest.strip_suffix(".run"))
+    else {
+        return false;
+    };
+    !id.is_empty()
+        && id.chars().count() <= 24
+        && id.chars().next().is_some_and(|c| c.is_ascii_lowercase() || c.is_ascii_digit())
+        && id.chars().all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || c == '-')
+}
+
+fn keybinding_title_segment(segment: &str) -> String {
+    let mut spaced = String::new();
+    let mut previous: Option<char> = None;
+    for ch in segment.chars() {
+        if ch.is_uppercase()
+            && previous.is_some_and(|prev| prev.is_ascii_lowercase() || prev.is_ascii_digit())
+        {
+            spaced.push(' ');
+        }
+        spaced.push(ch);
+        previous = Some(ch);
+    }
+    spaced
+        .split(|c: char| c == '-' || c == '_' || c.is_whitespace())
+        .filter(|word| !word.is_empty())
+        .map(|word| {
+            let mut chars = word.chars();
+            match chars.next() {
+                Some(first) => first.to_uppercase().collect::<String>() + chars.as_str(),
+                None => String::new(),
+            }
+        })
+        .collect::<Vec<_>>()
+        .join(" ")
+}
+
+/// Upstream `commandLabel`: explicit map for the commands whose
+/// labels differ from the segment fallback, jump/script patterns,
+/// then title-cased dot segments.
+pub(crate) fn keybinding_command_label(command: &str) -> String {
+    let labelled = match command {
+        "workspace.focusNext" => "Focus Next Workspace Area",
+        "workspace.focusPrevious" => "Focus Previous Workspace Area",
+        "composer.sendAlternate" => "Composer: Opposite Queue or Steer Action",
+        "composer.sendBackground" => "Composer: Start in Background",
+        "composer.sendAndNewThread" => "Composer: Send and Start New Thread",
+        "composer.sendAndNextThread" => "Composer: Send and Go to Next Thread",
+        "composer.dictation" => "Composer: Start or Finish Dictation",
+        "thread.steerQueuedMessage" => "Queue: Send First Queued Message",
+        "thread.editQueuedMessage" => "Queue: Edit Last Queued Message",
+        "thread.copyReference" => "Pull Request: Copy Link or Thread",
+        "usage.cost" => "Usage: Cost",
+        "usage.tokens" => "Usage: Tokens",
+        "usage.limits" => "Usage: Limits",
+        "usage.period.day" => "Usage: Period: Past 24h",
+        "usage.period.week" => "Usage: Period: 7 days",
+        "usage.period.month" => "Usage: Period: 30 days",
+        "usage.period.quarter" => "Usage: Period: 90 days",
+        "view.reopenClosed" => "Reopen Closed Tab",
+        "preview.find" => "Preview: Find on Page",
+        _ => "",
+    };
+    if !labelled.is_empty() {
+        return labelled.to_string();
+    }
+    if let Some(n) = command.strip_prefix("thread.jump.") {
+        return format!("Thread: Jump: {n}");
+    }
+    if let Some(n) = command.strip_prefix("modelPicker.jump.") {
+        return format!("Model Picker: Jump: {n}");
+    }
+    if let Some(name) = command
+        .strip_prefix("script.")
+        .and_then(|rest| rest.strip_suffix(".run"))
+    {
+        return format!("Run Script: {}", keybinding_title_segment(name));
+    }
+    command
+        .split('.')
+        .map(keybinding_title_segment)
+        .collect::<Vec<_>>()
+        .join(": ")
+}
+
+/// Effective rules (upstream `mergeWithDefaultKeybindings`): stored
+/// rules replace every default for commands they name; the merged
+/// list caps at the last 256 rules.
+pub(crate) fn effective_keybinding_rules(app: &App) -> Result<Vec<Value>, String> {
+    let custom = raw_keybinding_rules(app)?;
+    let overridden: std::collections::HashSet<String> = custom
+        .iter()
+        .filter_map(|rule| rule.get("command").and_then(Value::as_str).map(str::to_string))
+        .collect();
+    let mut merged: Vec<Value> = default_keybinding_rules()
+        .into_iter()
+        .filter(|rule| {
+            !rule
+                .get("command")
+                .and_then(Value::as_str)
+                .is_some_and(|command| overridden.contains(command))
+        })
+        .collect();
+    merged.extend(custom);
+    if merged.len() > 256 {
+        merged = merged.split_off(merged.len() - 256);
+    }
+    Ok(merged)
+}
+
+/// Effective resolved bindings for clients that execute commands
+/// (the web palette): defaults merged with stored overrides.
+pub(crate) fn effective_keybindings_value(app: &App) -> Value {
+    match effective_keybinding_rules(app) {
+        Ok(rules) => Value::Array(resolved_keybindings(&rules)),
+        Err(_) => json!([]),
+    }
+}
+
 pub(crate) fn resolved_keybindings(rules: &[Value]) -> Vec<Value> {
     rules
         .iter()
@@ -14603,10 +14877,19 @@ pub(crate) fn resolved_keybindings(rules: &[Value]) -> Vec<Value> {
             let obj = rule.as_object()?;
             let command = obj.get("command")?.as_str()?;
             let key = obj.get("key").and_then(Value::as_str).unwrap_or("");
-            Some(json!({
+            let mut entry = json!({
                 "command": command,
                 "shortcut": shortcut_from_value(key),
-            }))
+            });
+            if let Some(when) = obj
+                .get("when")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|when| !when.is_empty())
+            {
+                entry["when"] = json!(when);
+            }
+            Some(entry)
         })
         .collect()
 }
@@ -14643,8 +14926,21 @@ fn persist_keybindings(app: &App, rules: Vec<Value>) -> Result<Value, String> {
 }
 
 pub(crate) async fn upsert_keybinding(app: &App, payload: &Value) -> Result<Value, String> {
-    let key = payload_str(payload, "key")?.to_string();
-    let command = payload_str(payload, "command")?.to_string();
+    let key = payload_str(payload, "key")?.trim().to_string();
+    let command = payload_str(payload, "command")?.trim().to_string();
+    if key.is_empty() || key.chars().count() > 64 {
+        return Err("keybinding key must be 1-64 characters".to_string());
+    }
+    if !keybinding_command_valid(&command) {
+        return Err(format!("unknown keybinding command: {command}"));
+    }
+    if payload
+        .get("when")
+        .and_then(Value::as_str)
+        .is_some_and(|when| when.chars().count() > 256)
+    {
+        return Err("keybinding when clause is too long".to_string());
+    }
     let when = payload
         .get("when")
         .and_then(Value::as_str)
@@ -14677,6 +14973,14 @@ pub(crate) async fn remove_keybinding(app: &App, payload: &Value) -> Result<Valu
     let target = rule_identity(payload);
     let mut rules = raw_keybinding_rules(app)?;
     rules.retain(|rule| rule_identity(rule) != target);
+    persist_keybindings(app, rules)
+}
+
+/// Remove every stored override for one command, restoring its
+/// upstream defaults in the effective set.
+pub(crate) async fn reset_keybinding_command(app: &App, command: &str) -> Result<Value, String> {
+    let mut rules = raw_keybinding_rules(app)?;
+    rules.retain(|rule| rule.get("command").and_then(Value::as_str) != Some(command));
     persist_keybindings(app, rules)
 }
 

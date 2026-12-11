@@ -339,6 +339,7 @@ impl Server {
             .route("/api/v1/threads", get(threads).post(thread_json))
             .route("/api/v1/threads/{id}", get(snapshot).post(settings_json))
             .route("/api/v1/skills", get(skills_json))
+            .route("/api/v1/keybindings", get(keybindings_json))
             .route("/api/v1/threads/{id}/send", post(send_json))
             .route("/api/v1/threads/{id}/delegate", post(delegate_json))
             .route("/api/v1/threads/{id}/queue/start", post(start_queue_json))
@@ -1919,6 +1920,12 @@ async fn settings_form(
     Form(form): Form<Settings>,
 ) -> Response {
     thread_response(id, app.update_thread(id, form))
+}
+
+/// Effective keybindings (defaults merged with stored overrides)
+/// for clients that execute commands, e.g. the web palette.
+async fn keybindings_json(State(app): State<App>) -> Json<serde_json::Value> {
+    Json(crate::ws::effective_keybindings_value(&app))
 }
 
 async fn skills_json(State(app): State<App>) -> WebResult<Json<serde_json::Value>> {

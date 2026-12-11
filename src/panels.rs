@@ -2782,86 +2782,1191 @@ async fn render_forge_panel(
     panel(locale, label, thread, &body)
 }
 
+/// Global pull-request inbox (`_chat.pull-requests.tsx`): the
+/// server-rendered analogue of upstream's `PullRequestsPage`. Query
+/// params mirror upstream's search schema (`validateSearch`): invalid
+/// values fall back to the defaults instead of erroring. Reads run
+/// through the same `pullRequests.*` handlers as the WS transport
+/// (`ws::pull_requests_list` et al.), with upstream's local query
+/// matching, grouping and sort rankings (`pullRequestList.logic`)
+/// applied over the merged entries.
+#[derive(Deserialize, Default)]
+struct PullRequestInboxQuery {
+    involvement: Option<String>,
+    state: Option<String>,
+    sort: Option<String>,
+    q: Option<String>,
+    repository: Option<String>,
+    number: Option<i64>,
+    #[serde(rename = "projectId")]
+    project_id: Option<String>,
+    host: Option<String>,
+    #[serde(rename = "selectedProjectId")]
+    selected_project_id: Option<String>,
+    #[serde(rename = "selectedNumber")]
+    selected_number: Option<i64>,
+    #[serde(rename = "selectedRepository")]
+    selected_repository: Option<String>,
+    #[serde(rename = "selectedHost")]
+    selected_host: Option<String>,
+    draft: Option<String>,
+    review: Option<String>,
+    checks: Option<String>,
+    author: Option<String>,
+    labels: Option<Vec<String>>,
+    cursor: Option<usize>,
+}
+
+#[derive(Clone, Debug)]
+struct PrInboxRef {
+    project_id: i64,
+    repository: String,
+    number: i64,
+    host: Option<String>,
+}
+
+#[derive(Clone, Debug)]
+struct PrInboxParams {
+    involvement: String,
+    state: String,
+    sort: String,
+    q: String,
+    repository: Option<String>,
+    number: Option<i64>,
+    project_id: Option<i64>,
+    host: Option<String>,
+    draft: Option<String>,
+    review: Option<String>,
+    checks: Option<String>,
+    author: Option<String>,
+    labels: Vec<String>,
+    selected: Option<PrInboxRef>,
+    cursor: usize,
+}
+
+fn pr_bound_text(value: Option<&str>, max_chars: usize) -> Option<String> {
+    let text = value?.trim();
+    if text.is_empty() {
+        return None;
+    }
+    Some(text.chars().take(max_chars).collect())
+}
+
+fn pr_positive_id(value: Option<&str>) -> Option<i64> {
+    value
+        .and_then(|text| text.trim().parse::<i64>().ok())
+        .filter(|id| *id > 0)
+}
+
+fn normalize_pr_inbox(query: &PullRequestInboxQuery) -> PrInboxParams {
+    let involvement = match query.involvement.as_deref() {
+        Some("reviewing") => "reviewing".to_string(),
+        Some("authored") => "authored".to_string(),
+        _ => "all".to_string(),
+    };
+    let state = match query.state.as_deref() {
+        Some("closed") => "closed".to_string(),
+        Some("merged") => "merged".to_string(),
+        Some("all") => "all".to_string(),
+        _ => "open".to_string(),
+    };
+    let sort = match query.sort.as_deref() {
+        Some(s @ ("ready" | "blocked" | "updated" | "newest" | "oldest" | "largest" | "smallest")) => {
+            s.to_string()
+        }
+        _ => "ready".to_string(),
+    };
+    let q = pr_bound_text(query.q.as_deref(), 200).unwrap_or_default();
+    let mut labels: Vec<String> = Vec::new();
+    if let Some(raw_labels) = &query.labels {
+        for raw in raw_labels {
+            for part in raw.split(',') {
+                if let Some(label) = pr_bound_text(Some(part), 200)
+                    && !labels.iter().any(|seen| seen.eq_ignore_ascii_case(&label))
+                {
+                    labels.push(label);
+                }
+            }
+            if labels.len() >= 10 {
+                break;
+            }
+        }
+    }
+    labels.truncate(10);
+    let selected = match (
+        pr_positive_id(query.selected_project_id.as_deref()),
+        query.selected_number.filter(|number| *number > 0),
+        pr_bound_text(query.selected_repository.as_deref(), 200),
+    ) {
+        (Some(project_id), Some(number), Some(repository)) => Some(PrInboxRef {
+            project_id,
+            repository,
+            number,
+            host: pr_bound_text(query.selected_host.as_deref(), 200),
+        }),
+        _ => None,
+    };
+    PrInboxParams {
+        involvement,
+        state,
+        sort,
+        q,
+        repository: pr_bound_text(query.repository.as_deref(), 200),
+        number: query.number.filter(|number| *number > 0),
+        project_id: pr_positive_id(query.project_id.as_deref()),
+        host: pr_bound_text(query.host.as_deref(), 200),
+        draft: matches!(query.draft.as_deref(), Some("only" | "hide"))
+            .then(|| query.draft.clone().unwrap()),
+        review: matches!(
+            query.review.as_deref(),
+            Some("approved" | "changes-requested" | "review-required" | "none")
+        )
+        .then(|| query.review.clone().unwrap()),
+        checks: matches!(query.checks.as_deref(), Some("passing" | "failing"))
+            .then(|| query.checks.clone().unwrap()),
+        author: pr_bound_text(query.author.as_deref(), 200),
+        labels,
+        selected,
+        cursor: query.cursor.unwrap_or(0),
+    }
+}
+
+fn pr_url_encode(value: &str) -> String {
+    let mut out = String::new();
+    for byte in value.bytes() {
+        match byte {
+            b'A'..=b'Z' | b'a'..=b'z' | b'0'..=b'9' | b'-' | b'_' | b'.' | b'~' => {
+                out.push(byte as char)
+            }
+            _ => {
+                let _ = write!(out, "%{byte:02X}");
+            }
+        }
+    }
+    out
+}
+
+fn pr_inbox_href(params: &PrInboxParams) -> String {
+    let mut pairs: Vec<(&str, String)> = Vec::new();
+    if params.involvement != "all" {
+        pairs.push(("involvement", params.involvement.clone()));
+    }
+    if params.state != "open" {
+        pairs.push(("state", params.state.clone()));
+    }
+    if params.sort != "ready" {
+        pairs.push(("sort", params.sort.clone()));
+    }
+    if !params.q.is_empty() {
+        pairs.push(("q", params.q.clone()));
+    }
+    if let Some(repository) = &params.repository {
+        pairs.push(("repository", repository.clone()));
+    }
+    if let Some(number) = params.number {
+        pairs.push(("number", number.to_string()));
+    }
+    if let Some(project_id) = params.project_id {
+        pairs.push(("projectId", project_id.to_string()));
+    }
+    if let Some(host) = &params.host {
+        pairs.push(("host", host.clone()));
+    }
+    if let Some(draft) = &params.draft {
+        pairs.push(("draft", draft.clone()));
+    }
+    if let Some(review) = &params.review {
+        pairs.push(("review", review.clone()));
+    }
+    if let Some(checks) = &params.checks {
+        pairs.push(("checks", checks.clone()));
+    }
+    if let Some(author) = &params.author {
+        pairs.push(("author", author.clone()));
+    }
+    if !params.labels.is_empty() {
+        pairs.push(("labels", params.labels.join(",")));
+    }
+    if let Some(selected) = &params.selected {
+        pairs.push(("selectedProjectId", selected.project_id.to_string()));
+        pairs.push(("selectedNumber", selected.number.to_string()));
+        pairs.push(("selectedRepository", selected.repository.clone()));
+        if let Some(host) = &selected.host {
+            pairs.push(("selectedHost", host.clone()));
+        }
+    }
+    if params.cursor > 0 {
+        pairs.push(("cursor", params.cursor.to_string()));
+    }
+    if pairs.is_empty() {
+        return "/pull-requests".to_string();
+    }
+    let query = pairs
+        .iter()
+        .map(|(key, value)| format!("{key}={}", pr_url_encode(value)))
+        .collect::<Vec<_>>()
+        .join("&");
+    format!("/pull-requests?{query}")
+}
+
+type PrEntry = serde_json::Value;
+
+fn pr_entry_str<'a>(entry: &'a PrEntry, key: &str) -> &'a str {
+    entry.get(key).and_then(serde_json::Value::as_str).unwrap_or("")
+}
+
+fn pr_entry_i64(entry: &PrEntry, key: &str) -> i64 {
+    entry.get(key).and_then(serde_json::Value::as_i64).unwrap_or(0)
+}
+
+fn pr_entry_bool(entry: &PrEntry, key: &str) -> bool {
+    entry.get(key).and_then(serde_json::Value::as_bool).unwrap_or(false)
+}
+
+fn pr_entry_project_id(entry: &PrEntry) -> i64 {
+    match entry.get("projectId") {
+        Some(serde_json::Value::Number(number)) => number.as_i64().unwrap_or(0),
+        Some(serde_json::Value::String(text)) => text.trim().parse().unwrap_or(0),
+        _ => 0,
+    }
+}
+
+fn pr_entry_size(entry: &PrEntry) -> i64 {
+    pr_entry_i64(entry, "additions") + pr_entry_i64(entry, "deletions")
+}
+
+fn pr_entry_timestamp<'a>(entry: &'a PrEntry, key: &str) -> Option<&'a str> {
+    let text = pr_entry_str(entry, key).trim();
+    (!text.is_empty() && text != "1970-01-01T00:00:00Z").then_some(text)
+}
+
+/// Upstream `comparePullRequestsByRecency`: measured timestamps first,
+/// newest first.
+fn pr_recency_cmp(left: &PrEntry, right: &PrEntry) -> std::cmp::Ordering {
+    use std::cmp::Ordering;
+    let left_updated = pr_entry_timestamp(left, "updatedAt");
+    let right_updated = pr_entry_timestamp(right, "updatedAt");
+    match (left_updated, right_updated) {
+        (None, None) => Ordering::Equal,
+        (None, Some(_)) => Ordering::Greater,
+        (Some(_), None) => Ordering::Less,
+        (Some(left), Some(right)) => right.cmp(left),
+    }
+}
+
+/// Upstream `matchesPullRequestQuery` over the row haystack, plus the
+/// `label:<name>` term the search placeholder advertises.
+fn pr_entry_matches_query(entry: &PrEntry, query: &str) -> bool {
+    let needle = query.trim().to_lowercase();
+    if needle.is_empty() {
+        return true;
+    }
+    let author = entry
+        .get("author")
+        .and_then(|author| author.get("login"))
+        .and_then(serde_json::Value::as_str)
+        .unwrap_or("");
+    let haystack = format!(
+        "#{} {} {} {} {}",
+        pr_entry_i64(entry, "number"),
+        pr_entry_str(entry, "title"),
+        pr_entry_str(entry, "repository"),
+        pr_entry_str(entry, "headBranch"),
+        author,
+    )
+    .to_lowercase();
+    needle.split_whitespace().all(|term| {
+        if let Some(label) = term.strip_prefix("label:") {
+            !label.is_empty()
+                && entry
+                    .get("labels")
+                    .and_then(serde_json::Value::as_array)
+                    .is_some_and(|labels| {
+                        labels.iter().any(|label_value| {
+                            label_value
+                                .get("name")
+                                .and_then(serde_json::Value::as_str)
+                                .is_some_and(|name| name.eq_ignore_ascii_case(label))
+                        })
+                    })
+        } else {
+            haystack.contains(term)
+        }
+    })
+}
+
+/// Upstream `scorePullRequestMatch`.
+fn pr_entry_score(entry: &PrEntry, query: &str) -> i64 {
+    let needle = query.trim().to_lowercase();
+    if needle.is_empty() {
+        return 0;
+    }
+    let number = needle.strip_prefix('#').unwrap_or(&needle);
+    if pr_entry_i64(entry, "number").to_string() == number {
+        return 100;
+    }
+    let title = pr_entry_str(entry, "title").to_lowercase();
+    let terms: Vec<&str> = needle.split_whitespace().filter(|term| !term.is_empty()).collect();
+    if title == needle {
+        return 90;
+    }
+    if title.contains(&needle) {
+        return 80;
+    }
+    if terms.len() > 1 && terms.iter().all(|term| title.contains(term)) {
+        return 70;
+    }
+    if pr_entry_str(entry, "headBranch").to_lowercase().contains(&needle) {
+        return 60;
+    }
+    let author = entry
+        .get("author")
+        .and_then(|author| author.get("login"))
+        .and_then(serde_json::Value::as_str)
+        .unwrap_or("")
+        .to_lowercase();
+    if author.contains(&needle) {
+        return 50;
+    }
+    if pr_entry_str(entry, "repository").to_lowercase().contains(&needle) {
+        return 40;
+    }
+    if terms.iter().any(|term| title.contains(term)) {
+        return 30;
+    }
+    10
+}
+
+fn pr_ready_tier(entry: &PrEntry) -> i64 {
+    if pr_entry_str(entry, "mergeability") == "conflicting" {
+        return 4;
+    }
+    if pr_entry_str(entry, "state") != "open" {
+        return 3;
+    }
+    if pr_entry_bool(entry, "isDraft") {
+        return 2;
+    }
+    let checks = pr_entry_str(entry, "checksState");
+    let review = pr_entry_str(entry, "reviewDecision");
+    if checks == "passing" && review == "approved" {
+        0
+    } else if checks == "passing" {
+        1
+    } else {
+        2
+    }
+}
+
+fn pr_blocked_author_tier(entry: &PrEntry) -> i64 {
+    if pr_entry_str(entry, "state") != "open" {
+        return 6;
+    }
+    if pr_entry_str(entry, "mergeability") == "conflicting" {
+        return 0;
+    }
+    let review = pr_entry_str(entry, "reviewDecision");
+    let checks = pr_entry_str(entry, "checksState");
+    if review == "changes-requested" {
+        return 1;
+    }
+    if checks == "failing" {
+        return 2;
+    }
+    if pr_entry_bool(entry, "isDraft") {
+        return 3;
+    }
+    if checks == "passing" && review == "approved" {
+        return 5;
+    }
+    4
+}
+
+fn pr_sort_entries(
+    entries: &mut [PrEntry],
+    sort: &str,
+    query: &str,
+    blocked_role: Option<&str>,
+) {
+    use std::cmp::Ordering;
+    if !query.is_empty() {
+        // Upstream ranks text matches by score; ready/blocked sorts
+        // stand down while searching.
+        entries.sort_by(|left, right| {
+            pr_entry_score(right, query)
+                .cmp(&pr_entry_score(left, query))
+                .then_with(|| pr_recency_cmp(left, right))
+        });
+        return;
+    }
+    match sort {
+        "ready" => {
+            entries.sort_by(|left, right| {
+                pr_ready_tier(left)
+                    .cmp(&pr_ready_tier(right))
+                    .then_with(|| {
+                        (pr_entry_size(right) > 0).cmp(&(pr_entry_size(left) > 0))
+                    })
+                    .then_with(|| pr_entry_size(left).cmp(&pr_entry_size(right)))
+                    .then_with(|| pr_recency_cmp(left, right))
+            });
+        }
+        "blocked" => match blocked_role {
+            Some("authored") => {
+                entries.sort_by(|left, right| {
+                    pr_blocked_author_tier(left)
+                        .cmp(&pr_blocked_author_tier(right))
+                        .then_with(|| pr_recency_cmp(left, right))
+                });
+            }
+            Some("reviewing") => {
+                entries.sort_by(|left, right| {
+                    (pr_entry_str(left, "state") != "open")
+                        .cmp(&(pr_entry_str(right, "state") != "open"))
+                        .then_with(|| pr_recency_cmp(left, right))
+                });
+            }
+            _ => {}
+        },
+        "newest" | "oldest" => {
+            entries.sort_by(|left, right| {
+                let left_created = pr_entry_timestamp(left, "createdAt");
+                let right_created = pr_entry_timestamp(right, "createdAt");
+                let measured = (right_created.is_some()).cmp(&(left_created.is_some()));
+                let dated = match (left_created, right_created) {
+                    (Some(left), Some(right)) => left.cmp(right),
+                    _ => Ordering::Equal,
+                };
+                measured
+                    .then_with(|| if sort == "newest" { dated.reverse() } else { dated })
+                    .then_with(|| pr_recency_cmp(left, right))
+            });
+        }
+        "largest" | "smallest" => {
+            entries.sort_by(|left, right| {
+                let measured = (pr_entry_size(right) > 0).cmp(&(pr_entry_size(left) > 0));
+                let sized = pr_entry_size(left).cmp(&pr_entry_size(right));
+                measured
+                    .then_with(|| if sort == "largest" { sized.reverse() } else { sized })
+                    .then_with(|| pr_recency_cmp(left, right))
+            });
+        }
+        _ => {
+            entries.sort_by(pr_recency_cmp);
+        }
+    }
+}
+
+fn pr_select_html(name: &str, current: &str, options: &[(&str, &str)]) -> String {
+    let mut aria = name.to_string();
+    if let Some(first) = aria.get_mut(0..1) {
+        first.make_ascii_uppercase();
+    }
+    let mut out = format!("<select name=\"{name}\" aria-label=\"{aria}\">");
+    for (value, label) in options {
+        let selected = if *value == current { " selected" } else { "" };
+        let _ = write!(out, "<option value=\"{value}\"{selected}>{label}</option>");
+    }
+    out.push_str("</select>");
+    out
+}
+
+fn pr_badge(class: &str, text: &str) -> String {
+    format!("<span class=\"badge {class}\">{}</span>", escape(text))
+}
+
+fn pr_state_label(state: &str) -> &str {
+    match state {
+        "closed" => "Closed",
+        "merged" => "Merged",
+        _ => "Open",
+    }
+}
+
+fn pr_row_html(
+    entry: &PrEntry,
+    params: &PrInboxParams,
+    selected: bool,
+) -> String {
+    let number = pr_entry_i64(entry, "number");
+    let title = pr_entry_str(entry, "title");
+    let url = pr_entry_str(entry, "url");
+    let state = pr_entry_str(entry, "state");
+    let mut row = format!("<li class=\"pr-inbox-row\" data-pr-state=\"{}\">", escape(state));
+    if selected {
+        row.push_str(" <span class=\"badge\">Selected</span>");
+    }
+    row.push_str(&pr_badge(
+        &format!("pr-state-{}", if state.is_empty() { "open" } else { state }),
+        pr_state_label(state),
+    ));
+    if pr_entry_bool(entry, "isDraft") {
+        row.push_str(&pr_badge("pr-draft", "Draft"));
+    }
+    let link_text = format!("#{number} {title}");
+    row.push_str(" ");
+    remote_link(&mut row, url, &escape(&link_text));
+    let author = entry
+        .get("author")
+        .and_then(|author| author.get("login"))
+        .and_then(serde_json::Value::as_str)
+        .unwrap_or("");
+    let head = pr_entry_str(entry, "headBranch");
+    let base = pr_entry_str(entry, "baseBranch");
+    let _ = write!(
+        row,
+        " <span class=\"pr-inbox-meta\">{} · {} · @{} · {} → {}</span>",
+        escape(pr_entry_str(entry, "repository")),
+        escape(pr_entry_str(entry, "projectTitle")),
+        escape(author),
+        escape(head),
+        escape(base),
+    );
+    if let Some(labels) = entry.get("labels").and_then(serde_json::Value::as_array) {
+        for label in labels {
+            if let Some(name) = label.get("name").and_then(serde_json::Value::as_str) {
+                row.push(' ');
+                row.push_str(&pr_badge("pr-label", name));
+            }
+        }
+    }
+    let checks_state = pr_entry_str(entry, "checksState");
+    if !checks_state.is_empty() {
+        row.push(' ');
+        row.push_str(&pr_badge(&format!("pr-checks-{checks_state}"), checks_state));
+    }
+    let review = pr_entry_str(entry, "reviewDecision");
+    if !review.is_empty() {
+        row.push(' ');
+        row.push_str(&pr_badge("pr-review", review));
+    }
+    let size = pr_entry_size(entry);
+    if size > 0 {
+        let _ = write!(
+            row,
+            " <span class=\"pr-inbox-size\">+{} −{}</span>",
+            pr_entry_i64(entry, "additions"),
+            pr_entry_i64(entry, "deletions"),
+        );
+    }
+    let updated = pr_entry_str(entry, "updatedAt");
+    if !updated.is_empty() {
+        let _ = write!(row, " <time datetime=\"{}\">{}</time>", escape(updated), escape(updated));
+    }
+    let mut detail_params = params.clone();
+    detail_params.cursor = params.cursor;
+    detail_params.selected = Some(PrInboxRef {
+        project_id: pr_entry_project_id(entry),
+        repository: pr_entry_str(entry, "repository").to_string(),
+        number,
+        host: {
+            let host = pr_entry_str(entry, "host");
+            (!host.is_empty()).then(|| host.to_string())
+        },
+    });
+    let _ = write!(
+        row,
+        " <a href=\"{}\">Details</a></li>",
+        escape(&pr_inbox_href(&detail_params)),
+    );
+    row
+}
+
+fn pr_linked_thread_refs(
+    app: &App,
+    host: &str,
+    repository: &str,
+    number: i64,
+) -> Vec<(i64, String)> {
+    let mut linked = Vec::new();
+    let threads = match app.store.threads(false) {
+        Ok(threads) => threads,
+        Err(_) => return linked,
+    };
+    for thread in &threads {
+        let matches = app.snapshot(thread.id).is_ok_and(|snapshot| {
+            snapshot.pull_requests.iter().any(|link| {
+                link.number == number
+                    && link.repository.eq_ignore_ascii_case(repository)
+                    && (host.is_empty()
+                        || link.host.is_empty()
+                        || link.host.eq_ignore_ascii_case(host))
+            })
+        });
+        if matches {
+            linked.push((thread.id, thread.title.clone()));
+        }
+    }
+    linked
+}
+
+async fn pr_detail_section(app: &App, reference: &PrInboxRef) -> String {
+    let mut payload = serde_json::json!({
+        "projectId": reference.project_id.to_string(),
+        "repository": reference.repository,
+        "number": reference.number,
+    });
+    if let Some(host) = &reference.host {
+        payload["host"] = serde_json::json!(host);
+    }
+    let summary = match crate::ws::pull_requests_summary(app, &payload).await {
+        Ok(summary) => summary,
+        Err(error) => {
+            return format!(
+                "<section class=\"panel pr-inbox-detail\"><p role=\"alert\">{}</p></section>",
+                escape(&error),
+            );
+        }
+    };
+    let detail = crate::ws::pull_requests_detail(app, &payload).await.ok();
+    let checks = crate::ws::pull_requests_checks(app, &payload).await.ok();
+    let stack = crate::ws::pull_requests_stack(app, &payload).await.ok();
+    let view = detail.as_ref().unwrap_or(&summary);
+    let number = view
+        .get("number")
+        .and_then(serde_json::Value::as_i64)
+        .unwrap_or(reference.number);
+    let title = view.get("title").and_then(serde_json::Value::as_str).unwrap_or("");
+    let url = view.get("url").and_then(serde_json::Value::as_str).unwrap_or("");
+    let state = view.get("state").and_then(serde_json::Value::as_str).unwrap_or("open");
+    let mut out = String::from("<section class=\"panel pr-inbox-detail\">");
+    out.push_str(&pr_badge(
+        &format!("pr-state-{state}"),
+        pr_state_label(state),
+    ));
+    if view
+        .get("isDraft")
+        .and_then(serde_json::Value::as_bool)
+        .unwrap_or(false)
+    {
+        out.push_str(" ");
+        out.push_str(&pr_badge("pr-draft", "Draft"));
+    }
+    out.push(' ');
+    remote_link(&mut out, url, &escape(&format!("#{number} {title}")));
+    let author = view
+        .get("author")
+        .and_then(|author| author.get("login"))
+        .and_then(serde_json::Value::as_str)
+        .unwrap_or("");
+    let head = view.get("headBranch").and_then(serde_json::Value::as_str).unwrap_or("");
+    let base = view.get("baseBranch").and_then(serde_json::Value::as_str).unwrap_or("");
+    let additions = view.get("additions").and_then(serde_json::Value::as_i64).unwrap_or(0);
+    let deletions = view.get("deletions").and_then(serde_json::Value::as_i64).unwrap_or(0);
+    let changed_files = view
+        .get("changedFiles")
+        .and_then(serde_json::Value::as_i64)
+        .unwrap_or(0);
+    let _ = write!(
+        out,
+        "<p class=\"pr-inbox-meta\">{} · @{} · {} → {} · +{} −{} · {} files</p>",
+        escape(
+            view.get("repository")
+                .and_then(serde_json::Value::as_str)
+                .unwrap_or(&reference.repository),
+        ),
+        escape(author),
+        escape(head),
+        escape(base),
+        additions,
+        deletions,
+        changed_files,
+    );
+    if let Some(mergeability) =
+        view.get("mergeability").and_then(serde_json::Value::as_str).filter(|text| !text.is_empty())
+    {
+        let _ = write!(out, "<p>Mergeability: {}</p>", escape(mergeability));
+    }
+    if let Some(decision) =
+        view.get("reviewDecision").and_then(serde_json::Value::as_str).filter(|text| !text.is_empty())
+    {
+        let _ = write!(out, "<p>Review: {}</p>", escape(decision));
+    }
+    if let Some(reviewers) = view.get("reviewers").and_then(serde_json::Value::as_array)
+        && !reviewers.is_empty()
+    {
+        out.push_str("<p>Reviewers:");
+        for reviewer in reviewers {
+            if let Some(login) =
+                reviewer.get("login").and_then(serde_json::Value::as_str)
+            {
+                let _ = write!(out, " @{}", escape(login));
+            }
+        }
+        out.push_str("</p>");
+    }
+    if let Some(body) = detail
+        .as_ref()
+        .and_then(|value| value.get("body"))
+        .and_then(serde_json::Value::as_str)
+        .filter(|text| !text.trim().is_empty())
+    {
+        out.push_str(&format!("<p class=\"pr-inbox-body\">{}</p>", escape(body)));
+    }
+    let check_rows = checks
+        .as_ref()
+        .and_then(|value| value.get("checks"))
+        .and_then(serde_json::Value::as_array)
+        .cloned()
+        .or_else(|| {
+            detail
+                .as_ref()
+                .and_then(|value| value.get("checks"))
+                .and_then(serde_json::Value::as_array)
+                .cloned()
+        });
+    if let Some(check_rows) = &check_rows {
+        if check_rows.is_empty() {
+            out.push_str("<p>No checks reported.</p>");
+        } else {
+            out.push_str("<h3>Checks</h3><ul>");
+            for check in check_rows {
+                let name = check.get("name").and_then(serde_json::Value::as_str).unwrap_or("");
+                let status =
+                    check.get("status").and_then(serde_json::Value::as_str).unwrap_or("");
+                let description = check
+                    .get("description")
+                    .and_then(serde_json::Value::as_str)
+                    .unwrap_or("");
+                out.push_str("<li>");
+                let label = if description.is_empty() {
+                    format!("{name} ({status})")
+                } else {
+                    format!("{name} ({status}: {description})")
+                };
+                match check.get("url").and_then(serde_json::Value::as_str) {
+                    Some(url) if !url.is_empty() => remote_link(&mut out, url, &escape(&label)),
+                    _ => out.push_str(&escape(&label)),
+                }
+                out.push_str("</li>");
+            }
+            out.push_str("</ul>");
+        }
+    }
+    if let Some(stack) = &stack
+        && !stack.is_null()
+    {
+        if let Some(layers) = stack.get("layers").and_then(serde_json::Value::as_array) {
+            out.push_str("<h3>Stack</h3><ol>");
+            for layer in layers {
+                let layer_number =
+                    layer.get("number").and_then(serde_json::Value::as_i64).unwrap_or(0);
+                let layer_title =
+                    layer.get("title").and_then(serde_json::Value::as_str).unwrap_or("");
+                let layer_state =
+                    layer.get("state").and_then(serde_json::Value::as_str).unwrap_or("");
+                let layer_url =
+                    layer.get("url").and_then(serde_json::Value::as_str).unwrap_or("");
+                out.push_str("<li>");
+                let label = format!("#{layer_number} {layer_title} ({layer_state})");
+                if layer_url.is_empty() {
+                    out.push_str(&escape(&label));
+                } else {
+                    remote_link(&mut out, layer_url, &escape(&label));
+                }
+                out.push_str("</li>");
+            }
+            out.push_str("</ol>");
+        }
+    }
+    let host = reference.host.clone().unwrap_or_default();
+    let linked = pr_linked_thread_refs(app, &host, &reference.repository, number);
+    if !linked.is_empty() {
+        out.push_str("<p>Threads:");
+        for (thread_id, thread_title) in &linked {
+            let _ = write!(
+                out,
+                " <a href=\"/?thread={thread_id}\">{}</a> (<a href=\"/thread/{thread_id}/source-control\">Source control</a>)",
+                escape(thread_title),
+            );
+        }
+        out.push_str("</p>");
+    }
+    out.push_str("</section>");
+    out
+}
+
+/// Merge `pullRequests.listStats` additions/deletions into entries by
+/// (projectId, repository, number). Failed reads leave counts at zero.
+async fn pr_merge_stats(app: &App, entries: &mut [PrEntry]) {
+    if entries.is_empty() {
+        return;
+    }
+    let refs: Vec<serde_json::Value> = entries
+        .iter()
+        .map(|entry| {
+            serde_json::json!({
+                "projectId": entry.get("projectId").cloned().unwrap_or(serde_json::Value::Null),
+                "host": pr_entry_str(entry, "host"),
+                "repository": pr_entry_str(entry, "repository"),
+                "number": pr_entry_i64(entry, "number"),
+            })
+        })
+        .collect();
+    let Ok(stats) = crate::ws::pull_requests_list_stats(app, &serde_json::json!({ "refs": refs })).await
+    else {
+        return;
+    };
+    let Some(rows) = stats.get("stats").and_then(serde_json::Value::as_array) else {
+        return;
+    };
+    for entry in entries.iter_mut() {
+        let matched = rows.iter().find(|row| {
+            row.get("projectId").and_then(serde_json::Value::as_str)
+                == entry.get("projectId").and_then(serde_json::Value::as_str)
+                && row.get("repository").and_then(serde_json::Value::as_str).is_some_and(|repository| {
+                    repository.eq_ignore_ascii_case(pr_entry_str(entry, "repository"))
+                })
+                && row.get("number").and_then(serde_json::Value::as_i64)
+                    == Some(pr_entry_i64(entry, "number"))
+        });
+        if let Some(row) = matched {
+            entry["additions"] = row.get("additions").cloned().unwrap_or(serde_json::json!(0));
+            entry["deletions"] = row.get("deletions").cloned().unwrap_or(serde_json::json!(0));
+        }
+    }
+}
+
 async fn pull_requests_panel(
     State(app): State<App>,
     headers: HeaderMap,
+    Query(query): Query<PullRequestInboxQuery>,
 ) -> PanelResult<Html<String>> {
     let locale = locale(&app, &headers);
-    let threads = app.store.threads(false)?;
+    let params = normalize_pr_inbox(&query);
+    let searching = !params.q.is_empty();
+
+    let mut payload = serde_json::json!({
+        "state": params.state,
+        "involvement": params.involvement,
+        "limit": 500,
+    });
+    let mut filters = serde_json::Map::new();
+    if let Some(draft) = &params.draft {
+        filters.insert("draft".to_string(), serde_json::json!(draft));
+    }
+    if let Some(review) = &params.review {
+        filters.insert("review".to_string(), serde_json::json!(review));
+    }
+    if let Some(checks) = &params.checks {
+        filters.insert("checks".to_string(), serde_json::json!(checks));
+    }
+    if let Some(author) = &params.author {
+        filters.insert("author".to_string(), serde_json::json!(author));
+    }
+    if !params.labels.is_empty() {
+        filters.insert(
+            "labels".to_string(),
+            serde_json::Value::Array(
+                params.labels.iter().map(|label| serde_json::json!([label])).collect(),
+            ),
+        );
+    }
+    if !filters.is_empty() {
+        payload["filters"] = serde_json::Value::Object(filters);
+    }
+    if let Some(host) = &params.host {
+        payload["host"] = serde_json::json!(host);
+    }
+    if let Some(project_id) = params.project_id {
+        payload["projectId"] = serde_json::json!(project_id.to_string());
+    }
+
     let mut body = format!(
         r#"<nav aria-label="Workspace"><a href="/">{}</a> <a href="/issues">{}</a> <a href="/usage">{}</a> <a href="/workflows">{}</a></nav>
-<h1>{}</h1><p class="form-hint">{}</p>"#,
+<h1>{}</h1>"#,
         tr(locale, "threads"),
         tr(locale, "issues"),
         tr(locale, "usage"),
         tr(locale, "workflows"),
         tr(locale, "pull_requests"),
-        tr(locale, "local.open_reviews_hint"),
     );
-    if threads.is_empty() {
-        write!(body, "<p>{}</p>", tr(locale, "no_threads_yet")).unwrap();
-        return Ok(Html(document_localized(locale, &tr(locale, "pull_requests"), &body)));
+
+    let projects = app.store.projects().unwrap_or_default();
+    let project_options: Vec<(String, String)> = std::iter::once((
+        String::new(),
+        "All projects".to_string(),
+    ))
+    .chain(projects.iter().map(|project| {
+        (
+            project.id.to_string(),
+            if project.name.trim().is_empty() {
+                project.path.clone()
+            } else {
+                project.name.clone()
+            },
+        )
+    }))
+    .collect();
+    let project_select = {
+        let mut out = String::from("<select name=\"projectId\" aria-label=\"Project\">");
+        for (value, label) in &project_options {
+            let selected = params
+                .project_id
+                .is_some_and(|id| id.to_string() == *value);
+            let _ = write!(
+                out,
+                "<option value=\"{}\"{selected}>{}</option>",
+                escape(value),
+                escape(label),
+                selected = if selected { " selected" } else { "" },
+            );
+        }
+        out.push_str("</select>");
+        out
+    };
+    let _ = write!(
+        body,
+        r#"<form class="panel pr-inbox-filters" method="get" action="/pull-requests">
+<label>Search <input type="search" name="q" placeholder="Search pull requests, or label:bug" value="{q}"></label>
+<label>State {state_select}</label>
+<label>Involvement {involvement_select}</label>
+<label>Sort {sort_select}</label>
+<label>Draft {draft_select}</label>
+<label>Review {review_select}</label>
+<label>Checks {checks_select}</label>
+<label>Repository <input type="text" name="repository" maxlength="200" value="{repository}"></label>
+<label>Number <input type="number" name="number" min="1" value="{number}"></label>
+<label>Author <input type="text" name="author" maxlength="200" value="{author}"></label>
+<label>Labels <input type="text" name="labels" placeholder="bug, priority" value="{labels}"></label>
+<label>Host <input type="text" name="host" maxlength="200" value="{host}"></label>
+<label>Project {project_select}</label>
+<button type="submit">Filters</button>
+</form>"#,
+        q = escape(&params.q),
+        state_select = pr_select_html(
+            "state",
+            &params.state,
+            &[("open", "Open"), ("all", "All"), ("closed", "Closed"), ("merged", "Merged")],
+        ),
+        involvement_select = pr_select_html(
+            "involvement",
+            &params.involvement,
+            &[("all", "All"), ("reviewing", "Reviewing"), ("authored", "Authored")],
+        ),
+        sort_select = pr_select_html(
+            "sort",
+            &params.sort,
+            &[
+                ("ready", "Merge readiness"),
+                ("blocked", "Blocked on me"),
+                ("updated", "Recently updated"),
+                ("newest", "Newest shown"),
+                ("oldest", "Oldest shown"),
+                ("largest", "Largest shown"),
+                ("smallest", "Smallest shown"),
+            ],
+        ),
+        draft_select = pr_select_html(
+            "draft",
+            params.draft.as_deref().unwrap_or(""),
+            &[("", "All"), ("only", "Draft only"), ("hide", "Hide drafts")],
+        ),
+        review_select = pr_select_html(
+            "review",
+            params.review.as_deref().unwrap_or(""),
+            &[
+                ("", "All"),
+                ("approved", "Approved"),
+                ("changes-requested", "Changes requested"),
+                ("review-required", "Review required"),
+                ("none", "None"),
+            ],
+        ),
+        checks_select = pr_select_html(
+            "checks",
+            params.checks.as_deref().unwrap_or(""),
+            &[("", "All"), ("passing", "Passing"), ("failing", "Failing")],
+        ),
+        repository = escape(params.repository.as_deref().unwrap_or("")),
+        number = params.number.map_or_else(String::new, |number| number.to_string()),
+        author = escape(params.author.as_deref().unwrap_or("")),
+        labels = escape(&params.labels.join(",")),
+        host = escape(params.host.as_deref().unwrap_or("")),
+        project_select = project_select,
+    );
+
+    let result = match crate::ws::pull_requests_list(&app, &payload).await {
+        Ok(result) => result,
+        Err(error) => {
+            let _ = write!(body, "<p role=\"alert\">{}</p>", escape(&error));
+            return Ok(Html(document_localized(locale, &tr(locale, "pull_requests"), &body)));
+        }
+    };
+    let viewers = result.get("viewers").cloned().unwrap_or(serde_json::json!({}));
+    let mut entries: Vec<PrEntry> = result
+        .get("entries")
+        .and_then(serde_json::Value::as_array)
+        .cloned()
+        .unwrap_or_default();
+    if searching {
+        entries.retain(|entry| pr_entry_matches_query(entry, &params.q));
     }
-    for thread in &threads {
-        let cwd = Path::new(&thread.cwd);
-        let backend = match RemoteForge::detect(cwd).await {
-            Ok(backend) => backend,
-            Err(error) => {
-                write!(
-                    body,
-                    r#"<section class="panel workspace-output"><h2><a href="/?thread={}">{}</a></h2><p role="alert">{}</p></section>"#,
-                    thread.id,
-                    escape(&thread.title),
-                    escape(error.message())
-                )
-                .unwrap();
+    if let Some(repository) = &params.repository {
+        entries.retain(|entry| {
+            pr_entry_str(entry, "repository").eq_ignore_ascii_case(repository)
+        });
+    }
+    if let Some(number) = params.number {
+        entries.retain(|entry| pr_entry_i64(entry, "number") == number);
+    }
+
+    // Size-aware sorts (merge readiness tie-breaks, largest/smallest)
+    // need diff stats merged before ranking, like upstream's
+    // hasMeasuredSize; other sorts only stats the visible page below.
+    let stats_upfront = params.q.is_empty()
+        && matches!(params.sort.as_str(), "ready" | "largest" | "smallest");
+    if stats_upfront {
+        pr_merge_stats(&app, &mut entries).await;
+    }
+
+    // Group by involvement (upstream `groupPullRequestsByInvolvement`),
+    // then sort within groups. Blocked-on-me ranks authored rows by
+    // what blocks the author and review rows by openness.
+    let viewer_for = |entry: &PrEntry| -> Option<String> {
+        viewers
+            .get(pr_entry_str(entry, "host"))
+            .and_then(serde_json::Value::as_str)
+            .map(str::to_string)
+    };
+    let group_of = |entry: &PrEntry| -> usize {
+        let authored = viewer_for(entry).is_some_and(|viewer| {
+            entry
+                .get("author")
+                .and_then(|author| author.get("login"))
+                .and_then(serde_json::Value::as_str)
+                .is_some_and(|login| login.eq_ignore_ascii_case(&viewer))
+        });
+        if authored {
+            0
+        } else if pr_entry_bool(entry, "viewerReviewRequested") {
+            1
+        } else {
+            2
+        }
+    };
+    let mut groups: Vec<(Option<&str>, Vec<PrEntry>)> = Vec::new();
+    if params.involvement == "all" {
+        let mut buckets: [Vec<PrEntry>; 3] = [Vec::new(), Vec::new(), Vec::new()];
+        for entry in entries {
+            buckets[group_of(&entry)].push(entry);
+        }
+        let labels = ["Authored", "Review requested", "Others"];
+        let roles = [Some("authored"), Some("reviewing"), None];
+        for index in 0..3 {
+            if buckets[index].is_empty() {
                 continue;
             }
-        };
-        let label = backend.label();
-        let is_merge = backend.review_label() == "merge request";
-        write!(
-            body,
-            r#"<section class="panel workspace-output"><h2><a href="/?thread={}">{}</a> <span class="badge">{label}</span></h2>"#,
-            thread.id,
-            escape(&thread.title)
-        )
-        .unwrap();
-        match backend.reviews(cwd).await {
-            Ok(prs) => {
-                if prs.is_empty() {
-                    write!(
-                        body,
-                        "<p>{}</p>",
-                        tr(
-                            locale,
-                            if is_merge {
-                                "local.no_open_merge_requests"
-                            } else {
-                                "local.no_open_pull_requests"
-                            }
-                        )
-                    )
-                    .unwrap();
-                }
-                for pr in prs {
-                    body.push_str("<div>");
-                    remote_link(&mut body, &pr.url, &format!("#{} {}", pr.number, pr.title));
-                    body.push_str("</div>");
-                }
+            let mut bucket = std::mem::take(&mut buckets[index]);
+            pr_sort_entries(&mut bucket, &params.sort, &params.q, roles[index]);
+            groups.push((Some(labels[index]), bucket));
+        }
+    } else {
+        let mut bucket = entries;
+        pr_sort_entries(
+            &mut bucket,
+            &params.sort,
+            &params.q,
+            Some(params.involvement.as_str()),
+        );
+        if !bucket.is_empty() {
+            groups.push((None, bucket));
+        }
+    }
+
+    let total: usize = groups.iter().map(|(_, bucket)| bucket.len()).sum();
+    // Page slice over the grouped order (cursor = flat offset across
+    // the groups in display order).
+    let page_size = 100usize;
+    let start = params.cursor.min(total);
+    let flat: Vec<PrEntry> = groups.into_iter().flat_map(|(_, bucket)| bucket).collect();
+    let page_slice: Vec<PrEntry> = flat.into_iter().skip(start).take(page_size).collect();
+
+    // Diff stats for the visible page (upstream `listStats` refresh),
+    // unless the size-aware upfront merge already ran.
+    let mut page_entries = page_slice;
+    if !stats_upfront {
+        pr_merge_stats(&app, &mut page_entries).await;
+    }
+
+    if let Some(errors) = result.get("errors").and_then(serde_json::Value::as_array) {
+        for error in errors {
+            let project_title =
+                error.get("projectTitle").and_then(serde_json::Value::as_str).unwrap_or("");
+            let message = error.get("message").and_then(serde_json::Value::as_str).unwrap_or("");
+            let _ = write!(
+                body,
+                "<p role=\"alert\">{}: {}</p>",
+                escape(project_title),
+                escape(message),
+            );
+        }
+    }
+
+    if page_entries.is_empty() && total == 0 {
+        body.push_str(
+            "<section class=\"pr-inbox-empty\"><h2>No pull requests</h2>\
+             <p>Pull requests from every project in this workspace appear here.</p>\
+             <p><a href=\"/pull-requests\">Check again</a></p></section>",
+        );
+    } else {
+        // Render the page slice grouped (labels preserved from the
+        // pre-slice grouping by re-deriving membership).
+        let ungrouped = params.involvement != "all";
+        let mut rendered_groups: Vec<(Option<&str>, Vec<PrEntry>)> = Vec::new();
+        if ungrouped {
+            rendered_groups.push((None, page_entries));
+        } else {
+            let mut buckets: [Vec<PrEntry>; 3] = [Vec::new(), Vec::new(), Vec::new()];
+            for entry in page_entries {
+                buckets[group_of(&entry)].push(entry);
             }
-            Err(error) => {
-                write!(body, "<p>{}</p>", escape(&format!("{error:#}"))).unwrap();
+            let labels = ["Authored", "Review requested", "Others"];
+            for (index, bucket) in buckets.into_iter().enumerate() {
+                if !bucket.is_empty() {
+                    rendered_groups.push((Some(labels[index]), bucket));
+                }
             }
         }
-        write!(
-            body,
-            r#"<p><a href="/thread/{}/source-control">{}</a></p></section>"#,
-            thread.id,
-            tr(locale, "local.open_source_control_for_thread")
-        )
-        .unwrap();
+        for (label, bucket) in &rendered_groups {
+            if let Some(label) = label {
+                let _ = write!(
+                    body,
+                    "<section class=\"pr-inbox-group\"><h2>{} <span class=\"badge\">{}</span></h2><ul class=\"pr-inbox-list\">",
+                    escape(label),
+                    bucket.len(),
+                );
+            } else {
+                body.push_str("<section class=\"pr-inbox-group\"><ul class=\"pr-inbox-list\">");
+            }
+            for entry in bucket {
+                let selected = params.selected.as_ref().is_some_and(|reference| {
+                    reference.number == pr_entry_i64(entry, "number")
+                        && reference.project_id.to_string()
+                            == pr_entry_str(entry, "projectId")
+                        && reference
+                            .repository
+                            .eq_ignore_ascii_case(pr_entry_str(entry, "repository"))
+                });
+                body.push_str(&pr_row_html(entry, &params, selected));
+            }
+            body.push_str("</ul></section>");
+        }
+        if start + page_size < total {
+            let mut next_params = params.clone();
+            next_params.cursor = start + page_size;
+            let _ = write!(
+                body,
+                "<p><a href=\"{}\">Next page</a></p>",
+                escape(&pr_inbox_href(&next_params)),
+            );
+        }
     }
+
+    if let Some(selected) = &params.selected {
+        body.push_str(&pr_detail_section(&app, selected).await);
+    }
+
     Ok(Html(document_localized(locale, &tr(locale, "pull_requests"), &body)))
 }
 
@@ -3162,4 +4267,71 @@ fn escape(value: &str) -> String {
         }
     }
     output
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn pr_inbox_params_fall_back_like_upstream_search_schema() {
+        let query = PullRequestInboxQuery {
+            involvement: Some("bogus".to_string()),
+            state: Some("bogus".to_string()),
+            sort: Some("bogus".to_string()),
+            q: Some("  spaced  ".to_string()),
+            labels: Some(vec![
+                "bug, Priority".to_string(),
+                "bug".to_string(),
+                " enhancement ".to_string(),
+            ]),
+            draft: Some("only".to_string()),
+            review: Some("bogus".to_string()),
+            number: Some(-3),
+            selected_project_id: Some("7".to_string()),
+            selected_number: Some(42),
+            selected_repository: Some("example/repo".to_string()),
+            ..Default::default()
+        };
+        let params = normalize_pr_inbox(&query);
+        assert_eq!(params.involvement, "all");
+        assert_eq!(params.state, "open");
+        assert_eq!(params.sort, "ready");
+        assert_eq!(params.q, "spaced");
+        assert_eq!(params.labels, vec!["bug", "Priority", "enhancement"]);
+        assert_eq!(params.draft.as_deref(), Some("only"));
+        assert_eq!(params.review, None);
+        assert_eq!(params.number, None);
+        let selected = params.selected.expect("selected ref");
+        assert_eq!(selected.project_id, 7);
+        assert_eq!(selected.number, 42);
+
+        // Incomplete selection drops to no detail.
+        let query = PullRequestInboxQuery {
+            selected_project_id: Some("7".to_string()),
+            selected_number: Some(42),
+            ..Default::default()
+        };
+        assert!(normalize_pr_inbox(&query).selected.is_none());
+    }
+
+    #[test]
+    fn pr_inbox_query_matching_ports_upstream_haystack_and_label_terms() {
+        let entry = serde_json::json!({
+            "number": 42,
+            "title": "Fix the Frobnicate",
+            "repository": "example/repo",
+            "headBranch": "fix/frob",
+            "author": {"login": "octocat"},
+            "labels": [{"name": "bug"}],
+        });
+        assert!(pr_entry_matches_query(&entry, "frobnicate"));
+        assert!(pr_entry_matches_query(&entry, "#42 repo"));
+        assert!(pr_entry_matches_query(&entry, "octocat fix/frob"));
+        assert!(pr_entry_matches_query(&entry, "label:BUG"));
+        assert!(!pr_entry_matches_query(&entry, "label:feature"));
+        assert!(!pr_entry_matches_query(&entry, "frobnicate missing"));
+        assert_eq!(pr_entry_score(&entry, "#42"), 100);
+        assert_eq!(pr_entry_score(&entry, "fix the frobnicate"), 90);
+    }
 }

@@ -2098,3 +2098,18 @@ img[data-device-shot] { touch-action: none; user-select: none; cursor: pointer; 
 .diff-add { background: color-mix(in srgb, #22c55e 16%, transparent); }
 .diff-del { background: color-mix(in srgb, #ef4444 16%, transparent); }
 .diff-meta { padding: 1px 10px; color: var(--muted-foreground); font-family: ui-monospace, monospace; font-size: 12px; }
+
+/* Global pull-request inbox (`/pull-requests`). */
+.pr-inbox-filters { display: flex; flex-wrap: wrap; gap: 8px 12px; align-items: end; margin: 12px 0; }
+.pr-inbox-filters label { display: flex; flex-direction: column; gap: 4px; font-size: 12px; color: var(--muted-foreground); }
+.pr-inbox-filters input, .pr-inbox-filters select { max-width: 220px; }
+.pr-inbox-group { margin: 18px 0; }
+.pr-inbox-list { list-style: none; margin: 0; padding: 0; }
+.pr-inbox-row { padding: 8px 0; border-top: 1px solid var(--border); }
+.pr-inbox-row .badge { margin-right: 6px; }
+.pr-inbox-meta { color: var(--muted-foreground); font-size: 12.5px; }
+.pr-inbox-size { font-variant-numeric: tabular-nums; font-size: 12.5px; }
+.pr-inbox-empty { text-align: center; margin: 64px 0; color: var(--muted-foreground); }
+.pr-inbox-empty h2 { color: var(--foreground); }
+.pr-inbox-detail { margin: 20px 0; }
+.pr-inbox-body { white-space: pre-wrap; }

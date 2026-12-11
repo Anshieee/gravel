@@ -19679,6 +19679,234 @@ exit 1
     Ok(())
 }
 
+/// The global pull-request inbox page (`GET /pull-requests`) over a
+/// fixture `gh`: upstream search-param defaults/fallbacks, involvement
+/// groups, ready/updated/newest/oldest/largest/smallest rankings,
+/// state/draft/search filters, per-project errors, the empty state,
+/// and the selected-PR detail section (counts, checks, stack, linked
+/// thread) — all read through the same handlers as the WS transport.
+#[cfg(unix)]
+#[tokio::test]
+async fn pull_requests_inbox_panel_filters_groups_sorts_and_detail_with_fixture_gh() -> Result<()> {
+    use std::os::unix::fs::PermissionsExt as _;
+
+    let directory = tempfile::tempdir()?;
+    let broken = directory.path().join("brokenproj");
+    for root in [directory.path(), broken.as_path()] {
+        std::fs::create_dir_all(root)?;
+    }
+    for arguments in [
+        ["init", "--quiet"].as_slice(),
+        &["remote", "add", "origin", "https://github.com/example/repo.git"],
+    ] {
+        assert!(std::process::Command::new("git")
+            .args(arguments)
+            .current_dir(directory.path())
+            .status()?
+            .success());
+        assert!(std::process::Command::new("git")
+            .args(arguments)
+            .current_dir(&broken)
+            .status()?
+            .success());
+    }
+
+    let fixture = directory.path().join("fixture-gh");
+    std::fs::write(
+        &fixture,
+        r#"#!/bin/sh
+case "$PWD" in *brokenproj*) echo "gh: not logged in" >&2; exit 1 ;; esac
+state="open"
+for a in "$@"; do case "$a" in --state=*) state=${a#--state=} ;; esac; done
+if [ "$1" = "api" ] && [ "$2" = "user" ]; then
+  printf '{"id":12345,"login":"octocat"}\n'; exit 0
+fi
+if [ "$1" = "api" ] && [ "$2" = "graphql" ]; then
+  for a in "$@"; do case "$a" in --input=*) f=${a#--input=} ;; esac; done
+  q=$(cat "$f")
+  case "$q" in
+    *mergeCommitAllowed*)
+      printf '{"data":{"repository":{"mergeCommitAllowed":true,"squashMergeAllowed":false,"rebaseMergeAllowed":true,"autoMergeAllowed":true,"viewerPermission":"WRITE","pullRequest":{"viewerCanUpdate":true,"viewerDidAuthor":true,"viewerCanUpdateBranch":true,"maintainerCanModify":true,"mergeStateStatus":"CLEAN","isCrossRepository":false,"autoMergeRequest":null,"baseRef":{"compare":{"behindBy":0}},"headRef":{"name":"fix/frob"},"headRepository":{"nameWithOwner":"example/repo","viewerPermission":"WRITE"},"headRepositoryOwner":{"__typename":"User"},"mergedBy":null,"mergeCommit":null,"reviewRequests":{"nodes":[{"requestedReviewer":{"__typename":"User","login":"mona"}}]}}}}}\n'
+      exit 0 ;;
+  esac
+  echo "fixture gh: unhandled graphql" >&2; exit 1
+fi
+if [ "$1" = "api" ]; then
+  case "$2" in
+    "repos/example/repo/stacks?pull_request=42")
+      printf '[{"number":7}]\n'; exit 0 ;;
+    "repos/example/repo/stacks/7")
+      printf '{"id":7,"number":7,"html_url":"https://github.com/example/repo/stacks/7","base":{"ref":"main"},"pull_requests":[{"number":41,"title":"Stack bottom","state":"open","draft":false,"head":{"ref":"stack/1","sha":"s1"}},{"number":42,"title":"Fix the frobnicate","state":"open","draft":false,"head":{"ref":"fix/frob","sha":"s2"}}]}\n'
+      exit 0 ;;
+  esac
+fi
+if [ "$1" = "pr" ] && [ "$2" = "list" ]; then
+  case "$state" in
+    open) cat <<'JSON'
+[{"number":42,"title":"Fix the frobnicate","url":"https://github.com/example/repo/pull/42","state":"OPEN","isDraft":false,"author":{"login":"octocat"},"headRefName":"fix/frob","baseRefName":"main","labels":[{"name":"bug"},{"name":"priority"}],"reviewDecision":"REVIEW_REQUIRED","statusCheckRollup":[{"__typename":"CheckRun","name":"ci","status":"COMPLETED","conclusion":"SUCCESS"}],"createdAt":"2026-12-01T10:00:00Z","updatedAt":"2026-12-03T10:00:00Z","reviewRequests":[],"latestReviews":[]},{"number":45,"title":"Stack base work","url":"https://github.com/example/repo/pull/45","state":"OPEN","isDraft":false,"author":{"login":"octocat"},"headRefName":"stack/1","baseRefName":"main","labels":[],"reviewDecision":"APPROVED","statusCheckRollup":[{"__typename":"CheckRun","name":"ci","status":"COMPLETED","conclusion":"SUCCESS"}],"createdAt":"2026-12-04T10:00:00Z","updatedAt":"2026-11-30T10:00:00Z","reviewRequests":[],"latestReviews":[]},{"number":43,"title":"Needs your eyes","url":"https://github.com/example/repo/pull/43","state":"OPEN","isDraft":false,"author":{"login":"hubot"},"headRefName":"eyes","baseRefName":"main","labels":[],"statusCheckRollup":[{"__typename":"StatusContext","name":"lint","state":"FAILURE"}],"createdAt":"2026-12-01T10:00:00Z","updatedAt":"2026-12-02T10:00:00Z","reviewRequests":["octocat"],"latestReviews":[]},{"number":44,"title":"Reviewed by you","url":"https://github.com/example/repo/pull/44","state":"OPEN","isDraft":true,"author":{"login":"mona"},"headRefName":"reviewed","baseRefName":"main","labels":[{"name":"enhancement"}],"reviewDecision":"APPROVED","statusCheckRollup":[],"createdAt":"2026-12-01T10:00:00Z","updatedAt":"2026-12-01T10:00:00Z","reviewRequests":[],"latestReviews":[{"author":{"login":"octocat"}}]}]
+JSON
+      exit 0 ;;
+    closed) cat <<'JSON'
+[{"number":7,"title":"Closed cleanup","url":"https://github.com/example/repo/pull/7","state":"CLOSED","isDraft":false,"author":{"login":"hubot"},"headRefName":"cleanup","baseRefName":"main","labels":[],"createdAt":"2026-11-01T10:00:00Z","updatedAt":"2026-11-02T10:00:00Z","reviewRequests":[],"latestReviews":[]}]
+JSON
+      exit 0 ;;
+  esac
+fi
+if [ "$1" = "pr" ] && [ "$2" = "view" ]; then
+  case "$3" in
+    42) cat <<'JSON'
+{"number": 42, "title": "Fix the frobnicate", "url": "https://github.com/example/repo/pull/42", "state": "OPEN", "isDraft": false, "author": {"login": "octocat", "name": "The Octocat"}, "headRefName": "fix/frob", "baseRefName": "main", "headRefOid": "abc123", "additions": 120, "deletions": 30, "changedFiles": 4, "reviewDecision": "REVIEW_REQUIRED", "mergeable": "MERGEABLE", "statusCheckRollup": [{"__typename": "CheckRun", "name": "ci", "status": "COMPLETED", "conclusion": "SUCCESS", "detailsUrl": "https://example.com/ci/1"}, {"__typename": "StatusContext", "name": "lint", "state": "FAILURE", "targetUrl": "https://example.com/lint"}], "createdAt": "2026-12-01T10:00:00Z", "updatedAt": "2026-12-02T11:00:00Z", "closedAt": null, "mergedAt": null, "body": "PR body text", "labels": [{"name": "bug"}]}
+JSON
+      exit 0 ;;
+    45) printf '{"number":45,"title":"Stack base work","url":"https://github.com/example/repo/pull/45","state":"OPEN","isDraft":false,"author":{"login":"octocat"},"headRefName":"stack/1","baseRefName":"main","additions":200,"deletions":0,"changedFiles":9,"statusCheckRollup":[],"createdAt":"2026-12-04T10:00:00Z","updatedAt":"2026-11-30T10:00:00Z","body":"","labels":[]}\n'; exit 0 ;;
+    43) printf '{"number":43,"title":"Needs your eyes","url":"https://github.com/example/repo/pull/43","state":"OPEN","isDraft":false,"author":{"login":"hubot"},"headRefName":"eyes","baseRefName":"main","additions":5,"deletions":5,"changedFiles":1,"statusCheckRollup":[],"createdAt":"2026-12-01T10:00:00Z","updatedAt":"2026-12-02T10:00:00Z","body":"","labels":[]}\n'; exit 0 ;;
+    44) printf '{"number":44,"title":"Reviewed by you","url":"https://github.com/example/repo/pull/44","state":"OPEN","isDraft":true,"author":{"login":"mona"},"headRefName":"reviewed","baseRefName":"main","additions":50,"deletions":0,"changedFiles":2,"statusCheckRollup":[],"createdAt":"2026-12-01T10:00:00Z","updatedAt":"2026-12-01T10:00:00Z","body":"","labels":[]}\n'; exit 0 ;;
+  esac
+fi
+echo "fixture gh: unsupported command: $*" >&2
+exit 1
+"#,
+    )?;
+    let mut perms = std::fs::metadata(&fixture)?.permissions();
+    perms.set_mode(0o755);
+    std::fs::set_permissions(&fixture, perms)?;
+    let _gh_guard = GhBinGuard::set(&fixture);
+
+    let store = Store::open(Path::new(":memory:"))?;
+    let project = store.add_project(directory.path().to_str().unwrap(), "Demo")?;
+    let broken_project = store.add_project(broken.to_str().unwrap(), "Broken")?;
+    let thread = store.add_thread(
+        project.id,
+        &project.path,
+        &workbench::store::ThreadSettings {
+            title: "Inbox linked thread".into(),
+            provider: "codex".into(),
+            model: None,
+            writable: true,
+        },
+    )?;
+    store.link_pull_request(thread.id, "github.com", "example/repo", 42)?;
+    let router = Server::new(store, directory.path().join("wt"), None, None)?.router();
+
+    async fn inbox(router: &axum::Router, path: &str) -> Result<String> {
+        text(get(router, path).await?).await
+    }
+    let pos = |page: &str, needle: &str| page.find(needle).unwrap_or_else(|| panic!("missing {needle}: {page}"));
+
+    // Default view: upstream defaults, involvement groups, ready order
+    // (approved+passing #45 outranks review-required #42), project error.
+    let page = inbox(&router, "/pull-requests").await?;
+    for needle in [
+        "Search pull requests, or label:bug",
+        "Merge readiness",
+        "Blocked on me",
+        "Recently updated",
+        "Authored",
+        "Review requested",
+        "Others",
+        "Fix the frobnicate",
+        "Stack base work",
+        "Needs your eyes",
+        "Reviewed by you",
+        "Broken",
+        "gh: not logged in",
+    ] {
+        assert!(page.contains(needle), "missing {needle}: {page}");
+    }
+    assert!(
+        pos(&page, "Stack base work") < pos(&page, "Fix the frobnicate"),
+        "ready sort: approved+passing first: {page}"
+    );
+    assert!(
+        pos(&page, "Authored") < pos(&page, "Review requested")
+            && pos(&page, "Review requested") < pos(&page, "Others"),
+        "group order authored/review-requested/others: {page}"
+    );
+    let _ = broken_project.id;
+
+    // Sorts within the authored group.
+    let cases: [(&str, bool); 4] = [
+        ("updated", false),
+        ("newest", true),
+        ("oldest", false),
+        ("largest", true),
+    ];
+    for (sort, base_first) in cases {
+        let page = inbox(&router, &format!("/pull-requests?sort={sort}")).await?;
+        let base_at = pos(&page, "Stack base work");
+        let fix_at = pos(&page, "Fix the frobnicate");
+        assert_eq!(
+            base_at < fix_at,
+            base_first,
+            "sort={sort} base-first={base_first}: {page}"
+        );
+    }
+    // Invalid sort falls back to the default (ready).
+    let page = inbox(&router, "/pull-requests?sort=bogus").await?;
+    assert!(page.contains("value=\"ready\" selected"), "{page}");
+    assert!(pos(&page, "Stack base work") < pos(&page, "Fix the frobnicate"), "{page}");
+
+    // State/involvement/draft filters + invalid state fallback to open.
+    let page = inbox(&router, "/pull-requests?state=closed").await?;
+    assert!(page.contains("Closed cleanup"), "{page}");
+    assert!(!page.contains("Fix the frobnicate"), "{page}");
+    let page = inbox(&router, "/pull-requests?state=bogus").await?;
+    assert!(page.contains("Fix the frobnicate"), "{page}");
+    let page = inbox(&router, "/pull-requests?involvement=authored").await?;
+    assert!(page.contains("Fix the frobnicate"), "{page}");
+    assert!(!page.contains("Needs your eyes"), "{page}");
+    let page = inbox(&router, "/pull-requests?draft=only").await?;
+    assert!(page.contains("Reviewed by you"), "{page}");
+    assert!(!page.contains("Fix the frobnicate"), "{page}");
+
+    // Text search: title term, label: term, author term.
+    for (q, expected) in [
+        ("frobnicate", "Fix the frobnicate"),
+        ("label:bug", "Fix the frobnicate"),
+        ("hubot", "Needs your eyes"),
+    ] {
+        let page = inbox(&router, &format!("/pull-requests?q={q}")).await?;
+        assert!(page.contains(expected), "q={q}: {page}");
+    }
+    let page = inbox(&router, "/pull-requests?q=frobnicate").await?;
+    assert!(!page.contains("Stack base work"), "{page}");
+
+    // Empty state with upstream copy.
+    let page = inbox(&router, "/pull-requests?q=zzzznomatch").await?;
+    assert!(page.contains("No pull requests"), "{page}");
+    assert!(
+        page.contains("Pull requests from every project in this workspace appear here."),
+        "{page}"
+    );
+    assert!(page.contains("Check again"), "{page}");
+
+    // Selected detail: counts, body, checks, stack, linked thread.
+    let page = inbox(
+        &router,
+        &format!(
+            "/pull-requests?selectedProjectId={}&selectedNumber=42&selectedRepository=example/repo",
+            project.id
+        ),
+    )
+    .await?;
+    for needle in [
+        "pr-inbox-detail",
+        "PR body text",
+        "+120 −30",
+        "Stack bottom",
+        "Inbox linked thread",
+    ] {
+        assert!(page.contains(needle), "detail missing {needle}: {page}");
+    }
+    assert!(page.contains("href=\"https://example.com/ci/1\""), "{page}");
+    assert!(page.contains("lint"), "{page}");
+    assert!(
+        page.contains(&format!("/thread/{}/source-control", thread.id)),
+        "{page}"
+    );
+    Ok(())
+}
+
 /// `subscribeVcsStatus` remote half: snapshot carries the branch PR,
 /// provider info and refsRevision 0; a ref move bumps the revision
 /// and emits `remoteUpdated`.

@@ -9255,7 +9255,7 @@ fn pr_matches_row_filters(
     true
 }
 
-async fn pull_requests_list(app: &App, payload: &Value) -> Result<Value, String> {
+pub(crate) async fn pull_requests_list(app: &App, payload: &Value) -> Result<Value, String> {
     let state_filter = payload
         .get("state")
         .and_then(Value::as_str)
@@ -10225,7 +10225,7 @@ fn azure_pr_detail_value(
     value
 }
 
-async fn pull_requests_detail(app: &App, payload: &Value) -> Result<Value, String> {
+pub(crate) async fn pull_requests_detail(app: &App, payload: &Value) -> Result<Value, String> {
     if let Some(value) = cursor_origin_detail_value(app, payload).await? {
         return Ok(value);
     }
@@ -10610,7 +10610,7 @@ pub(crate) async fn pull_requests_diff(app: &App, payload: &Value) -> Result<Val
     }))
 }
 
-async fn pull_requests_checks(app: &App, payload: &Value) -> Result<Value, String> {
+pub(crate) async fn pull_requests_checks(app: &App, payload: &Value) -> Result<Value, String> {
     // Cursor Origin reads its head commit's real check runs.
     {
         let project_id = parse_id(payload.get("projectId"));
@@ -10900,7 +10900,7 @@ fn cursor_origin_repo_from_list(list: &ForgeList) -> crate::cursor_origin::Repo 
     )
 }
 
-async fn pull_requests_summary(app: &App, payload: &Value) -> Result<Value, String> {
+pub(crate) async fn pull_requests_summary(app: &App, payload: &Value) -> Result<Value, String> {
     let resolved = resolve_ref(app, payload).await?;
     let project = resolved.project;
     let cwd = std::path::Path::new(&project.path);
@@ -11413,7 +11413,7 @@ async fn pull_requests_routing(app: &App, payload: &Value) -> Result<Value, Stri
     }))
 }
 
-async fn pull_requests_stack(app: &App, payload: &Value) -> Result<Value, String> {
+pub(crate) async fn pull_requests_stack(app: &App, payload: &Value) -> Result<Value, String> {
     let resolved = resolve_ref(app, payload).await?;
     // Upstream reads stacks only on github.com and only when the provider
     // implements them; everywhere else the method answers null.
@@ -12924,7 +12924,7 @@ async fn pull_requests_generate_review_guide(
     Ok(pr_guide_result(guide, Some(running), current))
 }
 
-async fn pull_requests_list_stats(app: &App, payload: &Value) -> Result<Value, String> {
+pub(crate) async fn pull_requests_list_stats(app: &App, payload: &Value) -> Result<Value, String> {
     let refs = payload
         .get("refs")
         .and_then(Value::as_array)

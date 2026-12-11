@@ -364,5 +364,18 @@
   "workflows": "工作流",
   "working": "工作中",
   "working_ellipsis": "处理中…",
-  "workspace": "工作区"
+  "workspace": "工作区",
+  "local.labels": "标签",
+  "local.assignees": "指派人",
+  "local.activity": "活动",
+  "local.created": "创建时间",
+  "local.updated": "更新时间",
+  "local.no_description_provided": "_未提供描述。_",
+  "local.linked_threads": "关联任务",
+  "local.unlink": "取消关联",
+  "local.move_to_state": "移动到状态",
+  "local.add_reaction": "添加反应",
+  "local.closed_at": "关闭时间",
+  "local.author": "作者",
+  "local.internal_note": "内部备注"
 }

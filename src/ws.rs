@@ -2827,7 +2827,7 @@ async fn turn_diff(
     }))
 }
 
-enum WsTracker {
+pub(crate) enum WsTracker {
     Linear(crate::issue_tracker::LinearConfig),
     Jira(crate::issue_tracker::JiraConfig),
 }
@@ -3002,6 +3002,21 @@ fn resolve_ws_tracker(
         return Ok((kind, ws_tracker_for_credential(kind, &token, &fields)?));
     }
     env_ws_tracker(kind)
+}
+
+/// Credential resolution for the server-rendered issues panel: the
+/// same stored-account → host-env chain the WS methods use (no
+/// per-project binding on this surface, so the first stored account
+/// wins), mirroring `resolve_ws_tracker` without project binding.
+pub(crate) fn resolve_tracker_connection(
+    app: &App,
+    kind: crate::issue_tracker::TrackerKind,
+) -> Result<WsTracker, String> {
+    let (accounts, _bindings) = load_issue_tracker_store(app)?;
+    if let Some((token, fields)) = stored_credential(&accounts, kind, None) {
+        return ws_tracker_for_credential(kind, &token, &fields);
+    }
+    env_ws_tracker(kind).map(|(_, tracker)| tracker)
 }
 
 /// Upstream's `trackerDetail` for the reasons our drivers produce.

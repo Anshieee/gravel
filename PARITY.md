@@ -1,5 +1,68 @@
 # Workbench parity tracker
 
+## Handoff (2026-12-10, Issues detail/edit batch)
+
+Current exact status-column counts: **143 Exercised / 342 Partial /
+27 Pending / 0 Unverified** (counted from the status column after
+this batch's edits; total unchanged at 512). `cargo test` is green
+(404 unit passed + 2 ignored, 130 HTTP, 3 i18n; mobile 54 unit + 12
+behavior) and `cargo build` succeeds; the worktree is clean at the
+commit that records this handoff. No provider cap was hit and no
+parallel-load flake fired this run. One real failure was caught and
+fixed rather than rerun past: the i18n suite pinned the pre-rewrite
+pull-requests hint copy (invisible in the inbox batch because its
+HTTP failure stopped cargo before the i18n binary ran) — the
+assertion now pins the current inbox copy, and the inbox row states
+the literal-English filter labels.
+
+Just finished (Issues detail/edit surfaces):
+`_chat.issues.tsx` moves Partial → Exercised. The detail page gained
+upstream `IssueDetailPanel`'s operations as server-rendered forms
+over the exercised WS drivers: metadata block (author,
+created/updated/closed, assignees, label chips), title+description
+edit gated by capabilities/permissions (with upstream's
+`_No description provided._` fallback), whole-set labels/assignees
+pickers fed by `issues.candidates`, a Move-to-state form listing
+the other workflow states, grouped reaction toggles plus
+add-reaction selects on the issue and comments, an Activity events
+list, and Linked threads with unlink forms. The create form carries
+the same candidate pickers. Panel credential resolution now matches
+WS (first stored account from `issueTrackers.connect`, else host
+env) instead of env-only. Two real bugs caught by the new test and
+fixed: `serde_urlencoded` will not build `Vec<String>` from repeated
+plain form keys (create/update forms now parse pairs by hand,
+accepting `label` and `label[]`), and a missing
+`local.internal_note` catalog key. New `local.*` strings landed in
+all 11 catalogs. Exercised by
+`issues_panel_detail_edit_surfaces_over_loopback_linear_stub`
+(stored account with empty env token; every write recorded at the
+loopback stub with resolved ids), unit test
+`form_pairs_collect_repeated_keys_in_order`, and a scratch-binary
+Chromium run at 1440×1000 vs upstream 3773
+(`/home/t3code/workbench-issues2-verification/`: upstream
+`No trackers to read` empty state, workbench detail + list,
+live edit POST recorded at the stub). Stated simplifications are
+in the row (inline forms for inline editors/pickers, events after
+comments rather than merged, no templates/saved views/list menus).
+
+Mid-flight: none.
+
+Next three batches:
+1. `preview.list` arc: automation ownership metadata on open/list
+   (internal `automationOwner` param, per-agent/server tab limits,
+   `openerTabId`/`revealRequest`, sorted-by-`updatedAt` list) behind a
+   scoped agent-control slice, then desktop-host surfaces
+   (markHeadless/announce equivalents) — needs a desktop browser host
+   for the last piece; the MCP preview toolkit scope decision comes
+   first.
+2. Settings → Diffs completion: per-file collapse/expand and
+   side-by-side/inline-review on the grouped diff component.
+3. `_chat.settings.chat.tsx` completion: keybinding-system
+   resolution for the send shortcut and the remaining chat
+   preferences with real consumers.
+
+The `Needs owner input` table below remains the single ask list.
+
 ## Handoff (2026-12-10, Pull-requests inbox batch)
 
 Current exact status-column counts: **142 Exercised / 343 Partial /
@@ -1429,9 +1492,9 @@ hierarchy (wired 2026-12-09; see §1b).
 | `_chat.$environmentId.$threadId.tsx` | `GET /?thread={id}`, `GET /api/v1/threads/{id}` | Partial | No environment dimension; single-server only |
 | `_chat.draft.$draftId.tsx` | `GET /new` → `GET /draft/{draft_id}`, `draft_index` (`src/server.rs`), browser storage (`assets/workbench-composer.js`) | Partial | 2026-12-09 Chromium created a draft, reloaded its prompt, toggled the inspector, switched its branch, and sent it from a project-free context. Successful submission cleared the saved draft. Attachment persistence, cross-environment drafts, and redirects from a consumed draft URL remain pending. |
 | `_chat.new.tsx` | `GET /new` → generated draft URL; `GET /draft/{draft_id}` renders the composer (`src/server.rs` `new_draft`/`draft_index`, `src/web.rs` `draft_view`); `POST /thread` + `POST /api/v1/threads` | Exercised | `tests/http.rs new_thread_route_redirects_to_a_working_draft`: `/new` returns a UUID draft URL, `?project=`/`?scratch=true` survive the redirect, and the target renders the draft composer. Provider/model/permission controls live on the draft surface and are tracked by the `_chat.draft` row. |
-| `_chat.issues.tsx` | `GET /issues`, `src/tracker_panel.rs:29 issues` | Partial | Tracker browse/link; upstream issue detail/edit surfaces larger |
+| `_chat.issues.tsx` | `GET /issues` + detail `?kind&scope&key`, `src/tracker_panel.rs` (`Connection::configured` now resolves stored accounts like WS omits env-only credentials; create/update/state/reaction/comment form routes over the same drivers as WS `issues.*`; candidates pickers for labels/assignees on create and detail) | Exercised | Tracker browse/link existed (probe/scopes, list with cursor paging, create form, detail with body/comments/linked PRs/comment form/link-to-thread). Completed 2026-12-10: the detail surface gained upstream `IssueDetailPanel`'s edit operations as server-rendered forms — metadata (author, created/updated/closed, assignees, label chips), title+description edit gated by `capabilities.edit && viewerPermissions.edit` (with upstream `_No description provided._` fallback when not editable), whole-set labels and assignees pickers from `issues.candidates` gated by their capabilities/permissions, a Move-to-state form listing the *other* workflow states gated by `viewerPermissions.setState`, grouped reaction toggles + add-reaction selects on the issue and each comment (Linear `capabilities.reactions`), activity events under an Activity heading, and a Linked threads section with unlink forms beside the existing link form. The create form now carries the same label/assignee candidate pickers. Panel credential resolution now matches WS: first stored account (`issueTrackers.connect`), else host-env — the panel previously read env credentials only (also fixed in passing: a missing `local.internal_note` catalog entry). Exercised by `tests/http.rs issues_panel_detail_edit_surfaces_over_loopback_linear_stub` (loopback Linear stub + stored account with deliberately empty env token: detail renders metadata/edit/state/reactions/events/linked thread; edit, labels whole-set, assignees whole-set, state move, comment-reaction and comment POSTs recorded at the stub with resolved ids; create forwards label/assignee picks), unit test `tracker_panel::tests::form_pairs_collect_repeated_keys_in_order`, and a scratch-binary Chromium run at 1440×1000 vs upstream 3773 (`/home/t3code/workbench-issues2-verification/`: upstream `No trackers to read` empty state, workbench detail with metadata/reactions, list with create pickers; live edit POST recorded `Renamed bug` at the stub). Counts note: the previous batch's panel rewrite left a stale i18n assertion on the old pull-requests hint copy (invisible then because that batch's HTTP failure stopped cargo before the i18n binary ran); fixed this batch to the current inbox copy. Stated simplifications: inline forms stand in for upstream's inline editors/pickers (whole-set checkbox replacement; assignee checked-state matched by login since candidate ids and actor logins are different vocabularies); events render as their own Activity list after the comments rather than merged chronologically; templates/saved views/list sort+filter menus are not offered on this surface (list keeps search/state/cursor); assignee checked-state and candidate completeness follow the drivers' candidate reads
 | `_chat.linked.$viaEnvironmentId.$linkedEnvironmentId.$linkedThreadId.tsx` | `GET /linked/{via}/{env}/{thread}` (`src/server.rs` `linked_thread_route`: resolves purely by thread id and redirects to `/?thread=<id>`; 404 when absent or not numeric) | Exercised | `tests/http.rs linked_thread_route_redirects_to_the_local_thread`: a known thread redirects to its workspace URL, while an unknown id and a non-numeric segment are 404. Cross-environment routing is not applicable to a single-environment server. |
-| `_chat.pull-requests.tsx` | `GET /pull-requests` `pull_requests_panel` (`src/panels.rs`: upstream search-schema params — involvement/state/sort/q/repository/number/projectId/host/draft/review/checks/author/labels with invalid-value fallbacks — read through the WS `pullRequests.list`/`listStats`/`detail`/`checks`/`summary`/`stack` handlers; involvement groups Authored/Review requested/Others; upstream sort rankings incl. merge-readiness tiers, blocked-on-me author/reviewer tiers, recency/newest/oldest/largest/smallest; selected-PR detail section), per-thread `GET /thread/{id}/source-control` | Exercised | Global inbox grouped by thread existed (2026-12-09 Chromium run at 1440px: per-thread section, honest `gh` missing error when CLI absent). Completed 2026-12-10: the panel now reads the merged cross-project list through the exercised WS forge drivers instead of per-thread legacy reviews — state/involvement server filters plus draft/review/checks/author/labels row filters, local upstream query matching (haystack + `label:` terms) with score ranking while searching, involvement grouping with upstream labels/order, all seven upstream sorts ported (ready tiers + measured-size tiebreak, blocked-on-author/reviewer tiers, recency, created-at, diff-size with `listStats` merged before ranking for size-aware sorts, page-only stats otherwise), per-project load errors rendered as alerts, upstream empty state, and a selected-PR detail section (summary counts/branches, reviewers, body, checks with URLs, GitHub stack layers, linked threads with source-control links). Exercised by `tests/http.rs pull_requests_inbox_panel_filters_groups_sorts_and_detail_with_fixture_gh` (fixture `gh`: default ready order + groups + broken-project error, updated/newest/oldest/largest rankings, invalid-literal fallbacks, state/involvement/draft filters, `q`/`label:`/author searches, empty state, detail with checks/stack/linked thread), unit tests `pr_inbox_params_fall_back_like_upstream_search_schema` + `pr_inbox_query_matching_ports_upstream_haystack_and_label_terms`, and a scratch-binary Chromium run at 1440×1000 side-by-side with upstream 3773 (`/home/t3code/workbench-prinbox-verification/`: upstream-inbox empty state, upstream Sort/Filters menus, workbench-inbox grouped rows, workbench-detail with checks/stack/linked thread). Stated simplifications: server-rendered single column with an inline filter form and a detail section below the list instead of upstream's two-pane React page with menus, saved views, environment picker and keyboard navigation (saved views are user-kept filter sets with no server-rendered analogue here); selection is explicit `selectedProjectId`/`selectedNumber`/`selectedRepository` params rather than upstream's `selectedUrl`; pagination is a flat cursor over the grouped order (upstream pages per repository slice); diff stats are fetched per visible ref through `listStats` (upfront only for size-aware sorts) rather than upstream's batched GraphQL refresh
+| `_chat.pull-requests.tsx` | `GET /pull-requests` `pull_requests_panel` (`src/panels.rs`: upstream search-schema params — involvement/state/sort/q/repository/number/projectId/host/draft/review/checks/author/labels with invalid-value fallbacks — read through the WS `pullRequests.list`/`listStats`/`detail`/`checks`/`summary`/`stack` handlers; involvement groups Authored/Review requested/Others; upstream sort rankings incl. merge-readiness tiers, blocked-on-me author/reviewer tiers, recency/newest/oldest/largest/smallest; selected-PR detail section), per-thread `GET /thread/{id}/source-control` | Exercised | Global inbox grouped by thread existed (2026-12-09 Chromium run at 1440px: per-thread section, honest `gh` missing error when CLI absent). Completed 2026-12-10: the panel now reads the merged cross-project list through the exercised WS forge drivers instead of per-thread legacy reviews — state/involvement server filters plus draft/review/checks/author/labels row filters, local upstream query matching (haystack + `label:` terms) with score ranking while searching, involvement grouping with upstream labels/order, all seven upstream sorts ported (ready tiers + measured-size tiebreak, blocked-on-author/reviewer tiers, recency, created-at, diff-size with `listStats` merged before ranking for size-aware sorts, page-only stats otherwise), per-project load errors rendered as alerts, upstream empty state, and a selected-PR detail section (summary counts/branches, reviewers, body, checks with URLs, GitHub stack layers, linked threads with source-control links). Exercised by `tests/http.rs pull_requests_inbox_panel_filters_groups_sorts_and_detail_with_fixture_gh` (fixture `gh`: default ready order + groups + broken-project error, updated/newest/oldest/largest rankings, invalid-literal fallbacks, state/involvement/draft filters, `q`/`label:`/author searches, empty state, detail with checks/stack/linked thread), unit tests `pr_inbox_params_fall_back_like_upstream_search_schema` + `pr_inbox_query_matching_ports_upstream_haystack_and_label_terms`, and a scratch-binary Chromium run at 1440×1000 side-by-side with upstream 3773 (`/home/t3code/workbench-prinbox-verification/`: upstream-inbox empty state, upstream Sort/Filters menus, workbench-inbox grouped rows, workbench-detail with checks/stack/linked thread). Stated simplifications: server-rendered single column with an inline filter form and a detail section below the list instead of upstream's two-pane React page with menus, saved views, environment picker and keyboard navigation (saved views are user-kept filter sets with no server-rendered analogue here); selection is explicit `selectedProjectId`/`selectedNumber`/`selectedRepository` params rather than upstream's `selectedUrl`; pagination is a flat cursor over the grouped order (upstream pages per repository slice); diff stats are fetched per visible ref through `listStats` (upfront only for size-aware sorts) rather than upstream's batched GraphQL refresh; filter-form labels are literal English (the pre-rewrite hint catalog keys remain unused) |
 | `_chat.usage.tsx` | `GET /usage` `usage_panel` (`src/panels.rs`) | Partial | Local counts screen exists (2026-12-09 Chromium run: projects/threads/messages/by-provider); no provider token/pricing/limits parity — see §9 |
 | `_chat.workflows.tsx` | `GET /workflows` (`src/workflows.rs`): run feed with progress, Needs-you questions with answer forms, run detail (steps/references/children, resume/cancel forms), per-definition Run forms (key + JSON input), hook paths; definitions list/editor as before | Partial | 2026-12-09 exercised by `tests/http.rs workflow_engine_runs_steps_asks_and_persists_across_restart` (run detail page shows steps) and a scratch-binary smoke (CLI + web enabled gate). Gaps: no multi-environment selection, no editor dirty tracking, no tag/kind filters in the web UI, no keyboard navigation (J/K, number-to-answer) |
 | `projects.$projectKey.tsx` | `GET /?project={id}` `src/web.rs:761` | Partial | Project filter only; no project detail/enrichment page |

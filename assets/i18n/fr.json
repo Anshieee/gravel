@@ -364,5 +364,18 @@
   "workflows": "Workflows",
   "working": "En cours",
   "working_ellipsis": "En cours…",
-  "workspace": "Espace de travail"
+  "workspace": "Espace de travail",
+  "local.labels": "Étiquettes",
+  "local.assignees": "Assignés",
+  "local.activity": "Activité",
+  "local.created": "Créé",
+  "local.updated": "Mis à jour",
+  "local.no_description_provided": "_Aucune description fournie._",
+  "local.linked_threads": "Fils liés",
+  "local.unlink": "Dissocier",
+  "local.move_to_state": "Déplacer vers l'état",
+  "local.add_reaction": "Ajouter une réaction",
+  "local.closed_at": "Fermé le",
+  "local.author": "Auteur",
+  "local.internal_note": "Note interne"
 }

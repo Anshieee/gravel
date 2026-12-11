@@ -364,5 +364,18 @@
   "workflows": "Workflows",
   "working": "Arbeitet",
   "working_ellipsis": "Wird ausgeführt…",
-  "workspace": "Arbeitsbereich"
+  "workspace": "Arbeitsbereich",
+  "local.labels": "Etiketten",
+  "local.assignees": "Zugewiesene",
+  "local.activity": "Aktivität",
+  "local.created": "Erstellt",
+  "local.updated": "Aktualisiert",
+  "local.no_description_provided": "_Keine Beschreibung angegeben._",
+  "local.linked_threads": "Verknüpfte Threads",
+  "local.unlink": "Verknüpfung lösen",
+  "local.move_to_state": "In Status verschieben",
+  "local.add_reaction": "Reaktion hinzufügen",
+  "local.closed_at": "Geschlossen am",
+  "local.author": "Autor",
+  "local.internal_note": "Interne Notiz"
 }

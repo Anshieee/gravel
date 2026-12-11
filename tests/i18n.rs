@@ -144,17 +144,16 @@ async fn panel_tracker_onboarding_and_usage_pages_follow_negotiated_locale() -> 
     assert!(page.contains("Issue-Tracker"), "{page}");
     assert!(page.contains("Team- oder Projektschlüssel"), "{page}");
 
-    // Pull-request inbox: hint copy and per-thread source-control link.
+    // Pull-request inbox: shell localizes; the rebuilt panel's filter
+    // copy is literal English and its empty state renders with no
+    // projects.
     let page = text(
         get_with(&router, "/pull-requests", Some("de-DE,de;q=0.9"), None).await?,
     )
     .await?;
     assert!(page.contains("<html lang=\"de\""), "{page}");
-    assert!(page.contains("Offene Reviews aus deinen Threads"), "{page}");
-    assert!(
-        page.contains("Quellcodeverwaltung für diesen Thread öffnen"),
-        "{page}"
-    );
+    assert!(page.contains("Search pull requests, or label:bug"), "{page}");
+    assert!(page.contains("No pull requests"), "{page}");
 
     // Usage page (counts are formatted through the locale formatter).
     let page = text(get_with(&router, "/usage", Some("de-DE,de;q=0.9"), None).await?).await?;

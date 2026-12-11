@@ -364,5 +364,18 @@
   "workflows": "Воркфлоу",
   "working": "Работает",
   "working_ellipsis": "Выполняется…",
-  "workspace": "Рабочая область"
+  "workspace": "Рабочая область",
+  "local.labels": "Метки",
+  "local.assignees": "Назначенные",
+  "local.activity": "Активность",
+  "local.created": "Создано",
+  "local.updated": "Обновлено",
+  "local.no_description_provided": "_Описание не указано._",
+  "local.linked_threads": "Связанные треды",
+  "local.unlink": "Отвязать",
+  "local.move_to_state": "Переместить в статус",
+  "local.add_reaction": "Добавить реакцию",
+  "local.closed_at": "Закрыто",
+  "local.author": "Автор",
+  "local.internal_note": "Внутренняя заметка"
 }

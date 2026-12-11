@@ -1189,6 +1189,366 @@ async fn issues_ws_methods_run_over_loopback_linear_and_jira_stubs() -> Result<(
     Ok(())
 }
 
+/// The issues workspace page (`GET /issues`) detail/edit surfaces over
+/// a loopback Linear stub: metadata, edit/title+body form, labels and
+/// assignees pickers, state move, reaction toggles, activity events,
+/// linked threads — all resolved through the stored tracker account
+/// (host env token deliberately empty), with every write recorded at
+/// the stub.
+#[cfg(unix)]
+#[tokio::test]
+async fn issues_panel_detail_edit_surfaces_over_loopback_linear_stub() -> Result<()> {
+    use std::sync::{Arc, Mutex};
+    use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
+
+    fn start_http_stub<F>(handler: F) -> (String, Arc<Mutex<Vec<String>>>)
+    where
+        F: Fn(&str, &str, &str) -> (u16, Value) + Send + Sync + 'static,
+    {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("bind stub");
+        listener.set_nonblocking(true).expect("nonblocking");
+        let addr = listener.local_addr().expect("addr");
+        let recorded: Arc<Mutex<Vec<String>>> = Arc::new(Mutex::new(Vec::new()));
+        let recorded_clone = recorded.clone();
+        let handler = Arc::new(handler);
+        std::thread::spawn(move || {
+            let runtime = tokio::runtime::Builder::new_current_thread()
+                .enable_all()
+                .build()
+                .expect("runtime");
+            runtime.block_on(async move {
+                let listener = tokio::net::TcpListener::from_std(listener).expect("tokio listener");
+                loop {
+                    let Ok((mut stream, _)) = listener.accept().await else {
+                        continue;
+                    };
+                    let recorded = recorded_clone.clone();
+                    let handler = handler.clone();
+                    tokio::spawn(async move {
+                        let mut buf: Vec<u8> = Vec::new();
+                        let mut chunk = [0u8; 8192];
+                        let header_end = loop {
+                            match stream.read(&mut chunk).await {
+                                Ok(0) | Err(_) => return,
+                                Ok(n) => {
+                                    buf.extend_from_slice(&chunk[..n]);
+                                    if let Some(pos) = buf.windows(4).position(|w| w == b"\r\n\r\n") {
+                                        break pos;
+                                    }
+                                    if buf.len() > 1_048_576 {
+                                        return;
+                                    }
+                                }
+                            }
+                        };
+                        let head = String::from_utf8_lossy(&buf[..header_end]).to_string();
+                        let mut lines = head.lines();
+                        let request_line = lines.next().unwrap_or_default().to_string();
+                        let mut parts = request_line.split_whitespace();
+                        let method = parts.next().unwrap_or_default().to_string();
+                        let target = parts.next().unwrap_or_default().to_string();
+                        let mut content_length: usize = 0;
+                        for line in lines {
+                            if let Some((key, value)) = line.split_once(':')
+                                && key.trim().eq_ignore_ascii_case("content-length")
+                            {
+                                content_length = value.trim().parse().unwrap_or(0);
+                            }
+                        }
+                        while buf.len() - (header_end + 4) < content_length {
+                            match stream.read(&mut chunk).await {
+                                Ok(0) | Err(_) => break,
+                                Ok(n) => buf.extend_from_slice(&chunk[..n]),
+                            }
+                        }
+                        let body = String::from_utf8_lossy(&buf[header_end + 4..]).to_string();
+                        recorded.lock().expect("lock").push(format!("{method} {target} {body}"));
+                        let (status, value) = handler(&method, &target, &body);
+                        let payload = if status == 204 { String::new() } else { value.to_string() };
+                        let reason = if status == 204 {
+                            "No Content"
+                        } else if status >= 400 {
+                            "Error"
+                        } else {
+                            "OK"
+                        };
+                        let head = format!(
+                            "HTTP/1.1 {status} {reason}\r\ncontent-type: application/json\r\ncontent-length: {}\r\nconnection: close\r\n\r\n",
+                            payload.len()
+                        );
+                        let _ = stream.write_all(head.as_bytes()).await;
+                        let _ = stream.write_all(payload.as_bytes()).await;
+                        let _ = stream.shutdown().await;
+                    });
+                }
+            });
+        });
+        (format!("http://{addr}"), recorded)
+    }
+
+    let user = json!({
+        "id": "u1", "name": "Ada Lovelace", "displayName": "ada",
+        "email": "ada@example.com", "avatarUrl": null
+    });
+    let other = json!({
+        "id": "u2", "name": "Grace Hopper", "displayName": "grace",
+        "email": "grace@example.com", "avatarUrl": null
+    });
+    let states = json!([
+        { "id": "s1", "name": "Todo", "type": "unstarted", "position": 1.0 },
+        { "id": "s2", "name": "In Progress", "type": "started", "position": 2.0 },
+        { "id": "s3", "name": "Done", "type": "completed", "position": 3.0 }
+    ]);
+    let linear_issue = json!({
+        "id": "issue-uuid-1", "identifier": "ENG-12", "number": 12,
+        "title": "Fix the frobnicate",
+        "url": "https://linear.app/acme/issue/ENG-12/fix-the-frobnicate",
+        "createdAt": "2026-12-01T10:00:00Z", "updatedAt": "2026-12-02T11:00:00Z",
+        "completedAt": null, "canceledAt": null,
+        "state": { "id": "s1", "name": "Todo", "type": "unstarted", "position": 1.0 },
+        "team": { "key": "ENG" },
+        "creator": user.clone(), "botActor": null, "assignee": user.clone(),
+        "labels": { "nodes": [{ "id": "l1", "name": "bug", "color": "#ff0000" }] }
+    });
+
+    let (linear_base, linear_recorded) = start_http_stub({
+        let user = user.clone();
+        let other = other.clone();
+        let linear_issue = linear_issue.clone();
+        let states = states.clone();
+        move |_method, _target, body| {
+            if body.contains("T3IssueCreate") {
+                (200, json!({ "data": { "issueCreate": { "success": true, "issue": { "identifier": "ENG-5", "url": "https://linear.app/acme/issue/ENG-5/new" } } } }))
+            } else if body.contains("T3CommentCreate") {
+                (200, json!({ "data": { "commentCreate": { "success": true } } }))
+            } else if body.contains("T3IssueUpdate") {
+                (200, json!({ "data": { "issueUpdate": { "success": true } } }))
+            } else if body.contains("T3ReactionCreate") {
+                (200, json!({ "data": { "reactionCreate": { "success": true } } }))
+            } else if body.contains("T3ReactionDelete") {
+                (200, json!({ "data": { "reactionDelete": { "success": true } } }))
+            } else if body.contains("T3CommentReactions") {
+                (200, json!({ "data": { "comment": { "issue": { "id": "issue-uuid-1" }, "reactions": [{ "id": "r1", "emoji": "🚀", "user": other.clone() }] } } }))
+            } else if body.contains("T3IssueReactions") {
+                (200, json!({ "data": { "issue": { "reactions": [{ "id": "r0", "emoji": "👍", "user": other.clone() }] } } }))
+            } else if body.contains("T3Team") {
+                (200, json!({
+                    "data": {
+                        "teams": { "nodes": [{
+                            "id": "t1", "key": "ENG", "name": "Engineering",
+                            "states": { "nodes": states.clone(), "pageInfo": { "hasNextPage": false, "endCursor": null } },
+                            "labels": { "nodes": [
+                                { "id": "l1", "name": "bug", "color": null, "description": "Broken" },
+                                { "id": "l2", "name": "urgent", "color": "#00ff00", "description": null }
+                            ], "pageInfo": { "hasNextPage": false, "endCursor": null } },
+                            "members": { "nodes": [user.clone(), other.clone()] },
+                            "templates": { "nodes": [] }
+                        }] },
+                        "issueLabels": { "nodes": [], "pageInfo": { "hasNextPage": false, "endCursor": null } }
+                    }
+                }))
+            } else if body.contains("T3Issues") {
+                (200, json!({ "data": { "issues": {
+                    "nodes": [linear_issue.clone()],
+                    "pageInfo": { "hasNextPage": false, "endCursor": null }
+                } } }))
+            } else if body.contains("T3Comments") {
+                (200, json!({ "data": { "issue": { "comments": {
+                    "nodes": [{ "id": "c0", "body": "Older note", "createdAt": "2026-11-30T12:00:00Z", "url": "https://linear.app/acme/issue/ENG-12#comment-c0", "user": user.clone(), "botActor": null, "reactions": [] }],
+                    "pageInfo": { "hasNextPage": false, "endCursor": null }
+                } } } }))
+            } else if body.contains("T3Issue(") {
+                let mut detail = linear_issue.clone();
+                detail["description"] = json!("Body text here");
+                detail["team"] = json!({ "key": "ENG", "id": "t1", "states": { "nodes": states.clone() } });
+                detail["allLabels"] = json!({ "nodes": [{ "id": "l1", "name": "bug", "color": null }] });
+                detail["comments"] = json!({
+                    "nodes": [{ "id": "c1", "body": "First comment", "createdAt": "2026-12-01T12:00:00Z", "url": "https://linear.app/acme/issue/ENG-12#comment-c1", "user": user.clone(), "botActor": null, "reactions": [{ "id": "r1", "emoji": "🚀", "user": other.clone() }] }],
+                    "pageInfo": { "hasNextPage": true, "endCursor": "cur-2" }
+                });
+                detail["reactions"] = json!([{ "id": "r0", "emoji": "👍", "user": other.clone() }]);
+                detail["attachments"] = json!({ "nodes": [] });
+                detail["history"] = json!({ "nodes": [{
+                    "id": "h1", "createdAt": "2026-12-02T09:00:00Z",
+                    "actor": user.clone(), "botActor": null,
+                    "fromState": { "id": "s2", "name": "In Progress", "type": "started" },
+                    "toState": { "id": "s3", "name": "Done", "type": "completed" }
+                }] });
+                (200, json!({ "data": { "issue": detail } }))
+            } else {
+                (200, json!({ "data": { "viewer": user.clone(), "organization": { "urlKey": "acme" }, "teams": { "nodes": [{ "id": "t1", "key": "ENG", "name": "Engineering" }] } } }))
+            }
+        }
+    });
+
+    // Host-env token deliberately empty: the panel must resolve the
+    // stored account instead, exactly like the WS methods.
+    let _guard = FixtureEnvGuard::set(&[
+        ("WORKBENCH_LINEAR_TOKEN", "".into()),
+        ("WORKBENCH_LINEAR_API_URL", format!("{linear_base}/graphql").into()),
+    ]);
+
+    let directory = tempfile::tempdir()?;
+    let store = Store::open(Path::new(":memory:"))?;
+    let project = store.add_project(directory.path().to_str().unwrap(), "Demo")?;
+    let thread = store.add_thread(
+        project.id,
+        &project.path,
+        &workbench::store::ThreadSettings {
+            title: "Linked worker".into(),
+            provider: "codex".into(),
+            model: None,
+            writable: true,
+        },
+    )?;
+    store.link_issue_with_host(thread.id, "linear", "linear.app", "ENG", "ENG-12", "Fix the frobnicate")?;
+    let mut patch = serde_json::Map::new();
+    patch.insert(
+        "__issue_tracker_accounts".to_string(),
+        json!({ "linear": [{ "token": "stored-secret" }] }),
+    );
+    store.patch_server_settings(&patch)?;
+    let router = Server::new(store, directory.path().join("wt"), None, None)?.router();
+
+    async fn panel(router: &axum::Router, path: &str) -> Result<String> {
+        text(get(router, path).await?).await
+    }
+
+    // Detail renders through the stored account with metadata, edit
+    // controls, state move, reactions, events and linked threads.
+    let page = panel(&router, "/issues?kind=linear&scope=ENG&key=ENG-12").await?;
+    for needle in [
+        "ENG-12",
+        "Fix the frobnicate",
+        "Body text here",
+        "Ada Lovelace (@ada)",
+        "First comment",
+        "comments_cursor=cur-2",
+        "closed",
+        "Linked worker",
+        "Move to state",
+        "thumbs-up",
+        "rocket",
+        "name=\"label\" value=\"urgent\"",
+        "value=\"u2\"",
+        "name=\"title\"",
+    ] {
+        assert!(page.contains(needle), "detail missing {needle}: {page}");
+    }
+    assert!(page.contains("Load older comments"), "{page}");
+
+    let recorded_text = |recorded: &Arc<Mutex<Vec<String>>>| {
+        recorded.lock().expect("lock").join("\n")
+    };
+    let clear = |recorded: &Arc<Mutex<Vec<String>>>| recorded.lock().expect("lock").clear();
+
+    // Edit title+body.
+    clear(&linear_recorded);
+    let response = form(
+        &router,
+        "/issues/update",
+        "kind=linear&scope=ENG&key=ENG-12&title=Renamed+bug&body=New+body".to_string(),
+    )
+    .await?;
+    assert_eq!(response.status(), StatusCode::SEE_OTHER, "{response:?}");
+    let joined = recorded_text(&linear_recorded);
+    assert!(joined.contains("T3IssueUpdate"), "{joined}");
+    assert!(joined.contains("Renamed bug"), "{joined}");
+    assert!(joined.contains("New body"), "{joined}");
+
+    // Labels whole-set replace (bug kept, urgent added) resolves ids.
+    clear(&linear_recorded);
+    let response = form(
+        &router,
+        "/issues/update",
+        "kind=linear&scope=ENG&key=ENG-12&labels_form=1&label=bug&label=urgent".to_string(),
+    )
+    .await?;
+    assert_eq!(
+        response.status(),
+        StatusCode::SEE_OTHER,
+        "body: {} recorded: {}",
+        text(response).await?,
+        recorded_text(&linear_recorded)
+    );
+    let joined = recorded_text(&linear_recorded);
+    assert!(joined.contains("T3IssueUpdate"), "{joined}");
+    assert!(joined.contains("\"l1\"") && joined.contains("\"l2\""), "{joined}");
+
+    // Assignees whole-set replace resolves the candidate id.
+    clear(&linear_recorded);
+    let response = form(
+        &router,
+        "/issues/update",
+        "kind=linear&scope=ENG&key=ENG-12&assignees_form=1&assignee=u2".to_string(),
+    )
+    .await?;
+    assert_eq!(response.status(), StatusCode::SEE_OTHER, "{response:?}");
+    let joined = recorded_text(&linear_recorded);
+    assert!(joined.contains("\"assigneeId\":\"u2\""), "{joined}");
+
+    // State move resolves the workflow state name to its id.
+    clear(&linear_recorded);
+    let response = form(
+        &router,
+        "/issues/state",
+        "kind=linear&scope=ENG&key=ENG-12&state=Done".to_string(),
+    )
+    .await?;
+    assert_eq!(response.status(), StatusCode::SEE_OTHER, "{response:?}");
+    let joined = recorded_text(&linear_recorded);
+    assert!(joined.contains("T3IssueUpdate"), "{joined}");
+    assert!(joined.contains("\"stateId\":\"s3\""), "{joined}");
+
+    // Reaction add on a comment proves belonging then creates.
+    clear(&linear_recorded);
+    let response = form(
+        &router,
+        "/issues/reaction",
+        "kind=linear&scope=ENG&key=ENG-12&subject_id=c1&content=heart&reacted=true".to_string(),
+    )
+    .await?;
+    assert_eq!(response.status(), StatusCode::SEE_OTHER, "{response:?}");
+    let joined = recorded_text(&linear_recorded);
+    assert!(joined.contains("T3CommentReactions"), "{joined}");
+    assert!(joined.contains("T3ReactionCreate"), "{joined}");
+    assert!(joined.contains("\"commentId\":\"c1\""), "{joined}");
+
+    // Comment still posts through the panel form route.
+    clear(&linear_recorded);
+    let response = form(
+        &router,
+        "/issues/comment",
+        "kind=linear&scope=ENG&key=ENG-12&body=Panel+note".to_string(),
+    )
+    .await?;
+    assert_eq!(response.status(), StatusCode::SEE_OTHER, "{response:?}");
+    let joined = recorded_text(&linear_recorded);
+    assert!(joined.contains("T3CommentCreate") && joined.contains("Panel note"), "{joined}");
+
+    // Create form carries label/assignee pickers and forwards them.
+    let page = panel(&router, "/issues?kind=linear&scope=ENG").await?;
+    assert!(page.contains("name=\"label\""), "create pickers render: {page}");
+    assert!(page.contains("name=\"assignee\""), "create pickers render: {page}");
+    clear(&linear_recorded);
+    let response = form(
+        &router,
+        "/issues/create",
+        "kind=linear&scope=ENG&title=New+ticket&body=Details&label=bug&assignee=u1".to_string(),
+    )
+    .await?;
+    assert_eq!(response.status(), StatusCode::SEE_OTHER, "{response:?}");
+    let joined = recorded_text(&linear_recorded);
+    assert!(joined.contains("T3IssueCreate"), "{joined}");
+    assert!(joined.contains("\"labelIds\":[\"l1\"]"), "{joined}");
+    assert!(joined.contains("\"assigneeId\":\"u1\""), "{joined}");
+    assert!(
+        response.headers()[header::LOCATION].to_str()?.contains("key=ENG-5"),
+        "{response:?}"
+    );
+    Ok(())
+}
+
 #[cfg(unix)]
 #[tokio::test]
 async fn issues_bindings_connect_bind_and_list_over_loopback_stubs() -> Result<()> {

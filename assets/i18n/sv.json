@@ -364,5 +364,18 @@
   "workflows": "Arbetsflöden",
   "working": "Arbetar",
   "working_ellipsis": "Arbetar…",
-  "workspace": "Arbetsyta"
+  "workspace": "Arbetsyta",
+  "local.labels": "Etiketter",
+  "local.assignees": "Tilldelade",
+  "local.activity": "Aktivitet",
+  "local.created": "Skapad",
+  "local.updated": "Uppdaterad",
+  "local.no_description_provided": "_Ingen beskrivning angiven._",
+  "local.linked_threads": "Länkade trådar",
+  "local.unlink": "Koppla bort",
+  "local.move_to_state": "Flytta till status",
+  "local.add_reaction": "Lägg till reaktion",
+  "local.closed_at": "Stängd",
+  "local.author": "Författare",
+  "local.internal_note": "Intern anteckning"
 }

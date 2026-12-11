@@ -364,5 +364,18 @@
   "workflows": "워크플로",
   "working": "작업 중",
   "working_ellipsis": "작업 중…",
-  "workspace": "작업 영역"
+  "workspace": "작업 영역",
+  "local.labels": "레이블",
+  "local.assignees": "담당자",
+  "local.activity": "활동",
+  "local.created": "생성됨",
+  "local.updated": "업데이트됨",
+  "local.no_description_provided": "_설명이 없습니다._",
+  "local.linked_threads": "연결된 스레드",
+  "local.unlink": "연결 해제",
+  "local.move_to_state": "상태로 이동",
+  "local.add_reaction": "반응 추가",
+  "local.closed_at": "닫힘",
+  "local.author": "작성자",
+  "local.internal_note": "내부 메모"
 }

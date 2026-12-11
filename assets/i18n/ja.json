@@ -364,5 +364,18 @@
   "workflows": "ワークフロー",
   "working": "作業中",
   "working_ellipsis": "処理中…",
-  "workspace": "ワークスペース"
+  "workspace": "ワークスペース",
+  "local.labels": "ラベル",
+  "local.assignees": "担当者",
+  "local.activity": "アクティビティ",
+  "local.created": "作成日時",
+  "local.updated": "更新日時",
+  "local.no_description_provided": "_説明がありません。_",
+  "local.linked_threads": "リンクされたスレッド",
+  "local.unlink": "リンクを解除",
+  "local.move_to_state": "ステータスへ移動",
+  "local.add_reaction": "リアクションを追加",
+  "local.closed_at": "閉日時",
+  "local.author": "作者",
+  "local.internal_note": "社内メモ"
 }

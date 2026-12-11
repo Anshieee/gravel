@@ -1295,6 +1295,7 @@ async fn git_panel(
             &app.thread(id)?,
             None,
             diff_ignore_whitespace(&headers),
+            &crate::settings_ui::diff_prefs_from_headers(&headers),
             locale,
         )
         .await,
@@ -1316,6 +1317,7 @@ async fn git_form(
             &thread,
             Some(result),
             diff_ignore_whitespace(&headers),
+            &crate::settings_ui::diff_prefs_from_headers(&headers),
             locale,
         )
         .await,
@@ -1327,6 +1329,7 @@ async fn render_git(
     thread: &Thread,
     result: Option<PanelResult<Output>>,
     ignore_whitespace: bool,
+    prefs: &crate::settings_ui::DiffPrefs,
     locale: &str,
 ) -> String {
     let id = thread.id;
@@ -1367,7 +1370,7 @@ async fn render_git(
             body.push_str(&format!(
                 "<section class=\"panel workspace-output\"><h2>{}</h2>{}</section>",
                 tr(locale, "diff"),
-                render_diff_html(&view.diff)
+                render_diff_html(&view.diff, prefs)
             ));
             pre(&mut body, locale, &tr(locale, "local.recent_commits"), &view.log);
         }
@@ -1420,13 +1423,17 @@ async fn run_diff_panel(
             render_diff_html(
                 diff.before
                     .as_deref()
-                    .unwrap_or(&tr(locale, "unavailable"))
+                    .unwrap_or(&tr(locale, "unavailable")),
+                &crate::settings_ui::diff_prefs_from_headers(&headers),
             )
         ));
         body.push_str(&format!(
             "<section class=\"panel workspace-output\"><h2>{}</h2>{}</section>",
             tr(locale, "local.working_tree_after_run"),
-            render_diff_html(diff.after.as_deref().unwrap_or(&tr(locale, "unavailable")))
+            render_diff_html(
+                diff.after.as_deref().unwrap_or(&tr(locale, "unavailable")),
+                &crate::settings_ui::diff_prefs_from_headers(&headers),
+            )
         ));
     } else {
         body.push_str("<p>Working tree snapshots are unavailable for this run.</p>");
@@ -1793,28 +1800,63 @@ fn render_terminal(
     panel(locale, &tr(locale, "terminal"), thread, &body)
 }
 
-/// Render a unified diff as escaped, colour-coded lines grouped by file.
-fn render_diff_html(diff: &str) -> String {
-    if diff.trim().is_empty() {
-        return "<p class=\"form-hint\">No working-tree changes.</p>".to_string();
-    }
-    let mut out = String::from("<div class=\"diff-view\">");
-    let mut open_file = false;
+/// One parsed diff line: content without its leading marker, with
+/// old/new line numbers where the hunk counters assign them.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum DiffLineKind {
+    Context,
+    Add,
+    Del,
+    Meta,
+    Hunk,
+}
+
+struct DiffLine {
+    kind: DiffLineKind,
+    text: String,
+    old_no: Option<i64>,
+    new_no: Option<i64>,
+}
+
+struct DiffFileSection {
+    title: String,
+    hunks: Vec<Vec<DiffLine>>,
+}
+
+fn parse_diff_hunk_numbers(line: &str) -> (Option<i64>, Option<i64>) {
+    let parse_side = |side: &str| -> Option<i64> {
+        side.trim_start_matches(['-', '+'])
+            .split(',')
+            .next()
+            .and_then(|start| start.parse::<i64>().ok())
+    };
+    let mut parts = line.split_whitespace();
+    let _ = parts.next(); // "@@"
+    let old = parts.next().and_then(parse_side);
+    let new = parts.next().and_then(parse_side);
+    (old, new)
+}
+
+/// Parse a unified diff into files → hunks → lines (upstream diff
+/// component input shape), tracking old/new line numbers per hunk.
+fn parse_unified_diff(diff: &str) -> Vec<DiffFileSection> {
+    let mut files: Vec<DiffFileSection> = Vec::new();
+    let mut old_no: Option<i64> = None;
+    let mut new_no: Option<i64> = None;
     for line in diff.lines() {
         if line.starts_with("diff --git ") {
-            if open_file {
-                out.push_str("</section>");
-            }
-            let file = line
+            let title = line
                 .split_whitespace()
                 .last()
                 .unwrap_or("file")
-                .trim_start_matches("b/");
-            out.push_str(&format!(
-                "<section class=\"diff-file\"><h3>{}</h3>",
-                escape(file)
-            ));
-            open_file = true;
+                .trim_start_matches("b/")
+                .to_string();
+            files.push(DiffFileSection {
+                title,
+                hunks: Vec::new(),
+            });
+            old_no = None;
+            new_no = None;
             continue;
         }
         if line.starts_with("index ")
@@ -1828,24 +1870,200 @@ fn render_diff_html(diff: &str) -> String {
         {
             continue;
         }
-        let class = if line.starts_with("@@") {
-            "diff-hunk"
-        } else if line.starts_with('+') {
-            "diff-line diff-add"
-        } else if line.starts_with('-') {
-            "diff-line diff-del"
-        } else if line.starts_with('\\') {
-            "diff-meta"
-        } else {
-            "diff-line"
+        let Some(file) = files.last_mut() else {
+            continue;
         };
-        out.push_str(&format!(
-            "<div class=\"{class}\">{}</div>",
-            escape(if line.is_empty() { " " } else { line })
-        ));
+        if line.starts_with("@@") {
+            let (old_start, new_start) = parse_diff_hunk_numbers(line);
+            old_no = old_start;
+            new_no = new_start;
+            file.hunks.push(vec![DiffLine {
+                kind: DiffLineKind::Hunk,
+                text: line.to_string(),
+                old_no: None,
+                new_no: None,
+            }]);
+            continue;
+        }
+        let Some(hunk) = file.hunks.last_mut() else {
+            continue;
+        };
+        let (kind, text) = if let Some(rest) = line.strip_prefix('+') {
+            (DiffLineKind::Add, rest)
+        } else if let Some(rest) = line.strip_prefix('-') {
+            (DiffLineKind::Del, rest)
+        } else if line.starts_with('\\') {
+            (DiffLineKind::Meta, &line[1..])
+        } else {
+            (
+                DiffLineKind::Context,
+                line.strip_prefix(' ').unwrap_or(line),
+            )
+        };
+        let line_old = match kind {
+            DiffLineKind::Add | DiffLineKind::Meta => None,
+            _ => old_no,
+        };
+        let line_new = match kind {
+            DiffLineKind::Del | DiffLineKind::Meta => None,
+            _ => new_no,
+        };
+        if matches!(kind, DiffLineKind::Context | DiffLineKind::Del) {
+            old_no = old_no.map(|value| value + 1);
+        }
+        if matches!(kind, DiffLineKind::Context | DiffLineKind::Add) {
+            new_no = new_no.map(|value| value + 1);
+        }
+        hunk.push(DiffLine {
+            kind,
+            text: text.to_string(),
+            old_no: line_old,
+            new_no: line_new,
+        });
     }
-    if open_file {
-        out.push_str("</section>");
+    files
+}
+
+fn diff_file_open(prefs: &crate::settings_ui::DiffPrefs) -> &'static str {
+    if prefs.collapsed { "" } else { " open" }
+}
+
+fn render_diff_stacked(file: &DiffFileSection, prefs: &crate::settings_ui::DiffPrefs) -> String {
+    let mut out = format!(
+        "<details class=\"diff-file\"{}><summary><h3>{}</h3></summary>",
+        diff_file_open(prefs),
+        escape(&file.title),
+    );
+    for hunk in &file.hunks {
+        for line in hunk {
+            let class = match line.kind {
+                DiffLineKind::Hunk => "diff-hunk",
+                DiffLineKind::Add => "diff-line diff-add",
+                DiffLineKind::Del => "diff-line diff-del",
+                DiffLineKind::Meta => "diff-meta",
+                DiffLineKind::Context => "diff-line",
+            };
+            let display = match line.kind {
+                DiffLineKind::Add => format!("+{}", line.text),
+                DiffLineKind::Del => format!("-{}", line.text),
+                DiffLineKind::Context => format!(" {}", line.text),
+                DiffLineKind::Meta | DiffLineKind::Hunk => line.text.clone(),
+            };
+            out.push_str(&format!(
+                "<div class=\"{class}\">{}</div>",
+                escape(if display.is_empty() { " " } else { &display })
+            ));
+        }
+    }
+    out.push_str("</details>");
+    out
+}
+
+fn render_diff_split(file: &DiffFileSection, prefs: &crate::settings_ui::DiffPrefs) -> String {
+    let mut out = format!(
+        "<details class=\"diff-file\"{}><summary><h3>{}</h3></summary><table class=\"diff-split\">",
+        diff_file_open(prefs),
+        escape(&file.title),
+    );
+    let cell = |line: Option<&DiffLine>, side: &str| -> String {
+        let (class, no, text) = match line {
+            Some(line) => {
+                let no = if side == "old" { line.old_no } else { line.new_no };
+                let class = match (side, line.kind) {
+                    (_, DiffLineKind::Context) => "diff-cell",
+                    ("old", DiffLineKind::Del) => "diff-cell diff-del",
+                    ("new", DiffLineKind::Add) => "diff-cell diff-add",
+                    _ => "diff-cell",
+                };
+                (class, no, line.text.as_str())
+            }
+            None => ("diff-cell diff-empty", None, ""),
+        };
+        format!(
+            "<td class=\"diff-lineno\">{}</td><td class=\"{class}\">{}</td>",
+            no.map_or_else(String::new, |value| value.to_string()),
+            escape(if text.is_empty() { " " } else { text }),
+        )
+    };
+    for hunk in &file.hunks {
+        let mut index = 0;
+        while index < hunk.len() {
+            let line = &hunk[index];
+            match line.kind {
+                DiffLineKind::Hunk => {
+                    let _ = write!(out, "<tr class=\"diff-hunk-row\"><td colspan=\"4\">{}</td></tr>", escape(&line.text));
+                    index += 1;
+                }
+                DiffLineKind::Meta => {
+                    let _ = write!(out, "<tr class=\"diff-meta-row\"><td colspan=\"4\">{}</td></tr>", escape(&line.text));
+                    index += 1;
+                }
+                DiffLineKind::Context => {
+                    out.push_str(&format!("<tr>{}{}</tr>", cell(Some(line), "old"), cell(Some(line), "new")));
+                    index += 1;
+                }
+                DiffLineKind::Del | DiffLineKind::Add => {
+                    let mut dels: Vec<&DiffLine> = Vec::new();
+                    while index < hunk.len() && hunk[index].kind == DiffLineKind::Del {
+                        dels.push(&hunk[index]);
+                        index += 1;
+                    }
+                    let mut adds: Vec<&DiffLine> = Vec::new();
+                    while index < hunk.len() && hunk[index].kind == DiffLineKind::Add {
+                        adds.push(&hunk[index]);
+                        index += 1;
+                    }
+                    for pair in 0..dels.len().max(adds.len()) {
+                        out.push_str(&format!(
+                            "<tr>{}{}</tr>",
+                            cell(dels.get(pair).copied(), "old"),
+                            cell(adds.get(pair).copied(), "new"),
+                        ));
+                    }
+                }
+            }
+        }
+    }
+    out.push_str("</table></details>");
+    out
+}
+
+/// Render a unified diff grouped by file, honouring the standalone
+/// Diffs preferences (layout, default file state, color scheme) —
+/// upstream's diff component input. Files are native `<details>`
+/// sections (collapsed by default upstream), so expand/collapse is
+/// per-file without scripting.
+fn render_diff_html(diff: &str, prefs: &crate::settings_ui::DiffPrefs) -> String {
+    if diff.trim().is_empty() {
+        return "<p class=\"form-hint\">No working-tree changes.</p>".to_string();
+    }
+    let files = parse_unified_diff(diff);
+    let colors_class = if prefs.blue_orange {
+        " diff-colors-blue-orange"
+    } else {
+        ""
+    };
+    if files.is_empty() {
+        // Non-unified text (e.g. an unavailable marker): keep the
+        // legacy escaped-line rendering.
+        let mut out = format!("<div class=\"diff-view{colors_class}\">");
+        for line in diff.lines() {
+            out.push_str(&format!(
+                "<div class=\"diff-line\">{}</div>",
+                escape(if line.is_empty() { " " } else { line })
+            ));
+        }
+        out.push_str("</div>");
+        return out;
+    }
+    let (layout_class, render) = if prefs.split {
+        (" diff-layout-split", render_diff_split as fn(&DiffFileSection, &crate::settings_ui::DiffPrefs) -> String)
+    } else {
+        ("", render_diff_stacked as fn(&DiffFileSection, &crate::settings_ui::DiffPrefs) -> String)
+    };
+    let mut out = format!("<div class=\"diff-view{layout_class}{colors_class}\">");
+    for file in &files {
+        out.push_str(&render(file, prefs));
     }
     out.push_str("</div>");
     out
@@ -3287,6 +3505,7 @@ fn pr_row_html(
     entry: &PrEntry,
     params: &PrInboxParams,
     selected: bool,
+    links_in_app: bool,
 ) -> String {
     let number = pr_entry_i64(entry, "number");
     let title = pr_entry_str(entry, "title");
@@ -3305,7 +3524,30 @@ fn pr_row_html(
     }
     let link_text = format!("#{number} {title}");
     row.push_str(" ");
-    remote_link(&mut row, url, &escape(&link_text));
+    if links_in_app {
+        // Upstream default: PR links open in T3 Code; the host URL
+        // stays one click away beside the meta line below.
+        let _ = write!(
+            row,
+            "<a href=\"{}\" aria-current=\"{}\" >{}</a>",
+            escape(&pr_inbox_href(&PrInboxParams {
+                selected: Some(PrInboxRef {
+                    project_id: pr_entry_project_id(entry),
+                    repository: pr_entry_str(entry, "repository").to_string(),
+                    number,
+                    host: {
+                        let host = pr_entry_str(entry, "host");
+                        (!host.is_empty()).then(|| host.to_string())
+                    },
+                }),
+                ..params.clone()
+            })),
+            if selected { "true" } else { "false" },
+            escape(&link_text),
+        );
+    } else {
+        remote_link(&mut row, url, &link_text);
+    }
     let author = entry
         .get("author")
         .and_then(|author| author.get("login"))
@@ -3322,6 +3564,10 @@ fn pr_row_html(
         escape(head),
         escape(base),
     );
+    if links_in_app && !url.is_empty() {
+        row.push_str(" ");
+        remote_link(&mut row, url, "Open on host");
+    }
     if let Some(labels) = entry.get("labels").and_then(serde_json::Value::as_array) {
         for label in labels {
             if let Some(name) = label.get("name").and_then(serde_json::Value::as_str) {
@@ -3634,6 +3880,7 @@ async fn pull_requests_panel(
 ) -> PanelResult<Html<String>> {
     let locale = locale(&app, &headers);
     let params = normalize_pr_inbox(&query);
+    let links_in_app = crate::settings_ui::pr_links_open_in_app_from_headers(&headers);
     let searching = !params.q.is_empty();
 
     let mut payload = serde_json::json!({
@@ -3948,7 +4195,7 @@ async fn pull_requests_panel(
                             .repository
                             .eq_ignore_ascii_case(pr_entry_str(entry, "repository"))
                 });
-                body.push_str(&pr_row_html(entry, &params, selected));
+                body.push_str(&pr_row_html(entry, &params, selected, links_in_app));
             }
             body.push_str("</ul></section>");
         }
@@ -4313,6 +4560,34 @@ mod tests {
             ..Default::default()
         };
         assert!(normalize_pr_inbox(&query).selected.is_none());
+    }
+
+    #[test]
+    fn diff_split_pairs_deletions_with_additions_and_numbers_lines() {
+        let diff = "diff --git a/a.txt b/a.txt\n--- a/a.txt\n+++ b/a.txt\n@@ -1,3 +1,3 @@\n one\n-two\n-TWO2\n+2\n+22\n three\n";
+        let prefs = crate::settings_ui::DiffPrefs {
+            split: true,
+            collapsed: false,
+            blue_orange: true,
+        };
+        let html = render_diff_html(diff, &prefs);
+        assert!(html.contains("diff-layout-split"), "{html}");
+        assert!(html.contains("diff-colors-blue-orange"), "{html}");
+        assert!(html.contains("class=\"diff-file\" open"), "{html}");
+        // Context row carries both numbers; changed rows pair del/add.
+        assert!(html.contains(">2</td>"), "old line number 2: {html}");
+        assert!(html.contains(">two</td>"), "deleted text in its own cell: {html}");
+        assert!(html.contains(">2</td>"), "{html}");
+
+        let collapsed = crate::settings_ui::DiffPrefs {
+            split: false,
+            collapsed: true,
+            blue_orange: false,
+        };
+        let html = render_diff_html(diff, &collapsed);
+        assert!(html.contains("<details class=\"diff-file\">"), "collapsed: {html}");
+        assert!(html.contains("class=\"diff-line diff-del\">-two</div>"), "{html}");
+        assert!(html.contains("class=\"diff-line diff-add\">+2</div>"), "{html}");
     }
 
     #[test]

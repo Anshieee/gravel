@@ -73,6 +73,11 @@ pub struct Page<'a> {
     /// `sidebarWorkingShelfEnabled`, default on). The boring sidebar
     /// has no Working section regardless.
     pub working_shelf: bool,
+    /// Proactively opened panel (Settings → Diffs, upstream
+    /// `proactivePanelsEnabled`): linked pull requests first, else
+    /// Changes for edits to at least 3 files or 50 lines. Computed
+    /// by the index handler only when the preference is on.
+    pub proactive_panel: Option<ProactivePanel>,
     /// Enabled thread-detail items (Settings → Appearance); `None`
     /// means upstream's defaults (ten of fourteen on).
     pub thread_details: Option<Vec<&'static str>>,
@@ -101,6 +106,26 @@ pub struct Page<'a> {
     pub locale: &'static str,
     pub guest_pending: &'a [crate::store::GuestMessage],
 }
+
+    /// The panel the proactive-panels preference opens first on a
+/// thread page (Settings → Diffs).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ProactivePanel {
+    PullRequest(Vec<ProactivePrLink>),
+    Changes {
+        files: usize,
+        additions: u64,
+        deletions: u64,
+    },
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ProactivePrLink {
+    pub number: i64,
+    pub repository: String,
+    pub url: String,
+}
+
 
 /// Host-fact sidebar extras merged in at page-build time.
 #[derive(Debug, Clone, Default)]
@@ -1071,6 +1096,37 @@ fn thread_inspector(page: &Page<'_>, thread: &Thread) -> String {
                 )
             );
             sections.push(("machineLoad", html));
+        }
+        if let Some(panel) = &page.proactive_panel {
+            match panel {
+                ProactivePanel::PullRequest(links) => {
+                    out.push_str(
+                        "<section class=\"panel workspace-output proactive-panel\" data-proactive-panel=\"pull-request\"><h2>Pull requests</h2><ul>",
+                    );
+                    for link in links {
+                        let label = format!("#{} {}", link.number, link.repository);
+                        out.push_str("<li>");
+                        crate::panels::remote_link(&mut out, &link.url, &label);
+                        out.push_str("</li>");
+                    }
+                    let _ = write!(
+                        out,
+                        "</ul><p><a href=\"/thread/{}/source-control\">Open source control</a></p></section>",
+                        thread.id,
+                    );
+                }
+                ProactivePanel::Changes {
+                    files,
+                    additions,
+                    deletions,
+                } => {
+                    let _ = write!(
+                        out,
+                        "<section class=\"panel workspace-output proactive-panel\" data-proactive-panel=\"changes\"><h2>Changes</h2><p>{files} files · +{additions} −{deletions}</p><p><a href=\"/thread/{}/git\">Open changes</a></p></section>",
+                        thread.id,
+                    );
+                }
+            }
         }
         let order = thread_detail_order(page);
         sections.sort_by_key(|(id, _)| {
@@ -2896,6 +2952,7 @@ mod tests {
             project_grouping: "repository",
             project_sort: "updated_at",
             working_shelf: true,
+            proactive_panel: None,
             thread_details: None,
             thread_details_order: None,
             sidebar_layout: None,

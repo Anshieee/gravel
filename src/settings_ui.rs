@@ -173,6 +173,21 @@ pub const TIMESTAMP_COOKIE: &str = "workbench_timestamp_format";
 pub const SEND_SHORTCUT_COOKIE: &str = "workbench_send_shortcut";
 /// Cookie carrying the diff ignore-whitespace preference (`1`/`0`).
 pub const DIFF_IGNORE_WS_COOKIE: &str = "workbench_diff_ignore_ws";
+/// Cookie carrying the diff layout (`stacked` default / `split`;
+/// upstream `diffLayout`).
+pub const DIFF_LAYOUT_COOKIE: &str = "workbench_diff_layout";
+/// Cookie carrying the default diff file state (`1` = collapsed,
+/// upstream default `diffFilesCollapsed: true`).
+pub const DIFF_FILES_COLLAPSED_COOKIE: &str = "workbench_diff_files_collapsed";
+/// Cookie carrying the diff color scheme (`red-green` default /
+/// `blue-orange`; upstream `diffColorScheme`).
+pub const DIFF_COLORS_COOKIE: &str = "workbench_diff_colors";
+/// Cookie carrying proactive panels (`1`/`0`; upstream
+/// `proactivePanelsEnabled`, default off).
+pub const PROACTIVE_PANELS_COOKIE: &str = "workbench_proactive_panels";
+/// Cookie carrying PR-links-open-in-app (`1`/`0`; upstream
+/// `pullRequestLinksOpenInApp`, default on).
+pub const PR_LINKS_IN_APP_COOKIE: &str = "workbench_pr_links_in_app";
 /// Cookie carrying the UI language setting (a supported locale code or
 /// `system`, upstream client-settings `language`).
 pub const LANGUAGE_COOKIE: &str = "workbench_language";
@@ -1031,6 +1046,49 @@ pub(crate) fn bool_cookie(headers: &HeaderMap, cookie: &str, default: bool) -> b
         Some("1" | "true" | "on") => true,
         Some("0" | "false" | "off") => false,
         _ => default,
+    }
+}
+
+/// Diff viewer preferences (Settings → Diffs): layout, default file
+/// state and color scheme, read from the device-local cookies.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct DiffPrefs {
+    pub split: bool,
+    pub collapsed: bool,
+    pub blue_orange: bool,
+}
+
+pub(crate) fn diff_layout_from_headers(headers: &HeaderMap) -> &'static str {
+    match cookie_value(headers, DIFF_LAYOUT_COOKIE).as_deref() {
+        Some("split") => "split",
+        _ => "stacked",
+    }
+}
+
+pub(crate) fn diff_files_collapsed_from_headers(headers: &HeaderMap) -> bool {
+    bool_cookie(headers, DIFF_FILES_COLLAPSED_COOKIE, true)
+}
+
+pub(crate) fn diff_colors_from_headers(headers: &HeaderMap) -> &'static str {
+    match cookie_value(headers, DIFF_COLORS_COOKIE).as_deref() {
+        Some("blue-orange") => "blue-orange",
+        _ => "red-green",
+    }
+}
+
+pub(crate) fn proactive_panels_from_headers(headers: &HeaderMap) -> bool {
+    bool_cookie(headers, PROACTIVE_PANELS_COOKIE, false)
+}
+
+pub(crate) fn pr_links_open_in_app_from_headers(headers: &HeaderMap) -> bool {
+    bool_cookie(headers, PR_LINKS_IN_APP_COOKIE, true)
+}
+
+pub fn diff_prefs_from_headers(headers: &HeaderMap) -> DiffPrefs {
+    DiffPrefs {
+        split: diff_layout_from_headers(headers) == "split",
+        collapsed: diff_files_collapsed_from_headers(headers),
+        blue_orange: diff_colors_from_headers(headers) == "blue-orange",
     }
 }
 
@@ -7871,32 +7929,118 @@ async fn diffs_page(State(app): State<App>, req: Request) -> SettingsResult {
         "diff_ignore_whitespace",
         current,
         &[
-            ("true", "Ignore whitespace".to_string()),
-            ("false", tr(locale, "show_whitespace_changes")),
+            ("true", "Hide whitespace changes".to_string()),
+            ("false", "Show whitespace changes".to_string()),
         ],
     );
     let row = settings_row(
-        "Whitespace in diffs",
-        Some(
-            "Whether workspace diffs ignore whitespace-only changes \
-             (`git diff -w`). Applied by the Git panel in this browser.",
-        ),
+        "Hide whitespace changes",
+        Some("Set whether the diff panel ignores whitespace-only edits by default."),
         Some(&control),
     );
-    let unavailable = settings_row(
-        "Layout and proactive panels",
+    let layout_control = pref_select_form(
+        locale,
+        "/settings/diffs",
+        "diff_layout",
+        diff_layout_from_headers(req.headers()),
+        &[
+            ("stacked", "Stacked".to_string()),
+            ("split", "Split".to_string()),
+        ],
+    );
+    let layout_row = settings_row(
+        "Diff layout",
+        Some("Show diffs stacked or side by side. The toggle in the diff toolbar changes this too."),
+        Some(&layout_control),
+    );
+    let file_state_control = pref_select_form(
+        locale,
+        "/settings/diffs",
+        "diff_file_state",
+        if diff_files_collapsed_from_headers(req.headers()) {
+            "collapsed"
+        } else {
+            "expanded"
+        },
+        &[
+            ("collapsed", "Collapsed".to_string()),
+            ("expanded", "Expanded".to_string()),
+        ],
+    );
+    let file_state_row = settings_row(
+        "Default diff file state",
+        Some("Start with files expanded or collapsed when opening diffs or a pull request's Code tab."),
+        Some(&file_state_control),
+    );
+    let colors_control = pref_select_form(
+        locale,
+        "/settings/diffs",
+        "diff_colors",
+        diff_colors_from_headers(req.headers()),
+        &[
+            ("red-green", "Red & green".to_string()),
+            ("blue-orange", "Blue & orange".to_string()),
+        ],
+    );
+    let colors_row = settings_row(
+        "Diff colors",
+        Some("Choose colors for additions and deletions, including change counts."),
+        Some(&colors_control),
+    );
+    let proactive_control = {
+        let checked = if proactive_panels_from_headers(req.headers()) {
+            " checked"
+        } else {
+            ""
+        };
+        format!(
+            "<form method=\"post\" action=\"/settings/diffs\">\
+             <input type=\"hidden\" name=\"proactive_panels_form\" value=\"1\">\
+             <label class=\"settings-toggle\"><input type=\"checkbox\" name=\"proactive_panels\" value=\"1\"{checked}> \
+             Open pull requests and changes panels proactively</label> \
+             <button class=\"btn\" type=\"submit\">{}</button></form>",
+            esc(&tr(locale, "save"))
+        )
+    };
+    let proactive_row = settings_row(
+        "Open pull requests and changes panels proactively",
         Some(
-            "Stacked/split layout, collapsed files, and proactive diff \
-             panels need a diff component the server-rendered UI does not \
-             have yet.",
+            "Open linked pull requests first. Otherwise, open Changes for edits to at least 3 files or 50 lines.",
         ),
-        None,
+        Some(&proactive_control),
+    );
+    let pr_links_control = {
+        let checked = if pr_links_open_in_app_from_headers(req.headers()) {
+            " checked"
+        } else {
+            ""
+        };
+        format!(
+            "<form method=\"post\" action=\"/settings/diffs\">\
+             <input type=\"hidden\" name=\"pr_links_form\" value=\"1\">\
+             <label class=\"settings-toggle\"><input type=\"checkbox\" name=\"pr_links_in_app\" value=\"1\"{checked}> \
+             Open pull requests in T3 Code</label> \
+             <button class=\"btn\" type=\"submit\">{}</button></form>",
+            esc(&tr(locale, "save"))
+        )
+    };
+    let pr_links_row = settings_row(
+        "Open pull requests in T3 Code",
+        Some(
+            "Clicking a pull request link opens it in T3 Code. Turn off to open pull request links like any other link, on your git host.",
+        ),
+        Some(&pr_links_control),
     );
     let content = settings_section(
         "diffs",
         "Diffs & pull requests",
         true,
-        &format!("{row}{unavailable}"),
+        &format!(
+            "<h3 class=\"settings-subsection-title\">Diffs</h3>\
+             {layout_row}{row}{file_state_row}{colors_row}\
+             <h3 class=\"settings-subsection-title\">Pull requests</h3>\
+             {proactive_row}{pr_links_row}"
+        ),
     );
     Ok(Html(render_shell(
         &app,
@@ -7910,7 +8054,14 @@ async fn diffs_page(State(app): State<App>, req: Request) -> SettingsResult {
 
 #[derive(Deserialize)]
 struct DiffsForm {
-    diff_ignore_whitespace: String,
+    diff_ignore_whitespace: Option<String>,
+    diff_layout: Option<String>,
+    diff_file_state: Option<String>,
+    diff_colors: Option<String>,
+    proactive_panels_form: Option<String>,
+    proactive_panels: Option<String>,
+    pr_links_form: Option<String>,
+    pr_links_in_app: Option<String>,
 }
 
 async fn diffs_form(
@@ -7919,16 +8070,68 @@ async fn diffs_form(
     headers: HeaderMap,
     Form(form): Form<DiffsForm>,
 ) -> Response {
-    let value = match form.diff_ignore_whitespace.as_str() {
-        "true" => "1",
-        "false" => "0",
-        _ => return (StatusCode::BAD_REQUEST, "Choose whether to ignore whitespace.").into_response(),
-    };
+    if let Some(value) = form.diff_layout.as_deref()
+        && !matches!(value, "stacked" | "split")
+    {
+        return (StatusCode::BAD_REQUEST, "Choose a diff layout.").into_response();
+    }
+    if let Some(value) = form.diff_file_state.as_deref()
+        && !matches!(value, "collapsed" | "expanded")
+    {
+        return (StatusCode::BAD_REQUEST, "Choose a default diff file state.").into_response();
+    }
+    if let Some(value) = form.diff_colors.as_deref()
+        && !matches!(value, "red-green" | "blue-orange")
+    {
+        return (StatusCode::BAD_REQUEST, "Choose diff colors.").into_response();
+    }
+    if let Some(value) = form.diff_ignore_whitespace.as_deref()
+        && !matches!(value, "true" | "false")
+    {
+        return (StatusCode::BAD_REQUEST, "Choose whether to ignore whitespace.").into_response();
+    }
+    let secure = request_secure(&uri, &headers);
     let mut response = Redirect::to("/settings/diffs").into_response();
-    response.headers_mut().insert(
-        header::SET_COOKIE,
-        pref_set_cookie(DIFF_IGNORE_WS_COOKIE, value, request_secure(&uri, &headers)),
-    );
+    let mut set_cookie = |cookie: &str, value: &str, response: &mut Response| {
+        response.headers_mut().append(
+            header::SET_COOKIE,
+            pref_set_cookie(cookie, value, secure),
+        );
+    };
+    if let Some(value) = form.diff_ignore_whitespace.as_deref() {
+        set_cookie(
+            DIFF_IGNORE_WS_COOKIE,
+            if value == "true" { "1" } else { "0" },
+            &mut response,
+        );
+    }
+    if let Some(value) = form.diff_layout.as_deref() {
+        set_cookie(DIFF_LAYOUT_COOKIE, value, &mut response);
+    }
+    if let Some(value) = form.diff_file_state.as_deref() {
+        set_cookie(
+            DIFF_FILES_COLLAPSED_COOKIE,
+            if value == "collapsed" { "1" } else { "0" },
+            &mut response,
+        );
+    }
+    if let Some(value) = form.diff_colors.as_deref() {
+        set_cookie(DIFF_COLORS_COOKIE, value, &mut response);
+    }
+    if form.proactive_panels_form.is_some() {
+        set_cookie(
+            PROACTIVE_PANELS_COOKIE,
+            if form.proactive_panels.is_some() { "1" } else { "0" },
+            &mut response,
+        );
+    }
+    if form.pr_links_form.is_some() {
+        set_cookie(
+            PR_LINKS_IN_APP_COOKIE,
+            if form.pr_links_in_app.is_some() { "1" } else { "0" },
+            &mut response,
+        );
+    }
     response
 }
 

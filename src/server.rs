@@ -1490,6 +1490,44 @@ async fn render_workspace(
         Some(project) => Some(crate::draft_workspace::DraftWorkspace::load(&app, project).await?),
         None => None,
     };
+    // Proactive panels (Settings → Diffs): linked pull requests
+    // first, otherwise Changes for edits to at least 3 files or 50
+    // lines. Only computed when the device preference is on.
+    let proactive_panel: Option<web::ProactivePanel> =
+        if crate::settings_ui::proactive_panels_from_headers(&headers) {
+            match &selected {
+                Some(snapshot) if !snapshot.pull_requests.is_empty() => {
+                    Some(web::ProactivePanel::PullRequest(
+                        snapshot
+                            .pull_requests
+                            .iter()
+                            .map(|link| web::ProactivePrLink {
+                                number: link.number,
+                                repository: link.repository.clone(),
+                                url: link.url.clone(),
+                            })
+                            .collect(),
+                    ))
+                }
+                Some(snapshot) => match crate::workspace::status_detail(std::path::Path::new(
+                    &snapshot.thread.cwd,
+                ))
+                .await
+                {
+                    Ok(status) if status.files.len() >= 3 || status.insertions + status.deletions >= 50 => {
+                        Some(web::ProactivePanel::Changes {
+                            files: status.files.len(),
+                            additions: status.insertions,
+                            deletions: status.deletions,
+                        })
+                    }
+                    _ => None,
+                },
+                None => None,
+            }
+        } else {
+            None
+        };
     let guest_pending: Vec<crate::store::GuestMessage> = selected
         .as_ref()
         .map(|snapshot| {
@@ -1609,6 +1647,7 @@ async fn render_workspace(
         project_grouping: crate::settings_ui::project_grouping_from_headers(&headers),
         project_sort: crate::settings_ui::project_sort_from_headers(&headers),
         working_shelf: crate::settings_ui::working_shelf_from_headers(&headers),
+        proactive_panel: proactive_panel.clone(),
         thread_details: Some(
             crate::settings_ui::thread_details_from_headers(&headers),
         ),

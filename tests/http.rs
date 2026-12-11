@@ -14098,6 +14098,170 @@ async fn git_panel_renders_colour_coded_file_diffs() -> Result<()> {
     Ok(())
 }
 
+/// Settings → Diffs completion: layout/file-state/colors/proactive/
+/// PR-links preferences persist as validated cookies and drive the
+/// Git panel viewer and the thread page's proactive panel.
+#[tokio::test]
+async fn diffs_settings_viewer_preferences_and_proactive_panels() -> Result<()> {
+    let directory = tempfile::tempdir()?;
+    let git = |args: &[&str]| -> Result<()> {
+        assert!(std::process::Command::new("git")
+            .args(args)
+            .current_dir(directory.path())
+            .status()?
+            .success());
+        Ok(())
+    };
+    git(&["init", "-q"])?;
+    git(&["config", "user.email", "test@example.com"])?;
+    git(&["config", "user.name", "Test"])?;
+    for name in ["a.txt", "b.txt", "c.txt"] {
+        std::fs::write(directory.path().join(name), "one\ntwo\nthree\n")?;
+    }
+    git(&["add", "."])?;
+    git(&["commit", "-qm", "base"])?;
+    // Three changed files (proactive Changes threshold met by count).
+    std::fs::write(directory.path().join("a.txt"), "one\nTWO changed\nthree\n")?;
+    std::fs::write(directory.path().join("b.txt"), "one\ntwo\nthree\nfour\n")?;
+    std::fs::write(directory.path().join("c.txt"), "one\ntwo\nthree\nfour\n")?;
+
+    let store = Store::open(Path::new(":memory:"))?;
+    let project = store.add_project(directory.path().to_str().unwrap(), "Diffs")?;
+    let settings_for = |title: &str| workbench::store::ThreadSettings {
+        title: title.into(),
+        provider: "codex".into(),
+        model: None,
+        writable: true,
+    };
+    let linked_thread = store.add_thread(project.id, &project.path, &settings_for("Linked"))?;
+    let plain_thread = store.add_thread(project.id, &project.path, &settings_for("Plain"))?;
+    store.link_pull_request(linked_thread.id, "github.com", "example/repo", 42)?;
+    let router = Server::new(store, directory.path().join("wt"), None, None)?.router();
+
+    async fn with_cookies(router: &axum::Router, path: &str, cookies: &str) -> Result<String> {
+        let response = router
+            .clone()
+            .oneshot(
+                Request::get(path)
+                    .header(header::HOST, "127.0.0.1:7878")
+                    .header(header::COOKIE, cookies)
+                    .body(Body::empty())?,
+            )
+            .await?;
+        text(response).await
+    }
+
+    // Settings page: upstream rows and defaults.
+    let page = text(get(&router, "/settings/diffs").await?).await?;
+    for needle in [
+        "Diff layout",
+        "Show diffs stacked or side by side. The toggle in the diff toolbar changes this too.",
+        "value=\"stacked\" selected",
+        "Hide whitespace changes",
+        "Set whether the diff panel ignores whitespace-only edits by default.",
+        "Default diff file state",
+        "Start with files expanded or collapsed when opening diffs or a pull request's Code tab.",
+        "value=\"collapsed\" selected",
+        "Diff colors",
+        "Choose colors for additions and deletions, including change counts.",
+        "value=\"red-green\" selected",
+        "Open pull requests and changes panels proactively",
+        "Open linked pull requests first. Otherwise, open Changes for edits to at least 3 files or 50 lines.",
+        "Open pull requests in T3 Code",
+        "Clicking a pull request link opens it in T3 Code. Turn off to open pull request links like any other link, on your git host.",
+        "name=\"pr_links_in_app\" value=\"1\" checked",
+    ] {
+        assert!(page.contains(needle), "missing {needle}: {page}");
+    }
+
+    // Invalid literals refuse; valid ones persist as cookies.
+    for body in ["diff_layout=nope", "diff_file_state=nope", "diff_colors=nope"] {
+        let response = form(&router, "/settings/diffs", body.to_string()).await?;
+        assert_eq!(response.status(), StatusCode::BAD_REQUEST, "{body}");
+    }
+    let response = form(&router, "/settings/diffs", "diff_layout=split".to_string()).await?;
+    assert_eq!(response.status(), StatusCode::SEE_OTHER);
+    assert!(
+        response.headers()[header::SET_COOKIE]
+            .to_str()?
+            .starts_with("workbench_diff_layout=split"),
+        "{response:?}"
+    );
+    let response =
+        form(&router, "/settings/diffs", "diff_file_state=expanded".to_string()).await?;
+    assert!(
+        response.headers()[header::SET_COOKIE]
+            .to_str()?
+            .contains("workbench_diff_files_collapsed=0"),
+        "{response:?}"
+    );
+    let response =
+        form(&router, "/settings/diffs", "diff_colors=blue-orange".to_string()).await?;
+    assert!(
+        response.headers()[header::SET_COOKIE]
+            .to_str()?
+            .contains("workbench_diff_colors=blue-orange"),
+        "{response:?}"
+    );
+    let response = form(
+        &router,
+        "/settings/diffs",
+        "proactive_panels_form=1&proactive_panels=1".to_string(),
+    )
+    .await?;
+    assert!(
+        response.headers()[header::SET_COOKIE]
+            .to_str()?
+            .contains("workbench_proactive_panels=1"),
+        "{response:?}"
+    );
+
+    // Viewer defaults: stacked, files collapsed, red/green.
+    let page = text(get(&router, &format!("/thread/{}/git", plain_thread.id)).await?).await?;
+    assert!(page.contains("class=\"diff-file\">"), "collapsed by default: {page}");
+    assert!(page.contains("class=\"diff-line diff-add\""), "{page}");
+    assert!(!page.contains("diff-layout-split"), "{page}");
+
+    // Viewer preferences: split pairing, expanded files, blue/orange.
+    let page = with_cookies(
+        &router,
+        &format!("/thread/{}/git", plain_thread.id),
+        "workbench_diff_layout=split; workbench_diff_files_collapsed=0; workbench_diff_colors=blue-orange",
+    )
+    .await?;
+    assert!(page.contains("diff-layout-split"), "{page}");
+    assert!(page.contains("diff-colors-blue-orange"), "{page}");
+    assert!(page.contains("class=\"diff-file\" open"), "expanded: {page}");
+    assert!(page.contains("class=\"diff-split\""), "{page}");
+    assert!(page.contains("TWO changed"), "paired new line present: {page}");
+    assert!(page.contains(">2</td>") || page.contains(">2<"), "line numbers: {page}");
+
+    // Proactive panels: linked PR wins on that thread; Changes wins
+    // on the unlinked thread over the 3-file threshold; off by default.
+    let page = with_cookies(
+        &router,
+        &format!("/?thread={}", linked_thread.id),
+        "workbench_proactive_panels=1",
+    )
+    .await?;
+    assert!(page.contains("data-proactive-panel=\"pull-request\""), "{page}");
+    assert!(page.contains("#42 example/repo"), "{page}");
+    assert!(!page.contains("data-proactive-panel=\"changes\""), "{page}");
+
+    let page = with_cookies(
+        &router,
+        &format!("/?thread={}", plain_thread.id),
+        "workbench_proactive_panels=1",
+    )
+    .await?;
+    assert!(page.contains("data-proactive-panel=\"changes\""), "{page}");
+    assert!(page.contains("3 files"), "{page}");
+
+    let page = text(get(&router, &format!("/?thread={}", linked_thread.id)).await?).await?;
+    assert!(!page.contains("proactive-panel"), "off by default: {page}");
+    Ok(())
+}
+
 #[tokio::test]
 async fn browser_toolbar_offers_copying_the_remote_selection() -> Result<()> {
     let directory = tempfile::tempdir()?;
@@ -20263,6 +20427,34 @@ exit 1
     assert!(
         page.contains(&format!("/thread/{}/source-control", thread.id)),
         "{page}"
+    );
+
+    // PR-links preference: by default row titles open the in-app
+    // detail (with the host link beside them); opting out restores
+    // the provider URL as the title link.
+    let inbox_with_cookies = |cookies: &'static str| {
+        let router = router.clone();
+        async move {
+            let response = router
+                .oneshot(
+                    Request::get("/pull-requests")
+                        .header(header::HOST, "127.0.0.1:7878")
+                        .header(header::COOKIE, cookies)
+                        .body(Body::empty())
+                        .expect("request"),
+                )
+                .await
+                .expect("response");
+            text(response).await.expect("body")
+        }
+    };
+    let page = inbox_with_cookies("workbench_pr_links_in_app=1").await;
+    assert!(page.contains("selectedNumber=42"), "in-app title link: {page}");
+    assert!(page.contains("Open on host"), "{page}");
+    let page = inbox_with_cookies("workbench_pr_links_in_app=0").await;
+    assert!(
+        page.contains("href=\"https://github.com/example/repo/pull/42\""),
+        "host title link after opt-out: {page}"
     );
     Ok(())
 }

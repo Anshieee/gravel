@@ -2089,14 +2089,22 @@ img[data-device-shot] { touch-action: none; user-select: none; cursor: pointer; 
 .settings-search-empty { margin: 8px 0 16px; color: var(--muted-foreground); }
 
 /* Rendered unified diffs (Git and per-run checkpoints). */
-.diff-view { border: 1px solid var(--border); border-radius: 8px; overflow: hidden; background: var(--background); }
+.diff-view { --diff-add: #22c55e; --diff-del: #ef4444; border: 1px solid var(--border); border-radius: 8px; overflow: hidden; background: var(--background); }
+.diff-view.diff-colors-blue-orange { --diff-add: #3b82f6; --diff-del: #f97316; }
+.diff-file > summary { cursor: pointer; }
+.diff-file > summary h3 { display: inline; }
+.diff-split { width: 100%; border-collapse: collapse; font-family: var(--font-mono); font-size: var(--font-size-code, 13px); }
+.diff-split td { padding: 1px 8px; vertical-align: top; white-space: pre-wrap; overflow-wrap: anywhere; }
+.diff-split .diff-lineno { width: 3.5em; text-align: right; color: var(--muted-foreground); user-select: none; }
+.diff-split .diff-empty { background: var(--muted); }
+.diff-hunk-row td, .diff-meta-row td { color: var(--muted-foreground); background: var(--muted); }
 .diff-file { margin: 0; }
 .diff-file h3 { margin: 0; padding: 8px 10px; font-size: 13px; background: var(--muted); border-top: 1px solid var(--border); }
 .diff-file:first-child h3 { border-top: 0; }
 .diff-hunk { padding: 4px 10px; color: var(--muted-foreground); background: var(--muted); font-family: ui-monospace, monospace; font-size: 12px; }
 .diff-line { padding: 1px 10px; font-family: ui-monospace, monospace; font-size: 12.5px; white-space: pre-wrap; overflow-wrap: anywhere; }
-.diff-add { background: color-mix(in srgb, #22c55e 16%, transparent); }
-.diff-del { background: color-mix(in srgb, #ef4444 16%, transparent); }
+.diff-add { background: color-mix(in srgb, var(--diff-add, #22c55e) 16%, transparent); }
+.diff-del { background: color-mix(in srgb, var(--diff-del, #ef4444) 16%, transparent); }
 .diff-meta { padding: 1px 10px; color: var(--muted-foreground); font-family: ui-monospace, monospace; font-size: 12px; }
 
 /* Global pull-request inbox (`/pull-requests`). */

@@ -1,58 +1,63 @@
 # Workbench parity tracker
 
-## Handoff (2026-12-10, Mobile Archived threads batch)
+## Handoff (2026-12-11, Mobile Files previews batch)
 
-Current exact status-column counts: **150 Exercised / 335 Partial /
+Current exact status-column counts: **151 Exercised / 334 Partial /
 27 Pending / 0 Unverified** (counted from the status column after
 this batch's edits; total unchanged at 512). `cargo test` is green
 modulo two documented parallel-load flakes (407 unit passed + 2
-ignored, 3 i18n, mobile 54 unit + 13 behavior green in-run; the
-HTTP suite ran 134 passed + 2 failures in the full run —
-`terminal_multiple_ids_…` and `ws_sweep_setup_…`, both previously
-documented heavy-WS/PTY flakes that pass alone in ~1s). `cargo
-build` succeeds for both crates; the worktree is clean at the
-commit that records this handoff. No provider cap was hit.
+ignored, 3 bin, 136 HTTP: 134 passed + 2 failures in the full
+parallel run — `preview_profiles_persist_…_real_chromium` and
+`project_clone_progress_…_fixture_git`, both pre-documented flakes
+verified passing alone right after the run; mobile 61 unit + 14
+behavior green). `cargo build` succeeds for both crates; the
+worktree is clean at the commit that records this handoff. No
+provider cap was hit.
 
-Operational disclosure: during scratch-server cleanup this batch,
-a process-scan kill script over-matched and terminated other
-`workbench serve` processes on this VM that this session did not
-start (stale scratch servers from earlier batches plus the
-long-running dev servers on 3790/3791/7879). They are restartable
-dev servers and no data was touched (data dirs intact), but future
-sessions should kill scratch servers by exact listening-port pid
-(`ss -ltnp`) only — never by cmdline pattern matching.
+Environment note: root-target C objects (`ring`, `libsqlite3-sys`)
+left over from a previous session's sanitizer-flagged build failed
+to link in a clean env (`__ubsan_handle_*` undefined); fixed
+locally with `cargo clean -p ring -p libsqlite3-sys` (no repo
+change). If a future session hits the same link error, clean those
+packages instead of re-adding sanitizer flags. Scratch cleanup
+this batch used exact PIDs only (`ss -ltnp` for the scratch
+server on 7917; cmdline-verified PID for the mobile GUI app);
+the pre-existing Xvfb :192 was left running.
 
-Just finished (Mobile Archived threads):
-`features/archive/*` moves Partial → Exercised. Archive-from-list
-(button + left-swipe), swipe-to-restore, an undo bar after either
-operation, and the archived screen's project grouping +
-search + newest/oldest sort landed in the mobile client (shared
-`set_thread_archived_now` over the existing restore transport,
-generalized to archive). Swipe uses a topmost click-and-drag
-overlay with cumulative press-origin tracking and list scrolling
-suspended while a row drag is active (egui's per-frame delta and
-ScrollArea drag-to-scroll otherwise swallow the gesture — both
-failures reproduced and fixed during the GUI run). A real bug was
-found by the GUI run and fixed: the undo bar rendered after the
-empty-list early return in `show_threads`, unreachable when the
-archived thread was the filter's last row. Exercised by a Linux
-Xvfb GUI run (`/home/t3code/workbench-mobilewf-verification/`:
-Archive button → undo bar → Undo restored; swipe-right restored
-Old archived with undo offered; swipe-left re-archived the top
-row; API archived lists confirmed every transition; the 8s undo
-expiry also observed firing correctly). Stated simplifications
-are in the row (undo bar instead of dismissal animation, id-order
-sort proxy, Android/iOS unverified).
+Just finished (Mobile Files previews):
+`features/files/ThreadFilesRouteScreen.tsx` previews move
+Partial → Exercised. JPEG/WebP/GIF/PNG inline decode (image
+crate, GIF first frame), ZIP listing with per-entry text/image
+previews (hand-rolled central-directory parser, ZIP64-aware,
+CRC-checked, stored/deflate), and EPUB spine-ordered text
+chapters landed in the mobile client over the ticketed
+workspace-file endpoint; PDF/video/audio get an honest in-client
+note. The GUI run surfaced two latent server bugs, both fixed
+and regression-tested: thread-file GETs were outside the
+media-ticket auth scope (so the prior batch's PNG preview could
+never have worked against a secured server), and the file
+endpoint's media gate rejected zip/epub bytes (now served via a
+JSON-side archive gate; web preview kinds unchanged). Exercised
+by mobile unit/behavior tests (fixtures committed under
+`mobile/tests/fixtures/`), the extended HTTP media test, and a
+Linux Xvfb GUI run against a scratch secured server
+(`/home/t3code/workbench-files-verification/`: jpg/webp/gif/png
+rendered, zip listing → text entry + extracted jpeg + binary
+note, EPUB chapters in spine order → chapter text, PDF note,
+text-file regression). Stated simplifications are in the row
+(read-only, PDF/video/audio not embedded, EPUB text-only, GIF
+first frame, ZIP caps, no thumbnails, Android/iOS unverified).
 
 Mid-flight: none.
 
 Next three batches:
 1. `preview.list` arc (still blocked as restated in its row; MCP
    preview toolkit scope decision first when unblocked).
-2. Mobile Files previews (JPEG/WebP decode, zip listing, EPUB
-   text) or Terminal panels (multi-terminal, ANSI rendering,
-   resize) — take whichever scopes honestly first; workspace
-   drag/split panes stay Partial and unstubbed per instruction.
+2. Mobile Terminal panels (multi-terminal, ANSI rendering,
+   resize; streaming output honestly stated if scoped out) —
+   the remaining named mobile screen from the prior queue;
+   workspace drag/split panes stay Partial and unstubbed per
+   instruction.
 3. Next Partial cluster by user-visible weight.
 
 The `Needs owner input` table below remains the single ask list.
@@ -2021,7 +2026,7 @@ Pending unless noted.
 | Connections/environments (`ConnectionsRouteScreen`, `ConnectionsNewRouteScreen`, `features/cloud/*`, `features/connection/*`) | `Screen::Connection` + `redeem_pairing` | Partial | URL+token/pair-code only; no Clerk/DPoP/managed relay/link flow |
 | `ConnectOnboardingRouteScreen` (T3 Connect setup) | — | Pending | The 0.1.15 reference reports an authenticated, linked, reachable installation. Workbench has no separate Clerk session, approved enrollment, or relay allocation. Enrollment and account actions in the mobile flow remain unimplemented. |
 | Archived threads (`features/archive/*`) | `Screen::ArchivedThreads` (`mobile/src/app.rs`), `fetch_archived_threads`/`set_thread_archived` (`mobile/src/lib.rs`) over `GET /api/v1/threads?archived=true` + restore POST; entered from Projects, rows open the thread, Restore button (operator only); archive from the Threads list (button + left-swipe), restore by button or right-swipe, undo bar shared by both lists | Exercised | Mobile suite green 2026-12-09 (32 unit + 7 behavior; transport test asserts archived list + restore paths/body/bearer). Completed 2026-12-10: the named gesture gaps landed — archive-from-list (button and left-swipe on thread rows), swipe-to-restore on the archived list, and an undo bar (8s, upstream's notice is 5s) after either operation, plus the screen's project grouping, search filter and newest/oldest sort toggle. Swipe uses a topmost click-and-drag overlay with cumulative press-origin tracking (egui's per-frame `drag_delta` under-thresholds, and the ScrollArea's drag-to-scroll otherwise swallows row drags — mitigated by disabling list scrolling while a row drag is active). Exercised by a Linux Xvfb GUI run (`/home/t3code/workbench-mobilewf-verification/`: Archive button archived First thread with undo bar tapped to restore it (second attempt after the 8s window correctly expired once mid-exercise); swipe-right restored Old archived (row left the archived list, undo bar offered); swipe-left on the reordered top row re-archived it; API archived lists confirmed each transition). Real bug found and fixed by the GUI run: the undo bar rendered after the empty-list early return in `show_threads`, making undo unreachable when the archived thread was the filter's last row — moved before the empty check. Stated simplifications: undo is a bar with a button, not upstream's swipe-row dismissal animation/restore spring; sort uses thread id as the recency proxy (the mobile Thread shape carries no timestamps); Android/iOS builds remain unverified (host harness GUI exercised here) |
-| Files (`features/files/ThreadFilesRouteScreen.tsx`, previews incl. PDF/EPUB/zip/video) | `Screen::ThreadFiles(i64)` + `fetch_thread_files` over `GET /api/v1/threads/{id}/files` (directory descend + read-only text view), plus `fetch_thread_png` over the new `GET /api/v1/threads/{id}/file` media endpoint with a single-use media ticket, decoded into an egui texture | Partial | 2026-12-10 mobile unit test `png_paths_are_detected_case_insensitively` and the suite green (52 unit + 10 behavior); image previews use the same capped workspace-file endpoint as web. Gaps: read-only (no editor), no JPEG/WebP/PDF/EPUB/zip/audio/video previews on mobile, no thumbnails; the PNG preview was not navigated in the Xvfb run. |
+| Files (`features/files/ThreadFilesRouteScreen.tsx`, previews incl. PDF/EPUB/zip/video) | `Screen::ThreadFiles(i64)` + `fetch_thread_files` over `GET /api/v1/threads/{id}/files` (directory descend + read-only text view), plus `fetch_thread_image`/`fetch_file_bytes` over `GET /api/v1/threads/{id}/file` with a single-use media ticket: PNG/JPEG/WebP/GIF (first frame) decode via the `image` crate (`decode_image_rgba`), ZIP listing + entry text/image previews (`parse_zip_entries`/`extract_zip_entry`: central-directory parse, ZIP64-aware, CRC-checked), EPUB spine-ordered text chapters (`parse_epub`); PDF/video/audio show an honest in-client note. Server side: media tickets now scope thread-file GETs (`src/auth.rs`), and zip/epub bytes are served by the JSON file endpoint via an archive gate (`src/panels.rs` `archive_mime`; web preview kinds unchanged) | Exercised | Completed 2026-12-10: mobile suite 61 unit + 14 behavior green (new: image-kind/decode fixtures for jpg/webp/gif/png, ZIP list/extract stored+deflate/CRC/method refusal, EPUB spine order + archive-order fallback + entity/script/style handling, behavior test `file_previews_fetch_ticketed_bytes_and_decode` over ticket mint + file fetch). HTTP test `workspace_media_previews_stream_bytes_and_reject_escapes` extended (bare 401, media ticket 200 + single-use, rpc ticket refused, zip/epub content types, web editor path unchanged). Two latent server bugs found by the GUI/curl repro and fixed: thread-file GETs were outside the media-ticket scope (mobile PNG preview had never worked against a real secured server), and the file endpoint's media gate rejected zip/epub bytes outright. Exercised by a Linux Xvfb GUI run against a scratch secured server (`/home/t3code/workbench-files-verification/`: photo.jpg/pic.webp/anim.gif/icon.png rendered, archive.zip listing → readme text entry, extracted photo.jpg image, data.bin binary note; book.epub chapters in spine order → chapter text; paper.pdf honest note; notes.txt regression). Stated simplifications: read-only (no mobile editor); PDF/video/audio not embedded in this client (note directs to the web app); EPUB is text-only (no layout/images); GIF shows its first frame; ZIP supports stored/deflate entries only, streaming-size archives are refused, fetches cap at 8 MiB and entries at 32 MiB; images cap at 100 MP; no thumbnails; Android/iOS builds remain unverified (host harness GUI exercised here) |
 | Diffs (`features/diffs/nativeReviewDiff*`) | `Screen::ThreadDiff(i64)` reusing `fetch_thread_git` (`GET …/git`: status/diff/log rendered monospace) | Partial | Lib transport pre-existing and behavior-covered earlier; new screen compiles in the mobile suite. Gaps: no per-file diffs/inline comments/whitespace prefs, GUI unverified |
 | Pull requests (`features/pull-requests/*` incl. guide, inline comments, reviewers/labels) | `Screen::ThreadPullRequests(i64)` + `fetch_thread_forge`/`fetch_thread_pull_requests` over the per-thread forge HTTP routes (read-only rows: state/draft, head→base, labels, review decision, body, URL text) | Partial | Same behavior test (forge + PR list paths/bearer, camelCase fields parsed — unit test caught the rename). Gaps: no guide/inline comments/reviewer+label editing, URLs are selectable text (no external-browser helper), GUI unverified |
 | Issues (`features/issues/IssuesScreen.tsx`, detail/edit/assignees/labels) | Mobile Issues inbox, scope list and detail (`mobile/src/app.rs`), tracker discovery, list, detail and comment GETs (`mobile/src/lib.rs`) | Partial | 2026-12-09 Linux native window paired read-only to a scratch Workbench server, discovered and selected a fixture Jira project, opened ENG-12, and fetched the older comment page. Mobile behavior test covers discovery, search and cursor requests. Remaining: multiple environments, project-to-tracker mapping, filters and saved views, rich bodies/activity descriptions, in-app PR navigation, create/edit/comment controls, and Android/iOS verification. |
@@ -2596,7 +2601,7 @@ errors (`src/more_forges.rs` header; `src/forge.rs:1054`).
 | Resource telemetry (`resourceTelemetry/*`, native `resource-monitor`) | On-demand Linux sampling (`src/diagnostics.rs`), WS process/host diagnostics, `/settings/diagnostics` | Partial | 2026-12-09 scratch Chromium and websocket tests exercised real CPU, RSS and descendants. Server-side samples are on demand. Rolling history, process category aggregation, desktop/native sidecar integration and non-Linux collectors remain pending. |
 | Observability/tracing/OTLP (`observability/*`, `server.checkOtlpEndpoint`) | `tracing` logs to stderr only | Partial | No traces/diagnostics endpoints |
 | Terminal (Ghostty web terminal `apps/web/src/terminal/ghostty/*`) | PTY sessions (`src/pty.rs`, `src/panels.rs` terminal) | Partial | Server PTY + output polling/SSE; no Ghostty rendering/attach-observe parity. Test `terminal_keeps_the_same_shell_between_browser_requests` (Unverified) |
-| Files/office/media previews (`components/files/office/*`, mobile file previews) | text file open/edit + HTML preview, plus inline PDF/image/audio/video preview via `GET /thread/{id}/file` (`src/panels.rs` `file_bytes`/`media_mime`/`media_preview_html`: workspace-root path resolution, 64 MiB cap, `nosniff`, `no-store`) | Partial | 2026-12-09 `tests/http.rs workspace_media_previews_stream_bytes_and_reject_escapes` (PNG `<img>`, PDF iframe, content types, raw bytes, text editor unchanged, non-media 400, traversal client error) and a Chromium screenshot of an image preview (`/home/t3code/workbench-media-verification/image-preview.png`). Gaps: no office/EPUB/zip preview or in-browser spreadsheets/docs, no thumbnails/range requests (whole file is read), mobile files screen still text-only. |
+| Files/office/media previews (`components/files/office/*`, mobile file previews) | text file open/edit + HTML preview, plus inline PDF/image/audio/video preview via `GET /thread/{id}/file` (`src/panels.rs` `file_bytes`/`media_mime`/`media_preview_html`: workspace-root path resolution, 64 MiB cap, `nosniff`, `no-store`) | Partial | 2026-12-09 `tests/http.rs workspace_media_previews_stream_bytes_and_reject_escapes` (PNG `<img>`, PDF iframe, content types, raw bytes, text editor unchanged, non-media 400, traversal client error) and a Chromium screenshot of an image preview (`/home/t3code/workbench-media-verification/image-preview.png`). Gaps: no office/EPUB/zip preview or in-browser spreadsheets/docs, no thumbnails/range requests (whole file is read); the mobile client's own Files previews (images/zip/EPUB) are covered by the mobile Files row. |
 | Search (global) (`components/search/*`, `threadSearch.ts`, workspace search index) | `GET /search`, `GET /api/v1/search` (thread titles/messages), plus `GET /api/v1/search/files` and a "File contents" section using fixed-string `git grep -n -I -F` per registered checkout (5 s/project, 50 hits, line links into the thread file preview) | Partial | 2026-12-10 `tests/http.rs search_includes_workspace_file_contents_with_line_links` (repo file hit at `needle.txt:2`, camelCase JSON, file link, absent query) and a Chromium screenshot (`/home/t3code/workbench-media-verification/file-search.png`). Gaps: no persistent workspace index/ranking, no path/glob filters or multi-line results, no binary/ignored-file search, and the JSON search shape is additive rather than upstream's unified response. |
 | Import existing sessions (`agentSessions.scan/import`, `AgentSessionScanner.ts`) | `workbench import-t3 <statev2.sqlite>` (`src/import_t3.rs`), `agentSessions.scan`, `/welcome?scan=true` | Partial | 2026-12-09 `cli_imports_t3_backup_idempotently` and `agent_history_discovery_includes_dated_codex_and_claude_sessions` passed. Welcome can register a discovered project folder. Importing individual live session transcripts remains pending. |
 

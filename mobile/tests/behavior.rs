@@ -18,7 +18,9 @@ use workbench_mobile::{
     fetch_agent_awareness_deliveries, fetch_agent_awareness_devices, fetch_archived_threads,
     fetch_issue_detail, fetch_issue_trackers, fetch_lists, fetch_older_issue_comments,
     answer_workflow_question, cancel_workflow_run, fetch_run_diff, fetch_schedules, fetch_scope_issues, fetch_snapshot,
-    fetch_thread_files, fetch_thread_forge, fetch_workflow_questions, fetch_workflow_run, fetch_workflow_runs,
+    decode_image_rgba, extract_zip_entry, fetch_file_bytes, fetch_thread_files, fetch_thread_forge,
+    fetch_thread_image, fetch_workflow_questions, fetch_workflow_run, fetch_workflow_runs,
+    parse_epub, parse_zip_entries,
     fetch_thread_pull_requests, fetch_terminal_session, fetch_tracker_probe, fetch_workflow_definitions, http_client,
     redeem_pairing, register_agent_awareness_device, register_project, restore_run_checkpoint, run_terminal_command, send_prompt,
     resume_workflow_run, start_workflow_run, stop_schedule,
@@ -99,11 +101,16 @@ fn read_request(stream: &mut TcpStream) -> Option<Recorded> {
 }
 
 fn respond(stream: &mut TcpStream, status: &str, content_type: &str, body: &str) {
-    let response = format!(
-        "HTTP/1.1 {status}\r\ncontent-type: {content_type}\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{body}",
+    respond_bytes(stream, status, content_type, body.as_bytes());
+}
+
+fn respond_bytes(stream: &mut TcpStream, status: &str, content_type: &str, body: &[u8]) {
+    let header = format!(
+        "HTTP/1.1 {status}\r\ncontent-type: {content_type}\r\ncontent-length: {}\r\nconnection: close\r\n\r\n",
         body.len()
     );
-    let _ = stream.write_all(response.as_bytes());
+    let _ = stream.write_all(header.as_bytes());
+    let _ = stream.write_all(body);
     let _ = stream.flush();
 }
 
@@ -301,6 +308,28 @@ fn handle(
                 r#"{"entries":[{"name":"src","path":"src","directory":true},{"name":"README.md","path":"README.md","directory":false}]}"#,
             );
         }
+    } else if path == "/api/auth/websocket-ticket/media" && method == "POST" {
+        respond(
+            stream,
+            "200 OK",
+            "application/json",
+            r#"{"ticket":"tkt_media_1"}"#,
+        );
+    } else if path.starts_with("/api/v1/threads/7/file?") {
+        let fixture: &[u8] = if path.contains("path=photo.jpg") {
+            include_bytes!("fixtures/tiny.jpg")
+        } else if path.contains("path=pic.webp") {
+            include_bytes!("fixtures/tiny.webp")
+        } else if path.contains("path=anim.gif") {
+            include_bytes!("fixtures/tiny.gif")
+        } else if path.contains("path=archive.zip") {
+            include_bytes!("fixtures/archive.zip")
+        } else if path.contains("path=book.epub") {
+            include_bytes!("fixtures/book.epub")
+        } else {
+            b""
+        };
+        respond_bytes(stream, "200 OK", "application/octet-stream", fixture);
     } else if path == "/api/v1/threads/7/terminal" && method == "POST" {
         if body.contains("echo hello") {
             respond(
@@ -1435,4 +1464,68 @@ async fn workflow_runs_questions_and_actions_hit_documented_endpoints() {
         .unwrap();
     assert!(answer.body.contains("\"ship_it\""), "{}", answer.body);
     assert!(answer.body.contains("\"yes\""), "{}", answer.body);
+}
+
+#[tokio::test]
+async fn file_previews_fetch_ticketed_bytes_and_decode() {
+    let stub = start_stub();
+    let client = http_client().unwrap();
+    let token = Some("tok_test123");
+
+    // JPEG / WebP / GIF image previews decode through the ticketed
+    // workspace-file endpoint.
+    for path in ["photo.jpg", "pic.webp", "anim.gif"] {
+        let (width, height, rgba) =
+            fetch_thread_image(&client, &stub.base, token, 7, path)
+                .await
+                .unwrap();
+        assert_eq!((width, height), (16, 12), "{path}");
+        assert_eq!(rgba.len(), 16 * 12 * 4, "{path}");
+    }
+
+    // ZIP: raw bytes list + extract (and the extracted JPEG decodes).
+    let archive = fetch_file_bytes(&client, &stub.base, token, 7, "archive.zip")
+        .await
+        .unwrap();
+    let entries = parse_zip_entries(&archive).unwrap();
+    assert_eq!(entries.len(), 4);
+    assert_eq!(entries[1].name, "docs/readme.txt");
+    let readme = extract_zip_entry(&archive, "docs/readme.txt").unwrap();
+    assert!(String::from_utf8(readme).unwrap().contains("inside the zip"));
+    let photo = extract_zip_entry(&archive, "images/photo.jpg").unwrap();
+    assert_eq!(decode_image_rgba(&photo).unwrap().0, 16);
+
+    // EPUB: spine-ordered text chapters.
+    let book = fetch_file_bytes(&client, &stub.base, token, 7, "book.epub")
+        .await
+        .unwrap();
+    let chapters = parse_epub(&book).unwrap();
+    assert_eq!(chapters.len(), 2);
+    assert_eq!(chapters[0].title, "Chapter Two");
+    assert!(chapters[1].text.contains("Fish & chips,"));
+
+    // Every preview minted a media ticket first (bearer), then fetched
+    // the file with `?ticket=`.
+    let seen = stub.recorded();
+    let tickets = seen
+        .iter()
+        .filter(|r| r.path == "/api/auth/websocket-ticket/media")
+        .collect::<Vec<_>>();
+    assert_eq!(tickets.len(), 5);
+    for ticket in &tickets {
+        assert_eq!(ticket.method, "POST");
+        assert_eq!(ticket.authorization.as_deref(), Some("Bearer tok_test123"));
+    }
+    for path in ["photo.jpg", "pic.webp", "anim.gif", "archive.zip", "book.epub"] {
+        let request = seen
+            .iter()
+            .find(|r| {
+                r.path
+                    == format!("/api/v1/threads/7/file?path={path}&ticket=tkt_media_1")
+            })
+            .unwrap_or_else(|| panic!("missing file fetch for {path}: {:?}", seen.iter().map(|r| &r.path).collect::<Vec<_>>()));
+        assert_eq!(request.method, "GET", "{path}");
+    }
+
+    stub.shutdown();
 }

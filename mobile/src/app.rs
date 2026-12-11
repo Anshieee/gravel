@@ -29,17 +29,19 @@ use reqwest::{Client, Url};
 use crate::{
     AddedProject, AgentActivityAggregateView, ApiError, AwarenessDeliveryView, AwarenessDeviceRecord,
     BranchDestination, BrowseEntry, CommentsPageView, CreatedNewProject,
-    DeviceListingView, HostResourcesView, ProcessDiagnosticsView,
+    DeviceListingView, EpubChapterView, HostResourcesView, ProcessDiagnosticsView,
     CreatedTask, FileEntryView, ForgeInfoView, IssueCommentView, IssueDetailView, IssuePageView,
     IssueSummaryView, ListsData, MobileConfig, NewThreadRequest, PairResponse, Project, RunDiffView,
     ProjectBranches, ProviderInfo, PullRequestView, RepositoryLookup, ServerConfigSummary,
     ScheduleView, SessionStore, Snapshot, SourceProviderInfo, TerminalCommand, TerminalSessionView, Thread, ThreadFilesView,
-    ThreadGitView, TrackerAvailability, TrackerProbe, WorkflowDefinitionsView,
+    ThreadGitView, TrackerAvailability, TrackerProbe, WorkflowDefinitionsView, ZipEntryView,
     WorkflowQuestionView, WorkflowRunDetailView, WorkflowRunSummaryView,
     access_allows_mutation, add_local_project, agent_awareness_device_id, browse_directory_path,
     browse_filter_for_path, build_agent_awareness_registration, build_new_thread_request,
     cancel_thread, clean_issue_scope, clean_new_project_name,
-    close_device, decode_png_rgba, device_action, device_screenshot, fetch_devices, key_payload,
+    close_device, decode_image_rgba, decode_png_rgba, device_action, device_screenshot,
+    extract_zip_entry, fetch_devices, fetch_file_bytes, image_kind_for_path, is_epub_path,
+    is_zip_path, key_payload, parse_epub, parse_zip_entries, unsupported_preview_note,
     open_device, tap_payload, text_payload, update_thread_settings,
     clone_and_register_project, clone_destination_path, create_new_project, create_task,
     decide_approval, discover_source_control, fetch_archived_threads, fetch_folder_browse,
@@ -48,8 +50,7 @@ use crate::{
     fetch_new_projects_root, fetch_process_diagnostics,
     fetch_older_issue_comments, fetch_project_branches, fetch_scope_issues,
     fetch_server_config_summary, fetch_snapshot, fetch_thread_files, fetch_thread_forge,
-    fetch_run_diff, fetch_schedules, fetch_thread_git, fetch_thread_png, fetch_thread_pull_requests, fetch_terminal_session, fetch_threads, fetch_tracker_probe,
-    is_png_path,
+    fetch_run_diff, fetch_schedules, fetch_thread_git, fetch_thread_image, fetch_thread_pull_requests, fetch_terminal_session, fetch_threads, fetch_tracker_probe,
     answer_workflow_question, cancel_workflow_run, fetch_workflow_definitions, fetch_workflow_questions,
     fetch_workflow_run, fetch_workflow_runs, filter_branches, filter_projects, get_clone_directory_name,
     resume_workflow_run, start_workflow_run,
@@ -319,7 +320,14 @@ enum Command {
         file: bool,
         generation: u64,
     },
-    ThreadPng {
+    ThreadImage {
+        origin: Url,
+        token: Option<String>,
+        thread_id: i64,
+        path: String,
+        generation: u64,
+    },
+    ThreadFileBytes {
         origin: Url,
         token: Option<String>,
         thread_id: i64,
@@ -627,11 +635,17 @@ enum Msg {
         generation: u64,
         result: Result<ThreadFilesView, ApiError>,
     },
-    ThreadPng {
+    ThreadImage {
         thread_id: i64,
         path: String,
         generation: u64,
         result: Result<(usize, usize, Vec<u8>), ApiError>,
+    },
+    ThreadFileBytes {
+        thread_id: i64,
+        path: String,
+        generation: u64,
+        result: Result<Vec<u8>, ApiError>,
     },
     WorkflowDefinitions {
         generation: u64,
@@ -1153,7 +1167,7 @@ fn spawn_command(
                     result,
                 }
             }
-            Command::ThreadPng {
+            Command::ThreadImage {
                 origin,
                 token,
                 thread_id,
@@ -1161,8 +1175,24 @@ fn spawn_command(
                 generation,
             } => {
                 let result =
-                    fetch_thread_png(&client, &origin, token.as_deref(), thread_id, &path).await;
-                Msg::ThreadPng {
+                    fetch_thread_image(&client, &origin, token.as_deref(), thread_id, &path).await;
+                Msg::ThreadImage {
+                    thread_id,
+                    path,
+                    generation,
+                    result,
+                }
+            }
+            Command::ThreadFileBytes {
+                origin,
+                token,
+                thread_id,
+                path,
+                generation,
+            } => {
+                let result =
+                    fetch_file_bytes(&client, &origin, token.as_deref(), thread_id, &path).await;
+                Msg::ThreadFileBytes {
                     thread_id,
                     path,
                     generation,
@@ -1600,6 +1630,23 @@ fn spawn_command(
     });
 }
 
+/// Open ZIP archive in the Files browser: the fetched bytes (kept for
+/// entry extraction), its listing, and the selected entry's preview.
+struct FilesArchiveState {
+    entries: Vec<ZipEntryView>,
+    bytes: std::sync::Arc<Vec<u8>>,
+    selected: Option<String>,
+    preview_text: Option<String>,
+    preview_image: Option<egui::TextureHandle>,
+    preview_error: Option<String>,
+}
+
+/// Open EPUB in the Files browser: parsed chapters + the open chapter.
+struct FilesEpubState {
+    chapters: Vec<EpubChapterView>,
+    open: Option<usize>,
+}
+
 pub struct MobileApp {
     /// Kept alive for the app's lifetime; dropping it aborts background tasks.
     _runtime: tokio::runtime::Runtime,
@@ -1734,8 +1781,11 @@ pub struct MobileApp {
     files_text: Option<String>,
     files_error: Option<String>,
     files_loaded_for: Option<i64>,
-    files_png: Option<egui::TextureHandle>,
-    files_png_path: Option<String>,
+    files_image: Option<egui::TextureHandle>,
+    files_image_path: Option<String>,
+    files_archive: Option<FilesArchiveState>,
+    files_epub: Option<FilesEpubState>,
+    files_note: Option<String>,
     terminal_input: String,
     terminal_for: Option<i64>,
     terminal_session: Option<TerminalSessionView>,
@@ -1943,8 +1993,11 @@ impl MobileApp {
             files_text: None,
             files_error: None,
             files_loaded_for: None,
-            files_png: None,
-            files_png_path: None,
+            files_image: None,
+            files_image_path: None,
+            files_archive: None,
+            files_epub: None,
+            files_note: None,
             terminal_input: String::new(),
             terminal_for: None,
             terminal_session: None,
@@ -2493,8 +2546,11 @@ impl MobileApp {
         self.files_text = None;
         self.files_error = None;
         self.files_loaded_for = None;
-        self.files_png = None;
-        self.files_png_path = None;
+        self.files_image = None;
+        self.files_image_path = None;
+        self.files_archive = None;
+        self.files_epub = None;
+        self.files_note = None;
         self.reset_terminal_state();
         self.pr_forge = None;
         self.pr_items.clear();
@@ -2675,21 +2731,30 @@ impl MobileApp {
         });
     }
 
+    /// Close any open file preview (text / image / archive / EPUB / note).
+    fn clear_file_preview(&mut self) {
+        self.files_text = None;
+        self.files_image = None;
+        self.files_image_path = None;
+        self.files_archive = None;
+        self.files_epub = None;
+        self.files_note = None;
+    }
+
     fn fetch_thread_files(&mut self, thread_id: i64, path: String, file: bool) {
         if self.busy("thread-files") || !self.ready() {
             return;
         }
-        if file && is_png_path(&path) {
-            if self.busy("thread-png") {
+        if file && image_kind_for_path(&path).is_some() {
+            if self.busy("thread-image") {
                 return;
             }
             self.files_path = path.clone();
-            self.files_text = None;
-            self.files_png = None;
-            self.files_png_path = Some(path.clone());
+            self.clear_file_preview();
+            self.files_image_path = Some(path.clone());
             self.files_error = None;
-            self.pending.insert("thread-png".into());
-            self.spawn(Command::ThreadPng {
+            self.pending.insert("thread-image".into());
+            self.spawn(Command::ThreadImage {
                 origin: self.origin.clone().expect("ready implies origin"),
                 token: self.token.clone(),
                 thread_id,
@@ -2697,6 +2762,32 @@ impl MobileApp {
                 generation: self.generation,
             });
             return;
+        }
+        if file && (is_zip_path(&path) || is_epub_path(&path)) {
+            if self.busy("thread-file-bytes") {
+                return;
+            }
+            self.files_path = path.clone();
+            self.clear_file_preview();
+            self.files_error = None;
+            self.pending.insert("thread-file-bytes".into());
+            self.spawn(Command::ThreadFileBytes {
+                origin: self.origin.clone().expect("ready implies origin"),
+                token: self.token.clone(),
+                thread_id,
+                path,
+                generation: self.generation,
+            });
+            return;
+        }
+        if file {
+            if let Some(note) = unsupported_preview_note(&path) {
+                self.files_path = path;
+                self.clear_file_preview();
+                self.files_note = Some(note.to_string());
+                self.files_error = None;
+                return;
+            }
         }
         let generation = self.generation;
         self.pending.insert("thread-files".into());
@@ -5597,12 +5688,14 @@ impl MobileApp {
                     match result {
                         Ok(ThreadFilesView::Directory { entries }) => {
                             self.files_entries = entries;
-                            self.files_text = None;
+                            self.clear_file_preview();
                             self.files_error = None;
                             self.files_loaded_for = Some(thread_id);
                         }
                         Ok(ThreadFilesView::File { text, .. }) => {
-                            self.files_text = Some(text);
+                            let text = Some(text);
+                            self.clear_file_preview();
+                            self.files_text = text;
                             self.files_error = None;
                             self.files_loaded_for = Some(thread_id);
                         }
@@ -5616,14 +5709,14 @@ impl MobileApp {
                     }
                     let _ = file;
                 }
-                Msg::ThreadPng {
+                Msg::ThreadImage {
                     thread_id,
                     path,
                     generation,
                     result,
                 } => {
-                    self.pending.remove("thread-png");
-                    if generation != self.generation || self.files_png_path.as_deref() != Some(&path)
+                    self.pending.remove("thread-image");
+                    if generation != self.generation || self.files_image_path.as_deref() != Some(&path)
                     {
                         continue;
                     }
@@ -5632,12 +5725,69 @@ impl MobileApp {
                         Ok((width, height, rgba)) => {
                             let image =
                                 egui::ColorImage::from_rgba_unmultiplied([width, height], &rgba);
-                            self.files_png = Some(self.ctx.load_texture(
+                            self.files_image = Some(self.ctx.load_texture(
                                 format!("file-{path}-{}", self.generation),
                                 image,
                                 egui::TextureOptions::LINEAR,
                             ));
                             self.files_error = None;
+                        }
+                        Err(error) => {
+                            self.files_error = Some(error.message.clone());
+                            if error.unauthorized {
+                                self.on_unauthorized(error);
+                            }
+                        }
+                    }
+                }
+                Msg::ThreadFileBytes {
+                    thread_id,
+                    path,
+                    generation,
+                    result,
+                } => {
+                    self.pending.remove("thread-file-bytes");
+                    if generation != self.generation || self.files_path != path {
+                        continue;
+                    }
+                    let _ = thread_id;
+                    match result {
+                        Ok(bytes) => {
+                            if is_epub_path(&path) {
+                                match parse_epub(&bytes) {
+                                    Ok(chapters) => {
+                                        self.files_epub =
+                                            Some(FilesEpubState { chapters, open: None });
+                                        self.files_error = None;
+                                    }
+                                    Err(error) => {
+                                        self.files_error = Some(error.message.clone());
+                                        if error.unauthorized {
+                                            self.on_unauthorized(error);
+                                        }
+                                    }
+                                }
+                            } else {
+                                match parse_zip_entries(&bytes) {
+                                    Ok(entries) => {
+                                        self.files_archive = Some(FilesArchiveState {
+                                            entries,
+                                            bytes: std::sync::Arc::new(bytes),
+                                            selected: None,
+                                            preview_text: None,
+                                            preview_image: None,
+                                            preview_error: None,
+                                        });
+                                        self.files_error = None;
+                                    }
+                                    Err(error) => {
+                                        self.files_error = Some(error.message.clone());
+                                        if error.unauthorized {
+                                            self.on_unauthorized(error);
+                                        }
+                                    }
+                                }
+                            }
                         }
                         Err(error) => {
                             self.files_error = Some(error.message.clone());
@@ -7964,7 +8114,11 @@ impl MobileApp {
         }
         if refresh {
             let path = self.files_path.clone();
-            let file = self.files_text.is_some();
+            let file = self.files_text.is_some()
+                || self.files_image_path.is_some()
+                || self.files_archive.is_some()
+                || self.files_epub.is_some()
+                || self.files_note.is_some();
             self.fetch_thread_files(thread_id, path, file);
             return;
         }
@@ -7982,21 +8136,27 @@ impl MobileApp {
             ui.colored_label(Color32::from_rgb(230, 90, 70), RichText::new(error).size(17.0));
             return;
         }
-        if self.files_png_path.as_deref() == Some(self.files_path.as_str()) {
+        if self.busy("thread-file-bytes") {
+            ui.horizontal(|ui| {
+                ui.spinner();
+                ui.label("Loading file…");
+            });
+            return;
+        }
+        if self.files_image_path.as_deref() == Some(self.files_path.as_str()) {
             ui.strong(self.files_path.clone());
             if big_button(ui, "‹ Back to listing", true) {
-                self.files_png = None;
-                self.files_png_path = None;
+                self.clear_file_preview();
                 let parent = path_parent(&self.files_path).unwrap_or_default();
                 self.fetch_thread_files(thread_id, parent, false);
                 return;
             }
-            if let Some(texture) = &self.files_png {
+            if let Some(texture) = &self.files_image {
                 let available = ui.available_width().max(120.0);
                 let size = texture.size_vec2();
                 let scale = (available / size.x).min(1.0);
                 ui.add(egui::Image::new((texture.id(), size * scale)));
-            } else if self.busy("thread-png") {
+            } else if self.busy("thread-image") {
                 ui.horizontal(|ui| {
                     ui.spinner();
                     ui.label("Loading image…");
@@ -8011,7 +8171,7 @@ impl MobileApp {
                 self.files_path.clone()
             });
             if big_button(ui, "‹ Back to listing", true) {
-                self.files_text = None;
+                self.clear_file_preview();
                 let parent = path_parent(&self.files_path).unwrap_or_default();
                 self.fetch_thread_files(thread_id, parent, false);
                 return;
@@ -8026,6 +8186,217 @@ impl MobileApp {
                             .selectable(true),
                     );
                 });
+            return;
+        }
+        if let Some(note) = self.files_note.clone() {
+            ui.strong(if self.files_path.is_empty() {
+                "File".to_string()
+            } else {
+                self.files_path.clone()
+            });
+            if big_button(ui, "‹ Back to listing", true) {
+                self.clear_file_preview();
+                let parent = path_parent(&self.files_path).unwrap_or_default();
+                self.fetch_thread_files(thread_id, parent, false);
+                return;
+            }
+            ui.add(
+                egui::Label::new(RichText::new(note).size(16.0))
+                    .wrap_mode(egui::TextWrapMode::Wrap),
+            );
+            return;
+        }
+        if self.files_archive.is_some() {
+            ui.strong(self.files_path.clone());
+            if big_button(ui, "‹ Back to listing", true) {
+                self.clear_file_preview();
+                let parent = path_parent(&self.files_path).unwrap_or_default();
+                self.fetch_thread_files(thread_id, parent, false);
+                return;
+            }
+            let entries = self
+                .files_archive
+                .as_ref()
+                .map(|state| state.entries.clone())
+                .unwrap_or_default();
+            let mut open_entry: Option<String> = None;
+            egui::ScrollArea::vertical()
+                .id_salt("thread-archive-entries")
+                .max_height(300.0)
+                .auto_shrink([false, false])
+                .show(ui, |ui| {
+                    for entry in &entries {
+                        let label = if entry.directory {
+                            format!("📁 {}", entry.name)
+                        } else {
+                            format!("{}  ({} bytes)", entry.name, entry.uncompressed_size)
+                        };
+                        if entry.directory {
+                            ui.label(RichText::new(label).size(17.0));
+                        } else if ui
+                            .add(
+                                egui::Button::new(RichText::new(label).size(17.0))
+                                    .min_size(egui::vec2(ui.available_width(), 48.0)),
+                            )
+                            .clicked()
+                        {
+                            open_entry = Some(entry.name.clone());
+                        }
+                        ui.add_space(4.0);
+                    }
+                });
+            if let Some(name) = open_entry {
+                // Extract + decode synchronously; archives are capped at
+                // fetch (8 MiB) and per-entry inflate (32 MiB) sizes.
+                let decoded_image = if image_kind_for_path(&name).is_some() {
+                    self.files_archive
+                        .as_ref()
+                        .and_then(|state| extract_zip_entry(&state.bytes, &name).ok())
+                        .and_then(|bytes| decode_image_rgba(&bytes).ok())
+                } else {
+                    None
+                };
+                if let Some(state) = &mut self.files_archive {
+                    state.selected = Some(name.clone());
+                    state.preview_text = None;
+                    state.preview_image = None;
+                    state.preview_error = None;
+                    if image_kind_for_path(&name).is_some() {
+                        match decoded_image {
+                            Some((width, height, rgba)) => {
+                                let image = egui::ColorImage::from_rgba_unmultiplied(
+                                    [width, height],
+                                    &rgba,
+                                );
+                                state.preview_image = Some(self.ctx.load_texture(
+                                    format!("zip-entry-{name}-{}", self.generation),
+                                    image,
+                                    egui::TextureOptions::LINEAR,
+                                ));
+                            }
+                            None => {
+                                state.preview_error =
+                                    Some("This image entry could not be decoded.".to_string());
+                            }
+                        }
+                    } else {
+                        match extract_zip_entry(&state.bytes, &name) {
+                            Ok(entry_bytes) => match String::from_utf8(entry_bytes) {
+                                Ok(text) => state.preview_text = Some(text),
+                                Err(error) => {
+                                    state.preview_error = Some(format!(
+                                        "Binary entry ({} bytes) — no text preview.",
+                                        error.into_bytes().len()
+                                    ));
+                                }
+                            },
+                            Err(error) => state.preview_error = Some(error.message),
+                        }
+                    }
+                }
+            }
+            if let Some(state) = &self.files_archive {
+                if let Some(selected) = &state.selected {
+                    ui.add_space(8.0);
+                    ui.strong(selected.clone());
+                    if let Some(error) = &state.preview_error {
+                        ui.colored_label(
+                            Color32::from_rgb(230, 90, 70),
+                            RichText::new(error).size(16.0),
+                        );
+                    } else if let Some(texture) = &state.preview_image {
+                        let available = ui.available_width().max(120.0);
+                        let size = texture.size_vec2();
+                        let scale = (available / size.x).min(1.0);
+                        ui.add(egui::Image::new((texture.id(), size * scale)));
+                    } else if let Some(text) = &state.preview_text {
+                        egui::ScrollArea::vertical()
+                            .id_salt("thread-archive-entry-text")
+                            .auto_shrink([false, false])
+                            .show(ui, |ui| {
+                                ui.add(
+                                    egui::Label::new(RichText::new(text.clone()).monospace().size(15.0))
+                                        .wrap_mode(egui::TextWrapMode::Wrap)
+                                        .selectable(true),
+                                );
+                            });
+                    }
+                }
+            }
+            return;
+        }
+        if self.files_epub.is_some() {
+            ui.strong(self.files_path.clone());
+            if big_button(ui, "‹ Back to listing", true) {
+                self.clear_file_preview();
+                let parent = path_parent(&self.files_path).unwrap_or_default();
+                self.fetch_thread_files(thread_id, parent, false);
+                return;
+            }
+            let open = self.files_epub.as_ref().and_then(|state| state.open);
+            if let Some(index) = open {
+                let chapter = self
+                    .files_epub
+                    .as_ref()
+                    .and_then(|state| state.chapters.get(index).cloned());
+                if big_button(ui, "‹ Chapters", true) {
+                    if let Some(state) = &mut self.files_epub {
+                        state.open = None;
+                    }
+                    return;
+                }
+                if let Some(chapter) = chapter {
+                    ui.strong(chapter.title.clone());
+                    egui::ScrollArea::vertical()
+                        .id_salt("thread-epub-chapter")
+                        .auto_shrink([false, false])
+                        .show(ui, |ui| {
+                            ui.add(
+                                egui::Label::new(RichText::new(chapter.text).size(16.0))
+                                    .wrap_mode(egui::TextWrapMode::Wrap)
+                                    .selectable(true),
+                            );
+                        });
+                }
+                return;
+            }
+            let titles: Vec<String> = self
+                .files_epub
+                .as_ref()
+                .map(|state| {
+                    state
+                        .chapters
+                        .iter()
+                        .map(|chapter| chapter.title.clone())
+                        .collect()
+                })
+                .unwrap_or_default();
+            ui.small(format!("{} chapters — text rendering", titles.len()));
+            let mut open_chapter: Option<usize> = None;
+            egui::ScrollArea::vertical()
+                .id_salt("thread-epub-chapters")
+                .auto_shrink([false, false])
+                .show(ui, |ui| {
+                    for (index, title) in titles.iter().enumerate() {
+                        if ui
+                            .add(
+                                egui::Button::new(
+                                    RichText::new(format!("{}. {}", index + 1, title)).size(18.0),
+                                )
+                                .min_size(egui::vec2(ui.available_width(), 52.0)),
+                            )
+                            .clicked()
+                        {
+                            open_chapter = Some(index);
+                        }
+                        ui.add_space(4.0);
+                    }
+                });
+            if let Some(index) = open_chapter {
+                if let Some(state) = &mut self.files_epub {
+                    state.open = Some(index);
+                }
+            }
             return;
         }
         if !self.files_path.is_empty() {

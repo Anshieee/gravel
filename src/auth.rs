@@ -441,6 +441,11 @@ pub(crate) async fn guard(State(auth): State<Auth>, mut req: Request, next: Next
             path if path.starts_with("/api/v1/devices/")
                 && matches!(*req.method(), Method::GET | Method::HEAD)
                 && (path.ends_with("/screenshot") || path.ends_with("/stream.mjpeg")) => "media",
+            // Thread workspace-file previews (mobile/web media clients fetch
+            // these without an Authorization header, via a media ticket).
+            path if path.starts_with("/api/v1/threads/")
+                && *req.method() == Method::GET
+                && path.ends_with("/file") => "media",
             _ => "",
         };
         let ticket = (!ticket_use.is_empty()).then(|| ticket_from_query(req.uri().query())).flatten();

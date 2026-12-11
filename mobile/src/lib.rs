@@ -69,6 +69,11 @@ pub const DEFAULT_SERVER_URL: &str = "http://127.0.0.1:7878";
 pub const MAX_PROMPT_BYTES: usize = 60_000;
 /// Upper bound on a single API response body this client will parse.
 pub const MAX_RESPONSE_BYTES: usize = 8 * 1024 * 1024;
+
+/// Refuse inline image previews above this many pixels (the fetched bytes
+/// are already capped at [`MAX_RESPONSE_BYTES`]; this guards decompression
+/// bombs in small-but-wide files).
+pub const MAX_IMAGE_PIXELS: u64 = 100_000_000;
 const MAX_CREDENTIAL_BYTES: usize = 512;
 const MAX_PAIR_CODE_BYTES: usize = 128;
 
@@ -1558,19 +1563,79 @@ pub async fn fetch_thread_files(
 
 /// Whether the file browser can render this file as an inline PNG.
 pub fn is_png_path(path: &str) -> bool {
-    path.rsplit_once('.')
-        .is_some_and(|(_, extension)| extension.eq_ignore_ascii_case("png"))
+    matches!(image_kind_for_path(path), Some(ImageKind::Png))
 }
 
-/// Fetch a PNG from the workspace file endpoint (bearer clients mint the
-/// same single-use media ticket as device screenshots).
-pub async fn fetch_thread_png(
+/// Image formats the mobile file browser previews inline (GIF shows its
+/// first frame). PDF/video/audio are not embedded in this client; see
+/// [`unsupported_preview_note`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ImageKind {
+    Png,
+    Jpeg,
+    WebP,
+    Gif,
+}
+
+/// The inline image kind for a workspace path, by extension.
+pub fn image_kind_for_path(path: &str) -> Option<ImageKind> {
+    let extension = path.rsplit_once('.')?.1;
+    if extension.eq_ignore_ascii_case("png") {
+        Some(ImageKind::Png)
+    } else if extension.eq_ignore_ascii_case("jpg") || extension.eq_ignore_ascii_case("jpeg") {
+        Some(ImageKind::Jpeg)
+    } else if extension.eq_ignore_ascii_case("webp") {
+        Some(ImageKind::WebP)
+    } else if extension.eq_ignore_ascii_case("gif") {
+        Some(ImageKind::Gif)
+    } else {
+        None
+    }
+}
+
+/// Whether the path names a ZIP archive the browser can list/preview.
+pub fn is_zip_path(path: &str) -> bool {
+    path.rsplit_once('.')
+        .is_some_and(|(_, extension)| extension.eq_ignore_ascii_case("zip"))
+}
+
+/// Whether the path names an EPUB book the browser can read as text.
+pub fn is_epub_path(path: &str) -> bool {
+    path.rsplit_once('.')
+        .is_some_and(|(_, extension)| extension.eq_ignore_ascii_case("epub"))
+}
+
+/// Honest in-client notes for media kinds this client does not embed
+/// (PDF/video/audio are shown by the web app's media preview instead).
+pub fn unsupported_preview_note(path: &str) -> Option<&'static str> {
+    let extension = path.rsplit_once('.')?.1;
+    if extension.eq_ignore_ascii_case("pdf") {
+        Some("PDF preview isn't available in this client yet — open the file in the web app to view it.")
+    } else if ["mp4", "mov", "webm", "mkv", "avi", "m4v", "3gp"]
+        .iter()
+        .any(|kind| extension.eq_ignore_ascii_case(kind))
+    {
+        Some("Video preview isn't available in this client yet — open the file in the web app to play it.")
+    } else if ["mp3", "wav", "ogg", "oga", "flac", "m4a", "aac", "opus"]
+        .iter()
+        .any(|kind| extension.eq_ignore_ascii_case(kind))
+    {
+        Some("Audio preview isn't available in this client yet — open the file in the web app to listen to it.")
+    } else {
+        None
+    }
+}
+
+/// Fetch raw bytes from the workspace file endpoint (bearer clients mint
+/// the same single-use media ticket as device screenshots). Responses are
+/// capped at [`MAX_RESPONSE_BYTES`].
+pub async fn fetch_file_bytes(
     client: &Client,
     origin: &Url,
     token: Option<&str>,
     thread_id: i64,
     path: &str,
-) -> Result<(usize, usize, Vec<u8>), ApiError> {
+) -> Result<Vec<u8>, ApiError> {
     let mut url = origin.clone();
     url.set_path(&format!("/api/v1/threads/{thread_id}/file"));
     url.set_query(Some(&format!("path={}", encode_query_value(path))));
@@ -1605,7 +1670,683 @@ pub async fn fetch_thread_png(
     if !status.is_success() {
         return Err(server_error_detail(status, &bytes));
     }
+    Ok(bytes)
+}
+
+/// Fetch a PNG from the workspace file endpoint and decode it.
+pub async fn fetch_thread_png(
+    client: &Client,
+    origin: &Url,
+    token: Option<&str>,
+    thread_id: i64,
+    path: &str,
+) -> Result<(usize, usize, Vec<u8>), ApiError> {
+    let bytes = fetch_file_bytes(client, origin, token, thread_id, path).await?;
     decode_png_rgba(&bytes)
+}
+
+/// Fetch an image file (PNG/JPEG/WebP/GIF) and decode it to RGBA8. GIFs
+/// decode to their first frame.
+pub async fn fetch_thread_image(
+    client: &Client,
+    origin: &Url,
+    token: Option<&str>,
+    thread_id: i64,
+    path: &str,
+) -> Result<(usize, usize, Vec<u8>), ApiError> {
+    let bytes = fetch_file_bytes(client, origin, token, thread_id, path).await?;
+    decode_image_rgba(&bytes)
+}
+
+/// Decode image bytes (PNG/JPEG/WebP/GIF, sniffed by magic) into
+/// dimensions + RGBA8 for egui textures. Oversized images are refused.
+pub fn decode_image_rgba(bytes: &[u8]) -> Result<(usize, usize, Vec<u8>), ApiError> {
+    let decoded = image::load_from_memory(bytes)
+        .map_err(|error| api_err(format!("Could not decode the image: {error}")))?;
+    let (width, height) = (u64::from(decoded.width()), u64::from(decoded.height()));
+    if width.saturating_mul(height) > MAX_IMAGE_PIXELS {
+        return Err(api_err(format!(
+            "Image is too large to preview ({width}x{height})"
+        )));
+    }
+    Ok((
+        width as usize,
+        height as usize,
+        decoded.into_rgba8().into_raw(),
+    ))
+}
+
+/// Largest single ZIP entry this client will inflate for preview.
+pub const MAX_ZIP_ENTRY_BYTES: usize = 32 * 1024 * 1024;
+/// Largest number of ZIP entries listed for one archive.
+pub const MAX_ZIP_ENTRIES: usize = 4096;
+
+/// One entry of a ZIP archive listing.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ZipEntryView {
+    pub name: String,
+    pub directory: bool,
+    /// ZIP compression method (0 = stored, 8 = deflate).
+    pub method: u16,
+    pub compressed_size: usize,
+    pub uncompressed_size: usize,
+}
+
+#[derive(Debug, Clone)]
+struct ZipEntryRaw {
+    name: String,
+    directory: bool,
+    method: u16,
+    crc32: u32,
+    compressed_size: usize,
+    uncompressed_size: usize,
+    local_offset: usize,
+}
+
+fn zip_u16(bytes: &[u8], offset: usize) -> Option<u16> {
+    bytes
+        .get(offset..offset + 2)
+        .map(|s| u16::from_le_bytes([s[0], s[1]]))
+}
+
+fn zip_u32(bytes: &[u8], offset: usize) -> Option<u32> {
+    bytes
+        .get(offset..offset + 4)
+        .map(|s| u32::from_le_bytes([s[0], s[1], s[2], s[3]]))
+}
+
+fn zip_u64(bytes: &[u8], offset: usize) -> Option<u64> {
+    bytes
+        .get(offset..offset + 8)
+        .map(|s| u64::from_le_bytes([s[0], s[1], s[2], s[3], s[4], s[5], s[6], s[7]]))
+}
+
+/// Parse a ZIP64 extra field's values (original size, compressed size,
+/// local header offset — present only for fields sentinel-marked in the
+/// fixed-size record).
+fn zip64_extra_values(extra: &[u8]) -> Vec<u64> {
+    let mut values = Vec::new();
+    let mut cursor = 0;
+    while cursor + 4 <= extra.len() {
+        let tag = u16::from_le_bytes([extra[cursor], extra[cursor + 1]]);
+        let size = u16::from_le_bytes([extra[cursor + 2], extra[cursor + 3]]) as usize;
+        let data_start = cursor + 4;
+        let data_end = (data_start + size).min(extra.len());
+        if tag == 0x0001 {
+            let mut at = data_start;
+            while at + 8 <= data_end {
+                values.push(u64::from_le_bytes([
+                    extra[at],
+                    extra[at + 1],
+                    extra[at + 2],
+                    extra[at + 3],
+                    extra[at + 4],
+                    extra[at + 5],
+                    extra[at + 6],
+                    extra[at + 7],
+                ]));
+                at += 8;
+            }
+            return values;
+        }
+        cursor = data_start + size;
+    }
+    values
+}
+
+fn parse_zip_central_directory(
+    bytes: &[u8],
+    mut offset: usize,
+    count: usize,
+) -> Result<Vec<ZipEntryRaw>, ApiError> {
+    let corrupt = || api_err("The archive is corrupt or truncated.");
+    let mut entries = Vec::new();
+    for _ in 0..count {
+        if entries.len() >= MAX_ZIP_ENTRIES {
+            return Err(api_err(format!(
+                "Archive has too many entries (limit is {MAX_ZIP_ENTRIES})"
+            )));
+        }
+        if bytes.get(offset..offset + 4) != Some(b"PK\x01\x02") {
+            return Err(corrupt());
+        }
+        let method = zip_u16(bytes, offset + 10).ok_or_else(corrupt)?;
+        let crc32 = zip_u32(bytes, offset + 16).ok_or_else(corrupt)?;
+        let mut compressed = u64::from(zip_u32(bytes, offset + 20).ok_or_else(corrupt)?);
+        let mut uncompressed = u64::from(zip_u32(bytes, offset + 24).ok_or_else(corrupt)?);
+        let name_len = zip_u16(bytes, offset + 28).ok_or_else(corrupt)? as usize;
+        let extra_len = zip_u16(bytes, offset + 30).ok_or_else(corrupt)? as usize;
+        let comment_len = zip_u16(bytes, offset + 32).ok_or_else(corrupt)? as usize;
+        let mut local_offset = u64::from(zip_u32(bytes, offset + 42).ok_or_else(corrupt)?);
+        let name_start = offset + 46;
+        let name_end = name_start + name_len;
+        let extra_end = name_end + extra_len;
+        let name_bytes = bytes.get(name_start..name_end).ok_or_else(corrupt)?;
+        let extra = bytes.get(name_end..extra_end).ok_or_else(corrupt)?;
+        if compressed == u64::from(u32::MAX)
+            || uncompressed == u64::from(u32::MAX)
+            || local_offset == u64::from(u32::MAX)
+        {
+            let values = zip64_extra_values(extra);
+            let mut at = 0;
+            if uncompressed == u64::from(u32::MAX) {
+                uncompressed = *values.get(at).ok_or_else(corrupt)?;
+                at += 1;
+            }
+            if compressed == u64::from(u32::MAX) {
+                compressed = *values.get(at).ok_or_else(corrupt)?;
+                at += 1;
+            }
+            if local_offset == u64::from(u32::MAX) {
+                local_offset = *values.get(at).ok_or_else(corrupt)?;
+            }
+        }
+        let name = String::from_utf8_lossy(name_bytes).into_owned();
+        let directory = name.ends_with('/');
+        entries.push(ZipEntryRaw {
+            name,
+            directory,
+            method,
+            crc32,
+            compressed_size: usize::try_from(compressed).map_err(|_| corrupt())?,
+            uncompressed_size: usize::try_from(uncompressed).map_err(|_| corrupt())?,
+            local_offset: usize::try_from(local_offset).map_err(|_| corrupt())?,
+        });
+        offset = extra_end + comment_len;
+    }
+    Ok(entries)
+}
+
+/// Sequential local-header scan, used only when no central directory can
+/// be located. Streaming entries (sizes in a trailing data descriptor)
+/// are refused honestly.
+fn parse_zip_local_headers(bytes: &[u8]) -> Result<Vec<ZipEntryRaw>, ApiError> {
+    let corrupt = || api_err("The archive is corrupt or truncated.");
+    let mut entries = Vec::new();
+    let mut offset = 0usize;
+    while bytes.get(offset..offset + 4) == Some(b"PK\x03\x04") {
+        if entries.len() >= MAX_ZIP_ENTRIES {
+            return Err(api_err(format!(
+                "Archive has too many entries (limit is {MAX_ZIP_ENTRIES})"
+            )));
+        }
+        let flags = zip_u16(bytes, offset + 6).ok_or_else(corrupt)?;
+        if flags & 0x08 != 0 {
+            return Err(api_err(
+                "This archive uses streaming entry sizes, which can't be listed here. Re-pack it with a standard ZIP writer.",
+            ));
+        }
+        let method = zip_u16(bytes, offset + 8).ok_or_else(corrupt)?;
+        let crc32 = zip_u32(bytes, offset + 14).ok_or_else(corrupt)?;
+        let compressed_size = zip_u32(bytes, offset + 18).ok_or_else(corrupt)? as usize;
+        let uncompressed_size = zip_u32(bytes, offset + 22).ok_or_else(corrupt)? as usize;
+        let name_len = zip_u16(bytes, offset + 26).ok_or_else(corrupt)? as usize;
+        let extra_len = zip_u16(bytes, offset + 28).ok_or_else(corrupt)? as usize;
+        let name_start = offset + 30;
+        let name_end = name_start + name_len;
+        let name_bytes = bytes.get(name_start..name_end).ok_or_else(corrupt)?;
+        let name = String::from_utf8_lossy(name_bytes).into_owned();
+        let directory = name.ends_with('/');
+        entries.push(ZipEntryRaw {
+            name,
+            directory,
+            method,
+            crc32,
+            compressed_size,
+            uncompressed_size,
+            local_offset: offset,
+        });
+        offset = name_end + extra_len + compressed_size;
+    }
+    if entries.is_empty() {
+        return Err(api_err("Not a ZIP archive."));
+    }
+    Ok(entries)
+}
+
+fn parse_zip_raw(bytes: &[u8]) -> Result<Vec<ZipEntryRaw>, ApiError> {
+    let corrupt = || api_err("The archive is corrupt or truncated.");
+    // Locate the end-of-central-directory record (within the last 64KiB + 22).
+    let window_start = bytes.len().saturating_sub(65_557);
+    let mut eocd: Option<usize> = None;
+    let mut at = bytes.len().saturating_sub(22);
+    loop {
+        if bytes.get(at..at + 4) == Some(b"PK\x05\x06") {
+            eocd = Some(at);
+            break;
+        }
+        if at == window_start {
+            break;
+        }
+        at -= 1;
+    }
+    let Some(eocd) = eocd else {
+        return parse_zip_local_headers(bytes);
+    };
+    let mut count = zip_u16(bytes, eocd + 10).ok_or_else(corrupt)? as usize;
+    let mut cd_offset = zip_u32(bytes, eocd + 16).ok_or_else(corrupt)? as usize;
+    // ZIP64: sentinel counts/offsets defer to the ZIP64 EOCD via its locator.
+    let needs64 = count == usize::from(u16::MAX)
+        || cd_offset as u64 == u64::from(u32::MAX);
+    if needs64 && eocd >= 20 && bytes.get(eocd - 20..eocd - 16) == Some(b"PK\x06\x07") {
+        let zip64_offset = zip_u64(bytes, eocd - 20 + 8)
+            .ok_or_else(corrupt)?
+            .usize_try()
+            .ok_or_else(corrupt)?;
+        if bytes.get(zip64_offset..zip64_offset + 4) == Some(b"PK\x06\x06") {
+            count = zip_u64(bytes, zip64_offset + 32)
+                .ok_or_else(corrupt)?
+                .usize_try()
+                .ok_or_else(corrupt)?;
+            cd_offset = zip_u64(bytes, zip64_offset + 48)
+                .ok_or_else(corrupt)?
+                .usize_try()
+                .ok_or_else(corrupt)?;
+        }
+    }
+    parse_zip_central_directory(bytes, cd_offset, count)
+}
+
+trait UsizeTry {
+    fn usize_try(self) -> Option<usize>;
+}
+
+impl UsizeTry for u64 {
+    fn usize_try(self) -> Option<usize> {
+        usize::try_from(self).ok()
+    }
+}
+
+/// List a ZIP archive's entries (central directory, ZIP64-aware).
+pub fn parse_zip_entries(bytes: &[u8]) -> Result<Vec<ZipEntryView>, ApiError> {
+    parse_zip_raw(bytes).map(|entries| {
+        entries
+            .into_iter()
+            .map(|entry| ZipEntryView {
+                name: entry.name,
+                directory: entry.directory,
+                method: entry.method,
+                compressed_size: entry.compressed_size,
+                uncompressed_size: entry.uncompressed_size,
+            })
+            .collect()
+    })
+}
+
+/// Extract one entry from in-memory ZIP bytes. Stored and deflated
+/// entries are supported; other methods, entries over
+/// [`MAX_ZIP_ENTRY_BYTES`], and CRC mismatches are refused.
+pub fn extract_zip_entry(bytes: &[u8], name: &str) -> Result<Vec<u8>, ApiError> {
+    use std::io::Read;
+    let corrupt = || api_err("The archive is corrupt or truncated.");
+    let entries = parse_zip_raw(bytes)?;
+    let Some(entry) = entries.iter().find(|candidate| candidate.name == name) else {
+        return Err(api_err(format!("Entry not found in archive: {name}")));
+    };
+    if entry.directory {
+        return Err(api_err(format!("{name} is a folder, not a file.")));
+    }
+    if entry.uncompressed_size > MAX_ZIP_ENTRY_BYTES {
+        return Err(api_err(format!(
+            "Entry is too large to preview ({} bytes; limit is {MAX_ZIP_ENTRY_BYTES})",
+            entry.uncompressed_size
+        )));
+    }
+    let offset = entry.local_offset;
+    if bytes.get(offset..offset + 4) != Some(b"PK\x03\x04") {
+        return Err(corrupt());
+    }
+    let name_len = zip_u16(bytes, offset + 26).ok_or_else(corrupt)? as usize;
+    let extra_len = zip_u16(bytes, offset + 28).ok_or_else(corrupt)? as usize;
+    let data_start = offset + 30 + name_len + extra_len;
+    let data_end = data_start + entry.compressed_size;
+    let data = bytes.get(data_start..data_end).ok_or_else(corrupt)?;
+    let extracted = match entry.method {
+        0 => data.to_vec(),
+        8 => {
+            let decoder = flate2::read::DeflateDecoder::new(data);
+            let mut out = Vec::with_capacity(entry.uncompressed_size);
+            decoder
+                .take((MAX_ZIP_ENTRY_BYTES + 1) as u64)
+                .read_to_end(&mut out)
+                .map_err(|error| api_err(format!("Could not inflate the entry: {error}")))?;
+            out
+        }
+        other => {
+            return Err(api_err(format!(
+                "This entry uses compression method {other}, which isn't supported here (stored and deflate are)."
+            )));
+        }
+    };
+    if extracted.len() != entry.uncompressed_size {
+        return Err(api_err(
+            "The archive entry is corrupt (size mismatch).".to_string(),
+        ));
+    }
+    if crc32fast::hash(&extracted) != entry.crc32 {
+        return Err(api_err(
+            "The archive entry is corrupt (CRC mismatch).".to_string(),
+        ));
+    }
+    Ok(extracted)
+}
+
+/// One EPUB chapter rendered to plain text.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct EpubChapterView {
+    pub title: String,
+    pub text: String,
+}
+
+/// Largest extracted XHTML chapter read for text conversion.
+pub const MAX_EPUB_CHAPTER_BYTES: usize = 512 * 1024;
+/// Largest total EPUB text kept for the reader.
+pub const MAX_EPUB_TOTAL_BYTES: usize = 4 * 1024 * 1024;
+
+fn epub_attr(tag: &str, name: &str) -> Option<String> {
+    let needle = format!(" {name}=\"");
+    let start = tag.find(&needle)? + needle.len();
+    let end = tag[start..].find('"')? + start;
+    Some(tag[start..end].to_string())
+}
+
+fn epub_tags<'a>(xml: &'a str, tag_prefix: &str) -> Vec<&'a str> {
+    let mut tags = Vec::new();
+    let mut rest = xml;
+    while let Some(start) = rest.find(tag_prefix) {
+        match rest[start..].find('>') {
+            Some(end) => {
+                tags.push(&rest[start..=start + end]);
+                rest = &rest[start + end + 1..];
+            }
+            None => break,
+        }
+    }
+    tags
+}
+
+fn epub_percent_decode(value: &str) -> String {
+    let bytes = value.as_bytes();
+    let mut out = Vec::with_capacity(bytes.len());
+    let mut at = 0;
+    while at < bytes.len() {
+        if bytes[at] == b'%' && at + 2 < bytes.len() {
+            let hex = std::str::from_utf8(&bytes[at + 1..at + 3]).unwrap_or("");
+            if let Ok(byte) = u8::from_str_radix(hex, 16) {
+                out.push(byte);
+                at += 3;
+                continue;
+            }
+        }
+        out.push(bytes[at]);
+        at += 1;
+    }
+    String::from_utf8_lossy(&out).into_owned()
+}
+
+/// Resolve an OPF href against the package file's directory.
+fn epub_resolve(opf_path: &str, href: &str) -> String {
+    let decoded = epub_percent_decode(href);
+    let base = match opf_path.rfind('/') {
+        Some(slash) => &opf_path[..slash],
+        None => "",
+    };
+    let joined = if decoded.starts_with('/') {
+        decoded.trim_start_matches('/').to_string()
+    } else if base.is_empty() {
+        decoded
+    } else {
+        format!("{base}/{decoded}")
+    };
+    let mut parts: Vec<&str> = Vec::new();
+    for part in joined.split('/') {
+        match part {
+            "" | "." => {}
+            ".." => {
+                parts.pop();
+            }
+            other => parts.push(other),
+        }
+    }
+    parts.join("/")
+}
+
+fn epub_unescape(text: &str) -> String {
+    let mut out = String::with_capacity(text.len());
+    let mut rest = text;
+    while let Some(at) = rest.find('&') {
+        out.push_str(&rest[..at]);
+        let tail = &rest[at + 1..];
+        let Some(semi) = tail.find(';').filter(|end| *end <= 10) else {
+            out.push('&');
+            rest = tail;
+            continue;
+        };
+        let entity = &tail[..semi];
+        let replacement: Option<String> = match entity {
+            "amp" => Some("&".to_string()),
+            "lt" => Some("<".to_string()),
+            "gt" => Some(">".to_string()),
+            "quot" => Some("\"".to_string()),
+            "apos" => Some("'".to_string()),
+            "nbsp" => Some(" ".to_string()),
+            _ => {
+                let code = if let Some(hex) = entity.strip_prefix("#x").or_else(|| entity.strip_prefix("#X")) {
+                    u32::from_str_radix(hex, 16).ok()
+                } else if let Some(dec) = entity.strip_prefix('#') {
+                    dec.parse::<u32>().ok()
+                } else {
+                    None
+                };
+                code.and_then(char::from_u32).map(|ch| ch.to_string())
+            }
+        };
+        match replacement {
+            Some(value) => {
+                out.push_str(&value);
+                rest = &tail[semi + 1..];
+            }
+            None => {
+                out.push('&');
+                rest = tail;
+            }
+        }
+    }
+    out.push_str(rest);
+    out
+}
+
+fn epub_strip_block(xml: &str, tag: &str) -> String {
+    let lower = xml.to_ascii_lowercase();
+    let open = format!("<{tag}");
+    let close = format!("</{tag}>");
+    let mut out = String::with_capacity(xml.len());
+    let mut rest = xml;
+    let mut rest_lower = lower.as_str();
+    loop {
+        let Some(at) = rest_lower.find(&open) else {
+            out.push_str(rest);
+            break;
+        };
+        out.push_str(&rest[..at]);
+        let Some(end) = rest_lower[at..].find(&close) else {
+            break;
+        };
+        let skip_to = at + end + close.len();
+        rest = &rest[skip_to..];
+        rest_lower = &rest_lower[skip_to..];
+    }
+    out
+}
+
+fn epub_tag_inner(xml: &str, tag: &str) -> Option<String> {
+    let lower = xml.to_ascii_lowercase();
+    let open_at = lower.find(&format!("<{tag}"))?;
+    let content_start = lower[open_at..].find('>')? + open_at + 1;
+    let close_at = lower[content_start..].find(&format!("</{tag}>"))? + content_start;
+    Some(epub_unescape(&strip_html_tags(&xml[content_start..close_at], false)).trim().to_string())
+}
+
+/// Strip tags; block-level tags become newlines when `blocks` is set.
+fn strip_html_tags(xml: &str, blocks: bool) -> String {
+    let mut out = String::with_capacity(xml.len());
+    let mut rest = xml;
+    while let Some(at) = rest.find('<') {
+        out.push_str(&rest[..at]);
+        let Some(end) = rest[at..].find('>') else {
+            out.push_str(&rest[at..]);
+            break;
+        };
+        if blocks {
+            let raw = &rest[at + 1..at + end];
+            let name = raw
+                .trim_start_matches('/')
+                .split(|ch: char| ch.is_whitespace() || ch == '/')
+                .next()
+                .unwrap_or("")
+                .to_ascii_lowercase();
+            if matches!(
+                name.as_str(),
+                "p" | "div" | "h1" | "h2" | "h3" | "h4" | "h5" | "h6" | "li" | "tr"
+                    | "blockquote" | "section" | "article" | "br" | "hr"
+            ) {
+                // Opening <p> after text also breaks; both sides collapse later.
+                out.push('\n');
+            }
+        }
+        rest = &rest[at + end + 1..];
+    }
+    out.push_str(rest);
+    out
+}
+
+fn epub_chapter_text(xhtml: &str) -> String {
+    let cleaned = epub_strip_block(xhtml, "script");
+    let cleaned = epub_strip_block(&cleaned, "style");
+    let raw = strip_html_tags(&cleaned, true);
+    let unescaped = epub_unescape(&raw);
+    let mut lines: Vec<String> = Vec::new();
+    for line in unescaped.lines() {
+        let collapsed = line.split_whitespace().collect::<Vec<_>>().join(" ");
+        if collapsed.is_empty() {
+            if !lines.is_empty() && lines.last().is_some_and(|last| !last.is_empty()) {
+                lines.push(String::new());
+            }
+        } else {
+            lines.push(collapsed);
+        }
+    }
+    while lines.last().is_some_and(|line| line.is_empty()) {
+        lines.pop();
+    }
+    lines.join("\n")
+}
+
+/// Read an EPUB (a ZIP of XHTML) into ordered plain-text chapters. Spine
+/// order from the package document is honoured when present; otherwise
+/// chapters follow archive order. Images/layout are not rendered.
+pub fn parse_epub(bytes: &[u8]) -> Result<Vec<EpubChapterView>, ApiError> {
+    let entries = parse_zip_entries(bytes).map_err(|error| {
+        api_err(format!("{} (EPUB files are ZIP archives)", error.message))
+    })?;
+    let names: Vec<String> = entries.iter().map(|entry| entry.name.clone()).collect();
+
+    // Locate the package document: container.xml rootfile, else first .opf.
+    let mut opf_path: Option<String> = None;
+    if names.iter().any(|name| name == "META-INF/container.xml") {
+        if let Ok(container) = extract_zip_entry(bytes, "META-INF/container.xml") {
+            let xml = String::from_utf8_lossy(&container);
+            if let Some(at) = xml.find("full-path=\"") {
+                let tail = &xml[at + "full-path=\"".len()..];
+                if let Some(end) = tail.find('"') {
+                    opf_path = Some(tail[..end].to_string());
+                }
+            }
+        }
+    }
+    if opf_path.is_none() {
+        opf_path = names
+            .iter()
+            .find(|name| name.to_ascii_lowercase().ends_with(".opf"))
+            .cloned();
+    }
+
+    // Spine order via the OPF manifest, when available.
+    let mut ordered: Vec<String> = Vec::new();
+    if let Some(opf) = &opf_path {
+        if let Ok(opf_bytes) = extract_zip_entry(bytes, opf) {
+            let xml = String::from_utf8_lossy(&opf_bytes);
+            let mut manifest: std::collections::HashMap<String, String> =
+                std::collections::HashMap::new();
+            for tag in epub_tags(&xml, "<item ") {
+                if let (Some(id), Some(href)) = (epub_attr(tag, "id"), epub_attr(tag, "href")) {
+                    manifest.insert(id, epub_resolve(opf, &href));
+                }
+            }
+            let mut spine_names = Vec::new();
+            for tag in epub_tags(&xml, "<itemref") {
+                if let Some(idref) = epub_attr(tag, "idref") {
+                    if let Some(href) = manifest.get(&idref) {
+                        spine_names.push(href.clone());
+                    }
+                }
+            }
+            if !spine_names.is_empty() {
+                ordered = spine_names;
+            }
+        }
+    }
+    if ordered.is_empty() {
+        ordered = names
+            .iter()
+            .filter(|name| {
+                let lower = name.to_ascii_lowercase();
+                (lower.ends_with(".xhtml") || lower.ends_with(".html") || lower.ends_with(".htm"))
+                    && !name.starts_with("META-INF/")
+            })
+            .cloned()
+            .collect();
+    }
+
+    let mut chapters = Vec::new();
+    let mut total = 0usize;
+    for name in &ordered {
+        if chapters.len() >= MAX_ZIP_ENTRIES {
+            break;
+        }
+        let Ok(raw) = extract_zip_entry(bytes, name) else {
+            continue;
+        };
+        let truncated = raw.len() > MAX_EPUB_CHAPTER_BYTES;
+        let slice = &raw[..raw.len().min(MAX_EPUB_CHAPTER_BYTES)];
+        let xhtml = String::from_utf8_lossy(slice);
+        let title = epub_tag_inner(&xhtml, "title")
+            .filter(|value| !value.is_empty())
+            .or_else(|| epub_tag_inner(&xhtml, "h1").filter(|value| !value.is_empty()))
+            .unwrap_or_else(|| {
+                name.rsplit('/')
+                    .next()
+                    .unwrap_or(name.as_str())
+                    .rsplit_once('.')
+                    .map(|(stem, _)| stem.to_string())
+                    .unwrap_or_else(|| name.clone())
+            });
+        let mut text = epub_chapter_text(&xhtml);
+        if truncated {
+            text.push_str("\n[Chapter truncated for preview]");
+        }
+        total += text.len();
+        if total > MAX_EPUB_TOTAL_BYTES {
+            text.push_str("\n[Book preview truncated]");
+            chapters.push(EpubChapterView { title, text });
+            break;
+        }
+        chapters.push(EpubChapterView { title, text });
+    }
+    if chapters.is_empty() {
+        return Err(api_err("No readable chapters were found in this EPUB."));
+    }
+    Ok(chapters)
 }
 
 /// One workflow definition problem (`{message, file?, line?}`).
@@ -6282,6 +7023,197 @@ mod tests {
             (1, 1, vec![10, 20, 30, 128])
         );
         assert!(decode_png_rgba(b"not png").is_err());
+    }
+
+    #[test]
+    fn image_kinds_and_unsupported_notes_cover_the_file_browser() {
+        assert_eq!(image_kind_for_path("a/b.JPG"), Some(ImageKind::Jpeg));
+        assert_eq!(image_kind_for_path("x.jpeg"), Some(ImageKind::Jpeg));
+        assert_eq!(image_kind_for_path("x.WEBP"), Some(ImageKind::WebP));
+        assert_eq!(image_kind_for_path("x.gif"), Some(ImageKind::Gif));
+        assert_eq!(image_kind_for_path("x.png"), Some(ImageKind::Png));
+        assert_eq!(image_kind_for_path("x.txt"), None);
+        assert!(is_zip_path("archive.ZIP"));
+        assert!(is_epub_path("book.epub"));
+        assert!(unsupported_preview_note("paper.pdf").is_some());
+        assert!(unsupported_preview_note("clip.mp4").is_some());
+        assert!(unsupported_preview_note("song.mp3").is_some());
+        assert!(unsupported_preview_note("notes.md").is_none());
+    }
+
+    #[test]
+    fn jpeg_webp_gif_and_png_fixtures_decode_to_rgba() {
+        for (fixture, _) in [
+            ("tiny.jpg", ()),
+            ("tiny.webp", ()),
+            ("tiny.gif", ()),
+            ("tiny.png", ()),
+        ] {
+            let bytes: &[u8] = match fixture {
+                "tiny.jpg" => include_bytes!("../tests/fixtures/tiny.jpg"),
+                "tiny.webp" => include_bytes!("../tests/fixtures/tiny.webp"),
+                "tiny.gif" => include_bytes!("../tests/fixtures/tiny.gif"),
+                _ => include_bytes!("../tests/fixtures/tiny.png"),
+            };
+            let (width, height, rgba) = decode_image_rgba(bytes).unwrap();
+            assert_eq!((width, height), (16, 12), "{fixture}");
+            assert_eq!(rgba.len(), 16 * 12 * 4, "{fixture}");
+            // The fixture's red block sits at (3, 3) — JPEG is lossy, so
+            // assert the neighbourhood rather than exact pixels.
+            let at = (3 * 16 + 3) * 4;
+            assert!(rgba[at] > 180, "{fixture} red channel {}", rgba[at]);
+            assert!(rgba[at + 1] < 110, "{fixture} green channel {}", rgba[at + 1]);
+        }
+        assert!(decode_image_rgba(b"not an image").is_err());
+    }
+
+    /// Build a minimal ZIP (local headers + central directory + EOCD) in
+    /// memory. Method 8 deflates; anything else stores the payload as-is
+    /// (method 99 crafts the unsupported-method fixture).
+    fn make_zip(entries: &[(&str, u16, &[u8])]) -> Vec<u8> {
+        use std::io::Write;
+        let mut out: Vec<u8> = Vec::new();
+        let mut central: Vec<u8> = Vec::new();
+        for (name, method, payload) in entries {
+            let stored: Vec<u8> = if *method == 8 {
+                let mut encoder =
+                    flate2::write::DeflateEncoder::new(Vec::new(), flate2::Compression::fast());
+                encoder.write_all(payload).unwrap();
+                encoder.finish().unwrap()
+            } else {
+                payload.to_vec()
+            };
+            let crc = crc32fast::hash(payload);
+            let offset = out.len() as u32;
+            out.extend_from_slice(b"PK\x03\x04");
+            out.extend_from_slice(&14u16.to_le_bytes()); // version needed
+            out.extend_from_slice(&0u16.to_le_bytes()); // flags
+            out.extend_from_slice(&method.to_le_bytes());
+            out.extend_from_slice(&0u16.to_le_bytes()); // time
+            out.extend_from_slice(&0u16.to_le_bytes()); // date
+            out.extend_from_slice(&crc.to_le_bytes());
+            out.extend_from_slice(&(stored.len() as u32).to_le_bytes());
+            out.extend_from_slice(&(payload.len() as u32).to_le_bytes());
+            out.extend_from_slice(&(name.len() as u16).to_le_bytes());
+            out.extend_from_slice(&0u16.to_le_bytes()); // extra
+            out.extend_from_slice(name.as_bytes());
+            out.extend_from_slice(&stored);
+            central.extend_from_slice(b"PK\x01\x02");
+            central.extend_from_slice(&20u16.to_le_bytes()); // version made by
+            central.extend_from_slice(&14u16.to_le_bytes()); // version needed
+            central.extend_from_slice(&0u16.to_le_bytes()); // flags
+            central.extend_from_slice(&method.to_le_bytes());
+            central.extend_from_slice(&0u16.to_le_bytes());
+            central.extend_from_slice(&0u16.to_le_bytes());
+            central.extend_from_slice(&crc.to_le_bytes());
+            central.extend_from_slice(&(stored.len() as u32).to_le_bytes());
+            central.extend_from_slice(&(payload.len() as u32).to_le_bytes());
+            central.extend_from_slice(&(name.len() as u16).to_le_bytes());
+            central.extend_from_slice(&0u16.to_le_bytes()); // extra
+            central.extend_from_slice(&0u16.to_le_bytes()); // comment
+            central.extend_from_slice(&0u16.to_le_bytes()); // disk
+            central.extend_from_slice(&0u16.to_le_bytes()); // internal attrs
+            central.extend_from_slice(&0u32.to_le_bytes()); // external attrs
+            central.extend_from_slice(&offset.to_le_bytes());
+            central.extend_from_slice(name.as_bytes());
+        }
+        let cd_offset = out.len() as u32;
+        let cd_size = central.len() as u32;
+        out.extend_from_slice(&central);
+        out.extend_from_slice(b"PK\x05\x06");
+        out.extend_from_slice(&0u16.to_le_bytes());
+        out.extend_from_slice(&0u16.to_le_bytes());
+        out.extend_from_slice(&(entries.len() as u16).to_le_bytes());
+        out.extend_from_slice(&(entries.len() as u16).to_le_bytes());
+        out.extend_from_slice(&cd_size.to_le_bytes());
+        out.extend_from_slice(&cd_offset.to_le_bytes());
+        out.extend_from_slice(&0u16.to_le_bytes());
+        out
+    }
+
+    #[test]
+    fn zip_fixture_lists_and_extracts_entries() {
+        let bytes: &[u8] = include_bytes!("../tests/fixtures/archive.zip");
+        let entries = parse_zip_entries(bytes).unwrap();
+        let names: Vec<&str> = entries.iter().map(|e| e.name.as_str()).collect();
+        assert_eq!(
+            names,
+            ["docs/", "docs/readme.txt", "images/photo.jpg", "data.bin"]
+        );
+        assert!(entries[0].directory);
+        assert_eq!(entries[1].method, 8);
+        let readme = extract_zip_entry(bytes, "docs/readme.txt").unwrap();
+        assert_eq!(
+            String::from_utf8(readme).unwrap(),
+            "Hello from inside the zip.\nSecond line.\n"
+        );
+        // Stored JPEG entry decodes through the image path.
+        let photo = extract_zip_entry(bytes, "images/photo.jpg").unwrap();
+        assert_eq!(decode_image_rgba(&photo).unwrap().0, 16);
+        let data = extract_zip_entry(bytes, "data.bin").unwrap();
+        assert_eq!(data.len(), 1024);
+        assert!(extract_zip_entry(bytes, "nope.txt").is_err());
+        assert!(extract_zip_entry(bytes, "docs/").is_err());
+        assert!(parse_zip_entries(b"not a zip").is_err());
+    }
+
+    #[test]
+    fn zip_unsupported_method_and_crc_damage_are_refused() {
+        let odd = make_zip(&[("odd.bin", 99, b"payload")]);
+        let entries = parse_zip_entries(&odd).unwrap();
+        assert_eq!(entries[0].method, 99);
+        let error = extract_zip_entry(&odd, "odd.bin").unwrap_err();
+        assert!(error.message.contains("method 99"), "{}", error.message);
+
+        let mut damaged = make_zip(&[("a.txt", 8, b"hello hello hello")]);
+        // Flip a byte inside the compressed payload (past the local header).
+        damaged[40] ^= 0xFF;
+        assert!(extract_zip_entry(&damaged, "a.txt").is_err());
+    }
+
+    #[test]
+    fn epub_fixture_reads_spine_order_as_text() {
+        let bytes: &[u8] = include_bytes!("../tests/fixtures/book.epub");
+        let chapters = parse_epub(bytes).unwrap();
+        assert_eq!(chapters.len(), 2);
+        // The OPF spine lists ch2 before ch1 — order must follow the spine.
+        assert_eq!(chapters[0].title, "Chapter Two");
+        assert!(chapters[0].text.contains("second chapter comes first"));
+        assert_eq!(chapters[1].title, "Chapter One");
+        assert!(chapters[1].text.contains("Fish & chips,"));
+        assert!(chapters[1].text.contains("Second paragraph <here>."));
+        assert!(!chapters[1].text.contains("var x"), "script must be stripped");
+        assert!(!chapters[1].text.contains("color:red"), "style must be stripped");
+    }
+
+    #[test]
+    fn epub_tag_inner_extracts_title_and_heading() {
+        let xhtml = "<html><head><title>Chapter Two</title></head><body><h1>Heading</h1></body></html>";
+        assert_eq!(epub_tag_inner(xhtml, "title").as_deref(), Some("Chapter Two"));
+        assert_eq!(epub_tag_inner(xhtml, "h1").as_deref(), Some("Heading"));
+        assert_eq!(epub_tag_inner("<p>x</p>", "title"), None);
+    }
+
+    #[test]
+    fn epub_without_opf_falls_back_to_archive_order() {
+        let bytes = make_zip(&[
+            (
+                "one.xhtml",
+                8,
+                b"<html><body><h1>One</h1><p>first file</p></body></html>",
+            ),
+            (
+                "two.xhtml",
+                0,
+                b"<html><body><p>second &amp; last</p></body></html>",
+            ),
+        ]);
+        let chapters = parse_epub(&bytes).unwrap();
+        assert_eq!(chapters.len(), 2);
+        assert_eq!(chapters[0].title, "One");
+        assert!(chapters[0].text.contains("first file"));
+        assert!(chapters[1].text.contains("second & last"));
+        assert!(parse_epub(b"not an epub").is_err());
     }
 
     #[test]

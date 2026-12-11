@@ -749,6 +749,7 @@ async fn file_bytes(
     const MAX_MEDIA_BYTES: u64 = 64 * 1024 * 1024;
     let thread = app.thread(id)?;
     let mime = media_mime(&selection.path)
+        .or_else(|| archive_mime(&selection.path))
         .ok_or_else(|| ApiError::bad("That file type is not previewable"))?;
     let path = workspace::resolve_existing_within(Path::new(&thread.cwd), &selection.path)
         .await
@@ -774,6 +775,22 @@ async fn file_bytes(
         bytes,
     )
         .into_response())
+}
+
+/// Archive/book bytes the JSON API serves for client-side preview (the
+/// mobile browser lists ZIPs and reads EPUBs locally). Deliberately not
+/// part of `media_mime`: the web workspace preview has no archive surface,
+/// so those kinds keep their text-editor path there.
+fn archive_mime(path: &str) -> Option<&'static str> {
+    let extension = Path::new(path)
+        .extension()
+        .and_then(|extension| extension.to_str())?
+        .to_ascii_lowercase();
+    Some(match extension.as_str() {
+        "zip" => "application/zip",
+        "epub" => "application/epub+zip",
+        _ => return None,
+    })
 }
 
 fn media_mime(path: &str) -> Option<&'static str> {

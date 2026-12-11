@@ -13785,6 +13785,8 @@ async fn workspace_media_previews_stream_bytes_and_reject_escapes() -> Result<()
     std::fs::write(directory.path().join("pixel.png"), b"\x89PNG\r\n\x1a\nfixture")?;
     std::fs::write(directory.path().join("doc.pdf"), b"%PDF-1.4 fixture")?;
     std::fs::write(directory.path().join("notes.txt"), b"plain text")?;
+    std::fs::write(directory.path().join("bundle.zip"), b"PK\x03\x04fixture")?;
+    std::fs::write(directory.path().join("book.epub"), b"PK\x03\x04fixture")?;
     let store = Store::open(Path::new(":memory:"))?;
     let project = store.add_project(directory.path().to_str().unwrap(), "Media")?;
     let thread = store.add_thread(
@@ -13888,6 +13890,109 @@ async fn workspace_media_previews_stream_bytes_and_reject_escapes() -> Result<()
     )
     .await?;
     assert!(response.status().is_client_error(), "{response:?}");
+
+    // Secured host: the JSON file endpoint is reachable with a single-use
+    // media ticket (the mobile client's preview flow) but not bare, not
+    // reused, and not with an rpc ticket.
+    let admin_token = "a".repeat(64);
+    let secured_store = Store::open(Path::new(":memory:"))?;
+    let secured_project =
+        secured_store.add_project(directory.path().to_str().unwrap(), "MediaSecured")?;
+    let secured_thread = secured_store.add_thread(
+        secured_project.id,
+        &secured_project.path,
+        &workbench::store::ThreadSettings {
+            title: "Media secured".into(),
+            provider: "codex".into(),
+            model: None,
+            writable: true,
+        },
+    )?;
+    let secured = Server::new(
+        secured_store,
+        directory.path().join("worktrees-secured"),
+        None,
+        Some(admin_token.clone()),
+    )?
+    .router();
+    let file_route = format!("/api/v1/threads/{}/file?path=pixel.png", secured_thread.id);
+    let response = get(&secured, &file_route).await?;
+    assert_eq!(response.status(), StatusCode::UNAUTHORIZED);
+    let mint = |path: &'static str| {
+        let secured = secured.clone();
+        let admin_token = admin_token.clone();
+        async move {
+            let response = auth_request(
+                &secured,
+                Method::POST,
+                path,
+                Some(&admin_token),
+                None,
+            )
+            .await?;
+            assert_eq!(response.status(), StatusCode::OK);
+            let minted: Value = serde_json::from_str(&text(response).await?)?;
+            Ok::<String, anyhow::Error>(
+                minted["ticket"].as_str().unwrap().to_string(),
+            )
+        }
+    };
+    let ticket = mint("/api/auth/websocket-ticket/media").await?;
+    let response = get(&secured, &format!("{file_route}&ticket={ticket}")).await?;
+    assert_eq!(response.status(), StatusCode::OK);
+    assert_eq!(
+        to_bytes(response.into_body(), 1024).await?,
+        b"\x89PNG\r\n\x1a\nfixture".as_slice()
+    );
+    // Single-use: the same ticket is spent.
+    let response = get(&secured, &format!("{file_route}&ticket={ticket}")).await?;
+    assert_eq!(response.status(), StatusCode::UNAUTHORIZED);
+    // An rpc ticket does not validate for media.
+    let rpc_ticket = mint("/api/auth/websocket-ticket/rpc").await?;
+    let response = get(&secured, &format!("{file_route}&ticket={rpc_ticket}")).await?;
+    assert_eq!(response.status(), StatusCode::UNAUTHORIZED);
+
+    // Archives/books are served over the JSON file endpoint for
+    // client-side preview (mobile ZIP listing / EPUB reader), including
+    // via media ticket, while the web files page keeps the editor path.
+    let zip_route = format!(
+        "/api/v1/threads/{}/file?path=bundle.zip",
+        secured_thread.id
+    );
+    let response = get(&secured, &zip_route).await?;
+    assert_eq!(response.status(), StatusCode::UNAUTHORIZED);
+    let ticket = mint("/api/auth/websocket-ticket/media").await?;
+    let response = get(&secured, &format!("{zip_route}&ticket={ticket}")).await?;
+    assert_eq!(response.status(), StatusCode::OK);
+    assert_eq!(
+        response.headers().get(header::CONTENT_TYPE).unwrap(),
+        "application/zip"
+    );
+    let response = auth_request(
+        &secured,
+        Method::GET,
+        &format!(
+            "/api/v1/threads/{}/file?path=book.epub",
+            secured_thread.id
+        ),
+        Some(&admin_token),
+        None,
+    )
+    .await?;
+    assert_eq!(response.status(), StatusCode::OK);
+    assert_eq!(
+        response.headers().get(header::CONTENT_TYPE).unwrap(),
+        "application/epub+zip"
+    );
+    let page = text(
+        get(
+            &router,
+            &format!("/thread/{}/files?path=bundle.zip&file=true", thread.id),
+        )
+        .await?,
+    )
+    .await?;
+    assert!(!page.contains("workspace-media"), "{page}");
     Ok(())
 }
 

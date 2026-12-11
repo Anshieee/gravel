@@ -97,6 +97,10 @@ pub struct Page<'a> {
     /// Subagent/side-chat open target (Settings → Chat): side panel
     /// (default) embeds transcripts; main view links plainly.
     pub side_thread_panel: bool,
+    /// Snooze preset labels (Settings → Threads presets or upstream
+    /// defaults), index-aligned with the presets the snooze form
+    /// handler resolves.
+    pub snooze_presets: Vec<String>,
     /// Enabled thread-detail items (Settings → Appearance); `None`
     /// means upstream's defaults (ten of fourteen on).
     pub thread_details: Option<Vec<&'static str>>,
@@ -1372,13 +1376,19 @@ fn project_badge(project: &Project) -> String {
 }
 
 pub(crate) fn provider_avatar(provider: &str, label: &str) -> String {
+    // Per-instance tint: distinct provider instances (accounts) get
+    // distinct hues from a six-step rotation keyed on the instance id.
+    let bucket = provider
+        .bytes()
+        .fold(0u32, |acc, byte| acc.wrapping_mul(31).wrapping_add(u32::from(byte)))
+        % 6;
     let avatar = match provider {
         "opencode" => r#"<svg viewBox="0 0 16 16" aria-hidden="true"><path fill="currentColor" d="M2 1h12v14H2z"/><path fill="var(--background)" d="M5 4h6v8H5z"/><path fill="currentColor" opacity=".3" d="M5 9h6v3H5z"/></svg>"#.into(),
         "codex" | "codex-app" => symbol("provider"),
         _ => esc(&label.chars().take(1).collect::<String>()),
     };
     format!(
-        r#"<span class="provider-avatar" role="img" aria-label="{}" title="{}">{avatar}</span>"#,
+        r#"<span class="provider-avatar provider-avatar-instance-{bucket}" role="img" aria-label="{}" title="{}">{avatar}</span>"#,
         esc(label),
         esc(label),
     )
@@ -1660,10 +1670,47 @@ fn sidebar_thread(page: &Page<'_>, thread: &Thread) -> String {
         .sidebar_layout
         .clone()
         .unwrap_or_else(crate::settings_ui::SidebarRowLayout::default_layout);
+    let now_millis = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_millis() as i64)
+        .unwrap_or(0);
+    let unread = !thread.archived
+        && page.selected.is_none_or(|selected| selected.id != thread.id)
+        && thread.updated_at > thread.last_visited_at;
+    let unread_dot = if unread {
+        " <span class=\"thread-unread\" title=\"Unread\" aria-label=\"Unread\"></span>"
+    } else {
+        ""
+    };
+    let snoozed_active = thread.snoozed_until.is_some_and(|until| until > now_millis);
+    let controls = if !page.can_operate {
+        String::new()
+    } else if snoozed_active {
+        format!(
+            "<form class=\"inline-form thread-snooze-control\" method=\"post\" action=\"/thread/{}/unsnooze\"><button type=\"submit\">Wake</button></form>",
+            thread.id,
+        )
+    } else if page.snooze_presets.is_empty() {
+        String::new()
+    } else {
+        let mut buttons = String::new();
+        for (index, label) in page.snooze_presets.iter().enumerate() {
+            let _ = write!(
+                buttons,
+                "<form class=\"inline-form\" method=\"post\" action=\"/thread/{}/snooze\"><input type=\"hidden\" name=\"preset\" value=\"{index}\"><button type=\"submit\">{}</button></form>",
+                thread.id,
+                esc(label),
+            );
+        }
+        format!("<details class=\"thread-snooze\"><summary>Snooze</summary>{buttons}</details>")
+    };
     format!(
-        r#"<li><a class="thread-item" href="/?thread={}"{current}>{}</a></li>"#,
+        r#"<li class="thread-row" data-thread-id="{}"><span class="thread-drag-handle" draggable="true" title="Drag to reorder" aria-hidden="true">⋮⋮</span><a class="thread-item" href="/?thread={}"{current}>{}{}</a>{}</li>"#,
+        thread.id,
         thread.id,
         sidebar_row_lines(&data, &layout),
+        unread_dot,
+        controls,
     )
 }
 
@@ -2110,7 +2157,12 @@ fn sidebar(page: &Page<'_>) -> String {
     }
     let mut working = Vec::new();
     let mut settled = Vec::new();
+    let mut snoozed_threads = Vec::new();
     let mut others: Vec<&Thread> = Vec::new();
+    let now_millis = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_millis() as i64)
+        .unwrap_or(0);
     out.push_str(r#"<ul class="thread-list sidebar-inbox">"#);
     // The Working section only exists when the preference is on and the
     // boring sidebar is off (upstream copy: "The boring sidebar in Labs
@@ -2118,7 +2170,12 @@ fn sidebar(page: &Page<'_>) -> String {
     // inbox with everything else.
     let working_shelf_enabled = page.working_shelf && !page.boring_sidebar;
     for thread in page.threads {
-        if !thread.pinned && !thread.archived && working_shelf_enabled && is_active(thread) {
+        if !thread.pinned
+            && !thread.archived
+            && thread.snoozed_until.is_some_and(|until| until > now_millis)
+        {
+            snoozed_threads.push(thread);
+        } else if !thread.pinned && !thread.archived && working_shelf_enabled && is_active(thread) {
             working.push(thread);
         } else if !thread.pinned && !thread.archived && page.settled_threads.contains(&thread.id) {
             settled.push(thread);
@@ -2210,7 +2267,7 @@ fn sidebar(page: &Page<'_>) -> String {
         }
     }
     out.push_str("</ul>");
-    for (label_id, threads) in [("working", working), ("settled", settled)] {
+    for (label_id, threads) in [("working", working), ("snoozed", snoozed_threads), ("settled", settled)] {
         let open = if threads.iter().any(|thread| {
             page.selected
                 .is_some_and(|selected| selected.id == thread.id)
@@ -3063,6 +3120,9 @@ mod tests {
             pinned: false,
             updated_at: 1_700_000_000,
             session_id: None,
+            snoozed_until: None,
+            snoozed_at: None,
+            last_visited_at: 1_700_000_000,
         }
     }
 
@@ -3143,6 +3203,7 @@ mod tests {
             sr_announcements: "status",
             sr_window_title: false,
             side_thread_panel: true,
+            snooze_presets: Vec::new(),
             thread_details: None,
             thread_details_order: None,
             sidebar_layout: None,

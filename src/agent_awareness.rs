@@ -846,6 +846,21 @@ fn global_webhook() -> (Option<String>, bool) {
 /// got a delivered record. Webhook endpoints get the relay-shaped
 /// payload; everyone else gets the persisted local inbox record.
 pub(crate) async fn deliver(store: &Store, event: &NotifyEvent) -> Result<usize> {
+    // Snoozed threads stay quiet until their wake time (upstream
+    // `isSnoozedForNotification`).
+    let now_millis = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_millis() as i64)
+        .unwrap_or(0);
+    if store
+        .thread(event.thread_id)
+        .ok()
+        .flatten()
+        .and_then(|thread| thread.snoozed_until)
+        .is_some_and(|until| until > now_millis)
+    {
+        return Ok(0);
+    }
     if !event.phase.alerts() {
         return Ok(0);
     }
@@ -1237,6 +1252,29 @@ mod tests {
         assert_eq!(deliveries[0].status, "delivered");
         assert_eq!(deliveries[0].provider_detail.as_deref(), Some("local_inbox"));
         assert_eq!(deliveries[0].phase, "completed");
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn snoozed_thread_deliveries_are_suppressed_until_wake() -> Result<()> {
+        let (store, _, thread_id) = store_with_thread()?;
+        store.awareness_upsert_device(&web_registration("phone-1"))?;
+        let event = NotifyEvent {
+            thread_id,
+            phase: Phase::Completed,
+            dedupe_key: "run:99:completed".into(),
+            approval_title: None,
+        };
+        let now_millis = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_millis() as i64)
+            .unwrap_or(0);
+        store.snooze_thread(thread_id, now_millis + 3_600_000)?;
+        assert_eq!(deliver(&store, &event).await?, 0);
+        assert!(store.awareness_deliveries(10)?.is_empty());
+        store.unsnooze_thread(thread_id)?;
+        assert_eq!(deliver(&store, &event).await?, 1);
+        assert_eq!(store.awareness_deliveries(10)?.len(), 1);
         Ok(())
     }
 

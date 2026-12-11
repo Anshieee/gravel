@@ -377,5 +377,6 @@
   "local.add_reaction": "Добавить реакцию",
   "local.closed_at": "Закрыто",
   "local.author": "Автор",
-  "local.internal_note": "Внутренняя заметка"
+  "local.internal_note": "Внутренняя заметка",
+  "snoozed": "Отложено"
 }

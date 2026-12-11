@@ -377,5 +377,6 @@
   "local.add_reaction": "Ajouter une réaction",
   "local.closed_at": "Fermé le",
   "local.author": "Auteur",
-  "local.internal_note": "Note interne"
+  "local.internal_note": "Note interne",
+  "snoozed": "Mis en pause"
 }

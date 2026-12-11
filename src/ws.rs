@@ -19486,6 +19486,29 @@ async fn dispatch_command(
                 .map_err(|e| e.message().to_string())?;
             Ok(json!({ "sequence": sequence_for(app, principal, id).await }))
         }
+        "thread.snooze" => {
+            let id = command_thread_id(payload)?;
+            let until_raw = payload
+                .get("snoozedUntil")
+                .and_then(Value::as_str)
+                .ok_or_else(|| "snoozedUntil required".to_string())?;
+            let until_millis = crate::import_t3::parse_iso8601(until_raw)
+                .ok_or_else(|| "invalid snoozedUntil".to_string())?
+                * 1000;
+            app.store
+                .snooze_thread(id, until_millis)
+                .map_err(|e| e.to_string())?;
+            let _ = app.updates.send(id);
+            Ok(json!({ "sequence": sequence_for(app, principal, id).await }))
+        }
+        "thread.unsnooze" => {
+            let id = command_thread_id(payload)?;
+            app.store
+                .unsnooze_thread(id)
+                .map_err(|e| e.to_string())?;
+            let _ = app.updates.send(id);
+            Ok(json!({ "sequence": sequence_for(app, principal, id).await }))
+        }
         "thread.stop" => {
             let id = command_thread_id(payload)?;
             match app.cancel(id).await {

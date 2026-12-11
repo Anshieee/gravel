@@ -96,6 +96,15 @@ pub struct Thread {
     pub updated_at: i64,
     #[serde(skip)]
     pub session_id: Option<String>,
+    /// Snooze expiry (epoch millis) while snoozed; None = not snoozed.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub snoozed_until: Option<i64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub snoozed_at: Option<i64>,
+    /// Last time the thread was opened in the workspace shell
+    /// (epoch millis); the sidebar unread dot compares against it.
+    #[serde(default)]
+    pub last_visited_at: i64,
 }
 
 /// Per-thread sidebar-row extras (Settings → Appearance sidebar thread
@@ -293,7 +302,8 @@ pub struct Snapshot {
 
 const THREAD_COLUMNS: &str =
     "id, project_id, title, provider, model, status, writable, cwd, archived, session_id,
-    EXISTS(SELECT 1 FROM thread_pins WHERE thread_id = threads.id) AS pinned, updated_at";
+    EXISTS(SELECT 1 FROM thread_pins WHERE thread_id = threads.id) AS pinned, updated_at,
+    snoozed_until, snoozed_at, last_visited_at";
 
 impl Store {
     pub fn open(path: &Path) -> Result<Self> {
@@ -361,7 +371,10 @@ impl Store {
                 cwd TEXT NOT NULL,
                 archived INTEGER NOT NULL DEFAULT 0,
                 session_id TEXT,
-                updated_at INTEGER NOT NULL
+                updated_at INTEGER NOT NULL,
+                snoozed_until INTEGER,
+                snoozed_at INTEGER,
+                last_visited_at INTEGER NOT NULL DEFAULT 0
             );
             CREATE TABLE IF NOT EXISTS project_scripts (
                 id INTEGER PRIMARY KEY,
@@ -806,6 +819,31 @@ impl Store {
             };
             if !exists {
                 conn.execute(&format!("ALTER TABLE projects ADD COLUMN {column}"), [])?;
+            }
+        }
+        // Older databases: threads gained snooze + last-visited columns.
+        for column in [
+            "snoozed_until INTEGER",
+            "snoozed_at INTEGER",
+            "last_visited_at INTEGER NOT NULL DEFAULT 0",
+        ] {
+            let name = column.split(' ').next().unwrap_or_default();
+            let exists = {
+                let mut stmt = conn.prepare("PRAGMA table_info(threads)")?;
+                let cols = stmt
+                    .query_map([], |row| row.get::<_, String>(1))?
+                    .collect::<rusqlite::Result<Vec<_>>>()?;
+                cols.iter().any(|col| col == name)
+            };
+            if !exists {
+                conn.execute(&format!("ALTER TABLE threads ADD COLUMN {column}"), [])?;
+                if name == "last_visited_at" {
+                    // Legacy threads start read at their last activity.
+                    conn.execute(
+                        "UPDATE threads SET last_visited_at = updated_at WHERE last_visited_at = 0",
+                        [],
+                    )?;
+                }
             }
         }
         // Older databases: thread issues gained a host column.
@@ -1774,6 +1812,41 @@ impl Store {
             )?;
             tx.commit()?;
             Ok(Some(tombstone))
+        })
+    }
+
+    /// Snooze a thread until the given epoch millis (upstream
+    /// `thread.snooze`): stamps `snoozed_at` at the same instant.
+    pub fn snooze_thread(&self, id: i64, until_millis: i64) -> Result<()> {
+        self.query(|conn| {
+            conn.execute(
+                "UPDATE threads SET snoozed_until = ?2, snoozed_at = ?3 WHERE id = ?1 AND NOT archived",
+                params![id, until_millis, timestamp()],
+            )?;
+            Ok(())
+        })
+    }
+
+    /// Wake a snoozed thread now (upstream `thread.unsnooze`).
+    pub fn unsnooze_thread(&self, id: i64) -> Result<()> {
+        self.query(|conn| {
+            conn.execute(
+                "UPDATE threads SET snoozed_until = NULL, snoozed_at = NULL WHERE id = ?1",
+                [id],
+            )?;
+            Ok(())
+        })
+    }
+
+    /// Record a workspace-shell visit (sidebar unread tracking):
+    /// only ever moves forward.
+    pub fn mark_thread_visited(&self, id: i64) -> Result<()> {
+        self.query(|conn| {
+            conn.execute(
+                "UPDATE threads SET last_visited_at = MAX(last_visited_at, ?2) WHERE id = ?1",
+                params![id, timestamp()],
+            )?;
+            Ok(())
         })
     }
 
@@ -3132,6 +3205,9 @@ fn thread_row(row: &Row<'_>) -> rusqlite::Result<Thread> {
         session_id: row.get(9)?,
         pinned: row.get(10)?,
         updated_at: row.get(11).unwrap_or(0),
+        snoozed_until: row.get(12).unwrap_or(None),
+        snoozed_at: row.get(13).unwrap_or(None),
+        last_visited_at: row.get(14).unwrap_or(0),
     })
 }
 

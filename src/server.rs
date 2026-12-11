@@ -324,6 +324,8 @@ impl Server {
             .route("/thread/{id}/delete", post(delete_thread_form))
             .route("/thread/{id}/pin", post(pin_form))
             .route("/thread/{id}/settle", post(settle_form))
+            .route("/thread/{id}/snooze", post(snooze_form))
+            .route("/thread/{id}/unsnooze", post(unsnooze_form))
             .route("/thread/{id}/export", get(export_thread))
             .route("/thread/{id}/restore", post(restore_form))
             .route("/transcript/{id}", get(transcript))
@@ -1512,9 +1514,30 @@ async fn render_workspace(
         || query
             .project
             .is_some_and(|id| Some(id) == scratch_project_id);
-    let threads = app
+    let mut threads = app
         .store
         .threads(query.archived || selected.as_ref().is_some_and(|s| s.thread.archived))?;
+    // Opening a thread in the workspace shell marks it read (the
+    // sidebar unread dot compares updated_at against this).
+    if let Some(snapshot) = &selected {
+        let _ = app.store.mark_thread_visited(snapshot.thread.id);
+    }
+    // Manual drag order (cookie written by the sidebar drag handles)
+    // ranks listed threads first; the rest keep store order.
+    let thread_order = crate::settings_ui::thread_order_from_headers(&headers);
+    if !thread_order.is_empty() {
+        let rank = |id: i64| {
+            thread_order
+                .iter()
+                .position(|candidate| *candidate == id)
+                .unwrap_or(usize::MAX)
+        };
+        threads.sort_by_key(|thread| rank(thread.id));
+    }
+    let snooze_preset_labels: Vec<String> = crate::settings_ui::snooze_presets_for_app(&app)
+        .iter()
+        .map(crate::settings_ui::snooze_preset_label_pub)
+        .collect();
     if draft_id.is_none()
         && query.thread.is_none()
         && query.project.is_none()
@@ -1774,6 +1797,7 @@ async fn render_workspace(
             false,
         ),
         side_thread_panel: crate::settings_ui::side_thread_target_from_headers(&headers) == "panel",
+        snooze_presets: snooze_preset_labels,
         thread_details: Some(
             crate::settings_ui::thread_details_from_headers(&headers),
         ),
@@ -1868,6 +1892,48 @@ async fn settle_form(
         if !app.store.set_thread_settled(id, form.settled)? {
             return Err(ApiError::conflict("Only inactive threads can be settled"));
         }
+        let _ = app.updates.send(id);
+        Ok(())
+    })();
+    thread_response(id, result)
+}
+
+#[derive(Deserialize)]
+struct SnoozeForm {
+    preset: usize,
+}
+
+async fn snooze_form(
+    State(app): State<App>,
+    RoutePath(id): RoutePath<i64>,
+    Form(form): Form<SnoozeForm>,
+) -> Response {
+    let result = (|| -> WebResult<()> {
+        app.thread(id)?;
+        let presets = crate::settings_ui::snooze_presets_for_app(&app);
+        let preset = presets
+            .get(form.preset)
+            .ok_or_else(|| ApiError::bad("Unknown snooze preset"))?;
+        let now_secs = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_secs() as i64)
+            .unwrap_or(0);
+        let until = crate::settings_ui::snooze_preset_until_millis(preset, now_secs)
+            .ok_or_else(|| ApiError::bad("Invalid snooze preset"))?;
+        app.store.snooze_thread(id, until)?;
+        let _ = app.updates.send(id);
+        Ok(())
+    })();
+    thread_response(id, result)
+}
+
+async fn unsnooze_form(
+    State(app): State<App>,
+    RoutePath(id): RoutePath<i64>,
+) -> Response {
+    let result = (|| -> WebResult<()> {
+        app.thread(id)?;
+        app.store.unsnooze_thread(id)?;
         let _ = app.updates.send(id);
         Ok(())
     })();
@@ -3081,6 +3147,8 @@ fn thread_shell(snapshot: &Snapshot, project_path: Option<&str>) -> serde_json::
         "settledOverride": null,
         "settledAt": null,
         "deletedAt": null,
+        "snoozedUntil": thread.snoozed_until.map(|until| json!(iso_utc(until / 1000))).unwrap_or(serde_json::Value::Null),
+        "snoozedAt": thread.snoozed_at.map(|at| json!(iso_utc(at / 1000))).unwrap_or(serde_json::Value::Null),
     });
     if let Some(run) = latest_run {
         shell["latestRunStartedAt"] = json!(iso_utc(run.started_at));

@@ -2139,3 +2139,15 @@ img[data-device-shot] { touch-action: none; user-select: none; cursor: pointer; 
 .no-projects-hero h2, .draft-start-error h2 { font-size: 22px; margin: 0 0 8px; }
 .no-projects-hero p, .draft-start-error p { color: var(--muted-foreground); }
 .hero-add-project { display: flex; flex-direction: column; gap: 8px; align-items: stretch; margin: 18px auto; max-width: 420px; text-align: left; }
+
+/* Sidebar thread rows: unread dot, drag handle, snooze controls, per-instance avatar tints. */
+.thread-unread { display: inline-block; width: 8px; height: 8px; margin-left: 6px; border-radius: 50%; background: var(--primary, #4f8cff); vertical-align: middle; }
+.thread-drag-handle { cursor: grab; color: var(--muted-foreground); padding: 0 2px; user-select: none; }
+.thread-snooze { display: inline-block; margin-left: 6px; font-size: 12px; }
+.thread-snooze summary { cursor: pointer; color: var(--muted-foreground); }
+.thread-snooze-control { display: inline-block; margin-left: 6px; }
+.provider-avatar-instance-1 { filter: hue-rotate(45deg); }
+.provider-avatar-instance-2 { filter: hue-rotate(90deg); }
+.provider-avatar-instance-3 { filter: hue-rotate(135deg); }
+.provider-avatar-instance-4 { filter: hue-rotate(180deg); }
+.provider-avatar-instance-5 { filter: hue-rotate(270deg); }

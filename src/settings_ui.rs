@@ -185,6 +185,9 @@ pub const SIDE_THREAD_TARGET_COOKIE: &str = "workbench_side_thread_target";
 pub const TOOL_VISIBILITY_COOKIE: &str = "workbench_tool_visibility";
 pub const SR_ANNOUNCEMENTS_COOKIE: &str = "workbench_sr_announcements";
 pub const SR_WINDOW_TITLE_COOKIE: &str = "workbench_sr_window_title";
+/// Cookie carrying the manual sidebar thread order (comma-separated
+/// thread ids written by drag handles in the workspace shell).
+pub const THREAD_ORDER_COOKIE: &str = "workbench_thread_order";
 /// Cookie carrying the diff ignore-whitespace preference (`1`/`0`).
 pub const DIFF_IGNORE_WS_COOKIE: &str = "workbench_diff_ignore_ws";
 /// Cookie carrying the diff layout (`stacked` default / `split`;
@@ -1236,6 +1239,17 @@ pub(crate) fn working_shelf_from_headers(headers: &HeaderMap) -> bool {
         cookie_value(headers, WORKING_SHELF_COOKIE).as_deref(),
         Some("0" | "false" | "off")
     )
+}
+
+pub(crate) fn thread_order_from_headers(headers: &HeaderMap) -> Vec<i64> {
+    cookie_value(headers, THREAD_ORDER_COOKIE)
+        .map(|raw| {
+            raw.split(',')
+                .filter_map(|part| part.trim().parse::<i64>().ok())
+                .filter(|id| *id > 0)
+                .collect()
+        })
+        .unwrap_or_default()
 }
 
 pub(crate) fn follow_up_behavior_from_headers(headers: &HeaderMap) -> &'static str {
@@ -4651,6 +4665,94 @@ fn snooze_time_valid(time: &str) -> bool {
         && minute.bytes().all(|b| b.is_ascii_digit())
         && hour.parse::<u32>().is_ok_and(|h| h <= 23)
         && minute.parse::<u32>().is_ok_and(|m| m <= 59)
+}
+
+/// Upstream `DEFAULT_SNOOZE_PRESETS`.
+pub(crate) fn default_snooze_presets() -> Vec<Value> {
+    vec![
+        serde_json::json!({ "kind": "after", "minutes": 60 }),
+        serde_json::json!({ "kind": "after", "minutes": 180 }),
+        serde_json::json!({ "kind": "at", "day": "today", "time": "18:00" }),
+        serde_json::json!({ "kind": "at", "day": "tomorrow", "time": "09:00" }),
+        serde_json::json!({ "kind": "at", "day": "monday", "time": "09:00" }),
+    ]
+}
+
+/// The configured snooze presets, or upstream's defaults when the
+/// setting is absent/empty (upstream `DEFAULT_SNOOZE_PRESETS`).
+pub(crate) fn snooze_presets_for_app(app: &App) -> Vec<Value> {
+    let settings = crate::ws::merged_server_settings(app).unwrap_or_else(|_| serde_json::json!({}));
+    let presets = snooze_presets_from(&settings);
+    if presets.is_empty() {
+        default_snooze_presets()
+    } else {
+        presets
+    }
+}
+
+pub(crate) fn snooze_preset_label_pub(preset: &Value) -> String {
+    snooze_preset_label(preset)
+}
+
+fn days_from_civil(year: i64, month: u32, day: u32) -> i64 {
+    // Howard Hinnant's days_from_civil (proleptic Gregorian calendar,
+    // days since 1970-01-01).
+    let year = if month <= 2 { year - 1 } else { year };
+    let era = if year >= 0 { year } else { year - 399 } / 400;
+    let yoe = year - era * 400;
+    let mp = if month > 2 { month - 3 } else { month + 9 } as i64;
+    let doy = (153 * mp + 2) / 5 + day as i64 - 1;
+    let doe = yoe * 365 + yoe / 4 - yoe / 100 + doy;
+    era * 146_097 + doe - 719_468
+}
+
+/// Resolve one preset to its wake instant (epoch millis). `at`
+/// presets resolve in UTC on this host (the server has no client
+/// timezone); a weekday is its next occurrence, today included
+/// when the time is still ahead.
+pub(crate) fn snooze_preset_until_millis(preset: &Value, now_secs: i64) -> Option<i64> {
+    match preset.get("kind").and_then(Value::as_str) {
+        Some("after") => {
+            let minutes = preset.get("minutes").and_then(Value::as_i64)?;
+            (now_secs + minutes * 60).checked_mul(1000)
+        }
+        Some("at") => {
+            let day = preset.get("day").and_then(Value::as_str)?;
+            let time = preset.get("time").and_then(Value::as_str)?;
+            if !snooze_time_valid(time) {
+                return None;
+            }
+            let (hour, minute) = time.split_once(':')?;
+            let time_secs = hour.parse::<i64>().ok()? * 3600 + minute.parse::<i64>().ok()? * 60;
+            let today_days = now_secs.div_euclid(86_400);
+            let today_weekday = (today_days + 4).rem_euclid(7); // 0 = Sunday
+            let weekday_of = |name: &str| match name {
+                "sunday" => Some(0),
+                "monday" => Some(1),
+                "tuesday" => Some(2),
+                "wednesday" => Some(3),
+                "thursday" => Some(4),
+                "friday" => Some(5),
+                "saturday" => Some(6),
+                _ => None,
+            };
+            let (delta_days, roll_week) = match day {
+                "today" => (0, false),
+                "tomorrow" => (1, false),
+                other => {
+                    let target = weekday_of(other)?;
+                    let delta = (target - today_weekday).rem_euclid(7);
+                    (delta, true)
+                }
+            };
+            let mut candidate = (today_days + delta_days) * 86_400 + time_secs;
+            if candidate <= now_secs {
+                candidate += if roll_week { 7 * 86_400 } else { 86_400 };
+            }
+            candidate.checked_mul(1000)
+        }
+        _ => None,
+    }
 }
 
 fn snooze_presets_from(settings: &serde_json::Value) -> Vec<serde_json::Value> {

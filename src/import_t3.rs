@@ -534,7 +534,7 @@ fn parse_utc_offset(text: &str) -> Option<i64> {
 /// Parses upstream ISO-8601 UTC timestamps (`2026-01-01T00:00:00.000Z`, with
 /// a space separator, optional fraction and numeric offsets also accepted)
 /// into epoch seconds. Fractional seconds are truncated.
-fn parse_iso8601(text: &str) -> Option<i64> {
+pub(crate) fn parse_iso8601(text: &str) -> Option<i64> {
     let (date_part, time_part) = match text.find(['T', 't', ' ']) {
         Some(index) => (&text[..index], Some(text[index + 1..].trim_start())),
         None => (text, None),

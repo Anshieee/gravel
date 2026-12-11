@@ -52,3 +52,33 @@
     }
   });
 })();
+
+// Manual thread order (sidebar drag handles): dragging a row handle
+// reorders it live; on drop the full id order is remembered in a
+// cookie the server applies on the next render.
+(() => {
+  let draggedRow = null;
+  const collectOrder = () => [...document.querySelectorAll("[data-thread-id]")]
+    .map((row) => row.dataset.threadId)
+    .filter(Boolean)
+    .join(",");
+  document.addEventListener("dragstart", (event) => {
+    const handle = event.target.closest?.(".thread-drag-handle");
+    draggedRow = handle?.closest("[data-thread-id]") ?? null;
+    if (draggedRow) event.dataTransfer?.setData("text/plain", draggedRow.dataset.threadId);
+  });
+  document.addEventListener("dragover", (event) => {
+    if (!draggedRow) return;
+    const row = event.target.closest?.("[data-thread-id]");
+    if (!row || row === draggedRow || row.parentElement !== draggedRow.parentElement) return;
+    event.preventDefault();
+    const rect = row.getBoundingClientRect();
+    const after = event.clientY > rect.top + rect.height / 2;
+    row.parentElement.insertBefore(draggedRow, after ? row.nextSibling : row);
+  });
+  document.addEventListener("dragend", () => {
+    if (!draggedRow) return;
+    draggedRow = null;
+    document.cookie = `workbench_thread_order=${collectOrder()}; path=/; max-age=31536000; samesite=lax`;
+  });
+})();

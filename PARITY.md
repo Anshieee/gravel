@@ -1,5 +1,58 @@
 # Workbench parity tracker
 
+## Handoff (2026-12-10, SidebarThreadRow residuals batch)
+
+Current exact status-column counts: **148 Exercised / 337 Partial /
+27 Pending / 0 Unverified** (counted from the status column after
+this batch's edits; total unchanged at 512). `cargo test` is green
+modulo one documented heavy-WS flake (407 unit passed + 2 ignored,
+3 i18n, mobile 54 unit + 12 behavior green in-run; the HTTP suite
+ran 134 passed + 2 failures in the full run — one real
+test-expectation fix (the pre-existing WS probe pinned
+`thread.snooze` as an unsupported-command defect; now implemented,
+so it pins the malformed-payload defect instead) and
+`ws_sweep_setup_…`, which passes alone with its usual companions.
+`cargo build` succeeds; the worktree is clean at the commit that
+records this handoff. No provider cap was hit.
+
+Just finished (SidebarThreadRow residuals):
+`SidebarThreadRow.tsx`/`SidebarSectionHeader` moves Partial →
+Exercised. Snooze landed end to end: `snoozed_until`/`snoozed_at`
+columns (migration with last-visited backfill), WS
+`thread.snooze`/`thread.unsnooze` dispatch (ISO instant in,
+malformed payloads defect honestly), row Snooze controls fed by
+the configured presets or upstream defaults (`after`/`at`
+resolved server-side, `at` in UTC), a Snoozed shelf partitioning
+active snoozes ahead of Working/Settled with lazy expiry, Wake
+controls, and agent-awareness deliveries suppressed while snoozed.
+Unread landed via `last_visited_at` stamped by workspace-shell
+thread opens (unread dot on rows, never on the selected row).
+Drag ordering landed via row drag handles writing the
+`workbench_thread_order` cookie the index handler applies.
+Per-instance avatars gained a six-step hue keyed on the provider
+instance id. Exercised by
+`sidebar_snooze_unread_drag_order_and_instance_avatars` (dots,
+visit clearing, cookie order, shelf + Wake, WS snooze instant,
+avatar tint), unit test
+`snoozed_thread_deliveries_are_suppressed_until_wake`, and a
+scratch-binary Chromium run at 1440×1000
+(`/home/t3code/workbench-snooze-verification/`: Snoozed shelf with
+Wake row, unread dot, synthetic drag writing `2,1` order cookie).
+Stated simplifications are in the row (UTC `at` presets, lazy
+expiry, shell-load visit recording, device-local drag order).
+
+Mid-flight: none.
+
+Next three batches:
+1. `preview.list` arc (still blocked as restated in its row; MCP
+   preview toolkit scope decision first when unblocked).
+2. `_chat.tsx` workspace layout drag/split panes (resize + split
+   thread view) — scoped honestly or left Partial with the reason
+   restated.
+3. Next Partial cluster from §1/§1a by user-visible weight.
+
+The `Needs owner input` table below remains the single ask list.
+
 ## Handoff (2026-12-10, Index landing batch)
 
 Current exact status-column counts: **147 Exercised / 338 Partial /
@@ -1762,7 +1815,7 @@ hierarchy (wired 2026-12-09; see §1b).
 |---|---|---|---|
 | `Sidebar.tsx`, `__root.tsx` (workspace wordmark and document title) | `web::sidebar`, `web::render` | Exercised | 2026-12-09 headless Chromium at 1440×900 verified the T3 Code sidebar and document title against the running 0.1.15 reference at port 3773. |
 | Native app branding (`apps/desktop/package.json`, `apps/mobile/app.config.ts`) | T3 Code native window titles and headings, bundled production icon, Android launcher label/icon and iOS display name | Partial | 2026-12-09 screenshots and X11 window metadata confirmed the T3 Code title in the Linux desktop and mobile harnesses. Parsed Android manifest and iOS plist validated the display metadata. Installed Android/iOS branding and packaged desktop builds remain unverified. |
-| `SidebarThreadRow.tsx`, `SidebarSectionHeader` (thread metadata and shelves) | `web::sidebar_thread`, `Store::sidebar_thread_state`, `POST /thread/{id}/settle` | Partial | 2026-12-09 Chromium scratch run checked project badges, environment labels, provider avatars, Done/Limited/Working states, and confirmed a thread moved into the collapsible Settled shelf. Limits are inferred from provider error text. Sidebar-row layout tokens (project icon/name, time/status, title, environment, terminals, subagents, pull request, issues, provider, branch) now render per the saved Settings → Appearance layout (`web::sidebar_row_lines`; asserted by `tests/http.rs appearance_theme_library_sidebar_layout_effort_and_math` and the `sidebar_preview_and_hidden_status_rule` unit test; screenshot `/home/t3code/workbench-appearance2-verification/workbench-sidebar-customize.png`). Per-instance avatars, unread status, snooze, and drag ordering of threads are pending. |
+| `SidebarThreadRow.tsx`, `SidebarSectionHeader` (thread metadata and shelves) | `web::sidebar_thread`, `Store::sidebar_thread_state`, `POST /thread/{id}/settle`, snooze backend (`threads.snoozed_until/snoozed_at/last_visited_at`, `Store::snooze_thread/unsnooze_thread/mark_thread_visited`), WS `thread.snooze`/`thread.unsnooze`, form routes `/thread/{id}/snooze|unsnooze`, drag order cookie `workbench_thread_order` | Exercised | 2026-12-09 Chromium scratch run checked project badges, environment labels, provider avatars, Done/Limited/Working states, and confirmed a thread moved into the collapsible Settled shelf. Limits are inferred from provider error text. Sidebar-row layout tokens (project icon/name, time/status, title, environment, terminals, subagents, pull request, issues, provider, branch) render per the saved Settings → Appearance layout (`web::sidebar_row_lines`; asserted by `tests/http.rs appearance_theme_library_sidebar_layout_effort_and_math` and the `sidebar_preview_and_hidden_status_rule` unit test). Completed 2026-12-10: snooze landed end to end — per-thread snoozedUntil/snoozedAt columns, WS `thread.snooze`/`thread.unsnooze` dispatch (malformed payloads defect honestly), row Snooze controls fed by the configured presets (or upstream defaults), a Snoozed shelf partitioning active snoozes ahead of Working/Settled, lazy expiry on read, and agent-awareness deliveries suppressed while snoozed (unit-proven). Unread landed via `last_visited_at` (backfilled to last activity on migration, stamped when the workspace shell opens the thread; unread dot on rows newer than the visit, never on the selected row). Drag ordering landed via row drag handles writing the `workbench_thread_order` cookie the index handler applies before rendering. Per-instance avatars now tint by a six-step hue keyed on the provider instance id, on top of the per-provider glyph/initial. Exercised by `tests/http.rs sidebar_snooze_unread_drag_order_and_instance_avatars` (unread dot + visit clearing, cookie order ranking, shelf + Wake flow, WS snooze/unsnooze with the stored instant asserted, avatar tint class), unit test `agent_awareness::tests::snoozed_thread_deliveries_are_suppressed_until_wake`, and a scratch-binary Chromium run at 1440×1000 (`/home/t3code/workbench-snooze-verification/`: Snoozed shelf count + Wake row, unread dot, drag reorder writing `workbench_thread_order=2,1`). Stated simplifications: snooze presets resolve `at` times in UTC on this host (no client timezone reaches the server form); snooze expiry is lazy on read (rows reappear in their shelf partition without a sweep); visits are recorded by workspace-shell page loads only (WS snapshot subscribers in desktop/mobile record visits in their own clients, tracked by their rows); drag order is a device-local cookie (upstream persists per-account order server-side) |
 | `OpenInPicker.tsx`, `ProjectScriptsControl.tsx`, `GitActionsControl.tsx` (draft workspace inspector) | `web::draft_inspector`, `draft_workspace::routes`, `workspace::status_detail` | Partial | 2026-12-09 Chromium scratch run verified the editor fixture, project script creation, local branch switching, diff and numstat, and the GitHub publish form against a fixture CLI. Script execution, SSH editors, and other publishing providers are pending. |
 | `ComposerPermissionsSection.tsx`, `GitActionsControl.tsx` (draft composer context) | `web::draft_view`, `assets/workbench-composer.js`, `draft_form`; selected-thread composer `#composer-model-picker` + sibling `#composer-settings` form (`POST /thread/{id}/settings`) | Partial | 2026-12-09 Chromium at 1440×900 and 390×844 verified the draft checkout, Git ref, permissions, active model, provider select and model field. Thread composer now opens an inline provider/model picker backed by the same settings route (no nested forms), covered by `tests/http.rs thread_composer_has_an_inline_provider_model_picker`. The reasoning-effort picker landed with the Appearance batch (composer effort select storing `model#effort`, asserted by `appearance_theme_library_sidebar_layout_effort_and_math`). Gaps: no per-provider full-access matrix beyond `supports_full_access`, read-only/provider availability still enforced server-side. |
 | `DraftHeroHeadline.tsx` (start without a project) | `GET /new?scratch=true`, `draft_form`, `draft_workspace::ensure_scratch` | Partial | 2026-12-09 Chromium followed the heading action and sent a prompt to an isolated scratch directory. The thread appears without a project in the workspace and the original project stays selected on return. Scratch uses an internal project record in the API. |
@@ -2310,7 +2363,7 @@ protocol, projections, and subscriptions are Pending.
 
 | WS method | Rust analogue | Status |
 |---|---|---|
-| `orchestration.dispatchCommand` | WS `orchestration.dispatchCommand` (`src/ws.rs` subset: thread.create/archive/unarchive/pin/unpin/stop, thread.metadata.update (title only), thread.runtime-mode.set, thread.model-selection.set/provider.switch, message.dispatch (start_immediately/queue_after_active, text-only), runtime-request.respond (decision only)); REST thread actions remain the form analogue | Partial | Exercised 2026-12-09 over a real websocket (pin/metadata/runtime-mode/create apply to store; snooze + defer_start are honest defects). Gaps: remaining ~35 command types are `unsupported command` defects; client-minted ids ignored (store-assigned numeric); `sequence` is max message id, not a global event sequence; no command-id dedupe/log |
+| `orchestration.dispatchCommand` | WS `orchestration.dispatchCommand` (`src/ws.rs` subset: thread.create/archive/unarchive/pin/unpin/stop, thread.metadata.update (title only), thread.runtime-mode.set, thread.model-selection.set/provider.switch, message.dispatch (start_immediately/queue_after_active, text-only), runtime-request.respond (decision only)); REST thread actions remain the form analogue | Partial | Exercised 2026-12-09 over a real websocket (pin/metadata/runtime-mode/create apply to store; defer_start is an honest defect; thread.snooze/thread.unsnooze implemented in the SidebarThreadRow batch). Gaps: remaining ~35 command types are `unsupported command` defects; client-minted ids ignored (store-assigned numeric); `sequence` is max message id, not a global event sequence; no command-id dedupe/log |
 | `orchestration.getTurnDiff` | WS `orchestration.getTurnDiff` (`src/ws.rs` → per-run stored diffs, turn counts index runs); run-diff panel | Partial | Exercised 2026-12-09 over a real websocket. Gaps: range patch approximated by the last run's `after` diff (no true checkpoint-to-checkpoint diff), `ignoreWhitespace` ignored, multi-repo `repositories` omitted |
 | `orchestration.getFullThreadDiff` | WS `orchestration.getFullThreadDiff` (`src/ws.rs`, same builder with from=0) | Partial | Exercised 2026-12-09. Gaps as getTurnDiff |
 | `orchestration.searchThreads` | WS `orchestration.searchThreads` (`src/ws.rs` → `store::search`, hits mapped to `OrchestrationThreadSearchMatch`); `GET /api/v1/search` | Partial | Exercised 2026-12-09 over a real websocket. Gaps: quality scores omitted, `olderSettledBefore` extra rows not implemented, title-only hits use `source:user` with null timestamp |

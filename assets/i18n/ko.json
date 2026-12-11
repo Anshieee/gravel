@@ -377,5 +377,6 @@
   "local.add_reaction": "반응 추가",
   "local.closed_at": "닫힘",
   "local.author": "작성자",
-  "local.internal_note": "내부 메모"
+  "local.internal_note": "내부 메모",
+  "snoozed": "스누즈됨"
 }

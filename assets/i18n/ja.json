@@ -377,5 +377,6 @@
   "local.add_reaction": "リアクションを追加",
   "local.closed_at": "閉日時",
   "local.author": "作者",
-  "local.internal_note": "社内メモ"
+  "local.internal_note": "社内メモ",
+  "snoozed": "スヌーズ中"
 }

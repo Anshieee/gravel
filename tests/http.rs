@@ -4076,7 +4076,9 @@ async fn websocket_rpc_probe_projection_subscribe_and_launch() -> Result<()> {
     assert_eq!(reply["exit"]["_tag"], "Success", "{reply}");
     assert_eq!(store.threads(false)?.len(), before + 1);
 
-    // Unsupported commands and archived sends are defects, not fake success.
+    // Malformed snooze (missing snoozedUntil) and archived sends are
+    // defects, not fake success. (thread.snooze itself is implemented:
+    // see sidebar_snooze_unread_drag_order_and_instance_avatars.)
     send_json(
         &mut socket,
         json!({"_tag": "Request", "id": 11, "tag": "orchestration.dispatchCommand", "payload": {
@@ -4089,7 +4091,7 @@ async fn websocket_rpc_probe_projection_subscribe_and_launch() -> Result<()> {
     assert!(reply["exit"]["cause"][0]["defect"]
         .as_str()
         .unwrap()
-        .contains("unsupported command: thread.snooze"));
+        .contains("snoozedUntil required"));
 
     send_json(
         &mut socket,
@@ -14606,6 +14608,170 @@ async fn index_landing_starts_draft_in_most_recent_project_and_hero_without_proj
     assert!(page.contains("Add a project, or start without one."), "{page}");
     assert!(page.contains("Start without a project"), "{page}");
     assert!(page.contains("action=\"/project\""), "{page}");
+    Ok(())
+}
+
+/// Sidebar thread-row residuals: unread dot clears on visit, snooze
+/// shelves until wake, manual drag order cookie, per-instance avatar
+/// tints, and WS thread.snooze/unsnooze.
+#[cfg(unix)]
+#[tokio::test]
+async fn sidebar_snooze_unread_drag_order_and_instance_avatars() -> Result<()> {
+    use futures_util::{SinkExt as _, StreamExt as _};
+
+    let directory = tempfile::tempdir()?;
+    let store = Store::open(Path::new(":memory:"))?;
+    let project = store.add_project(directory.path().to_str().unwrap(), "Demo")?;
+    let make_thread = |title: &str| {
+        store.add_thread(
+            project.id,
+            &project.path,
+            &workbench::store::ThreadSettings {
+                title: title.into(),
+                provider: "codex".into(),
+                model: None,
+                writable: true,
+            },
+        )
+    };
+    let first = make_thread("First thread")?;
+    let second = make_thread("Second thread")?;
+    let server = Server::new(store.clone(), directory.path().join("wt"), None, None)?;
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
+    let addr = listener.local_addr()?;
+    let serve_router = server.router();
+    let http_router = serve_router.clone();
+    let serve = tokio::spawn(async move {
+        let _ = axum::serve(listener, serve_router).await;
+    });
+
+    async fn with_cookies(router: &axum::Router, path: &str, cookies: &str) -> Result<String> {
+        let response = router
+            .clone()
+            .oneshot(
+                Request::get(path)
+                    .header(header::HOST, "127.0.0.1:7878")
+                    .header(header::COOKIE, cookies)
+                    .body(Body::empty())?,
+            )
+            .await?;
+        text(response).await
+    }
+    async fn post_form(
+        router: &axum::Router,
+        path: &str,
+        body: &str,
+    ) -> Result<StatusCode> {
+        let response = router
+            .clone()
+            .oneshot(
+                Request::post(path)
+                    .header(header::HOST, "127.0.0.1:7878")
+                    .header(header::CONTENT_TYPE, "application/x-www-form-urlencoded")
+                    .body(Body::from(body.to_string()))?,
+            )
+            .await?;
+        Ok(response.status())
+    }
+
+    // Unread dot present before any visit; avatar tint class present.
+    let page = text(get(&http_router, "/").await?).await?;
+    assert!(page.contains("thread-unread"), "unread dot: {page}");
+    assert!(page.contains("provider-avatar-instance-"), "instance tint: {page}");
+    assert!(page.contains("data-thread-id=\""), "drag rows tagged: {page}");
+
+    // Visiting the thread clears its dot.
+    let _ = text(get(&http_router, &format!("/?thread={}", first.id)).await?).await?;
+    let page = text(get(&http_router, "/").await?).await?;
+    assert!(
+        page.matches("thread-unread").count() == 1,
+        "visited thread no longer unread (other thread still is): {page}"
+    );
+
+    // Manual drag order cookie ranks Second above First.
+    let page = with_cookies(
+        &http_router,
+        "/",
+        &format!("workbench_thread_order={},{}", second.id, first.id),
+    )
+    .await?;
+    let first_at = page.find(&format!("data-thread-id=\"{}\"", first.id)).unwrap();
+    let second_at = page.find(&format!("data-thread-id=\"{}\"", second.id)).unwrap();
+    assert!(second_at < first_at, "cookie order wins: {page}");
+
+    // Snooze via the row form (preset 0 = 1h default) shelves it.
+    let status = post_form(&http_router, &format!("/thread/{}/snooze", first.id), "preset=0").await?;
+    assert_eq!(status, StatusCode::SEE_OTHER);
+    let snoozed = store.thread(first.id)?.expect("thread");
+    assert!(snoozed.snoozed_until.is_some_and(|until| until > 0), "{snoozed:?}");
+    let page = text(get(&http_router, "/").await?).await?;
+    assert!(page.contains("Snoozed"), "snoozed shelf: {page}");
+    assert!(page.contains("Wake"), "wake control: {page}");
+    let shelf_at = page.find("Snoozed").unwrap();
+    let title_at = page.find("First thread").unwrap();
+    assert!(title_at > shelf_at, "snoozed row lives in its shelf: {page}");
+
+    // Wake returns it to the inbox.
+    let status = post_form(&http_router, &format!("/thread/{}/unsnooze", first.id), "").await?;
+    assert_eq!(status, StatusCode::SEE_OTHER);
+    assert!(store.thread(first.id)?.expect("thread").snoozed_until.is_none());
+    let page = text(get(&http_router, "/").await?).await?;
+    assert!(!page.contains("Wake"), "woken: {page}");
+
+    // WS thread.snooze / thread.unsnooze dispatch commands.
+    let (mut socket, _) =
+        tokio_tungstenite::connect_async(format!("ws://{addr}/ws?orchestrationProtocol=2")).await?;
+    type ClientSocket = tokio_tungstenite::WebSocketStream<
+        tokio_tungstenite::MaybeTlsStream<tokio::net::TcpStream>,
+    >;
+    async fn recv(socket: &mut ClientSocket) -> Result<Value> {
+        let message = tokio::time::timeout(Duration::from_secs(10), socket.next())
+            .await
+            .expect("frame")
+            .expect("stream item")?;
+        Ok(serde_json::from_str(&message.into_text()?)?)
+    }
+    async fn send(socket: &mut ClientSocket, id: i64, tag: &str, payload: Value) -> Result<Value> {
+        socket
+            .send(tokio_tungstenite::tungstenite::Message::Text(
+                json!({"_tag": "Request", "id": id, "tag": tag, "payload": payload, "headers": []})
+                    .to_string()
+                    .into(),
+            ))
+            .await?;
+        recv(socket).await
+    }
+    let reply = send(
+        &mut socket,
+        1,
+        "orchestration.dispatchCommand",
+        json!({
+            "type": "thread.snooze",
+            "commandId": "cmd-snooze-1",
+            "threadId": first.id.to_string(),
+            "snoozedUntil": "2027-01-01T00:00:00Z",
+        }),
+    )
+    .await?;
+    assert_eq!(reply["exit"]["_tag"], "Success", "{reply}");
+    let snoozed = store.thread(first.id)?.expect("thread");
+    assert_eq!(snoozed.snoozed_until, Some(1_798_761_600_000), "{snoozed:?}");
+    let reply = send(
+        &mut socket,
+        2,
+        "orchestration.dispatchCommand",
+        json!({
+            "type": "thread.unsnooze",
+            "commandId": "cmd-snooze-2",
+            "threadId": first.id.to_string(),
+            "reason": "user",
+        }),
+    )
+    .await?;
+    assert_eq!(reply["exit"]["_tag"], "Success", "{reply}");
+    assert!(store.thread(first.id)?.expect("thread").snoozed_until.is_none());
+    drop(socket);
+    serve.abort();
     Ok(())
 }
 

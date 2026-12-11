@@ -377,5 +377,6 @@
   "local.add_reaction": "Lägg till reaktion",
   "local.closed_at": "Stängd",
   "local.author": "Författare",
-  "local.internal_note": "Intern anteckning"
+  "local.internal_note": "Intern anteckning",
+  "snoozed": "Vilande"
 }

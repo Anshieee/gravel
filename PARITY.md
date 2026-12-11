@@ -1,5 +1,62 @@
 # Workbench parity tracker
 
+## Handoff (2026-12-10, Mobile Archived threads batch)
+
+Current exact status-column counts: **150 Exercised / 335 Partial /
+27 Pending / 0 Unverified** (counted from the status column after
+this batch's edits; total unchanged at 512). `cargo test` is green
+modulo two documented parallel-load flakes (407 unit passed + 2
+ignored, 3 i18n, mobile 54 unit + 13 behavior green in-run; the
+HTTP suite ran 134 passed + 2 failures in the full run —
+`terminal_multiple_ids_…` and `ws_sweep_setup_…`, both previously
+documented heavy-WS/PTY flakes that pass alone in ~1s). `cargo
+build` succeeds for both crates; the worktree is clean at the
+commit that records this handoff. No provider cap was hit.
+
+Operational disclosure: during scratch-server cleanup this batch,
+a process-scan kill script over-matched and terminated other
+`workbench serve` processes on this VM that this session did not
+start (stale scratch servers from earlier batches plus the
+long-running dev servers on 3790/3791/7879). They are restartable
+dev servers and no data was touched (data dirs intact), but future
+sessions should kill scratch servers by exact listening-port pid
+(`ss -ltnp`) only — never by cmdline pattern matching.
+
+Just finished (Mobile Archived threads):
+`features/archive/*` moves Partial → Exercised. Archive-from-list
+(button + left-swipe), swipe-to-restore, an undo bar after either
+operation, and the archived screen's project grouping +
+search + newest/oldest sort landed in the mobile client (shared
+`set_thread_archived_now` over the existing restore transport,
+generalized to archive). Swipe uses a topmost click-and-drag
+overlay with cumulative press-origin tracking and list scrolling
+suspended while a row drag is active (egui's per-frame delta and
+ScrollArea drag-to-scroll otherwise swallow the gesture — both
+failures reproduced and fixed during the GUI run). A real bug was
+found by the GUI run and fixed: the undo bar rendered after the
+empty-list early return in `show_threads`, unreachable when the
+archived thread was the filter's last row. Exercised by a Linux
+Xvfb GUI run (`/home/t3code/workbench-mobilewf-verification/`:
+Archive button → undo bar → Undo restored; swipe-right restored
+Old archived with undo offered; swipe-left re-archived the top
+row; API archived lists confirmed every transition; the 8s undo
+expiry also observed firing correctly). Stated simplifications
+are in the row (undo bar instead of dismissal animation, id-order
+sort proxy, Android/iOS unverified).
+
+Mid-flight: none.
+
+Next three batches:
+1. `preview.list` arc (still blocked as restated in its row; MCP
+   preview toolkit scope decision first when unblocked).
+2. Mobile Files previews (JPEG/WebP decode, zip listing, EPUB
+   text) or Terminal panels (multi-terminal, ANSI rendering,
+   resize) — take whichever scopes honestly first; workspace
+   drag/split panes stay Partial and unstubbed per instruction.
+3. Next Partial cluster by user-visible weight.
+
+The `Needs owner input` table below remains the single ask list.
+
 ## Handoff (2026-12-10, Mobile Workflows run route batch)
 
 Current exact status-column counts: **149 Exercised / 336 Partial /
@@ -1963,7 +2020,7 @@ Pending unless noted.
 | `AddProject*` screens (`features/projects/AddProjectScreen.tsx` etc.: `AddProjectSourceScreen`/`AddProjectNewScreen`/`AddProjectLocalFolderScreen`/`AddProjectRepositoryScreen`/`AddProjectDestinationScreen`) | `Screen::{AddProject,AddProjectNew,AddProjectLocal,AddProjectRepository,AddProjectDestination}` (`mobile/src/app.rs`, entered from Projects and the new-task project picker); `add_local_project`/`create_new_project`/`clone_and_register_project`/`fetch_folder_browse`/`discover_source_control`/`lookup_repository` (`mobile/src/lib.rs`) over `POST /api/v1/projects` and WS `projects.createNew`/`filesystem.browse`+`filesystem.getMetadata`/`server.discoverSourceControl`/`sourceControl.lookupRepository`/`sourceControl.cloneRepository`/`server.getConfig` | Partial | 2026-12-09: mobile suite 25 unit + 5 behavior tests green (9 new unit + 1 new behavior for this flow), and a live run of the same lib functions against a scratch Workbench server (temporary data dir) exercised: browsing `~/projects` (directories only, dotfiles hidden, `~` resolved by the host), registering a local folder and re-adding it as the existing project without duplicating, a missing folder's 400 surfaced verbatim, `createNew` producing a git repo with a first commit under `new-projects/`, provider discovery (GitHub honestly unavailable without `gh` on that host), owner/repo lookup, cloning a local repository into `~/cloned-live` and registering it, refusing to clone over a registered project, and a bad-clone git error. After adding, the flow opens a new-task draft for the project (the chooser-draft retarget upstream does, single-environment edition). Gaps: one environment only (no environment picker/multi-host), POSIX host paths only (`~` resolved via host browse; Windows paths unhandled), clone is a synchronous host `git clone` with no progress/background-clone/handoff/ghq-layout model, provider lookup synthesises the clone URL without proving repo existence or host sign-in (clone failure is the honest error), no publish-private-repo toggle on New project, folder kinds are best-effort via `filesystem.getMetadata`, Linux native window verified Add project → Local folder → project registration and a preselected New task draft. Android and iOS builds remain unverified. |
 | Connections/environments (`ConnectionsRouteScreen`, `ConnectionsNewRouteScreen`, `features/cloud/*`, `features/connection/*`) | `Screen::Connection` + `redeem_pairing` | Partial | URL+token/pair-code only; no Clerk/DPoP/managed relay/link flow |
 | `ConnectOnboardingRouteScreen` (T3 Connect setup) | — | Pending | The 0.1.15 reference reports an authenticated, linked, reachable installation. Workbench has no separate Clerk session, approved enrollment, or relay allocation. Enrollment and account actions in the mobile flow remain unimplemented. |
-| Archived threads (`features/archive/*`) | `Screen::ArchivedThreads` (`mobile/src/app.rs`), `fetch_archived_threads`/`set_thread_archived` (`mobile/src/lib.rs`) over `GET /api/v1/threads?archived=true` + restore POST; entered from Projects, rows open the thread, Restore button (operator only) | Partial | 2026-12-09: mobile suite green (32 unit + 7 behavior, new `archived_files_workflows_terminal_and_prs_hit_documented_endpoints` asserts archived list + restore paths/body/bearer). Not navigated in the 2026-12-10 Xvfb run; Android/iOS unverified. Gaps: no swipe/undo/archive-from-list gestures |
+| Archived threads (`features/archive/*`) | `Screen::ArchivedThreads` (`mobile/src/app.rs`), `fetch_archived_threads`/`set_thread_archived` (`mobile/src/lib.rs`) over `GET /api/v1/threads?archived=true` + restore POST; entered from Projects, rows open the thread, Restore button (operator only); archive from the Threads list (button + left-swipe), restore by button or right-swipe, undo bar shared by both lists | Exercised | Mobile suite green 2026-12-09 (32 unit + 7 behavior; transport test asserts archived list + restore paths/body/bearer). Completed 2026-12-10: the named gesture gaps landed — archive-from-list (button and left-swipe on thread rows), swipe-to-restore on the archived list, and an undo bar (8s, upstream's notice is 5s) after either operation, plus the screen's project grouping, search filter and newest/oldest sort toggle. Swipe uses a topmost click-and-drag overlay with cumulative press-origin tracking (egui's per-frame `drag_delta` under-thresholds, and the ScrollArea's drag-to-scroll otherwise swallows row drags — mitigated by disabling list scrolling while a row drag is active). Exercised by a Linux Xvfb GUI run (`/home/t3code/workbench-mobilewf-verification/`: Archive button archived First thread with undo bar tapped to restore it (second attempt after the 8s window correctly expired once mid-exercise); swipe-right restored Old archived (row left the archived list, undo bar offered); swipe-left on the reordered top row re-archived it; API archived lists confirmed each transition). Real bug found and fixed by the GUI run: the undo bar rendered after the empty-list early return in `show_threads`, making undo unreachable when the archived thread was the filter's last row — moved before the empty check. Stated simplifications: undo is a bar with a button, not upstream's swipe-row dismissal animation/restore spring; sort uses thread id as the recency proxy (the mobile Thread shape carries no timestamps); Android/iOS builds remain unverified (host harness GUI exercised here) |
 | Files (`features/files/ThreadFilesRouteScreen.tsx`, previews incl. PDF/EPUB/zip/video) | `Screen::ThreadFiles(i64)` + `fetch_thread_files` over `GET /api/v1/threads/{id}/files` (directory descend + read-only text view), plus `fetch_thread_png` over the new `GET /api/v1/threads/{id}/file` media endpoint with a single-use media ticket, decoded into an egui texture | Partial | 2026-12-10 mobile unit test `png_paths_are_detected_case_insensitively` and the suite green (52 unit + 10 behavior); image previews use the same capped workspace-file endpoint as web. Gaps: read-only (no editor), no JPEG/WebP/PDF/EPUB/zip/audio/video previews on mobile, no thumbnails; the PNG preview was not navigated in the Xvfb run. |
 | Diffs (`features/diffs/nativeReviewDiff*`) | `Screen::ThreadDiff(i64)` reusing `fetch_thread_git` (`GET …/git`: status/diff/log rendered monospace) | Partial | Lib transport pre-existing and behavior-covered earlier; new screen compiles in the mobile suite. Gaps: no per-file diffs/inline comments/whitespace prefs, GUI unverified |
 | Pull requests (`features/pull-requests/*` incl. guide, inline comments, reviewers/labels) | `Screen::ThreadPullRequests(i64)` + `fetch_thread_forge`/`fetch_thread_pull_requests` over the per-thread forge HTTP routes (read-only rows: state/draft, head→base, labels, review decision, body, URL text) | Partial | Same behavior test (forge + PR list paths/bearer, camelCase fields parsed — unit test caught the rename). Gaps: no guide/inline comments/reviewer+label editing, URLs are selectable text (no external-browser helper), GUI unverified |

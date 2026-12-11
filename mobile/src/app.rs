@@ -302,6 +302,7 @@ enum Command {
         origin: Url,
         token: Option<String>,
         thread_id: i64,
+        archived: bool,
         generation: u64,
     },
     ThreadGit {
@@ -610,6 +611,7 @@ enum Msg {
     },
     RestoreThread {
         thread_id: i64,
+        archived: bool,
         generation: u64,
         result: Result<Thread, ApiError>,
     },
@@ -1100,13 +1102,15 @@ fn spawn_command(
                 origin,
                 token,
                 thread_id,
+                archived,
                 generation,
             } => {
                 let result =
-                    set_thread_archived(&client, &origin, token.as_deref(), thread_id, false)
+                    set_thread_archived(&client, &origin, token.as_deref(), thread_id, archived)
                         .await;
                 Msg::RestoreThread {
                     thread_id,
+                    archived,
                     generation,
                     result,
                 }
@@ -1773,6 +1777,10 @@ pub struct MobileApp {
     workflow_run_notice: Option<String>,
     workflow_answer_reason: String,
     workflow_run_input: String,
+    thread_undo: Option<(i64, bool, String, std::time::Instant)>,
+    archived_search: String,
+    archived_newest_first: bool,
+    row_drag_active: bool,
     schedules: Vec<ScheduleView>,
     schedules_loaded: bool,
     schedules_error: Option<String>,
@@ -1975,6 +1983,10 @@ impl MobileApp {
             workflow_run_notice: None,
             workflow_answer_reason: String::new(),
             workflow_run_input: String::new(),
+            thread_undo: None,
+            archived_search: String::new(),
+            archived_newest_first: true,
+            row_drag_active: false,
             schedules: Vec::new(),
             schedules_loaded: false,
             schedules_error: None,
@@ -2501,6 +2513,7 @@ impl MobileApp {
         self.workflow_run_detail = None;
         self.workflow_run_error = None;
         self.workflow_run_notice = None;
+        self.thread_undo = None;
         self.schedules.clear();
         self.schedules_loaded = false;
         self.schedules_error = None;
@@ -2535,6 +2548,14 @@ impl MobileApp {
     }
 
     fn restore_thread(&mut self, thread_id: i64) {
+        self.set_thread_archived_now(thread_id, false);
+    }
+
+    fn archive_thread(&mut self, thread_id: i64) {
+        self.set_thread_archived_now(thread_id, true);
+    }
+
+    fn set_thread_archived_now(&mut self, thread_id: i64, archived: bool) {
         let key = format!("restore:{thread_id}");
         if self.busy(&key) || self.read_only() || !self.ready() {
             return;
@@ -2545,8 +2566,63 @@ impl MobileApp {
             origin: self.origin.clone().expect("ready implies origin"),
             token: self.token.clone(),
             thread_id,
+            archived,
             generation,
         });
+    }
+
+    /// Cumulative horizontal swipe distance for a row drag: egui's
+    /// per-frame `drag_delta` is too small to threshold reliably, so
+    /// the press origin is remembered in egui temp data.
+    fn row_swipe_delta(&mut self, ui: &egui::Ui, id: i64, response: &egui::Response) -> f32 {
+        let key = egui::Id::new(("row-swipe-origin", id));
+        if response.drag_started() {
+            let origin = ui
+                .input(|input| input.pointer.interact_pos())
+                .map(|pos| pos.x)
+                .unwrap_or(0.0);
+            ui.ctx().data_mut(|data| data.insert_temp(key, origin));
+        }
+        if response.drag_stopped() {
+            let origin: Option<f32> = ui.ctx().data_mut(|data| data.get_temp(key));
+            ui.ctx().data_mut(|data| data.remove::<f32>(key));
+            let current = ui
+                .input(|input| input.pointer.interact_pos())
+                .map(|pos| pos.x)
+                .unwrap_or(0.0);
+            return origin.map(|origin| current - origin).unwrap_or(0.0);
+        }
+        0.0
+    }
+
+    /// Archive/restore undo bar (upstream thread undo): shown for a
+    /// few seconds after an archive or restore from a list.
+    fn show_thread_undo(&mut self, ui: &mut egui::Ui) {
+        let Some((thread_id, archived, title, at)) = self.thread_undo.clone() else {
+            return;
+        };
+        if at.elapsed() > std::time::Duration::from_secs(8) {
+            self.thread_undo = None;
+            return;
+        }
+        let verb = if archived { "Archived" } else { "Restored" };
+        let mut undo = false;
+        let mut dismiss = false;
+        ui.horizontal(|ui| {
+            ui.label(format!("{verb} \u{201c}{title}\u{201d}"));
+            if big_button(ui, "Undo", true) {
+                undo = true;
+            }
+            if ui.small_button("×").clicked() {
+                dismiss = true;
+            }
+        });
+        if dismiss {
+            self.thread_undo = None;
+        } else if undo {
+            self.thread_undo = None;
+            self.set_thread_archived_now(thread_id, !archived);
+        }
     }
 
     fn fetch_thread_diff(&mut self, thread_id: i64) {
@@ -5430,6 +5506,7 @@ impl MobileApp {
                 }
                 Msg::RestoreThread {
                     thread_id,
+                    archived,
                     generation,
                     result,
                 } => {
@@ -5439,15 +5516,28 @@ impl MobileApp {
                     }
                     match result {
                         Ok(restored) => {
-                            self.archived_threads.retain(|t| t.id != thread_id);
-                            self.notice = Some(format!(
-                                "Restored “{}”",
-                                if restored.title.trim().is_empty() {
-                                    format!("Thread #{}", restored.id)
-                                } else {
-                                    restored.title.clone()
-                                }
+                            let title = if restored.title.trim().is_empty() {
+                                format!("Thread #{}", restored.id)
+                            } else {
+                                restored.title.clone()
+                            };
+                            if archived {
+                                self.threads.retain(|t| t.id != thread_id);
+                            } else {
+                                self.archived_threads.retain(|t| t.id != thread_id);
+                            }
+                            self.thread_undo = Some((
+                                thread_id,
+                                archived,
+                                title.clone(),
+                                std::time::Instant::now(),
                             ));
+                            self.notice = Some(format!(
+                                "{} “{}”",
+                                if archived { "Archived" } else { "Restored" },
+                                title
+                            ));
+                            self.archived_loaded = false;
                             self.refresh_lists();
                         }
                         Err(error) => {
@@ -5455,7 +5545,8 @@ impl MobileApp {
                                 self.on_unauthorized(error);
                             } else {
                                 self.set_error(format!(
-                                    "Could not restore the thread: {}",
+                                    "Could not {} the thread: {}",
+                                    if archived { "archive" } else { "restore" },
                                     error.message
                                 ));
                             }
@@ -6822,15 +6913,19 @@ impl MobileApp {
             self.open_new_task(filter);
             return;
         }
+        self.show_thread_undo(ui);
         ui.add_space(6.0);
         if threads.is_empty() {
             ui.label("No threads here yet.");
             return;
         }
         let mut chosen: Option<i64> = None;
+        let mut archive_id: Option<i64> = None;
+        let read_only = self.read_only();
         egui::ScrollArea::vertical()
             .id_salt("threads")
             .auto_shrink([false, false])
+            .enable_scrolling(!self.row_drag_active)
             .show(ui, |ui| {
                 for thread in &threads {
                     let model = thread.model.as_deref().unwrap_or("-");
@@ -6838,18 +6933,51 @@ impl MobileApp {
                         "{}\n{} · {} · {}",
                         thread.title, thread.provider, model, thread.status
                     );
-                    if ui
-                        .add(
+                    ui.horizontal(|ui| {
+                        let archive_width = if read_only { 0.0 } else { 76.0 };
+                        let title_width = (ui.available_width() - archive_width - 8.0).max(120.0);
+                        let title_response = ui.add(
                             egui::Button::new(RichText::new(label).size(19.0))
-                                .min_size(egui::vec2(ui.available_width(), 64.0)),
-                        )
-                        .clicked()
-                    {
-                        chosen = Some(thread.id);
-                    }
+                                .min_size(egui::vec2(title_width, 64.0)),
+                        );
+                        // Topmost drag overlay: the ScrollArea's own
+                        // drag-to-scroll would otherwise swallow the
+                        // swipe before the row ever sees it.
+                        let response = ui.interact(
+                            title_response.rect,
+                            egui::Id::new(("thread-row-drag", thread.id)),
+                            egui::Sense::click_and_drag(),
+                        );
+                        if response.drag_started() {
+                            self.row_drag_active = true;
+                        }
+                        let swipe = self.row_swipe_delta(ui, thread.id, &response);
+                        if response.drag_stopped() {
+                            self.row_drag_active = false;
+                            if swipe < -60.0 && !read_only {
+                                archive_id = Some(thread.id);
+                            }
+                        } else if response.clicked() {
+                            chosen = Some(thread.id);
+                        }
+                        if !read_only
+                            && ui
+                                .add_enabled(
+                                    !self.busy(&format!("restore:{}", thread.id)),
+                                    egui::Button::new("Archive")
+                                        .min_size(egui::vec2(archive_width, 52.0)),
+                                )
+                                .clicked()
+                        {
+                            archive_id = Some(thread.id);
+                        }
+                    });
                     ui.add_space(8.0);
                 }
             });
+        if let Some(thread_id) = archive_id {
+            self.archive_thread(thread_id);
+        }
         if let Some(thread_id) = chosen {
             self.select_thread(thread_id);
         }
@@ -7092,55 +7220,118 @@ impl MobileApp {
             }
             return;
         }
-        if self.archived_threads.is_empty() {
+        self.show_thread_undo(ui);
+        ui.add(
+            egui::TextEdit::singleline(&mut self.archived_search)
+                .hint_text("Search archived threads")
+                .desired_width(f32::INFINITY),
+        );
+        if big_button(
+            ui,
+            if self.archived_newest_first {
+                "Sort: Newest first"
+            } else {
+                "Sort: Oldest first"
+            },
+            true,
+        ) {
+            self.archived_newest_first = !self.archived_newest_first;
+        }
+        let read_only = self.read_only();
+        let query = self.archived_search.trim().to_lowercase();
+        let mut threads: Vec<Thread> = self
+            .archived_threads
+            .iter()
+            .filter(|thread| {
+                query.is_empty()
+                    || thread.title.to_lowercase().contains(&query)
+                    || thread.provider.to_lowercase().contains(&query)
+                    || thread
+                        .model
+                        .as_deref()
+                        .is_some_and(|model| model.to_lowercase().contains(&query))
+            })
+            .cloned()
+            .collect();
+        // The mobile Thread shape carries no timestamps; id order is
+        // the recency proxy the server list already arrives in.
+        threads.sort_by(|left, right| {
+            if self.archived_newest_first {
+                right.id.cmp(&left.id)
+            } else {
+                left.id.cmp(&right.id)
+            }
+        });
+        if threads.is_empty() {
             if self.archived_loaded {
                 ui.label("No archived threads.");
             }
             return;
         }
-        let read_only = self.read_only();
-        let threads = self.archived_threads.clone();
+        // Group by project, preserving the sorted order within groups.
+        let mut project_order: Vec<i64> = Vec::new();
+        for thread in &threads {
+            if !project_order.contains(&thread.project_id) {
+                project_order.push(thread.project_id);
+            }
+        }
         let mut chosen: Option<i64> = None;
         let mut restore: Option<i64> = None;
         egui::ScrollArea::vertical()
             .id_salt("archived-threads")
             .auto_shrink([false, false])
+            .enable_scrolling(!self.row_drag_active)
             .show(ui, |ui| {
-                for thread in &threads {
-                    let label = format!(
-                        "{}\n{} · {} · {}",
-                        if thread.title.trim().is_empty() {
-                            format!("Thread #{}", thread.id)
-                        } else {
-                            thread.title.clone()
-                        },
-                        thread.provider,
-                        thread.model.as_deref().unwrap_or("-"),
-                        thread.status,
-                    );
-                    ui.horizontal(|ui| {
-                        if ui
-                            .add(
+                for project_id in &project_order {
+                    ui.strong(self.project_name(*project_id));
+                    for thread in threads.iter().filter(|t| t.project_id == *project_id) {
+                        let label = format!(
+                            "{}\n{} · {} · {}",
+                            if thread.title.trim().is_empty() {
+                                format!("Thread #{}", thread.id)
+                            } else {
+                                thread.title.clone()
+                            },
+                            thread.provider,
+                            thread.model.as_deref().unwrap_or("-"),
+                            thread.status,
+                        );
+                        ui.horizontal(|ui| {
+                            let title_response = ui.add(
                                 egui::Button::new(RichText::new(label).size(19.0))
                                     .min_size(egui::vec2(ui.available_width() * 0.68, 64.0)),
-                            )
-                            .clicked()
-                        {
-                            chosen = Some(thread.id);
-                        }
-                        let key = format!("restore:{}", thread.id);
-                        if ui
-                            .add_enabled(
-                                !read_only && !self.busy(&key),
-                                egui::Button::new("Restore")
-                                    .min_size(egui::vec2(ui.available_width(), 52.0)),
-                            )
-                            .clicked()
-                        {
-                            restore = Some(thread.id);
-                        }
-                    });
-                    ui.add_space(8.0);
+                            );
+                            let response = ui.interact(
+                                title_response.rect,
+                                egui::Id::new(("archived-row-drag", thread.id)),
+                                egui::Sense::click_and_drag(),
+                            );
+                            if response.drag_started() {
+                                self.row_drag_active = true;
+                            }
+                            let swipe = self.row_swipe_delta(ui, thread.id, &response);
+                            if response.drag_stopped() {
+                                self.row_drag_active = false;
+                                if swipe > 60.0 && !read_only {
+                                    restore = Some(thread.id);
+                                }
+                            } else if response.clicked() {
+                                chosen = Some(thread.id);
+                            }
+                            let key = format!("restore:{}", thread.id);
+                            if ui
+                                .add_enabled(
+                                    !read_only && !self.busy(&key),
+                                    egui::Button::new("Restore")
+                                        .min_size(egui::vec2(ui.available_width(), 52.0)),
+                                )
+                                .clicked()
+                            {
+                                restore = Some(thread.id);
+                            }
+                        });
+                        ui.add_space(8.0);
+                    }
                 }
             });
         if let Some(thread_id) = restore {

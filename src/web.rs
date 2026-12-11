@@ -78,6 +78,12 @@ pub struct Page<'a> {
     /// Changes for edits to at least 3 files or 50 lines. Computed
     /// by the index handler only when the preference is on.
     pub proactive_panel: Option<ProactivePanel>,
+    /// Draft-landing failure (upstream index retry state) when the
+    /// landing draft workspace could not load.
+    pub draft_error: Option<String>,
+    /// No-projects hero (upstream `NoProjectsHero`) when the server
+    /// has no projects and onboarding is complete.
+    pub no_projects_hero: bool,
     /// Follow-up behavior (Settings → Chat): true = steer (default).
     pub follow_up_steer: bool,
     /// Tool call visibility (Settings → Chat): `showAll` (default),
@@ -2527,6 +2533,29 @@ fn draft_inspector(
     out
 }
 
+/// Upstream `NoProjectsHero`: shown on the index route when the
+/// workspace has no projects (after onboarding).
+fn no_projects_hero(page: &Page<'_>) -> String {
+    let mut out = String::from(
+        "<section class=\"no-projects-hero\"><h2>What should we work on?</h2>         <p>Add a project, or start without one.</p>",
+    );
+    if page.can_operate {
+        out.push_str(
+            "<form method=\"post\" action=\"/project\" class=\"hero-add-project\">             <label>Project path <input name=\"path\" required autocomplete=\"off\"></label>              <label>Name <input name=\"name\" autocomplete=\"off\"></label>              <button class=\"btn btn-primary\" type=\"submit\">Add project</button></form>",
+        );
+    }
+    out.push_str("<p><a href=\"/new?scratch=true\">Start without a project</a></p></section>");
+    out
+}
+
+/// Upstream index draft-start failure state, with retry.
+fn draft_start_error(error: &str) -> String {
+    format!(
+        "<section class=\"draft-start-error\" role=\"alert\"><h2>Couldn’t start a new thread</h2>         <p>The project is still available. Try opening the draft again.</p>         <p class=\"form-hint\">{}</p>         <p><a class=\"btn\" href=\"/\">Try again</a></p></section>",
+        esc(error),
+    )
+}
+
 fn draft_view(page: &Page<'_>) -> String {
     let project = page.draft_project;
     let workspace = page.draft_workspace;
@@ -2772,6 +2801,10 @@ pub fn render(page: Page<'_>) -> String {
     }
     if let Some(thread) = page.selected {
         out.push_str(&selected_thread_html(&page, thread));
+    } else if page.no_projects_hero {
+        out.push_str(&no_projects_hero(&page));
+    } else if let Some(error) = &page.draft_error {
+        out.push_str(&draft_start_error(error));
     } else {
         out.push_str(&draft_view(&page));
     }
@@ -2975,6 +3008,25 @@ mod tests {
         assert!(title_at < shelf_at, "the boring sidebar has no Working section: {boring}");
     }
 
+    #[test]
+    fn index_landing_error_and_hero_render_upstream_states() {
+        let providers = providers();
+        let mut page = sample_page(&[], &[], None, &[], &providers);
+        page.draft_error = Some("workspace unavailable".to_string());
+        let html = render(page);
+        assert!(html.contains("Couldn’t start a new thread"), "{html}");
+        assert!(html.contains("The project is still available. Try opening the draft again."), "{html}");
+        assert!(html.contains("Try again"), "{html}");
+        assert!(html.contains("workspace unavailable"), "{html}");
+
+        let mut page = sample_page(&[], &[], None, &[], &providers);
+        page.no_projects_hero = true;
+        let html = render(page);
+        assert!(html.contains("What should we work on?"), "{html}");
+        assert!(html.contains("Add a project, or start without one."), "{html}");
+        assert!(html.contains("Start without a project"), "{html}");
+    }
+
     fn project() -> Project {
         Project {
             id: 1,
@@ -3084,6 +3136,8 @@ mod tests {
             project_sort: "updated_at",
             working_shelf: true,
             proactive_panel: None,
+            draft_error: None,
+            no_projects_hero: false,
             follow_up_steer: true,
             tool_visibility: "showAll",
             sr_announcements: "status",

@@ -1,5 +1,61 @@
 # Workbench parity tracker
 
+## Handoff (2026-12-10, Index landing batch)
+
+Current exact status-column counts: **147 Exercised / 338 Partial /
+27 Pending / 0 Unverified** (counted from the status column after
+this batch's edits; total unchanged at 512). `cargo test` is green
+modulo one documented parallel-load flake (406 unit passed + 2
+ignored, 3 i18n, mobile 54 unit + 12 behavior green in-run; the
+HTTP suite ran 134 passed + 1 flake in the full run —
+`project_clone_progress_…` on a deadline, the same pre-existing
+flake recorded in the General batch's handoff — and passes alone
+in 0.27s). `cargo build` succeeds; the worktree is clean at the
+commit that records this handoff. No provider cap was hit.
+
+Just finished (Index landing):
+`_chat.index.tsx` moves Partial → Exercised, after verifying in
+upstream source that the index route's real scope is the
+most-recent-project draft landing (saved views live on the
+Issues/PR inbox pages, not here). The landing draft now starts in
+the most recent non-archived project by thread activity
+(`sortScopedProjectsForSidebar` updated_at semantics with
+title/id tie-breaks; explicit `?project=` still wins), a failed
+landing-draft load renders upstream's retry state instead of an
+error page, and the empty post-onboarding workspace renders
+upstream's `NoProjectsHero` copy/actions. Exercised by
+`index_landing_starts_draft_in_most_recent_project_and_hero_without_projects`
+(activity ordering across a 1.1s boundary, explicit-project
+precedence, hero gating on the onboarding cookie), unit test
+`index_landing_error_and_hero_render_upstream_states`, and a
+scratch-binary Chromium run at 1440×1000
+(`/home/t3code/workbench-index-verification/`: hero with add-project
+form, landing draft in Zeta by newer thread activity). Two real
+findings in passing: thread timestamps are milliseconds (mixed
+units vs project seconds are still order-correct per source), and
+`store.add_project` dedupes by path (test initially shared one
+path between both projects). Stated simplifications are in the
+row (inline landing draft instead of navigate transition, hero
+form instead of palette add-project mode).
+
+Batch-choice note: `_chat.tsx` drag/split panes was assessed and
+deferred — upstream's resizable/split workspace is a deep React
+layout surface with no honest server-rendered shortcut found this
+round; it stays Partial below with that stated.
+
+Mid-flight: none.
+
+Next three batches:
+1. `preview.list` arc (still blocked as restated in its row; MCP
+   preview toolkit scope decision first when unblocked).
+2. `_chat.tsx` workspace layout: resizable sidebar/inspector
+   panes + split thread view, or the SidebarThreadRow residuals
+   (snooze backend, unread tracking, drag ordering) — take
+   whichever scopes honestly first.
+3. Next Partial cluster from §1/§1a by user-visible weight.
+
+The `Needs owner input` table below remains the single ask list.
+
 ## Handoff (2026-12-10, Keybindings completion batch)
 
 Current exact status-column counts: **146 Exercised / 339 Partial /
@@ -1683,7 +1739,7 @@ hierarchy (wired 2026-12-09; see §1b).
 | Upstream route file | Rust counterpart | Status | Evidence / gap |
 |---|---|---|---|
 | `_chat.tsx` (workspace layout) | `GET /` `src/server.rs:131 index`, `src/web.rs` shell | Partial | Server-rendered shell, not the React layout; no drag/split panes verified. Visual pass 2026-12-09 (Chromium 1440x900 thread/draft + 390x844 mobile + dark `workbench_theme=dark`): sidebar/search/thread rows/header/composer/inspector geometry and tokens matched to upstream `index.css`; footer fixed to icon row (Settings/Pull requests/Issues/Usage) |
-| `_chat.index.tsx` | `GET /?thread={id}` / `/?project={id}` `src/web.rs` | Partial | Thread list + transcript; upstream home/search/saved-views scope larger |
+| `_chat.index.tsx` | `GET /?thread={id}` / `/?project={id}` `src/web.rs` (landing draft selection in `src/server.rs` index handler; `Page.no_projects_hero`/`Page.draft_error` landing states) | Exercised | Thread list + transcript landing existed (draft for the first project). Completed 2026-12-10 by porting upstream's actual index scope (verified in `_chat.index.tsx` source — saved views live on the Issues/PR inbox pages, not here): the landing draft now starts in the most recent non-archived project by thread activity (`sortScopedProjectsForSidebar` updated_at semantics: latest non-archived thread timestamp, else project updated/created, title/id tie-breaks; explicit `?project=` still wins), a failed landing-draft start renders upstream's retry state (`Couldn’t start a new thread` / `The project is still available. Try opening the draft again.` + Try again) instead of an error page, and the empty workspace (onboarding complete, no projects) renders upstream's `NoProjectsHero` (`What should we work on?` / `Add a project, or start without one.` + Add project form + Start without a project). Exercised by `tests/http.rs index_landing_starts_draft_in_most_recent_project_and_hero_without_projects` (activity-ordered landing, explicit-project precedence, hero after onboarding cookie), unit test `index_landing_error_and_hero_render_upstream_states` (retry state incl. underlying error text, hero copy), and a scratch-binary Chromium run at 1440×1000 vs upstream 3773 (`/home/t3code/workbench-index-verification/`: workbench hero, landing draft in Zeta by newer thread activity). Stated simplifications: the landing draft renders inline at `/` for the chosen project instead of upstream's navigate-to-draft-route transition; the hero's Add project is the existing `/project` form route instead of the command palette's add-project mode; most-recent ordering uses this store's thread timestamps (millisecond values from `timestamp()`) as the activity key |
 | `_chat.$environmentId.$threadId.tsx` | `GET /?thread={id}`, `GET /api/v1/threads/{id}` | Partial | No environment dimension; single-server only |
 | `_chat.draft.$draftId.tsx` | `GET /new` → `GET /draft/{draft_id}`, `draft_index` (`src/server.rs`), browser storage (`assets/workbench-composer.js`) | Partial | 2026-12-09 Chromium created a draft, reloaded its prompt, toggled the inspector, switched its branch, and sent it from a project-free context. Successful submission cleared the saved draft. Attachment persistence, cross-environment drafts, and redirects from a consumed draft URL remain pending. |
 | `_chat.new.tsx` | `GET /new` → generated draft URL; `GET /draft/{draft_id}` renders the composer (`src/server.rs` `new_draft`/`draft_index`, `src/web.rs` `draft_view`); `POST /thread` + `POST /api/v1/threads` | Exercised | `tests/http.rs new_thread_route_redirects_to_a_working_draft`: `/new` returns a UUID draft URL, `?project=`/`?scratch=true` survive the redirect, and the target renders the draft composer. Provider/model/permission controls live on the draft surface and are tracked by the `_chat.draft` row. |

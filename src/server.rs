@@ -1537,18 +1537,74 @@ async fn render_workspace(
     let default_runtime_mode = settings
         .as_ref()
         .and_then(|settings| settings["defaultRuntimeMode"].as_str());
+    // Landing draft (upstream `_chat.index`): the most recent
+    // non-archived project by thread activity (`sortScopedProjectsForSidebar`
+    // with `updated_at`), falling back to the project's own timestamps.
+    let most_recent_project_id = {
+        let activity = |project: &crate::store::Project| -> i64 {
+            let latest_thread = threads
+                .iter()
+                .filter(|thread| thread.project_id == project.id && !thread.archived)
+                .map(|thread| thread.updated_at)
+                .max();
+            latest_thread.unwrap_or(if project.updated_at != 0 {
+                project.updated_at
+            } else {
+                project.created_at
+            })
+        };
+        let mut candidates: Vec<&crate::store::Project> = projects
+            .iter()
+            .filter(|project| project.archived_at.is_none())
+            .collect();
+        candidates.sort_by(|left, right| {
+            activity(right)
+                .cmp(&activity(left))
+                .then_with(|| {
+                    let title = |project: &crate::store::Project| {
+                        if project.name.trim().is_empty() {
+                            project.path.clone()
+                        } else {
+                            project.name.clone()
+                        }
+                        .to_lowercase()
+                    };
+                    title(left).cmp(&title(right))
+                })
+                .then_with(|| left.id.cmp(&right.id))
+        });
+        candidates.first().map(|project| project.id)
+    };
     let draft_project = if scratch || selected.is_some() {
         None
     } else {
         query
             .project
             .and_then(|id| projects.iter().find(|project| project.id == id))
+            .or_else(|| {
+                most_recent_project_id
+                    .and_then(|id| projects.iter().find(|project| project.id == id))
+            })
             .or_else(|| projects.first())
     };
+    // A failed draft start lands on upstream's retry state instead
+    // of an error page (only on the landing surface, not /draft/{id}).
+    let mut draft_error: Option<String> = None;
     let draft_workspace = match draft_project {
-        Some(project) => Some(crate::draft_workspace::DraftWorkspace::load(&app, project).await?),
+        Some(project) => match crate::draft_workspace::DraftWorkspace::load(&app, project).await {
+            Ok(workspace) => Some(workspace),
+            Err(error) if draft_id.is_none() && selected.is_none() => {
+                draft_error = Some(error.message().to_string());
+                None
+            }
+            Err(error) => return Err(error),
+        },
         None => None,
     };
+    let no_projects_hero = projects.is_empty()
+        && selected.is_none()
+        && draft_id.is_none()
+        && crate::onboarding::completed(&headers);
     // Proactive panels (Settings → Diffs): linked pull requests
     // first, otherwise Changes for edits to at least 3 files or 50
     // lines. Only computed when the device preference is on.
@@ -1707,6 +1763,8 @@ async fn render_workspace(
         project_sort: crate::settings_ui::project_sort_from_headers(&headers),
         working_shelf: crate::settings_ui::working_shelf_from_headers(&headers),
         proactive_panel: proactive_panel.clone(),
+        draft_error: draft_error.clone(),
+        no_projects_hero,
         follow_up_steer: crate::settings_ui::follow_up_behavior_from_headers(&headers) == "steer",
         tool_visibility: crate::settings_ui::tool_visibility_from_headers(&headers),
         sr_announcements: crate::settings_ui::sr_announcements_from_headers(&headers),

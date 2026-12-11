@@ -2133,3 +2133,9 @@ img[data-device-shot] { touch-action: none; user-select: none; cursor: pointer; 
 .composer-skill-menu button:last-child { border-bottom: 0; }
 .composer-skill-menu button:hover { background: var(--muted); }
 .side-thread-panel iframe { width: 100%; min-height: 240px; border: 1px solid var(--border); border-radius: 8px; background: var(--background); }
+
+/* Index landing states (upstream `_chat.index`): no-projects hero + draft retry. */
+.no-projects-hero, .draft-start-error { max-width: 560px; margin: 12vh auto 0; text-align: center; padding: 0 20px; }
+.no-projects-hero h2, .draft-start-error h2 { font-size: 22px; margin: 0 0 8px; }
+.no-projects-hero p, .draft-start-error p { color: var(--muted-foreground); }
+.hero-add-project { display: flex; flex-direction: column; gap: 8px; align-items: stretch; margin: 18px auto; max-width: 420px; text-align: left; }

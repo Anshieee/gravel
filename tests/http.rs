@@ -14544,6 +14544,71 @@ async fn keybindings_catalogue_defaults_conflicts_reset_and_effective_endpoint()
     Ok(())
 }
 
+/// Index landing (`_chat.index`): the draft starts in the most
+/// recent project by thread activity, explicit `?project=` still
+/// wins, and the completed-onboarding no-projects state renders
+/// upstream's hero.
+#[tokio::test]
+async fn index_landing_starts_draft_in_most_recent_project_and_hero_without_projects() -> Result<()> {
+    let directory = tempfile::tempdir()?;
+    let store = Store::open(Path::new(":memory:"))?;
+    let alpha_path = directory.path().join("alpha");
+    let zeta_path = directory.path().join("zeta");
+    std::fs::create_dir_all(&alpha_path)?;
+    std::fs::create_dir_all(&zeta_path)?;
+    let alpha = store.add_project(alpha_path.to_str().unwrap(), "Alpha")?;
+    store.add_thread(
+        alpha.id,
+        &alpha.path,
+        &workbench::store::ThreadSettings {
+            title: "Alpha thread".into(),
+            provider: "codex".into(),
+            model: None,
+            writable: true,
+        },
+    )?;
+    // Ensure Zeta's thread activity lands in a later second.
+    tokio::time::sleep(std::time::Duration::from_millis(1100)).await;
+    let zeta = store.add_project(zeta_path.to_str().unwrap(), "Zeta")?;
+    store.add_thread(
+        zeta.id,
+        &zeta.path,
+        &workbench::store::ThreadSettings {
+            title: "Zeta thread".into(),
+            provider: "codex".into(),
+            model: None,
+            writable: true,
+        },
+    )?;
+    let router = Server::new(store, directory.path().join("wt"), None, None)?.router();
+
+    let page = text(get(&router, "/").await?).await?;
+    assert!(page.contains("<strong>Zeta</strong>"), "landing draft in most recent project: {page}");
+    assert!(!page.contains("<strong>Alpha</strong>"), "{page}");
+
+    let page = text(get(&router, &format!("/?project={}", alpha.id)).await?).await?;
+    assert!(page.contains("<strong>Alpha</strong>"), "explicit project wins: {page}");
+
+    // No-projects hero after onboarding completes.
+    let empty_store = Store::open(Path::new(":memory:"))?;
+    let empty_router = Server::new(empty_store, directory.path().join("wt2"), None, None)?.router();
+    let response = empty_router
+        .clone()
+        .oneshot(
+            Request::get("/")
+                .header(header::HOST, "127.0.0.1:7878")
+                .header(header::COOKIE, "workbench_onboarded=1")
+                .body(Body::empty())?,
+        )
+        .await?;
+    let page = text(response).await?;
+    assert!(page.contains("What should we work on?"), "{page}");
+    assert!(page.contains("Add a project, or start without one."), "{page}");
+    assert!(page.contains("Start without a project"), "{page}");
+    assert!(page.contains("action=\"/project\""), "{page}");
+    Ok(())
+}
+
 /// Settings → Diffs completion: layout/file-state/colors/proactive/
 /// PR-links preferences persist as validated cookies and drive the
 /// Git panel viewer and the thread page's proactive panel.

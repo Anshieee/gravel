@@ -5097,7 +5097,11 @@ fn t3_markdown(ui: &mut egui::Ui, text: &str) {
                 job.append(&marker, 8.0 + depth * 16.0, fmt(size, false, false, false, false));
             }
             Event::End(TagEnd::Item) => {
-                flush!();
+                if !job.text.is_empty() {
+                    let j = std::mem::take(&mut job);
+                    ui.label(j);
+                    ui.add_space(-2.0);
+                }
             }
             Event::Start(Tag::CodeBlock(kind)) => {
                 flush!();
@@ -6280,38 +6284,10 @@ fn t3_message(ui: &mut egui::Ui, role: &str, text: &str) {
                 .filter(|snapshot| snapshot.thread.id == selected_id)
                 .is_some_and(|snapshot| !snapshot.queue.is_empty());
         let action = if busy { "Queue prompt" } else { "Send prompt" };
-        ui.label(
-            RichText::new(format!("{} · {action} with Ctrl+Enter", thread.provider))
-                .size(11.0)
-                .color(t3_theme::LIGHT.text_muted),
-        );
         if thread.archived {
             ui.label("This thread is archived. Restore it to send new prompts.");
         }
-
-        let composer_hint = workbench::i18n::t(self.locale, "local.message_agent");
-        let edit_response = egui::Frame::NONE
-            .fill(t3_theme::LIGHT.card)
-            .stroke(t3_theme::hairline(&t3_theme::LIGHT))
-            .corner_radius(egui::CornerRadius::same(t3_theme::LIGHT.radius_card))
-            .inner_margin(egui::Margin::symmetric(14, 12))
-            .show(ui, |ui| {
-                ui.set_width(ui.available_width());
-                ui.add_enabled(
-                    !thread.archived,
-                    egui::TextEdit::multiline(&mut self.composer)
-                        .frame(egui::Frame::NONE)
-                        .hint_text("Ask anything. @ files, $ skills, / commands")
-                        .desired_rows(2)
-                        .desired_width(f32::INFINITY),
-                )
-            })
-            .inner;
-        if self.composer_focus {
-            edit_response.request_focus();
-            self.composer_focus = false;
-        }
-
+        let pal = t3_theme::LIGHT;
         let byte_count = self.composer.len();
         let too_long = byte_count > MAX_PROMPT_BYTES;
         let has_nul = self.composer.contains('\0');
@@ -6322,30 +6298,70 @@ fn t3_message(ui: &mut egui::Ui, role: &str, text: &str) {
             && !has_nul
             && !self.busy("send")
             && self.ready();
-        ui.horizontal_wrapped(|ui| {
-            if ui
-                .add_enabled(can_send, egui::Button::new(action))
-                .clicked()
-            {
-                self.try_send_composer(ctx);
-            }
-            if self.busy("send") {
-                ui.spinner();
-                ui.label("sending…");
-            }
-            ui.label(format!("{byte_count} / {MAX_PROMPT_BYTES} bytes"));
-            if too_long {
-                ui.colored_label(
-                    Color32::from_rgb(220, 38, 38),
-                    "Prompt is over the server's size limit.",
+        let model_label = thread
+            .model
+            .as_deref()
+            .map(str::trim)
+            .filter(|m| !m.is_empty())
+            .map_or_else(|| thread.provider.clone(), str::to_owned);
+        let mut send_clicked = false;
+        let edit_response = egui::Frame::NONE
+            .fill(pal.card)
+            .stroke(t3_theme::hairline(&pal))
+            .corner_radius(egui::CornerRadius::same(pal.radius_card))
+            .inner_margin(egui::Margin { left: 16, right: 12, top: 14, bottom: 10 })
+            .show(ui, |ui| {
+                ui.set_width(ui.available_width());
+                let resp = ui.add_enabled(
+                    !thread.archived,
+                    egui::TextEdit::multiline(&mut self.composer)
+                        .frame(egui::Frame::NONE)
+                        .hint_text("Ask anything. @ files, $ skills, / commands")
+                        .desired_rows(2)
+                        .desired_width(f32::INFINITY),
                 );
-            } else if has_nul {
-                ui.colored_label(
-                    Color32::from_rgb(220, 38, 38),
-                    "Prompt contains a NUL byte.",
-                );
-            }
-        });
+                ui.add_space(4.0);
+                ui.horizontal(|ui| {
+                    ui.label(RichText::new("\u{1f4ce}").size(15.0).color(pal.text_muted));
+                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                        let (rect, send) = ui.allocate_exact_size(egui::vec2(32.0, 32.0), egui::Sense::click());
+                        let fill = if can_send { pal.text } else { pal.hairline };
+                        ui.painter().circle_filled(rect.center(), 16.0, fill);
+                        ui.painter().text(
+                            rect.center(),
+                            egui::Align2::CENTER_CENTER,
+                            "\u{2191}",
+                            t3_theme::bold(15.0),
+                            if can_send { pal.card } else { pal.text_muted },
+                        );
+                        if send.on_hover_text(action).clicked() && can_send {
+                            send_clicked = true;
+                        }
+                        ui.label(RichText::new("\u{1f3a4}").size(14.0).color(pal.text_muted));
+                        ui.label(RichText::new(&model_label).size(12.0).color(pal.text_muted));
+                    });
+                });
+                if too_long {
+                    ui.colored_label(Color32::from_rgb(220, 38, 38), "Prompt is over the server's size limit.");
+                } else if has_nul {
+                    ui.colored_label(Color32::from_rgb(220, 38, 38), "Prompt contains a NUL byte.");
+                }
+                if self.busy("send") {
+                    ui.horizontal(|ui| {
+                        ui.spinner();
+                        ui.label("sending…");
+                    });
+                }
+                resp
+            })
+            .inner;
+        if self.composer_focus {
+            edit_response.request_focus();
+            self.composer_focus = false;
+        }
+        if send_clicked {
+            self.try_send_composer(ctx);
+        }
 
         let ctrl_enter = edit_response.has_focus()
             && ctx.input(|input| {

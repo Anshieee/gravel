@@ -694,6 +694,154 @@ def t3_scenario(args, fixture: Path, scratch: Path):
 
 
 # --------------------------------------------------------------------------
+# Workbench desktop (eframe) scenario: native window on Xvfb.
+# cold_start_ms = exec -> first interactive frame (window mapped AND
+# root-capture content differs from the empty-desktop baseline);
+# window_ms breaks out exec -> window mapped. tti_ms is the same
+# first-interactive-frame measurement (the native analogue of the
+# Chromium load axis). Thread-open needs no clicks: on connect the
+# client auto-opens the first thread (verified by screenshot in the
+# batch-24 exploration run).
+# --------------------------------------------------------------------------
+
+def _xwd_hash(display_env, scratch: Path, tag: str):
+    import hashlib
+    p = scratch / f"xwd-{tag}.xwd"
+    r = subprocess.run(["xwd", "-root", "-screen", "-silent", "-out", str(p)],
+                       env=display_env, capture_output=True, timeout=30)
+    if r.returncode != 0 or not p.exists():
+        return None
+    digest = hashlib.sha256(p.read_bytes()).hexdigest()
+    p.unlink(missing_ok=True)
+    return digest
+
+
+def workbench_desktop_scenario(args, fixture: Path, scratch: Path):
+    out = {"target": "workbench-desktop", "binary": str(args.workbench_desktop_bin),
+           "tti_definition": "exec -> first interactive frame (window mapped + non-blank root capture); cold_start_ms is the same measurement",
+           "auth_note": "preview-open/build-peak need in-thread GUI tab flows (Browser/Terminal tabs) this harness does not drive"}
+    bin_path = str(args.workbench_desktop_bin)
+    display_env = dict(os.environ, DISPLAY=os.environ.get("DISPLAY", ":192"))
+    native = Path("/tmp/t3-rust-native-display/root/usr/lib/aarch64-linux-gnu")
+    if native.is_dir():
+        display_env["LD_LIBRARY_PATH"] = str(native) + ":" + display_env.get("LD_LIBRARY_PATH", "")
+
+    def spawn_desktop(data_dir, extra_args=()):
+        env = dict(display_env, WORKBENCH_DATA_DIR=str(data_dir))
+        return spawn([bin_path, "--data-dir", str(data_dir), *extra_args],
+                     env=env, log_path=scratch / "wb-desktop.log")
+
+    def wait_window(proc, t0, timeout=120.0):
+        deadline = time.perf_counter() + timeout
+        while time.perf_counter() < deadline:
+            r = subprocess.run(["xdotool", "search", "--name", "^T3 Code$"],
+                               capture_output=True, text=True, env=display_env, timeout=15)
+            ids = [ln for ln in r.stdout.splitlines() if ln.strip()]
+            if ids:
+                return ids[0], (time.perf_counter() - t0) * 1000
+            if proc.poll() is not None:
+                raise RuntimeError(f"workbench-desktop exited early rc={proc.poll()}")
+            time.sleep(0.05)
+        raise TimeoutError("workbench-desktop window never appeared")
+
+    def wait_interactive(t0, baseline, timeout=120.0):
+        deadline = time.perf_counter() + timeout
+        while time.perf_counter() < deadline:
+            h = _xwd_hash(display_env, scratch, "probe")
+            if h is not None and h != baseline:
+                return (time.perf_counter() - t0) * 1000
+            time.sleep(0.1)
+        raise TimeoutError("workbench-desktop first frame never rendered")
+
+    baseline = _xwd_hash(display_env, scratch, "baseline")
+    if baseline is None:
+        raise RuntimeError("xwd baseline capture failed (is X DISPLAY up?)")
+
+    cold, win = [], []
+    for i in range(args.runs):
+        data = scratch / f"wbdesk-cold-{i}"
+        data.mkdir(parents=True, exist_ok=True)
+        t0 = time.perf_counter()
+        proc = spawn_desktop(data)
+        try:
+            _wid, t_win = wait_window(proc, t0)
+            t_tt = wait_interactive(t0, baseline)
+            win.append(t_win)
+            cold.append(t_tt)
+        finally:
+            kill_tree(proc, timeout=10)
+    out["cold_start_ms"] = {"median_ms": round(median(cold), 2),
+                            "samples_ms": [round(v, 2) for v in cold], "runs": args.runs}
+    out["window_ms"] = {"median_ms": round(median(win), 2),
+                        "samples_ms": [round(v, 2) for v in win]}
+    out["tti"] = {"median_ms": round(median(cold), 2),
+                  "samples_ms": [round(v, 2) for v in cold], "runs": args.runs}
+
+    # Idle: fresh data dir, no server configured (first-run connection screen).
+    data = scratch / "wbdesk-main"
+    data.mkdir(parents=True, exist_ok=True)
+    proc = spawn_desktop(data)
+    try:
+        t0 = time.perf_counter()
+        wait_window(proc, t0)
+        wait_interactive(t0, baseline)
+        time.sleep(8)
+        idle = sample_pss_median(proc.pid)
+        idle["state_note"] = "fresh data dir, default URL, no server reachable (first-run connection screen)"
+        out["pss_idle"] = idle
+    finally:
+        kill_tree(proc, timeout=10)
+
+    # Thread-open: seeded scratch server; client auto-opens the first thread.
+    try:
+        sdata = scratch / "wbdesk-server"
+        sdata.mkdir(parents=True, exist_ok=True)
+        senv = dict(os.environ, WORKBENCH_DATA_DIR=str(sdata))
+        stok = subprocess.run([str(args.workbench_bin), "token", "--data-dir", str(sdata)],
+                              capture_output=True, text=True, env=senv, timeout=30)
+        token = stok.stdout.strip().splitlines()[-1].strip()
+        sport = free_port()
+        sbase = f"http://127.0.0.1:{sport}"
+        srv = spawn([str(args.workbench_bin), "serve", "--data-dir", str(sdata),
+                     "--listen", f"127.0.0.1:{sport}", "--require-token"],
+                    env=senv, log_path=scratch / "wbdesk-server.log")
+        try:
+            wait_http(sbase + "/", deadline_s=60)
+            ap = subprocess.run([str(args.workbench_bin), "add-project", "--data-dir", str(sdata),
+                                 "--url", sbase, str(fixture)],
+                                capture_output=True, text=True, env=senv, timeout=60)
+            nt = subprocess.run([str(args.workbench_bin), "new-thread", "--data-dir", str(sdata),
+                                 "--url", sbase, str(wb_json_id(ap.stdout)), "Bench thread"],
+                                capture_output=True, text=True, env=senv, timeout=60)
+            thread_id = wb_json_id(nt.stdout)
+            if thread_id is None:
+                raise RuntimeError(f"seeding failed: {nt.stdout[:160]} {nt.stderr[:160]}")
+            token_file = scratch / "wbdesk-token"
+            token_file.write_text(token)
+            ddata = scratch / "wbdesk-thread"
+            ddata.mkdir(parents=True, exist_ok=True)
+            proc = spawn_desktop(ddata, extra_args=("--url", sbase, "--token-file", str(token_file)))
+            try:
+                t0 = time.perf_counter()
+                wait_window(proc, t0)
+                wait_interactive(t0, baseline)
+                time.sleep(8)  # connect + auto-open first thread + settle
+                opened = sample_pss_median(proc.pid)
+                opened["state_note"] = (f"connected to seeded server, thread #{thread_id} "
+                                        "auto-opened on connect (no clicks)")
+                out["pss_thread_open"] = opened
+            finally:
+                kill_tree(proc, timeout=10)
+        finally:
+            kill_tree(srv, timeout=10)
+    except Exception as e:
+        out["pss_thread_open"] = {"error": str(e)}
+    out["pss_preview_open"] = {"blocked": out["auth_note"]}
+    out["pss_build_peak"] = {"blocked": out["auth_note"]}
+    return out
+
+
+# --------------------------------------------------------------------------
 # T3 Code Electron desktop scenario (AppImage; separate column, never
 # blended with the runtime numbers)
 # --------------------------------------------------------------------------
@@ -788,11 +936,12 @@ def main():
     ap = argparse.ArgumentParser(description=__doc__.splitlines()[0])
     ap.add_argument("--workbench-bin", default=REPO / "target/release/workbench")
     ap.add_argument("--t3-bin", default="/home/t3code/.t3/runtime/versions/0.1.15/t3")
+    ap.add_argument("--workbench-desktop-bin", default=REPO / "target/release/workbench-desktop")
     ap.add_argument("--t3-desktop-appimage",
                     default="/home/t3code/workbench-terminal-verification/t3-desktop/T3-Code-arm64.AppImage")
     ap.add_argument("--chromium", default=None)
     ap.add_argument("--runs", type=int, default=5)
-    ap.add_argument("--only", choices=["workbench", "t3", "desktop", "both"], default="both")
+    ap.add_argument("--only", choices=["workbench", "t3", "desktop", "wbdesktop", "both"], default="both")
     ap.add_argument("--out", default=str(Path(__file__).parent / "results.json"))
     ap.add_argument("--keep-scratch", action="store_true")
     args = ap.parse_args()
@@ -820,6 +969,9 @@ def main():
             results["targets"]["t3"]["version"] = version_of(args.t3_bin)
         if args.only in ("desktop", "both"):
             results["targets"]["t3_desktop"] = desktop_scenario(args, scratch)
+        if args.only in ("wbdesktop", "both"):
+            results["targets"]["workbench_desktop"] = workbench_desktop_scenario(args, fixture, scratch)
+            results["targets"]["workbench_desktop"]["version"] = version_of(args.workbench_desktop_bin)
     finally:
         if not args.keep_scratch:
             shutil.rmtree(scratch, ignore_errors=True)
@@ -851,6 +1003,14 @@ def main():
               wb.get("tti", {}).get("median_ms"))
         ratio("desktop round_trip_median_ms", desk.get("round_trip", {}).get("median_ms"),
               wb.get("round_trip", {}).get("median_ms"))
+    wbd = results["targets"].get("workbench_desktop", {})
+    if wb and wbd:
+        ratio("wbdesktop cold_start_ms", wbd.get("cold_start_ms", {}).get("median_ms"),
+              wb.get("cold_start_ms", {}).get("median_ms"))
+        ratio("wbdesktop pss_idle_mb", wbd.get("pss_idle", {}).get("pss_mb"),
+              wb.get("pss_idle_thread_open", {}).get("pss_mb"))
+        ratio("wbdesktop pss_thread_open_mb", wbd.get("pss_thread_open", {}).get("pss_mb"),
+              wb.get("pss_idle_thread_open", {}).get("pss_mb"))
     print(f"results written to {args.out}", file=sys.stderr)
 
 

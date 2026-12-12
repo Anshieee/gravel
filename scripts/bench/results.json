@@ -174,6 +174,71 @@
       },
       "appimage_bytes": 244084823,
       "appimage_sha256": "398d741f3c6aaa5b6eb3a09fcd5ef12a1fc0a29e0d7990c1a3d2f9f54e5c4fbf"
+    },
+    "workbench_desktop": {
+      "target": "workbench-desktop",
+      "binary": "/home/t3code/.t3/projects/t3-rust/target/release/workbench-desktop",
+      "tti_definition": "exec -> first interactive frame (window mapped + non-blank root capture); cold_start_ms is the same measurement",
+      "auth_note": "preview-open/build-peak need in-thread GUI tab flows (Browser/Terminal tabs) this harness does not drive",
+      "cold_start_ms": {
+        "median_ms": 111.27,
+        "samples_ms": [
+          165.26,
+          106.67,
+          121.69,
+          111.27,
+          108.76
+        ],
+        "runs": 5
+      },
+      "window_ms": {
+        "median_ms": 91.86,
+        "samples_ms": [
+          142.98,
+          87.79,
+          91.86,
+          91.86,
+          89.6
+        ]
+      },
+      "tti": {
+        "median_ms": 111.27,
+        "samples_ms": [
+          165.26,
+          106.67,
+          121.69,
+          111.27,
+          108.76
+        ],
+        "runs": 5
+      },
+      "pss_idle": {
+        "pss_mb": 113.25,
+        "processes": 1,
+        "samples_mb": [
+          113.25,
+          113.25,
+          113.25
+        ],
+        "state_note": "fresh data dir, default URL, no server reachable (first-run connection screen)"
+      },
+      "pss_thread_open": {
+        "pss_mb": 114.01,
+        "processes": 1,
+        "samples_mb": [
+          114.01,
+          114.01,
+          114.01
+        ],
+        "state_note": "connected to seeded server, thread #1 auto-opened on connect (no clicks)"
+      },
+      "pss_preview_open": {
+        "blocked": "preview-open/build-peak need in-thread GUI tab flows (Browser/Terminal tabs) this harness does not drive"
+      },
+      "pss_build_peak": {
+        "blocked": "preview-open/build-peak need in-thread GUI tab flows (Browser/Terminal tabs) this harness does not drive"
+      },
+      "version": "workbench-desktop 0.1.0"
     }
   }
 }

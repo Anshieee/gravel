@@ -51,14 +51,24 @@ for the 7919 server; cmdline-verified mobile GUI PID); Xvfb :192
 
 Mid-flight: none.
 
-Next three batches:
-1. `preview.list` arc (still blocked as restated in its row; MCP
-   preview toolkit scope decision first when unblocked).
-2. Next Partial cluster by user-visible weight — re-scan the
-   Partial column from the top (no named mobile screen remains
-   from the queue; workspace drag/split panes stay Partial and
-   unstubbed per instruction).
-3. Continue down the Partial column by the same measure.
+Next three batches (ranked 2026-12-12 by user-visible weight
+across all 333 Partial rows; `preview.list` stays restated as
+blocked at item 1 of every queue until its scope decision, and
+workspace drag/split panes stay Partial and unstubbed per
+instruction):
+1. Mobile Diffs (`features/diffs/nativeReviewDiff*`, L2030) —
+   the daily review loop: screen + git transport exist but are
+   GUI-unverified, single-blob, and comment-less; needs per-file
+   view + whitespace toggle client-side and a small server
+   diff-comment store for inline comments (state before building).
+2. Mobile Pull requests (`features/pull-requests/*`, L2031) —
+   the server PR surface (detail/comments/review/labels/reviewers)
+   is complete and exercised, but mobile is read-only today; needs
+   WS transports, detail/comment/edit screens, and a GUI run.
+3. Mobile Issues create/edit/comments (`features/issues/*`,
+   L2032) — same shape: server tracker mutations are complete,
+   mobile detail is read-only; needs edit transports + forms +
+   GUI, with single-environment stated as elsewhere on mobile.
 
 The `Needs owner input` table below remains the single ask list.
 

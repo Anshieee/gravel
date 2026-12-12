@@ -42,7 +42,7 @@ Reference frames: `s02-thread-default`, `f01-footer-default`,
 | Assistant message body | done | `type1-collapsed` vs `f01`: the same body line is 389 px against T3's 388, "What I did" 77 against 75, paragraph pitch 22, bullet pitch 26/27. Body is 14 px and H3 16 px |
 | Assistant footer: copy icon, branch icon, timestamp | drawn to T3's pixels, action pending feature: copy wired to the clipboard, branch has no fork behind it yet | `foot2-away`, `foot2-asst-copy-hover` vs `f01` |
 | User footer: timestamp, copy, link glyph | drawn to T3's pixels, action pending feature: copy wired, link has no message-link feature behind it yet | `foot2-user-hover`, `foot2-user-copy-hover`, `foot2-user-link-hover` vs `f04-user-icons-hover` |
-| "Scroll to end" pill, hidden and visible states | not built | `wide-t3-table2` |
+| "Scroll to end" pill, hidden and visible states | not built; T3's geometry is now measured in `PILL.md` (107 x 22 px, centred on the column, bottom 22 px above the composer) | `wide-t3-table2` |
 | Code fence rendering in the transcript | not built | `s01-fence`, `s11-fence-bottom` |
 | Composer inside the transcript screen | not built as a matched unit | `s05-composer-focus` |
 

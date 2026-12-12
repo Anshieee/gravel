@@ -309,6 +309,19 @@ Still open after this run, with numbers: the assistant body's block gaps (body
 ink to heading 27 vs T3's 29, heading to first bullet 24 vs 21, probably the
 heading's 1.45x line height), and bullet markers 5 px right of T3's.
 
+**Measured for the next run, not built:** `scripts/parity/PILL.md` carries the
+"Scroll to end" pill off `/tmp/cap/wide-t3-table2.png` - 107 x 22 px, radius 11,
+centred on the transcript column, bottom 22 px above the composer, page-colour
+fill with a hairline border and a soft shadow, chevron-down then the label at
+the 12 px medium face, ink (27,24,24). The visibility rule is
+`offset.y < content - viewport - 1`, which `WB_SCROLL_DEBUG` already prints.
+
+**Three-width captures taken** on `e57948682d58`: `/tmp/cap/col-980.png`
+(980x720) and `/tmp/cap/col-1440.png` (1440x900), plus the 1100x780 pair
+`type1-collapsed` / `type1-expanded`. The table's column widths are still the
+fixed pixels measured at 1100, so these frames document a known divergence
+rather than closing it.
+
 ## Run 5 (Dec 13): the collapsed clamp, and what it taught
 
 **The clamp still does not engage, and this run's two attempts are recorded so

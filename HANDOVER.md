@@ -221,7 +221,7 @@ Captures: `/tmp/cap/clean-bar-{before,left}.png`,
 
 ## Next run: footers first
 
- now carries the assistant and user footer
+scripts/parity/FOOTERS.md now carries the assistant and user footer
 measurements off T3 (glyph runs, gaps, colours, row heights) and the three
 lucide icons to add. Main's steer: park the table-jump cause, and bundle the
 one-line toggle-on-release test into the next probe build instead of spending

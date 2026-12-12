@@ -21,7 +21,7 @@ is larger than the unit count.
 
 - Units catalogued: 1 of 18
 - Elements catalogued: 14
-- Elements done: 6
+- Elements done: 7
 
 ## Unit 1 — Transcript / thread view (catalogued)
 
@@ -38,7 +38,7 @@ Reference frames: `s02-thread-default`, `f01-footer-default`,
 | Horizontal scrollbar under a wide table | done | `bar7` vs `wide-t3-table2` |
 | Cell wrapping at T3's column widths | done (fixed widths only) | `bar7` |
 | Row hairlines under header and rows | drawn, unverified against T3 | `bar7` |
-| "Show less" placement | drawn, click unverified | `less2-expanded` |
+| "Show less" placement and both directions | done | `less2-expanded`, `fix-a`, `fix-b` |
 | Assistant message body | not built (no footer, no hover affordances) | `f01` |
 | Assistant footer: copy icon, branch icon, timestamp | not built | `f01` |
 | User footer: timestamp, copy, link glyph | not built | `wide-t3-table2` |

@@ -16,6 +16,29 @@ pub const REGISTRY_URL: &str =
 pub const BUNDLED_MARKS: &[(&str, &[u8])] =
     &[("codex-acp", include_bytes!("../assets/provider/codex-white.png"))];
 
+/// Rasterise an SVG icon into an egui image. The registry serves
+/// `fill="currentColor"`, which usvg resolves to black, so it is resolved to
+/// white first and the painter tints it with the palette colour.
+pub fn rasterize(svg: &str, size: u32) -> Option<egui::ColorImage> {
+    let white = svg.replace("currentColor", "#ffffff");
+    let tree = resvg::usvg::Tree::from_str(&white, &resvg::usvg::Options::default()).ok()?;
+    let longest = tree.size().width().max(tree.size().height());
+    if longest <= 0.0 {
+        return None;
+    }
+    let scale = size as f32 / longest;
+    let mut pixmap = resvg::tiny_skia::Pixmap::new(size, size)?;
+    resvg::render(
+        &tree,
+        resvg::tiny_skia::Transform::from_scale(scale, scale),
+        &mut pixmap.as_mut(),
+    );
+    Some(egui::ColorImage::from_rgba_premultiplied(
+        [size as usize, size as usize],
+        pixmap.data(),
+    ))
+}
+
 pub fn cache_dir(data_dir: &Path) -> PathBuf {
     data_dir.join("acp-registry")
 }

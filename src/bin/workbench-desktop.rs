@@ -6370,9 +6370,9 @@ fn t3_message(ui: &mut egui::Ui, role: &str, text: &str) {
                                         });
                                 }
                                 ui.label(RichText::new(&model_label).size(13.0).color(pal.text));
-                                if let Some(texture) = provider_mark(ui.ctx(), &thread.provider) {
+                                if let Some(texture) = provider_mark(ui.ctx(), &self.local_data_dir, &thread.provider) {
                                     let (mark_rect, _) = ui
-                                        .allocate_exact_size(egui::vec2(15.0, 15.0), egui::Sense::hover());
+                                        .allocate_exact_size(egui::vec2(16.0, 16.0), egui::Sense::hover());
                                     ui.painter().image(
                                         texture,
                                         mark_rect,
@@ -6380,7 +6380,7 @@ fn t3_message(ui: &mut egui::Ui, role: &str, text: &str) {
                                             egui::pos2(0.0, 0.0),
                                             egui::pos2(1.0, 1.0),
                                         ),
-                                        pal.text,
+                                        pal.text_muted,
                                     );
                                 }
                             })
@@ -6439,18 +6439,37 @@ thread_local! {
         const { std::cell::RefCell::new(None) };
 }
 
-fn provider_mark(ctx: &egui::Context, provider: &str) -> Option<egui::TextureId> {
-    match provider {
-        "codex" | "codex-acp" => {}
+fn provider_mark(
+    ctx: &egui::Context,
+    data_dir: &std::path::Path,
+    provider: &str,
+) -> Option<egui::TextureId> {
+    let agent_id = match provider {
+        "codex" | "codex-acp" => "codex-acp",
         _ => return None,
-    }
+    };
     PROVIDER_MARK.with(|cell| {
         let mut slot = cell.borrow_mut();
         if slot.is_none() {
-            let bytes = include_bytes!("../../assets/provider/codex-white.png");
-            let image = image::load_from_memory(bytes).ok()?.to_rgba8();
-            let size = [image.width() as usize, image.height() as usize];
-            let pixels = egui::ColorImage::from_rgba_unmultiplied(size, image.as_raw());
+            // The registry's own icon first, from the cache it wrote, then the
+            // bundled copy of the same file, then the bundled raster.
+            let bundled_svg = include_str!("../../assets/provider/codex-acp.svg");
+            let cached = std::fs::read_to_string(provider_registry::icon_path(data_dir, agent_id)).ok();
+            let pixels = cached
+                .as_deref()
+                .and_then(|svg| provider_registry::rasterize(svg, 64))
+                .or_else(|| provider_registry::rasterize(bundled_svg, 64));
+            let pixels = match pixels {
+                Some(pixels) => pixels,
+                None => {
+                    let bytes = include_bytes!("../../assets/provider/codex-white.png");
+                    let image = image::load_from_memory(bytes).ok()?.to_rgba8();
+                    egui::ColorImage::from_rgba_unmultiplied(
+                        [image.width() as usize, image.height() as usize],
+                        image.as_raw(),
+                    )
+                }
+            };
             *slot = Some(ctx.load_texture("provider-codex", pixels, egui::TextureOptions::LINEAR));
         }
         slot.as_ref().map(|texture| texture.id())

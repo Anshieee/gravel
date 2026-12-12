@@ -2395,6 +2395,7 @@ struct DesktopApp {
     /// Thread metadata, tabs and settings live behind the header's menu so the
     /// transcript view matches T3's clean reading surface.
     thread_menu_open: bool,
+    fonts_installed: bool,
 
     // Managed local server (session-only enable flag; no persisted
     // setting and no relaunch-on-toggle, unlike upstream).
@@ -2569,6 +2570,7 @@ impl DesktopApp {
             palette_query: String::new(),
             forms_open: false,
             thread_menu_open: false,
+            fonts_installed: false,
             local_enabled: managed_local,
             local_status: LocalStatus::NotStarted,
             local_server: None,
@@ -4999,11 +5001,8 @@ fn t3_markdown(ui: &mut egui::Ui, text: &str) {
             italics: italic,
             ..Default::default()
         };
-        if bold {
-            // egui has no bold face in the default set; approximate with a
-            // slightly larger size and the strong colour.
-            f.font_id = egui::FontId::proportional(size + 0.5);
-            f.color = Color32::from_rgb(0x00, 0x00, 0x00);
+        if bold && !code {
+            f.font_id = t3_theme::bold(size);
         }
         if code {
             f.background = Color32::from_rgb(0xf0, 0xee, 0xee);
@@ -6373,6 +6372,10 @@ impl egui_software_backend::App for DesktopApp {
 
     fn ui(&mut self, ui: &mut egui::Ui, _backend: &mut egui_software_backend::SoftwareBackend) {
         let theme_ctx = ui.ctx().clone();
+        if !self.fonts_installed {
+            t3_theme::install_fonts(&theme_ctx);
+            self.fonts_installed = true;
+        }
         t3_theme::apply(&theme_ctx, &t3_theme::LIGHT);
         let ctx: &egui::Context = ui.ctx();
         if !self.started {

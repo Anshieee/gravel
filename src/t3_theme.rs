@@ -94,3 +94,45 @@ pub fn apply(ctx: &egui::Context, p: &Palette) {
 
     ctx.set_style(style);
 }
+
+
+/// Bold face name registered by [`install_fonts`].
+pub fn bold(size: f32) -> egui::FontId {
+    egui::FontId::new(size, egui::FontFamily::Name("Inter-Bold".into()))
+}
+
+pub fn medium(size: f32) -> egui::FontId {
+    egui::FontId::new(size, egui::FontFamily::Name("Inter-Medium".into()))
+}
+
+/// T3 Code ships Inter (variable, SIL OFL 1.1) as its sans face and resolves
+/// its monospace from a system stack, which on the reference box is DejaVu
+/// Sans Mono. Bundle static Inter weights and DejaVu Sans Mono so rendering
+/// does not depend on what the machine has installed.
+pub fn install_fonts(ctx: &egui::Context) {
+    use egui::{FontData, FontDefinitions, FontFamily};
+    let mut fonts = FontDefinitions::default();
+    let faces: [(&str, &[u8]); 5] = [
+        ("Inter-Regular", include_bytes!("../assets/fonts/Inter-Regular.ttf")),
+        ("Inter-Medium", include_bytes!("../assets/fonts/Inter-Medium.ttf")),
+        ("Inter-Bold", include_bytes!("../assets/fonts/Inter-Bold.ttf")),
+        ("Inter-Italic", include_bytes!("../assets/fonts/Inter-Italic.ttf")),
+        ("DejaVuSansMono", include_bytes!("../assets/fonts/DejaVuSansMono.ttf")),
+    ];
+    for (name, bytes) in faces {
+        fonts
+            .font_data
+            .insert(name.to_owned(), std::sync::Arc::new(FontData::from_static(bytes)));
+    }
+    let prop = fonts.families.entry(FontFamily::Proportional).or_default();
+    prop.insert(0, "Inter-Regular".to_owned());
+    let mono = fonts.families.entry(FontFamily::Monospace).or_default();
+    mono.insert(0, "DejaVuSansMono".to_owned());
+    fonts
+        .families
+        .insert(FontFamily::Name("Inter-Bold".into()), vec!["Inter-Bold".into(), "Inter-Regular".into()]);
+    fonts
+        .families
+        .insert(FontFamily::Name("Inter-Medium".into()), vec!["Inter-Medium".into(), "Inter-Regular".into()]);
+    ctx.set_fonts(fonts);
+}

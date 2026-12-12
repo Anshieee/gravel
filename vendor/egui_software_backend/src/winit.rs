@@ -733,9 +733,28 @@ impl<EguiApp: App, EguiAppFactory: FnMut(Context) -> EguiApp>
                 elwt.exit();
             }
             _ => {
+                let dbg = std::env::var_os("WB_INPUT_DEBUG").is_some();
+                if dbg {
+                    match &window_event {
+                        WindowEvent::MouseInput { state, button, .. } => {
+                            std::eprintln!("WIT: MouseInput {:?} {:?}", state, button);
+                        }
+                        WindowEvent::CursorEntered { .. } => std::eprintln!("WIT: CursorEntered"),
+                        WindowEvent::CursorLeft { .. } => std::eprintln!("WIT: CursorLeft"),
+                        WindowEvent::Focused(f) => std::eprintln!("WIT: Focused {}", f),
+                        _ => {}
+                    }
+                }
                 let response = self
                     .egui_winit
                     .on_window_event(self.window.deref(), &window_event);
+                if dbg && matches!(window_event, WindowEvent::MouseInput { .. }) {
+                    std::eprintln!(
+                        "WIT: forwarded repaint={} consumed={}",
+                        response.repaint,
+                        response.consumed
+                    );
+                }
 
                 if response.repaint {
                     // Redraw when egui says it's necessary (e.g., mouse move, key press):

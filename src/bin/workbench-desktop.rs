@@ -5196,8 +5196,36 @@ fn t3_markdown(ui: &mut egui::Ui, text: &str) {
                 let tbl_avail = ui.available_width();
                 let bar_debug = std::env::var_os("WB_TABLE_BAR_DEBUG").is_some();
                 let rect_before = ui.min_rect();
+                // The transcript lives inside a vertical ScrollArea, whose
+                // content ui is bounded by the viewport height. Once the card
+                // is taller than that bound, ui.available_height() here is
+                // negative, and a horizontal ScrollArea subtracts the bar width
+                // from that negative height, so its inner rect comes back
+                // inverted ([[488,148]-[1038,134]]) and every hit test inside
+                // the table lies. Hand the table an unbounded height: its
+                // vertical axis is content driven (auto_shrink y, no vertical
+                // direction), so the rect it finally allocates is the table's
+                // own height, never this bound.
+                // Height is the table's own measured content, never available
+                // space and never infinity: the transcript's ScrollArea bounds
+                // this ui by the viewport, so available height here goes
+                // negative once the card is tall, and a horizontal ScrollArea
+                // turns a negative height into an inverted inner rect. Last
+                // frame's content height is the only honest number available
+                // before the grid is laid out, and one frame later it is exact.
+                let tbl_h_key = egui::Id::new(("t3_tbl_h", table.len(), ui.id()));
+                let tbl_h: f32 = ui.data(|d| d.get_temp(tbl_h_key)).unwrap_or(0.0);
+                let tbl_bound = if tbl_h > 0.0 { tbl_h + 20.0 } else { 420.0 };
+                let tbl_top = ui.cursor().min;
                 let tbl_out = ui
-                    .scope(|ui| {
+                    .scope_builder(
+                        egui::UiBuilder::new()
+                            .max_rect(egui::Rect::from_min_size(
+                                tbl_top,
+                                egui::vec2(tbl_avail.max(1.0), tbl_bound),
+                            ))
+                            .layout(egui::Layout::top_down(egui::Align::LEFT)),
+                        |ui| {
                         // T3 draws a thin rounded thumb on the card colour. The
                         // theme paints the trough and the idle handle the same
                         // colour as the card, which hides the bar entirely, so
@@ -5286,6 +5314,27 @@ fn t3_markdown(ui: &mut egui::Ui, text: &str) {
                     })
                     })
                     .inner;
+                ui.data_mut(|d| d.insert_temp(tbl_h_key, tbl_out.content_size.y));
+                // Invariant: the height this table actually takes must be
+                // finite and inside the window. An inverted or unbounded rect
+                // makes hit testing lie and cost two runs already, so it can
+                // never pass silently.
+                {
+                    let after = ui.min_rect();
+                    let used_h = after.bottom() - rect_before.bottom();
+                    let win = ui.ctx().content_rect();
+                    let bad = !used_h.is_finite()
+                        || used_h <= 0.0
+                        || used_h > win.height() + 1.0
+                        || !tbl_out.inner_rect.min.x.is_finite()
+                        || !tbl_out.inner_rect.min.y.is_finite();
+                    if bad {
+                        eprintln!(
+                            "RECT-INVARIANT-FAIL used_h={} inner={:?} content={:?} window={:?}",
+                            used_h, tbl_out.inner_rect, tbl_out.content_size, win
+                        );
+                    }
+                }
                 if bar_debug {
                     let after = ui.min_rect();
                     let strip = egui::Rect::from_min_max(
@@ -5400,17 +5449,47 @@ fn t3_message(ui: &mut egui::Ui, role: &str, text: &str, id: i64, expanded: bool
                                 }
                                 clicked = resp.clicked();
                                 if std::env::var_os("WB_SHOWLESS_DEBUG").is_some() {
-                                    eprintln!(
-                                        "show less frame: hovered={} clicked={} rect={:?} clip={:?} interact_pos={:?}",
-                                        resp.hovered(),
-                                        clicked,
-                                        resp.rect,
-                                        ui.clip_rect(),
-                                        resp.interact_pointer_pos()
-                                    );
+                                    let (pressed, down, ipp) = ui.ctx().input(|i| {
+                                        (
+                                            i.pointer.any_pressed(),
+                                            i.pointer.any_down(),
+                                            i.pointer.interact_pos(),
+                                        )
+                                    });
+                                    let drag_id = ui.ctx().dragged_id();
+                                    let down_on = resp.is_pointer_button_down_on();
+                                    let released = ui.ctx().input(|i| i.pointer.any_released());
+                                    let drag_rects = drag_id
+                                        .and_then(|d| ui.ctx().read_response(d))
+                                        .map(|r| (r.rect, r.interact_rect));
+                                    if pressed || down || clicked || resp.hovered() || released {
+                                        eprintln!(
+                                            "show less: hovered={} clicked={} down_on={} pressed={} down={} released={} ptr={:?} contains={} dragged_id={:?} drag_rects={:?} my_id={:?} using_ptr={}",
+                                            resp.hovered(),
+                                            clicked,
+                                            down_on,
+                                            pressed,
+                                            down,
+                                            released,
+                                            ipp,
+                                            ui.rect_contains_pointer(hit),
+                                            drag_id.map(|d| d.short_debug_format()),
+                                            drag_rects,
+                                            ui.id().with("show_less").short_debug_format(),
+                                            ui.ctx().is_using_pointer()
+                                        );
+                                    }
                                 }
                             });
-                            clicked
+                            // `frame.inner` means "this card still needs to be
+                            // expanded": returning the click through it made the
+                            // collapsed overlay (fade + "Show full message") paint
+                            // on top of the expanded card and swallowed the toggle.
+                            // Report it here instead, and report false.
+                            if clicked {
+                                toggle = true;
+                            }
+                            false
                         } else {
                             // Draw into a clipped child so the bubble keeps a
                             // fixed height, then ask the child how tall the
@@ -5755,6 +5834,14 @@ fn t3_message(ui: &mut egui::Ui, role: &str, text: &str, id: i64, expanded: bool
             .scroll_bar_visibility(egui::scroll_area::ScrollBarVisibility::AlwaysHidden)
             .auto_shrink([false, false])
             .stick_to_bottom(true)
+            // T3's transcript is a web view: it never drags its content to
+            // scroll. Leaving drag on also makes this area's background widget
+            // take the press that belongs to a control inside it, so the
+            // control sees hover but never a click.
+            .scroll_source(egui::scroll_area::ScrollSource {
+                drag: false,
+                ..Default::default()
+            })
             .show(ui, |ui| {
                 let Some(snapshot) = self
                     .snapshot
@@ -6890,6 +6977,34 @@ impl egui_software_backend::App for DesktopApp {
         }
         t3_theme::apply(&theme_ctx, &t3_theme::LIGHT);
         let ctx: &egui::Context = ui.ctx();
+        if std::env::var_os("WB_INPUT_DEBUG").is_some() {
+            let (pressed, down, released, clicked, pos, latest, has, nev, ptrbtn) = ctx.input(|i| {
+                (
+                    i.pointer.any_pressed(),
+                    i.pointer.any_down(),
+                    i.pointer.any_released(),
+                    i.pointer.any_click(),
+                    i.pointer.interact_pos(),
+                    i.pointer.latest_pos(),
+                    i.pointer.has_pointer(),
+                    i.raw.events.len(),
+                    i.raw
+                        .events
+                        .iter()
+                        .filter(|e| matches!(e, egui::Event::PointerButton { .. }))
+                        .count(),
+                )
+            });
+            use std::sync::atomic::{AtomicU64, Ordering};
+            static TOP_FRAMES: AtomicU64 = AtomicU64::new(0);
+            let n = TOP_FRAMES.fetch_add(1, Ordering::Relaxed) + 1;
+            if pressed || down || released || clicked || ptrbtn > 0 || n % 240 == 0 {
+                eprintln!(
+                    "TOP frame={} pressed={} down={} released={} clicked={} interact_pos={:?} latest_pos={:?} has_pointer={} events={} ptrbtn={}",
+                    n, pressed, down, released, clicked, pos, latest, has, nev, ptrbtn
+                );
+            }
+        }
         if !self.started {
             self.started = true;
             // Opt-in managed startup; remote/HTTPS URLs (and an unchecked

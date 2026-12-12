@@ -21,7 +21,7 @@ is larger than the unit count.
 
 - Units catalogued: 1 of 18
 - Elements catalogued: 14
-- Elements done: 7
+- Elements done: 9
 
 ## Unit 1 — Transcript / thread view (catalogued)
 
@@ -39,9 +39,9 @@ Reference frames: `s02-thread-default`, `f01-footer-default`,
 | Cell wrapping at T3's column widths | done (fixed widths only) | `bar7` |
 | Row hairlines under header and rows | drawn, unverified against T3 | `bar7` |
 | "Show less" placement and both directions | done | `less2-expanded`, `fix-a`, `fix-b` |
-| Assistant message body | not built (no footer, no hover affordances) | `f01` |
-| Assistant footer: copy icon, branch icon, timestamp | not built | `f01` |
-| User footer: timestamp, copy, link glyph | not built | `wide-t3-table2` |
+| Assistant message body | not built: block spacing is short of T3 (first line to heading 35 px vs 41, last bullet to paragraph 26 vs 34); footer exists now | `f01` |
+| Assistant footer: copy icon, branch icon, timestamp | done | `foot2-away`, `foot2-asst-copy-hover` vs `f01` |
+| User footer: timestamp, copy, link glyph | done | `foot2-user-hover`, `foot2-user-copy-hover`, `foot2-user-link-hover` vs `f04-user-icons-hover` |
 | "Scroll to end" pill, hidden and visible states | not built | `wide-t3-table2` |
 | Code fence rendering in the transcript | not built | `s01-fence`, `s11-fence-bottom` |
 | Composer inside the transcript screen | not built as a matched unit | `s05-composer-focus` |
@@ -71,6 +71,11 @@ percentage understates the work rather than overstating it.
 - Transcript wheel-scrolls after `scroll_source.drag = false`: done, offset
   144.4 -> 0.0 (`clean-wheel-before`, `clean-wheel-after`). egui implements no
   keyboard scrolling in ScrollArea, so Page_Up is not a check.
+- Footer rows: both roles render at T3's measured ink positions, the user
+  row appears only while the pointer is over the message or the row itself, and
+  only the hovered icon darkens (196,191,191 -> 123,113,113). The copy icon is
+  wired to the clipboard; the branch and link icons are drawn and hoverable but
+  their actions are not wired (no fork or message-link feature yet).
 - The expanded card's table opens at offset 0 on every collapsed -> expanded
   transition (one-shot reset keyed per message), so the table starts where
   T3 starts. The cause of the jump that made it start at the far edge is
@@ -81,3 +86,14 @@ percentage understates the work rather than overstating it.
 Tracked in `T3-QUIRKS.md`: the collapsed card's bleed past the card edge (we
 match it on purpose), and the fixed-width table columns (a divergence from T3's
 content-driven layout until the three-width captures are done).
+
+Found while measuring the footers, not yet fixed:
+
+- The collapsed card is 129 px tall where T3 clamps at 160 (card rows 151..279
+  against T3's 138..297), so our clamp never engages: the collapsed card's
+  content measures 109 px. The card element is marked done above on the strength
+  of `collapse5`; this height difference means that marking needs revisiting.
+- The transcript column moved 6 px left and the card grew 11 px wider in this
+  run (T3's body ink starts at 314, not 320; the card is 457..1045, not
+  474..1051). The wide table's absolute rect moved with it (probe
+  `vx0=471` was `488`), so `bar7`'s scrollbar comparison needs re-taking.

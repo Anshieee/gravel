@@ -5245,9 +5245,13 @@ fn t3_markdown(ui: &mut egui::Ui, text: &str) {
                             foreground_color: false,
                             ..Default::default()
                         };
-                        let reset_offset = ui
-                            .data(|d| d.get_temp::<bool>(egui::Id::new("t3_tbl_reset")))
-                            .unwrap_or(false);
+                        // WB_NO_RESET disables the one-shot reset so a probe
+                        // run can observe the raw offset the expansion leaves
+                        // behind (see HANDOVER: the jump's cause is unnamed).
+                        let reset_offset = std::env::var_os("WB_NO_RESET").is_none()
+                            && ui
+                                .data(|d| d.get_temp::<bool>(egui::Id::new("t3_tbl_reset")))
+                                .unwrap_or(false);
                         if reset_offset {
                             ui.data_mut(|d| {
                                 d.insert_temp(egui::Id::new("t3_tbl_reset"), false)
@@ -5410,7 +5414,14 @@ fn t3_markdown(ui: &mut egui::Ui, text: &str) {
 /// T3 clamps a long user message to a fixed height, fades its last lines into
 /// the bubble and offers "Show full message". Returns true when the reader
 /// asked to expand or collapse it.
-fn t3_message(ui: &mut egui::Ui, role: &str, text: &str, id: i64, expanded: bool) -> bool {
+fn t3_message(
+    ui: &mut egui::Ui,
+    role: &str,
+    text: &str,
+    id: i64,
+    expanded: bool,
+    created_at: i64,
+) -> bool {
     let pal = t3_theme::LIGHT;
     // Per-message "this card has been expanded before" flag, cleared whenever
     // the card is collapsed so every collapsed -> expanded transition counts.
@@ -5422,8 +5433,9 @@ fn t3_message(ui: &mut egui::Ui, role: &str, text: &str, id: i64, expanded: bool
         "user" => {
             const CLAMP: f32 = 160.0;
             let mut toggle = false;
+            let mut bubble_rect: Option<egui::Rect> = None;
             let available = ui.available_width();
-            let bubble_w = 578.0f32.min(available);
+            let bubble_w = 589.0f32.min(available);
             let pad = (available - bubble_w).max(0.0);
             ui.horizontal(|ui| {
                 ui.add_space(pad);
@@ -5612,17 +5624,151 @@ fn t3_message(ui: &mut egui::Ui, role: &str, text: &str, id: i64, expanded: bool
                         toggle = true;
                     }
                 }
+                bubble_rect = Some(frame.response.rect);
             });
+            // T3's user footer hangs off the bubble's right edge and only
+            // shows while the pointer is over the message or its footer; the
+            // 24 px band below the bubble is where the row lands, so hovering
+            // an icon keeps the row up instead of dismissing it.
+            if let Some(bubble) = bubble_rect {
+                let zone = egui::Rect::from_min_max(
+                    bubble.min,
+                    egui::pos2(bubble.right(), bubble.bottom() + 24.0),
+                );
+                let show = ui.rect_contains_pointer(zone);
+                ui.add_space(5.0);
+                Self::t3_footer(ui, "user", text, id, created_at, bubble.right(), show);
+            }
             toggle
         }
         "tool" | "status" => {
             ui.label(RichText::new(text).monospace().size(12.0).color(pal.text_muted));
             false
         }
+        "assistant" => {
+            Self::t3_markdown(ui, text);
+            // Body ink to footer ink is 17 px in T3; the label's trailing
+            // space and egui's item spacing already add up to 18, so the row
+            // pulls back one pixel to land on the measured gap.
+            ui.add_space(-1.0);
+            Self::t3_footer(ui, "assistant", text, id, created_at, 0.0, true);
+            false
+        }
         _ => {
             Self::t3_markdown(ui, text);
             false
         }
+    }
+}
+
+/// Message time the way T3 prints it: 12-hour clock, no leading zero, e.g.
+/// `5:33 PM`. T3 renders in the browser's zone, which is UTC on the reference
+/// box, so this stays UTC like the rest of the app's timestamps.
+fn format_clock(ts: i64) -> String {
+    let secs = ts.rem_euclid(86_400);
+    let hour24 = secs / 3600;
+    let minute = (secs % 3600) / 60;
+    let hour = match hour24 % 12 {
+        0 => 12,
+        other => other,
+    };
+    let suffix = if hour24 < 12 { "AM" } else { "PM" };
+    format!("{hour}:{minute:02} {suffix}")
+}
+
+/// One footer icon: paints the glyph and reports a click. Resting colour is
+/// T3's footer grey, darkening to the muted text grey while hovered.
+fn t3_footer_icon(
+    ui: &mut egui::Ui,
+    rect: egui::Rect,
+    svg: &str,
+    id: egui::Id,
+    idle: egui::Color32,
+    hot: egui::Color32,
+) -> bool {
+    let resp = ui
+        .interact(rect, id, egui::Sense::click())
+        .on_hover_cursor(egui::CursorIcon::PointingHand);
+    let color = if resp.hovered() { hot } else { idle };
+    icons::paint(ui.painter(), rect, svg, color, 2.0);
+    resp.clicked()
+}
+
+/// T3's message footer row, measured off its frames in
+/// `scripts/parity/FOOTERS.md`. The assistant row is left-aligned to the
+/// transcript column and reads copy, branch, time; the user row hangs off the
+/// bubble's right edge and reads time, copy, link. Lucide's ink starts 2 units
+/// into its 24-unit box, so at T3's 14.4 px icon the glyph sits 1.2 px inside
+/// the box: boxes are placed 1.2 px above the 12 px ink row and the ink lands
+/// on the measured pixels.
+fn t3_footer(
+    ui: &mut egui::Ui,
+    role: &str,
+    text: &str,
+    id: i64,
+    created_at: i64,
+    anchor_right: f32,
+    show: bool,
+) {
+    const BOX: f32 = 13.1;
+    const ROW: f32 = 12.0;
+    const TEXT_DY: f32 = -3.4;
+    let idle = egui::Color32::from_rgb(196, 191, 191);
+    let hot = egui::Color32::from_rgb(123, 113, 113);
+    let galley =
+        ui.painter()
+            .layout_no_wrap(Self::format_clock(created_at), egui::FontId::proportional(12.0), hot);
+    let left = ui.cursor().min.x;
+    let (row, _) =
+        ui.allocate_exact_size(egui::vec2(ui.available_width(), ROW), egui::Sense::hover());
+    if !show {
+        return;
+    }
+    let top = row.top() - 0.55;
+    let at = |x: f32| egui::Rect::from_min_size(egui::pos2(x, top), egui::vec2(BOX, BOX));
+    let text_y = row.top() + TEXT_DY;
+    if role == "user" {
+        ui.painter()
+            .galley(egui::pos2(anchor_right - 61.5 - galley.size().x, text_y), galley, hot);
+        if Self::t3_footer_icon(
+            ui,
+            at(anchor_right - 48.5),
+            icons::COPY,
+            egui::Id::new(("t3_footer_copy", id)),
+            idle,
+            hot,
+        ) {
+            ui.ctx().copy_text(text.to_owned());
+        }
+        Self::t3_footer_icon(
+            ui,
+            at(anchor_right - 22.8),
+            icons::LINK,
+            egui::Id::new(("t3_footer_link", id)),
+            idle,
+            hot,
+        );
+    } else {
+        if Self::t3_footer_icon(
+            ui,
+            at(left + 6.45),
+            icons::COPY,
+            egui::Id::new(("t3_footer_copy", id)),
+            idle,
+            hot,
+        ) {
+            ui.ctx().copy_text(text.to_owned());
+        }
+        Self::t3_footer_icon(
+            ui,
+            at(left + 38.35),
+            icons::REPLY,
+            egui::Id::new(("t3_footer_branch", id)),
+            idle,
+            hot,
+        );
+        ui.painter()
+            .galley(egui::pos2(left + 65.0, text_y), galley, hot);
     }
 }
 
@@ -5917,6 +6063,7 @@ fn t3_message(ui: &mut egui::Ui, role: &str, text: &str, id: i64, expanded: bool
                                 &message.text,
                                 message.id,
                                 expanded,
+                                message.created_at,
                             ) {
                                 toggled_messages.push(message.id);
                             }

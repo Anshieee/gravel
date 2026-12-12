@@ -30,6 +30,11 @@ pub const CLOUD: &str = include_str!("../assets/icons/cloud.svg");
 pub const MINUS: &str = include_str!("../assets/icons/minus.svg");
 pub const SQUARE: &str = include_str!("../assets/icons/square.svg");
 pub const FILE_TEXT: &str = include_str!("../assets/icons/file-text.svg");
+pub const COPY: &str = include_str!("../assets/icons/copy.svg");
+pub const LINK: &str = include_str!("../assets/icons/link.svg");
+/// T3's branch/fork glyph: lucide `reply`, a left arrow with the tail
+/// curving down at its right end (measured 10x7 px of ink at 14.4 px).
+pub const REPLY: &str = include_str!("../assets/icons/reply.svg");
 
 struct Poly {
     pts: Vec<Pos2>,

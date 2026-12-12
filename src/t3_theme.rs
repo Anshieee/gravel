@@ -45,9 +45,11 @@ pub const COMPOSER_WIDTH: f32 = 733.0;
 pub const COMPOSER_HEIGHT: f32 = 109.0;
 pub const HEADER_HEIGHT: f32 = 50.0;
 pub const TRANSCRIPT_LEFT: f32 = 313.0;
-/// Inset from the panel edge to the transcript column: the composer starts at
-/// x=311 in a 1100px reference frame with a 256px sidebar.
-pub const TRANSCRIPT_INSET: f32 = 55.0;
+/// Inset from the scroll viewport's left edge to the transcript column.
+/// Measured: T3's assistant body ink starts at x=314 and the column's text
+/// origin is 313, which is 49 px past the 264 px viewport edge the central
+/// panel gives us (8 px panel margin + 256 px sidebar).
+pub const TRANSCRIPT_INSET: f32 = 49.0;
 
 pub fn hairline(p: &Palette) -> Stroke {
     Stroke::new(1.0, p.hairline)

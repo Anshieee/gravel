@@ -51,3 +51,38 @@ offset reset, fire the toggle on release instead of press, and see whether the
 table still jumps to its far edge on expansion. If it does not, that names the
 cause. Watch the footer icons for the same symptom: if a copy or link icon
 needs two clicks or does nothing on the first, the cause is live again.
+
+## Measured again while building it (run 4, Dec 13)
+
+Built and verified at 1100x780 against `f01-footer-default` and
+`f04-user-icons-hover`. Four things above were off; these are the corrected
+numbers, all re-derived from the same frames.
+
+- **Icon box is 13.1 px, not 14.4.** The runs above are ink, and ink includes
+  the stroke: lucide `copy` is 20 units of path plus one unit of stroke each
+  side, 22 units, so 12 px of measured ink means 22 * s = 12, s = 0.545. At a
+  14.4 px box the copy icon rendered 14 px wide.
+- **The branch glyph is lucide `reply`, not `corner-up-left`.** `reply`'s ink is
+  16 x 11 units (arrowhead 10 units tall, tail dropping 6 at the right end); at
+  0.545 that is 9.8 x 7.1 px, which is the measured 10 x 7.
+  `corner-up-left`'s ink is 16 x 17 units, 10.2 px tall at the same scale, and
+  does not match.
+- **Icons are (196,191,191) at rest, (123,113,113) while hovered.** The
+  "darkest pixel" values above were anti-aliasing samples. The plateau colour is
+  the real one, and `f04` darkens only the copy icon under the pointer.
+- **The user footer is hover-revealed and its space is always reserved.** `f01`
+  has no user footer, `f04` does, and both put the assistant body's first ink at
+  y=349, so the row plus its gap is laid out in both states.
+
+Calibration that landed on the measured pixels (ours, 1100x780): assistant copy
+ink 320..331, branch 353..362, clock 379..424 (T3 379..425, 1 px of font
+metric); user clock 938..983, copy 998..1009, link 1023..1035 (T3 936..983,
+998..1009, 1024..1035). Row ink is 12 px tall in both roles, body ink to footer
+ink is 17 px, bubble bottom to row ink is 11 px. Captures:
+`/tmp/cap/foot2-{away,user-hover,user-copy-hover,user-link-hover,asst-copy-hover,asst-branch-hover}.png`,
+taken by `/tmp/t3ref/footcap.py <tag>`.
+
+Also measured, and it moved the whole column: T3's assistant body ink starts at
+x=314, so the transcript column's text origin is 313 and `TRANSCRIPT_INSET` is
+49 against the 264 px viewport edge the central panel gives us, not 55. The
+user card is 589 px wide (457..1045), not 578.

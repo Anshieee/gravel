@@ -226,3 +226,54 @@ measurements off T3 (glyph runs, gaps, colours, row heights) and the three
 lucide icons to add. Main's steer: park the table-jump cause, and bundle the
 one-line toggle-on-release test into the next probe build instead of spending
 one on it.
+
+## Run 4 (Dec 13): both footer rows, and the column they hang off
+
+Tree clean at the commit below, nothing pushed. Binary `6e5f00b6ca8d`,
+`/tmp/cap/bin.sha` rewritten after the build reported Finished.
+
+Built, to T3's measured pixels (`scripts/parity/FOOTERS.md`, which carries the
+corrections this run measured):
+
+- **Assistant footer** (copy, branch, clock) always visible, left-aligned to the
+  column: copy ink 320..331, branch 353..362, clock 379..424 against T3's
+  320..331, 353..362, 379..425.
+- **User footer** (clock, copy, link) hover-revealed with its space always
+  reserved, right-aligned off the bubble: copy 998..1009 exact, link
+  1023..1035 (T3 1024..1035), clock ends 983 as T3's does.
+- Three lucide icons added for real: `copy`, `link`, `reply`. The branch glyph
+  is `reply`, not `corner-up-left`: measured ink 10 x 7 px, and `reply`'s
+  16 x 11 units at the 0.545 scale T3 uses is 9.8 x 7.1. The icon box is
+  13.1 px, not 14.4 - measured ink includes the stroke.
+- Resting icon colour is the plateau (196,191,191), hover is (123,113,113); the
+  earlier "darkest pixel" figures were anti-aliasing samples.
+
+Column corrections that came with it, because the footer's x positions only mean
+something once the column is right: `TRANSCRIPT_INSET` 55 -> 49 (T3's body ink
+starts at 314, so the text origin is 313 and our viewport edge is 264) and the
+user card 578 -> 589 wide. The card is now 457..1045, exactly T3's.
+
+**Ride-alongs.** The footer icons were the watch point for the wrong-widget
+symptom: neither copy nor link needed a second click, and only the hovered icon
+darkens, so that class has not reappeared. `WB_NO_RESET=1` was added so a probe
+run can see the raw table offset an expansion leaves behind. The toggle-on-
+release experiment from FOOTERS.md was **not** run, because egui already fires
+`clicked()` on release (`potential_click_id` is set on press, the click is
+attributed on release - see the citations above), so "fire the toggle on press"
+does not describe this code and the experiment would test nothing. The parked
+cause stays parked.
+
+**Found while measuring, not fixed** (both recorded in PARITY-CHECKLIST.md):
+
+- The collapsed card is 129 px tall where T3 clamps at 160; our collapsed
+  content measures 109 px, so the clamp never engages. Re-check the "collapsed
+  card" element.
+- The assistant body's block spacing is short of T3: first line to heading is
+  35 px against 41, last bullet to the paragraph 26 against 34, while paragraph
+  line pitch (22) and bullet pitch (26/27) match.
+- Font metric: T3's "5:33 PM" is 47 px in the assistant row and 48 in the user
+  row; ours is 46 in both at Inter 12 px. Under 2 px, unresolved.
+
+**Next**: the Scroll to end pill in both states on the existing `WB_SCROLL_DEBUG`
+probe, then the three-width column captures, then the body block spacing above
+(it is the same markdown path, so it is cheap while the transcript is open).

@@ -6352,13 +6352,23 @@ fn t3_message(ui: &mut egui::Ui, role: &str, text: &str) {
                         if !provider_ok {
                             egui::Frame::NONE
                                 .stroke(egui::Stroke::new(1.0, pal.hairline))
-                                .corner_radius(egui::CornerRadius::same(4))
-                                .inner_margin(egui::Margin::symmetric(4, 0))
+                                .corner_radius(egui::CornerRadius::same(6))
+                                .inner_margin(egui::Margin::symmetric(6, 2))
                                 .show(ui, |ui| {
-                                    ui.label(RichText::new("Unavailable").size(10.0).color(pal.text_muted));
+                                    ui.label(RichText::new("Unavailable").size(11.0).color(pal.text));
                                 });
                         }
-                        ui.label(RichText::new(&model_label).size(12.0).color(pal.text_muted));
+                        ui.label(RichText::new(&model_label).size(13.0).color(pal.text));
+                        if let Some(texture) = provider_mark(ui.ctx(), &thread.provider) {
+                            let (mark_rect, _) =
+                                ui.allocate_exact_size(egui::vec2(15.0, 15.0), egui::Sense::hover());
+                            ui.painter().image(
+                                texture,
+                                mark_rect,
+                                egui::Rect::from_min_max(egui::pos2(0.0, 0.0), egui::pos2(1.0, 1.0)),
+                                pal.text,
+                            );
+                        }
                     });
                 });
                 if too_long {
@@ -6392,6 +6402,30 @@ fn t3_message(ui: &mut egui::Ui, role: &str, text: &str) {
             self.try_send_composer(ctx);
         }
     }
+}
+
+thread_local! {
+    /// Provider marks are rasterised registry icons, tinted at paint time.
+    static PROVIDER_MARK: std::cell::RefCell<Option<egui::TextureHandle>> =
+        const { std::cell::RefCell::new(None) };
+}
+
+fn provider_mark(ctx: &egui::Context, provider: &str) -> Option<egui::TextureId> {
+    match provider {
+        "codex" | "codex-acp" => {}
+        _ => return None,
+    }
+    PROVIDER_MARK.with(|cell| {
+        let mut slot = cell.borrow_mut();
+        if slot.is_none() {
+            let bytes = include_bytes!("../../assets/provider/codex-white.png");
+            let image = image::load_from_memory(bytes).ok()?.to_rgba8();
+            let size = [image.width() as usize, image.height() as usize];
+            let pixels = egui::ColorImage::from_rgba_unmultiplied(size, image.as_raw());
+            *slot = Some(ctx.load_texture("provider-codex", pixels, egui::TextureOptions::LINEAR));
+        }
+        slot.as_ref().map(|texture| texture.id())
+    })
 }
 
 /// Decode the window icon PNG into egui's icon form.

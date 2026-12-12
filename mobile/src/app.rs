@@ -688,6 +688,12 @@ enum Command {
         instance_id: String,
         generation: u64,
     },
+    ThreadSearch {
+        origin: Url,
+        token: Option<String>,
+        query: String,
+        generation: u64,
+    },
     UpdateLanguage {
         origin: Url,
         token: Option<String>,
@@ -1033,6 +1039,10 @@ enum Msg {
     RuntimeLimits {
         generation: u64,
         result: Result<Vec<crate::RuntimeModeLimit>, ApiError>,
+    },
+    ThreadSearch {
+        generation: u64,
+        result: Result<Vec<i64>, ApiError>,
     },
     LanguageSaved {
         generation: u64,
@@ -2286,6 +2296,16 @@ fn spawn_command(
                     crate::fetch_runtime_mode_limits(&origin, token.as_deref(), &instance_id).await;
                 Msg::RuntimeLimits { generation, result }
             }
+            Command::ThreadSearch {
+                origin,
+                token,
+                query,
+                generation,
+            } => {
+                let result =
+                    crate::search_thread_ids(&client, &origin, token.as_deref(), &query).await;
+                Msg::ThreadSearch { generation, result }
+            }
             Command::UpdateLanguage {
                 origin,
                 token,
@@ -2641,6 +2661,11 @@ pub struct MobileApp {
     threads_newest_first: bool,
     saved_views: Vec<crate::SavedThreadView>,
     view_name_input: String,
+    /// Persisted Threads-list project scope (upstream's saved
+    /// `{environmentId, projectKey}` scope, single-environment edition).
+    threads_scope_project: Option<i64>,
+    search_hits: std::collections::HashSet<i64>,
+    search_hits_for: String,
     row_drag_active: bool,
     schedules: Vec<ScheduleView>,
     schedules_loaded: bool,
@@ -2702,10 +2727,12 @@ impl MobileApp {
         let mut label_input = String::new();
         let saved_token = store.token().map(str::to_owned);
         let mut saved_views: Vec<crate::SavedThreadView> = Vec::new();
+        let mut threads_scope_project: Option<i64> = None;
         if let Some(profile) = store.profile() {
             server_url_input.clone_from(&profile.server_url);
             label_input.clone_from(&profile.label);
             saved_views.clone_from(&profile.saved_views);
+            threads_scope_project = profile.threads_scope_project_id;
         }
 
         let mut app = Self {
@@ -2903,6 +2930,9 @@ impl MobileApp {
             threads_newest_first: true,
             saved_views,
             view_name_input: String::new(),
+            threads_scope_project,
+            search_hits: std::collections::HashSet::new(),
+            search_hits_for: String::new(),
             row_drag_active: false,
             schedules: Vec::new(),
             schedules_loaded: false,
@@ -3101,6 +3131,7 @@ impl MobileApp {
             device_id: self.device_id,
             access: self.access.clone(),
             saved_views: self.saved_views.clone(),
+            threads_scope_project_id: self.threads_scope_project,
         };
         if let Err(error) = self.store.save(profile, self.token.as_deref()) {
             let message =
@@ -4496,6 +4527,24 @@ impl MobileApp {
             origin: self.origin.clone().expect("ready implies origin"),
             token: self.token.clone(),
             instance_id: provider,
+            generation: self.generation,
+        });
+    }
+
+    fn fetch_thread_search(&mut self) {
+        if !self.ready() || self.busy("thread-search") {
+            return;
+        }
+        let query = self.threads_search.trim().to_string();
+        if query.is_empty() {
+            return;
+        }
+        self.search_hits_for.clone_from(&query);
+        self.pending.insert("thread-search".into());
+        self.spawn(Command::ThreadSearch {
+            origin: self.origin.clone().expect("ready implies origin"),
+            token: self.token.clone(),
+            query,
             generation: self.generation,
         });
     }
@@ -8474,6 +8523,24 @@ impl MobileApp {
                         }
                     }
                 }
+                Msg::ThreadSearch { generation, result } => {
+                    self.pending.remove("thread-search");
+                    if generation != self.generation {
+                        continue;
+                    }
+                    match result {
+                        Ok(ids) => {
+                            self.search_hits = ids.into_iter().collect();
+                        }
+                        Err(error) => {
+                            self.search_hits.clear();
+                            if error.unauthorized {
+                                self.on_unauthorized(error);
+                            }
+                            // Non-auth failures fall back to local matching.
+                        }
+                    }
+                }
                 Msg::LanguageSaved { generation, result } => {
                     self.pending.remove("language");
                     if generation != self.generation {
@@ -9404,10 +9471,41 @@ impl MobileApp {
             return;
         }
         ui.label(self.connection_line());
+        // Project scope menu (All-threads screen only; per-project
+        // screens are already scoped by navigation). The choice
+        // persists device-locally like upstream's saved scope.
+        if filter.is_none() {
+            let scope_label = self
+                .threads_scope_project
+                .and_then(|id| self.projects.iter().find(|project| project.id == id))
+                .map_or_else(|| "All projects".to_string(), |project| project.name.clone());
+            let mut chosen_scope: Option<Option<i64>> = None;
+            egui::ComboBox::from_id_salt("threads-project-scope")
+                .selected_text(scope_label)
+                .show_ui(ui, |ui| {
+                    if ui
+                        .selectable_label(self.threads_scope_project.is_none(), "All projects")
+                        .clicked()
+                    {
+                        chosen_scope = Some(None);
+                    }
+                    for project in self.projects.clone() {
+                        let selected = self.threads_scope_project == Some(project.id);
+                        if ui.selectable_label(selected, &project.name).clicked() {
+                            chosen_scope = Some(Some(project.id));
+                        }
+                    }
+                });
+            if let Some(scope) = chosen_scope {
+                self.threads_scope_project = scope;
+                self.persist();
+            }
+        }
+        let effective_scope = filter.or(self.threads_scope_project);
         let project_threads: Vec<Thread> = self
             .threads
             .iter()
-            .filter(|t| filter.is_none_or(|id| t.project_id == id))
+            .filter(|t| effective_scope.is_none_or(|id| t.project_id == id))
             .cloned()
             .collect();
         // Search + status chips + sort (client-side over the fetched
@@ -9509,12 +9607,26 @@ impl MobileApp {
         if save_view {
             self.save_current_view();
         }
-        let threads = crate::filter_threads(
+        // Server search hits (title + message content) union with the
+        // local title/provider/model predicate, upstream-style.
+        if !self.threads_search.trim().is_empty()
+            && self.search_hits_for != self.threads_search.trim()
+        {
+            self.fetch_thread_search();
+        }
+        let mut threads = crate::filter_threads(
             &project_threads,
-            &self.threads_search,
+            "",
             &self.threads_status,
             self.threads_newest_first,
         );
+        if !self.threads_search.trim().is_empty() {
+            let query = self.threads_search.clone();
+            threads.retain(|thread| {
+                crate::thread_matches_query(thread, &query)
+                    || self.search_hits.contains(&thread.id)
+            });
+        }
         if big_button(
             ui,
             match filter {

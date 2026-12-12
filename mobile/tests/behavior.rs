@@ -18,7 +18,7 @@ use workbench_mobile::{
     fetch_agent_awareness_deliveries, fetch_agent_awareness_devices, fetch_archived_threads,
     fetch_issue_detail, fetch_issue_trackers, fetch_lists, fetch_older_issue_comments,
     answer_workflow_question, cancel_workflow_run, fetch_run_diff, fetch_schedules, fetch_scope_issues, fetch_snapshot,
-    decode_image_rgba, extract_zip_entry, fetch_file_bytes, fetch_thread_files, fetch_thread_forge,
+    decode_image_rgba, extract_zip_entry, fetch_file_bytes, fetch_thread_files, fetch_thread_forge, search_thread_ids,
     fetch_thread_image, fetch_workflow_questions, fetch_workflow_run, fetch_workflow_runs,
     parse_epub, parse_zip_entries,
     fetch_terminal_session_for, fetch_terminal_sessions, remove_queued_prompt,
@@ -228,6 +228,13 @@ fn handle(
         );
     } else if path == "/api/v1/threads/7/schedules/5/stop" && method == "POST" {
         respond(stream, "204 No Content", "text/plain", "");
+    } else if path.starts_with("/api/v1/search?") {
+        respond(
+            stream,
+            "200 OK",
+            "application/json",
+            r#"[{"thread_id":7,"title":"Review","project":"Repo","archived":false,"message_id":9,"excerpt":"frobnicate"},{"thread_id":8,"title":"Old","project":"Repo","archived":true,"message_id":null,"excerpt":"frobnicate"}]"#,
+        );
     } else if path == "/api/v1/threads/7/runs/3/diff" {
         respond(
             stream,
@@ -1501,6 +1508,23 @@ async fn run_diff_fetch_and_restore_hit_documented_endpoints() {
     assert_eq!(
         restore.authorization.as_deref(),
         Some(format!("Bearer {DEVICE_TOKEN}").as_str())
+    );
+    stub.shutdown();
+}
+
+#[tokio::test]
+async fn thread_search_hits_endpoint_and_filters_archived() {
+    let stub = start_stub();
+    let client = http_client().unwrap();
+    let ids = search_thread_ids(&client, &stub.base, Some(DEVICE_TOKEN), "frobnicate")
+        .await
+        .unwrap();
+    assert_eq!(ids, vec![7]);
+    let seen = stub.recorded();
+    assert!(
+        seen.iter().any(|call| call.method == "GET"
+            && call.path.starts_with("/api/v1/search?q=")),
+        "{seen:?}"
     );
     stub.shutdown();
 }

@@ -2633,6 +2633,49 @@ pub fn writable_for_runtime_mode(mode: &str) -> bool {
     mode != "approval-required"
 }
 
+#[derive(Debug, Deserialize)]
+struct SearchHitView {
+    thread_id: i64,
+    #[serde(default)]
+    archived: bool,
+}
+
+/// Server-side thread search (`GET /api/v1/search?q=…`): matches thread
+/// titles AND message content host-side. Returns non-archived hit
+/// thread ids for the Threads screen to union with its local
+/// title/provider/model predicate (upstream's `useThreadListSearchMatches`
+/// split: server matches + client filtering).
+pub async fn search_thread_ids(
+    client: &Client,
+    origin: &Url,
+    token: Option<&str>,
+    query: &str,
+) -> Result<Vec<i64>, ApiError> {
+    let mut encoded = String::with_capacity(query.len());
+    for byte in query.bytes() {
+        match byte {
+            b'A'..=b'Z' | b'a'..=b'z' | b'0'..=b'9' | b'-' | b'_' | b'.' | b'~' => {
+                encoded.push(byte as char)
+            }
+            other => encoded.push_str(&format!("%{other:02X}")),
+        }
+    }
+    let hits: Vec<SearchHitView> = request_json(
+        client,
+        Method::GET,
+        origin,
+        token,
+        &format!("/search?q={encoded}"),
+        None,
+    )
+    .await?;
+    Ok(hits
+        .into_iter()
+        .filter(|hit| !hit.archived)
+        .map(|hit| hit.thread_id)
+        .collect())
+}
+
 /// Local usage counts derived from the lists the client already caches
 /// (providers/projects/threads), mirroring the web Usage panel's local
 /// counts. The server records no token usage, so this never estimates
@@ -7287,6 +7330,10 @@ pub struct StoredProfile {
     /// Named Threads-list filter presets (device-local).
     #[serde(default)]
     pub saved_views: Vec<SavedThreadView>,
+    /// Persisted Threads-list project scope (upstream's saved
+    /// `{environmentId, projectKey}` scope, single-environment edition).
+    #[serde(default)]
+    pub threads_scope_project_id: Option<i64>,
 }
 
 /// A named preset of Threads-list filters, persisted in the profile.
@@ -7306,23 +7353,30 @@ pub struct SavedThreadView {
 /// title/provider/model plus an exact status match (empty = any),
 /// ordered by id (the mobile Thread shape carries no timestamps, so
 /// id is the recency proxy — same convention as the Archived screen).
+/// Local (client-side) search match over title/provider/model fields.
+/// Message-content matching is the server search's job (see
+/// `search_thread_ids`); the Threads screen unions the two.
+pub fn thread_matches_query(thread: &Thread, query: &str) -> bool {
+    let query = query.trim().to_lowercase();
+    query.is_empty()
+        || thread.title.to_lowercase().contains(&query)
+        || thread.provider.to_lowercase().contains(&query)
+        || thread
+            .model
+            .as_deref()
+            .is_some_and(|model| model.to_lowercase().contains(&query))
+}
+
 pub fn filter_threads(
     threads: &[Thread],
     query: &str,
     status: &str,
     newest_first: bool,
 ) -> Vec<Thread> {
-    let query = query.trim().to_lowercase();
     let mut out: Vec<Thread> = threads
         .iter()
         .filter(|thread| {
-            (query.is_empty()
-                || thread.title.to_lowercase().contains(&query)
-                || thread.provider.to_lowercase().contains(&query)
-                || thread
-                    .model
-                    .as_deref()
-                    .is_some_and(|model| model.to_lowercase().contains(&query)))
+            thread_matches_query(thread, query)
                 && (status.is_empty() || thread.status == status)
         })
         .cloned()
@@ -7971,6 +8025,7 @@ Binary files a/pic.png and b/pic.png differ
             label: "Phone".into(),
             device_id: Some(7),
             access: Some("operator".into()),
+            threads_scope_project_id: Some(2),
             saved_views: vec![SavedThreadView {
                 name: "Mine".into(),
                 query: "alp".into(),
@@ -8026,6 +8081,7 @@ Binary files a/pic.png and b/pic.png differ
                     device_id: None,
                     access: None,
                     saved_views: Vec::new(),
+                    threads_scope_project_id: None,
                 },
                 Some("t"),
             )
@@ -8062,6 +8118,7 @@ Binary files a/pic.png and b/pic.png differ
                         status: "running".into(),
                         newest_first: false,
                     }],
+                    threads_scope_project_id: Some(3),
                 },
                 Some("t"),
             )
@@ -8099,6 +8156,12 @@ Binary files a/pic.png and b/pic.png differ
         assert_eq!(ids(filter_threads(&threads, "", "running", false)), [2]);
         assert_eq!(ids(filter_threads(&threads, "alp", "completed", false)), [3]);
         assert!(filter_threads(&threads, "zzz", "", false).is_empty());
+        // The local predicate unions with server search hits in the UI.
+        assert!(thread_matches_query(&threads[0], "alp"));
+        assert!(thread_matches_query(&threads[1], "CLAUDE"));
+        assert!(thread_matches_query(&threads[2], "gpt-y"));
+        assert!(!thread_matches_query(&threads[1], "alp"));
+        assert!(thread_matches_query(&threads[1], ""));
     }
 
     // -- new-task flow (PARITY §3) -------------------------------------------

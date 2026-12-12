@@ -1,5 +1,73 @@
 # Workbench parity tracker
 
+## Handoff (2026-12-12, Desktop editor desync fix batch)
+
+Current exact status-column counts: **158 Exercised / 328 Partial /
+26 Pending / 0 Unverified** (total 512; unchanged — batch 27
+flipped no row). Suites green: workspace 407 unit (+2 ignored) /
+3 bin / 138 HTTP / 3 i18n, desktop-bin 11 (`--features desktop`);
+mobile 84 unit / 18 behavior. Worktree clean at this commit.
+No push/PR; main untouched. Parked by instruction: diff-comment
+store, crash-log endpoint (server decision), desktop
+renderer/memory work (owner decision on the 100 MB target
+pending relay — no touch).
+
+Item 1 (own commit `7d02665`): fixed the desktop thread-settings
+desync recorded in batch 26. Mechanism: `select_thread`
+early-returned on unchanged numeric id, but ids collide across
+servers, so after a catalog switch to a different server the
+editor kept the previous server's title/provider/model (and the
+composer draft survived too, contrary to the code's own stated
+intent). Reproduced first on the two-scratch-server setup
+(batch26-gui/11: header "B thread" on server B, Title field
+still "A thread"). Fix is client-only: a connection generation
+bumped on every Connect keys the editor seed as
+(generation, thread_id); `Msg::Connect` Ok now reselects the
+current thread so reseeding runs (the auto-select path only
+fires when nothing is selected). Same-connection polls still
+never overwrite edits. Regression test
+`editor_reseeds_on_connection_switch_same_thread_id`; GUI
+re-verified (batch26-gui/13: Title reads "B thread" after the
+switch). No server change was needed.
+
+Item 2 (next-one-piece-from-Exercised scan): **nothing qualifies
+today** — no row flips without a server change, an owner-held
+credential, or a manufactured proof. Closest three, each with
+its blocker:
+1. `sshEnvironment` onboarding (§2): gap is verbatim "no SSH
+   environment onboarding"; tunnel spawn exists
+   (`src/tunnel.rs` shells to system ssh; desktop could spawn
+   the sibling `workbench tunnel` like the managed server).
+   Needs onboarding UI + profile store + one credentialed SSH
+   target: this VM's sshd answers on :22 but `t3code@127.0.0.1`
+   has no usable key (publickey denied) and minting/trusting
+   keys in the owner's VM auth config is out of bounds without
+   the owner's go-ahead. With a throwaway keypair approved (or
+   an owner-provided test host), buildable + GUI-verifiable in
+   one batch.
+2. `notificationBadge` aggregation (§2): code change is small
+   (sum snapshot approvals across threads on a slow sweep;
+   title already renders the count), but GUI proof needs ≥2
+   threads with live pending approvals and no app-server
+   approval fixture exists (no test manufactures a
+   PendingApproval). Needs protocol fixture work first.
+3. Individual session import (§9): `agent_sessions_import`
+   (`src/ws.rs`) is bulk-by-project only — per-session
+   selection needs a payload extension (sessionIds) = server
+   logic change (name per rules; today's approved change is
+   spent) plus selection UI on `/welcome`.
+Near-miss: `_chat.settings.access` inline admin — upstream
+page is behind the pairing wall on the live 3773 instance
+(verified: headless nav lands on /pair), and comparing it
+would mean touching live state.
+
+Next three batches (re-scan by weight): (a) mobile PR
+completion over existing `pullRequests.*` (confirm merge
+semantics first), (b) mobile Settings-stack screens over
+existing config WS, (c) desktop GUI exercise of previously
+unclicked surfaces (palette Ctrl+K with focus recipe,
+notifications inbox, run-diff window, fullscreen toggle).
+
 ## Handoff (2026-12-12, Desktop connection catalog batch)
 
 Current exact status-column counts: **158 Exercised / 328 Partial /

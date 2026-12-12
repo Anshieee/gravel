@@ -38,7 +38,7 @@ use crate::{
     PullRequestDetailView, ShortcutView,
     PullRequestRefView, ScheduleView, SessionStore, Snapshot, SourceProviderInfo,
     TerminalCommand,
-    TerminalSessionView, TerminalStreamEvent, Thread, ThreadFilesView,
+    TelemetryHistoryView, TerminalSessionView, TerminalStreamEvent, Thread, ThreadFilesView,
     ThreadGitView, TrackerAvailability, TrackerProbe, WorkflowDefinitionsView, ZipEntryView,
     WorkflowQuestionView, WorkflowRunDetailView, WorkflowRunSummaryView,
     access_allows_mutation, add_local_project, agent_awareness_device_id, browse_directory_path,
@@ -55,6 +55,7 @@ use crate::{
     decide_approval, discover_source_control, fetch_archived_threads, fetch_folder_browse,
     fetch_agent_awareness_activity, fetch_agent_awareness_deliveries, fetch_agent_awareness_devices,
     fetch_host_resources, fetch_issue_detail, fetch_issue_trackers, fetch_keybindings, fetch_lists,
+    fetch_resource_telemetry_history,
     fetch_new_projects_root, fetch_process_diagnostics,
     fetch_older_issue_comments, fetch_project_branches, fetch_scope_issues,
     fetch_server_config_summary, fetch_snapshot, fetch_thread_files, fetch_thread_forge,
@@ -689,6 +690,11 @@ enum Command {
         token: Option<String>,
         generation: u64,
     },
+    TelemetryHistory {
+        origin: Url,
+        token: Option<String>,
+        generation: u64,
+    },
     Diagnostics {
         origin: Url,
         token: Option<String>,
@@ -1022,6 +1028,10 @@ enum Msg {
     Keybindings {
         generation: u64,
         result: Result<Vec<KeybindingView>, ApiError>,
+    },
+    TelemetryHistory {
+        generation: u64,
+        result: Result<TelemetryHistoryView, ApiError>,
     },
     Diagnostics {
         generation: u64,
@@ -2270,6 +2280,16 @@ fn spawn_command(
                 let result = fetch_keybindings(&client, &origin, token.as_deref()).await;
                 Msg::Keybindings { generation, result }
             }
+            Command::TelemetryHistory {
+                origin,
+                token,
+                generation,
+            } => {
+                let result =
+                    fetch_resource_telemetry_history(&origin, token.as_deref(), 300_000, 15_000)
+                        .await;
+                Msg::TelemetryHistory { generation, result }
+            }
             Command::Diagnostics {
                 origin,
                 token,
@@ -2598,6 +2618,8 @@ pub struct MobileApp {
     keybindings: Vec<KeybindingView>,
     keybindings_loaded: bool,
     diag_processes: Option<ProcessDiagnosticsView>,
+    diag_history: Option<TelemetryHistoryView>,
+    diag_history_error: Option<String>,
     diag_host: Option<HostResourcesView>,
     diag_error: Option<String>,
     diag_loaded: bool,
@@ -2842,6 +2864,8 @@ impl MobileApp {
             keybindings_loaded: false,
             server_config_error: None,
             diag_processes: None,
+            diag_history: None,
+            diag_history_error: None,
             diag_host: None,
             diag_error: None,
             diag_loaded: false,
@@ -3227,6 +3251,21 @@ impl MobileApp {
             token: self.token.clone(),
             generation,
         });
+        self.fetch_telemetry_history();
+    }
+
+    /// Bucketed resource history over the host's 1s sampler ring
+    /// (started on first use host-side; 5-minute window, 15s buckets).
+    fn fetch_telemetry_history(&mut self) {
+        if self.busy("diag-history") || !self.ready() {
+            return;
+        }
+        self.pending.insert("diag-history".into());
+        self.spawn(Command::TelemetryHistory {
+            origin: self.origin.clone().expect("ready implies origin"),
+            token: self.token.clone(),
+            generation: self.generation,
+        });
     }
 
     fn refresh_diagnostics(&mut self) {
@@ -3386,6 +3425,8 @@ impl MobileApp {
         self.keybindings.clear();
         self.keybindings_loaded = false;
         self.diag_processes = None;
+        self.diag_history = None;
+        self.diag_history_error = None;
         self.diag_host = None;
         self.diag_error = None;
         self.diag_loaded = false;
@@ -8375,6 +8416,25 @@ impl MobileApp {
                         }
                     }
                 }
+                Msg::TelemetryHistory { generation, result } => {
+                    self.pending.remove("diag-history");
+                    if generation != self.generation {
+                        continue;
+                    }
+                    match result {
+                        Ok(history) => {
+                            self.diag_history = Some(history);
+                            self.diag_history_error = None;
+                        }
+                        Err(error) => {
+                            if error.unauthorized {
+                                self.on_unauthorized(error);
+                            } else {
+                                self.diag_history_error = Some(error.message);
+                            }
+                        }
+                    }
+                }
                 Msg::Keybindings { generation, result } => {
                     self.pending.remove("keybindings");
                     if generation != self.generation {
@@ -12351,6 +12411,12 @@ impl MobileApp {
             }
             return;
         }
+        // One outer scroll for the whole screen: the inner process
+        // list is height-capped so the history section stays reachable.
+        egui::ScrollArea::vertical()
+            .id_salt("diagnostics")
+            .auto_shrink([false, false])
+            .show(ui, |ui| {
         if let Some(host) = &self.diag_host {
             ui.strong("Host");
             if let Some(cpu) = host.cpu_utilization {
@@ -12380,6 +12446,7 @@ impl MobileApp {
         egui::ScrollArea::vertical()
             .id_salt("diagnostics-processes")
             .auto_shrink([false, false])
+            .max_height(320.0)
             .show(ui, |ui| {
                 for process in processes.processes.iter().take(50) {
                     ui.label(format!(
@@ -12402,6 +12469,104 @@ impl MobileApp {
                 if processes.processes.len() > 50 {
                     ui.small(format!("…and {} more", processes.processes.len() - 50));
                 }
+            });
+
+        // Bucketed resource history (host sampler ring, 5-min window).
+        ui.separator();
+        ui.strong("Resource history (5 min)");
+        if let Some(error) = &self.diag_history_error {
+            ui.colored_label(
+                Color32::from_rgb(230, 170, 60),
+                RichText::new(format!("History unavailable: {error}")).size(15.0),
+            );
+        }
+        match &self.diag_history {
+            Some(history) if !history.buckets.is_empty() => {
+                // CPU sparkline over bucket averages.
+                let values: Vec<f64> = history
+                    .buckets
+                    .iter()
+                    .map(|bucket| bucket.avg_cpu_percent.max(0.0))
+                    .collect();
+                let peak = values.iter().copied().fold(1.0f64, f64::max);
+                let (rect, _response) = ui.allocate_exact_size(
+                    egui::vec2(ui.available_width(), 56.0),
+                    egui::Sense::hover(),
+                );
+                let painter = ui.painter();
+                let baseline = rect.bottom();
+                painter.rect_filled(rect, 4.0, Color32::from_rgb(28, 28, 34));
+                if values.len() >= 2 {
+                    let step_x = rect.width() / (values.len() - 1) as f32;
+                    let points: Vec<egui::Pos2> = values
+                        .iter()
+                        .enumerate()
+                        .map(|(index, value)| {
+                            let fraction = (value / peak).clamp(0.0, 1.0) as f32;
+                            egui::pos2(
+                                rect.left() + step_x * index as f32,
+                                baseline - 4.0 - fraction * (rect.height() - 10.0),
+                            )
+                        })
+                        .collect();
+                    for pair in points.windows(2) {
+                        painter.line_segment(
+                            [pair[0], pair[1]],
+                            egui::Stroke::new(2.0, Color32::from_rgb(70, 190, 110)),
+                        );
+                    }
+                }
+                for point in values.iter().enumerate().map(|(index, value)| {
+                    let fraction = (value / peak).clamp(0.0, 1.0) as f32;
+                    let x = if values.len() >= 2 {
+                        rect.left() + rect.width() / (values.len() - 1) as f32 * index as f32
+                    } else {
+                        rect.center().x
+                    };
+                    egui::pos2(x, baseline - 4.0 - fraction * (rect.height() - 10.0))
+                }) {
+                    painter.circle_filled(point, 2.5, Color32::from_rgb(70, 190, 110));
+                }
+                ui.small(format!(
+                    "Avg CPU % (peak bucket {peak:.1}%) · {} samples retained · sampler every {}s",
+                    history.retained_sample_count,
+                    (history.sample_interval_ms / 1000).max(1)
+                ));
+                for bucket in history.buckets.iter().rev().take(8) {
+                    let clock = if bucket.started_at.len() >= 19 {
+                        &bucket.started_at[11..19]
+                    } else {
+                        &bucket.started_at
+                    };
+                    ui.small(format!(
+                        "{clock} · avg {:.1}% (max {:.1}%) · {} MiB peak RSS · {} procs",
+                        bucket.avg_cpu_percent,
+                        bucket.max_cpu_percent,
+                        bucket.max_rss_bytes / (1024 * 1024),
+                        bucket.max_process_count
+                    ));
+                }
+                if big_button(ui, "Refresh history", !self.busy("diag-history")) {
+                    self.fetch_telemetry_history();
+                }
+            }
+            Some(_) => {
+                ui.label("No samples yet — the host sampler just started; refresh in a few seconds.");
+                if big_button(ui, "Refresh history", !self.busy("diag-history")) {
+                    self.fetch_telemetry_history();
+                }
+            }
+            None => {
+                if self.busy("diag-history") {
+                    ui.horizontal(|ui| {
+                        ui.spinner();
+                        ui.label("Loading history…");
+                    });
+                } else {
+                    ui.label("History has not loaded yet.");
+                }
+            }
+        }
             });
     }
 

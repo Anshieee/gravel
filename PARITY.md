@@ -1,5 +1,68 @@
 # Workbench parity tracker
 
+## Handoff (2026-12-12, Mobile diagnostics history batch)
+
+Current exact status-column counts: **156 Exercised / 329 Partial /
+27 Pending / 0 Unverified** (unchanged; total 512). This batch
+landed the resource-history slice of the Diagnostics row (which
+stays Partial — two server-side decisions block completion,
+stated in the row and below). `cargo test --workspace` fully
+green (407 unit passed + 2 ignored, 3 bin, 137 HTTP in a parallel
+run, 3 i18n) plus a second parallel HTTP run green; mobile 81
+unit + 18 behavior green. `cargo build` succeeds for both crates;
+worktree clean at this commit. No provider cap hit, and no server
+change was made.
+
+Just finished (next cluster after markdown, diff-comment store
+still parked): the Diagnostics screen gained bucketed resource
+history from the existing `server.getResourceTelemetryHistory`
+(5-min window, 15s buckets over the host's 1s sampler ring):
+CPU sparkline plus per-bucket rows (avg/max CPU, peak RSS,
+process count) under one outer scroll with the process list
+height-capped (the history section was previously clipped below
+an uncapped inner scroll area — layout fixed). Exercised by a
+mobile unit test (WS stub: window/bucket payload + parse incl.
+null tolerance) and a Linux Xvfb GUI run against the 7919
+scratch server (`/home/t3code/workbench-terminal-verification/
+93..103-*.png`: first-ever navigation of this screen; with the
+host admin token in the session store, Host/Server processes
+render and the history sparkline paints from live sampler data,
+133 samples retained).
+
+Blocker for the owner (stated, not worked around):
+`server.getProcessDiagnostics`, `server.getResourceTelemetryHistory`,
+and `server.signalProcess` are administrator-only in `src/ws.rs`,
+so paired mobile devices (operator/read-only) are refused with
+"insufficient scopes" — this screen is unreachable on the normal
+phone pairing path today (verified live with the paired device
+token; the manual host-token path works and was used for the
+proof above). Making Diagnostics usable from paired devices
+needs a server authorization decision (which tier these methods
+require), and a crash-log viewer needs a new server route for
+crash-log contents (none exists). Neither was built this batch
+per instructions; both are recorded in the row.
+
+Scratch cleanup used exact PIDs only (`ss -ltnp` for 7919;
+cmdline-verified mobile GUI PID); the paired device token in
+the verification mobile-home was restored after the admin-token
+proof; Xvfb :192 (pre-existing) left running.
+
+Mid-flight: none.
+
+Next three batches (ranked 2026-12-12 by user-visible weight;
+`preview.list` stays restated as blocked at item 1 of every queue
+until its scope decision, and workspace drag/split panes stay
+Partial and unstubbed per instruction):
+1. Mobile Diffs completion (`features/diffs/nativeReviewDiff*`) —
+   inline comments need a small server diff-comment store +
+   endpoints; state the design before building (still parked on
+   the owner's word for the store).
+2. Next Partial cluster by user-visible weight after that
+   (re-scan the column).
+3. Continue down the Partial column by the same measure.
+
+The `Needs owner input` table below remains the single ask list.
+
 ## Handoff (2026-12-12, Mobile markdown feed batch)
 
 Current exact status-column counts: **156 Exercised / 329 Partial /
@@ -2567,7 +2630,7 @@ Pending unless noted.
 | MCP app fullscreen/sign-in (`features/threads/McpAppFullscreenScreen.tsx`, `McpSignInSheet.tsx`) | — | Pending | No MCP apps on mobile |
 | Handoff/guest-share/link cards (`ThreadHandoff*`, `ThreadGuestShare*`, `LinkRequestCard`) | — | Pending | No handoff/guest UI |
 | Hardware keyboard/command palette (`features/keyboard/*`) | `handle_hardware_keys`/`show_palette` (`mobile/src/app.rs`): palette toggle + new-task chords resolved from the host's effective keybindings (`GET /api/v1/keybindings`, fetched once per connection; per-command rows replace the hardcoded Ctrl/Cmd+K and Ctrl/Cmd+N fallbacks wholesale, web-palette semantics), Escape closes/goes back. Chord matching follows egui platform-primary semantics (`mod` = Cmd on macOS, Ctrl elsewhere; egui mirrors ctrl into `command` off macOS) | Exercised | Completed 2026-12-12: mobile 78 unit + 17 behavior green (new: effective-list parsing incl. null tolerance, chord parse/label tests). GUI-verified on Xvfb against the 7919 scratch server (`/home/t3code/workbench-terminal-verification/51..63-*.png`: default Ctrl+K opened the palette — first real-keyboard exercise of this surface; an upserted `ctrl+shift+k` override then made Ctrl+K inert and Ctrl+Shift+K open the palette; Ctrl+N still started a new task; Escape closed/went back). Two findings fixed along the way: egui's `command` mirroring made exact-modifier matching never fire on Linux (diagnosed via temporary debug output, now platform-primary matching with tests), and the Settings root had no ScrollArea (rows below the language list were clipped unreachable — wrapped; see the mobile Settings stack row). Stated simplifications: bindings are consumed, not edited, on mobile (customisation happens in web/desktop Settings → Keybindings, whose overrides this client honors); only the palette-toggle and new-task commands execute from the registry (the wider catalogue has no mobile surface); `when` clauses are not evaluated; Android Back integration remains unverified (host harness GUI exercised here) |
-| Diagnostics/crash log (`features/diagnostics/*`, `features/observability/*`) | `Screen::Diagnostics` (Settings root entry) + `fetch_process_diagnostics`/`fetch_host_resources` over WS `server.getProcessDiagnostics`/`server.getHostResources` | Partial | Unit tests `diagnostics_payloads_parse_host_shapes` 2026-12-09 (mobile suite); the Diagnostics screen was not navigated in the Xvfb run. Gaps: no crash-log viewer/export, no resource history/charts |
+| Diagnostics/crash log (`features/diagnostics/*`, `features/observability/*`) | `Screen::Diagnostics` (Settings root entry) + `fetch_process_diagnostics`/`fetch_host_resources` over WS `server.getProcessDiagnostics`/`server.getHostResources`, plus bucketed resource history (`fetch_resource_telemetry_history` over `server.getResourceTelemetryHistory`, 5-min window / 15s buckets) rendered as a CPU sparkline with per-bucket rows (avg/max CPU, peak RSS, process count) under one outer scroll (inner process list height-capped) | Partial | Resource-history slice completed 2026-12-12 (row stays Partial — see blockers): mobile 81 unit + 18 behavior green (new: telemetry-history WS parse incl. null tolerance). GUI-verified on Xvfb against the 7919 scratch server (`/home/t3code/workbench-terminal-verification/93..103-*.png`: first navigation of this screen; with the host admin token in the session store the Host/Server processes sections render and the history sparkline+rows paint from live sampler data, 133 samples retained). **Blocker found by the GUI run, needs an owner/server decision before more work:** `server.getProcessDiagnostics`, `server.getResourceTelemetryHistory`, and `server.signalProcess` are administrator-only in `src/ws.rs`, so paired mobile devices (operator/read-only) are refused with "insufficient scopes" and this screen is unreachable on the normal phone pairing path (verified live; the manual host-token entry path works, as exercised). Widening those methods' authorization tier is a server logic change this batch deliberately did not make. Remaining gaps: that authorization decision, crash-log viewer/export (no server crash-log route exists — needs a new endpoint, also a server decision), Android/iOS builds unverified |
 | `apps/mobile-nitro` native modules (Android/iOS) | `android_main`/`workbench_ios_main` entrypoints `mobile/src/lib.rs:882,902` only | Partial | Entrypoints exist; Nitro-equivalent native modules absent |
 
 ---

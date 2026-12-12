@@ -4821,6 +4821,56 @@ pub async fn fetch_process_diagnostics(
 }
 
 /// `server.getHostResources` over the WS RPC transport.
+/// One resource-history bucket (`server.getResourceTelemetryHistory`
+/// → `buckets[]`): averages/maxima over one time slice of the host's
+/// 1-second process sampler ring.
+#[derive(Debug, Clone, Default, Deserialize, PartialEq)]
+#[serde(rename_all = "camelCase")]
+pub struct TelemetryBucketView {
+    #[serde(default)]
+    pub started_at: String,
+    #[serde(default)]
+    pub avg_cpu_percent: f64,
+    #[serde(default)]
+    pub max_cpu_percent: f64,
+    #[serde(default)]
+    pub max_rss_bytes: i64,
+    #[serde(default)]
+    pub max_process_count: i64,
+}
+
+/// `server.getResourceTelemetryHistory` answer (bucketed history over
+/// the host sampler ring; the sampler starts on first use).
+#[derive(Debug, Clone, Default, Deserialize, PartialEq)]
+#[serde(rename_all = "camelCase")]
+pub struct TelemetryHistoryView {
+    #[serde(default)]
+    pub buckets: Vec<TelemetryBucketView>,
+    #[serde(default)]
+    pub retained_sample_count: i64,
+    #[serde(default)]
+    pub sample_interval_ms: i64,
+}
+
+/// One-shot bucketed resource history over WS. `window_ms`/`bucket_ms`
+/// are clamped host-side (1s..1h window, bucket ≤ window).
+pub async fn fetch_resource_telemetry_history(
+    origin: &Url,
+    token: Option<&str>,
+    window_ms: i64,
+    bucket_ms: i64,
+) -> Result<TelemetryHistoryView, ApiError> {
+    let value = ws_rpc_call(
+        origin,
+        token,
+        "server.getResourceTelemetryHistory",
+        serde_json::json!({ "windowMs": window_ms, "bucketMs": bucket_ms }),
+        WS_OVERALL_TIMEOUT,
+    )
+    .await?;
+    parse_pr_value(value, "the resource telemetry history")
+}
+
 pub async fn fetch_host_resources(
     origin: &Url,
     token: Option<&str>,
@@ -8650,6 +8700,38 @@ Binary files a/pic.png and b/pic.png differ
         let prose = parse_markdown("just some words");
         assert_eq!(prose.len(), 1);
         assert_eq!(prose[0].spans[0].text, "just some words");
+    }
+
+    #[tokio::test]
+    async fn telemetry_history_posts_window_and_parses_buckets() {
+        let (origin, server) = ws_stub_reply(serde_json::json!({
+            "windowMs": 300000,
+            "bucketMs": 15000,
+            "sampleIntervalMs": 1000,
+            "retainedSampleCount": 42,
+            "buckets": [
+                {"startedAt": "2026-12-12T06:00:00Z", "endedAt": "2026-12-12T06:00:15Z", "avgCpuPercent": 12.5, "maxCpuPercent": 40.0, "maxRssBytes": 1048576, "maxProcessCount": 9},
+                {"startedAt": "2026-12-12T06:00:15Z", "avgCpuPercent": null, "maxCpuPercent": 0.0, "maxRssBytes": 0, "maxProcessCount": 0}
+            ]
+        }))
+        .await;
+        let history = tokio::time::timeout(
+            Duration::from_secs(10),
+            fetch_resource_telemetry_history(&origin, Some("tok_test123"), 300_000, 15_000),
+        )
+        .await
+        .expect("timed out")
+        .unwrap();
+        let (request, tag) = server.await.unwrap();
+        assert_eq!(tag, "server.getResourceTelemetryHistory");
+        assert_eq!(request["payload"]["windowMs"], 300_000);
+        assert_eq!(request["payload"]["bucketMs"], 15_000);
+        assert_eq!(history.retained_sample_count, 42);
+        assert_eq!(history.buckets.len(), 2);
+        assert_eq!(history.buckets[0].avg_cpu_percent, 12.5);
+        assert_eq!(history.buckets[0].max_rss_bytes, 1048576);
+        // Explicit nulls from the host parse as defaults, not errors.
+        assert_eq!(history.buckets[1].avg_cpu_percent, 0.0);
     }
 
     fn pr_ref() -> PullRequestRefView {

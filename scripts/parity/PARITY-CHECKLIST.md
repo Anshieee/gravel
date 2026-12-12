@@ -93,8 +93,12 @@ Found while measuring, still open (numbers, not impressions):
   body ink to heading ink 27 against 29, heading ink to first bullet 24 against
   21. The heading's line height is 1.45x its 16 px size where the body's is a
   flat 22, which is the first thing to try.
-- Bullet markers sit 5 px right of T3's (ours x=323, T3 x=318, right edges
-  matching to 1 px), so the list indent is 8 px where T3 uses about 3.
+- Bullet markers sit 4 px right of T3's, and the pair measured together says the
+  marker is the only thing wrong: T3's marker ink is x=318..322 with its text
+  starting at 335 (a 17 px gap), ours is 322..326 with text at 334 (a 12 px
+  gap). So the text start is right to 1 px and only the glyph is 4 px right;
+  the marker's leading space is 8 px where T3's is 4, and the 4 px has to go
+  back as extra space before the text so the text start does not move with it.
 - The timestamp font metric: T3's "5:33 PM" is 47 px in the assistant row and
   48 in the user row, ours 44..46 at Inter 12 px. Under 2 px, unresolved.
 

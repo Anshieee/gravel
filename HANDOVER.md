@@ -308,6 +308,13 @@ to `ui.data` in `ui_composer` and read a frame later by the transcript, which is
 laid out first. Captures: `pill2-hidden`, `pill2-visible`, `pill2-afterclick`,
 `pill980-visible`, `pill1440-visible`.
 
+**Measured for the next run.** Bullet markers: T3 marker ink 318..322 with the
+text at 335 (17 px gap); ours 322..326 with the text at 334 (12 px gap), so the
+text start already matches and only the glyph is 4 px right. Heading block gaps:
+body ink to heading ink 27 against T3's 29, heading ink to first bullet 24
+against 21, with heading ink 12 px tall in both, so the line boxes are equal and
+the margins are what differ: about +2 px before the heading and -3 px after it.
+
 Harness: `/tmp/pillcap.py TAG W H [CY EX EY]` takes the hidden, visible and
 after-click frames and prints the pill probe; EX/EY are the expand click for
 that window size (980,244 at 1100x780; 910,244 at 980x720).

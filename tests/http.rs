@@ -12788,6 +12788,48 @@ async fn command_palette_asset_is_served_to_workspace_and_settings_shells() -> R
     assert!(script.contains("\"n\""), "{script}");
     assert!(script.contains("New thread"), "{script}");
     assert!(script.contains("/settings/general"), "{script}");
+    // The dispatcher also executes the chat/preview catalogue commands
+    // (upstream defaults: mod+shift+n, mod+alt+n, mod+shift+j).
+    for needle in [
+        "\"chat.newLocal\"",
+        "\"chat.newWithoutProject\"",
+        "\"preview.toggle\"",
+        "goNewLocal",
+        "/new?scratch=true",
+        "inTerminalFocus",
+    ] {
+        assert!(script.contains(needle), "{script}");
+    }
+    let bindings: Value =
+        serde_json::from_str(&text(get(&router, "/api/v1/keybindings").await?).await?)?;
+    let by_command = |command: &str| {
+        bindings
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter(|binding| binding["command"] == command)
+            .map(|binding| {
+                (
+                    binding["shortcut"]["key"].as_str().unwrap_or("").to_string(),
+                    binding["shortcut"]["shiftKey"].as_bool().unwrap_or(false),
+                    binding["shortcut"]["altKey"].as_bool().unwrap_or(false),
+                )
+            })
+            .collect::<Vec<_>>()
+    };
+    assert!(
+        by_command("chat.newLocal").contains(&("n".into(), true, false)),
+        "{bindings}"
+    );
+    assert!(
+        by_command("chat.newWithoutProject")
+            .contains(&("n".into(), false, true)),
+        "{bindings}"
+    );
+    assert!(
+        by_command("preview.toggle").contains(&("j".into(), true, false)),
+        "{bindings}"
+    );
 
     let composer = text(get(&router, "/workbench-composer.js").await?).await?;
     assert!(composer.contains("getElementById(\"composer\")"), "{composer}");

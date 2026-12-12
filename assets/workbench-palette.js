@@ -142,13 +142,18 @@
   }
 
   // Effective keybindings (Settings → Keybindings overrides merged
-  // over upstream defaults) drive the palette/new-thread gestures;
-  // the hardcoded chords remain the fallback while loading or on
-  // fetch failure. `when` clauses are not evaluated here (no
-  // terminal-focus context in this shell).
+  // over upstream defaults) drive the palette/new-thread/preview
+  // gestures; the hardcoded chords remain the fallback while loading
+  // or on fetch failure. Most `when` clauses are not evaluated here;
+  // the one context this shell can answer is terminal focus (the
+  // upstream `!terminalFocus` guard on the new-thread chords), read
+  // from the terminal panel's own input element.
   let boundShortcuts = {
     "commandPalette.toggle": [{ key: "k", modKey: true }],
     "chat.new": [{ key: "n", modKey: true }],
+    "chat.newLocal": [{ key: "n", modKey: true, shiftKey: true }],
+    "chat.newWithoutProject": [{ key: "n", modKey: true, altKey: true }],
+    "preview.toggle": [{ key: "j", modKey: true, shiftKey: true }],
   };
   fetch("/api/v1/keybindings", { credentials: "same-origin" })
     .then((response) => (response.ok ? response.json() : []))
@@ -179,20 +184,72 @@
 
   const boundTo = (command, event) => (boundShortcuts[command] || []).some((shortcut) => shortcutMatches(event, shortcut));
 
+  function inTerminalFocus() {
+    const active = document.activeElement;
+    return Boolean(active && active.id === "terminal-input");
+  }
+
+  function goNewLocal() {
+    // New thread in the CURRENT thread's project (upstream
+    // startNewLocal semantics): resolve via the thread snapshot
+    // when on a thread page — page anchors may point at the
+    // most-recent-project landing draft instead.
+    const threadId = new URLSearchParams(window.location.search).get("thread");
+    if (threadId) {
+      fetch(`/api/v1/threads/${threadId}`, { credentials: "same-origin" })
+        .then((response) => (response.ok ? response.json() : null))
+        .then((snapshot) => {
+          const projectId = snapshot &&
+            (snapshot.project_id ?? (snapshot.thread && snapshot.thread.project_id));
+          window.location.assign(projectId ? `/new?project=${projectId}` : "/new");
+        })
+        .catch(() => window.location.assign("/new"));
+      return;
+    }
+    const anchor = document.querySelector('a[href^="/new?project="]');
+    window.location.assign(anchor ? anchor.getAttribute("href") : "/new");
+  }
+
+  function togglePreviewSurface() {
+    const params = new URLSearchParams(window.location.search);
+    if (!params.has("thread")) return;
+    const open = params.get("browser") === "true" || params.get("browser") === "1";
+    params.set("browser", open ? "false" : "true");
+    window.location.assign(`${window.location.pathname}?${params.toString()}`);
+  }
+
   document.addEventListener("keydown", (event) => {
     if (boundTo("commandPalette.toggle", event)) {
       event.preventDefault();
       toggle();
       return;
     }
-    if (boundTo("chat.new", event)) {
-      const target = event.target;
-      const typing = target instanceof HTMLElement &&
-        (target.isContentEditable || /^(INPUT|TEXTAREA|SELECT)$/.test(target.tagName));
-      if (!typing) {
+    const target = event.target;
+    const typing = target instanceof HTMLElement &&
+      (target.isContentEditable || /^(INPUT|TEXTAREA|SELECT)$/.test(target.tagName));
+    if (typing) return;
+    if (boundTo("chat.newLocal", event)) {
+      if (!inTerminalFocus()) {
         event.preventDefault();
-        window.location.assign("/new");
+        goNewLocal();
       }
+      return;
+    }
+    if (boundTo("chat.newWithoutProject", event)) {
+      if (!inTerminalFocus()) {
+        event.preventDefault();
+        window.location.assign("/new?scratch=true");
+      }
+      return;
+    }
+    if (boundTo("preview.toggle", event)) {
+      event.preventDefault();
+      togglePreviewSurface();
+      return;
+    }
+    if (boundTo("chat.new", event)) {
+      event.preventDefault();
+      window.location.assign("/new");
     }
   });
 

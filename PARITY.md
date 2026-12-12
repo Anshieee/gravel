@@ -1,5 +1,49 @@
 # Workbench parity tracker
 
+## Handoff (2026-12-12, Ruler rebuild + font-deferral A/B batch)
+
+Current exact status-column counts: **161 Exercised / 325 Partial /
+26 Pending / 0 Unverified** (total 512; unchanged). Suites green
+at load ~7 (1-min avg at run start; box saturated by other
+sessions): workspace 407 unit (+2 ignored) / 3 bin / 139 HTTP /
+3 i18n, desktop-bin 11; mobile 86 unit / 19 behavior. Worktree
+clean at this commit. No temporary instrumentation remains
+(ruler marks reverted in batch 34; A/B variants built via
+checkout/restore, tree verified).
+
+Step 0 (the ruler): `scripts/bench/bench.py` gained an in-process
+X11 meter (ctypes libX11: XQueryTree diff, XGetWindowAttributes
+map_state, XGetImage sampling) replacing xdotool/xwd polling
+(±50 ms quantization: duplicate 91.86 ms samples in results).
+Validated against a probe window with known 40/80/150 ms delays
+(9 trials): mapped recovered +0.8…+5.1 ms, first-frame
++2.5…+19.4 ms (one outlier; typical +3…+7 ms) — residual
+resolution ~5–10 ms. Three metrics now reported separately
+(9 runs, median/min/p90, per-run load + Mesa cache state in
+`targets.first_frame`): workbench desktop mapped 106.6 ms /
+first frame 153.0 ms (load 2.77, warm 1294 KiB shader cache),
+connected usable-thread-view 802.9 ms (includes the 300 ms
+stability-poll floor); T3 desktop mapped 2863.7 / first frame
+2878.9 / usable 7533.4 ms (loads 2.54→6.29 rising during the
+run, fresh-HOME cold shader cache). Like-for-like startup
+ratio ≈19–26× depending on load pairing — under the 50× bar,
+floor-bound by llvmpipe GL context creation (batch 34).
+
+Font deferral re-assessed under the new ruler and REVERTED
+(this commit): A/B at load ~6.1, paint segment (frame−mapped)
+identical — 128 ms no-deferral vs 127 ms deferral; the mapped
+difference was load drift between blocks. Below attribution, so
+the change is removed rather than carried unjustified. The
+batch-34 deferral commit remains in history; this revert is
+the honest follow-up.
+
+Next (owner order): step 2 (server + first-connect fetch before
+window creation, reported only as usable-thread-view), step 3
+(Mesa shader cache only if a cold/warm A/B clears 20 ms, silent
+no-op elsewhere), step 5 (small shavings last, nothing <20 ms
+called a win until the ruler says otherwise). CPU rasteriser
+(step 1) and epaint fork (step 4) remain refused/on hold.
+
 ## Handoff (2026-12-12, Benchmark corrections batch — round-trip + first-frame)
 
 Current exact status-column counts: **161 Exercised / 325 Partial /

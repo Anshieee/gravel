@@ -284,6 +284,210 @@
           "blocked": "T3 submit path not drivable headlessly (provider-gated composer; dispatch payload not captured despite CDP UI driving)"
         }
       }
+    },
+    "first_frame": {
+      "runs": 9,
+      "workbench_desktop": {
+        "mapped": {
+          "median_ms": 106.6,
+          "min_ms": 101.2,
+          "p90_ms": 206.1,
+          "samples_ms": [
+            206.1,
+            107.3,
+            108.5,
+            106.3,
+            106.6,
+            102.4,
+            110.1,
+            101.2,
+            105.8
+          ]
+        },
+        "first_frame": {
+          "median_ms": 153.0,
+          "min_ms": 135.5,
+          "p90_ms": 290.8,
+          "samples_ms": [
+            290.8,
+            147.7,
+            155.7,
+            142.2,
+            135.5,
+            161.9,
+            157.2,
+            135.9,
+            153.0
+          ]
+        },
+        "usable_thread_view": null,
+        "loads_1min": [
+          2.77,
+          2.77,
+          2.77,
+          2.77,
+          2.77,
+          2.77,
+          2.77,
+          2.77,
+          2.77
+        ],
+        "mesa_cache_before": [
+          "1294KiB",
+          "1294KiB",
+          "1294KiB",
+          "1294KiB",
+          "1294KiB",
+          "1294KiB",
+          "1294KiB",
+          "1294KiB",
+          "1294KiB"
+        ]
+      },
+      "t3_desktop": {
+        "mapped": {
+          "median_ms": 2863.7,
+          "min_ms": 2662.4,
+          "p90_ms": 3538.8,
+          "samples_ms": [
+            3384.5,
+            3538.8,
+            3158.7,
+            2721.1,
+            2662.4,
+            2863.7,
+            2721.6,
+            2767.6,
+            3137.5
+          ]
+        },
+        "first_frame": {
+          "median_ms": 2878.9,
+          "min_ms": 2678.7,
+          "p90_ms": 3549.7,
+          "samples_ms": [
+            3437.8,
+            3549.7,
+            3172.2,
+            2731.5,
+            2678.7,
+            2878.9,
+            2743.4,
+            2779.6,
+            3148.8
+          ]
+        },
+        "usable_thread_view": {
+          "median_ms": 7533.4,
+          "min_ms": 6990.1,
+          "p90_ms": 8022.9,
+          "samples_ms": [
+            7894.1,
+            7769.6,
+            8022.9,
+            7069.5,
+            7008.2,
+            7533.4,
+            6990.1,
+            7193.6,
+            7828.2
+          ]
+        },
+        "loads_1min": [
+          2.54,
+          3.9,
+          4.65,
+          5.0,
+          5.24,
+          5.78,
+          6.14,
+          6.29,
+          5.79
+        ],
+        "mesa_cache_before": [
+          "absent",
+          "absent",
+          "absent",
+          "absent",
+          "absent",
+          "absent",
+          "absent",
+          "absent",
+          "absent"
+        ]
+      },
+      "workbench_desktop_connected": {
+        "mapped": {
+          "median_ms": 106.8,
+          "min_ms": 101.6,
+          "p90_ms": 121.8,
+          "samples_ms": [
+            109.2,
+            116.6,
+            102.2,
+            101.6,
+            106.8,
+            121.8,
+            104.0,
+            108.1,
+            105.1
+          ]
+        },
+        "first_frame": {
+          "median_ms": 164.7,
+          "min_ms": 142.3,
+          "p90_ms": 200.6,
+          "samples_ms": [
+            145.0,
+            176.4,
+            142.3,
+            200.6,
+            164.7,
+            172.7,
+            162.7,
+            167.1,
+            155.6
+          ]
+        },
+        "usable_thread_view": {
+          "median_ms": 802.9,
+          "min_ms": 791.6,
+          "p90_ms": 857.6,
+          "samples_ms": [
+            791.6,
+            811.6,
+            801.7,
+            857.6,
+            802.9,
+            814.7,
+            804.4,
+            801.2,
+            793.8
+          ]
+        },
+        "loads_1min": [
+          2.77,
+          2.77,
+          2.77,
+          2.77,
+          2.54,
+          2.54,
+          2.54,
+          2.54,
+          2.54
+        ],
+        "mesa_cache_before": [
+          "1294KiB",
+          "1294KiB",
+          "1294KiB",
+          "1294KiB",
+          "1294KiB",
+          "1294KiB",
+          "1294KiB",
+          "1294KiB",
+          "1294KiB"
+        ]
+      }
     }
   }
 }

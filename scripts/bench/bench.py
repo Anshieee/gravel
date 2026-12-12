@@ -44,6 +44,7 @@ adopts/conflicts with any already-running service.
 
 import argparse
 import base64
+import ctypes
 import http.client
 import json
 import os
@@ -694,6 +695,194 @@ def t3_scenario(args, fixture: Path, scratch: Path):
 
 
 # --------------------------------------------------------------------------
+# In-process X11 frame meter (batch 35 step 0). Replaces xdotool/xwd
+# polling (50 ms / 100 ms quantization on a ~110 ms quantity) with
+# direct libX11 calls via ctypes: XQueryTree diff for appearance,
+# XGetWindowAttributes map_state for mapped, XGetImage pixel sampling
+# for non-blank. Validated against a probe window with known delays
+# before first use (see batch-35 validation run).
+# --------------------------------------------------------------------------
+
+class _XWindowAttributes(ctypes.Structure):
+    _fields_ = [
+        ("x", ctypes.c_int), ("y", ctypes.c_int),
+        ("width", ctypes.c_int), ("height", ctypes.c_int),
+        ("border_width", ctypes.c_int), ("depth", ctypes.c_int),
+        ("visual", ctypes.c_void_p), ("root", ctypes.c_ulong),
+        ("clazz", ctypes.c_int), ("bit_gravity", ctypes.c_int),
+        ("win_gravity", ctypes.c_int), ("backing_store", ctypes.c_int),
+        ("backing_planes", ctypes.c_ulong), ("backing_pixel", ctypes.c_ulong),
+        ("save_under", ctypes.c_int), ("colormap", ctypes.c_ulong),
+        ("map_installed", ctypes.c_int), ("map_state", ctypes.c_int),
+        ("all_event_masks", ctypes.c_long), ("your_event_mask", ctypes.c_long),
+        ("do_not_propagate_mask", ctypes.c_long),
+        ("override_redirect", ctypes.c_int), ("screen", ctypes.c_void_p),
+    ]
+
+
+class _XImage(ctypes.Structure):
+    _fields_ = [
+        ("width", ctypes.c_int), ("height", ctypes.c_int),
+        ("xoffset", ctypes.c_int), ("format", ctypes.c_int),
+        ("data", ctypes.c_void_p), ("byte_order", ctypes.c_int),
+        ("bitmap_unit", ctypes.c_int), ("bitmap_bit_order", ctypes.c_int),
+        ("bitmap_pad", ctypes.c_int), ("depth", ctypes.c_int),
+        ("bytes_per_line", ctypes.c_int), ("bits_per_pixel", ctypes.c_int),
+        ("red_mask", ctypes.c_ulong), ("green_mask", ctypes.c_ulong),
+        ("blue_mask", ctypes.c_ulong), ("obdata", ctypes.c_void_p),
+    ]
+
+
+class X11Meter:
+    """libX11 window/frame meter (ctypes). One connection per meter."""
+
+    def __init__(self):
+        self.lib = ctypes.CDLL("libX11.so.6")
+        lib = self.lib
+        lib.XOpenDisplay.restype = ctypes.c_void_p
+        lib.XOpenDisplay.argtypes = [ctypes.c_char_p]
+        lib.XDefaultRootWindow.restype = ctypes.c_ulong
+        lib.XDefaultRootWindow.argtypes = [ctypes.c_void_p]
+        lib.XQueryTree.restype = ctypes.c_int
+        lib.XQueryTree.argtypes = [ctypes.c_void_p, ctypes.c_ulong,
+                                   ctypes.POINTER(ctypes.c_ulong),
+                                   ctypes.POINTER(ctypes.c_ulong),
+                                   ctypes.POINTER(ctypes.POINTER(ctypes.c_ulong)),
+                                   ctypes.POINTER(ctypes.c_uint)]
+        lib.XFree.argtypes = [ctypes.c_void_p]
+        lib.XGetWindowAttributes.restype = ctypes.c_int
+        lib.XGetWindowAttributes.argtypes = [ctypes.c_void_p, ctypes.c_ulong,
+                                             ctypes.POINTER(_XWindowAttributes)]
+        lib.XGetImage.restype = ctypes.POINTER(_XImage)
+        lib.XGetImage.argtypes = [ctypes.c_void_p, ctypes.c_ulong,
+                                  ctypes.c_int, ctypes.c_int,
+                                  ctypes.c_uint, ctypes.c_uint,
+                                  ctypes.c_ulong, ctypes.c_int]
+        lib.XDestroyImage.argtypes = [ctypes.POINTER(_XImage)]
+        lib.XCloseDisplay.argtypes = [ctypes.c_void_p]
+        self.dpy = lib.XOpenDisplay(None)
+        if not self.dpy:
+            raise RuntimeError("XOpenDisplay failed (DISPLAY set and X server reachable?)")
+        self.root = lib.XDefaultRootWindow(self.dpy)
+
+    def close(self):
+        if self.dpy:
+            self.lib.XCloseDisplay(self.dpy)
+            self.dpy = None
+
+    def window_ids(self):
+        root_ret = ctypes.c_ulong(0)
+        parent_ret = ctypes.c_ulong(0)
+        children = ctypes.POINTER(ctypes.c_ulong)()
+        n = ctypes.c_uint(0)
+        if not self.lib.XQueryTree(self.dpy, self.root, ctypes.byref(root_ret),
+                                   ctypes.byref(parent_ret), ctypes.byref(children),
+                                   ctypes.byref(n)):
+            return set()
+        out = {children[i] for i in range(n.value)}
+        if children:
+            self.lib.XFree(children)
+        return out
+
+    def attributes(self, win):
+        attrs = _XWindowAttributes()
+        if not self.lib.XGetWindowAttributes(self.dpy, win, ctypes.byref(attrs)):
+            return None
+        return attrs
+
+    def is_viewable(self, win):
+        attrs = self.attributes(win)
+        return attrs is not None and attrs.map_state == 2  # IsViewable
+
+    def _grab(self, win):
+        attrs = self.attributes(win)
+        if attrs is None or attrs.width <= 0 or attrs.height <= 0:
+            return None
+        img = self.lib.XGetImage(self.dpy, win, 0, 0, attrs.width, attrs.height,
+                                 ctypes.c_ulong(0xFFFFFFFF), 2)  # ZPixmap
+        if not img:
+            return None
+        try:
+            im = img.contents
+            if im.bits_per_pixel != 32 or not im.data:
+                return None
+            data = ctypes.string_at(im.data, im.bytes_per_line * im.height)
+            return im.width, im.height, im.bytes_per_line, data
+        finally:
+            self.lib.XDestroyImage(img)
+
+    def is_nonblank(self, win, step=16):
+        grab = self._grab(win)
+        if not grab:
+            return False
+        w, h, bpl, data = grab
+        lit = total = 0
+        for y in range(0, h, step):
+            row = y * bpl
+            for x in range(0, w, step):
+                total += 1
+                o = row + x * 4
+                if data[o] > 16 or data[o + 1] > 16 or data[o + 2] > 16:
+                    lit += 1
+        return lit > max(4, total // 200)
+
+    def frame_hash(self, win, step=8):
+        import hashlib
+        grab = self._grab(win)
+        if not grab:
+            return None
+        w, h, bpl, data = grab
+        px = bytearray()
+        for y in range(0, h, step):
+            row = y * bpl
+            for x in range(0, w, step):
+                o = row + x * 4
+                px += data[o:o + 3]
+        return hashlib.sha256(bytes(px)).hexdigest()
+
+
+def _poll_new_window(meter, baseline_ids, t0, timeout=120.0):
+    """First big (>=400x300) new top-level window id + elapsed ms."""
+    deadline = time.time() + timeout
+    while time.time() < deadline:
+        for win in meter.window_ids() - baseline_ids:
+            attrs = meter.attributes(win)
+            if attrs and attrs.width >= 400 and attrs.height >= 300:
+                return win, (time.perf_counter() - t0) * 1000
+        time.sleep(0.005)
+    return None, None
+
+
+def _poll_mapped_frame(meter, win, t0, timeout=120.0):
+    """(mapped_ms, frame_ms): first IsViewable, then first non-blank grab."""
+    mapped_ms = frame_ms = None
+    deadline = time.time() + timeout
+    while time.time() < deadline:
+        if mapped_ms is None and meter.is_viewable(win):
+            mapped_ms = (time.perf_counter() - t0) * 1000
+        if mapped_ms is not None and meter.is_nonblank(win):
+            frame_ms = (time.perf_counter() - t0) * 1000
+            break
+        time.sleep(0.005)
+    return mapped_ms, frame_ms
+
+
+def _loadavg1():
+    try:
+        return float(Path("/proc/loadavg").read_text().split()[0])
+    except Exception:
+        return -1.0
+
+
+def _mesa_cache_state(home: Path):
+    cache = home / ".cache" / "mesa_shader_cache"
+    if not cache.exists():
+        return "absent"
+    total = sum(p.stat().st_size for p in cache.rglob("*") if p.is_file())
+    return f"{total // 1024}KiB"
+
+
+# --------------------------------------------------------------------------
 # Workbench desktop (eframe) scenario: native window on Xvfb.
 # cold_start_ms = exec -> first interactive frame (window mapped AND
 # root-capture content differs from the empty-desktop baseline);
@@ -946,6 +1135,182 @@ def desktop_scenario(args, scratch: Path):
         out["backend_port"] = port
     finally:
         kill_tree(proc, timeout=10)
+    return out
+
+
+# --------------------------------------------------------------------------
+# First-frame metrics with the X11 meter (batch 35 step 0): three
+# separate quantities, never blended — exec->window mapped,
+# exec->complete first frame (non-blank grab), exec->usable thread
+# view (frame hash stable across two polls 300 ms apart after the
+# app's own connect/click path). Nine runs minimum per app; median,
+# min and p90 reported with per-run load + Mesa shader-cache state
+# (fresh HOME per T3 run = cold cache; workbench runs inherit the
+# operator HOME = warm cache, size recorded).
+# --------------------------------------------------------------------------
+
+def _stats(samples):
+    if not samples:
+        return None
+    ordered = sorted(samples)
+    return {"median_ms": round(statistics.median(ordered), 1),
+            "min_ms": round(ordered[0], 1),
+            "p90_ms": round(ordered[min(len(ordered) - 1, int(0.9 * len(ordered)))], 1),
+            "samples_ms": [round(v, 1) for v in samples]}
+
+
+def first_frame_scenario(args, fixture: Path, scratch: Path):
+    if not os.environ.get("DISPLAY"):
+        os.environ["DISPLAY"] = ":192"
+    runs_n = max(args.runs, 9)
+    meter = X11Meter()
+    out = {"runs": runs_n, "workbench_desktop": {}, "t3_desktop": {}}
+    native = Path("/tmp/t3-rust-native-display/root/usr/lib/aarch64-linux-gnu")
+    x_env = dict(os.environ)
+    if native.is_dir():
+        x_env["LD_LIBRARY_PATH"] = str(native) + ":" + x_env.get("LD_LIBRARY_PATH", "")
+
+    def poll_stable(win, t0, timeout=60.0):
+        deadline = time.time() + timeout
+        prev = None
+        while time.time() < deadline:
+            h = meter.frame_hash(win)
+            if h is not None and h == prev:
+                return (time.perf_counter() - t0) * 1000
+            prev = h
+            time.sleep(0.3)
+        return None
+
+    def measure_runs(spawn_one, usable=None):
+        mapped, frame, usable_ts, loads, caches = [], [], [], [], []
+        for i in range(runs_n):
+            baseline = meter.window_ids()
+            home = spawn_one.home_for(i)
+            caches.append(_mesa_cache_state(home))
+            loads.append(_loadavg1())
+            t0 = time.perf_counter()
+            proc = spawn_one(i)
+            try:
+                win, _ = _poll_new_window(meter, baseline, t0, timeout=180)
+                if not win:
+                    continue
+                m_ms, f_ms = _poll_mapped_frame(meter, win, t0, timeout=180)
+                if m_ms is not None:
+                    mapped.append(m_ms)
+                if f_ms is not None:
+                    frame.append(f_ms)
+                if usable is not None and f_ms is not None:
+                    u = usable(win, t0)
+                    if u is not None:
+                        usable_ts.append(u)
+            finally:
+                kill_tree(proc, timeout=10)
+        return {"mapped": _stats(mapped), "first_frame": _stats(frame),
+                "usable_thread_view": _stats(usable_ts), "loads_1min": loads,
+                "mesa_cache_before": caches}
+
+    # --- workbench desktop: disconnected first frame + connected usable ---
+    wb_bin = str(args.workbench_desktop_bin)
+
+    def wb_spawn_disconnected(i):
+        data = scratch / f"ff-wb-{i}"
+        data.mkdir(parents=True, exist_ok=True)
+        env = dict(x_env, WORKBENCH_DATA_DIR=str(data))
+        return spawn([wb_bin, "--data-dir", str(data)], env=env,
+                     log_path=scratch / "ff-wb.log")
+
+    wb_spawn_disconnected.home_for = lambda i: Path.home()
+    out["workbench_desktop"] = measure_runs(wb_spawn_disconnected)
+
+    sdata = scratch / "ff-server"
+    sdata.mkdir(parents=True, exist_ok=True)
+    senv = dict(os.environ, WORKBENCH_DATA_DIR=str(sdata))
+    stok = subprocess.run([str(args.workbench_bin), "token", "--data-dir", str(sdata)],
+                          capture_output=True, text=True, env=senv, timeout=30)
+    stoken = stok.stdout.strip().splitlines()[-1].strip()
+    sport = free_port()
+    srv = spawn([str(args.workbench_bin), "serve", "--data-dir", str(sdata),
+                 "--listen", f"127.0.0.1:{sport}", "--require-token"],
+                env=senv, log_path=scratch / "ff-server.log")
+    try:
+        wait_http(f"http://127.0.0.1:{sport}/", deadline_s=60)
+        ap = subprocess.run([str(args.workbench_bin), "add-project", "--data-dir", str(sdata),
+                             "--url", f"http://127.0.0.1:{sport}", str(fixture)],
+                            capture_output=True, text=True, env=senv, timeout=60)
+        subprocess.run([str(args.workbench_bin), "new-thread", "--data-dir", str(sdata),
+                        "--url", f"http://127.0.0.1:{sport}", str(wb_json_id(ap.stdout)),
+                        "Frame bench"], capture_output=True, text=True, env=senv, timeout=60)
+        token_file = scratch / "ff-token"
+        token_file.write_text(stoken)
+
+        def wb_spawn_connected(i):
+            data = scratch / f"ff-wbu-{i}"
+            data.mkdir(parents=True, exist_ok=True)
+            env = dict(x_env, WORKBENCH_DATA_DIR=str(data))
+            return spawn([wb_bin, "--data-dir", str(data),
+                          "--url", f"http://127.0.0.1:{sport}",
+                          "--token-file", str(token_file)],
+                         env=env, log_path=scratch / "ff-wbu.log")
+
+        wb_spawn_connected.home_for = lambda i: Path.home()
+
+        def wb_usable(win, t0):
+            return poll_stable(win, t0, timeout=60)
+
+        out["workbench_desktop_connected"] = measure_runs(
+            wb_spawn_connected, usable=wb_usable)
+    finally:
+        kill_tree(srv, timeout=10)
+
+    # --- T3 desktop: onboarding clicks to a usable thread view --------------
+    def t3_env(tag):
+        root = scratch / f"ff-t3-{tag}"
+        for sub in ("home", "xdg-config", "xdg-data", "xdg-cache",
+                    "xdg-runtime", "t3home"):
+            (root / sub).mkdir(parents=True, exist_ok=True)
+        os.chmod(root / "xdg-runtime", 0o700)
+        return dict(os.environ,
+                    HOME=str(root / "home"),
+                    DISPLAY=os.environ.get("DISPLAY") or ":192",
+                    XDG_CONFIG_HOME=str(root / "xdg-config"),
+                    XDG_DATA_HOME=str(root / "xdg-data"),
+                    XDG_CACHE_HOME=str(root / "xdg-cache"),
+                    XDG_RUNTIME_DIR=str(root / "xdg-runtime"),
+                    ELECTRON_DISABLE_SANDBOX="1",
+                    T3CODE_HOME=str(root / "t3home"))
+
+    def t3_spawn(i):
+        env = t3_env(i)
+        return spawn([str(args.t3_desktop_appimage)], env=env,
+                     log_path=scratch / f"ff-t3-{i}.log")
+
+    t3_spawn.home_for = lambda i: scratch / f"ff-t3-{i}" / "home"
+
+    def click_relative(win, fx, fy):
+        attrs = meter.attributes(win)
+        if not attrs:
+            return
+        x = int(attrs.x + attrs.width * fx)
+        y = int(attrs.y + attrs.height * fy)
+        subprocess.run(["xdotool", "mousemove", str(x), str(y), "click", "1"],
+                       env=x_env, capture_output=True, timeout=15)
+
+    def t3_usable(win, t0):
+        # Onboarding: "Start without an agent" caption, then Start,
+        # then "Start without a project" (coordinates measured from
+        # the batch-28 GUI run at 1280x800 window geometry).
+        click_relative(win, 0.664, 0.860)
+        time.sleep(1.5)
+        click_relative(win, 0.754, 0.860)
+        time.sleep(2)
+        click_relative(win, 0.645, 0.679)
+        return poll_stable(win, t0, timeout=60)
+
+    try:
+        out["t3_desktop"] = measure_runs(t3_spawn, usable=t3_usable)
+    except Exception as e:
+        out["t3_desktop"] = {"error": str(e)}
+    meter.close()
     return out
 
 
@@ -1239,7 +1604,7 @@ def main():
         "targets": {},
     }
     only = set(a.strip() for a in args.only.split(",") if a.strip())
-    valid_only = {"workbench", "t3", "desktop", "wbdesktop", "roundtrip", "both"}
+    valid_only = {"workbench", "t3", "desktop", "wbdesktop", "roundtrip", "firstframe", "both"}
     if not only or not only <= valid_only:
         ap.error(f"--only must be a comma-separated subset of {sorted(valid_only)}")
     if "both" in only:
@@ -1261,6 +1626,8 @@ def main():
             results["targets"]["workbench_desktop"]["version"] = version_of(args.workbench_desktop_bin)
         if "roundtrip" in args.only:
             results["targets"]["roundtrip"] = roundtrip_scenario(args, fixture, scratch)
+        if "firstframe" in args.only:
+            results["targets"]["first_frame"] = first_frame_scenario(args, fixture, scratch)
     finally:
         if not args.keep_scratch:
             shutil.rmtree(scratch, ignore_errors=True)

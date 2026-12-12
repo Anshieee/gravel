@@ -1,5 +1,53 @@
 # Workbench parity tracker
 
+## Handoff (2026-12-12, Six-row audit II batch — all hold, no reverts)
+
+Current exact status-column counts: **160 Exercised / 326 Partial /
+26 Pending / 0 Unverified** (total 512; unchanged — audit batch,
+flip deferred to next batch first item, see below). Suites
+unchanged-green (no code touched this batch): workspace
+407+2ign/3/138/3, desktop-bin 11, mobile 86/19.
+
+Second six-row audit vs the pinned checkout — all six HOLD, no
+reverts. Pre-declared hard picks were Chat settings and the auth
+token row; both held on the specific claims checked:
+- Chat settings: defaults exact vs `packages/contracts/src/
+  settings.ts` — composerRichTextEnabled true (:554),
+  sendShortcut "enter" (:556), followUpBehavior "steer"
+  (:558-560), showSkillsInSlashMenu true, toolCallVisibility
+  "showAll", screenReaderAnnouncements "status" (:576-578),
+  screenReaderWindowTitle false (:579); ours match
+  (`settings_ui.rs` cookie defaults: sr status fallback,
+  sr_window_title false at :8403).
+- Worktrees: keepWhen "uncommitted-changes" + afterDays null
+  exact (settings.ts:1223-1226,1411-1414 ↔ ws.rs:8232-8233).
+- vcs.createWorktree: `newRefName`/`baseRefName` =
+  `packages/contracts/src/git.ts:167-168`.
+- Mobile Issues: ref fields match upstream `IssueRef`
+  {projectId, tracker, host?, scope, key}
+  (`issue.ts:88-94`); label/assignee/state resolution is our
+  server dialect (host resolves names→ids; upstream carries
+  name arrays end-to-end `issue.ts:388-429`) — row describes
+  ours honestly, no upstream-identical-payload claim. Holds
+  as stated.
+- auth.post token: DPoP own-key renewal + token_type Bearer/DPoP
+  (`packages/contracts/src/auth.ts:234,247`); row's behavioral
+  claims are about our tested implementation with the typed-error
+  divergence already stated in-row. Holds.
+- metadata descriptor: capability keys upstream-real
+  (`connectionProbe` environment.ts:96, ServerEnvironment.ts:231).
+
+Flip queued first next batch (scoped, source-checked):
+_settings/access_ inline pairing+sessions management
+(upstream `ConnectionsSettings` view="access" — pairing links +
+client sessions sections over existing auth endpoints; Connect/
+network/WSL subsections named absent as owner-gated). Deferred
+from this batch only on turn length, not on merit.
+
+Next three batches: (a) settings/access flip, (b) mobile PR
+completion over `pullRequests.*`, (c) mobile Settings-stack
+screens over config WS.
+
 ## Handoff (2026-12-12, Web dispatcher + six-row audit batch)
 
 Current exact status-column counts: **160 Exercised / 326 Partial /

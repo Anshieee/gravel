@@ -2392,6 +2392,9 @@ struct DesktopApp {
     /// T3-style sidebar keeps its add-project/add-thread forms behind a
     /// disclosure so the default view reads like the reference app.
     forms_open: bool,
+    /// Thread metadata, tabs and settings live behind the header's menu so the
+    /// transcript view matches T3's clean reading surface.
+    thread_menu_open: bool,
 
     // Managed local server (session-only enable flag; no persisted
     // setting and no relaunch-on-toggle, unlike upstream).
@@ -2565,6 +2568,7 @@ impl DesktopApp {
             palette_open: false,
             palette_query: String::new(),
             forms_open: false,
+            thread_menu_open: false,
             local_enabled: managed_local,
             local_status: LocalStatus::NotStarted,
             local_server: None,
@@ -4974,6 +4978,75 @@ impl DesktopApp {
         .clicked()
     }
 
+
+/// Minimal markdown rendering for the transcript: the constructs T3's own
+/// renderer shows in a message - headings, bullets, ordered items, quotes,
+/// tables and plain paragraphs. Deliberately small and readable rather than a
+/// full CommonMark pass; the web UI keeps the complete renderer.
+fn t3_markdown(ui: &mut egui::Ui, text: &str) {
+    let pal = t3_theme::LIGHT;
+    for raw in text.split('\n') {
+        let line = raw.trim_end();
+        let trimmed = line.trim_start();
+        if trimmed.is_empty() {
+            ui.add_space(6.0);
+            continue;
+        }
+        if let Some(rest) = trimmed.strip_prefix("### ") {
+            ui.label(RichText::new(rest).size(14.5).strong().color(pal.text));
+        } else if let Some(rest) = trimmed.strip_prefix("## ") {
+            ui.label(RichText::new(rest).size(16.5).strong().color(pal.text));
+        } else if let Some(rest) = trimmed.strip_prefix("# ") {
+            ui.label(RichText::new(rest).size(19.0).strong().color(pal.text));
+        } else if let Some(rest) = trimmed.strip_prefix("> ") {
+            ui.horizontal(|ui| {
+                let (rect, _) = ui.allocate_exact_size(egui::vec2(2.0, 16.0), egui::Sense::hover());
+                ui.painter().rect_filled(rect, egui::CornerRadius::same(1), pal.hairline);
+                ui.label(RichText::new(rest).italics().color(pal.text_muted).size(13.0));
+            });
+        } else if let Some(rest) = trimmed.strip_prefix("- ") {
+            ui.horizontal(|ui| {
+                ui.add_space(6.0);
+                ui.label(RichText::new("\u{2022}").color(pal.text_muted).size(13.0));
+                ui.label(RichText::new(rest).size(13.0).color(pal.text));
+            });
+        } else if trimmed.starts_with('|') {
+            ui.label(RichText::new(trimmed).monospace().size(12.0).color(pal.text));
+        } else {
+            ui.label(RichText::new(trimmed).size(13.0).color(pal.text));
+        }
+    }
+}
+
+/// One transcript entry, styled the way T3 draws it: the user's message is a
+/// filled card pushed to the right, the assistant's is plain text on the page.
+fn t3_message(ui: &mut egui::Ui, role: &str, text: &str) {
+    let pal = t3_theme::LIGHT;
+    match role {
+        "user" => {
+            ui.with_layout(egui::Layout::right_to_left(egui::Align::TOP), |ui| {
+                let max_w = 578.0;
+                egui::Frame::NONE
+                    .fill(pal.bubble)
+                    .corner_radius(egui::CornerRadius::same(12))
+                    .inner_margin(egui::Margin::symmetric(14, 10))
+                    .show(ui, |ui| {
+                        ui.set_max_width(max_w);
+                        ui.vertical(|ui| {
+                            Self::t3_markdown(ui, text);
+                        });
+                    });
+            });
+        }
+        "tool" | "status" => {
+            ui.label(RichText::new(text).monospace().size(12.0).color(pal.text_muted));
+        }
+        _ => {
+            Self::t3_markdown(ui, text);
+        }
+    }
+}
+
     fn ui_central(&mut self, ui: &mut egui::Ui, ctx: &egui::Context) {
         let Some(selected_id) = self.selected_thread else {
             ui.vertical_centered(|ui| {
@@ -5026,6 +5099,18 @@ impl DesktopApp {
         } else {
             thread.title.clone()
         };
+        ui.horizontal(|ui| {
+            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                if ui
+                    .add(egui::Button::new(RichText::new("\u{22ef}").size(16.0)).frame(false))
+                    .on_hover_text("Thread actions")
+                    .clicked()
+                {
+                    self.thread_menu_open = !self.thread_menu_open;
+                }
+            });
+        });
+        if self.thread_menu_open {
         ui.heading(title);
         let model = thread
             .model
@@ -5066,6 +5151,7 @@ impl DesktopApp {
                 }
             }
         });
+        }
 
         if self.workspace_tab != WorkspaceTab::Chat {
             let cwd = thread.cwd.clone();
@@ -5085,6 +5171,7 @@ impl DesktopApp {
         let mut run_diff_clicked: Option<i64> = None;
         let mut approval_decision = None;
 
+        if self.thread_menu_open {
         ui.horizontal_wrapped(|ui| {
             if running {
                 cancel_clicked = ui
@@ -5126,8 +5213,8 @@ impl DesktopApp {
         }
 
         ui.separator();
-        let save_settings_clicked = self.ui_settings_editor(ui, running);
-
+        }
+        let save_settings_clicked = if self.thread_menu_open { self.ui_settings_editor(ui, running) } else { false };
         if let Some(snapshot) = self
             .snapshot
             .as_ref()
@@ -5241,21 +5328,8 @@ impl DesktopApp {
                     return;
                 }
                 for message in &snapshot.messages {
-                    ui.horizontal_wrapped(|ui| {
-                        ui.colored_label(
-                            role_color(&message.role),
-                            RichText::new(message.role.clone()).strong(),
-                        );
-                        if message.created_at > 0 {
-                            ui.label(format_timestamp(message.created_at));
-                        }
-                    });
-                    if message.role == "tool" || message.role == "status" {
-                        ui.label(RichText::new(message.text.clone()).monospace());
-                    } else {
-                        ui.label(message.text.clone());
-                    }
-                    ui.add_space(6.0);
+                    Self::t3_message(ui, &message.role, &message.text);
+                    ui.add_space(18.0);
                 }
             });
 
@@ -6039,24 +6113,32 @@ impl DesktopApp {
                 .is_some_and(|snapshot| !snapshot.queue.is_empty());
         let action = if busy { "Queue prompt" } else { "Send prompt" };
         ui.label(
-            RichText::new(format!(
-                "Composer — sent to {} ({action} with Ctrl+Enter)",
-                thread.provider
-            ))
-            .strong(),
+            RichText::new(format!("{} · {action} with Ctrl+Enter", thread.provider))
+                .size(11.0)
+                .color(t3_theme::LIGHT.text_muted),
         );
         if thread.archived {
             ui.label("This thread is archived. Restore it to send new prompts.");
         }
 
         let composer_hint = workbench::i18n::t(self.locale, "local.message_agent");
-        let edit_response = ui.add_enabled(
-            !thread.archived,
-            egui::TextEdit::multiline(&mut self.composer)
-                .hint_text(composer_hint)
-                .desired_rows(4)
-                .desired_width(f32::INFINITY),
-        );
+        let edit_response = egui::Frame::NONE
+            .fill(t3_theme::LIGHT.card)
+            .stroke(t3_theme::hairline(&t3_theme::LIGHT))
+            .corner_radius(egui::CornerRadius::same(t3_theme::LIGHT.radius_card))
+            .inner_margin(egui::Margin::symmetric(14, 12))
+            .show(ui, |ui| {
+                ui.set_width(ui.available_width());
+                ui.add_enabled(
+                    !thread.archived,
+                    egui::TextEdit::multiline(&mut self.composer)
+                        .frame(egui::Frame::NONE)
+                        .hint_text("Ask anything. @ files, $ skills, / commands")
+                        .desired_rows(2)
+                        .desired_width(f32::INFINITY),
+                )
+            })
+            .inner;
         if self.composer_focus {
             edit_response.request_focus();
             self.composer_focus = false;
@@ -6180,9 +6262,20 @@ impl egui_software_backend::App for DesktopApp {
                 self.ui_sidebar(ui, ctx);
             });
         if self.selected_thread.is_some() && self.workspace_tab == WorkspaceTab::Chat {
-            egui::TopBottomPanel::bottom("composer_panel").show(ctx, |ui| {
-                self.ui_composer(ui, ctx);
-            });
+            egui::TopBottomPanel::bottom("composer_panel")
+                .frame(
+                    egui::Frame::NONE
+                        .fill(t3_theme::LIGHT.page)
+                        .inner_margin(egui::Margin {
+                            left: 55,
+                            right: 56,
+                            top: 6,
+                            bottom: 14,
+                        }),
+                )
+                .show(ctx, |ui| {
+                    self.ui_composer(ui, ctx);
+                });
         }
         egui::CentralPanel::default().show(ctx, |ui| {
             self.ui_central(ui, ctx);

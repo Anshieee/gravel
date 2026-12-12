@@ -62,7 +62,7 @@ use std::{
 
 use anyhow::{Context as _, Result, bail, ensure};
 use clap::Parser;
-use eframe::egui::{self, Color32, RichText};
+use egui::{self, Color32, RichText};
 use reqwest::{Client, Method, Url};
 use futures_util::{SinkExt as _, StreamExt as _};
 use serde::{Deserialize, Serialize};
@@ -154,22 +154,37 @@ fn main() -> Result<()> {
     let url = cli.url;
     let server_bin = cli.server_bin;
     let managed_local = cli.managed_local;
-    let icon = eframe::icon_data::from_png_bytes(include_bytes!("../../assets/t3-code-icon.png"))
-        .context("Could not load the T3 Code icon")?;
-    let options = eframe::NativeOptions {
-        viewport: egui::ViewportBuilder::default()
-            .with_title("T3 Code")
-            .with_icon(icon)
-            .with_app_id("workbench-desktop")
-            .with_inner_size(egui::Vec2::new(1280.0, 800.0))
-            .with_min_inner_size(egui::Vec2::new(720.0, 480.0)),
-        ..Default::default()
-    };
-    eframe::run_native(
-        "T3 Code",
-        options,
-        Box::new(move |_cc| {
-            Ok(Box::new(DesktopApp::new(
+    let icon = load_window_icon(include_bytes!("../../assets/t3-code-icon.png"))?;
+    let mut settings = egui_software_backend::SoftwareBackendAppConfiguration::new();
+    // Probe: the crate's triangle-to-rectangle fast path may be squaring off
+    // rounded fills. Set WB_NO_TRIS_TO_RECTS=1 to disable it for an A/B.
+    if std::env::var_os("WB_NO_TRIS_TO_RECTS").is_some() {
+        settings.convert_tris_to_rects = false;
+    }
+    settings.viewport_builder = egui::ViewportBuilder::default()
+        .with_title("T3 Code")
+        .with_icon(icon)
+        .with_app_id("workbench-desktop")
+        .with_inner_size(egui::Vec2::new(1280.0, 800.0))
+        .with_min_inner_size(egui::Vec2::new(720.0, 480.0));
+    // The backend's app factory is `FnMut`, so the state it hands to the app is
+    // taken once out of an Option. If the backend ever called the factory more
+    // than once this panics loudly rather than silently building a second app.
+    let mut init = Some((
+        runtime,
+        handle,
+        client,
+        url,
+        token_path,
+        server_bin,
+        data_dir,
+        managed_local,
+        language_cli,
+    ));
+    egui_software_backend::run_app_with_software_backend(
+        settings,
+        move |_ctx| {
+            let (
                 runtime,
                 handle,
                 client,
@@ -179,8 +194,19 @@ fn main() -> Result<()> {
                 data_dir,
                 managed_local,
                 language_cli,
-            )))
-        }),
+            ) = init.take().expect("app factory must be called at most once");
+            DesktopApp::new(
+                runtime,
+                handle,
+                client,
+                url,
+                token_path,
+                server_bin,
+                data_dir,
+                managed_local,
+                language_cli,
+            )
+        },
     )
     .map_err(|error| anyhow::anyhow!("{error}"))?;
     Ok(())
@@ -5989,12 +6015,21 @@ impl DesktopApp {
     }
 }
 
-impl eframe::App for DesktopApp {
-    fn on_exit(&mut self, _gl: Option<&eframe::glow::Context>) {
+/// Decode the window icon PNG into egui's icon form.
+fn load_window_icon(bytes: &[u8]) -> anyhow::Result<std::sync::Arc<egui::IconData>> {
+    let decoded = image::load_from_memory(bytes).context("Could not load the T3 Code icon")?;
+    let rgba = decoded.to_rgba8();
+    let (width, height) = rgba.dimensions();
+    Ok(std::sync::Arc::new(egui::IconData { rgba: rgba.into_raw(), width, height }))
+}
+
+impl egui_software_backend::App for DesktopApp {
+    fn on_exit(&mut self, _ctx: &egui::Context) {
         self.shutdown_local_server();
     }
 
-    fn update(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
+    fn ui(&mut self, ui: &mut egui::Ui, _backend: &mut egui_software_backend::SoftwareBackend) {
+        let ctx: &egui::Context = ui.ctx();
         if !self.started {
             self.started = true;
             // Opt-in managed startup; remote/HTTPS URLs (and an unchecked

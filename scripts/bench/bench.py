@@ -764,6 +764,19 @@ class X11Meter:
         if not self.dpy:
             raise RuntimeError("XOpenDisplay failed (DISPLAY set and X server reachable?)")
         self.root = lib.XDefaultRootWindow(self.dpy)
+        # Ignore async X errors. Some targets (T3's Electron splash) destroy
+        # windows while we are polling them, and Xlib's default error handler
+        # aborts the whole process on BadWindow - which silently kills a
+        # measurement batch mid-run. Installing a no-op handler keeps the
+        # meter alive and lets the poll loop simply skip dead windows.
+        self._x_error_handler = ctypes.CFUNCTYPE(
+            ctypes.c_int, ctypes.c_void_p, ctypes.c_void_p
+        )(lambda _dpy, _ev: 0)
+        lib.XSetErrorHandler.argtypes = [
+            ctypes.CFUNCTYPE(ctypes.c_int, ctypes.c_void_p, ctypes.c_void_p)
+        ]
+        lib.XSetErrorHandler.restype = ctypes.c_void_p
+        lib.XSetErrorHandler(self._x_error_handler)
 
     def close(self):
         if self.dpy:

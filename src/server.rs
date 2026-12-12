@@ -337,6 +337,10 @@ impl Server {
                 "/api/v1/providers",
                 get(|| async { Json(provider::providers()) }),
             )
+            .route(
+                "/api/v1/environment",
+                get(|| async { Json(environment_json()) }),
+            )
             .route("/api/v1/projects", get(projects).post(project_json))
             .route("/api/v1/threads", get(threads).post(thread_json))
             .route("/api/v1/threads/{id}", get(snapshot).post(settings_json))
@@ -3524,4 +3528,17 @@ mod tests {
         assert_eq!(store.awareness_deliveries(10)?.len(), 1);
         Ok(())
     }
+}
+
+/// The machine this server runs on. T3 names it in its sidebar and in the
+/// provider toast ("Codex is not set up on <machine>"), so the label comes
+/// from the host that would actually run the provider, not the client.
+fn environment_json() -> serde_json::Value {
+    let name = std::env::var("HOSTNAME")
+        .ok()
+        .or_else(|| std::fs::read_to_string("/proc/sys/kernel/hostname").ok())
+        .map(|value| value.trim().to_owned())
+        .filter(|value| !value.is_empty())
+        .unwrap_or_else(|| "this machine".to_owned());
+    serde_json::json!({ "name": name })
 }

@@ -345,7 +345,14 @@ struct AcceptedRun {
     queued_id: Option<i64>,
 }
 
+#[derive(Debug, Clone, Deserialize, Default)]
+struct EnvironmentInfo {
+    #[serde(default)]
+    name: String,
+}
+
 struct ListsData {
+    environment: EnvironmentInfo,
     providers: Vec<ProviderInfo>,
     projects: Vec<Project>,
     threads: Vec<Thread>,
@@ -1648,8 +1655,25 @@ async fn get_lists(
         .await
     };
     let threads = get_threads(client, origin, token, archived);
-    let (providers, projects, threads) = tokio::join!(providers, projects, threads);
+    let environment = async {
+        body_json::<EnvironmentInfo>(
+            send_request(
+                client,
+                Method::GET,
+                origin,
+                token,
+                "/environment".into(),
+                None,
+                None,
+            )
+            .await?,
+        )
+        .await
+    };
+    let (providers, projects, threads, environment) =
+        tokio::join!(providers, projects, threads, environment);
     Ok(ListsData {
+        environment: environment.unwrap_or_default(),
         providers: providers?,
         projects: projects?,
         threads: threads?,
@@ -2410,6 +2434,9 @@ struct DesktopApp {
     local_server: Option<ManagedLocalServer>,
     local_server_bin: Option<PathBuf>,
     local_data_dir: PathBuf,
+    /// The machine the connected server runs on, resolved once from the
+    /// server and read by the toast, the sidebar and the model picker.
+    environment_label: String,
     connections: ConnectionCatalog,
     new_profile_label: String,
     /// Device-local language setting (`system` or a supported locale).
@@ -2583,6 +2610,7 @@ impl DesktopApp {
             local_server: None,
             local_server_bin: server_bin,
             local_data_dir: data_dir,
+            environment_label: String::new(),
             connections,
             new_profile_label: String::new(),
             language_setting,
@@ -3242,6 +3270,7 @@ impl DesktopApp {
     }
 
     fn apply_lists(&mut self, data: ListsData) {
+        self.environment_label = data.environment.name.clone();
         self.providers = data.providers;
         self.projects = data.projects;
         self.threads = data.threads;
@@ -6335,7 +6364,14 @@ fn t3_accent_button(ui: &mut egui::Ui, label: &str, pal: &t3_theme::Palette) -> 
                             icons::paint(ui.painter(), icon_rect, icons::INFO, pal.text_muted, 2.0);
                             ui.vertical(|ui| {
                                 ui.label(
-                                    RichText::new(format!("{} is not set up", provider.label))
+                                    RichText::new(if self.environment_label.is_empty() {
+                                        format!("{} is not set up", provider.label)
+                                    } else {
+                                        format!(
+                                            "{} is not set up on {}",
+                                            provider.label, self.environment_label
+                                        )
+                                    })
                                         .font(t3_theme::medium(13.0))
                                         .color(pal.text),
                                 );

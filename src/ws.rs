@@ -72,6 +72,8 @@ const READ_METHODS: &[&str] = &[
     "workspace.taskFolder",
     "server.getProviderRuntimeModeLimits",
     "server.getHostResources",
+    "server.getProcessDiagnostics",
+    "server.getResourceTelemetryHistory",
     "server.listTextGeneratorModels",
     "server.getNpmRelease",
     "server.prepareTriage",
@@ -346,10 +348,7 @@ async fn dispatch(
     let administrator_only = matches!(
         tag.as_str(),
         "server.getTraceDiagnostics"
-            | "server.getProcessDiagnostics"
             | "server.getProcessResourceHistory"
-            | "server.getResourceTelemetryHistory"
-            | "server.signalProcess"
     );
     if (administrator_only && !principal.administers())
         || (!principal.operates() && !READ_METHODS.contains(&tag.as_str()))

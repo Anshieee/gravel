@@ -5921,6 +5921,148 @@ impl Drop for GhBinGuard {
 /// this binary that expect honest forge failures keep theirs.
 #[cfg(unix)]
 #[tokio::test]
+async fn diagnostics_methods_follow_paired_device_tiers() -> Result<()> {
+    use futures_util::{SinkExt as _, StreamExt as _};
+    use tokio_tungstenite::tungstenite::client::IntoClientRequest as _;
+
+    let directory = tempfile::tempdir()?;
+    let store = Store::open(Path::new(":memory:"))?;
+    let root = "ab".repeat(32);
+    let server = Server::new(
+        store,
+        directory.path().join("worktrees"),
+        None,
+        Some(root.clone()),
+    )?;
+    let router = server.router();
+
+    // Mint + redeem one pairing per tier through the normal HTTP path.
+    let paired = |access: &'static str| {
+        let router = router.clone();
+        let root = root.clone();
+        async move {
+            let issue = auth_request(
+                &router,
+                Method::POST,
+                "/api/v1/auth/pairings",
+                Some(&root),
+                Some(json!({"label": "Phone", "access": access})),
+            )
+            .await?;
+            assert_eq!(issue.status(), StatusCode::CREATED);
+            let invite: Value = serde_json::from_str(&text(issue).await?)?;
+            let code = invite["code"].as_str().unwrap().to_string();
+            let redeem = auth_request(
+                &router,
+                Method::POST,
+                "/api/v1/auth/pair/redeem",
+                None,
+                Some(json!({"code": code, "access": access})),
+            )
+            .await?;
+            assert_eq!(redeem.status(), StatusCode::CREATED);
+            let body: Value = serde_json::from_str(&text(redeem).await?)?;
+            assert_eq!(body["access"], access);
+            Ok::<String, anyhow::Error>(body["token"].as_str().unwrap().to_string())
+        }
+    };
+    let read_only = paired("read-only").await?;
+    let operator = paired("operator").await?;
+
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
+    let addr = listener.local_addr()?;
+    let serve_router = router.clone();
+    let serve = tokio::spawn(async move {
+        let _ = axum::serve(listener, serve_router).await;
+    });
+
+    type ClientSocket =
+        tokio_tungstenite::WebSocketStream<tokio_tungstenite::MaybeTlsStream<tokio::net::TcpStream>>;
+
+    async fn recv_json(socket: &mut ClientSocket) -> Result<Value> {
+        let message = tokio::time::timeout(Duration::from_secs(10), socket.next())
+            .await?
+            .expect("frame")?;
+        Ok(serde_json::from_str(&message.into_text()?)?)
+    }
+
+    async fn call(socket: &mut ClientSocket, id: u32, tag: &str, payload: Value) -> Result<Value> {
+        socket
+            .send(tokio_tungstenite::tungstenite::Message::Text(
+                json!({"_tag": "Request", "id": id, "tag": tag, "payload": payload, "headers": []})
+                    .to_string()
+                    .into(),
+            ))
+            .await?;
+        Ok(recv_json(socket).await?)
+    }
+
+    async fn connect(addr: std::net::SocketAddr, token: Option<&str>) -> Result<ClientSocket> {
+        let mut request = format!("ws://{addr}/ws?orchestrationProtocol=2").into_client_request()?;
+        if let Some(token) = token {
+            request.headers_mut().insert(
+                header::AUTHORIZATION,
+                axum::http::HeaderValue::from_str(&format!("Bearer {token}"))?,
+            );
+        }
+        Ok(tokio_tungstenite::connect_async(request).await?.0)
+    }
+
+    fn assert_scope_refused(reply: &Value) {
+        assert_eq!(reply["exit"]["_tag"], "Failure", "{reply}");
+        assert_eq!(
+            reply["exit"]["cause"][0]["defect"], "insufficient scopes",
+            "{reply}"
+        );
+    }
+
+    // No credential at all: the handshake itself is refused on a secured host.
+    assert!(connect(addr, None).await.is_err());
+
+    // Read-only paired phone: both diagnostics reads now sit at the READ
+    // tier (same as server.getHostResources), so the Diagnostics screen
+    // loads; signaling is a mutation and stays refused at this tier.
+    let mut ro = connect(addr, Some(&read_only)).await?;
+    let reply = call(&mut ro, 1, "server.getProcessDiagnostics", json!({})).await?;
+    assert_eq!(reply["exit"]["_tag"], "Success", "{reply}");
+    let reply = call(
+        &mut ro,
+        2,
+        "server.getResourceTelemetryHistory",
+        json!({"windowMs": 60000, "bucketMs": 5000}),
+    )
+    .await?;
+    assert_eq!(reply["exit"]["_tag"], "Success", "{reply}");
+    let reply = call(
+        &mut ro,
+        3,
+        "server.signalProcess",
+        json!({"pid": 999_999, "startTimeMs": 0, "signal": "SIGTERM"}),
+    )
+    .await?;
+    assert_scope_refused(&reply);
+
+    // Operator paired phone: signaling is admitted (the handler itself
+    // refuses the bogus target and answers signaled:false — tier admission,
+    // not a scope refusal). Trace diagnostics stay administrator-only.
+    let mut op = connect(addr, Some(&operator)).await?;
+    let reply = call(
+        &mut op,
+        1,
+        "server.signalProcess",
+        json!({"pid": 999_999, "startTimeMs": 0, "signal": "SIGTERM"}),
+    )
+    .await?;
+    assert_eq!(reply["exit"]["_tag"], "Success", "{reply}");
+    assert_eq!(reply["exit"]["value"]["signaled"], false, "{reply}");
+    let reply = call(&mut op, 2, "server.getTraceDiagnostics", json!({})).await?;
+    assert_scope_refused(&reply);
+
+    serve.abort();
+    Ok(())
+}
+
+#[tokio::test]
 async fn pull_requests_summary_and_list_stats_over_websocket_with_fixture_gh() -> Result<()> {
     use futures_util::{SinkExt as _, StreamExt as _};
     use std::os::unix::fs::PermissionsExt as _;

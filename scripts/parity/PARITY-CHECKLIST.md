@@ -89,10 +89,9 @@ content-driven layout until the three-width captures are done).
 
 Found while measuring, still open (numbers, not impressions):
 
-- The assistant body's block gaps are 1-3 px off T3 after the type change:
-  body ink to heading ink 27 against 29, heading ink to first bullet 24 against
-  21. The heading's line height is 1.45x its 16 px size where the body's is a
-  flat 22, which is the first thing to try.
+- Closed by run 7: the assistant body's block gaps. Body ink to heading ink is
+  now 29 against T3's 29 and heading ink to first bullet 21 against 21, from
+  +2 px above the heading and -3 px below it (`type2-collapsed` vs `f01`).
 - Bullet markers sit 4 px right of T3's, and the pair measured together says the
   marker is the only thing wrong: T3's marker ink is x=318..322 with its text
   starting at 335 (a 17 px gap), ours is 322..326 with text at 334 (a 12 px

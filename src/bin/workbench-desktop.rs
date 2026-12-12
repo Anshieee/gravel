@@ -5088,9 +5088,10 @@ fn t3_markdown(ui: &mut egui::Ui, text: &str) {
         match ev {
             Event::Start(Tag::Heading { level, .. }) => {
                 flush!();
-                // T3's paragraph -> heading gap is 28 px of ink to ink against
-                // the 22 px the 6 px block gap gives; measured, not guessed.
-                ui.add_space(6.0);
+                // Measured at 14 px body / 16 px heading: T3's body ink to
+                // heading ink is 29 px and the 6 px block gap gives 27, so the
+                // heading takes 2 px more above it.
+                ui.add_space(8.0);
                 // T3's H3 measures 76 px of ink where ours measured 69, so
                 // the heading is 16 px against the 14.5 we ran; H1 and H2
                 // scale with it.
@@ -5103,6 +5104,9 @@ fn t3_markdown(ui: &mut egui::Ui, text: &str) {
             }
             Event::End(TagEnd::Heading(_)) => {
                 flush!();
+                // T3 leaves 21 px of ink between the heading and the first
+                // bullet; the block gap alone gives 24, so 3 px come back.
+                ui.add_space(-3.0);
                 bold = false;
                 size = 14.0;
             }

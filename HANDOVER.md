@@ -308,6 +308,11 @@ to `ui.data` in `ui_composer` and read a frame later by the transcript, which is
 laid out first. Captures: `pill2-hidden`, `pill2-visible`, `pill2-afterclick`,
 `pill980-visible`, `pill1440-visible`.
 
+**Fixed, last build of the run (`cf76ab7144e9`):** the heading's block gaps.
++2 px above the heading and -3 px below it land both on T3's numbers: body ink
+to heading ink 29 against 29, heading ink to first bullet 21 against 21, bullet
+pitch 26/27 unchanged (`type2-collapsed` vs `f01`).
+
 **Measured for the next run.** Bullet markers: T3 marker ink 318..322 with the
 text at 335 (17 px gap); ours 322..326 with the text at 334 (12 px gap), so the
 text start already matches and only the glyph is 4 px right. Heading block gaps:

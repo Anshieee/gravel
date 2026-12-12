@@ -21,7 +21,7 @@ is larger than the unit count.
 
 - Units catalogued: 1 of 18
 - Elements catalogued: 14
-- Elements done: 8
+- Elements done: 10
 
 ## Unit 1 — Transcript / thread view (catalogued)
 
@@ -31,7 +31,7 @@ Reference frames: `s02-thread-default`, `f01-footer-default`,
 
 | Element | State | Evidence |
 | --- | --- | --- |
-| User message card, collapsed, clamped with fade | NOT done: the clamp does not engage - content measures 411 px, the card renders 129 px where T3 shows 160 | `clamp-a`, `clamp-b`, `collapse5` (superseded) |
+| User message card, collapsed, clamped with fade | done | `type1-collapsed` vs `wide-t3-collapsed`: the clamp engages, the card's frame rect is 160 px tall (y 100..260) against T3's 160 (138..297); content measures full_h=411 against the 140 px content clamp, so the fade and "Show full message" sit on a real clamp |
 | "Show full message" control on the collapsed card | done | `collapse5` |
 | Expanded card, content stacked in the column | done | `less2-expanded` |
 | Wide table clipped and scrolled inside the card | done | `bar7`, `wide-t3-table2`; bar drags both ways, `clean-bar-before`, `clean-bar-left` |
@@ -39,7 +39,7 @@ Reference frames: `s02-thread-default`, `f01-footer-default`,
 | Cell wrapping at T3's column widths | done (fixed widths only) | `bar7` |
 | Row hairlines under header and rows | drawn, unverified against T3 | `bar7` |
 | "Show less" placement and both directions | done | `less2-expanded`, `fix-a`, `fix-b` |
-| Assistant message body | not built: block spacing now matches T3 (line to heading 28 vs 28, last bullet to paragraph 21 vs 21, pitches 22 and 26/27) but the markdown text is ~7% small: the same body line is 362 px against T3's 388, heading 69 against 76, so T3 is 14 px body / ~16 px H3 where we run 13 / 14.5 | `clamp-b` vs `f01` |
+| Assistant message body | done | `type1-collapsed` vs `f01`: the same body line is 389 px against T3's 388, "What I did" 77 against 75, paragraph pitch 22, bullet pitch 26/27. Body is 14 px and H3 16 px |
 | Assistant footer: copy icon, branch icon, timestamp | drawn to T3's pixels, action pending feature: copy wired to the clipboard, branch has no fork behind it yet | `foot2-away`, `foot2-asst-copy-hover` vs `f01` |
 | User footer: timestamp, copy, link glyph | drawn to T3's pixels, action pending feature: copy wired, link has no message-link feature behind it yet | `foot2-user-hover`, `foot2-user-copy-hover`, `foot2-user-link-hover` vs `f04-user-icons-hover` |
 | "Scroll to end" pill, hidden and visible states | not built | `wide-t3-table2` |
@@ -87,13 +87,19 @@ Tracked in `T3-QUIRKS.md`: the collapsed card's bleed past the card edge (we
 match it on purpose), and the fixed-width table columns (a divergence from T3's
 content-driven layout until the three-width captures are done).
 
-Found while measuring the footers, not yet fixed:
+Found while measuring, still open (numbers, not impressions):
 
-- The collapsed card is 129 px tall where T3 clamps at 160 (card rows 151..279
-  against T3's 138..297), so our clamp never engages: the collapsed card's
-  content measures 109 px. The card element is marked done above on the strength
-  of `collapse5`; this height difference means that marking needs revisiting.
-- The transcript column moved 6 px left and the card grew 11 px wider in this
-  run (T3's body ink starts at 314, not 320; the card is 457..1045, not
-  474..1051). The wide table's absolute rect moved with it (probe
-  `vx0=471` was `488`), so `bar7`'s scrollbar comparison needs re-taking.
+- The assistant body's block gaps are 1-3 px off T3 after the type change:
+  body ink to heading ink 27 against 29, heading ink to first bullet 24 against
+  21. The heading's line height is 1.45x its 16 px size where the body's is a
+  flat 22, which is the first thing to try.
+- Bullet markers sit 5 px right of T3's (ours x=323, T3 x=318, right edges
+  matching to 1 px), so the list indent is 8 px where T3 uses about 3.
+- The timestamp font metric: T3's "5:33 PM" is 47 px in the assistant row and
+  48 in the user row, ours 44..46 at Inter 12 px. Under 2 px, unresolved.
+
+Closed by run 6: the collapsed card's clamp (160 px, was 129) and the markdown
+type size (14 px body, 16 px H3). `bar7`'s scrollbar comparison was re-taken
+after the column moved 17 px left: `bar9-bar-before`, `bar9-bar-right`,
+`bar9-bar-left`, offset 0.0 -> 146.8 -> 0.0, `vx0=471`, zero
+RECT-INVARIANT-FAIL.

@@ -5028,7 +5028,7 @@ fn t3_markdown(ui: &mut egui::Ui, text: &str) {
     use egui::text::{LayoutJob, TextFormat};
     use pulldown_cmark::{Event, HeadingLevel, Options, Parser, Tag, TagEnd};
     let pal = t3_theme::LIGHT;
-    let body = egui::FontId::proportional(13.0);
+    let body = egui::FontId::proportional(14.0);
     let mono = egui::FontId::monospace(12.0);
     let mut opts = Options::empty();
     opts.insert(Options::ENABLE_TABLES);
@@ -5043,7 +5043,9 @@ fn t3_markdown(ui: &mut egui::Ui, text: &str) {
         if bold && !code {
             f.font_id = t3_theme::bold(size);
         }
-        f.line_height = Some(if code { 20.0 } else if size > 13.6 { size * 1.45 } else { 22.0 });
+        // Body line pitch stays T3's measured 22 px at the new 14 px type;
+        // only the headings take the 1.45 multiplier.
+        f.line_height = Some(if code { 20.0 } else if size > 15.0 { size * 1.45 } else { 22.0 });
         if code {
             f.background = Color32::from_rgb(0xf0, 0xee, 0xee);
         }
@@ -5052,7 +5054,7 @@ fn t3_markdown(ui: &mut egui::Ui, text: &str) {
     let mut job = LayoutJob::default();
     job.wrap.max_width = ui.available_width();
     let (mut bold, mut italic, mut link) = (false, false, false);
-    let mut size = 13.0_f32;
+    let mut size = 14.0_f32;
     let mut lists: Vec<Option<u64>> = Vec::new();
     let mut quote = 0usize;
     let mut in_code: Option<String> = None;
@@ -5089,17 +5091,20 @@ fn t3_markdown(ui: &mut egui::Ui, text: &str) {
                 // T3's paragraph -> heading gap is 28 px of ink to ink against
                 // the 22 px the 6 px block gap gives; measured, not guessed.
                 ui.add_space(6.0);
+                // T3's H3 measures 76 px of ink where ours measured 69, so
+                // the heading is 16 px against the 14.5 we ran; H1 and H2
+                // scale with it.
                 size = match level {
-                    HeadingLevel::H1 => 19.0,
-                    HeadingLevel::H2 => 16.5,
-                    _ => 14.5,
+                    HeadingLevel::H1 => 20.5,
+                    HeadingLevel::H2 => 17.5,
+                    _ => 16.0,
                 };
                 bold = true;
             }
             Event::End(TagEnd::Heading(_)) => {
                 flush!();
                 bold = false;
-                size = 13.0;
+                size = 14.0;
             }
             Event::Start(Tag::Paragraph) => {}
             Event::End(TagEnd::Paragraph) => {
@@ -5173,7 +5178,7 @@ fn t3_markdown(ui: &mut egui::Ui, text: &str) {
             Event::Start(Tag::Emphasis) => italic = true,
             Event::End(TagEnd::Emphasis) => italic = quote > 0,
             Event::Start(Tag::Strong) => bold = true,
-            Event::End(TagEnd::Strong) => bold = size > 13.0,
+            Event::End(TagEnd::Strong) => bold = size > 14.0,
             Event::Start(Tag::Link { .. }) => link = true,
             Event::End(TagEnd::Link) => link = false,
             Event::Start(Tag::Table(_)) => {
@@ -5445,6 +5450,17 @@ fn t3_message(
             let pad = (available - bubble_w).max(0.0);
             ui.horizontal(|ui| {
                 ui.add_space(pad);
+                // The bubble frame used to be created straight on this
+                // horizontal row's ui, so its content ui inherited a horizontal
+                // layout and the frame's height came from the row rather than
+                // from the clamp: with WB_CARD_DEBUG the collapsed content
+                // measured full_h=411 against a 160 px clamp and the card still
+                // rendered 129 px, with set_min_height and allocate_rect both
+                // ignored. Give the frame a vertical parent of its own inside
+                // the row, the way the expanded path gives its content one, so
+                // the clamp lands on a top-down ui.
+                let mut shown: Option<egui::InnerResponse<bool>> = None;
+                ui.vertical(|ui| {
                 let frame = egui::Frame::NONE
                     .fill(pal.bubble)
                     .corner_radius(egui::CornerRadius::same(12))
@@ -5562,9 +5578,13 @@ fn t3_message(
                             // fixed height, then ask the child how tall the
                             // whole message wanted to be.
                             let top = ui.cursor().min;
+                            // T3's 160 px is the whole card, padding included,
+                            // so the content clamp is 160 less the frame's 10 px
+                            // inner margin top and bottom.
+                            let clamp_h = CLAMP - 20.0;
                             let region = egui::Rect::from_min_size(
                                 top,
-                                egui::vec2(bubble_w - 28.0, CLAMP),
+                                egui::vec2(bubble_w - 28.0, clamp_h),
                             );
                             // The clip is the clamp, but the layout gets room
                             // to finish. Measuring inside a child bounded by
@@ -5574,7 +5594,7 @@ fn t3_message(
                             // card came out 129 px where T3 shows 160.
                             let measure = egui::Rect::from_min_size(
                                 top,
-                                egui::vec2(bubble_w - 28.0, CLAMP * 8.0),
+                                egui::vec2(bubble_w - 28.0, clamp_h * 8.0),
                             );
                             let mut child = ui.new_child(
                                 egui::UiBuilder::new()
@@ -5586,11 +5606,14 @@ fn t3_message(
                             let full_height = child.min_rect().height();
                             if std::env::var_os("WB_CARD_DEBUG").is_some() {
                                 eprintln!(
-                                    "card probe: id={} full_h={:.1} clamp={:.1} min_rect={:?}",
+                                    "card probe: id={} full_h={:.1} clamp={:.1} min_rect={:?} frame_ui_max={:?} frame_ui_avail_h={:.1} frame_ui_min_before={:?}",
                                     id,
                                     full_height,
-                                    CLAMP,
-                                    child.min_rect()
+                                    clamp_h,
+                                    child.min_rect(),
+                                    ui.max_rect(),
+                                    ui.available_height(),
+                                    ui.min_rect()
                                 );
                             }
                             // Reserve the clamped height on the frame's own ui.
@@ -5599,17 +5622,35 @@ fn t3_message(
                             // the cursor after a rect does not stretch the ui's
                             // min_rect, so the card stayed at its content height
                             // (129 px) with the clamp never applied.
-                            ui.set_min_height(full_height.min(CLAMP));
+                            ui.set_min_height(full_height.min(clamp_h));
                             ui.allocate_rect(
                                 egui::Rect::from_min_size(
                                     top,
-                                    egui::vec2(bubble_w - 28.0, full_height.min(CLAMP)),
+                                    egui::vec2(bubble_w - 28.0, full_height.min(clamp_h)),
                                 ),
                                 egui::Sense::hover(),
                             );
-                            full_height > CLAMP + 1.0
+                            if std::env::var_os("WB_CARD_DEBUG").is_some() {
+                                eprintln!(
+                                    "card probe after: id={} frame_ui_min={:?} frame_ui_avail_h={:.1}",
+                                    id,
+                                    ui.min_rect(),
+                                    ui.available_height()
+                                );
+                            }
+                            full_height > clamp_h + 1.0
                         }
                     });
+                shown = Some(frame);
+                });
+                let frame = shown.expect("bubble frame");
+                if std::env::var_os("WB_CARD_DEBUG").is_some() {
+                    eprintln!(
+                        "card frame rect: id={} rect={:?}",
+                        id,
+                        frame.response.rect
+                    );
+                }
                 if frame.inner {
                     let bubble = frame.response.rect;
                     let fade_h = 44.0f32.min(bubble.height());

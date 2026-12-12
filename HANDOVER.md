@@ -278,6 +278,37 @@ cause stays parked.
 probe, then the three-width column captures, then the body block spacing above
 (it is the same markdown path, so it is cheap while the transcript is open).
 
+## Run 6 (Dec 13): the markdown type size, and the clamp that finally engages
+
+Two changes, one build, binary `e57948682d58` (sha written to `/tmp/cap/bin.sha`
+after the build reported Finished).
+
+**Markdown type is now T3's.** Body 13 -> 14 px, H3 14.5 -> 16 (H1 20.5, H2
+17.5 scale with it), and the bold threshold and the heading reset moved with
+them. The line-height rule was keyed on `size > 13.6`, which the new 14 px body
+would have tripped and given a 20.3 px pitch; it is now `size > 15.0` so the
+body keeps T3's measured 22 px pitch. Measured on `type1-collapsed` against
+`f01`: the same body line 389 px against T3's 388, "What I did" 77 against 75,
+paragraph pitch 22, bullet pitch 26/27. This was the change Main asked for
+first because it moves every text-dependent measurement.
+
+**The collapsed clamp engages, at T3's 160 px.** Cause, named by the probe Main
+asked for: the frame's content ui was only 8 px tall. With `WB_CARD_DEBUG` the
+probe now prints, inside the frame closure, `frame_ui_max=[[471,110]-[1032,118]]
+frame_ui_avail_h=8.0` - the bubble frame was created straight on the horizontal
+row, so its content ui inherited that row's height and both `set_min_height` and
+`allocate_rect` were fighting a bound of 8 px. Fix: the frame now hangs off its
+own `ui.vertical` child inside the horizontal row, the way the expanded path
+gives its content a vertical parent. After: `frame_ui_min` grows to the clamp,
+`card frame rect: rect=[[457,100]-[1046,260]]` - 160 px tall, the whole card
+including padding. The content clamp is `CLAMP - 20` (140 px), because T3's 160
+is the card, not the text box; using 160 as the content clamp would have made
+the card 180.
+
+Still open after this run, with numbers: the assistant body's block gaps (body
+ink to heading 27 vs T3's 29, heading to first bullet 24 vs 21, probably the
+heading's 1.45x line height), and bullet markers 5 px right of T3's.
+
 ## Run 5 (Dec 13): the collapsed clamp, and what it taught
 
 **The clamp still does not engage, and this run's two attempts are recorded so

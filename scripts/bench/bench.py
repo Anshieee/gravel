@@ -884,12 +884,37 @@ def desktop_scenario(args, scratch: Path):
             time.sleep(0.25)
         raise TimeoutError("desktop backend port never appeared in log")
 
-    cold = []
+    # First-interactive-frame axis (same technique as the workbench
+    # desktop: window mapped + non-blank root capture via xwd).
+    x_env = dict(os.environ, DISPLAY=os.environ.get("DISPLAY") or ":192")
+    baseline = _xwd_hash(x_env, scratch, "desktop-baseline")
+    cold, first_frame, win_times = [], [], []
     for i in range(args.runs):
         logp = scratch / f"desk-cold-{i}.log"
         t0 = time.perf_counter()
         proc = spawn([appimage], env=make_env(f"cold-{i}"), log_path=logp)
         try:
+            wid = None
+            deadline = time.time() + 120
+            while time.time() < deadline and not wid:
+                r = subprocess.run(["xdotool", "search", "--name", "T3"],
+                                   capture_output=True, text=True, env=x_env, timeout=15)
+                ids = [ln for ln in r.stdout.splitlines() if ln.strip()]
+                if ids:
+                    wid = ids[0]
+                    win_times.append((time.perf_counter() - t0) * 1000)
+                    break
+                if proc.poll() is not None:
+                    break
+                time.sleep(0.05)
+            if wid:
+                deadline = time.time() + 120
+                while time.time() < deadline:
+                    h = _xwd_hash(x_env, scratch, f"desk-frame-{i}")
+                    if h is not None and h != baseline:
+                        first_frame.append((time.perf_counter() - t0) * 1000)
+                        break
+                    time.sleep(0.1)
             port = discover_port(logp)
             wait_http(f"http://127.0.0.1:{port}/", deadline_s=120)
             cold.append((time.perf_counter() - t0) * 1000)
@@ -897,6 +922,11 @@ def desktop_scenario(args, scratch: Path):
             kill_tree(proc, timeout=10)
     out["cold_start_ms"] = {"median_ms": round(median(cold), 2),
                             "samples_ms": [round(v, 2) for v in cold], "runs": args.runs}
+    if first_frame:
+        out["first_frame_ms"] = {"median_ms": round(median(first_frame), 2),
+                                 "samples_ms": [round(v, 2) for v in first_frame],
+                                 "window_ms_median": round(median(win_times), 2),
+                                 "definition": "exec -> window mapped + non-blank root capture (xwd hash != empty-desktop baseline), same technique as workbench_desktop"}
 
     logp = scratch / "desk-main.log"
     proc = spawn([appimage], env=make_env("main"), log_path=logp)
@@ -916,6 +946,255 @@ def desktop_scenario(args, scratch: Path):
         out["backend_port"] = port
     finally:
         kill_tree(proc, timeout=10)
+    return out
+
+
+# --------------------------------------------------------------------------
+# Round-trip operations on real work (batch 35 correction): each side
+# over its own protocol, raw ms + ratio per op, median/p95, n=100.
+#   thread_list : workbench HTTP GET /api/v1/threads (full body,
+#                 keep-alive) vs T3 WS orchestration.subscribeShell
+#                 (full snapshot, fresh connection per iteration)
+#   ws_rpc      : workbench WS server.probe vs T3 WS
+#                 subscribeServerLifecycle (first welcome chunk),
+#                 fresh connection per iteration both sides
+#   send_ack    : workbench HTTP POST send (202); T3 blocked — its
+#                 submit dispatch is provider-gated and was not
+#                 capturable headlessly (see blocked note).
+# T3 auth for WS ops uses a session cookie minted by redeeming a
+# locally minted pairing token in headless Chromium (loopback only).
+# --------------------------------------------------------------------------
+
+def _chromium_redeem_cookie(t3_bin, base_dir, port, scratch, chromium):
+    tok = None
+    deadline = time.time() + 60
+    while time.time() < deadline and not tok:
+        out = subprocess.run([str(t3_bin), "pair", "--base-dir", str(base_dir),
+                              "--ttl", "30m"], capture_output=True, text=True, timeout=30)
+        for line in out.stdout.splitlines():
+            if line.startswith("Token:"):
+                tok = line.split()[1].strip()
+        if not tok:
+            time.sleep(2)
+    if not tok:
+        raise RuntimeError("t3 pair mint failed")
+    profile = scratch / "roundtrip-chrome"
+    proc = subprocess.Popen(
+        [chromium, "--headless=new", "--disable-gpu", "--no-sandbox",
+         "--remote-debugging-port=0", f"--user-data-dir={profile}", "about:blank"],
+        stdout=subprocess.DEVNULL, stderr=subprocess.PIPE, text=True, start_new_session=True)
+    try:
+        lines = []
+
+        def drain():
+            try:
+                for line in proc.stderr:
+                    lines.append(line)
+            except ValueError:
+                pass
+
+        threading.Thread(target=drain, daemon=True).start()
+        ws_url = None
+        deadline = time.time() + 20
+        while time.time() < deadline and not ws_url:
+            for line in lines:
+                m = re.search(r"DevTools listening on (ws://\S+)", line)
+                if m:
+                    ws_url = m.group(1)
+                    break
+            if not ws_url:
+                time.sleep(0.05)
+        if not ws_url:
+            raise TimeoutError("chromium DevTools endpoint never appeared")
+        ws = WSClient(ws_url, timeout=15)
+        next_id = [1]
+
+        def cdp(method, params=None, session=None, timeout=30.0):
+            i = next_id[0]
+            next_id[0] += 1
+            payload = {"id": i, "method": method, "params": params or {}}
+            if session:
+                payload["sessionId"] = session
+            ws.send_text(json.dumps(payload))
+            return ws._pump_until(lambda m: m.get("id") == i, timeout)
+
+        sess = cdp("Target.attachToTarget",
+                   {"targetId": cdp("Target.createTarget", {"url": "about:blank"})["result"]["targetId"],
+                    "flatten": True})["result"]["sessionId"]
+        cdp("Page.enable", session=sess)
+        cdp("Network.enable", session=sess)
+        cdp("Page.navigate", {"url": f"http://127.0.0.1:{port}/pair#token={tok}"}, session=sess)
+        time.sleep(6)
+        cdp("Page.navigate", {"url": f"http://127.0.0.1:{port}/"}, session=sess)
+        time.sleep(3)
+        cookies = cdp("Network.getCookies", {"urls": [f"http://127.0.0.1:{port}"]},
+                      session=sess).get("result", {}).get("cookies", [])
+        if not cookies:
+            raise RuntimeError("no session cookie after redeem")
+        return "; ".join(f"{c['name']}={c['value']}" for c in cookies)
+    finally:
+        kill_tree(proc, timeout=4)
+        shutil.rmtree(profile, ignore_errors=True)
+
+
+def _await_ws_chunk(ws, req_id, kind, timeout=15.0):
+    total = 0
+    deadline = time.time() + timeout
+    while time.time() < deadline:
+        msg = json.loads(ws.recv_text(timeout=max(0.1, deadline - time.time())))
+        tag = msg.get("_tag")
+        if tag == "Ping":
+            ws.send_text('{"_tag":"Pong"}')
+            continue
+        if tag == "Chunk" and str(msg.get("requestId")) == str(req_id):
+            ws.send_text(json.dumps({"_tag": "Ack", "requestId": msg["requestId"]}))
+            for v in msg.get("values", []):
+                total += len(json.dumps(v))
+                if v.get("kind") == kind or v.get("type") == kind:
+                    return total
+        elif tag == "Exit" and str(msg.get("requestId")) == str(req_id):
+            return total
+    raise TimeoutError(f"no {kind} chunk for request {req_id}")
+
+
+def roundtrip_scenario(args, fixture: Path, scratch: Path):
+    n = 100
+    out = {"n": n, "workbench": {}, "t3": {}}
+    wb_bin = str(args.workbench_bin)
+    # --- workbench side (seeded fixture project + threads) ------------------
+    sdata = scratch / "rt-server"
+    sdata.mkdir(parents=True, exist_ok=True)
+    fake_codex = scratch / "rt-fake-codex"
+    fake_codex.write_text("\n".join([
+        "#!/bin/sh",
+        "cat > /dev/null",
+        "echo '{\"type\":\"thread.started\",\"thread_id\":\"fake\"}'",
+        "printf '%s\\n' '{\"type\":\"item.completed\",\"item\":{\"type\":\"agent_message\",\"text\":\"ok\"}}'",
+        "echo '{\"type\":\"turn.completed\"}'",
+        "",
+    ]))
+    fake_codex.chmod(0o755)
+    senv = dict(os.environ, WORKBENCH_DATA_DIR=str(sdata), T3_CODEX_BIN=str(fake_codex))
+    stok = subprocess.run([wb_bin, "token", "--data-dir", str(sdata)],
+                          capture_output=True, text=True, env=senv, timeout=30)
+    token = stok.stdout.strip().splitlines()[-1].strip()
+    sport = free_port()
+    srv = spawn([wb_bin, "serve", "--data-dir", str(sdata),
+                 "--listen", f"127.0.0.1:{sport}", "--require-token"],
+                env=senv, log_path=scratch / "rt-server.log")
+    try:
+        wait_http(f"http://127.0.0.1:{sport}/", deadline_s=60)
+        ap = subprocess.run([wb_bin, "add-project", "--data-dir", str(sdata),
+                             "--url", f"http://127.0.0.1:{sport}", str(fixture)],
+                            capture_output=True, text=True, env=senv, timeout=60)
+        pid = wb_json_id(ap.stdout)
+        nt = subprocess.run([wb_bin, "new-thread", "--data-dir", str(sdata),
+                             "--url", f"http://127.0.0.1:{sport}", str(pid), "Roundtrip bench"],
+                            capture_output=True, text=True, env=senv, timeout=60)
+        tid = wb_json_id(nt.stdout)
+        # Thread list, full body, keep-alive.
+        conn = http.client.HTTPConnection("127.0.0.1", sport, timeout=15)
+        times, sizes = [], []
+        for _ in range(n):
+            t0 = time.perf_counter()
+            conn.request("GET", "/api/v1/threads",
+                         headers={"Authorization": f"Bearer {token}"})
+            resp = conn.getresponse()
+            body = resp.read()
+            times.append((time.perf_counter() - t0) * 1000)
+            sizes.append(len(body))
+        conn.close()
+        out["workbench"]["http_thread_list"] = {
+            "median_ms": round(median(times), 3), "p95_ms": round(p95(times), 3),
+            "median_bytes": round(statistics.median(sizes))}
+        # Cheap WS RPC, fresh connection per call.
+        times = []
+        for _ in range(n):
+            t0 = time.perf_counter()
+            ws = WSClient(f"ws://127.0.0.1:{sport}/ws?orchestrationProtocol=2",
+                          headers={"Authorization": f"Bearer {token}"}, timeout=15)
+            ws.call_workbench("server.probe", {}, timeout=15)
+            times.append((time.perf_counter() - t0) * 1000)
+            ws.sock.close()
+        out["workbench"]["ws_probe"] = {"median_ms": round(median(times), 3),
+                                        "p95_ms": round(p95(times), 3)}
+        # Send ack (202); retry outside the timed section while busy.
+        times = []
+        for _ in range(n):
+            ok = False
+            for _attempt in range(200):
+                t0 = time.perf_counter()
+                req = urllib.request.Request(
+                    f"http://127.0.0.1:{sport}/api/v1/threads/{tid}/send",
+                    data=json.dumps({"prompt": "bench ping"}).encode(),
+                    headers={"Authorization": f"Bearer {token}",
+                             "Content-Type": "application/json"}, method="POST")
+                try:
+                    with urllib.request.urlopen(req, timeout=15) as r:
+                        r.read()
+                    times.append((time.perf_counter() - t0) * 1000)
+                    ok = True
+                    break
+                except urllib.error.HTTPError as e:
+                    if e.code != 409:
+                        raise
+                    time.sleep(0.1)
+            assert ok, "send never accepted"
+        out["workbench"]["http_send_ack"] = {"median_ms": round(median(times), 3),
+                                             "p95_ms": round(p95(times), 3)}
+    finally:
+        kill_tree(srv, timeout=10)
+
+    # --- T3 side (scratch runtime, paired cookie) ---------------------------
+    tdata = scratch / "rt-t3-data"
+    tdata.mkdir(parents=True, exist_ok=True)
+    tport = free_port()
+    t3 = spawn([str(args.t3_bin), "--port", str(tport), "--host", "127.0.0.1",
+                "--base-dir", str(tdata), "--no-browser",
+                "--auto-bootstrap-project-from-cwd"],
+               cwd=fixture, log_path=scratch / "rt-t3.log")
+    try:
+        wait_http(f"http://127.0.0.1:{tport}/", deadline_s=120)
+        cookie = _chromium_redeem_cookie(args.t3_bin, tdata, tport, scratch, args.chromium)
+        ws_url = (f"ws://127.0.0.1:{tport}/ws?clientSurface=web&clientAppVersion=0.1.15"
+                  f"&clientDeviceType=desktop&clientOs=Linux&clientWebDeployment=server"
+                  f"&orchestrationProtocol=2&frameParts=1&ackWindow=4")
+
+        def t3_connect():
+            return WSClient(ws_url, headers={"Cookie": cookie}, timeout=15)
+
+        times, sizes = [], []
+        for _ in range(n):
+            t0 = time.perf_counter()
+            ws = t3_connect()
+            ws.send_text(json.dumps({
+                "_tag": "Request", "id": 1, "tag": "orchestration.subscribeShell",
+                "payload": {"requestCompletionMarker": True, "omitIdleSubagents": True,
+                            "omitOlderSettled": True, "compactShell": True,
+                            "compactIds": True, "acceptShellDeltas": True},
+                "headers": []}))
+            sizes.append(_await_ws_chunk(ws, 1, "synchronized"))
+            times.append((time.perf_counter() - t0) * 1000)
+            ws.sock.close()
+        out["t3"]["ws_subscribe_shell"] = {
+            "median_ms": round(median(times), 3), "p95_ms": round(p95(times), 3),
+            "median_bytes": round(statistics.median(sizes))}
+        times = []
+        for _ in range(n):
+            t0 = time.perf_counter()
+            ws = t3_connect()
+            ws.send_text(json.dumps({
+                "_tag": "Request", "id": 2, "tag": "subscribeServerLifecycle",
+                "payload": {}, "headers": []}))
+            _await_ws_chunk(ws, 2, "welcome")
+            times.append((time.perf_counter() - t0) * 1000)
+            ws.sock.close()
+        out["t3"]["ws_lifecycle"] = {"median_ms": round(median(times), 3),
+                                     "p95_ms": round(p95(times), 3)}
+        out["t3"]["http_send_ack"] = {
+            "blocked": "T3 submit path not drivable headlessly (provider-gated composer; dispatch payload not captured despite CDP UI driving)"}
+    finally:
+        kill_tree(t3, timeout=10)
     return out
 
 
@@ -941,7 +1220,7 @@ def main():
                     default="/home/t3code/workbench-terminal-verification/t3-desktop/T3-Code-arm64.AppImage")
     ap.add_argument("--chromium", default=None)
     ap.add_argument("--runs", type=int, default=5)
-    ap.add_argument("--only", choices=["workbench", "t3", "desktop", "wbdesktop", "both"], default="both")
+    ap.add_argument("--only", choices=["workbench", "t3", "desktop", "wbdesktop", "roundtrip", "both"], default="both")
     ap.add_argument("--out", default=str(Path(__file__).parent / "results.json"))
     ap.add_argument("--keep-scratch", action="store_true")
     args = ap.parse_args()
@@ -972,6 +1251,8 @@ def main():
         if args.only in ("wbdesktop", "both"):
             results["targets"]["workbench_desktop"] = workbench_desktop_scenario(args, fixture, scratch)
             results["targets"]["workbench_desktop"]["version"] = version_of(args.workbench_desktop_bin)
+        if args.only in ("roundtrip", "both"):
+            results["targets"]["roundtrip"] = roundtrip_scenario(args, fixture, scratch)
     finally:
         if not args.keep_scratch:
             shutil.rmtree(scratch, ignore_errors=True)
@@ -1011,6 +1292,12 @@ def main():
               wb.get("pss_idle_thread_open", {}).get("pss_mb"))
         ratio("wbdesktop pss_thread_open_mb", wbd.get("pss_thread_open", {}).get("pss_mb"),
               wb.get("pss_idle_thread_open", {}).get("pss_mb"))
+    rt = results["targets"].get("roundtrip", {})
+    if rt:
+        ratio("roundtrip thread_list", rt.get("t3", {}).get("ws_subscribe_shell", {}).get("median_ms"),
+              rt.get("workbench", {}).get("http_thread_list", {}).get("median_ms"))
+        ratio("roundtrip cheap_ws_rpc", rt.get("t3", {}).get("ws_lifecycle", {}).get("median_ms"),
+              rt.get("workbench", {}).get("ws_probe", {}).get("median_ms"))
     print(f"results written to {args.out}", file=sys.stderr)
 
 

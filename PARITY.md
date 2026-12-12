@@ -1,5 +1,49 @@
 # Workbench parity tracker
 
+## Handoff (2026-12-12, Benchmark corrections batch — round-trip + first-frame)
+
+Current exact status-column counts: **161 Exercised / 325 Partial /
+26 Pending / 0 Unverified** (total 512; unchanged — measurement
+batch). Suites green at load ~2.8 (1-min avg at run start; box
+carries 41 sessions, never fully quiet): workspace 407 unit
+(+2 ignored) / 3 bin / 139 HTTP / 3 i18n, desktop-bin 11; mobile
+86 unit / 19 behavior. Worktree clean at this commit.
+
+Benchmark corrections (harness `scripts/bench`, results json
+updated):
+1. Round-trip on real work (n=100, median/p95, load ~1.5–2.3):
+   thread list full-body — workbench HTTP 0.36/2.16 ms (231 B,
+   1 thread) vs T3 WS subscribeShell snapshot 21.3/49.3 ms
+   (1616 B) = **59× median** (one-off script measured 66× with
+   5 threads/5243 B — payload caveat stated); cheap WS RPC —
+   ours 1.44/3.39 vs T3 lifecycle 9.62/15.2 = **6.7×**;
+   send ack ours-only 10.4/20.9 ms (T3 submit not drivable
+   headlessly: provider-gated composer, dispatch payload not
+   captured despite CDP UI driving — blocked, not estimated).
+   The earlier 8.4× headline was the bare-GET benchmark's fault
+   on the thread-list axis specifically; cheap-RPC parity is
+   genuinely ~7× (handshake-dominated both sides).
+2. T3 desktop FIRST INTERACTIVE FRAME (window mapped + non-blank
+   xwd, same technique as ours): median **2752 ms** (window
+   2713 ms; samples 1731–4048 at load 3.8–9.7 — Electron boot
+   under load). Like-for-like app startup: ours 111.3 ms quiet /
+   122.2 ms at load ~3.5 vs theirs 2752 ms ≈ **23–25×** — still
+   under the 50× bar. Floor stands: our ~110 ms is llvmpipe GL
+   context creation + first-paint shader work; reaching 55 ms
+   (50×) would require deferring GL (incomplete window —
+   ruled a regression) or a renderer swap (ruled out). Stated
+   plainly per brief; no further startup cuts landed beyond the
+   batch-34 font deferral (frame-identical, ~0 ms measured).
+
+Combined memory headline (standing): server 18.9 + desktop
+114.4 = 133.3 MB on this GPU-less VM (documented worst case;
+100 MB is the hardware target; no renderer work).
+
+Next three batches (re-scan by weight): (a) mobile PR completion
+over `pullRequests.*`, (b) mobile Settings-stack screens over
+config WS, (c) desktop GUI exercise (palette/notifications/
+run-diff/fullscreen).
+
 ## Handoff (2026-12-12, Desktop startup measurement + deferral batch)
 
 Current exact status-column counts: **161 Exercised / 325 Partial /

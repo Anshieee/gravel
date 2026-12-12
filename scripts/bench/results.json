@@ -173,7 +173,20 @@
         "screenshot": "/home/t3code/workbench-terminal-verification/t3-desktop/09-no-project.png"
       },
       "appimage_bytes": 244084823,
-      "appimage_sha256": "398d741f3c6aaa5b6eb3a09fcd5ef12a1fc0a29e0d7990c1a3d2f9f54e5c4fbf"
+      "appimage_sha256": "398d741f3c6aaa5b6eb3a09fcd5ef12a1fc0a29e0d7990c1a3d2f9f54e5c4fbf",
+      "first_frame_ms": {
+        "median_ms": 2751.96,
+        "samples_ms": [
+          2751.96,
+          4047.69,
+          1731.4,
+          3055.38,
+          2625.27
+        ],
+        "window_ms_median": 2713.21,
+        "definition": "exec -> window mapped + non-blank root capture (xwd hash != empty-desktop baseline), same technique as workbench_desktop"
+      },
+      "first_frame_note": "measured batch 35 at load ~3.8-9.7 (saturated box); batch-23 cold/idle numbers kept as-is"
     },
     "workbench_desktop": {
       "target": "workbench-desktop",
@@ -239,6 +252,38 @@
         "blocked": "preview-open/build-peak need in-thread GUI tab flows (Browser/Terminal tabs) this harness does not drive"
       },
       "version": "workbench-desktop 0.1.0"
+    },
+    "roundtrip": {
+      "n": 100,
+      "workbench": {
+        "http_thread_list": {
+          "median_ms": 0.362,
+          "p95_ms": 2.163,
+          "median_bytes": 231
+        },
+        "ws_probe": {
+          "median_ms": 1.442,
+          "p95_ms": 3.391
+        },
+        "http_send_ack": {
+          "median_ms": 10.354,
+          "p95_ms": 20.91
+        }
+      },
+      "t3": {
+        "ws_subscribe_shell": {
+          "median_ms": 21.342,
+          "p95_ms": 49.331,
+          "median_bytes": 1616
+        },
+        "ws_lifecycle": {
+          "median_ms": 9.62,
+          "p95_ms": 15.206
+        },
+        "http_send_ack": {
+          "blocked": "T3 submit path not drivable headlessly (provider-gated composer; dispatch payload not captured despite CDP UI driving)"
+        }
+      }
     }
   }
 }

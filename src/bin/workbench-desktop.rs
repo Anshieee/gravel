@@ -5249,6 +5249,18 @@ fn t3_markdown(ui: &mut egui::Ui, text: &str) {
                             .id_salt(("t3_tbl_scroll", table.len()))
                             .auto_shrink([false, true])
                             .max_width(tbl_avail)
+                            // A web table does not drag its content to scroll,
+                            // and leaving drag on made the table jump to its
+                            // far edge whenever a press that started on the
+                            // collapsed card was still held when the card
+                            // expanded under the pointer: the scroll area
+                            // claimed that press and turned the relayout into
+                            // a drag. drag: false leaves the bar and the wheel
+                            // working (ScrollSource::default() is ALL).
+                            .scroll_source(egui::scroll_area::ScrollSource {
+                                drag: false,
+                                ..Default::default()
+                            })
                             .scroll_bar_visibility(
                                 egui::scroll_area::ScrollBarVisibility::AlwaysVisible,
                             )
@@ -5342,9 +5354,15 @@ fn t3_markdown(ui: &mut egui::Ui, text: &str) {
                         egui::pos2(tbl_out.inner_rect.right(), after.bottom()),
                     );
                     eprintln!(
-                        "table bar probe: viewport={:?} content={:?} outer_h={:.1} strip_h={:.1}",
-                        tbl_out.inner_rect,
-                        tbl_out.content_size,
+                        "table bar probe: vx0={:.1} vy0={:.1} vx1={:.1} vy1={:.1} content={:.1}x{:.1} off={:.1},{:.1} outer_h={:.1} strip_h={:.1}",
+                        tbl_out.inner_rect.left(),
+                        tbl_out.inner_rect.top(),
+                        tbl_out.inner_rect.right(),
+                        tbl_out.inner_rect.bottom(),
+                        tbl_out.content_size.x,
+                        tbl_out.content_size.y,
+                        tbl_out.state.offset.x,
+                        tbl_out.state.offset.y,
                         after.bottom() - rect_before.bottom(),
                         strip.height()
                     );
@@ -5829,7 +5847,7 @@ fn t3_message(ui: &mut egui::Ui, role: &str, text: &str, id: i64, expanded: bool
         }
 
         let mut toggled_messages: Vec<i64> = Vec::new();
-        egui::ScrollArea::vertical()
+        let tr_out = egui::ScrollArea::vertical()
             .id_salt("transcript")
             .scroll_bar_visibility(egui::scroll_area::ScrollBarVisibility::AlwaysHidden)
             .auto_shrink([false, false])
@@ -5877,6 +5895,19 @@ fn t3_message(ui: &mut egui::Ui, role: &str, text: &str, id: i64, expanded: bool
                 });
             });
 
+        if std::env::var_os("WB_SCROLL_DEBUG").is_some() {
+            eprintln!(
+                "transcript probe: off={:.1},{:.1} content={:.1}x{:.1} view={:.1},{:.1}-{:.1},{:.1}",
+                tr_out.state.offset.x,
+                tr_out.state.offset.y,
+                tr_out.content_size.x,
+                tr_out.content_size.y,
+                tr_out.inner_rect.left(),
+                tr_out.inner_rect.top(),
+                tr_out.inner_rect.right(),
+                tr_out.inner_rect.bottom()
+            );
+        }
         if std::env::var_os("WB_SHOWLESS_DEBUG").is_some() && !toggled_messages.is_empty() {
             eprintln!("toggle fired for {:?}", toggled_messages);
         }

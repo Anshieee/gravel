@@ -160,3 +160,50 @@ Every report to Main carries done over catalogued elements, the unit count
 beside it (7 of 14 elements inside 1 of 18 units is 50% of that screen and
 about 3% of visual parity overall), and the uncatalogued units kept out of the
 denominator. Update `PARITY-CHECKLIST.md` in the same commit as the work.
+
+## Run 3 (Dec 13): the two owed regression frames, and a new open bug
+
+Probes added, both behind env vars, both cheap to keep:
+
+- `WB_TABLE_BAR_DEBUG` now prints numbers (`vx0= vy0= vx1= vy1= content=
+  off=`) instead of `Rect` debug output, including the scroll area's
+  `state.offset`. Parse those; the `Rect` form was unparseable.
+- `WB_SCROLL_DEBUG` prints the transcript's `off=`, content size and viewport
+  every frame. This is the probe the "Scroll to end" pill will need: the pill
+  is visible exactly when the transcript offset is below its maximum.
+
+Regression checks, both now captured (1100x780, hash gate passing on
+`27fab3f90eed`, zero RECT-INVARIANT-FAIL):
+
+- **Table horizontal bar drags with the mouse**: the probe reports the offset
+  going 140.7 -> 0.0 under a mouse drag; `clean-bar-before` (table at the far
+  right, thumb right) and `clean-bar-left` (first columns, thumb left) are the
+  clean frames. Dragged right then left, both directions.
+- **Transcript wheel-scrolls** after `scroll_source.drag = false`: offset
+  144.4 -> 0.0 on five wheel-up clicks; `clean-wheel-before` /
+  `clean-wheel-after`. Keyboard scrolling is *not* provided by egui's
+  ScrollArea at all (no implementation), so `Page_Up` moves nothing - do not
+  count it as a regression.
+
+Two changes went in and stayed:
+
+- The table's ScrollArea also gets `scroll_source { drag: false }`. A web
+  table does not drag-scroll, and the bar and wheel are verified above, so
+  this is parity rather than a workaround.
+- Nothing else: a `Label::selectable(false)` experiment on the cells was
+  reverted, because it did not fix the bug below.
+
+**Open, reproducible, needs the next run:** when the card is expanded by the
+click at (968,262), the table's horizontal offset jumps to its maximum
+(140.7) on the press/release frame, with the content size and inner rect
+unchanged, so the table lands showing its right-hand columns. T3 starts at 0.
+Ruled out by experiment: the transcript's drag background (off), the table's
+own content drag (off), selectable cell labels (off). The jump is one frame
+and input-driven, so the next step is to print, on the frame the offset
+changes, `state.offset_target`, `state.vel`, the pointer's press/release
+state and `interact_pos`, plus the bar's interact rect - the suspicion is the
+bar's hit rect, since egui's scroll bar remaps the handle to any click on it.
+
+Captures: `/tmp/cap/clean-bar-{before,left}.png`,
+`/tmp/cap/clean-wheel-{before,after}.png`; probe runs by
+`DISPLAY=:192 python3 /tmp/t3ref/reg.py probe`.

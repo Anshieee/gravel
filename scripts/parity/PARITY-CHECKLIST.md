@@ -34,7 +34,7 @@ Reference frames: `s02-thread-default`, `f01-footer-default`,
 | User message card, collapsed, clamped with fade | done | `collapse5` |
 | "Show full message" control on the collapsed card | done | `collapse5` |
 | Expanded card, content stacked in the column | done | `less2-expanded` |
-| Wide table clipped and scrolled inside the card | done | `bar7`, `wide-t3-table2` |
+| Wide table clipped and scrolled inside the card | done | `bar7`, `wide-t3-table2`; bar drags both ways, `clean-bar-before`, `clean-bar-left` |
 | Horizontal scrollbar under a wide table | done | `bar7` vs `wide-t3-table2` |
 | Cell wrapping at T3's column widths | done (fixed widths only) | `bar7` |
 | Row hairlines under header and rows | drawn, unverified against T3 | `bar7` |
@@ -63,6 +63,16 @@ actions, sidebar rail and thread list. Frames exist (`our-header`, `our-sidebar`
 
 Each is open in full. They are not in the denominator until catalogued, so the
 percentage understates the work rather than overstating it.
+
+## Interaction checks (not elements, not in the count)
+
+- Table horizontal scrollbar drags with the mouse: done, offset 140.7 -> 0.0
+  under a real mouse drag (`clean-bar-before`, `clean-bar-left`).
+- Transcript wheel-scrolls after `scroll_source.drag = false`: done, offset
+  144.4 -> 0.0 (`clean-wheel-before`, `clean-wheel-after`). egui implements no
+  keyboard scrolling in ScrollArea, so Page_Up is not a check.
+- Open bug: expanding the card by clicking at (968,262) leaves the table at
+  its maximum horizontal offset instead of 0. See HANDOVER.md run 3.
 
 ## Known divergences we are choosing, not missing
 

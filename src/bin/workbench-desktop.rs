@@ -53,6 +53,8 @@
 //!   already running at the URL is adopted as external and never owned
 //!   or stopped; remote/HTTPS URLs always use the plain Connect flow.
 
+#[path = "../t3_theme.rs"]
+mod t3_theme;
 use std::{
     collections::HashSet,
     path::{Path, PathBuf},
@@ -2387,6 +2389,9 @@ struct DesktopApp {
     notice: Option<String>,
     palette_open: bool,
     palette_query: String,
+    /// T3-style sidebar keeps its add-project/add-thread forms behind a
+    /// disclosure so the default view reads like the reference app.
+    forms_open: bool,
 
     // Managed local server (session-only enable flag; no persisted
     // setting and no relaunch-on-toggle, unlike upstream).
@@ -2559,6 +2564,7 @@ impl DesktopApp {
             notice: None,
             palette_open: false,
             palette_query: String::new(),
+            forms_open: false,
             local_enabled: managed_local,
             local_status: LocalStatus::NotStarted,
             local_server: None,
@@ -4404,7 +4410,88 @@ impl DesktopApp {
         }
     }
 
+    /// T3's main-view header: project / thread breadcrumb on the left,
+    /// window and panel actions on the right, hairline underneath.
+    fn ui_header(&mut self, ui: &mut egui::Ui, _ctx: &egui::Context) {
+        let p = t3_theme::LIGHT;
+        let title = self
+            .selected_thread
+            .and_then(|id| self.threads.iter().find(|t| t.id == id).cloned());
+        let project = title
+            .as_ref()
+            .and_then(|t| self.projects.iter().find(|pr| pr.id == t.project_id).cloned());
+        let unread = self
+            .awareness
+            .iter()
+            .filter(|d| d.id > self.awareness_seen_id)
+            .count();
+        let resp = egui::Frame::NONE
+            .inner_margin(egui::Margin::symmetric(16, 13))
+            .show(ui, |ui| {
+                ui.horizontal(|ui| {
+                    if let Some(project) = &project {
+                        ui.label(RichText::new(&project.name).color(p.text).size(13.0));
+                        ui.label(RichText::new("/").color(p.text_muted).size(13.0));
+                    }
+                    let label = match &title {
+                        Some(t) => t.title.clone(),
+                        None => "T3 Code".to_string(),
+                    };
+                    ui.label(RichText::new(label).color(p.text).size(13.0).strong());
+                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                        if ui
+                            .add(
+                                egui::Button::new(RichText::new("\u{2715}").size(13.0))
+                                    .frame(false),
+                            )
+                            .on_hover_text("Close window")
+                            .clicked()
+                        {
+                            _ctx.send_viewport_cmd(egui::ViewportCommand::Close);
+                        }
+                        if ui
+                            .add(
+                                egui::Button::new(RichText::new("\u{25a1}").size(13.0))
+                                    .frame(false),
+                            )
+                            .on_hover_text("Toggle fullscreen")
+                            .clicked()
+                        {
+                            self.fullscreen = !self.fullscreen;
+                            _ctx.send_viewport_cmd(egui::ViewportCommand::Fullscreen(
+                                self.fullscreen,
+                            ));
+                        }
+                        if ui
+                            .add(
+                                egui::Button::new(RichText::new("\u{2630}").size(13.0))
+                                    .frame(false),
+                            )
+                            .on_hover_text("Notifications")
+                            .clicked()
+                        {
+                            self.awareness_open = !self.awareness_open;
+                        }
+                        if unread > 0 {
+                            ui.label(
+                                RichText::new(unread.to_string())
+                                    .color(p.text_muted)
+                                    .size(12.0),
+                            );
+                        }
+                    });
+                });
+            })
+            .response;
+        ui.painter()
+            .hline(resp.rect.x_range(), resp.rect.bottom(), t3_theme::hairline(&p));
+    }
+
     fn ui_top_bar(&mut self, ui: &mut egui::Ui, ctx: &egui::Context) {
+        if self.connected {
+            self.ui_header(ui, ctx);
+            return;
+        }
         ui.horizontal_wrapped(|ui| {
             ui.heading("T3 Code");
             let unread = self
@@ -4630,28 +4717,34 @@ impl DesktopApp {
             .id_salt("sidebar_scroll")
             .auto_shrink([false, false])
             .show(ui, |ui| {
-                // -- Projects ---------------------------------------------
-                ui.label(RichText::new(self.tr("projects")).strong());
-                ui.label(format!("{} registered", self.projects.len()));
-                if self.projects.is_empty() {
-                    ui.label("No projects yet. Add one below.");
-                } else {
-                    let mut clicked_project = None;
-                    for project in &self.projects {
-                        let selected = self.new_thread_project == Some(project.id);
+                // -- Project chip, as T3's sidebar head --------------------
+                let pal = t3_theme::LIGHT;
+                ui.horizontal(|ui| {
+                    if let Some(project) = self.projects.first().cloned() {
+                        egui::Frame::NONE
+                            .fill(pal.page)
+                            .stroke(t3_theme::hairline(&pal))
+                            .corner_radius(egui::CornerRadius::same(8))
+                            .inner_margin(egui::Margin::symmetric(8, 3))
+                            .show(ui, |ui| {
+                                ui.label(
+                                    RichText::new(project.name.clone())
+                                        .size(12.5)
+                                        .color(pal.text),
+                                );
+                            });
+                    }
+                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                         if ui
-                            .selectable_label(selected, project.name.clone())
+                            .add(egui::Button::new(RichText::new("+").size(15.0)).frame(false))
+                            .on_hover_text("Add project or thread")
                             .clicked()
                         {
-                            clicked_project = Some(project.id);
+                            self.forms_open = !self.forms_open;
                         }
-                        ui.label(project.path.clone());
-                    }
-                    if let Some(project_id) = clicked_project {
-                        self.new_thread_project = Some(project_id);
-                    }
-                }
-
+                    });
+                });
+                if self.forms_open {
                 ui.label("Add project");
                 let path_response = ui.add(
                     egui::TextEdit::singleline(&mut self.new_project_path)
@@ -4675,6 +4768,7 @@ impl DesktopApp {
                     || name_entered
                 {
                     self.try_add_project(ctx);
+                }
                 }
 
                 ui.separator();
@@ -4714,24 +4808,22 @@ impl DesktopApp {
                             .map(str::trim)
                             .filter(|model| !model.is_empty())
                             .map_or(String::new(), |model| format!(" · {model}"));
-                        let access = if thread.writable {
-                            "Writable"
-                        } else {
-                            "Read-only"
-                        };
                         let archived = if thread.archived { " · Archived" } else { "" };
-                        ui.horizontal_wrapped(|ui| {
-                            ui.label(project);
-                            ui.label(format!("{}{model}", thread.provider));
-                            ui.colored_label(status_color(&thread.status), thread.status.clone());
-                            ui.label(format!("{access}{archived}"));
-                        });
+                        ui.label(
+                            RichText::new(format!(
+                                "{project} · {}{model}{archived}",
+                                thread.status
+                            ))
+                            .size(11.0)
+                            .color(t3_theme::LIGHT.text_muted),
+                        );
                     }
                     if let Some(thread_id) = clicked_thread {
                         self.select_thread(ctx, thread_id);
                     }
                 }
 
+                if self.forms_open {
                 ui.separator();
 
                 // -- New thread --------------------------------------------
@@ -4818,6 +4910,7 @@ impl DesktopApp {
                     || title_entered
                 {
                     self.try_create_thread(ctx);
+                }
                 }
             });
     }
@@ -6029,6 +6122,8 @@ impl egui_software_backend::App for DesktopApp {
     }
 
     fn ui(&mut self, ui: &mut egui::Ui, _backend: &mut egui_software_backend::SoftwareBackend) {
+        let theme_ctx = ui.ctx().clone();
+        t3_theme::apply(&theme_ctx, &t3_theme::LIGHT);
         let ctx: &egui::Context = ui.ctx();
         if !self.started {
             self.started = true;
@@ -6069,17 +6164,18 @@ impl egui_software_backend::App for DesktopApp {
             ctx.send_viewport_cmd(egui::ViewportCommand::Title(title));
         }
 
-        egui::TopBottomPanel::top("menu_bar").show(ctx, |ui| {
-            self.ui_menu_bar(ui, ctx);
-        });
+        if !self.connected {
+            egui::TopBottomPanel::top("menu_bar").show(ctx, |ui| {
+                self.ui_menu_bar(ui, ctx);
+            });
+        }
         egui::TopBottomPanel::top("top_bar").show(ctx, |ui| {
             self.ui_top_bar(ui, ctx);
         });
         egui::SidePanel::left("sidebar")
-            .default_width(320.0)
-            .min_width(240.0)
-            .max_width(480.0)
-            .resizable(true)
+            .exact_width(t3_theme::SIDEBAR_WIDTH)
+            .resizable(false)
+            .frame(egui::Frame::NONE.fill(t3_theme::LIGHT.sidebar))
             .show(ctx, |ui| {
                 self.ui_sidebar(ui, ctx);
             });

@@ -621,6 +621,14 @@ fn default_profile_label(url: &str) -> String {
     }
 }
 
+/// Whether the thread-settings editor must be reseeded: its seed key is
+/// (connection generation, thread id), so the same numeric id on a new
+/// connection (server switch) reseeds while same-connection polls never
+/// overwrite in-progress edits.
+fn editor_needs_seed(seeded_for: Option<(u64, i64)>, generation: u64, thread_id: i64) -> bool {
+    seeded_for != Some((generation, thread_id))
+}
+
 fn validate_server_url(raw: &str) -> std::result::Result<Url, String> {
     let raw = raw.trim();
     if raw.is_empty() {
@@ -2406,6 +2414,10 @@ struct DesktopApp {
     settings_provider: String,
     settings_model: String,
     settings_writable: bool,
+    /// Bumped on every Connect attempt; with the selected thread id it
+    /// keys the settings-editor seed (ids collide across servers).
+    connection_generation: u64,
+    settings_seeded_for: Option<(u64, i64)>,
     composer: String,
     pending_send_text: Option<String>,
     composer_focus: bool,
@@ -2561,6 +2573,8 @@ impl DesktopApp {
             settings_provider: String::new(),
             settings_model: String::new(),
             settings_writable: false,
+            connection_generation: 0,
+            settings_seeded_for: None,
             composer: String::new(),
             pending_send_text: None,
             composer_focus: false,
@@ -2680,6 +2694,7 @@ impl DesktopApp {
                 self.token_source = TokenSource::Unresolved;
                 self.connected = false;
                 self.language_fetched = false;
+                self.connection_generation = self.connection_generation.wrapping_add(1);
                 self.error = None;
                 self.notice = None;
                 self.pending.insert("connect");
@@ -3146,7 +3161,12 @@ impl DesktopApp {
     }
 
     fn select_thread(&mut self, ctx: &egui::Context, thread_id: i64) {
-        if self.selected_thread == Some(thread_id) {
+        let reseeding = editor_needs_seed(
+            self.settings_seeded_for,
+            self.connection_generation,
+            thread_id,
+        );
+        if self.selected_thread == Some(thread_id) && !reseeding {
             return;
         }
         self.selected_thread = Some(thread_id);
@@ -3157,13 +3177,20 @@ impl DesktopApp {
         self.pending_send_text = None;
         self.composer_focus = true;
         self.reset_workspace_data();
-        // Seed the settings form from the list entry; later snapshot polls
+        // Seed the settings form from the list entry when the editor's
+        // (connection, thread) identity changes — including the same
+        // numeric id on a different server after a reconnect, where the
+        // early return above would otherwise keep the previous server's
+        // values. Within one connection+thread, snapshot polls
         // deliberately do not overwrite in-progress edits.
-        if let Some(thread) = self.threads.iter().find(|thread| thread.id == thread_id) {
-            self.settings_title = thread.title.clone();
-            self.settings_provider = thread.provider.clone();
-            self.settings_model = thread.model.clone().unwrap_or_default();
-            self.settings_writable = thread.writable;
+        if reseeding {
+            if let Some(thread) = self.threads.iter().find(|thread| thread.id == thread_id) {
+                self.settings_title = thread.title.clone();
+                self.settings_provider = thread.provider.clone();
+                self.settings_model = thread.model.clone().unwrap_or_default();
+                self.settings_writable = thread.writable;
+                self.settings_seeded_for = Some((self.connection_generation, thread_id));
+            }
         }
         self.fetch_snapshot(ctx, thread_id);
         self.ensure_workspace_loaded(ctx, thread_id);
@@ -3233,7 +3260,13 @@ impl DesktopApp {
                             self.apply_lists(data);
                             self.after_lists_loaded(ctx);
                             if let Some(thread_id) = self.selected_thread {
-                                self.ensure_workspace_loaded(ctx, thread_id);
+                                // Reselect so the generation bump in
+                                // connect() reseeds the settings editor
+                                // for the new server even when the
+                                // numeric thread id is unchanged (the
+                                // selected-thread path above only fires
+                                // when nothing is selected).
+                                self.select_thread(ctx, thread_id);
                             }
                         }
                         Err(message) => {
@@ -6252,6 +6285,18 @@ mod tests {
 
         assert_eq!(default_profile_label("http://127.0.0.1:7878"), "127.0.0.1:7878");
         assert_eq!(default_profile_label("https://example.com"), "example.com");
+    }
+
+    #[test]
+    fn editor_reseeds_on_connection_switch_same_thread_id() {
+        // Same connection + thread: keep in-progress edits.
+        assert!(!editor_needs_seed(Some((0, 1)), 0, 1));
+        // Same numeric id after a reconnect must reseed (the stale-title bug).
+        assert!(editor_needs_seed(Some((0, 1)), 1, 1));
+        // Different thread on the same connection reseeds.
+        assert!(editor_needs_seed(Some((0, 1)), 0, 2));
+        // Never seeded always seeds.
+        assert!(editor_needs_seed(None, 0, 1));
     }
 
     #[test]

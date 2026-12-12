@@ -570,7 +570,7 @@ async fn resource_history(app: &App) -> String {
     if let Some(buckets) = history["buckets"].as_array() {
         let recent: Vec<&serde_json::Value> = buckets.iter().rev().take(12).collect();
         if !recent.is_empty() {
-            out.push_str(r#"<div class="diagnostic-table"><table><thead><tr><th scope="col">Bucket start</th><th scope="col">Avg CPU</th><th scope="col">Peak memory</th><th scope="col">Processes</th></tr></thead><tbody>"#);
+            out.push_str(r#"<div class="diagnostic-table"><table><thead><tr><th scope="col">Bucket start</th><th scope="col">Avg CPU</th><th scope="col">Peak memory</th><th scope="col">Processes (incl. server)</th></tr></thead><tbody>"#);
             for bucket in recent.iter().rev() {
                 let _ = write!(
                     out,

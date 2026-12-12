@@ -1,5 +1,110 @@
 # Workbench parity tracker
 
+## Handoff (2026-12-12, Benchmarks + Pending audit + diagnostics tiers + Electron column batch)
+
+Current exact status-column counts: **157 Exercised / 329 Partial /
+26 Pending / 0 Unverified** (total 512; +1 Exercised this batch —
+ComponentCatalogScreen). Both suites green: workspace 407 unit
+(+2 ignored) / 3 bin / 138 HTTP / 3 i18n; mobile 81 unit / 18
+behavior. Worktree clean at this commit. No push/PR; main
+untouched (local commits only). Release build (`--locked
+--features desktop`) clean.
+
+Batch 23 in four steps:
+
+1. Benchmark harness (`scripts/bench/`, own commit `02f4628`):
+   identical probes vs the workbench release binary and the T3
+   Code 0.1.15 runtime (plus the desktop column, step 4): cold
+   start (median of 5 fresh spawns), process-tree PSS in three
+   states (idle thread-open / preview-open / build-peak),
+   Chromium-CDP time-to-interactive, keep-alive GET round-trip.
+   Raw JSON committed at `scripts/bench/results.json`. Headline
+   memory state = idle (the steady state; preview-open measures
+   Chromium itself in either product). Workbench: cold 29.6 ms,
+   idle PSS 16.73 MB (1 proc, thread seeded), preview-open
+   334.6 MB, build-peak 37.76 MB, TTI 435.7 ms, round-trip
+   0.14/0.19 ms median/p95. T3 runtime: cold 1842.9 ms (62.2×),
+   idle PSS 333.4 MB (19.9×; bootstrap project only, no thread —
+   thread creation is WS-RPC-only behind the pairing flow,
+   disclosed), preview/build blocked (never estimated), TTI
+   817.0 ms (1.9×), round-trip 5.57/31.30 ms (39.8×/163.7×).
+   Under-100 MB holds for idle and build-peak and fails with a
+   Chromium preview tab alive (either product); no flat "100×"
+   claim survives all four axes. Owner independently verified
+   cold/idle on fresh release spawns (29.7–39.0 ms, 15.5–15.8 MB
+   unseeded).
+
+2. Pending audit (27 rows): ComponentCatalogScreen closed
+   client-side (mobile dev screen showcasing this client's
+   widgets, GUI-verified; synthetic XTest typing into its
+   TextEdit did not land under Xvfb — recorded in the row). The
+   other 26 stay Pending with reasons naming the exact server
+   change or owner gate (snapshot store, peer protocol,
+   secret-request store, MCP-app runtime, text-generation
+   driver, release channel, policy enforcement, feedback
+   destination, usage-limit sources, Clerk/WSL/GNOME owner
+   environments, …). `secrets.answerRequest` was read:
+   it validates then always refuses (no pending store), so no
+   client card was faked over it.
+
+3. Diagnostics tiers (owner-approved minimum widening,
+   `src/ws.rs`): `server.getProcessDiagnostics` +
+   `server.getResourceTelemetryHistory` moved administrator-only
+   → READ tier (`READ_METHODS`, same as `server.getHostResources`);
+   `server.signalProcess` → operate tier (off the admin-only
+   set, not in READ_METHODS). No new scope; admin tier
+   untouched (`getTraceDiagnostics`/`getProcessResourceHistory`
+   remain administrator-only). Pinned by
+   `tests/http.rs diagnostics_methods_follow_paired_device_tiers`
+   and live GUI proof with a normally paired operator phone
+   (batch23-gui2 screenshots). Also settled from the step-3
+   screenshot: the "0 descendant processes / 0 MiB" vs history
+   buckets discrepancy is labeling, not a data bug —
+   `getProcessDiagnostics` counts descendants only
+   (`diagnostics.rs` filters the server row out) while history
+   buckets include the server (the sampler ring explicitly
+   includes the server row, `ws.rs`). Live evidence with a
+   sleep descendant: diagnostics 2 procs / 5.3 MiB vs bucket
+   maxProcessCount 3 / maxRssBytes 41,480,192. Labels fixed to
+   say so (mobile both lines; web bucket header already counted
+   server-inclusively), GUI-verified (batch23-labels/).
+
+4. T3 Code Electron desktop column (separate, never blended
+   with the runtime): AppImage v0.1.15, sha256 verified
+   `398d741f…fbf`. Runs headless under Xvfb with own
+   HOME/XDG/T3CODE_HOME; without `T3CODE_HOME` it resolves the
+   same T3 home as the live service (getpwuid, ignoring $HOME)
+   and refuses ("This T3 home is unavailable", screenshot) —
+   with it separate, its managed server sequential-scans from
+   3773 to 3774 here and the live service (pid 1032142) stayed
+   untouched throughout. No sign-in taken: onboarding's "Start
+   without an agent" + "Start without a project" reaches an
+   empty thread view. Medians: cold start 4011.6 ms (135×
+   workbench; 2.2× its own runtime), idle-onboarding PSS
+   790.8 MB (47×; threads-view-no-provider 655.1 MB, 39×,
+   measured by hand through the GUI), TTI 706.1 ms (1.6×),
+   round-trip 1.18/2.29 ms. Preview-open and build-peak stay
+   blocked: a runnable thread needs a provider agent, whose
+   setup is a sign-in flow. The app's default boot-time update
+   check was observed in its log (not triggered by us); the
+   URL-scheme/MIME registrations fail benignly under Xvfb.
+   Harness support: `desktop_scenario` in `bench.py`
+   (`--only desktop`).
+
+Mid-flight: nothing half-built. `preview.list` still blocked
+(agent-control subsystem + desktop webview host + MCP preview
+toolkit scope decision); workspace drag/split panes Partial by
+user instruction; diff-comment store parked on the owner's
+word; crash-log viewer needs a new server route (owner
+decision).
+
+Next three batches (re-scan by weight; `preview.list` remains
+parked item 1): (a) re-rank the top Partial rows for the next
+feature batch; (b) crash-log route + viewer if the owner
+approves the endpoint; (c) desktop thread-state PSS once a
+provider-free thread path exists (upstream WS RPC or a local
+agent fixture).
+
 ## Handoff (2026-12-12, Mobile diagnostics history batch)
 
 Current exact status-column counts: **157 Exercised / 329 Partial /
@@ -2630,7 +2735,7 @@ Pending unless noted.
 | MCP app fullscreen/sign-in (`features/threads/McpAppFullscreenScreen.tsx`, `McpSignInSheet.tsx`) | — | Pending | No MCP apps on mobile — needs MCP-app hosting server-side (mcpApps.* currently honest unsupported refusals) |
 | Handoff/guest-share/link cards (`ThreadHandoff*`, `ThreadGuestShare*`, `LinkRequestCard`) | — | Pending | No handoff/guest UI — handoff needs the peer protocol (server change); guest-share/link cards are client-buildable over the existing guestShare endpoints but were not built in the batch-23 audit (deferred, not blocked) |
 | Hardware keyboard/command palette (`features/keyboard/*`) | `handle_hardware_keys`/`show_palette` (`mobile/src/app.rs`): palette toggle + new-task chords resolved from the host's effective keybindings (`GET /api/v1/keybindings`, fetched once per connection; per-command rows replace the hardcoded Ctrl/Cmd+K and Ctrl/Cmd+N fallbacks wholesale, web-palette semantics), Escape closes/goes back. Chord matching follows egui platform-primary semantics (`mod` = Cmd on macOS, Ctrl elsewhere; egui mirrors ctrl into `command` off macOS) | Exercised | Completed 2026-12-12: mobile 78 unit + 17 behavior green (new: effective-list parsing incl. null tolerance, chord parse/label tests). GUI-verified on Xvfb against the 7919 scratch server (`/home/t3code/workbench-terminal-verification/51..63-*.png`: default Ctrl+K opened the palette — first real-keyboard exercise of this surface; an upserted `ctrl+shift+k` override then made Ctrl+K inert and Ctrl+Shift+K open the palette; Ctrl+N still started a new task; Escape closed/went back). Two findings fixed along the way: egui's `command` mirroring made exact-modifier matching never fire on Linux (diagnosed via temporary debug output, now platform-primary matching with tests), and the Settings root had no ScrollArea (rows below the language list were clipped unreachable — wrapped; see the mobile Settings stack row). Stated simplifications: bindings are consumed, not edited, on mobile (customisation happens in web/desktop Settings → Keybindings, whose overrides this client honors); only the palette-toggle and new-task commands execute from the registry (the wider catalogue has no mobile surface); `when` clauses are not evaluated; Android Back integration remains unverified (host harness GUI exercised here) |
-| Diagnostics/crash log (`features/diagnostics/*`, `features/observability/*`) | `Screen::Diagnostics` (Settings root entry) + `fetch_process_diagnostics`/`fetch_host_resources` over WS `server.getProcessDiagnostics`/`server.getHostResources`, plus bucketed resource history (`fetch_resource_telemetry_history` over `server.getResourceTelemetryHistory`, 5-min window / 15s buckets) rendered as a CPU sparkline with per-bucket rows (avg/max CPU, peak RSS, process count) under one outer scroll (inner process list height-capped) | Partial | Resource-history slice completed 2026-12-12 (row stays Partial — see blockers): mobile 81 unit + 18 behavior green (new: telemetry-history WS parse incl. null tolerance). GUI-verified on Xvfb against the 7919 scratch server (`/home/t3code/workbench-terminal-verification/93..103-*.png`: first navigation of this screen; with the host admin token in the session store the Host/Server processes sections render and the history sparkline+rows paint from live sampler data, 133 samples retained). **Authorization resolved 2026-12-12 (batch 23, owner-approved minimum widening in `src/ws.rs`):** `server.getProcessDiagnostics` + `server.getResourceTelemetryHistory` moved from administrator-only to the READ tier (`READ_METHODS`, same tier as the neighbouring `server.getHostResources`) — any paired device incl. read-only; `server.signalProcess` moved to the operate tier (off administrator-only, not in READ_METHODS) — operator-paired devices admitted, read-only refused; no new scope, admin tier untouched (`server.getTraceDiagnostics`/`server.getProcessResourceHistory` remain administrator-only; the signal handler itself only ever targets live server descendants via pidfd+start-time match). Proven by `tests/http.rs diagnostics_methods_follow_paired_device_tiers` (read-only: both reads Success, signal Failure 'insufficient scopes'; operator: signal admitted answering signaled:false on a bogus target, trace still refused; tokenless WS handshake refused) and a live GUI run with a normally paired operator phone (`pair create --operator` + redeem; `/home/t3code/workbench-terminal-verification/batch23-gui2/`: Diagnostics loads Host/processes/history with the phone's own credentials, where batch 22 showed 'insufficient scopes'; a read-only paired token re-checked live: read Success, signal refused). Remaining gaps: crash-log viewer/export (no server crash-log route exists — needs a new endpoint, a server decision), Android/iOS builds unverified |
+| Diagnostics/crash log (`features/diagnostics/*`, `features/observability/*`) | `Screen::Diagnostics` (Settings root entry) + `fetch_process_diagnostics`/`fetch_host_resources` over WS `server.getProcessDiagnostics`/`server.getHostResources`, plus bucketed resource history (`fetch_resource_telemetry_history` over `server.getResourceTelemetryHistory`, 5-min window / 15s buckets) rendered as a CPU sparkline with per-bucket rows (avg/max CPU, peak RSS, process count) under one outer scroll (inner process list height-capped) | Partial | Resource-history slice completed 2026-12-12 (row stays Partial — see blockers): mobile 81 unit + 18 behavior green (new: telemetry-history WS parse incl. null tolerance). GUI-verified on Xvfb against the 7919 scratch server (`/home/t3code/workbench-terminal-verification/93..103-*.png`: first navigation of this screen; with the host admin token in the session store the Host/Server processes sections render and the history sparkline+rows paint from live sampler data, 133 samples retained). **Authorization resolved 2026-12-12 (batch 23, owner-approved minimum widening in `src/ws.rs`):** `server.getProcessDiagnostics` + `server.getResourceTelemetryHistory` moved from administrator-only to the READ tier (`READ_METHODS`, same tier as the neighbouring `server.getHostResources`) — any paired device incl. read-only; `server.signalProcess` moved to the operate tier (off administrator-only, not in READ_METHODS) — operator-paired devices admitted, read-only refused; no new scope, admin tier untouched (`server.getTraceDiagnostics`/`server.getProcessResourceHistory` remain administrator-only; the signal handler itself only ever targets live server descendants via pidfd+start-time match). Proven by `tests/http.rs diagnostics_methods_follow_paired_device_tiers` (read-only: both reads Success, signal Failure 'insufficient scopes'; operator: signal admitted answering signaled:false on a bogus target, trace still refused; tokenless WS handshake refused) and a live GUI run with a normally paired operator phone (`pair create --operator` + redeem; `/home/t3code/workbench-terminal-verification/batch23-gui2/`: Diagnostics loads Host/processes/history with the phone's own credentials, where batch 22 showed 'insufficient scopes'; a read-only paired token re-checked live: read Success, signal refused). Label verdict (batch 23, from the step-3 screenshot question): not a data bug — the Server processes section counts descendants only while history buckets include the server (ring includes the server row); live evidence with a sleep descendant (diagnostics 2 procs/5.3 MiB vs bucket 3 procs/39.6 MiB), labels fixed to say "descendant processes (server itself excluded)" / "procs incl. server" (mobile + web bucket header), GUI-verified in batch23-labels/. Remaining gaps: crash-log viewer/export (no server crash-log route exists — needs a new endpoint, a server decision), Android/iOS builds unverified |
 | `apps/mobile-nitro` native modules (Android/iOS) | `android_main`/`workbench_ios_main` entrypoints `mobile/src/lib.rs:882,902` only | Partial | Entrypoints exist; Nitro-equivalent native modules absent |
 
 ---

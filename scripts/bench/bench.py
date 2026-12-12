@@ -30,6 +30,16 @@ Identical probes are run against both targets. The four axes:
 States a target cannot reach without an interactive browser pairing flow
 are recorded as blocked with the reason. No number is ever synthesized.
 Only processes this script spawns are signalled (by exact pid/group).
+
+The T3 Code Electron desktop (AppImage) is probed as a third, separate
+target (`t3_desktop`): same axes against its managed backend server
+(port discovered from its log — it sequential-scans from 3773). Its idle
+state is the settled onboarding screen: reaching a runnable thread needs
+a provider agent, whose setup flows are sign-ins this harness never
+performs, so preview/build stay blocked there too. T3CODE_HOME plus
+HOME/XDG are pointed at fresh scratch dirs per spawn, because the
+desktop resolves its T3 home independently of $HOME and otherwise
+adopts/conflicts with any already-running service.
 """
 
 import argparse
@@ -684,6 +694,84 @@ def t3_scenario(args, fixture: Path, scratch: Path):
 
 
 # --------------------------------------------------------------------------
+# T3 Code Electron desktop scenario (AppImage; separate column, never
+# blended with the runtime numbers)
+# --------------------------------------------------------------------------
+
+def desktop_scenario(args, scratch: Path):
+    out = {"target": "t3-code-desktop-0.1.15-appimage",
+           "binary": str(args.t3_desktop_appimage),
+           "auth_note": ("runnable thread/preview/build states need a provider agent; "
+                         "agent setup is a sign-in flow this harness never performs. "
+                         "Onboarding 'Start without an agent' reaches only an empty "
+                         "thread view (measured separately by hand: 655.1 MB PSS).")}
+    appimage = str(args.t3_desktop_appimage)
+
+    def make_env(tag):
+        root = scratch / f"desk-{tag}"
+        for sub in ("home", "xdg-config", "xdg-data", "xdg-cache",
+                    "xdg-runtime", "t3home"):
+            (root / sub).mkdir(parents=True, exist_ok=True)
+        os.chmod(root / "xdg-runtime", 0o700)
+        return dict(os.environ,
+                    HOME=str(root / "home"),
+                    DISPLAY=os.environ.get("DISPLAY", ":192"),
+                    XDG_CONFIG_HOME=str(root / "xdg-config"),
+                    XDG_DATA_HOME=str(root / "xdg-data"),
+                    XDG_CACHE_HOME=str(root / "xdg-cache"),
+                    XDG_RUNTIME_DIR=str(root / "xdg-runtime"),
+                    ELECTRON_DISABLE_SANDBOX="1",
+                    T3CODE_HOME=str(root / "t3home"))
+
+    def discover_port(log_path, timeout=180.0):
+        deadline = time.time() + timeout
+        while time.time() < deadline:
+            try:
+                text = Path(log_path).read_text(errors="replace")
+            except OSError:
+                text = ""
+            m = re.search(r"selected backend port.*?port:\s*(\d+)", text, re.S)
+            if m:
+                return int(m.group(1))
+            time.sleep(0.25)
+        raise TimeoutError("desktop backend port never appeared in log")
+
+    cold = []
+    for i in range(args.runs):
+        logp = scratch / f"desk-cold-{i}.log"
+        t0 = time.perf_counter()
+        proc = spawn([appimage], env=make_env(f"cold-{i}"), log_path=logp)
+        try:
+            port = discover_port(logp)
+            wait_http(f"http://127.0.0.1:{port}/", deadline_s=120)
+            cold.append((time.perf_counter() - t0) * 1000)
+        finally:
+            kill_tree(proc, timeout=10)
+    out["cold_start_ms"] = {"median_ms": round(median(cold), 2),
+                            "samples_ms": [round(v, 2) for v in cold], "runs": args.runs}
+
+    logp = scratch / "desk-main.log"
+    proc = spawn([appimage], env=make_env("main"), log_path=logp)
+    try:
+        port = discover_port(logp)
+        base = f"http://127.0.0.1:{port}"
+        wait_http(base + "/", deadline_s=120)
+        time.sleep(20)  # onboarding settles (splash -> agent setup screen)
+        idle = sample_pss_median(proc.pid)
+        idle["state_note"] = ("desktop onboarding settled, no agent (--no-sign-in); "
+                              "a runnable thread needs a provider agent setup flow")
+        out["pss_idle_thread_open"] = idle
+        out["pss_preview_open"] = {"blocked": out["auth_note"]}
+        out["pss_build_peak"] = {"blocked": out["auth_note"]}
+        out["round_trip"] = latency_probe(base + "/", n=100)
+        out["tti"] = tti_probe(args.chromium, base + "/", runs=args.runs)
+        out["backend_port"] = port
+    finally:
+        kill_tree(proc, timeout=10)
+    return out
+
+
+# --------------------------------------------------------------------------
 # main
 # --------------------------------------------------------------------------
 
@@ -700,9 +788,11 @@ def main():
     ap = argparse.ArgumentParser(description=__doc__.splitlines()[0])
     ap.add_argument("--workbench-bin", default=REPO / "target/release/workbench")
     ap.add_argument("--t3-bin", default="/home/t3code/.t3/runtime/versions/0.1.15/t3")
+    ap.add_argument("--t3-desktop-appimage",
+                    default="/home/t3code/workbench-terminal-verification/t3-desktop/T3-Code-arm64.AppImage")
     ap.add_argument("--chromium", default=None)
     ap.add_argument("--runs", type=int, default=5)
-    ap.add_argument("--only", choices=["workbench", "t3", "both"], default="both")
+    ap.add_argument("--only", choices=["workbench", "t3", "desktop", "both"], default="both")
     ap.add_argument("--out", default=str(Path(__file__).parent / "results.json"))
     ap.add_argument("--keep-scratch", action="store_true")
     args = ap.parse_args()
@@ -728,6 +818,8 @@ def main():
         if args.only in ("t3", "both"):
             results["targets"]["t3"] = t3_scenario(args, fixture, scratch)
             results["targets"]["t3"]["version"] = version_of(args.t3_bin)
+        if args.only in ("desktop", "both"):
+            results["targets"]["t3_desktop"] = desktop_scenario(args, scratch)
     finally:
         if not args.keep_scratch:
             shutil.rmtree(scratch, ignore_errors=True)
@@ -747,6 +839,17 @@ def main():
               wb.get("pss_idle_thread_open", {}).get("pss_mb"))
         ratio("tti_ms", t3.get("tti", {}).get("median_ms"), wb.get("tti", {}).get("median_ms"))
         ratio("round_trip_median_ms", t3.get("round_trip", {}).get("median_ms"),
+              wb.get("round_trip", {}).get("median_ms"))
+    desk = results["targets"].get("t3_desktop", {})
+    if wb and desk:
+        ratio("desktop cold_start_ms", desk.get("cold_start_ms", {}).get("median_ms"),
+              wb.get("cold_start_ms", {}).get("median_ms"))
+        ratio("desktop pss_idle_onboarding_mb",
+              desk.get("pss_idle_thread_open", {}).get("pss_mb"),
+              wb.get("pss_idle_thread_open", {}).get("pss_mb"))
+        ratio("desktop tti_ms", desk.get("tti", {}).get("median_ms"),
+              wb.get("tti", {}).get("median_ms"))
+        ratio("desktop round_trip_median_ms", desk.get("round_trip", {}).get("median_ms"),
               wb.get("round_trip", {}).get("median_ms"))
     print(f"results written to {args.out}", file=sys.stderr)
 

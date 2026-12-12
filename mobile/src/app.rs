@@ -12518,7 +12518,7 @@ impl MobileApp {
         };
         ui.strong("Server processes");
         ui.label(format!(
-            "Server pid {} · {} processes · {:.1}% CPU · {} MiB RSS",
+            "Server pid {} · {} descendant processes · {:.1}% CPU · {} MiB RSS (server itself excluded)",
             processes.server_pid,
             processes.process_count,
             processes.total_cpu_percent,
@@ -12623,7 +12623,7 @@ impl MobileApp {
                         &bucket.started_at
                     };
                     ui.small(format!(
-                        "{clock} · avg {:.1}% (max {:.1}%) · {} MiB peak RSS · {} procs",
+                        "{clock} · avg {:.1}% (max {:.1}%) · {} MiB peak RSS · {} procs incl. server",
                         bucket.avg_cpu_percent,
                         bucket.max_cpu_percent,
                         bucket.max_rss_bytes / (1024 * 1024),

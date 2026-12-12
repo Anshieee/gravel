@@ -1,0 +1,179 @@
+{
+  "schema": 1,
+  "host": {
+    "cpus": 2,
+    "platform": "linux",
+    "chromium": "/snap/bin/chromium"
+  },
+  "targets": {
+    "workbench": {
+      "target": "workbench",
+      "binary": "/home/t3code/.t3/projects/t3-rust/target/release/workbench",
+      "cold_start_ms": {
+        "median_ms": 29.63,
+        "samples_ms": [
+          93.55,
+          29.26,
+          28.82,
+          29.63,
+          30.35
+        ],
+        "runs": 5
+      },
+      "seeded": {
+        "project_id": 1,
+        "thread_id": 1
+      },
+      "pss_idle_thread_open": {
+        "pss_mb": 16.73,
+        "processes": 1,
+        "samples_mb": [
+          16.73,
+          16.73,
+          16.73
+        ]
+      },
+      "pss_preview_open": {
+        "pss_mb": 334.59,
+        "processes": 13,
+        "samples_mb": [
+          333.75,
+          334.59,
+          334.6
+        ]
+      },
+      "pss_build_peak": {
+        "pss_mb": 37.76
+      },
+      "round_trip": {
+        "median_ms": 0.14,
+        "p95_ms": 0.191,
+        "n": 100,
+        "min_ms": 0.13,
+        "max_ms": 1.305
+      },
+      "tti": {
+        "median_ms": 435.67,
+        "samples_ms": [
+          435.67,
+          381.37,
+          473.92,
+          406.62,
+          476.6
+        ],
+        "runs": 5
+      },
+      "version": "workbench 0.1.0",
+      "binary_bytes": 38780432
+    },
+    "t3": {
+      "target": "t3-code-0.1.15",
+      "binary": "/home/t3code/.t3/runtime/versions/0.1.15/t3",
+      "auth_note": "thread/preview/build states require completing the local browser pairing redeem flow; not automated (see PARITY batch 23)",
+      "cold_start_ms": {
+        "median_ms": 1842.94,
+        "samples_ms": [
+          1842.94,
+          1651.95,
+          1586.63,
+          2058.03,
+          2339.84
+        ],
+        "runs": 5
+      },
+      "pss_idle_thread_open": {
+        "pss_mb": 333.36,
+        "processes": 3,
+        "samples_mb": [
+          333.36,
+          325.25,
+          423.25
+        ],
+        "state_note": "bootstrap project from cwd; no thread (thread creation is behind the pairing flow)"
+      },
+      "pss_preview_open": {
+        "blocked": "thread/preview/build states require completing the local browser pairing redeem flow; not automated (see PARITY batch 23)"
+      },
+      "pss_build_peak": {
+        "blocked": "thread/preview/build states require completing the local browser pairing redeem flow; not automated (see PARITY batch 23)"
+      },
+      "round_trip": {
+        "median_ms": 5.574,
+        "p95_ms": 31.296,
+        "n": 100,
+        "min_ms": 1.463,
+        "max_ms": 62.61
+      },
+      "tti": {
+        "median_ms": 817.02,
+        "samples_ms": [
+          840.49,
+          730.22,
+          817.02,
+          696.52,
+          888.93
+        ],
+        "runs": 5
+      },
+      "version": "t3 v0.1.15"
+    },
+    "t3_desktop": {
+      "target": "t3-code-desktop-0.1.15-appimage",
+      "binary": "/home/t3code/workbench-terminal-verification/t3-desktop/T3-Code-arm64.AppImage",
+      "auth_note": "runnable thread/preview/build states need a provider agent; agent setup is a sign-in flow this harness never performs. Onboarding 'Start without an agent' reaches only an empty thread view (measured separately by hand: 655.1 MB PSS).",
+      "cold_start_ms": {
+        "median_ms": 4011.63,
+        "samples_ms": [
+          4011.63,
+          3841.97,
+          4429.59,
+          4242.17,
+          3862.22
+        ],
+        "runs": 5
+      },
+      "pss_idle_thread_open": {
+        "pss_mb": 790.84,
+        "processes": 9,
+        "samples_mb": [
+          790.74,
+          790.84,
+          790.9
+        ],
+        "state_note": "desktop onboarding settled, no agent (--no-sign-in); a runnable thread needs a provider agent setup flow"
+      },
+      "pss_preview_open": {
+        "blocked": "runnable thread/preview/build states need a provider agent; agent setup is a sign-in flow this harness never performs. Onboarding 'Start without an agent' reaches only an empty thread view (measured separately by hand: 655.1 MB PSS)."
+      },
+      "pss_build_peak": {
+        "blocked": "runnable thread/preview/build states need a provider agent; agent setup is a sign-in flow this harness never performs. Onboarding 'Start without an agent' reaches only an empty thread view (measured separately by hand: 655.1 MB PSS)."
+      },
+      "round_trip": {
+        "median_ms": 1.183,
+        "p95_ms": 2.293,
+        "n": 100,
+        "min_ms": 0.976,
+        "max_ms": 5.464
+      },
+      "tti": {
+        "median_ms": 706.09,
+        "samples_ms": [
+          1599.26,
+          709.82,
+          658.65,
+          706.09,
+          597.91
+        ],
+        "runs": 5
+      },
+      "backend_port": 3774,
+      "pss_thread_view_no_provider": {
+        "pss_mb": 655.12,
+        "state_note": "desktop thread view open (No project / New thread, composer disabled: Enable a provider in Settings to send a message); measured by hand on the exploratory instance (GUI clicks), not by the harness scenario",
+        "screenshot": "/home/t3code/workbench-terminal-verification/t3-desktop/09-no-project.png"
+      },
+      "appimage_bytes": 244084823,
+      "appimage_sha256": "398d741f3c6aaa5b6eb3a09fcd5ef12a1fc0a29e0d7990c1a3d2f9f54e5c4fbf"
+    }
+  }
+}

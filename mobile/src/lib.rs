@@ -6407,6 +6407,148 @@ pub async fn fetch_issue_detail(
     .await
 }
 
+/// What `issues.create` answers (`CreatedIssue`): the new issue's key.
+#[derive(Debug, Clone, Default, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct CreatedIssueView {
+    #[serde(default)]
+    pub key: String,
+    #[serde(default)]
+    pub display_key: String,
+    #[serde(default)]
+    pub url: String,
+}
+
+/// Base payload for the `issues.*` WS mutations: tracker kind only.
+/// (The host resolves credentials stored-account → env; `projectId` is
+/// optional there and mobile issue screens are host-scoped, matching
+/// the single-environment simplification used across this client.)
+fn issue_mutation_payload(kind: &str) -> Result<Value, ApiError> {
+    let kind = clean_tracker_kind(kind).map_err(api_err)?;
+    Ok(serde_json::json!({ "tracker": kind }))
+}
+
+fn issue_text_checked(text: &str, what: &str) -> Result<String, ApiError> {
+    let text = text.trim();
+    if text.is_empty() {
+        return Err(api_err(format!("{what} is empty.")));
+    }
+    Ok(text.to_string())
+}
+
+/// Split a comma-separated editor field into trimmed non-empty entries.
+pub fn split_issue_list_field(raw: &str) -> Vec<String> {
+    raw.split(',')
+        .map(str::trim)
+        .filter(|entry| !entry.is_empty())
+        .map(str::to_string)
+        .collect()
+}
+
+/// `issues.create` over WS (`{scope, title, body, labels, assignees}`).
+pub async fn create_issue(
+    origin: &Url,
+    token: Option<&str>,
+    kind: &str,
+    scope: &str,
+    title: &str,
+    body: &str,
+    labels: &[String],
+    assignees: &[String],
+) -> Result<CreatedIssueView, ApiError> {
+    let title = issue_text_checked(title, "Title")?;
+    let mut payload = issue_mutation_payload(kind)?;
+    payload["scope"] = Value::String(scope.trim().to_string());
+    payload["title"] = Value::String(title);
+    payload["body"] = Value::String(body.trim().to_string());
+    payload["labels"] = Value::Array(
+        labels.iter().map(|l| Value::String(l.clone())).collect(),
+    );
+    payload["assignees"] = Value::Array(
+        assignees.iter().map(|a| Value::String(a.clone())).collect(),
+    );
+    let value = ws_rpc_call(origin, token, "issues.create", payload, WS_OVERALL_TIMEOUT).await?;
+    parse_pr_value(value, "the created issue")
+}
+
+/// `issues.comment` over WS (top-level comment; no audience selection,
+/// mirroring the host default).
+pub async fn comment_issue(
+    origin: &Url,
+    token: Option<&str>,
+    kind: &str,
+    scope: &str,
+    key: &str,
+    body: &str,
+) -> Result<(), ApiError> {
+    let body = issue_text_checked(body, "Comment text")?;
+    let mut payload = issue_mutation_payload(kind)?;
+    payload["scope"] = Value::String(scope.trim().to_string());
+    payload["key"] = Value::String(key.trim().to_string());
+    payload["body"] = Value::String(body);
+    ws_rpc_call(origin, token, "issues.comment", payload, WS_OVERALL_TIMEOUT).await?;
+    Ok(())
+}
+
+/// `issues.update` over WS: fields passed as `Some` replace the
+/// server-side values (`labels`/`assignees` are full replacements).
+pub async fn update_issue(
+    origin: &Url,
+    token: Option<&str>,
+    kind: &str,
+    scope: &str,
+    key: &str,
+    title: Option<&str>,
+    body: Option<&str>,
+    labels: Option<&[String]>,
+    assignees: Option<&[String]>,
+) -> Result<(), ApiError> {
+    let mut payload = issue_mutation_payload(kind)?;
+    payload["scope"] = Value::String(scope.trim().to_string());
+    payload["key"] = Value::String(key.trim().to_string());
+    if let Some(title) = title {
+        payload["title"] = Value::String(issue_text_checked(title, "Title")?);
+    }
+    if let Some(body) = body {
+        payload["body"] = Value::String(body.trim().to_string());
+    }
+    if let Some(labels) = labels {
+        payload["labels"] =
+            Value::Array(labels.iter().map(|l| Value::String(l.clone())).collect());
+    }
+    if let Some(assignees) = assignees {
+        payload["assignees"] =
+            Value::Array(assignees.iter().map(|a| Value::String(a.clone())).collect());
+    }
+    if payload.get("title").is_none()
+        && payload.get("body").is_none()
+        && payload.get("labels").is_none()
+        && payload.get("assignees").is_none()
+    {
+        return Err(api_err("Nothing to update."));
+    }
+    ws_rpc_call(origin, token, "issues.update", payload, WS_OVERALL_TIMEOUT).await?;
+    Ok(())
+}
+
+/// `issues.setState` over WS (state by workflow-state name).
+pub async fn set_issue_state(
+    origin: &Url,
+    token: Option<&str>,
+    kind: &str,
+    scope: &str,
+    key: &str,
+    state: &str,
+) -> Result<(), ApiError> {
+    let state = issue_text_checked(state, "State")?;
+    let mut payload = issue_mutation_payload(kind)?;
+    payload["scope"] = Value::String(scope.trim().to_string());
+    payload["key"] = Value::String(key.trim().to_string());
+    payload["state"] = Value::String(state);
+    ws_rpc_call(origin, token, "issues.setState", payload, WS_OVERALL_TIMEOUT).await?;
+    Ok(())
+}
+
 /// `GET …/issues/{key}/comments?cursor=` — the next older comment page.
 pub async fn fetch_older_issue_comments(
     client: &Client,
@@ -7845,6 +7987,93 @@ Binary files a/pic.png and b/pic.png differ
         assert_eq!(pr_repository_from_url("not a url"), None);
         assert_eq!(pr_repository_from_url("https://github.com/onlyowner"), None);
         assert_eq!(pr_repository_from_url(""), None);
+    }
+
+    #[tokio::test]
+    async fn issue_create_posts_scope_title_labels_and_parses_created() {
+        let (origin, server) = ws_stub_reply(serde_json::json!({
+            "key": "ENG-13", "displayKey": "ENG-13", "url": "https://linear.app/acme/issue/ENG-13/x"
+        }))
+        .await;
+        let created = tokio::time::timeout(
+            Duration::from_secs(10),
+            create_issue(
+                &origin,
+                Some("tok_test123"),
+                "linear",
+                "ENG",
+                "  New bug  ",
+                "body text",
+                &["bug".to_string()],
+                &["ada".to_string()],
+            ),
+        )
+        .await
+        .expect("timed out")
+        .unwrap();
+        let (request, tag) = server.await.unwrap();
+        assert_eq!(tag, "issues.create");
+        assert_eq!(request["payload"]["tracker"], "linear");
+        assert_eq!(request["payload"]["scope"], "ENG");
+        assert_eq!(request["payload"]["title"], "New bug");
+        assert_eq!(request["payload"]["labels"], serde_json::json!(["bug"]));
+        assert_eq!(request["payload"]["assignees"], serde_json::json!(["ada"]));
+        assert_eq!(created.key, "ENG-13");
+
+        // Blank titles / empty updates fail locally with no round-trip.
+        assert!(create_issue(&origin, Some("tok"), "linear", "ENG", "  ", "", &[], &[])
+            .await
+            .is_err());
+        assert!(update_issue(
+            &origin, Some("tok"), "linear", "ENG", "ENG-12", None, None, None, None
+        )
+        .await
+        .is_err());
+        assert_eq!(
+            split_issue_list_field(" bug, urgent ,, docs "),
+            ["bug", "urgent", "docs"]
+        );
+    }
+
+    #[tokio::test]
+    async fn issue_comment_and_state_post_documented_payloads() {
+        let (origin, server) = ws_stub_reply(Value::Null).await;
+        comment_issue(&origin, Some("tok_test123"), "jira", "ENG", "ENG-12", "  hi there ")
+            .await
+            .unwrap();
+        let (request, tag) = server.await.unwrap();
+        assert_eq!(tag, "issues.comment");
+        assert_eq!(request["payload"]["tracker"], "jira");
+        assert_eq!(request["payload"]["key"], "ENG-12");
+        assert_eq!(request["payload"]["body"], "hi there");
+
+        let (origin, server) = ws_stub_reply(Value::Null).await;
+        set_issue_state(&origin, Some("tok_test123"), "linear", "ENG", "ENG-12", "Done")
+            .await
+            .unwrap();
+        let (request, tag) = server.await.unwrap();
+        assert_eq!(tag, "issues.setState");
+        assert_eq!(request["payload"]["state"], "Done");
+
+        let (origin, server) = ws_stub_reply(Value::Null).await;
+        update_issue(
+            &origin,
+            Some("tok_test123"),
+            "linear",
+            "ENG",
+            "ENG-12",
+            Some("New title"),
+            None,
+            Some(&["bug".to_string()]),
+            None,
+        )
+        .await
+        .unwrap();
+        let (request, tag) = server.await.unwrap();
+        assert_eq!(tag, "issues.update");
+        assert_eq!(request["payload"]["title"], "New title");
+        assert!(request["payload"].get("body").is_none());
+        assert_eq!(request["payload"]["labels"], serde_json::json!(["bug"]));
     }
 
     fn pr_ref() -> PullRequestRefView {

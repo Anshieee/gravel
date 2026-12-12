@@ -30,7 +30,8 @@ use crate::{
     AddedProject, AgentActivityAggregateView, ApiError, AwarenessDeliveryView, AwarenessDeviceRecord,
     BranchDestination, BrowseEntry, CommentsPageView, CreatedNewProject,
     DeviceListingView, EpubChapterView, HostResourcesView, ProcessDiagnosticsView,
-    CreatedTask, FileEntryView, ForgeInfoView, IssueCommentView, IssueDetailView, IssuePageView,
+    CreatedIssueView, CreatedTask, FileEntryView, ForgeInfoView, IssueCommentView, IssueDetailView,
+    IssuePageView,
     IssueSummaryView, ListsData, MobileConfig, NewThreadRequest, PairResponse, Project, RunDiffView,
     ProjectBranches, ProviderInfo, PullRequestView, RepositoryLookup, ServerConfigSummary,
     PrActivityView, PrLabelCandidateView, PrReviewerCandidateView, PullRequestDetailView,
@@ -41,7 +42,8 @@ use crate::{
     WorkflowQuestionView, WorkflowRunDetailView, WorkflowRunSummaryView,
     access_allows_mutation, add_local_project, agent_awareness_device_id, browse_directory_path,
     browse_filter_for_path, build_agent_awareness_registration, build_new_thread_request,
-    cancel_thread, clean_issue_scope, clean_new_project_name,
+    cancel_thread, clean_issue_scope, clean_new_project_name, comment_issue, create_issue,
+    set_issue_state, split_issue_list_field, update_issue,
     close_device, decode_image_rgba, decode_png_rgba, device_action, device_screenshot,
     extract_zip_entry, fetch_devices, fetch_file_bytes, image_kind_for_path, is_epub_path,
     is_zip_path, key_payload, parse_epub, parse_zip_entries, unsupported_preview_note,
@@ -93,6 +95,14 @@ enum PrMutationKind {
     RequestReviewer,
 }
 
+/// Which issue mutation a `Msg::IssueMutated` answers.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum IssueMutationKind {
+    Comment,
+    Update,
+    SetState,
+}
+
 /// Which candidate picker (labels / reviewers) the PR detail shows.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum PrPicker {
@@ -127,6 +137,7 @@ enum Screen {
     Issues,
     IssueList,
     IssueDetail,
+    IssueCreate,
     // Archived threads / usage / workflows / settings root (upstream
     // archive, usage and workflow screens + the settings stack's
     // reachable subset on this client).
@@ -314,6 +325,47 @@ enum Command {
         token: Option<String>,
         kind: String,
         key: String,
+        generation: u64,
+    },
+    IssueCreate {
+        origin: Url,
+        token: Option<String>,
+        kind: String,
+        scope: String,
+        title: String,
+        body: String,
+        labels: Vec<String>,
+        assignees: Vec<String>,
+        generation: u64,
+    },
+    IssueComment {
+        origin: Url,
+        token: Option<String>,
+        kind: String,
+        scope: String,
+        key: String,
+        body: String,
+        generation: u64,
+    },
+    IssueUpdate {
+        origin: Url,
+        token: Option<String>,
+        kind: String,
+        scope: String,
+        key: String,
+        title: Option<String>,
+        body: Option<String>,
+        labels: Option<Vec<String>>,
+        assignees: Option<Vec<String>>,
+        generation: u64,
+    },
+    IssueSetState {
+        origin: Url,
+        token: Option<String>,
+        kind: String,
+        scope: String,
+        key: String,
+        state: String,
         generation: u64,
     },
     OlderIssueComments {
@@ -725,6 +777,15 @@ enum Msg {
         key: String,
         generation: u64,
         result: Result<IssueDetailView, ApiError>,
+    },
+    IssueCreated {
+        generation: u64,
+        result: Result<CreatedIssueView, ApiError>,
+    },
+    IssueMutated {
+        kind: IssueMutationKind,
+        generation: u64,
+        result: Result<(), ApiError>,
     },
     OlderIssueComments {
         kind: String,
@@ -1243,6 +1304,94 @@ fn spawn_command(
                 Msg::IssueDetail {
                     kind,
                     key,
+                    generation,
+                    result,
+                }
+            }
+            Command::IssueCreate {
+                origin,
+                token,
+                kind,
+                scope,
+                title,
+                body,
+                labels,
+                assignees,
+                generation,
+            } => {
+                let result = create_issue(
+                    &origin,
+                    token.as_deref(),
+                    &kind,
+                    &scope,
+                    &title,
+                    &body,
+                    &labels,
+                    &assignees,
+                )
+                .await;
+                Msg::IssueCreated { generation, result }
+            }
+            Command::IssueComment {
+                origin,
+                token,
+                kind,
+                scope,
+                key,
+                body,
+                generation,
+            } => {
+                let result =
+                    comment_issue(&origin, token.as_deref(), &kind, &scope, &key, &body).await;
+                Msg::IssueMutated {
+                    kind: IssueMutationKind::Comment,
+                    generation,
+                    result,
+                }
+            }
+            Command::IssueUpdate {
+                origin,
+                token,
+                kind,
+                scope,
+                key,
+                title,
+                body,
+                labels,
+                assignees,
+                generation,
+            } => {
+                let result = update_issue(
+                    &origin,
+                    token.as_deref(),
+                    &kind,
+                    &scope,
+                    &key,
+                    title.as_deref(),
+                    body.as_deref(),
+                    labels.as_deref(),
+                    assignees.as_deref(),
+                )
+                .await;
+                Msg::IssueMutated {
+                    kind: IssueMutationKind::Update,
+                    generation,
+                    result,
+                }
+            }
+            Command::IssueSetState {
+                origin,
+                token,
+                kind,
+                scope,
+                key,
+                state,
+                generation,
+            } => {
+                let result =
+                    set_issue_state(&origin, token.as_deref(), &kind, &scope, &key, &state).await;
+                Msg::IssueMutated {
+                    kind: IssueMutationKind::SetState,
                     generation,
                     result,
                 }
@@ -2215,6 +2364,20 @@ pub struct MobileApp {
     issue_older_comments: Vec<IssueCommentView>,
     issue_older_cursor: Option<String>,
     issue_older_error: Option<String>,
+    // Issue mutations (comment compose / edit form / create form).
+    issue_comment_draft: String,
+    /// Edit-form prefills, initialized per issue key on first open.
+    issue_edit_for: Option<String>,
+    issue_edit_title: String,
+    issue_edit_body: String,
+    issue_edit_labels: String,
+    issue_edit_assignees: String,
+    issue_create_scope: String,
+    issue_create_title: String,
+    issue_create_body: String,
+    issue_create_labels: String,
+    issue_create_assignees: String,
+    issue_create_error: Option<String>,
 
     // Archived threads / usage / workflows / settings + per-thread aux
     // screens (diff, files, terminal, pull requests). Host-derived data
@@ -2459,6 +2622,18 @@ impl MobileApp {
             issue_older_comments: Vec::new(),
             issue_older_cursor: None,
             issue_older_error: None,
+            issue_comment_draft: String::new(),
+            issue_edit_for: None,
+            issue_edit_title: String::new(),
+            issue_edit_body: String::new(),
+            issue_edit_labels: String::new(),
+            issue_edit_assignees: String::new(),
+            issue_create_scope: String::new(),
+            issue_create_title: String::new(),
+            issue_create_body: String::new(),
+            issue_create_labels: String::new(),
+            issue_create_assignees: String::new(),
+            issue_create_error: None,
             archived_threads: Vec::new(),
             archived_loaded: false,
             archived_error: None,
@@ -3025,6 +3200,8 @@ impl MobileApp {
         self.issue_older_comments.clear();
         self.issue_older_cursor = None;
         self.issue_older_error = None;
+        self.issue_edit_for = None;
+        self.issue_create_error = None;
     }
 
     /// Host-derived aux-screen data (archived list, diff/files/terminal/
@@ -4183,6 +4360,143 @@ impl MobileApp {
         });
     }
 
+    /// Shared guard for issue mutations: single-flight, connected,
+    /// and writable. Returns the (kind, scope, key) addressing triple.
+    fn issue_mutation_target(&mut self) -> Option<(String, String, String)> {
+        if self.busy("issue-mutation") || self.busy("issue-create") {
+            return None;
+        }
+        if !self.ready() || self.origin.is_none() {
+            self.set_error("Not connected. Reconnect from the Connection screen.");
+            self.screen = Screen::Connection;
+            return None;
+        }
+        let (Some(kind), Some(key)) = (self.issue_kind.clone(), self.issue_key.clone()) else {
+            return None;
+        };
+        if self.issue_scope.trim().is_empty() {
+            return None;
+        }
+        Some((kind, self.issue_scope.clone(), key))
+    }
+
+    fn post_issue_comment(&mut self) {
+        if self.read_only() {
+            self.issue_detail_error =
+                Some("Read-only session — commenting is disabled here.".to_string());
+            return;
+        }
+        if self.issue_comment_draft.trim().is_empty() {
+            self.issue_detail_error = Some("Comment text is empty.".to_string());
+            return;
+        }
+        let Some((kind, scope, key)) = self.issue_mutation_target() else {
+            return;
+        };
+        self.pending.insert("issue-mutation".into());
+        self.spawn(Command::IssueComment {
+            origin: self.origin.clone().expect("ready implies origin"),
+            token: self.token.clone(),
+            kind,
+            scope,
+            key,
+            body: self.issue_comment_draft.clone(),
+            generation: self.generation,
+        });
+    }
+
+    fn save_issue_edit(&mut self) {
+        if self.read_only() {
+            self.issue_detail_error =
+                Some("Read-only session — editing is disabled here.".to_string());
+            return;
+        }
+        let Some((kind, scope, key)) = self.issue_mutation_target() else {
+            return;
+        };
+        let title = self.issue_edit_title.trim().to_string();
+        if title.is_empty() {
+            self.issue_detail_error = Some("Title is empty.".to_string());
+            return;
+        }
+        self.pending.insert("issue-mutation".into());
+        self.spawn(Command::IssueUpdate {
+            origin: self.origin.clone().expect("ready implies origin"),
+            token: self.token.clone(),
+            kind,
+            scope,
+            key,
+            title: Some(title),
+            body: Some(self.issue_edit_body.clone()),
+            labels: Some(split_issue_list_field(&self.issue_edit_labels)),
+            assignees: Some(split_issue_list_field(&self.issue_edit_assignees)),
+            generation: self.generation,
+        });
+    }
+
+    fn set_issue_state_now(&mut self, state: &str) {
+        if self.read_only() {
+            self.issue_detail_error =
+                Some("Read-only session — state changes are disabled here.".to_string());
+            return;
+        }
+        let Some((kind, scope, key)) = self.issue_mutation_target() else {
+            return;
+        };
+        self.pending.insert("issue-mutation".into());
+        self.spawn(Command::IssueSetState {
+            origin: self.origin.clone().expect("ready implies origin"),
+            token: self.token.clone(),
+            kind,
+            scope,
+            key,
+            state: state.to_string(),
+            generation: self.generation,
+        });
+    }
+
+    fn open_issue_create(&mut self) {
+        self.issue_create_scope = self.issue_scope.clone();
+        self.issue_create_error = None;
+        self.screen = Screen::IssueCreate;
+    }
+
+    fn submit_issue_create(&mut self) {
+        if self.busy("issue-create") || self.busy("issue-mutation") {
+            return;
+        }
+        if self.read_only() {
+            self.issue_create_error =
+                Some("Read-only session — creating issues is disabled here.".to_string());
+            return;
+        }
+        if self.issue_create_title.trim().is_empty() {
+            self.issue_create_error = Some("Title is empty.".to_string());
+            return;
+        }
+        let Some(kind) = self.issue_kind.clone() else {
+            self.issue_create_error = Some("No tracker selected.".to_string());
+            return;
+        };
+        let (Some(origin), true) = (self.origin.clone(), self.ready()) else {
+            self.set_error("Not connected. Reconnect from the Connection screen.");
+            self.screen = Screen::Connection;
+            return;
+        };
+        self.pending.insert("issue-create".into());
+        self.spawn(Command::IssueCreate {
+            origin,
+            token: self.token.clone(),
+            kind,
+            scope: self.issue_create_scope.clone(),
+            title: self.issue_create_title.clone(),
+            body: self.issue_create_body.clone(),
+            labels: split_issue_list_field(&self.issue_create_labels),
+            assignees: split_issue_list_field(&self.issue_create_assignees),
+            generation: self.generation,
+        });
+    }
+
     fn fetch_older_comments_now(&mut self) {
         if self.busy("issue-comments") || !self.ready() {
             return;
@@ -5237,6 +5551,7 @@ impl MobileApp {
         let mut retry_list = false;
         let mut new_state: Option<String> = None;
         let mut apply_search = false;
+        let mut new_issue_clicked = false;
 
         egui::ScrollArea::vertical()
             .id_salt("issue-list")
@@ -5248,6 +5563,11 @@ impl MobileApp {
                     self.issue_scope,
                     issue_state_filter_label(&state_filter)
                 ));
+                if !self.read_only()
+                    && big_button(ui, "+ New issue", true)
+                {
+                    new_issue_clicked = true;
+                }
                 ui.horizontal_wrapped(|ui| {
                     for value in ["open", "closed", "all"] {
                         let selected = state_filter == value;
@@ -5375,6 +5695,80 @@ impl MobileApp {
         if let Some(summary) = chosen {
             self.open_issue_detail(&summary);
         }
+        if new_issue_clicked {
+            self.open_issue_create();
+        }
+    }
+
+    fn show_issue_create(&mut self, ui: &mut egui::Ui) {
+        let (back, _) = self.top_bar(ui, Some(&format!("‹ {}", self.issue_scope)), "New issue", false);
+        if back {
+            self.screen = Screen::IssueList;
+            return;
+        }
+        let tracker_label = tracker_label(self.issue_kind.as_deref().unwrap_or_default());
+        let busy = self.busy("issue-create");
+        let mut create_clicked = false;
+        egui::ScrollArea::vertical()
+            .id_salt("issue-create")
+            .auto_shrink([false, false])
+            .show(ui, |ui| {
+                ui.label(self.connection_line());
+                ui.small(format!("{tracker_label} · new issue"));
+                if self.read_only() {
+                    ui.colored_label(
+                        Color32::from_rgb(230, 170, 60),
+                        "Read-only session — creating issues is disabled here (the host enforces this too).",
+                    );
+                }
+                if let Some(error) = &self.issue_create_error {
+                    ui.colored_label(
+                        Color32::from_rgb(230, 90, 70),
+                        RichText::new(error).size(17.0),
+                    );
+                }
+                ui.add_space(8.0);
+                ui.small("Scope (team/project key)");
+                ui.add(
+                    egui::TextEdit::singleline(&mut self.issue_create_scope)
+                        .desired_width(f32::INFINITY),
+                );
+                ui.small("Title");
+                ui.add(
+                    egui::TextEdit::singleline(&mut self.issue_create_title)
+                        .hint_text("Issue title")
+                        .desired_width(f32::INFINITY),
+                );
+                ui.small("Description");
+                ui.add(
+                    egui::TextEdit::multiline(&mut self.issue_create_body)
+                        .desired_rows(5)
+                        .desired_width(f32::INFINITY),
+                );
+                ui.small("Labels (comma-separated)");
+                ui.add(
+                    egui::TextEdit::singleline(&mut self.issue_create_labels)
+                        .desired_width(f32::INFINITY),
+                );
+                ui.small("Assignees (comma-separated logins/names)");
+                ui.add(
+                    egui::TextEdit::singleline(&mut self.issue_create_assignees)
+                        .desired_width(f32::INFINITY),
+                );
+                ui.add_space(8.0);
+                if busy {
+                    ui.horizontal(|ui| {
+                        ui.spinner();
+                        ui.label("Creating issue…");
+                    });
+                }
+                if big_button(ui, "Create issue", !self.read_only() && !busy) {
+                    create_clicked = true;
+                }
+            });
+        if create_clicked {
+            self.submit_issue_create();
+        }
     }
 
     fn show_issue_detail(&mut self, ui: &mut egui::Ui) {
@@ -5430,9 +5824,42 @@ impl MobileApp {
         let loading = self.busy("issue-detail");
         let loading_older = self.busy("issue-comments");
         let read_only = self.read_only();
+        // Prefill the edit form once per issue (refreshed after edits
+        // by clearing `issue_edit_for` in the mutation handler).
+        if let Some(current) = &detail
+            && self.issue_edit_for.as_deref() != Some(current.summary.key.as_str())
+        {
+            self.issue_edit_for = Some(current.summary.key.clone());
+            self.issue_edit_title = current.summary.title.clone();
+            self.issue_edit_body = current.body.clone();
+            self.issue_edit_labels = current
+                .summary
+                .labels
+                .iter()
+                .map(|l| l.name.clone())
+                .collect::<Vec<_>>()
+                .join(", ");
+            self.issue_edit_assignees = current
+                .summary
+                .assignees
+                .iter()
+                .map(|a| {
+                    if a.login.trim().is_empty() {
+                        a.display()
+                    } else {
+                        a.login.clone()
+                    }
+                })
+                .collect::<Vec<_>>()
+                .join(", ");
+        }
+        let can_write_issue = !read_only && !self.busy("issue-mutation");
 
         let mut retry_detail = false;
         let mut load_older = false;
+        let mut set_state_action: Option<String> = None;
+        let mut post_comment = false;
+        let mut save_edit = false;
 
         egui::ScrollArea::vertical()
             .id_salt("issue-detail")
@@ -5531,7 +5958,12 @@ impl MobileApp {
                 if !summary.url.trim().is_empty() {
                     ui.hyperlink(&summary.url);
                 }
-                ui.small(if read_only { "Read-only access" } else { "Read-only issue view" });
+                if read_only {
+                    ui.colored_label(
+                        Color32::from_rgb(230, 170, 60),
+                        "Read-only session — viewing only; commenting, editing, and state changes are disabled here (the host enforces this too).",
+                    );
+                }
                 let permissions = &detail.viewer_permissions;
                 let mut denied: Vec<&str> = Vec::new();
                 if !permissions.comment {
@@ -5564,6 +5996,39 @@ impl MobileApp {
                     ui.label(RichText::new(detail.body.trim()).size(18.0));
                 }
 
+                if permissions.edit && !read_only {
+                    ui.add_space(8.0);
+                    egui::CollapsingHeader::new("Edit issue")
+                        .id_salt("issue-edit")
+                        .default_open(false)
+                        .show(ui, |ui| {
+                            ui.small("Title");
+                            ui.add(
+                                egui::TextEdit::singleline(&mut self.issue_edit_title)
+                                    .desired_width(f32::INFINITY),
+                            );
+                            ui.small("Description");
+                            ui.add(
+                                egui::TextEdit::multiline(&mut self.issue_edit_body)
+                                    .desired_rows(4)
+                                    .desired_width(f32::INFINITY),
+                            );
+                            ui.small("Labels (comma-separated)");
+                            ui.add(
+                                egui::TextEdit::singleline(&mut self.issue_edit_labels)
+                                    .desired_width(f32::INFINITY),
+                            );
+                            ui.small("Assignees (comma-separated logins/names)");
+                            ui.add(
+                                egui::TextEdit::singleline(&mut self.issue_edit_assignees)
+                                    .desired_width(f32::INFINITY),
+                            );
+                            if big_button(ui, "Save changes", can_write_issue) {
+                                save_edit = true;
+                            }
+                        });
+                }
+
                 if !detail.reactions.is_empty() {
                     ui.add_space(8.0);
                     ui.heading("Reactions");
@@ -5581,18 +6046,32 @@ impl MobileApp {
                 if detail.states.len() > 1 {
                     ui.add_space(8.0);
                     ui.heading("Workflow states");
-                    let parts: Vec<String> = detail
-                        .states
-                        .iter()
-                        .map(|s| {
-                            if s.name == summary.state.name {
-                                format!("{} (current)", s.name)
-                            } else {
-                                s.name.clone()
+                    if permissions.set_state && !read_only {
+                        for state in &detail.states {
+                            if state.name == summary.state.name {
+                                ui.small(format!("{} (current)", state.name));
+                            } else if big_button(
+                                ui,
+                                format!("Move to {}", state.name),
+                                can_write_issue,
+                            ) {
+                                set_state_action = Some(state.name.clone());
                             }
-                        })
-                        .collect();
-                    ui.label(parts.join(" · "));
+                        }
+                    } else {
+                        let parts: Vec<String> = detail
+                            .states
+                            .iter()
+                            .map(|s| {
+                                if s.name == summary.state.name {
+                                    format!("{} (current)", s.name)
+                                } else {
+                                    s.name.clone()
+                                }
+                            })
+                            .collect();
+                        ui.label(parts.join(" · "));
+                    }
                 }
 
                 if !detail.linked_pull_requests.is_empty() {
@@ -5651,6 +6130,20 @@ impl MobileApp {
                     }
                 }
 
+                if permissions.comment && !read_only {
+                    ui.add_space(8.0);
+                    ui.heading("Add a comment");
+                    ui.add(
+                        egui::TextEdit::multiline(&mut self.issue_comment_draft)
+                            .hint_text("Write a comment…")
+                            .desired_rows(3)
+                            .desired_width(f32::INFINITY),
+                    );
+                    if big_button(ui, "Post comment", can_write_issue) {
+                        post_comment = true;
+                    }
+                }
+
                 if !detail.events.is_empty() {
                     ui.add_space(8.0);
                     ui.heading("Activity");
@@ -5679,6 +6172,13 @@ impl MobileApp {
         }
         if load_older {
             self.fetch_older_comments_now();
+        }
+        if let Some(state) = set_state_action {
+            self.set_issue_state_now(&state);
+        } else if save_edit {
+            self.save_issue_edit();
+        } else if post_comment {
+            self.post_issue_comment();
         }
     }
 
@@ -6451,6 +6951,76 @@ impl MobileApp {
                                 Some(format!("Older comments failed: {}", error.message));
                             if error.unauthorized {
                                 self.on_unauthorized(error);
+                            }
+                        }
+                    }
+                }
+                Msg::IssueCreated { generation, result } => {
+                    self.pending.remove("issue-create");
+                    if generation != self.generation {
+                        continue;
+                    }
+                    match result {
+                        Ok(created) => {
+                            let key = if created.key.trim().is_empty() {
+                                created.display_key.clone()
+                            } else {
+                                created.key.clone()
+                            };
+                            self.notice = Some(format!("Issue {key} created."));
+                            self.issue_create_title.clear();
+                            self.issue_create_body.clear();
+                            self.issue_create_labels.clear();
+                            self.issue_create_assignees.clear();
+                            self.issue_create_error = None;
+                            self.issue_key = Some(key);
+                            self.issue_detail = None;
+                            self.issue_detail_for = None;
+                            self.issue_detail_error = None;
+                            self.issue_edit_for = None;
+                            self.screen = Screen::IssueDetail;
+                            self.fetch_issue_detail_now();
+                        }
+                        Err(error) => {
+                            if error.unauthorized {
+                                self.on_unauthorized(error);
+                            } else {
+                                self.issue_create_error = Some(error.message);
+                            }
+                        }
+                    }
+                }
+                Msg::IssueMutated {
+                    kind,
+                    generation,
+                    result,
+                } => {
+                    self.pending.remove("issue-mutation");
+                    if generation != self.generation {
+                        continue;
+                    }
+                    match result {
+                        Ok(()) => {
+                            self.issue_detail_error = None;
+                            self.notice = Some(match kind {
+                                IssueMutationKind::Comment => "Comment posted.".to_string(),
+                                IssueMutationKind::Update => "Issue updated.".to_string(),
+                                IssueMutationKind::SetState => "Issue state updated.".to_string(),
+                            });
+                            if kind == IssueMutationKind::Comment {
+                                self.issue_comment_draft.clear();
+                            }
+                            if kind == IssueMutationKind::Update {
+                                self.issue_edit_for = None;
+                            }
+                            self.fetch_issue_detail_now();
+                        }
+                        Err(error) => {
+                            if error.unauthorized {
+                                self.on_unauthorized(error);
+                            } else {
+                                // Drafts are kept for retry.
+                                self.issue_detail_error = Some(error.message);
                             }
                         }
                     }
@@ -7698,6 +8268,7 @@ impl MobileApp {
             | Screen::Issues
             | Screen::IssueList
             | Screen::IssueDetail
+            | Screen::IssueCreate
             | Screen::ArchivedThreads
             | Screen::Usage
             | Screen::Workflows
@@ -7860,6 +8431,7 @@ impl eframe::App for MobileApp {
                 Screen::Issues => self.show_issues(ui),
                 Screen::IssueList => self.show_issue_list(ui),
                 Screen::IssueDetail => self.show_issue_detail(ui),
+                Screen::IssueCreate => self.show_issue_create(ui),
                 Screen::ArchivedThreads => self.show_archived_threads(ui),
                 Screen::Usage => self.show_usage(ui),
                 Screen::Workflows => self.show_workflows(ui),
@@ -10910,7 +11482,7 @@ impl MobileApp {
             | Screen::AddProjectDestination => Screen::AddProject,
             Screen::Issues => Screen::Threads(None),
             Screen::IssueList => Screen::Issues,
-            Screen::IssueDetail => Screen::IssueList,
+            Screen::IssueDetail | Screen::IssueCreate => Screen::IssueList,
             Screen::WorkflowRun => Screen::Workflows,
             Screen::ArchivedThreads | Screen::Usage | Screen::Workflows | Screen::MobileSettings => {
                 Screen::Threads(None)

@@ -57,6 +57,8 @@
 mod t3_theme;
 #[path = "../icons.rs"]
 mod icons;
+#[path = "../provider_registry.rs"]
+mod provider_registry;
 use std::{
     collections::HashSet,
     path::{Path, PathBuf},
@@ -6485,6 +6487,9 @@ impl egui_software_backend::App for DesktopApp {
             } else {
                 self.connect(ctx);
             }
+            // Same source and cache path T3 uses for the agent registry; a
+            // failure leaves the bundled copies in place.
+            provider_registry::spawn_refresh(self.local_data_dir.clone(), ctx.clone());
         }
         self.drain_messages(ctx);
         self.poll_local_exit();

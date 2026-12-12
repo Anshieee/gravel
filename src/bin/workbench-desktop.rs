@@ -7006,4 +7006,59 @@ mod tests {
             Path::new("/tmp/project").display().to_string()
         );
     }
+
+    /// Draws known colours through the same renderer the window presents with
+    /// and reads the bytes back. A channel swap used to hide behind a grey
+    /// palette: the accent arrived with red and blue reversed.
+    #[test]
+    fn renderer_preserves_requested_colour_channels() {
+        use egui_software_backend::{BufferMutRef, ColorFieldOrder, EguiSoftwareRender};
+
+        let colours = [
+            ("red", Color32::from_rgb(255, 0, 0)),
+            ("green", Color32::from_rgb(0, 255, 0)),
+            ("blue", Color32::from_rgb(0, 0, 255)),
+            ("accent", t3_theme::LIGHT.accent),
+            ("grey", Color32::from_rgb(0x80, 0x80, 0x80)),
+        ];
+        let size = 48usize;
+        let ctx = egui::Context::default();
+        let input = egui::RawInput {
+            screen_rect: Some(egui::Rect::from_min_size(
+                egui::Pos2::ZERO,
+                egui::vec2(size as f32, size as f32),
+            )),
+            ..Default::default()
+        };
+        let output = ctx.run(input, |ctx| {
+            egui::CentralPanel::default()
+                .frame(egui::Frame::NONE)
+                .show(ctx, |ui| {
+                    for (index, (_, colour)) in colours.iter().enumerate() {
+                        let x = index as f32 * 9.0;
+                        ui.painter().rect_filled(
+                            egui::Rect::from_min_size(egui::pos2(x, 4.0), egui::vec2(8.0, 8.0)),
+                            0,
+                            *colour,
+                        );
+                    }
+                });
+        });
+        let primitives = ctx.tessellate(output.shapes, 1.0);
+        let mut buffer = vec![[0u8, 0, 0, 0]; size * size];
+        let mut renderer = EguiSoftwareRender::new(ColorFieldOrder::Rgba);
+        {
+            let mut target = BufferMutRef::new(&mut buffer, size, size);
+            renderer.render(&mut target, &primitives, &output.textures_delta, 1.0);
+        }
+        for (index, (name, colour)) in colours.iter().enumerate() {
+            let x = index * 9 + 4;
+            let pixel = buffer[8 * size + x];
+            assert_eq!(
+                [pixel[0], pixel[1], pixel[2]],
+                [colour.r(), colour.g(), colour.b()],
+                "{name} came back as {pixel:?}",
+            );
+        }
+    }
 }

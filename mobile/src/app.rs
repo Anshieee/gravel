@@ -166,6 +166,9 @@ enum Screen {
     ThreadRunDiff { thread_id: i64, run_id: i64 },
     Diagnostics,
     AgentAwareness,
+    // Dev-only upstream `ComponentCatalogScreen`: a showcase of this
+    // client's own widgets (no server state).
+    ComponentCatalog,
 }
 
 /// What one agent-awareness command should do before reloading the
@@ -2626,6 +2629,11 @@ pub struct MobileApp {
     // Hardware-keyboard command palette (upstream `features/keyboard/*`).
     palette_open: bool,
     palette_query: String,
+    // Component catalog (dev) widget state.
+    catalog_toggle: bool,
+    catalog_slider: f32,
+    catalog_text: String,
+    catalog_clicks: u32,
     awareness_devices: Vec<AwarenessDeviceRecord>,
     awareness_deliveries: Vec<AwarenessDeliveryView>,
     awareness_activity: Option<AgentActivityAggregateView>,
@@ -2871,6 +2879,10 @@ impl MobileApp {
             diag_loaded: false,
             palette_open: false,
             palette_query: String::new(),
+            catalog_toggle: false,
+            catalog_slider: 25.0,
+            catalog_text: String::new(),
+            catalog_clicks: 0,
             awareness_devices: Vec::new(),
             awareness_deliveries: Vec::new(),
             awareness_activity: None,
@@ -8604,6 +8616,7 @@ impl MobileApp {
             | Screen::Appearance
             | Screen::KeyboardShortcuts
             | Screen::ClientStorage
+            | Screen::ComponentCatalog
             | Screen::Connection => {}
         }
     }
@@ -8884,6 +8897,7 @@ impl eframe::App for MobileApp {
                 }
                 Screen::Diagnostics => self.show_diagnostics(ui),
                 Screen::AgentAwareness => self.show_agent_awareness(ui),
+                Screen::ComponentCatalog => self.show_component_catalog(ui),
             }
         });
         self.show_palette(ctx);
@@ -10206,6 +10220,7 @@ impl MobileApp {
             ("Appearance", Screen::Appearance),
             ("Keyboard", Screen::KeyboardShortcuts),
             ("Client storage", Screen::ClientStorage),
+            ("Component catalog (dev)", Screen::ComponentCatalog),
         ] {
             let label = if label_id == "connection"
                 || label_id == "Notifications"
@@ -10213,6 +10228,7 @@ impl MobileApp {
                 || label_id == "Appearance"
                 || label_id == "Keyboard"
                 || label_id == "Client storage"
+                || label_id == "Component catalog (dev)"
             {
                 label_id.to_string()
             } else {
@@ -11993,6 +12009,7 @@ impl MobileApp {
                 Screen::Threads(None)
             }
             Screen::AgentAwareness
+            | Screen::ComponentCatalog
             | Screen::ScheduledTasks
             | Screen::Appearance
             | Screen::KeyboardShortcuts
@@ -12029,6 +12046,7 @@ impl MobileApp {
             ("Archived", Screen::ArchivedThreads),
             ("Settings", Screen::MobileSettings),
             ("Diagnostics", Screen::Diagnostics),
+            ("Component catalog", Screen::ComponentCatalog),
             ("Connection", Screen::Connection),
         ];
         let mut chosen: Option<Screen> = None;
@@ -12382,6 +12400,72 @@ impl MobileApp {
             "The host keeps transcripts, projects, settings and attachments; this client \
              does not cache them after disconnecting.",
         );
+    }
+
+    fn show_component_catalog(&mut self, ui: &mut egui::Ui) {
+        let (back, _) = self.top_bar(
+            ui,
+            Some(&format!("‹ {}", self.tr("settings"))),
+            "Component catalog",
+            false,
+        );
+        if back {
+            self.screen = Screen::MobileSettings;
+            return;
+        }
+        egui::ScrollArea::vertical()
+            .id_salt("component-catalog")
+            .auto_shrink([false, false])
+            .show(ui, |ui| {
+                ui.label("Dev-only showcase of this client's widgets (upstream ComponentCatalogScreen). No server state.");
+                ui.separator();
+                ui.strong("Buttons");
+                if big_button(ui, "Primary button (big_button)", true) {
+                    self.catalog_clicks += 1;
+                }
+                if ui.button("Secondary button").clicked() {
+                    self.catalog_clicks += 1;
+                }
+                ui.label(format!("Button clicks: {}", self.catalog_clicks));
+                ui.separator();
+                ui.strong("Selection");
+                ui.selectable_label(true, "Selected row");
+                ui.selectable_label(false, "Unselected row");
+                ui.separator();
+                ui.strong("Inputs");
+                ui.checkbox(&mut self.catalog_toggle, "Toggle");
+                ui.label(format!(
+                    "Toggle is {}",
+                    if self.catalog_toggle { "on" } else { "off" }
+                ));
+                ui.add(egui::Slider::new(&mut self.catalog_slider, 0.0..=100.0).text("Slider"));
+                ui.label(format!("Slider: {:.0}", self.catalog_slider));
+                ui.add(
+                    egui::TextEdit::singleline(&mut self.catalog_text)
+                        .hint_text("Text field"),
+                );
+                ui.label(format!(
+                    "Text: {}",
+                    if self.catalog_text.is_empty() {
+                        "(empty)"
+                    } else {
+                        &self.catalog_text
+                    }
+                ));
+                ui.separator();
+                ui.strong("Feedback");
+                ui.add(egui::ProgressBar::new(self.catalog_slider / 100.0).text("Progress"));
+                ui.horizontal(|ui| {
+                    ui.spinner();
+                    ui.label("Spinner");
+                });
+                ui.separator();
+                ui.strong("Typography");
+                ui.label(RichText::new("Heading 24").size(24.0));
+                ui.label("Body text");
+                ui.label(RichText::new("Small gray text").small());
+                ui.colored_label(Color32::from_rgb(230, 90, 70), "Error-colored text");
+            });
     }
 
     fn show_diagnostics(&mut self, ui: &mut egui::Ui) {

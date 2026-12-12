@@ -5004,6 +5004,7 @@ fn t3_markdown(ui: &mut egui::Ui, text: &str) {
         if bold && !code {
             f.font_id = t3_theme::bold(size);
         }
+        f.line_height = Some(if code { 20.0 } else if size > 13.6 { size * 1.45 } else { 22.0 });
         if code {
             f.background = Color32::from_rgb(0xf0, 0xee, 0xee);
         }

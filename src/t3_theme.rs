@@ -126,8 +126,46 @@ pub fn install_fonts(ctx: &egui::Context) {
     }
     let prop = fonts.families.entry(FontFamily::Proportional).or_default();
     prop.insert(0, "Inter-Regular".to_owned());
+    // Mirror T3's CSS stack order: ui-monospace, SFMono-Regular, Menlo, Monaco,
+    // Consolas, Liberation Mono, Courier New, monospace. The first face that
+    // exists on this machine wins; the bundled DejaVu Sans Mono is the final
+    // entry, standing in for the generic `monospace` fallback.
+    let mono_candidates: &[(&str, &[&str])] = &[
+        ("SFMono-Regular", &["/System/Library/Fonts/SFNSMono.ttf", "/Library/Fonts/SF-Mono-Regular.otf"]),
+        ("Monaco", &["/Library/Fonts/Monaco.ttf"]),
+        ("Consolas", &["C:\\Windows\\Fonts\\consola.ttf"]),
+        (
+            "LiberationMono",
+            &[
+                "/usr/share/fonts/truetype/liberation/LiberationMono-Regular.ttf",
+                "/usr/share/fonts/truetype/liberation2/LiberationMono-Regular.ttf",
+                "/usr/share/fonts/liberation-mono/LiberationMono-Regular.ttf",
+            ],
+        ),
+        (
+            "CourierNew",
+            &[
+                "/usr/share/fonts/truetype/msttcorefonts/Courier_New.ttf",
+                "/Library/Fonts/Courier New.ttf",
+                "C:\\Windows\\Fonts\\cour.ttf",
+            ],
+        ),
+    ];
+    let mut mono_stack: Vec<String> = Vec::new();
+    for (name, paths) in mono_candidates {
+        if let Some(bytes) = paths.iter().find_map(|p| std::fs::read(p).ok()) {
+            fonts.font_data.insert(
+                (*name).to_owned(),
+                std::sync::Arc::new(FontData::from_owned(bytes)),
+            );
+            mono_stack.push((*name).to_owned());
+        }
+    }
+    mono_stack.push("DejaVuSansMono".to_owned());
     let mono = fonts.families.entry(FontFamily::Monospace).or_default();
-    mono.insert(0, "DejaVuSansMono".to_owned());
+    for (i, n) in mono_stack.into_iter().enumerate() {
+        mono.insert(i, n);
+    }
     fonts
         .families
         .insert(FontFamily::Name("Inter-Bold".into()), vec!["Inter-Bold".into(), "Inter-Regular".into()]);

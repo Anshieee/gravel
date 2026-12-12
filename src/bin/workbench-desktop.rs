@@ -6349,26 +6349,53 @@ fn t3_message(ui: &mut egui::Ui, role: &str, text: &str) {
                         // T3 tags a model that the host cannot actually start,
                         // and the tag reflects the provider list the server
                         // reported, not a static label.
-                        if !provider_ok {
-                            egui::Frame::NONE
-                                .stroke(egui::Stroke::new(1.0, pal.hairline))
-                                .corner_radius(egui::CornerRadius::same(6))
-                                .inner_margin(egui::Margin::symmetric(6, 2))
-                                .show(ui, |ui| {
-                                    ui.label(RichText::new("Unavailable").size(11.0).color(pal.text));
-                                });
-                        }
-                        ui.label(RichText::new(&model_label).size(13.0).color(pal.text));
-                        if let Some(texture) = provider_mark(ui.ctx(), &thread.provider) {
-                            let (mark_rect, _) =
-                                ui.allocate_exact_size(egui::vec2(15.0, 15.0), egui::Sense::hover());
-                            ui.painter().image(
-                                texture,
-                                mark_rect,
-                                egui::Rect::from_min_max(egui::pos2(0.0, 0.0), egui::pos2(1.0, 1.0)),
-                                pal.text,
-                            );
-                        }
+                        // T3 draws the mark, the model name and the
+                        // availability tag on one surface, so the chip reads as
+                        // a single control that will open the model picker.
+                        let chip_background = ui.painter().add(egui::Shape::Noop);
+                        let chip_rect = ui
+                            .scope(|ui| {
+                                ui.spacing_mut().item_spacing.x = 5.0;
+                                if !provider_ok {
+                                    egui::Frame::NONE
+                                        .stroke(egui::Stroke::new(1.0, pal.hairline))
+                                        .corner_radius(egui::CornerRadius::same(6))
+                                        .inner_margin(egui::Margin::symmetric(5, 1))
+                                        .show(ui, |ui| {
+                                            ui.label(
+                                                RichText::new("Unavailable").size(11.0).color(pal.text),
+                                            );
+                                        });
+                                }
+                                ui.label(RichText::new(&model_label).size(13.0).color(pal.text));
+                                if let Some(texture) = provider_mark(ui.ctx(), &thread.provider) {
+                                    let (mark_rect, _) = ui
+                                        .allocate_exact_size(egui::vec2(15.0, 15.0), egui::Sense::hover());
+                                    ui.painter().image(
+                                        texture,
+                                        mark_rect,
+                                        egui::Rect::from_min_max(
+                                            egui::pos2(0.0, 0.0),
+                                            egui::pos2(1.0, 1.0),
+                                        ),
+                                        pal.text,
+                                    );
+                                }
+                            })
+                            .response
+                            .rect
+                            .expand2(egui::vec2(7.0, 2.0));
+                        // At rest the chip is only mark, name and tag; the
+                        // surface appears on hover, which is how T3 draws it.
+                        let chip_fill = if ui.rect_contains_pointer(chip_rect) {
+                            pal.chip
+                        } else {
+                            Color32::TRANSPARENT
+                        };
+                        ui.painter().set(
+                            chip_background,
+                            egui::Shape::rect_filled(chip_rect, egui::CornerRadius::same(8), chip_fill),
+                        );
                     });
                 });
                 if too_long {

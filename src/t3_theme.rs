@@ -12,6 +12,9 @@ pub struct Palette {
     pub sidebar: Color32,
     pub card: Color32,
     pub bubble: Color32,
+    /// Surface behind the composer model chip, T3 draws the mark, name and
+    /// availability tag as one control rather than a label with a box.
+    pub chip: Color32,
     pub hairline: Color32,
     pub text: Color32,
     pub text_muted: Color32,
@@ -26,6 +29,7 @@ pub const LIGHT: Palette = Palette {
     sidebar: Color32::from_rgb(0xf9, 0xf9, 0xf9),
     card: Color32::from_rgb(0xfe, 0xfe, 0xfe),
     bubble: Color32::from_rgb(0xed, 0xeb, 0xeb),
+    chip: Color32::from_rgb(0xf1, 0xef, 0xef),
     hairline: Color32::from_rgb(0xe7, 0xe4, 0xe4),
     text: Color32::from_rgb(0x0a, 0x0a, 0x0a),
     text_muted: Color32::from_rgb(0x7a, 0x75, 0x74),

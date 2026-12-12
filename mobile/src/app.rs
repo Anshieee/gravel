@@ -682,6 +682,12 @@ enum Command {
         token: Option<String>,
         generation: u64,
     },
+    RuntimeLimits {
+        origin: Url,
+        token: Option<String>,
+        instance_id: String,
+        generation: u64,
+    },
     UpdateLanguage {
         origin: Url,
         token: Option<String>,
@@ -1023,6 +1029,10 @@ enum Msg {
     ServerConfig {
         generation: u64,
         result: Result<ServerConfigSummary, ApiError>,
+    },
+    RuntimeLimits {
+        generation: u64,
+        result: Result<Vec<crate::RuntimeModeLimit>, ApiError>,
     },
     LanguageSaved {
         generation: u64,
@@ -2266,6 +2276,16 @@ fn spawn_command(
                 let result = fetch_server_config_summary(&origin, token.as_deref()).await;
                 Msg::ServerConfig { generation, result }
             }
+            Command::RuntimeLimits {
+                origin,
+                token,
+                instance_id,
+                generation,
+            } => {
+                let result =
+                    crate::fetch_runtime_mode_limits(&origin, token.as_deref(), &instance_id).await;
+                Msg::RuntimeLimits { generation, result }
+            }
             Command::UpdateLanguage {
                 origin,
                 token,
@@ -2593,6 +2613,10 @@ pub struct MobileApp {
     settings_provider: String,
     settings_model: String,
     settings_writable: bool,
+    settings_runtime_mode: String,
+    runtime_limits: Vec<crate::RuntimeModeLimit>,
+    runtime_limits_error: Option<String>,
+    runtime_limits_for: Option<String>,
     workflow_definitions: Option<WorkflowDefinitionsView>,
     workflows_loaded: bool,
     usage_totals: Option<crate::UsageTotals>,
@@ -2844,6 +2868,10 @@ impl MobileApp {
             settings_provider: String::new(),
             settings_model: String::new(),
             settings_writable: false,
+            settings_runtime_mode: String::new(),
+            runtime_limits: Vec::new(),
+            runtime_limits_error: None,
+            runtime_limits_for: None,
             workflow_definitions: None,
             workflows_loaded: false,
             usage_totals: None,
@@ -3851,10 +3879,14 @@ impl MobileApp {
                     .cloned()
             });
         if let Some(thread) = thread {
+            self.settings_runtime_mode = thread.runtime_mode().to_string();
             self.settings_title = thread.title;
             self.settings_provider = thread.provider;
             self.settings_model = thread.model.unwrap_or_default();
             self.settings_writable = thread.writable;
+            self.runtime_limits = Vec::new();
+            self.runtime_limits_error = None;
+            self.runtime_limits_for = None;
         }
         self.error = None;
         self.notice = None;
@@ -4433,6 +4465,24 @@ impl MobileApp {
             origin: self.origin.clone().expect("ready implies origin"),
             token: self.token.clone(),
             generation,
+        });
+    }
+
+    fn fetch_runtime_limits(&mut self) {
+        if !self.ready() || self.busy("runtime-limits") {
+            return;
+        }
+        let provider = self.settings_provider.clone();
+        if provider.trim().is_empty() {
+            return;
+        }
+        self.runtime_limits_for = Some(provider.clone());
+        self.pending.insert("runtime-limits".into());
+        self.spawn(Command::RuntimeLimits {
+            origin: self.origin.clone().expect("ready implies origin"),
+            token: self.token.clone(),
+            instance_id: provider,
+            generation: self.generation,
         });
     }
 
@@ -8390,6 +8440,26 @@ impl MobileApp {
                         }
                     }
                 }
+                Msg::RuntimeLimits { generation, result } => {
+                    self.pending.remove("runtime-limits");
+                    if generation != self.generation {
+                        continue;
+                    }
+                    match result {
+                        Ok(limits) => {
+                            self.runtime_limits = limits;
+                            self.runtime_limits_error = None;
+                        }
+                        Err(error) => {
+                            self.runtime_limits = Vec::new();
+                            if error.unauthorized {
+                                self.on_unauthorized(error);
+                            } else {
+                                self.runtime_limits_error = Some(error.message);
+                            }
+                        }
+                    }
+                }
                 Msg::LanguageSaved { generation, result } => {
                     self.pending.remove("language");
                     if generation != self.generation {
@@ -10277,38 +10347,18 @@ impl MobileApp {
         let Some(diff) = self.run_diff.clone() else {
             return;
         };
-        ui.label("Before this run");
-        ui.add(
-            egui::Label::new(
-                RichText::new(
-                    diff.before
-                        .as_deref()
-                        .filter(|text| !text.trim().is_empty())
-                        .unwrap_or("No changes."),
-                )
-                .monospace()
-                .size(14.0),
-            )
-            .wrap_mode(egui::TextWrapMode::Wrap)
-            .selectable(true),
-        );
-        ui.separator();
-        ui.label("After this run");
-        ui.add(
-            egui::Label::new(
-                RichText::new(
-                    diff.after
-                        .as_deref()
-                        .filter(|text| !text.trim().is_empty())
-                        .unwrap_or("No changes."),
-                )
-                .monospace()
-                .size(14.0),
-            )
-            .wrap_mode(egui::TextWrapMode::Wrap)
-            .selectable(true),
-        );
-        ui.add_space(8.0);
+        // Per-file sections (same splitter/renderer as the thread
+        // diff) under one scroll; unsplittable blobs stay raw.
+        egui::ScrollArea::vertical()
+            .id_salt("run-diff")
+            .auto_shrink([false, false])
+            .show(ui, |ui| {
+                ui.strong("Before this run");
+                Self::show_run_diff_side(ui, diff.before.as_deref(), "run-diff-before");
+                ui.separator();
+                ui.strong("After this run");
+                Self::show_run_diff_side(ui, diff.after.as_deref(), "run-diff-after");
+                ui.add_space(8.0);
         if self.read_only() {
             ui.colored_label(
                 Color32::from_rgb(230, 170, 60),
@@ -10333,6 +10383,7 @@ impl MobileApp {
             "Restore is refused if the working tree changed after this run. \
              The thread and Git panels show the current state.",
         );
+            });
     }
 
     fn show_thread_diff(&mut self, ui: &mut egui::Ui, thread_id: i64) {
@@ -10402,65 +10453,7 @@ impl MobileApp {
                         total_added,
                         total_removed
                     ));
-                    let default_color = ui.visuals().strong_text_color();
-                    for file in &files {
-                        let title = match &file.old_path {
-                            Some(old) => format!(
-                                "{old} → {}  +{} −{}",
-                                file.path, file.added, file.removed
-                            ),
-                            None => {
-                                if file.is_binary {
-                                    format!("{}  (binary)", file.path)
-                                } else {
-                                    format!("{}  +{} −{}", file.path, file.added, file.removed)
-                                }
-                            }
-                        };
-                        egui::CollapsingHeader::new(RichText::new(title).size(17.0))
-                            .id_salt(format!("thread-diff-file-{}", file.path))
-                            .default_open(true)
-                            .show(ui, |ui| {
-                                if file.is_binary {
-                                    ui.label("Binary file differs.");
-                                } else {
-                                    let mut job = egui::text::LayoutJob::default();
-                                    for (index, line) in file.lines.iter().enumerate() {
-                                        let color = match line.chars().next() {
-                                            Some('+') => Color32::from_rgb(70, 190, 110),
-                                            Some('-') => Color32::from_rgb(235, 100, 80),
-                                            Some('@') => Color32::from_rgb(110, 165, 225),
-                                            _ => default_color,
-                                        };
-                                        job.append(
-                                            line,
-                                            0.0,
-                                            egui::text::TextFormat {
-                                                font_id: egui::FontId::monospace(15.0),
-                                                color,
-                                                ..Default::default()
-                                            },
-                                        );
-                                        if index + 1 < file.lines.len() {
-                                            job.append(
-                                                "\n",
-                                                0.0,
-                                                egui::text::TextFormat {
-                                                    font_id: egui::FontId::monospace(15.0),
-                                                    color: default_color,
-                                                    ..Default::default()
-                                                },
-                                            );
-                                        }
-                                    }
-                                    ui.add(
-                                        egui::Label::new(job)
-                                            .wrap_mode(egui::TextWrapMode::Wrap)
-                                            .selectable(true),
-                                    );
-                                }
-                            });
-                    }
+                    Self::show_diff_file_sections(ui, &files, "thread-diff-file");
                 }
                 if !view.log.trim().is_empty() {
                     ui.separator();
@@ -10468,6 +10461,88 @@ impl MobileApp {
                     ui.add(egui::Label::new(RichText::new(&view.log).monospace().size(15.0)).wrap_mode(egui::TextWrapMode::Wrap));
                 }
             });
+    }
+    fn show_diff_file_sections(
+        ui: &mut egui::Ui,
+        files: &[crate::DiffFileView],
+        salt_prefix: &str,
+    ) {
+        let default_color = ui.visuals().strong_text_color();
+        for file in files {
+            let title = match &file.old_path {
+                Some(old) => format!(
+                    "{old} → {}  +{} −{}",
+                    file.path, file.added, file.removed
+                ),
+                None => {
+                    if file.is_binary {
+                        format!("{}  (binary)", file.path)
+                    } else {
+                        format!("{}  +{} −{}", file.path, file.added, file.removed)
+                    }
+                }
+            };
+            egui::CollapsingHeader::new(RichText::new(title).size(17.0))
+                .id_salt(format!("{salt_prefix}-{}", file.path))
+                .default_open(true)
+                .show(ui, |ui| {
+                    if file.is_binary {
+                        ui.label("Binary file differs.");
+                    } else {
+                        let mut job = egui::text::LayoutJob::default();
+                        for (index, line) in file.lines.iter().enumerate() {
+                            let color = match line.chars().next() {
+                                Some('+') => Color32::from_rgb(70, 190, 110),
+                                Some('-') => Color32::from_rgb(235, 100, 80),
+                                Some('@') => Color32::from_rgb(110, 165, 225),
+                                _ => default_color,
+                            };
+                            job.append(
+                                line,
+                                0.0,
+                                egui::text::TextFormat {
+                                    font_id: egui::FontId::monospace(15.0),
+                                    color,
+                                    ..Default::default()
+                                },
+                            );
+                            if index + 1 < file.lines.len() {
+                                job.append(
+                                    "\n",
+                                    0.0,
+                                    egui::text::TextFormat {
+                                        font_id: egui::FontId::monospace(15.0),
+                                        color: default_color,
+                                        ..Default::default()
+                                    },
+                                );
+                            }
+                        }
+                        ui.add(
+                            egui::Label::new(job)
+                                .wrap_mode(egui::TextWrapMode::Wrap)
+                                .selectable(true),
+                        );
+                    }
+                });
+        }
+    }
+
+    fn show_run_diff_side(ui: &mut egui::Ui, text: Option<&str>, salt_prefix: &str) {
+        let Some(text) = text.filter(|t| !t.trim().is_empty()) else {
+            ui.label("No changes.");
+            return;
+        };
+        let files = split_unified_diff(text);
+        if files.is_empty() {
+            ui.add(
+                egui::Label::new(RichText::new(text).monospace().size(14.0))
+                    .wrap_mode(egui::TextWrapMode::Wrap)
+                    .selectable(true),
+            );
+        } else {
+            Self::show_diff_file_sections(ui, &files, salt_prefix);
+        }
     }
 
     fn show_thread_files(&mut self, ui: &mut egui::Ui, thread_id: i64) {
@@ -12140,6 +12215,15 @@ impl MobileApp {
             return;
         }
         let read_only = self.read_only();
+        if self.runtime_limits_for.as_deref() != Some(self.settings_provider.as_str())
+            && !self.settings_provider.trim().is_empty()
+        {
+            self.fetch_runtime_limits();
+        }
+        egui::ScrollArea::vertical()
+            .id_salt("thread-settings")
+            .auto_shrink([false, false])
+            .show(ui, |ui| {
         ui.label("Title");
         ui.add(
             egui::TextEdit::singleline(&mut self.settings_title)
@@ -12170,7 +12254,53 @@ impl MobileApp {
                 .desired_width(f32::INFINITY),
         );
         ui.add_space(6.0);
-        ui.checkbox(&mut self.settings_writable, "Writable workspace");
+        ui.label("Runtime mode");
+        let current_mode = self.settings_runtime_mode.clone();
+        for (mode, label) in [
+            (
+                "approval-required",
+                "Approval required — edits wait for approval",
+            ),
+            (
+                "auto-accept-edits",
+                "Auto-accept edits — writable workspace",
+            ),
+            ("full-access", "Full access — unrestricted"),
+        ] {
+            let selected = current_mode == mode;
+            if mode == "full-access" && !selected {
+                ui.label("Full access — granted at thread creation where supported");
+                continue;
+            }
+            if ui.selectable_label(selected, label).clicked() {
+                self.settings_runtime_mode = mode.to_string();
+                self.settings_writable = crate::writable_for_runtime_mode(mode);
+            }
+        }
+        if self.busy("runtime-limits") {
+            ui.horizontal(|ui| {
+                ui.spinner();
+                ui.small("Loading provider runtime-mode limits…");
+            });
+        } else if let Some(error) = &self.runtime_limits_error {
+            ui.small(format!("Runtime-mode limits unavailable: {error}"));
+        } else if !self.runtime_limits.is_empty() {
+            let rendered: Vec<String> = self
+                .runtime_limits
+                .iter()
+                .map(|limit| {
+                    if limit.reason.is_empty() {
+                        limit.mode.clone()
+                    } else {
+                        format!("{} ({})", limit.mode, limit.reason)
+                    }
+                })
+                .collect();
+            ui.small(format!("Provider limits: {}", rendered.join(", ")));
+        }
+        ui.small(
+            "Full access is preserved on save while writable stays on with the same provider; Approval required downgrades it.",
+        );
         ui.label(
             "Provider and model changes apply to the next turn; the current run \
              must be idle for the host to accept them.",
@@ -12194,6 +12324,7 @@ impl MobileApp {
                 "Read-only session — thread settings cannot be changed here.",
             );
         }
+        });
     }
 
     fn show_scheduled_tasks(&mut self, ui: &mut egui::Ui) {

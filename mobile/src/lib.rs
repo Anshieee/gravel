@@ -213,11 +213,27 @@ pub struct Thread {
     pub model: Option<String>,
     pub status: String,
     pub writable: bool,
+    #[serde(default)]
+    pub full_access: bool,
     pub cwd: String,
     #[serde(default)]
     pub archived: bool,
     #[serde(default)]
     pub pinned: bool,
+}
+
+impl Thread {
+    /// Canonical host runtime mode (mirrors `thread_runtime_mode`):
+    /// full-access beats writable beats approval-required.
+    pub fn runtime_mode(&self) -> &'static str {
+        if self.full_access {
+            "full-access"
+        } else if self.writable {
+            "auto-accept-edits"
+        } else {
+            "approval-required"
+        }
+    }
 }
 
 #[derive(Debug, Clone, Deserialize)]
@@ -2250,10 +2266,63 @@ fn md_spans(text: &str) -> Vec<MarkdownSpan> {
 /// list items (markers normalized to `• `/`N. `), and inline
 /// code/bold/italic/links. Anything else — including unclosed
 /// markers — renders literally, so plain text round-trips unchanged.
+fn is_table_separator(line: &str) -> bool {
+    let t = line.trim();
+    t.contains('|')
+        && t.contains('-')
+        && t.chars().all(|c| matches!(c, '|' | '-' | ':' | ' '))
+        && t.split('|')
+            .filter(|c| !c.trim().is_empty())
+            .all(|c| {
+                let c = c.trim().trim_matches(':');
+                !c.is_empty() && c.chars().all(|ch| ch == '-')
+            })
+}
+
+fn table_cells(line: &str) -> Vec<String> {
+    let mut cells: Vec<String> = line.split('|').map(|c| c.trim().to_string()).collect();
+    if cells.first().is_some_and(|c| c.is_empty()) {
+        cells.remove(0);
+    }
+    if cells.last().is_some_and(|c| c.is_empty()) {
+        cells.pop();
+    }
+    cells
+}
+
+fn table_row_line(line: &str, header: bool) -> MarkdownLine {
+    let mut spans = Vec::new();
+    for (idx, cell) in table_cells(line).iter().enumerate() {
+        if idx > 0 {
+            spans.push(MarkdownSpan {
+                text: " · ".to_string(),
+                ..MarkdownSpan::default()
+            });
+        }
+        if header {
+            spans.push(MarkdownSpan {
+                text: cell.clone(),
+                bold: true,
+                ..MarkdownSpan::default()
+            });
+        } else {
+            md_inline(cell, MarkdownSpan::default(), &mut spans);
+        }
+    }
+    MarkdownLine {
+        kind: MarkdownLineKind::Paragraph,
+        spans,
+    }
+}
+
 pub fn parse_markdown(text: &str) -> Vec<MarkdownLine> {
+    let raw_lines: Vec<&str> = text.lines().collect();
     let mut lines = Vec::new();
     let mut in_fence = false;
-    for raw in text.lines() {
+    let mut i = 0;
+    while i < raw_lines.len() {
+        let raw = raw_lines[i];
+        i += 1;
         if raw.trim_start().starts_with("```") {
             in_fence = !in_fence;
             continue;
@@ -2271,6 +2340,23 @@ pub fn parse_markdown(text: &str) -> Vec<MarkdownLine> {
         }
         let trimmed = raw.trim_end();
         let stripped = trimmed.trim_start();
+        // Setext heading: === / --- underline converts the previous
+        // paragraph line (checked before the thematic-break rule).
+        let setext_level = if !stripped.is_empty() && stripped.chars().all(|c| c == '=') {
+            Some(1)
+        } else if stripped.len() >= 2 && stripped.chars().all(|c| c == '-') {
+            Some(2)
+        } else {
+            None
+        };
+        if let Some(level) = setext_level {
+            if let Some(last) = lines.last_mut() {
+                if last.kind == MarkdownLineKind::Paragraph {
+                    last.kind = MarkdownLineKind::Heading(level);
+                    continue;
+                }
+            }
+        }
         // Thematic break: 3+ of -, *, _ (spaces allowed between).
         let break_chars: String = stripped.chars().filter(|c| !c.is_whitespace()).collect();
         if break_chars.len() >= 3
@@ -2303,17 +2389,30 @@ pub fn parse_markdown(text: &str) -> Vec<MarkdownLine> {
             });
             continue;
         }
-        // List items: - /*/+space or N./N) space.
+        // List items: - /*/+space or N./N) space. Leading indent keeps
+        // a coarse nesting prefix; - [ ] / - [x] render as ☐/☑ glyphs.
+        let indent = raw.len() - raw.trim_start_matches([' ', '\t']).len();
+        let indent_prefix = "  ".repeat((indent / 2).min(4));
         let list_rest = stripped
             .strip_prefix("- ")
             .or_else(|| stripped.strip_prefix("* "))
             .or_else(|| stripped.strip_prefix("+ "));
         if let Some(rest) = list_rest {
+            let (marker, body) = if let Some(body) = rest.strip_prefix("[ ] ") {
+                ("☐ ", body)
+            } else if let Some(body) = rest
+                .strip_prefix("[x] ")
+                .or_else(|| rest.strip_prefix("[X] "))
+            {
+                ("☑ ", body)
+            } else {
+                ("• ", rest)
+            };
             let mut spans = vec![MarkdownSpan {
-                text: "• ".to_string(),
+                text: format!("{indent_prefix}{marker}"),
                 ..MarkdownSpan::default()
             }];
-            md_inline(rest, MarkdownSpan::default(), &mut spans);
+            md_inline(body, MarkdownSpan::default(), &mut spans);
             lines.push(MarkdownLine {
                 kind: MarkdownLineKind::ListItem,
                 spans,
@@ -2328,7 +2427,7 @@ pub fn parse_markdown(text: &str) -> Vec<MarkdownLine> {
         {
             let marker = &stripped[..indent_len + 1];
             let mut spans = vec![MarkdownSpan {
-                text: format!("{marker} "),
+                text: format!("{indent_prefix}{marker} "),
                 ..MarkdownSpan::default()
             }];
             md_inline(&stripped[indent_len + 2..], MarkdownSpan::default(), &mut spans);
@@ -2336,6 +2435,25 @@ pub fn parse_markdown(text: &str) -> Vec<MarkdownLine> {
                 kind: MarkdownLineKind::ListItem,
                 spans,
             });
+            continue;
+        }
+        // Pipe table: header row + separator row, then body rows
+        // while lines keep a '|'. Renders as joined text rows
+        // (header bold); no grid layout in this client.
+        if stripped.contains('|')
+            && i < raw_lines.len()
+            && is_table_separator(raw_lines[i])
+        {
+            lines.push(table_row_line(stripped, true));
+            i += 1; // consume the separator row
+            while i < raw_lines.len() {
+                let row = raw_lines[i].trim();
+                if row.is_empty() || !row.contains('|') {
+                    break;
+                }
+                lines.push(table_row_line(row, false));
+                i += 1;
+            }
             continue;
         }
         lines.push(MarkdownLine {
@@ -2457,6 +2575,62 @@ pub async fn update_thread_settings(
         })),
     )
     .await
+}
+
+/// One `server.getProviderRuntimeModeLimits` entry: a runtime mode the
+/// provider accepts in Settings, with the host's reason string.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RuntimeModeLimit {
+    pub mode: String,
+    pub reason: String,
+}
+
+pub fn parse_runtime_mode_limits(value: &Value) -> Vec<RuntimeModeLimit> {
+    let Some(limits) = value.get("limits").and_then(Value::as_array) else {
+        return Vec::new();
+    };
+    limits
+        .iter()
+        .filter_map(|entry| {
+            let mode = entry.get("mode")?.as_str()?.trim().to_string();
+            if mode.is_empty() {
+                return None;
+            }
+            Some(RuntimeModeLimit {
+                mode,
+                reason: entry
+                    .get("reason")
+                    .and_then(Value::as_str)
+                    .unwrap_or_default()
+                    .to_string(),
+            })
+        })
+        .collect()
+}
+
+/// Fetch the provider's runtime-mode limits over the environment WS
+/// (`server.getProviderRuntimeModeLimits`, READ tier host-side).
+pub async fn fetch_runtime_mode_limits(
+    origin: &Url,
+    token: Option<&str>,
+    instance_id: &str,
+) -> Result<Vec<RuntimeModeLimit>, ApiError> {
+    let value = ws_rpc_call(
+        origin,
+        token,
+        "server.getProviderRuntimeModeLimits",
+        serde_json::json!({"instanceId": instance_id}),
+        Duration::from_secs(20),
+    )
+    .await?;
+    Ok(parse_runtime_mode_limits(&value))
+}
+
+/// Thread-update writable derivation for a runtime mode (mirrors the
+/// host: `approval-required` is the only read-only mode; full-access
+/// threads keep their level host-side while writable stays on).
+pub fn writable_for_runtime_mode(mode: &str) -> bool {
+    mode != "approval-required"
 }
 
 /// Local usage counts derived from the lists the client already caches
@@ -7910,6 +8084,7 @@ Binary files a/pic.png and b/pic.png differ
             model: model.map(str::to_owned),
             status: "idle".into(),
             writable: true,
+            full_access: false,
             cwd: "/repos/alpha".into(),
             archived: false,
             pinned: false,
@@ -8702,6 +8877,76 @@ Binary files a/pic.png and b/pic.png differ
         assert_eq!(prose[0].spans[0].text, "just some words");
     }
 
+    #[test]
+    fn markdown_lite_tables_tasks_setext_and_nesting() {
+        let lines = parse_markdown(
+            "Title\n===\nSub title\n---\n| A | B |\n|---|---|\n| 1 | **2** |\n| 3 | 4 |\nafter\n- [ ] todo\n- [x] done\n- plain\n- top\n  - nested\n",
+        );
+        assert_eq!(lines[0].kind, MarkdownLineKind::Heading(1));
+        assert_eq!(lines[1].kind, MarkdownLineKind::Heading(2));
+        let joined = |l: &MarkdownLine| l.spans.iter().map(|s| s.text.as_str()).collect::<String>();
+        // Table: header bold-joined, body inline-styled, separator consumed.
+        assert_eq!(lines[2].kind, MarkdownLineKind::Paragraph);
+        assert_eq!(joined(&lines[2]), "A · B");
+        let bold_cells: Vec<&str> = lines[2]
+            .spans
+            .iter()
+            .filter(|s| s.bold)
+            .map(|s| s.text.as_str())
+            .collect();
+        assert_eq!(bold_cells, ["A", "B"]);
+        assert_eq!(joined(&lines[3]), "1 · 2");
+        assert!(lines[3].spans.iter().any(|s| s.bold && s.text == "2"));
+        assert_eq!(joined(&lines[4]), "3 · 4");
+        assert_eq!(joined(&lines[5]), "after");
+        // Task lists render checkbox glyphs; plain items unchanged.
+        assert!(lines[6].spans[0].text.starts_with('☐'), "{}", lines[6].spans[0].text);
+        assert!(lines[7].spans[0].text.starts_with('☑'));
+        assert!(lines[8].spans[0].text.starts_with('•'));
+        // Nesting keeps a coarse indent prefix.
+        assert_eq!(lines[9].spans[0].text, "• top");
+        assert!(lines[10].spans[0].text.starts_with("  •"), "{}", lines[10].spans[0].text);
+        // No separator row, no table.
+        let not_table = parse_markdown("a | b\njust text");
+        assert_eq!(not_table.len(), 2);
+        assert_eq!(joined(&not_table[0]), "a | b");
+    }
+
+    #[tokio::test]
+    async fn runtime_mode_limits_post_instance_and_parse() {
+        let (origin, server) = ws_stub_reply(serde_json::json!({
+            "limits": [
+                {"mode": "auto", "reason": "settings"},
+                {"mode": "full-access", "reason": "settings"},
+                {"mode": "  ", "reason": "settings"},
+                {"reason": "no-mode"}
+            ]
+        }))
+        .await;
+        let limits = tokio::time::timeout(
+            Duration::from_secs(10),
+            fetch_runtime_mode_limits(&origin, Some("tok_test123"), "codex"),
+        )
+        .await
+        .expect("timed out")
+        .unwrap();
+        let (request, tag) = server.await.unwrap();
+        assert_eq!(tag, "server.getProviderRuntimeModeLimits");
+        assert_eq!(request["payload"]["instanceId"], "codex");
+        assert_eq!(limits.len(), 2);
+        assert_eq!(limits[0].mode, "auto");
+        assert_eq!(limits[1].mode, "full-access");
+        assert_eq!(limits[1].reason, "settings");
+    }
+
+    #[test]
+    fn writable_for_runtime_mode_mirrors_host_mapping() {
+        assert!(!writable_for_runtime_mode("approval-required"));
+        assert!(writable_for_runtime_mode("auto-accept-edits"));
+        assert!(writable_for_runtime_mode("full-access"));
+        assert!(writable_for_runtime_mode("auto"));
+    }
+
     #[tokio::test]
     async fn telemetry_history_posts_window_and_parses_buckets() {
         let (origin, server) = ws_stub_reply(serde_json::json!({
@@ -9155,6 +9400,7 @@ Binary files a/pic.png and b/pic.png differ
             model: None,
             status: status.into(),
             writable: true,
+            full_access: false,
             cwd: "/repo".into(),
             archived: false,
             pinned: false,

@@ -9056,6 +9056,26 @@ exit 1
             .await?;
         Ok(())
     }
+    // Frame attribution must match on requestId: subscription streams
+    // on this socket (resource telemetry above all) push Chunk frames
+    // asynchronously, and a late chunk landing where a unary Exit was
+    // expected reads as garbage — under parallel load this test once
+    // consumed a live process-scan chunk (complete with other tests'
+    // `sleep` children) as the `server.retryResourceTelemetry` reply
+    // and failed on `exit._tag == null`. Matching by requestId makes
+    // the assertion depend only on this server's replies, never on
+    // whatever else the shared socket or the host process table sees.
+    async fn recv_matching(socket: &mut ClientSocket, id: i64, want_exit: bool) -> Result<Value> {
+        for _ in 0..128 {
+            let frame = recv_json(socket).await?;
+            let matched = frame.get("requestId").and_then(Value::as_i64) == Some(id)
+                || frame.get("requestId").and_then(Value::as_str) == Some(id.to_string().as_str());
+            if matched && (!want_exit || frame.get("exit").is_some()) {
+                return Ok(frame);
+            }
+        }
+        anyhow::bail!("no frame for request {id} after 128 frames");
+    }
     async fn request(
         socket: &mut ClientSocket,
         id: i64,
@@ -9067,7 +9087,7 @@ exit 1
             json!({"_tag": "Request", "id": id, "tag": tag, "payload": payload, "headers": []}),
         )
         .await?;
-        recv_json(socket).await
+        recv_matching(socket, id, true).await
     }
     async fn subscribe_first(
         socket: &mut ClientSocket,
@@ -9080,7 +9100,7 @@ exit 1
             json!({"_tag": "Request", "id": id, "tag": tag, "payload": payload, "headers": []}),
         )
         .await?;
-        recv_json(socket).await
+        recv_matching(socket, id, false).await
     }
     async fn interrupt(socket: &mut ClientSocket, id: i64) -> Result<()> {
         send_json(socket, json!({"_tag": "Interrupt", "requestId": id})).await
@@ -9174,9 +9194,24 @@ exit 1
         "_tag":"Request", "id":91, "tag":"preview.open", "headers":[],
         "payload":{"threadId":thread_ref, "url":"localhost:3000", "runtime":"desktop"}
     })).await?;
-    let first = recv_json(&mut socket).await?;
-    let second = recv_json(&mut socket).await?;
-    let (event, reply) = if first["_tag"] == "Chunk" { (first, second) } else { (second, first) };
+    // Collect the id-9 Chunk and the id-91 Exit in either order,
+    // skipping any unrelated in-flight frames (see recv_matching).
+    let mut event = Value::Null;
+    let mut reply = Value::Null;
+    for _ in 0..128 {
+        if !event.is_null() && !reply.is_null() {
+            break;
+        }
+        let frame = recv_json(&mut socket).await?;
+        if frame.get("requestId").and_then(Value::as_i64) == Some(9) {
+            event = frame;
+        } else if frame.get("requestId").and_then(Value::as_i64) == Some(91)
+            && frame.get("exit").is_some()
+        {
+            reply = frame;
+        }
+    }
+    assert!(!event.is_null() && !reply.is_null(), "missing preview.open frames");
     assert_eq!(event["requestId"], 9, "{event}");
     assert_eq!(event["values"][0]["type"], "opened", "{event}");
     let snapshot = &reply["exit"]["value"];
@@ -22489,6 +22524,17 @@ exit 0
 }
 
 #[tokio::test]
+// Hermeticity note (2026-12-12): this test genuinely needs a real
+// Chromium (snap profile/cookie semantics), and it used to flake in
+// parallel suite runs purely from CPU contention — 137 tests
+// saturating the host starve Chromium startup/page JS past the old
+// 30s cookie waits. Deadlines below are sized for a loaded machine
+// (120s cookie waits, 180s per WS reply). The test is also
+// self-skipping when no Chromium binary exists. If it ever flakes
+// again despite this, the fix is `#[ignore = "needs real Chromium;
+// run with --ignored"]` (explicit run:
+// `cargo test --test http preview_profiles -- --ignored`) rather
+// than re-tightening deadlines — do not just re-run.
 async fn preview_profiles_persist_and_adjust_clears_cookies_with_real_chromium() -> Result<()> {
     use futures_util::{SinkExt as _, StreamExt as _};
     use std::io::{Read as _, Write as _};
@@ -22585,7 +22631,7 @@ async fn preview_profiles_persist_and_adjust_clears_cookies_with_real_chromium()
         predicate: impl Fn(&[String]) -> bool,
         what: &str,
     ) -> Result<()> {
-        let deadline = std::time::Instant::now() + Duration::from_secs(30);
+        let deadline = std::time::Instant::now() + Duration::from_secs(120);
         loop {
             if predicate(&seen.lock().unwrap()) {
                 return Ok(());
@@ -22645,7 +22691,7 @@ async fn preview_profiles_persist_and_adjust_clears_cookies_with_real_chromium()
             ))
             .await?;
         loop {
-            let frame = tokio::time::timeout(Duration::from_secs(90), socket.next())
+            let frame = tokio::time::timeout(Duration::from_secs(180), socket.next())
                 .await?
                 .expect("frame")?;
             let reply: Value = serde_json::from_str(&frame.into_text()?)?;

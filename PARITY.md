@@ -1,5 +1,56 @@
 # Workbench parity tracker
 
+## Handoff (2026-12-12, Test hermeticity batch — no feature work)
+
+Current exact status-column counts: **154 Exercised / 331 Partial /
+27 Pending / 0 Unverified** (unchanged; total 512). This batch
+changed tests only (`tests/http.rs`): no server logic, no feature
+work. Both suites fully green, and the HTTP suite was proven with
+**5 consecutive parallel runs, 137/137 passed every time**
+(19.5–24.6s each), after two root-cause fixes:
+
+1. `ws_sweep_setup_layout_preview_stacked_action_and_streams` —
+   the test's local `request()`/`subscribe_first()` helpers read
+   exactly one frame and assumed it was the reply. Subscription
+   streams on the same socket (resource telemetry above all) push
+   Chunk frames asynchronously; under parallel load a late
+   telemetry chunk — a live machine-wide process scan, complete
+   with other tests' `sleep` children — was consumed as the
+   `server.retryResourceTelemetry` reply, failing on
+   `exit._tag == null` instead of `"Failure"`. Fix: helpers now
+   match frames by `requestId` (Exit for unary calls), skipping
+   unrelated in-flight frames; the preview.open two-frame read got
+   the same treatment. The scan assertion itself (`processes` is
+   an array) never depended on host contents — frame attribution
+   was the non-hermetic part. Serial runs passed by timing luck.
+2. `preview_profiles_persist_and_adjust_clears_cookies_with_real_chromium`
+   — genuinely needs a real Chromium; it flaked in parallel runs
+   purely from CPU contention starving Chromium startup/page JS
+   past the old 30s cookie waits (90s WS reply timeout). Deadlines
+   raised to what a loaded machine needs (120s cookie waits, 180s
+   replies) with the history recorded at the test; the test
+   already self-skips without a Chromium binary. If it flakes
+   again, the documented next step is `#[ignore]` with the
+   explicit run `cargo test --test http preview_profiles --
+   --ignored` — not another deadline bump and not a re-run.
+
+Why they kept shipping as "documented flakes": each was attributed
+to whichever other test happened to be named in that day's
+failure list, without reading the panic payload. The payloads
+were the diagnosis both times. Recorded here and in test-file
+comments so the next person fixes the mechanism instead.
+
+Suite totals at this commit: workspace 407 unit passed + 2
+ignored, 3 bin, 137 HTTP, 3 i18n; mobile 73 unit + 17 behavior.
+`cargo build` green for both crates (tests-only change);
+worktree clean at this commit. No provider cap hit.
+
+Mid-flight: none. Queue unchanged from the previous handoff
+(Diffs comments store first — needs owner word on the design;
+then re-scan).
+
+The `Needs owner input` table below remains the single ask list.
+
 ## Handoff (2026-12-12, Attachments slice batch, client half)
 
 Current exact status-column counts: **154 Exercised / 331 Partial /

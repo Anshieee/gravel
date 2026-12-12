@@ -45,6 +45,9 @@ pub const COMPOSER_WIDTH: f32 = 733.0;
 pub const COMPOSER_HEIGHT: f32 = 109.0;
 pub const HEADER_HEIGHT: f32 = 50.0;
 pub const TRANSCRIPT_LEFT: f32 = 313.0;
+/// Inset from the panel edge to the transcript column: the composer starts at
+/// x=311 in a 1100px reference frame with a 256px sidebar.
+pub const TRANSCRIPT_INSET: f32 = 55.0;
 
 pub fn hairline(p: &Palette) -> Stroke {
     Stroke::new(1.0, p.hairline)

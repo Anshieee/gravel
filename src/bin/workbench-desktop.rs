@@ -2426,6 +2426,8 @@ struct DesktopApp {
     fonts_installed: bool,
     /// Set once the provider toast has been dismissed this session.
     toast_dismissed: bool,
+    /// User messages the reader has expanded past the collapsed height.
+    expanded_messages: std::collections::HashSet<i64>,
 
     // Managed local server (session-only enable flag; no persisted
     // setting and no relaunch-on-toggle, unlike upstream).
@@ -2605,6 +2607,7 @@ impl DesktopApp {
             thread_menu_open: false,
             fonts_installed: false,
             toast_dismissed: false,
+            expanded_messages: std::collections::HashSet::new(),
             local_enabled: managed_local,
             local_status: LocalStatus::NotStarted,
             local_server: None,
@@ -5241,29 +5244,112 @@ fn t3_markdown(ui: &mut egui::Ui, text: &str) {
 
 /// One transcript entry, styled the way T3 draws it: the user's message is a
 /// filled card pushed to the right, the assistant's is plain text on the page.
-fn t3_message(ui: &mut egui::Ui, role: &str, text: &str) {
+/// T3 clamps a long user message to a fixed height, fades its last lines into
+/// the bubble and offers "Show full message". Returns true when the reader
+/// asked to expand or collapse it.
+fn t3_message(ui: &mut egui::Ui, role: &str, text: &str, id: i64, expanded: bool) -> bool {
     let pal = t3_theme::LIGHT;
     match role {
         "user" => {
-            ui.with_layout(egui::Layout::right_to_left(egui::Align::TOP), |ui| {
-                let max_w = 578.0;
-                egui::Frame::NONE
+            const CLAMP: f32 = 160.0;
+            let mut toggle = false;
+            let available = ui.available_width();
+            let bubble_w = 578.0f32.min(available);
+            let pad = (available - bubble_w).max(0.0);
+            ui.horizontal(|ui| {
+                ui.add_space(pad);
+                let frame = egui::Frame::NONE
                     .fill(pal.bubble)
                     .corner_radius(egui::CornerRadius::same(12))
                     .inner_margin(egui::Margin::symmetric(14, 10))
                     .show(ui, |ui| {
-                        ui.set_max_width(max_w);
-                        ui.vertical(|ui| {
+                        ui.set_width(bubble_w - 28.0);
+                        if expanded {
                             Self::t3_markdown(ui, text);
-                        });
+                            false
+                        } else {
+                            // Draw into a clipped child so the bubble keeps a
+                            // fixed height, then ask the child how tall the
+                            // whole message wanted to be.
+                            let top = ui.cursor().min;
+                            let region = egui::Rect::from_min_size(
+                                top,
+                                egui::vec2(bubble_w - 28.0, CLAMP),
+                            );
+                            let mut child = ui.new_child(
+                                egui::UiBuilder::new()
+                                    .max_rect(region)
+                                    .layout(egui::Layout::top_down(egui::Align::LEFT)),
+                            );
+                            child.set_clip_rect(region);
+                            Self::t3_markdown(&mut child, text);
+                            let full_height = child.min_rect().height();
+                            ui.allocate_rect(
+                                egui::Rect::from_min_size(
+                                    top,
+                                    egui::vec2(bubble_w - 28.0, full_height.min(CLAMP)),
+                                ),
+                                egui::Sense::hover(),
+                            );
+                            full_height > CLAMP + 1.0
+                        }
                     });
+                if frame.inner {
+                    let bubble = frame.response.rect;
+                    let fade_h = 44.0f32.min(bubble.height());
+                    let steps = 22;
+                    for step in 0..steps {
+                        let t = step as f32 / steps as f32;
+                        let alpha = (t * 255.0) as u8;
+                        let y0 = bubble.bottom() - fade_h + fade_h * t;
+                        let y1 = bubble.bottom() - fade_h + fade_h * (step + 1) as f32 / steps as f32;
+                        ui.painter().rect_filled(
+                            egui::Rect::from_min_max(
+                                egui::pos2(bubble.left() + 1.0, y0),
+                                egui::pos2(bubble.right() - 1.0, y1),
+                            ),
+                            0,
+                            Color32::from_rgba_unmultiplied(
+                                pal.bubble.r(),
+                                pal.bubble.g(),
+                                pal.bubble.b(),
+                                alpha,
+                            ),
+                        );
+                    }
+                    let galley = ui.painter().layout_no_wrap(
+                        "Show full message".to_owned(),
+                        t3_theme::medium(12.0),
+                        pal.text_muted,
+                    );
+                    let label_pos = egui::pos2(
+                        bubble.right() - 14.0 - galley.size().x,
+                        bubble.bottom() - 10.0 - galley.size().y,
+                    );
+                    ui.painter().galley(label_pos, galley.clone(), pal.text_muted);
+                    let hit = egui::Rect::from_min_size(label_pos, galley.size());
+                    if ui
+                        .interact(
+                            hit,
+                            egui::Id::new(("show_full_message", id)),
+                            egui::Sense::click(),
+                        )
+                        .on_hover_cursor(egui::CursorIcon::PointingHand)
+                        .clicked()
+                    {
+                        toggle = true;
+                    }
+                }
             });
+            toggle
         }
         "tool" | "status" => {
             ui.label(RichText::new(text).monospace().size(12.0).color(pal.text_muted));
+            false
         }
         _ => {
             Self::t3_markdown(ui, text);
+            false
         }
     }
 }
@@ -5519,6 +5605,7 @@ fn t3_message(ui: &mut egui::Ui, role: &str, text: &str) {
             self.fetch_run_diff(ctx, selected_id, run_id);
         }
 
+        let mut toggled_messages: Vec<i64> = Vec::new();
         egui::ScrollArea::vertical()
             .id_salt("transcript")
             .scroll_bar_visibility(egui::scroll_area::ScrollBarVisibility::AlwaysHidden)
@@ -5536,11 +5623,34 @@ fn t3_message(ui: &mut egui::Ui, role: &str, text: &str) {
                     ui.label(self.tr("local.no_messages_yet"));
                     return;
                 }
-                for message in &snapshot.messages {
-                    Self::t3_message(ui, &message.role, &message.text);
-                    ui.add_space(18.0);
-                }
+                // T3 reads in the same 733px column the composer uses, inset
+                // from the panel edge; the transcript is not full bleed.
+                ui.horizontal(|ui| {
+                    ui.add_space(t3_theme::TRANSCRIPT_INSET);
+                    ui.vertical(|ui| {
+                        ui.set_max_width(t3_theme::COMPOSER_WIDTH);
+                        for message in &snapshot.messages {
+                            let expanded = self.expanded_messages.contains(&message.id);
+                            if Self::t3_message(
+                                ui,
+                                &message.role,
+                                &message.text,
+                                message.id,
+                                expanded,
+                            ) {
+                                toggled_messages.push(message.id);
+                            }
+                            ui.add_space(18.0);
+                        }
+                    });
+                });
             });
+
+        for message_id in toggled_messages {
+            if !self.expanded_messages.remove(&message_id) {
+                self.expanded_messages.insert(message_id);
+            }
+        }
 
         // Execute this frame's intents.
         if refresh_clicked {

@@ -9539,6 +9539,11 @@ impl MobileApp {
         let mut chosen: Option<i64> = None;
         let mut archive_id: Option<i64> = None;
         let read_only = self.read_only();
+        // Capture the panel width BEFORE entering the scroll area:
+        // available_width() inside can report the (already widened)
+        // content width on later frames, which made title buttons
+        // overflow and clipped the Archive buttons at the panel edge.
+        let list_width = ui.available_width();
         egui::ScrollArea::vertical()
             .id_salt("threads")
             .auto_shrink([false, false])
@@ -9552,10 +9557,10 @@ impl MobileApp {
                     );
                     ui.horizontal(|ui| {
                         let archive_width = if read_only { 0.0 } else { 76.0 };
-                        let title_width = (ui.available_width() - archive_width - 8.0).max(120.0);
-                        let title_response = ui.add(
-                            egui::Button::new(RichText::new(label).size(19.0))
-                                .min_size(egui::vec2(title_width, 64.0)),
+                        let title_width = (list_width - archive_width - 12.0).max(120.0);
+                        let title_response = ui.add_sized(
+                            [title_width, 64.0],
+                            egui::Button::new(RichText::new(label).size(19.0)),
                         );
                         // Topmost drag overlay: the ScrollArea's own
                         // drag-to-scroll would otherwise swallow the

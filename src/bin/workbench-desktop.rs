@@ -6097,7 +6097,12 @@ fn t3_footer(
         }
 
         let mut toggled_messages: Vec<i64> = Vec::new();
-        let tr_out = egui::ScrollArea::vertical()
+        // The column width has to be known outside the scroll area's closure:
+        // the "Scroll to end" pill is centred on the column.
+        let col_left = ui.max_rect().left() + t3_theme::TRANSCRIPT_INSET;
+        let col_w = t3_theme::COMPOSER_WIDTH
+            .min((ui.available_width() - t3_theme::TRANSCRIPT_INSET).max(320.0));
+        let mut tr_sa = egui::ScrollArea::vertical()
             .id_salt("transcript")
             .scroll_bar_visibility(egui::scroll_area::ScrollBarVisibility::AlwaysHidden)
             .auto_shrink([false, false])
@@ -6109,7 +6114,22 @@ fn t3_footer(
             .scroll_source(egui::scroll_area::ScrollSource {
                 drag: false,
                 ..Default::default()
-            })
+            });
+        // A click on the pill asks for the end of the transcript; the request
+        // is applied here, on the next frame, because the click is only known
+        // after this scroll area has been laid out.
+        {
+            let req: f32 = ui
+                .ctx()
+                .data(|d| d.get_temp::<f32>(egui::Id::new("t3_scroll_end_req")))
+                .unwrap_or(f32::NAN);
+            if req.is_finite() {
+                ui.ctx()
+                    .data_mut(|d| d.insert_temp(egui::Id::new("t3_scroll_end_req"), f32::NAN));
+                tr_sa = tr_sa.vertical_scroll_offset(req);
+            }
+        }
+        let tr_out = tr_sa
             .show(ui, |ui| {
                 let Some(snapshot) = self
                     .snapshot
@@ -6126,8 +6146,12 @@ fn t3_footer(
                 // from the panel edge; the transcript is not full bleed.
                 ui.horizontal(|ui| {
                     ui.add_space(t3_theme::TRANSCRIPT_INSET);
+                    // T3's 733 px column is a maximum, not a constant: the
+                    // width is derived above from the panel so a narrow window
+                    // shrinks the column instead of running the card and the
+                    // body text past the right edge (col-980).
                     ui.vertical(|ui| {
-                        ui.set_max_width(t3_theme::COMPOSER_WIDTH);
+                        ui.set_max_width(col_w);
                         for message in &snapshot.messages {
                             let expanded = self.expanded_messages.contains(&message.id);
                             if Self::t3_message(
@@ -6158,6 +6182,79 @@ fn t3_footer(
                 tr_out.inner_rect.right(),
                 tr_out.inner_rect.bottom()
             );
+        }
+        // "Scroll to end", measured off T3's wide-t3-table2: 107 x 22 px,
+        // radius 11, centred on the transcript column, bottom edge 22 px above
+        // the composer, page-colour fill with a hairline border and a soft
+        // shadow, a chevron-down then the label at the 12 px medium face.
+        // Visible exactly while the transcript is off the end.
+        {
+            let max_off = (tr_out.content_size.y - tr_out.inner_rect.height()).max(0.0);
+            let off = tr_out.state.offset.y;
+            let show_pill = off < max_off - 1.0;
+            if std::env::var_os("WB_PILL_DEBUG").is_some() {
+                eprintln!(
+                    "pill probe: off={:.1} max={:.1} show={} view_bottom={:.1}",
+                    off,
+                    max_off,
+                    show_pill,
+                    tr_out.inner_rect.bottom()
+                );
+            }
+            if show_pill {
+                let composer_top = ui
+                    .ctx()
+                    .data(|d| d.get_temp::<egui::Rect>(egui::Id::new("t3_composer_rect")))
+                    .map_or(tr_out.inner_rect.bottom(), |r| r.top());
+                let size = egui::vec2(107.0, 22.0);
+                let centre = egui::pos2(col_left + col_w * 0.5, composer_top - 22.0 - 11.0);
+                let rect = egui::Rect::from_center_size(centre, size);
+                let resp = ui.interact(
+                    rect,
+                    egui::Id::new("t3_scroll_end_pill"),
+                    egui::Sense::click(),
+                );
+                if resp.hovered() {
+                    ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
+                }
+                let painter = ui.painter();
+                painter.rect_filled(
+                    rect.translate(egui::vec2(0.0, 1.5)),
+                    11.0,
+                    Color32::from_rgba_unmultiplied(0, 0, 0, 10),
+                );
+                painter.rect_filled(rect, 11.0, Color32::from_rgb(0xf0, 0xee, 0xee));
+                painter.rect_filled(rect.shrink(1.0), 10.0, Color32::from_rgb(0xfc, 0xfc, 0xfc));
+                let ink = Color32::from_rgb(27, 24, 24);
+                let galley = painter.layout_no_wrap(
+                    "Scroll to end".to_owned(),
+                    t3_theme::medium(12.0),
+                    ink,
+                );
+                let content_w = 10.0 + 6.0 + galley.size().x;
+                let start_x = rect.center().x - content_w * 0.5;
+                let mid_y = rect.center().y;
+                let stroke = egui::Stroke::new(1.3, ink);
+                let cx = start_x + 5.0;
+                painter.line_segment(
+                    [egui::pos2(cx - 4.0, mid_y - 2.0), egui::pos2(cx, mid_y + 2.0)],
+                    stroke,
+                );
+                painter.line_segment(
+                    [egui::pos2(cx, mid_y + 2.0), egui::pos2(cx + 4.0, mid_y - 2.0)],
+                    stroke,
+                );
+                painter.galley(
+                    egui::pos2(start_x + 16.0, mid_y - galley.size().y * 0.5),
+                    galley,
+                    ink,
+                );
+                if resp.clicked() {
+                    ui.ctx().data_mut(|d| {
+                        d.insert_temp(egui::Id::new("t3_scroll_end_req"), max_off)
+                    });
+                }
+            }
         }
         if std::env::var_os("WB_SHOWLESS_DEBUG").is_some() && !toggled_messages.is_empty() {
             eprintln!("toggle fired for {:?}", toggled_messages);
@@ -7075,7 +7172,7 @@ fn t3_accent_button(ui: &mut egui::Ui, label: &str, pal: &t3_theme::Palette) -> 
             .filter(|m| !m.is_empty())
             .map_or_else(|| thread.provider.clone(), str::to_owned);
         let mut send_clicked = false;
-        let edit_response = egui::Frame::NONE
+        let composer_frame = egui::Frame::NONE
             .fill(pal.card)
             .stroke(t3_theme::hairline(&pal))
             .corner_radius(egui::CornerRadius::same(pal.radius_card))
@@ -7174,8 +7271,13 @@ fn t3_accent_button(ui: &mut egui::Ui, label: &str, pal: &t3_theme::Palette) -> 
                     });
                 }
                 resp
-            })
-            .inner;
+            });
+        let edit_response = composer_frame.inner;
+        // The pill sits 22 px above the composer's top edge; the composer is
+        // laid out after the transcript, so this is read a frame later.
+        ui.ctx().data_mut(|d| {
+            d.insert_temp(egui::Id::new("t3_composer_rect"), composer_frame.response.rect)
+        });
         if self.composer_focus {
             edit_response.request_focus();
             self.composer_focus = false;

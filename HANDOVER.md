@@ -278,6 +278,40 @@ cause stays parked.
 probe, then the three-width column captures, then the body block spacing above
 (it is the same markdown path, so it is cheap while the transcript is open).
 
+## Run 7 (Dec 13): the column shrinks, and the Scroll to end pill
+
+Binary `8a64421b33ce` (tree clean at the commit below, `/tmp/cap/bin.sha`
+rewritten after the build reported Finished, zero RECT-INVARIANT-FAIL on every
+capture).
+
+**The 980 px bug.** The transcript column was `set_max_width(COMPOSER_WIDTH)`, a
+constant 733, so at a 980 px window the column kept 733, the card kept its
+589 px at x=457 and ran past the right edge with the body text clipped rather
+than wrapped (`col-980`). The column width is now
+`COMPOSER_WIDTH.min(panel_width - TRANSCRIPT_INSET)` computed before the scroll
+area, and the card and the table follow it because they are sized off it. After:
+`col-980b` has the card at 383..971 inside a 980 px window with the body
+wrapped, and 1100 and 1440 are unchanged (card 457..1045, column capped at 733).
+The table's per-column widths are still the fixed pixels measured at 1100, so
+the content-driven column rule is still owed; the column itself now follows the
+window, which is what the fixed widths were blocking on.
+
+**The "Scroll to end" pill**, built to `PILL.md`: 107 x 22 px, radius 11,
+centred on the column, bottom edge 22 px above the composer, page-colour fill,
+hairline border, soft shadow, chevron-down then the label at the 12 px medium
+face. Visible exactly while `offset < content - viewport - 1`. Clicking it
+scrolls to the end (offset 0.0 -> 200.4, pill hides). Two mechanics worth
+knowing: the click can only be known after the scroll area has been laid out, so
+it stores the maximum offset in `ui.data` and the next frame's ScrollArea
+consumes it with `vertical_scroll_offset`; and the composer's rect is published
+to `ui.data` in `ui_composer` and read a frame later by the transcript, which is
+laid out first. Captures: `pill2-hidden`, `pill2-visible`, `pill2-afterclick`,
+`pill980-visible`, `pill1440-visible`.
+
+Harness: `/tmp/pillcap.py TAG W H [CY EX EY]` takes the hidden, visible and
+after-click frames and prints the pill probe; EX/EY are the expand click for
+that window size (980,244 at 1100x780; 910,244 at 980x720).
+
 ## Run 6 (Dec 13): the markdown type size, and the clamp that finally engages
 
 Two changes, one build, binary `e57948682d58` (sha written to `/tmp/cap/bin.sha`

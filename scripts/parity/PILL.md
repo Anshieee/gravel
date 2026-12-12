@@ -35,7 +35,25 @@ it is absent in `f01-footer-default` (scrolled to the bottom) and present in
 prints `off=` and `content=` every frame, so the condition is
 `offset.y < content_height - viewport_height - 1`.
 
-## Not yet built
+## Built and verified (run 7, binary `8a64421b33ce`)
 
-Nothing in our build draws it. Both states still need capturing:
-hidden (scrolled to the end) and visible (scrolled up), on the same binary.
+Drawn from this file, and verified on the fresh binary:
+
+- `pill2-hidden` - transcript at the end, pill absent (`pill probe: off=200.4
+  max=200.4 show=false`).
+- `pill2-visible` - scrolled up, pill drawn (`off=0.0 max=200.4 show=true`),
+  border row centred at x=679.0 against the column's 679.5, bottom edge 642
+  with the composer top at 665, i.e. a 23 px gap.
+- `pill2-afterclick` - a click on it lands: `off` goes 0.0 -> 200.4 and the
+  pill disappears.
+- `pill980-visible` and `pill1440-visible` - centred on the column at both
+  other widths too (980: centre 642.0, column 313..971 centre 642.0; 1440:
+  centre 679.0, column 313..1046 centre 679.5).
+
+Implementation notes: the column's left edge and width are computed outside the
+transcript's scroll closure so the pill can centre on them; the click stores the
+frame's maximum offset in `ui.data` and the scroll area consumes it on the next
+frame with `vertical_scroll_offset`, because the click is only known after the
+scroll area has been laid out. The composer's rect is published to `ui.data` in
+`ui_composer` (read a frame later) because the composer is laid out after the
+transcript.

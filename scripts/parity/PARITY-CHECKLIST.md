@@ -21,7 +21,7 @@ is larger than the unit count.
 
 - Units catalogued: 1 of 18
 - Elements catalogued: 14
-- Elements done: 10
+- Elements done: 11
 
 ## Unit 1 — Transcript / thread view (catalogued)
 
@@ -42,7 +42,7 @@ Reference frames: `s02-thread-default`, `f01-footer-default`,
 | Assistant message body | done | `type1-collapsed` vs `f01`: the same body line is 389 px against T3's 388, "What I did" 77 against 75, paragraph pitch 22, bullet pitch 26/27. Body is 14 px and H3 16 px |
 | Assistant footer: copy icon, branch icon, timestamp | drawn to T3's pixels, action pending feature: copy wired to the clipboard, branch has no fork behind it yet | `foot2-away`, `foot2-asst-copy-hover` vs `f01` |
 | User footer: timestamp, copy, link glyph | drawn to T3's pixels, action pending feature: copy wired, link has no message-link feature behind it yet | `foot2-user-hover`, `foot2-user-copy-hover`, `foot2-user-link-hover` vs `f04-user-icons-hover` |
-| "Scroll to end" pill, hidden and visible states | not built; T3's geometry is now measured in `PILL.md` (107 x 22 px, centred on the column, bottom 22 px above the composer) | `wide-t3-table2` |
+| "Scroll to end" pill, hidden and visible states | done | `pill2-hidden` (at the end, pill absent), `pill2-visible` (scrolled up, pill drawn), `pill2-afterclick` (clicking it scrolls to the end: offset 0.0 -> 200.4 and the pill hides) vs `wide-t3-table2`; 107 x 22 px, centred on the column at 980, 1100 and 1440 (`pill980-visible`, `pill2-visible`, `pill1440-visible`), bottom edge 22-23 px above the composer |
 | Code fence rendering in the transcript | not built | `s01-fence`, `s11-fence-bottom` |
 | Composer inside the transcript screen | not built as a matched unit | `s05-composer-focus` |
 
@@ -97,6 +97,12 @@ Found while measuring, still open (numbers, not impressions):
   matching to 1 px), so the list indent is 8 px where T3 uses about 3.
 - The timestamp font metric: T3's "5:33 PM" is 47 px in the assistant row and
   48 in the user row, ours 44..46 at Inter 12 px. Under 2 px, unresolved.
+
+Closed by run 7: the transcript column is now derived from the window instead
+of being a fixed 733 px, so at 980x720 the card sits at 383..971 inside the
+window and the body wraps instead of being clipped (`col-980b` against the
+broken `col-980`). Also closed by run 7: the "Scroll to end" pill, built and
+verified in both states plus its click.
 
 Closed by run 6: the collapsed card's clamp (160 px, was 129) and the markdown
 type size (14 px body, 16 px H3). `bar7`'s scrollbar comparison was re-taken

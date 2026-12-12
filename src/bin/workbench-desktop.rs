@@ -629,6 +629,20 @@ fn editor_needs_seed(seeded_for: Option<(u64, i64)>, generation: u64, thread_id:
     seeded_for != Some((generation, thread_id))
 }
 
+/// FontDefinitions without the emoji/icon subsets, for the first paint
+/// only (see `update`): the full default set installs a few frames
+/// later. Text fonts (Hack/Ubuntu) are untouched, so the first frame
+/// renders identically for Latin text.
+fn staged_font_definitions() -> egui::FontDefinitions {
+    let mut defs = egui::FontDefinitions::default();
+    defs.font_data
+        .retain(|name, _| !name.contains("Emoji") && !name.contains("emoji"));
+    for fonts in defs.families.values_mut() {
+        fonts.retain(|name| !name.contains("Emoji") && !name.contains("emoji"));
+    }
+    defs
+}
+
 fn validate_server_url(raw: &str) -> std::result::Result<Url, String> {
     let raw = raw.trim();
     if raw.is_empty() {
@@ -2418,6 +2432,9 @@ struct DesktopApp {
     /// keys the settings-editor seed (ids collide across servers).
     connection_generation: u64,
     settings_seeded_for: Option<(u64, i64)>,
+    frame_count: u64,
+    fonts_staged: bool,
+    lists_applied: bool,
     composer: String,
     pending_send_text: Option<String>,
     composer_focus: bool,
@@ -2575,6 +2592,9 @@ impl DesktopApp {
             settings_writable: false,
             connection_generation: 0,
             settings_seeded_for: None,
+            frame_count: 0,
+            fonts_staged: false,
+            lists_applied: false,
             composer: String::new(),
             pending_send_text: None,
             composer_focus: false,
@@ -3197,6 +3217,7 @@ impl DesktopApp {
     }
 
     fn apply_lists(&mut self, data: ListsData) {
+        self.lists_applied = true;
         self.providers = data.providers;
         self.projects = data.projects;
         self.threads = data.threads;
@@ -5995,6 +6016,18 @@ impl eframe::App for DesktopApp {
     }
 
     fn update(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
+        self.frame_count += 1;
+        if self.frame_count == 1 {
+            // Defer emoji/icon-font registration past the first paint
+            // (startup latency work): frame 1 paints with the text
+            // fonts only; the full default set installs at frame 30
+            // or when lists first apply, whichever comes first.
+            ctx.set_fonts(staged_font_definitions());
+        }
+        if !self.fonts_staged && (self.frame_count >= 30 || self.lists_applied) {
+            ctx.set_fonts(egui::FontDefinitions::default());
+            self.fonts_staged = true;
+        }
         if !self.started {
             self.started = true;
             // Opt-in managed startup; remote/HTTPS URLs (and an unchecked

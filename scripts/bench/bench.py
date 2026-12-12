@@ -721,7 +721,7 @@ def workbench_desktop_scenario(args, fixture: Path, scratch: Path):
            "tti_definition": "exec -> first interactive frame (window mapped + non-blank root capture); cold_start_ms is the same measurement",
            "auth_note": "preview-open/build-peak need in-thread GUI tab flows (Browser/Terminal tabs) this harness does not drive"}
     bin_path = str(args.workbench_desktop_bin)
-    display_env = dict(os.environ, DISPLAY=os.environ.get("DISPLAY", ":192"))
+    display_env = dict(os.environ, DISPLAY=os.environ.get("DISPLAY") or ":192")
     native = Path("/tmp/t3-rust-native-display/root/usr/lib/aarch64-linux-gnu")
     if native.is_dir():
         display_env["LD_LIBRARY_PATH"] = str(native) + ":" + display_env.get("LD_LIBRARY_PATH", "")
@@ -863,7 +863,7 @@ def desktop_scenario(args, scratch: Path):
         os.chmod(root / "xdg-runtime", 0o700)
         return dict(os.environ,
                     HOME=str(root / "home"),
-                    DISPLAY=os.environ.get("DISPLAY", ":192"),
+                    DISPLAY=os.environ.get("DISPLAY") or ":192",
                     XDG_CONFIG_HOME=str(root / "xdg-config"),
                     XDG_DATA_HOME=str(root / "xdg-data"),
                     XDG_CACHE_HOME=str(root / "xdg-cache"),

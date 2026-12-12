@@ -1,5 +1,57 @@
 # Workbench parity tracker
 
+## Handoff (2026-12-12, Desktop startup measurement + deferral batch)
+
+Current exact status-column counts: **161 Exercised / 325 Partial /
+26 Pending / 0 Unverified** (total 512; unchanged — no row flipped
+this batch). Suites green at load ~2.0 (1-min avg at run start):
+workspace 407 unit (+2 ignored) / 3 bin / 139 HTTP / 3 i18n,
+desktop-bin 11; mobile 86 unit / 19 behavior. Worktree clean at
+this commit. No temporary timing marks remain in the tree
+(verified: zero `startup_mark` occurrences; instrumentation was
+reverted before this commit).
+
+Owner decisions now in force: the 100 MB target is a HARDWARE
+target (combined 133.3 MB on this GPU-less VM is the documented
+worst case; no CPU-rasterizer work, no speed-for-memory trades);
+speed >50× is a hard bar, app startup is the owned axis.
+
+Startup breakdown (111.3 ms baseline, release binary, env-gated
+marks since reverted): exec→main ~5 ms (linking), parse+runtime+
+client ~1–2 ms, window+GL-context creation = the whale
+(harness window-mapped 91.9 ms cumulative; internal segment
+samples 74–429 ms across cache states — llvmpipe init variance),
+app construction ~3–9 ms, first paint (font atlas + shader
+compile) ~54–70 ms segment. First data fetch is already async
+off-path.
+
+Cuts landed (deferred work only, behind no flag — behavior
+invisible): emoji/icon font subsets register after the first
+paint (frame 30 or first lists-applied, whichever first; text
+fonts untouched). Harness re-run (5-run protocol, load ~2.4):
+cold median 124.7 ms vs 111.3 baseline — within load noise
+(clean samples overlap baseline's; two load outliers skew the
+median), i.e. the deferral's gain is ≈0–5 ms, not the ~30 ms the
+80 ms target needs. PSS unchanged (idle 113.6 vs 113.3 MB;
+thread-open 114.0 vs 114.0). Frame completeness: A/B settled
+frames (pre/post change, same fixture) are pixel-identical
+(0 / 1,228,800 px). Floor on this box ≈ 110 ms warm: GL context
+creation + first-paint shader work on llvmpipe is irreducible
+without painting an incomplete window (softpipe/zink measured
+dead ends; wgpu lands on the same LLVM stack, batch 28). 80 ms
+is not reachable without removing work; stated plainly per
+brief. Also fixed in bench.py: empty-string DISPLAY inheritance
+(`or ":192"`).
+
+Combined headline (standing): server 18.9 MB + desktop 114.4 MB
+= 133.3 MB thread-open on this GPU-less VM (documented worst
+case; 100 MB is the hardware target).
+
+Next three batches (re-scan by weight): (a) mobile PR completion
+over `pullRequests.*`, (b) mobile Settings-stack screens over
+config WS, (c) desktop GUI exercise (palette/notifications/
+run-diff/fullscreen).
+
 ## Handoff (2026-12-12, Access settings flip + audit III batch)
 
 Current exact status-column counts: **161 Exercised / 325 Partial /

@@ -22233,13 +22233,38 @@ async fn terminal_multiple_ids_run_isolated_shells_over_websocket() -> Result<()
         json!({"threadId": tid, "terminalId": "term-env", "data": "echo env=$WB_WS\n"}),
     )
     .await?;
-    let frames = collect_until(&mut socket, 300, |f| {
-        f["requestId"] == json!(7)
-            && f["values"][0]["data"].as_str().is_some_and(|d| d.contains("env=ws-overlay"))
-    })
-    .await?;
-    assert!(frames.iter().any(|f| f["requestId"] == json!(8)
-        && f["exit"]["_tag"] == "Success"));
+    // Collect until BOTH signals arrive: the shell's echo output (on
+    // the id-7 attach stream) and the id-8 write ack. These travel on
+    // independent server tasks (PTY reader vs unary handler), so
+    // their relative order is a scheduling race — under parallel load
+    // (any neighbour test on this 2-core host, reproduced with both
+    // the Chromium preview test and the light PTY test) the echo
+    // routinely beats the ack. The previous form stopped at the echo
+    // and asserted the ack was already among the frames, which is
+    // what flaked. Wait for both instead of assuming an order.
+    let mut saw_env_output = false;
+    let mut saw_write_exit = false;
+    for _ in 0..300 {
+        if saw_env_output && saw_write_exit {
+            break;
+        }
+        let frame = tokio::time::timeout(Duration::from_secs(20), socket.next())
+            .await?
+            .expect("frame")?;
+        let reply: Value = serde_json::from_str(&frame.into_text()?)?;
+        if reply["requestId"] == json!(7)
+            && reply["values"][0]["data"]
+                .as_str()
+                .is_some_and(|d| d.contains("env=ws-overlay"))
+        {
+            saw_env_output = true;
+        }
+        if reply["requestId"] == json!(8) && reply["exit"]["_tag"] == "Success" {
+            saw_write_exit = true;
+        }
+    }
+    assert!(saw_env_output, "env overlay output never arrived");
+    assert!(saw_write_exit, "terminal.write ack (id 8) never arrived");
 
     send(
         &mut socket,

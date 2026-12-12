@@ -1,5 +1,54 @@
 # Workbench parity tracker
 
+## Handoff (2026-12-12, Hermeticity follow-up: terminal WS test)
+
+Current exact status-column counts: **154 Exercised / 331 Partial /
+27 Pending / 0 Unverified** (unchanged; total 512). Tests-only
+batch (`tests/http.rs`): no server logic, no feature work. The
+HTTP suite was still not hermetic after the previous batch: the
+owner's verification runs showed a third victim,
+`terminal_multiple_ids_run_isolated_shells_over_websocket`,
+failing in parallel — the "different test each time" signature.
+Reproduced deterministically as pairs before fixing:
+
+- Victim + `preview_profiles_…_real_chromium`: 3 failures in 28
+  pair runs. Victim + `terminal_keeps_the_same_shell_…`: 2
+  failures in 20 pair runs (one a 20s stall). Victim alone: 8/8
+  green; the light pair 7/8 green before one failure.
+- Every captured failure is the same assertion (tests/http.rs
+  env-overlay segment): the test collected frames until the
+  shell's echo output arrived on the attach stream, then asserted
+  the `terminal.write` ack (a different request id) was already
+  among the collected frames. Ack and echo travel on independent
+  server tasks (unary handler vs PTY reader), so their relative
+  order is a scheduling race that any concurrent test on this
+  2-core host flips ~10% of the time — Chromium (heaviest
+  neighbour) and a second PTY test both reproduce it. Audited
+  and ruled out as shared state: ports (all ephemeral), history
+  dirs (per-test tempdir), env mutation (EnvLockGuard-serialized;
+  victim reads only SHELL), child reaping (per-child `wait()` in
+  pty.rs, no `waitpid(-1)`), process-wide statics (none on this
+  path), writes outside temp roots (none found).
+- Fix at the source: the collect now waits for BOTH signals
+  (echo output seen AND write ack seen) instead of assuming
+  cross-stream ordering. Comment at the site records the race
+  and the reproducing neighbours.
+
+Proof after the fix: chromium pair 12/12 green, light-PTY pair
+12/12 green, then **10 consecutive full parallel `--test http`
+runs, 137/137 passed every time** (19.8–33.9s each). Suite totals
+at this commit: workspace 407 unit + 2 ignored, 3 bin, 137 HTTP,
+3 i18n; mobile 73 unit + 17 behavior. Worktree clean; no provider
+cap hit. The previous batch's two fixes (requestId-matched frames
+in the sweep test; load-sized Chromium deadlines) are unchanged
+and included in these runs.
+
+Mid-flight: none. Queue unchanged from the previous handoff
+(Diffs completion first — needs owner word on the comment-store
+design; then re-scan).
+
+The `Needs owner input` table below remains the single ask list.
+
 ## Handoff (2026-12-12, Test hermeticity batch — no feature work)
 
 Current exact status-column counts: **154 Exercised / 331 Partial /

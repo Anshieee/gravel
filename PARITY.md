@@ -1,8 +1,56 @@
 # Workbench parity tracker
 
+## Handoff (2026-12-12, Desktop connection catalog batch)
+
+Current exact status-column counts: **158 Exercised / 328 Partial /
+26 Pending / 0 Unverified** (total 512; +1 Exercised this batch —
+desktop connectionCatalog Partial → Exercised). Suites green:
+workspace 407 unit (+2 ignored) / 3 bin / 138 HTTP / 3 i18n /
+10 desktop-bin; mobile 84 unit / 18 behavior. Worktree clean at
+this commit. No push/PR; main untouched. Parked by instruction:
+diff-comment store, crash-log endpoint (server decision),
+desktop renderer/memory work (owner decision pending relay).
+
+Cluster taken (a row one honest piece from Exercised, client
+half): desktop connection catalog. `ConnectionCatalog` in
+`src/bin/workbench-desktop.rs` persists labeled
+`{label, url, token_file}` profiles + last-active to
+`<data-dir>/connections.json`; top-bar Server profile combo
+(select fills fields, saves active, auto-connects), Save
+profile (blank label → `host:port`, upsert by (url,
+token_file), URL validated first), Remove profile (clears
+active); relaunch preseeds fields from active when CLI flags
+are default. Token VALUES never stored. Unit-tested
+(round-trip/upsert/remove/corrupt-file/default labels) and
+GUI-verified on Xvfb :192 against two scratch servers
+(`/home/t3code/workbench-terminal-verification/batch26-gui/`:
+save Alpha (03/04), save Beta (05), combo switch auto-connects
+projA (06/07), remove clears active (08), reselect +
+no-args relaunch preseeds + auto-connects projB (09)).
+Noted-not-fixed (pre-existing, not catalog-introduced): the
+in-thread Thread settings title field keeps the previous
+server's thread title after a reconnect switch until the
+thread is reselected (07).
+
+Alternatives weighed and deferred with reasons: desktop badge
+aggregation (single stated gap, but manufacturing live pending
+approvals needs an app-server approval fixture that does not
+exist — verification would be fake); settings/access inline
+admin (upstream page is behind the pairing wall on the live
+3773 instance; comparing/copying it would mean touching live
+state); mobile Home saved views (semantics undefined upstream
+of a compare); §5 method rows (subsystem-gated).
+
+Next three batches (re-scan by weight): (a) mobile PR
+completion over existing `pullRequests.*` (confirm merge
+semantics first), (b) mobile Settings-stack screens over
+existing config WS, (c) desktop GUI exercise of previously
+unclicked surfaces (palette, notifications inbox, run-diff
+window, fullscreen toggle).
+
 ## Handoff (2026-12-12, Mobile thread-detail completion batch)
 
-Current exact status-column counts: **157 Exercised / 329 Partial /
+Current exact status-column counts: **158 Exercised / 328 Partial /
 26 Pending / 0 Unverified** (total 512; unchanged — no row flipped
 status this batch). Both suites green: workspace 407 unit
 (+2 ignored) / 3 bin / 138 HTTP / 3 i18n; mobile 84 unit
@@ -2735,7 +2783,7 @@ Rust server.
 | `window/DesktopApplicationMenu.ts`, `AltMenuTap.ts`, `QuitHold.ts`, spellchecker | Native menu bar (`File`/`View` menus: fullscreen toggle, Quit via `ViewportCommand::Close`) in `workbench-desktop.rs` | Partial | Same compile-verification. Gaps: no Alt-key menu tap, quit-hold confirmation, or spellchecker (egui has none built-in) |
 | `ipc/methods/notificationBadge.ts` (in the combined drag/badge row below) | Window-title approval count (`({n}) T3 Code` when the selected thread has pending approvals, `workbench-desktop.rs` update loop) | Partial | Same compile-verification. Gap: counts only the selected thread's approvals (upstream badge aggregates) |
 | `ipc/methods/clientSettings.ts`, `settings/` | Appearance cookie page (unwired `settings_ui.rs`) | Partial | No desktop settings store. Desktop language picker added 2026-12-09 (`--language`/`<data-dir>/language` + WS-mirrored server setting; §10 desktop row) |
-| `ipc/methods/connectionCatalog.ts`, `app/DesktopConnectionCatalogStore.ts` | URL/token config `workbench-desktop.rs:416 validate_server_url` | Partial | Single-server config; no multi-environment catalog |
+| `ipc/methods/connectionCatalog.ts`, `app/DesktopConnectionCatalogStore.ts` | `ConnectionCatalog` in `src/bin/workbench-desktop.rs`: `<data-dir>/connections.json` stores labeled `{label, url, token_file}` profiles plus the last-used (`active`) label; top-bar Server profile combo (select fills fields, saves active, auto-connects), Save profile (auto-label `host:port` when blank, upsert by (url, token_file), URL validated first), Remove profile (clears active); relaunch preseeds fields from the active profile when CLI flags are at their defaults | Exercised | Completed 2026-12-12 (batch 26, client-only): unit test `connection_catalog_upserts_removes_and_persists` (round-trip, upsert-by-pair, remove-clears-active, corrupt-file tolerance, default labels). GUI-verified on Xvfb :192 against two scratch servers (`/home/t3code/workbench-terminal-verification/batch26-gui/`: profile row + Custom state (03); save Alpha persisted to connections.json (04); relaunch against server B + save Beta (05); combo lists both (06); select Alpha auto-connects to projA (07); remove Alpha clears active (08); reselect Beta, relaunch with no CLI args → fields preseeded from active + auto-connected to projB (09)). Stated simplifications: token VALUES are never stored (typed session token stays session-only; profiles carry token-file paths only); no environment discovery/enrichment beyond saved profiles; managed-local server flow unchanged (profile = URL/token fields only); macOS/Windows unverified (Linux Xvfb GUI exercised here) |
 | `ipc/methods/localEnvironment.ts`, `backend/*` (managed server pool/recovery) | `src/desktop_local.rs`, desktop Start/Stop controls, `--managed-local` | Partial | 2026-12-09 Linux native X11 run started, authenticated, stopped and restarted a scratch server through the desktop controls. `tests/desktop_local.rs` also verified token enforcement and external server adoption. Owned startup requires the child listener announcement and a successful health probe. Remaining: multiple managed environments, SSH/WSL/Tailscale, fd3 bootstrap and per-launch readiness token, persisted enable setting and relaunch, crash recovery, and macOS/Windows runs. |
 | `ipc/methods/sshEnvironment.ts`, `ssh/DesktopSshEnvironment.ts` | `src/tunnel.rs` CLI tunnel only | Partial | SSH forwarding CLI; no SSH environment onboarding |
 | `ipc/methods/wsl.ts`, `wsl/*` | — | Pending | No WSL — needs a WSL host (owner environment) |

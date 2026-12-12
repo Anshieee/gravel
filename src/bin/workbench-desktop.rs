@@ -65,7 +65,7 @@ use clap::Parser;
 use eframe::egui::{self, Color32, RichText};
 use reqwest::{Client, Method, Url};
 use futures_util::{SinkExt as _, StreamExt as _};
-use serde::Deserialize;
+use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use tokio_tungstenite::{
     connect_async_with_config,
@@ -538,6 +538,86 @@ fn forge_link(ui: &mut egui::Ui, raw_url: &str, label: String) {
         ui.hyperlink_to(label, raw_url);
     } else {
         ui.label(label);
+    }
+}
+
+/// One saved entry in the connection catalog (`<data-dir>/connections.json`):
+/// a labeled server URL + token-file path. Token values are never stored
+/// (the typed session token stays session-only, as before).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+struct ConnectionProfile {
+    label: String,
+    url: String,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    token_file: String,
+}
+
+/// The desktop connection catalog (upstream `connectionCatalog`): named
+/// server profiles plus the last-used label, persisted device-locally.
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+struct ConnectionCatalog {
+    #[serde(default)]
+    profiles: Vec<ConnectionProfile>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    active: Option<String>,
+}
+
+impl ConnectionCatalog {
+    fn load(data_dir: &Path) -> Self {
+        std::fs::read_to_string(data_dir.join("connections.json"))
+            .ok()
+            .and_then(|text| serde_json::from_str(&text).ok())
+            .unwrap_or_default()
+    }
+
+    fn save(&self, data_dir: &Path) -> std::io::Result<()> {
+        let text = serde_json::to_string_pretty(self).expect("catalog serializes");
+        std::fs::write(data_dir.join("connections.json"), text)
+    }
+
+    fn find(&self, url: &str, token_file: &str) -> Option<&ConnectionProfile> {
+        self.profiles
+            .iter()
+            .find(|p| p.url == url && p.token_file == token_file)
+    }
+
+    fn active_profile(&self) -> Option<&ConnectionProfile> {
+        let label = self.active.as_ref()?;
+        self.profiles.iter().find(|p| &p.label == label)
+    }
+
+    /// Insert, or replace the label of, the profile with this
+    /// (url, token_file) pair. Returns the stored label.
+    fn upsert(&mut self, profile: ConnectionProfile) -> String {
+        if let Some(existing) = self
+            .profiles
+            .iter_mut()
+            .find(|p| p.url == profile.url && p.token_file == profile.token_file)
+        {
+            existing.label.clone_from(&profile.label);
+            return profile.label;
+        }
+        let label = profile.label.clone();
+        self.profiles.push(profile);
+        label
+    }
+
+    fn remove(&mut self, label: &str) {
+        self.profiles.retain(|p| p.label != label);
+        if self.active.as_deref() == Some(label) {
+            self.active = None;
+        }
+    }
+}
+
+fn default_profile_label(url: &str) -> String {
+    match Url::parse(url) {
+        Ok(parsed) => match (parsed.host_str(), parsed.port()) {
+            (Some(host), Some(port)) => format!("{host}:{port}"),
+            (Some(host), None) => host.to_string(),
+            _ => url.to_string(),
+        },
+        Err(_) => url.to_string(),
     }
 }
 
@@ -2281,6 +2361,8 @@ struct DesktopApp {
     local_server: Option<ManagedLocalServer>,
     local_server_bin: Option<PathBuf>,
     local_data_dir: PathBuf,
+    connections: ConnectionCatalog,
+    new_profile_label: String,
     /// Device-local language setting (`system` or a supported locale).
     language_setting: String,
     locale: &'static str,
@@ -2403,6 +2485,21 @@ impl DesktopApp {
             Some(&language_setting),
             &workbench::i18n::host_locales_from_env(),
         );
+        let mut connections = ConnectionCatalog::load(&data_dir);
+        let mut server_url = server_url;
+        let mut token_path = token_path;
+        // Preselect the last-used catalog profile only when the CLI did
+        // not steer elsewhere (default URL + default token path).
+        let token_is_default =
+            token_path == data_dir.join("access-token").display().to_string();
+        if server_url == DEFAULT_URL && token_is_default {
+            if let Some(profile) = connections.active_profile() {
+                server_url.clone_from(&profile.url);
+                if !profile.token_file.is_empty() {
+                    token_path.clone_from(&profile.token_file);
+                }
+            }
+        }
         Self {
             _runtime: runtime,
             handle,
@@ -2429,6 +2526,8 @@ impl DesktopApp {
             local_server: None,
             local_server_bin: server_bin,
             local_data_dir: data_dir,
+            connections,
+            new_profile_label: String::new(),
             language_setting,
             locale,
             language_explicit,
@@ -2594,6 +2693,78 @@ impl DesktopApp {
                     },
                 );
             }
+        }
+    }
+
+    fn current_profile_label(&self) -> String {
+        if let Some(profile) = self
+            .connections
+            .find(&self.server_url.trim(), &self.token_path.trim())
+        {
+            return profile.label.clone();
+        }
+        match self.connections.active_profile() {
+            Some(profile) => profile.label.clone(),
+            None => "Custom".to_string(),
+        }
+    }
+
+    fn save_current_profile(&mut self) {
+        if let Err(message) = validate_server_url(&self.server_url) {
+            self.set_error(message);
+            return;
+        }
+        let label = {
+            let trimmed = self.new_profile_label.trim();
+            if trimmed.is_empty() {
+                default_profile_label(&self.server_url)
+            } else {
+                trimmed.to_string()
+            }
+        };
+        let stored = self.connections.upsert(ConnectionProfile {
+            label,
+            url: self.server_url.trim().to_string(),
+            token_file: self.token_path.trim().to_string(),
+        });
+        self.connections.active = Some(stored.clone());
+        match self.connections.save(&self.local_data_dir) {
+            Ok(()) => {
+                self.new_profile_label.clear();
+                self.notice = Some(format!("Saved server profile {stored}"));
+            }
+            Err(error) => self.set_error(format!("Could not save server profiles: {error}")),
+        }
+    }
+
+    fn select_profile(&mut self, ctx: &egui::Context, label: &str) {
+        let Some(profile) = self
+            .connections
+            .profiles
+            .iter()
+            .find(|p| p.label == label)
+            .cloned()
+        else {
+            return;
+        };
+        self.server_url = profile.url.clone();
+        if !profile.token_file.is_empty() {
+            self.token_path = profile.token_file.clone();
+        }
+        self.connections.active = Some(profile.label.clone());
+        let _ = self.connections.save(&self.local_data_dir);
+        self.connect(ctx);
+    }
+
+    fn remove_current_profile(&mut self) {
+        let label = self.current_profile_label();
+        if label == "Custom" {
+            return;
+        }
+        self.connections.remove(&label);
+        match self.connections.save(&self.local_data_dir) {
+            Ok(()) => self.notice = Some(format!("Removed server profile {label}")),
+            Err(error) => self.set_error(format!("Could not save server profiles: {error}")),
         }
     }
 
@@ -4264,6 +4435,57 @@ impl DesktopApp {
                 self.connect(ctx);
             }
         });
+
+        let mut chosen_profile: Option<String> = None;
+        let mut save_profile = false;
+        let mut remove_profile = false;
+        ui.horizontal_wrapped(|ui| {
+            ui.label("Server profile");
+            let current = self.current_profile_label();
+            let profiles = self.connections.profiles.clone();
+            egui::ComboBox::from_id_salt("connection-profile")
+                .selected_text(current.clone())
+                .show_ui(ui, |ui| {
+                    if profiles.is_empty() {
+                        ui.label("No saved profiles yet");
+                    }
+                    for profile in &profiles {
+                        if ui
+                            .selectable_label(
+                                profile.label == current,
+                                format!("{} — {}", profile.label, profile.url),
+                            )
+                            .clicked()
+                        {
+                            chosen_profile = Some(profile.label.clone());
+                        }
+                    }
+                });
+            ui.add(
+                egui::TextEdit::singleline(&mut self.new_profile_label)
+                    .hint_text("New profile label")
+                    .desired_width(160.0),
+            );
+            if ui.button("Save profile").clicked() {
+                save_profile = true;
+            }
+            let can_remove = profiles.iter().any(|p| p.label == current);
+            if ui
+                .add_enabled(can_remove, egui::Button::new("Remove profile"))
+                .clicked()
+            {
+                remove_profile = true;
+            }
+        });
+        if save_profile {
+            self.save_current_profile();
+        }
+        if remove_profile {
+            self.remove_current_profile();
+        }
+        if let Some(label) = chosen_profile {
+            self.select_profile(ctx, &label);
+        }
 
         if self.connected && !self.language_fetched && !self.busy("language_fetch") {
             self.language_fetched = true;
@@ -5977,6 +6199,59 @@ mod tests {
         assert!(commands
             .iter()
             .any(|(_, action)| *action == PaletteAction::Tab(WorkspaceTab::Terminal)));
+    }
+
+    #[test]
+    fn connection_catalog_upserts_removes_and_persists() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut catalog = ConnectionCatalog::load(dir.path());
+        assert!(catalog.profiles.is_empty());
+        assert_eq!(catalog.active, None);
+
+        let alpha = ConnectionProfile {
+            label: "alpha".into(),
+            url: "http://127.0.0.1:1111".into(),
+            token_file: "/tmp/a-token".into(),
+        };
+        let beta = ConnectionProfile {
+            label: "beta".into(),
+            url: "http://127.0.0.1:2222".into(),
+            token_file: String::new(),
+        };
+        assert_eq!(catalog.upsert(alpha.clone()), "alpha");
+        catalog.upsert(beta.clone());
+        catalog.active = Some("beta".into());
+        catalog.save(dir.path()).unwrap();
+
+        let loaded = ConnectionCatalog::load(dir.path());
+        assert_eq!(loaded.profiles.len(), 2);
+        assert_eq!(loaded.active.as_deref(), Some("beta"));
+        assert_eq!(
+            loaded.find("http://127.0.0.1:1111", "/tmp/a-token").map(|p| p.label.as_str()),
+            Some("alpha")
+        );
+        assert_eq!(loaded.active_profile().map(|p| p.label.as_str()), Some("beta"));
+
+        // Same (url, token_file) replaces the label instead of duplicating.
+        let mut loaded = loaded;
+        let renamed = ConnectionProfile {
+            label: "alpha2".into(),
+            ..alpha
+        };
+        assert_eq!(loaded.upsert(renamed), "alpha2");
+        assert_eq!(loaded.profiles.len(), 2);
+
+        // Removing the active profile clears active; others stay.
+        loaded.remove("beta");
+        assert_eq!(loaded.active, None);
+        assert_eq!(loaded.profiles.len(), 1);
+
+        // Corrupt/missing files load as an empty catalog, never error.
+        std::fs::write(dir.path().join("connections.json"), "not json").unwrap();
+        assert!(ConnectionCatalog::load(dir.path()).profiles.is_empty());
+
+        assert_eq!(default_profile_label("http://127.0.0.1:7878"), "127.0.0.1:7878");
+        assert_eq!(default_profile_label("https://example.com"), "example.com");
     }
 
     #[test]

@@ -126,14 +126,28 @@ pub fn install_fonts(ctx: &egui::Context) {
     }
     let prop = fonts.families.entry(FontFamily::Proportional).or_default();
     prop.insert(0, "Inter-Regular".to_owned());
-    // Mirror T3's CSS stack order: ui-monospace, SFMono-Regular, Menlo, Monaco,
-    // Consolas, Liberation Mono, Courier New, monospace. The first face that
-    // exists on this machine wins; the bundled DejaVu Sans Mono is the final
-    // entry, standing in for the generic `monospace` fallback.
+    // T3 resolves its mono face at runtime rather than hardcoding one: it
+    // measures the CSS stack in the renderer and returns the first candidate
+    // whose advance width matches the whole stack. This is that candidate
+    // order (appearanceFonts in its bundle), with the bundled DejaVu Sans
+    // Mono standing in for the generic `monospace` fallback.
     let mono_candidates: &[(&str, &[&str])] = &[
-        ("SFMono-Regular", &["/System/Library/Fonts/SFNSMono.ttf", "/Library/Fonts/SF-Mono-Regular.otf"]),
-        ("Monaco", &["/Library/Fonts/Monaco.ttf"]),
+        ("Menlo", &["/System/Library/Fonts/Menlo.ttc", "/Library/Fonts/Menlo.ttc"]),
         ("Consolas", &["C:\\Windows\\Fonts\\consola.ttf"]),
+        (
+            "CascadiaMono",
+            &[
+                "C:\\Windows\\Fonts\\CascadiaMono.ttf",
+                "/usr/share/fonts/truetype/cascadia/CascadiaMono.ttf",
+            ],
+        ),
+        (
+            "UbuntuMono",
+            &[
+                "/usr/share/fonts/truetype/ubuntu/UbuntuMono-R.ttf",
+                "/usr/share/fonts/truetype/ubuntu-mono/UbuntuMono-R.ttf",
+            ],
+        ),
         (
             "LiberationMono",
             &[
@@ -142,6 +156,15 @@ pub fn install_fonts(ctx: &egui::Context) {
                 "/usr/share/fonts/liberation-mono/LiberationMono-Regular.ttf",
             ],
         ),
+        ("NotoSansMono", &["/usr/share/fonts/truetype/noto/NotoSansMono-Regular.ttf"]),
+        (
+            "RobotoMono",
+            &[
+                "/usr/share/fonts/truetype/roboto/unhinted/RobotoMono-Regular.ttf",
+                "/usr/share/fonts/truetype/roboto/RobotoMono-Regular.ttf",
+            ],
+        ),
+        ("Monaco", &["/Library/Fonts/Monaco.ttf"]),
         (
             "CourierNew",
             &[

@@ -6353,7 +6353,7 @@ fn t3_message(ui: &mut egui::Ui, role: &str, text: &str) {
                             egui::Frame::NONE
                                 .stroke(egui::Stroke::new(1.0, pal.hairline))
                                 .corner_radius(egui::CornerRadius::same(4))
-                                .inner_margin(egui::Margin::symmetric(5, 1))
+                                .inner_margin(egui::Margin::symmetric(4, 0))
                                 .show(ui, |ui| {
                                     ui.label(RichText::new("Unavailable").size(10.0).color(pal.text_muted));
                                 });

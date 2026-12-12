@@ -218,3 +218,11 @@ bar's hit rect, since egui's scroll bar remaps the handle to any click on it.
 Captures: `/tmp/cap/clean-bar-{before,left}.png`,
 `/tmp/cap/clean-wheel-{before,after}.png`; probe runs by
 `DISPLAY=:192 python3 /tmp/t3ref/reg.py probe`.
+
+## Next run: footers first
+
+ now carries the assistant and user footer
+measurements off T3 (glyph runs, gaps, colours, row heights) and the three
+lucide icons to add. Main's steer: park the table-jump cause, and bundle the
+one-line toggle-on-release test into the next probe build instead of spending
+one on it.

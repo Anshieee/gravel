@@ -95,3 +95,24 @@ width (and therefore the scroll distance) was wrong. Setting the label's wrap
 mode to Wrap with a per-column max width fixed it: ans-homelab-staging and the
 latency headers now wrap to two lines like T3's, and the thumb length changed
 accordingly. Per-column text widths used: 110, 85, 85, 85, 60, 60, 55, 90.
+
+## Show less click: what the instrumentation says (3:32am)
+`WB_SHOWLESS_DEBUG=1` logs the control's rect, its clip rect, hovered, clicked
+and `interact_pointer_pos` every frame, and logs every toggle that fires.
+
+    show less frame: hovered=true clicked=false
+      rect=[[979.6 381.0] - [1038.0 396.0]]
+      clip=[[256.0 97.0] - [1100.0 655.6]]
+      interact_pos=None
+    (no "toggle fired" line at all)
+
+So: the rect is where the text is, the clip rect contains it, the pointer is
+over it, the press never reaches the widget (`interact_pos` stays None) and the
+toggle never fires. It is not a two-writer problem and it is not clipping. Some
+other widget is claiming the press before this control sees it, most likely
+inside the transcript's own scroll area, since the same code shape works for
+the collapsed card's "Show full message".
+
+Capture scripts now refuse to capture unless the binary's hash matches the one
+recorded after the build (`/tmp/cap/bin.sha`), so a stale binary can no longer
+produce evidence.

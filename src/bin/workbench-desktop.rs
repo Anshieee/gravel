@@ -5370,25 +5370,45 @@ fn t3_message(ui: &mut egui::Ui, role: &str, text: &str, id: i64, expanded: bool
                                 // but never reports a click here, so this is a
                                 // real widget with its own id: right-aligned
                                 // label with a click sense.
-                                ui.with_layout(
-                                    egui::Layout::right_to_left(egui::Align::Center),
-                                    |ui| {
-                                        let resp = ui.add(
-                                            egui::Label::new(
-                                                egui::RichText::new("Show less")
-                                                    .font(t3_theme::medium(12.0))
-                                                    .color(pal.text_muted),
-                                            )
-                                            .sense(egui::Sense::click()),
-                                        );
-                                        if resp.hovered() {
-                                            ui.ctx().set_cursor_icon(
-                                                egui::CursorIcon::PointingHand,
-                                            );
-                                        }
-                                        clicked = resp.clicked();
-                                    },
+                                // Same shape as the collapsed card control:
+                                // paint the text, then interact on its rect with
+                                // an explicit id. A widget added inside this
+                                // nested layout never reported a click.
+                                let galley = ui.painter().layout_no_wrap(
+                                    "Show less".to_owned(),
+                                    t3_theme::medium(12.0),
+                                    pal.text_muted,
                                 );
+                                let (row, _) = ui.allocate_exact_size(
+                                    egui::vec2(w, galley.size().y + 8.0),
+                                    egui::Sense::hover(),
+                                );
+                                let pos = egui::pos2(
+                                    row.right() - galley.size().x,
+                                    row.top() + 4.0,
+                                );
+                                ui.painter().galley(pos, galley.clone(), pal.text_muted);
+                                let hit = egui::Rect::from_min_size(pos, galley.size());
+                                let resp = ui.interact(
+                                    hit,
+                                    ui.id().with("show_less"),
+                                    egui::Sense::click(),
+                                );
+                                if resp.hovered() {
+                                    ui.ctx()
+                                        .set_cursor_icon(egui::CursorIcon::PointingHand);
+                                }
+                                clicked = resp.clicked();
+                                if std::env::var_os("WB_SHOWLESS_DEBUG").is_some() {
+                                    eprintln!(
+                                        "show less frame: hovered={} clicked={} rect={:?} clip={:?} interact_pos={:?}",
+                                        resp.hovered(),
+                                        clicked,
+                                        resp.rect,
+                                        ui.clip_rect(),
+                                        resp.interact_pointer_pos()
+                                    );
+                                }
                             });
                             clicked
                         } else {
@@ -5770,6 +5790,9 @@ fn t3_message(ui: &mut egui::Ui, role: &str, text: &str, id: i64, expanded: bool
                 });
             });
 
+        if std::env::var_os("WB_SHOWLESS_DEBUG").is_some() && !toggled_messages.is_empty() {
+            eprintln!("toggle fired for {:?}", toggled_messages);
+        }
         for message_id in toggled_messages {
             if !self.expanded_messages.remove(&message_id) {
                 self.expanded_messages.insert(message_id);

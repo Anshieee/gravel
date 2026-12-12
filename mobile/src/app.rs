@@ -33,8 +33,10 @@ use crate::{
     CreatedTask, FileEntryView, ForgeInfoView, IssueCommentView, IssueDetailView, IssuePageView,
     IssueSummaryView, ListsData, MobileConfig, NewThreadRequest, PairResponse, Project, RunDiffView,
     ProjectBranches, ProviderInfo, PullRequestView, RepositoryLookup, ServerConfigSummary,
-    ScheduleView, SessionStore, Snapshot, SourceProviderInfo, TerminalCommand, TerminalSessionView,
-    TerminalStreamEvent, Thread, ThreadFilesView,
+    PrActivityView, PrLabelCandidateView, PrReviewerCandidateView, PullRequestDetailView,
+    PullRequestRefView, ScheduleView, SessionStore, Snapshot, SourceProviderInfo,
+    TerminalCommand,
+    TerminalSessionView, TerminalStreamEvent, Thread, ThreadFilesView,
     ThreadGitView, TrackerAvailability, TrackerProbe, WorkflowDefinitionsView, ZipEntryView,
     WorkflowQuestionView, WorkflowRunDetailView, WorkflowRunSummaryView,
     access_allows_mutation, add_local_project, agent_awareness_device_id, browse_directory_path,
@@ -52,8 +54,12 @@ use crate::{
     fetch_older_issue_comments, fetch_project_branches, fetch_scope_issues,
     fetch_server_config_summary, fetch_snapshot, fetch_thread_files, fetch_thread_forge,
     fetch_run_diff, fetch_schedules, fetch_terminal_session_for, fetch_terminal_sessions,
-    fetch_thread_git_with_whitespace, fetch_thread_image, fetch_thread_pull_requests, fetch_threads, fetch_tracker_probe,
-    split_unified_diff,
+    fetch_pull_request_activity, fetch_pull_request_detail, fetch_pull_request_label_candidates,
+    fetch_pull_request_reviewer_candidates, fetch_thread_git_with_whitespace, fetch_thread_image,
+    fetch_thread_pull_requests, fetch_threads, fetch_tracker_probe, post_pull_request_comment,
+    pr_repository_from_url,
+    reply_pull_request_thread, request_pull_request_reviewers, set_pull_request_labels,
+    split_unified_diff, submit_pull_request_review, update_pull_request_comment,
     stream_terminal_events, terminal_display_lines,
     answer_workflow_question, cancel_workflow_run, fetch_workflow_definitions, fetch_workflow_questions,
     fetch_workflow_run, fetch_workflow_runs, filter_branches, filter_projects, get_clone_directory_name,
@@ -74,6 +80,25 @@ const POLL_IDLE: Duration = Duration::from_secs(5);
 const POLL_THREADS: Duration = Duration::from_secs(10);
 const POLL_TERMINAL_RUNNING: Duration = Duration::from_secs(1);
 const POLL_TERMINAL_IDLE: Duration = Duration::from_secs(2);
+
+/// Which PR mutation a `Msg::PrMutation` answers (draft clearing +
+/// notice wording on success).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum PrMutationKind {
+    CommentPost,
+    CommentUpdate,
+    ThreadReply,
+    SubmitReview,
+    SetLabel,
+    RequestReviewer,
+}
+
+/// Which candidate picker (labels / reviewers) the PR detail shows.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum PrPicker {
+    Labels,
+    Reviewers,
+}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Screen {
@@ -120,6 +145,7 @@ enum Screen {
     ThreadFiles(i64),
     ThreadTerminal(i64),
     ThreadPullRequests(i64),
+    PullRequestDetail(i64),
     ThreadDevices(i64),
     ThreadSettings(i64),
     ThreadRunDiff { thread_id: i64, run_id: i64 },
@@ -440,6 +466,78 @@ enum Command {
         thread_id: i64,
         generation: u64,
     },
+    PrDetailFetch {
+        origin: Url,
+        token: Option<String>,
+        reference: PullRequestRefView,
+        generation: u64,
+    },
+    PrActivityFetch {
+        origin: Url,
+        token: Option<String>,
+        reference: PullRequestRefView,
+        generation: u64,
+    },
+    PrCommentPost {
+        origin: Url,
+        token: Option<String>,
+        reference: PullRequestRefView,
+        body: String,
+        generation: u64,
+    },
+    PrCommentUpdate {
+        origin: Url,
+        token: Option<String>,
+        reference: PullRequestRefView,
+        comment_id: String,
+        kind: String,
+        body: String,
+        generation: u64,
+    },
+    PrThreadReply {
+        origin: Url,
+        token: Option<String>,
+        reference: PullRequestRefView,
+        thread_id: String,
+        body: String,
+        generation: u64,
+    },
+    PrSubmitReview {
+        origin: Url,
+        token: Option<String>,
+        reference: PullRequestRefView,
+        verdict: String,
+        body: String,
+        generation: u64,
+    },
+    PrLabelCandidates {
+        origin: Url,
+        token: Option<String>,
+        reference: PullRequestRefView,
+        generation: u64,
+    },
+    PrSetLabel {
+        origin: Url,
+        token: Option<String>,
+        reference: PullRequestRefView,
+        label: String,
+        applied: bool,
+        generation: u64,
+    },
+    PrReviewerCandidates {
+        origin: Url,
+        token: Option<String>,
+        reference: PullRequestRefView,
+        generation: u64,
+    },
+    PrRequestReviewer {
+        origin: Url,
+        token: Option<String>,
+        reference: PullRequestRefView,
+        reviewer_id: String,
+        requested: bool,
+        generation: u64,
+    },
     Devices {
         origin: Url,
         token: Option<String>,
@@ -745,6 +843,34 @@ enum Msg {
         generation: u64,
         forge: Option<ForgeInfoView>,
         result: Result<Vec<PullRequestView>, ApiError>,
+    },
+    PrDetailFetch {
+        number: i64,
+        generation: u64,
+        result: Result<PullRequestDetailView, ApiError>,
+    },
+    PrActivityFetch {
+        number: i64,
+        generation: u64,
+        result: Result<PrActivityView, ApiError>,
+    },
+    PrMutation {
+        number: i64,
+        kind: PrMutationKind,
+        /// Review-thread id for `ThreadReply` results (draft clearing).
+        thread_id: Option<String>,
+        generation: u64,
+        result: Result<(), ApiError>,
+    },
+    PrLabelCandidates {
+        number: i64,
+        generation: u64,
+        result: Result<Vec<PrLabelCandidateView>, ApiError>,
+    },
+    PrReviewerCandidates {
+        number: i64,
+        generation: u64,
+        result: Result<Vec<PrReviewerCandidateView>, ApiError>,
     },
     Devices {
         generation: u64,
@@ -1497,6 +1623,216 @@ fn spawn_command(
                     result,
                 }
             }
+            Command::PrDetailFetch {
+                origin,
+                token,
+                reference,
+                generation,
+            } => {
+                let number = reference.number;
+                let result =
+                    fetch_pull_request_detail(&origin, token.as_deref(), &reference).await;
+                Msg::PrDetailFetch {
+                    number,
+                    generation,
+                    result,
+                }
+            }
+            Command::PrActivityFetch {
+                origin,
+                token,
+                reference,
+                generation,
+            } => {
+                let number = reference.number;
+                let result =
+                    fetch_pull_request_activity(&origin, token.as_deref(), &reference).await;
+                Msg::PrActivityFetch {
+                    number,
+                    generation,
+                    result,
+                }
+            }
+            Command::PrCommentPost {
+                origin,
+                token,
+                reference,
+                body,
+                generation,
+            } => {
+                let number = reference.number;
+                let result =
+                    post_pull_request_comment(&origin, token.as_deref(), &reference, &body).await;
+                Msg::PrMutation {
+                    number,
+                    kind: PrMutationKind::CommentPost,
+                    thread_id: None,
+                    generation,
+                    result,
+                }
+            }
+            Command::PrCommentUpdate {
+                origin,
+                token,
+                reference,
+                comment_id,
+                kind,
+                body,
+                generation,
+            } => {
+                let number = reference.number;
+                let result = update_pull_request_comment(
+                    &origin,
+                    token.as_deref(),
+                    &reference,
+                    &comment_id,
+                    &kind,
+                    &body,
+                )
+                .await;
+                Msg::PrMutation {
+                    number,
+                    kind: PrMutationKind::CommentUpdate,
+                    thread_id: None,
+                    generation,
+                    result,
+                }
+            }
+            Command::PrThreadReply {
+                origin,
+                token,
+                reference,
+                thread_id,
+                body,
+                generation,
+            } => {
+                let number = reference.number;
+                let result = reply_pull_request_thread(
+                    &origin,
+                    token.as_deref(),
+                    &reference,
+                    &thread_id,
+                    &body,
+                )
+                .await;
+                Msg::PrMutation {
+                    number,
+                    kind: PrMutationKind::ThreadReply,
+                    thread_id: Some(thread_id),
+                    generation,
+                    result,
+                }
+            }
+            Command::PrSubmitReview {
+                origin,
+                token,
+                reference,
+                verdict,
+                body,
+                generation,
+            } => {
+                let number = reference.number;
+                let result = submit_pull_request_review(
+                    &origin,
+                    token.as_deref(),
+                    &reference,
+                    &verdict,
+                    &body,
+                )
+                .await;
+                Msg::PrMutation {
+                    number,
+                    kind: PrMutationKind::SubmitReview,
+                    thread_id: None,
+                    generation,
+                    result,
+                }
+            }
+            Command::PrLabelCandidates {
+                origin,
+                token,
+                reference,
+                generation,
+            } => {
+                let number = reference.number;
+                let result =
+                    fetch_pull_request_label_candidates(&origin, token.as_deref(), &reference)
+                        .await;
+                Msg::PrLabelCandidates {
+                    number,
+                    generation,
+                    result,
+                }
+            }
+            Command::PrSetLabel {
+                origin,
+                token,
+                reference,
+                label,
+                applied,
+                generation,
+            } => {
+                let number = reference.number;
+                let result = set_pull_request_labels(
+                    &origin,
+                    token.as_deref(),
+                    &reference,
+                    std::slice::from_ref(&label),
+                    applied,
+                )
+                .await;
+                Msg::PrMutation {
+                    number,
+                    kind: PrMutationKind::SetLabel,
+                    thread_id: None,
+                    generation,
+                    result,
+                }
+            }
+            Command::PrReviewerCandidates {
+                origin,
+                token,
+                reference,
+                generation,
+            } => {
+                let number = reference.number;
+                let result = fetch_pull_request_reviewer_candidates(
+                    &origin,
+                    token.as_deref(),
+                    &reference,
+                )
+                .await;
+                Msg::PrReviewerCandidates {
+                    number,
+                    generation,
+                    result,
+                }
+            }
+            Command::PrRequestReviewer {
+                origin,
+                token,
+                reference,
+                reviewer_id,
+                requested,
+                generation,
+            } => {
+                let number = reference.number;
+                let result = request_pull_request_reviewers(
+                    &origin,
+                    token.as_deref(),
+                    &reference,
+                    std::slice::from_ref(&reviewer_id),
+                    requested,
+                )
+                .await;
+                Msg::PrMutation {
+                    number,
+                    kind: PrMutationKind::RequestReviewer,
+                    thread_id: None,
+                    generation,
+                    result,
+                }
+            }
             Command::Devices {
                 origin,
                 token,
@@ -1926,6 +2262,20 @@ pub struct MobileApp {
     pr_items: Vec<PullRequestView>,
     pr_error: Option<String>,
     pr_loaded_for: Option<i64>,
+    // Pull-request detail screen state (one PR at a time).
+    pr_detail_ref: Option<PullRequestRefView>,
+    pr_detail: Option<PullRequestDetailView>,
+    pr_activity: Option<PrActivityView>,
+    pr_detail_error: Option<String>,
+    pr_compose: String,
+    pr_review_body: String,
+    pr_reply_drafts: std::collections::HashMap<String, String>,
+    /// (comment_id, update kind) being edited inline, if any.
+    pr_edit: Option<(String, String)>,
+    pr_edit_draft: String,
+    pr_label_candidates: Option<Vec<PrLabelCandidateView>>,
+    pr_reviewer_candidates: Option<Vec<PrReviewerCandidateView>>,
+    pr_picker: Option<PrPicker>,
     // Devices: host listing/sessions, the selected open device, its live
     // texture and the typed-text field for `device.action`.
     devices: Option<DeviceListingView>,
@@ -2145,6 +2495,18 @@ impl MobileApp {
             pr_items: Vec::new(),
             pr_error: None,
             pr_loaded_for: None,
+            pr_detail_ref: None,
+            pr_detail: None,
+            pr_activity: None,
+            pr_detail_error: None,
+            pr_compose: String::new(),
+            pr_review_body: String::new(),
+            pr_reply_drafts: std::collections::HashMap::new(),
+            pr_edit: None,
+            pr_edit_draft: String::new(),
+            pr_label_candidates: None,
+            pr_reviewer_candidates: None,
+            pr_picker: None,
             devices: None,
             devices_error: None,
             device_for: None,
@@ -2693,6 +3055,14 @@ impl MobileApp {
         self.pr_items.clear();
         self.pr_error = None;
         self.pr_loaded_for = None;
+        self.pr_detail_ref = None;
+        self.pr_detail = None;
+        self.pr_activity = None;
+        self.pr_detail_error = None;
+        self.pr_label_candidates = None;
+        self.pr_reviewer_candidates = None;
+        self.pr_picker = None;
+        self.pr_edit = None;
         self.reset_devices_state();
         self.workflow_definitions = None;
         self.workflows_loaded = false;
@@ -3426,6 +3796,261 @@ impl MobileApp {
             terminal_id: terminal_id.to_string(),
             command,
             generation,
+        });
+    }
+
+    /// Open the detail screen for one PR row (ref resolved from the
+    /// thread's project + forge info, falling back to the row's URL —
+    /// the forge-info endpoint carries no repository for GitHub).
+    fn open_pull_request_detail(&mut self, thread_id: i64, row: &PullRequestView) {
+        let from_url = pr_repository_from_url(&row.url);
+        let repository = self
+            .pr_forge
+            .as_ref()
+            .and_then(|forge| forge.repository.clone())
+            .map(|repo| repo.trim().to_string())
+            .filter(|repo| !repo.is_empty())
+            .or_else(|| from_url.as_ref().map(|(repo, _)| repo.clone()));
+        let Some(repository) = repository else {
+            self.notice = Some(
+                "Repository unknown for this checkout — cannot open the pull request detail."
+                    .to_string(),
+            );
+            return;
+        };
+        let Some(project_id) = self.thread_project_id(thread_id) else {
+            self.notice =
+                Some("Project unknown for this thread — cannot open the pull request detail.".to_string());
+            return;
+        };
+        let number = row.number;
+        let host = self
+            .pr_forge
+            .as_ref()
+            .and_then(|forge| forge.host.clone())
+            .map(|host| host.trim().to_string())
+            .filter(|host| !host.is_empty())
+            .or_else(|| from_url.map(|(_, host)| host));
+        self.pr_detail_ref = Some(PullRequestRefView {
+            project_id,
+            repository,
+            number,
+            host,
+        });
+        self.pr_detail = None;
+        self.pr_activity = None;
+        self.pr_detail_error = None;
+        self.pr_label_candidates = None;
+        self.pr_reviewer_candidates = None;
+        self.pr_picker = None;
+        self.pr_edit = None;
+        self.pr_edit_draft.clear();
+        self.screen = Screen::PullRequestDetail(thread_id);
+        self.fetch_pr_bundle();
+    }
+
+    fn pr_ref_for_spawn(&self) -> Option<(Url, PullRequestRefView)> {
+        let reference = self.pr_detail_ref.clone()?;
+        let (Some(origin), true) = (self.origin.clone(), self.ready()) else {
+            return None;
+        };
+        Some((origin, reference))
+    }
+
+    /// Fetch detail + activity for the open PR (each single-flight).
+    fn fetch_pr_bundle(&mut self) {
+        let Some((origin, reference)) = self.pr_ref_for_spawn() else {
+            return;
+        };
+        let generation = self.generation;
+        if !self.busy("pr-detail") {
+            self.pending.insert("pr-detail".into());
+            self.spawn(Command::PrDetailFetch {
+                origin: origin.clone(),
+                token: self.token.clone(),
+                reference: reference.clone(),
+                generation,
+            });
+        }
+        if !self.busy("pr-activity") {
+            self.pending.insert("pr-activity".into());
+            self.spawn(Command::PrActivityFetch {
+                origin,
+                token: self.token.clone(),
+                reference,
+                generation,
+            });
+        }
+    }
+
+    fn fetch_pr_candidates(&mut self) {
+        let Some((origin, reference)) = self.pr_ref_for_spawn() else {
+            return;
+        };
+        let generation = self.generation;
+        match self.pr_picker {
+            Some(PrPicker::Labels) if !self.busy("pr-label-candidates") => {
+                self.pending.insert("pr-label-candidates".into());
+                self.spawn(Command::PrLabelCandidates {
+                    origin,
+                    token: self.token.clone(),
+                    reference,
+                    generation,
+                });
+            }
+            Some(PrPicker::Reviewers) if !self.busy("pr-reviewer-candidates") => {
+                self.pending.insert("pr-reviewer-candidates".into());
+                self.spawn(Command::PrReviewerCandidates {
+                    origin,
+                    token: self.token.clone(),
+                    reference,
+                    generation,
+                });
+            }
+            _ => {}
+        }
+    }
+
+    fn pr_mutation_blocked(&mut self) -> bool {
+        if self.busy("pr-mutation") {
+            return true;
+        }
+        if !self.ready() || self.origin.is_none() {
+            self.set_error("Not connected. Reconnect from the Connection screen.");
+            self.screen = Screen::Connection;
+            true
+        } else {
+            false
+        }
+    }
+
+    fn pr_post_comment(&mut self) {
+        if self.pr_mutation_blocked() {
+            return;
+        }
+        if self.pr_compose.trim().is_empty() {
+            self.pr_detail_error = Some("Comment text is empty.".to_string());
+            return;
+        }
+        let Some((origin, reference)) = self.pr_ref_for_spawn() else {
+            return;
+        };
+        self.pending.insert("pr-mutation".into());
+        self.spawn(Command::PrCommentPost {
+            origin,
+            token: self.token.clone(),
+            reference,
+            body: self.pr_compose.clone(),
+            generation: self.generation,
+        });
+    }
+
+    fn pr_update_comment(&mut self, comment_id: &str, kind: &str) {
+        if self.pr_mutation_blocked() {
+            return;
+        }
+        if self.pr_edit_draft.trim().is_empty() {
+            self.pr_detail_error = Some("Comment text is empty.".to_string());
+            return;
+        }
+        let Some((origin, reference)) = self.pr_ref_for_spawn() else {
+            return;
+        };
+        self.pending.insert("pr-mutation".into());
+        self.spawn(Command::PrCommentUpdate {
+            origin,
+            token: self.token.clone(),
+            reference,
+            comment_id: comment_id.to_string(),
+            kind: kind.to_string(),
+            body: self.pr_edit_draft.clone(),
+            generation: self.generation,
+        });
+    }
+
+    fn pr_reply(&mut self, thread_id: &str) {
+        if self.pr_mutation_blocked() {
+            return;
+        }
+        let draft = self
+            .pr_reply_drafts
+            .get(thread_id)
+            .cloned()
+            .unwrap_or_default();
+        if draft.trim().is_empty() {
+            self.pr_detail_error = Some("Reply text is empty.".to_string());
+            return;
+        }
+        let Some((origin, reference)) = self.pr_ref_for_spawn() else {
+            return;
+        };
+        self.pending.insert("pr-mutation".into());
+        self.spawn(Command::PrThreadReply {
+            origin,
+            token: self.token.clone(),
+            reference,
+            thread_id: thread_id.to_string(),
+            body: draft,
+            generation: self.generation,
+        });
+    }
+
+    fn pr_submit_review_action(&mut self, verdict: &str) {
+        if self.pr_mutation_blocked() {
+            return;
+        }
+        if verdict != "approve" && self.pr_review_body.trim().is_empty() {
+            self.pr_detail_error =
+                Some("A comment or request-changes review needs text.".to_string());
+            return;
+        }
+        let Some((origin, reference)) = self.pr_ref_for_spawn() else {
+            return;
+        };
+        self.pending.insert("pr-mutation".into());
+        self.spawn(Command::PrSubmitReview {
+            origin,
+            token: self.token.clone(),
+            reference,
+            verdict: verdict.to_string(),
+            body: self.pr_review_body.clone(),
+            generation: self.generation,
+        });
+    }
+
+    fn pr_toggle_label(&mut self, label: &str, applied: bool) {
+        if self.pr_mutation_blocked() {
+            return;
+        }
+        let Some((origin, reference)) = self.pr_ref_for_spawn() else {
+            return;
+        };
+        self.pending.insert("pr-mutation".into());
+        self.spawn(Command::PrSetLabel {
+            origin,
+            token: self.token.clone(),
+            reference,
+            label: label.to_string(),
+            applied,
+            generation: self.generation,
+        });
+    }
+
+    fn pr_toggle_reviewer(&mut self, reviewer_id: &str, requested: bool) {
+        if self.pr_mutation_blocked() {
+            return;
+        }
+        let Some((origin, reference)) = self.pr_ref_for_spawn() else {
+            return;
+        };
+        self.pending.insert("pr-mutation".into());
+        self.spawn(Command::PrRequestReviewer {
+            origin,
+            token: self.token.clone(),
+            reference,
+            reviewer_id: reviewer_id.to_string(),
+            requested,
+            generation: self.generation,
         });
     }
 
@@ -6532,6 +7157,161 @@ impl MobileApp {
                         }
                     }
                 }
+                Msg::PrDetailFetch {
+                    number,
+                    generation,
+                    result,
+                } => {
+                    self.pending.remove("pr-detail");
+                    if generation != self.generation {
+                        continue;
+                    }
+                    if self.pr_detail_ref.as_ref().map(|r| r.number) != Some(number) {
+                        continue;
+                    }
+                    match result {
+                        Ok(detail) => {
+                            self.pr_detail = Some(detail);
+                            self.pr_detail_error = None;
+                        }
+                        Err(error) => {
+                            if error.unauthorized {
+                                self.on_unauthorized(error);
+                            } else {
+                                self.pr_detail_error = Some(error.message);
+                            }
+                        }
+                    }
+                }
+                Msg::PrActivityFetch {
+                    number,
+                    generation,
+                    result,
+                } => {
+                    self.pending.remove("pr-activity");
+                    if generation != self.generation {
+                        continue;
+                    }
+                    if self.pr_detail_ref.as_ref().map(|r| r.number) != Some(number) {
+                        continue;
+                    }
+                    match result {
+                        Ok(activity) => {
+                            self.pr_activity = Some(activity);
+                            self.pr_detail_error = None;
+                        }
+                        Err(error) => {
+                            if error.unauthorized {
+                                self.on_unauthorized(error);
+                            } else {
+                                self.pr_detail_error = Some(error.message);
+                            }
+                        }
+                    }
+                }
+                Msg::PrMutation {
+                    number,
+                    kind,
+                    thread_id: mutation_thread_id,
+                    generation,
+                    result,
+                } => {
+                    self.pending.remove("pr-mutation");
+                    if generation != self.generation {
+                        continue;
+                    }
+                    if self.pr_detail_ref.as_ref().map(|r| r.number) != Some(number) {
+                        continue;
+                    }
+                    match result {
+                        Ok(()) => {
+                            self.pr_detail_error = None;
+                            match kind {
+                                PrMutationKind::CommentPost => {
+                                    self.pr_compose.clear();
+                                    self.notice = Some("Comment posted.".into());
+                                }
+                                PrMutationKind::CommentUpdate => {
+                                    self.pr_edit = None;
+                                    self.pr_edit_draft.clear();
+                                    self.notice = Some("Comment updated.".into());
+                                }
+                                PrMutationKind::ThreadReply => {
+                                    if let Some(tid) = &mutation_thread_id {
+                                        self.pr_reply_drafts.remove(tid);
+                                    }
+                                    self.notice = Some("Reply posted.".into());
+                                }
+                                PrMutationKind::SubmitReview => {
+                                    self.pr_review_body.clear();
+                                    self.notice = Some("Review submitted.".into());
+                                }
+                                PrMutationKind::SetLabel => {
+                                    self.notice = Some("Labels updated.".into());
+                                }
+                                PrMutationKind::RequestReviewer => {
+                                    self.notice = Some("Reviewers updated.".into());
+                                }
+                            }
+                            self.fetch_pr_bundle();
+                            self.fetch_pr_candidates();
+                        }
+                        Err(error) => {
+                            if error.unauthorized {
+                                self.on_unauthorized(error);
+                            } else {
+                                // Drafts are kept for retry.
+                                self.pr_detail_error = Some(error.message);
+                            }
+                        }
+                    }
+                }
+                Msg::PrLabelCandidates {
+                    number,
+                    generation,
+                    result,
+                } => {
+                    self.pending.remove("pr-label-candidates");
+                    if generation != self.generation {
+                        continue;
+                    }
+                    if self.pr_detail_ref.as_ref().map(|r| r.number) != Some(number) {
+                        continue;
+                    }
+                    match result {
+                        Ok(candidates) => self.pr_label_candidates = Some(candidates),
+                        Err(error) => {
+                            if error.unauthorized {
+                                self.on_unauthorized(error);
+                            } else {
+                                self.pr_detail_error = Some(error.message);
+                            }
+                        }
+                    }
+                }
+                Msg::PrReviewerCandidates {
+                    number,
+                    generation,
+                    result,
+                } => {
+                    self.pending.remove("pr-reviewer-candidates");
+                    if generation != self.generation {
+                        continue;
+                    }
+                    if self.pr_detail_ref.as_ref().map(|r| r.number) != Some(number) {
+                        continue;
+                    }
+                    match result {
+                        Ok(candidates) => self.pr_reviewer_candidates = Some(candidates),
+                        Err(error) => {
+                            if error.unauthorized {
+                                self.on_unauthorized(error);
+                            } else {
+                                self.pr_detail_error = Some(error.message);
+                            }
+                        }
+                    }
+                }
                 Msg::Devices { generation, result } => {
                     self.pending.remove("devices");
                     if generation != self.generation {
@@ -6926,6 +7706,7 @@ impl MobileApp {
             | Screen::ThreadDiff(_)
             | Screen::ThreadFiles(_)
             | Screen::ThreadPullRequests(_)
+            | Screen::PullRequestDetail(_)
             | Screen::ThreadRunDiff { .. }
             | Screen::Diagnostics
             | Screen::AgentAwareness
@@ -7093,6 +7874,9 @@ impl eframe::App for MobileApp {
                 Screen::ThreadTerminal(thread_id) => self.show_thread_terminal(ui, thread_id),
                 Screen::ThreadPullRequests(thread_id) => {
                     self.show_thread_pull_requests(ui, thread_id)
+                }
+                Screen::PullRequestDetail(thread_id) => {
+                    self.show_pull_request_detail(ui, thread_id)
                 }
                 Screen::ThreadDevices(thread_id) => self.show_thread_devices(ui, thread_id),
                 Screen::ThreadSettings(thread_id) => self.show_thread_settings(ui, thread_id),
@@ -9355,12 +10139,16 @@ impl MobileApp {
             }
             return;
         }
+        let mut open_row: Option<PullRequestView> = None;
         egui::ScrollArea::vertical()
             .id_salt("thread-prs")
             .auto_shrink([false, false])
             .show(ui, |ui| {
                 for pr in &items {
                     ui.strong(format!("#{} {}", pr.number, pr.title));
+                    if big_button(ui, format!("View pull request #{}", pr.number), true) {
+                        open_row = Some(pr.clone());
+                    }
                     let state = if pr.is_draft {
                         format!("{} · draft", pr.state)
                     } else {
@@ -9397,6 +10185,501 @@ impl MobileApp {
                     ui.separator();
                 }
             });
+        if let Some(row) = open_row {
+            self.open_pull_request_detail(thread_id, &row);
+        }
+    }
+
+    fn show_pull_request_detail(&mut self, ui: &mut egui::Ui, thread_id: i64) {
+        let (back, refresh) = self.top_bar(
+            ui,
+            Some(&format!("‹ {}", self.tr("pull_requests"))),
+            &self.tr("pull_requests"),
+            true,
+        );
+        if back {
+            self.screen = Screen::ThreadPullRequests(thread_id);
+            return;
+        }
+        if refresh {
+            self.fetch_pr_bundle();
+            self.fetch_pr_candidates();
+            return;
+        }
+        let Some(reference) = self.pr_detail_ref.clone() else {
+            ui.label("No pull request selected.");
+            return;
+        };
+        // Start the bundle fetch when arriving without data (the open
+        // action already spawned it; this covers screen re-entry and
+        // an activity fetch that lost its race with the detail fetch).
+        if (self.pr_detail.is_none() || self.pr_activity.is_none())
+            && self.pr_detail_error.is_none()
+            && !self.busy("pr-detail")
+            && !self.busy("pr-activity")
+        {
+            self.fetch_pr_bundle();
+        }
+        if (self.busy("pr-detail") || self.busy("pr-activity")) && self.pr_detail.is_none() {
+            ui.horizontal(|ui| {
+                ui.spinner();
+                ui.label("Loading pull request…");
+            });
+        }
+        if let Some(error) = &self.pr_detail_error {
+            ui.colored_label(
+                Color32::from_rgb(230, 90, 70),
+                RichText::new(error).size(17.0),
+            );
+        }
+        if self.read_only() {
+            ui.colored_label(
+                Color32::from_rgb(230, 170, 60),
+                "Read-only session — you can view this pull request, but commenting, \
+                 reviewing, and label/reviewer changes are disabled here \
+                 (the host enforces this too).",
+            );
+        }
+        let detail = self.pr_detail.clone();
+        let activity = self.pr_activity.clone();
+        let label_candidates = self.pr_label_candidates.clone();
+        let reviewer_candidates = self.pr_reviewer_candidates.clone();
+        let picker = self.pr_picker;
+        let busy_mutation = self.busy("pr-mutation");
+        let can_write = !self.read_only() && !busy_mutation;
+
+        enum PrUiAction {
+            PostComment,
+            UpdateComment(String, String),
+            ReplyThread(String),
+            SubmitReview(String),
+            ToggleLabel(String, bool),
+            ToggleReviewer(String, bool),
+            TogglePicker(PrPicker),
+        }
+        let mut action: Option<PrUiAction> = None;
+
+        egui::ScrollArea::vertical()
+            .id_salt("pr-detail")
+            .auto_shrink([false, false])
+            .show(ui, |ui| {
+                if let Some(detail) = &detail {
+                    ui.strong(format!("#{} {}", detail.number, detail.title));
+                    let state_line = if detail.is_draft {
+                        format!("{} · draft", detail.state)
+                    } else {
+                        detail.state.clone()
+                    };
+                    ui.small(format!(
+                        "{state_line} · {} → {}",
+                        detail.head_branch, detail.base_branch
+                    ));
+                    if let Some(author) = &detail.author
+                        && !author.login.trim().is_empty()
+                    {
+                        ui.small(format!("by {}", author.login));
+                    }
+                    ui.small(format!(
+                        "+{} −{} · {} file{}",
+                        detail.additions,
+                        detail.deletions,
+                        detail.changed_files,
+                        if detail.changed_files == 1 { "" } else { "s" }
+                    ));
+                    if !detail.url.trim().is_empty() {
+                        ui.add(
+                            egui::Label::new(RichText::new(&detail.url).size(14.0))
+                                .wrap_mode(egui::TextWrapMode::Wrap)
+                                .selectable(true),
+                        );
+                    }
+                    if !detail.body.trim().is_empty() {
+                        ui.separator();
+                        egui::CollapsingHeader::new("Description")
+                            .id_salt("pr-detail-body")
+                            .default_open(true)
+                            .show(ui, |ui| {
+                                ui.add(
+                                    egui::Label::new(RichText::new(&detail.body).size(16.0))
+                                        .wrap_mode(egui::TextWrapMode::Wrap)
+                                        .selectable(true),
+                                );
+                            });
+                    }
+
+                    // Labels + picker.
+                    ui.separator();
+                    ui.strong("Labels");
+                    if detail.labels.is_empty() {
+                        ui.small("(none)");
+                    } else {
+                        ui.small(
+                            detail
+                                .labels
+                                .iter()
+                                .map(|label| label.name.as_str())
+                                .collect::<Vec<_>>()
+                                .join(", "),
+                        );
+                    }
+                    if detail.viewer_permissions.labels && can_write {
+                        if big_button(
+                            ui,
+                            if picker == Some(PrPicker::Labels) {
+                                "Done editing labels"
+                            } else {
+                                "Edit labels"
+                            },
+                            true,
+                        ) {
+                            action = Some(PrUiAction::TogglePicker(PrPicker::Labels));
+                        }
+                    }
+                    if picker == Some(PrPicker::Labels) {
+                        match &label_candidates {
+                            Some(candidates) => {
+                                for candidate in candidates {
+                                    let mark = if candidate.is_applied { "[x]" } else { "[ ]" };
+                                    let label = format!("{mark} {}", candidate.name);
+                                    if big_button(ui, label, can_write) {
+                                        action = Some(PrUiAction::ToggleLabel(
+                                            candidate.name.clone(),
+                                            !candidate.is_applied,
+                                        ));
+                                    }
+                                }
+                            }
+                            None => {
+                                ui.horizontal(|ui| {
+                                    ui.spinner();
+                                    ui.label("Loading labels…");
+                                });
+                            }
+                        }
+                    }
+
+                    // Reviewers + picker.
+                    ui.separator();
+                    ui.strong("Reviewers");
+                    if detail.reviewers.is_empty() {
+                        ui.small("(none requested)");
+                    } else {
+                        ui.small(
+                            detail
+                                .reviewers
+                                .iter()
+                                .map(|r| r.login.as_str())
+                                .collect::<Vec<_>>()
+                                .join(", "),
+                        );
+                    }
+                    if detail.viewer_permissions.request_reviewers && can_write {
+                        if big_button(
+                            ui,
+                            if picker == Some(PrPicker::Reviewers) {
+                                "Done requesting reviewers"
+                            } else {
+                                "Request reviewers"
+                            },
+                            true,
+                        ) {
+                            action = Some(PrUiAction::TogglePicker(PrPicker::Reviewers));
+                        }
+                    }
+                    if picker == Some(PrPicker::Reviewers) {
+                        match &reviewer_candidates {
+                            Some(candidates) => {
+                                for candidate in candidates {
+                                    let name = if candidate.name.trim().is_empty() {
+                                        candidate.login.clone()
+                                    } else {
+                                        format!("{} ({})", candidate.login, candidate.name)
+                                    };
+                                    let label = if candidate.is_requested {
+                                        format!("Requested: {name}")
+                                    } else {
+                                        format!("Request: {name}")
+                                    };
+                                    if big_button(ui, label, can_write) {
+                                        action = Some(PrUiAction::ToggleReviewer(
+                                            candidate.id.clone(),
+                                            !candidate.is_requested,
+                                        ));
+                                    }
+                                }
+                            }
+                            None => {
+                                ui.horizontal(|ui| {
+                                    ui.spinner();
+                                    ui.label("Loading reviewers…");
+                                });
+                            }
+                        }
+                    }
+
+                    // Checks.
+                    if !detail.checks.is_empty() {
+                        ui.separator();
+                        ui.strong("Checks");
+                        for check in &detail.checks {
+                            let lowered = check.status.to_ascii_lowercase();
+                            let color = if lowered.contains("fail") || lowered.contains("error") {
+                                Color32::from_rgb(230, 90, 70)
+                            } else if lowered.contains("success") || lowered.contains("pass") {
+                                Color32::from_rgb(70, 190, 110)
+                            } else {
+                                Color32::GRAY
+                            };
+                            ui.colored_label(
+                                color,
+                                RichText::new(format!("{} — {}", check.name, check.status))
+                                    .size(15.0),
+                            );
+                        }
+                    }
+
+                    // Review verdicts.
+                    if !detail.viewer_permissions.verdicts.is_empty() && can_write {
+                        ui.separator();
+                        ui.strong("Review");
+                        ui.add(
+                            egui::TextEdit::multiline(&mut self.pr_review_body)
+                                .hint_text("Review summary (required unless approving)")
+                                .desired_rows(3)
+                                .desired_width(f32::INFINITY),
+                        );
+                        for verdict in &detail.viewer_permissions.verdicts {
+                            let label = match verdict.as_str() {
+                                "approve" => "Approve",
+                                "request-changes" => "Request changes",
+                                _ => "Comment",
+                            };
+                            if big_button(ui, label, can_write) {
+                                action =
+                                    Some(PrUiAction::SubmitReview(verdict.clone()));
+                            }
+                        }
+                    }
+                }
+
+                if let Some(activity) = &activity {
+                    // Review threads.
+                    if !activity.review_threads.is_empty() {
+                        ui.separator();
+                        egui::CollapsingHeader::new(format!(
+                            "Review threads ({})",
+                            activity.review_threads.len()
+                        ))
+                        .id_salt("pr-review-threads")
+                        .default_open(true)
+                        .show(ui, |ui| {
+                            for thread in &activity.review_threads {
+                                let where_line = match thread.line {
+                                    Some(line) => {
+                                        format!("{}:{}", thread.path, line)
+                                    }
+                                    None => thread.path.clone(),
+                                };
+                                let mut header = where_line;
+                                if thread.is_resolved {
+                                    header.push_str(" · resolved");
+                                }
+                                if thread.is_outdated {
+                                    header.push_str(" · outdated");
+                                }
+                                egui::CollapsingHeader::new(header)
+                                    .id_salt(format!("pr-thread-{}", thread.id))
+                                    .default_open(true)
+                                    .show(ui, |ui| {
+                                        for comment in &thread.comments {
+                                            let who = comment
+                                                .author
+                                                .as_ref()
+                                                .map(|a| a.login.clone())
+                                                .unwrap_or_default();
+                                            ui.small(format!("{} · {}", who, comment.created_at));
+                                            if self.pr_edit.as_ref().is_some_and(|(id, _)| {
+                                                *id == comment.id
+                                            }) {
+                                                ui.add(
+                                                    egui::TextEdit::multiline(
+                                                        &mut self.pr_edit_draft,
+                                                    )
+                                                    .desired_rows(3)
+                                                    .desired_width(f32::INFINITY),
+                                                );
+                                                ui.horizontal(|ui| {
+                                                    if big_button(ui, "Save edit", can_write) {
+                                                        action = Some(
+                                                            PrUiAction::UpdateComment(
+                                                                comment.id.clone(),
+                                                                "review-comment".to_string(),
+                                                            ),
+                                                        );
+                                                    }
+                                                    if big_button(ui, "Cancel", true) {
+                                                        self.pr_edit = None;
+                                                        self.pr_edit_draft.clear();
+                                                    }
+                                                });
+                                            } else {
+                                                ui.add(
+                                                    egui::Label::new(
+                                                        RichText::new(&comment.body).size(16.0),
+                                                    )
+                                                    .wrap_mode(egui::TextWrapMode::Wrap)
+                                                    .selectable(true),
+                                                );
+                                                if can_write
+                                                    && comment.can_edit == Some(true)
+                                                    && big_button(ui, "Edit", true)
+                                                {
+                                                    self.pr_edit =
+                                                        Some((comment.id.clone(), "review-comment".to_string()));
+                                                    self.pr_edit_draft = comment.body.clone();
+                                                }
+                                            }
+                                        }
+                                        if can_write {
+                                            let draft = self
+                                                .pr_reply_drafts
+                                                .entry(thread.id.clone())
+                                                .or_default();
+                                            ui.add(
+                                                egui::TextEdit::singleline(draft)
+                                                    .hint_text("Reply in this thread…")
+                                                    .desired_width(f32::INFINITY),
+                                            );
+                                            if big_button(ui, "Reply", can_write) {
+                                                action = Some(PrUiAction::ReplyThread(
+                                                    thread.id.clone(),
+                                                ));
+                                            }
+                                        }
+                                    });
+                            }
+                        });
+                    }
+
+                    // Top-level comments + compose.
+                    ui.separator();
+                    egui::CollapsingHeader::new(format!(
+                        "Comments ({})",
+                        activity.comments.len()
+                    ))
+                    .id_salt("pr-comments")
+                    .default_open(true)
+                    .show(ui, |ui| {
+                        for comment in &activity.comments {
+                            let who = comment
+                                .author
+                                .as_ref()
+                                .map(|a| a.login.clone())
+                                .unwrap_or_default();
+                            let kind_label = if comment.kind == "review" {
+                                " · review"
+                            } else {
+                                ""
+                            };
+                            ui.small(format!(
+                                "{} · {}{kind_label}",
+                                who, comment.created_at
+                            ));
+                            if self.pr_edit.as_ref().is_some_and(|(id, _)| *id == comment.id) {
+                                ui.add(
+                                    egui::TextEdit::multiline(&mut self.pr_edit_draft)
+                                        .desired_rows(3)
+                                        .desired_width(f32::INFINITY),
+                                );
+                                ui.horizontal(|ui| {
+                                    if big_button(ui, "Save edit", can_write) {
+                                        action = Some(PrUiAction::UpdateComment(
+                                            comment.id.clone(),
+                                            comment.update_kind().to_string(),
+                                        ));
+                                    }
+                                    if big_button(ui, "Cancel", true) {
+                                        self.pr_edit = None;
+                                        self.pr_edit_draft.clear();
+                                    }
+                                });
+                            } else {
+                                ui.add(
+                                    egui::Label::new(RichText::new(&comment.body).size(16.0))
+                                        .wrap_mode(egui::TextWrapMode::Wrap)
+                                        .selectable(true),
+                                );
+                                if can_write && big_button(ui, "Edit", true) {
+                                    self.pr_edit = Some((
+                                        comment.id.clone(),
+                                        comment.update_kind().to_string(),
+                                    ));
+                                    self.pr_edit_draft = comment.body.clone();
+                                }
+                            }
+                            ui.separator();
+                        }
+                        if can_write {
+                            ui.add(
+                                egui::TextEdit::multiline(&mut self.pr_compose)
+                                    .hint_text("Add a comment…")
+                                    .desired_rows(3)
+                                    .desired_width(f32::INFINITY),
+                            );
+                            if big_button(ui, "Post comment", can_write) {
+                                action = Some(PrUiAction::PostComment);
+                            }
+                        }
+                    });
+                    if activity.comments_truncated || activity.review_threads_truncated {
+                        ui.small("Some comments/threads were truncated by the host.");
+                    }
+
+                    // Commits.
+                    if !activity.commits.is_empty() {
+                        ui.separator();
+                        ui.strong("Commits");
+                        for commit in &activity.commits {
+                            let short: String =
+                                commit.oid.chars().take(12).collect();
+                            ui.small(format!("{short} {}", commit.message_headline));
+                        }
+                    }
+                } else if detail.is_some() {
+                    ui.separator();
+                    ui.small("Loading comments…");
+                }
+            });
+
+        if self.busy("pr-mutation") {
+            ui.spinner();
+        }
+        match action {
+            Some(PrUiAction::PostComment) => self.pr_post_comment(),
+            Some(PrUiAction::UpdateComment(id, kind)) => self.pr_update_comment(&id, &kind),
+            Some(PrUiAction::ReplyThread(thread_id)) => self.pr_reply(&thread_id),
+            Some(PrUiAction::SubmitReview(verdict)) => {
+                self.pr_submit_review_action(&verdict)
+            }
+            Some(PrUiAction::ToggleLabel(label, applied)) => {
+                self.pr_toggle_label(&label, applied)
+            }
+            Some(PrUiAction::ToggleReviewer(id, requested)) => {
+                self.pr_toggle_reviewer(&id, requested)
+            }
+            Some(PrUiAction::TogglePicker(which)) => {
+                self.pr_picker = if self.pr_picker == Some(which) {
+                    None
+                } else {
+                    Some(which)
+                };
+                if self.pr_picker.is_some() {
+                    self.fetch_pr_candidates();
+                }
+            }
+            None => {}
+        }
+        let _ = reference;
     }
 
     fn show_thread_devices(&mut self, ui: &mut egui::Ui, thread_id: i64) {
@@ -9643,6 +10926,7 @@ impl MobileApp {
             | Screen::ThreadPullRequests(id)
             | Screen::ThreadDevices(id)
             | Screen::ThreadSettings(id) => Screen::Thread(id),
+            Screen::PullRequestDetail(id) => Screen::ThreadPullRequests(id),
             Screen::ThreadRunDiff { thread_id, .. } => Screen::Thread(thread_id),
             Screen::Diagnostics => Screen::MobileSettings,
         };

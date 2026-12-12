@@ -3483,6 +3483,543 @@ pub async fn fetch_thread_pull_requests(
     .await
 }
 
+/// Reference to one pull/merge request, in the shape the `pullRequests.*`
+/// WS methods resolve (`resolve_ref`): project + repository + number
+/// (+ optional host). `projectId` travels as a string, like the web UI.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PullRequestRefView {
+    pub project_id: i64,
+    pub repository: String,
+    pub number: i64,
+    pub host: Option<String>,
+}
+
+impl PullRequestRefView {
+    pub fn payload(&self) -> Value {
+        let mut payload = serde_json::json!({
+            "projectId": self.project_id.to_string(),
+            "number": self.number,
+            "repository": self.repository,
+        });
+        if let Some(host) = self.host.as_deref().map(str::trim).filter(|h| !h.is_empty()) {
+            payload["host"] = Value::String(host.to_string());
+        }
+        payload
+    }
+}
+
+#[derive(Debug, Clone, Default, Deserialize, PartialEq, Eq)]
+pub struct PrActorView {
+    #[serde(default)]
+    pub login: String,
+    #[serde(default)]
+    pub name: String,
+}
+
+/// One label on a PR detail (`pullRequests.detail` → `labels[]`).
+#[derive(Debug, Clone, Default, Deserialize, PartialEq, Eq)]
+pub struct PrLabelView {
+    #[serde(default)]
+    pub name: String,
+    #[serde(default)]
+    pub color: Option<String>,
+}
+
+/// One status check on a PR detail (`pullRequests.detail` → `checks[]`).
+#[derive(Debug, Clone, Default, Deserialize, PartialEq, Eq)]
+pub struct PrCheckView {
+    #[serde(default)]
+    pub name: String,
+    #[serde(default)]
+    pub status: String,
+}
+
+/// `pullRequests.detail` (GitHub-shaped; other forges answer the same
+/// field names): the fields the mobile detail screen renders.
+#[derive(Debug, Clone, Default, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct PullRequestDetailView {
+    pub number: i64,
+    #[serde(default)]
+    pub title: String,
+    #[serde(default)]
+    pub body: String,
+    #[serde(default)]
+    pub url: String,
+    #[serde(default)]
+    pub state: String,
+    #[serde(default)]
+    pub is_draft: bool,
+    #[serde(default)]
+    pub author: Option<PrActorView>,
+    #[serde(default)]
+    pub additions: i64,
+    #[serde(default)]
+    pub deletions: i64,
+    #[serde(default)]
+    pub changed_files: i64,
+    #[serde(default)]
+    pub head_branch: String,
+    #[serde(default)]
+    pub base_branch: String,
+    #[serde(default)]
+    pub labels: Vec<PrLabelView>,
+    #[serde(default)]
+    pub reviewers: Vec<PrActorView>,
+    #[serde(default)]
+    pub checks: Vec<PrCheckView>,
+    #[serde(default)]
+    pub viewer_permissions: PrViewerPermissionsView,
+}
+
+#[derive(Debug, Clone, Default, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct PrViewerPermissionsView {
+    #[serde(default)]
+    pub verdicts: Vec<String>,
+    #[serde(default)]
+    pub labels: bool,
+    #[serde(default)]
+    pub request_reviewers: bool,
+    #[serde(default)]
+    pub comment: bool,
+    #[serde(default)]
+    pub resolve: bool,
+}
+
+/// One top-level comment/review from `pullRequests.activity` → `comments[]`.
+#[derive(Debug, Clone, Default, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct PrIssueCommentView {
+    #[serde(default)]
+    pub id: String,
+    /// `issue-comment` or `review` (the server's activity kinds).
+    #[serde(default)]
+    pub kind: String,
+    #[serde(default)]
+    pub author: Option<PrActorView>,
+    #[serde(default)]
+    pub body: String,
+    #[serde(default)]
+    pub created_at: String,
+    /// The server emits explicit `null` when a comment has no URL.
+    #[serde(default)]
+    pub url: Option<String>,
+}
+
+impl PrIssueCommentView {
+    /// The `kind` string `pullRequests.updateComment` expects.
+    pub fn update_kind(&self) -> &'static str {
+        if self.kind == "review" {
+            "review-comment"
+        } else {
+            "issue-comment"
+        }
+    }
+}
+
+/// One comment inside a review thread (activity `reviewThreads[].comments[]`).
+#[derive(Debug, Clone, Default, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct PrThreadCommentView {
+    #[serde(default)]
+    pub id: String,
+    #[serde(default)]
+    pub author: Option<PrActorView>,
+    #[serde(default)]
+    pub body: String,
+    #[serde(default)]
+    pub created_at: String,
+    #[serde(default)]
+    pub can_edit: Option<bool>,
+}
+
+/// One review thread from `pullRequests.activity` → `reviewThreads[]`.
+#[derive(Debug, Clone, Default, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct PrReviewThreadView {
+    #[serde(default)]
+    pub id: String,
+    #[serde(default)]
+    pub path: String,
+    #[serde(default)]
+    pub line: Option<i64>,
+    #[serde(default)]
+    pub side: String,
+    #[serde(default)]
+    pub is_resolved: bool,
+    #[serde(default)]
+    pub is_outdated: bool,
+    #[serde(default)]
+    pub comments: Vec<PrThreadCommentView>,
+}
+
+/// One commit from `pullRequests.activity` → `commits[]`.
+#[derive(Debug, Clone, Default, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct PrCommitView {
+    #[serde(default)]
+    pub oid: String,
+    #[serde(default)]
+    pub message_headline: String,
+}
+
+/// `pullRequests.activity`: comments, review threads, and commits.
+#[derive(Debug, Clone, Default, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct PrActivityView {
+    #[serde(default)]
+    pub comments: Vec<PrIssueCommentView>,
+    #[serde(default)]
+    pub review_threads: Vec<PrReviewThreadView>,
+    #[serde(default)]
+    pub commits: Vec<PrCommitView>,
+    #[serde(default)]
+    pub comments_truncated: bool,
+    #[serde(default)]
+    pub review_threads_truncated: bool,
+}
+
+#[derive(Debug, Clone, Default, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct PrLabelCandidateView {
+    #[serde(default)]
+    pub name: String,
+    /// The host emits explicit `null` for fewer-than-known colors/text.
+    #[serde(default)]
+    pub color: Option<String>,
+    #[serde(default)]
+    pub description: Option<String>,
+    #[serde(default)]
+    pub is_applied: bool,
+}
+
+#[derive(Debug, Clone, Default, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct PrReviewerCandidateView {
+    #[serde(default)]
+    pub id: String,
+    #[serde(default)]
+    pub kind: String,
+    #[serde(default)]
+    pub login: String,
+    #[serde(default)]
+    pub name: String,
+    #[serde(default)]
+    pub is_requested: bool,
+}
+
+/// Derive `(repository, host)` from a pull-request URL. The forge-info
+/// endpoint carries no repository for GitHub, but every list row has
+/// its canonical URL (`https://github.com/<owner>/<repo>/pull/<n>`,
+/// GitLab `…/<group>/…/<repo>/-/merge_requests/<n>`), which resolves
+/// the same `owner/repo` the host's `resolve_ref` expects (it
+/// case-insensitively re-derives it from the git remote anyway).
+pub fn pr_repository_from_url(url: &str) -> Option<(String, String)> {
+    let parsed = reqwest::Url::parse(url.trim()).ok()?;
+    let host = parsed.host_str()?.to_string();
+    let segments: Vec<&str> = parsed
+        .path_segments()?
+        .filter(|segment| !segment.is_empty())
+        .collect();
+    if segments.len() < 2 {
+        return None;
+    }
+    let repository = if segments.len() >= 3 && segments[segments.len() - 3] == "-" {
+        segments[..segments.len() - 3].join("/")
+    } else if segments.len() >= 3
+        && matches!(
+            segments[2],
+            "pull" | "pulls" | "merge_requests" | "merge-requests"
+        )
+    {
+        format!("{}/{}", segments[0], segments[1])
+    } else {
+        format!("{}/{}", segments[0], segments[1])
+    };
+    if repository.is_empty() || repository.contains('/') == false {
+        return None;
+    }
+    Some((repository, host))
+}
+
+/// The host emits explicit JSON `null` for absent optional strings
+/// (author names, urls, …) where the views above declare plain
+/// `String` with `#[serde(default)]` (which handles missing keys,
+/// not nulls). Strip null-valued object entries before parsing;
+/// every `Option<…>` view field treats absent and null identically.
+fn strip_pr_nulls(value: &mut Value) {
+    match value {
+        Value::Object(map) => {
+            map.retain(|_, entry| !entry.is_null());
+            for entry in map.values_mut() {
+                strip_pr_nulls(entry);
+            }
+        }
+        Value::Array(items) => {
+            for item in items {
+                strip_pr_nulls(item);
+            }
+        }
+        _ => {}
+    }
+}
+
+fn parse_pr_value<T: serde::de::DeserializeOwned>(mut value: Value, what: &str) -> Result<T, ApiError> {
+    strip_pr_nulls(&mut value);
+    serde_json::from_value(value).map_err(|e| api_err(format!("Could not parse {what}: {e}")))
+}
+
+/// `pullRequests.detail` over WS.
+pub async fn fetch_pull_request_detail(
+    origin: &Url,
+    token: Option<&str>,
+    reference: &PullRequestRefView,
+) -> Result<PullRequestDetailView, ApiError> {
+    let value = ws_rpc_call(
+        origin,
+        token,
+        "pullRequests.detail",
+        reference.payload(),
+        WS_OVERALL_TIMEOUT,
+    )
+    .await?;
+    parse_pr_value(value, "the pull request detail")
+}
+
+/// `pullRequests.activity` over WS (comments + review threads + commits).
+pub async fn fetch_pull_request_activity(
+    origin: &Url,
+    token: Option<&str>,
+    reference: &PullRequestRefView,
+) -> Result<PrActivityView, ApiError> {
+    let value = ws_rpc_call(
+        origin,
+        token,
+        "pullRequests.activity",
+        reference.payload(),
+        WS_OVERALL_TIMEOUT,
+    )
+    .await?;
+    parse_pr_value(value, "the pull request activity")
+}
+
+fn pr_comment_body_checked(body: &str) -> Result<String, ApiError> {
+    let body = body.trim();
+    if body.is_empty() {
+        return Err(api_err("Comment text is empty."));
+    }
+    Ok(body.to_string())
+}
+
+fn pr_ref_body_payload(reference: &PullRequestRefView, body: &str) -> Value {
+    let mut payload = reference.payload();
+    payload["body"] = Value::String(body.to_string());
+    payload
+}
+
+/// Post a top-level PR comment (`pullRequests.comment`).
+pub async fn post_pull_request_comment(
+    origin: &Url,
+    token: Option<&str>,
+    reference: &PullRequestRefView,
+    body: &str,
+) -> Result<(), ApiError> {
+    let body = pr_comment_body_checked(body)?;
+    ws_rpc_call(
+        origin,
+        token,
+        "pullRequests.comment",
+        pr_ref_body_payload(reference, &body),
+        WS_OVERALL_TIMEOUT,
+    )
+    .await?;
+    Ok(())
+}
+
+/// Edit a comment (`pullRequests.updateComment`); `kind` is
+/// `issue-comment` or `review-comment` (see `PrIssueCommentView::update_kind`).
+pub async fn update_pull_request_comment(
+    origin: &Url,
+    token: Option<&str>,
+    reference: &PullRequestRefView,
+    comment_id: &str,
+    kind: &str,
+    body: &str,
+) -> Result<(), ApiError> {
+    let body = pr_comment_body_checked(body)?;
+    let mut payload = pr_ref_body_payload(reference, &body);
+    payload["commentId"] = Value::String(comment_id.to_string());
+    payload["kind"] = Value::String(kind.to_string());
+    ws_rpc_call(
+        origin,
+        token,
+        "pullRequests.updateComment",
+        payload,
+        WS_OVERALL_TIMEOUT,
+    )
+    .await?;
+    Ok(())
+}
+
+/// Reply inside a review thread (`pullRequests.replyToThread`).
+pub async fn reply_pull_request_thread(
+    origin: &Url,
+    token: Option<&str>,
+    reference: &PullRequestRefView,
+    thread_id: &str,
+    body: &str,
+) -> Result<(), ApiError> {
+    let body = pr_comment_body_checked(body)?;
+    let mut payload = pr_ref_body_payload(reference, &body);
+    payload["threadId"] = Value::String(thread_id.to_string());
+    ws_rpc_call(
+        origin,
+        token,
+        "pullRequests.replyToThread",
+        payload,
+        WS_OVERALL_TIMEOUT,
+    )
+    .await?;
+    Ok(())
+}
+
+/// Submit a review verdict (`pullRequests.submitReview`): `comment`,
+/// `approve`, or `request-changes`, with an optional body (required
+/// unless approving — mirrored locally from the host's own rule).
+pub async fn submit_pull_request_review(
+    origin: &Url,
+    token: Option<&str>,
+    reference: &PullRequestRefView,
+    verdict: &str,
+    body: &str,
+) -> Result<(), ApiError> {
+    if !matches!(verdict, "comment" | "approve" | "request-changes") {
+        return Err(api_err(format!("Unknown review verdict: {verdict}")));
+    }
+    if verdict != "approve" && body.trim().is_empty() {
+        return Err(api_err(
+            "A comment or request-changes review needs text."
+                .to_string(),
+        ));
+    }
+    let mut payload = pr_ref_body_payload(reference, body.trim());
+    payload["verdict"] = Value::String(verdict.to_string());
+    ws_rpc_call(
+        origin,
+        token,
+        "pullRequests.submitReview",
+        payload,
+        WS_OVERALL_TIMEOUT,
+    )
+    .await?;
+    Ok(())
+}
+
+/// `pullRequests.labelCandidates` over WS.
+pub async fn fetch_pull_request_label_candidates(
+    origin: &Url,
+    token: Option<&str>,
+    reference: &PullRequestRefView,
+) -> Result<Vec<PrLabelCandidateView>, ApiError> {
+    let value = ws_rpc_call(
+        origin,
+        token,
+        "pullRequests.labelCandidates",
+        reference.payload(),
+        WS_OVERALL_TIMEOUT,
+    )
+    .await?;
+    Ok(parse_pr_value::<Value>(value, "the label candidates")?
+        .get("candidates")
+        .cloned()
+        .and_then(|v| serde_json::from_value(v).ok())
+        .unwrap_or_default())
+}
+
+/// Add/remove labels (`pullRequests.setLabels`): `applied=true` adds,
+/// `false` removes.
+pub async fn set_pull_request_labels(
+    origin: &Url,
+    token: Option<&str>,
+    reference: &PullRequestRefView,
+    labels: &[String],
+    applied: bool,
+) -> Result<(), ApiError> {
+    if labels.is_empty() {
+        return Err(api_err("No labels selected."));
+    }
+    let mut payload = reference.payload();
+    payload["labels"] = Value::Array(
+        labels
+            .iter()
+            .map(|label| Value::String(label.clone()))
+            .collect(),
+    );
+    payload["applied"] = Value::Bool(applied);
+    ws_rpc_call(
+        origin,
+        token,
+        "pullRequests.setLabels",
+        payload,
+        WS_OVERALL_TIMEOUT,
+    )
+    .await?;
+    Ok(())
+}
+
+/// `pullRequests.reviewerCandidates` over WS (unfiltered list).
+pub async fn fetch_pull_request_reviewer_candidates(
+    origin: &Url,
+    token: Option<&str>,
+    reference: &PullRequestRefView,
+) -> Result<Vec<PrReviewerCandidateView>, ApiError> {
+    let value = ws_rpc_call(
+        origin,
+        token,
+        "pullRequests.reviewerCandidates",
+        reference.payload(),
+        WS_OVERALL_TIMEOUT,
+    )
+    .await?;
+    Ok(parse_pr_value::<Value>(value, "the reviewer candidates")?
+        .get("candidates")
+        .cloned()
+        .and_then(|v| serde_json::from_value(v).ok())
+        .unwrap_or_default())
+}
+
+/// Request/remove reviewers (`pullRequests.requestReviewers`):
+/// `reviewers` are candidate ids; `requested=true` requests.
+pub async fn request_pull_request_reviewers(
+    origin: &Url,
+    token: Option<&str>,
+    reference: &PullRequestRefView,
+    reviewers: &[String],
+    requested: bool,
+) -> Result<(), ApiError> {
+    if reviewers.is_empty() {
+        return Err(api_err("No reviewers selected."));
+    }
+    let mut payload = reference.payload();
+    payload["reviewers"] = Value::Array(
+        reviewers
+            .iter()
+            .map(|reviewer| serde_json::json!({ "id": reviewer }))
+            .collect(),
+    );
+    payload["requested"] = Value::Bool(requested);
+    ws_rpc_call(
+        origin,
+        token,
+        "pullRequests.requestReviewers",
+        payload,
+        WS_OVERALL_TIMEOUT,
+    )
+    .await?;
+    Ok(())
+}
+
 /// One device row from `device.list`.
 #[derive(Debug, Clone, Deserialize, PartialEq, Eq)]
 #[serde(rename_all = "camelCase")]
@@ -7290,6 +7827,178 @@ Binary files a/pic.png and b/pic.png differ
             validate_server_url(&format!("http://127.0.0.1:{port}")).unwrap(),
             server,
         )
+    }
+
+    #[test]
+    fn pr_repository_derives_from_pull_url_shapes() {
+        assert_eq!(
+            pr_repository_from_url("https://github.com/example/repo/pull/42"),
+            Some(("example/repo".to_string(), "github.com".to_string()))
+        );
+        assert_eq!(
+            pr_repository_from_url("https://gitlab.example.com/group/sub/repo/-/merge_requests/9"),
+            Some((
+                "group/sub/repo".to_string(),
+                "gitlab.example.com".to_string()
+            ))
+        );
+        assert_eq!(pr_repository_from_url("not a url"), None);
+        assert_eq!(pr_repository_from_url("https://github.com/onlyowner"), None);
+        assert_eq!(pr_repository_from_url(""), None);
+    }
+
+    fn pr_ref() -> PullRequestRefView {
+        PullRequestRefView {
+            project_id: 7,
+            repository: "example/repo".to_string(),
+            number: 42,
+            host: Some("github.com".to_string()),
+        }
+    }
+
+    #[tokio::test]
+    async fn pull_request_detail_posts_ref_and_parses_permissions() {
+        let (origin, server) = ws_stub_reply(serde_json::json!({
+            "provider": "github",
+            "number": 42,
+            "title": "Fix the frobnicate",
+            "body": "Details here",
+            "url": "https://github.com/example/repo/pull/42",
+            "state": "open",
+            "isDraft": false,
+            "author": {"login": "octocat", "name": "Octo"},
+            "additions": 120,
+            "deletions": 30,
+            "changedFiles": 4,
+            "headBranch": "fix/frob",
+            "baseBranch": "main",
+            "labels": [{"name": "bug", "color": "d73a4a"}],
+            "reviewers": [{"login": "mona"}],
+            "checks": [{"name": "ci", "status": "success"}],
+            "viewerPermissions": {"verdicts": ["comment", "approve"], "labels": true, "requestReviewers": false, "comment": true}
+        }))
+        .await;
+        let detail = tokio::time::timeout(
+            Duration::from_secs(10),
+            fetch_pull_request_detail(&origin, Some("tok_test123"), &pr_ref()),
+        )
+        .await
+        .expect("timed out")
+        .unwrap();
+        let (request, tag) = server.await.unwrap();
+        assert_eq!(tag, "pullRequests.detail");
+        assert_eq!(request["payload"]["projectId"], "7");
+        assert_eq!(request["payload"]["number"], 42);
+        assert_eq!(request["payload"]["repository"], "example/repo");
+        assert_eq!(detail.title, "Fix the frobnicate");
+        assert_eq!(detail.author.as_ref().unwrap().login, "octocat");
+        assert_eq!((detail.additions, detail.changed_files), (120, 4));
+        assert_eq!(detail.labels[0].name, "bug");
+        assert_eq!(detail.checks[0].status, "success");
+        assert_eq!(detail.viewer_permissions.verdicts, ["comment", "approve"]);
+        assert!(detail.viewer_permissions.labels);
+        assert!(!detail.viewer_permissions.request_reviewers);
+    }
+
+    #[tokio::test]
+    async fn pull_request_activity_parses_comments_threads_and_commits() {
+        let (origin, server) = ws_stub_reply(serde_json::json!({
+            "comments": [
+                {"id": "IC_1", "kind": "issue-comment", "author": {"login": "mona", "name": null}, "body": "top level", "createdAt": "2026-12-01T10:00:00Z", "url": null},
+                {"id": "PRR_1", "kind": "review", "author": {"login": "octocat"}, "body": "ship it", "createdAt": "2026-12-01T11:00:00Z", "reviewState": "APPROVED"}
+            ],
+            "reviewThreads": [
+                {"id": "PRRT_1", "path": "src/main.rs", "line": 12, "side": "RIGHT", "isResolved": false, "isOutdated": true,
+                 "comments": [{"id": "PRC_1", "author": {"login": "mona"}, "body": "nit", "createdAt": "2026-12-01T12:00:00Z", "canEdit": true}]}
+            ],
+            "commits": [{"oid": "abc123", "messageHeadline": "fix it"}],
+            "commentsTruncated": false,
+            "reviewThreadsTruncated": true
+        }))
+        .await;
+        let activity = tokio::time::timeout(
+            Duration::from_secs(10),
+            fetch_pull_request_activity(&origin, Some("tok_test123"), &pr_ref()),
+        )
+        .await
+        .expect("timed out")
+        .unwrap();
+        let (_, tag) = server.await.unwrap();
+        assert_eq!(tag, "pullRequests.activity");
+        assert_eq!(activity.comments[0].update_kind(), "issue-comment");
+        assert_eq!(activity.comments[0].url, None);
+        assert_eq!(activity.comments[1].update_kind(), "review-comment");
+        assert_eq!(activity.comments[1].author.as_ref().unwrap().login, "octocat");
+        let thread = &activity.review_threads[0];
+        assert_eq!((thread.path.as_str(), thread.line), ("src/main.rs", Some(12)));
+        assert!(thread.is_outdated);
+        assert_eq!(thread.comments[0].can_edit, Some(true));
+        assert_eq!(activity.commits[0].message_headline, "fix it");
+        assert!(activity.review_threads_truncated);
+    }
+
+    #[tokio::test]
+    async fn pull_request_comment_and_review_post_payloads() {
+        let (origin, server) = ws_stub_reply(Value::Null).await;
+        post_pull_request_comment(&origin, Some("tok_test123"), &pr_ref(), "  hello there  ")
+            .await
+            .unwrap();
+        let (request, tag) = server.await.unwrap();
+        assert_eq!(tag, "pullRequests.comment");
+        assert_eq!(request["payload"]["body"], "hello there");
+        assert_eq!(request["payload"]["number"], 42);
+
+        // Empty comment bodies and verdict-without-text fail locally.
+        assert!(post_pull_request_comment(
+            &origin,
+            Some("tok_test123"),
+            &pr_ref(),
+            "   "
+        )
+        .await
+        .is_err());
+        assert!(submit_pull_request_review(
+            &origin,
+            Some("tok_test123"),
+            &pr_ref(),
+            "request-changes",
+            "  "
+        )
+        .await
+        .is_err());
+        assert!(submit_pull_request_review(
+            &origin,
+            Some("tok_test123"),
+            &pr_ref(),
+            "bogus-verdict",
+            "x"
+        )
+        .await
+        .is_err());
+    }
+
+    #[tokio::test]
+    async fn pull_request_label_candidates_parse_and_toggle_payload() {
+        let (origin, server) = ws_stub_reply(serde_json::json!({
+            "candidates": [
+                {"name": "bug", "color": "d73a4a", "description": "Broken", "isApplied": true},
+                {"name": "docs", "color": "0075ca", "description": "", "isApplied": false}
+            ],
+            "truncated": false
+        }))
+        .await;
+        let candidates = tokio::time::timeout(
+            Duration::from_secs(10),
+            fetch_pull_request_label_candidates(&origin, Some("tok_test123"), &pr_ref()),
+        )
+        .await
+        .expect("timed out")
+        .unwrap();
+        let (_, tag) = server.await.unwrap();
+        assert_eq!(tag, "pullRequests.labelCandidates");
+        assert_eq!(candidates.len(), 2);
+        assert!(candidates[0].is_applied);
+        assert!(!candidates[1].is_applied);
     }
 
     #[tokio::test]

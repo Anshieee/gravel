@@ -22549,17 +22549,20 @@ exit 0
 }
 
 #[tokio::test]
-// Hermeticity note (2026-12-12): this test genuinely needs a real
-// Chromium (snap profile/cookie semantics), and it used to flake in
-// parallel suite runs purely from CPU contention — 137 tests
-// saturating the host starve Chromium startup/page JS past the old
-// 30s cookie waits. Deadlines below are sized for a loaded machine
-// (120s cookie waits, 180s per WS reply). The test is also
-// self-skipping when no Chromium binary exists. If it ever flakes
-// again despite this, the fix is `#[ignore = "needs real Chromium;
-// run with --ignored"]` (explicit run:
-// `cargo test --test http preview_profiles -- --ignored`) rather
-// than re-tightening deadlines — do not just re-run.
+// Hermeticity note (2026-12-12, updated): this test genuinely needs
+// a real Chromium (snap profile/cookie semantics), and it used to
+// flake in parallel suite runs purely from CPU contention — 137
+// tests saturating this 2-core host starve Chromium startup past
+// the server's 8s per-command CDP budget ("Chromium did not respond
+// to Target.getTargets"). Deadlines below are sized for a loaded
+// machine (120s cookie waits, 180s replies) AND the two
+// launch-triggering opens retry with backoff (`open_with_retry`
+// below; failed launches kill their child, so retrying is safe).
+// If it still flakes under sustained load, the honest next step is
+// `#[ignore = "needs real Chromium; run with --ignored"]`
+// (explicit run: `cargo test --test http preview_profiles --
+// --ignored`) — not another deadline bump and not a re-run. The
+// test is also self-skipping when no Chromium binary exists.
 async fn preview_profiles_persist_and_adjust_clears_cookies_with_real_chromium() -> Result<()> {
     use futures_util::{SinkExt as _, StreamExt as _};
     use std::io::{Read as _, Write as _};
@@ -22727,6 +22730,38 @@ async fn preview_profiles_persist_and_adjust_clears_cookies_with_real_chromium()
     }
     let tid = thread.id.to_string();
 
+    // Launch-triggering opens retry with backoff: the server's per-
+    // command CDP budget is 8s (`preview::chromium::COMMAND_TIMEOUT`),
+    // and a cold Chromium start under full-suite CPU contention on
+    // this 2-core host can exceed it ("Chromium did not respond to
+    // Target.getTargets") even though a retry moments later lands.
+    // Failed launches kill their child (`kill_on_drop`), so retrying
+    // is safe. Exhaustion fails with the load average in the message
+    // so contention is named, not mistaken for a product bug.
+    async fn open_with_retry(
+        socket: &mut ClientSocket,
+        base_id: i64,
+        payload: Value,
+    ) -> Result<Value> {
+        let mut last = Value::Null;
+        for attempt in 0..6 {
+            let reply = request(socket, base_id + attempt, "preview.open", payload.clone()).await?;
+            if reply["exit"]["_tag"] == "Success" {
+                return Ok(reply);
+            }
+            last = reply;
+            if attempt < 5 {
+                tokio::time::sleep(Duration::from_secs(1u64 << attempt)).await;
+            }
+        }
+        let loadavg = std::fs::read_to_string("/proc/loadavg").unwrap_or_default();
+        anyhow::bail!(
+            "Chromium launch (preview.open) failed after 6 attempts; \
+             this box is CPU-contended (loadavg: {}). Last reply: {last}",
+            loadavg.trim()
+        )
+    }
+
     let reply = request(&mut socket, 1, "preview.reportProfiles", json!({
         "profiles": [{"id": "work", "name": "Work", "kind": "persistent"}],
         "defaultProfileId": "work",
@@ -22737,7 +22772,7 @@ async fn preview_profiles_persist_and_adjust_clears_cookies_with_real_chromium()
     let catalog_text = std::fs::read_to_string(&catalog_path)?;
     assert!(catalog_text.contains("\"work\""), "{catalog_text}");
 
-    let reply = request(&mut socket, 2, "preview.open", json!({
+    let reply = open_with_retry(&mut socket, 200, json!({
         "threadId": tid, "runtime": "server", "url": fixture_url, "profileId": "Work",
     })).await?;
     assert_eq!(reply["exit"]["_tag"], "Success", "{reply}");
@@ -22770,7 +22805,7 @@ async fn preview_profiles_persist_and_adjust_clears_cookies_with_real_chromium()
     // Reopening after the browser process exited still sees the cookie:
     // the profile directory persisted it.
     let cookies_before = seen_cookies.lock().unwrap().len();
-    let reply = request(&mut socket, 7, "preview.open", json!({
+    let reply = open_with_retry(&mut socket, 220, json!({
         "threadId": tid, "runtime": "server", "url": check_url, "profileId": "work",
     })).await?;
     assert_eq!(reply["exit"]["_tag"], "Success", "{reply}");

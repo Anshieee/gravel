@@ -2110,6 +2110,242 @@ pub fn split_unified_diff(diff: &str) -> Vec<DiffFileView> {
     files
 }
 
+/// One inline run of a markdown line (bold/italic/code/link styling).
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct MarkdownSpan {
+    pub text: String,
+    pub bold: bool,
+    pub italic: bool,
+    pub code: bool,
+    pub url: Option<String>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum MarkdownLineKind {
+    Paragraph,
+    Heading(u8),
+    CodeBlock,
+    ListItem,
+    Quote,
+    Rule,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct MarkdownLine {
+    pub kind: MarkdownLineKind,
+    pub spans: Vec<MarkdownSpan>,
+}
+
+fn md_push(spans: &mut Vec<MarkdownSpan>, text: &str, style: MarkdownSpan) {
+    if text.is_empty() {
+        return;
+    }
+    match spans.last_mut() {
+        Some(last)
+            if last.bold == style.bold
+                && last.italic == style.italic
+                && last.code == style.code
+                && last.url == style.url =>
+        {
+            last.text.push_str(text);
+        }
+        _ => spans.push(MarkdownSpan {
+            text: text.to_string(),
+            ..style
+        }),
+    }
+}
+
+/// Parse inline markdown (code spans, bold, italic, links) with the
+/// given inherited style. Unclosed markers render literally. Links
+/// keep their URL on the span; the visible text is the label.
+fn md_inline(text: &str, inherited: MarkdownSpan, out: &mut Vec<MarkdownSpan>) {
+    let plain = MarkdownSpan {
+        bold: inherited.bold,
+        italic: inherited.italic,
+        url: inherited.url.clone(),
+        ..MarkdownSpan::default()
+    };
+    let mut rest = text;
+    while !rest.is_empty() {
+        let bytes = rest.as_bytes();
+        // Code span: `...` (single backtick, same line).
+        if bytes[0] == b'`' {
+            if let Some(end) = rest[1..].find('`') {
+                md_push(
+                    out,
+                    &rest[1..1 + end],
+                    MarkdownSpan {
+                        code: true,
+                        ..plain.clone()
+                    },
+                );
+                rest = &rest[1 + end + 1..];
+                continue;
+            }
+        }
+        // Bold: **...** or __...__
+        let bold_marker = if rest.starts_with("**") {
+            Some("**")
+        } else if rest.starts_with("__") {
+            Some("__")
+        } else {
+            None
+        };
+        if let Some(marker) = bold_marker {
+            let after = &rest[marker.len()..];
+            if let Some(end) = after.find(marker) {
+                let mut inner_style = plain.clone();
+                inner_style.bold = true;
+                md_inline(&after[..end], inner_style, out);
+                rest = &after[end + marker.len()..];
+                continue;
+            }
+        }
+        // Italic: *...* or _..._ (single marker, not empty).
+        if (bytes[0] == b'*' || bytes[0] == b'_') && !rest.starts_with("**") && !rest.starts_with("__") {
+            let marker = &rest[..1];
+            let after = &rest[1..];
+            if let Some(end) = after.find(marker) {
+                if end > 0 {
+                    let mut inner_style = plain.clone();
+                    inner_style.italic = true;
+                    md_inline(&after[..end], inner_style, out);
+                    rest = &after[end + 1..];
+                    continue;
+                }
+            }
+        }
+        // Link: [label](url)
+        if bytes[0] == b'[' {
+            if let Some(close) = rest.find("](") {
+                if let Some(end) = rest[close + 2..].find(')') {
+                    let label = &rest[1..close];
+                    let url = &rest[close + 2..close + 2 + end];
+                    if !label.is_empty() && !url.is_empty() && !url.contains(char::is_whitespace) {
+                        let mut inner_style = plain.clone();
+                        inner_style.url = Some(url.to_string());
+                        md_inline(label, inner_style, out);
+                        rest = &rest[close + 2 + end + 1..];
+                        continue;
+                    }
+                }
+            }
+        }
+        // Ordinary character (one UTF-8 char, merged into the run).
+        let ch_len = rest.chars().next().map(char::len_utf8).unwrap_or(1);
+        md_push(out, &rest[..ch_len], plain.clone());
+        rest = &rest[ch_len..];
+    }
+}
+
+fn md_spans(text: &str) -> Vec<MarkdownSpan> {
+    let mut spans = Vec::new();
+    md_inline(text, MarkdownSpan::default(), &mut spans);
+    spans
+}
+
+/// Parse a chat message into markdown-lite lines for rich rendering:
+/// ATX headings, fenced code blocks, thematic breaks, blockquotes,
+/// list items (markers normalized to `• `/`N. `), and inline
+/// code/bold/italic/links. Anything else — including unclosed
+/// markers — renders literally, so plain text round-trips unchanged.
+pub fn parse_markdown(text: &str) -> Vec<MarkdownLine> {
+    let mut lines = Vec::new();
+    let mut in_fence = false;
+    for raw in text.lines() {
+        if raw.trim_start().starts_with("```") {
+            in_fence = !in_fence;
+            continue;
+        }
+        if in_fence {
+            lines.push(MarkdownLine {
+                kind: MarkdownLineKind::CodeBlock,
+                spans: vec![MarkdownSpan {
+                    text: raw.to_string(),
+                    code: true,
+                    ..MarkdownSpan::default()
+                }],
+            });
+            continue;
+        }
+        let trimmed = raw.trim_end();
+        let stripped = trimmed.trim_start();
+        // Thematic break: 3+ of -, *, _ (spaces allowed between).
+        let break_chars: String = stripped.chars().filter(|c| !c.is_whitespace()).collect();
+        if break_chars.len() >= 3
+            && (break_chars.chars().all(|c| c == '-')
+                || break_chars.chars().all(|c| c == '*')
+                || break_chars.chars().all(|c| c == '_'))
+        {
+            lines.push(MarkdownLine {
+                kind: MarkdownLineKind::Rule,
+                spans: Vec::new(),
+            });
+            continue;
+        }
+        // ATX heading: 1-6 leading '#', then space or end of line.
+        let hashes = stripped.bytes().take_while(|b| *b == b'#').count();
+        if (1..=6).contains(&hashes)
+            && (stripped.len() == hashes || stripped.as_bytes()[hashes] == b' ')
+        {
+            lines.push(MarkdownLine {
+                kind: MarkdownLineKind::Heading(hashes as u8),
+                spans: md_spans(stripped[hashes..].trim_start()),
+            });
+            continue;
+        }
+        // Blockquote: strip one '>' level.
+        if let Some(quoted) = stripped.strip_prefix('>') {
+            lines.push(MarkdownLine {
+                kind: MarkdownLineKind::Quote,
+                spans: md_spans(quoted.strip_prefix(' ').unwrap_or(quoted)),
+            });
+            continue;
+        }
+        // List items: - /*/+space or N./N) space.
+        let list_rest = stripped
+            .strip_prefix("- ")
+            .or_else(|| stripped.strip_prefix("* "))
+            .or_else(|| stripped.strip_prefix("+ "));
+        if let Some(rest) = list_rest {
+            let mut spans = vec![MarkdownSpan {
+                text: "• ".to_string(),
+                ..MarkdownSpan::default()
+            }];
+            md_inline(rest, MarkdownSpan::default(), &mut spans);
+            lines.push(MarkdownLine {
+                kind: MarkdownLineKind::ListItem,
+                spans,
+            });
+            continue;
+        }
+        let indent_len = stripped.len() - stripped.trim_start_matches(|c: char| c.is_ascii_digit()).len();
+        if indent_len > 0
+            && stripped.len() > indent_len + 1
+            && (stripped.as_bytes()[indent_len] == b'.' || stripped.as_bytes()[indent_len] == b')')
+            && stripped.as_bytes()[indent_len + 1] == b' '
+        {
+            let marker = &stripped[..indent_len + 1];
+            let mut spans = vec![MarkdownSpan {
+                text: format!("{marker} "),
+                ..MarkdownSpan::default()
+            }];
+            md_inline(&stripped[indent_len + 2..], MarkdownSpan::default(), &mut spans);
+            lines.push(MarkdownLine {
+                kind: MarkdownLineKind::ListItem,
+                spans,
+            });
+            continue;
+        }
+        lines.push(MarkdownLine {
+            kind: MarkdownLineKind::Paragraph,
+            spans: md_spans(trimmed),
+        });
+    }
+    lines
+}
+
 /// `GET /api/v1/threads?archived=true` — the archived-threads screen's
 /// listing (the server defaults to active threads only).
 #[derive(Debug, Clone, Deserialize, PartialEq, Eq)]
@@ -8358,6 +8594,62 @@ Binary files a/pic.png and b/pic.png differ
             ..ShortcutView::default()
         };
         assert_eq!(shortcut_label(&shifted), "Ctrl+Shift+K");
+    }
+
+    #[test]
+    fn markdown_lite_parses_blocks_and_inline_styles() {
+        let lines = parse_markdown(
+            "## Summary\nFixed the **frobnicate** with `parse()`:\n- first item\n2. second\n> quoted *note*\n---\nplain [link](https://example.com) tail\n```\ncode **not bold**\n```\n",
+        );
+        assert_eq!(lines.len(), 8);
+        assert_eq!(lines[0].kind, MarkdownLineKind::Heading(2));
+        assert_eq!(lines[0].spans[0].text, "Summary");
+        // Bold + code inline spans.
+        let kinds: Vec<(bool, bool, bool)> = lines[1]
+            .spans
+            .iter()
+            .map(|s| (s.bold, s.italic, s.code))
+            .collect();
+        assert!(kinds.contains(&(true, false, false)), "{kinds:?}");
+        assert!(kinds.contains(&(false, false, true)), "{kinds:?}");
+        assert!(lines[1]
+            .spans
+            .iter()
+            .any(|s| s.text.contains("frobnicate") && s.bold));
+        // Lists carry normalized markers.
+        assert_eq!(lines[2].kind, MarkdownLineKind::ListItem);
+        assert!(lines[2].spans[0].text.starts_with('•'));
+        assert!(lines[3].spans[0].text.starts_with("2."));
+        // Quote strips the marker and keeps inline italic.
+        assert_eq!(lines[4].kind, MarkdownLineKind::Quote);
+        assert!(lines[4].spans.iter().any(|s| s.italic && s.text == "note"));
+        assert_eq!(lines[5].kind, MarkdownLineKind::Rule);
+        // Link span keeps its URL.
+        let link = lines[6]
+            .spans
+            .iter()
+            .find(|s| s.url.is_some())
+            .expect("link span");
+        assert_eq!(link.url.as_deref(), Some("https://example.com"));
+        assert_eq!(link.text, "link");
+        // Fenced code is literal (no inline parsing inside).
+        assert_eq!(lines[7].kind, MarkdownLineKind::CodeBlock);
+        assert_eq!(lines[7].spans[0].text, "code **not bold**");
+        assert!(lines[7].spans[0].code);
+    }
+
+    #[test]
+    fn markdown_lite_leaves_unclosed_markers_and_plain_text_literal() {
+        let lines = parse_markdown("plain **unclosed and `open\nsecond _also open");
+        assert_eq!(lines.len(), 2);
+        let joined: String = lines[0].spans.iter().map(|s| s.text.as_str()).collect();
+        assert_eq!(joined, "plain **unclosed and `open");
+        assert!(lines[0].spans.iter().all(|s| !s.bold && !s.code));
+        // Empty input parses to no lines; plain prose is one paragraph.
+        assert!(parse_markdown("").is_empty());
+        let prose = parse_markdown("just some words");
+        assert_eq!(prose.len(), 1);
+        assert_eq!(prose[0].spans[0].text, "just some words");
     }
 
     fn pr_ref() -> PullRequestRefView {

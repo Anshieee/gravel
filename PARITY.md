@@ -1,5 +1,56 @@
 # Workbench parity tracker
 
+## Handoff (2026-12-12, Mobile markdown feed batch)
+
+Current exact status-column counts: **156 Exercised / 329 Partial /
+27 Pending / 0 Unverified** (unchanged; total 512). This batch
+landed the markdown-rich feed slice of the Thread detail row
+(which stays Partial — runtime-mode surface and live model
+catalogue remain, stated in the row). `cargo test --workspace`
+fully green (407 unit passed + 2 ignored, 3 bin, 137 HTTP in a
+parallel run, 3 i18n) plus a second parallel HTTP run green;
+mobile 80 unit + 18 behavior green. `cargo build` succeeds for
+both crates; worktree clean at this commit. No server change was
+needed or made (markdown parsing/rendering is client-side over
+the existing snapshot transports).
+
+Just finished (next cluster after the queue UI, diff-comment
+store still parked): transcript messages and issue comments now
+render through a conservative markdown-lite parser
+(`parse_markdown`: ATX headings, fenced code, lists with
+normalized markers, blockquotes, rules, inline code/bold/italic/
+links; unclosed markers and everything else literal) into egui
+rich text (heading sizes, monospace code chips, brightened bold,
+blue underlined links). Exercised by parser unit tests (incl. a
+link-URL inheritance bug caught pre-GUI: nested inline parsing
+dropped the URL from the plain style) and a Linux Xvfb GUI run
+against the 7919 scratch server with a markdown-emitting fixture
+codex (`/home/t3code/workbench-terminal-verification/86..92-*.png`:
+heading, bold, inline code, list, link, quote, and literal
+code-fence content all rendered in the feed). Harness notes:
+the thread screen's runs list can crowd the transcript below the
+fold on short windows (enlarge the window to verify feed
+rendering); the quote bar glyph renders as tofu in this font
+and was switched to `>` before the final build. Scratch cleanup
+used exact PIDs only (`ss -ltnp` for 7919; cmdline-verified
+mobile GUI PID); Xvfb :192 left running.
+
+Mid-flight: none.
+
+Next three batches (ranked 2026-12-12 by user-visible weight;
+`preview.list` stays restated as blocked at item 1 of every queue
+until its scope decision, and workspace drag/split panes stay
+Partial and unstubbed per instruction):
+1. Mobile Diffs completion (`features/diffs/nativeReviewDiff*`) —
+   inline comments need a small server diff-comment store +
+   endpoints; state the design before building (still parked on
+   the owner's word for the store).
+2. Next Partial cluster by user-visible weight after that
+   (re-scan the column).
+3. Continue down the Partial column by the same measure.
+
+The `Needs owner input` table below remains the single ask list.
+
 ## Handoff (2026-12-12, Mobile thread queue UI batch)
 
 Current exact status-column counts: **156 Exercised / 329 Partial /
@@ -2495,7 +2546,7 @@ Pending unless noted.
 | Upstream mobile screen/feature | Rust counterpart | Status | Evidence / gap |
 |---|---|---|---|
 | Workspace root / home thread list (`features/home/HomeScreen.tsx`, `WorkspaceRootScreen`) | `Screen::Projects`, `Screen::Threads` | Partial | Plain lists; no saved views/filters/swipe/undo |
-| Thread detail + composer + feed (`features/threads/ThreadDetailScreen.tsx`, `ThreadComposer.tsx`) | `Screen::Thread`, `send_prompt` (+ text attachments, see the attachments row); queued prompts render as an actionable section (per-prompt Remove via `POST …/queue/{id}/remove`, Start-next via `POST …/queue/start` when idle — the server also auto-starts queued prompts on run completion); `Screen::ThreadSettings` + `update_thread_settings` over `POST /api/v1/threads/{id}` (title/provider/model/writable) | Partial | Queue UI + settings-save slice completed 2026-12-12 (row stays Partial — see remaining gaps): mobile 78 unit + 18 behavior green (new: `queue_start_and_remove_hit_documented_endpoints`). GUI-verified on the 7919 scratch server with a sleep-first-run fixture codex (`/home/t3code/workbench-terminal-verification/64..85-*.png` + `gh-capture/codex-stdin.txt`: send while running queued visibly with Remove; remove emptied the queue server-side (confirmed via API); cancel left `sixth task` queued idle with the Start button shown, tapping Start ran it to completion (Run #6); Thread settings title edit + Save persisted server-side (confirmed via API) after the 2026-12-09 run left save unclicked). Earlier evidence stands (settings transport behavior test, run-diff/restore screens, attachments slice). Remaining gaps: markdown-rich feed rendering (messages render as plain text), a dedicated runtime-mode switch (the writable toggle in Thread settings is the current control; provider runtime-mode limits exist server-side via `server.getProviderRuntimeModeLimits` but are not surfaced), live model catalogue (`server.refreshProviders` returns `models: []` — server probing work, out of client scope), Android/iOS builds unverified |
+| Thread detail + composer + feed (`features/threads/ThreadDetailScreen.tsx`, `ThreadComposer.tsx`) | `Screen::Thread`, `send_prompt` (+ text attachments, see the attachments row); queued prompts render as an actionable section (per-prompt Remove via `POST …/queue/{id}/remove`, Start-next via `POST …/queue/start` when idle — the server also auto-starts queued prompts on run completion); `Screen::ThreadSettings` + `update_thread_settings` over `POST /api/v1/threads/{id}` (title/provider/model/writable) | Partial | Queue UI + settings-save slice completed 2026-12-12 (row stays Partial — see remaining gaps): mobile 78 unit + 18 behavior green (new: `queue_start_and_remove_hit_documented_endpoints`). GUI-verified on the 7919 scratch server with a sleep-first-run fixture codex (`/home/t3code/workbench-terminal-verification/64..85-*.png` + `gh-capture/codex-stdin.txt`: send while running queued visibly with Remove; remove emptied the queue server-side (confirmed via API); cancel left `sixth task` queued idle with the Start button shown, tapping Start ran it to completion (Run #6); Thread settings title edit + Save persisted server-side (confirmed via API) after the 2026-12-09 run left save unclicked). Earlier evidence stands (settings transport behavior test, run-diff/restore screens, attachments slice). Markdown-rich feed rendering landed 2026-12-12 (same batch series): transcript and issue-comment bodies render through a conservative markdown-lite parser (`parse_markdown` in `mobile/src/lib.rs` — ATX headings, fenced code, lists, quotes, rules, inline code/bold/italic/links; unclosed markers literal) into egui rich text (heading sizes, code chips, brightened bold, blue underlined links), unit-tested incl. a link-URL inheritance regression found pre-GUI. GUI-verified with a markdown-emitting fixture codex (`/home/t3code/workbench-terminal-verification/86..92-*.png`: heading, bold, inline code, list, link, quote, and literal code-fence content all rendered). Remaining gaps: a dedicated runtime-mode switch (the writable toggle in Thread settings is the current control; provider runtime-mode limits exist server-side via `server.getProviderRuntimeModeLimits` but are not surfaced), live model catalogue (`server.refreshProviders` returns `models: []` — server probing work, out of client scope), markdown subsets not parsed (tables, images, task lists, setext headings, nested lists — rendered literally), Android/iOS builds unverified |
 | New task flow (`NewTaskRouteScreen`, `NewTaskContextPickerScreens`: project/environment/branch/repositories) | `Screen::{NewTask,NewTaskProjects,NewTaskBranches,NewTaskEnvironment}` (`mobile/src/app.rs`); `create_task`, `fetch_project_branches` (`mobile/src/lib.rs`) over `POST /api/v1/threads`, `GET /api/v1/providers`, and WS `vcs.listRefs` | Partial | 2026-12-09: 16 unit and 4 behavior tests passed. `mobile_branch_picker_creates_a_thread_on_the_selected_destination` ran against a scratch Workbench server and Git repository, listing `main` and `feat/x` and creating threads in both the project checkout and a new worktree. The client supports loopback WS and TLS WSS with bearer authentication. Native GUI, Android/iOS builds, and a real WSS server were not exercised. Gaps: cross-environment and multi-repository destinations, add-project and scratch destinations, model catalogue, saved drafts, and switching the active checkout to an existing branch. |
 | `AddProject*` screens (`features/projects/AddProjectScreen.tsx` etc.: `AddProjectSourceScreen`/`AddProjectNewScreen`/`AddProjectLocalFolderScreen`/`AddProjectRepositoryScreen`/`AddProjectDestinationScreen`) | `Screen::{AddProject,AddProjectNew,AddProjectLocal,AddProjectRepository,AddProjectDestination}` (`mobile/src/app.rs`, entered from Projects and the new-task project picker); `add_local_project`/`create_new_project`/`clone_and_register_project`/`fetch_folder_browse`/`discover_source_control`/`lookup_repository` (`mobile/src/lib.rs`) over `POST /api/v1/projects` and WS `projects.createNew`/`filesystem.browse`+`filesystem.getMetadata`/`server.discoverSourceControl`/`sourceControl.lookupRepository`/`sourceControl.cloneRepository`/`server.getConfig` | Partial | 2026-12-09: mobile suite 25 unit + 5 behavior tests green (9 new unit + 1 new behavior for this flow), and a live run of the same lib functions against a scratch Workbench server (temporary data dir) exercised: browsing `~/projects` (directories only, dotfiles hidden, `~` resolved by the host), registering a local folder and re-adding it as the existing project without duplicating, a missing folder's 400 surfaced verbatim, `createNew` producing a git repo with a first commit under `new-projects/`, provider discovery (GitHub honestly unavailable without `gh` on that host), owner/repo lookup, cloning a local repository into `~/cloned-live` and registering it, refusing to clone over a registered project, and a bad-clone git error. After adding, the flow opens a new-task draft for the project (the chooser-draft retarget upstream does, single-environment edition). Gaps: one environment only (no environment picker/multi-host), POSIX host paths only (`~` resolved via host browse; Windows paths unhandled), clone is a synchronous host `git clone` with no progress/background-clone/handoff/ghq-layout model, provider lookup synthesises the clone URL without proving repo existence or host sign-in (clone failure is the honest error), no publish-private-repo toggle on New project, folder kinds are best-effort via `filesystem.getMetadata`, Linux native window verified Add project → Local folder → project registration and a preselected New task draft. Android and iOS builds remain unverified. |
 | Connections/environments (`ConnectionsRouteScreen`, `ConnectionsNewRouteScreen`, `features/cloud/*`, `features/connection/*`) | `Screen::Connection` + `redeem_pairing` | Partial | URL+token/pair-code only; no Clerk/DPoP/managed relay/link flow |

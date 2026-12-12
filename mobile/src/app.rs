@@ -8594,7 +8594,11 @@ fn show_issue_comment(ui: &mut egui::Ui, comment: &IssueCommentView) {
         if comment.body.trim().is_empty() {
             ui.label("(empty comment)");
         } else {
-            ui.label(RichText::new(comment.body.trim()).size(18.0));
+            ui.add(
+                egui::Label::new(markdown_job(ui, comment.body.trim()))
+                    .wrap_mode(egui::TextWrapMode::Wrap)
+                    .selectable(true),
+            );
         }
         if !comment.reactions.is_empty() {
             let parts: Vec<String> = comment
@@ -8609,6 +8613,110 @@ fn show_issue_comment(ui: &mut egui::Ui, comment: &IssueCommentView) {
         }
     });
     ui.add_space(6.0);
+}
+
+/// Rich-text rendering of one chat message from the markdown-lite
+/// parse: headings grow, code (inline and fenced) goes monospace on
+/// a dark chip, bold brightens (egui has no synthetic bold — same
+/// convention as the terminal), links tint blue underlined, quotes
+/// gain a left bar glyph, rules become a gray line.
+fn markdown_job(ui: &egui::Ui, text: &str) -> egui::text::LayoutJob {
+    use crate::{MarkdownLineKind, parse_markdown};
+    let default_color = ui.visuals().strong_text_color();
+    let mut job = egui::text::LayoutJob::default();
+    let lines = parse_markdown(text);
+    for (index, line) in lines.iter().enumerate() {
+        let base_size = match line.kind {
+            MarkdownLineKind::Heading(1) => 25.0,
+            MarkdownLineKind::Heading(2) => 22.0,
+            MarkdownLineKind::Heading(3) => 20.0,
+            MarkdownLineKind::Heading(_) => 18.0,
+            MarkdownLineKind::CodeBlock => 16.0,
+            _ => 18.0,
+        };
+        let heading = matches!(line.kind, MarkdownLineKind::Heading(_));
+        if line.kind == MarkdownLineKind::Quote {
+            job.append(
+                "> ",
+                0.0,
+                egui::text::TextFormat {
+                    font_id: egui::FontId::new(base_size, egui::FontFamily::Proportional),
+                    color: Color32::from_rgb(120, 150, 190),
+                    ..Default::default()
+                },
+            );
+        }
+        if line.kind == MarkdownLineKind::Rule {
+            job.append(
+                "────────────────────────────",
+                0.0,
+                egui::text::TextFormat {
+                    font_id: egui::FontId::new(base_size, egui::FontFamily::Proportional),
+                    color: Color32::from_rgb(110, 110, 120),
+                    ..Default::default()
+                },
+            );
+        }
+        for span in &line.spans {
+            let mut color = if span.url.is_some() {
+                Color32::from_rgb(110, 165, 225)
+            } else if heading || span.bold {
+                let c = default_color;
+                Color32::from_rgb(
+                    c.r().saturating_add(60).min(255),
+                    c.g().saturating_add(60).min(255),
+                    c.b().saturating_add(60).min(255),
+                )
+            } else if line.kind == MarkdownLineKind::Quote {
+                Color32::from_rgb(170, 185, 210)
+            } else {
+                default_color
+            };
+            if span.url.is_some() {
+                color = Color32::from_rgb(110, 165, 225);
+            }
+            let font_id = if span.code || line.kind == MarkdownLineKind::CodeBlock {
+                egui::FontId::monospace(base_size.clamp(15.0, 17.0))
+            } else {
+                egui::FontId::new(base_size, egui::FontFamily::Proportional)
+            };
+            let background = if line.kind == MarkdownLineKind::CodeBlock {
+                Color32::from_rgb(34, 34, 40)
+            } else if span.code {
+                Color32::from_rgb(44, 44, 52)
+            } else {
+                Color32::TRANSPARENT
+            };
+            job.append(
+                &span.text,
+                0.0,
+                egui::text::TextFormat {
+                    font_id,
+                    color,
+                    background,
+                    italics: span.italic,
+                    underline: if span.url.is_some() {
+                        egui::Stroke::new(1.0, color)
+                    } else {
+                        egui::Stroke::NONE
+                    },
+                    ..Default::default()
+                },
+            );
+        }
+        if index + 1 < lines.len() {
+            job.append(
+                "\n",
+                0.0,
+                egui::text::TextFormat {
+                    font_id: egui::FontId::new(base_size, egui::FontFamily::Proportional),
+                    color: default_color,
+                    ..Default::default()
+                },
+            );
+        }
+    }
+    job
 }
 
 fn role_color(role: &str) -> Color32 {
@@ -9417,7 +9525,7 @@ impl MobileApp {
                         }
                     });
                     ui.add(
-                        egui::Label::new(RichText::new(&message.text).size(18.0))
+                        egui::Label::new(markdown_job(ui, &message.text))
                             .wrap_mode(egui::TextWrapMode::Wrap)
                             .selectable(true),
                     );

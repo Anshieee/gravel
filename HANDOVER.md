@@ -1,148 +1,162 @@
 # Handover
 
-Written at the end of a run so the next one can start without re-reading the
-conversation. Read this first, then `scripts/parity/PARITY-CHECKLIST.md` (the
-number that gets reported), then `scripts/parity/TABLE-SCROLL.md` (the table
-and scrollbar work in detail).
+Written at the end of run 2. Read this first, then
+`scripts/parity/PARITY-CHECKLIST.md` (the number that gets reported), then
+`scripts/parity/TABLE-SCROLL.md`.
 
 ## Where things are
 
 - Repo `/home/t3code/.t3/projects/t3-rust`, branch `parity/theme-v1`, nothing
-  pushed, no PR, local main untouched.
+  pushed, no PR, local main untouched. Tree clean at `1939c6e`.
 - App binary: `target/release/workbench-desktop`, built with
   `--features desktop --bin workbench-desktop`.
 - Fixture: server `target/release/workbench serve --data-dir /tmp/popdata
   --listen 127.0.0.1:54499`; desktop `--data-dir /tmp/popdesk --url
   http://127.0.0.1:54499 --token-file /tmp/popdesk/access-token`.
+- Xvfb `:192` is already running; run capture scripts with `DISPLAY=:192` in
+  the environment of the python process itself, or `X11Meter()` fails.
 - T3 reference: AppImage extracted at `/tmp/t3asar`, state fixtures under
   `/tmp/stateW`, frames in `/downloads/t3ref`.
-- Capture helpers on the VM in `/tmp/t3ref`: `barcap.py` (ours, expands, prints
-  the table scroll probe), `clickcap.py` (ours, expands then clicks given
-  coordinates), `shot8.py` (T3: open thread, expand, scroll to the table),
-  `prep8.py` (rewrite the T3 payload to the wide fixture), `ourcap.py`.
+- Capture helpers on the VM in `/tmp/t3ref`: `barcap.py` (expands, prints the
+  table probe), `clickcap.py` (expands then clicks given coordinates, 150 ms
+  hold), `dbgcap.py` (run 2: same shape, prints the probe categories from the
+  app's stderr), `shot8.py` (T3), `prep8.py` (T3 payload rewrite), `ourcap.py`.
 
-## Commits on this branch, oldest of the batch first
+## Run 2: three bugs behind "Show less does not collapse"
 
-- `7773d24` collapsed user card with fade and "Show full message"; transcript
-  moved into the composer column (`TRANSCRIPT_INSET = 55.0`).
-- `688305d` server `GET /api/v1/environment` returns HOSTNAME; the app stores
-  it once and the toast names it.
-- `0142cf2` parity harness colour gate in `ourcap.py`.
-- `01d867d` present in RGBA: vendored `vendor/egui_software_backend` with one
-  line changed (`winit.rs:1112`, `ColorFieldOrder::Bgra` to `Rgba`), plus a
-  colour channel test.
-- `da91d84` harness notes: `scripts/parity/FIXTURES.md` and `T3-QUIRKS.md`.
-- `1a43a0f` expanded message layout fixed: the expanded markdown gets a
-  top-down child, and the table scrolls inside the card. Frame: `tbl4-expanded`.
-- `af8f0a4` wide fixture on both sides; scrollbar requested. Frames:
-  `wide-ours2`, `wide-t3-table2`.
-- `ce7f978` scrollbar matched to T3 and cells wrapped. Frame: `bar7`.
-- `842d8c3` `PARITY-CHECKLIST.md` added; Show less became a real widget.
-- `71f8507` Show less instrumentation and the capture freshness gate.
+In the order they were found, each proven before the next was touched.
+
+1. **The transcript ScrollArea stole the press as a drag.** Raw
+   `WindowEvent::MouseInput` does arrive at the backend event loop and
+   `pointer.any_pressed()`/`any_click()` are true at the top of the app on the
+   press and release frames, so the winit-to-egui path was never at fault.
+   What took the press was the transcript scroll area's content-drag
+   background: on the press frame `dragged_id` named it, egui's hover set
+   became exactly `{that widget}` (egui hovers only the clicked/dragged widget
+   while a press is live), and the release's click was attributed to it.
+   Fix: `scroll_source(ScrollSource { drag: false, ..Default::default() })` on
+   the `transcript` scroll area. T3's transcript is a web view and never
+   drag-scrolls, so this is parity, not a workaround.
+2. **The table's horizontal ScrollArea had an inverted rect, and my first fix
+   made it infinite.** Cause: the transcript's vertical ScrollArea bounds its
+   content ui by the viewport height, so `ui.available_height()` goes negative
+   once the card is taller than that, and `ScrollArea::show` subtracts the bar
+   width from a negative height, giving `[[488,148]-[1038,134]]`. Handing the
+   table an infinite `max_rect` produced `[[488,0]-[1038,inf]]`, i.e. a second
+   thief created by the fix. Final fix: the height is the table's own measured
+   content, cached one frame in `ui.data` under
+   `Id::new(("t3_tbl_h", table.len(), ui.id()))` with 420.0 until the first
+   measurement lands. Rect is now finite and inside the window, e.g.
+   `[[488,144]-[1038,441]]` with content 292 and a 15 px bar.
+3. **The click arrived but the toggle was swallowed.** The expanded branch
+   returned the click through `frame.inner`, and `frame.inner` means "this card
+   still needs expanding", so the collapsed overlay (fade plus "Show full
+   message") painted over the expanded card and `toggle` was never set. It now
+   sets `toggle` directly and returns `false`. Symptom to recognise elsewhere:
+   `clicked=true` on the widget with the state unchanged.
+
+## Harness rules that must survive
+
+- **Freshness gate:** `barcap.py` and `clickcap.py` compare the running
+  binary's hash against `/tmp/cap/bin.sha` and refuse to capture on a
+  mismatch. Write that file only after a build reports `Finished`.
+- **RECT-INVARIANT-FAIL:** the table probe now fails loudly when the height it
+  actually used is non-finite, non-positive, taller than the window, or when
+  the reported rect's origin is not finite. An inverted or unbounded rect has
+  cost two runs; it must never pass silently. A capture that prints this line
+  is not evidence.
+- **Probe rule:** log on press, down, release, click and hover. A probe that
+  only prints on hovered frames will always miss the frame where hover flips
+  false, which is the frame that matters. Run 1 lost a build to this.
+- **Build pattern:** `setsid nohup cargo build ... > /tmp/build9.log 2>&1 <
+  /dev/null &` from a script run with `sudo -u t3code bash /tmp/b.sh` (cargo is
+  not on the plain PATH), sleep ~12 s, poll in a later call. A bin build is
+  about 2 minutes; the full crate about 4. No tmux or screen on the VM.
+- Edit `src/bin/workbench-desktop.rs` by reading the block first and replacing
+  exact text; the helper scripts used in run 2 assert the anchor occurs
+  exactly once before writing.
+- `eprintln!` in `vendor/egui_software_backend` needs `std::eprintln!`.
+
+## egui 0.34.3 facts that cost time (citations)
+
+- Content-drag background exists only when `scroll_source.drag` is true:
+  `containers/scroll_area.rs:807`.
+- Scroll bar drag sense is gated on `scroll_source.scroll_bar` (line 1289), the
+  wheel on `mouse_wheel` (1187), and `ScrollSource::default()` is `ALL`, so
+  `drag: false` alone leaves the bar and the wheel working. Keyboard scrolling
+  is not implemented by ScrollArea at all.
+- `Ui::interact` registers `interact_rect = self.clip_rect().intersect(rect)`,
+  and `hit_test` drops any widget whose `interact_rect` is negative or NaN
+  (`hit_test.rs`), so an inverted rect silently removes a widget from hit
+  testing rather than misplacing it.
+- Hovered set while a press is live is only the clicked/dragged widget
+  (`interaction.rs`).
+- `Response::clicked` requires `interact_widgets.clicked == Some(id)`, which is
+  set on release from `potential_click_id`, which is `hits.click` at press.
 
 ## Verified, with the frame that proves it
 
 - Collapsed card, clamp, fade, "Show full message": `collapse5`.
 - Expanded card stacking inside the column: `less2-expanded`.
-- Wide table stays inside the card and clips: `bar7` against `wide-t3-table2`.
+- "Show less" placement and both directions: `less2-expanded`, `fix-a`,
+  `fix-b`. Two clicks in one run, `toggle fired for [1]` at the expand and
+  again at the collapse, zero "show less" frames after the collapse, on
+  binary `5a88261eece5` with the hash gate passing, two runs.
+- Table height finite and content-derived: `fix-a`, `fix-b` plus the probe
+  (`viewport=[[488,144]-[1038,441]] content=[690.7 292.0]`, no invariant fail).
+- Wide table clipped and scrolled inside the card: `bar7` vs `wide-t3-table2`.
 - Horizontal scrollbar under the table matches T3's measured thumb
-  (169,162,162), track (237,235,235), 7px tall, 4px inset: `bar7`.
+  (169,162,162), track (237,235,235), 7 px tall, 4 px inset: `bar7`.
 - Cell wrapping at fixed per-column widths (110, 85, 85, 85, 60, 60, 55, 90):
-  `bar7`, and with the notes column wrapping to three lines and cost showing
-  the full 0.044 and 0.052 in `expand-control.png`.
+  `bar7`, and `expand-control.png` for the full 0.044 and 0.052.
 - Colour order gate: `ourcap.py` refuses frames whose accent is red/blue
   swapped.
 
-## Open
+## Owed first, then open
 
-- **"Show less" click does not collapse the card.** Full detail below.
+- **Owed regression frames** for the drag fix: one capture with the table's
+  horizontal bar dragged by the mouse, one wheel-scrolled transcript frame.
+  Source says both still work (citations above) but they are not yet captured,
+  so this is not closed.
 - Row hairlines: drawn, not yet verified against T3.
-- Assistant message body, both footer rows (assistant left-aligned copy then
-  branch then timestamp; user right-aligned timestamp then copy then link),
-  the "Scroll to end" pill, code fence, and the composer as a matched element.
-- Content-driven table column widths: captures at 980x720 and 1440x900 are not
-  taken yet; the current widths are fixed pixels and that is a known
-  divergence (T3 redistributes by content).
+- Assistant message body; both footer rows (assistant left-aligned copy then
+  branch then timestamp; user right-aligned timestamp then copy then link) with
+  the real per-role icons; the "Scroll to end" pill in both states; code fence;
+  the composer as a matched element.
+- Content-driven table column widths: captures at 980x720 and 1440x900 not
+  taken; the current widths are fixed pixels and that is a known divergence.
 - Everything outside the transcript unit is uncatalogued and open in full.
-
-## Show less: exactly what is known
-
-The control paints in the right place and reports `hovered = true`, but
-`clicked = false`, `interact_pointer_pos = None`, and the toggle never fires.
-Proven negatives, each with a fresh binary confirmed by the hash gate:
-
-- The rect is exactly on the text and inside the ui's clip rect.
-- Moving the interaction from the vertical child to the frame ui: no change.
-- A stable id keyed on the message id instead of a ui-derived id: no change.
-- `scroll_source` with `drag: false` on the transcript scroll area: no change.
-- Synthetic click with explicit mousedown, 150 ms hold, then mouseup: no change.
-- A Button widget instead of a hand-interacted rect: the patch was never
-  compiled, so this test is still owed.
-
-The decisive measurement: `pointer.any_pressed()` logged inside the expanded
-card was **false on every frame across 2000+ frames spanning both clicks**,
-while the click that expanded the card demonstrably worked. A stolen press is
-still a press, so this argues against theft by another widget: egui never
-received a button press at all on those frames. Hover arrives (cursor motion),
-presses do not.
-
-**Next test, in this order, one build:**
-
-1. Log raw `winit::event::WindowEvent::MouseInput` in the backend event loop,
-   and `pointer.any_pressed()` at the top of the app's `ui()` rather than
-   inside the card. If no button events arrive at the loop, the thief is the
-   input path between winit and egui, i.e. our vendored software backend
-   (`vendor/egui_software_backend/src/winit.rs`), which would also explain why
-   this is the first control in the app that has ever needed a click.
-2. Only if presses do arrive at the top, test the layout hypothesis: build once
-   with the table's horizontal ScrollArea removed and click Show less.
-
-Related bug, recorded whether or not it is the same one: the table's
-horizontal ScrollArea reported an **inverted viewport rect**
-`[[488.0 148.0] - [1038.0 134.0]]` (bottom above top, height -14) with
-`content = [930.3, 138.0]`. An inverted or empty rect makes hit testing lie
-wherever it is used, so it needs fixing on its own account. A bounded
-`.max_height()` was tried as a probe but is not committed.
 
 ## Facts that cost time to learn, do not re-derive
 
 - egui paints the scroll handle from `visuals.widgets.inactive.fg_stroke.color`
   unless `ScrollStyle.foreground_color` is false, in which case it uses
-  `bg_fill`. The trough is `visuals.extreme_bg_color`. Our theme had both the
-  page colour, which is why the bar was invisible.
+  `bg_fill`. The trough is `visuals.extreme_bg_color`.
 - Inside a horizontal layout egui defaults labels to `TextWrapMode::Extend`,
   which discards any wrap width set on the job. Cells need
   `wrap_mode(TextWrapMode::Wrap)` plus a bounded width.
 - **Layout inheritance rule:** the bubble frame is created inside
   `ui.horizontal`, so its content ui inherits a horizontal layout. Nothing may
-  be drawn on that frame ui directly. This has caused three separate bugs: the
-  expanded markdown laying out sideways, the "Show less" row landing beside the
-  column and widening the card, and a hand-allocated row that painted correctly
-  but reported no click.
+  be drawn on that frame ui directly. Three bugs have come from this.
 - T3 fixture gotchas: it reads `orchestration_events.payload_json` plus an
   IndexedDB cache, so delete `<profile>/cfg/t3code-v2/IndexedDB` after editing
   or the old text still shows. The projection tables do nothing. Kill stale T3
-  processes first, or a second launch reuses the old window.
-- The collapsed card's bleed past the card edge is matched on purpose. See
+  processes first.
+- The collapsed card's bleed past the card edge is matched on purpose; see
   `T3-QUIRKS.md`.
 
-## Harness rules that must survive
+## Commits on this branch, run 2
 
-- **Freshness gate:** `barcap.py` and `clickcap.py` compare the running binary's
-  hash against `/tmp/cap/bin.sha` and refuse to capture on a mismatch. Write
-  that file only after a build reports `Finished`. A capture that cannot prove
-  it is looking at the new build is not evidence.
-- **Build pattern:** `setsid nohup cargo build ... > /tmp/buildX.log 2>&1 <
-  /dev/null &` then sleep 12 before the ssh session closes, then poll in a
-  later call. No tmux or screen on that VM. A bin build is ~2 minutes and dies
-  with the session perhaps a third of the time; two cores, no lld or mold.
-- Edit `src/bin/workbench-desktop.rs` by reading the block first and replacing
-  exact text. Two blind anchor-based patches this run broke the file's braces.
+- `e3c7c6f` Fix Show less, the transcript's drag-steal and the inverted table
+  rect (all three bugs above, plus the RECT-INVARIANT-FAIL gate).
+- `1939c6e` Checklist: Show less is done in both directions.
+
+Run 1's batch: `7773d24`, `688305d`, `0142cf2`, `01d867d`, `da91d84`,
+`1a43a0f`, `af8f0a4`, `ce7f978`, `842d8c3`, `71f8507`, `e160a3e`.
 
 ## Reporting
 
-Every report to Main carries a percentage stated in the same line as what it is
-a fraction of: done over catalogued elements, with the coverage line (units
-catalogued of 18: 17 screens plus shared chrome) beside it, and uncatalogued
-units kept out of the denominator. Update `PARITY-CHECKLIST.md` in the same
-commit as the work.
+Every report to Main carries done over catalogued elements, the unit count
+beside it (7 of 14 elements inside 1 of 18 units is 50% of that screen and
+about 3% of visual parity overall), and the uncatalogued units kept out of the
+denominator. Update `PARITY-CHECKLIST.md` in the same commit as the work.

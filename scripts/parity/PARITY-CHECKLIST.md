@@ -21,7 +21,7 @@ is larger than the unit count.
 
 - Units catalogued: 1 of 18
 - Elements catalogued: 14
-- Elements done: 9
+- Elements done: 8
 
 ## Unit 1 — Transcript / thread view (catalogued)
 
@@ -31,7 +31,7 @@ Reference frames: `s02-thread-default`, `f01-footer-default`,
 
 | Element | State | Evidence |
 | --- | --- | --- |
-| User message card, collapsed, clamped with fade | done | `collapse5` |
+| User message card, collapsed, clamped with fade | NOT done: the clamp does not engage - content measures 411 px, the card renders 129 px where T3 shows 160 | `clamp-a`, `clamp-b`, `collapse5` (superseded) |
 | "Show full message" control on the collapsed card | done | `collapse5` |
 | Expanded card, content stacked in the column | done | `less2-expanded` |
 | Wide table clipped and scrolled inside the card | done | `bar7`, `wide-t3-table2`; bar drags both ways, `clean-bar-before`, `clean-bar-left` |
@@ -39,7 +39,7 @@ Reference frames: `s02-thread-default`, `f01-footer-default`,
 | Cell wrapping at T3's column widths | done (fixed widths only) | `bar7` |
 | Row hairlines under header and rows | drawn, unverified against T3 | `bar7` |
 | "Show less" placement and both directions | done | `less2-expanded`, `fix-a`, `fix-b` |
-| Assistant message body | not built: block spacing is short of T3 (first line to heading 35 px vs 41, last bullet to paragraph 26 vs 34); footer exists now | `f01` |
+| Assistant message body | not built: block spacing now matches T3 (line to heading 28 vs 28, last bullet to paragraph 21 vs 21, pitches 22 and 26/27) but the markdown text is ~7% small: the same body line is 362 px against T3's 388, heading 69 against 76, so T3 is 14 px body / ~16 px H3 where we run 13 / 14.5 | `clamp-b` vs `f01` |
 | Assistant footer: copy icon, branch icon, timestamp | done | `foot2-away`, `foot2-asst-copy-hover` vs `f01` |
 | User footer: timestamp, copy, link glyph | done | `foot2-user-hover`, `foot2-user-copy-hover`, `foot2-user-link-hover` vs `f04-user-icons-hover` |
 | "Scroll to end" pill, hidden and visible states | not built | `wide-t3-table2` |

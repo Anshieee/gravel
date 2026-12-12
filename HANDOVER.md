@@ -277,3 +277,41 @@ cause stays parked.
 **Next**: the Scroll to end pill in both states on the existing `WB_SCROLL_DEBUG`
 probe, then the three-width column captures, then the body block spacing above
 (it is the same markdown path, so it is cheap while the transcript is open).
+
+## Run 5 (Dec 13): the collapsed clamp, and what it taught
+
+**The clamp still does not engage, and this run's two attempts are recorded so
+the next one does not repeat them.** Measured with `WB_CARD_DEBUG=1` (added
+this run): the collapsed content is `full_h=411.0` against `clamp=160.0`, and
+the card still renders 129 px (rows 151..279, T3 138..297).
+
+- Attempt 1: measure in room. The child was created with `max_rect` height
+  `CLAMP * 8` and the clip kept at the clamp. Before: `full_h` came back 109
+  (the clip had already cut what the table inside reported). After: 411, so the
+  measurement is now honest - and the card did not change.
+- Attempt 2: `ui.set_min_height(full_height.min(CLAMP))` before the existing
+  `allocate_rect` of the same height. No change either.
+
+So the frame's height is not coming from the content ui's `min_rect` the way
+`Frame::show` implies, or the allocation is being intersected with a small
+`max_rect` on the frame's content ui. Next step is to print, inside the frame
+closure, `ui.max_rect()`, `ui.available_height()`, `ui.min_rect()` before and
+after the allocation, plus `frame.response.rect` - one probe, one build. The
+frame is created inside `ui.horizontal`, which is the layout-inheritance rule
+in this file's handover; that is the first thing to suspect.
+
+**Fixed and verified this run:** the markdown block spacing. Paragraph -> heading
+was 22 px of ink against T3's 28 and list -> paragraph 13 against 21; adding
+6 px before a heading and 8 px after a list lands both on 28 and 21, with
+paragraph pitch 22 and bullet pitch 26/27 unchanged (`clamp-b` vs `f01`).
+
+**Found:** the markdown text is ~7% smaller than T3's. The same body line is
+362 px against 388 and the heading 69 against 76, so T3 is at 14 px body and
+about 16 px H3 where `t3_markdown` runs 13 and 14.5. That is a two-line change
+in the block sizes, but it moves every text-dependent measurement (table cell
+widths, card content height, the footer's 17 px gap), so it wants its own build
+and a full re-capture.
+
+**Not done this run:** re-taking `bar7`'s scrollbar comparison after the column
+moved 17 px left. It is still the next cheap item, and the element stays in the
+done list only until that frame is re-taken.

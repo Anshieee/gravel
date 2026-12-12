@@ -5086,6 +5086,9 @@ fn t3_markdown(ui: &mut egui::Ui, text: &str) {
         match ev {
             Event::Start(Tag::Heading { level, .. }) => {
                 flush!();
+                // T3's paragraph -> heading gap is 28 px of ink to ink against
+                // the 22 px the 6 px block gap gives; measured, not guessed.
+                ui.add_space(6.0);
                 size = match level {
                     HeadingLevel::H1 => 19.0,
                     HeadingLevel::H2 => 16.5,
@@ -5121,6 +5124,9 @@ fn t3_markdown(ui: &mut egui::Ui, text: &str) {
             Event::End(TagEnd::List(_)) => {
                 flush!();
                 lists.pop();
+                // T3 leaves 21 px of ink between the last bullet and the
+                // paragraph after it; the block gap alone gives 13.
+                ui.add_space(8.0);
             }
             Event::Start(Tag::Item) => {
                 flush!();
@@ -5560,14 +5566,40 @@ fn t3_message(
                                 top,
                                 egui::vec2(bubble_w - 28.0, CLAMP),
                             );
+                            // The clip is the clamp, but the layout gets room
+                            // to finish. Measuring inside a child bounded by
+                            // the clamp made the table inside it report a
+                            // height the clip had already cut: the content
+                            // measured 109 px, the clamp never engaged and the
+                            // card came out 129 px where T3 shows 160.
+                            let measure = egui::Rect::from_min_size(
+                                top,
+                                egui::vec2(bubble_w - 28.0, CLAMP * 8.0),
+                            );
                             let mut child = ui.new_child(
                                 egui::UiBuilder::new()
-                                    .max_rect(region)
+                                    .max_rect(measure)
                                     .layout(egui::Layout::top_down(egui::Align::LEFT)),
                             );
                             child.set_clip_rect(region);
                             Self::t3_markdown(&mut child, text);
                             let full_height = child.min_rect().height();
+                            if std::env::var_os("WB_CARD_DEBUG").is_some() {
+                                eprintln!(
+                                    "card probe: id={} full_h={:.1} clamp={:.1} min_rect={:?}",
+                                    id,
+                                    full_height,
+                                    CLAMP,
+                                    child.min_rect()
+                                );
+                            }
+                            // Reserve the clamped height on the frame's own ui.
+                            // allocate_rect alone did not grow it: the frame is
+                            // created inside a horizontal layout, where advancing
+                            // the cursor after a rect does not stretch the ui's
+                            // min_rect, so the card stayed at its content height
+                            // (129 px) with the clamp never applied.
+                            ui.set_min_height(full_height.min(CLAMP));
                             ui.allocate_rect(
                                 egui::Rect::from_min_size(
                                     top,

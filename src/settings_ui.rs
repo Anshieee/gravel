@@ -64,6 +64,9 @@ pub fn routes() -> Router<App> {
         .route("/settings/archived", get(archived_page))
         .route("/settings/providers", get(providers_page))
         .route("/settings/access", get(access_page))
+        .route("/settings/access/pairings", axum::routing::post(access_pairings_form))
+        .route("/settings/access/pairings/{id}/revoke", axum::routing::post(access_pairing_revoke_form))
+        .route("/settings/access/devices/{id}/revoke", axum::routing::post(access_device_revoke_form))
         .route("/settings/about", get(about_page))
         .route("/settings/maintenance", get(settings_diagnostics::maintenance_page))
         .route("/settings/maintenance/retention", axum::routing::post(settings_diagnostics::maintenance_retention_form))
@@ -5801,26 +5804,203 @@ async fn connections_revoke_form(
 }
 
 async fn access_page(State(app): State<App>, req: Request) -> SettingsResult {
-    let theme = theme_from_headers(req.headers());
-    let locale = locale_for_request(&app, req.headers());
-    let (description, control) = if can_manage_access(&app, principal(&req)) {
-        (
-            "Pair devices and manage authorized sessions for this environment.",
-            Some("<a class=\"btn btn-primary\" href=\"/access\">Open device access</a>"),
+    let headers = req.headers().clone();
+    render_access_settings(&app, &headers, principal(&req), None)
+}
+
+#[derive(Deserialize)]
+struct AccessPairingForm {
+    label: String,
+    #[serde(default)]
+    access: Option<String>,
+}
+
+async fn access_pairings_form(
+    State(app): State<App>,
+    Extension(principal): Extension<Principal>,
+    headers: HeaderMap,
+    Form(form): Form<AccessPairingForm>,
+) -> Response {
+    if !principal.administers() {
+        return (StatusCode::FORBIDDEN, "Administrator access required").into_response();
+    }
+    // Same label rule as the /access issuer (auth::issue).
+    let label = form.label.trim();
+    if label.is_empty() || label.len() > 80 || label.chars().any(char::is_control) {
+        return (
+            StatusCode::BAD_REQUEST,
+            "Use a device label of up to 80 bytes on one line",
         )
-    } else if app.auth.requires_token() {
-        ("Device access requires administrator access.", None)
-    } else {
-        (
-            "Device access requires token authentication on the host, so \
-             there is nothing to manage here.",
-            None,
-        )
+            .into_response();
+    }
+    let grant = match form.access.as_deref() {
+        Some("operator") => crate::devices::Grant::Operator,
+        _ => crate::devices::Grant::ReadOnly,
     };
-    let row = settings_row(&tr(locale, "local.device_access"), Some(description), control);
-    let content = settings_section("access", &tr(locale, "settings_sharing_access"), true, &row);
+    match app.auth.devices.issue(label, grant) {
+        Ok(invite) => match render_access_settings(&app, &headers, Some(principal), Some(&invite)) {
+            Ok(html) => html.into_response(),
+            Err(error) => (
+                StatusCode::INTERNAL_SERVER_ERROR,
+                format!("Could not render device access: {error:?}"),
+            )
+                .into_response(),
+        },
+        Err(error) => (
+            StatusCode::BAD_REQUEST,
+            format!("Could not create pairing code: {error:#}"),
+        )
+            .into_response(),
+    }
+}
+
+async fn access_pairing_revoke_form(
+    State(app): State<App>,
+    Extension(principal): Extension<Principal>,
+    RoutePath(id): RoutePath<i64>,
+) -> Response {
+    if !principal.administers() {
+        return (StatusCode::FORBIDDEN, "Administrator access required").into_response();
+    }
+    match app.auth.devices.revoke_pairing(id) {
+        Ok(true) => Redirect::to("/settings/access").into_response(),
+        Ok(false) => (StatusCode::NOT_FOUND, "Pairing code not found").into_response(),
+        Err(error) => (
+            StatusCode::INTERNAL_SERVER_ERROR,
+            format!("Could not revoke the pairing code: {error:#}"),
+        )
+            .into_response(),
+    }
+}
+
+async fn access_device_revoke_form(
+    State(app): State<App>,
+    Extension(principal): Extension<Principal>,
+    RoutePath(id): RoutePath<i64>,
+) -> Response {
+    if !principal.administers() {
+        return (StatusCode::FORBIDDEN, "Administrator access required").into_response();
+    }
+    match app.auth.devices.revoke(id) {
+        Ok(true) => Redirect::to("/settings/access").into_response(),
+        Ok(false) => (StatusCode::NOT_FOUND, "Device session not found").into_response(),
+        Err(error) => (
+            StatusCode::INTERNAL_SERVER_ERROR,
+            format!("Could not revoke the device session: {error:#}"),
+        )
+            .into_response(),
+    }
+}
+
+/// Settings → Access body (upstream `ConnectionsSettings` view="access"
+/// core: who may reach this environment — pairing links + authorized
+/// clients inline). The upstream view's Connect-approval /
+/// network-access / WSL / environment-picker subsections are not part
+/// of this build (owner-gated subsystems elsewhere in the tracker).
+fn render_access_settings(
+    app: &App,
+    headers: &HeaderMap,
+    principal: Option<Principal>,
+    invite: Option<&crate::devices::PairingCredential>,
+) -> SettingsResult {
+    let theme = theme_from_headers(headers);
+    let locale = locale_for_request(app, headers);
+    let mut content = String::new();
+    if can_manage_access(app, principal) {
+        let mut pair_html = String::new();
+        if let Some(invite) = invite {
+            pair_html.push_str(&format!(
+                "<p role=\"status\">Enter this code on the other device within 10 minutes.</p><p><code>{}</code></p>",
+                esc(&invite.code)
+            ));
+        }
+        pair_html.push_str(
+            "<form class=\"stacked-form\" method=\"post\" action=\"/settings/access/pairings\">             <label>Device label <input name=\"label\" required maxlength=\"80\"></label>              <label>Access <select name=\"access\"><option value=\"read-only\">Read-only</option>              <option value=\"operator\">Operator</option></select></label>              <p class=\"form-hint\">Operators can run agents and terminal commands on this host.</p>              <button class=\"btn btn-primary\" type=\"submit\">Create pairing code</button></form>",
+        );
+        content.push_str(&settings_section("pair-device", "Pair a device", true, &pair_html));
+        let mut codes_html = String::new();
+        match app.auth.devices.list_pairings() {
+            Ok(pairings) if pairings.is_empty() => {
+                codes_html.push_str("<p class=\"form-hint\">No outstanding codes.</p>");
+            }
+            Ok(pairings) => {
+                for pairing in &pairings {
+                    let control = format!(
+                        "<form class=\"inline-form\" method=\"post\" action=\"/settings/access/pairings/{}/revoke\">                         <button class=\"btn\" type=\"submit\">Revoke code</button></form>",
+                        pairing.id
+                    );
+                    codes_html.push_str(&settings_row(
+                        &esc(&pairing.label),
+                        Some(&format!(
+                            "{} · expires {}",
+                            esc(pairing.access.as_str()),
+                            esc(&iso_utc(pairing.expires_at))
+                        )),
+                        Some(&control),
+                    ));
+                }
+            }
+            Err(_) => {
+                codes_html.push_str("<p class=\"form-hint\">Could not load outstanding codes.</p>");
+            }
+        }
+        content.push_str(&settings_section("outstanding-codes", "Outstanding codes", true, &codes_html));
+        let mut clients_html = String::new();
+        match app.auth.devices.list() {
+            Ok(devices) if devices.is_empty() => {
+                clients_html.push_str("<p class=\"form-hint\">No authorized clients.</p>");
+            }
+            Ok(devices) => {
+                for device in &devices {
+                    let control = format!(
+                        "<form class=\"inline-form\" method=\"post\" action=\"/settings/access/devices/{}/revoke\">                         <button class=\"btn\" type=\"submit\">Revoke device</button></form>",
+                        device.id
+                    );
+                    clients_html.push_str(&settings_row(
+                        &esc(&device.label),
+                        Some(&format!(
+                            "{} · last seen {}",
+                            esc(device.access.as_str()),
+                            esc(&iso_utc(device.last_seen_at))
+                        )),
+                        Some(&control),
+                    ));
+                }
+            }
+            Err(_) => {
+                clients_html.push_str("<p class=\"form-hint\">Could not load authorized clients.</p>");
+            }
+        }
+        content.push_str(&settings_section("authorized-clients", "Authorized clients", true, &clients_html));
+    } else if app.auth.requires_token() {
+        let row = settings_row(
+            &tr(locale, "local.device_access"),
+            Some("Device access requires administrator access."),
+            None,
+        );
+        content.push_str(&settings_section(
+            "access",
+            &tr(locale, "settings_sharing_access"),
+            true,
+            &row,
+        ));
+    } else {
+        let row = settings_row(
+            &tr(locale, "local.device_access"),
+            Some(
+                "Device access requires token authentication on the host, so                  there is nothing to manage here.",
+            ),
+            None,
+        );
+        content.push_str(&settings_section(
+            "access",
+            &tr(locale, "settings_sharing_access"),
+            true,
+            &row,
+        ));
+    }
     Ok(Html(render_shell(
-        &app,
+        app,
         theme,
         locale,
         "/settings/access",
@@ -5828,6 +6008,7 @@ async fn access_page(State(app): State<App>, req: Request) -> SettingsResult {
         &content,
     )))
 }
+
 
 async fn about_page(State(app): State<App>, req: Request) -> SettingsResult {
     let theme = theme_from_headers(req.headers());

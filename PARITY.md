@@ -1,8 +1,43 @@
 # Workbench parity tracker
 
+## Handoff (2026-12-12, Access settings flip + audit III batch)
+
+Current exact status-column counts: **161 Exercised / 325 Partial /
+26 Pending / 0 Unverified** (total 512; +1 Exercised — web
+Sharing & access Partial → Exercised). Suites green: workspace
+407 unit (+2 ignored) / 3 bin / 139 HTTP / 3 i18n, desktop-bin 11;
+mobile 86 unit / 19 behavior. Worktree clean at this commit.
+
+Flip: `/settings/access` now embeds device-access management
+inline (Pair a device create with in-page code render,
+Outstanding codes with revoke, Authorized clients with revoke)
+over the existing admin-gated auth endpoints — the core of
+upstream's `ConnectionsSettings` view="access". Deviations named
+in the row: no environment picker (single-environment host),
+Connect-approval/network/WSL subsections absent (owner-gated
+subsystems in their own rows). Exercised by
+`access_settings_page_manages_pairings_and_devices_inline` +
+Chromium capture (batch28-parity-gui/33-access-settings.png).
+
+Audit III (third sample, distant subsystems; hard picks named
+upfront were Chat settings and auth.post token — both held):
+Chat defaults exact vs contracts settings.ts:554-579; Worktrees
+retention defaults exact; vcs.createWorktree payload keys
+upstream (git.ts:167-168); Mobile Issues ref-shape aligned
+(issue.ts:88-94, resolution dialect noted); auth.post token
+DPoP claims as stated (auth.ts:234,247); descriptor capabilities
+upstream-real (environment.ts:96). All six hold, no reverts.
+Full detail in the batch-33 report; citations recorded there
+and in the batch-32 handoff pattern.
+
+Next three batches (re-scan by weight): (a) mobile PR completion
+over `pullRequests.*`, (b) mobile Settings-stack screens over
+config WS, (c) desktop GUI exercise (palette/notifications/
+run-diff/fullscreen).
+
 ## Handoff (2026-12-12, Six-row audit II batch — all hold, no reverts)
 
-Current exact status-column counts: **160 Exercised / 326 Partial /
+Current exact status-column counts: **161 Exercised / 325 Partial /
 26 Pending / 0 Unverified** (total 512; unchanged — audit batch,
 flip deferred to next batch first item, see below). Suites
 unchanged-green (no code touched this batch): workspace
@@ -3055,7 +3090,7 @@ Archive, Providers (catalog status), Access (link to `/access`), About
 | `_chat.settings.source-control.tsx` | `/settings/source-control` (`src/settings_ui.rs`: read-only scan reusing `ws::discover_source_control` + per-project forge identities) | Partial | Same test (page renders GitHub row + project identity) and Chromium. Auth status is probed since 2026-12-10 (`discover_source_control_async`, shown per provider row). Gaps: offered-provider toggles have no consumer here, forge tokens env-only |
 | `_chat.settings.worktrees.tsx` | `/settings/worktrees` (`src/settings_ui.rs`: managed root + existing checkouts list, directory form writing `worktreesDirectory`, retention form writing `storageCleanup.worktreeAfterDays/worktreeKeepWhen` through the WS settings patch path; startup consumer `main::resolve_worktrees_dir`) | Exercised | Retention persistence test plus 2026-12-10 `tests/http.rs worktrees_directory_setting_persists_without_retention_clearing_it` (directory persists + prefills, retention-only save does not clear it), `worktrees_dir_tests::resolve_worktrees_dir_honors_setting_and_default` (absolute/relative/blank resolution at startup), and a scratch Chromium screenshot (`/home/t3code/workbench-batch19-verification/workbench-worktrees.png`). From-origin/fast-checkout/branch-naming remain un-offered upstream-inert keys; a directory change applies from the next server start (stated on the page) |
 | `_chat.settings.connections.tsx` | `/settings/connections` (`src/settings_ui.rs`: single-environment descriptor + auth policy rows, device-access link; Authorized clients section listing device sessions from `app.auth.devices.list()` with per-row revoke form `POST /settings/connections/revoke` gated to administrators) | Partial | Same test (environment id rendered) plus 2026-12-10 `tests/http.rs connections_page_lists_and_revokes_device_sessions` (mint/redeem pairing → session listed with label + access level → admin form revoke → “No authorized clients”). Gaps: no multi-environment catalog or network exposure/Tailscale/WSL controls (this host serves its single local environment) |
-| `_chat.settings.access.tsx` | `/settings/access` → links `/access` | Partial | Pairing/device admin exists at `/access` (`src/auth.rs:339`) |
+| `_chat.settings.access.tsx` | `/settings/access` (`src/settings_ui.rs` `access_page`: Pair a device form, Outstanding codes, Authorized clients inline) | Exercised | Completed 2026-12-12 (batch 33): the settings page now embeds the device-access management inline instead of linking out — pairing create (label + read-only/operator, code rendered in-page post-create, same label rule as `auth::issue`), outstanding-code list with per-code revoke, and authorized-client sessions with per-device revoke, over the existing admin-gated auth endpoints (`POST /settings/access/pairings`, `/settings/access/pairings/{id}/revoke`, `/settings/access/devices/{id}/revoke`, all `Principal::administers`-gated; non-admins see the administrator notice and no forms). Matches the core of upstream's `ConnectionsSettings` view="access" ('access covers who may reach one of them', `apps/web/src/components/settings/ConnectionsSettings.tsx:185-189`). Exercised by `tests/http.rs access_settings_page_manages_pairings_and_devices_inline` (create→code rendered, redeem→device listed, device revoke, pairing revoke on a second code, device-token GET shows notice only and POST is 403) and a Chromium capture on the 7919 scratch server (`/home/t3code/workbench-terminal-verification/batch28-parity-gui/33-access-settings.png`). Stated deviations: no environment picker (single-environment host, consistent with the rest of this client); upstream's Connect device-approval, network-access/Tailscale, and WSL subsections are absent (owner-gated subsystems tracked in their own rows); the standalone `/access` page remains as the pre-settings surface with identical operations |
 | `_chat.settings.secrets.tsx` | `/settings/secrets` (read-only: stored secret-provider count + per-integration env-var presence from the host environment, never values) | Partial | Same test (env table renders, count 0). Gaps: no secret-provider registry/resolver/sign-in (§9); writing values into settings JSON would store plaintext secrets and is deliberately not offered |
 | `_chat.settings.maintenance.tsx` | `/settings/maintenance` (`settings_diagnostics::maintenance_page` + retention/cleanup/reclaim POST forms over `ws::run_storage_cleanup`, `store::reclaim_database_space`, `store::patch_server_settings`) | Exercised | 2026-12-09 storage-from-SQLite Chromium plus 2026-12-10 `tests/http.rs maintenance_retention_cleanup_and_reclaim` (retention persists, aged clean worktree removed with a stored report shown on the page, reclaim runs, invalid retention refused) and a scratch Chromium screenshot (`/home/t3code/workbench-batch18-verification/workbench-maintenance.png`). Browser-artifact/log retention kinds persist but the sweep still only emits worktree entries (as on the WS row) |
 | `_chat.settings.diagnostics.tsx` | `/settings/diagnostics` (`settings_diagnostics::diagnostics_page`, `diagnostics::sample`; Resource History section from the retained telemetry ring via `ws::resource_telemetry_history_value`, Trace Diagnostics aggregates from `ws::trace_diagnostics_value`) | Exercised | 2026-12-09 Chromium captures against live T3 at 1440×900 and 390×844; scratch PTY descendant appear/remove + SIGKILL/SIGINT runs; 2026-12-10 `tests/http.rs diagnostics_page_shows_retained_history_and_traces` (sampler warming → Retained samples + bucket table after the 1s tick) and a scratch-binary Chromium screenshot at 1440×1200 (`/home/t3code/workbench-batch11-verification/workbench-diagnostics.png`). Desktop-process counters stay "Unavailable" (no native sidecar) and collection is Linux-only, stated on the page |

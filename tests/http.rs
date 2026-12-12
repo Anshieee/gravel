@@ -18710,6 +18710,187 @@ async fn labs_toggles_bounding_sidebar_and_skipped_runs_persist() -> Result<()> 
 
 /// Connections page lists authorized device sessions and revokes them.
 #[tokio::test]
+async fn access_settings_page_manages_pairings_and_devices_inline() -> Result<()> {
+    let directory = tempfile::tempdir()?;
+    let token = "a".repeat(64);
+    let store = Store::open(Path::new(":memory:"))?;
+    let server = Server::new(store, directory.path().join("wt"), None, Some(token.clone()))?;
+    let router = server.router();
+
+    let page = text(
+        auth_request(&router, Method::GET, "/settings/access", Some(&token), None).await?,
+    )
+    .await?;
+    assert!(page.contains("Pair a device"), "{page}");
+    assert!(page.contains("Outstanding codes"), "{page}");
+    assert!(page.contains("Authorized clients"), "{page}");
+    assert!(page.contains("action=\"/settings/access/pairings\""), "{page}");
+
+    // Create a pairing through the settings form: the code renders inline.
+    let response = router
+        .clone()
+        .oneshot(
+            Request::post("/settings/access/pairings")
+                .header(header::HOST, "127.0.0.1:7878")
+                .header(header::AUTHORIZATION, format!("Bearer {token}"))
+                .header(header::CONTENT_TYPE, "application/x-www-form-urlencoded")
+                .body(Body::from("label=Tab&access=operator"))?,
+        )
+        .await?;
+    assert_eq!(response.status(), StatusCode::OK);
+    let page = text(response).await?;
+    let code_start = page.find("wbp_").expect("pairing code rendered");
+    let code: String = page[code_start..]
+        .chars()
+        .take_while(|c| c.is_ascii_alphanumeric() || *c == '_')
+        .collect();
+    assert!(code.starts_with("wbp_") && code.len() > 8, "{code}");
+    let pairing_marker = "/settings/access/pairings/";
+    let pairing_id: i64 = page[page.find(pairing_marker).expect("revoke form") + pairing_marker.len()..]
+        .chars()
+        .take_while(|c| c.is_ascii_digit())
+        .collect::<String>()
+        .parse()?;
+
+    // Redeem: the device appears under Authorized clients.
+    let response = auth_request(
+        &router,
+        Method::POST,
+        "/api/v1/auth/pair/redeem",
+        None,
+        Some(json!({ "code": code })),
+    )
+    .await?;
+    assert_eq!(response.status(), StatusCode::CREATED);
+    let devices: Value = serde_json::from_str(
+        &text(
+            auth_request(&router, Method::GET, "/api/v1/auth/devices", Some(&token), None)
+                .await?,
+        )
+        .await?,
+    )?;
+    let session_id = devices
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|device| device["label"] == "Tab")
+        .expect("redeemed device listed")["id"]
+        .as_i64()
+        .expect("session id");
+    let page = text(
+        auth_request(&router, Method::GET, "/settings/access", Some(&token), None).await?,
+    )
+    .await?;
+    assert!(page.contains("Tab"), "{page}");
+    assert!(page.contains("operator"), "{page}");
+
+    // Revoke the device inline.
+    let response = router
+        .clone()
+        .oneshot(
+            Request::post(format!("/settings/access/devices/{session_id}/revoke"))
+                .header(header::HOST, "127.0.0.1:7878")
+                .header(header::AUTHORIZATION, format!("Bearer {token}"))
+                .header(header::CONTENT_TYPE, "application/x-www-form-urlencoded")
+                .body(Body::empty())?,
+        )
+        .await?;
+    assert_eq!(response.status(), StatusCode::SEE_OTHER, "{response:?}");
+    let page = text(
+        auth_request(&router, Method::GET, "/settings/access", Some(&token), None).await?,
+    )
+    .await?;
+    assert!(page.contains("No authorized clients"), "{page}");
+
+    // The first pairing was consumed by the redeem; mint a second
+    // outstanding code and revoke that one inline.
+    let response = router
+        .clone()
+        .oneshot(
+            Request::post("/settings/access/pairings")
+                .header(header::HOST, "127.0.0.1:7878")
+                .header(header::AUTHORIZATION, format!("Bearer {token}"))
+                .header(header::CONTENT_TYPE, "application/x-www-form-urlencoded")
+                .body(Body::from("label=Spare&access=read-only"))?,
+        )
+        .await?;
+    assert_eq!(response.status(), StatusCode::OK);
+    let page = text(response).await?;
+    let pairing_id: i64 = page[page.find(pairing_marker).expect("revoke form") + pairing_marker.len()..]
+        .chars()
+        .take_while(|c| c.is_ascii_digit())
+        .collect::<String>()
+        .parse()?;
+    let response = router
+        .clone()
+        .oneshot(
+            Request::post(format!("/settings/access/pairings/{pairing_id}/revoke"))
+                .header(header::HOST, "127.0.0.1:7878")
+                .header(header::AUTHORIZATION, format!("Bearer {token}"))
+                .header(header::CONTENT_TYPE, "application/x-www-form-urlencoded")
+                .body(Body::empty())?,
+        )
+        .await?;
+    assert_eq!(response.status(), StatusCode::SEE_OTHER, "{response:?}");
+    let page = text(
+        auth_request(&router, Method::GET, "/settings/access", Some(&token), None).await?,
+    )
+    .await?;
+    assert!(page.contains("No outstanding codes"), "{page}");
+
+    // A paired device token sees only the administrator notice and
+    // cannot create pairings.
+    let minted = auth_request(
+        &router,
+        Method::POST,
+        "/api/v1/auth/pairings",
+        Some(&token),
+        Some(json!({ "label": "Phone", "access": "read-only" })),
+    )
+    .await?;
+    let minted: Value = serde_json::from_str(&text(minted).await?)?;
+    let phone_code = minted["code"].as_str().unwrap().to_string();
+    let redeemed = auth_request(
+        &router,
+        Method::POST,
+        "/api/v1/auth/pair/redeem",
+        None,
+        Some(json!({ "code": phone_code })),
+    )
+    .await?;
+    let redeemed_value: Value = serde_json::from_str(&text(redeemed).await?)?;
+    let device_token = redeemed_value["token"].as_str().unwrap().to_string();
+    let page = text(
+        auth_request(
+            &router,
+            Method::GET,
+            "/settings/access",
+            Some(&device_token),
+            None,
+        )
+        .await?,
+    )
+    .await?;
+    assert!(page.contains("administrator"), "{page}");
+    assert!(!page.contains("Pair a device"), "{page}");
+    let response = router
+        .clone()
+        .oneshot(
+            Request::post("/settings/access/pairings")
+                .header(header::HOST, "127.0.0.1:7878")
+                .header(
+                    header::AUTHORIZATION,
+                    format!("Bearer {device_token}"),
+                )
+                .header(header::CONTENT_TYPE, "application/x-www-form-urlencoded")
+                .body(Body::from("label=Evil&access=operator"))?,
+        )
+        .await?;
+    assert_eq!(response.status(), StatusCode::FORBIDDEN);
+    Ok(())
+}
+
+#[tokio::test]
 async fn connections_page_lists_and_revokes_device_sessions() -> Result<()> {
     let directory = tempfile::tempdir()?;
     let token = "a".repeat(64);

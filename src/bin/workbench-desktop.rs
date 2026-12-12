@@ -5356,11 +5356,36 @@ fn t3_message(ui: &mut egui::Ui, role: &str, text: &str, id: i64, expanded: bool
                             // top-down child for the same reason; the expanded
                             // path has to do it too.
                             let w = bubble_w - 28.0;
+                            // T3 puts "Show less" bottom-right inside the card,
+                            // muted and body-size, on the card padding. It has
+                            // to live inside the same vertical child as the
+                            // markdown: the frame ui itself is horizontal, so a
+                            // row allocated there lands beside the column and
+                            // widens the card.
+                            let mut clicked = false;
                             ui.vertical(|ui| {
                                 ui.set_max_width(w);
                                 Self::t3_markdown(ui, text);
+                                let galley = ui.painter().layout_no_wrap(
+                                    "Show less".to_owned(),
+                                    t3_theme::medium(12.0),
+                                    pal.text_muted,
+                                );
+                                let text_w = galley.size().x;
+                                let (row, resp) = ui.allocate_exact_size(
+                                    egui::vec2(w, galley.size().y + 8.0),
+                                    egui::Sense::click(),
+                                );
+                                let pos =
+                                    egui::pos2(row.right() - text_w, row.top() + 4.0);
+                                ui.painter().galley(pos, galley.clone(), pal.text_muted);
+                                if resp.hovered() {
+                                    ui.ctx()
+                                        .set_cursor_icon(egui::CursorIcon::PointingHand);
+                                }
+                                clicked = resp.clicked();
                             });
-                            false
+                            clicked
                         } else {
                             // Draw into a clipped child so the bubble keeps a
                             // fixed height, then ask the child how tall the

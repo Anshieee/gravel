@@ -5198,6 +5198,11 @@ fn t3_markdown(ui: &mut egui::Ui, text: &str) {
                     .id_salt(("t3_tbl_scroll", table.len()))
                     .auto_shrink([false, true])
                     .max_width(tbl_avail)
+                    // T3 keeps the horizontal bar visible under a wide table
+                    // instead of revealing it on hover.
+                    .scroll_bar_visibility(
+                        egui::scroll_area::ScrollBarVisibility::AlwaysVisible,
+                    )
                     .show(ui, |ui| {
                 egui::Frame::NONE
                     .stroke(t3_theme::hairline(&pal))

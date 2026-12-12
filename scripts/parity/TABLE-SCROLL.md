@@ -49,3 +49,23 @@ was being laid out horizontally. Wrapping the expanded markdown in
   than the column, captured on both sides.
 - The expanded card currently has no way back to the collapsed state; T3's
   "Show less" control has to be rebuilt.
+
+## Wide fixture, both sides (captured 2:48am)
+The fixture message now carries an 8-column table (environment, provider,
+model, region, latency p50, latency p95, cost per run, notes) so the wide case
+is real on both sides. T3 reference: /downloads/t3ref/wide-t3-table2.png, ours:
+/downloads/t3ref/wide-ours2.png. Same content, same window (1100x780).
+
+What T3 does: the table stays inside the card, columns past the card edge are
+clipped, and a **visible horizontal scrollbar** is drawn under the table. Cell
+text wraps inside narrow columns. "Show less" sits bottom-right of the card,
+the user message's footer row is right-aligned (timestamp, then copy, then
+link), and a "Scroll to end" pill floats above the composer while the
+transcript is scrolled up.
+
+What ours does now: the table stays inside the card and clips the same way,
+which is the behaviour that mattered. Missing: the visible scrollbar
+(`ScrollBarVisibility::AlwaysVisible` is set on the table's ScrollArea but no
+bar is drawn yet, so the theme's scrollbar visuals are the next thing to
+check), per-cell wrapping, the row hairlines, "Show less", the footer row and
+the "Scroll to end" pill.

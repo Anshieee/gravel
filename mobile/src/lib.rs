@@ -639,6 +639,120 @@ pub async fn send_prompt(
     .await
 }
 
+/// Text-attachment limits mirroring the host composer's staging
+/// (`src/attachments.rs`): at most 10 files, 32 KiB each, 48 KiB total.
+/// Image attachments are not staged by this client: the host rejects
+/// them at attachment staging (`SUPPORTS_IMAGE_ATTACHMENTS=false`),
+/// and no send path carries image parts to providers today (the
+/// prompt is the only provider input — see `send_prompt`).
+pub const MAX_TEXT_ATTACHMENTS: usize = 10;
+pub const MAX_TEXT_ATTACHMENT_BYTES: usize = 32 * 1024;
+pub const MAX_TEXT_ATTACHMENT_TOTAL_BYTES: usize = 48 * 1024;
+
+/// Validate one host text file for attachment and return its text.
+/// The filename label is the path's final component with control
+/// characters stripped (the host re-sanitizes server-side).
+pub fn validate_text_attachment(path_label: &str, bytes: &[u8]) -> Result<(String, String), String> {
+    let filename: String = path_label
+        .rsplit(['/', '\\'])
+        .next()
+        .unwrap_or(path_label)
+        .chars()
+        .filter(|c| !c.is_control())
+        .collect::<String>()
+        .trim()
+        .to_string();
+    if filename.is_empty() {
+        return Err("Attachment file has no name.".to_string());
+    }
+    if bytes.len() > MAX_TEXT_ATTACHMENT_BYTES {
+        return Err(format!(
+            "Attachment is too large ({} bytes; limit is {MAX_TEXT_ATTACHMENT_BYTES}).",
+            bytes.len()
+        ));
+    }
+    if bytes.contains(&0) {
+        return Err("Attachment contains NUL bytes and is not plain text.".to_string());
+    }
+    let text = std::str::from_utf8(bytes)
+        .map_err(|_| "Attachment is not UTF-8 text. Only text files can be attached.".to_string())?
+        .to_string();
+    Ok((filename, text))
+}
+
+/// Send a prompt with text attachments through the host's existing
+/// composer form route (`POST /thread/{id}/send`, multipart): the
+/// server stages the files and inlines them into the provider
+/// prompt (`attachments::render_prompt`), so every driver receives
+/// the attachment contents exactly as the web composer sends them.
+/// No new server surface; image parts are not carried (see
+/// `MAX_TEXT_ATTACHMENTS` docs).
+pub async fn send_prompt_with_text_attachments(
+    client: &Client,
+    origin: &Url,
+    token: Option<&str>,
+    thread_id: i64,
+    prompt: &str,
+    attachments: &[(String, String)],
+) -> Result<AcceptedRun, ApiError> {
+    if attachments.is_empty() {
+        return Err(api_err("No attachments to send."));
+    }
+    if attachments.len() > MAX_TEXT_ATTACHMENTS {
+        return Err(api_err(format!(
+            "Too many attachments (limit is {MAX_TEXT_ATTACHMENTS})."
+        )));
+    }
+    let total: usize = attachments.iter().map(|(_, text)| text.len()).sum();
+    if total > MAX_TEXT_ATTACHMENT_TOTAL_BYTES {
+        return Err(api_err(format!(
+            "Attachments are too large in total ({total} bytes; limit is {MAX_TEXT_ATTACHMENT_TOTAL_BYTES})."
+        )));
+    }
+    if prompt.trim().is_empty() && total == 0 {
+        return Err(api_err("Type a message or attach a text file.".to_string()));
+    }
+    let mut form = reqwest::multipart::Form::new().text("prompt", prompt.to_string());
+    for (filename, text) in attachments {
+        let part = reqwest::multipart::Part::bytes(text.clone().into_bytes())
+            .file_name(filename.clone())
+            .mime_str("text/plain")
+            .map_err(|e| api_err(format!("Could not prepare the attachment: {e}")))?;
+        form = form.part("attachments", part);
+    }
+    let mut url = origin.clone();
+    url.set_path(&format!("/thread/{thread_id}/send"));
+    let clean_token = match token {
+        Some(raw) if !raw.trim().is_empty() => {
+            Some(clean_credential(raw, "Access token").map_err(api_err)?)
+        }
+        _ => None,
+    };
+    let mut request = client.post(url).multipart(form);
+    if let Some(token) = &clean_token {
+        request = request.bearer_auth(token);
+    }
+    let response = request.send().await.map_err(|e| {
+        api_err(format!(
+            "Could not reach the T3 Code server at {origin}: {e}"
+        ))
+    })?;
+    let status = response.status();
+    // The form route answers an accepted send with a redirect to the
+    // thread page; this client refuses to follow redirects (see
+    // `http_client`), so a 3xx here is the success signal. Errors come
+    // back as 4xx HTML panels.
+    if status.is_success() || status.is_redirection() {
+        return Ok(AcceptedRun {
+            thread_id,
+            run_id: None,
+            queued_id: None,
+        });
+    }
+    let (_, bytes) = read_body_capped(response).await?;
+    Err(server_error_detail(status, &bytes))
+}
+
 pub async fn cancel_thread(
     client: &Client,
     origin: &Url,
@@ -8074,6 +8188,26 @@ Binary files a/pic.png and b/pic.png differ
         assert_eq!(request["payload"]["title"], "New title");
         assert!(request["payload"].get("body").is_none());
         assert_eq!(request["payload"]["labels"], serde_json::json!(["bug"]));
+    }
+
+    #[test]
+    fn text_attachment_validation_mirrors_host_limits() {
+        let (name, text) = validate_text_attachment("/some/dir/notes.txt", b"hello\n").unwrap();
+        assert_eq!(name, "notes.txt");
+        assert_eq!(text, "hello\n");
+        // Windows-style separators also reduce to the final component.
+        assert_eq!(
+            validate_text_attachment("C:\\docs\\a.txt", b"x").unwrap().0,
+            "a.txt"
+        );
+        assert!(validate_text_attachment("bin.dat", &[0xff, 0xfe]).is_err());
+        assert!(validate_text_attachment("nul.txt", b"a\0b").is_err());
+        assert!(validate_text_attachment(
+            "big.txt",
+            &vec![b'x'; MAX_TEXT_ATTACHMENT_BYTES + 1]
+        )
+        .is_err());
+        assert!(validate_text_attachment("  ", b"x").is_err());
     }
 
     fn pr_ref() -> PullRequestRefView {

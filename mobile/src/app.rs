@@ -43,6 +43,7 @@ use crate::{
     access_allows_mutation, add_local_project, agent_awareness_device_id, browse_directory_path,
     browse_filter_for_path, build_agent_awareness_registration, build_new_thread_request,
     cancel_thread, clean_issue_scope, clean_new_project_name, comment_issue, create_issue,
+    send_prompt_with_text_attachments, validate_text_attachment,
     set_issue_state, split_issue_list_field, update_issue,
     close_device, decode_image_rgba, decode_png_rgba, device_action, device_screenshot,
     extract_zip_entry, fetch_devices, fetch_file_bytes, image_kind_for_path, is_epub_path,
@@ -223,6 +224,14 @@ enum Command {
         token: Option<String>,
         thread_id: i64,
         prompt: String,
+        generation: u64,
+    },
+    SendWithAttachments {
+        origin: Url,
+        token: Option<String>,
+        thread_id: i64,
+        prompt: String,
+        attachments: Vec<(String, String)>,
         generation: u64,
     },
     Cancel {
@@ -704,6 +713,7 @@ enum Msg {
     Send {
         thread_id: i64,
         generation: u64,
+        had_attachments: bool,
         result: Result<crate::AcceptedRun, ApiError>,
     },
     Cancel {
@@ -1076,6 +1086,31 @@ fn spawn_command(
                 Msg::Send {
                     thread_id,
                     generation,
+                    had_attachments: false,
+                    result,
+                }
+            }
+            Command::SendWithAttachments {
+                origin,
+                token,
+                thread_id,
+                prompt,
+                attachments,
+                generation,
+            } => {
+                let result = send_prompt_with_text_attachments(
+                    &client,
+                    &origin,
+                    token.as_deref(),
+                    thread_id,
+                    &prompt,
+                    &attachments,
+                )
+                .await;
+                Msg::Send {
+                    thread_id,
+                    generation,
+                    had_attachments: true,
                     result,
                 }
             }
@@ -2292,6 +2327,9 @@ pub struct MobileApp {
     threads: Vec<Thread>,
     snapshot: Option<Snapshot>,
     composer: String,
+    /// Staged text attachments for the next send ((filename, text)).
+    composer_attachments: Vec<(String, String)>,
+    composer_attach_path: String,
     pending_send_text: Option<String>,
     last_snapshot_at: Option<Instant>,
     last_threads_at: Option<Instant>,
@@ -2562,6 +2600,8 @@ impl MobileApp {
             threads: Vec::new(),
             snapshot: None,
             composer: String::new(),
+            composer_attachments: Vec::new(),
+            composer_attach_path: String::new(),
             pending_send_text: None,
             last_snapshot_at: None,
             last_threads_at: None,
@@ -3076,6 +3116,8 @@ impl MobileApp {
         self.last_snapshot_at = None;
         // A draft written for one thread must never be sent to another.
         self.composer.clear();
+        self.composer_attachments.clear();
+        self.composer_attach_path.clear();
         self.pending_send_text = None;
         self.screen = Screen::Thread(thread_id);
         self.fetch_snapshot(thread_id);
@@ -6191,12 +6233,23 @@ impl MobileApp {
         let Screen::Thread(thread_id) = self.screen else {
             return;
         };
-        let prompt = match validate_prompt(&self.composer) {
-            Ok(prompt) => prompt,
-            Err(message) => {
-                self.set_error(message);
-                return;
+        let prompt = if self.composer_attachments.is_empty() {
+            match validate_prompt(&self.composer) {
+                Ok(prompt) => prompt,
+                Err(message) => {
+                    self.set_error(message);
+                    return;
+                }
             }
+        } else if self.composer.len() > crate::MAX_PROMPT_BYTES {
+            self.set_error(format!(
+                "Message is too large ({} bytes; limit is {}).",
+                self.composer.len(),
+                crate::MAX_PROMPT_BYTES
+            ));
+            return;
+        } else {
+            self.composer.clone()
         };
         let (Some(origin), true) = (self.origin.clone(), self.ready()) else {
             self.set_error("Not connected. Reconnect from the Connection screen.");
@@ -6206,13 +6259,24 @@ impl MobileApp {
         self.pending_send_text = Some(prompt.clone());
         let generation = self.generation;
         self.pending.insert("send".into());
-        self.spawn(Command::Send {
-            origin,
-            token: self.token.clone(),
-            thread_id,
-            prompt,
-            generation,
-        });
+        if self.composer_attachments.is_empty() {
+            self.spawn(Command::Send {
+                origin,
+                token: self.token.clone(),
+                thread_id,
+                prompt,
+                generation,
+            });
+        } else {
+            self.spawn(Command::SendWithAttachments {
+                origin,
+                token: self.token.clone(),
+                thread_id,
+                prompt,
+                attachments: self.composer_attachments.clone(),
+                generation,
+            });
+        }
     }
 
     fn try_cancel(&mut self) {
@@ -6428,6 +6492,7 @@ impl MobileApp {
                 Msg::Send {
                     thread_id,
                     generation,
+                    had_attachments,
                     result,
                 } => {
                     self.pending.remove("send");
@@ -6444,6 +6509,9 @@ impl MobileApp {
                             });
                             if self.pending_send_text.as_deref() == Some(self.composer.as_str()) {
                                 self.composer.clear();
+                                if had_attachments {
+                                    self.composer_attachments.clear();
+                                }
                             }
                             self.pending_send_text = None;
                             if self.screen == Screen::Thread(thread_id) {
@@ -12057,6 +12125,69 @@ impl MobileApp {
         egui::TopBottomPanel::bottom("composer")
             .resizable(false)
             .show(ctx, |ui| {
+                if !self.composer_attachments.is_empty() {
+                    let names: Vec<String> = self
+                        .composer_attachments
+                        .iter()
+                        .map(|(name, _)| name.clone())
+                        .collect();
+                    let mut remove_index: Option<usize> = None;
+                    ui.horizontal_wrapped(|ui| {
+                        for (index, name) in names.iter().enumerate() {
+                            ui.label(format!("📎 {name}"));
+                            if ui.add(egui::Button::new("Remove").min_size(egui::vec2(64.0, 36.0))).clicked() {
+                                remove_index = Some(index);
+                            }
+                        }
+                    });
+                    if let Some(index) = remove_index {
+                        self.composer_attachments.remove(index);
+                    }
+                }
+                if !read_only {
+                    let mut attach_clicked = false;
+                    ui.horizontal(|ui| {
+                        let field_width = (ui.available_width() - 98.0).max(120.0);
+                        ui.add(
+                            egui::TextEdit::singleline(&mut self.composer_attach_path)
+                                .hint_text("Attach a text file by path (this device)…")
+                                .desired_width(field_width),
+                        );
+                        if ui
+                            .add_enabled(
+                                !sending && !self.composer_attach_path.trim().is_empty(),
+                                egui::Button::new("Attach").min_size(egui::vec2(90.0, 44.0)),
+                            )
+                            .clicked()
+                        {
+                            attach_clicked = true;
+                        }
+                    });
+                    if attach_clicked {
+                        let path = self.composer_attach_path.trim().to_string();
+                        match std::fs::read(&path) {
+                            Ok(bytes) => match validate_text_attachment(&path, &bytes) {
+                                Ok((name, text)) => {
+                                    if self.composer_attachments.len()
+                                        >= crate::MAX_TEXT_ATTACHMENTS
+                                    {
+                                        self.set_error(format!(
+                                            "Too many attachments (limit is {}).",
+                                            crate::MAX_TEXT_ATTACHMENTS
+                                        ));
+                                    } else {
+                                        self.composer_attachments.push((name, text));
+                                        self.composer_attach_path.clear();
+                                    }
+                                }
+                                Err(message) => self.set_error(message),
+                            },
+                            Err(error) => {
+                                self.set_error(format!("Could not read {path}: {error}"))
+                            }
+                        }
+                    }
+                }
                 ui.add_enabled(
                     !read_only,
                     egui::TextEdit::multiline(&mut self.composer)
@@ -12073,7 +12204,10 @@ impl MobileApp {
                 ui.horizontal(|ui| {
                     if ui
                         .add_enabled(
-                            !read_only && !sending && self.composer.trim().len() > 0,
+                            !read_only
+                                && !sending
+                                && (!self.composer.trim().is_empty()
+                                    || !self.composer_attachments.is_empty()),
                             egui::Button::new(self.tr("send")).min_size(egui::vec2(140.0, 52.0)),
                         )
                         .clicked()

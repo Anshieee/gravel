@@ -21,7 +21,7 @@ use workbench_mobile::{
     decode_image_rgba, extract_zip_entry, fetch_file_bytes, fetch_thread_files, fetch_thread_forge,
     fetch_thread_image, fetch_workflow_questions, fetch_workflow_run, fetch_workflow_runs,
     parse_epub, parse_zip_entries,
-    fetch_terminal_session_for, fetch_terminal_sessions,
+    fetch_terminal_session_for, fetch_terminal_sessions, send_prompt_with_text_attachments,
     fetch_thread_pull_requests, fetch_terminal_session, fetch_tracker_probe, fetch_workflow_definitions, http_client,
     fetch_thread_git_with_whitespace, split_unified_diff, stream_terminal_events,
     redeem_pairing, register_agent_awareness_device, register_project, restore_run_checkpoint, run_terminal_command, send_prompt,
@@ -469,6 +469,13 @@ fn handle(
             "log": "abc1234 subject\n",
         });
         respond(stream, "200 OK", "application/json", &payload.to_string());
+    } else if path == "/thread/7/send" && method == "POST" {
+        // Mirror the real form route: 303 redirect to the thread page
+        // on an accepted send (the client does not follow redirects).
+        let _ = stream.write_all(
+            b"HTTP/1.1 303 See Other\r\nlocation: /thread/7\r\ncontent-length: 0\r\nconnection: close\r\n\r\n",
+        );
+        let _ = stream.flush();
     } else if path.starts_with("/api/v1/threads/7/terminal/session") {
         let query_id = path
             .split("terminal_id=")
@@ -1870,6 +1877,60 @@ async fn thread_git_whitespace_toggle_uses_existing_cookie_mechanism() {
         git_calls[1].cookie.as_deref(),
         Some("workbench_diff_ignore_ws=0")
     );
+
+    stub.shutdown();
+}
+
+#[tokio::test]
+async fn send_with_text_attachments_posts_multipart_to_form_route() {
+    let stub = start_stub();
+    let client = http_client().unwrap();
+    let token = Some("tok_test123");
+
+    let accepted = send_prompt_with_text_attachments(
+        &client,
+        &stub.base,
+        token,
+        7,
+        "please read the note",
+        &[("notes.txt".to_string(), "attachment body marker\n".to_string())],
+    )
+    .await
+    .unwrap();
+    assert_eq!(accepted.thread_id, 7);
+
+    let seen = stub.recorded();
+    let send = seen
+        .iter()
+        .find(|r| r.path == "/thread/7/send")
+        .expect("multipart send recorded");
+    assert_eq!(send.method, "POST");
+    assert_eq!(send.authorization.as_deref(), Some("Bearer tok_test123"));
+    assert!(send.body.contains("please read the note"), "{}", send.body);
+    assert!(send.body.contains("notes.txt"), "{}", send.body);
+    assert!(
+        send.body.contains("attachment body marker"),
+        "{}",
+        send.body
+    );
+    assert!(send.body.contains("name=\"attachments\""), "{}", send.body);
+
+    // Local guards fire before any request.
+    let before = stub.recorded().len();
+    assert!(send_prompt_with_text_attachments(&client, &stub.base, token, 7, "x", &[])
+        .await
+        .is_err());
+    assert!(send_prompt_with_text_attachments(
+        &client,
+        &stub.base,
+        token,
+        7,
+        "",
+        &[("big.txt".to_string(), "x".repeat(49 * 1024))],
+    )
+    .await
+    .is_err());
+    assert_eq!(stub.recorded().len(), before, "guards must not send");
 
     stub.shutdown();
 }

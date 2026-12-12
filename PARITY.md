@@ -1,5 +1,67 @@
 # Workbench parity tracker
 
+## Handoff (2026-12-12, Attachments slice batch, client half)
+
+Current exact status-column counts: **154 Exercised / 331 Partial /
+27 Pending / 0 Unverified** (counted from the status column after
+this batch's edits; total unchanged at 512). Counts deliberately
+do not move: this batch landed a coherent slice of the
+attachments row (mobile text attachments end to end, fixture-
+proven) while the row's headline remainder — image parts to
+providers — needs server work that was explicitly out of scope,
+so the row honestly stays Partial. `cargo test --workspace` green
+modulo one documented parallel-load flake (407 unit passed + 2
+ignored, 3 bin, 137 HTTP: 136 passed + 1 failure —
+`preview_profiles_persist_…_real_chromium`, verified passing
+alone right after; i18n carried in the workspace run); mobile 73
+unit + 17 behavior green. `cargo build` succeeds for both
+crates; worktree clean at this commit. No provider cap was hit,
+and no server change was needed or made.
+
+Just finished (attachments slice, first alternate off the ranked
+queue): the mobile composer now stages UTF-8 text attachments
+(attach-by-path chips with remove, host limits mirrored from
+`attachments.rs`: ≤10 files, 32 KiB each, 48 KiB total) and sends
+through the host's existing multipart form route, where the
+server inlines contents into the provider prompt — the identical
+mechanism the web composer uses, so every driver receives the
+attachment as prompt text. One client bug surfaced in the GUI
+run and was fixed: the form route's 303-accept redirect read as
+an error under the client's no-redirect policy (the send itself
+had succeeded); redirects now count as acceptance, with the stub
+mirroring the real 303. Exercised by mobile unit/behavior tests
+(validation caps; multipart body + bearer + 303 handling) and a
+Linux Xvfb GUI run against the 7919 scratch server with a
+fixture `codex` (`/home/t3code/workbench-terminal-verification/
+46..50-*.png` + `gh-capture/codex-stdin.txt`: staged attachment,
+“Prompt sent.”, fixture stdin carries the rendered prompt with
+attachment delimiters + contents, feed shows the same rendered
+user message). Driver carriage stated plainly in the row: no
+driver receives image parts today (`RunRequest` is prompt-text
+only; app-server/ACP image inputs exist upstream but our drivers
+do not send them — server work, out of scope; CLI-stdin drivers
+get inlined text only). Live-provider acceptance is unverified
+(needs owner logins; fixture proof only). Scratch cleanup used
+exact PIDs only (`ss -ltnp` for 7919; cmdline-verified mobile
+GUI PID); Xvfb :192 (pre-existing) left running.
+
+Mid-flight: none.
+
+Next three batches (ranked 2026-12-12 by user-visible weight;
+`preview.list` stays restated as blocked at item 1 of every queue
+until its scope decision, and workspace drag/split panes stay
+Partial and unstubbed per instruction):
+1. Mobile Diffs completion (`features/diffs/nativeReviewDiff*`) —
+   inline comments need a small server diff-comment store +
+   endpoints; state the design before building (the client-half
+   batch deliberately did not stub any route).
+2. Next Partial cluster by user-visible weight after that
+   (re-scan the column; the ranked mobile trio and the
+   attachments slice are delivered).
+3. Continue down the Partial column by the same measure.
+
+The `Needs owner input` table below remains the single ask list.
+
 ## Handoff (2026-12-12, Mobile Issues batch, client half)
 
 Current exact status-column counts: **154 Exercised / 331 Partial /
@@ -2717,7 +2779,7 @@ Rust dispatch: `provider::run` (`src/provider.rs:220`) → `acp` |
 | Antigravity (`Drivers/AntigravityDriver.ts`, `provider/acp/Antigravity*`) | `antigravity` ACP flavor in `src/extra_providers.rs` (`antigravity-acp` binary, Linux `--uid=` arg per the registry target, generic ACP setup/cancel; catalog via `provider::providers()`) | Partial | Exercised 2026-12-09 by catalog/alias unit tests (`providers_include_native_clis_and_acp` now 11 providers, `extra_providers` suite green). Gaps: no Antigravity skills dispatch/usage probes/login flow/maintenance (upstream driver scope), binary must be on PATH or env override (registry-prepared installs under `<data>/acp-tools` are not auto-discovered for launch), not run against a real binary here |
 | Provider instance/config (`providerInstance.ts`, `providerSetup.ts`, `providerPolicy.ts`, `providerRuntime.ts`, runtime-mode limits) | env/config only; `doctor` presence check | Partial | No instance CRUD, setup, auth, install, or policy surface |
 | Provider usage/limits (`providerUsageLimits.ts`, `Drivers/*Usage.ts`) | token status lines only (`acp.rs:447`, `extra_providers.rs:3274`) | Partial | No limits/reset-credit/quota UI |
-| Attachments to providers (`chatAttachment.ts`) | `src/attachments.rs` text-only staging (wired in draft/send forms) | Partial | Images explicitly unsupported (`attachments.rs` SUPPORTS_IMAGE_ATTACHMENTS=false); no binary/image attachment parity |
+| Attachments to providers (`chatAttachment.ts`) | `src/attachments.rs` text-only staging (wired in draft/send forms); mobile composer attaches UTF-8 text files (attach-by-path on this host harness, staged as chips with remove) and sends via the existing multipart form route (`send_prompt_with_text_attachments` → `POST /thread/{id}/send`), where the server inlines contents into the provider prompt (`render_prompt` delimiters) — no new server surface | Partial | Client-half slice landed 2026-12-12 (row stays Partial by design): mobile 73 unit + 17 behavior green (new: host-limit validation mirroring `attachments.rs` caps, multipart send against the stub incl. the form route's 303-accept semantics under the client's no-redirect policy). GUI-verified end to end on the 7919 scratch server with a fixture `codex` (`/home/t3code/workbench-terminal-verification/46..50-*.png` + `gh-capture/codex-stdin.txt`: attach-by-path staged `attach-me.txt`, Send → “Prompt sent.”, the fixture driver's captured stdin carries the rendered prompt with attachment delimiters and contents, and the thread feed shows the same rendered user message). Driver carriage, stated plainly: **no driver receives image parts today** — `RunRequest` carries prompt text only. The codex app-server and ACP protocols support image-carrying inputs upstream, but our drivers do not send them (that is server work, deliberately out of scope here; CLI-stdin drivers receive inlined text only by construction). Text attachments ride the prompt for every driver. Remaining gaps: image/binary attachment carriage to app-server/ACP drivers (server change), live-provider acceptance of any of this (needs owner logins — fixture-driver proof only above), native file/photo picking on Android/iOS (host-harness path attach only), `assets.persistChatAttachments` images remain display-only on messages (see `assets.persistChatAttachments` row) |
 | Delegation target default | `opencode/muse-ember-1.1-free` (`src/server.rs` `DELEGATE_MODEL`, applied only when the provider is OpenCode) | Exercised | `tests/http.rs provider_run_streams_and_resumes_through_real_server_and_cli`: a real server + stub Codex/OpenCode CLIs delegates without explicit selection, the child links to its parent, receives the `opencode/muse-ember-1.1-free` default and completes with the stub's transcript. |
 
 ---

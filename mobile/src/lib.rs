@@ -7284,6 +7284,57 @@ pub struct StoredProfile {
     pub device_id: Option<i64>,
     #[serde(default)]
     pub access: Option<String>,
+    /// Named Threads-list filter presets (device-local).
+    #[serde(default)]
+    pub saved_views: Vec<SavedThreadView>,
+}
+
+/// A named preset of Threads-list filters, persisted in the profile.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SavedThreadView {
+    pub name: String,
+    #[serde(default)]
+    pub query: String,
+    /// Exact thread status, or empty for any.
+    #[serde(default)]
+    pub status: String,
+    #[serde(default)]
+    pub newest_first: bool,
+}
+
+/// Client-side Threads-list filtering: case-insensitive substring over
+/// title/provider/model plus an exact status match (empty = any),
+/// ordered by id (the mobile Thread shape carries no timestamps, so
+/// id is the recency proxy — same convention as the Archived screen).
+pub fn filter_threads(
+    threads: &[Thread],
+    query: &str,
+    status: &str,
+    newest_first: bool,
+) -> Vec<Thread> {
+    let query = query.trim().to_lowercase();
+    let mut out: Vec<Thread> = threads
+        .iter()
+        .filter(|thread| {
+            (query.is_empty()
+                || thread.title.to_lowercase().contains(&query)
+                || thread.provider.to_lowercase().contains(&query)
+                || thread
+                    .model
+                    .as_deref()
+                    .is_some_and(|model| model.to_lowercase().contains(&query)))
+                && (status.is_empty() || thread.status == status)
+        })
+        .cloned()
+        .collect();
+    out.sort_by(|left, right| {
+        if newest_first {
+            right.id.cmp(&left.id)
+        } else {
+            left.id.cmp(&right.id)
+        }
+    });
+    out
 }
 
 /// Synchronous, tiny-file session store. The UI thread only touches it for
@@ -7920,6 +7971,12 @@ Binary files a/pic.png and b/pic.png differ
             label: "Phone".into(),
             device_id: Some(7),
             access: Some("operator".into()),
+            saved_views: vec![SavedThreadView {
+                name: "Mine".into(),
+                query: "alp".into(),
+                status: "idle".into(),
+                newest_first: true,
+            }],
         };
         let mut store = FileSessionStore::load(Some(dir.clone()));
         store.save(profile.clone(), Some("wbd_secret")).unwrap();
@@ -7968,6 +8025,7 @@ Binary files a/pic.png and b/pic.png differ
                     label: String::new(),
                     device_id: None,
                     access: None,
+                    saved_views: Vec::new(),
                 },
                 Some("t"),
             )
@@ -7975,6 +8033,72 @@ Binary files a/pic.png and b/pic.png differ
         assert_eq!(store.token(), Some("t"));
         store.clear_all().unwrap();
         assert!(store.profile().is_none() && store.token().is_none());
+    }
+
+    #[test]
+    fn saved_views_default_and_roundtrip() {
+        // Legacy profile JSON without the field parses with no views.
+        let legacy: StoredProfile = serde_json::from_value(serde_json::json!({
+            "server_url": "http://127.0.0.1:7878/",
+            "language": "system",
+            "theme": "system"
+        }))
+        .unwrap();
+        assert!(legacy.saved_views.is_empty());
+        // Views survive a store round-trip.
+        let mut store = MemorySessionStore::new();
+        store
+            .save(
+                StoredProfile {
+                    language: "system".into(),
+                    theme: "system".into(),
+                    server_url: "http://127.0.0.1:7878/".into(),
+                    label: String::new(),
+                    device_id: None,
+                    access: None,
+                    saved_views: vec![SavedThreadView {
+                        name: "WIP".into(),
+                        query: "alp".into(),
+                        status: "running".into(),
+                        newest_first: false,
+                    }],
+                },
+                Some("t"),
+            )
+            .unwrap();
+        assert_eq!(store.profile().unwrap().saved_views.len(), 1);
+        assert_eq!(store.profile().unwrap().saved_views[0].name, "WIP");
+        assert_eq!(store.profile().unwrap().saved_views[0].status, "running");
+    }
+
+    #[test]
+    fn filter_threads_matches_query_status_and_sort() {
+        let thread =
+            |id: i64, title: &str, provider: &str, model: Option<&str>, status: &str| Thread {
+                id,
+                project_id: 1,
+                title: title.into(),
+                provider: provider.into(),
+                model: model.map(str::to_owned),
+                status: status.into(),
+                writable: true,
+                full_access: false,
+                cwd: "/r".into(),
+                archived: false,
+                pinned: false,
+            };
+        let threads = vec![
+            thread(1, "Alpha work", "codex", Some("gpt-x"), "idle"),
+            thread(2, "Beta", "claude", None, "running"),
+            thread(3, "Alphabet soup", "codex", Some("gpt-y"), "completed"),
+        ];
+        let ids = |v: Vec<Thread>| v.iter().map(|t| t.id).collect::<Vec<_>>();
+        assert_eq!(ids(filter_threads(&threads, "", "", true)), [3, 2, 1]);
+        assert_eq!(ids(filter_threads(&threads, "alp", "", false)), [1, 3]);
+        assert_eq!(ids(filter_threads(&threads, "GPT-Y", "", false)), [3]);
+        assert_eq!(ids(filter_threads(&threads, "", "running", false)), [2]);
+        assert_eq!(ids(filter_threads(&threads, "alp", "completed", false)), [3]);
+        assert!(filter_threads(&threads, "zzz", "", false).is_empty());
     }
 
     // -- new-task flow (PARITY §3) -------------------------------------------

@@ -2635,6 +2635,12 @@ pub struct MobileApp {
     thread_undo: Option<(i64, bool, String, std::time::Instant)>,
     archived_search: String,
     archived_newest_first: bool,
+    // Threads-list filters + saved views (device-local presets).
+    threads_search: String,
+    threads_status: String,
+    threads_newest_first: bool,
+    saved_views: Vec<crate::SavedThreadView>,
+    view_name_input: String,
     row_drag_active: bool,
     schedules: Vec<ScheduleView>,
     schedules_loaded: bool,
@@ -2695,9 +2701,11 @@ impl MobileApp {
             .unwrap_or_else(|| crate::DEFAULT_SERVER_URL.to_owned());
         let mut label_input = String::new();
         let saved_token = store.token().map(str::to_owned);
+        let mut saved_views: Vec<crate::SavedThreadView> = Vec::new();
         if let Some(profile) = store.profile() {
             server_url_input.clone_from(&profile.server_url);
             label_input.clone_from(&profile.label);
+            saved_views.clone_from(&profile.saved_views);
         }
 
         let mut app = Self {
@@ -2890,6 +2898,11 @@ impl MobileApp {
             thread_undo: None,
             archived_search: String::new(),
             archived_newest_first: true,
+            threads_search: String::new(),
+            threads_status: String::new(),
+            threads_newest_first: true,
+            saved_views,
+            view_name_input: String::new(),
             row_drag_active: false,
             schedules: Vec::new(),
             schedules_loaded: false,
@@ -3087,6 +3100,7 @@ impl MobileApp {
             label: self.label_input.trim().to_owned(),
             device_id: self.device_id,
             access: self.access.clone(),
+            saved_views: self.saved_views.clone(),
         };
         if let Err(error) = self.store.save(profile, self.token.as_deref()) {
             let message =
@@ -9338,6 +9352,43 @@ impl MobileApp {
         }
     }
 
+    fn save_current_view(&mut self) {
+        let name = {
+            let trimmed = self.view_name_input.trim();
+            if !trimmed.is_empty() {
+                trimmed.to_string()
+            } else {
+                let mut n = self.saved_views.len() + 1;
+                loop {
+                    let candidate = format!("View {n}");
+                    if !self.saved_views.iter().any(|view| view.name == candidate) {
+                        break candidate;
+                    }
+                    n += 1;
+                }
+            }
+        };
+        let view = crate::SavedThreadView {
+            name: name.clone(),
+            query: self.threads_search.clone(),
+            status: self.threads_status.clone(),
+            newest_first: self.threads_newest_first,
+        };
+        match self.saved_views.iter_mut().find(|existing| existing.name == view.name) {
+            Some(existing) => *existing = view,
+            None => self.saved_views.push(view),
+        }
+        self.view_name_input.clear();
+        self.persist();
+        self.notice = Some(format!("Saved view {name}"));
+    }
+
+    fn remove_saved_view(&mut self, name: &str) {
+        self.saved_views.retain(|view| view.name != name);
+        self.persist();
+        self.notice = Some(format!("Removed view {name}"));
+    }
+
     fn show_threads(&mut self, ui: &mut egui::Ui, filter: Option<i64>) {
         let title = match filter {
             Some(id) => self.project_name(id),
@@ -9353,12 +9404,117 @@ impl MobileApp {
             return;
         }
         ui.label(self.connection_line());
-        let threads: Vec<Thread> = self
+        let project_threads: Vec<Thread> = self
             .threads
             .iter()
             .filter(|t| filter.is_none_or(|id| t.project_id == id))
             .cloned()
             .collect();
+        // Search + status chips + sort (client-side over the fetched
+        // list, same predicate as `filter_threads`).
+        ui.add(
+            egui::TextEdit::singleline(&mut self.threads_search)
+                .hint_text("Search threads")
+                .desired_width(f32::INFINITY),
+        );
+        let mut statuses: Vec<String> = Vec::new();
+        for thread in &project_threads {
+            if !statuses.contains(&thread.status) {
+                statuses.push(thread.status.clone());
+            }
+        }
+        statuses.sort();
+        ui.horizontal_wrapped(|ui| {
+            if ui
+                .selectable_label(self.threads_status.is_empty(), "All statuses")
+                .clicked()
+            {
+                self.threads_status.clear();
+            }
+            for status in &statuses {
+                if ui
+                    .selectable_label(&self.threads_status == status, status)
+                    .clicked()
+                {
+                    self.threads_status = status.clone();
+                }
+            }
+        });
+        if big_button(
+            ui,
+            if self.threads_newest_first {
+                "Sort: Newest first"
+            } else {
+                "Sort: Oldest first"
+            },
+            true,
+        ) {
+            self.threads_newest_first = !self.threads_newest_first;
+        }
+        // Saved views: named presets of the filters above, persisted
+        // device-locally in the profile. The active view is derived by
+        // matching current fields, so manual edits leave it implicitly.
+        let current_view = self
+            .saved_views
+            .iter()
+            .find(|view| {
+                view.query == self.threads_search
+                    && view.status == self.threads_status
+                    && view.newest_first == self.threads_newest_first
+            })
+            .map(|view| view.name.clone());
+        let mut apply_view: Option<crate::SavedThreadView> = None;
+        let mut remove_view: Option<String> = None;
+        let mut save_view = false;
+        ui.horizontal_wrapped(|ui| {
+            ui.label("Views:");
+            if ui
+                .selectable_label(current_view.is_none(), "All")
+                .clicked()
+            {
+                self.threads_search.clear();
+                self.threads_status.clear();
+                self.threads_newest_first = true;
+            }
+            for view in self.saved_views.clone() {
+                let selected = current_view.as_deref() == Some(view.name.as_str());
+                if ui.selectable_label(selected, &view.name).clicked() {
+                    apply_view = Some(view);
+                }
+            }
+            if current_view.is_some()
+                && ui.button("Remove view").clicked()
+            {
+                remove_view = current_view.clone();
+            }
+        });
+        if let Some(view) = apply_view {
+            self.threads_search = view.query;
+            self.threads_status = view.status;
+            self.threads_newest_first = view.newest_first;
+        }
+        if let Some(name) = remove_view {
+            self.remove_saved_view(&name);
+        }
+        ui.horizontal(|ui| {
+            ui.add(
+                egui::TextEdit::singleline(&mut self.view_name_input)
+                    .hint_text("New view name")
+                    .desired_width(180.0),
+            );
+            if ui.button("Save view").clicked() {
+                save_view = true;
+            }
+        });
+        if save_view {
+            self.save_current_view();
+        }
+        let threads = crate::filter_threads(
+            &project_threads,
+            &self.threads_search,
+            &self.threads_status,
+            self.threads_newest_first,
+        );
         if big_button(
             ui,
             match filter {
@@ -9372,8 +9528,12 @@ impl MobileApp {
         }
         self.show_thread_undo(ui);
         ui.add_space(6.0);
-        if threads.is_empty() {
+        if project_threads.is_empty() {
             ui.label("No threads here yet.");
+            return;
+        }
+        if threads.is_empty() {
+            ui.label("No threads match.");
             return;
         }
         let mut chosen: Option<i64> = None;

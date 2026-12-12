@@ -193,7 +193,18 @@ Two changes went in and stayed:
 - Nothing else: a `Label::selectable(false)` experiment on the cells was
   reverted, because it did not fix the bug below.
 
-**Open, reproducible, needs the next run:** when the card is expanded by the
+**Fixed (same run, after Main's steer):** the table now opens at offset 0.
+A per-message `t3_expanded_seen` flag (cleared while the card is collapsed)
+arms a one-shot `t3_tbl_reset` on the first frame of every collapsed ->
+expanded transition, and the table's scroll area consumes it with
+`scroll_offset(Vec2::ZERO)` on that frame only, so a table the user has
+already scrolled is not disturbed. Verified on binary `57ccf3d265e5`: after
+the expand click the offset is 0.0 (was 140.7), the bar still drags 0.0 ->
+140.7 -> 0.0 and the wheel still scrolls the transcript 144.4 -> 0.0, zero
+RECT-INVARIANT-FAIL. The underlying cause of the jump is still unnamed; this
+is the parity behaviour plus a symptom fix.
+
+**Was open, reproducible:** when the card is expanded by the
 click at (968,262), the table's horizontal offset jumps to its maximum
 (140.7) on the press/release frame, with the content size and inner rect
 unchanged, so the table lands showing its right-hand columns. T3 starts at 0.

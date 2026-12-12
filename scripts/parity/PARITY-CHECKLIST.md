@@ -71,8 +71,10 @@ percentage understates the work rather than overstating it.
 - Transcript wheel-scrolls after `scroll_source.drag = false`: done, offset
   144.4 -> 0.0 (`clean-wheel-before`, `clean-wheel-after`). egui implements no
   keyboard scrolling in ScrollArea, so Page_Up is not a check.
-- Open bug: expanding the card by clicking at (968,262) leaves the table at
-  its maximum horizontal offset instead of 0. See HANDOVER.md run 3.
+- The expanded card's table opens at offset 0 on every collapsed -> expanded
+  transition (one-shot reset keyed per message), so the table starts where
+  T3 starts. The cause of the jump that made it start at the far edge is
+  still unnamed; see HANDOVER.md run 3.
 
 ## Known divergences we are choosing, not missing
 

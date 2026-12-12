@@ -5245,7 +5245,15 @@ fn t3_markdown(ui: &mut egui::Ui, text: &str) {
                             foreground_color: false,
                             ..Default::default()
                         };
-                        egui::ScrollArea::horizontal()
+                        let reset_offset = ui
+                            .data(|d| d.get_temp::<bool>(egui::Id::new("t3_tbl_reset")))
+                            .unwrap_or(false);
+                        if reset_offset {
+                            ui.data_mut(|d| {
+                                d.insert_temp(egui::Id::new("t3_tbl_reset"), false)
+                            });
+                        }
+                        let mut tbl_sa = egui::ScrollArea::horizontal()
                             .id_salt(("t3_tbl_scroll", table.len()))
                             .auto_shrink([false, true])
                             .max_width(tbl_avail)
@@ -5263,7 +5271,11 @@ fn t3_markdown(ui: &mut egui::Ui, text: &str) {
                             })
                             .scroll_bar_visibility(
                                 egui::scroll_area::ScrollBarVisibility::AlwaysVisible,
-                            )
+                            );
+                        if reset_offset {
+                            tbl_sa = tbl_sa.scroll_offset(egui::Vec2::ZERO);
+                        }
+                        tbl_sa
                             .show(ui, |ui| {
                 egui::Frame::NONE
                     .stroke(t3_theme::hairline(&pal))
@@ -5400,6 +5412,12 @@ fn t3_markdown(ui: &mut egui::Ui, text: &str) {
 /// asked to expand or collapse it.
 fn t3_message(ui: &mut egui::Ui, role: &str, text: &str, id: i64, expanded: bool) -> bool {
     let pal = t3_theme::LIGHT;
+    // Per-message "this card has been expanded before" flag, cleared whenever
+    // the card is collapsed so every collapsed -> expanded transition counts.
+    let expanded_seen = egui::Id::new(("t3_expanded_seen", id));
+    if !expanded {
+        ui.data_mut(|d| d.insert_temp(expanded_seen, false));
+    }
     match role {
         "user" => {
             const CLAMP: f32 = 160.0;
@@ -5430,6 +5448,19 @@ fn t3_message(ui: &mut egui::Ui, role: &str, text: &str, id: i64, expanded: bool
                             // row allocated there lands beside the column and
                             // widens the card.
                             let mut clicked = false;
+                            let just_expanded =
+                                !ui.data(|d| d.get_temp::<bool>(expanded_seen).unwrap_or(false));
+                            ui.data_mut(|d| d.insert_temp(expanded_seen, true));
+                            if just_expanded {
+                                // T3 always opens the card at the left edge.
+                                // Arm a one-shot reset that the wide table's
+                                // scroll area consumes on this frame, so the
+                                // offset cannot carry over from wherever a
+                                // stray scroll left it.
+                                ui.data_mut(|d| {
+                                    d.insert_temp(egui::Id::new("t3_tbl_reset"), true)
+                                });
+                            }
                             ui.vertical(|ui| {
                                 ui.set_max_width(w);
                                 Self::t3_markdown(ui, text);

@@ -1220,7 +1220,8 @@ def main():
                     default="/home/t3code/workbench-terminal-verification/t3-desktop/T3-Code-arm64.AppImage")
     ap.add_argument("--chromium", default=None)
     ap.add_argument("--runs", type=int, default=5)
-    ap.add_argument("--only", choices=["workbench", "t3", "desktop", "wbdesktop", "roundtrip", "both"], default="both")
+    ap.add_argument("--only", default="both",
+                    help="comma-separated subset of workbench,t3,desktop,wbdesktop,roundtrip, or both")
     ap.add_argument("--out", default=str(Path(__file__).parent / "results.json"))
     ap.add_argument("--keep-scratch", action="store_true")
     args = ap.parse_args()
@@ -1237,21 +1238,28 @@ def main():
                  "chromium": args.chromium},
         "targets": {},
     }
+    only = set(a.strip() for a in args.only.split(",") if a.strip())
+    valid_only = {"workbench", "t3", "desktop", "wbdesktop", "roundtrip", "both"}
+    if not only or not only <= valid_only:
+        ap.error(f"--only must be a comma-separated subset of {sorted(valid_only)}")
+    if "both" in only:
+        only = valid_only - {"both"}
+    args.only = only
     try:
         fixture = make_fixture(scratch)
-        if args.only in ("workbench", "both"):
+        if "workbench" in args.only:
             results["targets"]["workbench"] = workbench_scenario(args, fixture, scratch)
             results["targets"]["workbench"]["version"] = version_of(args.workbench_bin)
             results["targets"]["workbench"]["binary_bytes"] = Path(args.workbench_bin).stat().st_size
-        if args.only in ("t3", "both"):
+        if "t3" in args.only:
             results["targets"]["t3"] = t3_scenario(args, fixture, scratch)
             results["targets"]["t3"]["version"] = version_of(args.t3_bin)
-        if args.only in ("desktop", "both"):
+        if "desktop" in args.only:
             results["targets"]["t3_desktop"] = desktop_scenario(args, scratch)
-        if args.only in ("wbdesktop", "both"):
+        if "wbdesktop" in args.only:
             results["targets"]["workbench_desktop"] = workbench_desktop_scenario(args, fixture, scratch)
             results["targets"]["workbench_desktop"]["version"] = version_of(args.workbench_desktop_bin)
-        if args.only in ("roundtrip", "both"):
+        if "roundtrip" in args.only:
             results["targets"]["roundtrip"] = roundtrip_scenario(args, fixture, scratch)
     finally:
         if not args.keep_scratch:

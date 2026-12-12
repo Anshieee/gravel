@@ -1,0 +1,71 @@
+# Parity checklist
+
+The number Main reports to the owner is **done elements over catalogued
+elements**, with the per-unit split underneath so a number moving backwards is
+visible. An element is `done` only when both states have been captured and
+verified against T3 — drawn is not done, and wired-but-unverified is not done.
+
+**Coverage caveat:** only the units below that are marked *catalogued* have their
+elements listed. Units marked *not catalogued* are open in full and are **not**
+in the denominator, so the percentage is over catalogued elements only. The
+coverage line is the honest companion number: it says how much of the screen set
+this percentage actually speaks for.
+
+Units: the 17 reference screens plus the shared chrome they sit on. Frame names
+in `/downloads/t3ref` map onto them; a few screens have two frames (for example
+`11-browser` / `11-palette`, `12-devices` / `12-local-folder`, `14-projects` /
+`14-after-add`, `16-worktrees` / `16-after-send`), which is why the frame count
+is larger than the unit count.
+
+## Coverage
+
+- Units catalogued: 1 of 18
+- Elements catalogued: 14
+- Elements done: 6
+
+## Unit 1 — Transcript / thread view (catalogued)
+
+Reference frames: `s02-thread-default`, `f01-footer-default`,
+`f02-assistant-hover`, `f03-assistant-icons-hover`, `f04-user-icons-hover`,
+`wide-t3-table2`, `wide6-collapsed`, `wide6-expanded`.
+
+| Element | State | Evidence |
+| --- | --- | --- |
+| User message card, collapsed, clamped with fade | done | `collapse5` |
+| "Show full message" control on the collapsed card | done | `collapse5` |
+| Expanded card, content stacked in the column | done | `less2-expanded` |
+| Wide table clipped and scrolled inside the card | done | `bar7`, `wide-t3-table2` |
+| Horizontal scrollbar under a wide table | done | `bar7` vs `wide-t3-table2` |
+| Cell wrapping at T3's column widths | done (fixed widths only) | `bar7` |
+| Row hairlines under header and rows | drawn, unverified against T3 | `bar7` |
+| "Show less" placement | drawn, click unverified | `less2-expanded` |
+| Assistant message body | not built (no footer, no hover affordances) | `f01` |
+| Assistant footer: copy icon, branch icon, timestamp | not built | `f01` |
+| User footer: timestamp, copy, link glyph | not built | `wide-t3-table2` |
+| "Scroll to end" pill, hidden and visible states | not built | `wide-t3-table2` |
+| Code fence rendering in the transcript | not built | `s01-fence`, `s11-fence-bottom` |
+| Composer inside the transcript screen | not built as a matched unit | `s05-composer-focus` |
+
+## Unit 2 — Shared chrome (not catalogued)
+
+Window controls, top bar with project breadcrumb and the four right-hand
+actions, sidebar rail and thread list. Frames exist (`our-header`, `our-sidebar`,
+`s02-thread-default`) but the elements have not been catalogued or verified.
+
+## Units 3-18 (not catalogued)
+
+`00-onboarding`, `01-main-empty`, `02-settings-general`, `03-appearance`,
+`04-chat`, `05-diffs`, `06-keybindings`, `07-voice`, `08-snapshots`,
+`09-providers`, `10-threads`, `11-browser`, `11-palette`, `12-devices`,
+`12-local-folder`, `13-scheduled-tasks`, `14-projects`, `14-after-add`,
+`15-source-control`, `16-worktrees`, `16-after-send`, `21-thread`,
+`30-codefence`.
+
+Each is open in full. They are not in the denominator until catalogued, so the
+percentage understates the work rather than overstating it.
+
+## Known divergences we are choosing, not missing
+
+Tracked in `T3-QUIRKS.md`: the collapsed card's bleed past the card edge (we
+match it on purpose), and the fixed-width table columns (a divergence from T3's
+content-driven layout until the three-width captures are done).

@@ -5366,24 +5366,29 @@ fn t3_message(ui: &mut egui::Ui, role: &str, text: &str, id: i64, expanded: bool
                             ui.vertical(|ui| {
                                 ui.set_max_width(w);
                                 Self::t3_markdown(ui, text);
-                                let galley = ui.painter().layout_no_wrap(
-                                    "Show less".to_owned(),
-                                    t3_theme::medium(12.0),
-                                    pal.text_muted,
+                                // A hand-allocated rect paints in the right place
+                                // but never reports a click here, so this is a
+                                // real widget with its own id: right-aligned
+                                // label with a click sense.
+                                ui.with_layout(
+                                    egui::Layout::right_to_left(egui::Align::Center),
+                                    |ui| {
+                                        let resp = ui.add(
+                                            egui::Label::new(
+                                                egui::RichText::new("Show less")
+                                                    .font(t3_theme::medium(12.0))
+                                                    .color(pal.text_muted),
+                                            )
+                                            .sense(egui::Sense::click()),
+                                        );
+                                        if resp.hovered() {
+                                            ui.ctx().set_cursor_icon(
+                                                egui::CursorIcon::PointingHand,
+                                            );
+                                        }
+                                        clicked = resp.clicked();
+                                    },
                                 );
-                                let text_w = galley.size().x;
-                                let (row, resp) = ui.allocate_exact_size(
-                                    egui::vec2(w, galley.size().y + 8.0),
-                                    egui::Sense::click(),
-                                );
-                                let pos =
-                                    egui::pos2(row.right() - text_w, row.top() + 4.0);
-                                ui.painter().galley(pos, galley.clone(), pal.text_muted);
-                                if resp.hovered() {
-                                    ui.ctx()
-                                        .set_cursor_icon(egui::CursorIcon::PointingHand);
-                                }
-                                clicked = resp.clicked();
                             });
                             clicked
                         } else {

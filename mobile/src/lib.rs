@@ -6663,6 +6663,76 @@ pub async fn set_issue_state(
     Ok(())
 }
 
+/// One resolved shortcut (`GET /api/v1/keybindings` → `shortcut`):
+/// the host's chord decomposition (`mod` kept separate so clients
+/// apply their platform meaning, exactly like the web palette).
+#[derive(Debug, Clone, Default, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct ShortcutView {
+    #[serde(default)]
+    pub key: String,
+    #[serde(default)]
+    pub meta_key: bool,
+    #[serde(default)]
+    pub ctrl_key: bool,
+    #[serde(default)]
+    pub shift_key: bool,
+    #[serde(default)]
+    pub alt_key: bool,
+    #[serde(default)]
+    pub mod_key: bool,
+}
+
+/// One effective keybinding (`GET /api/v1/keybindings` row): upstream
+/// defaults merged with this host's stored overrides, so a command's
+/// rows here replace any hardcoded fallback wholesale (the web
+/// palette's consumption rule).
+#[derive(Debug, Clone, Default, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct KeybindingView {
+    #[serde(default)]
+    pub command: String,
+    #[serde(default)]
+    pub shortcut: ShortcutView,
+}
+
+/// Human-readable chord label for a resolved shortcut, e.g.
+/// `Ctrl+Shift+K`. `mod` renders as the platform primary modifier
+/// (Cmd on macOS, Ctrl elsewhere), mirroring the web palette.
+pub fn shortcut_label(shortcut: &ShortcutView) -> String {
+    let mut parts: Vec<String> = Vec::new();
+    if shortcut.mod_key {
+        parts.push(if cfg!(target_os = "macos") { "Cmd".into() } else { "Ctrl".into() });
+    }
+    if shortcut.ctrl_key && !shortcut.mod_key {
+        parts.push("Ctrl".into());
+    }
+    if shortcut.meta_key && !shortcut.mod_key {
+        parts.push("Meta".into());
+    }
+    if shortcut.shift_key {
+        parts.push("Shift".into());
+    }
+    if shortcut.alt_key {
+        parts.push("Alt".into());
+    }
+    let key = shortcut.key.trim();
+    if !key.is_empty() {
+        parts.push(key.to_ascii_uppercase());
+    }
+    parts.join("+")
+}
+
+/// `GET /api/v1/keybindings` — the effective (merged) binding list.
+pub async fn fetch_keybindings(
+    client: &Client,
+    origin: &Url,
+    token: Option<&str>,
+) -> Result<Vec<KeybindingView>, ApiError> {
+    let value: Value = request_json(client, Method::GET, origin, token, "/keybindings", None).await?;
+    parse_pr_value(value, "the keybindings")
+}
+
 /// `GET …/issues/{key}/comments?cursor=` — the next older comment page.
 pub async fn fetch_older_issue_comments(
     client: &Client,
@@ -8208,6 +8278,45 @@ Binary files a/pic.png and b/pic.png differ
         )
         .is_err());
         assert!(validate_text_attachment("  ", b"x").is_err());
+    }
+
+    #[test]
+    fn keybindings_parse_effective_rows_with_null_tolerance() {
+        let mut value = serde_json::json!([
+            {"command": "commandPalette.toggle", "shortcut": {"key": "k", "modKey": true, "ctrlKey": false, "metaKey": false, "shiftKey": false, "altKey": false}},
+            {"command": "chat.new", "shortcut": {"key": "n", "modKey": true}},
+            {"command": "x.y", "shortcut": null}
+        ]);
+        strip_pr_nulls(&mut value);
+        let rows: Vec<KeybindingView> = serde_json::from_value(value).unwrap();
+        assert_eq!(rows.len(), 3);
+        assert_eq!(rows[0].command, "commandPalette.toggle");
+        assert_eq!(rows[0].shortcut.key, "k");
+        assert!(rows[0].shortcut.mod_key);
+        assert_eq!(rows[2].shortcut.key, "");
+    }
+
+    #[test]
+    fn shortcut_labels_render_platform_primaries() {
+        let s = ShortcutView {
+            key: "k".into(),
+            mod_key: true,
+            ..ShortcutView::default()
+        };
+        let label = shortcut_label(&s);
+        assert!(label.ends_with("+K"), "{label}");
+        assert_eq!(
+            label.contains("Cmd+"),
+            cfg!(target_os = "macos"),
+            "{label}"
+        );
+        let shifted = ShortcutView {
+            key: "k".into(),
+            ctrl_key: true,
+            shift_key: true,
+            ..ShortcutView::default()
+        };
+        assert_eq!(shortcut_label(&shifted), "Ctrl+Shift+K");
     }
 
     fn pr_ref() -> PullRequestRefView {

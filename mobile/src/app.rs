@@ -34,7 +34,8 @@ use crate::{
     IssuePageView,
     IssueSummaryView, ListsData, MobileConfig, NewThreadRequest, PairResponse, Project, RunDiffView,
     ProjectBranches, ProviderInfo, PullRequestView, RepositoryLookup, ServerConfigSummary,
-    PrActivityView, PrLabelCandidateView, PrReviewerCandidateView, PullRequestDetailView,
+    KeybindingView, PrActivityView, PrLabelCandidateView, PrReviewerCandidateView,
+    PullRequestDetailView, ShortcutView,
     PullRequestRefView, ScheduleView, SessionStore, Snapshot, SourceProviderInfo,
     TerminalCommand,
     TerminalSessionView, TerminalStreamEvent, Thread, ThreadFilesView,
@@ -52,7 +53,7 @@ use crate::{
     clone_and_register_project, clone_destination_path, create_new_project, create_task,
     decide_approval, discover_source_control, fetch_archived_threads, fetch_folder_browse,
     fetch_agent_awareness_activity, fetch_agent_awareness_deliveries, fetch_agent_awareness_devices,
-    fetch_host_resources, fetch_issue_detail, fetch_issue_trackers, fetch_lists,
+    fetch_host_resources, fetch_issue_detail, fetch_issue_trackers, fetch_keybindings, fetch_lists,
     fetch_new_projects_root, fetch_process_diagnostics,
     fetch_older_issue_comments, fetch_project_branches, fetch_scope_issues,
     fetch_server_config_summary, fetch_snapshot, fetch_thread_files, fetch_thread_forge,
@@ -669,6 +670,11 @@ enum Command {
         language: String,
         generation: u64,
     },
+    Keybindings {
+        origin: Url,
+        token: Option<String>,
+        generation: u64,
+    },
     Diagnostics {
         origin: Url,
         token: Option<String>,
@@ -988,6 +994,10 @@ enum Msg {
     LanguageSaved {
         generation: u64,
         result: Result<serde_json::Value, ApiError>,
+    },
+    Keybindings {
+        generation: u64,
+        result: Result<Vec<KeybindingView>, ApiError>,
     },
     Diagnostics {
         generation: u64,
@@ -2193,6 +2203,14 @@ fn spawn_command(
                 let result = update_language_setting(&origin, token.as_deref(), &language).await;
                 Msg::LanguageSaved { generation, result }
             }
+            Command::Keybindings {
+                origin,
+                token,
+                generation,
+            } => {
+                let result = fetch_keybindings(&client, &origin, token.as_deref()).await;
+                Msg::Keybindings { generation, result }
+            }
             Command::Diagnostics {
                 origin,
                 token,
@@ -2518,6 +2536,8 @@ pub struct MobileApp {
     server_config: Option<ServerConfigSummary>,
     server_config_loaded: bool,
     server_config_error: Option<String>,
+    keybindings: Vec<KeybindingView>,
+    keybindings_loaded: bool,
     diag_processes: Option<ProcessDiagnosticsView>,
     diag_host: Option<HostResourcesView>,
     diag_error: Option<String>,
@@ -2759,6 +2779,8 @@ impl MobileApp {
             schedules_error: None,
             server_config: None,
             server_config_loaded: false,
+            keybindings: Vec::new(),
+            keybindings_loaded: false,
             server_config_error: None,
             diag_processes: None,
             diag_host: None,
@@ -3302,6 +3324,8 @@ impl MobileApp {
         self.server_config = None;
         self.server_config_loaded = false;
         self.server_config_error = None;
+        self.keybindings.clear();
+        self.keybindings_loaded = false;
         self.diag_processes = None;
         self.diag_host = None;
         self.diag_error = None;
@@ -8204,6 +8228,26 @@ impl MobileApp {
                         }
                     }
                 }
+                Msg::Keybindings { generation, result } => {
+                    self.pending.remove("keybindings");
+                    if generation != self.generation {
+                        continue;
+                    }
+                    match result {
+                        Ok(bindings) => {
+                            self.keybindings = bindings;
+                            self.keybindings_loaded = true;
+                        }
+                        Err(error) => {
+                            // Hardcoded chords remain the fallback; a
+                            // failed fetch must not wedge the palette.
+                            self.keybindings_loaded = true;
+                            if error.unauthorized {
+                                self.on_unauthorized(error);
+                            }
+                        }
+                    }
+                }
                 Msg::AgentAwareness {
                     generation,
                     action,
@@ -9744,6 +9788,13 @@ impl MobileApp {
         if let Some(error) = &self.server_config_error {
             ui.colored_label(Color32::from_rgb(230, 90, 70), RichText::new(error).size(17.0));
         }
+        // The whole settings body scrolls: the language list alone
+        // overflows short windows, which previously clipped every
+        // row below it (Keyboard/Appearance/etc. unreachable).
+        egui::ScrollArea::vertical()
+            .id_salt("mobile-settings")
+            .auto_shrink([false, false])
+            .show(ui, |ui| {
         if let Some(config) = &self.server_config {
             ui.strong(&config.label);
             ui.label(crate::i18n::t_with(self.locale, "environment_labelled", &[("environment", &config.environment_id)]));
@@ -9830,6 +9881,7 @@ impl MobileApp {
             ui.add_space(6.0);
         }
         ui.label(format!("Mobile client version: {}", env!("CARGO_PKG_VERSION")));
+            });
     }
 
     fn show_run_diff(&mut self, ui: &mut egui::Ui, thread_id: i64, run_id: i64) {
@@ -11506,13 +11558,52 @@ impl MobileApp {
         }
     }
 
+    /// Fetch the effective keybindings once per connection (the
+    /// palette/new-task chords follow the host's merged registry,
+    /// exactly like the web palette; hardcoded chords stay the
+    /// fallback until the fetch lands or fails).
+    fn fetch_keybindings_now(&mut self) {
+        if self.keybindings_loaded || self.busy("keybindings") || !self.ready() {
+            return;
+        }
+        self.pending.insert("keybindings".into());
+        self.spawn(Command::Keybindings {
+            origin: self.origin.clone().expect("ready implies origin"),
+            token: self.token.clone(),
+            generation: self.generation,
+        });
+    }
+
+    /// Parsed chords bound to `command` in the effective registry;
+    /// when the registry carries the command at all its rows replace
+    /// the hardcoded fallback wholesale (web-palette semantics).
+    fn shortcuts_for_command(&self, command: &str) -> Vec<ParsedShortcut> {
+        let bound: Vec<ParsedShortcut> = self
+            .keybindings
+            .iter()
+            .filter(|binding| binding.command == command)
+            .filter_map(|binding| ParsedShortcut::parse(&binding.shortcut))
+            .collect();
+        if !bound.is_empty() {
+            return bound;
+        }
+        match command {
+            "commandPalette.toggle" => vec![ParsedShortcut::fallback(egui::Key::K)],
+            "chat.new" => vec![ParsedShortcut::fallback(egui::Key::N)],
+            _ => Vec::new(),
+        }
+    }
+
     fn handle_hardware_keys(&mut self, ctx: &egui::Context) {
+        self.fetch_keybindings_now();
+        let palette_shortcuts = self.shortcuts_for_command("commandPalette.toggle");
+        let new_shortcuts = self.shortcuts_for_command("chat.new");
         let (palette, new_task, escape) = ctx.input(|input| {
             (
-                (input.modifiers.command || input.modifiers.ctrl)
-                    && input.key_pressed(egui::Key::K),
-                (input.modifiers.command || input.modifiers.ctrl)
-                    && input.key_pressed(egui::Key::N),
+                palette_shortcuts
+                    .iter()
+                    .any(|s| s.matches(input)),
+                new_shortcuts.iter().any(|s| s.matches(input)),
                 input.key_pressed(egui::Key::Escape),
             )
         });
@@ -11860,9 +11951,39 @@ impl MobileApp {
         }
         ui.label("Hardware-keyboard shortcuts available on this device:");
         ui.add_space(6.0);
+        // Effective chords from the host registry (overrides included);
+        // hardcoded labels remain until the fetch lands.
+        let bound_rows: Vec<(String, &'static str)> = [
+            ("commandPalette.toggle", "Open the command window"),
+            ("chat.new", "Start a new task"),
+        ]
+        .iter()
+        .flat_map(|(command, action)| {
+            let bound: Vec<(String, &'static str)> = self
+                .keybindings
+                .iter()
+                .filter(|binding| binding.command == *command)
+                .map(|binding| (crate::shortcut_label(&binding.shortcut), *action))
+                .collect();
+            if bound.is_empty() {
+                let fallback = if *command == "commandPalette.toggle" {
+                    "Ctrl+K"
+                } else {
+                    "Ctrl+N"
+                };
+                vec![(fallback.to_string(), *action)]
+            } else {
+                bound
+            }
+        })
+        .collect();
+        for (keys, action) in bound_rows {
+            ui.horizontal(|ui| {
+                ui.strong(keys);
+                ui.label(action);
+            });
+        }
         for (keys, action) in [
-            ("Cmd/Ctrl+K", "Open the command window"),
-            ("Cmd/Ctrl+N", "Start a new task"),
             ("Esc", "Close the command window or go back"),
             ("Enter", "Send text in a focused field"),
         ] {
@@ -11873,8 +11994,9 @@ impl MobileApp {
         }
         ui.add_space(8.0);
         ui.small(
-            "Custom per-command bindings and the upstream shortcut recorder are not \
-             implemented on this client yet.",
+            "Bindings follow this host's effective keybindings (Settings → \
+             Keybindings on the web/desktop). Editing bindings on this \
+             client is not implemented yet.",
         );
     }
 
@@ -12701,5 +12823,176 @@ impl MobileApp {
         if big_button(ui, "Open Connection settings", true) {
             self.screen = Screen::Connection;
         }
+    }
+}
+
+/// One parsed chord from the effective keybindings registry: the key
+/// plus the raw modifier flags it requires. Matching follows egui's
+/// platform-primary semantics (egui `Modifiers.command` mirrors
+/// `ctrl` off macOS and is Cmd on macOS), which is exactly the
+/// web palette's `modKey` rule: `mod` = Cmd on macOS, Ctrl elsewhere.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct ParsedShortcut {
+    key: egui::Key,
+    meta: bool,
+    ctrl: bool,
+    mod_key: bool,
+    shift: bool,
+    alt: bool,
+}
+
+impl ParsedShortcut {
+    fn fallback(key: egui::Key) -> Self {
+        Self {
+            key,
+            meta: false,
+            ctrl: false,
+            mod_key: true,
+            shift: false,
+            alt: false,
+        }
+    }
+
+    fn parse(shortcut: &ShortcutView) -> Option<Self> {
+        Some(Self {
+            key: egui_key_for_name(&shortcut.key)?,
+            meta: shortcut.meta_key,
+            ctrl: shortcut.ctrl_key,
+            mod_key: shortcut.mod_key,
+            shift: shortcut.shift_key,
+            alt: shortcut.alt_key,
+        })
+    }
+
+    fn matches(&self, input: &egui::InputState) -> bool {
+        let modifiers = input.modifiers;
+        let (want_command, want_ctrl) = if cfg!(target_os = "macos") {
+            (self.meta || self.mod_key, self.ctrl)
+        } else {
+            // egui mirrors ctrl into `command` off macOS, so a mod or
+            // ctrl chord expects both fields set together.
+            (self.ctrl || self.mod_key, self.ctrl || self.mod_key)
+        };
+        modifiers.command == want_command
+            && modifiers.ctrl == want_ctrl
+            && modifiers.shift == self.shift
+            && modifiers.alt == self.alt
+            && input.key_pressed(self.key)
+    }
+}
+
+fn egui_key_for_name(name: &str) -> Option<egui::Key> {
+    use egui::Key;
+    let name = name.trim().to_ascii_lowercase();
+    Some(match name.as_str() {
+        "escape" | "esc" => Key::Escape,
+        "tab" => Key::Tab,
+        "space" => Key::Space,
+        "enter" | "return" => Key::Enter,
+        "backspace" => Key::Backspace,
+        "delete" | "del" => Key::Delete,
+        "insert" => Key::Insert,
+        "home" => Key::Home,
+        "end" => Key::End,
+        "pageup" | "page_up" => Key::PageUp,
+        "pagedown" | "page_down" => Key::PageDown,
+        "arrowup" | "up" => Key::ArrowUp,
+        "arrowdown" | "down" => Key::ArrowDown,
+        "arrowleft" | "left" => Key::ArrowLeft,
+        "arrowright" | "right" => Key::ArrowRight,
+        "a" => Key::A,
+        "b" => Key::B,
+        "c" => Key::C,
+        "d" => Key::D,
+        "e" => Key::E,
+        "f" => Key::F,
+        "g" => Key::G,
+        "h" => Key::H,
+        "i" => Key::I,
+        "j" => Key::J,
+        "k" => Key::K,
+        "l" => Key::L,
+        "m" => Key::M,
+        "n" => Key::N,
+        "o" => Key::O,
+        "p" => Key::P,
+        "q" => Key::Q,
+        "r" => Key::R,
+        "s" => Key::S,
+        "t" => Key::T,
+        "u" => Key::U,
+        "v" => Key::V,
+        "w" => Key::W,
+        "x" => Key::X,
+        "y" => Key::Y,
+        "z" => Key::Z,
+        "0" => Key::Num0,
+        "1" => Key::Num1,
+        "2" => Key::Num2,
+        "3" => Key::Num3,
+        "4" => Key::Num4,
+        "5" => Key::Num5,
+        "6" => Key::Num6,
+        "7" => Key::Num7,
+        "8" => Key::Num8,
+        "9" => Key::Num9,
+        "f1" => Key::F1,
+        "f2" => Key::F2,
+        "f3" => Key::F3,
+        "f4" => Key::F4,
+        "f5" => Key::F5,
+        "f6" => Key::F6,
+        "f7" => Key::F7,
+        "f8" => Key::F8,
+        "f9" => Key::F9,
+        "f10" => Key::F10,
+        "f11" => Key::F11,
+        "f12" => Key::F12,
+        _ => return None,
+    })
+}
+
+#[cfg(test)]
+mod keyboard_tests {
+    use super::*;
+
+    fn shortcut(key: &str, mod_key: bool, shift_key: bool) -> ShortcutView {
+        ShortcutView {
+            key: key.to_string(),
+            mod_key,
+            shift_key,
+            ..ShortcutView::default()
+        }
+    }
+
+    #[test]
+    fn chord_parsing_keeps_raw_modifier_flags() {
+        let parsed = ParsedShortcut::parse(&shortcut("k", true, false)).unwrap();
+        assert_eq!(parsed.key, egui::Key::K);
+        assert!(parsed.mod_key);
+        assert!(!parsed.meta && !parsed.ctrl && !parsed.shift && !parsed.alt);
+
+        let shifted = ParsedShortcut::parse(&shortcut("K", false, true)).unwrap();
+        assert_eq!(shifted.key, egui::Key::K);
+        assert!(shifted.shift);
+        assert!(!shifted.mod_key && !shifted.ctrl && !shifted.meta);
+    }
+
+    #[test]
+    fn chord_key_names_cover_upstream_spellings() {
+        assert_eq!(egui_key_for_name("Escape"), Some(egui::Key::Escape));
+        assert_eq!(egui_key_for_name("arrowdown"), Some(egui::Key::ArrowDown));
+        assert_eq!(egui_key_for_name("7"), Some(egui::Key::Num7));
+        assert_eq!(egui_key_for_name("f5"), Some(egui::Key::F5));
+        assert_eq!(egui_key_for_name("hyperdrive"), None);
+        assert_eq!(egui_key_for_name(""), None);
+    }
+
+    #[test]
+    fn fallback_chords_match_the_legacy_hardcoded_gestures() {
+        let palette = ParsedShortcut::fallback(egui::Key::K);
+        assert_eq!(palette.key, egui::Key::K);
+        assert!(palette.mod_key);
+        assert!(!palette.shift && !palette.alt);
     }
 }

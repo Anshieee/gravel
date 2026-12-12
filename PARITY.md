@@ -1,5 +1,64 @@
 # Workbench parity tracker
 
+## Handoff (2026-12-12, Mobile keyboard/palette batch)
+
+Current exact status-column counts: **156 Exercised / 329 Partial /
+27 Pending / 0 Unverified** (counted from the status column after
+this batch's edits; total unchanged at 512). Two rows moved
+Partial → Exercised (§3 Hardware keyboard/command palette and
+§10 Keyboard shortcuts mobile — one implementation, two tracker
+entries). `cargo test --workspace` fully green (407 unit passed +
+2 ignored, 3 bin, 137 HTTP in a parallel run, 3 i18n); mobile 78
+unit + 17 behavior green. `cargo build` succeeds for both crates;
+worktree clean at this commit. No provider cap was hit, and no
+server change was needed or made (the effective-keybindings
+endpoint and upsert method already existed).
+
+Just finished (next cluster off the ranked queue, skipping the
+parked diff-comment store): the mobile palette and new-task
+gestures now resolve their chords from the host's effective
+keybindings registry (`GET /api/v1/keybindings`, fetched once per
+connection; per-command rows replace the hardcoded fallbacks
+wholesale, exactly like the web palette), with egui
+platform-primary modifier semantics, and the Settings → Keyboard
+screen lists the effective chords. The GUI run found and fixed
+two real client bugs: (1) chord matching required egui
+`command == false` for ctrl chords, but egui mirrors ctrl into
+`command` on Linux/Windows, so registry chords could never fire
+off macOS — matching now follows platform-primary semantics,
+unit-tested; (2) the Settings root had no ScrollArea, clipping
+every row below the language list (Keyboard/Appearance/etc.
+unreachable at this window size) — now wrapped in a scroll area.
+GUI-verified on Xvfb against the 7919 scratch server
+(`/home/t3code/workbench-terminal-verification/51..63-*.png`:
+default Ctrl+K opened the palette — first real-keyboard exercise
+of this surface; after upserting a `ctrl+shift+k` override,
+Ctrl+K was inert and Ctrl+Shift+K opened it; Ctrl+N started a
+new task; Keyboard settings showed the effective chords).
+XTEST note for future GUI work: `xdotool key ctrl+k` does not
+carry the Control modifier state into egui/winit here; explicit
+`keydown Control_L` + key + `keyup` does. Stated simplifications
+are in both rows (consume-not-edit bindings, no screen-specific
+commands, `when` unevaluated, Android Back unverified). Scratch
+cleanup used exact PIDs only (`ss -ltnp` for 7919;
+cmdline-verified mobile GUI PID); Xvfb :192 left running.
+
+Mid-flight: none.
+
+Next three batches (ranked 2026-12-12 by user-visible weight;
+`preview.list` stays restated as blocked at item 1 of every queue
+until its scope decision, and workspace drag/split panes stay
+Partial and unstubbed per instruction):
+1. Mobile Diffs completion (`features/diffs/nativeReviewDiff*`) —
+   inline comments need a small server diff-comment store +
+   endpoints; state the design before building (still parked on
+   the owner's word for the store).
+2. Next Partial cluster by user-visible weight after that
+   (re-scan the column).
+3. Continue down the Partial column by the same measure.
+
+The `Needs owner input` table below remains the single ask list.
+
 ## Handoff (2026-12-12, Hermeticity follow-up: terminal WS test)
 
 Current exact status-column counts: **154 Exercised / 331 Partial /
@@ -2400,7 +2459,7 @@ Pending unless noted.
 | Read-aloud (`features/read-aloud/*`), voice input (`features/voice-input/*`) | — | Pending | No audio features |
 | MCP app fullscreen/sign-in (`features/threads/McpAppFullscreenScreen.tsx`, `McpSignInSheet.tsx`) | — | Pending | No MCP apps on mobile |
 | Handoff/guest-share/link cards (`ThreadHandoff*`, `ThreadGuestShare*`, `LinkRequestCard`) | — | Pending | No handoff/guest UI |
-| Hardware keyboard/command palette (`features/keyboard/*`) | `handle_hardware_keys`/`show_palette` (`mobile/src/app.rs`): Cmd/Ctrl+K command window, Cmd/Ctrl+N new task, Escape/Back | Partial | Compiled/tested (mobile suite green); the 2026-12-10 Xvfb run did not send Ctrl+K, so it remains unexercised on a real keyboard. See §10; gaps: no keybinding registry/customisation or Android Back integration |
+| Hardware keyboard/command palette (`features/keyboard/*`) | `handle_hardware_keys`/`show_palette` (`mobile/src/app.rs`): palette toggle + new-task chords resolved from the host's effective keybindings (`GET /api/v1/keybindings`, fetched once per connection; per-command rows replace the hardcoded Ctrl/Cmd+K and Ctrl/Cmd+N fallbacks wholesale, web-palette semantics), Escape closes/goes back. Chord matching follows egui platform-primary semantics (`mod` = Cmd on macOS, Ctrl elsewhere; egui mirrors ctrl into `command` off macOS) | Exercised | Completed 2026-12-12: mobile 78 unit + 17 behavior green (new: effective-list parsing incl. null tolerance, chord parse/label tests). GUI-verified on Xvfb against the 7919 scratch server (`/home/t3code/workbench-terminal-verification/51..63-*.png`: default Ctrl+K opened the palette — first real-keyboard exercise of this surface; an upserted `ctrl+shift+k` override then made Ctrl+K inert and Ctrl+Shift+K open the palette; Ctrl+N still started a new task; Escape closed/went back). Two findings fixed along the way: egui's `command` mirroring made exact-modifier matching never fire on Linux (diagnosed via temporary debug output, now platform-primary matching with tests), and the Settings root had no ScrollArea (rows below the language list were clipped unreachable — wrapped; see the mobile Settings stack row). Stated simplifications: bindings are consumed, not edited, on mobile (customisation happens in web/desktop Settings → Keybindings, whose overrides this client honors); only the palette-toggle and new-task commands execute from the registry (the wider catalogue has no mobile surface); `when` clauses are not evaluated; Android Back integration remains unverified (host harness GUI exercised here) |
 | Diagnostics/crash log (`features/diagnostics/*`, `features/observability/*`) | `Screen::Diagnostics` (Settings root entry) + `fetch_process_diagnostics`/`fetch_host_resources` over WS `server.getProcessDiagnostics`/`server.getHostResources` | Partial | Unit tests `diagnostics_payloads_parse_host_shapes` 2026-12-09 (mobile suite); the Diagnostics screen was not navigated in the Xvfb run. Gaps: no crash-log viewer/export, no resource history/charts |
 | `apps/mobile-nitro` native modules (Android/iOS) | `android_main`/`workbench_ios_main` entrypoints `mobile/src/lib.rs:882,902` only | Partial | Entrypoints exist; Nitro-equivalent native modules absent |
 
@@ -2975,7 +3034,7 @@ errors (`src/more_forges.rs` header; `src/forge.rs:1054`).
 | i18n mobile (`apps/mobile/src/i18n/locales.ts`, `translations/`) | `mobile/src/lib.rs` includes the shared `src/i18n.rs` (`#[path]`) + `assets/i18n/*.json` catalogs; device-local setting in `StoredProfile.language` (serde-defaulted `system` for older profiles), resolved via host locales (`LANGUAGE`/`LC_ALL`/`LC_MESSAGES`/`LANG` env on the host harness; no native locale API on Android/iOS yet); Language picker on `Screen::MobileSettings` (System default + native names) switches immediately, persists to the profile file, and mirrors to the server via WS `server.updateSettings` (`update_language_setting`); `ServerConfigSummary.language` parsed from `server.getConfig` settings; screen titles/back labels, connection headings (Server URL / Pair a new device / Access token), thread composer (`Message the agent…` authored key, Send/Cancel run), new-task headings/prompts and settings rows (Environment/Workflows/available) localized | Partial | Exercised 2026-12-09 by mobile suite green (43 unit + 7 behavior; new `language_payload_and_profile_default` + summary `language` parse assertions). The 2026-12-10 Xvfb run rendered the Settings root in English and opened the language picker list; switching language was not clicked. Android/iOS builds unverified. Gaps: most screen body copy, error/notice strings and issue-detail text remain English; host-locale negotiation on Android/iOS has no source (falls back to English until a native locale API is wired); plural/select/tag + Intl formatting not ported |
 | i18n desktop (`apps/desktop/src/i18n/messages.ts`) | `workbench-desktop` binary uses `workbench::i18n` + `assets/i18n/*.json`; `--language`/`WORKBENCH_LANGUAGE`, else `<data-dir>/language` file, else server `language` fetched at connect, else host-env negotiation; top-bar Language picker (System default + native names) switches immediately, persists to the data-dir file, and mirrors via a new desktop WS RPC client (`server.getSettings`/`server.updateSettings`, `tokio-tungstenite` under the `desktop` feature); menu bar (File/View/Toggle fullscreen/Quit), connection labels, sidebar headings, new-thread/thread-settings form labels, workspace tab labels, Transcript/Git/Files/Terminal/Source control headings and composer hint localized | Partial | GUI exercised 2026-12-10 on Xvfb `:191`: the desktop window rendered the Language picker (English selected), localized top-bar/workspace labels and the thread settings/composer surfaces against a scratch server (`/home/t3code/workbench-notification-verification/desktop-native.png`); the picker was not switched in that run, so the WS fetch-save path remains unverified end-to-end from the desktop (the server contract is covered by the web integration test). Gaps: most panel body copy, error strings and forge/Git detail text remain English; plural/select/tag + Intl formatting not ported. |
 | Keyboard shortcuts web (`apps/web/src/shortcuts/{dispatcher,chatRouteCommands,commandPaletteCommands,rightPanelShortcuts}.ts`, `contracts/keybindings.ts`) | `assets/workbench-palette.js` (Cmd/Ctrl+K overlay, filtered anchors + New thread/Settings/Pull requests/Issues/Usage commands, ↑↓/Enter/Esc; Cmd/Ctrl+N opens `/new`) loaded by the workspace and settings shells; composer send shortcuts in `assets/workbench-composer.js` | Partial | 2026-12-09 `tests/http.rs command_palette_asset_is_served_to_workspace_and_settings_shells` (both shells include it; asset served with JS content type and command/shape strings) and a headless Chromium run opened `/` on a scratch server with `?palette=1`, showing the overlay with fixed actions + page links (screenshot `/home/t3code/workbench-palette-verification/palette.png`). Gaps: no bindings registry/keybinding settings/dispatcher, no per-route command sets, no right-panel shortcuts |
-| Keyboard shortcuts mobile (`features/keyboard/*`) | `handle_hardware_keys`/`show_palette` in `mobile/src/app.rs`: Cmd/Ctrl+K opens a filterable command window (threads/projects/issues/workflows/usage/archived/settings/diagnostics/connection/new task), Cmd/Ctrl+N starts a new task, Escape closes it or mirrors Back | Partial | Compiled/tested (mobile suite green); the 2026-12-10 Xvfb run did not send Ctrl+K, so the overlay remains unexercised on a real keyboard. Gaps: no keybinding registry or customisation, no screen-specific keyboard commands, no hardware Back integration with the Android activity |
+| Keyboard shortcuts mobile (`features/keyboard/*`) | Same implementation as the §3 Hardware keyboard row: registry-driven palette/new-task chords (`GET /api/v1/keybindings` effective list, per-command replacement of fallbacks), Escape closes the palette or mirrors Back; the mobile Settings → Keyboard screen now lists the effective chords (incl. overrides) instead of hardcoded text | Exercised | Completed 2026-12-12 with the §3 row (same GUI run, `/home/t3code/workbench-terminal-verification/51..63-*.png`: default Ctrl+K palette, override Ctrl+Shift+K palette with Ctrl+K inert, Ctrl+N new task, Keyboard settings screen showing the effective chords). Stated simplifications: no on-mobile binding editor or shortcut recorder (customisation via web/desktop Settings → Keybindings; this client honors the resulting registry); no screen-specific commands beyond palette/new-task/escape; `when` clauses not evaluated; Android Back integration unverified (host harness GUI exercised here) |
 | Keyboard shortcuts desktop (`apps/web/src/shortcuts/*` hosted by the Electron renderer) | `ui_palette` in `workbench-desktop.rs`: Cmd/Ctrl+K opens a filtered command window for refresh, notifications, workspace tabs and every loaded thread; `palette_commands` is unit-tested | Partial | 2026-12-10 desktop test `palette_commands_include_actions_and_threads` and desktop suite 9 passed; the desktop window was exercised on Xvfb `:191`, but a synthetic Ctrl+K did not open the palette in that run (window focus/key delivery unverified), so the overlay remains unexercised. Gaps: no custom keybinding registry/recorder, no Cmd+N/focus commands, and the native menu already owns its own shortcuts. |
 | Server keybindings storage (`server.upsertKeybinding` RPC) | WS upsert/remove with rules persisted in the settings table (see §5d) | Partial | Exercised 2026-12-09; whenAst not computed |
 | Auth: OAuth2/OIDC + DPoP (`auth.ts`, `cloud/dpop.ts`, Clerk shells) | bearer token + cookie login + pairing (`src/auth.rs`), HTTP DPoP proofs and proof-bound token exchange/renewal (`src/dpop.rs`) | Partial | 2026-12-09: DPoP binding exercised on HTTP (see §4a); gaps: no hosted OAuth/OIDC/Clerk, no Connect device trust list, WS ticket proofs not bound |

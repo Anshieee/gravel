@@ -69,3 +69,29 @@ which is the behaviour that mattered. Missing: the visible scrollbar
 bar is drawn yet, so the theme's scrollbar visuals are the next thing to
 check), per-cell wrapping, the row hairlines, "Show less", the footer row and
 the "Scroll to end" pill.
+
+## Bar rect proof, then the bar (3:08am)
+Main's order was to prove the rect exists before touching theme values, so the
+table's scroll area now prints its geometry when WB_TABLE_BAR_DEBUG is set:
+viewport, content size, the scroll area's outer height and the height of the
+strip below the viewport. The strip measured 14px, so the bar was laid out and
+the theme was the reason it was invisible.
+
+Two theme facts found on the way:
+- egui paints the scroll handle from `visuals.widgets.inactive.fg_stroke.color`
+  when `ScrollStyle.foreground_color` is true (the default). Our fg_stroke is
+  the text colour, which is why the first bar we drew came out near-black.
+  `foreground_color: false` switches it to `bg_fill`.
+- The trough is `visuals.extreme_bg_color`; ours was the page colour, so the
+  track showed as near-white against the card.
+
+Measured off T3's frame (wide-t3-table2.png, y 444-450): thumb (169,162,162),
+track (237,235,235), 7px tall. Ours now renders exactly those two values at
+7px, inset 4px, with the same rounded ends.
+
+Cell wrapping: inside a horizontal layout egui defaults labels to Extend, which
+throws away any wrap width, so the cells never wrapped and our table's natural
+width (and therefore the scroll distance) was wrong. Setting the label's wrap
+mode to Wrap with a per-column max width fixed it: ans-homelab-staging and the
+latency headers now wrap to two lines like T3's, and the thumb length changed
+accordingly. Per-column text widths used: 110, 85, 85, 85, 60, 60, 55, 90.

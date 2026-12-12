@@ -5194,28 +5194,59 @@ fn t3_markdown(ui: &mut egui::Ui, text: &str) {
                 // widening it: horizontal scroll, no auto-shrink, bounded by
                 // the column the markdown was given.
                 let tbl_avail = ui.available_width();
-                egui::ScrollArea::horizontal()
-                    .id_salt(("t3_tbl_scroll", table.len()))
-                    .auto_shrink([false, true])
-                    .max_width(tbl_avail)
-                    // T3 keeps the horizontal bar visible under a wide table
-                    // instead of revealing it on hover.
-                    .scroll_bar_visibility(
-                        egui::scroll_area::ScrollBarVisibility::AlwaysVisible,
-                    )
-                    .show(ui, |ui| {
+                let bar_debug = std::env::var_os("WB_TABLE_BAR_DEBUG").is_some();
+                let rect_before = ui.min_rect();
+                let tbl_out = ui
+                    .scope(|ui| {
+                        // T3 draws a thin rounded thumb on the card colour. The
+                        // theme paints the trough and the idle handle the same
+                        // colour as the card, which hides the bar entirely, so
+                        // the bar colours are scoped to this scroll area only.
+                        let v = &mut ui.style_mut().visuals;
+                        v.extreme_bg_color = pal.bubble;
+                        v.widgets.inactive.bg_fill = Color32::from_rgb(0xa9, 0xa2, 0xa2);
+                        v.widgets.hovered.bg_fill = Color32::from_rgb(0x94, 0x8d, 0x8d);
+                        v.widgets.active.bg_fill = Color32::from_rgb(0x85, 0x7e, 0x7e);
+                        ui.style_mut().spacing.scroll = egui::style::ScrollStyle {
+                            bar_width: 7.0,
+                            bar_inner_margin: 4.0,
+                            bar_outer_margin: 4.0,
+                            floating: false,
+                            // egui paints the handle from fg_stroke by default,
+                            // which here is the text colour; T3 uses a grey.
+                            foreground_color: false,
+                            ..Default::default()
+                        };
+                        egui::ScrollArea::horizontal()
+                            .id_salt(("t3_tbl_scroll", table.len()))
+                            .auto_shrink([false, true])
+                            .max_width(tbl_avail)
+                            .scroll_bar_visibility(
+                                egui::scroll_area::ScrollBarVisibility::AlwaysVisible,
+                            )
+                            .show(ui, |ui| {
                 egui::Frame::NONE
                     .stroke(t3_theme::hairline(&pal))
                     .corner_radius(egui::CornerRadius::same(8))
                     .inner_margin(egui::Margin::symmetric(0, 0))
                     .show(ui, |ui| {
+                        // T3's column text widths at a 1100px window, measured
+                        // off the capture (environment 110, provider 85, model
+                        // 85, region 85, p50 60, p95 60, cost 55, notes 90).
+                        // Cells wrap inside these, which sets the table's
+                        // natural width and therefore the scroll extent.
+                        const COL_TEXT_W: [f32; 8] =
+                            [110.0, 85.0, 85.0, 85.0, 60.0, 60.0, 55.0, 90.0];
+                        let mut row_tops: Vec<f32> = Vec::new();
                         egui::Grid::new(("t3_tbl", table.len()))
                             .spacing(egui::vec2(0.0, 0.0))
-                            .min_col_width(110.0)
+                            .min_col_width(0.0)
                             .striped(false)
                             .show(ui, |ui| {
                                 for (ri, r) in table.into_iter().enumerate() {
-                                    for cell in r {
+                                    for (ci, cell) in r.into_iter().enumerate() {
+                                        let wrap_w =
+                                            COL_TEXT_W.get(ci).copied().unwrap_or(90.0);
                                         egui::Frame::NONE
                                             .inner_margin(egui::Margin::symmetric(10, 6))
                                             .show(ui, |ui| {
@@ -5225,14 +5256,52 @@ fn t3_markdown(ui: &mut egui::Ui, text: &str) {
                                                         s.format.color = Color32::from_rgb(0, 0, 0);
                                                     }
                                                 }
-                                                ui.label(c);
+                                                c.wrap.max_width = wrap_w;
+                                                ui.set_max_width(wrap_w);
+                                                // Inside a horizontal layout egui
+                                                // defaults labels to Extend, which
+                                                // throws the wrap width away.
+                                                ui.add(
+                                                    egui::Label::new(c)
+                                                        .wrap_mode(egui::TextWrapMode::Wrap),
+                                                );
                                             });
                                     }
                                     ui.end_row();
+                                    row_tops.push(ui.min_rect().bottom());
+                                    row_tops.push(ui.cursor().top());
                                 }
                             });
+                        let tbl_rect = ui.min_rect();
+                        for y in row_tops {
+                            if y < tbl_rect.bottom() - 0.5 {
+                                ui.painter().hline(
+                                    tbl_rect.x_range(),
+                                    y,
+                                    t3_theme::hairline(&pal),
+                                );
+                            }
+                        }
                     });
-                    });
+                    })
+                    })
+                    .inner;
+                if bar_debug {
+                    let after = ui.min_rect();
+                    let strip = egui::Rect::from_min_max(
+                        egui::pos2(tbl_out.inner_rect.left(), tbl_out.inner_rect.bottom()),
+                        egui::pos2(tbl_out.inner_rect.right(), after.bottom()),
+                    );
+                    eprintln!(
+                        "table bar probe: viewport={:?} content={:?} outer_h={:.1} strip_h={:.1}",
+                        tbl_out.inner_rect,
+                        tbl_out.content_size,
+                        after.bottom() - rect_before.bottom(),
+                        strip.height()
+                    );
+                    ui.painter()
+                        .rect_filled(strip, 0.0, Color32::from_rgb(255, 0, 255));
+                }
                 ui.add_space(8.0);
             }
             Event::Text(t) => {
@@ -5287,14 +5356,10 @@ fn t3_message(ui: &mut egui::Ui, role: &str, text: &str, id: i64, expanded: bool
                             // top-down child for the same reason; the expanded
                             // path has to do it too.
                             let w = bubble_w - 28.0;
-                            ui.allocate_ui_with_layout(
-                                egui::vec2(w, 0.0),
-                                egui::Layout::top_down(egui::Align::LEFT),
-                                |ui| {
-                                    ui.set_max_width(w);
-                                    Self::t3_markdown(ui, text);
-                                },
-                            );
+                            ui.vertical(|ui| {
+                                ui.set_max_width(w);
+                                Self::t3_markdown(ui, text);
+                            });
                             false
                         } else {
                             // Draw into a clipped child so the bubble keeps a

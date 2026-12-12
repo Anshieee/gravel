@@ -2400,6 +2400,8 @@ struct DesktopApp {
     /// transcript view matches T3's clean reading surface.
     thread_menu_open: bool,
     fonts_installed: bool,
+    /// Set once the provider toast has been dismissed this session.
+    toast_dismissed: bool,
 
     // Managed local server (session-only enable flag; no persisted
     // setting and no relaunch-on-toggle, unlike upstream).
@@ -2575,6 +2577,7 @@ impl DesktopApp {
             forms_open: false,
             thread_menu_open: false,
             fonts_installed: false,
+            toast_dismissed: false,
             local_enabled: managed_local,
             local_status: LocalStatus::NotStarted,
             local_server: None,
@@ -5237,6 +5240,7 @@ fn t3_message(ui: &mut egui::Ui, role: &str, text: &str) {
 }
 
     fn ui_central(&mut self, ui: &mut egui::Ui, ctx: &egui::Context) {
+        self.ui_toast(ui, ctx);
         let Some(selected_id) = self.selected_thread else {
             ui.vertical_centered(|ui| {
                 ui.add_space(80.0);
@@ -6265,6 +6269,102 @@ fn t3_message(ui: &mut egui::Ui, role: &str, text: &str) {
                 ui.label("creating…");
             }
         });
+    }
+
+/// T3's filled action button: accent fill, white label, 26px tall. Drawn by
+/// hand because egui's Button lets the widget visuals override the fill.
+fn t3_accent_button(ui: &mut egui::Ui, label: &str, pal: &t3_theme::Palette) -> egui::Response {
+    let galley = ui.painter().layout_no_wrap(label.to_owned(), t3_theme::medium(12.0), pal.accent_text);
+    let size = egui::vec2(galley.size().x + 20.0, 26.0);
+    let (rect, response) = ui.allocate_exact_size(size, egui::Sense::click());
+    let fill = if response.hovered() {
+        Color32::from_rgb(0xc2, 0x45, 0x16)
+    } else {
+        pal.accent
+    };
+    ui.painter().rect_filled(rect, egui::CornerRadius::same(6), fill);
+    ui.painter().galley(
+        egui::pos2(
+            rect.center().x - galley.size().x / 2.0,
+            rect.center().y - galley.size().y / 2.0,
+        ),
+        galley,
+        pal.accent_text,
+    );
+    response
+}
+
+    /// T3's provider toast: it appears over the thread when no provider can
+    /// actually start, offers the setup action, and can be dismissed. Both the
+    /// label and the decision come from the server's provider list.
+    fn ui_toast(&mut self, ui: &mut egui::Ui, ctx: &egui::Context) {
+        if self.toast_dismissed || self.providers.is_empty() {
+            return;
+        }
+        if self.providers.iter().any(|provider| provider.available) {
+            return;
+        }
+        let Some(provider) = self.providers.iter().find(|provider| !provider.available).cloned() else {
+            return;
+        };
+        let pal = t3_theme::LIGHT;
+        let area = ui.max_rect();
+        let width = 480.0;
+        let mut dismissed = false;
+        let mut open_setup = false;
+        egui::Area::new(egui::Id::new("t3_provider_toast"))
+            .order(egui::Order::Foreground)
+            .fixed_pos(egui::pos2(area.center().x - width / 2.0, area.top() + 15.0))
+            .show(ctx, |ui| {
+                egui::Frame::NONE
+                    .fill(pal.card)
+                    .stroke(t3_theme::hairline(&pal))
+                    .corner_radius(egui::CornerRadius::same(10))
+                    .shadow(egui::epaint::Shadow {
+                        offset: [0, 2],
+                        blur: 12,
+                        spread: 0,
+                        color: Color32::from_black_alpha(20),
+                    })
+                    .inner_margin(egui::Margin::symmetric(14, 12))
+                    .show(ui, |ui| {
+                        ui.set_width(width - 28.0);
+                        ui.horizontal(|ui| {
+                            let (icon_rect, _) =
+                                ui.allocate_exact_size(egui::vec2(16.0, 16.0), egui::Sense::hover());
+                            icons::paint(ui.painter(), icon_rect, icons::INFO, pal.text_muted, 2.0);
+                            ui.vertical(|ui| {
+                                ui.label(
+                                    RichText::new(format!("{} is not set up", provider.label))
+                                        .font(t3_theme::medium(13.0))
+                                        .color(pal.text),
+                                );
+                                ui.label(
+                                    RichText::new("Install it and sign in. It takes about a minute.")
+                                        .size(13.0)
+                                        .color(pal.text_muted),
+                                );
+                            });
+                            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                                if icons::button(ui, icons::X, 13.0, pal.text_muted).clicked() {
+                                    dismissed = true;
+                                }
+                                let action =
+                                    Self::t3_accent_button(ui, &format!("Set up {}", provider.label), &pal);
+                                if action.clicked() {
+                                    open_setup = true;
+                                }
+                            });
+                        });
+                    });
+            });
+        if dismissed {
+            self.toast_dismissed = true;
+        }
+        if open_setup {
+            self.settings_provider = provider.id.clone();
+            self.thread_menu_open = true;
+        }
     }
 
     fn ui_composer(&mut self, ui: &mut egui::Ui, ctx: &egui::Context) {

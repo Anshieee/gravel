@@ -398,7 +398,7 @@ fn epoch_secs() -> u64 {
 }
 
 /// Upstream terminal ids are client-chosen trimmed strings, max 128 chars.
-fn normalize_terminal_id(terminal_id: &str) -> Result<String> {
+pub(crate) fn normalize_terminal_id(terminal_id: &str) -> Result<String> {
     let id = terminal_id.trim();
     if id.is_empty() {
         bail!("terminalId must be a non-empty string");

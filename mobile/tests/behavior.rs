@@ -13,7 +13,7 @@ use std::{
 };
 
 use workbench_mobile::{
-    TerminalCommand, ThreadFilesView, add_local_project, agent_awareness_device_id, build_agent_awareness_registration,
+    TerminalCommand, TerminalStreamEvent, ThreadFilesView, add_local_project, agent_awareness_device_id, build_agent_awareness_registration,
     cancel_thread, decide_approval, extract_agent_notification_deep_link, fetch_agent_awareness_activity,
     fetch_agent_awareness_deliveries, fetch_agent_awareness_devices, fetch_archived_threads,
     fetch_issue_detail, fetch_issue_trackers, fetch_lists, fetch_older_issue_comments,
@@ -21,10 +21,12 @@ use workbench_mobile::{
     decode_image_rgba, extract_zip_entry, fetch_file_bytes, fetch_thread_files, fetch_thread_forge,
     fetch_thread_image, fetch_workflow_questions, fetch_workflow_run, fetch_workflow_runs,
     parse_epub, parse_zip_entries,
+    fetch_terminal_session_for, fetch_terminal_sessions,
     fetch_thread_pull_requests, fetch_terminal_session, fetch_tracker_probe, fetch_workflow_definitions, http_client,
+    stream_terminal_events,
     redeem_pairing, register_agent_awareness_device, register_project, restore_run_checkpoint, run_terminal_command, send_prompt,
     resume_workflow_run, start_workflow_run, stop_schedule,
-    set_thread_archived, strip_ansi_escapes, terminal_action, thread_id_from_deep_link,
+    set_thread_archived, strip_ansi_escapes, terminal_action, terminal_action_for, thread_id_from_deep_link,
     unregister_agent_awareness_device, update_thread_settings,
 };
 
@@ -114,12 +116,34 @@ fn respond_bytes(stream: &mut TcpStream, status: &str, content_type: &str, body:
     let _ = stream.flush();
 }
 
-/// Stateful fake for the one-terminal-per-thread session: `open` starts
-/// it, `input`/`interrupt` append to its scrollback, `close` drops it.
+/// Stateful fake for the per-thread terminal sessions: `open` starts
+/// the addressed terminal, `input`/`interrupt` append to its
+/// scrollback, `resize` records the grid, `close` drops it.
 #[derive(Default)]
 struct StubTerminal {
-    open: bool,
+    sessions: std::collections::HashMap<String, StubSession>,
+}
+
+#[derive(Default)]
+struct StubSession {
     text: String,
+    cols: u32,
+    rows: u32,
+}
+
+impl StubTerminal {
+    fn snapshot_json(id: &str, state: &StubSession) -> String {
+        serde_json::json!({
+            "text": state.text,
+            "running": true,
+            "terminal_id": id,
+            "status": "running",
+            "label": "",
+            "cols": if state.cols == 0 { 80 } else { state.cols },
+            "rows": if state.rows == 0 { 24 } else { state.rows },
+        })
+        .to_string()
+    }
 }
 
 fn handle(
@@ -401,29 +425,86 @@ fn handle(
             "application/json",
             r#"{"directory":"/data/workflows","single":false,"files":[{"name":"nightly.ts","source":"T3.workflow({})","workflows":["nightly@1"],"problems":[]}],"problems":[],"revision":3,"problem":null}"#,
         );
-    } else if path == "/api/v1/threads/7/terminal/session" {
-        let snapshot = |state: &StubTerminal| {
-            if state.open {
-                serde_json::json!({ "text": state.text, "running": true }).to_string()
-            } else {
-                "null".to_owned()
-            }
-        };
-        if method == "GET" {
+    } else if path.starts_with("/api/v1/threads/7/terminal/events") {
+        let id = path
+            .split("terminal_id=")
+            .nth(1)
+            .and_then(|tail| tail.split('&').next())
+            .filter(|id| !id.is_empty())
+            .unwrap_or("default");
+        let state = terminal.lock().unwrap();
+        let snapshot = state
+            .sessions
+            .get(id)
+            .map(|session| StubTerminal::snapshot_json(id, session))
+            .unwrap_or_else(|| r#"{"text":"","running":false}"#.to_string());
+        let live = b"live\n";
+        let live_json: Vec<String> = live.iter().map(|b| b.to_string()).collect();
+        let body = format!(
+            "event: snapshot\ndata: {snapshot}\n\nevent: output\ndata: [{}]\n\n",
+            live_json.join(",")
+        );
+        drop(state);
+        respond_bytes(stream, "200 OK", "text/event-stream", body.as_bytes());
+    } else if path.starts_with("/api/v1/threads/7/terminal/session") {
+        let query_id = path
+            .split("terminal_id=")
+            .nth(1)
+            .and_then(|tail| tail.split('&').next())
+            .filter(|id| !id.is_empty())
+            .unwrap_or("default")
+            .to_string();
+        if method == "GET" && path.contains("list=1") {
             let state = terminal.lock().unwrap();
-            respond(stream, "200 OK", "application/json", &snapshot(&state));
+            let listed: Vec<serde_json::Value> = state
+                .sessions
+                .iter()
+                .map(|(id, session)| {
+                    serde_json::from_str(&StubTerminal::snapshot_json(id, session)).unwrap()
+                })
+                .collect();
+            respond(
+                stream,
+                "200 OK",
+                "application/json",
+                &serde_json::Value::Array(listed).to_string(),
+            );
+        } else if method == "GET" {
+            let state = terminal.lock().unwrap();
+            let body = state
+                .sessions
+                .get(&query_id)
+                .map(|session| StubTerminal::snapshot_json(&query_id, session))
+                .unwrap_or_else(|| "null".to_owned());
+            respond(stream, "200 OK", "application/json", &body);
         } else {
             let parsed: serde_json::Value =
                 serde_json::from_str(&body).unwrap_or(serde_json::Value::Null);
-            let operation = parsed["operation"].as_str().unwrap_or_default();
+            let operation = parsed["operation"].as_str().unwrap_or_default().to_string();
+            let id = parsed["terminal_id"]
+                .as_str()
+                .filter(|id| !id.trim().is_empty())
+                .unwrap_or("default")
+                .to_string();
             let mut state = terminal.lock().unwrap();
-            match operation {
+            match operation.as_str() {
                 "open" => {
-                    state.open = true;
-                    state.text = "$ ".to_owned();
-                    respond(stream, "200 OK", "application/json", &snapshot(&state));
+                    state.sessions.insert(
+                        id.clone(),
+                        StubSession {
+                            text: "$ ".to_owned(),
+                            ..StubSession::default()
+                        },
+                    );
+                    let session = state.sessions.get(&id).unwrap();
+                    respond(
+                        stream,
+                        "200 OK",
+                        "application/json",
+                        &StubTerminal::snapshot_json(&id, session),
+                    );
                 }
-                "input" if !state.open => {
+                "input" if !state.sessions.contains_key(&id) => {
                     respond(
                         stream,
                         "400 Bad Request",
@@ -432,14 +513,20 @@ fn handle(
                     );
                 }
                 "input" => {
-                    let input = parsed["input"].as_str().unwrap_or_default();
-                    state.text.push_str(input);
+                    let input = parsed["input"].as_str().unwrap_or_default().to_string();
+                    let session = state.sessions.get_mut(&id).unwrap();
+                    session.text.push_str(&input);
                     if input.contains("mobile-hello") {
-                        state.text.push_str("mobile-hello\r\n$ ");
+                        session.text.push_str("mobile-hello\r\n$ ");
                     }
-                    respond(stream, "200 OK", "application/json", &snapshot(&state));
+                    respond(
+                        stream,
+                        "200 OK",
+                        "application/json",
+                        &StubTerminal::snapshot_json(&id, session),
+                    );
                 }
-                "interrupt" if !state.open => {
+                "interrupt" if !state.sessions.contains_key(&id) => {
                     respond(
                         stream,
                         "400 Bad Request",
@@ -448,12 +535,36 @@ fn handle(
                     );
                 }
                 "interrupt" => {
-                    state.text.push_str("^C\r\n$ ");
-                    respond(stream, "200 OK", "application/json", &snapshot(&state));
+                    let session = state.sessions.get_mut(&id).unwrap();
+                    session.text.push_str("^C\r\n$ ");
+                    respond(
+                        stream,
+                        "200 OK",
+                        "application/json",
+                        &StubTerminal::snapshot_json(&id, session),
+                    );
+                }
+                "resize" => {
+                    let cols = parsed["columns"].as_u64().unwrap_or(80) as u32;
+                    let rows = parsed["rows"].as_u64().unwrap_or(24) as u32;
+                    let session = state
+                        .sessions
+                        .entry(id.clone())
+                        .or_insert_with(|| StubSession {
+                            text: "$ ".to_owned(),
+                            ..StubSession::default()
+                        });
+                    session.cols = cols;
+                    session.rows = rows;
+                    respond(
+                        stream,
+                        "200 OK",
+                        "application/json",
+                        &StubTerminal::snapshot_json(&id, session),
+                    );
                 }
                 "close" => {
-                    state.open = false;
-                    state.text.clear();
+                    state.sessions.remove(&id);
                     respond(stream, "200 OK", "application/json", "null");
                 }
                 _ => {
@@ -1526,6 +1637,164 @@ async fn file_previews_fetch_ticketed_bytes_and_decode() {
             .unwrap_or_else(|| panic!("missing file fetch for {path}: {:?}", seen.iter().map(|r| &r.path).collect::<Vec<_>>()));
         assert_eq!(request.method, "GET", "{path}");
     }
+
+    stub.shutdown();
+}
+
+#[tokio::test]
+async fn terminal_multi_resize_list_and_stream_hit_documented_endpoints() {
+    let stub = start_stub();
+    let client = http_client().unwrap();
+    let token = Some("tok_test123");
+
+    // Default terminal through the wrapper (bare session path, no id).
+    terminal_action(&client, &stub.base, token, 7, &TerminalCommand::Open)
+        .await
+        .unwrap();
+    terminal_action(
+        &client,
+        &stub.base,
+        token,
+        7,
+        &TerminalCommand::Input("echo default-marker".into()),
+    )
+    .await
+    .unwrap();
+
+    // A second terminal by id, with its own scrollback.
+    let second = terminal_action_for(
+        &client,
+        &stub.base,
+        token,
+        7,
+        Some("work-2"),
+        &TerminalCommand::Open,
+    )
+    .await
+    .unwrap()
+    .expect("second terminal snapshot");
+    assert_eq!(second.id_or_default(), "work-2");
+    terminal_action_for(
+        &client,
+        &stub.base,
+        token,
+        7,
+        Some("work-2"),
+        &TerminalCommand::Input("echo second-marker".into()),
+    )
+    .await
+    .unwrap();
+
+    // Listing shows both; per-id fetch isolates scrollback.
+    let sessions = fetch_terminal_sessions(&client, &stub.base, token, 7)
+        .await
+        .unwrap();
+    let mut ids: Vec<String> = sessions.iter().map(|s| s.id_or_default()).collect();
+    ids.sort();
+    assert_eq!(ids, ["default", "work-2"]);
+    let fetched = fetch_terminal_session_for(&client, &stub.base, token, 7, Some("work-2"))
+        .await
+        .unwrap()
+        .expect("work-2 snapshot");
+    assert!(fetched.text.contains("second-marker"), "{}", fetched.text);
+    assert!(!fetched.text.contains("default-marker"), "{}", fetched.text);
+
+    // Resize is addressed and carries the grid in the body.
+    let resized = terminal_action_for(
+        &client,
+        &stub.base,
+        token,
+        7,
+        Some("work-2"),
+        &TerminalCommand::Resize {
+            rows: 33,
+            columns: 111,
+        },
+    )
+    .await
+    .unwrap()
+    .expect("resized snapshot");
+    assert_eq!((resized.rows, resized.cols), (33, 111));
+
+    // SSE stream: snapshot then output bytes, bearer on the connect.
+    let cancel = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let events = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+    let sink = events.clone();
+    let streamed = stream_terminal_events(
+        &client,
+        &stub.base,
+        token,
+        7,
+        Some("work-2"),
+        &cancel,
+        move |event| sink.lock().unwrap().push(event),
+    );
+    tokio::time::timeout(std::time::Duration::from_secs(10), streamed)
+        .await
+        .expect("stream finishes when the stub closes it")
+        .unwrap();
+    let events = events.lock().unwrap();
+    assert!(
+        matches!(events.first(), Some(TerminalStreamEvent::Snapshot(view)) if view.id_or_default() == "work-2"),
+        "{events:?}"
+    );
+    assert!(
+        events
+            .iter()
+            .any(|e| matches!(e, TerminalStreamEvent::Output(bytes) if bytes == b"live\n")),
+        "{events:?}"
+    );
+    drop(events);
+
+    // Closing the second terminal leaves the default one listed.
+    assert_eq!(
+        terminal_action_for(
+            &client,
+            &stub.base,
+            token,
+            7,
+            Some("work-2"),
+            &TerminalCommand::Close,
+        )
+        .await
+        .unwrap(),
+        None
+    );
+    let sessions = fetch_terminal_sessions(&client, &stub.base, token, 7)
+        .await
+        .unwrap();
+    assert_eq!(
+        sessions.iter().map(|s| s.id_or_default()).collect::<Vec<_>>(),
+        ["default"]
+    );
+
+    // Wire assertions: resize body, list fetches, stream connect.
+    let seen = stub.recorded();
+    let resize = seen
+        .iter()
+        .find(|r| r.body.contains("\"resize\""))
+        .expect("resize call recorded");
+    let body: serde_json::Value = serde_json::from_str(&resize.body).unwrap();
+    assert_eq!(body["operation"], "resize");
+    assert_eq!(body["terminal_id"], "work-2");
+    assert_eq!(body["rows"], 33);
+    assert_eq!(body["columns"], 111);
+    assert!(
+        seen.iter()
+            .any(|r| r.path == "/api/v1/threads/7/terminal/session?list=1"),
+        "list fetch missing"
+    );
+    let stream_req = seen
+        .iter()
+        .find(|r| r.path.starts_with("/api/v1/threads/7/terminal/events"))
+        .expect("stream connect recorded");
+    assert!(stream_req.path.contains("terminal_id=work-2"), "{}", stream_req.path);
+    assert_eq!(stream_req.authorization.as_deref(), Some("Bearer tok_test123"));
+    let second_fetch = seen
+        .iter()
+        .find(|r| r.path == "/api/v1/threads/7/terminal/session?terminal_id=work-2")
+        .expect("per-id fetch recorded");
+    assert_eq!(second_fetch.authorization.as_deref(), Some("Bearer tok_test123"));
 
     stub.shutdown();
 }

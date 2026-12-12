@@ -1603,6 +1603,28 @@ struct TerminalAction {
     input: Option<String>,
     rows: Option<u16>,
     columns: Option<u16>,
+    /// Which of the thread's terminals (the PTY manager keys sessions by
+    /// `(thread_id, terminal_id)`); absent/blank means the default one,
+    /// which is what the web panel has always used.
+    terminal_id: Option<String>,
+}
+
+/// Resolve the optional client-supplied terminal id against the PTY
+/// manager's own rules (trimmed, non-empty once defaulted, ≤128 chars).
+fn terminal_target(raw: Option<&str>) -> PanelResult<String> {
+    match raw {
+        Some(value) if !value.trim().is_empty() => {
+            crate::pty::normalize_terminal_id(value).map_err(|error| ApiError::bad(error.to_string()))
+        }
+        _ => Ok(crate::pty::DEFAULT_TERMINAL_ID.to_string()),
+    }
+}
+
+#[derive(Deserialize)]
+struct TerminalSessionQuery {
+    terminal_id: Option<String>,
+    /// `?list=1` answers with every terminal snapshot for the thread.
+    list: Option<String>,
 }
 
 async fn interactive_terminal(app: &App, thread: &Thread, form: TerminalAction) -> PanelResult<()> {
@@ -1613,8 +1635,13 @@ async fn interactive_terminal(app: &App, thread: &Thread, form: TerminalAction) 
         ));
     }
     let terminal = &app.terminals;
+    let target = terminal_target(form.terminal_id.as_deref())?;
     match form.operation {
-        TerminalOperation::Open => terminal.open(id, thread.cwd.clone().into()).await,
+        TerminalOperation::Open => {
+            terminal
+                .open_terminal(id, &target, thread.cwd.clone().into(), &[])
+                .await
+        }
         TerminalOperation::Input => {
             let mut input = form.input.unwrap_or_default();
             if input.len() > 16_384 || input.contains('\0') {
@@ -1625,9 +1652,11 @@ async fn interactive_terminal(app: &App, thread: &Thread, form: TerminalAction) 
             if !input.ends_with('\n') {
                 input.push('\n');
             }
-            terminal.write(id, input.into_bytes()).await
+            terminal
+                .write_terminal(id, &target, input.into_bytes())
+                .await
         }
-        TerminalOperation::Interrupt => terminal.write(id, vec![3]).await,
+        TerminalOperation::Interrupt => terminal.write_terminal(id, &target, vec![3]).await,
         TerminalOperation::Resize => {
             let rows = form
                 .rows
@@ -1637,9 +1666,9 @@ async fn interactive_terminal(app: &App, thread: &Thread, form: TerminalAction) 
                 .columns
                 .filter(|columns| (1..=500).contains(columns))
                 .ok_or_else(|| ApiError::bad("Columns must be between 1 and 500"))?;
-            terminal.resize(id, rows, columns).await
+            terminal.resize_terminal(id, &target, rows, columns).await
         }
-        TerminalOperation::Close => terminal.close(id).await,
+        TerminalOperation::Close => terminal.close_terminal(id, Some(&target), false).await,
     }
     .map_err(ApiError::operation)
 }
@@ -1647,9 +1676,26 @@ async fn interactive_terminal(app: &App, thread: &Thread, form: TerminalAction) 
 async fn terminal_session_get(
     State(app): State<App>,
     RoutePath(id): RoutePath<i64>,
-) -> PanelResult<Json<Option<TerminalSnapshot>>> {
+    Query(query): Query<TerminalSessionQuery>,
+) -> PanelResult<Json<serde_json::Value>> {
     app.thread(id)?;
-    Ok(Json(app.terminals.snapshot(id).await))
+    if query.list.is_some() {
+        let snapshots: Vec<TerminalSnapshot> = app
+            .terminals
+            .session_snapshots()
+            .await
+            .into_iter()
+            .filter(|snapshot| snapshot.thread_id == id)
+            .collect();
+        return Ok(Json(serde_json::to_value(snapshots).map_err(|error| {
+            ApiError::bad(format!("Could not serialize terminal sessions: {error}"))
+        })?));
+    }
+    let target = terminal_target(query.terminal_id.as_deref())?;
+    let snapshot = app.terminals.snapshot_terminal(id, &target).await;
+    Ok(Json(serde_json::to_value(snapshot).map_err(|error| {
+        ApiError::bad(format!("Could not serialize terminal session: {error}"))
+    })?))
 }
 
 async fn terminal_session_json(
@@ -1657,8 +1703,9 @@ async fn terminal_session_json(
     RoutePath(id): RoutePath<i64>,
     Json(form): Json<TerminalAction>,
 ) -> PanelResult<Json<Option<TerminalSnapshot>>> {
+    let target = terminal_target(form.terminal_id.as_deref())?;
     interactive_terminal(&app, &app.thread(id)?, form).await?;
-    Ok(Json(app.terminals.snapshot(id).await))
+    Ok(Json(app.terminals.snapshot_terminal(id, &target).await))
 }
 
 async fn terminal_session_form(
@@ -1721,11 +1768,13 @@ async fn terminal_events(
     State(app): State<App>,
     Extension(principal): Extension<Principal>,
     RoutePath(id): RoutePath<i64>,
+    Query(query): Query<TerminalSessionQuery>,
 ) -> PanelResult<impl IntoResponse> {
     app.thread(id)?;
+    let target = terminal_target(query.terminal_id.as_deref())?;
     let (snapshot, mut updates, mut cleared, _activity) = app
         .terminals
-        .subscribe(id)
+        .subscribe_terminal(id, &target)
         .await
         .map_err(ApiError::operation)?;
     let stream = async_stream::stream! {

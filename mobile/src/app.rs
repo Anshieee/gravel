@@ -33,7 +33,8 @@ use crate::{
     CreatedTask, FileEntryView, ForgeInfoView, IssueCommentView, IssueDetailView, IssuePageView,
     IssueSummaryView, ListsData, MobileConfig, NewThreadRequest, PairResponse, Project, RunDiffView,
     ProjectBranches, ProviderInfo, PullRequestView, RepositoryLookup, ServerConfigSummary,
-    ScheduleView, SessionStore, Snapshot, SourceProviderInfo, TerminalCommand, TerminalSessionView, Thread, ThreadFilesView,
+    ScheduleView, SessionStore, Snapshot, SourceProviderInfo, TerminalCommand, TerminalSessionView,
+    TerminalStreamEvent, Thread, ThreadFilesView,
     ThreadGitView, TrackerAvailability, TrackerProbe, WorkflowDefinitionsView, ZipEntryView,
     WorkflowQuestionView, WorkflowRunDetailView, WorkflowRunSummaryView,
     access_allows_mutation, add_local_project, agent_awareness_device_id, browse_directory_path,
@@ -50,14 +51,16 @@ use crate::{
     fetch_new_projects_root, fetch_process_diagnostics,
     fetch_older_issue_comments, fetch_project_branches, fetch_scope_issues,
     fetch_server_config_summary, fetch_snapshot, fetch_thread_files, fetch_thread_forge,
-    fetch_run_diff, fetch_schedules, fetch_thread_git, fetch_thread_image, fetch_thread_pull_requests, fetch_terminal_session, fetch_threads, fetch_tracker_probe,
+    fetch_run_diff, fetch_schedules, fetch_terminal_session_for, fetch_terminal_sessions,
+    fetch_thread_git, fetch_thread_image, fetch_thread_pull_requests, fetch_threads, fetch_tracker_probe,
+    stream_terminal_events, terminal_display_lines,
     answer_workflow_question, cancel_workflow_run, fetch_workflow_definitions, fetch_workflow_questions,
     fetch_workflow_run, fetch_workflow_runs, filter_branches, filter_projects, get_clone_directory_name,
     resume_workflow_run, start_workflow_run,
     issue_state_filter_label, lookup_repository, models_for_provider, new_project_slug,
     normalize_clone_url, normalize_terminal_input, path_parent, redeem_pairing,
     register_agent_awareness_device, resolve_add_project_path, restore_run_checkpoint,
-    send_prompt, set_thread_archived, stop_schedule, terminal_action, terminal_can_operate, terminal_display_text,
+    send_prompt, set_thread_archived, stop_schedule, terminal_action_for, terminal_can_operate,
     terminal_status_label, thread_id_from_deep_link, tracker_label,
     unregister_agent_awareness_device, usage_counts,
     validate_branch_name, validate_prompt, validate_repository_input, validate_server_url,
@@ -404,14 +407,30 @@ enum Command {
         origin: Url,
         token: Option<String>,
         thread_id: i64,
+        terminal_id: String,
+        generation: u64,
+    },
+    TerminalSessions {
+        origin: Url,
+        token: Option<String>,
+        thread_id: i64,
         generation: u64,
     },
     TerminalAction {
         origin: Url,
         token: Option<String>,
         thread_id: i64,
+        terminal_id: String,
         command: TerminalCommand,
         generation: u64,
+    },
+    TerminalStream {
+        origin: Url,
+        token: Option<String>,
+        thread_id: i64,
+        terminal_id: String,
+        generation: u64,
+        cancel: std::sync::Arc<std::sync::atomic::AtomicBool>,
     },
     ThreadPullRequests {
         origin: Url,
@@ -687,17 +706,36 @@ enum Msg {
     },
     TerminalSession {
         thread_id: i64,
+        terminal_id: String,
         generation: u64,
         result: Result<Option<TerminalSessionView>, ApiError>,
     },
+    TerminalSessions {
+        thread_id: i64,
+        generation: u64,
+        result: Result<Vec<TerminalSessionView>, ApiError>,
+    },
     TerminalAction {
         thread_id: i64,
+        terminal_id: String,
         generation: u64,
         command: TerminalCommand,
         /// The exact draft text sent for an `Input` command, so a success
         /// only clears the input box when the user has not typed past it.
         sent_input: Option<String>,
         result: Result<Option<TerminalSessionView>, ApiError>,
+    },
+    TerminalStreamEvent {
+        thread_id: i64,
+        terminal_id: String,
+        generation: u64,
+        event: TerminalStreamEvent,
+    },
+    TerminalStreamEnded {
+        thread_id: i64,
+        terminal_id: String,
+        generation: u64,
+        error: Option<ApiError>,
     },
     ThreadPullRequests {
         thread_id: i64,
@@ -1330,11 +1368,33 @@ fn spawn_command(
                 origin,
                 token,
                 thread_id,
+                terminal_id,
+                generation,
+            } => {
+                let result = fetch_terminal_session_for(
+                    &client,
+                    &origin,
+                    token.as_deref(),
+                    thread_id,
+                    Some(&terminal_id),
+                )
+                .await;
+                Msg::TerminalSession {
+                    thread_id,
+                    terminal_id,
+                    generation,
+                    result,
+                }
+            }
+            Command::TerminalSessions {
+                origin,
+                token,
+                thread_id,
                 generation,
             } => {
                 let result =
-                    fetch_terminal_session(&client, &origin, token.as_deref(), thread_id).await;
-                Msg::TerminalSession {
+                    fetch_terminal_sessions(&client, &origin, token.as_deref(), thread_id).await;
+                Msg::TerminalSessions {
                     thread_id,
                     generation,
                     result,
@@ -1344,6 +1404,7 @@ fn spawn_command(
                 origin,
                 token,
                 thread_id,
+                terminal_id,
                 command,
                 generation,
             } => {
@@ -1351,14 +1412,58 @@ fn spawn_command(
                     TerminalCommand::Input(text) => Some(text.clone()),
                     _ => None,
                 };
-                let result =
-                    terminal_action(&client, &origin, token.as_deref(), thread_id, &command).await;
+                let result = terminal_action_for(
+                    &client,
+                    &origin,
+                    token.as_deref(),
+                    thread_id,
+                    Some(&terminal_id),
+                    &command,
+                )
+                .await;
                 Msg::TerminalAction {
                     thread_id,
+                    terminal_id,
                     generation,
                     command,
                     sent_input,
                     result,
+                }
+            }
+            Command::TerminalStream {
+                origin,
+                token,
+                thread_id,
+                terminal_id,
+                generation,
+                cancel,
+            } => {
+                let event_tx = tx.clone();
+                let event_thread = thread_id;
+                let event_terminal = terminal_id.clone();
+                let event_generation = generation;
+                let result = stream_terminal_events(
+                    &client,
+                    &origin,
+                    token.as_deref(),
+                    thread_id,
+                    Some(&terminal_id),
+                    &cancel,
+                    move |event| {
+                        let _ = event_tx.send(Msg::TerminalStreamEvent {
+                            thread_id: event_thread,
+                            terminal_id: event_terminal.clone(),
+                            generation: event_generation,
+                            event,
+                        });
+                    },
+                )
+                .await;
+                Msg::TerminalStreamEnded {
+                    thread_id,
+                    terminal_id,
+                    generation,
+                    error: result.err(),
                 }
             }
             Command::ThreadPullRequests {
@@ -1786,11 +1891,22 @@ pub struct MobileApp {
     files_archive: Option<FilesArchiveState>,
     files_epub: Option<FilesEpubState>,
     files_note: Option<String>,
-    terminal_input: String,
+    /// Per-terminal composer drafts (keyed by terminal id).
+    terminal_inputs: std::collections::HashMap<String, String>,
     terminal_for: Option<i64>,
+    /// The selected terminal's latest snapshot (list entries are meta).
     terminal_session: Option<TerminalSessionView>,
+    /// Every open terminal on `terminal_for` (tab strip source).
+    terminal_list: Vec<TerminalSessionView>,
+    terminal_selected: Option<String>,
     terminal_loaded_for: Option<i64>,
     last_terminal_at: Option<Instant>,
+    /// Live SSE stream: its cancel flag and (thread, terminal) identity.
+    terminal_stream_cancel: Option<std::sync::Arc<std::sync::atomic::AtomicBool>>,
+    terminal_stream_for: Option<(i64, String)>,
+    /// Last grid size actually sent per terminal (resize throttle).
+    terminal_last_resize: Option<(String, u16, u16)>,
+    terminal_last_resize_at: Option<Instant>,
     terminal_error: Option<String>,
     pr_forge: Option<ForgeInfoView>,
     pr_items: Vec<PullRequestView>,
@@ -1998,10 +2114,16 @@ impl MobileApp {
             files_archive: None,
             files_epub: None,
             files_note: None,
-            terminal_input: String::new(),
+            terminal_inputs: std::collections::HashMap::new(),
             terminal_for: None,
             terminal_session: None,
+            terminal_list: Vec::new(),
+            terminal_selected: None,
             terminal_loaded_for: None,
+            terminal_stream_cancel: None,
+            terminal_stream_for: None,
+            terminal_last_resize: None,
+            terminal_last_resize_at: None,
             last_terminal_at: None,
             terminal_error: None,
             pr_forge: None,
@@ -2913,11 +3035,65 @@ impl MobileApp {
     /// so a disconnect/forget/rejected session drops the snapshot; the
     /// typed command draft is kept like the composer text.
     fn reset_terminal_state(&mut self) {
+        self.stop_terminal_stream();
         self.terminal_for = None;
         self.terminal_session = None;
+        self.terminal_list.clear();
+        self.terminal_selected = None;
+        self.terminal_inputs.clear();
         self.terminal_loaded_for = None;
         self.terminal_error = None;
         self.last_terminal_at = None;
+        self.terminal_last_resize = None;
+        self.terminal_last_resize_at = None;
+    }
+
+    /// Signal the live terminal stream (if any) to wind down.
+    fn stop_terminal_stream(&mut self) {
+        if let Some(cancel) = &self.terminal_stream_cancel {
+            cancel.store(true, std::sync::atomic::Ordering::SeqCst);
+        }
+        self.terminal_stream_cancel = None;
+        self.terminal_stream_for = None;
+    }
+
+    /// The terminal the pane is showing (default terminal when the list
+    /// has not resolved a selection yet).
+    fn terminal_selected_id(&self) -> String {
+        self.terminal_selected
+            .clone()
+            .filter(|id| !id.trim().is_empty())
+            .unwrap_or_else(|| "default".to_string())
+    }
+
+    /// Upsert one session view into the tab list (matched by id).
+    fn upsert_terminal_list(&mut self, view: &TerminalSessionView) {
+        let id = view.id_or_default();
+        match self
+            .terminal_list
+            .iter_mut()
+            .find(|existing| existing.id_or_default() == id)
+        {
+            Some(existing) => *existing = view.clone(),
+            None => self.terminal_list.push(view.clone()),
+        }
+    }
+
+    /// First unused `term-N` id for a new terminal on this thread.
+    fn next_terminal_id(&self) -> String {
+        let existing: HashSet<String> = self
+            .terminal_list
+            .iter()
+            .map(|view| view.id_or_default())
+            .collect();
+        let mut n = 2;
+        loop {
+            let candidate = format!("term-{n}");
+            if !existing.contains(&candidate) {
+                return candidate;
+            }
+            n += 1;
+        }
     }
 
     /// Load the current thread values into the settings editor.
@@ -3097,24 +3273,22 @@ impl MobileApp {
     fn open_terminal(&mut self, thread_id: i64) {
         if self.terminal_for != Some(thread_id) {
             self.reset_terminal_state();
-            self.terminal_input.clear();
         }
         self.terminal_for = Some(thread_id);
         self.error = None;
         self.notice = None;
         self.terminal_error = None;
         self.screen = Screen::ThreadTerminal(thread_id);
-        self.fetch_terminal_session_now(thread_id);
+        self.fetch_terminal_sessions_now(thread_id);
     }
 
-    fn fetch_terminal_session_now(&mut self, thread_id: i64) {
-        if self.busy("terminal-session") || self.busy("terminal-action") || !self.ready() {
+    fn fetch_terminal_sessions_now(&mut self, thread_id: i64) {
+        if self.busy("terminal-sessions") || !self.ready() {
             return;
         }
         let generation = self.generation;
-        self.last_terminal_at = Some(Instant::now());
-        self.pending.insert("terminal-session".into());
-        self.spawn(Command::TerminalSession {
+        self.pending.insert("terminal-sessions".into());
+        self.spawn(Command::TerminalSessions {
             origin: self.origin.clone().expect("ready implies origin"),
             token: self.token.clone(),
             thread_id,
@@ -3122,10 +3296,60 @@ impl MobileApp {
         });
     }
 
-    /// Run one terminal mutation (open / type / Ctrl+C / close).
-    /// Read-only sessions and archived threads are refused locally with
-    /// the host's own wording; the host enforces both regardless.
+    fn fetch_terminal_session_now(&mut self, thread_id: i64) {
+        if self.busy("terminal-session") || self.busy("terminal-action") || !self.ready() {
+            return;
+        }
+        let generation = self.generation;
+        let terminal_id = self.terminal_selected_id();
+        self.last_terminal_at = Some(Instant::now());
+        self.pending.insert("terminal-session".into());
+        self.spawn(Command::TerminalSession {
+            origin: self.origin.clone().expect("ready implies origin"),
+            token: self.token.clone(),
+            thread_id,
+            terminal_id,
+            generation,
+        });
+    }
+
+    /// (Re)start the SSE stream for the selected terminal when the
+    /// running stream does not already cover it. Called every frame the
+    /// terminal screen renders; no-ops while a matching stream lives.
+    fn ensure_terminal_stream(&mut self, thread_id: i64) {
+        if !self.ready() || self.screen != Screen::ThreadTerminal(thread_id) {
+            return;
+        }
+        let terminal_id = self.terminal_selected_id();
+        if self.terminal_stream_for == Some((thread_id, terminal_id.clone())) {
+            return;
+        }
+        self.stop_terminal_stream();
+        let cancel = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+        self.terminal_stream_cancel = Some(cancel.clone());
+        self.terminal_stream_for = Some((thread_id, terminal_id.clone()));
+        self.spawn(Command::TerminalStream {
+            origin: self.origin.clone().expect("ready implies origin"),
+            token: self.token.clone(),
+            thread_id,
+            terminal_id,
+            generation: self.generation,
+            cancel,
+        });
+    }
+
+    /// Run one terminal mutation on the selected terminal.
     fn try_terminal_action(&mut self, command: TerminalCommand) {
+        let terminal_id = self.terminal_selected_id();
+        self.try_terminal_action_for(&terminal_id, command);
+    }
+
+    /// Run one terminal mutation (open / type / Ctrl+C / resize / close)
+    /// addressed at `terminal_id`. Read-only sessions and archived
+    /// threads are refused locally with the host's own wording; the
+    /// host enforces both regardless. Resize failures stay silent (the
+    /// next frame retries with the same target size).
+    fn try_terminal_action_for(&mut self, terminal_id: &str, command: TerminalCommand) {
         if self.busy("terminal-action") || self.busy("terminal-session") {
             return;
         }
@@ -3135,17 +3359,28 @@ impl MobileApp {
         if self.screen != Screen::ThreadTerminal(thread_id) {
             return;
         }
+        let is_resize = matches!(command, TerminalCommand::Resize { .. });
         if !terminal_can_operate(self.access.as_deref()) {
-            self.terminal_error = Some(
-                "Read-only session — terminal controls are disabled here \
-                 (the host enforces this too). You can still view the output."
-                    .into(),
-            );
+            if !is_resize {
+                self.terminal_error = Some(
+                    "Read-only session — terminal controls are disabled here \
+                     (the host enforces this too). You can still view the output."
+                        .into(),
+                );
+            }
             return;
         }
-        if self.thread_archived(thread_id) && command != TerminalCommand::Close {
+        if self.thread_archived(thread_id)
+            && command != TerminalCommand::Close
+            && !is_resize
+        {
             self.terminal_error = Some("Restore this thread before using the terminal.".into());
             return;
+        }
+        if let TerminalCommand::Resize { rows, columns } = &command {
+            if *rows == 0 || *columns == 0 {
+                return;
+            }
         }
         let command = match command {
             TerminalCommand::Input(text) => match normalize_terminal_input(&text) {
@@ -3163,11 +3398,16 @@ impl MobileApp {
             return;
         };
         let generation = self.generation;
+        if let TerminalCommand::Resize { rows, columns } = &command {
+            self.terminal_last_resize = Some((terminal_id.to_string(), *rows, *columns));
+            self.terminal_last_resize_at = Some(Instant::now());
+        }
         self.pending.insert("terminal-action".into());
         self.spawn(Command::TerminalAction {
             origin,
             token: self.token.clone(),
             thread_id,
+            terminal_id: terminal_id.to_string(),
             command,
             generation,
         });
@@ -5978,8 +6218,61 @@ impl MobileApp {
                         }
                     }
                 }
+                Msg::TerminalSessions {
+                    thread_id,
+                    generation,
+                    result,
+                } => {
+                    self.pending.remove("terminal-sessions");
+                    if generation != self.generation {
+                        continue;
+                    }
+                    if self.terminal_for != Some(thread_id)
+                        || self.screen != Screen::ThreadTerminal(thread_id)
+                    {
+                        continue;
+                    }
+                    match result {
+                        Ok(sessions) => {
+                            self.terminal_list = sessions;
+                            self.terminal_loaded_for = Some(thread_id);
+                            self.last_terminal_at = Some(Instant::now());
+                            self.terminal_error = None;
+                            // Resolve a still-valid selection (default
+                            // first, then any running, then the first).
+                            let valid = self.terminal_selected.as_ref().is_some_and(|id| {
+                                self.terminal_list
+                                    .iter()
+                                    .any(|view| &view.id_or_default() == id)
+                            });
+                            if !valid {
+                                let pick = self
+                                    .terminal_list
+                                    .iter()
+                                    .find(|view| view.id_or_default() == "default")
+                                    .or_else(|| {
+                                        self.terminal_list.iter().find(|view| view.running)
+                                    })
+                                    .or_else(|| self.terminal_list.first());
+                                self.terminal_selected =
+                                    pick.map(|view| view.id_or_default());
+                                self.terminal_session = pick.cloned();
+                            }
+                            self.fetch_terminal_session_now(thread_id);
+                        }
+                        Err(error) => {
+                            self.last_terminal_at = Some(Instant::now());
+                            if error.unauthorized {
+                                self.on_unauthorized(error);
+                            } else {
+                                self.terminal_error = Some(error.message);
+                            }
+                        }
+                    }
+                }
                 Msg::TerminalSession {
                     thread_id,
+                    terminal_id,
                     generation,
                     result,
                 } => {
@@ -5987,14 +6280,18 @@ impl MobileApp {
                     if generation != self.generation {
                         continue;
                     }
-                    // Stale snapshot for a thread the user has left.
+                    // Stale snapshot for a thread/terminal the user left.
                     if self.terminal_for != Some(thread_id)
                         || self.screen != Screen::ThreadTerminal(thread_id)
+                        || self.terminal_selected_id() != terminal_id
                     {
                         continue;
                     }
                     match result {
                         Ok(session) => {
+                            if let Some(view) = &session {
+                                self.upsert_terminal_list(view);
+                            }
                             self.terminal_session = session;
                             self.terminal_loaded_for = Some(thread_id);
                             self.last_terminal_at = Some(Instant::now());
@@ -6014,6 +6311,7 @@ impl MobileApp {
                 }
                 Msg::TerminalAction {
                     thread_id,
+                    terminal_id,
                     generation,
                     command,
                     sent_input,
@@ -6026,30 +6324,65 @@ impl MobileApp {
                     if self.terminal_for != Some(thread_id) {
                         continue;
                     }
+                    let is_resize = matches!(command, TerminalCommand::Resize { .. });
                     match result {
                         Ok(session) => {
-                            self.terminal_session = session;
+                            if let Some(view) = &session {
+                                self.upsert_terminal_list(view);
+                            }
+                            let still_selected =
+                                self.terminal_selected_id() == terminal_id;
+                            if still_selected {
+                                self.terminal_session = session;
+                            }
                             self.terminal_loaded_for = Some(thread_id);
                             self.last_terminal_at = Some(Instant::now());
-                            self.terminal_error = None;
+                            if !is_resize {
+                                self.terminal_error = None;
+                            }
                             match &command {
                                 TerminalCommand::Input(_) => {
                                     let unchanged = sent_input.as_deref().is_some_and(|sent| {
-                                        normalize_terminal_input(&self.terminal_input)
-                                            .ok()
+                                        self.terminal_inputs
+                                            .get(&terminal_id)
+                                            .and_then(|draft| {
+                                                normalize_terminal_input(draft).ok()
+                                            })
                                             .as_deref()
                                             == Some(sent)
                                     });
                                     if unchanged {
-                                        self.terminal_input.clear();
+                                        self.terminal_inputs.remove(&terminal_id);
                                     }
                                 }
                                 TerminalCommand::Open => {
                                     self.notice = Some("Terminal opened.".into());
+                                    self.fetch_terminal_sessions_now(thread_id);
                                 }
-                                TerminalCommand::Interrupt => {}
+                                TerminalCommand::Interrupt | TerminalCommand::Resize { .. } => {}
                                 TerminalCommand::Close => {
                                     self.notice = Some("Terminal closed.".into());
+                                    self.terminal_list
+                                        .retain(|view| view.id_or_default() != terminal_id);
+                                    if still_selected {
+                                        self.terminal_session = None;
+                                        let next = self
+                                            .terminal_list
+                                            .iter()
+                                            .find(|view| view.id_or_default() == "default")
+                                            .or_else(|| {
+                                                self.terminal_list
+                                                    .iter()
+                                                    .find(|view| view.running)
+                                            })
+                                            .or_else(|| self.terminal_list.first())
+                                            .map(|view| view.id_or_default());
+                                        self.terminal_selected = next;
+                                        self.stop_terminal_stream();
+                                        if self.terminal_selected.is_some() {
+                                            self.fetch_terminal_session_now(thread_id);
+                                        }
+                                    }
                                 }
                             }
                             // The action answer is already a fresh
@@ -6058,11 +6391,101 @@ impl MobileApp {
                         Err(error) => {
                             // Draft text is kept so the command can be
                             // retried once the terminal is opened/fixed.
+                            // Resize failures are silent by design.
                             if error.unauthorized {
                                 self.on_unauthorized(error);
-                            } else {
+                            } else if !is_resize {
                                 self.terminal_error = Some(error.message);
                             }
+                        }
+                    }
+                }
+                Msg::TerminalStreamEvent {
+                    thread_id,
+                    terminal_id,
+                    generation,
+                    event,
+                } => {
+                    if generation != self.generation {
+                        continue;
+                    }
+                    if self.terminal_for != Some(thread_id)
+                        || self.screen != Screen::ThreadTerminal(thread_id)
+                    {
+                        continue;
+                    }
+                    match event {
+                        TerminalStreamEvent::Snapshot(view) => {
+                            let id = view.id_or_default();
+                            self.upsert_terminal_list(&view);
+                            if id == self.terminal_selected_id() {
+                                self.terminal_session = Some(view);
+                            }
+                            self.last_terminal_at = Some(Instant::now());
+                        }
+                        TerminalStreamEvent::Output(bytes) => {
+                            if terminal_id == self.terminal_selected_id() {
+                                if let Some(session) = &mut self.terminal_session {
+                                    session.text.push_str(&String::from_utf8_lossy(&bytes));
+                                    // Bound memory: keep the last ~256 KiB
+                                    // of raw scrollback (host-side cap).
+                                    if session.text.len() > 256 * 1024 {
+                                        let mut cut = session.text.len() - 128 * 1024;
+                                        while cut < session.text.len()
+                                            && !session.text.is_char_boundary(cut)
+                                        {
+                                            cut += 1;
+                                        }
+                                        session.text.drain(..cut);
+                                    }
+                                }
+                                self.last_terminal_at = Some(Instant::now());
+                            }
+                        }
+                        TerminalStreamEvent::Cleared => {
+                            if terminal_id == self.terminal_selected_id() {
+                                if let Some(session) = &mut self.terminal_session {
+                                    session.text.clear();
+                                }
+                            }
+                        }
+                        TerminalStreamEvent::Lagged => {
+                            if terminal_id == self.terminal_selected_id() {
+                                self.fetch_terminal_session_now(thread_id);
+                            }
+                        }
+                    }
+                }
+                Msg::TerminalStreamEnded {
+                    thread_id,
+                    terminal_id,
+                    generation,
+                    error,
+                } => {
+                    if self.terminal_stream_for == Some((thread_id, terminal_id.clone())) {
+                        self.terminal_stream_for = None;
+                        self.terminal_stream_cancel = None;
+                    }
+                    if generation != self.generation {
+                        continue;
+                    }
+                    // A stream we cancelled on purpose (tab switch, exit)
+                    // ends quietly; only surface unexpected ends for the
+                    // terminal still on screen.
+                    if self.terminal_for != Some(thread_id)
+                        || self.screen != Screen::ThreadTerminal(thread_id)
+                        || self.terminal_selected_id() != terminal_id
+                    {
+                        continue;
+                    }
+                    if let Some(error) = error {
+                        if error.unauthorized {
+                            self.on_unauthorized(error);
+                        } else {
+                            self.terminal_error = Some(format!(
+                                "Live output ended ({}). Tap Refresh to reconnect.",
+                                error.message
+                            ));
                         }
                     }
                 }
@@ -8459,11 +8882,24 @@ impl MobileApp {
             true,
         );
         if back {
+            self.stop_terminal_stream();
             self.screen = Screen::Thread(thread_id);
             return;
         }
         if refresh {
-            self.fetch_terminal_session_now(thread_id);
+            self.stop_terminal_stream();
+            self.fetch_terminal_sessions_now(thread_id);
+        }
+        // Live output via the host SSE stream (started once the tab list
+        // has resolved a real selection; snapshot events resync us).
+        if self.terminal_loaded_for == Some(thread_id)
+            && (self.terminal_session.is_some()
+                || self
+                    .terminal_list
+                    .iter()
+                    .any(|view| view.id_or_default() == self.terminal_selected_id()))
+        {
+            self.ensure_terminal_stream(thread_id);
         }
 
         // Clone the small state bits out so handlers below can mutate.
@@ -8475,14 +8911,65 @@ impl MobileApp {
         };
         let running = session.as_ref().is_some_and(|view| view.running);
         let has_session = session.is_some();
+        let selected_id = self.terminal_selected_id();
         let cwd = self.thread_cwd(thread_id).unwrap_or_default();
         let archived = self.thread_archived(thread_id);
         let can_operate = terminal_can_operate(self.access.as_deref());
         let busy_action = self.busy("terminal-action");
         let status = terminal_status_label(session.as_ref());
-        let display_text = session
+        let display_lines = session
             .as_ref()
-            .map(|view| terminal_display_text(&view.text));
+            .map(|view| terminal_display_lines(&view.text));
+        let tabs: Vec<(String, String, bool)> = self
+            .terminal_list
+            .iter()
+            .map(|view| {
+                let id = view.id_or_default();
+                let label = if view.label.trim().is_empty() {
+                    id.clone()
+                } else {
+                    view.label.clone()
+                };
+                (id, label, view.running)
+            })
+            .collect();
+
+        // Terminal tab strip: one chip per open terminal on this thread,
+        // plus a New terminal action for operating sessions.
+        let mut select_tab: Option<String> = None;
+        let mut new_terminal_clicked = false;
+        if loaded && !tabs.is_empty() {
+            ui.horizontal_wrapped(|ui| {
+                for (id, label, tab_running) in &tabs {
+                    let text = if *tab_running {
+                        format!("● {label}")
+                    } else {
+                        label.clone()
+                    };
+                    if ui
+                        .add(egui::SelectableLabel::new(
+                            *id == selected_id,
+                            RichText::new(text).size(17.0),
+                        ))
+                        .clicked()
+                    {
+                        select_tab = Some(id.clone());
+                    }
+                }
+                if can_operate && !archived {
+                    if ui
+                        .add(egui::SelectableLabel::new(
+                            false,
+                            RichText::new("+ New").size(17.0),
+                        ))
+                        .clicked()
+                    {
+                        new_terminal_clicked = true;
+                    }
+                }
+            });
+            ui.add_space(4.0);
+        }
 
         ui.horizontal(|ui| {
             ui.colored_label(
@@ -8527,17 +9014,79 @@ impl MobileApp {
                 ui.label("Loading terminal…");
             });
         } else {
-            // Output pane (bounded height so the controls stay reachable).
+            // Grid metrics for PTY resize: measure the monospace face so
+            // the host PTY matches what this pane actually shows.
+            let font_id = egui::FontId::monospace(16.0);
+            let measured = ui
+                .painter()
+                .layout_no_wrap("MMMMMMMMMM".to_string(), font_id.clone(), Color32::WHITE);
+            let char_w = (measured.size().x / 10.0).max(1.0);
+            let row_h = measured.size().y.max(1.0);
             let output_height = (ui.available_height() * 0.42).clamp(110.0, 380.0);
+            let grid_cols = ((ui.available_width() / char_w) as i64).clamp(1, 500) as u16;
+            let grid_rows = ((output_height / row_h) as i64).clamp(1, 500) as u16;
+
+            // Output pane (bounded height so the controls stay reachable),
+            // ANSI-rendered as styled spans in one layout job.
+            let default_color = ui.visuals().strong_text_color();
             egui::ScrollArea::vertical()
                 .id_salt("terminal-output")
                 .auto_shrink([false, false])
                 .stick_to_bottom(true)
                 .max_height(output_height)
-                .show(ui, |ui| match &display_text {
-                    Some(text) if !text.trim().is_empty() => {
+                .show(ui, |ui| match &display_lines {
+                    Some(lines) if lines.iter().any(|line| !line.is_empty()) => {
+                        let mut job = egui::text::LayoutJob::default();
+                        for (index, line) in lines.iter().enumerate() {
+                            for span in line {
+                                let mut color = span
+                                    .fg
+                                    .map(|(r, g, b)| Color32::from_rgb(r, g, b))
+                                    .unwrap_or(default_color);
+                                if span.bold {
+                                    // egui has no synthetic bold; brighten
+                                    // the way terminals render bold faces.
+                                    color = Color32::from_rgb(
+                                        color.r().saturating_add(70).min(255),
+                                        color.g().saturating_add(70).min(255),
+                                        color.b().saturating_add(70).min(255),
+                                    );
+                                }
+                                if span.dim {
+                                    color = Color32::from_rgb(
+                                        ((u16::from(color.r()) + 80) / 2) as u8,
+                                        ((u16::from(color.g()) + 80) / 2) as u8,
+                                        ((u16::from(color.b()) + 80) / 2) as u8,
+                                    );
+                                }
+                                job.append(
+                                    &span.text,
+                                    0.0,
+                                    egui::text::TextFormat {
+                                        font_id: font_id.clone(),
+                                        color,
+                                        background: span
+                                            .bg
+                                            .map(|(r, g, b)| Color32::from_rgb(r, g, b))
+                                            .unwrap_or(Color32::TRANSPARENT),
+                                        ..Default::default()
+                                    },
+                                );
+                            }
+                            if index + 1 < lines.len() {
+                                job.append(
+                                    "\n",
+                                    0.0,
+                                    egui::text::TextFormat {
+                                        font_id: font_id.clone(),
+                                        color: default_color,
+                                        ..Default::default()
+                                    },
+                                );
+                            }
+                        }
                         ui.add(
-                            egui::Label::new(RichText::new(text.as_str()).monospace().size(16.0))
+                            egui::Label::new(job)
                                 .wrap_mode(egui::TextWrapMode::Wrap)
                                 .selectable(true),
                         );
@@ -8547,6 +9096,23 @@ impl MobileApp {
                     }
                 });
             ui.add_space(8.0);
+
+            // Keep the host PTY sized to this pane (throttled; the
+            // action itself is single-flight, so a busy pane retries
+            // next frame with the same target size).
+            if can_operate && !archived && running {
+                let target = (selected_id.clone(), grid_rows, grid_cols);
+                let changed = self.terminal_last_resize.as_ref() != Some(&target);
+                let settled = self
+                    .terminal_last_resize_at
+                    .is_none_or(|at| at.elapsed() >= Duration::from_millis(250));
+                if changed && settled {
+                    self.try_terminal_action(TerminalCommand::Resize {
+                        rows: grid_rows,
+                        columns: grid_cols,
+                    });
+                }
+            }
 
             if !has_session {
                 ui.label("No terminal is open for this thread yet.");
@@ -8558,9 +9124,13 @@ impl MobileApp {
             // this session may only observe (read-only), the thread is
             // archived (except Close), or no live shell is running.
             let can_type = can_operate && !archived && running && !busy_action;
+            let draft = self
+                .terminal_inputs
+                .entry(selected_id.clone())
+                .or_default();
             let input_response = ui.add_enabled(
                 can_type,
-                egui::TextEdit::singleline(&mut self.terminal_input)
+                egui::TextEdit::singleline(draft)
                     .hint_text("Type a command, e.g. pwd")
                     .desired_width(f32::INFINITY),
             );
@@ -8604,14 +9174,31 @@ impl MobileApp {
             }
         }
 
-        if interrupt_clicked {
+        if let Some(id) = select_tab {
+            if id != selected_id {
+                self.terminal_selected = Some(id);
+                self.terminal_session = None;
+                self.terminal_error = None;
+                self.stop_terminal_stream();
+                self.fetch_terminal_session_now(thread_id);
+            }
+        } else if new_terminal_clicked {
+            let id = self.next_terminal_id();
+            self.terminal_selected = Some(id.clone());
+            self.terminal_session = None;
+            self.try_terminal_action_for(&id, TerminalCommand::Open);
+        } else if interrupt_clicked {
             self.try_terminal_action(TerminalCommand::Interrupt);
         } else if close_clicked {
             self.try_terminal_action(TerminalCommand::Close);
         } else if open_clicked {
             self.try_terminal_action(TerminalCommand::Open);
         } else if send_clicked {
-            let text = self.terminal_input.clone();
+            let text = self
+                .terminal_inputs
+                .get(&selected_id)
+                .cloned()
+                .unwrap_or_default();
             self.try_terminal_action(TerminalCommand::Input(text));
         }
     }

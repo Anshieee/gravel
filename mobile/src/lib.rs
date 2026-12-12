@@ -707,14 +707,51 @@ pub const MAX_TERMINAL_INPUT_BYTES: usize = 16_384;
 /// egui label every frame is wasteful, so only the tail is shown.
 pub const MAX_TERMINAL_DISPLAY_BYTES: usize = 64 * 1024;
 
+/// The terminal every client gets when it names none (host
+/// `pty::DEFAULT_TERMINAL_ID`); the web panel always uses this one.
+pub const DEFAULT_TERMINAL_ID: &str = "default";
+
 /// `GET /api/v1/threads/{id}/terminal/session` payload (host
 /// `pty::TerminalSnapshot`): the full scrollback, ANSI escapes included.
-#[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
+/// Extra host fields (pid, sequence, cwd…) are ignored.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Deserialize)]
 pub struct TerminalSessionView {
     #[serde(default)]
     pub text: String,
     #[serde(default)]
     pub running: bool,
+    #[serde(default)]
+    pub terminal_id: String,
+    #[serde(default)]
+    pub status: String,
+    #[serde(default)]
+    pub label: String,
+    #[serde(default)]
+    pub cols: u16,
+    #[serde(default)]
+    pub rows: u16,
+}
+
+impl TerminalSessionView {
+    /// The id to address this session by (the view may omit it when the
+    /// host answered for the default terminal).
+    pub fn id_or_default(&self) -> String {
+        normalize_terminal_id(&self.terminal_id).unwrap_or_else(|_| DEFAULT_TERMINAL_ID.to_string())
+    }
+}
+
+/// Validate/resolve a client terminal id the way the host does
+/// (`pty::normalize_terminal_id` via the session endpoints): trimmed,
+/// ≤128 chars; blank names the default terminal.
+pub fn normalize_terminal_id(raw: &str) -> Result<String, String> {
+    let id = raw.trim();
+    if id.is_empty() {
+        return Ok(DEFAULT_TERMINAL_ID.to_string());
+    }
+    if id.chars().count() > 128 {
+        return Err("terminalId exceeds 128 characters".to_string());
+    }
+    Ok(id.to_string())
 }
 
 /// One terminal mutation for `POST .../terminal/session`. `Input` carries
@@ -725,6 +762,8 @@ pub enum TerminalCommand {
     Open,
     Input(String),
     Interrupt,
+    /// Set the PTY grid size (host accepts 1..=500 per dimension).
+    Resize { rows: u16, columns: u16 },
     Close,
 }
 
@@ -735,6 +774,7 @@ impl TerminalCommand {
             TerminalCommand::Open => "open",
             TerminalCommand::Input(_) => "input",
             TerminalCommand::Interrupt => "interrupt",
+            TerminalCommand::Resize { .. } => "resize",
             TerminalCommand::Close => "close",
         }
     }
@@ -851,6 +891,364 @@ pub fn terminal_display_text(raw: &str) -> String {
     format!("… earlier terminal output omitted …\n{tail}")
 }
 
+/// One styled run of terminal text (an SGR-styled span).
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct AnsiSpan {
+    pub text: String,
+    pub fg: Option<(u8, u8, u8)>,
+    pub bg: Option<(u8, u8, u8)>,
+    pub bold: bool,
+    pub dim: bool,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+struct AnsiStyle {
+    fg: Option<(u8, u8, u8)>,
+    bg: Option<(u8, u8, u8)>,
+    bold: bool,
+    dim: bool,
+}
+
+/// xterm 16-color palette (standard + bright), RGB triples.
+const ANSI16: [(u8, u8, u8); 16] = [
+    (0, 0, 0),
+    (170, 0, 0),
+    (0, 170, 0),
+    (170, 85, 0),
+    (0, 0, 170),
+    (170, 0, 170),
+    (0, 170, 170),
+    (170, 170, 170),
+    (85, 85, 85),
+    (255, 85, 85),
+    (85, 255, 85),
+    (255, 255, 85),
+    (85, 85, 255),
+    (255, 85, 255),
+    (85, 255, 255),
+    (255, 255, 255),
+];
+
+fn ansi_256_color(index: u32) -> Option<(u8, u8, u8)> {
+    match index {
+        0..=15 => Some(ANSI16[index as usize]),
+        16..=231 => {
+            let n = index - 16;
+            let levels = [0u8, 95, 135, 175, 215, 255];
+            Some((
+                levels[(n / 36) as usize],
+                levels[((n / 6) % 6) as usize],
+                levels[(n % 6) as usize],
+            ))
+        }
+        232..=255 => {
+            let v = (8 + (index - 232) * 10) as u8;
+            Some((v, v, v))
+        }
+        _ => None,
+    }
+}
+
+fn ansi_apply_sgr(style: &mut AnsiStyle, params: &[Option<u32>]) {
+    let get = |at: usize| params.get(at).copied().flatten().unwrap_or(0);
+    let mut i = 0;
+    if params.is_empty() {
+        *style = AnsiStyle::default();
+        return;
+    }
+    while i < params.len() {
+        match get(i) {
+            0 => *style = AnsiStyle::default(),
+            1 => style.bold = true,
+            2 => style.dim = true,
+            22 => {
+                style.bold = false;
+                style.dim = false;
+            }
+            30..=37 => style.fg = Some(ANSI16[(get(i) - 30) as usize]),
+            39 => style.fg = None,
+            40..=47 => style.bg = Some(ANSI16[(get(i) - 40) as usize]),
+            49 => style.bg = None,
+            90..=97 => style.fg = Some(ANSI16[(get(i) - 90 + 8) as usize]),
+            100..=107 => style.bg = Some(ANSI16[(get(i) - 100 + 8) as usize]),
+            38 | 48 => {
+                let is_fg = get(i) == 38;
+                let color = match params.get(i + 1).copied().flatten() {
+                    Some(5) => ansi_256_color(get(i + 2)),
+                    Some(2) => Some((
+                        get(i + 2) as u8,
+                        get(i + 3) as u8,
+                        get(i + 4) as u8,
+                    )),
+                    _ => None,
+                };
+                if is_fg {
+                    style.fg = color;
+                } else {
+                    style.bg = color;
+                }
+                i += match params.get(i + 1).copied().flatten() {
+                    Some(2) => 5,
+                    _ => 3,
+                };
+                continue;
+            }
+            _ => {}
+        }
+        i += 1;
+    }
+}
+
+/// Render raw PTY scrollback into lines of styled spans: SGR colors
+/// (16/256/truecolor), bold and dim are honoured; `\r` overwrites from
+/// the line start and tabs pad to 8-column stops like a dumb terminal.
+/// Other escape sequences (cursor addressing, erase, OSC hyperlinks)
+/// are dropped — alternate-screen programs will look approximate in
+/// scrollback form, which is the honest limit of a snapshot renderer.
+pub fn ansi_spans(text: &str) -> Vec<Vec<AnsiSpan>> {
+    let mut lines: Vec<Vec<AnsiSpan>> = Vec::new();
+    let mut cells: Vec<(char, AnsiStyle)> = Vec::new();
+    let mut cursor = 0usize;
+    let mut style = AnsiStyle::default();
+    let flush = |cells: &mut Vec<(char, AnsiStyle)>, lines: &mut Vec<Vec<AnsiSpan>>| {
+        let mut spans: Vec<AnsiSpan> = Vec::new();
+        for (ch, span_style) in cells.drain(..) {
+            match spans.last_mut() {
+                Some(last)
+                    if last.fg == span_style.fg
+                        && last.bg == span_style.bg
+                        && last.bold == span_style.bold
+                        && last.dim == span_style.dim =>
+                {
+                    last.text.push(ch);
+                }
+                _ => spans.push(AnsiSpan {
+                    text: ch.to_string(),
+                    fg: span_style.fg,
+                    bg: span_style.bg,
+                    bold: span_style.bold,
+                    dim: span_style.dim,
+                }),
+            }
+        }
+        lines.push(spans);
+    };
+    let mut chars = text.chars().peekable();
+    while let Some(c) = chars.next() {
+        match c {
+            '\u{1b}' => match chars.next() {
+                Some('[') => {
+                    let mut params = String::new();
+                    let mut final_byte = None;
+                    for next in chars.by_ref() {
+                        if ('\u{40}'..='\u{7e}').contains(&next) {
+                            final_byte = Some(next);
+                            break;
+                        }
+                        params.push(next);
+                    }
+                    if final_byte == Some('m') {
+                        let parsed: Vec<Option<u32>> = params
+                            .split(';')
+                            .map(|part| part.parse::<u32>().ok())
+                            .collect();
+                        ansi_apply_sgr(&mut style, &parsed);
+                    }
+                }
+                Some(']') => {
+                    let mut prev_was_esc = false;
+                    for next in chars.by_ref() {
+                        if next == '\u{07}' || (prev_was_esc && next == '\\') {
+                            break;
+                        }
+                        prev_was_esc = next == '\u{1b}';
+                    }
+                }
+                Some('(' | ')' | '*' | '+') => {
+                    let _ = chars.next();
+                }
+                Some(_) | None => {}
+            },
+            '\r' => cursor = 0,
+            '\n' => {
+                flush(&mut cells, &mut lines);
+                cursor = 0;
+            }
+            '\t' => {
+                let stop = (cursor / 8 + 1) * 8;
+                while cursor < stop {
+                    if cursor < cells.len() {
+                        cells[cursor] = (' ', style);
+                    } else {
+                        cells.push((' ', style));
+                    }
+                    cursor += 1;
+                }
+            }
+            c if !c.is_control() => {
+                if cursor < cells.len() {
+                    cells[cursor] = (c, style);
+                } else {
+                    cells.push((c, style));
+                }
+                cursor += 1;
+            }
+            _ => {}
+        }
+    }
+    flush(&mut cells, &mut lines);
+    lines
+}
+
+/// Display-ready styled lines: the raw scrollback tail-capped exactly
+/// like [`terminal_display_text`], then ANSI-rendered.
+pub fn terminal_display_lines(raw: &str) -> Vec<Vec<AnsiSpan>> {
+    if raw.len() <= MAX_TERMINAL_DISPLAY_BYTES {
+        return ansi_spans(raw);
+    }
+    let mut start = raw.len() - MAX_TERMINAL_DISPLAY_BYTES;
+    while start < raw.len() && !raw.is_char_boundary(start) {
+        start += 1;
+    }
+    let tail = match raw[start..].find('\n') {
+        Some(offset) if offset < 4096 => &raw[start + offset + 1..],
+        _ => &raw[start..],
+    };
+    let mut lines = vec![vec![AnsiSpan {
+        text: "… earlier terminal output omitted …".to_string(),
+        ..AnsiSpan::default()
+    }]];
+    lines.extend(ansi_spans(tail));
+    lines
+}
+
+/// One event from `GET /api/v1/threads/{id}/terminal/events` (SSE).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum TerminalStreamEvent {
+    /// Full scrollback snapshot (on connect, and after a `reset`).
+    Snapshot(TerminalSessionView),
+    /// Raw output bytes appended since the snapshot.
+    Output(Vec<u8>),
+    /// Scrollback was cleared host-side.
+    Cleared,
+    /// The host asks the client to resync from a fresh snapshot.
+    Lagged,
+}
+
+/// Parse complete SSE blocks out of `buffer`, leaving any partial tail
+/// in place for the next chunk. Malformed payloads are skipped, never
+/// fatal — the next snapshot/resync heals state.
+pub fn parse_terminal_sse(buffer: &mut String) -> Vec<TerminalStreamEvent> {
+    let mut events = Vec::new();
+    loop {
+        let Some(end) = buffer.find("\n\n") else {
+            break;
+        };
+        let block: String = buffer.drain(..end + 2).collect();
+        let mut event_name = "";
+        let mut data = String::new();
+        for line in block.lines() {
+            if let Some((key, value)) = line.split_once(':') {
+                let value = value.strip_prefix(' ').unwrap_or(value);
+                match key {
+                    "event" => event_name = value,
+                    "data" => {
+                        if !data.is_empty() {
+                            data.push('\n');
+                        }
+                        data.push_str(value);
+                    }
+                    _ => {}
+                }
+            }
+        }
+        match event_name {
+            "snapshot" => {
+                if let Ok(view) = serde_json::from_str::<TerminalSessionView>(&data) {
+                    events.push(TerminalStreamEvent::Snapshot(view));
+                }
+            }
+            "output" => {
+                if let Ok(bytes) = serde_json::from_str::<Vec<u8>>(&data) {
+                    events.push(TerminalStreamEvent::Output(bytes));
+                }
+            }
+            "cleared" => events.push(TerminalStreamEvent::Cleared),
+            "reset" => events.push(TerminalStreamEvent::Lagged),
+            _ => {}
+        }
+    }
+    events
+}
+
+/// Stream one terminal's SSE events until the host closes the stream or
+/// `cancel` is set. Each event is handed to `on_event` as it arrives;
+/// the caller owns reconnect policy (a fresh stream starts with a
+/// snapshot, so restarting is always safe).
+pub async fn stream_terminal_events<F>(
+    client: &Client,
+    origin: &Url,
+    token: Option<&str>,
+    thread_id: i64,
+    terminal_id: Option<&str>,
+    cancel: &std::sync::atomic::AtomicBool,
+    mut on_event: F,
+) -> Result<(), ApiError>
+where
+    F: FnMut(TerminalStreamEvent),
+{
+    use futures_util::StreamExt;
+    use std::sync::atomic::Ordering;
+    let mut url = origin.clone();
+    url.set_path(&format!("/api/v1/threads/{thread_id}/terminal/events"));
+    if let Some(id) = terminal_id.filter(|id| !id.trim().is_empty()) {
+        url.set_query(Some(&format!(
+            "terminal_id={}",
+            encode_query_value(id.trim())
+        )));
+    }
+    let mut request = client.get(url);
+    if let Some(token) = token {
+        request = request.bearer_auth(token);
+    }
+    let response = request
+        .send()
+        .await
+        .map_err(|e| api_err(format!("Could not open the terminal stream: {e}")))?;
+    if !response.status().is_success() {
+        let status = response.status();
+        let (_, bytes) = read_body_capped(response).await?;
+        return Err(server_error_detail(status, &bytes));
+    }
+    let mut stream = response.bytes_stream();
+    let mut buffer = String::new();
+    loop {
+        if cancel.load(Ordering::SeqCst) {
+            return Ok(());
+        }
+        match tokio::time::timeout(std::time::Duration::from_millis(200), stream.next()).await {
+            Ok(Some(Ok(chunk))) => {
+                buffer.push_str(&String::from_utf8_lossy(&chunk));
+                for event in parse_terminal_sse(&mut buffer) {
+                    on_event(event);
+                }
+                if buffer.len() > 1_048_576 {
+                    // A snapshot is at most the host's 256 KiB scrollback;
+                    // anything bigger means the sender is not speaking SSE.
+                    return Err(api_err("Terminal stream sent oversized data."));
+                }
+            }
+            Ok(Some(Err(error))) => {
+                return Err(api_err(format!(
+                    "Terminal stream read failed: {error}"
+                )));
+            }
+            Ok(None) => return Ok(()),
+            Err(_) => continue,
+        }
+    }
+}
+
 /// `GET /api/v1/threads/{id}/terminal/session`: `Ok(None)` when no
 /// terminal is open for the thread (never opened, closed, or the host
 /// restarted).
@@ -860,12 +1258,43 @@ pub async fn fetch_terminal_session(
     token: Option<&str>,
     thread_id: i64,
 ) -> Result<Option<TerminalSessionView>, ApiError> {
+    fetch_terminal_session_for(client, origin, token, thread_id, None).await
+}
+
+/// One terminal's snapshot by id (`?terminal_id=`); `None` names the
+/// default terminal. `Ok(None)` when that terminal is not open.
+pub async fn fetch_terminal_session_for(
+    client: &Client,
+    origin: &Url,
+    token: Option<&str>,
+    thread_id: i64,
+    terminal_id: Option<&str>,
+) -> Result<Option<TerminalSessionView>, ApiError> {
+    let route = match terminal_id {
+        Some(id) if !id.trim().is_empty() => format!(
+            "/threads/{thread_id}/terminal/session?terminal_id={}",
+            encode_query_value(id.trim())
+        ),
+        _ => format!("/threads/{thread_id}/terminal/session"),
+    };
+    request_json(client, Method::GET, origin, token, &route, None).await
+}
+
+/// Every open terminal on a thread (`?list=1`), in host order. Views
+/// carry full scrollback; callers that only need the tab list should
+/// still expect that cost (terminals per thread are few).
+pub async fn fetch_terminal_sessions(
+    client: &Client,
+    origin: &Url,
+    token: Option<&str>,
+    thread_id: i64,
+) -> Result<Vec<TerminalSessionView>, ApiError> {
     request_json(
         client,
         Method::GET,
         origin,
         token,
-        &format!("/threads/{thread_id}/terminal/session"),
+        &format!("/threads/{thread_id}/terminal/session?list=1"),
         None,
     )
     .await
@@ -882,13 +1311,33 @@ pub async fn terminal_action(
     thread_id: i64,
     command: &TerminalCommand,
 ) -> Result<Option<TerminalSessionView>, ApiError> {
-    let body = match command {
+    terminal_action_for(client, origin, token, thread_id, None, command).await
+}
+
+/// [`terminal_action`] addressed at one terminal (`terminal_id` in the
+/// body; `None` leaves the host's default in charge). The answer is the
+/// addressed terminal's post-action snapshot (`null` after close).
+pub async fn terminal_action_for(
+    client: &Client,
+    origin: &Url,
+    token: Option<&str>,
+    thread_id: i64,
+    terminal_id: Option<&str>,
+    command: &TerminalCommand,
+) -> Result<Option<TerminalSessionView>, ApiError> {
+    let mut body = match command {
         TerminalCommand::Input(text) => {
             let input = normalize_terminal_input(text).map_err(api_err)?;
             serde_json::json!({ "operation": "input", "input": input })
         }
+        TerminalCommand::Resize { rows, columns } => {
+            serde_json::json!({ "operation": "resize", "rows": rows, "columns": columns })
+        }
         other => serde_json::json!({ "operation": other.operation() }),
     };
+    if let Some(id) = terminal_id.filter(|id| !id.trim().is_empty()) {
+        body["terminal_id"] = Value::String(id.trim().to_string());
+    }
     request_json(
         client,
         Method::POST,
@@ -5656,6 +6105,7 @@ mod tests {
             terminal_status_label(Some(&TerminalSessionView {
                 text: String::new(),
                 running: true,
+                ..TerminalSessionView::default()
             })),
             "Running"
         );
@@ -5663,6 +6113,7 @@ mod tests {
             terminal_status_label(Some(&TerminalSessionView {
                 text: "bye".into(),
                 running: false,
+                ..TerminalSessionView::default()
             })),
             "Exited"
         );
@@ -5695,6 +6146,87 @@ mod tests {
         assert!(shown.starts_with("… earlier terminal output omitted …\n"));
         assert!(shown.len() <= MAX_TERMINAL_DISPLAY_BYTES + 64);
         assert!(shown.ends_with("xxxx"));
+    }
+
+    #[test]
+    fn ansi_spans_render_sgr_colors_bold_and_overwrites() {
+        let lines = ansi_spans("\u{1b}[1;31mRED\u{1b}[0m plain \u{1b}[38;5;46mMINT\u{1b}[48;2;1;2;3mBG\u{1b}[m end");
+        assert_eq!(lines.len(), 1);
+        let spans = &lines[0];
+        assert_eq!(spans[0].text, "RED");
+        assert!(spans[0].bold);
+        assert_eq!(spans[0].fg, Some(ANSI16[1]));
+        assert_eq!(spans[1].text, " plain ");
+        assert_eq!(spans[1].fg, None);
+        assert!(!spans[1].bold);
+        assert_eq!(spans[2].text, "MINT");
+        assert_eq!(spans[2].fg, ansi_256_color(46));
+        assert_eq!(spans[3].text, "BG");
+        assert_eq!(spans[3].bg, Some((1, 2, 3)));
+        assert_eq!(spans[4].text, " end");
+        assert_eq!(spans[4].fg, None);
+        assert_eq!(spans[4].bg, None);
+
+        // Carriage-return overwrites from line start; tabs pad to 8.
+        let lines = ansi_spans("progress 50%\rprogress 100%\na\tb");
+        let joined: Vec<String> = lines
+            .iter()
+            .map(|line| line.iter().map(|s| s.text.as_str()).collect())
+            .collect();
+        assert_eq!(joined, ["progress 100%", "a       b"]);
+
+        // Non-SGR sequences are dropped, text survives.
+        let lines = ansi_spans("\u{1b}[2K\u{1b}]8;;https://x\u{07}hi\u{1b}[?25l");
+        assert_eq!(lines[0][0].text, "hi");
+
+        // Truecolor foreground + dim + 22 reset of bold/dim only.
+        let lines = ansi_spans("\u{1b}[2;38;2;9;8;7mDIM\u{1b}[22mNORM");
+        assert!(lines[0][0].dim);
+        assert_eq!(lines[0][0].fg, Some((9, 8, 7)));
+        assert!(!lines[0][1].dim);
+        assert_eq!(lines[0][1].fg, Some((9, 8, 7)));
+    }
+
+    #[test]
+    fn terminal_ids_normalize_like_the_host() {
+        assert_eq!(normalize_terminal_id("").unwrap(), "default");
+        assert_eq!(normalize_terminal_id("  ").unwrap(), "default");
+        assert_eq!(normalize_terminal_id(" work-2 ").unwrap(), "work-2");
+        assert!(normalize_terminal_id(&"x".repeat(129)).is_err());
+        let view: TerminalSessionView =
+            serde_json::from_str(r#"{"text":"x","running":true,"terminal_id":"work-2","cols":111,"rows":33}"#)
+                .unwrap();
+        assert_eq!(view.id_or_default(), "work-2");
+        assert_eq!((view.cols, view.rows), (111, 33));
+    }
+
+    #[test]
+    fn sse_parser_extracts_events_and_keeps_partial_tail() {
+        let mut buffer = String::from(
+            "event: snapshot\ndata: {\"text\":\"hi\",\"running\":true,\"terminal_id\":\"work-2\"}\n\n\
+             event: output\ndata: [104,105]\n\n\
+             event: cleared\ndata: scrollback cleared\n\n\
+             event: reset\ndata: Reconnect\n\n\
+             event: output\ndata: [10",
+        );
+        let events = parse_terminal_sse(&mut buffer);
+        assert_eq!(events.len(), 4);
+        match &events[0] {
+            TerminalStreamEvent::Snapshot(view) => {
+                assert_eq!(view.text, "hi");
+                assert_eq!(view.id_or_default(), "work-2");
+            }
+            other => panic!("expected snapshot, got {other:?}"),
+        }
+        assert_eq!(events[1], TerminalStreamEvent::Output(vec![104, 105]));
+        assert_eq!(events[2], TerminalStreamEvent::Cleared);
+        assert_eq!(events[3], TerminalStreamEvent::Lagged);
+        // The partial tail stays buffered until its blank line arrives.
+        assert!(buffer.contains("[10"), "{buffer}");
+        buffer.push_str(",106]\n\n");
+        let events = parse_terminal_sse(&mut buffer);
+        assert_eq!(events, [TerminalStreamEvent::Output(vec![10, 106])]);
+        assert!(buffer.is_empty());
     }
 
     #[test]

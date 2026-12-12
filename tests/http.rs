@@ -3245,6 +3245,150 @@ async fn terminal_keeps_the_same_shell_between_browser_requests() -> Result<()> 
 }
 
 #[tokio::test]
+async fn terminal_http_multiple_ids_resize_list_and_close_isolation() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    let app = app(&dir, None, None)?;
+    assert_eq!(
+        json_post(&app, "/api/v1/projects", json!({ "path": dir.path() }))
+            .await?
+            .status(),
+        StatusCode::CREATED
+    );
+    assert_eq!(
+        json_post(
+            &app,
+            "/api/v1/threads",
+            json!({ "project_id": 1, "title": "Terminal multi", "provider": "codex" })
+        )
+        .await?
+        .status(),
+        StatusCode::CREATED
+    );
+    let route = "/api/v1/threads/1/terminal/session";
+    // Default terminal (no terminal_id — the web panel's shape).
+    assert_eq!(
+        json_post(&app, route, json!({"operation": "open"})).await?.status(),
+        StatusCode::OK
+    );
+    json_post(
+        &app,
+        route,
+        json!({"operation": "input", "input": "printf 'DEFAULT_SHELL_A\\n'\n"}),
+    )
+    .await?;
+    // A second, isolated terminal on the same thread.
+    assert_eq!(
+        json_post(
+            &app,
+            route,
+            json!({"operation": "open", "terminal_id": "work-2"})
+        )
+        .await?
+        .status(),
+        StatusCode::OK
+    );
+    json_post(
+        &app,
+        route,
+        json!({
+            "operation": "input",
+            "terminal_id": "work-2",
+            "input": "printf 'SECOND_SHELL_B\\n'\n"
+        }),
+    )
+    .await?;
+    let wait_for = |needle: &'static str, url: String| {
+        let app = app.clone();
+        async move {
+            tokio::time::timeout(Duration::from_secs(10), async move {
+                loop {
+                    let output = text(get(&app, &url).await?).await?;
+                    if output.contains(needle) {
+                        return Ok::<_, anyhow::Error>(());
+                    }
+                    tokio::time::sleep(Duration::from_millis(25)).await;
+                }
+            })
+            .await?
+        }
+    };
+    wait_for("DEFAULT_SHELL_A", route.to_string()).await?;
+    wait_for(
+        "SECOND_SHELL_B",
+        format!("{route}?terminal_id=work-2"),
+    )
+    .await?;
+    // Isolation: each snapshot carries only its own shell's marker.
+    let second: Value =
+        serde_json::from_str(&text(get(&app, &format!("{route}?terminal_id=work-2")).await?).await?)?;
+    assert_eq!(second["terminal_id"], "work-2");
+    assert!(second["text"].as_str().unwrap().contains("SECOND_SHELL_B"));
+    assert!(!second["text"].as_str().unwrap().contains("DEFAULT_SHELL_A"));
+
+    // Listing returns both sessions for the thread.
+    let listed: Value =
+        serde_json::from_str(&text(get(&app, &format!("{route}?list=1")).await?).await?)?;
+    let mut ids: Vec<&str> = listed
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|s| s["terminal_id"].as_str().unwrap())
+        .collect();
+    ids.sort_unstable();
+    assert_eq!(ids, ["default", "work-2"]);
+
+    // Resize targets one terminal only and is range-checked.
+    let resized = json_post(
+        &app,
+        route,
+        json!({
+            "operation": "resize",
+            "terminal_id": "work-2",
+            "rows": 33,
+            "columns": 111
+        }),
+    )
+    .await?;
+    assert_eq!(resized.status(), StatusCode::OK);
+    let resized: Value = serde_json::from_str(&text(resized).await?)?;
+    assert_eq!((resized["rows"].as_u64(), resized["cols"].as_u64()), (Some(33), Some(111)));
+    let rejected = json_post(
+        &app,
+        route,
+        json!({"operation": "resize", "terminal_id": "work-2", "rows": 0, "columns": 80}),
+    )
+    .await?;
+    assert_eq!(rejected.status(), StatusCode::BAD_REQUEST);
+    let rejected = json_post(
+        &app,
+        route,
+        json!({"operation": "open", "terminal_id": "x".repeat(200)}),
+    )
+    .await?;
+    assert_eq!(rejected.status(), StatusCode::BAD_REQUEST);
+
+    // Closing one terminal leaves the other running.
+    let closed = json_post(
+        &app,
+        route,
+        json!({"operation": "close", "terminal_id": "work-2"}),
+    )
+    .await?;
+    assert_eq!(closed.status(), StatusCode::OK);
+    assert_eq!(text(closed).await?, "null");
+    let listed: Value =
+        serde_json::from_str(&text(get(&app, &format!("{route}?list=1")).await?).await?)?;
+    let ids: Vec<&str> = listed
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|s| s["terminal_id"].as_str().unwrap())
+        .collect();
+    assert_eq!(ids, ["default"]);
+    Ok(())
+}
+
+#[tokio::test]
 async fn remote_api_and_browser_login_require_token_and_correct_origin() -> Result<()> {
     let dir = tempfile::tempdir()?;
     let token = "ab".repeat(32);

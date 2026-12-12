@@ -1,64 +1,64 @@
 # Workbench parity tracker
 
-## Handoff (2026-12-11, Mobile Files previews batch)
+## Handoff (2026-12-12, Mobile Terminal panels batch)
 
-Current exact status-column counts: **151 Exercised / 334 Partial /
+Current exact status-column counts: **152 Exercised / 333 Partial /
 27 Pending / 0 Unverified** (counted from the status column after
-this batch's edits; total unchanged at 512). `cargo test` is green
-modulo two documented parallel-load flakes (407 unit passed + 2
-ignored, 3 bin, 136 HTTP: 134 passed + 2 failures in the full
-parallel run — `preview_profiles_persist_…_real_chromium` and
-`project_clone_progress_…_fixture_git`, both pre-documented flakes
-verified passing alone right after the run; mobile 61 unit + 14
-behavior green). `cargo build` succeeds for both crates; the
-worktree is clean at the commit that records this handoff. No
-provider cap was hit.
+this batch's edits; total unchanged at 512). `cargo test --workspace`
+is green modulo one documented parallel-load flake (407 unit passed
++ 2 ignored, 3 bin, 137 HTTP: 136 passed + 1 failure in the full
+parallel run — `preview_profiles_persist_…_real_chromium`, the
+pre-documented Chromium flake, verified passing alone right after;
+mobile 64 unit + 15 behavior green). `cargo build` succeeds for
+both crates; the worktree is clean at the commit that records this
+handoff. No provider cap was hit.
 
-Environment note: root-target C objects (`ring`, `libsqlite3-sys`)
-left over from a previous session's sanitizer-flagged build failed
-to link in a clean env (`__ubsan_handle_*` undefined); fixed
-locally with `cargo clean -p ring -p libsqlite3-sys` (no repo
-change). If a future session hits the same link error, clean those
-packages instead of re-adding sanitizer flags. Scratch cleanup
-this batch used exact PIDs only (`ss -ltnp` for the scratch
-server on 7917; cmdline-verified PID for the mobile GUI app);
-the pre-existing Xvfb :192 was left running.
+Server change made (stated per batch discipline): the panels
+terminal endpoints gained `terminal_id` addressing (`src/panels.rs`:
+body field on POST, `?terminal_id=` on GET session + SSE events,
+`?list=1` for all of a thread's sessions; `src/pty.rs`
+`normalize_terminal_id` made `pub(crate)`). Why: the PTY manager
+was already keyed by `(thread_id, terminal_id)` with full
+multi-terminal support, but the HTTP layer only ever addressed the
+default terminal, so multi-terminal/resize-to-pane/stream-per-tab
+were impossible from any HTTP client. Absent id still means the
+default terminal, so the web panel's shapes are unchanged (the
+pre-existing HTTP session test passes unmodified).
 
-Just finished (Mobile Files previews):
-`features/files/ThreadFilesRouteScreen.tsx` previews move
-Partial → Exercised. JPEG/WebP/GIF/PNG inline decode (image
-crate, GIF first frame), ZIP listing with per-entry text/image
-previews (hand-rolled central-directory parser, ZIP64-aware,
-CRC-checked, stored/deflate), and EPUB spine-ordered text
-chapters landed in the mobile client over the ticketed
-workspace-file endpoint; PDF/video/audio get an honest in-client
-note. The GUI run surfaced two latent server bugs, both fixed
-and regression-tested: thread-file GETs were outside the
-media-ticket auth scope (so the prior batch's PNG preview could
-never have worked against a secured server), and the file
-endpoint's media gate rejected zip/epub bytes (now served via a
-JSON-side archive gate; web preview kinds unchanged). Exercised
-by mobile unit/behavior tests (fixtures committed under
-`mobile/tests/fixtures/`), the extended HTTP media test, and a
-Linux Xvfb GUI run against a scratch secured server
-(`/home/t3code/workbench-files-verification/`: jpg/webp/gif/png
-rendered, zip listing → text entry + extracted jpeg + binary
-note, EPUB chapters in spine order → chapter text, PDF note,
-text-file regression). Stated simplifications are in the row
-(read-only, PDF/video/audio not embedded, EPUB text-only, GIF
-first frame, ZIP caps, no thumbnails, Android/iOS unverified).
+Just finished (Mobile Terminal panels):
+`features/terminal/*` moves Partial → Exercised. The mobile
+terminal screen now has a per-thread tab strip (open/switch/close
+terminals by id, per-terminal composer drafts), ANSI SGR rendering
+of scrollback (16/256/truecolor, bold, dim, `\r` overwrite, tab
+stops), PTY resize driven by the measured pane grid (250 ms
+throttle, silent failure), and live SSE streaming per selected
+terminal (snapshot/output/cleared/reset-resync; Refresh is the
+reconnect path). Exercised by the new HTTP multi-terminal test,
+mobile unit/behavior tests (ANSI spans, SSE parser, stubbed
+multi/resize/stream endpoints), and a Linux Xvfb GUI run against
+a scratch secured server
+(`/home/t3code/workbench-terminal-verification/`: GUI open with
+colored prompt + tabs, typed echo, printf bold-red/256-mint demo,
+background ticks streamed without Refresh, “+ New” term-2 marker
+isolation both directions, `stty size` 13×44 → 12×92 after window
+enlargement, Close with selection fallback). Stated
+simplifications are in the row (no cursor/alternate-screen
+emulation, bold-as-bright, whole-line input + Ctrl+C button,
+pane-quantized throttled resize, Refresh-to-reconnect, Android/
+iOS unverified). Scratch cleanup used exact PIDs only (`ss -ltnp`
+for the 7919 server; cmdline-verified mobile GUI PID); Xvfb :192
+(pre-existing) left running.
 
 Mid-flight: none.
 
 Next three batches:
 1. `preview.list` arc (still blocked as restated in its row; MCP
    preview toolkit scope decision first when unblocked).
-2. Mobile Terminal panels (multi-terminal, ANSI rendering,
-   resize; streaming output honestly stated if scoped out) —
-   the remaining named mobile screen from the prior queue;
-   workspace drag/split panes stay Partial and unstubbed per
-   instruction.
-3. Next Partial cluster by user-visible weight.
+2. Next Partial cluster by user-visible weight — re-scan the
+   Partial column from the top (no named mobile screen remains
+   from the queue; workspace drag/split panes stay Partial and
+   unstubbed per instruction).
+3. Continue down the Partial column by the same measure.
 
 The `Needs owner input` table below remains the single ask list.
 
@@ -2030,7 +2030,7 @@ Pending unless noted.
 | Diffs (`features/diffs/nativeReviewDiff*`) | `Screen::ThreadDiff(i64)` reusing `fetch_thread_git` (`GET …/git`: status/diff/log rendered monospace) | Partial | Lib transport pre-existing and behavior-covered earlier; new screen compiles in the mobile suite. Gaps: no per-file diffs/inline comments/whitespace prefs, GUI unverified |
 | Pull requests (`features/pull-requests/*` incl. guide, inline comments, reviewers/labels) | `Screen::ThreadPullRequests(i64)` + `fetch_thread_forge`/`fetch_thread_pull_requests` over the per-thread forge HTTP routes (read-only rows: state/draft, head→base, labels, review decision, body, URL text) | Partial | Same behavior test (forge + PR list paths/bearer, camelCase fields parsed — unit test caught the rename). Gaps: no guide/inline comments/reviewer+label editing, URLs are selectable text (no external-browser helper), GUI unverified |
 | Issues (`features/issues/IssuesScreen.tsx`, detail/edit/assignees/labels) | Mobile Issues inbox, scope list and detail (`mobile/src/app.rs`), tracker discovery, list, detail and comment GETs (`mobile/src/lib.rs`) | Partial | 2026-12-09 Linux native window paired read-only to a scratch Workbench server, discovered and selected a fixture Jira project, opened ENG-12, and fetched the older comment page. Mobile behavior test covers discovery, search and cursor requests. Remaining: multiple environments, project-to-tracker mapping, filters and saved views, rich bodies/activity descriptions, in-app PR navigation, create/edit/comment controls, and Android/iOS verification. |
-| Terminal (`features/terminal/*`) | `Screen::ThreadTerminal(i64)` over the persistent PTY session endpoint, with open, command input, Ctrl+C, close, bounded scrollback, and read-only viewing | Partial | 2026-12-09 Linux X11 mobile window opened a shell on a token-required scratch host, sent a command, interrupted a running `sleep`, and closed the PTY. `terminal_open_type_interrupt_close_and_errors_hit_session_endpoint` covers the client protocol. `device_pairing_narrows_access_persists_and_revokes` checks read-only snapshot access and rejected writes. Multiple terminals, a terminal emulator with ANSI/cursor rendering, resize, streaming instead of polling, and Android/iOS GUI checks are pending. |
+| Terminal (`features/terminal/*`) | `Screen::ThreadTerminal(i64)` over `GET/POST /api/v1/threads/{id}/terminal/session` + SSE `…/terminal/events`: per-thread tab strip (open/switch/close many terminals by id), typed command input + Ctrl+C per terminal, ANSI SGR rendering (`ansi_spans`/`terminal_display_lines` in `mobile/src/lib.rs`: 16/256/truecolor colors, bold, dim, `\r` overwrite, tab stops), PTY resize from the measured pane grid (250 ms throttle), live SSE streaming (snapshot/output/cleared/reset-resync) with Refresh as the reconnect path, read-only/archived gating as before. Server: the panels terminal endpoints gained `terminal_id` addressing (`?terminal_id=`, `?list=1`, body field) over the PTY manager that was already keyed by `(thread_id, terminal_id)`; absent id = default terminal, so the web panel is unchanged | Exercised | Completed 2026-12-12: HTTP test `terminal_http_multiple_ids_resize_list_and_close_isolation` (two isolated shells by id, `?list=1` both ids, resize 33×111 applies to one only + range/id validation 400s, close-one isolation, bare default back-compat) alongside the pre-existing session test; mobile suite 64 unit + 15 behavior green (new: ANSI span rendering incl. truecolor/256/`\r`/tabs, SSE parse with partial-tail buffering, `terminal_multi_resize_list_and_stream_hit_documented_endpoints` over the stub incl. stream connect + bearer). Exercised by a Linux Xvfb GUI run against a scratch secured server (`/home/t3code/workbench-terminal-verification/`: GUI open → colored prompt + tab strip; typed `echo`; `printf` bold-red and 256-color mint rendered; API-injected background ticks streamed in with no Refresh; “+ New” term-2 typed its own marker, tab switch both ways showed isolated scrollbacks; `stty size` 13×44 → enlarged window → 12×92; Close dismissed the selected terminal with selection fallback). The 2026-12-09 GUI run already covered open/send/interrupt/close and read-only gating. Stated simplifications: scrollback rendering drops cursor-addressing/erase/alternate-screen sequences (no live cursor emulation — full-screen TUIs look approximate); bold brightens and dim blends toward gray (egui has no synthetic bold); input is whole typed lines plus a Ctrl+C button (no raw keystroke stream, arrows, or completion keys); resize is pane-quantized and throttled; an ended stream surfaces an error with Refresh-to-reconnect rather than silently reconnecting; Android/iOS builds remain unverified (host harness GUI exercised here) |
 | Browser/device preview (`features/browser/*`, `features/devices/*`) | `Screen::ThreadDevices` + `fetch_devices`/`open_device`/`close_device`/`device_action`/`device_screenshot` (`mobile/src/lib.rs`), live PNG frame decoded with `decode_png_rgba`, tap/Home/Back/Recents/text controls | Partial | 2026-12-09: unit tests `device_listing_and_input_payloads_match_the_host_contract` and `png_frames_decode_to_rgba_for_the_texture`; WS methods match `device.list/open/close/action` and bearer clients mint a single-use media ticket for `/api/v1/devices/{id}/screenshot`. not navigated in the 2026-12-10 Xvfb run; interactive browser tabs still absent on mobile; MJPEG/H.264, swipe recording, and native Android/iOS builds unverified |
 | Usage (`features/usage/UsageRouteScreen.tsx`, limits) | `Screen::Usage` + pure `usage_counts(providers, projects, threads)` (`mobile/src/lib.rs`) plus recorded totals via `fetch_usage_summary` (`server.getUsageSummary` over WS, trailing 92-day window, per-provider input/output/records folded by `parse_usage_summary`) fetched on screen entry/refresh | Partial | Unit tests `usage_counts_tally_threads_by_provider_and_running`, `usage_summary_folds_buckets_per_provider` + WS stub `fetch_usage_summary_posts_window_and_folds_totals` 2026-12-10 (window payload + tag asserted). Gaps: no pricing/limits/reset credits (server records are unpriced; limit sources are the separate Pending row), GUI unverified |
 | Workflows (`features/workflows/WorkflowsScreen.tsx`, `WorkflowRunRouteScreen`) | `Screen::Workflows` + `Screen::WorkflowRun` (`mobile/src/app.rs`), `fetch_workflow_definitions`/`fetch_workflow_runs`/`fetch_workflow_questions`/`fetch_workflow_run`/`start_workflow_run`/`answer_workflow_question`/`resume_workflow_run`/`cancel_workflow_run` (`mobile/src/lib.rs`) over `/api/v1/workflows/definitions|runs|questions` | Exercised | Definitions listing existed (files + static-check problems, stale “runs are not executed yet” note). Completed 2026-12-10: the mobile client now drives the server workflow engine end to end — Needs-you questions list, runs list, per-definition Run actions with optional JSON input, and a run detail screen (status, questions with choice buttons and reason, Resume/Cancel, steps, references, child runs). Definitions parse the server's real `name@version` workflow refs (found live: the server emits strings, not objects). Exercised by mobile behavior test `workflow_runs_questions_and_actions_hit_documented_endpoints` (runs/questions/detail parsing incl. choice requireReason flags, start/answer/resume/cancel paths+bearer+bodies) and a Linux Xvfb GUI run (`/home/t3code/workbench-mobilewf-verification/`: connected Projects, Workflows screen with Needs-you + waiting Release v1 run + Definitions/Run, run detail with Ship/Hold choices and steps, tapped Ship and the run completed server-side with `{shipped: v1}`). Stated simplifications: no definition editor on mobile (definitions are authored via web/CLI/API; the mobile client lists, runs and answers); run input is a single optional JSON text field; Android/iOS builds remain unverified (host harness GUI exercised here) |

@@ -40,8 +40,8 @@ Reference frames: `s02-thread-default`, `f01-footer-default`,
 | Row hairlines under header and rows | drawn, unverified against T3 | `bar7` |
 | "Show less" placement and both directions | done | `less2-expanded`, `fix-a`, `fix-b` |
 | Assistant message body | not built: block spacing now matches T3 (line to heading 28 vs 28, last bullet to paragraph 21 vs 21, pitches 22 and 26/27) but the markdown text is ~7% small: the same body line is 362 px against T3's 388, heading 69 against 76, so T3 is 14 px body / ~16 px H3 where we run 13 / 14.5 | `clamp-b` vs `f01` |
-| Assistant footer: copy icon, branch icon, timestamp | done | `foot2-away`, `foot2-asst-copy-hover` vs `f01` |
-| User footer: timestamp, copy, link glyph | done | `foot2-user-hover`, `foot2-user-copy-hover`, `foot2-user-link-hover` vs `f04-user-icons-hover` |
+| Assistant footer: copy icon, branch icon, timestamp | drawn to T3's pixels, action pending feature: copy wired to the clipboard, branch has no fork behind it yet | `foot2-away`, `foot2-asst-copy-hover` vs `f01` |
+| User footer: timestamp, copy, link glyph | drawn to T3's pixels, action pending feature: copy wired, link has no message-link feature behind it yet | `foot2-user-hover`, `foot2-user-copy-hover`, `foot2-user-link-hover` vs `f04-user-icons-hover` |
 | "Scroll to end" pill, hidden and visible states | not built | `wide-t3-table2` |
 | Code fence rendering in the transcript | not built | `s01-fence`, `s11-fence-bottom` |
 | Composer inside the transcript screen | not built as a matched unit | `s05-composer-focus` |

@@ -21,7 +21,8 @@ use workbench_mobile::{
     decode_image_rgba, extract_zip_entry, fetch_file_bytes, fetch_thread_files, fetch_thread_forge,
     fetch_thread_image, fetch_workflow_questions, fetch_workflow_run, fetch_workflow_runs,
     parse_epub, parse_zip_entries,
-    fetch_terminal_session_for, fetch_terminal_sessions, send_prompt_with_text_attachments,
+    fetch_terminal_session_for, fetch_terminal_sessions, remove_queued_prompt,
+    send_prompt_with_text_attachments, start_queued_prompt,
     fetch_thread_pull_requests, fetch_terminal_session, fetch_tracker_probe, fetch_workflow_definitions, http_client,
     fetch_thread_git_with_whitespace, split_unified_diff, stream_terminal_events,
     redeem_pairing, register_agent_awareness_device, register_project, restore_run_checkpoint, run_terminal_command, send_prompt,
@@ -476,6 +477,15 @@ fn handle(
             b"HTTP/1.1 303 See Other\r\nlocation: /thread/7\r\ncontent-length: 0\r\nconnection: close\r\n\r\n",
         );
         let _ = stream.flush();
+    } else if path == "/api/v1/threads/7/queue/start" && method == "POST" {
+        respond(
+            stream,
+            "202 Accepted",
+            "application/json",
+            r#"{"thread_id":7,"run_id":5,"queued_id":null}"#,
+        );
+    } else if path == "/api/v1/threads/7/queue/9/remove" && method == "POST" {
+        respond(stream, "204 No Content", "text/plain", "");
     } else if path.starts_with("/api/v1/threads/7/terminal/session") {
         let query_id = path
             .split("terminal_id=")
@@ -1877,6 +1887,40 @@ async fn thread_git_whitespace_toggle_uses_existing_cookie_mechanism() {
         git_calls[1].cookie.as_deref(),
         Some("workbench_diff_ignore_ws=0")
     );
+
+    stub.shutdown();
+}
+
+#[tokio::test]
+async fn queue_start_and_remove_hit_documented_endpoints() {
+    let stub = start_stub();
+    let client = http_client().unwrap();
+    let token = Some("tok_test123");
+
+    let accepted = start_queued_prompt(&client, &stub.base, token, 7)
+        .await
+        .unwrap();
+    assert_eq!(accepted.thread_id, 7);
+    assert_eq!(accepted.run_id, Some(5));
+    assert_eq!(accepted.queued_id, None);
+
+    remove_queued_prompt(&client, &stub.base, token, 7, 9)
+        .await
+        .unwrap();
+
+    let seen = stub.recorded();
+    let start = seen
+        .iter()
+        .find(|r| r.path == "/api/v1/threads/7/queue/start")
+        .expect("queue start recorded");
+    assert_eq!(start.method, "POST");
+    assert_eq!(start.authorization.as_deref(), Some("Bearer tok_test123"));
+    let remove = seen
+        .iter()
+        .find(|r| r.path == "/api/v1/threads/7/queue/9/remove")
+        .expect("queue remove recorded");
+    assert_eq!(remove.method, "POST");
+    assert_eq!(remove.authorization.as_deref(), Some("Bearer tok_test123"));
 
     stub.shutdown();
 }

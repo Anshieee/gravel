@@ -44,7 +44,8 @@ use crate::{
     access_allows_mutation, add_local_project, agent_awareness_device_id, browse_directory_path,
     browse_filter_for_path, build_agent_awareness_registration, build_new_thread_request,
     cancel_thread, clean_issue_scope, clean_new_project_name, comment_issue, create_issue,
-    send_prompt_with_text_attachments, validate_text_attachment,
+    remove_queued_prompt, send_prompt_with_text_attachments, start_queued_prompt,
+    validate_text_attachment,
     set_issue_state, split_issue_list_field, update_issue,
     close_device, decode_image_rgba, decode_png_rgba, device_action, device_screenshot,
     extract_zip_entry, fetch_devices, fetch_file_bytes, image_kind_for_path, is_epub_path,
@@ -225,6 +226,19 @@ enum Command {
         token: Option<String>,
         thread_id: i64,
         prompt: String,
+        generation: u64,
+    },
+    QueueRemove {
+        origin: Url,
+        token: Option<String>,
+        thread_id: i64,
+        prompt_id: i64,
+        generation: u64,
+    },
+    QueueStart {
+        origin: Url,
+        token: Option<String>,
+        thread_id: i64,
         generation: u64,
     },
     SendWithAttachments {
@@ -722,6 +736,16 @@ enum Msg {
         had_attachments: bool,
         result: Result<crate::AcceptedRun, ApiError>,
     },
+    QueueRemoved {
+        thread_id: i64,
+        generation: u64,
+        result: Result<(), ApiError>,
+    },
+    QueueStarted {
+        thread_id: i64,
+        generation: u64,
+        result: Result<crate::AcceptedRun, ApiError>,
+    },
     Cancel {
         thread_id: i64,
         generation: u64,
@@ -1121,6 +1145,41 @@ fn spawn_command(
                     thread_id,
                     generation,
                     had_attachments: true,
+                    result,
+                }
+            }
+            Command::QueueRemove {
+                origin,
+                token,
+                thread_id,
+                prompt_id,
+                generation,
+            } => {
+                let result = remove_queued_prompt(
+                    &client,
+                    &origin,
+                    token.as_deref(),
+                    thread_id,
+                    prompt_id,
+                )
+                .await;
+                Msg::QueueRemoved {
+                    thread_id,
+                    generation,
+                    result,
+                }
+            }
+            Command::QueueStart {
+                origin,
+                token,
+                thread_id,
+                generation,
+            } => {
+                let result =
+                    start_queued_prompt(&client, &origin, token.as_deref(), thread_id).await;
+                Msg::QueueStarted {
+                    thread_id,
+                    generation,
                     result,
                 }
             }
@@ -6303,6 +6362,43 @@ impl MobileApp {
         }
     }
 
+    fn remove_queued_prompt_now(&mut self, thread_id: i64, prompt_id: i64) {
+        if self.busy("queue-action") || self.read_only() {
+            return;
+        }
+        let (Some(origin), true) = (self.origin.clone(), self.ready()) else {
+            self.set_error("Not connected. Reconnect from the Connection screen.");
+            self.screen = Screen::Connection;
+            return;
+        };
+        self.pending.insert("queue-action".into());
+        self.spawn(Command::QueueRemove {
+            origin,
+            token: self.token.clone(),
+            thread_id,
+            prompt_id,
+            generation: self.generation,
+        });
+    }
+
+    fn start_next_queued_now(&mut self, thread_id: i64) {
+        if self.busy("queue-action") || self.read_only() {
+            return;
+        }
+        let (Some(origin), true) = (self.origin.clone(), self.ready()) else {
+            self.set_error("Not connected. Reconnect from the Connection screen.");
+            self.screen = Screen::Connection;
+            return;
+        };
+        self.pending.insert("queue-action".into());
+        self.spawn(Command::QueueStart {
+            origin,
+            token: self.token.clone(),
+            thread_id,
+            generation: self.generation,
+        });
+    }
+
     fn try_cancel(&mut self) {
         if self.busy("cancel") || self.read_only() {
             return;
@@ -6545,6 +6641,57 @@ impl MobileApp {
                         Err(error) => {
                             // Keep the draft so it can be retried.
                             self.pending_send_text = None;
+                            if error.unauthorized {
+                                self.on_unauthorized(error);
+                            } else {
+                                self.set_error(error.message);
+                            }
+                        }
+                    }
+                }
+                Msg::QueueRemoved {
+                    thread_id,
+                    generation,
+                    result,
+                } => {
+                    self.pending.remove("queue-action");
+                    if generation != self.generation {
+                        continue;
+                    }
+                    match result {
+                        Ok(()) => {
+                            self.error = None;
+                            self.notice = Some("Queued prompt removed.".into());
+                            self.fetch_snapshot(thread_id);
+                        }
+                        Err(error) => {
+                            if error.unauthorized {
+                                self.on_unauthorized(error);
+                            } else {
+                                self.set_error(error.message);
+                            }
+                        }
+                    }
+                }
+                Msg::QueueStarted {
+                    thread_id,
+                    generation,
+                    result,
+                } => {
+                    self.pending.remove("queue-action");
+                    if generation != self.generation {
+                        continue;
+                    }
+                    match result {
+                        Ok(accepted) => {
+                            self.error = None;
+                            self.notice = Some(match accepted.run_id {
+                                Some(run) => format!("Queued prompt started (run #{run})."),
+                                None => "Queued prompt started.".into(),
+                            });
+                            self.fetch_snapshot(thread_id);
+                        }
+                        Err(error) => {
                             if error.unauthorized {
                                 self.on_unauthorized(error);
                             } else {
@@ -9199,10 +9346,41 @@ impl MobileApp {
 
         if !queued.is_empty() {
             ui.strong(format!("Queued prompts ({})", queued.len()));
+            let mut remove_id: Option<i64> = None;
+            let mut start_clicked = false;
+            let queue_busy = self.busy("queue-action");
             for prompt in &queued {
-                ui.label(format!("• {}", prompt.prompt));
+                ui.horizontal(|ui| {
+                    ui.add(
+                        egui::Label::new(RichText::new(&prompt.prompt).size(16.0))
+                            .wrap_mode(egui::TextWrapMode::Wrap),
+                    );
+                    if !self.read_only()
+                        && ui
+                            .add_enabled(
+                                !queue_busy,
+                                egui::Button::new("Remove").min_size(egui::vec2(90.0, 44.0)),
+                            )
+                            .clicked()
+                    {
+                        remove_id = Some(prompt.id);
+                    }
+                });
+            }
+            if status != "running" && !self.read_only() {
+                if big_button(ui, "Start next queued prompt", !queue_busy) {
+                    start_clicked = true;
+                }
+            }
+            if queue_busy {
+                ui.spinner();
             }
             ui.add_space(6.0);
+            if let Some(prompt_id) = remove_id {
+                self.remove_queued_prompt_now(thread_id, prompt_id);
+            } else if start_clicked {
+                self.start_next_queued_now(thread_id);
+            }
         }
 
         if self.snapshot.is_none() {

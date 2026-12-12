@@ -753,6 +753,47 @@ pub async fn send_prompt_with_text_attachments(
     Err(server_error_detail(status, &bytes))
 }
 
+/// `POST /api/v1/threads/{id}/queue/start` — start the next queued
+/// prompt (`202` with the accepted run; conflicts when the thread is
+/// running or nothing is queued, surfaced verbatim).
+pub async fn start_queued_prompt(
+    client: &Client,
+    origin: &Url,
+    token: Option<&str>,
+    thread_id: i64,
+) -> Result<AcceptedRun, ApiError> {
+    request_json(
+        client,
+        Method::POST,
+        origin,
+        token,
+        &format!("/threads/{thread_id}/queue/start"),
+        Some(serde_json::json!({})),
+    )
+    .await
+}
+
+/// `POST /api/v1/threads/{id}/queue/{prompt_id}/remove` — drop one
+/// queued prompt by id (`204`).
+pub async fn remove_queued_prompt(
+    client: &Client,
+    origin: &Url,
+    token: Option<&str>,
+    thread_id: i64,
+    prompt_id: i64,
+) -> Result<(), ApiError> {
+    request_bytes(
+        client,
+        Method::POST,
+        origin,
+        token,
+        &format!("/threads/{thread_id}/queue/{prompt_id}/remove"),
+        Some(serde_json::json!({})),
+    )
+    .await?;
+    Ok(())
+}
+
 pub async fn cancel_thread(
     client: &Client,
     origin: &Url,

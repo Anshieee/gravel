@@ -23,7 +23,7 @@ use workbench_mobile::{
     parse_epub, parse_zip_entries,
     fetch_terminal_session_for, fetch_terminal_sessions,
     fetch_thread_pull_requests, fetch_terminal_session, fetch_tracker_probe, fetch_workflow_definitions, http_client,
-    stream_terminal_events,
+    fetch_thread_git_with_whitespace, split_unified_diff, stream_terminal_events,
     redeem_pairing, register_agent_awareness_device, register_project, restore_run_checkpoint, run_terminal_command, send_prompt,
     resume_workflow_run, start_workflow_run, stop_schedule,
     set_thread_archived, strip_ansi_escapes, terminal_action, terminal_action_for, thread_id_from_deep_link,
@@ -37,6 +37,7 @@ struct Recorded {
     method: String,
     path: String,
     authorization: Option<String>,
+    cookie: Option<String>,
     body: String,
 }
 
@@ -94,10 +95,16 @@ fn read_request(stream: &mut TcpStream) -> Option<Recorded> {
         name.eq_ignore_ascii_case("authorization")
             .then(|| value.trim().to_owned())
     });
+    let cookie = head.lines().find_map(|line| {
+        let (name, value) = line.split_once(':')?;
+        name.eq_ignore_ascii_case("cookie")
+            .then(|| value.trim().to_owned())
+    });
     Some(Recorded {
         method,
         path,
         authorization,
+        cookie,
         body,
     })
 }
@@ -157,6 +164,7 @@ fn handle(
     let path = request.path.clone();
     let method = request.method.clone();
     let body = request.body.clone();
+    let cookie = request.cookie.clone();
     seen.lock().unwrap().push(request);
 
     if path == "/api/v1/providers" {
@@ -446,6 +454,21 @@ fn handle(
         );
         drop(state);
         respond_bytes(stream, "200 OK", "text/event-stream", body.as_bytes());
+    } else if path == "/api/v1/threads/7/git" && method == "GET" {
+        let show_whitespace = cookie
+            .as_deref()
+            .is_some_and(|value| value.contains("workbench_diff_ignore_ws=0"));
+        let diff = if show_whitespace {
+            "diff --git a/src/main.rs b/src/main.rs\n--- a/src/main.rs\n+++ b/src/main.rs\n@@ -1 +1 @@\n-old line\n+new line\ndiff --git a/src/spaced.rs b/src/spaced.rs\n--- a/src/spaced.rs\n+++ b/src/spaced.rs\n@@ -1 +1 @@\n-    spaced\n+        spaced\n"
+        } else {
+            "diff --git a/src/main.rs b/src/main.rs\n--- a/src/main.rs\n+++ b/src/main.rs\n@@ -1 +1 @@\n-old line\n+new line\n"
+        };
+        let payload = serde_json::json!({
+            "status": " M src/main.rs\n M src/spaced.rs\n",
+            "diff": diff,
+            "log": "abc1234 subject\n",
+        });
+        respond(stream, "200 OK", "application/json", &payload.to_string());
     } else if path.starts_with("/api/v1/threads/7/terminal/session") {
         let query_id = path
             .split("terminal_id=")
@@ -1795,6 +1818,58 @@ async fn terminal_multi_resize_list_and_stream_hit_documented_endpoints() {
         .find(|r| r.path == "/api/v1/threads/7/terminal/session?terminal_id=work-2")
         .expect("per-id fetch recorded");
     assert_eq!(second_fetch.authorization.as_deref(), Some("Bearer tok_test123"));
+
+    stub.shutdown();
+}
+
+#[tokio::test]
+async fn thread_git_whitespace_toggle_uses_existing_cookie_mechanism() {
+    let stub = start_stub();
+    let client = http_client().unwrap();
+    let token = Some("tok_test123");
+
+    // Ignore-whitespace (the host default): cookie =1, the
+    // whitespace-only file section is absent from the diff.
+    let ignored = fetch_thread_git_with_whitespace(&client, &stub.base, token, 7, true)
+        .await
+        .unwrap();
+    assert!(ignored.diff.contains("src/main.rs"), "{}", ignored.diff);
+    assert!(!ignored.diff.contains("spaced.rs"), "{}", ignored.diff);
+    let files = split_unified_diff(&ignored.diff);
+    assert_eq!(files.len(), 1);
+    assert_eq!(files[0].path, "src/main.rs");
+    assert_eq!((files[0].added, files[0].removed), (1, 1));
+
+    // Show-whitespace: cookie =0, the stub (mirroring `git diff`
+    // without -w) includes the indentation-only change.
+    let shown = fetch_thread_git_with_whitespace(&client, &stub.base, token, 7, false)
+        .await
+        .unwrap();
+    assert!(shown.diff.contains("spaced.rs"), "{}", shown.diff);
+    let files = split_unified_diff(&shown.diff);
+    assert_eq!(files.len(), 2);
+    assert_eq!(files[1].path, "src/spaced.rs");
+    assert_eq!((files[1].added, files[1].removed), (1, 1));
+
+    // Both fetches hit the git endpoint with bearer + explicit cookie.
+    let seen = stub.recorded();
+    let git_calls: Vec<&Recorded> = seen
+        .iter()
+        .filter(|r| r.path == "/api/v1/threads/7/git")
+        .collect();
+    assert_eq!(git_calls.len(), 2);
+    for call in &git_calls {
+        assert_eq!(call.method, "GET");
+        assert_eq!(call.authorization.as_deref(), Some("Bearer tok_test123"));
+    }
+    assert_eq!(
+        git_calls[0].cookie.as_deref(),
+        Some("workbench_diff_ignore_ws=1")
+    );
+    assert_eq!(
+        git_calls[1].cookie.as_deref(),
+        Some("workbench_diff_ignore_ws=0")
+    );
 
     stub.shutdown();
 }

@@ -486,6 +486,18 @@ async fn request_bytes(
     route: &str,
     body: Option<Value>,
 ) -> Result<Vec<u8>, ApiError> {
+    request_bytes_with_header(client, method, origin, token, route, body, None).await
+}
+
+async fn request_bytes_with_header(
+    client: &Client,
+    method: Method,
+    origin: &Url,
+    token: Option<&str>,
+    route: &str,
+    body: Option<Value>,
+    header: Option<(&str, &str)>,
+) -> Result<Vec<u8>, ApiError> {
     // Defence in depth: never put an un-sanitised credential in a header.
     let clean_token = match token {
         Some(raw) if !raw.trim().is_empty() => {
@@ -496,6 +508,9 @@ async fn request_bytes(
     let mut request = client.request(method, api_url(origin, route));
     if let Some(token) = &clean_token {
         request = request.bearer_auth(token);
+    }
+    if let Some((name, value)) = header {
+        request = request.header(name, value);
     }
     if let Some(body) = body {
         request = request.json(&body);
@@ -1720,15 +1735,224 @@ pub async fn fetch_thread_git(
     token: Option<&str>,
     thread_id: i64,
 ) -> Result<ThreadGitView, ApiError> {
-    request_json(
+    fetch_thread_git_with_whitespace(client, origin, token, thread_id, true).await
+}
+
+/// The host's diff-whitespace preference cookie (`src/settings_ui.rs`
+/// `DIFF_IGNORE_WS_COOKIE`): the panels endpoints run `git diff -w`
+/// unless the cookie value is exactly `"0"`. Mirrored here so the
+/// mobile Diffs toggle reuses the existing server mechanism instead
+/// of filtering lines client-side (which would corrupt hunk shape).
+pub const DIFF_IGNORE_WS_COOKIE: &str = "workbench_diff_ignore_ws";
+
+/// `GET /api/v1/threads/{id}/git` with an explicit whitespace mode:
+/// `ignore_whitespace=true` sends cookie `=1` (host runs `git diff
+/// -w`), `false` sends `=0` (whitespace-only changes shown).
+pub async fn fetch_thread_git_with_whitespace(
+    client: &Client,
+    origin: &Url,
+    token: Option<&str>,
+    thread_id: i64,
+    ignore_whitespace: bool,
+) -> Result<ThreadGitView, ApiError> {
+    let cookie = format!(
+        "{DIFF_IGNORE_WS_COOKIE}={}",
+        if ignore_whitespace { "1" } else { "0" }
+    );
+    let bytes = request_bytes_with_header(
         client,
         Method::GET,
         origin,
         token,
         &format!("/threads/{thread_id}/git"),
         None,
+        Some(("cookie", &cookie)),
     )
-    .await
+    .await?;
+    serde_json::from_slice(&bytes).map_err(|e| {
+        api_err(format!(
+            "Server returned a body that is not valid JSON: {e}"
+        ))
+    })
+}
+
+/// One file's section of a unified diff, split from the whole-diff blob
+/// the git transport returns (`ThreadGitView.diff`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct DiffFileView {
+    /// Repo-relative path (`b/` side; the `a/` side for deletions).
+    pub path: String,
+    /// Previous path when the file was renamed/copied.
+    pub old_path: Option<String>,
+    pub added: usize,
+    pub removed: usize,
+    pub is_binary: bool,
+    /// Body lines (hunk headers and +/-/context lines, prefix kept).
+    pub lines: Vec<String>,
+}
+
+/// Unquote a git path token (`"a/…"` C-style quoting for special
+/// characters); unquoted tokens pass through (a trailing tab split
+/// for the `--- a/x\t<timestamp>` form is the caller's job).
+fn diff_unquote_path(token: &str) -> String {
+    let token = token.trim();
+    let quoted = token.strip_prefix('"').and_then(|t| t.strip_suffix('"'));
+    let Some(inner) = quoted else {
+        return token.to_string();
+    };
+    let bytes = inner.as_bytes();
+    let mut out: Vec<u8> = Vec::with_capacity(bytes.len());
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i] == b'\\' && i + 1 < bytes.len() {
+            match bytes[i + 1] {
+                b'n' => {
+                    out.push(b'\n');
+                    i += 2;
+                }
+                b't' => {
+                    out.push(b'\t');
+                    i += 2;
+                }
+                b'\\' => {
+                    out.push(b'\\');
+                    i += 2;
+                }
+                b'"' => {
+                    out.push(b'"');
+                    i += 2;
+                }
+                b'0'..=b'7' => {
+                    let mut value: u32 = 0;
+                    let mut j = i + 1;
+                    let mut digits = 0;
+                    while j < bytes.len() && digits < 3 && (b'0'..=b'7').contains(&bytes[j]) {
+                        value = value * 8 + u32::from(bytes[j] - b'0');
+                        j += 1;
+                        digits += 1;
+                    }
+                    out.push(value as u8);
+                    i = j;
+                }
+                other => {
+                    out.push(other);
+                    i += 2;
+                }
+            }
+        } else {
+            out.push(bytes[i]);
+            i += 1;
+        }
+    }
+    String::from_utf8_lossy(&out).into_owned()
+}
+
+fn diff_side_path(line: &str, prefix: &str) -> Option<String> {
+    let rest = line.strip_prefix("--- ")?.trim_end_matches(|c| c == '\r');
+    // `--- a/path\t<timestamp>` in non-git unified output: tab-split.
+    let token = rest.split('\t').next().unwrap_or(rest);
+    let unquoted = diff_unquote_path(token);
+    Some(
+        unquoted
+            .strip_prefix(prefix)
+            .unwrap_or(&unquoted)
+            .to_string(),
+    )
+}
+
+/// Split a unified diff into per-file sections with +/- counts. Pure
+/// rendering work over the blob the git transport already returns:
+/// file order follows the diff and counts cover body lines only.
+/// Input without `diff --git` headers yields no sections (callers
+/// fall back to the raw blob).
+pub fn split_unified_diff(diff: &str) -> Vec<DiffFileView> {
+    let mut files: Vec<DiffFileView> = Vec::new();
+    let mut current: Option<DiffFileView> = None;
+    let mut in_body = false;
+    let flush = |current: &mut Option<DiffFileView>, files: &mut Vec<DiffFileView>| {
+        if let Some(done) = current.take() {
+            files.push(done);
+        }
+    };
+    for line in diff.lines() {
+        if let Some(rest) = line.strip_prefix("diff --git ") {
+            flush(&mut current, &mut files);
+            // `diff --git a/<old> b/<new>` (paths may be quoted).
+            let mut path = String::new();
+            if !rest.starts_with('"') {
+                if let Some((_, new)) = rest.rsplit_once(" b/") {
+                    path = new.split('\t').next().unwrap_or(new).to_string();
+                }
+            }
+            current = Some(DiffFileView {
+                path,
+                old_path: None,
+                added: 0,
+                removed: 0,
+                is_binary: false,
+                lines: Vec::new(),
+            });
+            in_body = false;
+            continue;
+        }
+        let Some(file) = current.as_mut() else {
+            continue;
+        };
+        if let Some(old) = diff_side_path(line, "a/") {
+            if old != "/dev/null" {
+                file.old_path = Some(old);
+            }
+            continue;
+        }
+        if let Some(new) = line
+            .strip_prefix("+++ ")
+            .map(|rest| {
+                let token = rest.split('\t').next().unwrap_or(rest);
+                let unquoted = diff_unquote_path(token.trim_end_matches('\r'));
+                unquoted
+                    .strip_prefix("b/")
+                    .unwrap_or(&unquoted)
+                    .to_string()
+            })
+        {
+            if new != "/dev/null" {
+                if file.path.is_empty() {
+                    file.path = new;
+                } else if file.old_path.as_deref() == Some(new.as_str()) {
+                    file.old_path = None;
+                } else {
+                    // Rename: b/ side wins; remember the a/ side.
+                    if let Some(old) = file.old_path.take() {
+                        if old != new {
+                            file.old_path = Some(old);
+                        }
+                    }
+                    file.path = new;
+                }
+            } else if let Some(old) = file.old_path.clone() {
+                file.path = old;
+            }
+            in_body = true;
+            continue;
+        }
+        if line.starts_with("Binary files ") && line.ends_with(" differ") {
+            file.is_binary = true;
+            continue;
+        }
+        if !in_body {
+            // index/mode/similarity/rename-from/to headers: rename
+            // bookkeeping is already carried by ---/+++ above.
+            continue;
+        }
+        if line.starts_with('+') {
+            file.added += 1;
+        } else if line.starts_with('-') {
+            file.removed += 1;
+        }
+        file.lines.push(line.to_string());
+    }
+    flush(&mut current, &mut files);
+    files
 }
 
 /// `GET /api/v1/threads?archived=true` — the archived-threads screen's
@@ -6185,6 +6409,73 @@ mod tests {
         assert_eq!(lines[0][0].fg, Some((9, 8, 7)));
         assert!(!lines[0][1].dim);
         assert_eq!(lines[0][1].fg, Some((9, 8, 7)));
+    }
+
+    #[test]
+    fn unified_diff_splits_into_per_file_sections_with_counts() {
+        let diff = "\
+diff --git a/src/main.rs b/src/main.rs
+index 111..222 100644
+--- a/src/main.rs
++++ b/src/main.rs
+@@ -1,3 +1,4 @@
+ fn main() {
+-    old();
++    new();
++    extra();
+ }
+diff --git a/old/name.txt b/new/name.txt
+similarity index 90%
+rename from old/name.txt
+rename to new/name.txt
+--- a/old/name.txt
++++ b/new/name.txt
+@@ -1 +1 @@
+-body
++body2
+diff --git a/gone.txt b/gone.txt
+--- a/gone.txt
++++ /dev/null
+@@ -1 +0,0 @@
+-bye
+diff --git a/fresh.txt b/fresh.txt
+new file mode 100644
+--- /dev/null
++++ b/fresh.txt
+@@ -0,0 +1 @@
++hello
+diff --git a/pic.png b/pic.png
+index 333..444 100644
+Binary files a/pic.png and b/pic.png differ
+";
+        let files = split_unified_diff(diff);
+        assert_eq!(files.len(), 5);
+        assert_eq!(files[0].path, "src/main.rs");
+        assert_eq!(files[0].old_path, None);
+        assert_eq!((files[0].added, files[0].removed), (2, 1));
+        assert!(files[0].lines.iter().any(|l| l == "+    new();"));
+        assert!(files[0].lines.iter().any(|l| l.starts_with("@@")));
+        assert_eq!(files[1].path, "new/name.txt");
+        assert_eq!(files[1].old_path.as_deref(), Some("old/name.txt"));
+        assert_eq!((files[1].added, files[1].removed), (1, 1));
+        assert_eq!(files[2].path, "gone.txt");
+        assert_eq!((files[2].added, files[2].removed), (0, 1));
+        assert_eq!(files[3].path, "fresh.txt");
+        assert_eq!(files[3].old_path, None);
+        assert_eq!((files[3].added, files[3].removed), (1, 0));
+        assert!(files[4].is_binary);
+        assert_eq!(files[4].path, "pic.png");
+        assert!(files[4].lines.is_empty());
+
+        // No git headers / empty input: no sections (blob fallback).
+        assert!(split_unified_diff("").is_empty());
+        assert!(split_unified_diff("just text\nmore text").is_empty());
+        // Header-looking lines inside a body are content, not counts.
+        let tricky = split_unified_diff(
+            "diff --git a/x b/x\n--- a/x\n+++ b/x\n@@ -1 +1 @@\n++++ not a header\n---- also content\n",
+        );
+        assert_eq!(tricky.len(), 1);
+        assert_eq!((tricky[0].added, tricky[0].removed), (1, 1));
     }
 
     #[test]

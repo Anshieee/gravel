@@ -1,5 +1,65 @@
 # Workbench parity tracker
 
+## Handoff (2026-12-12, Mobile Diffs client-half batch)
+
+Current exact status-column counts: **152 Exercised / 333 Partial /
+27 Pending / 0 Unverified** (counted from the status column after
+this batch's edits; total unchanged at 512). Counts deliberately
+do not move this batch: the assignment scoped it to the
+client-side half of Mobile Diffs only (per-file split + whitespace
+toggle + GUI), with inline comments and any diff-comment store
+explicitly out of scope, so the Diffs row honestly stays Partial
+with shrunken gaps. `cargo test --workspace` fully green this run
+(407 unit passed + 2 ignored, 3 bin, 137 HTTP, 3 i18n — no flake
+fired); mobile 65 unit + 16 behavior green. `cargo build` succeeds
+for both crates; worktree clean at this commit. No provider cap
+was hit.
+
+Server change: none needed and none made. Inspection showed the
+whitespace toggle already exists server-side as a cookie
+(`workbench_diff_ignore_ws`; absent/≠"0" runs `git diff -w`), so
+the mobile toggle sends that cookie explicitly (`=1` ignore /
+`=0` show) — no new endpoint, no server logic change, and no
+client-side line filtering (which would corrupt hunk shape).
+
+Just finished (Mobile Diffs, client half): the ThreadDiff screen
+now splits the git diff blob into per-file collapsible sections
+(path + rename tracking, +/− counts, binary sections, colored
++/- and hunk lines; raw-blob fallback when no `diff --git`
+headers exist) and gained the whitespace toggle above. Exercised
+by new unit tests (split incl. rename/delete/add/binary/quoted
+paths) and a behavior test asserting the cookie + bearer on the
+wire for both modes, plus a Linux Xvfb GUI run on the 7919
+scratch server against a real 3-file diff
+(`/home/t3code/workbench-terminal-verification/14..16-*.png`:
+Ignored = 2 files with headers/counts; Shown adds the
+indentation-only file; per-file collapse/expand; both cookie
+modes also confirmed directly against the API). Scratch cleanup
+used exact PIDs only (`ss -ltnp` for 7919; cmdline-verified
+mobile GUI PID); Xvfb :192 (pre-existing) left running.
+
+Mid-flight: none.
+
+Next three batches (ranked 2026-12-12 by user-visible weight
+across all 333 Partial rows; `preview.list` stays restated as
+blocked at item 1 of every queue until its scope decision, and
+workspace drag/split panes stay Partial and unstubbed per
+instruction):
+1. Mobile Diffs completion (`features/diffs/nativeReviewDiff*`,
+   L2040) — inline comments need a small server diff-comment
+   store + endpoints; state the design before building (the
+   client-half batch above deliberately did not stub any route).
+2. Mobile Pull requests (`features/pull-requests/*`, L2031) —
+   the server PR surface (detail/comments/review/labels/reviewers)
+   is complete and exercised, but mobile is read-only today; needs
+   WS transports, detail/comment/edit screens, and a GUI run.
+3. Mobile Issues create/edit/comments (`features/issues/*`,
+   L2032) — same shape: server tracker mutations are complete,
+   mobile detail is read-only; needs edit transports + forms +
+   GUI, with single-environment stated as elsewhere on mobile.
+
+The `Needs owner input` table below remains the single ask list.
+
 ## Handoff (2026-12-12, Mobile Terminal panels batch)
 
 Current exact status-column counts: **152 Exercised / 333 Partial /
@@ -2037,7 +2097,7 @@ Pending unless noted.
 | `ConnectOnboardingRouteScreen` (T3 Connect setup) | — | Pending | The 0.1.15 reference reports an authenticated, linked, reachable installation. Workbench has no separate Clerk session, approved enrollment, or relay allocation. Enrollment and account actions in the mobile flow remain unimplemented. |
 | Archived threads (`features/archive/*`) | `Screen::ArchivedThreads` (`mobile/src/app.rs`), `fetch_archived_threads`/`set_thread_archived` (`mobile/src/lib.rs`) over `GET /api/v1/threads?archived=true` + restore POST; entered from Projects, rows open the thread, Restore button (operator only); archive from the Threads list (button + left-swipe), restore by button or right-swipe, undo bar shared by both lists | Exercised | Mobile suite green 2026-12-09 (32 unit + 7 behavior; transport test asserts archived list + restore paths/body/bearer). Completed 2026-12-10: the named gesture gaps landed — archive-from-list (button and left-swipe on thread rows), swipe-to-restore on the archived list, and an undo bar (8s, upstream's notice is 5s) after either operation, plus the screen's project grouping, search filter and newest/oldest sort toggle. Swipe uses a topmost click-and-drag overlay with cumulative press-origin tracking (egui's per-frame `drag_delta` under-thresholds, and the ScrollArea's drag-to-scroll otherwise swallows row drags — mitigated by disabling list scrolling while a row drag is active). Exercised by a Linux Xvfb GUI run (`/home/t3code/workbench-mobilewf-verification/`: Archive button archived First thread with undo bar tapped to restore it (second attempt after the 8s window correctly expired once mid-exercise); swipe-right restored Old archived (row left the archived list, undo bar offered); swipe-left on the reordered top row re-archived it; API archived lists confirmed each transition). Real bug found and fixed by the GUI run: the undo bar rendered after the empty-list early return in `show_threads`, making undo unreachable when the archived thread was the filter's last row — moved before the empty check. Stated simplifications: undo is a bar with a button, not upstream's swipe-row dismissal animation/restore spring; sort uses thread id as the recency proxy (the mobile Thread shape carries no timestamps); Android/iOS builds remain unverified (host harness GUI exercised here) |
 | Files (`features/files/ThreadFilesRouteScreen.tsx`, previews incl. PDF/EPUB/zip/video) | `Screen::ThreadFiles(i64)` + `fetch_thread_files` over `GET /api/v1/threads/{id}/files` (directory descend + read-only text view), plus `fetch_thread_image`/`fetch_file_bytes` over `GET /api/v1/threads/{id}/file` with a single-use media ticket: PNG/JPEG/WebP/GIF (first frame) decode via the `image` crate (`decode_image_rgba`), ZIP listing + entry text/image previews (`parse_zip_entries`/`extract_zip_entry`: central-directory parse, ZIP64-aware, CRC-checked), EPUB spine-ordered text chapters (`parse_epub`); PDF/video/audio show an honest in-client note. Server side: media tickets now scope thread-file GETs (`src/auth.rs`), and zip/epub bytes are served by the JSON file endpoint via an archive gate (`src/panels.rs` `archive_mime`; web preview kinds unchanged) | Exercised | Completed 2026-12-10: mobile suite 61 unit + 14 behavior green (new: image-kind/decode fixtures for jpg/webp/gif/png, ZIP list/extract stored+deflate/CRC/method refusal, EPUB spine order + archive-order fallback + entity/script/style handling, behavior test `file_previews_fetch_ticketed_bytes_and_decode` over ticket mint + file fetch). HTTP test `workspace_media_previews_stream_bytes_and_reject_escapes` extended (bare 401, media ticket 200 + single-use, rpc ticket refused, zip/epub content types, web editor path unchanged). Two latent server bugs found by the GUI/curl repro and fixed: thread-file GETs were outside the media-ticket scope (mobile PNG preview had never worked against a real secured server), and the file endpoint's media gate rejected zip/epub bytes outright. Exercised by a Linux Xvfb GUI run against a scratch secured server (`/home/t3code/workbench-files-verification/`: photo.jpg/pic.webp/anim.gif/icon.png rendered, archive.zip listing → readme text entry, extracted photo.jpg image, data.bin binary note; book.epub chapters in spine order → chapter text; paper.pdf honest note; notes.txt regression). Stated simplifications: read-only (no mobile editor); PDF/video/audio not embedded in this client (note directs to the web app); EPUB is text-only (no layout/images); GIF shows its first frame; ZIP supports stored/deflate entries only, streaming-size archives are refused, fetches cap at 8 MiB and entries at 32 MiB; images cap at 100 MP; no thumbnails; Android/iOS builds remain unverified (host harness GUI exercised here) |
-| Diffs (`features/diffs/nativeReviewDiff*`) | `Screen::ThreadDiff(i64)` reusing `fetch_thread_git` (`GET …/git`: status/diff/log rendered monospace) | Partial | Lib transport pre-existing and behavior-covered earlier; new screen compiles in the mobile suite. Gaps: no per-file diffs/inline comments/whitespace prefs, GUI unverified |
+| Diffs (`features/diffs/nativeReviewDiff*`) | `Screen::ThreadDiff(i64)` over `fetch_thread_git_with_whitespace` (`GET …/git`: status/diff/log); the diff blob is split client-side into per-file collapsible sections (`split_unified_diff`: path/rename tracking, +/− counts, binary detection) with colored +/-/hunk lines, and a whitespace toggle that drives the host's existing cookie mechanism (`workbench_diff_ignore_ws`, `git diff -w` server-side — no new endpoint, no client-side line filtering) | Partial | Client-side half completed 2026-12-12 (deliberately scoped; row stays Partial): mobile suite 65 unit + 16 behavior green (new: `unified_diff_splits_into_per_file_sections_with_counts` incl. rename/delete/add/binary/quoted-path cases, `thread_git_whitespace_toggle_uses_existing_cookie_mechanism` asserting cookie `=1`/`=0` + bearer on the wire). GUI-verified on the 7919 scratch server with a real 3-file diff (`/home/t3code/workbench-terminal-verification/14..16-*.png`: Ignored shows 2 files incl. headers with counts and colored lines; Shown adds the indentation-only `src/spaced.rs` section; per-file collapse/expand; server API confirmed both cookie modes directly). Remaining gaps: inline diff comments (needs a server diff-comment store + endpoints — deliberately not built this batch per instruction, no stub route), run-diff screen (`ThreadRunDiff`) still renders the raw before/after blob un-split, Android/iOS builds unverified |
 | Pull requests (`features/pull-requests/*` incl. guide, inline comments, reviewers/labels) | `Screen::ThreadPullRequests(i64)` + `fetch_thread_forge`/`fetch_thread_pull_requests` over the per-thread forge HTTP routes (read-only rows: state/draft, head→base, labels, review decision, body, URL text) | Partial | Same behavior test (forge + PR list paths/bearer, camelCase fields parsed — unit test caught the rename). Gaps: no guide/inline comments/reviewer+label editing, URLs are selectable text (no external-browser helper), GUI unverified |
 | Issues (`features/issues/IssuesScreen.tsx`, detail/edit/assignees/labels) | Mobile Issues inbox, scope list and detail (`mobile/src/app.rs`), tracker discovery, list, detail and comment GETs (`mobile/src/lib.rs`) | Partial | 2026-12-09 Linux native window paired read-only to a scratch Workbench server, discovered and selected a fixture Jira project, opened ENG-12, and fetched the older comment page. Mobile behavior test covers discovery, search and cursor requests. Remaining: multiple environments, project-to-tracker mapping, filters and saved views, rich bodies/activity descriptions, in-app PR navigation, create/edit/comment controls, and Android/iOS verification. |
 | Terminal (`features/terminal/*`) | `Screen::ThreadTerminal(i64)` over `GET/POST /api/v1/threads/{id}/terminal/session` + SSE `…/terminal/events`: per-thread tab strip (open/switch/close many terminals by id), typed command input + Ctrl+C per terminal, ANSI SGR rendering (`ansi_spans`/`terminal_display_lines` in `mobile/src/lib.rs`: 16/256/truecolor colors, bold, dim, `\r` overwrite, tab stops), PTY resize from the measured pane grid (250 ms throttle), live SSE streaming (snapshot/output/cleared/reset-resync) with Refresh as the reconnect path, read-only/archived gating as before. Server: the panels terminal endpoints gained `terminal_id` addressing (`?terminal_id=`, `?list=1`, body field) over the PTY manager that was already keyed by `(thread_id, terminal_id)`; absent id = default terminal, so the web panel is unchanged | Exercised | Completed 2026-12-12: HTTP test `terminal_http_multiple_ids_resize_list_and_close_isolation` (two isolated shells by id, `?list=1` both ids, resize 33×111 applies to one only + range/id validation 400s, close-one isolation, bare default back-compat) alongside the pre-existing session test; mobile suite 64 unit + 15 behavior green (new: ANSI span rendering incl. truecolor/256/`\r`/tabs, SSE parse with partial-tail buffering, `terminal_multi_resize_list_and_stream_hit_documented_endpoints` over the stub incl. stream connect + bearer). Exercised by a Linux Xvfb GUI run against a scratch secured server (`/home/t3code/workbench-terminal-verification/`: GUI open → colored prompt + tab strip; typed `echo`; `printf` bold-red and 256-color mint rendered; API-injected background ticks streamed in with no Refresh; “+ New” term-2 typed its own marker, tab switch both ways showed isolated scrollbacks; `stty size` 13×44 → enlarged window → 12×92; Close dismissed the selected terminal with selection fallback). The 2026-12-09 GUI run already covered open/send/interrupt/close and read-only gating. Stated simplifications: scrollback rendering drops cursor-addressing/erase/alternate-screen sequences (no live cursor emulation — full-screen TUIs look approximate); bold brightens and dim blends toward gray (egui has no synthetic bold); input is whole typed lines plus a Ctrl+C button (no raw keystroke stream, arrows, or completion keys); resize is pane-quantized and throttled; an ended stream surfaces an error with Refresh-to-reconnect rather than silently reconnecting; Android/iOS builds remain unverified (host harness GUI exercised here) |

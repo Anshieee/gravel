@@ -52,7 +52,8 @@ use crate::{
     fetch_older_issue_comments, fetch_project_branches, fetch_scope_issues,
     fetch_server_config_summary, fetch_snapshot, fetch_thread_files, fetch_thread_forge,
     fetch_run_diff, fetch_schedules, fetch_terminal_session_for, fetch_terminal_sessions,
-    fetch_thread_git, fetch_thread_image, fetch_thread_pull_requests, fetch_threads, fetch_tracker_probe,
+    fetch_thread_git_with_whitespace, fetch_thread_image, fetch_thread_pull_requests, fetch_threads, fetch_tracker_probe,
+    split_unified_diff,
     stream_terminal_events, terminal_display_lines,
     answer_workflow_question, cancel_workflow_run, fetch_workflow_definitions, fetch_workflow_questions,
     fetch_workflow_run, fetch_workflow_runs, filter_branches, filter_projects, get_clone_directory_name,
@@ -313,6 +314,7 @@ enum Command {
         origin: Url,
         token: Option<String>,
         thread_id: i64,
+        ignore_whitespace: bool,
         generation: u64,
     },
     ThreadFiles {
@@ -644,6 +646,7 @@ enum Msg {
     },
     ThreadGit {
         thread_id: i64,
+        ignore_whitespace: bool,
         generation: u64,
         result: Result<ThreadGitView, ApiError>,
     },
@@ -1171,11 +1174,20 @@ fn spawn_command(
                 origin,
                 token,
                 thread_id,
+                ignore_whitespace,
                 generation,
             } => {
-                let result = fetch_thread_git(&client, &origin, token.as_deref(), thread_id).await;
+                let result = fetch_thread_git_with_whitespace(
+                    &client,
+                    &origin,
+                    token.as_deref(),
+                    thread_id,
+                    ignore_whitespace,
+                )
+                .await;
                 Msg::ThreadGit {
                     thread_id,
+                    ignore_whitespace,
                     generation,
                     result,
                 }
@@ -1878,6 +1890,8 @@ pub struct MobileApp {
     thread_diff: Option<ThreadGitView>,
     thread_diff_for: Option<i64>,
     thread_diff_error: Option<String>,
+    /// Diffs whitespace toggle (host default: ignore, via cookie).
+    thread_diff_ignore_ws: bool,
     run_diff: Option<RunDiffView>,
     run_diff_for: Option<(i64, i64)>,
     run_diff_error: Option<String>,
@@ -2101,6 +2115,7 @@ impl MobileApp {
             thread_diff: None,
             thread_diff_for: None,
             thread_diff_error: None,
+            thread_diff_ignore_ws: true,
             run_diff: None,
             run_diff_for: None,
             run_diff_error: None,
@@ -2813,6 +2828,7 @@ impl MobileApp {
             origin: self.origin.clone().expect("ready implies origin"),
             token: self.token.clone(),
             thread_id,
+            ignore_whitespace: self.thread_diff_ignore_ws,
             generation,
         });
     }
@@ -5886,6 +5902,7 @@ impl MobileApp {
                 }
                 Msg::ThreadGit {
                     thread_id,
+                    ignore_whitespace: _,
                     generation,
                     result,
                 } => {
@@ -8506,6 +8523,22 @@ impl MobileApp {
         let Some(view) = self.thread_diff.clone() else {
             return;
         };
+        // Whitespace toggle: re-fetches through the host's existing
+        // cookie mechanism (`git diff -w` vs plain), never a local
+        // line filter.
+        let toggle_label = if self.thread_diff_ignore_ws {
+            "Whitespace: Ignored (tap to show)"
+        } else {
+            "Whitespace: Shown (tap to ignore)"
+        };
+        if big_button(ui, toggle_label, !self.busy("thread-git")) {
+            self.thread_diff_ignore_ws = !self.thread_diff_ignore_ws;
+            self.thread_diff = None;
+            self.fetch_thread_diff(thread_id);
+            return;
+        }
+        ui.add_space(6.0);
+        let files = split_unified_diff(&view.diff);
         egui::ScrollArea::vertical()
             .id_salt("thread-diff")
             .auto_shrink([false, false])
@@ -8518,8 +8551,78 @@ impl MobileApp {
                 ui.strong("Diff");
                 if view.diff.trim().is_empty() {
                     ui.label("No working-tree changes.");
-                } else {
+                } else if files.is_empty() {
+                    // No `diff --git` headers to split on: raw blob.
                     ui.add(egui::Label::new(RichText::new(&view.diff).monospace().size(15.0)).wrap_mode(egui::TextWrapMode::Wrap));
+                } else {
+                    let total_added: usize = files.iter().map(|f| f.added).sum();
+                    let total_removed: usize = files.iter().map(|f| f.removed).sum();
+                    ui.small(format!(
+                        "{} file{} · +{} −{}",
+                        files.len(),
+                        if files.len() == 1 { "" } else { "s" },
+                        total_added,
+                        total_removed
+                    ));
+                    let default_color = ui.visuals().strong_text_color();
+                    for file in &files {
+                        let title = match &file.old_path {
+                            Some(old) => format!(
+                                "{old} → {}  +{} −{}",
+                                file.path, file.added, file.removed
+                            ),
+                            None => {
+                                if file.is_binary {
+                                    format!("{}  (binary)", file.path)
+                                } else {
+                                    format!("{}  +{} −{}", file.path, file.added, file.removed)
+                                }
+                            }
+                        };
+                        egui::CollapsingHeader::new(RichText::new(title).size(17.0))
+                            .id_salt(format!("thread-diff-file-{}", file.path))
+                            .default_open(true)
+                            .show(ui, |ui| {
+                                if file.is_binary {
+                                    ui.label("Binary file differs.");
+                                } else {
+                                    let mut job = egui::text::LayoutJob::default();
+                                    for (index, line) in file.lines.iter().enumerate() {
+                                        let color = match line.chars().next() {
+                                            Some('+') => Color32::from_rgb(70, 190, 110),
+                                            Some('-') => Color32::from_rgb(235, 100, 80),
+                                            Some('@') => Color32::from_rgb(110, 165, 225),
+                                            _ => default_color,
+                                        };
+                                        job.append(
+                                            line,
+                                            0.0,
+                                            egui::text::TextFormat {
+                                                font_id: egui::FontId::monospace(15.0),
+                                                color,
+                                                ..Default::default()
+                                            },
+                                        );
+                                        if index + 1 < file.lines.len() {
+                                            job.append(
+                                                "\n",
+                                                0.0,
+                                                egui::text::TextFormat {
+                                                    font_id: egui::FontId::monospace(15.0),
+                                                    color: default_color,
+                                                    ..Default::default()
+                                                },
+                                            );
+                                        }
+                                    }
+                                    ui.add(
+                                        egui::Label::new(job)
+                                            .wrap_mode(egui::TextWrapMode::Wrap)
+                                            .selectable(true),
+                                    );
+                                }
+                            });
+                    }
                 }
                 if !view.log.trim().is_empty() {
                     ui.separator();

@@ -9556,8 +9556,13 @@ impl MobileApp {
                         thread.title, thread.provider, model, thread.status
                     );
                     ui.horizontal(|ui| {
-                        let archive_width = if read_only { 0.0 } else { 76.0 };
-                        let title_width = (list_width - archive_width - 12.0).max(120.0);
+                        let archive_width = if read_only { 0.0 } else { 72.0 };
+                        // 40px slack covers panel margins + scrollbar
+                        // reserve that available_width() overstates
+                        // (measured: buttons landed flush at the panel
+                        // edge with 32px; pixel scan puts the inner
+                        // edge ~8px inside the captured width).
+                        let title_width = (list_width - archive_width - 40.0).max(120.0);
                         let title_response = ui.add_sized(
                             [title_width, 64.0],
                             egui::Button::new(RichText::new(label).size(19.0)),
@@ -9582,16 +9587,23 @@ impl MobileApp {
                         } else if response.clicked() {
                             chosen = Some(thread.id);
                         }
-                        if !read_only
-                            && ui
-                                .add_enabled(
+                        if !read_only {
+                            // Exact-sized (not min-sized) so the whole
+                            // button incl. border stays inside the row:
+                            // title (exact) + spacing + archive (exact)
+                            // is allotted from list_width up front.
+                            let archive_response = ui.scope(|ui| {
+                                ui.set_enabled(
                                     !self.busy(&format!("restore:{}", thread.id)),
-                                    egui::Button::new("Archive")
-                                        .min_size(egui::vec2(archive_width, 52.0)),
+                                );
+                                ui.add_sized(
+                                    [archive_width, 52.0],
+                                    egui::Button::new("Archive"),
                                 )
-                                .clicked()
-                        {
-                            archive_id = Some(thread.id);
+                            });
+                            if archive_response.response.clicked() {
+                                archive_id = Some(thread.id);
+                            }
                         }
                     });
                     ui.add_space(8.0);

@@ -5190,6 +5190,15 @@ fn t3_markdown(ui: &mut egui::Ui, text: &str) {
             Event::End(TagEnd::Table) => {
                 in_table = false;
                 let table = std::mem::take(&mut rows);
+                // T3 scrolls a wide table inside the message card instead of
+                // widening it: horizontal scroll, no auto-shrink, bounded by
+                // the column the markdown was given.
+                let tbl_avail = ui.available_width();
+                egui::ScrollArea::horizontal()
+                    .id_salt(("t3_tbl_scroll", table.len()))
+                    .auto_shrink([false, true])
+                    .max_width(tbl_avail)
+                    .show(ui, |ui| {
                 egui::Frame::NONE
                     .stroke(t3_theme::hairline(&pal))
                     .corner_radius(egui::CornerRadius::same(8))
@@ -5217,6 +5226,7 @@ fn t3_markdown(ui: &mut egui::Ui, text: &str) {
                                     ui.end_row();
                                 }
                             });
+                    });
                     });
                 ui.add_space(8.0);
             }
@@ -5265,7 +5275,21 @@ fn t3_message(ui: &mut egui::Ui, role: &str, text: &str, id: i64, expanded: bool
                     .show(ui, |ui| {
                         ui.set_width(bubble_w - 28.0);
                         if expanded {
-                            Self::t3_markdown(ui, text);
+                            // The bubble frame is created inside a horizontal
+                            // layout, so its content ui lays children out
+                            // horizontally unless it is given a vertical one.
+                            // The collapsed path below builds an explicit
+                            // top-down child for the same reason; the expanded
+                            // path has to do it too.
+                            let w = bubble_w - 28.0;
+                            ui.allocate_ui_with_layout(
+                                egui::vec2(w, 0.0),
+                                egui::Layout::top_down(egui::Align::LEFT),
+                                |ui| {
+                                    ui.set_max_width(w);
+                                    Self::t3_markdown(ui, text);
+                                },
+                            );
                             false
                         } else {
                             // Draw into a clipped child so the bubble keeps a

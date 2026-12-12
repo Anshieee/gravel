@@ -55,6 +55,8 @@
 
 #[path = "../t3_theme.rs"]
 mod t3_theme;
+#[path = "../icons.rs"]
+mod icons;
 use std::{
     collections::HashSet,
     path::{Path, PathBuf},
@@ -6322,22 +6324,24 @@ fn t3_message(ui: &mut egui::Ui, role: &str, text: &str) {
                 );
                 ui.add_space(4.0);
                 ui.horizontal(|ui| {
-                    ui.label(RichText::new("\u{1f4ce}").size(15.0).color(pal.text_muted));
+                    let (r, _) = ui.allocate_exact_size(egui::vec2(18.0, 18.0), egui::Sense::hover());
+                    icons::paint(ui.painter(), r, icons::PAPERCLIP, pal.text_muted, 2.0);
                     ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                         let (rect, send) = ui.allocate_exact_size(egui::vec2(32.0, 32.0), egui::Sense::click());
                         let fill = if can_send { pal.text } else { pal.hairline };
                         ui.painter().circle_filled(rect.center(), 16.0, fill);
-                        ui.painter().text(
-                            rect.center(),
-                            egui::Align2::CENTER_CENTER,
-                            "\u{2191}",
-                            t3_theme::bold(15.0),
+                        icons::paint(
+                            ui.painter(),
+                            egui::Rect::from_center_size(rect.center(), egui::vec2(16.0, 16.0)),
+                            icons::ARROW_UP,
                             if can_send { pal.card } else { pal.text_muted },
+                            2.2,
                         );
                         if send.on_hover_text(action).clicked() && can_send {
                             send_clicked = true;
                         }
-                        ui.label(RichText::new("\u{1f3a4}").size(14.0).color(pal.text_muted));
+                        let (r, _) = ui.allocate_exact_size(egui::vec2(16.0, 16.0), egui::Sense::hover());
+                        icons::paint(ui.painter(), r, icons::MIC, pal.text_muted, 2.0);
                         ui.label(RichText::new(&model_label).size(12.0).color(pal.text_muted));
                     });
                 });

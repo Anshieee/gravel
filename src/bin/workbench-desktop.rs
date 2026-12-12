@@ -4984,38 +4984,219 @@ impl DesktopApp {
 /// tables and plain paragraphs. Deliberately small and readable rather than a
 /// full CommonMark pass; the web UI keeps the complete renderer.
 fn t3_markdown(ui: &mut egui::Ui, text: &str) {
+    use egui::text::{LayoutJob, TextFormat};
+    use pulldown_cmark::{Event, HeadingLevel, Options, Parser, Tag, TagEnd};
     let pal = t3_theme::LIGHT;
-    for raw in text.split('\n') {
-        let line = raw.trim_end();
-        let trimmed = line.trim_start();
-        if trimmed.is_empty() {
-            ui.add_space(6.0);
-            continue;
+    let body = egui::FontId::proportional(13.0);
+    let mono = egui::FontId::monospace(12.0);
+    let mut opts = Options::empty();
+    opts.insert(Options::ENABLE_TABLES);
+    opts.insert(Options::ENABLE_STRIKETHROUGH);
+    let fmt = |size: f32, bold: bool, italic: bool, code: bool, link: bool| {
+        let mut f = TextFormat {
+            font_id: if code { mono.clone() } else { egui::FontId::proportional(size) },
+            color: if link { pal.accent } else { pal.text },
+            italics: italic,
+            ..Default::default()
+        };
+        if bold {
+            // egui has no bold face in the default set; approximate with a
+            // slightly larger size and the strong colour.
+            f.font_id = egui::FontId::proportional(size + 0.5);
+            f.color = Color32::from_rgb(0x00, 0x00, 0x00);
         }
-        if let Some(rest) = trimmed.strip_prefix("### ") {
-            ui.label(RichText::new(rest).size(14.5).strong().color(pal.text));
-        } else if let Some(rest) = trimmed.strip_prefix("## ") {
-            ui.label(RichText::new(rest).size(16.5).strong().color(pal.text));
-        } else if let Some(rest) = trimmed.strip_prefix("# ") {
-            ui.label(RichText::new(rest).size(19.0).strong().color(pal.text));
-        } else if let Some(rest) = trimmed.strip_prefix("> ") {
-            ui.horizontal(|ui| {
-                let (rect, _) = ui.allocate_exact_size(egui::vec2(2.0, 16.0), egui::Sense::hover());
-                ui.painter().rect_filled(rect, egui::CornerRadius::same(1), pal.hairline);
-                ui.label(RichText::new(rest).italics().color(pal.text_muted).size(13.0));
-            });
-        } else if let Some(rest) = trimmed.strip_prefix("- ") {
-            ui.horizontal(|ui| {
+        if code {
+            f.background = Color32::from_rgb(0xf0, 0xee, 0xee);
+        }
+        f
+    };
+    let mut job = LayoutJob::default();
+    job.wrap.max_width = ui.available_width();
+    let (mut bold, mut italic, mut link) = (false, false, false);
+    let mut size = 13.0_f32;
+    let mut lists: Vec<Option<u64>> = Vec::new();
+    let mut quote = 0usize;
+    let mut in_code: Option<String> = None;
+    let mut code_buf = String::new();
+    let mut rows: Vec<Vec<LayoutJob>> = Vec::new();
+    let mut cur_row: Vec<LayoutJob> = Vec::new();
+    let mut in_table = false;
+    let _ = &body;
+
+    macro_rules! flush {
+        () => {
+            if !job.text.is_empty() {
+                let j = std::mem::take(&mut job);
+                let mut j = j;
+                j.wrap.max_width = ui.available_width();
+                if quote > 0 {
+                    ui.horizontal(|ui| {
+                        let (rect, _) = ui.allocate_exact_size(egui::vec2(3.0, 18.0), egui::Sense::hover());
+                        ui.painter().rect_filled(rect, egui::CornerRadius::same(1), pal.hairline);
+                        ui.label(j);
+                    });
+                } else {
+                    ui.label(j);
+                }
                 ui.add_space(6.0);
-                ui.label(RichText::new("\u{2022}").color(pal.text_muted).size(13.0));
-                ui.label(RichText::new(rest).size(13.0).color(pal.text));
-            });
-        } else if trimmed.starts_with('|') {
-            ui.label(RichText::new(trimmed).monospace().size(12.0).color(pal.text));
-        } else {
-            ui.label(RichText::new(trimmed).size(13.0).color(pal.text));
+            }
+        };
+    }
+
+    for ev in Parser::new_ext(text, opts) {
+        match ev {
+            Event::Start(Tag::Heading { level, .. }) => {
+                flush!();
+                size = match level {
+                    HeadingLevel::H1 => 19.0,
+                    HeadingLevel::H2 => 16.5,
+                    _ => 14.5,
+                };
+                bold = true;
+            }
+            Event::End(TagEnd::Heading(_)) => {
+                flush!();
+                bold = false;
+                size = 13.0;
+            }
+            Event::Start(Tag::Paragraph) => {}
+            Event::End(TagEnd::Paragraph) => {
+                if !in_table {
+                    flush!();
+                }
+            }
+            Event::Start(Tag::BlockQuote(_)) => {
+                flush!();
+                quote += 1;
+                italic = true;
+            }
+            Event::End(TagEnd::BlockQuote(_)) => {
+                flush!();
+                quote = quote.saturating_sub(1);
+                italic = false;
+            }
+            Event::Start(Tag::List(start)) => {
+                flush!();
+                lists.push(start);
+            }
+            Event::End(TagEnd::List(_)) => {
+                flush!();
+                lists.pop();
+            }
+            Event::Start(Tag::Item) => {
+                flush!();
+                let depth = lists.len().saturating_sub(1) as f32;
+                let marker = match lists.last_mut() {
+                    Some(Some(n)) => {
+                        let m = format!("{n}. ");
+                        *n += 1;
+                        m
+                    }
+                    _ => "\u{2022} ".to_string(),
+                };
+                job.append(&marker, 8.0 + depth * 16.0, fmt(size, false, false, false, false));
+            }
+            Event::End(TagEnd::Item) => {
+                flush!();
+            }
+            Event::Start(Tag::CodeBlock(kind)) => {
+                flush!();
+                in_code = Some(match kind {
+                    pulldown_cmark::CodeBlockKind::Fenced(l) => l.to_string(),
+                    _ => String::new(),
+                });
+                code_buf.clear();
+            }
+            Event::End(TagEnd::CodeBlock) => {
+                let code = std::mem::take(&mut code_buf);
+                in_code = None;
+                egui::Frame::NONE
+                    .fill(Color32::from_rgb(0xf3, 0xf1, 0xf1))
+                    .stroke(t3_theme::hairline(&pal))
+                    .corner_radius(egui::CornerRadius::same(8))
+                    .inner_margin(egui::Margin::symmetric(12, 10))
+                    .show(ui, |ui| {
+                        ui.set_width(ui.available_width());
+                        ui.label(RichText::new(code.trim_end()).monospace().size(12.0).color(pal.text));
+                    });
+                ui.add_space(8.0);
+            }
+            Event::Start(Tag::Emphasis) => italic = true,
+            Event::End(TagEnd::Emphasis) => italic = quote > 0,
+            Event::Start(Tag::Strong) => bold = true,
+            Event::End(TagEnd::Strong) => bold = size > 13.0,
+            Event::Start(Tag::Link { .. }) => link = true,
+            Event::End(TagEnd::Link) => link = false,
+            Event::Start(Tag::Table(_)) => {
+                flush!();
+                in_table = true;
+                rows.clear();
+            }
+            Event::Start(Tag::TableHead) | Event::Start(Tag::TableRow) => {
+                cur_row = Vec::new();
+            }
+            Event::End(TagEnd::TableHead) | Event::End(TagEnd::TableRow) => {
+                rows.push(std::mem::take(&mut cur_row));
+            }
+            Event::Start(Tag::TableCell) => {
+                job = LayoutJob::default();
+            }
+            Event::End(TagEnd::TableCell) => {
+                cur_row.push(std::mem::take(&mut job));
+            }
+            Event::End(TagEnd::Table) => {
+                in_table = false;
+                let table = std::mem::take(&mut rows);
+                egui::Frame::NONE
+                    .stroke(t3_theme::hairline(&pal))
+                    .corner_radius(egui::CornerRadius::same(8))
+                    .inner_margin(egui::Margin::symmetric(0, 0))
+                    .show(ui, |ui| {
+                        egui::Grid::new(("t3_tbl", table.len()))
+                            .spacing(egui::vec2(0.0, 0.0))
+                            .min_col_width(110.0)
+                            .striped(false)
+                            .show(ui, |ui| {
+                                for (ri, r) in table.into_iter().enumerate() {
+                                    for cell in r {
+                                        egui::Frame::NONE
+                                            .inner_margin(egui::Margin::symmetric(10, 6))
+                                            .show(ui, |ui| {
+                                                let mut c = cell;
+                                                if ri == 0 {
+                                                    for s in c.sections.iter_mut() {
+                                                        s.format.color = Color32::from_rgb(0, 0, 0);
+                                                    }
+                                                }
+                                                ui.label(c);
+                                            });
+                                    }
+                                    ui.end_row();
+                                }
+                            });
+                    });
+                ui.add_space(8.0);
+            }
+            Event::Text(t) => {
+                if in_code.is_some() {
+                    code_buf.push_str(&t);
+                } else {
+                    job.append(&t, 0.0, fmt(size, bold, italic, false, link));
+                }
+            }
+            Event::Code(t) => job.append(&t, 0.0, fmt(size, bold, italic, true, link)),
+            Event::SoftBreak => job.append(" ", 0.0, fmt(size, bold, italic, false, link)),
+            Event::HardBreak => job.append("\n", 0.0, fmt(size, bold, italic, false, link)),
+            Event::Rule => {
+                flush!();
+                let (rect, _) = ui.allocate_exact_size(egui::vec2(ui.available_width(), 1.0), egui::Sense::hover());
+                ui.painter().rect_filled(rect, 0.0, pal.hairline);
+                ui.add_space(8.0);
+            }
+            _ => {}
         }
     }
+    flush!();
 }
 
 /// One transcript entry, styled the way T3 draws it: the user's message is a
@@ -5297,22 +5478,9 @@ fn t3_message(ui: &mut egui::Ui, role: &str, text: &str) {
             self.fetch_run_diff(ctx, selected_id, run_id);
         }
 
-        ui.separator();
-        ui.horizontal(|ui| {
-            ui.label(RichText::new(self.tr("transcript")).strong());
-            if running {
-                ui.colored_label(status_color("running"), "Live — polling");
-            }
-            let count = self
-                .snapshot
-                .as_ref()
-                .filter(|snapshot| snapshot.thread.id == selected_id)
-                .map_or(0, |snapshot| snapshot.messages.len());
-            ui.label(format!("{count} messages"));
-        });
-
         egui::ScrollArea::vertical()
             .id_salt("transcript")
+            .scroll_bar_visibility(egui::scroll_area::ScrollBarVisibility::AlwaysHidden)
             .auto_shrink([false, false])
             .stick_to_bottom(true)
             .show(ui, |ui| {

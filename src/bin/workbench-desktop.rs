@@ -6300,6 +6300,10 @@ fn t3_message(ui: &mut egui::Ui, role: &str, text: &str) {
             && !has_nul
             && !self.busy("send")
             && self.ready();
+        let provider_ok = self
+            .providers
+            .iter()
+            .any(|provider| provider.id == thread.provider && provider.available);
         let model_label = thread
             .model
             .as_deref()
@@ -6342,6 +6346,18 @@ fn t3_message(ui: &mut egui::Ui, role: &str, text: &str) {
                         }
                         let (r, _) = ui.allocate_exact_size(egui::vec2(16.0, 16.0), egui::Sense::hover());
                         icons::paint(ui.painter(), r, icons::MIC, pal.text_muted, 2.0);
+                        // T3 tags a model that the host cannot actually start,
+                        // and the tag reflects the provider list the server
+                        // reported, not a static label.
+                        if !provider_ok {
+                            egui::Frame::NONE
+                                .stroke(egui::Stroke::new(1.0, pal.hairline))
+                                .corner_radius(egui::CornerRadius::same(4))
+                                .inner_margin(egui::Margin::symmetric(5, 1))
+                                .show(ui, |ui| {
+                                    ui.label(RichText::new("Unavailable").size(10.0).color(pal.text_muted));
+                                });
+                        }
                         ui.label(RichText::new(&model_label).size(12.0).color(pal.text_muted));
                     });
                 });

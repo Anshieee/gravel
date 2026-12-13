@@ -5238,6 +5238,14 @@ fn t3_markdown(ui: &mut egui::Ui, text: &str) {
                 let tbl_h_key = egui::Id::new(("t3_tbl_h", table.len(), ui.id()));
                 let tbl_h: f32 = ui.data(|d| d.get_temp(tbl_h_key)).unwrap_or(0.0);
                 let tbl_bound = if tbl_h > 0.0 { tbl_h + 20.0 } else { 420.0 };
+                if std::env::var_os("WB_TABLE_COL_DEBUG").is_some() {
+                    eprintln!(
+                        "table bound probe: rows={} tbl_h={:.1} bound={:.1}",
+                        table.len(),
+                        tbl_h,
+                        tbl_bound
+                    );
+                }
                 let tbl_top = ui.cursor().min;
                 let tbl_out = ui
                     .scope_builder(
@@ -5438,6 +5446,8 @@ fn t3_markdown(ui: &mut egui::Ui, text: &str) {
                                 c.wrap.break_anywhere = longest > inner + 0.5;
                                 let galley = ui.painter().layout_job(c);
                                 let cell_h = galley.size().y + pad_v * 2.0;
+                                let galley_h = galley.size().y;
+                                let galley_lines = galley.rows.len();
                                 let (rect, _) = ui.allocate_exact_size(
                                     egui::vec2(w, cell_h),
                                     egui::Sense::hover(),
@@ -5447,6 +5457,17 @@ fn t3_markdown(ui: &mut egui::Ui, text: &str) {
                                     galley,
                                     pal.text,
                                 );
+                                if std::env::var_os("WB_TABLE_COL_DEBUG").is_some() {
+                                    eprintln!(
+                                        "cell probe: row={} col={} rect={:?} cell_h={:.1} galley_h={:.1} lines={}",
+                                        ri,
+                                        ci,
+                                        rect,
+                                        cell_h,
+                                        galley_h,
+                                        galley_lines
+                                    );
+                                }
                                 cell_rects.push((ri, ci, rect));
                             }
                         });

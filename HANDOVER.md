@@ -955,3 +955,13 @@ allocated rect, the table's `tbl_bound`, and the painted alpha ramp's y range,
 then compare the pixel at the cut row against the card colour. T3's side needs
 the same question answered in the source first: whether its body row grows to
 fit a wrapped cell or sets a height with overflow visible.
+
+**The probe did not fire, and that is the finding.** With the new prints in and
+a fresh binary (`2fd62cd53d80`), a 1100 capture logged 2916 `card probe`, 2916
+`table bar probe` and 2916 `transcript probe` lines and **zero `cell probe` or
+`table bound probe` lines**. So the table drawn inside the collapsed card is
+not produced by the cell loop at `workbench-desktop.rs:5439` that the column
+rule was built in - that loop belongs to the expanded path (or to a branch the
+collapsed card never enters). Before measuring any bound, the next run finds
+which function paints the collapsed card's table; the clip hypothesis is
+unchanged, but it has to be tested where that table is actually laid out.

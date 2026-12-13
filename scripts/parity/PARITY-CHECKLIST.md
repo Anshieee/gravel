@@ -31,7 +31,7 @@ Reference frames: `s02-thread-default`, `f01-footer-default`,
 
 | Element | State | Evidence |
 | --- | --- | --- |
-| User message card, collapsed, clamped with fade | done | `type1-collapsed` vs `wide-t3-collapsed`: the clamp engages, the card's frame rect is 160 px tall (y 100..260) against T3's 160 (138..297); content measures full_h=411 against the 140 px content clamp, so the fade and "Show full message" sit on a real clamp |
+| User message card, collapsed, clamped with fade | REOPENED: the clamp is right but the fade does not read. The frame rect is 160 px (y 100..260) against T3's 160, so the height holds; but in `fade-compare` T3's last table row washes out into the card with "Show full message" in clear padding below it, while ours shows the row at full strength with the label on the cut. Two claims, only the first proven |
 | "Show full message" control on the collapsed card | done | `collapse5` |
 | Expanded card, content stacked in the column | done | `less2-expanded` |
 | Wide table clipped and scrolled inside the card | done | `bar7`, `wide-t3-table2`; bar drags both ways, `clean-bar-before`, `clean-bar-left` |

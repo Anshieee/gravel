@@ -330,6 +330,19 @@ Harness: `/tmp/pillcap.py TAG W H [CY EX EY]` takes the hidden, visible and
 after-click frames and prints the pill probe; EX/EY are the expand click for
 that window size (980,244 at 1100x780; 910,244 at 980x720).
 
+**Reopened at the end of run 7, do this first:** the collapsed card's fade. The
+clamp is right (160 px) but the fade does not read like T3's: T3's last table row
+washes out into the card with "Show full message" in clear padding below the
+fade, ours keeps the row at full strength with the label on the cut
+(`/downloads/parity/fade-compare.png`, T3 top). The fade is painted from
+`bubble.bottom() - 44` in 22 alpha steps inside `if frame.inner`; find out why it
+is invisible there. Also owed: T3 re-captured with the current eight-column
+fixture at the same scroll position, because the reference frame `wide-t3-collapsed`
+carries a two-column "col a / col b" table and a matched capture cannot pair two
+different fixtures. The pixel-diff metric needs two numbers, any disagreement and
+the structural one, and it is dominated by 1-2 px vertical misalignment, so the
+region numbers stay the proof.
+
 ## Run 6 (Dec 13): the markdown type size, and the clamp that finally engages
 
 Two changes, one build, binary `e57948682d58` (sha written to `/tmp/cap/bin.sha`

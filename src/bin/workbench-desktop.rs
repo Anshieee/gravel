@@ -5326,6 +5326,13 @@ fn t3_markdown(ui: &mut egui::Ui, text: &str, table_surface: Color32) {
                     // reproduces T3 exactly, including the case where its table
                     // still comes out wider than the lane and is clipped: the
                     // floor sum is then what decides the width.
+                    // ScrollArea expands its paint clip by the egui widget
+                    // margin. T3 clips content at the viewport itself, before
+                    // the sibling overlay thumb is painted.
+                    let mut table_clip = ui.clip_rect();
+                    table_clip.min.x = table_clip.min.x.max(tbl_top.x);
+                    table_clip.max.x = table_clip.max.x.min(tbl_top.x + tbl_avail);
+                    ui.set_clip_rect(table_clip);
                     let ncol = table.iter().map(|r| r.len()).max().unwrap_or(0);
                     let rem = 16.0_f32;
                     let pad_x = 0.75 * rem;
@@ -5472,22 +5479,24 @@ fn t3_markdown(ui: &mut egui::Ui, text: &str, table_surface: Color32) {
                     ] {
                         let fade = hidden.min(24.0);
                         if fade < 0.25 { continue; }
-                        let steps = fade.ceil() as u32;
-                        for step in 0..steps {
-                            let d0 = fade * step as f32 / steps as f32;
-                            let d1 = fade * (step + 1) as f32 / steps as f32;
-                            let x0 = edge + inward * d0;
-                            let x1 = edge + inward * d1;
-                            let span = egui::Rect::from_min_max(
-                                egui::pos2(x0.min(x1),visible.top()),
-                                egui::pos2(x0.max(x1),visible.bottom()),
-                            ).intersect(visible);
-                            if span.is_positive() {
-                                let a = ((1.0 - (d0 + d1) / (2.0 * fade)) * 255.0).round() as u8;
-                                ui.painter().rect_filled(span, 0.0,
-                                    Color32::from_rgba_unmultiplied(surface.r(),surface.g(),surface.b(),a));
-                            }
+                        // A single quad gives continuous alpha interpolation.
+                        // Scissor rounding can retain a boundary pixel, so keep
+                        // full coverage for half a device pixel outside the edge.
+                        let guard = 0.5 / ui.ctx().pixels_per_point();
+                        let mut mesh = egui::Mesh::default();
+                        for (x, color) in [
+                            (edge - inward * guard, surface),
+                            (edge, surface),
+                            (edge + inward * fade, Color32::TRANSPARENT),
+                        ] {
+                            mesh.colored_vertex(egui::pos2(x, visible.top()), color);
+                            mesh.colored_vertex(egui::pos2(x, visible.bottom()), color);
                         }
+                        mesh.add_triangle(0, 1, 2);
+                        mesh.add_triangle(2, 1, 3);
+                        mesh.add_triangle(2, 3, 4);
+                        mesh.add_triangle(4, 3, 5);
+                        ui.painter().add(egui::Shape::mesh(mesh));
                     }
                 }
                 if max_offset > 0.5 && width > 8.0 {

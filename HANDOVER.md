@@ -1284,3 +1284,39 @@ header 30px, pre 13px/17.875px mono and 12.8px/14.4px block/inline padding,
 New T3 frames: `/tmp/cap/run12-t3-fence-{rest,wrap-toggled,composer-focused}.png`.
 The Gravel baseline only has a 12px box, with no wrap/copy controls in its top
 row. Compare with the new dedicated fixture, not the old screenshot names.
+
+
+### Narrow follow-ups after the paired review
+
+Separate 1440 frames are verified. Full-file SHA prefixes: T3 1100x780
+`7d7af3f7b982`, 1440x900 `52ddb4a4c7d4`; Gravel 1100x780 `0087ed832ae4`,
+1440x900 `6533d3030b03`. The 614px centered crops happen to match byte-for-byte
+because the whole 736px capped lane translates by exactly 170px. Wide 1440
+frames were inspected separately; 52px topbar height is verified but its
+breadcrumb, controls and sidebar are decidedly not yet visually matched.
+
+Priority: horizontal fade first. It is visible as a clean fade on the edge
+in T3 and an obvious mid-glyph hard cut in Gravel. `MarkdownTable.tsx:75`
+enables scrollFade; `scroll-area.tsx:71-74` sets each edge's mask length to
+min(24px, remaining overflow on that edge). The thumb is a sibling and does
+not fade with glyphs (`:89-95`). An initial Gravel draft composites the flat
+user/assistant surface at the viewport edges before drawing the thumb; it is
+not exact on non-flat surfaces. Review at 0, intermediate and max offset;
+no-overflow table must be unchanged. Test long/short tables, expanded/collapsed,
+keyboard-focus behavior (T3 focus-visible removes its mask), pointer drag,
+and last-row ink. Candidate capture logs `/tmp/cap/run12-build-edge.log`,
+`run12-edge.log`; stats `python3 /tmp/t3ref/run12-edge-stats.py`. Compare edge
+notes strip at 1100 and 1440: reference `[38, 82.7, 143.7, 195.7]` at
+successive 6px windows, prior hard cut `[25, 25, 59.3, 86]`.
+
+Plain fence scaffold is isolated on local `parity/run12-fence-wip` at
+`9484ee8`, binary `/tmp/t3ref/run12-fence-bin` (`e50ca68a10e8`). The wrap button
+really changes between a multirow body and a single scrolling line; new
+images `run12-ours-fence-scaffold-{rest,wrap,focus}.png`. Not a parity claim:
+Gravel splits at arbitrary characters, needs word-boundary-first behavior,
+copy output and overflow interaction are unverified, and the glyph/fill and
+header title differ. T3 fence captures show a black occluded strip at the
+left of the crop despite valid DOM measurements, so redo those pixels on an
+unoccluded display before trusting them. The composer change only sets a 16px
+radius; the matched fence/composer unit is open. Do not merge this branch as
+finished. No GitHub push.

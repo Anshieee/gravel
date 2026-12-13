@@ -55,6 +55,8 @@
 
 #[path = "../t3_theme.rs"]
 mod t3_theme;
+#[path = "../markdown_measure.rs"]
+mod markdown_measure;
 #[path = "../icons.rs"]
 mod icons;
 #[path = "../provider_registry.rs"]
@@ -4471,7 +4473,7 @@ impl DesktopApp {
             .filter(|d| d.id > self.awareness_seen_id)
             .count();
         let resp = egui::Frame::NONE
-            .inner_margin(egui::Margin::symmetric(16, 13))
+            .inner_margin(egui::Margin::symmetric(16, 12))
             .show(ui, |ui| {
                 ui.horizontal(|ui| {
                     if let Some(project) = &project {
@@ -5211,7 +5213,25 @@ fn t3_markdown(ui: &mut egui::Ui, text: &str) {
             }
             Event::End(TagEnd::Table) => {
                 in_table = false;
-                let table = std::mem::take(&mut rows);
+                let mut table = std::mem::take(&mut rows);
+                for (ri, row) in table.iter_mut().enumerate() {
+                    for job in row {
+                        for section in &mut job.sections {
+                            let format = &mut section.format;
+                            if format.font_id.family != egui::FontFamily::Monospace {
+                                // ChatMarkdown.tsx:2392 leading-relaxed: 14px * 1.625.
+                                format.line_height = Some(22.75);
+                                if ri == 0 && format.font_id.family == egui::FontFamily::Proportional {
+                                    // T3's th uses weight 600 (index.css:2487-2491).
+                                    format.font_id.family = egui::FontFamily::Name(t3_theme::TABLE_SEMIBOLD.into());
+                                }
+                            }
+                            if format.color == pal.text {
+                                format.color = t3_theme::MARKDOWN_TABLE_INK;
+                            }
+                        }
+                    }
+                }
                 // T3 scrolls a wide table inside the message card instead of
                 // widening it: horizontal scroll, no auto-shrink, bounded by
                 // the column the markdown was given.
@@ -5314,47 +5334,18 @@ fn t3_markdown(ui: &mut egui::Ui, text: &str) {
                     let cell_max = 24.0 * rem;
                     let pad_l = |ci: usize| if ci == 0 { 0.0 } else { pad_x };
                     let pad_r = |ci: usize| if ci + 1 >= ncol { 0.0 } else { pad_x };
-                    // CSS breaks lines at whitespace and after hyphens, so a
-                    // hyphenated host name is not one unbreakable word.
-                    fn t3_words(text: &str) -> Vec<String> {
-                        let mut out = Vec::new();
-                        let mut cur = String::new();
-                        for ch in text.chars() {
-                            cur.push(ch);
-                            if ch.is_whitespace() || ch == '-' {
-                                out.push(std::mem::take(&mut cur));
-                            }
-                        }
-                        if !cur.is_empty() {
-                            out.push(cur);
-                        }
-                        out
-                    }
+                    // Use the font's shaped advances for intrinsic widths;
+                    // egui deliberately does not run OpenType GPOS shaping.
+                    let jobs: Vec<Vec<_>> = table.iter().map(|row| row.iter().map(|job| {
+                        markdown_measure::MeasuredJob::new(job, t3_theme::table_font_bytes)
+                    }).collect()).collect();
                     let mut nat = vec![0.0_f32; ncol];
                     let mut flo = vec![0.0_f32; ncol];
-                    for row in &table {
+                    for row in &jobs {
                         for (ci, job) in row.iter().enumerate() {
-                            if ci >= ncol {
-                                break;
-                            }
-                            let mut j = job.clone();
-                            j.wrap.max_width = 100000.0;
-                            j.wrap.break_anywhere = false;
-                            let one = ui.painter().layout_job(j).size().x;
-                            nat[ci] = nat[ci].max(one);
-                            let font = job
-                                .sections
-                                .first()
-                                .map(|s| s.format.font_id.clone())
-                                .unwrap_or_else(|| egui::FontId::proportional(14.0));
-                            for word in t3_words(&job.text) {
-                                let w = ui
-                                    .painter()
-                                    .layout_no_wrap(word, font.clone(), pal.text)
-                                    .size()
-                                    .x;
-                                flo[ci] = flo[ci].max(w);
-                            }
+                            let (natural, floor) = job.intrinsic_widths();
+                            nat[ci] = nat[ci].max(natural);
+                            flo[ci] = flo[ci].max(floor);
                         }
                     }
                     for ci in 0..ncol {
@@ -5390,42 +5381,20 @@ fn t3_markdown(ui: &mut egui::Ui, text: &str) {
                     let mut row_tops: Vec<f32> = Vec::new();
                     let mut cell_rects: Vec<(usize, usize, egui::Rect)> = Vec::new();
                     let tbl_left = ui.cursor().min.x;
-                    for (ri, row) in table.iter().enumerate() {
+                    for (ri, row) in jobs.iter().enumerate() {
                         let pad_v = if ri == 0 { pad_head_y } else { pad_y };
-                        ui.horizontal_top(|ui| {
-                            ui.spacing_mut().item_spacing.x = 0.0;
+                        ui.scope(|ui| {
+                            ui.spacing_mut().item_spacing = egui::Vec2::ZERO;
+                            ui.horizontal_top(|ui| {
                             for (ci, cell) in row.iter().enumerate() {
                                 let w = widths.get(ci).copied().unwrap_or(0.0);
                                 let (pl, pr) = (pad_l(ci), pad_r(ci));
                                 let inner = (w - pl - pr).max(1.0);
-                                let mut c = cell.clone();
-                                for section in &mut c.sections {
-                                    if section.format.color == pal.text {
-                                        section.format.color = t3_theme::MARKDOWN_TABLE_INK;
-                                    }
+                                let job = cell.lines(inner);
+                                if col_debug {
+                                    eprintln!("wrap probe: row={} col={} inner={:.2} {:?}",ri,ci,inner,job.text);
                                 }
-                                c.wrap.max_width = inner;
-                                // egui breaks only at whitespace; a word longer
-                                // than the column would bleed into the next cell,
-                                // where T3 breaks it (at a hyphen, or inside the
-                                // word). Break inside the word only when it does
-                                // not fit, so ordinary text still wraps at spaces.
-                                let font = c
-                                    .sections
-                                    .first()
-                                    .map(|s| s.format.font_id.clone())
-                                    .unwrap_or_else(|| egui::FontId::proportional(14.0));
-                                let longest = t3_words(&c.text)
-                                    .into_iter()
-                                    .map(|word| {
-                                        ui.painter()
-                                            .layout_no_wrap(word, font.clone(), pal.text)
-                                            .size()
-                                            .x
-                                    })
-                                    .fold(0.0_f32, f32::max);
-                                c.wrap.break_anywhere = longest > inner + 0.5;
-                                let galley = ui.painter().layout_job(c);
+                                let galley = ui.painter().layout_job(job);
                                 let cell_h = galley.size().y + pad_v * 2.0;
                                 let galley_h = galley.size().y;
                                 let galley_lines = galley.rows.len();
@@ -5452,17 +5421,18 @@ fn t3_markdown(ui: &mut egui::Ui, text: &str) {
                                 }
                                 cell_rects.push((ri, ci, rect));
                             }
+                            });
                         });
-                        row_tops.push(ui.cursor().top());
+                        row_tops.push(ui.min_rect().bottom() + 0.5);
+                        // The 1px collapsed row separator is a layout border;
+                        // egui already advances the parent by its item spacing.
+                        ui.add_space(1.0 - ui.spacing().item_spacing.y);
+
                     }
-                    let bottom = ui.cursor().top();
-                    // T3 draws no outer border: only the row bottom borders,
-                    // and none under the last row.
+                    // T3 puts a bottom border on every tbody td (index.css:2493-2495).
                     let xr = egui::Rangef::new(tbl_left, tbl_left + table_w);
-                    for y in row_tops.iter().copied() {
-                        if y < bottom - 0.5 {
-                            ui.painter().hline(xr, y, t3_theme::hairline(&pal));
-                        }
+                    for y in row_tops {
+                        ui.painter().hline(xr, y, t3_theme::hairline(&pal));
                     }
                     if col_debug {
                         for (ri, ci, r) in &cell_rects {
@@ -5657,25 +5627,15 @@ fn t3_message(
                 // the clamp lands on a top-down ui.
                 let mut shown: Option<egui::InnerResponse<bool>> = None;
                 ui.vertical(|ui| {
-                // T3's bubble is p-3 (12 px) on every side; the expanded
-                // path keeps the 10 px vertical it was verified with so this
-                // change stays inside the collapsed card.
-                let inner_margin = if expanded {
-                    egui::Margin::symmetric(14, 10)
-                } else {
-                    egui::Margin {
-                        left: 14,
-                        right: 14,
-                        top: 12,
-                        bottom: 12,
-                    }
-                };
+                // The user surface uses p-3; both expanded and collapsed
+                // share this same 12px content padding (TimelineUserMessageRow.tsx).
+                let inner_margin = egui::Margin::same(12);
                 let frame = egui::Frame::NONE
                     .fill(pal.bubble)
                     .corner_radius(egui::CornerRadius::same(12))
                     .inner_margin(inner_margin)
                     .show(ui, |ui| {
-                        ui.set_width(bubble_w - 28.0);
+                        ui.set_width(bubble_w - 24.0);
                         if expanded {
                             // The bubble frame is created inside a horizontal
                             // layout, so its content ui lays children out
@@ -5683,7 +5643,7 @@ fn t3_message(
                             // The collapsed path below builds an explicit
                             // top-down child for the same reason; the expanded
                             // path has to do it too.
-                            let w = bubble_w - 28.0;
+                            let w = bubble_w - 24.0;
                             // T3 puts "Show less" bottom-right inside the card,
                             // muted and body-size, on the card padding. It has
                             // to live inside the same vertical child as the
@@ -5825,11 +5785,11 @@ fn t3_message(
                             let clip_h = if fold_now { CLAMP_CONTENT } else { measure_h };
                             let region = egui::Rect::from_min_size(
                                 top,
-                                egui::vec2(bubble_w - 28.0, clip_h),
+                                egui::vec2(bubble_w - 24.0, clip_h),
                             );
                             let measure = egui::Rect::from_min_size(
                                 top,
-                                egui::vec2(bubble_w - 28.0, measure_h),
+                                egui::vec2(bubble_w - 24.0, measure_h),
                             );
                             let mut child = ui.new_child(
                                 egui::UiBuilder::new()
@@ -5876,7 +5836,7 @@ fn t3_message(
                             ui.allocate_rect(
                                 egui::Rect::from_min_size(
                                     top,
-                                    egui::vec2(bubble_w - 28.0, used_h),
+                                    egui::vec2(bubble_w - 24.0, used_h),
                                 ),
                                 egui::Sense::hover(),
                             );
@@ -5936,7 +5896,8 @@ fn t3_message(
                     let steps = if skip_fade { 0 } else { steps };
                     for step in 0..steps {
                         let t = (step + 1) as f32 / steps as f32;
-                        let alpha = (t * 255.0) as u8;
+                        // The CSS gradient is sampled at pixel centers.
+                        let alpha = ((step as f32 + 0.5) / steps as f32 * 255.0).round() as u8;
                         let y0 = fade_end - fade_h + fade_h * (step as f32 / steps as f32);
                         let y1 = fade_end - fade_h + fade_h * t;
                         ui.painter().rect_filled(
@@ -6481,15 +6442,15 @@ fn t3_footer(
         // The column width has to be known outside the scroll area's closure:
         // the "Scroll to end" pill is centred on the column.
         // T3 centres the content lane in the timeline's scroll container and
-        // caps it at 46rem = 736 px (.chat-content-lane: margin-inline auto,
-        // max-width var(--chat-content-max-width), index.css:1051-1057, value
-        // at :143). The container's inline padding is 48 px less the 4 px
-        // timeline gutter (:2815-2852), so the lane is the panel minus 88 px,
-        // capped, and centred. At 1100 that puts the lane's left edge at 314,
-        // which is exactly where T3's assistant body ink starts.
+        // caps it at 46rem = 736px (index.css:143,1051-1057). The timeline
+        // reserves a stable gutter on both sides (MessagesTimeline.tsx:1800).
+        // Its CSS subtracts that same gutter from padding (ChatCanvas.tsx:135-137;
+        // index.css:2815-2852), making the net inset 48px at this breakpoint.
+        // The central panel has already taken 8px at each edge, so 40px more
+        // per side reproduces T3's total inset. 980: 724 - 96 = 628px.
         let panel_left = ui.max_rect().left();
         let panel_w = ui.available_width();
-        let col_w = (panel_w - 88.0)
+        let col_w = (panel_w - 80.0)
             .min(t3_theme::CONTENT_LANE_MAX)
             .max(320.0);
         let col_left = panel_left + (panel_w - col_w) * 0.5;
@@ -7835,9 +7796,14 @@ impl egui_software_backend::App for DesktopApp {
                 self.ui_menu_bar(ui, ctx);
             });
         }
-        egui::TopBottomPanel::top("top_bar").show(ctx, |ui| {
-            self.ui_top_bar(ui, ctx);
-        });
+        let mut top_bar = egui::TopBottomPanel::top("top_bar");
+        if self.connected {
+            // ChatView's header has a fixed block size; avoid counting the
+            // toolkit's outer panel padding as part of the transcript inset.
+            top_bar = top_bar.exact_height(t3_theme::HEADER_HEIGHT)
+                .frame(egui::Frame::NONE.fill(t3_theme::LIGHT.page));
+        }
+        top_bar.show(ctx, |ui| self.ui_top_bar(ui, ctx));
         egui::SidePanel::left("sidebar")
             .exact_width(t3_theme::SIDEBAR_WIDTH)
             .resizable(false)

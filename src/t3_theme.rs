@@ -53,7 +53,9 @@ pub const COMPOSER_WIDTH: f32 = 733.0;
 /// `.chat-content-lane` at :1051-1057).
 pub const CONTENT_LANE_MAX: f32 = 736.0;
 pub const COMPOSER_HEIGHT: f32 = 109.0;
-pub const HEADER_HEIGHT: f32 = 50.0;
+/// ChatView.tsx:4010-4023 sizes the desktop header with this token.
+/// index.css:131,171: 52px by default; native titlebar height is floored at 40px.
+pub const HEADER_HEIGHT: f32 = 52.0;
 pub const TRANSCRIPT_LEFT: f32 = 313.0;
 /// Inset from the scroll viewport's left edge to the transcript column.
 /// Measured: T3's assistant body ink starts at x=314 and the column's text
@@ -120,6 +122,20 @@ pub fn bold(size: f32) -> egui::FontId {
     egui::FontId::new(size, egui::FontFamily::Name("Inter-Bold".into()))
 }
 
+pub(crate) const TABLE_SEMIBOLD: &str = "Inter-Table-600";
+
+pub(crate) fn table_font_bytes(font: &egui::FontId) -> &'static [u8] {
+    use egui::FontFamily;
+    match &font.family {
+        FontFamily::Monospace => include_bytes!("../assets/fonts/DejaVuSansMono.ttf"),
+        FontFamily::Name(which) if which.as_ref() == TABLE_SEMIBOLD =>
+            include_bytes!("../assets/fonts/Inter-Table-600.ttf"),
+        FontFamily::Name(which) if which.as_ref() == "Inter-Bold" =>
+            include_bytes!("../assets/fonts/Inter-Bold.ttf"),
+        _ => include_bytes!("../assets/fonts/Inter-Regular.ttf"),
+    }
+}
+
 pub fn medium(size: f32) -> egui::FontId {
     egui::FontId::new(size, egui::FontFamily::Name("Inter-Medium".into()))
 }
@@ -131,7 +147,8 @@ pub fn medium(size: f32) -> egui::FontId {
 pub fn install_fonts(ctx: &egui::Context) {
     use egui::{FontData, FontDefinitions, FontFamily};
     let mut fonts = FontDefinitions::default();
-    let faces: [(&str, &[u8]); 5] = [
+    let faces: [(&str, &[u8]); 6] = [
+        (TABLE_SEMIBOLD, include_bytes!("../assets/fonts/Inter-Table-600.ttf")),
         ("Inter-Regular", include_bytes!("../assets/fonts/Inter-Regular.ttf")),
         ("Inter-Medium", include_bytes!("../assets/fonts/Inter-Medium.ttf")),
         ("Inter-Bold", include_bytes!("../assets/fonts/Inter-Bold.ttf")),
@@ -214,5 +231,8 @@ pub fn install_fonts(ctx: &egui::Context) {
     fonts
         .families
         .insert(FontFamily::Name("Inter-Medium".into()), vec!["Inter-Medium".into(), "Inter-Regular".into()]);
+    fonts.families.insert(FontFamily::Name(TABLE_SEMIBOLD.into()), vec![
+        TABLE_SEMIBOLD.into(), "Inter-Bold".into(), "Inter-Regular".into(),
+    ]);
     ctx.set_fonts(fonts);
 }

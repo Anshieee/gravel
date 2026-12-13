@@ -8,7 +8,7 @@ publish = false
 default-run = "workbench"
 
 [features]
-desktop = ["dep:egui_software_backend", "dep:egui", "dep:image", "dep:tokio-tungstenite"]
+desktop = ["dep:egui_software_backend", "dep:egui", "dep:image", "dep:tokio-tungstenite", "dep:rustybuzz", "dep:unicode-linebreak"]
 
 [[bin]]
 name = "workbench-desktop"
@@ -24,6 +24,8 @@ base64 = "0.22"
 clap = { version = "4.5", features = ["derive", "env"] }
 directories = "6.0"
 egui = { version = "0.34", optional = true }
+rustybuzz = { version = "0.20.1", optional = true }
+unicode-linebreak = { version = "0.1.5", optional = true }
 egui_software_backend = { version = "0.0.3", optional = true }
 image = { version = "0.25", default-features = false, features = ["png"], optional = true }
 getrandom = "0.4"

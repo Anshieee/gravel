@@ -4477,14 +4477,22 @@ impl DesktopApp {
             .show(ui, |ui| {
                 ui.horizontal(|ui| {
                     if let Some(project) = &project {
-                        ui.label(RichText::new(&project.name).color(p.text).size(13.0));
-                        ui.label(RichText::new("/").color(p.text_muted).size(13.0));
+                        ui.label(
+                            RichText::new(&project.name)
+                                .font(t3_theme::medium(14.0))
+                                .color(p.text_muted),
+                        );
+                        ui.label(RichText::new("/").color(p.text_muted).size(14.0));
                     }
                     let label = match &title {
                         Some(t) => t.title.clone(),
                         None => "T3 Code".to_string(),
                     };
-                    ui.label(RichText::new(label).color(p.text).size(13.0).strong());
+                    ui.label(
+                        RichText::new(label)
+                            .font(t3_theme::medium(14.0))
+                            .color(p.text),
+                    );
                     ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                         if ui
                             .add(
@@ -4843,7 +4851,10 @@ impl DesktopApp {
                             thread.title.clone()
                         };
                         if ui
-                            .selectable_label(selected, RichText::new(title).strong())
+                            .selectable_label(
+                                selected,
+                                RichText::new(title).font(t3_theme::medium(14.0)),
+                            )
                             .clicked()
                         {
                             clicked_thread = Some(thread.id);

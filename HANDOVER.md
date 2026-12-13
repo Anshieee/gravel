@@ -1540,3 +1540,13 @@ circle rather than a glyph; that one call site moves to a new `fill_dark`
 field pinned at the old `#0a0a0a`, so an unmeasured control does not ride on a
 token that just moved. Icons read `text_muted` and land on zinc-500, which is
 T3's own `--icon-muted`. No geometry, no glyph coverage, no layout change.
+
+### Type sizes and weights
+
+Second half of the token fix, split from the colour commit so a regression
+shows which axis caused it. Header breadcrumb project, header "/" and header
+thread title move from 13px to T3's 14px, the project to `text_muted` at
+weight 500 and the title to weight 500; the sidebar thread title drops
+`RichText::strong()` (Inter-Bold 700) for `Inter-Medium` at 14px. T3 computes
+500 on both titles and on the breadcrumb project, and 400 on the "/" and on
+the composer placeholder, which egui already draws at body weight.

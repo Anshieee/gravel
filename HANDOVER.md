@@ -992,3 +992,32 @@ cut frame, and compare with the cell's absolute rect.
 Harness lesson worth more than the numbers: a probe behind an env var that the
 capture script does not set looks exactly like a code path that never runs.
 Check the flag before concluding anything about the path.
+
+## Run 11i (Dec 13): two defects, not one - truncation and a ramp that starts early
+
+Main re-read the same rows by per-row *minimum* instead of pixel counts, and the
+earlier "undimmed right up to the cut" reading was wrong:
+
+- ours, line 2 `homelab`, rows 764..768: min 87, 96, 103, 106, 114
+- T3, line 2, rows 187..197: min 113, 119, 126, 111, 112, 119, 126, 135, 142,
+  149, 157
+- for scale, line 1 minima are 10 (ours) and 25 (T3) - that is full strength.
+
+So **both sides fade the second line**, with a similar slope of about five
+levels a row. Two separate defects, and only one of them is the clip:
+
+1. **Truncation.** Ours stops after five of eleven rows, still at grey 114, and
+   goes straight to 236. Six rows of an already-faded line are missing. T3's
+   line runs its full eleven rows and reaches background at 198 with no hard
+   edge.
+2. **The ramp starts higher in ours.** Our line is already washed at its first
+   row (87 against a 10 full-strength baseline), so the ramp begins earlier than
+   T3's - fixing the clip leaves this in place.
+
+**Acceptance test for the element, changed accordingly:** not "the line is
+present" but "the whole line is present, with a wash comparable to T3's row for
+row". Accepted on the presence of ink alone, the ramp divergence walks through.
+
+**Next probe:** the card's clip rect, the fade overlay's rect, the cell's
+absolute rect on the cut frame, and the per-row minima at the cut on both
+sides, so the ramp's start can be located in the same units.

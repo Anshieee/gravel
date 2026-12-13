@@ -21,7 +21,9 @@ is larger than the unit count.
 
 - Units catalogued: 1 of 18
 - Elements catalogued: 14
-- Elements done: 11 (the wide-table element is REOPENED: its scroll-bar evidence predates the borderless frame)
+- Elements done: 10 (two REOPENED: the wide-table element, whose scroll-bar
+  evidence predates the borderless frame, and the assistant footer, which T3
+  hover-reveals and we drew always - see the row below)
 - Three-width row: still open. T3 is now clean at all three widths (card 230
   tall everywhere, toast gone, 1440 panel closed); our card is a fixed 589 wide
   where T3 takes 80% of the lane (502 at 980) and our lane is pinned left where
@@ -45,7 +47,7 @@ Reference frames: `s02-thread-default`, `f01-footer-default`,
 | Row hairlines under header and rows | drawn to T3's rule, unverified against T3 | `t7`: row bottom hairlines only, no outer border, none under the last row (the stroke and radius that drew the stray vertical rule are gone) |
 | "Show less" placement and both directions | done | `less2-expanded`, `fix-a`, `fix-b` |
 | Assistant message body | done | `type1-collapsed` vs `f01`: the same body line is 389 px against T3's 388, "What I did" 77 against 75, paragraph pitch 22, bullet pitch 26/27. Body is 14 px and H3 16 px |
-| Assistant footer: copy icon, branch icon, timestamp | done, including T3's day-aware stamp (`yesterday at 5:33 PM` for the previous day, numeric date older, bare time today; `timestampFormat.ts:271-291`) - `t9` vs `t3w8-1100x780`; drawn to T3's pixels, action pending feature: copy wired to the clipboard, branch has no fork behind it yet | `foot2-away`, `foot2-asst-copy-hover` vs `f01` |
+| Assistant footer: copy icon, branch icon, timestamp | REOPENED: T3's assistant footer is `opacity-0` unless the assistant group is hovered or focused (`TimelineAssistantRows.tsx:244`), so it is hover-revealed with its space reserved - our `foot2-away` evidence was taken against a hover frame (`f01`) and no longer holds. Hover-reveal implemented in run 11; needs both states captured. Earlier, including T3's day-aware stamp (`yesterday at 5:33 PM` for the previous day, numeric date older, bare time today; `timestampFormat.ts:271-291`) - `t9` vs `t3w8-1100x780`; drawn to T3's pixels, action pending feature: copy wired to the clipboard, branch has no fork behind it yet | `foot2-away`, `foot2-asst-copy-hover` vs `f01` |
 | User footer: timestamp, copy, link glyph | done, day-aware stamp verified (`t9`: 863..918 / 923..932 / 938..961 / 967..982 against T3's 864..917 / 922..931 / 937..960 / 967..982); drawn to T3's pixels, action pending feature: copy wired, link has no message-link feature behind it yet | `foot2-user-hover`, `foot2-user-copy-hover`, `foot2-user-link-hover` vs `f04-user-icons-hover` |
 | "Scroll to end" pill, hidden and visible states | done | `pill2-hidden` (at the end, pill absent), `pill2-visible` (scrolled up, pill drawn), `pill2-afterclick` (clicking it scrolls to the end: offset 0.0 -> 200.4 and the pill hides) vs `wide-t3-table2`; 107 x 22 px, centred on the column at 980, 1100 and 1440 (`pill980-visible`, `pill2-visible`, `pill1440-visible`), bottom edge 22-23 px above the composer |
 | Code fence rendering in the transcript | not built | `s01-fence`, `s11-fence-bottom` |
@@ -132,3 +134,13 @@ type size (14 px body, 16 px H3). `bar7`'s scrollbar comparison was re-taken
 after the column moved 17 px left: `bar9-bar-before`, `bar9-bar-right`,
 `bar9-bar-left`, offset 0.0 -> 146.8 -> 0.0, `vx0=471`, zero
 RECT-INVARIANT-FAIL.
+
+## Capture caveat: our own toast
+
+Our app draws a card-coloured toast ("Codex is not set up on ...") over the
+first card's top 51 px, exactly like T3's. Frames `t7`, `t9`, `t10` and
+`ours-1100` show the card starting at y 151 and a reader would conclude the
+transcript inset is 75 px; the card's real top is 100, which is what the
+transcript probe prints (`view=264.0,100.0`). Both harnesses now dismiss the
+toast by finding its close glyph and refuse to capture while the orange button
+is still on screen, so no future frame can measure short this way.

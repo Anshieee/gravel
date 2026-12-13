@@ -42,6 +42,10 @@ pub const LIGHT: Palette = Palette {
 /// Geometry measured off the same frames.
 pub const SIDEBAR_WIDTH: f32 = 256.0;
 pub const COMPOSER_WIDTH: f32 = 733.0;
+/// T3's content lane cap: `--chat-content-max-width: 46rem` at the fixture's
+/// 16 px root font size (apps/web/src/index.css:143, applied by
+/// `.chat-content-lane` at :1051-1057).
+pub const CONTENT_LANE_MAX: f32 = 736.0;
 pub const COMPOSER_HEIGHT: f32 = 109.0;
 pub const HEADER_HEIGHT: f32 = 50.0;
 pub const TRANSCRIPT_LEFT: f32 = 313.0;

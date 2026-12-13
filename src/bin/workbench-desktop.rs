@@ -5564,7 +5564,11 @@ fn t3_message(
             let mut toggle = false;
             let mut bubble_rect: Option<egui::Rect> = None;
             let available = ui.available_width();
-            let bubble_w = 589.0f32.min(available);
+            // T3's bubble is `max-w-[80%]` of the content lane
+            // (TimelineUserMessageRow.tsx:435), so it shrinks with the lane
+            // instead of sitting at a fixed 589: at a 620 px lane T3 measures
+            // 502, at 736 it measures 589.
+            let bubble_w = (available * 0.8).min(available);
             let pad = (available - bubble_w).max(0.0);
             ui.horizontal(|ui| {
                 ui.add_space(pad);
@@ -5883,12 +5887,24 @@ fn t3_message(
             false
         }
         "assistant" => {
+            let body_top = ui.cursor().min;
             Self::t3_markdown(ui, text);
+            let body = egui::Rect::from_min_max(body_top, ui.cursor().min);
+            // T3's assistant footer is `opacity-0` unless the assistant group
+            // is hovered or focused (TimelineAssistantRows.tsx:244:
+            // "opacity-0 ... focus-within:opacity-100
+            // group-hover/assistant:opacity-100"), so it is hover-revealed
+            // with its space always reserved - the same rule as the user row.
+            let zone = egui::Rect::from_min_max(
+                body.min,
+                egui::pos2(body.right(), body.bottom() + 24.0),
+            );
+            let show = ui.rect_contains_pointer(zone);
             // Body ink to footer ink is 17 px in T3; the label's trailing
             // space and egui's item spacing already add up to 18, so the row
             // pulls back one pixel to land on the measured gap.
             ui.add_space(-1.0);
-            Self::t3_footer(ui, "assistant", text, id, created_at, 0.0, true);
+            Self::t3_footer(ui, "assistant", text, id, created_at, 0.0, show);
             false
         }
         _ => {
@@ -6143,17 +6159,35 @@ fn t3_footer(
         } else {
             thread.title.clone()
         };
-        ui.horizontal(|ui| {
-            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                if ui
-                    .add(egui::Button::new(RichText::new("\u{22ef}").size(16.0)).frame(false))
-                    .on_hover_text("Thread actions")
-                    .clicked()
-                {
-                    self.thread_menu_open = !self.thread_menu_open;
-                }
-            });
-        });
+        // T3 keeps thread actions in the header, not in a row above the
+        // transcript: that row cost 44 px and put our first card 24 px below
+        // T3's. The control is the same, drawn as an overlay in the top-right
+        // corner of the transcript area so it consumes no layout height, and
+        // it sits outside the lane so nothing in the transcript covers it.
+        {
+            let avail = ui.available_rect_before_wrap();
+            let rect = egui::Rect::from_min_size(
+                egui::pos2(avail.right() - 34.0, avail.top() + 2.0),
+                egui::vec2(24.0, 24.0),
+            );
+            let resp = ui
+                .interact(rect, egui::Id::new("thread_actions"), egui::Sense::click())
+                .on_hover_cursor(egui::CursorIcon::PointingHand)
+                .on_hover_text("Thread actions");
+            let pal = &t3_theme::LIGHT;
+            ui.painter().text(
+                rect.center(),
+                egui::Align2::CENTER_CENTER,
+                // ASCII dots: the midline ellipsis glyph is not in the
+                // software backend's font and painted as tofu.
+                "...",
+                egui::FontId::proportional(16.0),
+                if resp.hovered() { pal.text } else { pal.text_muted },
+            );
+            if resp.clicked() {
+                self.thread_menu_open = !self.thread_menu_open;
+            }
+        }
         if self.thread_menu_open {
         ui.heading(title);
         let model = thread
@@ -6344,9 +6378,19 @@ fn t3_footer(
         let mut toggled_messages: Vec<i64> = Vec::new();
         // The column width has to be known outside the scroll area's closure:
         // the "Scroll to end" pill is centred on the column.
-        let col_left = ui.max_rect().left() + t3_theme::TRANSCRIPT_INSET;
-        let col_w = t3_theme::COMPOSER_WIDTH
-            .min((ui.available_width() - t3_theme::TRANSCRIPT_INSET).max(320.0));
+        // T3 centres the content lane in the timeline's scroll container and
+        // caps it at 46rem = 736 px (.chat-content-lane: margin-inline auto,
+        // max-width var(--chat-content-max-width), index.css:1051-1057, value
+        // at :143). The container's inline padding is 48 px less the 4 px
+        // timeline gutter (:2815-2852), so the lane is the panel minus 88 px,
+        // capped, and centred. At 1100 that puts the lane's left edge at 314,
+        // which is exactly where T3's assistant body ink starts.
+        let panel_left = ui.max_rect().left();
+        let panel_w = ui.available_width();
+        let col_w = (panel_w - 88.0)
+            .min(t3_theme::CONTENT_LANE_MAX)
+            .max(320.0);
+        let col_left = panel_left + (panel_w - col_w) * 0.5;
         let mut tr_sa = egui::ScrollArea::vertical()
             .id_salt("transcript")
             .scroll_bar_visibility(egui::scroll_area::ScrollBarVisibility::AlwaysHidden)
@@ -6390,13 +6434,18 @@ fn t3_footer(
                 // T3 reads in the same 733px column the composer uses, inset
                 // from the panel edge; the transcript is not full bleed.
                 ui.horizontal(|ui| {
-                    ui.add_space(t3_theme::TRANSCRIPT_INSET);
+                    ui.add_space((col_left - panel_left).max(0.0));
                     // T3's 733 px column is a maximum, not a constant: the
                     // width is derived above from the panel so a narrow window
                     // shrinks the column instead of running the card and the
                     // body text past the right edge (col-980).
                     ui.vertical(|ui| {
                         ui.set_max_width(col_w);
+                        // T3's timeline starts 24 px into the scroll box:
+                        // TIMELINE_LIST_HEADER `h-3 sm:h-4` = 16 px
+                        // (MessagesTimeline.tsx:187) plus the user row's
+                        // `pt-1 sm:pt-2` = 8 px (:1436).
+                        ui.add_space(24.0);
                         for message in &snapshot.messages {
                             let expanded = self.expanded_messages.contains(&message.id);
                             if Self::t3_message(
@@ -7710,9 +7759,26 @@ impl egui_software_backend::App for DesktopApp {
                     self.ui_composer(ui, ctx);
                 });
         }
-        egui::CentralPanel::default().show(ctx, |ui| {
-            self.ui_central(ui, ctx);
-        });
+        // T3's transcript starts directly under the header. The central
+        // panel's default frame added 10 px above it, which is what put our
+        // first card 14 px below T3's (90 against 76) after the actions row
+        // and the 24 px content pad had already landed. A centred lane's x
+        // does not depend on symmetric margins, so the horizontal geometry
+        // measured at all three widths is unaffected.
+        egui::CentralPanel::default()
+            .frame(
+                egui::Frame::NONE
+                    .fill(t3_theme::LIGHT.page)
+                    .inner_margin(egui::Margin {
+                        left: 8,
+                        right: 8,
+                        top: 0,
+                        bottom: 0,
+                    }),
+            )
+            .show(ctx, |ui| {
+                self.ui_central(ui, ctx);
+            });
         self.ui_awareness_window(ctx);
         self.ui_palette(ctx);
         self.ui_run_diff_window(ctx);

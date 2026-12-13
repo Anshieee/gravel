@@ -849,3 +849,50 @@ dismiss it the same way or the card measures short on our side too.
   `XOpenDisplay failed` without it.
 - T3's assistant footer is absent in these frames while ours is always drawn;
   recorded as an observation to check, not yet a claim.
+
+## Run 11c (Dec 13): lane, 80% bubble, inset and hover footer land; pair at 1100
+
+Binary `ef27a5170e57`, `/tmp/cap/bin.sha` rewritten after `Finished`, zero
+RECT-INVARIANT-FAIL at 1100 and 1440.
+
+**What the build changed** (each rule read from T3's source; file:line in the
+rules block above): the content lane is `min(panel_w - 88, 736)` and centred;
+the user bubble is 80 % of the lane; the `...` thread-actions control is an
+overlay in the transcript's top-right corner instead of a row above it, and the
+central panel's default 10 px top margin is gone; T3's 24 px timeline top pad
+sits inside the content; and the assistant footer is hover-revealed like the
+user row (`TimelineAssistantRows.tsx:244`).
+
+**Measured, ours against `t3w8-1100x780`** (same fixture, same scroll position,
+pointer parked at 700,300 on both sides so the hover-revealed user footer is in
+the same state):
+
+| region | T3 | ours | delta |
+| --- | --- | --- | --- |
+| user card | 457..1045 x 76..305 (589x230) | 457..1045 x 82..311 (589x230) | x and width exact, **+6 y** |
+| user footer ink | 863..1035, y 316..328 | 863..1035, y 323..334 | x exact, +7 y |
+| assistant line 1 | 315..703, y 357..370 | 311..701, y 364..377 | -4 x, +7 y |
+| "What I did" | 314..390, y 398..410 | 310..387, y 407..418 | -4 x, +9 y |
+| first bullet | 318..423, y 431..444 | 315..419, y 438..451 | -3 x, +7 y |
+| closing line | 318..428, y 484..494 | 315..424, y 490..500 | -3 x, +6 y |
+
+**At 1440 the card is 627..1215 x 82..311** against T3's 627..1215 x 76..305:
+the lane now moves with the window, which is what the 1440 row was missing.
+
+**Still open, with the cause named:** the uniform **+6 px** vertical offset is
+our header. The transcript viewport's top is 58 in our probe and T3's content
+top is 76 with a 24 px pad, so T3's header ends at 52 and ours at 58. That is a
+chrome height, not a transcript inset - it belongs with Unit 2's top bar, and
+the inset element itself is now correct in both halves (actions row out, 24 px
+pad in).
+
+**980 is still open for two separate reasons.** Our lane there is 496 against
+T3's 502 (the 88 px of inline padding should be 88 at every width; at 980 it
+lands 3 px narrow on each side), and our own toast would not dismiss at that
+width - the harness found the toast's text instead of its X and refused to
+write the frame rather than measure it short. Both are next run's first items,
+and the refusal is the harness working as intended.
+
+**Tofu caught in the pair.** The first build of the overlay control painted
+`\u{22ef}` as a box: that glyph is not in the software backend's font. It is
+now ASCII `...`. Caught by looking at the composed pair, not by the probe.

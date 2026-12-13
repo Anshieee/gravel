@@ -965,3 +965,30 @@ rule was built in - that loop belongs to the expanded path (or to a branch the
 collapsed card never enters). Before measuring any bound, the next run finds
 which function paints the collapsed card's table; the clip hypothesis is
 unchanged, but it has to be tested where that table is actually laid out.
+
+## Run 11h (Dec 13): correction - the probe does fire; the harness was missing the flag
+
+Run 11g's conclusion was wrong. The table probe printed zero lines because
+`ourshot.py` set `WB_SCROLL_DEBUG`, `WB_CARD_DEBUG` and `WB_TABLE_BAR_DEBUG`
+but **not `WB_TABLE_COL_DEBUG`**, which gates both new prints. With the flag
+set, a 1100 capture logs 1873 `table bound probe` lines:
+
+- first frame: `rows=4 tbl_h=0.0 bound=420.0`, then `rows=4 tbl_h=342.8
+  bound=362.8` - the bound is last frame's measured content plus 20, and it
+  settles one frame in.
+- `cell probe: row=1 col=0 rect=[[561.0 111.6] - [655.9 170.0]] cell_h=58.4
+  galley_h=44.0 lines=2` - the cell allocates 58.4 px for a 44 px two-line
+  galley, so the cell is **not** clipping its own wrapped line, and the table
+  bound (362.8) is larger than the measured content (342.8).
+
+So the collapsed card's table *is* the cell loop at `:5439` after all, and the
+column rule is one implementation, not two - the expanded/collapsed split Main
+asked for is not needed on this evidence. The cut at content-relative 161 is
+still unexplained: the cell bottom (170 table-local) is above the card's 176 px
+clip, and the 28 px ramp starts at 148, so neither cuts there. Next run starts
+from these numbers: print the card clip rect and the fade overlay's rect on the
+cut frame, and compare with the cell's absolute rect.
+
+Harness lesson worth more than the numbers: a probe behind an env var that the
+capture script does not set looks exactly like a code path that never runs.
+Check the flag before concluding anything about the path.

@@ -141,6 +141,18 @@ now - so no capture needs a manual `update messages set created_at`. Our side is
 the server's `messages` table (the row ids 1 and 2 in `/tmp/popdata`), T3's side
 is `/tmp/t3ref/prep8.py`, and both should derive their stamps the same way.
 
+## Caution: a UTC host hides zone bugs
+
+Every capture in this project is taken on a machine whose timezone is
+`Etc/UTC`. A formatter that renders UTC as if it were local therefore matches
+T3's frames exactly and is still wrong on the owner's IST machine - that is
+exactly what `rem_euclid(86_400)` did until run 10c, and the matching frame was
+no evidence at all. **A matching timestamp frame does not prove the time
+formatting is correct.** Any future timestamp, date or duration work has to be
+checked against a non-UTC zone as well (run the binary with `TZ=Asia/Kolkata`
+and compare the same message), and the rule read from T3's source, not the
+frame, is what settles it.
+
 ## Rules read from T3's source, one line each (file:line -> rule)
 
 - `apps/web/src/appearanceFonts.ts:101` -> the root font size is the interface

@@ -1769,3 +1769,48 @@ Still owed: wrap geometry on this build, and the row-for-row ramp re-measure
 for "wrapped table cell is not cut mid-line".
 
 Tally after the second pass: 12 of 14 elements in 1 of 18 units.
+
+### Tally correction: the itemised count is 10 of 14
+
+The "11 of 14" and "12 of 14" figures recorded above in this run were wrong and
+must not be inherited. They were produced by adding this run's credits to an
+inherited "10 of 14" that was never itemised, and by leaving the code-fence row
+out of the arithmetic. The checklist's own state column does not support the
+inherited 10 either.
+
+Itemised against `scripts/parity/PARITY-CHECKLIST.md` (15 rows; the composer
+row sits outside the 14 by its own text, which is what makes the denominator
+14):
+
+| # | Element | State |
+|---|---|---|
+| 1 | User message card, collapsed, clamped with fade | credited |
+| 2 | "Show full message" control | credited |
+| 3 | Expanded card, content stacked | credited |
+| 4 | Wide table clipped and scrolled inside the card | credited (run 16: drag re-taken at three widths) |
+| 5 | Horizontal scrollbar under a wide table | credited (run 16: wrap probe 43.36 on the region column, thumb 509 of 557, track on the viewport) |
+| 6 | Cell wrapping at T3's column widths | held: numbers match, visual verdict not taken |
+| 7 | Row hairlines under header and rows | credited (run 16: four hairlines, 234/231/231, 1px, T3 offset explained) |
+| 8 | "Show less" placement | credited |
+| 9 | Assistant message body | credited |
+| 10 | Assistant footer | held: exists, reserves space, never paints on hover |
+| 11 | User footer | credited |
+| 12 | "Scroll to end" pill | credited |
+| 13 | Wrapped table cell is not cut mid-line | held: needs the row-for-row ramp re-measure |
+| 14 | Code fence rendering | not built |
+
+10 credited + 3 held + 1 not built = 14. The number to quote is **10 of 14
+elements in 1 of 18 units**. The count did not move this run; its composition
+did. Elements 4, 5 and 7, which the inherited tally counted without itemised
+evidence, are now genuinely verified; elements 6 and 13, which it also counted,
+are not.
+
+**Assistant footer, precise state.** Swept 21 points across the assistant
+message (x 500/700/900 by y 420/460/500/540/580/610/630): zero pixels changed
+anywhere at every point, while the user footer's zone reveals at (700,300) with
+a change at (863,369)-(1035,381). `t3_footer` allocates the row with
+`Sense::hover` and returns early when `show` is false, and the assistant branch
+calls it with `show = ui.rect_contains_pointer(zone)` over the markdown body
+rect extended 24 px. So the footer exists in the tree, reserves its space, and
+never paints on hover. Whether the cause is a degenerate body rect is not
+isolated and is not claimed. Treat it as a product bug, not a missing feature.

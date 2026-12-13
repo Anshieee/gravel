@@ -5399,9 +5399,9 @@ fn t3_markdown(ui: &mut egui::Ui, text: &str) {
                                 let (pl, pr) = (pad_l(ci), pad_r(ci));
                                 let inner = (w - pl - pr).max(1.0);
                                 let mut c = cell.clone();
-                                if ri == 0 {
-                                    for s in c.sections.iter_mut() {
-                                        s.format.color = Color32::from_rgb(0, 0, 0);
+                                for section in &mut c.sections {
+                                    if section.format.color == pal.text {
+                                        section.format.color = t3_theme::MARKDOWN_TABLE_INK;
                                     }
                                 }
                                 c.wrap.max_width = inner;

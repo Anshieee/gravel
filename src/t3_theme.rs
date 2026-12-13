@@ -39,6 +39,12 @@ pub const LIGHT: Palette = Palette {
     radius_control: 8,
 };
 
+/// Default light Markdown table ink. T3's user Markdown applies
+/// text-message-foreground (TimelineUserMessageRow.tsx:1448), which inherits
+/// light foreground / zinc-900 (index.css:1230,1246). The th and td rules
+/// (:2471-2501) add no text color. Zinc-900 oklch(21% .006 285.885) in sRGB.
+pub const MARKDOWN_TABLE_INK: Color32 = Color32::from_rgb(24, 24, 27);
+
 /// Geometry measured off the same frames.
 pub const SIDEBAR_WIDTH: f32 = 256.0;
 pub const COMPOSER_WIDTH: f32 = 733.0;

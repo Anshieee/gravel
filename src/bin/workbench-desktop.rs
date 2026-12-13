@@ -5910,7 +5910,47 @@ fn format_clock(ts: i64) -> String {
         other => other,
     };
     let suffix = if hour24 < 12 { "AM" } else { "PM" };
-    format!("{hour}:{minute:02} {suffix}")
+    let time = format!("{hour}:{minute:02} {suffix}");
+    // T3's day-aware stamp (apps/web/src/timestampFormat.ts:271-291,
+    // `formatDayAwareTimestamp`): the bare time for today and for anything not
+    // in the past, `yesterday at 5:33 PM` for the previous calendar day, and
+    // the numeric date plus the time for anything older, carrying the year
+    // only when it differs from today's (numericDateOptions at :222-226).
+    let now = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_secs() as i64)
+        .unwrap_or(ts);
+    let today = now.div_euclid(86_400);
+    let day = ts.div_euclid(86_400);
+    let day_diff = today - day;
+    if day_diff <= 0 {
+        return time;
+    }
+    if day_diff == 1 {
+        return format!("yesterday at {time}");
+    }
+    let (year, month, mday) = Self::civil_from_days(day);
+    let (today_year, _, _) = Self::civil_from_days(today);
+    if year == today_year {
+        format!("{month}/{mday} {time}")
+    } else {
+        format!("{month}/{mday}/{year} {time}")
+    }
+}
+
+/// Days since 1970-01-01 to a civil (year, month, day), Howard Hinnant's
+/// algorithm, so the day-aware stamp needs no calendar crate.
+fn civil_from_days(days: i64) -> (i64, u32, u32) {
+    let z = days + 719_468;
+    let era = z.div_euclid(146_097);
+    let doe = z.rem_euclid(146_097);
+    let yoe = (doe - doe / 1460 + doe / 36_524 - doe / 146_096) / 365;
+    let y = yoe + era * 400;
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+    let mp = (5 * doy + 2) / 153;
+    let d = (doy - (153 * mp + 2) / 5 + 1) as u32;
+    let m = if mp < 10 { mp + 3 } else { mp - 9 } as u32;
+    (if m <= 2 { y + 1 } else { y }, m, d)
 }
 
 /// One footer icon: paints the glyph and reports a click. Resting colour is

@@ -84,6 +84,33 @@ top inset, not the card. And at 1440 our column does not move (card 457..1045)
 while T3's frame puts it at 527..1115 - unverified as real until that frame is
 re-captured, since it is the contaminated one.
 
+## Run 10b (Dec 13): the footer timestamp is day-aware, from T3's source
+
+Binary `2f06fc47c5c7`, `/tmp/cap/bin.sha` written after `Finished`, zero
+RECT-INVARIANT-FAIL.
+
+**The rule, read not guessed.** `apps/web/src/timestampFormat.ts:271-291`
+(`formatDayAwareTimestamp`): the bare time when `dayDiff <= 0` (today, and
+anything not in the past); `yesterday at 5:33 PM` when `dayDiff === 1`; for
+anything older the numeric date plus the time, with the year only when it
+differs from today's (`numericDateOptions` / `numericDateWithYearOptions` at
+`:222-226`, so `12/11 5:33 PM` and `12/11/2025 5:33 PM`). Implemented in
+`format_clock`, with `civil_from_days` (Hinnant) so no calendar crate is
+needed; the day arithmetic is on epoch days, the same clock the bare time
+already used.
+
+**Verified in one frame, both branches** (`t9` vs `t3w8-1100x780`): the user
+card's footer reads `yesterday at 5:33 PM` with its word runs at
+863..918 / 923..932 / 938..961 / 967..982 against T3's
+864..917 / 922..931 / 937..960 / 967..982, and the assistant footer stays the
+bare time (ours 379..397 + 402..419, T3's 379..425).
+
+**Fixture note for the next run:** the pair only shows both branches because
+the seeded assistant message was re-stamped to "now" (`messages.id = 2`) to
+match T3's own fixture, whose assistant reply is from today while its user
+message is from yesterday. A capture taken on a later day will read
+`yesterday at ...` in both footers again; re-stamp that row before pairing.
+
 ## Rules read from T3's source, one line each (file:line -> rule)
 
 - `apps/web/src/appearanceFonts.ts:101` -> the root font size is the interface
@@ -100,6 +127,10 @@ re-captured, since it is the contaminated one.
   the body, right-aligned, an xs ghost-muted button (24 px tall).
 - `apps/web/src/components/chat/TimelineUserMessageRow.tsx:1128` -> the bubble
   padding is `p-3` = 12 px on every side (the folded variant at `:1096`).
+- `apps/web/src/timestampFormat.ts:271-291` -> the message timestamp is
+  day-aware: bare time for today, `yesterday at 5:33 PM` for the previous
+  calendar day, numeric date + time for anything older, the year only when
+  it differs from today's (`:222-226`).
 - `apps/web/src/index.css:2460-2501` -> the markdown table: `width:100%;
   border-collapse:collapse; overflow-wrap:normal; word-break:normal;
   font-size:0.875rem`; cells `padding:0.45rem 0.75rem; vertical-align:top`,

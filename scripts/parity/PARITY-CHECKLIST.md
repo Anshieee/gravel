@@ -99,17 +99,21 @@ Found while measuring, still open (numbers, not impressions):
   measured and keep their 8 px.
 - The timestamp font metric: T3's "5:33 PM" is 47 px in the assistant row and
   48 in the user row, ours 44..46 at Inter 12 px. Under 2 px, unresolved.
-- The collapsed card's clamp height is content-dependent, not 160: T3's card is
-  160 px tall on f01's two-column fixture and 230 px on the eight-column fixture
-  at the same 1100x780 window (`t3w8-1100x780`, card 76..305, label ink
-  277..288, content cut at 230). Our card is 160 in both. Two candidate rules
-  fit the two points - 40 % of the message's rendered height, or a
-  viewport-relative cap - and the 980 and 1440 captures that would separate them
-  are not clean yet (the "Codex is not signed in" toast covers the card's top;
-  it is card-coloured, so detect it by its orange (216,78,27) button and click
-  its close X rather than by a white box). Until this is settled the fade cannot
-  be judged against a matched frame: at 160 px with this fixture the cut lands
-  in a row gap and there is nothing for the fade to wash.
+- The collapsed card's clamp height is not a fixed 160 and not yet explained.
+  Three measured points with the card collapsed: 160 px on f01 (two-column
+  fixture, 1100x780), 230 px on the eight-column fixture at 1100x780
+  (`t3w8-1100x780`: card 76..305, label ink 277..288, content cut mid-row at
+  230), and 160 px on the eight-column fixture at 980x720 (`t3w8e-980x720`:
+  card 138..297, label ink to 280). So the same content gives 230 at 1100x780
+  and 160 at 980x720, which points at the window, while the same window gives
+  160 and 230 for two different fixtures, which points at the content. Neither a
+  fixed height, nor 40 % of the content, nor 30 vh fits all three. Next: take
+  1100x720 and 980x780 to separate width from height, and expand the card with
+  the eight-column fixture at 1100x780 to get its natural height, which says
+  whether 230 is a clamp at all. Until this is settled the fade cannot be judged
+  against a matched frame: at 160 px with this fixture our cut lands in a table
+  row gap, so there is nothing for the fade to wash even though the geometry is
+  now T3's.
 
 Closed by run 7: the transcript column is now derived from the window instead
 of being a fixed 733 px, so at 980x720 the card sits at 383..971 inside the

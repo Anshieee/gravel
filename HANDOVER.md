@@ -1724,3 +1724,48 @@ re-measured), "Cell wrapping at T3's column widths" (full visual verdict),
 "Row hairlines" (still unverified against T3), "Wrapped table cell is not cut
 mid-line" (needs the row-for-row ramp re-measure on this build), the assistant
 footer (needs both hover states).
+
+### Run 16, second pass: ink recomputed, hairlines verified, footer finding
+
+**Ink, recomputed on the retaken frames, not carried over.** Definition: sum of
+(modal background luma - pixel luma) over a crop, normalised by the crop width,
+with the same definition and the same crop applied to our frame
+(`run16-focus-1100-expanded-rest.png`) and to T3's expanded 1100 frame
+(`run12-t3-1100-expanded-rest.png`). Table crop x470..1030, y122..450.
+
+| surface | ours/unit | T3/unit | delta |
+|---|---:|---:|---:|
+| table | 2356.12 | 2406.42 | -2.1% |
+| region column (x725..795) | 2096.46 | 2194.91 | -4.5% |
+
+The table figure reproduces the recorded -2.1% exactly on this build, so that
+number is current rather than inherited. Header and composer were NOT
+re-derived: T3 has a sidebar, so its chrome sits at a different x, and a
+content-aligned attempt picked up different text runs (159 px against 186 px,
+and the composer window clipped the run). A ratio from that would be an
+artefact of the crop, so the recorded +2.2% header and -4.8% composer stand as
+measured in run 15 on this same binary without a fresh derivation.
+
+**The reference frame's state matters more than the crop.** Comparing against
+`t3w8-1100x780.png` gave +53.9% on the table because that frame is T3's
+collapsed card. Only `run12-t3-1100-expanded-rest.png` is the expanded
+counterpart. Check the reference's state before quoting any ratio.
+
+**Row hairlines, verified against T3** at x=700 on the expanded 1100 pair:
+ours at y 208, 292, 375, 459; T3 at 207, 291, 374, 458. Four hairlines each,
+same colour 234/231/231, one pixel thick, none under the last row, and the
+single-row offset is the known table-y delta (122.0 against 121.14).
+
+**Assistant footer: the hover state does not appear.** With the transcript at
+the end, hovering inside the assistant message at three points (700,455;
+700,540; 700,600) changed no pixel anywhere in the window. Hovering at
+(700,300), inside the user's message group, revealed the user footer at
+(863,369)-(1035,381). So the user footer's hover reveal works on this build and
+the assistant footer's does not. Frames: `/tmp/cap/run16-foot-*.png`. The
+element stays REOPENED, now with a concrete symptom rather than a missing
+capture.
+
+Still owed: wrap geometry on this build, and the row-for-row ramp re-measure
+for "wrapped table cell is not cut mid-line".
+
+Tally after the second pass: 12 of 14 elements in 1 of 18 units.

@@ -191,7 +191,15 @@ fn main() -> Result<()> {
     ));
     egui_software_backend::run_app_with_software_backend(
         settings,
-        move |_ctx| {
+        move |ctx| {
+            // Configure the atlas before the first egui-winit input pass. The
+            // app's palette is light even when egui falls back to its dark style.
+            // Change coverage only, not the rest of the selected style.
+            for theme in [egui::Theme::Light, egui::Theme::Dark] {
+                let mut style = (*ctx.style_of(theme)).clone();
+                style.visuals.text_options.alpha_from_coverage = egui::epaint::AlphaFromCoverage::Linear;
+                ctx.set_style_of(theme, style);
+            }
             let (
                 runtime,
                 handle,

@@ -896,3 +896,26 @@ and the refusal is the harness working as intended.
 **Tofu caught in the pair.** The first build of the overlay control painted
 `\u{22ef}` as a box: that glyph is not in the software backend's font. It is
 now ASCII `...`. Caught by looking at the composed pair, not by the probe.
+
+## Run 11d (Dec 13): what the pair showed that the probe did not
+
+Composed the 1100 pair (T3 above, Gravel below, same fixture, same scroll,
+pointer parked at 700,300 on both) and read the ink bands inside the card:
+
+- T3: 93..106, 134..148, 158..171, 183..190, 220..233, 243..253, then the
+  "Show full message" label at 277..288.
+- Ours (after removing the uniform +6 px header offset): 91..104, 134..147,
+  156..169, 181..188, a 1 px hairline at 211, 222..235, 244..248, label
+  277..288.
+
+So the label and the clip land on the same rows on both sides, but our last
+visible band is 5 px of glyph tops where T3's is a full 11 px line: **our table
+rows sit about 5-10 px tighter than T3's**, so the third data row shows a sliver
+in our collapsed card where T3 has already faded out. Not measured yet, not
+patched: the next run measures T3's header row and one body row against ours
+before touching any padding, because if the pitch is wrong the collapsed-card
+element (marked done on the fade washing) reopens with it.
+
+Also from the pair: the first build's overlay control painted `\u{22ef}` as a
+box (glyph missing from the software backend's font); it is ASCII `...` now.
+Nothing in the probe output would have caught that - only the composed image.

@@ -1021,3 +1021,59 @@ row". Accepted on the presence of ink alone, the ramp divergence walks through.
 **Next probe:** the card's clip rect, the fade overlay's rect, the cell's
 absolute rect on the cut frame, and the per-row minima at the cut on both
 sides, so the ramp's start can be located in the same units.
+
+
+## Run 11j (Dec 13): the cut is the table's own scroll viewport, 15 px above the card clamp
+
+Probe taken on one frame (1100x780, fixture seeded, toast dismissed, pointer at
+700,300), every number from the same frame:
+
+- card frame rect `[[457.2 82.0] - [1046.0 312.0]]` - 589 x 230.
+- fade probe: `fade_end 270.0 fade_h 28.0 band [[458.2 242.0] - [1045.0 270.0]]`.
+  The ramp is T3's 1.75rem mask in the right place (content-relative 148..176).
+- clip probe: `top [471.2 94.0] region [[471.2 94.0] - [1032.0 270.0]]
+  child_clip` the same. The card's clamp clip is 176 px tall and ends at 270 -
+  exactly the fold T3 has, so the card is not the truncator.
+- cell probe `row=1 col=0 rect [[471.0 217.6] - [565.9 276.0]] cell_h=58.4
+  galley_h=44.0 lines=2 galley_rect [[471.0 224.8] - [528.4 268.8]]` - the cell
+  allocates 58.4 for a 44 px two-line galley and the galley itself is complete.
+- **`clip [[471.2 94.0] - [1032.0 255.0]]`** - the painter inside the table is
+  clipped 15 px ABOVE the card's clamp. That is the cut.
+
+Mechanism, proven with the flag rather than argued: with `WB_NO_CLAMP_CLIP=1`
+the card clip goes away (`child_clip 94..1502`) and the cell clip becomes
+`94..1487` - still exactly 15 px short of its parent. So the 15 px is subtracted
+by the table's own horizontal ScrollArea: it takes its viewport height from the
+parent clip and reserves its bar strip at the bottom (`bar_width 7` plus two
+`bar_inner_margin 4` = 15). With the card clamped at 270 the viewport ends at
+255, and a wrapped line whose ink runs to 260 is cut after five rows at grey
+114.
+
+The pixels agree. With the clip removed the same line continues
+87, 96, 103, 106, 114, 122, 130, 138 - a clean ramp, no hard edge - so the wash
+was never the truncator. T3 has no such loss: its scroll container's bar sits
+under the table inside the clipped box (`max-h-44` + `overflow-hidden`,
+TimelineUserMessageRow.tsx:1375), so the box's height alone decides the cut.
+
+Attempted fix, NOT verified, reverted: paint the cell galleys with a clip that
+takes x from the scroll area and y from the card clamp
+(`ui.painter().with_clip_rect(..)`, `outer_clip` captured before the
+ScrollArea). It built and ran with zero RECT-INVARIANT-FAIL, but the frame still
+cut at 254 with the ink absent below it, so the painter clip is not what drops
+the ink. Tree carries the probe only; no product change in this run.
+
+Next: find what actually drops the ink below the scroll viewport (candidate:
+egui culls or clips the galley at the scroll area's own clip, so the fix belongs
+to the scroll area, not the painter - give the table a viewport of content +
+strip, or set the bar floating so no strip is reserved, and check the bar's
+position against `wide-t3-table2` before choosing), then re-take the pair.
+
+Measured on the way, and it matters for the row-for-row wash comparison: our
+table header is pure black (min 0) where T3's is its text grey (min 25), and our
+body ink is 10 against T3's 25.
+
+Harness notes: `cargo build --release` at the repo root does NOT build
+`workbench-desktop` (it built the lib and the `workbench` bin, 6m21s, and left
+the captured binary untouched); the capture binary needs
+`cargo build --release --bin workbench-desktop --features desktop`, about 2 min
+incrementally. `cargo` is at `~/.cargo/bin/cargo`, not on the login PATH.

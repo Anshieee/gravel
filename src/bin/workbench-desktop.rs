@@ -5452,20 +5452,21 @@ fn t3_markdown(ui: &mut egui::Ui, text: &str) {
                                     egui::vec2(w, cell_h),
                                     egui::Sense::hover(),
                                 );
-                                ui.painter().galley(
-                                    rect.min + egui::vec2(pl, pad_v),
-                                    galley,
-                                    pal.text,
-                                );
+                                let gpos = rect.min + egui::vec2(pl, pad_v);
+                                let gsz = galley.size();
+                                ui.painter().galley(gpos, galley, pal.text);
                                 if std::env::var_os("WB_TABLE_COL_DEBUG").is_some() {
                                     eprintln!(
-                                        "cell probe: row={} col={} rect={:?} cell_h={:.1} galley_h={:.1} lines={}",
+                                        "cell probe: row={} col={} rect={:?} cell_h={:.1} galley_h={:.1} lines={} galley_rect={:?} clip={:?} max_rect={:?}",
                                         ri,
                                         ci,
                                         rect,
                                         cell_h,
                                         galley_h,
-                                        galley_lines
+                                        galley_lines,
+                                        egui::Rect::from_min_size(gpos, gsz),
+                                        ui.clip_rect(),
+                                        ui.max_rect()
                                     );
                                 }
                                 cell_rects.push((ri, ci, rect));
@@ -5783,9 +5784,23 @@ fn t3_message(
                                     .max_rect(measure)
                                     .layout(egui::Layout::top_down(egui::Align::LEFT)),
                             );
-                            child.set_clip_rect(region);
+                            let no_clamp = std::env::var_os("WB_NO_CLAMP_CLIP").is_some();
+                            child.set_clip_rect(if no_clamp { measure } else { region });
                             Self::t3_markdown(&mut child, text);
                             let full_height = child.min_rect().height();
+                            if std::env::var_os("WB_CARD_DEBUG").is_some() {
+                                eprintln!(
+                                    "clip probe: id={} top={:?} region={:?} measure={:?} child_clip={:?} no_clamp={} fold={} full_h={:.1}",
+                                    id,
+                                    top,
+                                    region,
+                                    measure,
+                                    child.clip_rect(),
+                                    no_clamp,
+                                    fold_now,
+                                    full_height
+                                );
+                            }
                             ui.data_mut(|d| d.insert_temp(hkey, (text.len(), full_height)));
                             if std::env::var_os("WB_CARD_DEBUG").is_some() {
                                 eprintln!(
@@ -5853,6 +5868,20 @@ fn t3_message(
                     let fade_end = bubble.bottom() - 42.0;
                     let fade_h = 28.0f32.min((fade_end - bubble.top()).max(1.0));
                     let steps = 28;
+                    if std::env::var_os("WB_CARD_DEBUG").is_some() {
+                        eprintln!(
+                            "fade probe: bubble={:?} fade_end={:.1} fade_h={:.1} band={:?}",
+                            bubble,
+                            fade_end,
+                            fade_h,
+                            egui::Rect::from_min_max(
+                                egui::pos2(bubble.left() + 1.0, fade_end - fade_h),
+                                egui::pos2(bubble.right() - 1.0, fade_end),
+                            )
+                        );
+                    }
+                    let skip_fade = std::env::var_os("WB_NO_FADE").is_some();
+                    let steps = if skip_fade { 0 } else { steps };
                     for step in 0..steps {
                         let t = (step + 1) as f32 / steps as f32;
                         let alpha = (t * 255.0) as u8;

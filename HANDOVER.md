@@ -1363,3 +1363,26 @@ almost all of the 340.8 versus 337.72 table height. The table also starts at
 Table-start spacing is separate: T3's preceding paragraph line box is 22.75px
 and `index.css:2025-2040` gives the blocks 0.65rem collapsed margin (10.39px
 actual). Do not hide either bug inside the line-height token or a thumb offset.
+
+Pitch candidate `41ba46e`, binary `571897b58a97` (`/tmp/cap/run13-pitch-bin.sha`).
+The table renderer now positions each existing egui row mesh at `n * 22.75`
+and allocates `n_lines * 22.75` plus the source cell padding. The same 1/2/3
+line probe at all three widths yields 22.75 / 45.50 / 68.25; the 105px fit
+fixture separately contains only one-line galleys and no thumb. Actual table
+height is 337.8 at all three widths vs T3 337.72; thumb y452.8 vs T3 y451.86
+(0.94px, was 3.94px). Actual table y is still 122.0 vs 121.14, so the thumb's
+remaining position difference is upstream block spacing, not its layout.
+Do not bump the thumb locally or tune the line-height token. T3's 0.65rem
+adjacent block margins collapse; Gravel's block spacing is still assembled
+by the Markdown renderer, and changing that generally would touch other
+already measured rows. The compact reference's y differs due to its own
+fixture inset; compare table height rather than raw y from the compact log.
+
+All captures finished (`/tmp/cap/run13-pitch.log` ends DONE), with zero rect
+invariant failures and drags 115.6 / 53 / 53. Inspected the 1100 matched held
+pair and 980 matched collapsed pair. The region wraps and last-row ink remain
+whole; new collapsed wash is pointer-state-identical at all three widths.
+Hairlines and glyph rendering are still visually different in the close crop;
+focus-visible mask suppression and copy-table also remain open. The edge and
+pitch work has not been merged to `parity/theme-v1`; count stays 10 of 14 in
+1 of 18 pending audit. Fence branch remains isolated and untouched. No push.

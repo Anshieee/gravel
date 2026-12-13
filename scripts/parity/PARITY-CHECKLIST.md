@@ -92,12 +92,11 @@ Found while measuring, still open (numbers, not impressions):
 - Closed by run 7: the assistant body's block gaps. Body ink to heading ink is
   now 29 against T3's 29 and heading ink to first bullet 21 against 21, from
   +2 px above the heading and -3 px below it (`type2-collapsed` vs `f01`).
-- Bullet markers sit 4 px right of T3's, and the pair measured together says the
-  marker is the only thing wrong: T3's marker ink is x=318..322 with its text
-  starting at 335 (a 17 px gap), ours is 322..326 with text at 334 (a 12 px
-  gap). So the text start is right to 1 px and only the glyph is 4 px right;
-  the marker's leading space is 8 px where T3's is 4, and the 4 px has to go
-  back as extra space before the text so the text start does not move with it.
+- Closed by run 7: the bullet marker. The bullet takes a 4 px leading space
+  with the 4 px returned as one more space after the glyph, and the pair now
+  matches T3 exactly: marker ink 318..322 in both, item text starting at 334
+  against T3's 335 (`type3-collapsed` vs `f01`). Ordered markers were not
+  measured and keep their 8 px.
 - The timestamp font metric: T3's "5:33 PM" is 47 px in the assistant row and
   48 in the user row, ours 44..46 at Inter 12 px. Under 2 px, unresolved.
 

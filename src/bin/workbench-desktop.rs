@@ -5140,15 +5140,22 @@ fn t3_markdown(ui: &mut egui::Ui, text: &str) {
             Event::Start(Tag::Item) => {
                 flush!();
                 let depth = lists.len().saturating_sub(1) as f32;
-                let marker = match lists.last_mut() {
+                // Measured as a pair off T3: its bullet glyph ink sits at
+                // x=318..322 with the item text starting at 335, so the glyph
+                // is 4 px left of where an 8 px leading space puts ours while
+                // the text start already matched. The bullet therefore takes a
+                // 4 px leading space and gets the 4 px back as one more space
+                // after the glyph, so the text does not move with it. Ordered
+                // markers were not measured and keep the 8 px they had.
+                let (marker, lead) = match lists.last_mut() {
                     Some(Some(n)) => {
                         let m = format!("{n}. ");
                         *n += 1;
-                        m
+                        (m, 8.0)
                     }
-                    _ => "\u{2022} ".to_string(),
+                    _ => ("\u{2022}  ".to_string(), 4.0),
                 };
-                job.append(&marker, 8.0 + depth * 16.0, fmt(size, false, false, false, false));
+                job.append(&marker, lead + depth * 16.0, fmt(size, false, false, false, false));
             }
             Event::End(TagEnd::Item) => {
                 if !job.text.is_empty() {

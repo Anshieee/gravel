@@ -26,11 +26,11 @@ is larger than the unit count.
   reopens the existing cell-wrapping and collapsed-wash evidence; re-take it
   before calling either done. The prior assistant footer evidence remains
   reopened because it silently relied on a T3 hover frame.
-- Three-width row: still open. T3 is now clean at all three widths (card 230
-  tall everywhere, toast gone, 1440 panel closed); our card is a fixed 589 wide
-  where T3 takes 80% of the lane (502 at 980) and our lane is pinned left where
-  T3 centres a 736 px lane (170 px apart at 1440). Rules and file:line in
-  HANDOVER run 11.
+- Three-width card geometry/inset verified: 502.4 / 588.8 / 588.8 at
+  980 / 1100 / 1440, y76 and h230 throughout, 52px header plus 24px inset.
+  Full visual table row is still open: no horizontal edge mask/copy control,
+  ~4px bottom delta, remaining rendered glyph differences. Do not treat the
+  equal 617.8px content width or matched drag as evidence for all of those.
 
 ## Unit 1 — Transcript / thread view (catalogued)
 
@@ -45,7 +45,7 @@ Reference frames: `s02-thread-default`, `f01-footer-default`,
 | Expanded card, content stacked in the column | done | `less2-expanded` |
 | Wide table clipped and scrolled inside the card | REOPENED: re-verified clipping on the borderless frame (`t7`, content 624 px in a 561 px lane, clipped at 1032) against `t3w8-1100x780`; the scroll bar drag was proven on `bar7` when the table still carried our own outer border, so the drag needs re-taking on this frame |
 | Horizontal scrollbar under a wide table | OPEN: T3's Markdown override leaves opacity 1 at rest. The folded card hides the true table-bottom thumb by clipping it, not by hover. Gravel now paints a six-pixel idle/hover thumb at that true edge, does not disturb any collapsed fade-band pixels, and detects real drag at all three widths. Width, absolute position and wrap geometry still to be rechecked on the final build | `run12-t3-*`, `run12-bar-*`, held/rest and short overflow fixtures |
-| Cell wrapping at T3's column widths | done (content-driven now) | `t7` vs `t3w8-1100x780`: computed `[94.9, 79.5, 69.1, 67.4, 76.1, 76.1, 63.8, 97.3]` against T3's `[97, 81, 69, 67, 74, 73, 63, ...]`, every header/body text start within 5 px, `latency p50` and `cost per run` wrapping to two and three lines as T3's do |
+| Cell wrapping at T3's column widths | Reverified on the wide fixture's region cells and column widths; full visual verdict open. On real captures `ap- / south- / 1` and `eu- / west-1` now match, region inner area 43.36px on both. T3's text-wrap:pretty, glyph shaping and horizontal edge fade still matter elsewhere | `run12-wrap-*`, `run12-ref-geometry-1100.json`, test log `run12-test-shaping2.log` |
 | Row hairlines under header and rows | drawn to T3's rule, unverified against T3 | `t7`: row bottom hairlines only, no outer border, none under the last row (the stroke and radius that drew the stray vertical rule are gone) |
 | "Show less" placement and both directions | done | `less2-expanded`, `fix-a`, `fix-b` |
 | Assistant message body | done | `type1-collapsed` vs `f01`: the same body line is 389 px against T3's 388, "What I did" 77 against 75, paragraph pitch 22, bullet pitch 26/27. Body is 14 px and H3 16 px |

@@ -1231,3 +1231,56 @@ action); `index.css:2347-2390` (body padding and wrap), `ComposerSurface.tsx`
 `ChatComposer.tsx:4564-4581` (actual main surface), and `ComposerControlsBar.tsx`
 for overflow behavior. Treat composer and fence captures as a matched unit;
 don't count the existing partial controls as done.
+
+
+### Verified build `03e5eae9535c` (commit `91feec2`)
+
+The three-width *card geometry and inset* are verified. Header 52px; inset
+24px; card x/y/w/h: 980 `429.6/76/502.4/230`, 1100 `457.2/76/588.8/230`,
+1440 `627.2/76/588.8/230`. T3 `429.61/76/502.39/230`,
+`457.20/76/588.80/230`, `627.20/76/588.80/230`. Live region clip: y88..264.
+Viewport content widths 478.4 / 564.8 / 564.8. All three fixtures were parked
+outside the table and explicitly wheel-reset to the top before the resting
+screenshot. The captures are `/tmp/cap/run12-wrap-{980,1100,1440}-*` vs
+`run12-t3-{980,1100,1440}-*`. The measured width was not a clamp issue.
+
+`markdown_measure.rs` uses Rustybuzz with the same Inter face installed for
+painting. T3's 600 header uses a static 600 instance from Fontsource directly,
+not a file taken from T3. Upstream `@fontsource-variable/inter@5.3.0`
+Latin normal WOFF2 SHA-256 `3100e775e8616cd2611beecfa23a4263d7037586789b43f035236a2e6fbd4c62`;
+FontTools decodes WOFF2 and instantiates `wght=600`, with the OFL notice beside it.
+T3 uses width 100% auto-layout and allows ordinary break opportunities before
+`overflow-wrap:break-word` (index.css:2460-2467,2471-2477,2497-2501). The DOM's
+`ap- / south- / 1` and `eu- / west-1` prove ASCII hyphen before digits is legal
+in these Latin names; baseline UAX #14 protects numeric runs. The implementation
+tailors the identifier case, keeping purely numeric runs protected, and measures
+longest shaped segments. Two standalone Rust unit tests pass. Tables only:
+painting is still egui and does not have browser glyph shaping. Non-Latin fallback
+shaping is not proven. The revalidation scope is at the end of the checklist.
+
+Final column total is 617.8px (reference 617.81), region inner 43.36px, and the
+real thumb drag offsets are 115.6 / 53.0 / 53.0 versus 116 / 53 / 53. The thumb
+receives the held press and there are no rectangle invariant failures. Six
+rows at rest/hover, no painted bar in the collapsed band. At the table's bottom
+we still have a 4px vertical difference overall (ours y455.8; T3 y451.86),
+plus no horizontal edge fade (`scroll-area.tsx:71-74` applies a 24px end fade)
+or copy-table control (`MarkdownTable.tsx:79-117`). Header/row vertical pitch
+is closer but not exact: `table` 340.8 high vs 337.72, header top 122 vs 121.14.
+Our text galley rounds 22.75 to 23px; confirm with a fractional-galley probe
+before changing values. Pixel overlay remains an alignment check, never a score.
+
+The fold's vertical wash now samples the source mask at each pixel midpoint.
+The fully covered glyph rows agree with T3/the linear mask to about 1 gray
+level; anti-aliased rows vary with glyph rasterization (as they also do between
+T3's own 980 and 1100 frames). The first cell's wrapped second line is whole;
+complete broader row still needs visible horizontal edge fade, copy, and pitch.
+
+Fence/composer: archived `s01-fence`, `s11-fence-bottom` were not evidence of
+a fence. A new synthetic fixture and isolated captures use `run12-fence.txt`,
+`run12fenceprep.py`, `run12fencecap.py`, and `run12oursfence.py` in `/tmp/t3ref`.
+The live T3 fixture at 1100 gives fence x/y/w/h `469.2/121.14/564.8/146.97`,
+header 30px, pre 13px/17.875px mono and 12.8px/14.4px block/inline padding,
+24px wrap and copy targets with 2px gap, composer `310/648/736/112`.
+New T3 frames: `/tmp/cap/run12-t3-fence-{rest,wrap-toggled,composer-focused}.png`.
+The Gravel baseline only has a 12px box, with no wrap/copy controls in its top
+row. Compare with the new dedicated fixture, not the old screenshot names.

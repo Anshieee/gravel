@@ -919,3 +919,39 @@ element (marked done on the fade washing) reopens with it.
 Also from the pair: the first build's overlay control painted `\u{22ef}` as a
 box (glyph missing from the software backend's font); it is ASCII `...` now.
 Nothing in the probe output would have caught that - only the composed image.
+
+## Run 11e (Dec 13): the wrapped cell line is cut mid-glyph, and what is NOT yet known
+
+Seen first by Main in the 1100 pair and the 1440 frame, then in an 8x crop: the
+first table cell's second line (`homelab`, and every other wrapped cell in the
+row - `astra`, `south-`, `worl`) shows about five rows of eleven and then flat
+card colour. T3's own crop shows the same line complete, washed but legible.
+
+Recorded as its own checklist element, not folded into the collapsed card: a
+card can have the right height and the right fade and still cut a line in half.
+
+**What is established:** the wrapped line's *first* line of ink sits on T3's
+rows (band comparison inside the card, ours shifted by the uniform 6 px header
+offset: T3 93..106, 134..148, 158..171, 183..190 against ours 91..104,
+134..147, 156..169, 181..188), so this is not row spacing and no padding change
+will move it. The "Show full message" label lands on the same rows on both
+sides (277..288).
+
+**Two candidate mechanisms, and neither is proven yet:**
+
+1. A clip on the cell or the row. Our table's horizontal scroll area is bounded
+   by `tbl_h + 20.0`, where `tbl_h` is *last frame's* measured content height
+   (`ui.data` under `("t3_tbl_h", table.len(), ui.id())`, default 420) - so a
+   row that grows between frames can be clipped by a stale bound. First thing
+   to print: the table's measured height, the bound it was given, and the row's
+   allocated rect on the frame the line is cut.
+2. The 28 px fade ramp. Its end is `bubble.bottom() - 42.0` (`:5832`), which is
+   content top + 176 for a 230 px card, and `fade_h` is 28 (`:5833`) - both
+   correct against T3's `max-h-44` plus the 1.75rem mask. If the cut is the
+   ramp, the pixel at the cut row reads as a wash, not as background.
+
+**The measurement that settles it:** on the cut frame, print the cell's
+allocated rect, the table's `tbl_bound`, and the painted alpha ramp's y range,
+then compare the pixel at the cut row against the card colour. T3's side needs
+the same question answered in the source first: whether its body row grows to
+fit a wrapped cell or sets a height with overflow visible.

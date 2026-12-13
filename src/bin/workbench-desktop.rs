@@ -5470,8 +5470,13 @@ fn t3_markdown(ui: &mut egui::Ui, text: &str, table_surface: Color32) {
                     }
                     // T3 puts a bottom border on every tbody td (index.css:2493-2495).
                     let xr = egui::Rangef::new(tbl_left, tbl_left + table_w);
+                    // T3 index.css:2487-2495 uses 60% of the contrast border.
+                    // The light theme's composited table separator is measured
+                    // separately from the generic chrome hairline.
+                    let table_border = egui::Stroke::new(1.0,
+                        Color32::from_rgba_unmultiplied(232, 229, 229, 153));
                     for y in row_tops {
-                        ui.painter().hline(xr, y, t3_theme::hairline(&pal));
+                        ui.painter().hline(xr, y, table_border);
                     }
                     if col_debug {
                         for (ri, ci, r) in &cell_rects {

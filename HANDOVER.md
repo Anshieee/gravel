@@ -1456,3 +1456,12 @@ HTML body plus a plain-text HTML fallback in one operation. Chat copy also
 needs simultaneous text/html and text/plain, with chat-specific payloads.
 The native rich transport, styled PNG and cross-platform support are later
 scope decisions, not part of the first pass.
+
+## Isolated table separator
+
+`apps/web/src/index.css:2487-2495` gives header and body the same 60% blend of
+contrast-border. The generic chrome line was too dark. This commit changes
+only separator paint; no row positions, bounds or colour coverage defaults.
+The identical separator token in `4a6245b85960` was verified on the 1100 held
+fixture: one pixel RGB 234/231/231, matching T3 (formerly 231/228/228). This
+branch is based on verified focus and does not carry the light-coverage trial.

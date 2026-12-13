@@ -1138,3 +1138,18 @@ scrolling, which is the failure this change is most likely to introduce.
 
 Also still open on this element: the ink token (our header forced to black,
 body 10, against T3's 25 for both) before the ramp is judged row for row.
+
+
+### Run 11j note: the resting bar, on both sides
+
+T3 draws no horizontal bar at rest either. On `rows11j-1100` the card bottom
+carries nothing along the table's bottom edge - just the washed last line and
+"Show full message" - while its table overflows the card's right edge exactly as
+ours does. So our floating bar's silence at rest is the behaviour we now match,
+not a state we lost, and `bar7` / `clean-bar-*` were hover or post-drag frames
+whose state was never recorded - the same shape as `f01` being a hover frame for
+the assistant footer.
+
+The element's evidence is therefore two states on both sides: at rest no bar and
+no ink disturbed; on hover and during a drag the bar appears where T3 draws it
+and the drag moves the table rather than selecting text.

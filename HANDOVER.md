@@ -1586,3 +1586,93 @@ Wrong-scroller trap: dragcap.py's WHEEL_OK and KEY_OK watch the transcript
 offset, but at that point focus is inside the table viewport, which has no
 vertical overflow. The wheel and Page_Up therefore never reach the transcript.
 Assert on the scroller that actually has focus, or focus the transcript first.
+
+## Run 16 (Dec 13): the drag harness never pressed, and the thumb hit-rect question is closed
+
+**The thumb's drawn rect and its press-accepting rect agree. There is no
+hit-test defect. Do not reopen this.**
+
+Measured on both binaries with `probe_hit2.py` (span probe, same frame, 1px
+resolution): where the thumb's pixels are, where the probe reports hover, and
+which rows accept a drag.
+
+| binary | track y | painted ink rows | hover rows | drag-accepted rows |
+|---|---|---|---|---|
+| control `4a6245b85960` | 246.8..252.8 | 247..252 | 247..252 | 247..252 |
+| candidate `267670032151` | 246.8..252.8 | 247..252 | 247..252 | 247..252 |
+
+y 246 (0.8 px inside the track) and y 253 (0.2 px past it) reject the press on
+both. Pointer input is integer-only, so this settles the span at 1 px, not the
+sub-pixel edge. The "same y grabbed this morning" was the harness coordinate:
+452.3 is half a pixel above a track that starts at 452.8.
+
+**Why a whole session of scroll numbers was meaningless: the harness read the
+hover flag from the wrong probe line.** `dragcap_thumb.py` asserted
+`hover=true` against the last `table bar probe` line, which has no hover field
+at all; hover is only on the `table overlay probe` line. The assertion was
+therefore false on every build, the script exited with NO THUMB HOVER before
+pressing, and no drag was ever attempted on any binary, including the
+known-good control. Three binaries, one result, one cause. Verified by running
+the committed version unchanged against the control binary.
+
+Fixed in `574e07a`. The harness now:
+- reads hover from the `table overlay probe` line and prints that line as its
+  evidence;
+- takes press y from the overlay track rect and press x from the drawn thumb's
+  centre, never from a rect edge or a remembered pixel;
+- asserts DRAG_OK on the table's own x offset, WHEEL_OK on the transcript with
+  the wheel aimed at a point inside the transcript view and outside the table
+  viewport (x = vx0 - 40), and KEY_OK on the transcript after a click that
+  takes focus off the table;
+- prints `NA` rather than `False` when the transcript has no vertical overflow,
+  because a wheel or key over a scroller that cannot move proves nothing. The
+  table viewport is the only tab stop and it has no vertical overflow, so
+  Page_Up there can never move anything; table keyboard scrolling is the focus
+  suite's job (Right arrow, 40 px).
+
+Control with the fixed harness, 1100x780: hover true, table offset 0.0 -> 53.0,
+zero rect-invariant failures.
+
+**The overlay probe line can be stale; do not trust it in isolation.** On the
+candidate with the transcript parked at the top the harness read
+`track=[[563.2 452.8] - [1120.0 458.8]]` while that frame's bar probe reported
+the viewport at 469.2..1034: identical width, shifted +90 px, so hover was
+false at the thumb's own centre. Re-measured in the same parked-at-top state
+(`probe_hit3.py`) the track is `473.2..1030`, matching the viewport, with
+painted ink rows 453..458 inside a track of 452.8..458.8. So the +90 line does
+not describe that state and is a stale or foreign line, not a second geometry.
+Before pressing, cross-check the overlay line's track against the bar probe's
+viewport in the same frame, and re-read until both agree.
+
+## Build: the desktop bin needs `--features desktop`
+
+`Cargo.toml` gives `workbench-desktop` `required-features = ["desktop"]`.
+`cargo build --release` therefore builds only the lib and the `workbench`
+server, leaves the previous `target/release/workbench-desktop` in place, and
+**exits 0**. The silent failure looks like this: `Finished release profile`,
+`EXIT=0`, and `sha256sum target/release/workbench-desktop` returns the old
+hash with an old mtime. Two builds were wasted on it in run 16 before the
+feature was checked.
+
+Correct command:
+
+    cargo build --release --locked --features desktop
+
+`b0ad689` builds to
+`2676700321514c59c8f9637edb8db2482da8f73021354aeb6292ebebf03c0eed`, matching
+the coverage binary recorded above.
+
+## Run 16: still owed
+
+1. Control rebuild-identity with the features flag: rebuild
+   `parity/run14-ink-wip` and confirm `4a6245b85960`. Not done in run 16 (both
+   rebuild attempts used the flagless command, so they never relinked the
+   desktop bin).
+2. Candidate drag pass with the fixed harness once the overlay line is read
+   frame-safely.
+3. Held and drag frames at 980/1100/1440.
+4. Focus suite re-check: pointer focus leaves the mask on with no ring, Tab
+   shows the 3px inset ring #FCFCFC then two rows of #D84E1B and removes the
+   mask, Right arrow moves 40 px, clicking restores the fade.
+
+Nothing was merged or pushed. `parity/theme-v1` stays at `73a639c`.

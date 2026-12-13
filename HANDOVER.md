@@ -313,9 +313,15 @@ laid out first. Captures: `pill2-hidden`, `pill2-visible`, `pill2-afterclick`,
 to heading ink 29 against 29, heading ink to first bullet 21 against 21, bullet
 pitch 26/27 unchanged (`type2-collapsed` vs `f01`).
 
-**Measured for the next run.** Bullet markers: T3 marker ink 318..322 with the
-text at 335 (17 px gap); ours 322..326 with the text at 334 (12 px gap), so the
-text start already matches and only the glyph is 4 px right. Heading block gaps:
+**Fixed too (`328d8f6751c3`):** the bullet marker. It takes a 4 px leading space
+with the 4 px returned as one more space after the glyph, so the glyph lands on
+T3's 318..322 and the item text stays at 334 against T3's 335 - the marker and
+the text do not share one indent, so no hanging indent was needed. Ordered
+markers were not measured and keep their 8 px.
+
+**Was measured for the next run.** Bullet markers: T3 marker ink 318..322 with the
+text at 335 (17 px gap); ours was 322..326 with the text at 334 (12 px gap), so the
+text start already matched and only the glyph was 4 px right. Heading block gaps:
 body ink to heading ink 27 against T3's 29, heading ink to first bullet 24
 against 21, with heading ink 12 px tall in both, so the line boxes are equal and
 the margins are what differ: about +2 px before the heading and -3 px after it.

@@ -22,6 +22,11 @@ is larger than the unit count.
 - Units catalogued: 1 of 18
 - Elements catalogued: 14
 - Elements done: 11 (the wide-table element is REOPENED: its scroll-bar evidence predates the borderless frame)
+- Three-width row: still open. T3 is now clean at all three widths (card 230
+  tall everywhere, toast gone, 1440 panel closed); our card is a fixed 589 wide
+  where T3 takes 80% of the lane (502 at 980) and our lane is pinned left where
+  T3 centres a 736 px lane (170 px apart at 1440). Rules and file:line in
+  HANDOVER run 11.
 
 ## Unit 1 — Transcript / thread view (catalogued)
 

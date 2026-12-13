@@ -769,3 +769,83 @@ and a full re-capture.
 **Not done this run:** re-taking `bar7`'s scrollbar comparison after the column
 moved 17 px left. It is still the next cheap item, and the element stays in the
 done list only until that frame is re-taken.
+
+## Run 11 (Dec 13): the fixture seed, and T3's card is 230 at every width
+
+Binary unchanged (`9cc78ceb0bcd`, `/tmp/cap/bin.sha` current) - this run landed
+harness and fixture work, no product code yet.
+
+**The fixture seed, both sides from one clock.** `scripts/parity/seed_fixture.py`
+seeds our server's `messages` rows (user = yesterday 17:33 **local**, assistant =
+now) and `/tmp/t3ref/prep8.py` does the same for T3's `statev2.sqlite`
+(`orchestration_events.occurred_at` plus every ISO stamp in the payload and in
+the rows that name those messages), and now also deletes
+`<state>/cfg/t3code-v2/IndexedDB` itself. Both derive the pair from
+`time.localtime`, so the frame is honest on an IST machine as well as this UTC
+host. Proof it works: T3's user footer reads `yesterday at 5:33 PM` while its
+assistant footer reads the bare time, in the same frame, with no manual
+`update messages set created_at` anywhere.
+
+**T3 re-captured at 980x720 and 1440x900, toast genuinely gone.** The brief's
+toast coordinate (`button-right + 20`, `button-centre-y`) does not hit the X:
+measured on the pre frame, the orange button spans y 101..124 (centre 112) and
+the X glyph is at y 85..92, i.e. **button-centre-y - 24**. Clicking the centre
+y leaves the toast up and the card reads short - which is exactly the 160 px
+that made the three-width row look impossible. `t3cap.py` now clicks
+`(button_right + 20, button_centre_y - 24)`, re-grabs, and retries at -20 if the
+orange is still there; both frames report `dismissed` and carry 0 orange pixels.
+
+**The 1440 right-hand panel closes at (1232, 32)** - the first of the three
+header icons (the thread-details toggle, the highlighted one). With it closed
+the card sits at 627..1215 and the window is a real 1440.
+
+**Card geometry, all three widths, same fixture, toast gone:**
+
+| window | T3 card | ours | note |
+| --- | --- | --- | --- |
+| 980x720 | 430..931 x 76..305, **502 x 230** | 383..971 x 100..329, **589 x 230** | width diverges |
+| 1100x780 | 457..1045 x 76..305, **589 x 230** | 457..1045 x 100..329, **589 x 230** | 24 px lower |
+| 1440x900 | 627..1215 x 76..305, **589 x 230** | 457..1045 x 100..329, **589 x 230** | lane does not move |
+
+So the clamp was never width-dependent: the card is 230 at every width and the
+160 readings were the toast. The three-width row is still open for two other
+reasons, both now measured and both read from source:
+
+- **The card is 80 % of the lane.** `TimelineUserMessageRow.tsx:435`
+  (`max-w-[80%] rounded-2xl bg-message`). At 980 the lane is 620 (panel 716
+  minus the 48 px inline padding on each side) so the card is 502; ours is a
+  fixed 589 at every width.
+- **The lane is centred and capped.** `index.css:1051-1057`
+  (`.chat-content-lane { margin-inline: auto; width: 100%; max-width: 46rem }`,
+  and `--chat-content-max-width: 46rem` at `:143`) inside a scroll container
+  whose inline padding is 48 px above 640 px wide (`index.css:2815-2852`).
+  46rem = 736 px. At 1100: 264 + 48 + 2 = 314, which is T3's body ink at 314
+  exactly. At 1440 the lane is 481..1217, so the card's right edge follows the
+  lane's right edge and the column moves right; ours is pinned to the panel's
+  left edge, 170 px off.
+
+**The 24 px inset, named.** Our transcript probe prints
+`view=264.0,100.0-...` at all three widths, and our card's top is 100: we add
+no top padding and the scroll area itself starts at 100. The header's hairline
+is at y 56, so 44 px of chrome sits between the header and the transcript - the
+right-aligned `...` thread-actions row in `ui_central` (plus item spacing).
+T3's content top is 76: its header ends around 52 and the timeline adds
+`TIMELINE_LIST_HEADER` = `h-3 sm:h-4` (16 px, `MessagesTimeline.tsx:187`) plus
+the user row's `pt-1 sm:pt-2` (8 px, `:1436`) = 24. So the fix is two-sided:
+stop the actions row consuming height above the scroll area, then add T3's
+24 px inside the content. Removing the row alone would leave us 24 px too high.
+
+**Our own app has the same card-coloured toast trap.** A fresh capture at
+1100 shows "Codex is not set up on ansh-a1-homelab" drawn over the card's top
+51 px (card reads 151..329 instead of 100..329). Any capture of ours has to
+dismiss it the same way or the card measures short on our side too.
+
+**Harness facts that cost time:**
+- `pkill -f T3-Code-arm64` inside a `t3 '...'` one-liner kills the invoking
+  shell, because the pattern matches that shell's own command line. Kill T3
+  from a script (prep8.py does) or not at all.
+- `lib.launch` needs `DISPLAY=:192` in the *python* process environment, not
+  just in the child's: `X11Meter()` reads `os.environ` and raises
+  `XOpenDisplay failed` without it.
+- T3's assistant footer is absent in these frames while ours is always drawn;
+  recorded as an observation to check, not yet a claim.

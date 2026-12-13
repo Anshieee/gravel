@@ -1,5 +1,16 @@
 # Handover
 
+## Run 8 addendum: the clamp is 11rem, read from T3's own source
+
+The fold is not viewport- or content-relative. `max-h-44` = 11rem with
+`overflow-hidden` on the collapsed body, a `1.75rem` CSS mask for the fade, and
+a fold that only appears when the unclipped content is >= 2 x 11rem - file and
+line references are in PARITY-CHECKLIST.md. The 230 px card measured at
+1100x780 was the card-coloured toast merged into the card band; 1100x720 with
+the same fixture reads 160 px like 980x720. T3's source is cloned read-only at
+/tmp/t3src on the VM, outside this repo, for the table column rules too;
+re-implement, do not copy.
+
 ## Run 8 (Dec 13): the fade and label off the label's rect, and what T3's clamp really is
 
 Binary `87dc1dcbec46`, `/tmp/cap/bin.sha` written after `Finished`, zero

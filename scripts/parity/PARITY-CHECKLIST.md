@@ -31,7 +31,7 @@ Reference frames: `s02-thread-default`, `f01-footer-default`,
 
 | Element | State | Evidence |
 | --- | --- | --- |
-| User message card, collapsed, clamped with fade | REOPENED: the geometry is now T3's but the clamp height is not. Run 8 rebuilt it off the label's rect: the content is clipped where the fade ends (not at the card's bottom), the fade is 14 px ending on that clip edge, and the label box sits 17 px above the card's bottom and 19 px inside its right edge. Measured on `type4-collapsed`: label ink rows 231..242 with the card ending at 260, i.e. ink bottom 18 px above the edge against T3's 18, ink right 1026 against T3's 1025, clip at y 216 = label box top - 12. Two things keep it open: (a) with the eight-column fixture our 160 px clamp cuts in a row gap, so there is no washed row to see, where T3's own card with the same fixture is 230 px tall and cuts mid-row (`t3w8-1100x780`); (b) the clamp height itself is therefore wrong for this content - T3's collapsed card is 160 px on f01's two-column fixture and 230 px on the eight-column one at the same 1100x780 window, so the clamp is content-dependent and 160 is not the rule |
+| User message card, collapsed, clamped with fade | REOPENED: the geometry is now T3's; the clamp height is settled by source (11rem, see below) and the 230 px reading was the card-coloured toast. Run 8 rebuilt the card off the label's rect: content clipped where the fade ends (not at the card's bottom), fade 14 px ending on that clip edge, label box 17 px above the card's bottom and 19 px inside its right edge. Measured on `type4-collapsed`: label ink 231..242 with the card ending at 260, ink bottom 18 px above the edge (T3 18), ink right 1026 (T3 1025), clip y 216 = label box top - 12. Still open: with the eight-column fixture our 160 px cut lands in a table row gap, so there is no washed row to see where T3's cut lands mid-row; the fade also has to be a mask over the last 1.75rem rather than a 14 px painted band |
 | "Show full message" control on the collapsed card | done | `collapse5` |
 | Expanded card, content stacked in the column | done | `less2-expanded` |
 | Wide table clipped and scrolled inside the card | done | `bar7`, `wide-t3-table2`; bar drags both ways, `clean-bar-before`, `clean-bar-left` |
@@ -99,21 +99,20 @@ Found while measuring, still open (numbers, not impressions):
   measured and keep their 8 px.
 - The timestamp font metric: T3's "5:33 PM" is 47 px in the assistant row and
   48 in the user row, ours 44..46 at Inter 12 px. Under 2 px, unresolved.
-- The collapsed card's clamp height is not a fixed 160 and not yet explained.
-  Three measured points with the card collapsed: 160 px on f01 (two-column
-  fixture, 1100x780), 230 px on the eight-column fixture at 1100x780
-  (`t3w8-1100x780`: card 76..305, label ink 277..288, content cut mid-row at
-  230), and 160 px on the eight-column fixture at 980x720 (`t3w8e-980x720`:
-  card 138..297, label ink to 280). So the same content gives 230 at 1100x780
-  and 160 at 980x720, which points at the window, while the same window gives
-  160 and 230 for two different fixtures, which points at the content. Neither a
-  fixed height, nor 40 % of the content, nor 30 vh fits all three. Next: take
-  1100x720 and 980x780 to separate width from height, and expand the card with
-  the eight-column fixture at 1100x780 to get its natural height, which says
-  whether 230 is a clamp at all. Until this is settled the fade cannot be judged
-  against a matched frame: at 160 px with this fixture our cut lands in a table
-  row gap, so there is nothing for the fade to wash even though the geometry is
-  now T3's.
+- The collapsed card's clamp height: SETTLED BY SOURCE, and the 230 was an
+  artefact. From the public T3 Code repo (MIT, cloned read-only to /tmp/t3src,
+  never into this tree): the fold is `max-h-44` = **11rem**, fixed, with
+  `overflow-hidden` (apps/web/src/components/chat/TimelineUserMessageRow.tsx
+  :1375); the fade is a CSS **mask** over the last `1.75rem` (28 px),
+  `linear-gradient(to bottom, black calc(100% - 1.75rem), transparent)`
+  (lines 1348-1350, applied at 1385); and the card only folds when the
+  unclipped content is at least **2 x 11rem** tall (useTallEnoughToFold.ts,
+  "opening a fold always at least doubles what is on screen"). The height
+  cannot vary with the window, so the 230 px reading at 1100x780 was the
+  card-coloured toast merged into the card band by the scan; 1100x720 with the
+  same fixture reads 160 px (138..297) like 980x720. Re-implement these rules
+  in our own code; the frames still have to prove them once the toast is out
+  of the way.
 
 Closed by run 7: the transcript column is now derived from the window instead
 of being a fixed 733 px, so at 980x720 the card sits at 383..971 inside the

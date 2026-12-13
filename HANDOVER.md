@@ -1320,3 +1320,46 @@ left of the crop despite valid DOM measurements, so redo those pixels on an
 unoccluded display before trusting them. The composer change only sets a 16px
 radius; the matched fence/composer unit is open. Do not merge this branch as
 finished. No GitHub push.
+
+## Run 13: continuous horizontal table edges, then fractional row pitch
+
+The original edge candidate `d03cdb3` built clean as `ef0ffe9c7462` but was
+not verified. The 980 held frame showed text fragments outside both edges:
+three pixels outside each viewport reached 116-131 gray. The individual
+subpixel rectangles did not ensure continuous coverage, and egui expands its
+inner paint scissor by 3px (`egui 0.34.3 containers/scroll_area.rs:785-800`).
+The reference rule is `apps/web/src/components/chat/MarkdownTable.tsx:74-77`
+and `apps/web/src/components/ui/scroll-area.tsx:60-95`: clip and mask just the
+viewport, each overflowing edge fades over up to 24px, and the overlay thumb
+is a sibling. The WIP fix `d233be6` intersects the table's paint clip with the
+actual viewport, then blends a single continuous gradient mesh per edge over
+the flat surface before painting the thumb. Focus-visible suppression from
+`scroll-area.tsx:72` remains open, as does equivalence on non-flat surfaces.
+
+Binary `8d15b8367c68`: `/tmp/cap/run13-mesh.log`, `run13-mesh-bin.sha`, and
+`run13-mesh-{980,1100,1440}-*.png`. At 980 the two held intermediate offsets
+were 34.1 and 115.6 of 139.4px; at 1100/1440, 28.8 of 53px. Checked actual
+pixels: outside the edge at 980 is now 235.7-236.7 (bubble surface); the
+inside visibly fades. At offset zero the right side fades, at max the left
+fades, and both sides fade at interior offsets. The held thumb stays solid
+and six pixels tall; the collapsed wash is identical across pointer states
+at each size. All three widths report no rectangle invariant failures. A
+105px no-overflow table in a 564.8px viewport is pixel-identical in the table
+crop before and after (`run13-fit-{before,mesh}-1100-short-rest.png`). The
+short overflow fixture was also captured on the new binary, on port 54511;
+the no-overflow fixture is separate, on loopback 54513. Nothing was promoted
+or pushed. The inherited 10 of 14 in 1 of 18 is unchanged, and the full table
+visual element remains open (focus, pitch, copy-table and residual glyph
+appearance).
+
+Pitch evidence before changing it: `ChatMarkdown.tsx:2390-2393` and
+`index.css:2460-2495` imply a 14px × 1.625 = 22.75px inherited cell line box;
+`epaint 0.34.3 src/text/text_layout.rs:670-700` rounds each row height and
+cursor before it advances. The 980/1100/1440 fixture has three lines in the
+tallest cell of each of four rows. Existing capture logs show those galleys
+at 69.0px (3 × 23) instead of 68.25 (3 × 22.75). The accumulated 3px explains
+almost all of the 340.8 versus 337.72 table height. The table also starts at
+122 instead of 121.14, so the thumb starts 3.94px too low (455.8 vs 451.86).
+Table-start spacing is separate: T3's preceding paragraph line box is 22.75px
+and `index.css:2025-2040` gives the blocks 0.65rem collapsed margin (10.39px
+actual). Do not hide either bug inside the line-height token or a thumb offset.

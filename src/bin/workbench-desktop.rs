@@ -5029,6 +5029,24 @@ impl DesktopApp {
 fn t3_markdown(ui: &mut egui::Ui, text: &str, table_surface: Color32) {
     use egui::text::{LayoutJob, TextFormat};
     use pulldown_cmark::{Event, HeadingLevel, Options, Parser, Tag, TagEnd};
+    // ChatMarkdown.tsx:2390-2393 uses leading-relaxed. index.css:2460-2467
+    // fixes the cell size to 14px, so its inherited line box is 22.75px.
+    const TABLE_LINE_HEIGHT: f32 = 14.0 * 1.625;
+    fn with_fractional_table_pitch(galley: &mut std::sync::Arc<egui::Galley>) {
+        if galley.rows.is_empty() {
+            return;
+        }
+        // egui 0.34 rounds each row before accumulating. Keep the font
+        // rasterization but position the existing meshes at the exact pitch.
+        let galley = std::sync::Arc::make_mut(galley);
+        let mut mesh_bounds = egui::Rect::NOTHING;
+        for (index, row) in galley.rows.iter_mut().enumerate() {
+            row.pos.y = index as f32 * TABLE_LINE_HEIGHT;
+            mesh_bounds = mesh_bounds.union(row.row.visuals.mesh_bounds.translate(row.pos.to_vec2()));
+        }
+        galley.rect.max.y = galley.rows.len() as f32 * TABLE_LINE_HEIGHT;
+        galley.mesh_bounds = mesh_bounds;
+    }
     let pal = t3_theme::LIGHT;
     let body = egui::FontId::proportional(14.0);
     let mono = egui::FontId::monospace(12.0);
@@ -5218,13 +5236,10 @@ fn t3_markdown(ui: &mut egui::Ui, text: &str, table_surface: Color32) {
                     for job in row {
                         for section in &mut job.sections {
                             let format = &mut section.format;
-                            if format.font_id.family != egui::FontFamily::Monospace {
-                                // ChatMarkdown.tsx:2392 leading-relaxed: 14px * 1.625.
-                                format.line_height = Some(22.75);
-                                if ri == 0 && format.font_id.family == egui::FontFamily::Proportional {
-                                    // T3's th uses weight 600 (index.css:2487-2491).
-                                    format.font_id.family = egui::FontFamily::Name(t3_theme::TABLE_SEMIBOLD.into());
-                                }
+                            format.line_height = Some(TABLE_LINE_HEIGHT);
+                            if ri == 0 && format.font_id.family == egui::FontFamily::Proportional {
+                                // T3's th uses weight 600 (index.css:2487-2491).
+                                format.font_id.family = egui::FontFamily::Name(t3_theme::TABLE_SEMIBOLD.into());
                             }
                             if format.color == pal.text {
                                 format.color = t3_theme::MARKDOWN_TABLE_INK;
@@ -5401,8 +5416,13 @@ fn t3_markdown(ui: &mut egui::Ui, text: &str, table_surface: Color32) {
                                 if col_debug {
                                     eprintln!("wrap probe: row={} col={} inner={:.2} {:?}",ri,ci,inner,job.text);
                                 }
-                                let galley = ui.painter().layout_job(job);
-                                let cell_h = galley.size().y + pad_v * 2.0;
+                                let mut galley = ui.painter().layout_job(job);
+                                with_fractional_table_pitch(&mut galley);
+                                let cell_h = galley.size().y.max(TABLE_LINE_HEIGHT) + pad_v * 2.0;
+                                if col_debug {
+                                    eprintln!("fractional pitch: row={ri} col={ci} height={:.2} positions={:?}",
+                                        galley.size().y, galley.rows.iter().map(|r| r.pos.y).collect::<Vec<_>>());
+                                }
                                 let galley_h = galley.size().y;
                                 let galley_lines = galley.rows.len();
                                 let (rect, _) = ui.allocate_exact_size(

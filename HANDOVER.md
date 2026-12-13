@@ -50,7 +50,26 @@ folds (`t5`).
 message's first body ink 51 -> 49). Re-measure against `t3w8-1100x780` on the
 next clean frame.
 
-**Still owed, in order:** the table column rule (T3's is
+**Still owed, in order:** the table column rule
+**Table column rule: attempted and REVERTED, with the reason.** The rule is
+read and in this file above (T3's `.chat-markdown table` + `th, td` rules:
+auto layout, 100% width, min = longest word, max = the cell's single-line
+width capped at 24rem, 12 px inline padding with the outer edges flush,
+7.2 px block padding, 14 px cell type). The first implementation computed
+those widths from the cell galleys and replaced the fixed `COL_TEXT_W`, but
+the frame rendered with columns much wider than the computed widths and the
+cells did not wrap: `ui.set_max_width(wrap_w)` inside a `Frame` inside an
+`egui::Grid` does not cap the column, and with the widths handed to the grid
+the first column swallowed the lane. The fixed-width build is restored
+untouched rather than shipping a half-landed state. Next attempt: enforce the
+column width with a real fixed-size child (`ui.allocate_ui_with_layout` on a
+`vec2(wrap_w, 0.0)` rect, or `ui.set_width(wrap_w)` plus a `Grid` with
+`max_col_width`), and print the computed `text_w` vector next to the measured
+cell rects before trusting a capture. Note also that T3's table is *narrower*
+than the lane at 1100 in its own frame (its cells wrap), so a correct
+implementation must land on wrapping, not on filling.
+
+_Original note:_ the table column rule (T3's is
 `.chat-markdown table { width: 100%; border-collapse: collapse;
 overflow-wrap: normal; word-break: normal; font-size: 0.875rem }` with
 `th, td { padding: 0.45rem 0.75rem; vertical-align: top }`, outer cells flush

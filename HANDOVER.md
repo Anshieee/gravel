@@ -1814,3 +1814,45 @@ calls it with `show = ui.rect_contains_pointer(zone)` over the markdown body
 rect extended 24 px. So the footer exists in the tree, reserves its space, and
 never paints on hover. Whether the cause is a degenerate body rect is not
 isolated and is not claimed. Treat it as a product bug, not a missing feature.
+
+### Run 16 close: element 6 credited, element 13 blocked on offset, footer bug pinned
+
+**Element 6, cell wrapping at T3's column widths: CREDITED.** The wrap probe on
+this build gives inner widths 85.22 / 56.70 / 45.07 / 43.36 / 49.49 / 49.49 /
+39.07 / 81.34 for columns 0..7, region 43.36 exactly as recorded against T3, and
+the region cells split `ap- / south- / 1` and `eu- / west-1`. The 5x side-by-side
+of the region column (ours left, T3 right, x700..830 y130..320) shows the same
+three-line split, the same column edges, the same header wrap `laten / p50` and
+the same hairline placement. What differs is glyph weight: T3 reads marginally
+lighter, which is the region column's -4.5% integrated ink and belongs to
+element 13, not to wrapping.
+
+**Element 13, wrapped cell not cut mid-line: still held, and not because of the
+build.** The row-for-row ramp needs both frames at the same horizontal offset.
+Our held frame is at offset ~22 (thumb 495..1003 of a 473..1030 track) and T3's
+held frame is at an offset I have not established, so a per-row fade comparison
+between them measures the offset difference, not the ramp: fade visible on 56
+left rows for us against 21 for T3, medians 18 against 11. Capture ours at the
+offset recorded in the run 12 T3 log, then the row-for-row ramp is a direct
+comparison.
+
+**Assistant footer: zero-width zone, confirmed.** A temporary
+`WB_FOOT_DEBUG` probe printing the assistant branch's rects gives, for every
+assistant message:
+
+    body=[[310.0 407.8] - [310.0 623.8]]  zone=[[310.0 407.8] - [310.0 647.8]]  show=false
+
+Left and right x are both 310.0, so the body rect has zero width, and the zone
+built from it has zero width too. `rect_contains_pointer` can never be true on a
+zero-width rect, which is why 21 hover points across the message changed no
+pixels. The height is right (407.8..623.8) and the 24 px footer allowance is
+there (to 647.8); only the x extent is degenerate, because the rect is built
+from `ui.cursor().min` before and after the markdown, and the cursor's x stays
+at the content left edge. Fix belongs to whoever owns the renderer: take the
+right edge from the allocated width, not from the cursor. Not fixed in run 16.
+The probe was temporary; the source was reverted and the binary restored to
+`267670032151` afterwards, so nothing about this build changed.
+
+**Tally: 11 of 14 elements, 1 of 18 units.** Credited: 1, 2, 3, 4, 5, 6, 7, 8,
+9, 11, 12. Held: 10 (assistant footer, above), 13 (needs a matched-offset pair).
+Not built: 14 (code fence, deferred to a dependency decision).

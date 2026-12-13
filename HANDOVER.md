@@ -1465,3 +1465,45 @@ only separator paint; no row positions, bounds or colour coverage defaults.
 The identical separator token in `4a6245b85960` was verified on the 1100 held
 fixture: one pixel RGB 234/231/231, matching T3 (formerly 231/228/228). This
 branch is based on verified focus and does not carry the light-coverage trial.
+
+### Global glyph-coverage decision
+
+Do not adopt the global coverage trial. Offline swept `alpha=c^p` across
+p=0.400..1.000 at 0.001 increments using paired 1100 screenshots, the linear
+trial's observed per-pixel glyph coverage, the measured local backgrounds and
+foregrounds, and the existing integrated-ink statistic. This is a screen-pixel
+model, not a product build at each exponent. As a control, reconstructing the
+old `2c-c²` curve from the linear frame predicted the actual old header,
+sidebar, composer, provider, codex and sonnet ink sums within about 0.2%.
+It did not reconstruct the release-job sample exactly, so the estimates for
+that line are less reliable. Its full-crop result and even its omission do
+not change the incompatible header/table ranges.
+
+| Surface and label | T3 | Dark actual | Linear actual | p=.920 model | p interval within 5% |
+|---|---:|---:|---:|---:|---|
+| Table provider | 224.56 | 263.36 | 217.49 | 223.32 | .771–1.000 |
+| Table codex | 121.04 | 149.72 | 118.93 | 122.93 | .845–1.000 |
+| Table sonnet | 132.82 | 164.00 | 131.06 | 135.52 | .856–1.000 |
+| Table release job, complete | 226.68 | 266.04 | 208.67 | 218.85 | .786–.946 |
+| Header Markdown parity | 444.89 | 468.75 | 375.06 | 387.07 | .524–.719 |
+| Sidebar Markdown parity | 450.13 | 413.35 | 330.70 | 341.28 | .400–.458 (grid floor) |
+| Composer placeholder | 570.65 | 662.26 | 516.55 | 534.93 | .686–.890 |
+
+No common exponent even at ±10%. The table-only compromise above leaves
+header −13.0%, sidebar −24.2% and composer −6.3%. Raw RGB contrast matters
+outside the table: the T3 sidebar row is white, ours is a tinted selection;
+T3 header's fully covered text is about 25 gray vs 10 in ours. The measured
+labels still disagree when normalizing each local foreground independently.
+No exponent was applied or built. Preserve the standalone separator commit;
+keep the rejected coverage experiment on its isolated branch only.
+
+The original fixed crop trimmed both final `b` tails. Rechecking the whole
+line gives −7.9% for linear, so cropping does not explain the discrepancy.
+The cell is normal 14px body Inter at 400 and uses the same table gray as
+codex/sonnet, not the 600 header face or different token. At 6x, the T3 ink
+bounds sit one pixel lower and right, and the word's long stems and curves
+have different positions and edge coverage. Both words are affected (release
+−8.9%, job −6.3%), so there is no single bad glyph; the residual is the
+run's glyph/coverage mix, not a different weight or color. The relative
+roles of hinting, snapping and font revisions within that residual are not
+isolated. Do not tune the global renderer to the outlier.

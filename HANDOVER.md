@@ -1,5 +1,29 @@
 # Handover
 
+
+## Rules read from T3's source, one line each (file:line -> rule)
+
+- `apps/web/src/appearanceFonts.ts:101` -> the root font size is the interface
+  size setting, `clampInterfaceFontSize(sizeInterface)` px, 12..20, default 16;
+  the fixture carries 16, so rem = 16 px.
+- `apps/web/src/components/chat/TimelineUserMessageRow.tsx:1375` -> the
+  collapsed body is `max-h-44 overflow-hidden` = 11rem = 176 px.
+- `TimelineUserMessageRow.tsx:1348-1350`, applied at `:1385` -> the fade is a
+  CSS mask, `linear-gradient(to bottom, black calc(100% - 1.75rem),
+  transparent)` = the last 1.75rem = 28 px of the clipped box.
+- `apps/web/src/components/chat/useTallEnoughToFold.ts` -> fold only when the
+  unclipped content is >= `11 * 2 * remPx` = 352 px.
+- `TimelineUserMessageRow.tsx:1410` -> the control row is `mt-1.5` (6 px) below
+  the body, right-aligned, an xs ghost-muted button (24 px tall).
+- `apps/web/src/components/chat/TimelineUserMessageRow.tsx:1128` -> the bubble
+  padding is `p-3` = 12 px on every side (the folded variant at `:1096`).
+- `apps/web/src/index.css:2460-2501` -> the markdown table: `width:100%;
+  border-collapse:collapse; overflow-wrap:normal; word-break:normal;
+  font-size:0.875rem`; cells `padding:0.45rem 0.75rem; vertical-align:top`,
+  first cell's inline-start and last cell's inline-end padding dropped;
+  `thead th` padding-block 0.55rem, weight 600; every cell `max-width:24rem`.
+  No outer border on the table itself, only row bottom borders.
+
 ## Run 9 (Dec 13): the mask, the real clamp and the fold threshold, all from T3's source
 
 Binary `55f88e45b1cd`, `/tmp/cap/bin.sha` written after `Finished`, zero

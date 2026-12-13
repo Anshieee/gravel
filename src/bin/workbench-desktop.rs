@@ -5256,32 +5256,6 @@ fn t3_markdown(ui: &mut egui::Ui, text: &str) {
                             ))
                             .layout(egui::Layout::top_down(egui::Align::LEFT)),
                         |ui| {
-                        // T3 draws a thin rounded thumb on the card colour. The
-                        // theme paints the trough and the idle handle the same
-                        // colour as the card, which hides the bar entirely, so
-                        // the bar colours are scoped to this scroll area only.
-                        let v = &mut ui.style_mut().visuals;
-                        v.extreme_bg_color = pal.bubble;
-                        v.widgets.inactive.bg_fill = Color32::from_rgb(0xa9, 0xa2, 0xa2);
-                        v.widgets.hovered.bg_fill = Color32::from_rgb(0x94, 0x8d, 0x8d);
-                        v.widgets.active.bg_fill = Color32::from_rgb(0x85, 0x7e, 0x7e);
-                        ui.style_mut().spacing.scroll = egui::style::ScrollStyle {
-                            bar_width: 7.0,
-                            bar_inner_margin: 4.0,
-                            bar_outer_margin: 4.0,
-                            // T3's table bar is an overlay sibling of the
-                            // viewport (scroll-area.tsx:91-95, gutter off), so
-                            // it reserves no height and the card's 176 px clamp
-                            // is the only vertical cut. A non-floating bar
-                            // reserves 7 + 2 x 4 = 15 px at the bottom of the
-                            // viewport, which cut wrapped cells 15 px above the
-                            // fold (HANDOVER run 11j).
-                            floating: true,
-                            // egui paints the handle from fg_stroke by default,
-                            // which here is the text colour; T3 uses a grey.
-                            foreground_color: false,
-                            ..Default::default()
-                        };
                         // WB_NO_RESET disables the one-shot reset so a probe
                         // run can observe the raw offset the expansion leaves
                         // behind (see HANDOVER: the jump's cause is unnamed).
@@ -5311,7 +5285,7 @@ fn t3_markdown(ui: &mut egui::Ui, text: &str) {
                                 ..Default::default()
                             })
                             .scroll_bar_visibility(
-                                egui::scroll_area::ScrollBarVisibility::AlwaysVisible,
+                                egui::scroll_area::ScrollBarVisibility::AlwaysHidden,
                             );
                         if reset_offset {
                             tbl_sa = tbl_sa.scroll_offset(egui::Vec2::ZERO);
@@ -5502,6 +5476,79 @@ fn t3_markdown(ui: &mut egui::Ui, text: &str) {
                     })
                     .inner;
                 ui.data_mut(|d| d.insert_temp(tbl_h_key, tbl_out.content_size.y));
+                // T3 overlays a 6px thumb at the table's true content bottom,
+                // inset 4px horizontally and 1px vertically (scroll-area.tsx
+                // :101-118). The table override keeps it visible at rest and
+                // never paints a track (index.css:2517-2524). Do not use
+                // egui's floating bar: it moves itself up to the ancestor
+                // clip edge, where it can cover masked text on a folded card.
+                let width = tbl_out.inner_rect.width();
+                let max_offset = (tbl_out.content_size.x - width).max(0.0);
+                if max_offset > 0.5 && width > 8.0 {
+                    let y = tbl_out.inner_rect.top() + tbl_out.content_size.y - 1.0;
+                    let track = egui::Rect::from_min_max(
+                        egui::pos2(tbl_out.inner_rect.left() + 4.0, y - 6.0),
+                        egui::pos2(tbl_out.inner_rect.right() - 4.0, y),
+                    );
+                    // Clip the interaction as well as the paint; an invisible
+                    // bar outside the card clamp must not intercept a press.
+                    if ui.is_rect_visible(track) {
+                        let thumb_w = (track.width() * width / tbl_out.content_size.x)
+                            .clamp(6.0_f32.min(track.width()), track.width());
+                        let travel = track.width() - thumb_w;
+                        let offset = tbl_out.state.offset.x;
+                        if travel > 0.0 {
+                            let x = track.left() + travel * (offset / max_offset);
+                            let thumb = egui::Rect::from_min_size(
+                                egui::pos2(x, track.top()), egui::vec2(thumb_w, 6.0),
+                            );
+                            let id = tbl_out.id.with("t3_overlay_thumb");
+                            let hit = ui.interact(track.intersect(ui.clip_rect()), id,
+                                egui::Sense::click_and_drag());
+                            let drag_key = id.with("pointer_grab");
+                            let mut painted_thumb = thumb;
+                            if let Some(pos) = hit.interact_pointer_pos() {
+                                let grab = ui.data_mut(|memory| {
+                                    if let Some(grab) = memory.get_temp::<f32>(drag_key) {
+                                        grab
+                                    } else {
+                                        let grab = if thumb.contains(pos) {
+                                            pos.x - thumb.left()
+                                        } else {
+                                            thumb_w * 0.5
+                                        };
+                                        memory.insert_temp(drag_key, grab);
+                                        grab
+                                    }
+                                });
+                                let next = ((pos.x - grab - track.left()) / travel)
+                                    .clamp(0.0, 1.0);
+                                let mut state = tbl_out.state;
+                                state.offset.x = max_offset * next;
+                                state.store(ui.ctx(), tbl_out.id);
+                                painted_thumb = thumb.translate(egui::vec2(
+                                    track.left() + travel * next - thumb.left(), 0.0,
+                                ));
+                                if (state.offset.x - offset).abs() > 0.01 {
+                                    ui.ctx().request_repaint();
+                                }
+                            }
+                            if !hit.is_pointer_button_down_on() && !hit.dragged() {
+                                ui.data_mut(|memory| memory.remove::<f32>(drag_key));
+                            }
+                            let hovered = hit.hover_pos().is_some_and(|p| painted_thumb.contains(p));
+                            // Light muted-foreground is zinc-500 (index.css:1240).
+                            let alpha = if hovered || hit.dragged() { 204 } else { 153 };
+                            ui.painter().rect_filled(painted_thumb, 3.0,
+                                Color32::from_rgba_unmultiplied(113, 113, 123, alpha));
+                            if bar_debug {
+                                eprintln!("table overlay probe: track={:?} thumb={:?} offset={:.1} hover={} drag={}",
+                                    track, painted_thumb, offset, hovered, hit.dragged());
+                            }
+                        }
+                    }
+                }
+
                 // Invariant: the height this table actually takes must be
                 // finite and inside the window. An inverted or unbounded rect
                 // makes hit testing lie and cost two runs already, so it can
@@ -5541,8 +5588,6 @@ fn t3_markdown(ui: &mut egui::Ui, text: &str) {
                         after.bottom() - rect_before.bottom(),
                         strip.height()
                     );
-                    ui.painter()
-                        .rect_filled(strip, 0.0, Color32::from_rgb(255, 0, 255));
                 }
                 ui.add_space(8.0);
             }

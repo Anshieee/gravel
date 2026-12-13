@@ -31,7 +31,7 @@ Reference frames: `s02-thread-default`, `f01-footer-default`,
 
 | Element | State | Evidence |
 | --- | --- | --- |
-| User message card, collapsed, clamped with fade | REOPENED: the clamp is right but the fade does not read. The frame rect is 160 px (y 100..260) against T3's 160, so the height holds; but in `fade-compare` T3's last table row washes out into the card with "Show full message" in clear padding below it, while ours shows the row at full strength with the label on the cut. Two claims, only the first proven |
+| User message card, collapsed, clamped with fade | REOPENED: the clamp holds (frame rect 160 px) and the fade does ramp - measured, the card's darkest ink goes 18 -> 10 -> 30 -> 50 -> 71 -> 91 over y 212..232, so it is painted, on top, and inside the clip. What differs is the label's placement and the band: our label ink sits 11 px above the card's bottom edge and the fade runs into it, where T3's label ink is 19 px above the edge with about 50 px of clear card between the washed row and the label |
 | "Show full message" control on the collapsed card | done | `collapse5` |
 | Expanded card, content stacked in the column | done | `less2-expanded` |
 | Wide table clipped and scrolled inside the card | done | `bar7`, `wide-t3-table2`; bar drags both ways, `clean-bar-before`, `clean-bar-left` |

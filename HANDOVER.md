@@ -334,9 +334,14 @@ that window size (980,244 at 1100x780; 910,244 at 980x720).
 clamp is right (160 px) but the fade does not read like T3's: T3's last table row
 washes out into the card with "Show full message" in clear padding below the
 fade, ours keeps the row at full strength with the label on the cut
-(`/downloads/parity/fade-compare.png`, T3 top). The fade is painted from
-`bubble.bottom() - 44` in 22 alpha steps inside `if frame.inner`; find out why it
-is invisible there. Also owed: T3 re-captured with the current eight-column
+(`/downloads/parity/fade-compare.png`, T3 top). Measured since, and it corrects
+the first guess: the fade IS painted and does ramp (darkest ink 18 -> 10 -> 30 ->
+50 -> 71 -> 91 over y 212..232), so paint order and the clip rect are both fine.
+What differs is where the label sits and where the band ends: our label ink is
+11 px above the card's bottom edge and the fade runs into it; T3's label ink is
+19 px above the edge with about 50 px of clear card between the washed row and
+the label. Fix the label's offset from the card bottom and end the fade above it,
+not at the bottom. Also owed: T3 re-captured with the current eight-column
 fixture at the same scroll position, because the reference frame `wide-t3-collapsed`
 carries a two-column "col a / col b" table and a matched capture cannot pair two
 different fixtures. The pixel-diff metric needs two numbers, any disagreement and

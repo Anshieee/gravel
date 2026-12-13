@@ -1077,3 +1077,37 @@ Harness notes: `cargo build --release` at the repo root does NOT build
 the captured binary untouched); the capture binary needs
 `cargo build --release --bin workbench-desktop --features desktop`, about 2 min
 incrementally. `cargo` is at `~/.cargo/bin/cargo`, not on the login PATH.
+
+
+### Run 11j addendum: the scroll rule, read from T3's source
+
+The question was whether T3's table bar overlays the content or reserves space,
+and whether its scroll container is inside or outside the clipped box. Read,
+not guessed:
+
+- `apps/web/src/components/chat/MarkdownTable.tsx:74-77` - the table is wrapped
+  in `div.chat-markdown-table-container` holding a `ScrollArea` with
+  `className="w-full max-w-full"`. No height is set on either, so the box is the
+  table's own content height.
+- `apps/web/src/components/ui/scroll-area.tsx:33-37` - the scroll root is
+  `relative size-full min-h-0 overflow-hidden`; `:60-77` the viewport is
+  `h-full max-h-[inherit] overflow-auto`; `:91-95` the scrollbar is a sibling of
+  the viewport (`ScrollAreaPrimitive.Scrollbar`, `data-slot="scroll-area-scrollbar"`),
+  not a strip inside it, and `scrollbarGutter` is off by default, so it is an
+  overlay: it reserves no height.
+- The only vertical cut is the card's own box:
+  `TimelineUserMessageRow.tsx:1375` `max-h-44 overflow-hidden`, plus the
+  `1.75rem` mask at `:1348-1350`, applied `:1385`.
+
+So the rule to implement is: **the table's scroll viewport is the table's own
+height, the bar overlays it, and the card's 176 px clamp is the only vertical
+bound.** Our ScrollArea instead takes its viewport height from the parent clip
+and reserves its bar strip (7 + 2 x 4 = 15), which is the whole of the 15 px
+loss measured above.
+
+Consequence for the borderless scroll-bar element: the 15 px reserve was never
+part of what that element proved - its evidence was the bar's appearance and a
+real mouse drag (`bar7`, `clean-bar-*`). An overlay bar keeps the bar at the
+table's bottom edge, which is the position that element measured, so it is not
+reopened by this rule; it does need its frame re-taken after the change, because
+the bar's distance from the table's last row changes with the strip gone.

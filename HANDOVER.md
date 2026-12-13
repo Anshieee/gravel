@@ -1902,3 +1902,40 @@ for row-for-row equality, so **element 13 stays held**. Closing it needs a
 measure that isolates the ramp from the glyphs behind it, for example sampling
 the fade over a row band with no ink at the edge, or reading the mesh's own
 alpha ramp rather than the composite pixels.
+
+### Run 16, element 13 closed: the mesh's own ramp, and why the glyph-free band proves nothing
+
+**Route 1, glyph-free band: a null, and worth recording as one.** On the 263
+left-edge rows and 203 right-edge rows that are empty within 40 px of the edge
+in both frames, the measured fade extent is 0 on both sides. A mask that fades
+the surface to the surface produces no visible change, so a band with no ink
+cannot measure the ramp from composite pixels. It returns "within tolerance"
+and proves nothing; do not read it as agreement.
+
+**Route 2, the mesh's own alpha ramp: ground truth.** A temporary `WB_FADE_DEBUG`
+probe printing the fade mesh vertices gives, at 1100x780:
+
+    at rest (offset 0):    edge=1034.00 inward=-1 hidden=52.97 fade=24.00 verts=1034.50,1034.00,1010.00
+    at max offset (53):    edge= 469.19 inward= 1 hidden=52.97 fade=24.00 verts= 468.69, 469.19, 493.19
+
+So the ramp is 24.00 px, linear from opaque at the edge to transparent at
+edge +/- 24, with a 0.5 px guard outside the edge, and only the edge with
+hidden content gets a mesh (right edge at offset 0, left edge at max). One mesh
+per edge means every row gets the same ramp by construction: there is no
+per-row ramp to differ. That matches the rule read from T3's source, "each
+overflowing edge fades over up to 24 px", and it is consistent with the 6x crop
+of the left edge at offset 53 (`/downloads/run16-ramp-pair.png`), where both
+sides show the same extent and softness.
+
+**Element 13 CREDITED**, on that ground truth plus the composite check at
+matched offsets: within 2 px on 21 of 54 fade-bearing rows at 1100 and the same
+at 1440, with the remaining scatter traced to glyph coverage in front of the
+ramp, which is the ink residual already measured at -2.1% on the table and
+-4.5% on the region column. What is not claimed: per-row composite equality,
+because the composite cannot separate the ramp from the glyphs.
+
+The probe was temporary. Source reverted and the binary restored to
+`267670032151` afterwards.
+
+Tally: 12 of 14 elements, 1 of 18 units. Held: 10 (assistant footer, waiting on
+his word for the issue). Not built: 14 (code fence, dependency decision).

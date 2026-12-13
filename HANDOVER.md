@@ -111,6 +111,36 @@ match T3's own fixture, whose assistant reply is from today while its user
 message is from yesterday. A capture taken on a later day will read
 `yesterday at ...` in both footers again; re-stamp that row before pairing.
 
+## Run 10c (Dec 13): the clock is host-local, and what that answered
+
+Binary `9cc78ceb0bcd`, `/tmp/cap/bin.sha` written after `Finished`, zero
+RECT-INVARIANT-FAIL.
+
+Main spotted the assistant footer reading `1:16 AM` for a message stamped at
+06:47 IST and asked which side was wrong. Answer: neither the fixture nor the
+store. `messages.created_at` holds epoch seconds, which carry no zone, and the
+re-stamp wrote a correct epoch. The display was UTC because `format_clock` took
+`ts.rem_euclid(86_400)`, which is UTC time-of-day, while T3 formats through
+`Intl.DateTimeFormat` with no `timeZone` override
+(`apps/web/src/timestampFormat.ts:236-269`), i.e. the host's zone. This VM runs
+`Etc/UTC`, so the two agreed here and the pair matched - but on Ansh's IST
+machine the old code would have been 5.5 hours off, which is a functional bug,
+not a fixture one.
+
+Fixed: `format_clock` now takes the wall clock and the calendar day from
+`libc::localtime_r` (`local_parts`), with `days_from_civil` for the day index,
+so the day-aware rule and the time come from the same zone. On this host the
+output is byte-identical to before (`t10`: user footer still
+863..918 / 923..932 / 938..961 / 967..982, assistant still the bare time at
+379..397 + 402..419), so the matched pair stands; the change is what makes it
+right on a non-UTC machine.
+
+**Owed, and first next run:** seed the fixture's stamps relative to now instead
+of hardcoding them - user message at yesterday 17:33 local, assistant reply at
+now - so no capture needs a manual `update messages set created_at`. Our side is
+the server's `messages` table (the row ids 1 and 2 in `/tmp/popdata`), T3's side
+is `/tmp/t3ref/prep8.py`, and both should derive their stamps the same way.
+
 ## Rules read from T3's source, one line each (file:line -> rule)
 
 - `apps/web/src/appearanceFonts.ts:101` -> the root font size is the interface
@@ -127,6 +157,10 @@ message is from yesterday. A capture taken on a later day will read
   the body, right-aligned, an xs ghost-muted button (24 px tall).
 - `apps/web/src/components/chat/TimelineUserMessageRow.tsx:1128` -> the bubble
   padding is `p-3` = 12 px on every side (the folded variant at `:1096`).
+- `apps/web/src/timestampFormat.ts:236-269` -> the stamp's zone is the
+  host's: `formatTime` ends at `Intl.DateTimeFormat` with no `timeZone`
+  override, so a stored epoch must be rendered through `localtime_r`, not
+  through UTC time-of-day.
 - `apps/web/src/timestampFormat.ts:271-291` -> the message timestamp is
   day-aware: bare time for today, `yesterday at 5:33 PM` for the previous
   calendar day, numeric date + time for anything older, the year only when

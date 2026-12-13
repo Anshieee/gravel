@@ -5902,9 +5902,20 @@ fn t3_message(
 /// `5:33 PM`. T3 renders in the browser's zone, which is UTC on the reference
 /// box, so this stays UTC like the rest of the app's timestamps.
 fn format_clock(ts: i64) -> String {
-    let secs = ts.rem_euclid(86_400);
-    let hour24 = secs / 3600;
-    let minute = (secs % 3600) / 60;
+    // T3 formats in the host's own timezone: `formatTime` ends at
+    // `Intl.DateTimeFormat` with no `timeZone` override
+    // (apps/web/src/timestampFormat.ts:236-269), so the stamp follows the
+    // machine. libc's `localtime_r` gives the same answer here without a
+    // calendar crate. The old code took `ts.rem_euclid(86_400)`, which is UTC
+    // time-of-day and only agreed with T3 because this VM runs on Etc/UTC.
+    let now = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_secs() as i64)
+        .unwrap_or(ts);
+    let (_, _, _, hour24, minute) = Self::local_parts(ts).unwrap_or_else(|| {
+        let secs = ts.rem_euclid(86_400);
+        (1970, 1, 1, secs / 3600, (secs % 3600) / 60)
+    });
     let hour = match hour24 % 12 {
         0 => 12,
         other => other,
@@ -5916,12 +5927,13 @@ fn format_clock(ts: i64) -> String {
     // in the past, `yesterday at 5:33 PM` for the previous calendar day, and
     // the numeric date plus the time for anything older, carrying the year
     // only when it differs from today's (numericDateOptions at :222-226).
-    let now = std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .map(|d| d.as_secs() as i64)
-        .unwrap_or(ts);
-    let today = now.div_euclid(86_400);
-    let day = ts.div_euclid(86_400);
+    let day_index = |v: i64| {
+        Self::local_parts(v)
+            .map(|(y, m, d, _, _)| Self::days_from_civil(y, m, d))
+            .unwrap_or(v.div_euclid(86_400))
+    };
+    let today = day_index(now);
+    let day = day_index(ts);
     let day_diff = today - day;
     if day_diff <= 0 {
         return time;
@@ -5936,6 +5948,35 @@ fn format_clock(ts: i64) -> String {
     } else {
         format!("{month}/{mday}/{year} {time}")
     }
+}
+
+/// The host's local (year, month, day, hour, minute) for an epoch stamp.
+fn local_parts(ts: i64) -> Option<(i64, u32, u32, i64, i64)> {
+    unsafe {
+        let t = ts as libc::time_t;
+        let mut tm: libc::tm = std::mem::zeroed();
+        if libc::localtime_r(&t, &mut tm).is_null() {
+            return None;
+        }
+        Some((
+            tm.tm_year as i64 + 1900,
+            (tm.tm_mon + 1) as u32,
+            tm.tm_mday as u32,
+            tm.tm_hour as i64,
+            tm.tm_min as i64,
+        ))
+    }
+}
+
+/// Civil (year, month, day) to days since 1970-01-01, Hinnant's algorithm.
+fn days_from_civil(y: i64, m: u32, d: u32) -> i64 {
+    let y = if m <= 2 { y - 1 } else { y };
+    let era = y.div_euclid(400);
+    let yoe = y - era * 400;
+    let mp = if m > 2 { m - 3 } else { m + 9 } as i64;
+    let doy = (153 * mp + 2) / 5 + d as i64 - 1;
+    let doe = yoe * 365 + yoe / 4 - yoe / 100 + doy;
+    era * 146_097 + doe - 719_468
 }
 
 /// Days since 1970-01-01 to a civil (year, month, day), Howard Hinnant's

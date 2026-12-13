@@ -5253,6 +5253,10 @@ fn t3_markdown(ui: &mut egui::Ui, text: &str, table_surface: Color32) {
                                 // T3's th uses weight 600 (index.css:2487-2491).
                                 format.font_id.family = egui::FontFamily::Name(t3_theme::TABLE_SEMIBOLD.into());
                             }
+                            // T3's foreground and its table ink are the same
+                            // token value, so this comparison now resolves to a
+                            // no-op assignment; it stays because a future theme
+                            // may separate the two inks again.
                             if format.color == pal.text {
                                 format.color = t3_theme::MARKDOWN_TABLE_INK;
                             }
@@ -7674,7 +7678,7 @@ fn t3_accent_button(ui: &mut egui::Ui, label: &str, pal: &t3_theme::Palette) -> 
                     icons::paint(ui.painter(), r, icons::PAPERCLIP, pal.text_muted, 2.0);
                     ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                         let (rect, send) = ui.allocate_exact_size(egui::vec2(32.0, 32.0), egui::Sense::click());
-                        let fill = if can_send { pal.text } else { pal.hairline };
+                        let fill = if can_send { pal.fill_dark } else { pal.hairline };
                         ui.painter().circle_filled(rect.center(), 16.0, fill);
                         icons::paint(
                             ui.painter(),

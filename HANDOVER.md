@@ -1507,3 +1507,36 @@ have different positions and edge coverage. Both words are affected (release
 run's glyph/coverage mix, not a different weight or color. The relative
 roles of hinting, snapping and font revisions within that residual are not
 isolated. Do not tune the global renderer to the outlier.
+
+### Type tokens: chrome vs table
+
+Computed in T3's own DOM at 1100x780 (run15 probes), not inferred from pixels.
+T3 `--foreground` is `var(--color-zinc-900)` = `#18181b` (index.css:1230);
+`--muted-foreground` is zinc-500 `#71717a` (index.css:1239); `--placeholder`
+is `var(--muted-foreground)` (index.css:1241); `--icon-muted` is
+`var(--muted-foreground)` (index.css:1244), so icons are zinc-500 too.
+
+| Surface | T3 computed | Before |
+|---|---|---|
+| Table th | 14px 600 `#18181b` | 14 `Inter-Table-600` `#18181b` (matched) |
+| Table td | 14px 400 `#18181b` | 14 `Inter-Regular` `#18181b` (matched) |
+| Header breadcrumb project | 14px 500 muted | 13px 400 `#0a0a0a` |
+| Header "/" | 14px 400 muted | 13px `#7a7574` |
+| Header thread title | 14px 500 `#18181b` | 13px 700 `#0a0a0a` |
+| Sidebar thread title | 14px 500 `#18181b` | 14px 700 `#0a0a0a` |
+| Composer placeholder | `--placeholder` zinc-500 | egui weak text from `#0a0a0a` |
+
+`LIGHT.text` was `#0a0a0a`, so every chrome string was drawn 14 grey levels
+darker than T3's foreground token, while the table carried the correct
+`#18181b` ink of its own. That is why the glyph-coverage sweep needed one
+exponent for the table and a much lower one for the chrome: the chrome was
+wrong by a colour token, not by rasterisation.
+
+This commit moves the colour tokens only. `text` `#0a0a0a` -> `#18181b`,
+`text_muted` `#7a7574` -> zinc-500 `#71717a`, and `visuals.weak_text_color`
+set to `text_muted` so egui's placeholder uses T3's real placeholder token.
+`text` is also read by the composer send affordance, which paints a filled
+circle rather than a glyph; that one call site moves to a new `fill_dark`
+field pinned at the old `#0a0a0a`, so an unmeasured control does not ride on a
+token that just moved. Icons read `text_muted` and land on zinc-500, which is
+T3's own `--icon-muted`. No geometry, no glyph coverage, no layout change.

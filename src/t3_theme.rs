@@ -18,6 +18,10 @@ pub struct Palette {
     pub hairline: Color32,
     pub text: Color32,
     pub text_muted: Color32,
+    /// Non-text dark fills (the composer send affordance). T3 paints that
+    /// control from its own token, not from `--foreground`, so it keeps the
+    /// pre-token-fix value until that control is measured on its own.
+    pub fill_dark: Color32,
     pub accent: Color32,
     pub accent_text: Color32,
     pub radius_card: u8,
@@ -31,8 +35,9 @@ pub const LIGHT: Palette = Palette {
     bubble: Color32::from_rgb(0xed, 0xeb, 0xeb),
     chip: Color32::from_rgb(0xf1, 0xef, 0xef),
     hairline: Color32::from_rgb(0xe7, 0xe4, 0xe4),
-    text: Color32::from_rgb(0x0a, 0x0a, 0x0a),
-    text_muted: Color32::from_rgb(0x7a, 0x75, 0x74),
+    text: Color32::from_rgb(0x18, 0x18, 0x1b),
+    text_muted: Color32::from_rgb(0x71, 0x71, 0x7a),
+    fill_dark: Color32::from_rgb(0x0a, 0x0a, 0x0a),
     accent: Color32::from_rgb(0xd8, 0x4e, 0x1b),
     accent_text: Color32::from_rgb(0xff, 0xff, 0xff),
     radius_card: 12,
@@ -75,6 +80,7 @@ pub fn apply(ctx: &egui::Context, p: &Palette) {
     let v = &mut style.visuals;
     v.dark_mode = false;
     v.override_text_color = Some(p.text);
+    v.weak_text_color = Some(p.text_muted);
     v.panel_fill = p.page;
     v.window_fill = p.card;
     v.extreme_bg_color = p.card;

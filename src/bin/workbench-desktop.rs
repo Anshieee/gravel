@@ -5303,64 +5303,172 @@ fn t3_markdown(ui: &mut egui::Ui, text: &str) {
                         }
                         tbl_sa
                             .show(ui, |ui| {
-                egui::Frame::NONE
-                    .stroke(t3_theme::hairline(&pal))
-                    .corner_radius(egui::CornerRadius::same(8))
-                    .inner_margin(egui::Margin::symmetric(0, 0))
-                    .show(ui, |ui| {
-                        // T3's column text widths at a 1100px window, measured
-                        // off the capture (environment 110, provider 85, model
-                        // 85, region 85, p50 60, p95 60, cost 55, notes 90).
-                        // Cells wrap inside these, which sets the table's
-                        // natural width and therefore the scroll extent.
-                        const COL_TEXT_W: [f32; 8] =
-                            [110.0, 85.0, 85.0, 85.0, 60.0, 60.0, 55.0, 90.0];
-                        let mut row_tops: Vec<f32> = Vec::new();
-                        egui::Grid::new(("t3_tbl", table.len()))
-                            .spacing(egui::vec2(0.0, 0.0))
-                            .min_col_width(0.0)
-                            .striped(false)
-                            .show(ui, |ui| {
-                                for (ri, r) in table.into_iter().enumerate() {
-                                    for (ci, cell) in r.into_iter().enumerate() {
-                                        let wrap_w =
-                                            COL_TEXT_W.get(ci).copied().unwrap_or(90.0);
-                                        egui::Frame::NONE
-                                            .inner_margin(egui::Margin::symmetric(10, 6))
-                                            .show(ui, |ui| {
-                                                let mut c = cell;
-                                                if ri == 0 {
-                                                    for s in c.sections.iter_mut() {
-                                                        s.format.color = Color32::from_rgb(0, 0, 0);
-                                                    }
-                                                }
-                                                c.wrap.max_width = wrap_w;
-                                                ui.set_max_width(wrap_w);
-                                                // Inside a horizontal layout egui
-                                                // defaults labels to Extend, which
-                                                // throws the wrap width away.
-                                                ui.add(
-                                                    egui::Label::new(c)
-                                                        .wrap_mode(egui::TextWrapMode::Wrap),
-                                                );
-                                            });
-                                    }
-                                    ui.end_row();
-                                    row_tops.push(ui.min_rect().bottom());
-                                    row_tops.push(ui.cursor().top());
-                                }
-                            });
-                        let tbl_rect = ui.min_rect();
-                        for y in row_tops {
-                            if y < tbl_rect.bottom() - 0.5 {
-                                ui.painter().hline(
-                                    tbl_rect.x_range(),
-                                    y,
-                                    t3_theme::hairline(&pal),
-                                );
+                    // T3's table, from its own CSS (apps/web/src/index.css:2460-2501):
+                    // width 100%, border-collapse, auto layout, 14 px cells, no
+                    // outer border at all (only row bottom borders), cell padding
+                    // 0.45rem 0.75rem with the first cell's inline-start and the
+                    // last cell's inline-end padding dropped, thead th
+                    // padding-block 0.55rem, max-width 24rem per cell.
+                    //
+                    // Browser auto layout gives every column its natural
+                    // (single-line) width, then, when the natural sum exceeds the
+                    // lane, shrinks the columns in proportion to their slack
+                    // (natural - longest-word floor) and stops at the floor. That
+                    // reproduces T3 exactly, including the case where its table
+                    // still comes out wider than the lane and is clipped: the
+                    // floor sum is then what decides the width.
+                    let ncol = table.iter().map(|r| r.len()).max().unwrap_or(0);
+                    let rem = 16.0_f32;
+                    let pad_x = 0.75 * rem;
+                    let pad_y = 0.45 * rem;
+                    let pad_head_y = 0.55 * rem;
+                    let cell_max = 24.0 * rem;
+                    let pad_l = |ci: usize| if ci == 0 { 0.0 } else { pad_x };
+                    let pad_r = |ci: usize| if ci + 1 >= ncol { 0.0 } else { pad_x };
+                    // CSS breaks lines at whitespace and after hyphens, so a
+                    // hyphenated host name is not one unbreakable word.
+                    fn t3_words(text: &str) -> Vec<String> {
+                        let mut out = Vec::new();
+                        let mut cur = String::new();
+                        for ch in text.chars() {
+                            cur.push(ch);
+                            if ch.is_whitespace() || ch == '-' {
+                                out.push(std::mem::take(&mut cur));
                             }
                         }
-                    });
+                        if !cur.is_empty() {
+                            out.push(cur);
+                        }
+                        out
+                    }
+                    let mut nat = vec![0.0_f32; ncol];
+                    let mut flo = vec![0.0_f32; ncol];
+                    for row in &table {
+                        for (ci, job) in row.iter().enumerate() {
+                            if ci >= ncol {
+                                break;
+                            }
+                            let mut j = job.clone();
+                            j.wrap.max_width = 100000.0;
+                            j.wrap.break_anywhere = false;
+                            let one = ui.painter().layout_job(j).size().x;
+                            nat[ci] = nat[ci].max(one);
+                            let font = job
+                                .sections
+                                .first()
+                                .map(|s| s.format.font_id.clone())
+                                .unwrap_or_else(|| egui::FontId::proportional(14.0));
+                            for word in t3_words(&job.text) {
+                                let w = ui
+                                    .painter()
+                                    .layout_no_wrap(word, font.clone(), pal.text)
+                                    .size()
+                                    .x;
+                                flo[ci] = flo[ci].max(w);
+                            }
+                        }
+                    }
+                    for ci in 0..ncol {
+                        nat[ci] = (nat[ci] + pad_l(ci) + pad_r(ci)).min(cell_max);
+                        flo[ci] = (flo[ci] + pad_l(ci) + pad_r(ci)).min(nat[ci]);
+                    }
+                    let lane = tbl_avail;
+                    let sum_nat: f32 = nat.iter().sum();
+                    let widths: Vec<f32> = if sum_nat <= lane + 0.5 {
+                        nat.clone()
+                    } else {
+                        let slack: Vec<f32> =
+                            nat.iter().zip(&flo).map(|(n, f)| (n - f).max(0.0)).collect();
+                        let total: f32 = slack.iter().sum();
+                        let deficit = sum_nat - lane;
+                        if total <= 0.01 || deficit >= total {
+                            flo.clone()
+                        } else {
+                            nat.iter()
+                                .zip(&slack)
+                                .map(|(n, s)| n - deficit * s / total)
+                                .collect()
+                        }
+                    };
+                    let table_w: f32 = widths.iter().sum();
+                    let col_debug = std::env::var_os("WB_TABLE_COL_DEBUG").is_some();
+                    if col_debug {
+                        eprintln!(
+                            "table cols: lane={:.1} table_w={:.1} nat={:?} floor={:?} w={:?}",
+                            lane, table_w, nat, flo, widths
+                        );
+                    }
+                    let mut row_tops: Vec<f32> = Vec::new();
+                    let mut cell_rects: Vec<(usize, usize, egui::Rect)> = Vec::new();
+                    let tbl_left = ui.cursor().min.x;
+                    for (ri, row) in table.iter().enumerate() {
+                        let pad_v = if ri == 0 { pad_head_y } else { pad_y };
+                        ui.horizontal_top(|ui| {
+                            ui.spacing_mut().item_spacing.x = 0.0;
+                            for (ci, cell) in row.iter().enumerate() {
+                                let w = widths.get(ci).copied().unwrap_or(0.0);
+                                let (pl, pr) = (pad_l(ci), pad_r(ci));
+                                let inner = (w - pl - pr).max(1.0);
+                                let mut c = cell.clone();
+                                if ri == 0 {
+                                    for s in c.sections.iter_mut() {
+                                        s.format.color = Color32::from_rgb(0, 0, 0);
+                                    }
+                                }
+                                c.wrap.max_width = inner;
+                                // egui breaks only at whitespace; a word longer
+                                // than the column would bleed into the next cell,
+                                // where T3 breaks it (at a hyphen, or inside the
+                                // word). Break inside the word only when it does
+                                // not fit, so ordinary text still wraps at spaces.
+                                let font = c
+                                    .sections
+                                    .first()
+                                    .map(|s| s.format.font_id.clone())
+                                    .unwrap_or_else(|| egui::FontId::proportional(14.0));
+                                let longest = t3_words(&c.text)
+                                    .into_iter()
+                                    .map(|word| {
+                                        ui.painter()
+                                            .layout_no_wrap(word, font.clone(), pal.text)
+                                            .size()
+                                            .x
+                                    })
+                                    .fold(0.0_f32, f32::max);
+                                c.wrap.break_anywhere = longest > inner + 0.5;
+                                let galley = ui.painter().layout_job(c);
+                                let cell_h = galley.size().y + pad_v * 2.0;
+                                let (rect, _) = ui.allocate_exact_size(
+                                    egui::vec2(w, cell_h),
+                                    egui::Sense::hover(),
+                                );
+                                ui.painter().galley(
+                                    rect.min + egui::vec2(pl, pad_v),
+                                    galley,
+                                    pal.text,
+                                );
+                                cell_rects.push((ri, ci, rect));
+                            }
+                        });
+                        row_tops.push(ui.cursor().top());
+                    }
+                    let bottom = ui.cursor().top();
+                    // T3 draws no outer border: only the row bottom borders,
+                    // and none under the last row.
+                    let xr = egui::Rangef::new(tbl_left, tbl_left + table_w);
+                    for y in row_tops.iter().copied() {
+                        if y < bottom - 0.5 {
+                            ui.painter().hline(xr, y, t3_theme::hairline(&pal));
+                        }
+                    }
+                    if col_debug {
+                        for (ri, ci, r) in &cell_rects {
+                            eprintln!(
+                                "  cell r{}c{} x {:.1}..{:.1} y {:.1}..{:.1}",
+                                ri, ci, r.min.x, r.max.x, r.min.y, r.max.y
+                            );
+                        }
+                    }
                     })
                     })
                     .inner;
@@ -6221,8 +6329,9 @@ fn t3_footer(
                                 toggled_messages.push(message.id);
                             }
                             // Card bottom to the next message's first body
-                            // ink is 49 px in T3 and 51 here.
-                            ui.add_space(16.0);
+                            // ink: 52 px in T3's t3w8-1100x780 and 48 here at a
+                            // 16 px gap, so the gap is 20.
+                            ui.add_space(20.0);
                         }
                     });
                 });

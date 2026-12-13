@@ -21,7 +21,7 @@ is larger than the unit count.
 
 - Units catalogued: 1 of 18
 - Elements catalogued: 14
-- Elements done: 10 (the collapsed card is REOPENED on the fade's wash)
+- Elements done: 11 (the wide-table element is REOPENED: its scroll-bar evidence predates the borderless frame)
 
 ## Unit 1 — Transcript / thread view (catalogued)
 
@@ -31,13 +31,13 @@ Reference frames: `s02-thread-default`, `f01-footer-default`,
 
 | Element | State | Evidence |
 | --- | --- | --- |
-| User message card, collapsed, clamped with fade | REOPENED: geometry is T3's (589 x 230 at 1100x780, `t5`), clamp 11rem = 176 px and the fade a 28 px mask-derived ramp, both derived from T3's source with its real root font size of 16 (`client-settings.json fontSizeInterface: 16`); label ink 18 px above the card bottom, ink right 1026 against T3's 1025. Still open: the fade has nothing to wash because our fixed table columns end the content 44 px above the cut, so the cut does not land mid-row the way T3's does until the table column rule lands |
+| User message card, collapsed, clamped with fade | done: the fade now washes (the cut lands mid-row, last body line at rel 168..172, clip 176, T3 167..177) - `t7` vs `t3w8-1100x780`; card 589 x 230 at 1100, and the block spacing is 52/42/32 against T3's 52/42/32. Card position is 24 px lower than T3's (transcript top inset, tracked in HANDOVER) - previously REOPENED: geometry is T3's (589 x 230 at 1100x780, `t5`), clamp 11rem = 176 px and the fade a 28 px mask-derived ramp, both derived from T3's source with its real root font size of 16 (`client-settings.json fontSizeInterface: 16`); label ink 18 px above the card bottom, ink right 1026 against T3's 1025. Still open: the fade has nothing to wash because our fixed table columns end the content 44 px above the cut, so the cut does not land mid-row the way T3's does until the table column rule lands |
 | "Show full message" control on the collapsed card | done | `collapse5` |
 | Expanded card, content stacked in the column | done | `less2-expanded` |
-| Wide table clipped and scrolled inside the card | done | `bar7`, `wide-t3-table2`; bar drags both ways, `clean-bar-before`, `clean-bar-left` |
+| Wide table clipped and scrolled inside the card | REOPENED: re-verified clipping on the borderless frame (`t7`, content 624 px in a 561 px lane, clipped at 1032) against `t3w8-1100x780`; the scroll bar drag was proven on `bar7` when the table still carried our own outer border, so the drag needs re-taking on this frame |
 | Horizontal scrollbar under a wide table | done | `bar7` vs `wide-t3-table2` |
-| Cell wrapping at T3's column widths | done (fixed widths only) | `bar7` |
-| Row hairlines under header and rows | drawn, unverified against T3 | `bar7` |
+| Cell wrapping at T3's column widths | done (content-driven now) | `t7` vs `t3w8-1100x780`: computed `[94.9, 79.5, 69.1, 67.4, 76.1, 76.1, 63.8, 97.3]` against T3's `[97, 81, 69, 67, 74, 73, 63, ...]`, every header/body text start within 5 px, `latency p50` and `cost per run` wrapping to two and three lines as T3's do |
+| Row hairlines under header and rows | drawn to T3's rule, unverified against T3 | `t7`: row bottom hairlines only, no outer border, none under the last row (the stroke and radius that drew the stray vertical rule are gone) |
 | "Show less" placement and both directions | done | `less2-expanded`, `fix-a`, `fix-b` |
 | Assistant message body | done | `type1-collapsed` vs `f01`: the same body line is 389 px against T3's 388, "What I did" 77 against 75, paragraph pitch 22, bullet pitch 26/27. Body is 14 px and H3 16 px |
 | Assistant footer: copy icon, branch icon, timestamp | drawn to T3's pixels, action pending feature: copy wired to the clipboard, branch has no fork behind it yet | `foot2-away`, `foot2-asst-copy-hover` vs `f01` |

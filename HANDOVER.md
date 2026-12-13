@@ -1,6 +1,89 @@
 # Handover
 
 
+## Run 10 (Dec 13): the table column rule lands, and the outer border goes
+
+Binary `d7432ffd2811`, `/tmp/cap/bin.sha` written after `Finished`, zero
+RECT-INVARIANT-FAIL on all three widths.
+
+**The table is now laid out the way the browser lays it out.** One build
+carried the column rule and the border fix. The rule is Main's, and it is what
+the CSS in `index.css:2460-2501` actually does: every column gets its natural
+(single-line) width, every column has a longest-word floor, and when the
+natural sum exceeds the lane the deficit is distributed in proportion to
+`natural - floor` and clamped at the floor. Implementation notes that cost the
+previous attempt:
+
+- The width is enforced by `allocate_exact_size` per cell and the galley is
+  painted by hand. Nothing goes through `Grid`, and there is no `Frame` inside
+  the table at all, so neither `set_max_width` nor `max_col_width` is in the
+  path any more.
+- Padding is T3's, not symmetric: 0.45rem block (0.55rem on `thead`), 0.75rem
+  inline, and the first cell's inline-start and the last cell's inline-end
+  padding dropped.
+- The floor breaks at whitespace **and after hyphens**, the way CSS does, so
+  `ansh-a1-homelab-staging` has a floor of `homelab-`, not of the whole host
+  name. egui only breaks at whitespace, so a cell whose longest word does not
+  fit its column gets `wrap.break_anywhere = true`; without it the word bled
+  into the next cell (the old 110 px box drew `ansh-a1-homelab` as one run).
+- `WB_TABLE_COL_DEBUG=1` prints the lane, the table width, and the natural,
+  floor and final width vectors next to every cell rect, so a capture can be
+  checked against the arithmetic instead of trusted.
+
+At 1100x780 the computed vector is `[94.9, 79.5, 69.1, 67.4, 76.1, 76.1,
+63.8, 97.3]`, table 624 px in a 561 px lane, so the table is wider than the
+lane and clips exactly as T3's does. T3's own column widths off
+`t3w8-1100x780` (cell text starts 470/579/660/729/796/870/943/1006) are
+`[97, 81, 69, 67, 74, 73, 63, ...]`: every column within 3 px, every text start
+within 5 px (ours 471/579/658/727/795/871/946/1011).
+
+**The outer border is gone.** The table's `egui::Frame` had a
+`t3_theme::hairline` stroke and a corner radius of 8, which drew a rounded
+rectangle around the table that T3 does not have. With the rewrite the table
+has no frame at all: only the row bottom hairlines, and none under the last
+row. The stray vertical rule down the table's left edge in the old frames was
+that stroke.
+
+**Block spacing, re-measured on the clean frame** (card bottom to the next
+message's first body ink, body ink to heading ink, heading ink to first
+bullet):
+
+| | T3 `t3w8-1100x780` | ours before | ours now |
+| --- | --- | --- | --- |
+| card bottom -> body ink | 52 | 48 | 52 |
+| body ink -> heading ink | 42 | 43 | 43 |
+| heading ink -> first bullet | 32 | 31 | 31 |
+
+The message gap went 16 -> 20 for the first row. The other two are 1 px out in
+opposite directions, which is the recorded sub-2px class; left alone.
+
+**The fade now washes.** With the columns wrapping, the cut lands mid-row: the
+last body line sits at rel 168..172 of the card and the clip at 176, so the
+28 px mask ramp has ink to wash. T3's equivalent band is rel 167..177.
+
+**Three widths, and a reference problem.** Card frames measured on the same
+fixture (bubble colour, mid-row run):
+
+| window | ours | T3 frame |
+| --- | --- | --- |
+| 980x720 | 383..971 x 115..290, 589 x 176 | 430..931 x 138..297, 502 x 160 |
+| 1100x780 | 457..1045 x 100..329, 589 x 230 | 457..1045 x 76..305, 589 x 230 |
+| 1440x900 | 457..1045 x 100..329, 589 x 230 | 527..1115 x 138..297, 589 x 160 |
+
+**`t3w8-980x720` and `t3w8-1440x900` cannot serve as matched evidence.** The
+980 frame still carries the "Codex is not signed in" toast across the top of
+the card (the card-coloured trap again), which is what makes its card read
+502 x 160, and the 1440 frame reads 589 x 160 for the same reason: it is not
+the same card state as `t3w8-1100x780`, which is the only one that matches the
+source-derived 12 + 176 + 42 = 230. Those two need re-capturing with the toast
+dismissed before the three-width row can close.
+
+**Also open, found here:** our card sits 24 px lower than T3's at 1100 (ours
+100..329, T3 76..305) with the same size, so the difference is the transcript's
+top inset, not the card. And at 1440 our column does not move (card 457..1045)
+while T3's frame puts it at 527..1115 - unverified as real until that frame is
+re-captured, since it is the contaminated one.
+
 ## Rules read from T3's source, one line each (file:line -> rule)
 
 - `apps/web/src/appearanceFonts.ts:101` -> the root font size is the interface

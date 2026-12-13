@@ -21,9 +21,11 @@ is larger than the unit count.
 
 - Units catalogued: 1 of 18
 - Elements catalogued: 14
-- Elements done: 10 (two REOPENED: the wide-table element, whose scroll-bar
-  evidence predates the borderless frame, and the assistant footer, which T3
-  hover-reveals and we drew always - see the row below)
+- Elements done: 10 in the inherited tally. Run 12 updates the open evidence
+  below. Under the current sizing/ink baseline, any new table layout build
+  reopens the existing cell-wrapping and collapsed-wash evidence; re-take it
+  before calling either done. The prior assistant footer evidence remains
+  reopened because it silently relied on a T3 hover frame.
 - Three-width row: still open. T3 is now clean at all three widths (card 230
   tall everywhere, toast gone, 1440 panel closed); our card is a fixed 589 wide
   where T3 takes 80% of the lane (502 at 980) and our lane is pinned left where
@@ -42,7 +44,7 @@ Reference frames: `s02-thread-default`, `f01-footer-default`,
 | "Show full message" control on the collapsed card | done | `collapse5` |
 | Expanded card, content stacked in the column | done | `less2-expanded` |
 | Wide table clipped and scrolled inside the card | REOPENED: re-verified clipping on the borderless frame (`t7`, content 624 px in a 561 px lane, clipped at 1032) against `t3w8-1100x780`; the scroll bar drag was proven on `bar7` when the table still carried our own outer border, so the drag needs re-taking on this frame |
-| Horizontal scrollbar under a wide table | REOPENED, evidence is now TWO states: at rest T3 draws no bar either (`rows11j-1100` card bottom: nothing along the table's bottom edge, table overflowing at the right exactly as ours), so our floating bar's silence at rest matches T3 rather than losing what `bar7` proved - and `bar7`/`clean-bar-*` were hover or post-drag frames, the same trap as `f01` for the assistant footer. Still owed: the hover and during-drag state on both sides at 980, 1100 and 1440 - bar appears where T3 draws it, and a real mouse drag moves the table instead of selecting text | `/tmp/cap/cut11j-float` vs `rows11j-1100` (rest); `bar7`, `clean-bar-*` (old, state unrecorded) |
+| Horizontal scrollbar under a wide table | OPEN: T3's Markdown override leaves opacity 1 at rest. The folded card hides the true table-bottom thumb by clipping it, not by hover. Gravel now paints a six-pixel idle/hover thumb at that true edge, does not disturb any collapsed fade-band pixels, and detects real drag at all three widths. Width, absolute position and wrap geometry still to be rechecked on the final build | `run12-t3-*`, `run12-bar-*`, held/rest and short overflow fixtures |
 | Cell wrapping at T3's column widths | done (content-driven now) | `t7` vs `t3w8-1100x780`: computed `[94.9, 79.5, 69.1, 67.4, 76.1, 76.1, 63.8, 97.3]` against T3's `[97, 81, 69, 67, 74, 73, 63, ...]`, every header/body text start within 5 px, `latency p50` and `cost per run` wrapping to two and three lines as T3's do |
 | Row hairlines under header and rows | drawn to T3's rule, unverified against T3 | `t7`: row bottom hairlines only, no outer border, none under the last row (the stroke and radius that drew the stray vertical rule are gone) |
 | "Show less" placement and both directions | done | `less2-expanded`, `fix-a`, `fix-b` |
@@ -145,3 +147,16 @@ transcript inset is 75 px; the card's real top is 100, which is what the
 transcript probe prints (`view=264.0,100.0`). Both harnesses now dismiss the
 toast by finding its close glyph and refuse to capture while the orange button
 is still on screen, so no future frame can measure short this way.
+
+
+### Run 12 revalidation scope
+
+The table-shaped layout experiment touches the collapsed card/clamp and full
+line wash, full-message label when its neighboring content moves, expanded
+stack, wide-table clipping/scrollbar, cell wrapping, hairlines and the wrapped
+line. Those need fresh evidence. When shaped layout reaches non-table text,
+reopen the text-bearing assistant message body, both role footers (including
+user's time/copy/link placement), full/less label geometry and the pill's text;
+buttons/wheel logic and pixel evidence about a specific old build are separate.
+Current egui paint still lacks OpenType run shaping; measure wraps with a
+shaper, and don't claim identical glyph positions from identical line breaks.

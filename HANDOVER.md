@@ -1153,3 +1153,81 @@ the assistant footer.
 The element's evidence is therefore two states on both sides: at rest no bar and
 no ink disturbed; on hover and during a drag the bar appears where T3 draws it
 and the drag moves the table rather than selecting text.
+
+
+## Run 12: table scrollbar states, light ink and the source of the wrap mismatch
+
+Verified on `5e80999` (binary `d059d3e98f0d`), with no push. T3's generic
+scroll-area.tsx:101-118 defines a 6px horizontal overlay, 4px horizontal inset,
+1px bottom margin and a rounded thumb; `index.css:2517-2524` overrides generic
+idle opacity to 1 for Markdown tables, with muted-foreground at 60% idle,
+80% hover. T3's long table bar is present below the folded clamp, not hidden
+by hover: clip bottom 264, thumb y451.86-457.86 in the expanded fixture.
+At 980/1100/1440 an 88px physical drag moves T3 116/53/53, with no selection.
+
+The old Gravel bar was absent at rest in the expanded card, lifted to the
+clamp edge by egui's native overlay, and 7px tall on hover. The new bar is an
+independent paint/hit-test overlay at the true content bottom with no reserved
+height; state is stored in the existing horizontal ScrollArea. Rest and hover
+are six pixel rows, held drag moves 119.4/63.2/63.2, zero invariant failures.
+The collapsed fade band is byte-identical across rest, viewport hover and
+hover at the clamp edge at every width. A separate one-row overflow fixture
+also shows the T3/new Gravel bar at rest when no fold exists; the old build
+was blank. Evidence `/tmp/cap/run12-{t3,bar}-{980,1100,1440}-*`, short variants
+`run12-t3-short-*`, `run12-bar-short-*` and baseline `run12-old-short-1100-*`.
+The bar's behavior is proven; do not count the row done until position, width,
+and final wrap geometry have been checked on the final build.
+
+Ink lands at `c076444`, binary `4ba73659ad96`. `TimelineUserMessageRow.tsx:1448`
+sets text-message-foreground; light `index.css:1230,1246` resolves to zinc-900;
+`:2471-2501` sets no cell color. This converts directly to sRGB 24/24/27.
+The old header override (black) is gone; source and renderer both average to
+25 at full coverage at all three widths, on both header and body. Files
+`run12-ink-{980,1100,1440}-collapsed-rest.png`, `run12ramp.py`.
+Old matched-ink capture's complete `homelab` line is 11 rows. Sampling the
+mask at the row center (instead of its bottom edge) explains about 3.8 levels
+of residual wash on fully covered pixels; glyph coverage and position must
+be separated from the mask. Do not fit it to individual glyph minima.
+
+Expanded crop exposed an extra `eu- / west- / 1` break vs T3's `eu- / west-1`.
+T3 computed region column 67.36px, inner 43.36. Gravel was 67.375px, not
+materially narrower. T3 canvas measured `west-1` at 43.19629, egui at 43.6875
+in isolation and needed requested width 43.5 (effective 44) in context. Both
+fonts shape to 43.19629 with HarfBuzz GPOS on or 43.72266 with it off. T3 uses
+Fontsource Variable Inter 5.3.0 (`apps/web/src/main.tsx:4`, `pnpm-lock.yaml:4985`),
+Latin WOFF2 face version 4.001; Gravel's static full face is 4.000. They
+are not identical files, but their shaped `west-1`, `south-`, `eu-west-1`,
+`environment`, `AV`, `office` and `ffi` advances were identical in this test.
+Egui 0.34.3 only applies its legacy `kern` table in `epaint/src/text/font.rs`
+and lays out characters individually in `text_layout.rs`; Inter's kerning
+is GPOS. Fix the measurement, not the named column or the break character.
+T3 header weight really is 600 (`index.css:2487-2491`; body computed 400),
+and cell line height really is 22.75px (`ChatMarkdown.tsx:2390-2393`,
+14px times leading-relaxed 1.625). Rust shaping can choose the same wrap with
+egui still painting; that is not proof of browser-shaped glyph positions or
+complex scripts. Exact glyph/ligature painting needs a separate renderer path.
+
+The 980 card width comes from a 628px lane, not the older estimate 620:
+`MessagesTimeline.tsx:1800` has stable gutters on both sides;
+`ChatCanvas.tsx:135-137` measures 6px a side; `index.css:2815-2852` subtracts
+that same gutter from 48px inline padding. Net 48px per side in the 724px
+canvas, 628 lane, 80% bubble = 502.4. T3 DOM confirms 502.39 actual. At 980
+Gravel's toast search used to mistake card ink for the X. A crop confirmed an
+X at the button row center, 18px right of the orange button; `run12ours.py`
+clicks it, then refuses to capture if orange remains.
+
+Chrome/inset baseline: source `ChatView.tsx:4010-4023` binds the header height
+from `index.css:131,171` (52 on this desktop); the T3 viewport really starts
+at 52 and the fixture top is 76 when scrollTop is zero. It really is a 24px
+inset, not a 30px inset. `run12-ref-chrome.log` records the three top bars,
+lanes and controls. 980 can auto-scroll 42px on resize, so reset and validate
+scrollTop=0 instead of reading the visible card top without checking it.
+
+Next full unit after the wrap/capture: fence and composer. Source entry
+points `MarkdownCodeBlock.tsx:66-90` (8px radius, border, secondary fill,
+header), `:169-186,218-266` (wrap default/override, copy, eligible terminal
+action); `index.css:2347-2390` (body padding and wrap), `ComposerSurface.tsx`
+`:11-27,33-61` (bounded 46rem glass shell and outline, 16px radius),
+`ChatComposer.tsx:4564-4581` (actual main surface), and `ComposerControlsBar.tsx`
+for overflow behavior. Treat composer and fence captures as a matched unit;
+don't count the existing partial controls as done.

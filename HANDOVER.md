@@ -1676,3 +1676,51 @@ the coverage binary recorded above.
    mask, Right arrow moves 40 px, clicking restores the fade.
 
 Nothing was merged or pushed. `parity/theme-v1` stays at `73a639c`.
+
+### Run 16 results: the owed list closed
+
+Control rebuild-identity, with the features flag: `parity/run14-ink-wip`
+(4626465) rebuilds bit-identical at `4a6245b85960`, freshly linked, so the
+toolchain has not drifted. `b0ad689` rebuilds at `267670032151` twice.
+
+Fixed harness on the candidate `267670032151`, hover asserted at the press
+point parsed from the track rect, zero rect-invariant failures at every width:
+
+| width | table off | drag travel | wheel moved transcript |
+|---|---:|---:|---:|
+| 980x720 | 0.0 -> 139.2 | 106.1 px | 0.0 -> 266.2 |
+| 1100x780 | 0.0 -> 53.0 | 47.7 px | 0.0 -> 206.2 |
+| 1440x900 | 0.0 -> 53.0 | 47.7 px | 0.0 -> 86.2 |
+
+The drag is in the pixels, not only the probe: at 1100 the painted thumb moves
+473..981 (before) -> 495..1003 (held, pointer still down) -> 521..1029 (after),
+509 px wide throughout, against a track of 473.2..1030. Frames:
+`/tmp/cap/run16-cand-{980,1100,1440}-drag-{before,held,after}.png`.
+
+KEY_OK prints NA at all three widths: the transcript does not take keyboard
+focus and the table viewport, the only tab stop, has no vertical overflow, so
+Page_Up has nothing to move. Table keys stay with the focus suite.
+
+Focus suite on the same binary at 980/1100/1440, all passing with zero
+invariant failures: pointer focus `tab=true ring=false` (mask stays, no ring),
+Tab away `tab=false`, shift+Tab back `tab=true ring=true`, Right arrow
+`offset=40.0` with the ring held, click restores `tab=true ring=false`. Ring
+pixels measured, not inferred, on all three `viewport-focus` frames: row
+y=122 is `#FCFCFC` (252,252,252), rows y=123 and y=124 are `#D84E1B`
+(216,78,27), surface again at 125, symmetric at the bottom (inset row 459).
+Frames: `/tmp/cap/run16-focus-{980,1100,1440}-*.png`.
+
+Harness lesson worth keeping: `bench.py` resets `sys.argv`, so reading the
+tag and size after importing it silently forced every run to the 1100x780
+default. Read argv first. That is fixed in `3a89933`.
+
+Tally after this run: 11 of 14 elements in 1 of 18 units. Credited: "Wide
+table clipped and scrolled inside the card", which was REOPENED only because
+its drag had been proven on a frame that still carried our own outer border;
+it now drags on the current frame at all three widths with the thumb travel
+visible in the pixels. Still not credited: "Horizontal scrollbar under a wide
+table" (width and absolute position verified this run, wrap geometry not
+re-measured), "Cell wrapping at T3's column widths" (full visual verdict),
+"Row hairlines" (still unverified against T3), "Wrapped table cell is not cut
+mid-line" (needs the row-for-row ramp re-measure on this build), the assistant
+footer (needs both hover states).

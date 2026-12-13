@@ -5509,11 +5509,9 @@ fn t3_markdown(ui: &mut egui::Ui, text: &str, table_surface: Color32) {
                 let mut focus_visible = false;
                 if max_offset > 0.5 && visible.is_positive() {
                     let focus_id = tbl_out.id.with("table_viewport");
-                    let focus = ui.interact(visible, focus_id, egui::Sense::focusable_noninteractive());
+                    let focus = ui.interact(visible, focus_id, egui::Sense::click());
                     focus.widget_info(|| egui::WidgetInfo::labeled(egui::WidgetType::Other, true, "Scrollable table"));
-                    let on_table = ui.input(|i| i.pointer.primary_pressed()
-                        && i.pointer.interact_pos().is_some_and(|p| visible.contains(p)));
-                    if on_table {
+                    if focus.clicked() {
                         focus.request_focus();
                     }
                     if focus.has_focus() {

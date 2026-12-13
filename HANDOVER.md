@@ -1411,3 +1411,48 @@ locks horizontal arrows to the viewport, and draws the square ring before
 the sibling pointer-only thumb. It does not change the edge or pitch math.
 Do not credit it before keyboard capture and pixel checks. Copy is still
 absent; `parity/theme-v1` remains at 73a639c, nothing pushed or merged.
+
+### Ink diagnosis (no product renderer edit)
+
+Both captures resolve 14px Inter at body weight 400, header weight 600.
+The bundled body is Inter 4.000 and T3 variable 4.001; the existing HarfBuzz
+probe found identical advances in the tested runs. Gravel's header face is a
+static 600 instance of the same Fontsource source used by T3. No claim of
+identical hint instructions across body font files. The full text coverage
+matches the same gray ink (~25), but integrated ink in four isolated 1100
+held-frame labels (provider, codex, sonnet, release job) is 17-24% higher.
+
+`vendor/egui_software_backend/src/winit.rs:216-223` initializes egui-winit
+without a system theme. In egui 0.34.3 `memory/mod.rs:308-314,344-349` this
+falls back to Dark. `src/t3_theme.rs:73-77` changes only `Visuals.dark_mode`,
+not the default coverage token. `style.rs:1485-1488,1551-1554` selects
+`2*c-c*c` in Dark vs linear in Light; `epaint/image.rs:356-396` defines the
+mapping; `epaint/text/font.rs:217-275` sends hinted outlines to Vello and
+applies that mapping to the atlas. Latin subpixels use four bins (`:66-108,
+:589-595`); y placement and galley origin are rounded separately. The
+standalone `run14gamma.rs` probe holds bytes, hinting, size and positions
+constant: sampled 14px regular coverage 13.63 vs 11.17 and semibold 18.04 vs
+14.72, with identical shape sizes and sampled pixel counts. This establishes
+that the wrong gamma contributes at the observed scale without attributing
+all Skia/epaint differences to it. No full build was run to tune gamma.
+
+Separators are a distinct token: source `index.css:2487-2495` blends 60%
+contrast-border over the card. At x700 in 1100 held frames, T3 hairlines are
+RGB 234/231/231 and Gravel RGB 231/228/228, one pixel thick in both. The
+current table uses the generic `t3_theme::hairline` token; the future fix
+should be table-specific and not change row placement.
+
+Copy Table scope is larger than a paint tweak: `MarkdownTable.tsx:30-70,
+79-117` requires format-specific Markdown/CSV, rich HTML and chat MIME
+payloads, optional PNG, a real menu and a 1.2s success indicator. The
+existing native backend exposes egui CopyText and CopyImage; it does not
+expose simultaneous text/plain and text/html. No implementation started.
+
+Copy work is explicitly deferred from this run. Initial desktop-only pass:
+plain text, Markdown and CSV, real menu opening and focus navigation, and
+copied feedback. Check the trigger against the three banked Copy Table
+focus frames. Dual-MIME HTML needs native clipboard to publish the escaped
+HTML body plus a plain-text HTML fallback in one operation. Chat copy also
+needs simultaneous text/html and text/plain, with chat-specific payloads.
+The native rich transport, styled PNG and cross-platform support are later
+scope decisions, not part of the first pass.

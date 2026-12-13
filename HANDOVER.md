@@ -1856,3 +1856,49 @@ The probe was temporary; the source was reverted and the binary restored to
 **Tally: 11 of 14 elements, 1 of 18 units.** Credited: 1, 2, 3, 4, 5, 6, 7, 8,
 9, 11, 12. Held: 10 (assistant footer, above), 13 (needs a matched-offset pair).
 Not built: 14 (code fence, deferred to a dependency decision).
+
+### Run 16, element 13: the offsets are now established, and the ramp still does not close
+
+**T3's held frame is at maximum offset, not mid-travel.** Derived from T3's own
+frames the way ours are derived, from the painted thumb span against the track
+(route used, because no run 12 T3 log records a scroll offset):
+
+| frame | thumb span | offset |
+|---|---|---|
+| T3 `-expanded-rest` | 473..981 | 0 |
+| T3 `-expanded-hover` | 473..981 | 0 |
+| T3 `-expanded-held` | 521..1029 | max (53) |
+| T3 `-expanded-released` | 521..1029 | max (53) |
+| ours `drag-before` | 473..981 | 0 |
+| ours `drag-held` | 495..1003 | 24.4 |
+| ours `drag-after` | 521..1029 | max (53) |
+
+So the earlier comparison paired our mid-travel frame with T3's max-offset
+frame, which is why it read 56 against 21 fade rows. The matched pairs are ours
+`drag-after` against T3 `-expanded-released` (both at 53) and ours `drag-before`
+against T3 `-expanded-rest` (both at 0).
+
+**Matched-offset result, row for row, table body rows 130..452, our row y
+compared with T3's y-1 for the known 1 px table offset:**
+
+| width | thumb spans | rows compared | fade visible | abs delta <= 2 px | <= 4 px |
+|---|---|---:|---:|---:|---:|
+| 980 | ours 552..915, T3 534..896 | 562 | 57 | 2 (4%) | 5 |
+| 1100 | identical, 521..1029 | 617 | 54 | 21 (39%) | 32 |
+| 1440 | identical, 691..1199 | 617 | 54 | 21 (39%) | 32 |
+
+At 980 the offsets are 18 px apart: our drag reached max (139.2) while T3's
+`-released` frame sits 18 px short of it, so that pair is not comparable and
+its 4% is an offset artefact. Do not use T3's 980 `-released` frame as a
+max-offset reference.
+
+At 1100 and 1440 the offsets match exactly and the fade still disagrees by more
+than 4 px on 22 of 54 fade-bearing rows. The 6x crop of the left edge at offset
+53 (`/downloads/run16-ramp-pair.png`, ours left, T3 right) shows the same fade
+extent and the same softness on both sides, so the per-row disagreement reads
+as edge glyph coverage moving the point where the ramp reaches surface, not as
+a different ramp geometry. That is a reading, not a proof, and the element asks
+for row-for-row equality, so **element 13 stays held**. Closing it needs a
+measure that isolates the ramp from the glyphs behind it, for example sampling
+the fade over a row band with no ink at the edge, or reading the mesh's own
+alpha ramp rather than the composite pixels.

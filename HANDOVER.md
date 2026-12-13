@@ -1,5 +1,66 @@
 # Handover
 
+## Run 9 (Dec 13): the mask, the real clamp and the fold threshold, all from T3's source
+
+Binary `55f88e45b1cd`, `/tmp/cap/bin.sha` written after `Finished`, zero
+RECT-INVARIANT-FAIL on both captures.
+
+**The 160 px card was the mistake, not the 230.** T3's root font size is not
+16 by assumption: `apps/web/src/appearanceFonts.ts:101` sets
+`root.style.fontSize` from the interface size preference, and the fixture's
+`client-settings.json` carries `fontSizeInterface: 16`, so rem = 16 px and the
+clamp is 11rem = **176 px**, not 160. T3's collapsed card is therefore
+12 (p-3) + 176 + 6 (mt-1.5) + 24 (the control row) + 12 = **230 px**, which is
+what all three of its eight-column frames measure at every width
+(`t3w8-1100x780` 76..305, `t3w8f-1100x720` 68..297, `t3w8-1440x900` 68..297,
+each 589 wide). The earlier "230 was the toast" reading was wrong: the card
+colour band is continuous there and the toast was dismissed before the shot.
+
+**The mask, not a band.** T3 masks the clipped body:
+`linear-gradient(to bottom, black calc(100% - 1.75rem), transparent)`
+(TimelineUserMessageRow.tsx:1348-1350, applied at 1385) over the box that is
+`max-h-44 overflow-hidden`. So the content's alpha ramps linearly from 1 at
+clip-28 to 0 at the clip edge, and the fade is 28 px (1.75rem at the 16 px
+root), not 14. Our overlay now paints the inverse: card colour over the
+content, alpha 0 at clip-28 rising to 1 at the clip, 28 one-pixel steps. The
+clip is content_top + 176 and the card's bottom is 42 px below it
+(6 + 24 + 12), so the fade ends exactly where the content is cut.
+
+**Measured on `t5` (1100x780, toast dismissed by its orange button):** card
+frame `[[457,100]-[1046,330]]` = 589 x 230, exactly T3's; label ink 301..312
+with the card ending at 330, so ink bottom 18 px above the edge (T3 17-18) and
+ink right 1026 (T3 1025). The fade band is drawn 260..288 but has nothing to
+wash in this frame: our fixed table columns leave the last row ending at 244,
+44 px above the cut, so the table column rule is now the thing that makes the
+fade read. T3's own cut lands mid-row for the same reason its columns are
+content-driven.
+
+**The fold threshold.** `useTallEnoughToFold.ts` folds only when the unclipped
+content is at least `11 * 2 * remPx` = **352 px**. Implemented, with the height
+cached per message (keyed by text length) because the decision needs the
+unclipped height and the clip has to be chosen before drawing; the first frame
+a message is seen draws it open, which is never a lie about its content.
+Proven with a fixture message that measures `full_h=268` - taller than the 176
+fold, shorter than twice it: `mid` has a 292 px card (316..608) with its ink
+ending at 578 and **no "Show full message"**. The 411 px fixture message still
+folds (`t5`).
+
+**Block spacing one-liners**, from Main's numbers: heading +1 above (8 -> 9),
+-1 below (-3 -> -4), and the message gap 18 -> 16 (card bottom to the next
+message's first body ink 51 -> 49). Re-measure against `t3w8-1100x780` on the
+next clean frame.
+
+**Still owed, in order:** the table column rule (T3's is
+`.chat-markdown table { width: 100%; border-collapse: collapse;
+overflow-wrap: normal; word-break: normal; font-size: 0.875rem }` with
+`th, td { padding: 0.45rem 0.75rem; vertical-align: top }`, outer cells flush
+(no inline padding on first/last), `thead th` padding-block 0.55rem and
+weight 600, and `max-width: 24rem` per cell - i.e. browser auto table layout
+sized by content and filling the lane, which is what our fixed
+`COL_TEXT_W` array is not), then the three-width verification at 980x720,
+1100x780 and 1440x900 with a matched T3 capture at the same fixture and
+scroll position.
+
 ## Run 8 addendum: the clamp is 11rem, read from T3's own source
 
 The fold is not viewport- or content-relative. `max-h-44` = 11rem with

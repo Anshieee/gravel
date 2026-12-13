@@ -5088,10 +5088,10 @@ fn t3_markdown(ui: &mut egui::Ui, text: &str) {
         match ev {
             Event::Start(Tag::Heading { level, .. }) => {
                 flush!();
-                // Measured at 14 px body / 16 px heading: T3's body ink to
-                // heading ink is 29 px and the 6 px block gap gives 27, so the
-                // heading takes 2 px more above it.
-                ui.add_space(8.0);
+                // Measured against T3 on the eight-column fixture: body ink
+                // to heading ink is 42 px there and 41 here, so the heading
+                // takes one more pixel above it.
+                ui.add_space(9.0);
                 // T3's H3 measures 76 px of ink where ours measured 69, so
                 // the heading is 16 px against the 14.5 we ran; H1 and H2
                 // scale with it.
@@ -5104,9 +5104,9 @@ fn t3_markdown(ui: &mut egui::Ui, text: &str) {
             }
             Event::End(TagEnd::Heading(_)) => {
                 flush!();
-                // T3 leaves 21 px of ink between the heading and the first
-                // bullet; the block gap alone gives 24, so 3 px come back.
-                ui.add_space(-3.0);
+                // Heading ink to the first bullet is 32 px in T3 and 33 here,
+                // so one more pixel comes back below the heading.
+                ui.add_space(-4.0);
                 bold = false;
                 size = 14.0;
             }
@@ -5453,7 +5453,6 @@ fn t3_message(
     }
     match role {
         "user" => {
-            const CLAMP: f32 = 160.0;
             let mut toggle = false;
             let mut bubble_rect: Option<egui::Rect> = None;
             let available = ui.available_width();
@@ -5472,10 +5471,23 @@ fn t3_message(
                 // the clamp lands on a top-down ui.
                 let mut shown: Option<egui::InnerResponse<bool>> = None;
                 ui.vertical(|ui| {
+                // T3's bubble is p-3 (12 px) on every side; the expanded
+                // path keeps the 10 px vertical it was verified with so this
+                // change stays inside the collapsed card.
+                let inner_margin = if expanded {
+                    egui::Margin::symmetric(14, 10)
+                } else {
+                    egui::Margin {
+                        left: 14,
+                        right: 14,
+                        top: 12,
+                        bottom: 12,
+                    }
+                };
                 let frame = egui::Frame::NONE
                     .fill(pal.bubble)
                     .corner_radius(egui::CornerRadius::same(12))
-                    .inner_margin(egui::Margin::symmetric(14, 10))
+                    .inner_margin(inner_margin)
                     .show(ui, |ui| {
                         ui.set_width(bubble_w - 28.0);
                         if expanded {
@@ -5589,44 +5601,49 @@ fn t3_message(
                             // fixed height, then ask the child how tall the
                             // whole message wanted to be.
                             let top = ui.cursor().min;
-                            // T3's 160 px is the whole card, padding included,
-                            // so the frame allocates 160 less its 10 px inner
-                            // margin top and bottom.
-                            let card_inner_h = CLAMP - 20.0;
-                            // Where the content is CUT is not the same number.
-                            // T3 clips the content where the fade ends and keeps
-                            // the card padding below that as clear card with
-                            // "Show full message" in it, so the clip derives from
-                            // the label's own rect rather than from CLAMP - 20.
-                            // Off f01 (card 138..298): label box 17 px above the
-                            // card's bottom edge, clip at 250, which is 102 px
-                            // from the content top at 148. This rule gives 106.
-                            const LABEL_ABOVE_BOTTOM: f32 = 17.0;
-                            const LABEL_GAP: f32 = 12.0;
-                            let label_galley = ui.painter().layout_no_wrap(
-                                "Show full message".to_owned(),
-                                t3_theme::medium(12.0),
-                                pal.text_muted,
-                            );
-                            let card_bottom = top.y + CLAMP - 10.0;
-                            let clip_bottom = card_bottom
-                                - LABEL_ABOVE_BOTTOM
-                                - label_galley.size().y
-                                - LABEL_GAP;
-                            let clamp_h = (clip_bottom - top.y).max(1.0);
+                            // T3's numbers, read from its own source with the
+                            // root font size its settings actually set (the
+                            // fixture's client-settings carry
+                            // fontSizeInterface: 16, so rem = 16 px):
+                            //  - the collapsed body is `max-h-44` =
+                            //    11rem = 176 px with overflow-hidden
+                            //    (TimelineUserMessageRow.tsx:1375);
+                            //  - the fade is a CSS mask over the last
+                            //    1.75rem = 28 px of that clipped box,
+                            //    linear-gradient to transparent (1348-1350,
+                            //    applied 1385) - so it is a mask on the
+                            //    content, not a painted band;
+                            //  - the card only folds when the unclipped
+                            //    content is at least 2 x 11rem = 352 px
+                            //    (useTallEnoughToFold.ts).
+                            // Card = 12 + 176 + 6 + 24 + 12 = 230 px.
+                            const CLAMP_CONTENT: f32 = 176.0;
+                            const FOLD_MIN_CONTENT: f32 = 352.0;
+                            // mt-1.5 (6 px) plus the 24 px control row.
+                            const LABEL_BAND: f32 = 30.0;
+                            // The fold decision needs the unclipped height,
+                            // which is only known after the content is laid
+                            // out. Cache it per message (keyed with the text
+                            // length so an edited message re-measures) and
+                            // clip on the cached decision; the first frame a
+                            // message is seen draws it open, which is never a
+                            // lie about its content.
+                            let hkey = egui::Id::new(("t3_card_h", id));
+                            let cached: Option<(usize, f32)> =
+                                ui.data(|d| d.get_temp(hkey));
+                            let known = cached
+                                .filter(|(len, _)| *len == text.len())
+                                .map(|(_, h)| h);
+                            let fold_now = known.map_or(false, |h| h >= FOLD_MIN_CONTENT);
+                            let measure_h = CLAMP_CONTENT * 8.0;
+                            let clip_h = if fold_now { CLAMP_CONTENT } else { measure_h };
                             let region = egui::Rect::from_min_size(
                                 top,
-                                egui::vec2(bubble_w - 28.0, clamp_h),
+                                egui::vec2(bubble_w - 28.0, clip_h),
                             );
-                            // The clip is the clamp, but the layout gets room
-                            // to finish. Measuring inside a child bounded by
-                            // the clamp made the table inside it report a
-                            // height the clip had already cut: the content
-                            // measured 109 px, the clamp never engaged and the
-                            // card came out 129 px where T3 shows 160.
                             let measure = egui::Rect::from_min_size(
                                 top,
-                                egui::vec2(bubble_w - 28.0, clamp_h * 8.0),
+                                egui::vec2(bubble_w - 28.0, measure_h),
                             );
                             let mut child = ui.new_child(
                                 egui::UiBuilder::new()
@@ -5636,29 +5653,25 @@ fn t3_message(
                             child.set_clip_rect(region);
                             Self::t3_markdown(&mut child, text);
                             let full_height = child.min_rect().height();
+                            ui.data_mut(|d| d.insert_temp(hkey, (text.len(), full_height)));
                             if std::env::var_os("WB_CARD_DEBUG").is_some() {
                                 eprintln!(
-                                    "card probe: id={} full_h={:.1} clamp={:.1} min_rect={:?} frame_ui_max={:?} frame_ui_avail_h={:.1} frame_ui_min_before={:?}",
+                                    "card probe: id={} full_h={:.1} clamp={:.1} fold={} known={:?} min_rect={:?}",
                                     id,
                                     full_height,
-                                    clamp_h,
-                                    child.min_rect(),
-                                    ui.max_rect(),
-                                    ui.available_height(),
-                                    ui.min_rect()
+                                    CLAMP_CONTENT,
+                                    fold_now,
+                                    known,
+                                    child.min_rect()
                                 );
                             }
-                            // Reserve the clamped height on the frame's own ui.
-                            // allocate_rect alone did not grow it: the frame is
-                            // created inside a horizontal layout, where advancing
-                            // the cursor after a rect does not stretch the ui's
-                            // min_rect, so the card stayed at its content height
-                            // (129 px) with the clamp never applied.
-                            // The frame still allocates the whole inner height
-                            // when the card is clamped, so the card stays T3's
-                            // 160 px and the 34 px between the cut and the bottom
-                            // padding is clear card the label sits in.
-                            let used_h = full_height.min(card_inner_h);
+                            // T3 clamps the body to 176 px and puts the control
+                            // row below it inside the same card: 176 + 30.
+                            let used_h = if fold_now {
+                                CLAMP_CONTENT + LABEL_BAND
+                            } else {
+                                full_height
+                            };
                             ui.set_min_height(used_h);
                             ui.allocate_rect(
                                 egui::Rect::from_min_size(
@@ -5667,15 +5680,7 @@ fn t3_message(
                                 ),
                                 egui::Sense::hover(),
                             );
-                            if std::env::var_os("WB_CARD_DEBUG").is_some() {
-                                eprintln!(
-                                    "card probe after: id={} frame_ui_min={:?} frame_ui_avail_h={:.1}",
-                                    id,
-                                    ui.min_rect(),
-                                    ui.available_height()
-                                );
-                            }
-                            full_height > clamp_h + 1.0
+                            fold_now
                         }
                     });
                 shown = Some(frame);
@@ -5703,17 +5708,18 @@ fn t3_message(
                         bubble.right() - 19.0 - galley.size().x,
                         bubble.bottom() - 17.0 - galley.size().y,
                     );
-                    // The fade ends where the content is clipped, not at the
-                    // card's bottom. The clip already cuts the content on that
-                    // line, so there is no unwashed strip between the fade and
-                    // the label, and everything below it is clear card with the
-                    // label in it - the shape f01 shows. T3's ramp is short: its
-                    // cut row is 2 px into its glyphs at 27 % wash and reaches
-                    // card colour about 5 px below the cut, so 14 px in 14 steps
-                    // ending on the clip edge at full card colour.
-                    let fade_end = bubble.bottom() - 17.0 - galley.size().y - 12.0;
-                    let fade_h = 14.0f32.min((fade_end - bubble.top()).max(1.0));
-                    let steps = 14;
+                    // T3 masks the content, it does not paint a band: the
+                    // mask is `linear-gradient(to bottom, black
+                    // calc(100% - 1.75rem), transparent)` on the box that is
+                    // clipped at 11rem, so the content's own alpha ramps
+                    // linearly from 1 at clip-28 to 0 at the clip edge. The
+                    // equivalent here is card colour painted over the content
+                    // with the inverse alpha: 0 at clip-28 rising to 1 at the
+                    // clip. The clip edge is the card's bottom less the 12 px
+                    // padding, the 24 px control row and its 6 px gap.
+                    let fade_end = bubble.bottom() - 42.0;
+                    let fade_h = 28.0f32.min((fade_end - bubble.top()).max(1.0));
+                    let steps = 28;
                     for step in 0..steps {
                         let t = (step + 1) as f32 / steps as f32;
                         let alpha = (t * 255.0) as u8;
@@ -6214,7 +6220,9 @@ fn t3_footer(
                             ) {
                                 toggled_messages.push(message.id);
                             }
-                            ui.add_space(18.0);
+                            // Card bottom to the next message's first body
+                            // ink is 49 px in T3 and 51 here.
+                            ui.add_space(16.0);
                         }
                     });
                 });

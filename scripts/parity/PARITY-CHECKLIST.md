@@ -21,7 +21,7 @@ is larger than the unit count.
 
 - Units catalogued: 1 of 18
 - Elements catalogued: 14
-- Elements done: 10
+- Elements done: 10 (the collapsed card is REOPENED on the fade's wash)
 
 ## Unit 1 — Transcript / thread view (catalogued)
 
@@ -31,7 +31,7 @@ Reference frames: `s02-thread-default`, `f01-footer-default`,
 
 | Element | State | Evidence |
 | --- | --- | --- |
-| User message card, collapsed, clamped with fade | REOPENED: the geometry is now T3's; the clamp height is settled by source (11rem, see below) and the 230 px reading was the card-coloured toast. Run 8 rebuilt the card off the label's rect: content clipped where the fade ends (not at the card's bottom), fade 14 px ending on that clip edge, label box 17 px above the card's bottom and 19 px inside its right edge. Measured on `type4-collapsed`: label ink 231..242 with the card ending at 260, ink bottom 18 px above the edge (T3 18), ink right 1026 (T3 1025), clip y 216 = label box top - 12. Still open: with the eight-column fixture our 160 px cut lands in a table row gap, so there is no washed row to see where T3's cut lands mid-row; the fade also has to be a mask over the last 1.75rem rather than a 14 px painted band |
+| User message card, collapsed, clamped with fade | REOPENED: geometry is T3's (589 x 230 at 1100x780, `t5`), clamp 11rem = 176 px and the fade a 28 px mask-derived ramp, both derived from T3's source with its real root font size of 16 (`client-settings.json fontSizeInterface: 16`); label ink 18 px above the card bottom, ink right 1026 against T3's 1025. Still open: the fade has nothing to wash because our fixed table columns end the content 44 px above the cut, so the cut does not land mid-row the way T3's does until the table column rule lands |
 | "Show full message" control on the collapsed card | done | `collapse5` |
 | Expanded card, content stacked in the column | done | `less2-expanded` |
 | Wide table clipped and scrolled inside the card | done | `bar7`, `wide-t3-table2`; bar drags both ways, `clean-bar-before`, `clean-bar-left` |
@@ -99,8 +99,8 @@ Found while measuring, still open (numbers, not impressions):
   measured and keep their 8 px.
 - The timestamp font metric: T3's "5:33 PM" is 47 px in the assistant row and
   48 in the user row, ours 44..46 at Inter 12 px. Under 2 px, unresolved.
-- The collapsed card's clamp height: SETTLED BY SOURCE, and the 230 was an
-  artefact. From the public T3 Code repo (MIT, cloned read-only to /tmp/t3src,
+- The collapsed card's clamp height: SETTLED BY SOURCE, and the 230 was the
+  real card. From the public T3 Code repo (MIT, cloned read-only to /tmp/t3src,
   never into this tree): the fold is `max-h-44` = **11rem**, fixed, with
   `overflow-hidden` (apps/web/src/components/chat/TimelineUserMessageRow.tsx
   :1375); the fade is a CSS **mask** over the last `1.75rem` (28 px),
@@ -108,9 +108,11 @@ Found while measuring, still open (numbers, not impressions):
   (lines 1348-1350, applied at 1385); and the card only folds when the
   unclipped content is at least **2 x 11rem** tall (useTallEnoughToFold.ts,
   "opening a fold always at least doubles what is on screen"). The height
-  cannot vary with the window, so the 230 px reading at 1100x780 was the
-  card-coloured toast merged into the card band by the scan; 1100x720 with the
-  same fixture reads 160 px (138..297) like 980x720. Re-implement these rules
+  cannot vary with the window. Run 9 corrected the arithmetic: the root font
+  size is 16 (T3 sets it from the interface size setting and the fixture has
+  16), so the clamp is 176 px and the card is 12 + 176 + 6 + 24 + 12 = 230 px,
+  which every one of T3's eight-column frames measures at every width. The
+  earlier 160 px readings were not the clamp. Re-implement these rules
   in our own code; the frames still have to prove them once the toast is out
   of the way.
 

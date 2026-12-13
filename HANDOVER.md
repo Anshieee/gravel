@@ -1386,3 +1386,28 @@ Hairlines and glyph rendering are still visually different in the close crop;
 focus-visible mask suppression and copy-table also remain open. The edge and
 pitch work has not been merged to `parity/theme-v1`; count stays 10 of 14 in
 1 of 18 pending audit. Fence branch remains isolated and untouched. No push.
+
+## Run 14: table viewport keyboard focus
+
+`apps/web/src/components/chat/MarkdownTable.tsx:74-77` uses a square
+ScrollArea viewport. `apps/web/src/components/ui/scroll-area.tsx:60-74` adds a
+keyboard-only inset ring and suppresses masks while focus-visible. The theme
+exports the accent as focus (`apps/web/src/themePalette.ts:972,1703`), which
+`apps/web/src/index.css:1483,1736-1740` resolves for the ring. On the captured
+light theme the outer inset pixel is #FCFCFC and the two inner pixels are
+#D84E1B. T3 pointer click gains focus without ring and keeps the mask. Actual
+Tab focuses the overflowing viewport, removes the mask, and ArrowRight
+moves 40px while focus stays. The scrollbar and thumb have no tab stop
+(`scroll-area.tsx:101-120`). The next Tab in T3 focuses its sibling Copy Table
+menu button (`MarkdownTable.tsx:79-97`, focus styling `ui/button.tsx:9`), whose
+own focus match must arrive with the copy implementation. Exact captures and
+computed styles are `run14-t3-{980,1100,1440}-{viewport-focus,viewport-arrow,
+copy-focus}.png` and `run14-ref-focus.log` in `/tmp/cap`. The disposable T3
+reference exited and left no loopback CDP listener.
+
+Viewport candidate is isolated on `parity/run14-focus-wip`. It uses one tab
+stop for the overflowing viewport, tracks pointer versus keyboard modality,
+locks horizontal arrows to the viewport, and draws the square ring before
+the sibling pointer-only thumb. It does not change the edge or pitch math.
+Do not credit it before keyboard capture and pixel checks. Copy is still
+absent; `parity/theme-v1` remains at 73a639c, nothing pushed or merged.

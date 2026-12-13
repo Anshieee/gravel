@@ -5032,6 +5032,18 @@ fn t3_markdown(ui: &mut egui::Ui, text: &str, table_surface: Color32) {
     // ChatMarkdown.tsx:2390-2393 uses leading-relaxed. index.css:2460-2467
     // fixes the cell size to 14px, so its inherited line box is 22.75px.
     const TABLE_LINE_HEIGHT: f32 = 14.0 * 1.625;
+    let modality_key = egui::Id::new("markdown_table_keyboard_modality");
+    let modality_event = ui.input(|i| i.events.iter().rev().find_map(|event| match event {
+        egui::Event::Key { pressed: true, .. } => Some(true),
+        egui::Event::PointerButton { pressed: true, .. } | egui::Event::Touch { phase: egui::TouchPhase::Start, .. } => Some(false),
+        _ => None,
+    }));
+    let keyboard_modality = ui.data_mut(|data| {
+        if let Some(keyboard) = modality_event {
+            data.insert_temp(modality_key, keyboard);
+        }
+        data.get_temp::<bool>(modality_key).unwrap_or(false)
+    });
     fn with_fractional_table_pitch(galley: &mut std::sync::Arc<egui::Galley>) {
         if galley.rows.is_empty() {
             return;
@@ -5492,7 +5504,39 @@ fn t3_markdown(ui: &mut egui::Ui, text: &str, table_surface: Color32) {
                     egui::vec2(width, tbl_out.content_size.y),
                 );
                 let visible = table_content.intersect(ui.clip_rect());
-                if visible.is_positive() {
+                // T3 focuses the overflowing viewport, not its pointer-only thumb.
+                // scroll-area.tsx:60-74; radius is none in MarkdownTable.tsx:75.
+                let mut focus_visible = false;
+                if max_offset > 0.5 && visible.is_positive() {
+                    let focus_id = tbl_out.id.with("table_viewport");
+                    let focus = ui.interact(visible, focus_id, egui::Sense::focusable_noninteractive());
+                    focus.widget_info(|| egui::WidgetInfo::labeled(egui::WidgetType::Other, true, "Scrollable table"));
+                    let on_table = ui.input(|i| i.pointer.primary_pressed()
+                        && i.pointer.interact_pos().is_some_and(|p| visible.contains(p)));
+                    if on_table {
+                        focus.request_focus();
+                    }
+                    if focus.has_focus() {
+                        ui.memory_mut(|m| m.set_focus_lock_filter(focus_id, egui::EventFilter {
+                            horizontal_arrows: true, ..Default::default()
+                        }));
+                        let keys = ui.input_mut(|i| {
+                            i.count_and_consume_key(egui::Modifiers::NONE, egui::Key::ArrowRight) as f32
+                                - i.count_and_consume_key(egui::Modifiers::NONE, egui::Key::ArrowLeft) as f32
+                        });
+                        if keys != 0.0 {
+                            let mut state = tbl_out.state;
+                            state.offset.x = (offset + 40.0 * keys).clamp(0.0, max_offset);
+                            state.store(ui.ctx(), tbl_out.id);
+                            ui.ctx().request_repaint();
+                        }
+                        focus_visible = keyboard_modality;
+                    }
+                    if bar_debug {
+                        eprintln!("table focus probe: tab={} ring={} offset={:.1} rect={:?}", focus.has_focus(), focus_visible, offset, table_content);
+                    }
+                }
+                if visible.is_positive() && !focus_visible {
                     for (edge, inward, hidden) in [
                         (table_content.left(), 1.0, offset),
                         (table_content.right(), -1.0, max_offset - offset),
@@ -5519,6 +5563,15 @@ fn t3_markdown(ui: &mut egui::Ui, text: &str, table_surface: Color32) {
                         ui.painter().add(egui::Shape::mesh(mesh));
                     }
                 }
+                if focus_visible {
+                    // CSS uses a 1px background inset over the outer edge of
+                    // an inset 3px spread, leaving a visible 2px accent.
+                    let painter = ui.painter().with_clip_rect(visible);
+                    painter.rect_stroke(table_content.shrink(1.0), 0.0,
+                        egui::Stroke::new(2.0, pal.accent), egui::StrokeKind::Inside);
+                    painter.rect_stroke(table_content, 0.0,
+                        egui::Stroke::new(1.0, pal.page), egui::StrokeKind::Inside);
+                }
                 if max_offset > 0.5 && width > 8.0 {
                     let y = tbl_out.inner_rect.top() + tbl_out.content_size.y - 1.0;
                     let track = egui::Rect::from_min_max(
@@ -5539,7 +5592,7 @@ fn t3_markdown(ui: &mut egui::Ui, text: &str, table_surface: Color32) {
                             );
                             let id = tbl_out.id.with("t3_overlay_thumb");
                             let hit = ui.interact(track.intersect(ui.clip_rect()), id,
-                                egui::Sense::click_and_drag());
+                                egui::Sense::CLICK | egui::Sense::DRAG);
                             let drag_key = id.with("pointer_grab");
                             let mut painted_thumb = thumb;
                             if let Some(pos) = hit.interact_pointer_pos() {

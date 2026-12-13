@@ -1550,3 +1550,39 @@ weight 500 and the title to weight 500; the sidebar thread title drops
 `RichText::strong()` (Inter-Bold 700) for `Inter-Medium` at 14px. T3 computes
 500 on both titles and on the breadcrumb project, and 400 on the "/" and on
 the composer placeholder, which egui already draws at body weight.
+
+### Scroll-drag harness: what kept failing (run 15)
+
+The drag/wheel/key harness that lives only in /tmp/t3ref has been riding a
+coordinate edge for several runs. Two separate faults, both harness-side:
+
+1. dragcap.py aimed the press at vy1 + max(strip_h, 10)/2, which with
+   strip_h = -20 is 485, i.e. 27 px below the overlay track. The track's real
+   rect is in the probe line ("table overlay probe: track=[[x y] - [x y]]"),
+   y 452.8..458.8 on this fixture. Parse it instead of deriving it.
+2. run13ours.py drags at table bottom minus 7.5, which is 452.3 here, half a
+   pixel above the track. That was inside the thumb's hit rect on the run 14
+   binary and is outside it now, so the pointer never registers and the bands
+   stay at the rest colour 163 instead of the hover 137.
+
+scripts/parity/dragcap_thumb.py is the corrected copy: it takes the press y
+from the track rect and refuses to drag unless the probe reports hover=true
+first, printing "NO THUMB HOVER ... harness target is wrong, not the app".
+Run it with the hash gate in /tmp/cap/bin.sha as usual.
+
+Control rule: run it against a binary already known to drag. The run 14 ink
+binary rebuilds bit-identically at 4a6245b85960 from parity/run14-ink-wip
+(4626465). On 2026-12-13 the control failed identically to the candidate
+branches, which proves the harness or the session, not the tree.
+
+Open product question: the thumb's drawn rect and the rect that accepts the
+press may disagree by about a pixel. The same y that grabbed on the run 14
+binary misses now, with identical probe geometry (table 469.2,122.0 to
+1034.0,479.8; card 76 to 564.8). If a harness that asserts hover still finds
+the drawn thumb and the press rect disagreeing, that is a hit-test bug in the
+product, not a harness fix: report it rather than moving the target.
+
+Wrong-scroller trap: dragcap.py's WHEEL_OK and KEY_OK watch the transcript
+offset, but at that point focus is inside the table viewport, which has no
+vertical overflow. The wheel and Page_Up therefore never reach the transcript.
+Assert on the scroller that actually has focus, or focus the transcript first.

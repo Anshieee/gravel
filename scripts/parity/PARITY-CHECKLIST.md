@@ -21,7 +21,7 @@ is larger than the unit count.
 
 - Units catalogued: 1 of 18
 - Elements catalogued: 14
-- Elements done: 11
+- Elements done: 10
 
 ## Unit 1 — Transcript / thread view (catalogued)
 
@@ -31,7 +31,7 @@ Reference frames: `s02-thread-default`, `f01-footer-default`,
 
 | Element | State | Evidence |
 | --- | --- | --- |
-| User message card, collapsed, clamped with fade | REOPENED: the clamp holds (frame rect 160 px) and the fade does ramp - measured, the card's darkest ink goes 18 -> 10 -> 30 -> 50 -> 71 -> 91 over y 212..232, so it is painted, on top, and inside the clip. What differs is the label's placement and the band: our label ink sits 11 px above the card's bottom edge and the fade runs into it, where T3's label ink is 19 px above the edge with about 50 px of clear card between the washed row and the label |
+| User message card, collapsed, clamped with fade | REOPENED: the geometry is now T3's but the clamp height is not. Run 8 rebuilt it off the label's rect: the content is clipped where the fade ends (not at the card's bottom), the fade is 14 px ending on that clip edge, and the label box sits 17 px above the card's bottom and 19 px inside its right edge. Measured on `type4-collapsed`: label ink rows 231..242 with the card ending at 260, i.e. ink bottom 18 px above the edge against T3's 18, ink right 1026 against T3's 1025, clip at y 216 = label box top - 12. Two things keep it open: (a) with the eight-column fixture our 160 px clamp cuts in a row gap, so there is no washed row to see, where T3's own card with the same fixture is 230 px tall and cuts mid-row (`t3w8-1100x780`); (b) the clamp height itself is therefore wrong for this content - T3's collapsed card is 160 px on f01's two-column fixture and 230 px on the eight-column one at the same 1100x780 window, so the clamp is content-dependent and 160 is not the rule |
 | "Show full message" control on the collapsed card | done | `collapse5` |
 | Expanded card, content stacked in the column | done | `less2-expanded` |
 | Wide table clipped and scrolled inside the card | done | `bar7`, `wide-t3-table2`; bar drags both ways, `clean-bar-before`, `clean-bar-left` |
@@ -99,6 +99,17 @@ Found while measuring, still open (numbers, not impressions):
   measured and keep their 8 px.
 - The timestamp font metric: T3's "5:33 PM" is 47 px in the assistant row and
   48 in the user row, ours 44..46 at Inter 12 px. Under 2 px, unresolved.
+- The collapsed card's clamp height is content-dependent, not 160: T3's card is
+  160 px tall on f01's two-column fixture and 230 px on the eight-column fixture
+  at the same 1100x780 window (`t3w8-1100x780`, card 76..305, label ink
+  277..288, content cut at 230). Our card is 160 in both. Two candidate rules
+  fit the two points - 40 % of the message's rendered height, or a
+  viewport-relative cap - and the 980 and 1440 captures that would separate them
+  are not clean yet (the "Codex is not signed in" toast covers the card's top;
+  it is card-coloured, so detect it by its orange (216,78,27) button and click
+  its close X rather than by a white box). Until this is settled the fade cannot
+  be judged against a matched frame: at 160 px with this fixture the cut lands
+  in a row gap and there is nothing for the fade to wash.
 
 Closed by run 7: the transcript column is now derived from the window instead
 of being a fixed 733 px, so at 980x720 the card sits at 383..971 inside the

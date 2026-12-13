@@ -1,5 +1,70 @@
 # Handover
 
+## Run 8 (Dec 13): the fade and label off the label's rect, and what T3's clamp really is
+
+Binary `87dc1dcbec46`, `/tmp/cap/bin.sha` written after `Finished`, zero
+RECT-INVARIANT-FAIL on every capture. Tree clean at the commit below.
+
+**The collapsed card's fade and label, rebuilt as Main steered.** The content
+is now clipped where the fade ends rather than at the card's bottom, and both
+the clip and the fade derive from the label's own rect:
+
+- card inner height 140 (`CLAMP - 20`) is what the frame allocates, so the card
+  stays 160 px; the content clip is a second number, `card_bottom - 17 -
+  label_height - 12` = 106 px, which is where T3 cuts (f01: content top 148,
+  cut 250, card bottom 298).
+- the label box sits 17 px above the card's bottom and 19 px inside its right
+  edge, so its ink lands 18 px above the edge and 20 px inside it - T3's 18 and
+  20 (f01 ink 269..280 in a card ending at 298, ink right 1025 in a card ending
+  at 1045).
+- the fade is 14 px in 14 steps ending on the clip edge at full card colour,
+  not 44 px ending at the card's bottom. T3's ramp is short: its cut row is 2 px
+  into its glyphs at 27 % wash and reaches card colour about 5 px below the cut.
+
+Measured on `type4-collapsed` against `f01`: label ink 231..242 with the card
+ending at 260 (ink bottom 18 px above the edge, T3 18), ink right 1026 against
+T3's 1025, clip y 216 = label box top - 12.
+
+**The clamp height is not 160, and that is the real reason the fade did not
+read.** T3 re-captured with the eight-column fixture at 1100x780
+(`t3w8-1100x780`, toast dismissed): the collapsed card is **230 px** tall
+(76..305) with its label ink at 277..288 and its content cut at 230, against
+160 px (138..297) on f01's two-column fixture at the same window size. So T3's
+collapsed height is content-dependent. With our 160 px clamp and this fixture
+the cut lands in a table row gap, so the fade has nothing to wash and the card
+reads as a clean cut with 40 px of clear card - structurally right, visually
+not T3's. Two candidate rules fit the two points (40 % of the rendered message
+height; a viewport-relative cap); the 980 and 1440 captures that would separate
+them are not clean yet.
+
+**T3 capture harness, learned the hard way.** The "Codex is not signed in on
+ansh-a1-homelab" toast is *card-coloured* (237,235,235), so it is invisible to
+a white-box or card-colour scan and it covers the card's top. Detect it by its
+orange button (216,78,27) and click its close X (toast right edge - 30, toast
+top + 17). At 1440x900 on this Xvfb the Electron window comes up 1356x847 and
+opens the right-hand project panel, so a 1440 capture needs the panel closed
+before it can be paired. `/tmp/t3ref/prep8.py /tmp/t3ref/state10` writes the
+eight-column fixture into a copy of `state3`; delete `state10/cfg/t3code-v2/
+IndexedDB` after it or T3 shows the old text.
+
+**The line-box offset Main asked for: measured, and there is none.** On the
+same line (`f01` body line 1 at 349..362 against ours at 310..323, both 14 px
+of ink) the ink's centre of mass sits 6.27 px below the ink top in T3 and
+6.25 px in ours, and the best whole-pixel alignment of the two line bands is
+dy=0, dx=0 or 1 (mean channel difference 17.8 either way). So the glyphs do not
+sit at a different height inside the line box; the residual 6.8 % disagreement
+is glyph rasterisation plus about half a pixel of horizontal sub-pixel offset.
+Region numbers stay the proof and the overlay stays labelled an alignment check.
+What does differ by 1-2 px is block spacing, not leading: card bottom to first
+body ink is 51 px in T3 against 49 ours, body ink to heading ink 41 against 42,
+heading to first bullet 33 against 32.
+
+**Harness tidy.** `capcard.py` now derives the expand click from the card rect
+the probe prints instead of the per-width literals: (x1 - 71, y1 - 24) is the
+centre of "Show full message" for the collapsed geometry, with CX/CY kept as the
+fallback. egui prints a Rect as `[[x y] - [x y]]` - no commas and spaces around
+the dash - which is the format the parser takes.
+
 Written at the end of run 2. Read this first, then
 `scripts/parity/PARITY-CHECKLIST.md` (the number that gets reported), then
 `scripts/parity/TABLE-SCROLL.md`.

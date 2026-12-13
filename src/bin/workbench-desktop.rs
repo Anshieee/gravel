@@ -5590,9 +5590,30 @@ fn t3_message(
                             // whole message wanted to be.
                             let top = ui.cursor().min;
                             // T3's 160 px is the whole card, padding included,
-                            // so the content clamp is 160 less the frame's 10 px
-                            // inner margin top and bottom.
-                            let clamp_h = CLAMP - 20.0;
+                            // so the frame allocates 160 less its 10 px inner
+                            // margin top and bottom.
+                            let card_inner_h = CLAMP - 20.0;
+                            // Where the content is CUT is not the same number.
+                            // T3 clips the content where the fade ends and keeps
+                            // the card padding below that as clear card with
+                            // "Show full message" in it, so the clip derives from
+                            // the label's own rect rather than from CLAMP - 20.
+                            // Off f01 (card 138..298): label box 17 px above the
+                            // card's bottom edge, clip at 250, which is 102 px
+                            // from the content top at 148. This rule gives 106.
+                            const LABEL_ABOVE_BOTTOM: f32 = 17.0;
+                            const LABEL_GAP: f32 = 12.0;
+                            let label_galley = ui.painter().layout_no_wrap(
+                                "Show full message".to_owned(),
+                                t3_theme::medium(12.0),
+                                pal.text_muted,
+                            );
+                            let card_bottom = top.y + CLAMP - 10.0;
+                            let clip_bottom = card_bottom
+                                - LABEL_ABOVE_BOTTOM
+                                - label_galley.size().y
+                                - LABEL_GAP;
+                            let clamp_h = (clip_bottom - top.y).max(1.0);
                             let region = egui::Rect::from_min_size(
                                 top,
                                 egui::vec2(bubble_w - 28.0, clamp_h),
@@ -5633,11 +5654,16 @@ fn t3_message(
                             // the cursor after a rect does not stretch the ui's
                             // min_rect, so the card stayed at its content height
                             // (129 px) with the clamp never applied.
-                            ui.set_min_height(full_height.min(clamp_h));
+                            // The frame still allocates the whole inner height
+                            // when the card is clamped, so the card stays T3's
+                            // 160 px and the 34 px between the cut and the bottom
+                            // padding is clear card the label sits in.
+                            let used_h = full_height.min(card_inner_h);
+                            ui.set_min_height(used_h);
                             ui.allocate_rect(
                                 egui::Rect::from_min_size(
                                     top,
-                                    egui::vec2(bubble_w - 28.0, full_height.min(clamp_h)),
+                                    egui::vec2(bubble_w - 28.0, used_h),
                                 ),
                                 egui::Sense::hover(),
                             );
@@ -5664,13 +5690,35 @@ fn t3_message(
                 }
                 if frame.inner {
                     let bubble = frame.response.rect;
-                    let fade_h = 44.0f32.min(bubble.height());
-                    let steps = 22;
+                    let galley = ui.painter().layout_no_wrap(
+                        "Show full message".to_owned(),
+                        t3_theme::medium(12.0),
+                        pal.text_muted,
+                    );
+                    // f01: label ink 919..1025 in a card ending at 1045, so its
+                    // ink right edge is 20 px inside the card and its ink bottom
+                    // 18 px above the card's bottom edge. The galley box runs
+                    // about 1 px past its ink on both, so 19 and 17.
+                    let label_pos = egui::pos2(
+                        bubble.right() - 19.0 - galley.size().x,
+                        bubble.bottom() - 17.0 - galley.size().y,
+                    );
+                    // The fade ends where the content is clipped, not at the
+                    // card's bottom. The clip already cuts the content on that
+                    // line, so there is no unwashed strip between the fade and
+                    // the label, and everything below it is clear card with the
+                    // label in it - the shape f01 shows. T3's ramp is short: its
+                    // cut row is 2 px into its glyphs at 27 % wash and reaches
+                    // card colour about 5 px below the cut, so 14 px in 14 steps
+                    // ending on the clip edge at full card colour.
+                    let fade_end = bubble.bottom() - 17.0 - galley.size().y - 12.0;
+                    let fade_h = 14.0f32.min((fade_end - bubble.top()).max(1.0));
+                    let steps = 14;
                     for step in 0..steps {
-                        let t = step as f32 / steps as f32;
+                        let t = (step + 1) as f32 / steps as f32;
                         let alpha = (t * 255.0) as u8;
-                        let y0 = bubble.bottom() - fade_h + fade_h * t;
-                        let y1 = bubble.bottom() - fade_h + fade_h * (step + 1) as f32 / steps as f32;
+                        let y0 = fade_end - fade_h + fade_h * (step as f32 / steps as f32);
+                        let y1 = fade_end - fade_h + fade_h * t;
                         ui.painter().rect_filled(
                             egui::Rect::from_min_max(
                                 egui::pos2(bubble.left() + 1.0, y0),
@@ -5685,15 +5733,6 @@ fn t3_message(
                             ),
                         );
                     }
-                    let galley = ui.painter().layout_no_wrap(
-                        "Show full message".to_owned(),
-                        t3_theme::medium(12.0),
-                        pal.text_muted,
-                    );
-                    let label_pos = egui::pos2(
-                        bubble.right() - 14.0 - galley.size().x,
-                        bubble.bottom() - 10.0 - galley.size().y,
-                    );
                     ui.painter().galley(label_pos, galley.clone(), pal.text_muted);
                     let hit = egui::Rect::from_min_size(label_pos, galley.size());
                     if ui

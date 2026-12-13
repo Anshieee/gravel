@@ -1111,3 +1111,30 @@ real mouse drag (`bar7`, `clean-bar-*`). An overlay bar keeps the bar at the
 table's bottom edge, which is the position that element measured, so it is not
 reopened by this rule; it does need its frame re-taken after the change, because
 the bar's distance from the table's last row changes with the strip gone.
+
+
+### Run 11j close: the overlay bar lands, and the wrapped line is whole
+
+One-word change to the table's scroll style - `floating: false` -> `floating:
+true`, with the source rule in the comment - and the frame moves as the rule
+predicts:
+
+- cell clip `[[471.2 94.0] - [1032.0 270.0]]` (was `94..255`): the viewport now
+  ends on the card's clamp instead of 15 px above it.
+- the first cell's wrapped second line runs 250..259+ instead of stopping at
+  254: minima 87, 96, 103, 106, 114, 122, 130, 138, 146, 154 - complete, no
+  hard edge, and `homelab`, `astra`, `south-`, `worl` all read whole in the
+  crop.
+- zero RECT-INVARIANT-FAIL, binary `60b4d9fd50ad`, frame `/tmp/cap/cut11j-float`.
+
+NOT PROVEN YET, and the next run takes it before anything else: with a floating
+bar the horizontal scrollbar is **not drawn at rest in this frame at all**. The
+old bar was visible and drag-proven (`bar7`, `clean-bar-*`); a bar that is
+invisible at rest is a different appearance, so the "Horizontal scrollbar under
+a wide table" element's evidence no longer holds and it is REOPENED until the
+overlay bar's appearance and a real mouse drag are both re-taken at the three
+widths. A floating bar is also a smaller target and may grab text instead of
+scrolling, which is the failure this change is most likely to introduce.
+
+Also still open on this element: the ink token (our header forced to black,
+body 10, against T3's 25 for both) before the ramp is judged row for row.

@@ -5269,7 +5269,14 @@ fn t3_markdown(ui: &mut egui::Ui, text: &str) {
                             bar_width: 7.0,
                             bar_inner_margin: 4.0,
                             bar_outer_margin: 4.0,
-                            floating: false,
+                            // T3's table bar is an overlay sibling of the
+                            // viewport (scroll-area.tsx:91-95, gutter off), so
+                            // it reserves no height and the card's 176 px clamp
+                            // is the only vertical cut. A non-floating bar
+                            // reserves 7 + 2 x 4 = 15 px at the bottom of the
+                            // viewport, which cut wrapped cells 15 px above the
+                            // fold (HANDOVER run 11j).
+                            floating: true,
                             // egui paints the handle from fg_stroke by default,
                             // which here is the text colour; T3 uses a grey.
                             foreground_color: false,

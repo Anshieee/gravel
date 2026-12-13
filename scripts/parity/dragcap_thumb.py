@@ -28,6 +28,12 @@ Assertions, each on the scroller that should actually move:
             (Tab, then Right arrow moves 40 px).
 """
 import os, sys, time, subprocess, zlib, struct, tempfile, re, hashlib, importlib.util
+
+# argv must be read before bench.py is imported: importing it resets sys.argv,
+# which silently forced every run to the 1100x780 default.
+TAG = sys.argv[1] if len(sys.argv) > 1 else "dragcap"
+W = int(sys.argv[2]) if len(sys.argv) > 2 else 1100
+H = int(sys.argv[3]) if len(sys.argv) > 3 else 780
 spec = importlib.util.spec_from_file_location("b", "/home/t3code/.t3/projects/t3-rust/scripts/bench/bench.py")
 b = importlib.util.module_from_spec(spec)
 sys.argv = ["bench.py"]
@@ -36,9 +42,6 @@ try:
 except SystemExit:
     pass
 
-TAG = sys.argv[1] if len(sys.argv) > 1 else "dragcap"
-W = int(sys.argv[2]) if len(sys.argv) > 2 else 1100
-H = int(sys.argv[3]) if len(sys.argv) > 3 else 780
 
 
 def png(path, w, h, buf):
@@ -180,10 +183,25 @@ print("track y %.1f..%.1f thumb x %.1f..%.1f travel %.1f press (%d,%d) dx %d" % 
 if dx < 4:
     print("THUMB FILLS THE TRACK: no travel, cannot drag"); p.terminate(); raise SystemExit(4)
 
+# The probe file's last overlay line can predate the current frame (it is only
+# printed while the track is visible), so re-read until a NEW line appears and
+# its track agrees with the bar probe's viewport, then trust its hover flag.
+_n_before = len(lines("table overlay probe:"))
 xdo("mousemove", "--window", str(win), str(sx), str(bar_y)); time.sleep(0.45)
-o_hov = ov_now()
+def agrees(o):
+    return bool(o) and abs(o["track"][0] - (vx0 + 4.0)) <= 1.5 and abs(o["track"][2] - (vx1 - 4.0)) <= 1.5
+o_hov = None
+for _ in range(24):
+    o_hov = ov_now()
+    if len(lines("table overlay probe:")) > _n_before and agrees(o_hov):
+        break
+    time.sleep(0.15)
 print("hover probe:", lastline("table overlay probe:"), flush=True)
-if not (o_hov and o_hov["hover"]):
+if not agrees(o_hov):
+    print("OVERLAY LINE STALE: track %s does not match the bar probe viewport x %.1f..%.1f in this frame"
+          % (o_hov["track"] if o_hov else None, vx0 + 4.0, vx1 - 4.0), flush=True)
+    p.terminate(); raise SystemExit(6)
+if not o_hov["hover"]:
     print("NO THUMB HOVER at (%d,%d) though the press is parsed from the track rect" % (sx, bar_y), flush=True)
     print("that is a hit-test disagreement between the drawn thumb and the rect that accepts a press", flush=True)
     p.terminate(); raise SystemExit(5)
@@ -222,8 +240,9 @@ if can_scroll:
     print("wheel at (%d,%d)" % (wx, wy), flush=True)
     xdo("mousemove", "--window", str(win), str(wx), str(wy)); time.sleep(0.3)
     shot("/tmp/cap/%s-wheel-before.png" % TAG)
+    # the transcript is parked at the top before the drag, so scroll DOWN
     for _ in range(6):
-        xdo("click", "4"); time.sleep(0.12)
+        xdo("click", "5"); time.sleep(0.12)
     time.sleep(1.2)
     t2 = tr_now()
     t_off1 = (float(t2.group(1)), float(t2.group(2))) if t2 else None

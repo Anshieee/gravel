@@ -5026,7 +5026,7 @@ impl DesktopApp {
 /// renderer shows in a message - headings, bullets, ordered items, quotes,
 /// tables and plain paragraphs. Deliberately small and readable rather than a
 /// full CommonMark pass; the web UI keeps the complete renderer.
-fn t3_markdown(ui: &mut egui::Ui, text: &str) {
+fn t3_markdown(ui: &mut egui::Ui, text: &str, table_surface: Color32) {
     use egui::text::{LayoutJob, TextFormat};
     use pulldown_cmark::{Event, HeadingLevel, Options, Parser, Tag, TagEnd};
     let pal = t3_theme::LIGHT;
@@ -5454,6 +5454,42 @@ fn t3_markdown(ui: &mut egui::Ui, text: &str) {
                 // clip edge, where it can cover masked text on a folded card.
                 let width = tbl_out.inner_rect.width();
                 let max_offset = (tbl_out.content_size.x - width).max(0.0);
+                // T3 uses a mask up to 1.5rem in each overflown direction, with
+                // the scrollbar a sibling outside the masked viewport
+                // (scroll-area.tsx:71-74,89-95; MarkdownTable.tsx:75).
+                // Recreate the visible result on this table's flat surface.
+                let offset = tbl_out.state.offset.x.clamp(0.0, max_offset);
+                let surface = table_surface;
+                let table_content = egui::Rect::from_min_size(
+                    tbl_out.inner_rect.min,
+                    egui::vec2(width, tbl_out.content_size.y),
+                );
+                let visible = table_content.intersect(ui.clip_rect());
+                if visible.is_positive() {
+                    for (edge, inward, hidden) in [
+                        (table_content.left(), 1.0, offset),
+                        (table_content.right(), -1.0, max_offset - offset),
+                    ] {
+                        let fade = hidden.min(24.0);
+                        if fade < 0.25 { continue; }
+                        let steps = fade.ceil() as u32;
+                        for step in 0..steps {
+                            let d0 = fade * step as f32 / steps as f32;
+                            let d1 = fade * (step + 1) as f32 / steps as f32;
+                            let x0 = edge + inward * d0;
+                            let x1 = edge + inward * d1;
+                            let span = egui::Rect::from_min_max(
+                                egui::pos2(x0.min(x1),visible.top()),
+                                egui::pos2(x0.max(x1),visible.bottom()),
+                            ).intersect(visible);
+                            if span.is_positive() {
+                                let a = ((1.0 - (d0 + d1) / (2.0 * fade)) * 255.0).round() as u8;
+                                ui.painter().rect_filled(span, 0.0,
+                                    Color32::from_rgba_unmultiplied(surface.r(),surface.g(),surface.b(),a));
+                            }
+                        }
+                    }
+                }
                 if max_offset > 0.5 && width > 8.0 {
                     let y = tbl_out.inner_rect.top() + tbl_out.content_size.y - 1.0;
                     let track = egui::Rect::from_min_max(
@@ -5666,7 +5702,7 @@ fn t3_message(
                             }
                             ui.vertical(|ui| {
                                 ui.set_max_width(w);
-                                Self::t3_markdown(ui, text);
+                                Self::t3_markdown(ui, text, pal.bubble);
                                 // A hand-allocated rect paints in the right place
                                 // but never reports a click here, so this is a
                                 // real widget with its own id: right-aligned
@@ -5798,7 +5834,7 @@ fn t3_message(
                             );
                             let no_clamp = std::env::var_os("WB_NO_CLAMP_CLIP").is_some();
                             child.set_clip_rect(if no_clamp { measure } else { region });
-                            Self::t3_markdown(&mut child, text);
+                            Self::t3_markdown(&mut child, text, pal.bubble);
                             let full_height = child.min_rect().height();
                             if std::env::var_os("WB_CARD_DEBUG").is_some() {
                                 eprintln!(
@@ -5951,7 +5987,7 @@ fn t3_message(
         }
         "assistant" => {
             let body_top = ui.cursor().min;
-            Self::t3_markdown(ui, text);
+            Self::t3_markdown(ui, text, pal.page);
             let body = egui::Rect::from_min_max(body_top, ui.cursor().min);
             // T3's assistant footer is `opacity-0` unless the assistant group
             // is hovered or focused (TimelineAssistantRows.tsx:244:
@@ -5971,7 +6007,7 @@ fn t3_message(
             false
         }
         _ => {
-            Self::t3_markdown(ui, text);
+            Self::t3_markdown(ui, text, pal.page);
             false
         }
     }

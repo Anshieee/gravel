@@ -56,7 +56,7 @@ Reference frames: `s02-thread-default`, `f01-footer-default`,
 | Code fence rendering in the transcript | not built | `s01-fence`, `s11-fence-bottom` |
 | Composer inside the transcript screen | not built as a matched unit | `s05-composer-focus` |
 
-## Unit 2 — Shared chrome (not catalogued)
+## Unit 2 — Shared chrome (catalogued run 16b; eleven elements, one credited)
 
 Window controls, top bar with project breadcrumb and the four right-hand
 actions, sidebar rail and thread list. Frames exist (`our-header`, `our-sidebar`,
@@ -160,3 +160,32 @@ user's time/copy/link placement), full/less label geometry and the pill's text;
 buttons/wheel logic and pixel evidence about a specific old build are separate.
 Current egui paint still lacks OpenType run shaping; measure wraps with a
 shaper, and don't claim identical glyph positions from identical line breaks.
+
+## Unit 2 — Shared chrome (catalogued run 16b)
+
+Reference: T3's own token block, `apps/web/src/index.css:104-160`
+(`--workspace-topbar-height: 52px`, `--workspace-titlebar-control-size: 2rem`,
+`--workspace-titlebar-control-gap: 0.75rem`, `--workspace-controls-right: 0.75rem`,
+`--control-radius: 0.5rem`, `--sidebar-content-inset: 0.5rem`,
+`--sidebar-row-content-inset: 0.625rem`, `--chat-content-max-width: 46rem`),
+measured against `t3w8-{980,1100,1440}` and
+`run16-focus-{980,1100,1440}-expanded-rest`. Eleven elements.
+
+| Element | State | Evidence |
+| --- | --- | --- |
+| Sidebar rail: width, right border, surfaces | CREDITED | 1px border at x=255, colour 231/228/228, present in both at 980/1100/1440 (column runs 420/480/500 px); sidebar surface 249/249/249 and page 252/252/252 in both. Our earlier note that T3 had no border was wrong: a single-row sample missed it, the column scan finds it |
+| Top bar frame: height and bottom border | HELD, one difference | T3 is 52 px tall with no bottom border (`--workspace-topbar-height: 52px`; column scan finds no hairline in y 0..75 at 1100/1440). Ours is 51 px of bar plus a 1 px hairline at y=51, so the boundary lands at the same y but we paint a border T3 does not have |
+| Sidebar top cluster: toggle, app title, back/forward | ABSENT in ours | T3 shows a sidebar-toggle glyph at x~30, "T3 Code" title, back and forward arrows; our sidebar starts straight into the project chip |
+| Sidebar search field with folder and compose icons | ABSENT in ours | T3 has a search row under the title cluster; ours has none |
+| Sidebar project row and thread row | DIFFERS | T3: project row then thread row with subtitle; ours: a "proj" chip row with "+", a "Threads / 1 active" counter, then the thread row |
+| Sidebar footer: settled count and icon row | ABSENT in ours | T3 has "Settled 0 >" plus five icon buttons and a "?" control; ours has none |
+| Top bar breadcrumb position | DIFFERS | T3 ink at x 279..286 (project chip), 297..320 ("proj"), 334..337 ("/"), 352..463 ("Markdown parity"). Ours has no ink at all in x 260..1000 at y 10..45 because our breadcrumb sits at x 17..137, above the sidebar rather than in the transcript's header column |
+| Top bar right-hand actions | DIFFERS | T3 icon ink at 1000..1007, 1037..1044, 1074..1081 (37 px pitch); ours at 1031..1041, 1052..1061, 1074..1081 (21 px pitch). Different count and spacing |
+| Composer shell | DIFFERS | Top edge T3 648 / 588 / 768 at 1100 / 980 / 1440; ours 661 / 601 / 781, a consistent 13 px lower at every width. Border colour T3 234/234/234, ours 231/228/228, and ours paints an extra inner hairline 6 px below its top border |
+| Composer contents: placeholder, model chip, mic, send | not measured | needs its own probe pass |
+| Window controls: min, max, close | ABSENT in ours | T3 draws three round controls at `--workspace-titlebar-control-size: 2rem` with a 12 px gap and a 12 px right inset; ours draws none |
+
+Reading of the unit: four of the eleven are missing features rather than
+mis-measurements (top cluster, search, footer, window controls), and the
+breadcrumb sits in the wrong column. That is a scope question as much as a
+parity one, and it is recorded here rather than decided.

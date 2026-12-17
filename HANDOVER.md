@@ -1939,3 +1939,44 @@ The probe was temporary. Source reverted and the binary restored to
 
 Tally: 12 of 14 elements, 1 of 18 units. Held: 10 (assistant footer, waiting on
 his word for the issue). Not built: 14 (code fence, dependency decision).
+
+## Run 16b: unit 2 catalogued, and what it says about the remaining work
+
+Unit 2 (shared chrome) is now catalogued in `scripts/parity/PARITY-CHECKLIST.md`
+with eleven elements and their measured states. Reference geometry comes from
+T3's own token block (`index.css:104-160`): top bar 52 px, titlebar control
+2 rem with a 0.75 rem gap and a 0.75 rem right inset, control radius 0.5 rem,
+sidebar content inset 0.5 rem, row content inset 0.625 rem, chat column max
+width 46 rem.
+
+Measured at 980, 1100 and 1440 against `t3w8-*` and
+`run16-focus-*-expanded-rest`:
+
+- Sidebar rail: matches. 1 px border at x=255 in colour 231/228/228 in both,
+  sidebar surface 249/249/249, page 252/252/252. The earlier note that T3 had
+  no sidebar border was a single-row sampling error; the column scan finds it.
+- Top bar: T3 is 52 px with no bottom border. Ours is 51 px plus a 1 px
+  hairline at y=51, so the boundary lands at the same y but we paint a border
+  T3 does not have.
+- Breadcrumb: T3's ink starts at x=279 (chip 279..286, "proj" 297..320, "/"
+  334..337, title 352..463). Ours has no ink in x 260..1000 at y 10..45 at all,
+  because our breadcrumb sits at x 17..137 above the sidebar instead of in the
+  transcript's header column.
+- Top-right actions: T3 icon ink at 1000..1007, 1037..1044, 1074..1081 (37 px
+  pitch); ours at 1031..1041, 1052..1061, 1074..1081 (21 px pitch).
+- Composer: top edge 648 / 588 / 768 in T3 at 1100 / 980 / 1440, ours 661 / 601
+  / 781, a consistent 13 px lower. Border 234/234/234 against our 231/228/228,
+  and ours paints an extra inner hairline 6 px below its top border.
+- Absent in ours, feature work rather than paint: sidebar toggle with the app
+  title and back/forward, the sidebar search row with folder and compose icons,
+  the sidebar footer (settled count plus five icon buttons), and the window
+  controls.
+
+Consequence for planning: four of the eleven unit-2 elements cannot be credited
+by measurement at all, because the controls do not exist in our build. That is
+a scope question, the same shape as the code-fence dependency, and it is
+recorded rather than decided.
+
+Next steps in order: the top bar's extra hairline (a paint difference, one
+stroke), the composer's 13 px offset and border token, the breadcrumb column,
+then the top-right cluster pitch. The four missing controls need his scope call.

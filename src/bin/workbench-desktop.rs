@@ -5213,19 +5213,9 @@ impl DesktopApp {
                 }
                 }
 
-                ui.separator();
-
                 // -- Threads ----------------------------------------------
-                ui.label(RichText::new(self.tr("threads")).strong());
-                ui.label(format!(
-                    "{} {}",
-                    self.threads.len(),
-                    if self.show_archived {
-                        "archived"
-                    } else {
-                        "active"
-                    }
-                ));
+                // T3 goes straight from the project row to thread rows: no
+                // section heading and no active counter above the list.
                 if self.threads.is_empty() {
                     ui.label("No threads to show. Create one below.");
                 } else {
@@ -5254,22 +5244,30 @@ impl DesktopApp {
                         {
                             clicked_thread = Some(thread.id);
                         }
-                        let project = self.project_name(thread.project_id);
-                        let model = thread
-                            .model
-                            .as_deref()
-                            .map(str::trim)
-                            .filter(|model| !model.is_empty())
-                            .map_or(String::new(), |model| format!(" · {model}"));
-                        let archived = if thread.archived { " · Archived" } else { "" };
-                        ui.label(
-                            RichText::new(format!(
-                                "{project} · {}{model}{archived}",
-                                thread.status
-                            ))
-                            .size(11.0)
-                            .color(t3_theme::LIGHT.text_muted),
-                        );
+                        let subtitle = if self.environment_label.trim().is_empty() {
+                            self.project_name(thread.project_id)
+                        } else {
+                            self.environment_label.clone()
+                        };
+                        ui.horizontal(|ui| {
+                            ui.spacing_mut().item_spacing.x = 6.0;
+                            let (icon_rect, _) = ui.allocate_exact_size(
+                                egui::vec2(14.0, 14.0),
+                                egui::Sense::hover(),
+                            );
+                            icons::paint(
+                                ui.painter(),
+                                icon_rect,
+                                icons::CLOUD,
+                                t3_theme::LIGHT.text_muted,
+                                1.6,
+                            );
+                            ui.label(
+                                RichText::new(subtitle)
+                                    .size(11.0)
+                                    .color(t3_theme::LIGHT.text_muted),
+                            );
+                        });
                     }
                     if found == 0 && !query.is_empty() { ui.label("No matching threads"); }
                     if self.settled_shelf_expanded {

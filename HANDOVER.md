@@ -2395,3 +2395,16 @@ Push mechanics, so the next run does not rediscover them:
 Lesson worth keeping: GitHub shows a new token's value once, on the page the
 generate button leads to. Read that page in the same call as the click that
 creates the token, or the value is gone and the token is dead weight.
+
+## Run 17: sidebar rows
+
+Thread rows now read like the reference: title, then a 14px cloud mark and the
+environment label on the second line, with the "Threads" heading and the
+"N active" counter removed from above the list. Verified at 1100 on binary
+ea4886e5.
+
+Left on this row: the reference wraps the rows in a rounded card with a hairline
+border, draws the selected row as a soft fill rather than a pill, and puts the
+model mark at the right edge of each row. The project row above the list also
+differs: the reference shows the project mark and a right-hand meta there, ours
+is a chip with a plus button.

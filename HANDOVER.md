@@ -2435,3 +2435,9 @@ holds two threads and no settlements, so the next check is whether the desktop
 receives both from /api/threads or filters one out. The card rewrite itself is
 not in the tree; its first row matched the reference and is worth redoing once
 that is settled.
+
+Resolved the same run: the second fixture thread ("Sidebar history fixture",
+id 2) has no messages at all, and neither thread is archived, snoozed or
+pinned. So the one-row sidebar is the fixture, not the sidebar: a thread with
+no messages is not listed. Before redoing the row card, seed a second thread
+that has messages so the capture shows two rows.

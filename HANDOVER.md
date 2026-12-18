@@ -2106,3 +2106,29 @@ not minimize/maximize/close; at 1100 their icon ink spans 889..902, 921..934
 and 953..966 (32px pitch). The native-window group spans 1000..1007,
 1037..1044 and 1074..1081 (37px pitch). Verified with `t3w8` at 980 and
 1100 and `t3w10b` at 1440, all with the right panel closed.
+
+
+## Run 17: panel toggles and sidebar controls
+
+Panel buttons and window buttons are separate groups. Use direct, positioned
+interactions for the fixed header: `add_enabled_ui` adds a layout scope and
+advances the header cursor even when its child is just `interact`. It created
+an 18px black strip at y=52..69. No such strip after switching to a direct
+interaction (the disabled state uses `Sense::hover`). 1100 captures confirm
+all three panel x spans match the reference. Right panel and terminal clicks
+open and close around the transcript. They reuse the existing file and
+terminal views; the contents do not yet match T3. The details button uses a
+separate popover; the earlier inline editor overlapped the transcript. The
+window controls are visible and wired, but the native titlebar and WM behavior
+have not passed. Do not credit these rows as full parity.
+
+On 72f6a243 at 1100, the sidebar toggle changed the left transcript viewport
+edge from 264 to 8 and back to 264. In a backup of the fixture database with a
+second test thread, click/select, Back, and Forward moved between both titles
+and the transcript followed. The Search row, project and compose buttons
+are present; typing an unmatched term hid both threads and the two buttons
+opened separate existing forms. Search covers titles and project names for
+loaded threads only; T3's fuller search and keyboard results remain open.
+Never seed a second thread in the shared parity fixture; the test used an
+isolated loopback server and SQLite backup. Captures `run17-sidebar-step*`
+and `run17-history-step*`, zero rect-invariant failures.

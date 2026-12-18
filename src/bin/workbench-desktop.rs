@@ -556,6 +556,9 @@ enum WorkspaceTab {
     SourceControl,
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum SidebarForm { Project, Thread }
+
 impl WorkspaceTab {
     fn label(self, locale: &str) -> String {
         workbench::i18n::t(
@@ -2537,6 +2540,11 @@ struct DesktopApp {
     header_details_open: bool,
     header_terminal_open: bool,
     header_workspace_open: bool,
+    sidebar_visible: bool,
+    sidebar_search: String,
+    sidebar_form: Option<SidebarForm>,
+    thread_history: Vec<i64>,
+    thread_history_index: usize,
 
     // Git
     git_view: Option<GitView>,
@@ -2698,6 +2706,11 @@ impl DesktopApp {
             header_details_open: false,
             header_terminal_open: false,
             header_workspace_open: false,
+            sidebar_visible: true,
+            sidebar_search: String::new(),
+            sidebar_form: None,
+            thread_history: Vec::new(),
+            thread_history_index: 0,
             git_view: None,
             git_thread: None,
             git_stage_path: String::new(),
@@ -2814,6 +2827,8 @@ impl DesktopApp {
                 self.connected = false;
                 self.language_fetched = false;
                 self.connection_generation = self.connection_generation.wrapping_add(1);
+                self.thread_history.clear();
+                self.thread_history_index = 0;
                 self.error = None;
                 self.notice = None;
                 self.pending.insert("connect");
@@ -3280,6 +3295,15 @@ impl DesktopApp {
     }
 
     fn select_thread(&mut self, ctx: &egui::Context, thread_id: i64) {
+        if self.thread_history.get(self.thread_history_index) != Some(&thread_id) {
+            self.thread_history.truncate(self.thread_history_index + 1);
+            self.thread_history.push(thread_id);
+            self.thread_history_index = self.thread_history.len() - 1;
+        }
+        self.open_thread(ctx, thread_id);
+    }
+
+    fn open_thread(&mut self, ctx: &egui::Context, thread_id: i64) {
         let reseeding = editor_needs_seed(
             self.settings_seeded_for,
             self.connection_generation,
@@ -4509,6 +4533,11 @@ impl DesktopApp {
             .as_ref()
             .and_then(|t| self.projects.iter().find(|pr| pr.id == t.project_id).cloned());
         let header = ui.max_rect();
+        if self.sidebar_visible {
+            let rail = egui::Rect::from_min_size(header.min, egui::vec2(t3_theme::SIDEBAR_WIDTH, t3_theme::HEADER_HEIGHT));
+            ui.painter().rect_filled(rail, 0.0, p.sidebar);
+            ui.painter().rect_filled(egui::Rect::from_min_max(egui::pos2(rail.right()-1.0, rail.top()), rail.right_bottom()), 0.0, p.hairline);
+        }
         let resp = egui::Frame::NONE
             .inner_margin(egui::Margin::symmetric(16, 12))
             .show(ui, |ui| {
@@ -4519,7 +4548,8 @@ impl DesktopApp {
                     egui::vec2(ui.available_width(), t3_theme::HEADER_HEIGHT - 24.0),
                     egui::Layout::left_to_right(egui::Align::Center),
                     |ui| {
-                        ui.add_space(t3_theme::SIDEBAR_WIDTH + 4.0);
+                        let inset = if self.sidebar_visible { t3_theme::SIDEBAR_WIDTH + 4.0 } else { 168.0 };
+                        ui.add_space(inset);
                         ui.scope(|ui| {
                             ui.spacing_mut().item_spacing.x = 12.0;
                             ui.set_max_width((ui.available_width() - 220.0).max(0.0));
@@ -4543,12 +4573,52 @@ impl DesktopApp {
             })
             .response;
         let _ = &resp;
+        self.ui_sidebar_titlebar(ui, ctx, header);
         self.ui_header_actions(ui, ctx, header);
         // T3's page header has no bottom border: the token block sets
         // --workspace-topbar-height: 52px and neither WorkspacePageHeader nor
         // its container draws a border-b, and the 1100/1440 T3 captures show no
         // hairline anywhere in the first 75 rows. The stroke that used to sit
         // here was the only chrome line T3 does not have.
+    }
+
+    fn ui_sidebar_titlebar(&mut self, ui: &mut egui::Ui, ctx: &egui::Context, header: egui::Rect) {
+        let pal = t3_theme::LIGHT;
+        let y = header.top() + t3_theme::HEADER_HEIGHT / 2.0;
+        let fg = Color32::from_rgb(123, 113, 113);
+        let name = if self.sidebar_visible { "Hide sidebar" } else { "Show sidebar" };
+        let controls = [
+            (24.0, name, icons::PANEL_LEFT, true),
+            (123.0, "Back", icons::ARROW_LEFT, self.thread_history_index > 0),
+            (151.0, "Forward", icons::ARROW_RIGHT, self.thread_history_index + 1 < self.thread_history.len()),
+        ];
+        ui.painter().text(egui::pos2(header.left()+50.0, y), egui::Align2::LEFT_CENTER, "T3 Code", t3_theme::medium(14.0), pal.text);
+        for (i, (x, label, icon, enabled)) in controls.into_iter().enumerate() {
+            let center = egui::pos2(header.left()+x, y);
+            let rect = egui::Rect::from_center_size(center, egui::vec2(24.0, 24.0));
+            let clicked = {
+                let sense = if enabled { egui::Sense::click() } else { egui::Sense::hover() };
+                let response = ui.interact(rect, ui.id().with(("workspace_titlebar", i)), sense);
+                response.widget_info(|| egui::WidgetInfo::labeled(egui::WidgetType::Button, enabled, label));
+                if response.hovered() || response.has_focus() {
+                    ui.painter().rect_filled(rect, 6.0, pal.chip);
+                }
+                let color = if enabled { fg } else { Color32::from_gray(171) };
+                let size = if i == 0 { 16.0 } else { 14.0 };
+                icons::paint(ui.painter(), egui::Rect::from_center_size(center, egui::vec2(size, size)), icon, color, 2.0);
+                enabled && response.on_hover_text(label).clicked()
+            };
+            if clicked {
+                if i == 0 {
+                    self.sidebar_visible = !self.sidebar_visible;
+                } else {
+                    self.thread_history_index = if i == 1 { self.thread_history_index - 1 } else { self.thread_history_index + 1 };
+                    if let Some(&id) = self.thread_history.get(self.thread_history_index) {
+                        self.open_thread(ctx, id);
+                    }
+                }
+            }
+        }
     }
 
     fn ui_header_actions(&mut self, ui: &mut egui::Ui, ctx: &egui::Context, header: egui::Rect) {
@@ -4850,7 +4920,43 @@ impl DesktopApp {
         }
     }
 
+    fn ui_sidebar_search(&mut self, ui: &mut egui::Ui, ctx: &egui::Context) {
+        let width = ui.available_width();
+        let (row, _) = ui.allocate_exact_size(egui::vec2(width, 44.0), egui::Sense::hover());
+        let cy = row.top() + 23.0;
+        let fg = Color32::from_rgb(123, 113, 113);
+        let magnifier = egui::Rect::from_center_size(egui::pos2(row.left()+24.0, cy), egui::vec2(16.0, 16.0));
+        icons::paint(ui.painter(), magnifier, icons::SEARCH, fg, 2.0);
+        let search_rect = egui::Rect::from_min_size(egui::pos2(row.left()+38.0, cy-13.0), egui::vec2((width-115.0).max(0.0), 26.0));
+        let input = ui.put(search_rect, egui::TextEdit::singleline(&mut self.sidebar_search).frame(egui::Frame::NONE).margin(egui::Margin::ZERO).font(t3_theme::medium(14.0)).hint_text("Search"));
+        if input.has_focus() && ctx.input(|i| i.key_pressed(egui::Key::Escape)) {
+            self.sidebar_search.clear();
+            input.surrender_focus();
+        }
+        for (index, (form, icon, label)) in [
+            (SidebarForm::Project, icons::FOLDER_OPEN, "Add project"),
+            (SidebarForm::Thread, icons::SQUARE_PEN, "New thread"),
+        ].into_iter().enumerate() {
+            let center = egui::pos2(row.right() - 51.0 + 28.0 * index as f32, cy);
+            let rect = egui::Rect::from_center_size(center, egui::vec2(26.0, 26.0));
+            let response = ui.interact(rect, ui.id().with(("sidebar_form", index)), egui::Sense::click());
+            response.widget_info(|| egui::WidgetInfo::labeled(egui::WidgetType::Button, true, label));
+            if response.hovered() || response.has_focus() {
+                ui.painter().rect_filled(rect, 6.0, t3_theme::LIGHT.chip);
+            }
+            icons::paint(ui.painter(), egui::Rect::from_center_size(center, egui::vec2(16.0, 16.0)), icon, fg, 2.0);
+            if response.on_hover_text(label).clicked() {
+                self.forms_open = !(self.forms_open && self.sidebar_form == Some(form));
+                self.sidebar_form = Some(form);
+            }
+        }
+    }
+
     fn ui_sidebar(&mut self, ui: &mut egui::Ui, ctx: &egui::Context) {
+        if self.connected {
+            self.ui_sidebar_search(ui, ctx);
+        }
+        let query = self.sidebar_search.trim().to_lowercase();
         egui::ScrollArea::vertical()
             .id_salt("sidebar_scroll")
             .auto_shrink([false, false])
@@ -4879,10 +4985,11 @@ impl DesktopApp {
                             .clicked()
                         {
                             self.forms_open = !self.forms_open;
+                            self.sidebar_form = None;
                         }
                     });
                 });
-                if self.forms_open {
+                if self.forms_open && self.sidebar_form != Some(SidebarForm::Thread) {
                 ui.label("Add project");
                 let path_response = ui.add(
                     egui::TextEdit::singleline(&mut self.new_project_path)
@@ -4926,7 +5033,14 @@ impl DesktopApp {
                     ui.label("No threads to show. Create one below.");
                 } else {
                     let mut clicked_thread = None;
+                    let mut found = false;
                     for thread in &self.threads {
+                        if !query.is_empty() && !thread.title.to_lowercase().contains(&query)
+                            && !self.project_name(thread.project_id).to_lowercase().contains(&query)
+                        {
+                            continue;
+                        }
+                        found = true;
                         let selected = self.selected_thread == Some(thread.id);
                         let title = if thread.title.trim().is_empty() {
                             "Untitled thread".to_owned()
@@ -4959,12 +5073,13 @@ impl DesktopApp {
                             .color(t3_theme::LIGHT.text_muted),
                         );
                     }
+                    if !found && !query.is_empty() { ui.label("No matching threads"); }
                     if let Some(thread_id) = clicked_thread {
                         self.select_thread(ctx, thread_id);
                     }
                 }
 
-                if self.forms_open {
+                if self.forms_open && self.sidebar_form != Some(SidebarForm::Project) {
                 ui.separator();
 
                 // -- New thread --------------------------------------------
@@ -8064,13 +8179,15 @@ impl egui_software_backend::App for DesktopApp {
                 .frame(egui::Frame::NONE.fill(t3_theme::LIGHT.page));
         }
         top_bar.show(ctx, |ui| self.ui_top_bar(ui, ctx));
-        egui::SidePanel::left("sidebar")
-            .exact_width(t3_theme::SIDEBAR_WIDTH)
-            .resizable(false)
-            .frame(egui::Frame::NONE.fill(t3_theme::LIGHT.sidebar))
-            .show(ctx, |ui| {
-                self.ui_sidebar(ui, ctx);
-            });
+        if self.sidebar_visible || !self.connected {
+            egui::SidePanel::left("sidebar")
+                .exact_width(t3_theme::SIDEBAR_WIDTH)
+                .resizable(false)
+                .frame(egui::Frame::NONE.fill(t3_theme::LIGHT.sidebar))
+                .show(ctx, |ui| {
+                    self.ui_sidebar(ui, ctx);
+                });
+        }
         let active_thread = self.selected_thread
             .and_then(|id| self.snapshot.as_ref().filter(|snap| snap.thread.id == id))
             .map(|snap| (snap.thread.id, snap.thread.cwd.clone(), snap.thread.archived));

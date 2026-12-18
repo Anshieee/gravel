@@ -2135,11 +2135,20 @@ and `run17-history-step*`, zero rect-invariant failures.
 
 ## Run 17: sidebar search row
 
-At 1100 the magnifier and the folder/compose icons land on the reference ink
-bounds and the "Search" hint baseline is within 1px of the reference. The hint
-is drawn by the TextEdit itself, so the surrounding rect offset is a weak lever:
-moving the rect 2px moved the glyphs about 2px, but the row also needs the rect
-tall enough for the caret.
+At 1100 the folder/compose icons are ink-identical to the reference
+(x205..240, y68..82); the magnifier shares the reference x range and sits 1px
+high; the "Search" hint sits 1px high with the same 11px glyph height but is
+40px wide against T3's 45px. That width gap is font-family metrics, not size,
+and matches the family difference already seen in the composer placeholder.
+The hint is drawn by the TextEdit itself, so the rect offset is a real but small
+lever: 2px on the rect moved the glyphs 2px (the earlier build was 3px high).
+
+Pixel crops in this run were first measured with an ad-hoc PNG reader that
+ignored the per-row filter byte, which shears an image by one byte (a quarter
+pixel) per row: at y=100 the content is already 25px off. Any crop-measured
+bound taken that way is suspect. `scripts/parity/clickcap.py` and its siblings
+decode PNGs properly; hand-rolled readers must unfilter (filter types 0-4)
+before indexing pixels.
 
 egui clears widget focus on Escape inside `Memory::begin_pass`, before any
 widget runs. A `has_focus` test in the frame the key arrives is therefore

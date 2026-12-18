@@ -66,7 +66,21 @@ env = dict(os.environ, DISPLAY=":192", HOME=os.path.join(root, "home"),
            XDG_CACHE_HOME=os.path.join(root, "cache"), XDG_RUNTIME_DIR=root,
            WB_TABLE_BAR_DEBUG="1", WB_SCROLL_DEBUG="1", WB_CARD_DEBUG="1")
 
-BIN = os.environ.get("RUN12_BIN", "/home/t3code/.t3/projects/t3-rust/target/release/workbench-desktop")
+def _default_bin():
+    """The desktop binary, whichever name the build currently uses.
+
+    The rename to gravel moves this path; trying both keeps a harness runnable
+    across the change instead of failing with a stale-binary message.
+    """
+    root = "/home/t3code/.t3/projects/t3-rust/target/release"
+    for name in ("gravel", "workbench-desktop"):
+        candidate = os.path.join(root, name)
+        if os.path.exists(candidate):
+            return candidate
+    return os.path.join(root, "workbench-desktop")
+
+
+BIN = os.environ.get("RUN12_BIN", _default_bin())
 
 
 def _sha(p):

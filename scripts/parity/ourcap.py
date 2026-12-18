@@ -38,7 +38,13 @@ env=dict(os.environ, DISPLAY=":192", HOME=os.path.join(root,"home"),
          XDG_CONFIG_HOME=os.path.join(root,"cfg"), XDG_DATA_HOME=os.path.join(root,"data"),
          XDG_CACHE_HOME=os.path.join(root,"cache"), XDG_RUNTIME_DIR=root)
 base=meter.window_ids(); t0=time.perf_counter()
-BIN="/home/t3code/.t3/projects/t3-rust/target/release/workbench-desktop"
+import os as _os
+_root = "/home/t3code/.t3/projects/t3-rust/target/release"
+BIN = next(
+    (_os.path.join(_root, name) for name in ("gravel", "workbench-desktop")
+     if _os.path.exists(_os.path.join(_root, name))),
+    _os.path.join(_root, "workbench-desktop"),
+)
 p=subprocess.Popen([BIN,"--data-dir","/tmp/popdesk","--url","http://127.0.0.1:54499","--token-file","/tmp/popdesk/access-token"], env=env, stdout=subprocess.DEVNULL,
                    stderr=open(root+"/err.log","w"), start_new_session=True)
 win,_=b._poll_new_window(meter,base,t0,timeout=60)

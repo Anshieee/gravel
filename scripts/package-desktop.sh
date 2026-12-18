@@ -56,7 +56,7 @@ if [ "$#" = 3 ]; then
 else
     binaries="${CARGO_TARGET_DIR:-"$root/target"}/release"
     cargo build --manifest-path "$root/Cargo.toml" --locked --release --features desktop \
-        --bin workbench --bin workbench-desktop
+        --bin workbench --bin gravel
 fi
 
 stage=$(mktemp -d "${TMPDIR:-/tmp}/workbench-package.XXXXXXXX")
@@ -65,7 +65,7 @@ trap 'exit 1' HUP INT TERM
 
 install_linux() {
     mkdir -p "$1/usr/bin" "$1/usr/share/applications" "$1/usr/share/icons/hicolor/32x32/apps" "$1/usr/share/doc/workbench"
-    install -m 755 "$binaries/workbench" "$binaries/workbench-desktop" "$1/usr/bin/"
+    install -m 755 "$binaries/workbench" "$binaries/gravel" "$1/usr/bin/"
     install -m 644 "$resources/workbench.desktop" "$1/usr/share/applications/"
     install -m 644 "$root/assets/t3-code-icon.png" "$1/usr/share/icons/hicolor/32x32/apps/workbench.png"
     install -m 644 "$root/assets/t3-brand-LICENSE.txt" "$1/usr/share/doc/workbench/copyright"
@@ -110,13 +110,13 @@ CONTROL
     dmg)
         package="$stage/image/T3 Code.app/Contents"
         mkdir -p "$package/MacOS" "$package/Resources" "$stage/Workbench.iconset"
-        install -m 755 "$binaries/workbench" "$binaries/workbench-desktop" "$package/MacOS/"
+        install -m 755 "$binaries/workbench" "$binaries/gravel" "$package/MacOS/"
         cat > "$package/MacOS/WorkbenchLauncher" <<'LAUNCHER'
 #!/bin/sh
 set -eu
 app_dir=$(CDPATH='' cd -- "$(dirname -- "$0")" && pwd)
 export WORKBENCH_MANAGED_LOCAL_SERVER=${WORKBENCH_MANAGED_LOCAL_SERVER:-true}
-exec "$app_dir/workbench-desktop" "$@"
+exec "$app_dir/gravel" "$@"
 LAUNCHER
         chmod 755 "$package/MacOS/WorkbenchLauncher"
         install -m 644 "$root/assets/t3-brand-LICENSE.txt" "$package/Resources/"
@@ -135,7 +135,7 @@ LAUNCHER
         mv -- "$stage/Workbench.dmg" "$artifact"
         ;;
     nsis)
-        install -m 755 "$binaries/workbench.exe" "$binaries/workbench-desktop.exe" "$stage/"
+        install -m 755 "$binaries/workbench.exe" "$binaries/gravel.exe" "$stage/"
         install -m 644 "$root/assets/t3-brand-LICENSE.txt" "$stage/"
         sed "s/WORKBENCH_VERSION/$version/g" "$resources/workbench.nsi" > "$stage/workbench.nsi"
         (cd "$stage" && makensis workbench.nsi)

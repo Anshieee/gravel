@@ -26,8 +26,14 @@ Assertions, each on the scroller that should actually move:
             overflow, so Page_Up there is the wrong scroller for this check.
             Table keyboard scrolling is covered by the focus suite instead
             (Tab, then Right arrow moves 40 px).
+
+Resource discipline: the app prints probe lines every frame, so its stderr is
+read through a pipe into a bounded in-memory ring (LOG, 20000 lines) and never
+written to a file. A file-backed err.log from this harness grew to 26 GB during
+one long capture and took the VM's root filesystem to 89% full. Keep it bounded.
 """
 import os, sys, time, subprocess, zlib, struct, tempfile, re, hashlib, importlib.util
+import threading, collections
 
 # argv must be read before bench.py is imported: importing it resets sys.argv,
 # which silently forced every run to the 1100x780 default.
@@ -78,11 +84,29 @@ print("binary", _act[:12], "expected", (_exp or "none")[:12], "size %dx%d" % (W,
 if _exp and not _act.startswith(_exp):
     print("STALE BINARY: refusing to capture"); raise SystemExit(3)
 
-ERRL = root + "/err.log"
+# Probe output is read through a pipe into a bounded ring, never a file.
+LOG = collections.deque(maxlen=20000)
+COUNT = collections.Counter()
+_loglock = threading.Lock()
+WATCH = ("RECT-INVARIANT-FAIL", "table bar probe", "table overlay probe", "transcript probe",
+         "card frame rect", "wrap probe", "fade mesh probe", "table focus probe",
+         "assistant footer probe")
+
+
+def _drain(pipe):
+    for raw in iter(pipe.readline, b""):
+        line = raw.decode("utf-8", "replace").rstrip("\n")
+        with _loglock:
+            LOG.append(line)
+            for k in WATCH:
+                if k in line:
+                    COUNT[k] += 1
+
 base = meter.window_ids(); t0 = time.perf_counter()
 p = subprocess.Popen([BIN, "--data-dir", "/tmp/popdesk", "--url", os.environ.get("RUN12_URL", "http://127.0.0.1:54499"),
                       "--token-file", "/tmp/popdesk/access-token"],
-                     env=env, stdout=subprocess.DEVNULL, stderr=open(ERRL, "w"), start_new_session=True)
+                     env=env, stdout=subprocess.DEVNULL, stderr=subprocess.PIPE, start_new_session=True)
+threading.Thread(target=_drain, args=(p.stderr,), daemon=True).start()
 win, _ = b._poll_new_window(meter, base, t0, timeout=60)
 print("win", win, "root", root, flush=True)
 time.sleep(3)
@@ -95,10 +119,8 @@ time.sleep(0.3)
 
 
 def lines(kind):
-    try:
-        return [l for l in open(ERRL).read().splitlines() if kind in l]
-    except FileNotFoundError:
-        return []
+    with _loglock:
+        return [l for l in LOG if kind in l]
 
 
 def lastline(kind):
@@ -274,8 +296,7 @@ else:
     print("KEY_OK NA: no transcript vertical overflow to assert on", flush=True)
 
 p.terminate(); time.sleep(0.4)
-L = open(ERRL).read().splitlines()
-print("--- invariant failures:", len([l for l in L if "RECT-INVARIANT-FAIL" in l]), flush=True)
+print("--- invariant failures:", COUNT["RECT-INVARIANT-FAIL"], "(counted as they streamed)", flush=True)
 print("DRAG_OK", bool(off1 is not None and off1 > off0 + 5), flush=True)
 print("WHEEL_OK", WHEEL_OK, flush=True)
 print("KEY_OK", KEY_OK, flush=True)

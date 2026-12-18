@@ -471,6 +471,9 @@ impl<EguiApp: App, EguiAppFactory: FnMut(Context) -> EguiApp>
                 )?;
 
                 let mut raw_input = self.egui_winit.take_egui_input(self.window.deref());
+                if let Some(root) = raw_input.viewports.get_mut(&egui::ViewportId::ROOT) {
+                    root.maximized = Some(self.window.is_maximized());
+                }
 
                 raw_input
                     .events

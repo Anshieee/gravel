@@ -2216,3 +2216,24 @@ sits at x223..238.
 The isolated fixture server was restarted on this build (it now serves the new
 route). `/tmp/popdesk/access-token` is gone from the VM, but the server answers
 loopback requests without a token, so the capture harness still works.
+
+## Run 17: own titlebar, and the limit of what this VM can prove
+
+The connected workspace now asks for `Decorations(false)`; the connection form
+keeps system decorations, since it has no controls of its own. `_MOTIF_WM_HINTS`
+on the window confirms decorations=0 while connected, so the request reaches
+the X server.
+
+The empty middle of the header (from the end of the breadcrumb to 222px before
+the right edge) is a drag region: a primary drag sends `ViewportCommand::StartDrag`
+and a double click toggles `Maximized`. The region is measured from the
+breadcrumb's own rect, so it never covers the breadcrumb, the sidebar controls
+or the window buttons.
+
+What this VM cannot test, and what that means for the checklist row: the capture
+host is bare Xvfb with no window manager installed (checked xfwm4, openbox, i3,
+twm, matchbox, fluxbox, metacity, mutter, wmctrl - none present). Minimise,
+maximise, restore and drag are all requests to a window manager, so they are
+no-ops here and the row stays PARTIAL. Close is the exception: it is handled in
+process and verified. To close the row, run it on mangowm and check those four
+interactions there.

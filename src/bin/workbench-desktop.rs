@@ -4572,7 +4572,8 @@ impl DesktopApp {
             ui.painter().rect_filled(rail, 0.0, p.sidebar);
             ui.painter().rect_filled(egui::Rect::from_min_max(egui::pos2(rail.right()-1.0, rail.top()), rail.right_bottom()), 0.0, p.hairline);
         }
-        let resp = egui::Frame::NONE
+        let mut breadcrumb_right = header.left() + 170.0;
+        egui::Frame::NONE
             .inner_margin(egui::Margin::symmetric(16, 12))
             .show(ui, |ui| {
                 // The sidebar shares the top strip but the breadcrumb is
@@ -4584,7 +4585,7 @@ impl DesktopApp {
                     |ui| {
                         let inset = if self.sidebar_visible { t3_theme::SIDEBAR_WIDTH + 4.0 } else { 168.0 };
                         ui.add_space(inset);
-                        ui.scope(|ui| {
+                        let crumbs = ui.scope(|ui| {
                             ui.spacing_mut().item_spacing.x = 12.0;
                             ui.set_max_width((ui.available_width() - 220.0).max(0.0));
                             if let Some(project) = &project {
@@ -4602,11 +4603,25 @@ impl DesktopApp {
                             let label = title.as_ref().map_or("T3 Code", |thread| thread.title.as_str());
                             ui.add(egui::Label::new(RichText::new(label).font(t3_theme::medium(14.0)).color(p.text)).truncate());
                         });
+                        breadcrumb_right = crumbs.response.rect.right();
                     },
                 );
-            })
-            .response;
-        let _ = &resp;
+            });
+        let drag_left = (breadcrumb_right + 8.0).max(header.left() + 168.0);
+        let drag_right = header.right() - 222.0;
+        if drag_right > drag_left {
+            let drag_rect = egui::Rect::from_min_max(
+                egui::pos2(drag_left, header.top()),
+                egui::pos2(drag_right, header.top() + t3_theme::HEADER_HEIGHT),
+            );
+            let drag = ui.interact(drag_rect, ui.id().with("titlebar_drag"), egui::Sense::click_and_drag());
+            if drag.double_clicked_by(egui::PointerButton::Primary) {
+                let maximized = ctx.input(|input| input.viewport().maximized.unwrap_or(false));
+                ctx.send_viewport_cmd(egui::ViewportCommand::Maximized(!maximized));
+            } else if drag.drag_started_by(egui::PointerButton::Primary) {
+                ctx.send_viewport_cmd(egui::ViewportCommand::StartDrag);
+            }
+        }
         self.ui_sidebar_titlebar(ui, ctx, header);
         self.ui_header_actions(ui, ctx, header);
         // T3's page header has no bottom border: the token block sets
@@ -8373,6 +8388,18 @@ impl egui_software_backend::App for DesktopApp {
             ctx.send_viewport_cmd(egui::ViewportCommand::Title(title));
         }
 
+        // Keep the system titlebar available while the connection form is
+        // open. The connected workspace supplies its own controls and drag area.
+        let titlebar_id = egui::Id::new("system_titlebar_visible");
+        let system_titlebar = !self.connected;
+        let changed = ctx.data_mut(|data| {
+            if data.get_temp::<bool>(titlebar_id) == Some(system_titlebar) { return false; }
+            data.insert_temp(titlebar_id, system_titlebar);
+            true
+        });
+        if changed {
+            ctx.send_viewport_cmd(egui::ViewportCommand::Decorations(system_titlebar));
+        }
         if !self.connected {
             egui::TopBottomPanel::top("menu_bar").show(ctx, |ui| {
                 self.ui_menu_bar(ui, ctx);

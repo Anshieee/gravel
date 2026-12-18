@@ -2170,3 +2170,25 @@ runner now does), otherwise a dead key looks like a passing test.
 Search matches loaded thread titles and project names. T3 also searches thread
 message content and remembers recent queries; neither is implemented here, so
 content-only queries return nothing.
+
+## Run 17: sidebar footer reference at 1100x780 (measured, not yet built)
+
+Measured on `t3w8-1100x780.png` with the corrected reader (unfiltered PNG).
+Sidebar spans x0..255; the footer occupies the bottom of that column with no
+separator line above it.
+
+- Settled row: label "Settled" ink x18..57, y707..715 (9px tall, muted). The
+  count "0" sits at x210..216 and a chevron at x228..232, both on the same
+  baseline band. No border above or below the row.
+- Icon row: settings x17..30, pull requests x52..67, issues x88..103, usage
+  x126..137, all in the band y746..766 (about 16px tall). The help "?" is a
+  separate control at the right edge, x223..238, same band.
+- Nothing is painted below y766; the last 14px of the column are empty.
+
+So the row pitch for the four utility icons is 35-38px from x17, and the help
+control is right-aligned to the column rather than part of that run. T3 renders
+these from `SidebarFooter` (host-pressure, provider-update and update-architecture
+pills, all empty in our fixture) above `SidebarUtilityMenu` (settings, pull
+requests, issues, usage, plus the undo notice and update pill).
+
+Not implemented in Gravel yet: the checklist row is still ABSENT in ours.

@@ -155,7 +155,7 @@ fn render(
     let mut out = format!(
         r#"<!doctype html><html lang="{locale}" data-appearance-mode="{}"><head>
 <meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1">
-<title>Welcome · T3 Code</title><link rel="stylesheet" href="/workbench.css"></head>
+<title>Welcome · Gravel</title><link rel="stylesheet" href="/workbench.css"></head>
 <body><main class="welcome-page">
 <header class="welcome-header"><h1>{headline}</h1><a class="btn" href="/settings/providers">{}</a></header>
 <section class="welcome-section" aria-labelledby="welcome-agents"><h2 id="welcome-agents">{}</h2><div>"#,

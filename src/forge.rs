@@ -1120,13 +1120,13 @@ fn cascade_git_command(dir: &Path, program: &Path, remote: &str, auth_header: Op
             .env("GIT_CONFIG_KEY_0", format!("http.{remote}.extraheader"))
             .env("GIT_CONFIG_VALUE_0", header)
             .env("GIT_CONFIG_KEY_1", "user.name")
-            .env("GIT_CONFIG_VALUE_1", "T3 Code")
+            .env("GIT_CONFIG_VALUE_1", "Gravel")
             .env("GIT_CONFIG_KEY_2", "user.email")
             .env("GIT_CONFIG_VALUE_2", "noreply@t3.codes");
     } else {
         cmd.env("GIT_CONFIG_COUNT", "2")
             .env("GIT_CONFIG_KEY_0", "user.name")
-            .env("GIT_CONFIG_VALUE_0", "T3 Code")
+            .env("GIT_CONFIG_VALUE_0", "Gravel")
             .env("GIT_CONFIG_KEY_1", "user.email")
             .env("GIT_CONFIG_VALUE_1", "noreply@t3.codes");
     }

@@ -792,7 +792,7 @@ pub(crate) fn aggregate_activity(
         .max()
         .unwrap_or_else(|| format_iso8601(now_ms()));
     Ok(AggregateState {
-        title: "T3 Code".into(),
+        title: "Gravel".into(),
         subtitle: if active_count == 0 {
             "No agents working".into()
         } else {

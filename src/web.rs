@@ -516,7 +516,7 @@ pub fn transcript(
     let title = display_title(locale, thread);
     let mut out = String::with_capacity(4096);
     let mut head = head_html(
-        &format!("Transcript: {} — T3 Code", esc(&title)),
+        &format!("Transcript: {} — Gravel", esc(&title)),
         active.then_some(thread.id),
         locale,
     )
@@ -539,7 +539,7 @@ pub fn transcript(
     } else {
         out.push_str("<body class=\"transcript-page\">\n");
         out.push_str("<header class=\"transcript-page-head\">\n");
-        out.push_str("<p class=\"eyebrow\">T3 Code transcript</p>\n");
+        out.push_str("<p class=\"eyebrow\">Gravel transcript</p>\n");
         out.push_str(&format!("<h1>{}</h1>\n", esc(&title)));
         let model = thread
             .model
@@ -573,7 +573,7 @@ pub fn transcript(
             );
         }
         out.push_str(&format!(
-            "<p><a href=\"/?thread={}\">Open in T3 Code</a></p>\n",
+            "<p><a href=\"/?thread={}\">Open in Gravel</a></p>\n",
             thread.id
         ));
         out.push_str("</header>\n");
@@ -2073,7 +2073,7 @@ fn sidebar(page: &Page<'_>) -> String {
 <header class="sidebar-header">
 <div class="sidebar-brand-row">
 <label class="icon-control sidebar-toggle" for="sidebar-closed" title="{toggle_label}">{}</label>
-<a class="sidebar-brand" href="/" aria-label="T3 Code"><strong>T3</strong> <span>Code</span></a>
+<a class="sidebar-brand" href="/" aria-label="Gravel"><strong>Gravel</strong></a>
 <span class="env-version-pill">v{}</span>
 </div>
 <div class="sidebar-actions">
@@ -2806,14 +2806,14 @@ fn draft_view(page: &Page<'_>) -> String {
 }
 
 pub fn render(page: Page<'_>) -> String {
-    let mut title = "T3 Code".to_string();
+    let mut title = "Gravel".to_string();
     if page.sr_window_title
         && let Some(thread) = page.selected
     {
         let label = thread_status_label(&thread.status);
         if !label.is_empty() {
             title = format!(
-                "{label} · {} · T3 Code",
+                "{label} · {} · Gravel",
                 esc(&display_title(page.locale, thread))
             );
         }
@@ -3249,7 +3249,7 @@ mod tests {
         assert!(html.contains("href=\"/thread/7/terminal\""));
         assert!(html.contains("Nov 14, 2023 10:13:20 PM UTC"));
         assert!(html.contains("datetime=\"2023-11-14T22:13:20Z\""));
-        assert!(html.contains("<title>T3 Code</title>"));
+        assert!(html.contains("<title>Gravel</title>"));
     }
 
     #[test]

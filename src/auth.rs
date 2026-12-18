@@ -374,7 +374,7 @@ pub(crate) async fn guard(State(auth): State<Auth>, mut req: Request, next: Next
         if !origin_ok {
             return (
                 StatusCode::FORBIDDEN,
-                "Use the T3 Code origin to submit requests",
+                "Use the Gravel origin to submit requests",
             )
                 .into_response();
         }
@@ -1087,7 +1087,7 @@ fn protected_resource_value(auth: &Auth, headers: &HeaderMap, suffix: &str) -> V
         "authorization_servers": [origin],
         "scopes_supported": ALL_ENVIRONMENT_SCOPES,
         "bearer_methods_supported": ["header"],
-        "resource_name": "T3 Code",
+        "resource_name": "Gravel",
     })
 }
 
@@ -2429,10 +2429,10 @@ fn render_login(error: Option<&str>) -> String {
         r#"<!DOCTYPE html>
 <html lang="en">
 <head><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1">
-<title>Sign in · T3 Code</title><link rel="stylesheet" href="/workbench.css"></head>
+<title>Sign in · Gravel</title><link rel="stylesheet" href="/workbench.css"></head>
 <body><main class="auth-shell"><section class="auth-card dialog-glass">
-<div class="auth-header standalone-page-header"><span class="auth-brand" role="img" aria-label="T3 Code"><strong class="auth-wordmark">T3</strong> <span class="auth-brand-name">Code</span></span><span class="auth-context"><a class="auth-context-link" href="/pair">Pair a device</a></span></div>
-<h1 class="auth-title">Sign in to T3 Code</h1>
+<div class="auth-header standalone-page-header"><span class="auth-brand" role="img" aria-label="Gravel"><strong class="auth-wordmark">Gravel</strong></span><span class="auth-context"><a class="auth-context-link" href="/pair">Pair a device</a></span></div>
+<h1 class="auth-title">Sign in to Gravel</h1>
 <p class="auth-description">Enter the host access token to start a session with this environment.</p>
 <form class="auth-form stacked-form" method="post" action="/login">
 <div class="auth-field field">
@@ -2504,9 +2504,9 @@ fn render_pair(error: Option<&str>) -> String {
     format!(
         r#"<!doctype html>
 <html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1">
-<title>Pair with this environment · T3 Code</title><link rel="stylesheet" href="/workbench.css"></head>
+<title>Pair with this environment · Gravel</title><link rel="stylesheet" href="/workbench.css"></head>
 <body><main class="auth-shell"><section class="auth-card dialog-glass">
-<div class="auth-header standalone-page-header"><span class="auth-brand" role="img" aria-label="T3 Code"><strong class="auth-wordmark">T3</strong> <span class="auth-brand-name">Code</span></span><span class="auth-context"><a class="auth-context-link" href="/login">Sign in with an access token</a></span></div>
+<div class="auth-header standalone-page-header"><span class="auth-brand" role="img" aria-label="Gravel"><strong class="auth-wordmark">Gravel</strong></span><span class="auth-context"><a class="auth-context-link" href="/login">Sign in with an access token</a></span></div>
 <h1 class="auth-title">Pair with this environment</h1>
 <p class="auth-description">Enter a pairing token to start a session with this environment.</p>
 <form class="auth-form stacked-form" method="post" action="/pair">
@@ -2533,7 +2533,7 @@ async fn pair_page(State(auth): State<Auth>) -> Result<impl IntoResponse, ApiErr
         return Ok((
             StatusCode::FORBIDDEN,
             Html(render_pair(Some(
-                "This host does not require token sign-in, so there is nothing to pair. Open T3 Code to continue.",
+                "This host does not require token sign-in, so there is nothing to pair. Open Gravel to continue.",
             ))),
         )
             .into_response());
@@ -2677,7 +2677,7 @@ fn render_access(auth: &Auth, invite: Option<&PairingCredential>) -> Result<Stri
     let mut html = String::from(
         r#"<!doctype html>
 <html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1">
-<title>Device access · T3 Code</title><link rel="stylesheet" href="/workbench.css"></head>
+<title>Device access · Gravel</title><link rel="stylesheet" href="/workbench.css"></head>
 <body><main class="workspace-panel"><p><a href="/">Workspace</a></p><h1>Device access</h1>
 <section class="panel"><h2>Pair a device</h2>
 <form class="stacked-form" action="/access/pairings" method="post">

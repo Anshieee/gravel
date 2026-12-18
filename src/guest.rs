@@ -191,7 +191,7 @@ fn page_shell(locale: &str, title: &str, body: &str) -> String {
     format!(
         r#"<!doctype html>
 <html lang="{locale}"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1">
-<title>{title} · Guest view · T3 Code</title><link rel="stylesheet" href="/workbench.css"></head>
+<title>{title} · Guest view · Gravel</title><link rel="stylesheet" href="/workbench.css"></head>
 <body><main class="guest-main">{body}</main></body></html>"#,
         title = esc(title),
         body = body,

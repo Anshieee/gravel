@@ -825,7 +825,7 @@ pub fn built_in_themes() -> Vec<BuiltinTheme> {
     default_dark.message_surface = Some("#27272a".to_string());
     default_dark.message_action = Some("#8b9cff".to_string());
     vec![
-        BuiltinTheme { id: "default", label: "T3 Code", light: default_light, dark: default_dark },
+        BuiltinTheme { id: "default", label: "Gravel", light: default_light, dark: default_dark },
         BuiltinTheme {
             id: "t3-chat",
             label: "T3 Chat",
@@ -1840,7 +1840,7 @@ fn render_shell_with_dialog(
 <html lang="{lang}" data-appearance-mode="{mode}">
 <head><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1">
 <meta name="color-scheme" content="light dark">
-<title>{label} · {settings} · T3 Code</title><link rel="stylesheet" href="/workbench.css">{appearance_script}</head>
+<title>{label} · {settings} · Gravel</title><link rel="stylesheet" href="/workbench.css">{appearance_script}</head>
 <body class="{body_class}"><a class="skip-link" href="#settings-content">{skip}</a>
 {backdrop}
 <div class="settings-shell"{inert}>
@@ -2234,7 +2234,7 @@ fn themes_section(headers: &HeaderMap, edit_id: Option<&str>) -> String {
             "<form class=\"theme-editor-form\" method=\"post\" action=\"/settings/appearance\">",
             "<input type=\"hidden\" name=\"appearance_row\" value=\"theme-import\">",
             "<label class=\"theme-field\"><span>Theme file</span>",
-            "<span class=\"theme-file-hint\">Drop T3 Code or VS Code .json files</span>",
+            "<span class=\"theme-file-hint\">Drop Gravel or VS Code .json files</span>",
             "<input type=\"file\" id=\"theme-file-input\" accept=\".json,application/json\" aria-label=\"Theme file\">",
             "</label><p class=\"form-hint\" id=\"theme-import-note\" role=\"status\"></p>",
             "<label class=\"theme-field theme-css-field\"><span>Theme JSON</span>",
@@ -6027,12 +6027,12 @@ async fn about_page(State(app): State<App>, req: Request) -> SettingsResult {
         "{}{}",
         settings_row(
             "Privacy policy",
-            Some("How we handle your data, including the pseudonymous product usage data T3 Code collects."),
+            Some("How we handle your data, including the pseudonymous product usage data Gravel collects."),
             Some("<a class=\"btn\" href=\"https://t3.codes/privacy-policy\" target=\"_blank\" rel=\"noreferrer noopener\">View policy</a>"),
         ),
         settings_row(
             "Open-source licenses",
-            Some("Notices for dependencies, assets, and optional tools used by T3 Code."),
+            Some("Notices for dependencies, assets, and optional tools used by Gravel."),
             Some("<a class=\"btn\" href=\"/settings/open-source-licenses\">View licenses</a>"),
         ),
     );
@@ -8074,7 +8074,7 @@ async fn general_page(State(app): State<App>, req: Request) -> SettingsResult {
         "Thread notifications",
         Some(
             "System alerts when a thread finishes, fails, or needs input or \
-             approval. Applies to this device while T3 Code is open.",
+             approval. Applies to this device while Gravel is open.",
         ),
         Some(&mode_control),
     );
@@ -8807,15 +8807,15 @@ async fn diffs_page(State(app): State<App>, req: Request) -> SettingsResult {
             "<form method=\"post\" action=\"/settings/diffs\">\
              <input type=\"hidden\" name=\"pr_links_form\" value=\"1\">\
              <label class=\"settings-toggle\"><input type=\"checkbox\" name=\"pr_links_in_app\" value=\"1\"{checked}> \
-             Open pull requests in T3 Code</label> \
+             Open pull requests in Gravel</label> \
              <button class=\"btn\" type=\"submit\">{}</button></form>",
             esc(&tr(locale, "save"))
         )
     };
     let pr_links_row = settings_row(
-        "Open pull requests in T3 Code",
+        "Open pull requests in Gravel",
         Some(
-            "Clicking a pull request link opens it in T3 Code. Turn off to open pull request links like any other link, on your git host.",
+            "Clicking a pull request link opens it in Gravel. Turn off to open pull request links like any other link, on your git host.",
         ),
         Some(&pr_links_control),
     );

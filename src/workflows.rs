@@ -3127,7 +3127,7 @@ fn workflow_document(body: &str) -> String {
     format!(
         r#"<!doctype html><html lang="en"><head><meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
-<title>Workflows · T3 Code</title><link rel="stylesheet" href="/workbench.css"></head>
+<title>Workflows · Gravel</title><link rel="stylesheet" href="/workbench.css"></head>
 <body class="workflows-page"><main>{body}</main></body></html>"#
     )
 }

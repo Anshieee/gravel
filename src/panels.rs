@@ -1168,7 +1168,7 @@ fn render_recording(recording: &Recording) -> String {
         html,
         r#"<!doctype html><html lang="en"><head><meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
-<title>T3 Code preview recording</title><style>
+<title>Gravel preview recording</title><style>
 body{{margin:1rem;background:#161616;color:#fff;font:1rem system-ui}}
 .stage{{width:min(100%,{width}px);aspect-ratio:{width}/{height};overflow:hidden}}
 .track{{animation:playback {duration}ms step-end infinite}}
@@ -4539,7 +4539,7 @@ pub(crate) fn error_panel(reason: &str, back: &str) -> String {
     document(
         "Request failed",
         &format!(
-            r#"<h1>Request failed</h1><p role="alert">{}</p><p><a href="{}">Back to T3 Code</a></p>"#,
+            r#"<h1>Request failed</h1><p role="alert">{}</p><p><a href="{}">Back to Gravel</a></p>"#,
             escape(reason),
             escape(back)
         ),
@@ -4562,7 +4562,7 @@ fn document_with_head_localized(locale: &str, title: &str, head: &str, body: &st
     format!(
         r#"<!doctype html>
 <html lang="{locale}"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1">
-<title>{title} · T3 Code</title><link rel="stylesheet" href="/workbench.css">{head}</head>
+<title>{title} · Gravel</title><link rel="stylesheet" href="/workbench.css">{head}</head>
 <body><main class="workspace-panel">{body}</main></body></html>"#
     )
 }

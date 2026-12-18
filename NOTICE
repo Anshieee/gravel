@@ -1,0 +1,17 @@
+Gravel
+======
+
+Gravel is a Rust rebuild of T3 Code, an Electron application by T3 Tools Inc.
+
+  Upstream: https://github.com/pingdotgg/t3code
+  Pinned source Gravel is measured against: 2d4fe89052d351bc99153ba25b3adf5bd1ad082e
+  Upstream licence: MIT, Copyright (c) 2026 T3 Tools Inc. (see LICENSE-T3CODE)
+
+The screens, API contracts, WebSocket methods, provider adapters and forge
+adapters Gravel implements were read from that upstream source and are
+reproduced here to match it. The Rust code is a new implementation, but the
+design it follows is not ours.
+
+Bundled third-party assets keep their own licences, including the T3 Code
+brand assets in assets/ (assets/t3-brand-LICENSE.txt), the Inter typeface
+(assets/inter-OFL.txt) and the vendored egui software backend in vendor/.

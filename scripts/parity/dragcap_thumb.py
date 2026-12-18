@@ -295,7 +295,19 @@ if can_scroll and WHEEL_OK:
 else:
     print("KEY_OK NA: no transcript vertical overflow to assert on", flush=True)
 
-p.terminate(); time.sleep(0.4)
+# terminate, then escalate: an app instance that ignores SIGTERM outlives the
+# harness and keeps writing its probes forever (that is how one orphaned
+# capture wrote a 26 GB err.log over four days).
+p.terminate()
+try:
+    p.wait(timeout=5)
+except subprocess.TimeoutExpired:
+    print("app ignored SIGTERM, killing", flush=True)
+    p.kill()
+    try:
+        p.wait(timeout=5)
+    except subprocess.TimeoutExpired:
+        print("WARNING: app survived SIGKILL", flush=True)
 print("--- invariant failures:", COUNT["RECT-INVARIANT-FAIL"], "(counted as they streamed)", flush=True)
 print("DRAG_OK", bool(off1 is not None and off1 > off0 + 5), flush=True)
 print("WHEEL_OK", WHEEL_OK, flush=True)

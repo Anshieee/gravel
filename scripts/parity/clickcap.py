@@ -1,0 +1,149 @@
+"""Click harness: launch our desktop, size it, then click coordinates and shoot each step.
+
+usage: python3 clickcap.py TAG W H "x,y[,holdms]" ["x,y[,holdms]" ...]
+
+The T3-side helper this replaces (barcap.py/clickcap.py) lived only in /tmp and
+was lost in a scratch wipe on 2026-12-18; this is the rebuild, committed so the
+next wipe cannot cost the tooling. Behaviour it must keep, from the handover:
+
+  * freshness gate: compare the running binary's sha256 against the hash file
+    (/tmp/cap/bin.sha by default) and refuse to capture on a mismatch. Write
+    that file only after a build reports Finished.
+  * a 150 ms hold by default between press and release, which is what a real
+    click on a resting control needs; a press/release in the same frame tests
+    nothing.
+  * one screenshot per step into /tmp/cap, named TAG-stepN.png, so a before and
+    after pair always exists for the frame that changed.
+
+Resource discipline: the app prints probe lines every frame, so stderr is read
+through a pipe into a bounded ring (20000 lines) and never written to a file.
+A file-backed log from an earlier harness grew to 26 GB and filled the VM.
+
+The fixture must be up first (see HANDOVER: server on /tmp/popdata at
+127.0.0.1:54499, desktop pointed at it with /tmp/popdesk/access-token).
+"""
+import os, sys, time, subprocess, zlib, struct, tempfile, re, hashlib, importlib.util
+import threading, collections
+
+TAG = sys.argv[1] if len(sys.argv) > 1 else "click"
+W = int(sys.argv[2]) if len(sys.argv) > 2 else 1100
+H = int(sys.argv[3]) if len(sys.argv) > 3 else 780
+CLICKS = sys.argv[4:]
+
+spec = importlib.util.spec_from_file_location("b", "/home/t3code/.t3/projects/t3-rust/scripts/bench/bench.py")
+b = importlib.util.module_from_spec(spec)
+sys.argv = ["bench.py"]
+try:
+    spec.loader.exec_module(b)
+except SystemExit:
+    pass
+
+
+def png(path, w, h, buf):
+    raw = bytearray()
+    for y in range(h):
+        raw.append(0); raw += buf[y*w*4:(y+1)*w*4]
+    def ch(t, d):
+        return struct.pack('>I', len(d)) + t + d + struct.pack('>I', zlib.crc32(t+d) & 0xffffffff)
+    open(path, 'wb').write(b'\x89PNG\r\n\x1a\n' + ch(b'IHDR', struct.pack('>IIBBBBB', w, h, 8, 6, 0, 0, 0))
+                          + ch(b'IDAT', zlib.compress(bytes(raw), 6)) + ch(b'IEND', b''))
+
+
+os.environ["DISPLAY"] = os.environ.get("CAP_DISPLAY", ":192")
+meter = b.X11Meter()
+D = dict(os.environ, DISPLAY=":192")
+
+
+def xdo(*a):
+    return subprocess.run(["xdotool", *a], env=D, capture_output=True, text=True)
+
+
+root = tempfile.mkdtemp(prefix="clickcap")
+for sub in ("home", "cfg", "data", "cache"):
+    os.makedirs(os.path.join(root, sub), exist_ok=True)
+env = dict(os.environ, DISPLAY=":192", HOME=os.path.join(root, "home"),
+           XDG_CONFIG_HOME=os.path.join(root, "cfg"), XDG_DATA_HOME=os.path.join(root, "data"),
+           XDG_CACHE_HOME=os.path.join(root, "cache"), XDG_RUNTIME_DIR=root,
+           WB_TABLE_BAR_DEBUG="1", WB_SCROLL_DEBUG="1", WB_CARD_DEBUG="1")
+
+BIN = os.environ.get("RUN12_BIN", "/home/t3code/.t3/projects/t3-rust/target/release/workbench-desktop")
+
+
+def _sha(p):
+    h = hashlib.sha256()
+    h.update(open(p, "rb").read())
+    return h.hexdigest()
+
+
+_exp = None
+_hashfile = os.environ.get("RUN12_HASH", "/tmp/cap/bin.sha")
+if os.path.exists(_hashfile):
+    _exp = open(_hashfile).read().split()[0]
+_act = _sha(BIN)
+print("binary", _act[:12], "expected", (_exp or "none")[:12], "size %dx%d" % (W, H), flush=True)
+if _exp and not _act.startswith(_exp):
+    print("STALE BINARY: refusing to capture")
+    raise SystemExit(3)
+
+LOG = collections.deque(maxlen=20000)
+_lock = threading.Lock()
+WATCH = ("RECT-INVARIANT-FAIL", "table bar probe", "table overlay probe", "transcript probe",
+         "card frame rect", "assistant footer probe")
+
+
+def _drain(pipe):
+    for raw in iter(pipe.readline, b""):
+        line = raw.decode("utf-8", "replace").rstrip("\n")
+        with _lock:
+            LOG.append(line)
+
+
+base = meter.window_ids()
+t0 = time.perf_counter()
+p = subprocess.Popen([BIN, "--data-dir", "/tmp/popdesk",
+                      "--url", os.environ.get("RUN12_URL", "http://127.0.0.1:54499"),
+                      "--token-file", "/tmp/popdesk/access-token"],
+                     env=env, stdout=subprocess.DEVNULL, stderr=subprocess.PIPE, start_new_session=True)
+threading.Thread(target=_drain, args=(p.stderr,), daemon=True).start()
+try:
+    win, _ = b._poll_new_window(meter, base, t0, timeout=60)
+    print("win", win, "root", root, flush=True)
+    time.sleep(3)
+    xdo("windowsize", str(win), str(W), str(H)); time.sleep(2.5)
+    xdo("windowfocus", "--sync", str(win)); time.sleep(0.4)
+
+    def shot(label):
+        path = "/tmp/cap/%s-%s.png" % (TAG, label)
+        g = meter._grab(win)
+        if not g:
+            print("GRAB FAILED", path, flush=True)
+            return None
+        w, h, bpl, buf = g
+        png(path, w, h, buf)
+        print("shot", path, w, h, flush=True)
+        return path
+
+    shot("step0")
+    for i, spec_s in enumerate(CLICKS, 1):
+        parts = spec_s.split(",")
+        x, y = int(float(parts[0])), int(float(parts[1]))
+        hold = float(parts[2]) if len(parts) > 2 else 150.0
+        xdo("mousemove", "--window", str(win), str(x), str(y)); time.sleep(0.25)
+        xdo("mousedown", "1"); time.sleep(hold / 1000.0); xdo("mouseup", "1")
+        time.sleep(0.5)
+        shot("step%d" % i)
+        with _lock:
+            tail = [l for l in LOG if any(k in l for k in WATCH)][-3:]
+        for l in tail:
+            print("   ", l[:200], flush=True)
+    fails = [l for l in list(LOG) if "RECT-INVARIANT-FAIL" in l]
+    print("invariant failures:", len(fails), flush=True)
+finally:
+    p.terminate()
+    for _ in range(20):
+        if p.poll() is not None:
+            break
+        time.sleep(0.25)
+    if p.poll() is None:
+        p.kill()
+    print("done", flush=True)

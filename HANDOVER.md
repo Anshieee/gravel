@@ -2011,3 +2011,65 @@ failures. Frame `run17-topbar2-drag-before.png`, pair `topbar-after.png`.
 Lesson worth keeping: when a 1 px line refuses to disappear after you delete
 the painter call that obviously drew it, look for the toolkit drawing it. egui's
 panel separators are invisible in the source of the app and enabled by default.
+
+## Run 17: the /tmp wipe, what it cost, and the tooling now in the repo
+
+On 2026-12-18 a storage cleanup deleted five scratch directories before the stop
+reached it: `/tmp/t3src`, `/tmp/t3ref`, `/tmp/t3-rust-upstream-reference`,
+`/tmp/step1-probe`, `/tmp/step2-glow34`. Nothing on this branch was affected.
+
+Lost and not recoverable as files: the T3-side capture helpers that lived only
+in `/tmp/t3ref` (`cap.py`, `barcap.py`, `capcard2.py`, `clickcap.py`,
+`shot8.py`, `prep8.py`, `dbgcap.py`), the Electron runtime that ran the T3
+bundle, and the per-run T3 state variants. `prep8.py` was the payload rewrite
+that made the T3 app print geometry to stderr, so a T3 capture can now produce
+pixels but not probe numbers.
+
+Survived: `/tmp/cap` (every reference frame, both sides), `/tmp/t3asar` (the T3
+`app.asar`, 246 MB, build dated 2026-12-08), `/tmp/stateW` (the seeded state
+fixture), `/tmp/popdata` and `/tmp/popdesk`.
+
+References for the record, so a re-clone never depends on memory:
+- T3 web source measured against: `github.com/pingdotgg/t3code` at
+  `0b8c248e0eacd708501058644d24ff62e1be3604` (commit dated 2026-12-13).
+- Pinned upstream spec: same remote at
+  `2d4fe89052d351bc99153ba25b3adf5bd1ad082e` (already in README.md:3 and
+  PARITY.md:315).
+- Re-clone that works: `git fetch --depth 1 origin <sha>` is refused
+  ("couldn't find remote ref"), and a full clone of the monorepo passes 1 GB
+  without finishing. Fetch the tarball instead:
+  `curl -sL https://codeload.github.com/pingdotgg/t3code/tar.gz/<full-sha> |
+   tar xz -C /tmp/t3src --strip-components=1` took 28 s and gave 516 MB.
+
+Committed now so a wipe cannot cost tooling again:
+- `scripts/parity/clickcap.py` - our side: launch, size, freshness-gate against
+  `/tmp/cap/bin.sha`, then click `x,y[,holdms]` coordinates with a 150 ms hold
+  by default and shoot each step to `/tmp/cap/<TAG>-stepN.png`.
+- `scripts/parity/t3cap.py` - T3 side: launch the asar from a state dir at a
+  window size and shoot a frame. It refuses with a clear message when the
+  Electron runtime is missing, which is the current state, and it documents how
+  to restore it. `prep8.py`'s probe injection is not reconstructed; a new T3
+  frame gives pixels only, which covers anything measured by scanning.
+- `scripts/parity/dragcap_thumb.py` (already committed) remains the drag and
+  wheel harness, and supersedes the old `barcap.py`.
+
+Smoke test for `clickcap.py` on `a0c42f1f6ed5`: launched at 1100x780, shot
+`smoke-step0.png` and `smoke-step1.png`, clicked (600,400), table viewport
+469.2..1034 by 122..479.8 with content 617.8x337.8, card rect
+[[457.2 76.0] - [1046.0 306.0]], transcript view 264,52-1092,660.6, zero
+invariant failures.
+
+## Decisions from Ansh (2026-12-18), recorded here so substitutions are visible
+
+1. Code blocks: syntect for syntax highlighting, not hand-rolled. Record the
+   swap when it lands.
+2. All four missing chrome elements get built: sidebar toggle with app title and
+   back/forward, sidebar search row, sidebar footer, titlebar controls.
+3. Gravel draws its own titlebar to match T3. mangowm window-behaviour oddities
+   are a config question, not a reason to diverge.
+4. Rename everything to Gravel: binary, deb package, window title, launcher,
+   .desktop entry, and anything user-visible still saying T3 or workbench.
+5. Functional parity order: threads, composer, providers, worktrees, MCP. Then
+   hosted Connect and device streaming. Then Cursor and TanStack forges. i18n
+   and Electron packaging last.
+6. Accounts: ask for one named login at a time, only when a parity row needs it.

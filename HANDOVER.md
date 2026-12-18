@@ -2267,3 +2267,48 @@ T3-specific property: another WM may move or maximise differently.
 
 If a future capture looks odd with the WM running, `pkill -u t3code openbox`
 returns the display to the bare state the earlier runs used.
+
+## Queued work: the four footer controls are surfaces, not icons
+
+Ansh's definition of parity is the same thing inside out, features included.
+So the sidebar footer's missing controls are build items, in this rough order
+behind the current chrome work (composer contents, then the rename):
+
+1. Usage surface. The store already keeps usage records
+   (`Store::usage_records_between`, `record_usage`), so this is a view over data
+   that exists: a usage page reachable from the footer icon, matching T3's
+   chart-no-axes-column entry.
+2. Issues surface. `try_forge_create_issue` already exists, so the gap is the
+   list and the row the icon opens, not the write path.
+3. Pull requests surface. `/api/pull-requests/diff` exists; the list view and
+   the footer entry do not.
+4. Update pill and update channel. Nothing exists here: no feed, no version
+   check, no installer. This is the largest of the four and last.
+
+Each one adds its control back to `ui_sidebar_footer` at the measured positions
+(23.5, 59.5, 95.5, 131.5 at y=56; update pill at x223..238). Until a surface
+exists its control stays absent: no inert or muted stand-ins.
+
+## Run 17: composer contents, and the two rules that were wrong
+
+Placeholder: T3's composer placeholder is 14px, not 15. Drawing ours at 14 makes
+the ink width identical to the reference (269px) at both 1100 and 980 with the
+same left edge, which closes the "20px wide at 15px, 20px narrow at the default"
+puzzle from the last run: the default was egui's 13px Body style, because hint
+atoms ignore `TextEdit::font` unless the hint is given as `RichText`.
+
+Unavailable pill: our condition was wrong, not the drawing. T3 tags the chip when
+the host has no provider it can start at all (`noProviderAvailable`); we tagged
+it when the thread's own provider was missing. The condition is now the same as
+T3's, and the pill text is 12px, which brings the pill to 65px against the
+reference 64px.
+
+To capture that state I started a second isolated server from a copy of the
+fixture database with `PATH=/usr/bin:/bin`, so every provider reports
+unavailable, on 127.0.0.1:54693. That directory is in
+`/tmp/run17-noprov-dir`. The main fixture (54691) still has its providers.
+
+Still open on this row: the chip cluster sits 7-9px left of the reference. The
+mark->name gap is 6px against T3's 8 and the name->pill gap 12px against 7, and
+the pill is 3px taller (19 rows against 16). That is spacing inside the chip
+scope, not a font problem.

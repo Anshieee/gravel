@@ -8086,10 +8086,10 @@ fn t3_accent_button(ui: &mut egui::Ui, label: &str, pal: &t3_theme::Palette) -> 
             && !has_nul
             && !self.busy("send")
             && self.ready();
-        let provider_ok = self
-            .providers
-            .iter()
-            .any(|provider| provider.id == thread.provider && provider.available);
+        // T3 tags the model chip when the host has no provider it can start at
+        // all (`noProviderAvailable`), not when this thread's provider is the
+        // one missing: with any provider available the composer stays clean.
+        let provider_ok = self.providers.iter().any(|provider| provider.available);
         let model_label = thread
             .model
             .as_deref()
@@ -8116,7 +8116,7 @@ fn t3_accent_button(ui: &mut egui::Ui, label: &str, pal: &t3_theme::Palette) -> 
                         !thread.archived,
                         egui::TextEdit::multiline(&mut self.composer)
                             .frame(egui::Frame::NONE)
-                            .hint_text(RichText::new("Ask anything. @ files, $ skills, / commands").size(15.0))
+                            .hint_text(RichText::new("Ask anything. @ files, $ skills, / commands").size(14.0))
                             .desired_rows(2)
                             .desired_width(f32::INFINITY),
                     )
@@ -8166,7 +8166,7 @@ fn t3_accent_button(ui: &mut egui::Ui, label: &str, pal: &t3_theme::Palette) -> 
                                     // of vertical padding inside the border.
                                     let galley = ui.painter().layout_no_wrap(
                                         "Unavailable".to_owned(),
-                                        egui::FontId::proportional(10.5),
+                                        egui::FontId::proportional(12.0),
                                         pal.text,
                                     );
                                     let pad = egui::vec2(4.0, 1.0);

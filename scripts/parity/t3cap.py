@@ -102,7 +102,10 @@ def _drain(pipe):
 
 base = meter.window_ids()
 t0 = time.perf_counter()
-cmd = [RUNTIME, ASAR] if RUNTIME.endswith("electron") else [RUNTIME, "--no-sandbox", ASAR]
+packaged = not os.path.basename(RUNTIME).endswith("electron")
+cmd = [RUNTIME, "--no-sandbox"] if packaged else [RUNTIME, ASAR]
+if packaged:
+    print("note: packaged runtime, using its own bundle rather than T3_ASAR", flush=True)
 print("runtime", RUNTIME, "asar", ASAR, "state", STATE, flush=True)
 p = subprocess.Popen(cmd, env=env, stdout=subprocess.DEVNULL, stderr=subprocess.PIPE, start_new_session=True)
 threading.Thread(target=_drain, args=(p.stderr,), daemon=True).start()
@@ -113,9 +116,13 @@ try:
     xdo("windowsize", str(win), str(W), str(H)); time.sleep(3)
     xdo("windowfocus", "--sync", str(win)); time.sleep(0.6)
     path = "/tmp/cap/%s-%dx%d.png" % (TAG, W, H)
-    meter.update()
-    png(path, meter.w, meter.h, meter.buf())
-    print("shot", path, "%dx%d" % (meter.w, meter.h), flush=True)
+    g = meter._grab(win)
+    if not g:
+        print("GRAB FAILED", path, flush=True)
+        raise SystemExit(5)
+    w, h, bpl, buf = g
+    png(path, w, h, buf)
+    print("shot", path, w, h, flush=True)
 finally:
     p.terminate()
     for _ in range(20):

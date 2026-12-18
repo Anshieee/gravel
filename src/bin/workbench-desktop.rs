@@ -7684,7 +7684,7 @@ fn t3_accent_button(ui: &mut egui::Ui, label: &str, pal: &t3_theme::Palette) -> 
             .fill(pal.card)
             .stroke(t3_theme::hairline(&pal))
             .corner_radius(egui::CornerRadius::same(pal.radius_card))
-            .inner_margin(egui::Margin { left: 16, right: 12, top: 14, bottom: 10 })
+            .inner_margin(egui::Margin { left: 16, right: 12, top: 19, bottom: 8 })
             .show(ui, |ui| {
                 ui.set_width(ui.available_width());
                 let resp = ui.add_enabled(
@@ -7695,7 +7695,7 @@ fn t3_accent_button(ui: &mut egui::Ui, label: &str, pal: &t3_theme::Palette) -> 
                         .desired_rows(2)
                         .desired_width(f32::INFINITY),
                 );
-                ui.add_space(4.0);
+                ui.add_space(14.0);
                 ui.horizontal(|ui| {
                     let (r, _) = ui.allocate_exact_size(egui::vec2(18.0, 18.0), egui::Sense::hover());
                     icons::paint(ui.painter(), r, icons::PAPERCLIP, pal.text_muted, 2.0);
@@ -7969,6 +7969,10 @@ impl egui_software_backend::App for DesktopApp {
             });
         if self.selected_thread.is_some() && self.workspace_tab == WorkspaceTab::Chat {
             egui::TopBottomPanel::bottom("composer_panel")
+                // Same as the top bar: egui's panel separator would paint a
+                // hairline at the panel's edge (y=642 at 1100x780), and T3 has
+                // no line above the composer.
+                .show_separator_line(false)
                 .frame(
                     egui::Frame::NONE
                         .fill(t3_theme::LIGHT.page)
@@ -7976,7 +7980,7 @@ impl egui_software_backend::App for DesktopApp {
                             left: 55,
                             right: 56,
                             top: 6,
-                            bottom: 14,
+                            bottom: 20,
                         }),
                 )
                 .show(ctx, |ui| {

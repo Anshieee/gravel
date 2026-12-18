@@ -2534,6 +2534,9 @@ struct DesktopApp {
     // thread that is no longer selected are dropped in `drain_messages`,
     // and `select_thread` clears all of this via `reset_workspace_data`.
     workspace_tab: WorkspaceTab,
+    header_details_open: bool,
+    header_terminal_open: bool,
+    header_workspace_open: bool,
 
     // Git
     git_view: Option<GitView>,
@@ -2692,6 +2695,9 @@ impl DesktopApp {
             pending_send_text: None,
             composer_focus: false,
             workspace_tab: WorkspaceTab::Chat,
+            header_details_open: false,
+            header_terminal_open: false,
+            header_workspace_open: false,
             git_view: None,
             git_thread: None,
             git_stage_path: String::new(),
@@ -4494,7 +4500,7 @@ impl DesktopApp {
 
     /// T3's main-view header: project / thread breadcrumb on the left,
     /// window and panel actions on the right, hairline underneath.
-    fn ui_header(&mut self, ui: &mut egui::Ui, _ctx: &egui::Context) {
+    fn ui_header(&mut self, ui: &mut egui::Ui, ctx: &egui::Context) {
         let p = t3_theme::LIGHT;
         let title = self
             .selected_thread
@@ -4502,11 +4508,7 @@ impl DesktopApp {
         let project = title
             .as_ref()
             .and_then(|t| self.projects.iter().find(|pr| pr.id == t.project_id).cloned());
-        let unread = self
-            .awareness
-            .iter()
-            .filter(|d| d.id > self.awareness_seen_id)
-            .count();
+        let header = ui.max_rect();
         let resp = egui::Frame::NONE
             .inner_margin(egui::Margin::symmetric(16, 12))
             .show(ui, |ui| {
@@ -4520,7 +4522,7 @@ impl DesktopApp {
                         ui.add_space(t3_theme::SIDEBAR_WIDTH + 4.0);
                         ui.scope(|ui| {
                             ui.spacing_mut().item_spacing.x = 12.0;
-                            ui.set_max_width((ui.available_width() - 112.0).max(0.0));
+                            ui.set_max_width((ui.available_width() - 220.0).max(0.0));
                             if let Some(project) = &project {
                                 ui.horizontal_centered(|ui| {
                                     ui.spacing_mut().item_spacing.x = 6.0;
@@ -4536,58 +4538,91 @@ impl DesktopApp {
                             let label = title.as_ref().map_or("T3 Code", |thread| thread.title.as_str());
                             ui.add(egui::Label::new(RichText::new(label).font(t3_theme::medium(14.0)).color(p.text)).truncate());
                         });
-                        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                            if ui
-                                .add(
-                                    egui::Button::new(RichText::new("\u{2715}").size(13.0))
-                                        .frame(false),
-                                )
-                                .on_hover_text("Close window")
-                                .clicked()
-                            {
-                                _ctx.send_viewport_cmd(egui::ViewportCommand::Close);
-                            }
-                            if ui
-                                .add(
-                                    egui::Button::new(RichText::new("\u{25a1}").size(13.0))
-                                        .frame(false),
-                                )
-                                .on_hover_text("Toggle fullscreen")
-                                .clicked()
-                            {
-                                self.fullscreen = !self.fullscreen;
-                                _ctx.send_viewport_cmd(egui::ViewportCommand::Fullscreen(
-                                    self.fullscreen,
-                                ));
-                            }
-                            if ui
-                                .add(
-                                    egui::Button::new(RichText::new("\u{2630}").size(13.0))
-                                        .frame(false),
-                                )
-                                .on_hover_text("Notifications")
-                                .clicked()
-                            {
-                                self.awareness_open = !self.awareness_open;
-                            }
-                            if unread > 0 {
-                                ui.label(
-                                    RichText::new(unread.to_string())
-                                        .color(p.text_muted)
-                                        .size(12.0),
-                                );
-                            }
-                        });
                     },
                 );
             })
             .response;
         let _ = &resp;
+        self.ui_header_actions(ui, ctx, header);
         // T3's page header has no bottom border: the token block sets
         // --workspace-topbar-height: 52px and neither WorkspacePageHeader nor
         // its container draws a border-b, and the 1100/1440 T3 captures show no
         // hairline anywhere in the first 75 rows. The stroke that used to sit
         // here was the only chrome line T3 does not have.
+    }
+
+    fn ui_header_actions(&mut self, ui: &mut egui::Ui, ctx: &egui::Context, header: egui::Rect) {
+        let pal = t3_theme::LIGHT;
+        let ink = Color32::from_rgb(76, 70, 70);
+        let y = header.top() + t3_theme::HEADER_HEIGHT / 2.0;
+        let enabled = self.selected_thread.is_some() && self.workspace_tab == WorkspaceTab::Chat;
+        for (i, (label, active, icon)) in [
+            ("Toggle thread details", self.header_details_open, None),
+            ("Toggle terminal drawer", self.header_terminal_open, Some(icons::PANEL_BOTTOM)),
+            ("Toggle right panel", self.header_workspace_open, Some(icons::PANEL_RIGHT)),
+        ].into_iter().enumerate() {
+            let center = egui::pos2(header.right() - 204.0 + 32.0 * i as f32, y);
+            let rect = egui::Rect::from_center_size(center, egui::vec2(28.0, 28.0));
+            let clicked = {
+                // These are positioned within the fixed-height strip. A layout
+                // scope here would advance the parent cursor below the strip.
+                let sense = if enabled { egui::Sense::click() } else { egui::Sense::hover() };
+                let response = ui.interact(rect, ui.id().with(("page_panel", i)), sense);
+                response.widget_info(|| egui::WidgetInfo::labeled(egui::WidgetType::Button, enabled, label));
+                if active || response.hovered() || response.has_focus() {
+                    ui.painter().rect_filled(rect, 8.0, pal.chip);
+                }
+                let fg = if enabled { ink } else { pal.text_muted };
+                let icon_rect = egui::Rect::from_center_size(center, egui::vec2(16.0, 16.0));
+                if let Some(svg) = icon {
+                    icons::paint(ui.painter(), icon_rect, svg, fg, 2.0);
+                } else {
+                    // SquareMenu, same 16px canvas as the neighboring panel icons.
+                    ui.painter().rect_stroke(icon_rect.shrink(1.75), 1.4, egui::Stroke::new(1.3, fg), egui::StrokeKind::Middle);
+                    for dy in [-3.0, 0.0, 3.0] {
+                        ui.painter().line_segment([center + egui::vec2(-3.4, dy), center + egui::vec2(3.4, dy)], egui::Stroke::new(1.15, fg));
+                    }
+                }
+                enabled && response.on_hover_text(label).clicked()
+            };
+            if clicked {
+                match i {
+                    0 => self.header_details_open = !self.header_details_open,
+                    1 => {
+                        self.header_terminal_open = !self.header_terminal_open;
+                        if let Some(id) = self.selected_thread.filter(|_| self.header_terminal_open) {
+                            self.fetch_terminal(ctx, id);
+                        }
+                    }
+                    2 => {
+                        self.header_workspace_open = !self.header_workspace_open;
+                        if let Some(id) = self.selected_thread.filter(|_| self.header_workspace_open) {
+                            self.fetch_files(ctx, id, self.files_path.clone(), false);
+                        }
+                    }
+                    _ => unreachable!(),
+                }
+            }
+        }
+
+        // Keep window operations separate from the workspace panel toggles.
+        let maximized = ctx.input(|input| input.viewport().maximized.unwrap_or(false));
+        for (i, (label, icon, command)) in [
+            ("Minimize window", icons::MINUS, egui::ViewportCommand::Minimized(true)),
+            (if maximized { "Restore window" } else { "Maximize window" }, icons::SQUARE, egui::ViewportCommand::Maximized(!maximized)),
+            ("Close window", icons::X, egui::ViewportCommand::Close),
+        ].into_iter().enumerate() {
+            let center = egui::pos2(header.right() - 96.0 + 37.0 * i as f32, y);
+            let rect = egui::Rect::from_center_size(center, egui::vec2(24.0, 24.0));
+            let response = ui.interact(rect, ui.id().with(("page_window", i)), egui::Sense::click());
+            response.widget_info(|| egui::WidgetInfo::labeled(egui::WidgetType::Button, true, label));
+            let fill = if response.hovered() || response.has_focus() { Color32::from_gray(213) } else { Color32::from_rgb(232, 231, 230) };
+            ui.painter().circle_filled(center, 12.0, fill);
+            icons::paint(ui.painter(), egui::Rect::from_center_size(center, egui::vec2(12.0, 12.0)), icon, ink, 3.0);
+            if response.on_hover_text(label).clicked() {
+                ctx.send_viewport_cmd(command);
+            }
+        }
     }
 
     fn ui_top_bar(&mut self, ui: &mut egui::Ui, ctx: &egui::Context) {
@@ -8036,6 +8071,26 @@ impl egui_software_backend::App for DesktopApp {
             .show(ctx, |ui| {
                 self.ui_sidebar(ui, ctx);
             });
+        let active_thread = self.selected_thread
+            .and_then(|id| self.snapshot.as_ref().filter(|snap| snap.thread.id == id))
+            .map(|snap| (snap.thread.id, snap.thread.cwd.clone(), snap.thread.archived));
+        if let Some((id, cwd, archived)) = active_thread.filter(|_| self.workspace_tab == WorkspaceTab::Chat) {
+            if self.header_workspace_open {
+                egui::SidePanel::right("header_workspace_panel")
+                    .default_width(280.0)
+                    .resizable(true)
+                    .show(ctx, |ui| {
+                        ui.heading("Workspace");
+                        egui::ScrollArea::vertical().show(ui, |ui| self.ui_files_panel(ui, ctx, id, &cwd, archived));
+                    });
+            }
+            if self.header_terminal_open {
+                egui::TopBottomPanel::bottom("header_terminal_drawer")
+                    .default_height(220.0)
+                    .resizable(true)
+                    .show(ctx, |ui| self.ui_terminal_panel(ui, ctx, id, &cwd, archived));
+            }
+        }
         if self.selected_thread.is_some() && self.workspace_tab == WorkspaceTab::Chat {
             egui::TopBottomPanel::bottom("composer_panel")
                 // Same as the top bar: egui's panel separator would paint a
@@ -8087,6 +8142,24 @@ impl egui_software_backend::App for DesktopApp {
             .show(ctx, |ui| {
                 self.ui_central(ui, ctx);
             });
+        if self.header_details_open && self.workspace_tab == WorkspaceTab::Chat {
+            if let Some(thread) = self.snapshot.as_ref().map(|snap| &snap.thread).filter(|thread| Some(thread.id) == self.selected_thread) {
+                egui::Window::new("Thread details")
+                    .id(egui::Id::new("workspace_thread_details"))
+                    .anchor(egui::Align2::RIGHT_TOP, egui::vec2(-174.0, 54.0))
+                    .collapsible(false)
+                    .resizable(false)
+                    .default_width(260.0)
+                    .open(&mut self.header_details_open)
+                    .show(ctx, |ui| {
+                        ui.strong(&thread.title);
+                        ui.label(format!("Status: {}", thread.status));
+                        ui.label(format!("Provider: {}", thread.provider));
+                        if let Some(model) = &thread.model { ui.label(format!("Model: {model}")); }
+                        ui.label(format!("Working directory: {}", thread.cwd));
+                    });
+            }
+        }
         self.ui_awareness_window(ctx);
         self.ui_palette(ctx);
         self.ui_run_diff_window(ctx);

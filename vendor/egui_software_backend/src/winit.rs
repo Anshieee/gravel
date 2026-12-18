@@ -681,7 +681,11 @@ impl<EguiApp: App, EguiAppFactory: FnMut(Context) -> EguiApp>
                                     //UNSUPPORTED
                                 }
                                 ViewportCommand::StartDrag => {
-                                    //UNSUPPORTED
+                                    // Ask the window manager to start an
+                                    // interactive move (T3 drags its own
+                                    // titlebar strip; without this the strip
+                                    // swallows the gesture and nothing moves).
+                                    let _ = self.window.drag_window();
                                 }
                             }
 

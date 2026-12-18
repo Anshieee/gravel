@@ -2237,3 +2237,33 @@ maximise, restore and drag are all requests to a window manager, so they are
 no-ops here and the row stays PARTIAL. Close is the exception: it is handled in
 process and verified. To close the row, run it on mangowm and check those four
 interactions there.
+
+## Run 17: the window manager, and the four interactions it makes testable
+
+The capture VM had no window manager, so minimise, maximise, restore and drag
+could only ever be no-ops there. Openbox 3.6.1 is now installed on that VM
+(`apt-get install --no-install-recommends openbox`, nothing else) and runs as
+`t3code` on the capture display `:192` only. It is started by hand:
+`DISPLAY=:192 openbox &`. Its menu-file warning is harmless.
+
+`StartDrag` was `//UNSUPPORTED` in the vendored egui software backend, which is
+why the header strip swallowed drags: the command never reached the window. It
+now calls `window.drag_window()`. With that in place, on `:192` under openbox:
+
+- drag on the header strip moved the window from (319,187) to (429,253)
+- double click maximised to 1920x1200 at (0,0); a second double click restored
+  1100x780 at (429,253)
+- the minimise control set WM_STATE to IconicState (3) and remapping returned it
+  to NormalState (1)
+- close ends the process with status 0
+- `_MOTIF_WM_HINTS` reads flags=2, decorations=0, so the app owns its titlebar
+- the whole 1100x780 frame is pixel-identical to the same build captured before
+  the WM was running, so the WM changes nothing about the layout
+
+The harness for this is `wmcap.py` in the isolated fixture directory (built on
+`bench.py`'s window polling; reads WM state through ctypes because `xprop` is
+not installed on the VM). Treat the results as window-manager behaviour, not a
+T3-specific property: another WM may move or maximise differently.
+
+If a future capture looks odd with the WM running, `pkill -u t3code openbox`
+returns the display to the bare state the earlier runs used.

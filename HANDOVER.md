@@ -2312,3 +2312,16 @@ Still open on this row: the chip cluster sits 7-9px left of the reference. The
 mark->name gap is 6px against T3's 8 and the name->pill gap 12px against 7, and
 the pill is 3px taller (19 rows against 16). That is spacing inside the chip
 scope, not a font problem.
+
+## Run 17: composer contents closed
+
+Placeholder 14px, chip spacing and pill geometry are now on the reference at all
+three widths. The numbers that mattered: the chip scope's item spacing is 1px
+with a 6px spacer before the mark (T3 measures 8px between mark and name ink and
+7px between name and pill ink), the pill is a fixed 16px tall with 5px side
+padding inside its 1px border, and the gap from the mic to the chip is 12px of
+layout plus the chip's own padding, which lands on T3's 26px of clear space.
+
+Everything on this row now sits within 1px of the reference at 980, 1100 and
+1440. The only visible difference left is that our model mark renders a little
+darker than T3's at the same size; same glyph, different tint or antialiasing.

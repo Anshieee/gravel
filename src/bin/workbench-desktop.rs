@@ -8152,11 +8152,18 @@ fn t3_accent_button(ui: &mut egui::Ui, label: &str, pal: &t3_theme::Palette) -> 
                         // a single control that will open the model picker.
                         // T3 leaves 27 px between the mic and the model chip;
                         // ours measured 11.
-                        ui.add_space(16.0);
+                        // T3 leaves 26px of clear space between the mic and the
+                        // chip's own ink; 12px here plus the chip's padding
+                        // lands on that.
+                        ui.add_space(12.0);
                         let chip_background = ui.painter().add(egui::Shape::Noop);
                         let chip_rect = ui
                             .scope(|ui| {
-                                ui.spacing_mut().item_spacing.x = 5.0;
+                                // T3 measures mark->name 8px and name->tag 7px
+                                // between ink edges; the tag carries 5px of its
+                                // own padding, so the layout gap is 1px with a
+                                // 6px spacer before the mark.
+                                ui.spacing_mut().item_spacing.x = 1.0;
                                 if !provider_ok {
                                     // T3 draws this tag as a 1 px pill 16 px tall
                                     // with a compact label. A Frame inside this
@@ -8169,8 +8176,10 @@ fn t3_accent_button(ui: &mut egui::Ui, label: &str, pal: &t3_theme::Palette) -> 
                                         egui::FontId::proportional(12.0),
                                         pal.text,
                                     );
-                                    let pad = egui::vec2(4.0, 1.0);
-                                    let pill = galley.size() + pad * 2.0 + egui::vec2(2.0, 2.0);
+                                    // T3's pill is 16px tall whatever the text
+                                    // metrics, with 5px of padding each side
+                                    // inside a 1px border.
+                                    let pill = egui::vec2(galley.size().x + 10.0, 16.0);
                                     let (rect, _) = ui.allocate_exact_size(pill, egui::Sense::hover());
                                     ui.painter().rect(
                                         rect,
@@ -8180,12 +8189,13 @@ fn t3_accent_button(ui: &mut egui::Ui, label: &str, pal: &t3_theme::Palette) -> 
                                         egui::StrokeKind::Inside,
                                     );
                                     ui.painter().galley(
-                                        rect.min + pad + egui::vec2(1.0, 1.0),
+                                        rect.min + egui::vec2(5.0, (16.0 - galley.size().y) * 0.5),
                                         galley,
                                         pal.text,
                                     );
                                 }
                                 ui.label(RichText::new(&model_label).size(14.0).color(pal.text));
+                                ui.add_space(6.0);
                                 if let Some(texture) = provider_mark(ui.ctx(), &self.local_data_dir, &thread.provider) {
                                     let (mark_rect, _) = ui
                                         .allocate_exact_size(egui::vec2(16.0, 16.0), egui::Sense::hover());

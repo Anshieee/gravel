@@ -104,7 +104,7 @@ const MAX_FILE_SAVE_BYTES: usize = 4 * 1024 * 1024;
 #[command(
     name = "workbench-desktop",
     version,
-    about = "T3 Code desktop client"
+    about = "Gravel desktop client"
 )]
 struct Cli {
     /// Workbench server URL. Plain HTTP is only allowed for loopback;
@@ -197,7 +197,7 @@ fn main() -> Result<()> {
         settings.convert_tris_to_rects = false;
     }
     settings.viewport_builder = egui::ViewportBuilder::default()
-        .with_title("T3 Code")
+        .with_title("Gravel")
         .with_icon(icon)
         .with_app_id("workbench-desktop")
         .with_inner_size(egui::Vec2::new(1280.0, 800.0))
@@ -1598,7 +1598,7 @@ async fn send_request_multi(
     request
         .send()
         .await
-        .with_context(|| format!("Could not reach the T3 Code server at {origin}"))
+        .with_context(|| format!("Could not reach the Gravel server at {origin}"))
 }
 
 /// Human-readable detail for a non-success response: the server's JSON
@@ -4600,7 +4600,7 @@ impl DesktopApp {
                                 });
                                 ui.label(RichText::new("/").color(Color32::from_rgb(123, 113, 113)).size(14.0));
                             }
-                            let label = title.as_ref().map_or("T3 Code", |thread| thread.title.as_str());
+                            let label = title.as_ref().map_or("Gravel", |thread| thread.title.as_str());
                             ui.add(egui::Label::new(RichText::new(label).font(t3_theme::medium(14.0)).color(p.text)).truncate());
                         });
                         breadcrumb_right = crumbs.response.rect.right();
@@ -4641,7 +4641,7 @@ impl DesktopApp {
             (123.0, "Back", icons::ARROW_LEFT, self.thread_history_index > 0),
             (151.0, "Forward", icons::ARROW_RIGHT, self.thread_history_index + 1 < self.thread_history.len()),
         ];
-        ui.painter().text(egui::pos2(header.left()+50.0, y), egui::Align2::LEFT_CENTER, "T3 Code", t3_theme::medium(14.0), pal.text);
+        ui.painter().text(egui::pos2(header.left()+50.0, y), egui::Align2::LEFT_CENTER, "Gravel", t3_theme::medium(14.0), pal.text);
         for (i, (x, label, icon, enabled)) in controls.into_iter().enumerate() {
             let center = egui::pos2(header.left()+x, y);
             let rect = egui::Rect::from_center_size(center, egui::vec2(24.0, 24.0));
@@ -4750,7 +4750,7 @@ impl DesktopApp {
             return;
         }
         ui.horizontal_wrapped(|ui| {
-            ui.heading("T3 Code");
+            ui.heading("Gravel");
             let unread = self
                 .awareness
                 .iter()
@@ -8309,7 +8309,7 @@ fn provider_mark(
 
 /// Decode the window icon PNG into egui's icon form.
 fn load_window_icon(bytes: &[u8]) -> anyhow::Result<std::sync::Arc<egui::IconData>> {
-    let decoded = image::load_from_memory(bytes).context("Could not load the T3 Code icon")?;
+    let decoded = image::load_from_memory(bytes).context("Could not load the Gravel icon")?;
     let rgba = decoded.to_rgba8();
     let (width, height) = rgba.dimensions();
     Ok(std::sync::Arc::new(egui::IconData { rgba: rgba.into_raw(), width, height }))
@@ -8391,9 +8391,9 @@ impl egui_software_backend::App for DesktopApp {
         if self.last_approval_count != Some(approval_count) {
             self.last_approval_count = Some(approval_count);
             let title = if approval_count > 0 {
-                format!("({approval_count}) T3 Code")
+                format!("({approval_count}) Gravel")
             } else {
-                "T3 Code".to_string()
+                "Gravel".to_string()
             };
             ctx.send_viewport_cmd(egui::ViewportCommand::Title(title));
         }

@@ -2325,3 +2325,23 @@ layout plus the chip's own padding, which lands on T3's 26px of clear space.
 Everything on this row now sits within 1px of the reference at 980, 1100 and
 1440. The only visible difference left is that our model mark renders a little
 darker than T3's at the same size; same glyph, different tint or antialiasing.
+
+## Run 17: the rename, first slice (visible names)
+
+Every user-visible "T3 Code" in the desktop binary now reads "Gravel": the
+window title requested at startup and on update, the sidebar title, the
+breadcrumb fallback, the connection heading, the connection error, the icon
+error, the approval-count window title and the about string. Verified by capture:
+the sidebar title reads "Gravel" in the same box and position the reference uses
+for "T3 Code", so the rename did not move the layout.
+
+This is deliberately not pixel-identical to T3 any more, because the product is
+called Gravel. Positions still are.
+
+Still to do for the rename, in its own commit: the Cargo binary name
+(`workbench-desktop` -> `gravel`), the deb package name and description, the
+`.desktop` entry, the launcher, and the server-side strings in `src/auth.rs`,
+`src/agent_awareness.rs` and the HTML pages. The capture harness hardcodes
+`target/release/workbench-desktop` in `BIN` and in the hash gate, so renaming the
+binary means updating `keycap.py`/`native_clickcap.py`/`wmcap.py` in the same
+change.

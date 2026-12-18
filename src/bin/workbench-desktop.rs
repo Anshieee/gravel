@@ -7659,6 +7659,7 @@ fn t3_accent_button(ui: &mut egui::Ui, label: &str, pal: &t3_theme::Palette) -> 
             ui.label("This thread is archived. Restore it to send new prompts.");
         }
         let pal = t3_theme::LIGHT;
+        let composer_muted = Color32::from_rgb(123, 113, 113);
         let byte_count = self.composer.len();
         let too_long = byte_count > MAX_PROMPT_BYTES;
         let has_nul = self.composer.contains('\0');
@@ -7689,59 +7690,86 @@ fn t3_accent_button(ui: &mut egui::Ui, label: &str, pal: &t3_theme::Palette) -> 
             .fill(pal.card)
             .stroke(composer_border)
             .corner_radius(egui::CornerRadius::same(pal.radius_card))
-            .inner_margin(egui::Margin { left: 16, right: 12, top: 19, bottom: 8 })
+            .inner_margin(egui::Margin { left: 16, right: 6, top: 19, bottom: 8 })
             .show(ui, |ui| {
                 ui.set_width(ui.available_width());
-                let resp = ui.add_enabled(
-                    !thread.archived,
-                    egui::TextEdit::multiline(&mut self.composer)
-                        .frame(egui::Frame::NONE)
-                        .hint_text("Ask anything. @ files, $ skills, / commands")
-                        .desired_rows(2)
-                        .desired_width(f32::INFINITY),
-                );
+                let resp = ui.scope(|ui| {
+                    // TextEdit applies weak_text_color over the hint's RichText colour.
+                    ui.visuals_mut().weak_text_color = Some(composer_muted);
+                    ui.add_enabled(
+                        !thread.archived,
+                        egui::TextEdit::multiline(&mut self.composer)
+                            .frame(egui::Frame::NONE)
+                            .hint_text(RichText::new("Ask anything. @ files, $ skills, / commands").size(15.0))
+                            .desired_rows(2)
+                            .desired_width(f32::INFINITY),
+                    )
+                }).inner;
                 ui.add_space(14.0);
                 ui.horizontal(|ui| {
                     let (r, _) = ui.allocate_exact_size(egui::vec2(18.0, 18.0), egui::Sense::hover());
-                    icons::paint(ui.painter(), r, icons::PAPERCLIP, pal.text_muted, 2.0);
+                    icons::paint(ui.painter(), r.shrink(1.0).translate(egui::vec2(-3.0, 0.0)), icons::PAPERCLIP, composer_muted, 2.0);
                     ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                         let (rect, send) = ui.allocate_exact_size(egui::vec2(32.0, 32.0), egui::Sense::click());
-                        let fill = if can_send { pal.fill_dark } else { pal.hairline };
-                        ui.painter().circle_filled(rect.center(), 16.0, fill);
+                        let fill = if can_send { pal.fill_dark } else { Color32::from_gray(226) };
+                        ui.painter().circle_filled(rect.center() - egui::vec2(2.0, 0.0), 16.0, fill);
                         icons::paint(
                             ui.painter(),
-                            egui::Rect::from_center_size(rect.center(), egui::vec2(16.0, 16.0)),
+                            egui::Rect::from_center_size(rect.center() - egui::vec2(2.0, 0.0), egui::vec2(14.0, 14.0)),
                             icons::ARROW_UP,
-                            if can_send { pal.card } else { pal.text_muted },
+                            if can_send { pal.card } else { composer_muted },
                             2.2,
                         );
                         if send.on_hover_text(action).clicked() && can_send {
                             send_clicked = true;
                         }
+                        // T3's footer spaces the primary action and the mic about
+                        // 29 px apart at the icon edges.
+                        ui.add_space(5.0);
                         let (r, _) = ui.allocate_exact_size(egui::vec2(16.0, 16.0), egui::Sense::hover());
-                        icons::paint(ui.painter(), r, icons::MIC, pal.text_muted, 2.0);
+                        icons::paint(ui.painter(), r.shrink(1.0).translate(egui::vec2(-3.0, 0.0)), icons::MIC, composer_muted, 2.0);
                         // T3 tags a model that the host cannot actually start,
                         // and the tag reflects the provider list the server
                         // reported, not a static label.
                         // T3 draws the mark, the model name and the
                         // availability tag on one surface, so the chip reads as
                         // a single control that will open the model picker.
+                        // T3 leaves 27 px between the mic and the model chip;
+                        // ours measured 11.
+                        ui.add_space(16.0);
                         let chip_background = ui.painter().add(egui::Shape::Noop);
                         let chip_rect = ui
                             .scope(|ui| {
                                 ui.spacing_mut().item_spacing.x = 5.0;
                                 if !provider_ok {
-                                    egui::Frame::NONE
-                                        .stroke(egui::Stroke::new(1.0, pal.hairline))
-                                        .corner_radius(egui::CornerRadius::same(6))
-                                        .inner_margin(egui::Margin::symmetric(5, 1))
-                                        .show(ui, |ui| {
-                                            ui.label(
-                                                RichText::new("Unavailable").size(11.0).color(pal.text),
-                                            );
-                                        });
+                                    // T3 draws this tag as a 1 px pill 16 px tall
+                                    // with a compact label. A Frame inside this
+                                    // right-to-left row stretched to the 32 px row
+                                    // height instead, so paint the pill at the size
+                                    // of its own text: 4 px of side padding and 1 px
+                                    // of vertical padding inside the border.
+                                    let galley = ui.painter().layout_no_wrap(
+                                        "Unavailable".to_owned(),
+                                        egui::FontId::proportional(10.5),
+                                        pal.text,
+                                    );
+                                    let pad = egui::vec2(4.0, 1.0);
+                                    let pill = galley.size() + pad * 2.0 + egui::vec2(2.0, 2.0);
+                                    let (rect, _) = ui.allocate_exact_size(pill, egui::Sense::hover());
+                                    ui.painter().rect(
+                                        rect,
+                                        egui::CornerRadius::same(4),
+                                        Color32::from_rgb(252, 252, 252),
+                                        egui::Stroke::new(1.0, Color32::from_rgb(235, 233, 233)),
+                                        egui::StrokeKind::Inside,
+                                    );
+                                    ui.painter().galley(
+                                        rect.min + pad + egui::vec2(1.0, 1.0),
+                                        galley,
+                                        pal.text,
+                                    );
                                 }
-                                ui.label(RichText::new(&model_label).size(13.0).color(pal.text));
+                                ui.label(RichText::new(&model_label).size(14.0).color(pal.text));
                                 if let Some(texture) = provider_mark(ui.ctx(), &self.local_data_dir, &thread.provider) {
                                     let (mark_rect, _) = ui
                                         .allocate_exact_size(egui::vec2(16.0, 16.0), egui::Sense::hover());
@@ -7982,14 +8010,25 @@ impl egui_software_backend::App for DesktopApp {
                     egui::Frame::NONE
                         .fill(t3_theme::LIGHT.page)
                         .inner_margin(egui::Margin {
-                            left: 55,
-                            right: 56,
+                            left: 48,
+                            right: 48,
                             top: 6,
                             bottom: 20,
                         }),
                 )
                 .show(ctx, |ui| {
-                    self.ui_composer(ui, ctx);
+                    // T3's comfortable composer caps at 46rem, even when
+                    // the workspace lane continues growing on wide windows.
+                    let width = ui.available_width().min(t3_theme::CONTENT_LANE_MAX);
+                    let gutter = (ui.available_width() - width) / 2.0;
+                    ui.horizontal_top(|ui| {
+                        ui.add_space(gutter);
+                        ui.allocate_ui_with_layout(
+                            egui::vec2(width, 0.0),
+                            egui::Layout::top_down(egui::Align::Min),
+                            |ui| self.ui_composer(ui, ctx),
+                        );
+                    });
                 });
         }
         // T3's transcript starts directly under the header. The central

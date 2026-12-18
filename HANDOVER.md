@@ -2073,3 +2073,18 @@ invariant failures.
    hosted Connect and device streaming. Then Cursor and TanStack forges. i18n
    and Electron packaging last.
 6. Accounts: ask for one named login at a time, only when a parity row needs it.
+
+
+## Run 17: composer contents follow-up
+
+At matched pane state, T3's composer spans x 304..931, 310..1045 and
+480..1215 at widths 980, 1100 and 1440. The 1440 `t3w8` frame has the
+right details pane open; use `t3w10b` for the closed-pane comparison.
+Gravel now caps the centered composer at 46rem with 48px side gutters,
+which matches the three closed-pane reference frames without moving its
+vertical edges (588..699, 648..759, 768..879). The unavailable-model tag
+has a narrow 16px outline in T3; the earlier bare-text diagnosis was wrong.
+On 632d2c6c, the light empty-input frame matches the paperclip, mic and
+send horizontal ink spans; the model row span edges differ by at most a
+pixel. Hint text is now the right colour, but is still 20px wider. This
+is a visual fixture check, not a pass on picker, attachment or mic behavior.

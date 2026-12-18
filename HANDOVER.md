@@ -2370,3 +2370,28 @@ macOS and Windows layouts). The rename touches these, in this order:
 
 Do 1-4 together and verify with one capture plus one package build; leave 5 for
 after, because it changes pages the parity checklist does not cover.
+
+## Run 17: the public repo, and how pushes work now
+
+`origin` is https://github.com/Anshieee/gravel.git and the parity work is pushed
+to `refs/heads/parity/theme-v1` (main stays at 314f9ac, untouched). The driver
+owns pushes now that the publishing agent has expired.
+
+Push mechanics, so the next run does not rediscover them:
+
+- The token is a fine-grained PAT owned by Anshieee: repository access only
+  Anshieee/gravel, Contents read and write, 7-day expiry. It lives at
+  `/tmp/gravel-token` on the VM (mode 600) and is used through a one-line
+  credential store at `/tmp/gravel-cred`; neither is inside the repo, and
+  neither is ever printed.
+- Push with `git -c credential.helper="store --file=/tmp/gravel-cred" push
+  origin HEAD:refs/heads/parity/theme-v1`.
+- Reconcile first: `git ls-remote origin` and rebase if the remote moved. No
+  force pushes to that repo.
+- Two tokens exist from the first attempts; the first ("gravel push (instinct
+  2026-12-19)") never had its value captured and should be deleted in the
+  GitHub settings UI. The working one is "gravel push 2026-12-19b".
+
+Lesson worth keeping: GitHub shows a new token's value once, on the page the
+generate button leads to. Read that page in the same call as the click that
+creates the token, or the value is gone and the token is dead weight.

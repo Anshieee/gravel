@@ -16,6 +16,7 @@ pub const GIT_PULL_REQUEST: &str = include_str!("../assets/icons/git-pull-reques
 pub const CIRCLE_ALERT: &str = include_str!("../assets/icons/circle-alert.svg");
 pub const INFO: &str = include_str!("../assets/icons/info.svg");
 pub const CHART: &str = include_str!("../assets/icons/chart-no-axes-column.svg");
+pub const CIRCLE_DOT: &str = include_str!("../assets/icons/circle-dot.svg");
 pub const DOWNLOAD: &str = include_str!("../assets/icons/download.svg");
 pub const CHECK: &str = include_str!("../assets/icons/check.svg");
 pub const CLOCK: &str = include_str!("../assets/icons/clock.svg");

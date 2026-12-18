@@ -2192,3 +2192,27 @@ pills, all empty in our fixture) above `SidebarUtilityMenu` (settings, pull
 requests, issues, usage, plus the undo notice and update pill).
 
 Not implemented in Gravel yet: the checklist row is still ABSENT in ours.
+
+## Run 17: sidebar footer built, and what it does not do
+
+The footer is a bottom panel inside the sidebar (`show_inside`, 80px), so the
+thread list loses that height instead of painting under it. Geometry is the
+measurement in the section above: settled row on y707..715 and the icon row
+centred on y756, both matching the reference to 1px at 1100.
+
+The settled count is real. `/api/v1/sidebar/settled` returns the ids from the
+`thread_settlements` table (the same `Store::sidebar_thread_state` the web
+sidebar uses), the desktop fetches it with the other list data, settled threads
+leave the active list, and the row toggles a shelf that lists them.
+
+The icon row carries only settings. T3's other utility entries are conditional
+on their features (`pullRequestsSupported`, `issuesSupported`, the usage entry,
+the update pill), and Gravel has no pull request, issue, usage or update
+surface, so they are omitted rather than drawn as controls that do nothing.
+When one of those features lands, add it to the array in `ui_sidebar_footer`;
+the measured centres are 23.5, 59.5, 95.5, 131.5 at y=56, and the update pill
+sits at x223..238.
+
+The isolated fixture server was restarted on this build (it now serves the new
+route). `/tmp/popdesk/access-token` is gone from the VM, but the server answers
+loopback requests without a token, so the capture harness still works.

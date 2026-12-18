@@ -346,6 +346,7 @@ impl Server {
             .route("/api/v1/threads/{id}", get(snapshot).post(settings_json))
             .route("/api/v1/skills", get(skills_json))
             .route("/api/v1/keybindings", get(keybindings_json))
+            .route("/api/v1/sidebar/settled", get(sidebar_settled_json))
             .route("/api/v1/threads/{id}/send", post(send_json))
             .route("/api/v1/threads/{id}/delegate", post(delegate_json))
             .route("/api/v1/threads/{id}/queue/start", post(start_queue_json))
@@ -2551,6 +2552,16 @@ async fn export_thread(
         ],
         text,
     ))
+}
+
+/// Settled and rate-limited thread ids for the sidebar footer and shelf.
+async fn sidebar_settled_json(State(app): State<App>) -> WebResult<Json<serde_json::Value>> {
+    let (settled, limited) = app.store.sidebar_thread_state()?;
+    let mut settled: Vec<i64> = settled.into_iter().collect();
+    settled.sort_unstable();
+    let mut limited: Vec<i64> = limited.into_iter().collect();
+    limited.sort_unstable();
+    Ok(Json(serde_json::json!({ "settled": settled, "limited": limited })))
 }
 
 async fn projects(State(app): State<App>) -> WebResult<Json<Vec<Project>>> {

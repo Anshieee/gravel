@@ -393,6 +393,15 @@ struct ListsData {
     providers: Vec<ProviderInfo>,
     projects: Vec<Project>,
     threads: Vec<Thread>,
+    settled: Vec<i64>,
+}
+
+#[derive(Debug, Default, Deserialize)]
+struct SettledState {
+    #[serde(default)]
+    settled: Vec<i64>,
+    #[serde(default)]
+    limited: Vec<i64>,
 }
 
 // -- Workspace tools data (Git / Files / Terminal / Source control) --------
@@ -1695,6 +1704,21 @@ async fn get_lists(
         .await
     };
     let threads = get_threads(client, origin, token, archived);
+    let settled = async {
+        body_json::<SettledState>(
+            send_request(
+                client,
+                Method::GET,
+                origin,
+                token,
+                "/sidebar/settled".into(),
+                None,
+                None,
+            )
+            .await?,
+        )
+        .await
+    };
     let environment = async {
         body_json::<EnvironmentInfo>(
             send_request(
@@ -1710,13 +1734,14 @@ async fn get_lists(
         )
         .await
     };
-    let (providers, projects, threads, environment) =
-        tokio::join!(providers, projects, threads, environment);
+    let (providers, projects, threads, environment, settled) =
+        tokio::join!(providers, projects, threads, environment, settled);
     Ok(ListsData {
         environment: environment.unwrap_or_default(),
         providers: providers?,
         projects: projects?,
         threads: threads?,
+        settled: settled.unwrap_or_default().settled,
     })
 }
 
@@ -2544,6 +2569,8 @@ struct DesktopApp {
     sidebar_search: String,
     sidebar_search_index: usize,
     sidebar_search_focused: bool,
+    settled_threads: Vec<i64>,
+    settled_shelf_expanded: bool,
     sidebar_form: Option<SidebarForm>,
     thread_history: Vec<i64>,
     thread_history_index: usize,
@@ -2712,6 +2739,8 @@ impl DesktopApp {
             sidebar_search: String::new(),
             sidebar_search_index: 0,
             sidebar_search_focused: false,
+            settled_threads: Vec::new(),
+            settled_shelf_expanded: false,
             sidebar_form: None,
             thread_history: Vec::new(),
             thread_history_index: 0,
@@ -3348,6 +3377,7 @@ impl DesktopApp {
         self.providers = data.providers;
         self.projects = data.projects;
         self.threads = data.threads;
+        self.settled_threads = data.settled;
         // Keep form defaults pointing at things that still exist.
         if !self
             .providers
@@ -5004,9 +5034,109 @@ impl DesktopApp {
             || self.project_name(thread.project_id).to_lowercase().contains(query)
     }
 
+    /// Sidebar footer: settled count row plus the utility icon row. Geometry
+    /// comes from t3w8-1100x780: settled label ink x18..57 on y707..715, count
+    /// right-aligned to x216, chevron x228..232, and the icon row centred on
+    /// y756 with icons at x17, 52, 88, 126 (16px each). The circled up-arrow at
+    /// x223..238 is T3's update pill; Gravel has no update channel, so it is
+    /// not drawn rather than drawn inert.
+    fn ui_sidebar_footer(&mut self, ui: &mut egui::Ui, _ctx: &egui::Context) {
+        let pal = t3_theme::LIGHT;
+        let (rect, _) = ui.allocate_exact_size(
+            egui::vec2(ui.available_width(), 80.0),
+            egui::Sense::hover(),
+        );
+        let fg = Color32::from_rgb(123, 113, 113);
+        let settled = self.settled_threads.len();
+        let row = egui::Rect::from_min_max(
+            egui::pos2(rect.left() + 8.0, rect.top() + 1.0),
+            egui::pos2(rect.right() - 8.0, rect.top() + 23.0),
+        );
+        let response = ui.interact(row, ui.id().with("sidebar_settled_row"), egui::Sense::click());
+        response.widget_info(|| {
+            egui::WidgetInfo::labeled(egui::WidgetType::Button, true, "Settled threads")
+        });
+        if response.hovered() || response.has_focus() {
+            ui.painter().rect_filled(row, 6.0, pal.chip);
+        }
+        let text_y = rect.top() + 11.0;
+        ui.painter().text(
+            egui::pos2(rect.left() + 18.0, text_y),
+            egui::Align2::LEFT_CENTER,
+            "Settled",
+            t3_theme::medium(12.0),
+            pal.text_muted,
+        );
+        ui.painter().text(
+            egui::pos2(rect.left() + 216.0, text_y),
+            egui::Align2::RIGHT_CENTER,
+            settled.to_string(),
+            t3_theme::medium(12.0),
+            pal.text_muted,
+        );
+        icons::paint(
+            ui.painter(),
+            egui::Rect::from_center_size(egui::pos2(rect.left() + 230.0, text_y), egui::vec2(10.0, 10.0)),
+            icons::CHEVRON_RIGHT,
+            fg,
+            2.0,
+        );
+        if response.clicked() {
+            self.settled_shelf_expanded = !self.settled_shelf_expanded;
+        }
+        let icons_y = rect.top() + 56.0;
+        let settings_live = self.selected_thread.is_some();
+        // T3 hides utility entries whose feature the environment does not
+        // support (`pullRequestsSupported`, `issuesSupported`, the usage entry
+        // and the update pill are all conditional). Gravel has no pull request,
+        // issue, usage or update surface yet, so those are left out rather than
+        // drawn as controls that do nothing. Add each one here when its feature
+        // lands; the measured positions are 23.5, 59.5, 95.5 and 131.5 at
+        // y=56 inside this 80px footer.
+        for (index, (icon, label, live)) in [
+            (icons::SETTINGS, "Settings", settings_live),
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            let center = egui::pos2(rect.left() + 23.5 + 36.0 * index as f32, icons_y);
+            let hit = egui::Rect::from_center_size(center, egui::vec2(26.0, 26.0));
+            // T3 draws every utility glyph in the same muted grey at rest; only
+            // hover adds a chip, so a control we cannot honour looks the same
+            // as one we can until the pointer is on it.
+            let ink = fg;
+            let response = ui.interact(
+                hit,
+                ui.id().with(("sidebar_utility", index)),
+                if live { egui::Sense::click() } else { egui::Sense::hover() },
+            );
+            if live && (response.hovered() || response.has_focus()) {
+                ui.painter().rect_filled(hit, 6.0, pal.chip);
+            }
+            let glyph = egui::Rect::from_center_size(center, egui::vec2(16.0, 16.0));
+            icons::paint(ui.painter(), glyph, icon, ink, 2.0);
+            if live {
+                if response.on_hover_text(label).clicked() {
+                    self.thread_menu_open = true;
+                }
+            } else {
+                response.on_hover_text(format!("{label}: not available in this build"));
+            }
+        }
+    }
+
     fn ui_sidebar(&mut self, ui: &mut egui::Ui, ctx: &egui::Context) {
         if self.connected {
             self.ui_sidebar_search(ui, ctx);
+        }
+        if self.connected {
+            // T3 pins the footer to the bottom of the column: the settled row
+            // and the utility icon row. Measured on t3w8-1100x780.
+            egui::TopBottomPanel::bottom("sidebar_footer")
+                .exact_height(80.0)
+                .show_separator_line(false)
+                .frame(egui::Frame::NONE.fill(t3_theme::LIGHT.page))
+                .show_inside(ui, |ui| self.ui_sidebar_footer(ui, ctx));
         }
         let query = self.sidebar_search.trim().to_lowercase();
         egui::ScrollArea::vertical()
@@ -5087,6 +5217,7 @@ impl DesktopApp {
                     let mut clicked_thread = None;
                     let mut found = 0;
                     for thread in &self.threads {
+                        if self.settled_threads.contains(&thread.id) { continue; }
                         if !self.sidebar_query_matches(thread, &query) { continue; }
                         let selected = if query.is_empty() {
                             self.selected_thread == Some(thread.id)
@@ -5126,6 +5257,38 @@ impl DesktopApp {
                         );
                     }
                     if found == 0 && !query.is_empty() { ui.label("No matching threads"); }
+                    if self.settled_shelf_expanded {
+                        let settled: Vec<(i64, String)> = self
+                            .threads
+                            .iter()
+                            .filter(|thread| self.settled_threads.contains(&thread.id))
+                            .map(|thread| (thread.id, thread.title.clone()))
+                            .collect();
+                        if !settled.is_empty() {
+                            ui.add_space(6.0);
+                            ui.label(
+                                RichText::new("Settled")
+                                    .size(11.0)
+                                    .color(t3_theme::LIGHT.text_muted),
+                            );
+                            for (id, title) in settled {
+                                let label = if title.trim().is_empty() {
+                                    "Untitled thread".to_owned()
+                                } else {
+                                    title
+                                };
+                                if ui
+                                    .selectable_label(
+                                        self.selected_thread == Some(id),
+                                        RichText::new(label).font(t3_theme::medium(14.0)),
+                                    )
+                                    .clicked()
+                                {
+                                    clicked_thread = Some(id);
+                                }
+                            }
+                        }
+                    }
                     if let Some(thread_id) = clicked_thread {
                         self.select_thread(ctx, thread_id);
                     }

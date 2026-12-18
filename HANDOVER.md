@@ -22,10 +22,10 @@ previous attempt:
   inline, and the first cell's inline-start and the last cell's inline-end
   padding dropped.
 - The floor breaks at whitespace **and after hyphens**, the way CSS does, so
-  `ansh-a1-homelab-staging` has a floor of `homelab-`, not of the whole host
+  `gravel-demo-staging` has a floor of `homelab-`, not of the whole host
   name. egui only breaks at whitespace, so a cell whose longest word does not
   fit its column gets `wrap.break_anywhere = true`; without it the word bled
-  into the next cell (the old 110 px box drew `ansh-a1-homelab` as one run).
+  into the next cell (the old 110 px box drew `gravel-demo` as one run).
 - `WB_TABLE_COL_DEBUG=1` prints the lane, the table width, and the natural,
   floor and final width vectors next to every cell rect, so a capture can be
   checked against the arithmetic instead of trusted.
@@ -123,7 +123,7 @@ re-stamp wrote a correct epoch. The display was UTC because `format_clock` took
 `ts.rem_euclid(86_400)`, which is UTC time-of-day, while T3 formats through
 `Intl.DateTimeFormat` with no `timeZone` override
 (`apps/web/src/timestampFormat.ts:236-269`), i.e. the host's zone. This VM runs
-`Etc/UTC`, so the two agreed here and the pair matched - but on Ansh's IST
+`Etc/UTC`, so the two agreed here and the pair matched - but on the owner's IST
 machine the old code would have been 5.5 hours off, which is a functional bug,
 not a fixture one.
 
@@ -313,7 +313,7 @@ height; a viewport-relative cap); the 980 and 1440 captures that would separate
 them are not clean yet.
 
 **T3 capture harness, learned the hard way.** The "Codex is not signed in on
-ansh-a1-homelab" toast is *card-coloured* (237,235,235), so it is invisible to
+gravel-demo" toast is *card-coloured* (237,235,235), so it is invisible to
 a white-box or card-colour scan and it covers the card's top. Detect it by its
 orange button (216,78,27) and click its close X (toast right edge - 30, toast
 top + 17). At 1440x900 on this Xvfb the Electron window comes up 1356x847 and
@@ -836,7 +836,7 @@ stop the actions row consuming height above the scroll area, then add T3's
 24 px inside the content. Removing the row alone would leave us 24 px too high.
 
 **Our own app has the same card-coloured toast trap.** A fresh capture at
-1100 shows "Codex is not set up on ansh-a1-homelab" drawn over the card's top
+1100 shows "Codex is not set up on gravel-demo" drawn over the card's top
 51 px (card reads 151..329 instead of 100..329). Any capture of ours has to
 dismiss it the same way or the card measures short on our side too.
 
@@ -2059,7 +2059,7 @@ Smoke test for `clickcap.py` on `a0c42f1f6ed5`: launched at 1100x780, shot
 [[457.2 76.0] - [1046.0 306.0]], transcript view 264,52-1092,660.6, zero
 invariant failures.
 
-## Decisions from Ansh (2026-12-18), recorded here so substitutions are visible
+## Decisions from the owner (2026-12-18), recorded here so substitutions are visible
 
 1. Code blocks: syntect for syntax highlighting, not hand-rolled. Record the
    swap when it lands.

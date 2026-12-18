@@ -6,7 +6,7 @@ A Rust rebuild of [T3 Code](https://github.com/pingdotgg/t3code): the same app a
 
 <p align="center"><img src="assets/startup.gif" width="920" alt="T3 Code and Gravel starting up side by side"></p>
 
-<p align="center"><sub>Cold start on the same 2-vCPU ARM VM with software rendering, real time. T3 Code 0.1.16 draws its window at 2.7 s and reaches its main screen at 10.6 s; Gravel opens its window at 0.4 s and has the thread view up at 0.8 s.</sub></p>
+<p align="center"><sub>Cold start on the same 2-vCPU ARM VM with software rendering, both apps launched with empty state, real time. T3 Code 0.1.16 maps its window at 1.9 s and paints its first screen at 7.1 s; Gravel opens its window and paints its first screen at 0.05 s. T3’s startup includes its bundled backend; the Gravel client starts with no server configured, so its screen is the connect view.</sub></p>
 
 ## What works today
 

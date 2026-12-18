@@ -2136,12 +2136,18 @@ and `run17-history-step*`, zero rect-invariant failures.
 ## Run 17: sidebar search row
 
 At 1100 the folder/compose icons are ink-identical to the reference
-(x205..240, y68..82); the magnifier shares the reference x range and sits 1px
-high; the "Search" hint sits 1px high with the same 11px glyph height but is
-40px wide against T3's 45px. That width gap is font-family metrics, not size,
-and matches the family difference already seen in the composer placeholder.
-The hint is drawn by the TextEdit itself, so the rect offset is a real but small
-lever: 2px on the rect moved the glyphs 2px (the earlier build was 3px high).
+(x205..240, y68..82) and the "Search" hint matches it (x40..84 against x40..85,
+same y71..81). The magnifier shares the reference x range (17..30), sits 1px
+high and draws a slightly heavier stroke.
+
+The hint width gap had a single cause and it is worth remembering: egui's
+`TextEdit::hint_text` takes atoms, and an atom built from a plain `&str` renders
+at `TextStyle::Body`, whose default is 13px proportional, not at the font given
+to `TextEdit::font`. The sidebar hint therefore drew at 13px against T3's 14px
+Inter Medium, which is the 40px-against-45px measurement and the 1px vertical
+offset. Passing `RichText::new("Search").font(t3_theme::medium(14.0))` fixed
+both. Any other placeholder that measures a little narrow or high is probably
+the same bug: check whether its hint is a plain string.
 
 Pixel crops in this run were first measured with an ad-hoc PNG reader that
 ignored the per-row filter byte, which shears an image by one byte (a quarter

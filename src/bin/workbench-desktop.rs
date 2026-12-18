@@ -4951,7 +4951,7 @@ impl DesktopApp {
             self.sidebar_search.clear();
             self.sidebar_search_index = 0;
         }
-        let input = ui.put(search_rect, egui::TextEdit::singleline(&mut self.sidebar_search).id(search_id).frame(egui::Frame::NONE).margin(egui::Margin::ZERO).font(t3_theme::medium(14.0)).hint_text("Search"));
+        let input = ui.put(search_rect, egui::TextEdit::singleline(&mut self.sidebar_search).id(search_id).frame(egui::Frame::NONE).margin(egui::Margin::ZERO).font(t3_theme::medium(14.0)).hint_text(egui::RichText::new("Search").font(t3_theme::medium(14.0))));
         if clear {
             ui.memory_mut(|m| m.request_focus(search_id));
         }

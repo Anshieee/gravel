@@ -1980,3 +1980,34 @@ recorded rather than decided.
 Next steps in order: the top bar's extra hairline (a paint difference, one
 stroke), the composer's 13 px offset and border token, the breadcrumb column,
 then the top-right cluster pitch. The four missing controls need his scope call.
+
+## Run 17: the top bar's bottom line is gone, and where it came from
+
+The full-width hairline under the page header had two sources, not one, which is
+why removing the obvious one changed nothing:
+
+1. Our own `ui_header` painted `hline(..., resp.rect.bottom(), hairline)`.
+2. egui's panels draw a separator at their edge by default
+   (`show_separator_line: true`, `egui-0.34.3 containers/panel.rs:304,393-398`),
+   taking the stroke from `visuals.widgets.noninteractive.bg_stroke`
+   (`:731-737`), which in this theme is the hairline colour. That is the
+   full-window line at y=51, including across the sidebar.
+
+T3 has no such line: `--workspace-topbar-height: 52px`, no border-b in
+`WorkspacePageHeader` or its container, and no hairline anywhere in y 0..90 of
+the 1100/1440 captures.
+
+Fix (`e4ef68d`): drop the `ui_header` hline and set
+`.show_separator_line(false)` on the top bar panel only. The sidebar keeps its
+separator, because T3 does draw a border at x=255 and our separator is what
+draws it.
+
+Verified on `a0c42f1f6ed5` at 1100x780: row 51 is page colour across the
+window, no full-width hairline in y 0..90, sidebar border still at x=255 with a
+500 px column run, table viewport still 469.2..1034 by 122..479.8 with content
+617.8x337.8, drag 0.0 -> 53.0, wheel 0.0 -> 206.2, zero rect-invariant
+failures. Frame `run17-topbar2-drag-before.png`, pair `topbar-after.png`.
+
+Lesson worth keeping: when a 1 px line refuses to disappear after you delete
+the painter call that obviously drew it, look for the toolkit drawing it. egui's
+panel separators are invisible in the source of the app and enabled by default.

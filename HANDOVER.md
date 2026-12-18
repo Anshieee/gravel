@@ -2132,3 +2132,26 @@ loaded threads only; T3's fuller search and keyboard results remain open.
 Never seed a second thread in the shared parity fixture; the test used an
 isolated loopback server and SQLite backup. Captures `run17-sidebar-step*`
 and `run17-history-step*`, zero rect-invariant failures.
+
+## Run 17: sidebar search row
+
+At 1100 the magnifier and the folder/compose icons land on the reference ink
+bounds and the "Search" hint baseline is within 1px of the reference. The hint
+is drawn by the TextEdit itself, so the surrounding rect offset is a weak lever:
+moving the rect 2px moved the glyphs about 2px, but the row also needs the rect
+tall enough for the caret.
+
+egui clears widget focus on Escape inside `Memory::begin_pass`, before any
+widget runs. A `has_focus` test in the frame the key arrives is therefore
+already false, which is why the first Escape implementation did nothing. The
+row now remembers focus from the previous frame and re-requests focus after
+clearing, so Escape clears the query and typing continues without a second
+click.
+
+The scratch capture runner sent keys as `xdotool key -- Escape`, which exits 0.
+Keep `--` off for keys and print xdotool's exit code per step (the rebuilt
+runner now does), otherwise a dead key looks like a passing test.
+
+Search matches loaded thread titles and project names. T3 also searches thread
+message content and remembers recent queries; neither is implemented here, so
+content-only queries return nothing.

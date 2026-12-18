@@ -2542,6 +2542,8 @@ struct DesktopApp {
     header_workspace_open: bool,
     sidebar_visible: bool,
     sidebar_search: String,
+    sidebar_search_index: usize,
+    sidebar_search_focused: bool,
     sidebar_form: Option<SidebarForm>,
     thread_history: Vec<i64>,
     thread_history_index: usize,
@@ -2708,6 +2710,8 @@ impl DesktopApp {
             header_workspace_open: false,
             sidebar_visible: true,
             sidebar_search: String::new(),
+            sidebar_search_index: 0,
+            sidebar_search_focused: false,
             sidebar_form: None,
             thread_history: Vec::new(),
             thread_history_index: 0,
@@ -4927,17 +4931,59 @@ impl DesktopApp {
         let fg = Color32::from_rgb(123, 113, 113);
         let magnifier = egui::Rect::from_center_size(egui::pos2(row.left()+24.0, cy), egui::vec2(16.0, 16.0));
         icons::paint(ui.painter(), magnifier, icons::SEARCH, fg, 2.0);
-        let search_rect = egui::Rect::from_min_size(egui::pos2(row.left()+38.0, cy-13.0), egui::vec2((width-115.0).max(0.0), 26.0));
-        let input = ui.put(search_rect, egui::TextEdit::singleline(&mut self.sidebar_search).frame(egui::Frame::NONE).margin(egui::Margin::ZERO).font(t3_theme::medium(14.0)).hint_text("Search"));
-        if input.has_focus() && ctx.input(|i| i.key_pressed(egui::Key::Escape)) {
+        let search_rect = egui::Rect::from_min_size(egui::pos2(row.left()+38.0, cy-7.0), egui::vec2((width-115.0).max(0.0), 22.0));
+        let search_id = ui.id().with("sidebar_search");
+        let focused = self.sidebar_search_focused || ui.memory(|m| m.has_focus(search_id));
+        let (clear, previous, next, open) = if focused {
+            ctx.input_mut(|i| {
+                let mods = egui::Modifiers::NONE;
+                (
+                    i.consume_key(mods, egui::Key::Escape),
+                    i.consume_key(mods, egui::Key::ArrowUp),
+                    i.consume_key(mods, egui::Key::ArrowDown),
+                    i.consume_key(mods, egui::Key::Enter),
+                )
+            })
+        } else {
+            (false, false, false, false)
+        };
+        if clear {
             self.sidebar_search.clear();
-            input.surrender_focus();
+            self.sidebar_search_index = 0;
+        }
+        let input = ui.put(search_rect, egui::TextEdit::singleline(&mut self.sidebar_search).id(search_id).frame(egui::Frame::NONE).margin(egui::Margin::ZERO).font(t3_theme::medium(14.0)).hint_text("Search"));
+        if clear {
+            ui.memory_mut(|m| m.request_focus(search_id));
+        }
+        if input.changed() { self.sidebar_search_index = 0; }
+        let query = self.sidebar_search.trim().to_lowercase();
+        if !query.is_empty() && (previous || next || open) {
+            let matches: Vec<_> = self.threads.iter()
+                .filter(|thread| self.sidebar_query_matches(thread, &query))
+                .map(|thread| thread.id)
+                .collect();
+            if !matches.is_empty() {
+                self.sidebar_search_index = self.sidebar_search_index.min(matches.len()-1);
+                if previous {
+                    self.sidebar_search_index = (self.sidebar_search_index + matches.len() - 1) % matches.len();
+                }
+                if next {
+                    self.sidebar_search_index = (self.sidebar_search_index + 1) % matches.len();
+                }
+                if open {
+                    let id = matches[self.sidebar_search_index];
+                    self.sidebar_search.clear();
+                    self.sidebar_search_index = 0;
+                    ui.memory_mut(|m| m.surrender_focus(search_id));
+                    self.select_thread(ctx, id);
+                }
+            }
         }
         for (index, (form, icon, label)) in [
             (SidebarForm::Project, icons::FOLDER_OPEN, "Add project"),
             (SidebarForm::Thread, icons::SQUARE_PEN, "New thread"),
         ].into_iter().enumerate() {
-            let center = egui::pos2(row.right() - 51.0 + 28.0 * index as f32, cy);
+            let center = egui::pos2(row.right() - 51.0 + 28.0 * index as f32, cy + 1.0);
             let rect = egui::Rect::from_center_size(center, egui::vec2(26.0, 26.0));
             let response = ui.interact(rect, ui.id().with(("sidebar_form", index)), egui::Sense::click());
             response.widget_info(|| egui::WidgetInfo::labeled(egui::WidgetType::Button, true, label));
@@ -4950,6 +4996,12 @@ impl DesktopApp {
                 self.sidebar_form = Some(form);
             }
         }
+        self.sidebar_search_focused = ui.memory(|m| m.has_focus(search_id));
+    }
+
+    fn sidebar_query_matches(&self, thread: &Thread, query: &str) -> bool {
+        thread.title.to_lowercase().contains(query)
+            || self.project_name(thread.project_id).to_lowercase().contains(query)
     }
 
     fn ui_sidebar(&mut self, ui: &mut egui::Ui, ctx: &egui::Context) {
@@ -5033,15 +5085,15 @@ impl DesktopApp {
                     ui.label("No threads to show. Create one below.");
                 } else {
                     let mut clicked_thread = None;
-                    let mut found = false;
+                    let mut found = 0;
                     for thread in &self.threads {
-                        if !query.is_empty() && !thread.title.to_lowercase().contains(&query)
-                            && !self.project_name(thread.project_id).to_lowercase().contains(&query)
-                        {
-                            continue;
-                        }
-                        found = true;
-                        let selected = self.selected_thread == Some(thread.id);
+                        if !self.sidebar_query_matches(thread, &query) { continue; }
+                        let selected = if query.is_empty() {
+                            self.selected_thread == Some(thread.id)
+                        } else {
+                            found == self.sidebar_search_index
+                        };
+                        found += 1;
                         let title = if thread.title.trim().is_empty() {
                             "Untitled thread".to_owned()
                         } else {
@@ -5073,7 +5125,7 @@ impl DesktopApp {
                             .color(t3_theme::LIGHT.text_muted),
                         );
                     }
-                    if !found && !query.is_empty() { ui.label("No matching threads"); }
+                    if found == 0 && !query.is_empty() { ui.label("No matching threads"); }
                     if let Some(thread_id) = clicked_thread {
                         self.select_thread(ctx, thread_id);
                     }

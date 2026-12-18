@@ -4546,8 +4546,12 @@ impl DesktopApp {
                 });
             })
             .response;
-        ui.painter()
-            .hline(resp.rect.x_range(), resp.rect.bottom(), t3_theme::hairline(&p));
+        let _ = &resp;
+        // T3's page header has no bottom border: the token block sets
+        // --workspace-topbar-height: 52px and neither WorkspacePageHeader nor
+        // its container draws a border-b, and the 1100/1440 T3 captures show no
+        // hairline anywhere in the first 75 rows. The stroke that used to sit
+        // here was the only chrome line T3 does not have.
     }
 
     fn ui_top_bar(&mut self, ui: &mut egui::Ui, ctx: &egui::Context) {
@@ -7945,6 +7949,14 @@ impl egui_software_backend::App for DesktopApp {
             // ChatView's header has a fixed block size; avoid counting the
             // toolkit's outer panel padding as part of the transcript inset.
             top_bar = top_bar.exact_height(t3_theme::HEADER_HEIGHT)
+                // egui draws a separator line at every panel edge by default,
+                // from visuals.widgets.noninteractive.bg_stroke, which in this
+                // theme is the hairline colour. That was the full-width line at
+                // y=51: T3 has no border under its page header (no border-b in
+                // WorkspacePageHeader or its container, and none in the
+                // 1100/1440 captures). The sidebar keeps its separator, because
+                // T3 does draw a border at x=255.
+                .show_separator_line(false)
                 .frame(egui::Frame::NONE.fill(t3_theme::LIGHT.page));
         }
         top_bar.show(ctx, |ui| self.ui_top_bar(ui, ctx));

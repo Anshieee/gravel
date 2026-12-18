@@ -2427,3 +2427,11 @@ rows so the branch stays on the verified 3f30e47 state.
 Next run: reproduce with a probe printing the allocated rect of every row, and
 check whether the second thread reaches the loop at all (print found count and
 self.threads.len()) before rewriting the row again.
+
+Correction, same run: after reverting, the committed build (3f30e47, binary
+ea4886e5) also draws only one row in this fixture at 1100 (frame run17revert),
+so the missing second row is not caused by the row rewrite. The fixture database
+holds two threads and no settlements, so the next check is whether the desktop
+receives both from /api/threads or filters one out. The card rewrite itself is
+not in the tree; its first row matched the reference and is worth redoing once
+that is settled.

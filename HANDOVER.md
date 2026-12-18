@@ -2088,3 +2088,21 @@ On 632d2c6c, the light empty-input frame matches the paperclip, mic and
 send horizontal ink spans; the model row span edges differ by at most a
 pixel. Hint text is now the right colour, but is still 20px wider. This
 is a visual fixture check, not a pass on picker, attachment or mic behavior.
+
+
+## Run 17: breadcrumb and right-hand control reference
+
+The breadcrumb now starts in the correct workspace column, after the 256px
+sidebar with a 20px desktop gutter. At 980, 1100 and 1440, reference project,
+slash and title ink ranges are 297..320, 334..337 and 352..463; the Gravel
+frame matches them (text is one row lower). This verifies position only.
+The project tile colour/shape differs, and custom favicons, complex-script
+monograms and breadcrumb click actions are not checked. Captures:
+`run17-breadcrumb-{980,1100,1440}-step0.png`, binary `0f4cdf78`.
+
+Right-hand cluster: old checklist numbers mixed up two separate groups.
+The T3 panel controls are Thread details, Terminal drawer and Right panel,
+not minimize/maximize/close; at 1100 their icon ink spans 889..902, 921..934
+and 953..966 (32px pitch). The native-window group spans 1000..1007,
+1037..1044 and 1074..1081 (37px pitch). Verified with `t3w8` at 980 and
+1100 and `t3w10b` at 1440, all with the right panel closed.

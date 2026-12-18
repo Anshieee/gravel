@@ -135,6 +135,33 @@ struct Cli {
     managed_local: bool,
 }
 
+/// Default project tile used by the workspace breadcrumb. Match the upstream
+/// alphanumeric initials and colour hash for ordinary project names; custom
+/// favicons, Lucide overrides and script-aware monograms are separate work.
+fn project_breadcrumb_mark(ui: &mut egui::Ui, project: &Project) {
+    const COLORS: [(u8, u8, u8); 18] = [
+        (75, 85, 99), (220, 38, 38), (234, 88, 12), (217, 119, 6),
+        (202, 138, 4), (101, 163, 13), (22, 163, 74), (5, 150, 105),
+        (13, 148, 136), (8, 145, 178), (2, 132, 199), (37, 99, 235),
+        (79, 70, 229), (124, 58, 237), (147, 51, 234), (192, 38, 211),
+        (219, 39, 119), (225, 29, 72),
+    ];
+    let seed = project.name.trim().to_lowercase();
+    let idx = seed.chars().fold(0, |i, c| (i * 31 + c as usize) % COLORS.len());
+    let (r, g, b) = COLORS[idx];
+    let mut words = project.name.split(|c: char| !c.is_alphanumeric()).filter(|s| !s.is_empty());
+    let first_word = words.next().unwrap_or("PR");
+    let first = first_word.chars().next().unwrap_or('P');
+    let second = first_word.chars().skip(1).find(|c| c.is_numeric())
+        .or_else(|| words.last().and_then(|word| word.chars().next()))
+        .or_else(|| first_word.chars().last())
+        .unwrap_or(first);
+    let label = format!("{}{}", first.to_uppercase().next().unwrap_or(first), second.to_uppercase().next().unwrap_or(second));
+    let (rect, _) = ui.allocate_exact_size(egui::vec2(14.0, 14.0), egui::Sense::hover());
+    ui.painter().rect_filled(rect, 3.5, Color32::from_rgba_unmultiplied(r, g, b, 36));
+    ui.painter().text(rect.center(), egui::Align2::CENTER_CENTER, label, egui::FontId::monospace(8.0), Color32::from_rgb(r, g, b));
+}
+
 fn main() -> Result<()> {
     let cli = Cli::parse();
     let data_dir = cli.data_dir.clone().unwrap_or_else(default_data_dir);
@@ -4483,67 +4510,76 @@ impl DesktopApp {
         let resp = egui::Frame::NONE
             .inner_margin(egui::Margin::symmetric(16, 12))
             .show(ui, |ui| {
-                ui.horizontal(|ui| {
-                    if let Some(project) = &project {
-                        ui.label(
-                            RichText::new(&project.name)
-                                .font(t3_theme::medium(14.0))
-                                .color(p.text_muted),
-                        );
-                        ui.label(RichText::new("/").color(p.text_muted).size(14.0));
-                    }
-                    let label = match &title {
-                        Some(t) => t.title.clone(),
-                        None => "T3 Code".to_string(),
-                    };
-                    ui.label(
-                        RichText::new(label)
-                            .font(t3_theme::medium(14.0))
-                            .color(p.text),
-                    );
-                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                        if ui
-                            .add(
-                                egui::Button::new(RichText::new("\u{2715}").size(13.0))
-                                    .frame(false),
-                            )
-                            .on_hover_text("Close window")
-                            .clicked()
-                        {
-                            _ctx.send_viewport_cmd(egui::ViewportCommand::Close);
-                        }
-                        if ui
-                            .add(
-                                egui::Button::new(RichText::new("\u{25a1}").size(13.0))
-                                    .frame(false),
-                            )
-                            .on_hover_text("Toggle fullscreen")
-                            .clicked()
-                        {
-                            self.fullscreen = !self.fullscreen;
-                            _ctx.send_viewport_cmd(egui::ViewportCommand::Fullscreen(
-                                self.fullscreen,
-                            ));
-                        }
-                        if ui
-                            .add(
-                                egui::Button::new(RichText::new("\u{2630}").size(13.0))
-                                    .frame(false),
-                            )
-                            .on_hover_text("Notifications")
-                            .clicked()
-                        {
-                            self.awareness_open = !self.awareness_open;
-                        }
-                        if unread > 0 {
-                            ui.label(
-                                RichText::new(unread.to_string())
-                                    .color(p.text_muted)
-                                    .size(12.0),
-                            );
-                        }
-                    });
-                });
+                // The sidebar shares the top strip but the breadcrumb is
+                // part of the workspace column. Its desktop gutter is 20 px
+                // (WorkspacePageHeader.tsx and index.css), less the 16 px frame.
+                ui.allocate_ui_with_layout(
+                    egui::vec2(ui.available_width(), t3_theme::HEADER_HEIGHT - 24.0),
+                    egui::Layout::left_to_right(egui::Align::Center),
+                    |ui| {
+                        ui.add_space(t3_theme::SIDEBAR_WIDTH + 4.0);
+                        ui.scope(|ui| {
+                            ui.spacing_mut().item_spacing.x = 12.0;
+                            ui.set_max_width((ui.available_width() - 112.0).max(0.0));
+                            if let Some(project) = &project {
+                                ui.horizontal_centered(|ui| {
+                                    ui.spacing_mut().item_spacing.x = 6.0;
+                                    project_breadcrumb_mark(ui, project);
+                                    ui.label(
+                                        RichText::new(&project.name)
+                                            .font(t3_theme::medium(14.0))
+                                            .color(Color32::from_rgb(123, 113, 113)),
+                                    );
+                                });
+                                ui.label(RichText::new("/").color(Color32::from_rgb(123, 113, 113)).size(14.0));
+                            }
+                            let label = title.as_ref().map_or("T3 Code", |thread| thread.title.as_str());
+                            ui.add(egui::Label::new(RichText::new(label).font(t3_theme::medium(14.0)).color(p.text)).truncate());
+                        });
+                        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                            if ui
+                                .add(
+                                    egui::Button::new(RichText::new("\u{2715}").size(13.0))
+                                        .frame(false),
+                                )
+                                .on_hover_text("Close window")
+                                .clicked()
+                            {
+                                _ctx.send_viewport_cmd(egui::ViewportCommand::Close);
+                            }
+                            if ui
+                                .add(
+                                    egui::Button::new(RichText::new("\u{25a1}").size(13.0))
+                                        .frame(false),
+                                )
+                                .on_hover_text("Toggle fullscreen")
+                                .clicked()
+                            {
+                                self.fullscreen = !self.fullscreen;
+                                _ctx.send_viewport_cmd(egui::ViewportCommand::Fullscreen(
+                                    self.fullscreen,
+                                ));
+                            }
+                            if ui
+                                .add(
+                                    egui::Button::new(RichText::new("\u{2630}").size(13.0))
+                                        .frame(false),
+                                )
+                                .on_hover_text("Notifications")
+                                .clicked()
+                            {
+                                self.awareness_open = !self.awareness_open;
+                            }
+                            if unread > 0 {
+                                ui.label(
+                                    RichText::new(unread.to_string())
+                                        .color(p.text_muted)
+                                        .size(12.0),
+                                );
+                            }
+                        });
+                    },
+                );
             })
             .response;
         let _ = &resp;

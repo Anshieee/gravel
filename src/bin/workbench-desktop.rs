@@ -7680,9 +7680,14 @@ fn t3_accent_button(ui: &mut egui::Ui, label: &str, pal: &t3_theme::Palette) -> 
             .filter(|m| !m.is_empty())
             .map_or_else(|| thread.provider.clone(), str::to_owned);
         let mut send_clicked = false;
+        // T3's composer border is its own token, not the chrome hairline:
+        // `--chat-composer-outline: rgb(0 0 0 / 8%)` composited over the page
+        // (ComposerSurface.tsx:14). The hairline is a warm grey and measured
+        // 231/228/228 where T3's border is a neutral 234/234/234.
+        let composer_border = egui::Stroke::new(1.0, Color32::from_rgba_unmultiplied(0, 0, 0, 18));
         let composer_frame = egui::Frame::NONE
             .fill(pal.card)
-            .stroke(t3_theme::hairline(&pal))
+            .stroke(composer_border)
             .corner_radius(egui::CornerRadius::same(pal.radius_card))
             .inner_margin(egui::Margin { left: 16, right: 12, top: 19, bottom: 8 })
             .show(ui, |ui| {

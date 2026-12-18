@@ -2408,3 +2408,22 @@ border, draws the selected row as a soft fill rather than a pill, and puts the
 model mark at the right edge of each row. The project row above the list also
 differs: the reference shows the project mark and a right-hand meta there, ours
 is a chip with a plus button.
+
+## Run 17: thread-row card attempt, reverted
+
+Tried replacing the label pair with one painted row widget: 40 px row, title at
+top, cloud mark plus environment label under it, provider mark at the right
+edge, chip fill on the open row, all inside a rounded card (fill 0xfe, hairline
+edge) painted behind the rows through a Shape::Noop placeholder.
+
+The first row drew correctly and matched the reference shape at 1100 (frame
+run17card-step0), but every later thread row stopped rendering: the ink scan of
+the sidebar showed one row where the previous binary showed two, and a click at
+the second row position did nothing. Two attempts, one with available_width and
+one with max_rect().width() for the row width, both drew only the first row, so
+the width was not the cause. Not diagnosed further; reverted to the label-pair
+rows so the branch stays on the verified 3f30e47 state.
+
+Next run: reproduce with a probe printing the allocated rect of every row, and
+check whether the second thread reaches the loop at all (print found count and
+self.threads.len()) before rewriting the row again.

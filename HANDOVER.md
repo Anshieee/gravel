@@ -3393,3 +3393,22 @@ PTY holds the grid's real rows and columns. The server side already supports res
 exists one layer down and is unused.
 
 Until that lands the unit count treats the terminal as partial.
+
+## Forge linking: driven end to end (Dec 19)
+
+Verified against the dev-fast server and the dev-fast desktop, with the fixture's
+fake gh on PATH:
+
+- Issues page (sidebar utility, Issues slot) lists the repository's real issues,
+  each row carrying a Link action.
+- Clicking Link on #59894 recorded it: GET /api/v1/threads/1/linked-issues returned
+  the row with tracker github, scope pingdotgg/t3code, key 59894, title intact.
+- Linked items then drew that row with its tracker and scope and an Unlink action.
+- Unlink removed it; the same GET returned an empty list.
+
+Frames: run101-step2.png (Issues page with Link), run102-step4.png (Linked items
+holding the linked issue).
+
+Still open on this surface: the issue rows lay out wider than the panel, so a long
+title runs past the window edge instead of ellipsizing, and the Link action sits at
+the very right edge of the window. That is a layout defect, not a linking one.

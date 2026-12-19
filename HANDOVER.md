@@ -2505,3 +2505,32 @@ and leaves it there, so passing a click in the sidebar and then a click on the
 message gives an away/hover pair in one run (`run19away-step1/step2`).
 
 Tally after this: 22 of 25 elements, unit 1 at 13 of 14, unit 2 at 9 of 11.
+
+## Run 19: code fences, grounding for the build
+
+Not built yet; the target is grounded so the next run can go straight at it.
+
+- The renderer is syntect (his Dec 18 answer). The box reaches crates.io
+  (`https://index.crates.io/config.json` answers 200) and the registry cache is
+  at `~/.cargo/registry/cache/index.crates.io-...`, so adding the dependency
+  should resolve. Syntect pulls onig by default; use `default-features = false`
+  with the `default-fancy` off to stay on the pure-Rust regex engine.
+- T3 renders fences with Shiki, not syntect, so the colours have to come from
+  its code tokens rather than from a syntect theme: `--code-background` is
+  `color-mix(in srgb, var(--card) 90%, var(--background))`, `--code-foreground`
+  is `--foreground`, the block border is `--contrast-border`, the fence header
+  colour is `color-mix(in srgb, var(--code-foreground) 72%, transparent)`, and
+  the `pre` inside a code block is transparent over the block's own fill
+  (`index.css:1633-1652`).
+- T3 keeps a header row on the block (`chat-markdown-codeblock-header`) for the
+  language label and copy control; that is part of the element, not decoration.
+- Reference frames on the box: `/tmp/cap/run12-t3-fence-rest.png` (T3, 1100),
+  `run12-ours-fence-baseline-rest.png` and `run12-ours-fence-scaffold-rest.png`
+  (ours, two earlier attempts), plus `run12-t3-fence-wrap-toggled.png`. The T3
+  frame's fence was not inside the crop I checked this run, so locate the block
+  in the frame before measuring.
+- What we draw today: pulldown_cmark emits the block and we paint a rounded
+  #f3f1f1 panel with no header row and no syntax colour, which is why the row
+  reads "renders, but not to T3 spec".
+
+Tally stays 22 of 25 with this note.

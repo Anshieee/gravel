@@ -209,20 +209,23 @@ fn probe_hdr(
         return;
     };
     use std::io::Write as _;
-    let (hovered_ids, contains_ids, clicked_id) = ui.ctx().interaction_snapshot(|snap| {
+    let (hovered_raw, contains_raw, clicked_id) = ui.ctx().interaction_snapshot(|snap| {
         (
-            snap.hovered.iter().map(|id| format!("{id:?}")).collect::<Vec<_>>(),
-            snap
-                .contains_pointer
-                .iter()
-                .map(|id| format!("{id:?}"))
-                .collect::<Vec<_>>(),
+            snap.hovered.iter().copied().collect::<Vec<_>>(),
+            snap.contains_pointer.iter().copied().collect::<Vec<_>>(),
             snap.clicked,
         )
     });
+    let describe = |id: egui::Id| {
+        let rect = ui.ctx().read_response(id).map(|resp| resp.rect);
+        format!("{id:?}@{rect:?}")
+    };
+    let hovered_ids = hovered_raw.iter().map(|id| describe(*id)).collect::<Vec<_>>();
+    let contains_ids = contains_raw.iter().map(|id| describe(*id)).collect::<Vec<_>>();
     let _ = writeln!(
         f,
-        "{tag}[{i}] my_id={:?} hovered_set={hovered_ids:?} contains_set={contains_ids:?} clicked_id={clicked_id:?} rect=({:.1},{:.1})-({:.1},{:.1}) clip=({:.1},{:.1})-({:.1},{:.1}) hdr_right={:.1} pos=({:.1},{:.1}) layer_at={layer_at:?} layer={:?} enabled={enabled} inside={} hovered={} clicked={} down={down}",
+        "{tag}[{i}] ui_id={:?} my_id={:?} hovered_set={hovered_ids:?} contains_set={contains_ids:?} clicked_id={clicked_id:?} rect=({:.1},{:.1})-({:.1},{:.1}) clip=({:.1},{:.1})-({:.1},{:.1}) hdr_right={:.1} pos=({:.1},{:.1}) layer_at={layer_at:?} layer={:?} enabled={enabled} inside={} hovered={} clicked={} down={down}",
+        ui.id(),
         response.id,
         rect.min.x,
         rect.min.y,
@@ -6805,7 +6808,15 @@ fn t3_message(
                                     .layout(egui::Layout::top_down(egui::Align::LEFT)),
                             );
                             let no_clamp = std::env::var_os("WB_NO_CLAMP_CLIP").is_some();
-                            child.set_clip_rect(if no_clamp { measure } else { region });
+                            // A card scrolled above the viewport kept a clip
+                            // rect of its own body, which reaches into the top
+                            // bar: the widgets it creates then take the pointer
+                            // there and swallow clicks meant for the header
+                            // controls (the right-panel toggle at 946..974 was
+                            // dead because a card body owned that point). Clip
+                            // to the card AND the scroll viewport.
+                            let card_clip = region.intersect(ui.clip_rect());
+                            child.set_clip_rect(if no_clamp { measure } else { card_clip });
                             Self::t3_markdown(&mut child, text, pal.bubble);
                             let full_height = child.min_rect().height();
                             if std::env::var_os("WB_CARD_DEBUG").is_some() {
@@ -7887,7 +7898,7 @@ fn t3_footer(
         });
         ui.label(format!("Working directory: {}", thread.cwd));
 
-        self.ui_workspace_tab_strip(ui, ctx, selected_id);
+        self.ui_workspace_tab_strip(ui, ctx, selected_id, true);
         }
 
         if self.workspace_tab != WorkspaceTab::Chat {
@@ -8267,6 +8278,7 @@ fn t3_footer(
         ui: &mut egui::Ui,
         ctx: &egui::Context,
         selected_id: i64,
+        labels: bool,
     ) {
         ui.horizontal_wrapped(|ui| {
             // T3's surface order: Terminal, Files, Diff, Pull request, Linked
@@ -8282,9 +8294,20 @@ fn t3_footer(
                 (WorkspaceTab::SourceControl, None),
             ] {
                 let active = self.workspace_tab == tab;
-                let text = tab.label(self.locale);
-                let response = ui
-                    .horizontal(|ui| {
+                // Literal labels: the i18n catalog has no entry for the
+                // pull-request and linked-items keys, so the strip used to
+                // render raw keys ("linked_items") next to real words.
+                let text = match tab {
+                    WorkspaceTab::Terminal => "Terminal",
+                    WorkspaceTab::Files => "Files",
+                    WorkspaceTab::Git => "Diff",
+                    WorkspaceTab::PullRequest => "Pull request",
+                    WorkspaceTab::LinkedItems => "Linked items",
+                    WorkspaceTab::Chat => "Chat",
+                    WorkspaceTab::SourceControl => "Source control",
+                };
+                let response = if labels {
+                    ui.horizontal(|ui| {
                         if let Some(glyph) = glyph {
                             let (rect, _) =
                                 ui.allocate_exact_size(egui::vec2(13.0, 13.0), egui::Sense::hover());
@@ -8303,7 +8326,39 @@ fn t3_footer(
                         }
                         ui.selectable_label(active, text).clicked()
                     })
-                    .inner;
+                    .inner
+                } else {
+                    // The right panel is 280 px wide, so it carries the icons
+                    // alone, the way T3 does in a narrow lane.
+                    let (rect, resp) =
+                        ui.allocate_exact_size(egui::vec2(26.0, 26.0), egui::Sense::click());
+                    if active || resp.hovered() {
+                        ui.painter().rect_filled(rect, 6.0, t3_theme::LIGHT.chip);
+                    }
+                    if let Some(glyph) = glyph {
+                        let icon_rect = egui::Rect::from_center_size(rect.center(), egui::vec2(13.0, 13.0));
+                        icons::paint(
+                            ui.painter(),
+                            icon_rect,
+                            glyph,
+                            if active {
+                                t3_theme::LIGHT.text
+                            } else {
+                                t3_theme::LIGHT.text_muted
+                            },
+                            1.6,
+                        );
+                    } else {
+                        ui.painter().text(
+                            rect.center(),
+                            egui::Align2::CENTER_CENTER,
+                            &text[..1],
+                            egui::FontId::proportional(11.0),
+                            if active { t3_theme::LIGHT.text } else { t3_theme::LIGHT.text_muted },
+                        );
+                    }
+                    resp.on_hover_text(text).clicked()
+                };
                 if response && !active {
                     self.workspace_tab = tab;
                     self.ensure_workspace_loaded(ctx, selected_id);
@@ -9612,7 +9667,7 @@ impl egui_software_backend::App for DesktopApp {
                     .default_width(280.0)
                     .resizable(true)
                     .show(ctx, |ui| {
-                        self.ui_workspace_tab_strip(ui, ctx, id);
+                        self.ui_workspace_tab_strip(ui, ctx, id, false);
                         let tab = if self.workspace_tab == WorkspaceTab::Chat {
                             WorkspaceTab::Files
                         } else {

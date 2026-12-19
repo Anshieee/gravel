@@ -2951,3 +2951,51 @@ glyph geometry already matches T3 at 1100 (896, 928, 960).
 Nothing from this run is credited. The tab strip and the panel are built,
 compiled and pushed, but no frame yet shows them, so the tally stays 24 of 25
 elements and 2 of 18 units.
+
+## Run 32: the toggle was a transcript card stealing the pointer
+
+Root cause of the dead right-hand toggles, found with the hit-test probe: a
+message card scrolled above the transcript viewport kept a clip rect equal to
+its own body, so the widgets it created had interact rects reaching up into the
+52 px top bar. The hovered widget at (960,26) was a card body spanning
+[[469.2,-89.0]-[1034.0,53.0]]; the window controls at 1029..1090 sat outside that
+rect, which is why they worked and the toggles did not. The sidebar toggle at
+x=24 was outside it too.
+
+Fix: the card body clip is now `region.intersect(ui.clip_rect())`, so a card can
+never own a point above the scroll viewport. After the fix the probe reports
+`hovered_set=["CBA1"]` (our button) and the panel opens on a single click.
+
+Second fix in the same pass: the strip rendered raw i18n keys ("linked_items")
+because the catalog has no entry for the pull-request and linked-items keys. The
+strip now carries literal labels, and the right panel draws icons alone (26x26,
+chip on the active one, label on hover) because 280 px cannot hold the words.
+
+Still open on the strip, cosmetic: the Diff tab reuses the pull-request glyph,
+and the Chat and Source control tabs fall back to the initials "C" and "S" in
+the narrow panel. T3s
+
+## Run 32: the toggle was a transcript card stealing the pointer
+
+Root cause of the dead right-hand toggles, found with the hit-test probe: a
+message card scrolled above the transcript viewport kept a clip rect equal to
+its own body, so the widgets it created had interact rects reaching up into the
+52 px top bar. The hovered widget at (960,26) was a card body spanning
+[[469.2,-89.0]-[1034.0,53.0]]; the window controls at 1029..1090 sat outside that
+rect, which is why they worked and the toggles did not. The sidebar toggle at
+x=24 was outside it too.
+
+Fix: the card body clip is now `region.intersect(ui.clip_rect())`, so a card can
+never own a point above the scroll viewport. After the fix the probe reports
+`hovered_set=["CBA1"]` (our button) and the panel opens on a single click.
+
+Second fix in the same pass: the strip rendered raw i18n keys ("linked_items")
+because the catalog has no entry for the pull-request and linked-items keys. The
+strip now carries literal labels, and the right panel draws icons alone (26x26,
+chip on the active one, label on hover) because 280 px cannot hold the words.
+
+Still open on the strip, cosmetic: the Diff tab reuses the pull-request glyph,
+and the Chat and Source control tabs fall back to the initials "C" and "S" in
+the narrow panel. The five T3 surfaces are the ones that matter; consider
+dropping our two extras from the panel strip and marking Files active while the
+panel is showing Files.

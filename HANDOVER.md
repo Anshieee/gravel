@@ -2727,3 +2727,23 @@ fails with a lock error), so serve a copy: `cp -r <fixture> /tmp/<name>`, delete
 
 Next: issues surface, then pull requests, then the update pill, then the top bar
 panels. Prefer desktop-only slices where the data already exists.
+
+## Run 23: issues surface, grounded for the next run
+
+- The desktop already fetches forge issues per thread:
+  `GET /threads/{id}/forge/issues` into `DesktopApp::forge_issues`
+  (`Vec<ForgeIssue>`: number, title, url, state, labels, assignees), used by the
+  thread details panel. So an issues page can be built desktop-only for the
+  selected thread without a new server route, which keeps the build to
+  `--bin gravel`.
+- T3's issues surface lives in `apps/web/src/components/issue/`:
+  `IssueDetailPanel.tsx`, `IssueRow.tsx`, `IssueLinkPreview.tsx`,
+  `IssueCommentComposer.tsx`, `IssueListFilterPickers.tsx`, plus the ghost
+  loading row. The sidebar's issues entry is gated on
+  `useIssuesSupported` (SidebarChrome.tsx:239-254), so the entry only appears
+  when the environment supports issues, which is the same conditional our
+  footer already follows.
+- Slice for next run: footer issues entry in its measured slot (59.5 px), a page
+  listing the selected thread's forge issues as rows (number, title, state,
+  labels), empty state when the thread has none. Credit only what the frame
+  shows.

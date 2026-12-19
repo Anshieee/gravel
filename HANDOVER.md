@@ -3374,3 +3374,22 @@ What driving it needs, exactly:
 
 Minting it is the user's step: a token that appears in an agent transcript is
 burned, so it is created outside the agent and dropped into that file.
+
+## Terminal: was counted partial on a text dump (Dec 19)
+
+The terminal unit was previously scored as a working terminal. It is not one. The
+desktop renders the PTY snapshot as a single monospace label inside a 320px scroll
+area with ANSI escapes stripped, so there is no cell grid, no cursor and no screen
+state; the PTY is opened at a fixed 24x80 and nothing ever sends a resize, which is
+why stty size returns 24 80 at both 1100x780 and 900x700.
+
+Parity item, not a placeholder: parse the PTY stream into a cell grid with a real
+parser crate (vt100, which sits on vte; alacritty_terminal is the heavier
+alternative), render the grid in egui with a monospace font including colours and
+the cursor, and send POST /api/v1/threads/{id}/terminal/session with
+{"operation":"resize","rows":..,"columns":..} whenever the panel size changes so the
+PTY holds the grid's real rows and columns. The server side already supports resize
+(pty.rs resize_terminal_viewer, plus a terminal.resize websocket op); the capability
+exists one layer down and is unused.
+
+Until that lands the unit count treats the terminal as partial.

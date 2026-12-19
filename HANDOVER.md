@@ -3718,3 +3718,22 @@ the effect in the working tree status.
 `src/` rebuilds the `workbench` lib for the desktop too: 15-25 minutes on a
 loaded box. One lib edit, one server build into `target-server`, one desktop
 build, then drive all of it.
+
+
+## Dec 20, 5:10am - the composer's inert glyphs come out, and what the unit still lacks
+
+The composer footer drew T3's paperclip and dictation mic as muted glyphs with
+nothing behind them: attachments have no client upload path at all, and voice is
+server-only. A muted control that does nothing reads as broken, not unfinished,
+so both glyphs are gone. The slots stay: 18 px on the left for the paperclip and
+16 px before the model chip for the mic, so the send arrow and the chip sit where
+the measurements put them. The paperclip comes back with the upload path
+(`attachments::prompt_from_request` already exists server-side) and the mic with
+unit 16's dictation. Nothing was dropped by accident - check the commit that
+removed them before adding either back.
+
+Composer, what is actually driven: send arrow, plain Enter send, Mod+Enter send,
+Shift+Enter newline, per-thread drafts that park on a switch and come back, the
+Chat settings page with T3's three send-shortcut modes, and queue-vs-send (two
+prompts queued during a run, drained in order). What it still lacks is
+attachments and T3's follow-up/steer mode.

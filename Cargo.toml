@@ -59,6 +59,16 @@ tokio-tungstenite = "0.29"
 lto = "thin"
 strip = "debuginfo"
 
+# The drive-and-capture loop. Release's thin-LTO tail costs ten to seventeen
+# minutes per desktop build, which is most of a run; this profile keeps the
+# optimiser and drops LTO, with debug assertions on so a broken invariant is
+# loud while driving the UI. Release stays exactly as shipped, and every
+# capture says which profile its binary came from.
+[profile.dev-fast]
+inherits = "release"
+lto = false
+debug-assertions = true
+
 [patch.crates-io]
 # The published winit path swizzles to BGRA before presenting; on this X11
 # surface that swapped red and blue (accent #d84e1b arrived as #1b4ed8).

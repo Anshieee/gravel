@@ -1889,13 +1889,12 @@ fn spawn_command(
                     "repository": repository,
                     "number": number,
                 });
-                let result = match send_request(
+                let result = match send_upstream_request(
                     &client,
                     Method::POST,
                     &origin,
                     token.as_deref(),
-                    "/api/pull-requests/diff".to_string(),
-                    None,
+                    "/api/pull-requests/diff",
                     Some(body),
                 )
                 .await
@@ -2033,6 +2032,36 @@ async fn send_request_multi(
     }
     if let Some(timeout) = timeout {
         request = request.timeout(timeout);
+    }
+    if let Some(body) = body {
+        request = request.json(&body);
+    }
+    request
+        .send()
+        .await
+        .with_context(|| format!("Could not reach the Gravel server at {origin}"))
+}
+
+/// Like `send_request`, but for the upstream routes that live outside the
+/// `/api/v1` surface this client otherwise speaks, such as
+/// `/api/pull-requests/diff`. The path is used exactly as given, so the
+/// client calls the route upstream actually serves rather than a second
+/// alias of it registered here.
+async fn send_upstream_request(
+    client: &Client,
+    method: Method,
+    origin: &Url,
+    token: Option<&str>,
+    path: &str,
+    body: Option<serde_json::Value>,
+) -> Result<reqwest::Response> {
+    let mut url = origin.clone();
+    url.set_path(path);
+    url.set_query(None);
+    url.set_fragment(None);
+    let mut request = client.request(method, url);
+    if let Some(token) = token {
+        request = request.bearer_auth(token);
     }
     if let Some(body) = body {
         request = request.json(&body);

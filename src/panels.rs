@@ -45,6 +45,10 @@ pub(crate) fn routes() -> Router<App> {
         .route("/api/v1/search/files", get(search_files_json))
         .route("/api/v1/schedules", get(all_schedules_json))
         .route(
+            "/api/v1/schedules/{schedule_id}/runs",
+            get(schedule_runs_json),
+        )
+        .route(
             "/thread/{id}/files",
             get(files_panel)
                 .post(save_file_form)
@@ -247,6 +251,29 @@ async fn all_schedules_json(State(app): State<App>) -> PanelResult<Json<Vec<Glob
             ),
         });
     }
+    Ok(Json(rows))
+}
+
+#[derive(Serialize)]
+struct ScheduleRunRow {
+    prompt_id: i64,
+    /// Zero when the row predates the timestamp column: unknown, not guessed.
+    dispatched_at: i64,
+}
+
+async fn schedule_runs_json(
+    State(app): State<App>,
+    RoutePath(schedule_id): RoutePath<i64>,
+) -> PanelResult<Json<Vec<ScheduleRunRow>>> {
+    let rows = app
+        .store
+        .schedule_runs(schedule_id)?
+        .into_iter()
+        .map(|(prompt_id, dispatched_at)| ScheduleRunRow {
+            prompt_id,
+            dispatched_at,
+        })
+        .collect();
     Ok(Json(rows))
 }
 

@@ -541,7 +541,8 @@ impl Store {
             );
             CREATE TABLE IF NOT EXISTS scheduled_dispatches (
                 prompt_id INTEGER PRIMARY KEY REFERENCES prompt_queue(id) ON DELETE CASCADE,
-                schedule_id INTEGER NOT NULL REFERENCES schedules(id)
+                schedule_id INTEGER NOT NULL REFERENCES schedules(id),
+                dispatched_at INTEGER NOT NULL DEFAULT 0
             );
             CREATE TABLE IF NOT EXISTS device_pairings (
                 id INTEGER PRIMARY KEY AUTOINCREMENT,
@@ -761,6 +762,21 @@ impl Store {
             if !exists {
                 conn.execute(&format!("ALTER TABLE schedules ADD COLUMN {column}"), [])?;
             }
+        }
+        // Older databases: a dispatch did not record when it fired, so there
+        // was nothing to show as a schedule's run history.
+        let has_dispatched_at = {
+            let mut stmt = conn.prepare("PRAGMA table_info(scheduled_dispatches)")?;
+            let cols = stmt
+                .query_map([], |row| row.get::<_, String>(1))?
+                .collect::<rusqlite::Result<Vec<_>>>()?;
+            cols.iter().any(|col| col == "dispatched_at")
+        };
+        if !has_dispatched_at {
+            conn.execute(
+                "ALTER TABLE scheduled_dispatches ADD COLUMN dispatched_at INTEGER NOT NULL DEFAULT 0",
+                [],
+            )?;
         }
         // Older databases: schedules gained fixed-time recurrence fields.
         for column in [
@@ -2789,6 +2805,21 @@ impl Store {
         })
     }
 
+    /// The last dispatches of one schedule, newest first: `(prompt_id,
+    /// dispatched_at)`. `dispatched_at` is zero for rows written before the
+    /// column existed, which the caller shows as unknown rather than guessing.
+    pub fn schedule_runs(&self, schedule_id: i64) -> Result<Vec<(i64, i64)>> {
+        self.query(|conn| {
+            let mut stmt = conn.prepare(
+                "SELECT prompt_id, dispatched_at FROM scheduled_dispatches \
+                 WHERE schedule_id = ?1 ORDER BY prompt_id DESC LIMIT 20",
+            )?;
+            Ok(stmt
+                .query_map([schedule_id], |row| Ok((row.get(0)?, row.get(1)?)))?
+                .collect::<rusqlite::Result<Vec<_>>>()?)
+        })
+    }
+
     pub fn record_schedule_run(&self, id: i64) -> Result<()> {
         self.query(|conn| {
             let now = timestamp() / 1000;
@@ -3039,8 +3070,9 @@ impl Store {
                     continue;
                 }
                 tx.execute(
-                    "INSERT INTO scheduled_dispatches (prompt_id, schedule_id) VALUES (?1, ?2)",
-                    params![tx.last_insert_rowid(), item.id],
+                    "INSERT INTO scheduled_dispatches (prompt_id, schedule_id, dispatched_at) \
+                     VALUES (?1, ?2, ?3)",
+                    params![tx.last_insert_rowid(), item.id, now],
                 )?;
                 tx.execute(
                     "UPDATE schedules SET last_run_at = ?2, run_count = run_count + 1, updated_at = ?2 WHERE id = ?1",

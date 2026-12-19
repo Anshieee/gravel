@@ -2094,9 +2094,9 @@ async fn keybindings_json(State(app): State<App>) -> Json<serde_json::Value> {
 /// Issues linked to a thread, the list the Linked items tab reads.
 async fn linked_issues_json(
     State(app): State<App>,
-    Path(id): Path<i64>,
+    RoutePath(id): RoutePath<i64>,
 ) -> WebResult<Json<serde_json::Value>> {
-    let issues = app.store.thread_issues(id).map_err(ApiError::bad)?;
+    let issues = app.store.thread_issues(id).map_err(ApiError::operation)?;
     Ok(Json(serde_json::json!({ "issues": issues })))
 }
 
@@ -2118,7 +2118,7 @@ fn default_tracker() -> String {
 
 async fn link_issue_json(
     State(app): State<App>,
-    Path(id): Path<i64>,
+    RoutePath(id): RoutePath<i64>,
     Json(body): Json<LinkIssueBody>,
 ) -> WebResult<Json<serde_json::Value>> {
     let linked = app
@@ -2131,19 +2131,19 @@ async fn link_issue_json(
             &body.key,
             &body.title,
         )
-        .map_err(ApiError::bad)?;
-    let issues = app.store.thread_issues(id).map_err(ApiError::bad)?;
+        .map_err(ApiError::operation)?;
+    let issues = app.store.thread_issues(id).map_err(ApiError::operation)?;
     Ok(Json(serde_json::json!({ "linked": linked, "issues": issues })))
 }
 
 async fn unlink_issue_json(
     State(app): State<App>,
-    Path(id): Path<i64>,
+    RoutePath(id): RoutePath<i64>,
     Json(body): Json<serde_json::Value>,
 ) -> WebResult<Json<serde_json::Value>> {
     let link_id = body.get("linkId").and_then(|value| value.as_i64()).unwrap_or(0);
-    let removed = app.store.unlink_issue(id, link_id).map_err(ApiError::bad)?;
-    let issues = app.store.thread_issues(id).map_err(ApiError::bad)?;
+    let removed = app.store.unlink_issue(id, link_id).map_err(ApiError::operation)?;
+    let issues = app.store.thread_issues(id).map_err(ApiError::operation)?;
     Ok(Json(serde_json::json!({ "removed": removed, "issues": issues })))
 }
 

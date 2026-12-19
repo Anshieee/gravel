@@ -3622,3 +3622,38 @@ label's rect.
 `issue list` and `api repos/OWNER/REPO/pulls/N/files` (two files, real patches).
 The fixture repo's `origin` is `/tmp/fixture-remote.git`, a local bare repo, so
 push is exercised without touching anyone's GitHub.
+
+## Dec 19, 11:42pm - the tab hit-target "defect" was my coordinates, not the code
+
+Correction to the entry above. I reported that the tab strip's click targets did
+not line up with their labels. They do. Instrumenting the strip (`WB_TABS_DEBUG=1`,
+committed) prints each tab's rect, and they match the painted labels: Linked
+items 643.8-735.6, Chat 743.6-788.3, Source control 796.3-900.7 against labels
+centred at 690, 775 and 837. Clicking the painted word at its centre opens the
+tab every time - Files opened at x=393, Diff at x=500. My failing clicks were
+15-25 px left of each label's rect, and a selectable label's rect starts at its
+own text, so a click on the gap before it does nothing. No code change is
+warranted; the lesson is to click label centres, not estimates.
+
+## Dec 19, 11:42pm - what unit 11 needs, precisely
+
+Unstage and branch switching are server work, not just client controls. The
+client already posts `{"operation": "stage" | "commit" | "push", "value": …}` to
+`/api/v1/threads/{id}/git`, and the handler is `git_action` in `src/panels.rs`
+(route registered at `src/panels.rs:117`). So the next run adds:
+
+- `unstage`: `git reset -- <path>` (or `git restore --staged <path>`), value is
+  the path, output like stage's.
+- `checkout` / `switch`: `git switch <branch>` with the branch as value, and a
+  branch list to pick from (the git status output already reports `## master`,
+  so the current branch is known; a list needs `git branch --format=%(refname:short)`).
+
+Then the client side: an `Unstage path` button beside `Stage path` reusing the
+same text field, and a branch row with a combo plus `Switch`. Drive both and show
+the effect in the working tree status.
+
+**Batch it with project removal (unit 14), which is also server work**
+(`DELETE` on a project, plus the sidebar control), because any change under
+`src/` rebuilds the `workbench` lib for the desktop too: 15-25 minutes on a
+loaded box. One lib edit, one server build into `target-server`, one desktop
+build, then drive all of it.

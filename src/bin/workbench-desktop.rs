@@ -9772,7 +9772,15 @@ fn t3_footer(
                             );
                             ui.add_space(2.0);
                         }
-                        ui.selectable_label(active, text).clicked()
+                        let label = ui.selectable_label(active, text);
+                        if std::env::var_os("WB_TABS_DEBUG").is_some() {
+                            eprintln!(
+                                "tab probe: {text} rect={:?} active={active} clicked={}",
+                                label.rect,
+                                label.clicked()
+                            );
+                        }
+                        label.clicked()
                     })
                     .inner
                 } else {

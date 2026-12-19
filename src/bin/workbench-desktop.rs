@@ -4246,6 +4246,13 @@ impl DesktopApp {
             WorkspaceTab::SourceControl if self.forge_loaded_thread != Some(thread_id) => {
                 self.fetch_forge(ctx, thread_id);
             }
+            // The Pull request tab lists the thread's pull requests, so it
+            // needs the same forge read the Source control tab does. It had
+            // no arm here, so opening it directly showed "No open pull
+            // requests" until Source control had been opened once.
+            WorkspaceTab::PullRequest if self.forge_loaded_thread != Some(thread_id) => {
+                self.fetch_forge(ctx, thread_id);
+            }
             _ => {}
         }
     }

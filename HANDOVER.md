@@ -2662,3 +2662,20 @@ other calls pass `/threads`). Fixed to `/usage/summary`. The endpoint itself is
 verified: `curl http://127.0.0.1:54695/api/v1/usage/summary?days=7` returns
 codex 19,358,000 and claude 4,580,000 tokens over five seeded rows. The fix
 needs one more build and capture before this element can be credited.
+
+## Run 22: usage page credited
+
+The route fix worked and the page renders real numbers at 1100 (binary 26294208,
+fixture server on 54695 with five seeded usage rows): total 23.9M, By provider
+codex 19.4M at 81% and claude 4.6M at 19% with share bars, Totals Input 6.3M /
+Cached 15.9M / Output 1.6M / Reasoning 130.0K. Window buttons 24h/7d/30d work
+and re-fetch.
+
+Limits decision (recorded as asked): the card is not built and no quota is
+invented. The page carries a Limits heading with one muted line saying this
+server does not report provider quotas, so there are no limit windows to show.
+T3's cards read session and weekly windows with reset times from the provider
+itself; until our server has a quota source there is nothing true to draw.
+
+Next in the footer order: the provider chart on this page, then issues, pull
+requests, the update pill, then the top bar panels.

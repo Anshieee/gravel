@@ -7222,7 +7222,25 @@ fn t3_footer(
                 .rect_filled(filled, egui::CornerRadius::same(4), pal.accent);
             ui.add_space(8.0);
         }
-        ui.add_space(10.0);
+        ui.add_space(16.0);
+        // T3's Limits cards read the provider's own quota (session and weekly
+        // windows with reset times). This server records tokens only, so the
+        // section states that instead of drawing a bar it cannot fill: no
+        // invented percentage, no placeholder quota.
+        ui.label(
+            RichText::new("Limits")
+                .font(t3_theme::medium(14.0))
+                .color(pal.text),
+        );
+        ui.add_space(4.0);
+        ui.label(
+            RichText::new(
+                "This server does not report provider quotas, so there are no limit windows to show.",
+            )
+            .size(12.0)
+            .color(pal.text_muted),
+        );
+        ui.add_space(16.0);
         ui.label(
             RichText::new("Totals")
                 .font(t3_theme::medium(14.0))

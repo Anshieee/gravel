@@ -1773,7 +1773,7 @@ async fn get_usage(
             Method::GET,
             origin,
             token,
-            "/api/v1/usage/summary".into(),
+            "/usage/summary".into(),
             Some(("days", days.to_string())),
             None,
         )

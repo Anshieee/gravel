@@ -2654,3 +2654,11 @@ provider quota (session and weekly windows with reset times) from the provider
 itself; our server records tokens only, so those cards need a quota source
 before they can show anything honest. The page's chart (UsageProviderChart) is
 also not built.
+
+Correction, same run, after the build finished: the page renders its head and
+window buttons but shows the empty state, because `get_usage` asked for
+`/api/v1/usage/summary` while `send_request` already prefixes the API root (the
+other calls pass `/threads`). Fixed to `/usage/summary`. The endpoint itself is
+verified: `curl http://127.0.0.1:54695/api/v1/usage/summary?days=7` returns
+codex 19,358,000 and claude 4,580,000 tokens over five seeded rows. The fix
+needs one more build and capture before this element can be credited.

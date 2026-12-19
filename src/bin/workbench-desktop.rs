@@ -7957,14 +7957,60 @@ fn t3_footer(
         let rows = self.keybindings.clone();
         for entry in rows {
             let command = entry.get("command").and_then(|v| v.as_str()).unwrap_or("");
-            let shortcut = entry.get("shortcut").and_then(|v| v.as_str()).unwrap_or("");
+            // `shortcut` is an object, not a string: key plus one flag per
+            // modifier (resolved_keybindings in src/ws.rs).
+            let shortcut = entry
+                .get("shortcut")
+                .map(|shortcut| {
+                    let flag = |name: &str| {
+                        shortcut
+                            .get(name)
+                            .and_then(|value| value.as_bool())
+                            .unwrap_or(false)
+                    };
+                    let mut parts: Vec<&str> = Vec::new();
+                    if flag("ctrlKey") {
+                        parts.push("Ctrl");
+                    }
+                    if flag("metaKey") {
+                        parts.push("Cmd");
+                    }
+                    if flag("altKey") {
+                        parts.push("Alt");
+                    }
+                    if flag("shiftKey") {
+                        parts.push("Shift");
+                    }
+                    if flag("modifierKey") {
+                        parts.push("Mod");
+                    }
+                    let key = shortcut.get("key").and_then(|v| v.as_str()).unwrap_or("");
+                    let mut text = parts.join("+");
+                    if !key.is_empty() {
+                        if !text.is_empty() {
+                            text.push('+');
+                        }
+                        text.push_str(key);
+                    }
+                    text
+                })
+                .unwrap_or_default();
             let when = entry.get("when").and_then(|v| v.as_str()).unwrap_or("");
             ui.horizontal(|ui| {
-                ui.add_sized(
-                    [280.0, 18.0],
-                    egui::Label::new(RichText::new(command).size(13.0).color(pal.text)),
+                ui.allocate_ui_with_layout(
+                    egui::vec2(240.0, 18.0),
+                    egui::Layout::left_to_right(egui::Align::Center),
+                    |ui| {
+                        ui.label(RichText::new(command).size(13.0).color(pal.text));
+                    },
                 );
-                ui.label(RichText::new(shortcut).size(12.0).monospace().color(pal.text));
+                ui.allocate_ui_with_layout(
+                    egui::vec2(150.0, 18.0),
+                    egui::Layout::left_to_right(egui::Align::Center),
+                    |ui| {
+                        ui.label(RichText::new(shortcut).size(12.0).monospace().color(pal.text));
+                    },
+                );
                 if !when.is_empty() {
                     ui.label(RichText::new(when).size(11.0).color(pal.text_muted));
                 }

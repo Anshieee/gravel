@@ -3169,3 +3169,36 @@ task (entry, the request, the response or error, and a panic hook that writes to
 the same file), because a mutation that dies silently and leaves the UI busy
 forever is worse than one that fails loudly. Then re-run send, queue start and
 cancel from the UI in one pass.
+
+## Run 45: the composer sends again, and a mutation can no longer wedge it
+
+Root cause of the dead send: `can_send` required `ready()`, and a connect
+attempt in flight made that false; then a later version of `sendable()` required
+a token, which a tokenless server never provides. The probe line that settled it:
+
+    empty=false can_send=true sendable=true ready=true origin=true token=false
+      source=None connected=true busy_connect=false busy_send=false
+
+With that fixed, the send arrow works: the mutation probe shows
+`mutate send thread=Some(1) start` then `ok: Prompt sent (run #12)`, and the
+server runs it. Cancel works the same way: `mutate cancel ... ok: Cancel
+requested`, status cancelled, "Run cancelled." row.
+
+Durable fix in the same commit: the mutation task is now wrapped in
+`catch_unwind`, so a panic reports itself as an error and always answers its
+`Msg::Mutation`. Before this, a panicking task left the busy flag set for the
+rest of the session and the control that raised it stayed dead with no message.
+
+Still open, both measured, neither guessed:
+- Ctrl+Enter does not send. The arrow does. `ctrl_enter` needs
+  `edit_response.has_focus()`, and the key path is not reaching that branch -
+  probe `has_focus` and the key event on the frame Ctrl+Enter is pressed.
+- Queue start is not verified. Two sends in a row both delivered and both ran
+  (run #13, run #14) and the queue was empty at every check, so I have not seen
+  a prompt wait. Next: send, then check the payload while the run is still
+  running, and only then claim the queue.
+
+Probes are opt-in: `GRAVEL_MUTATE_PROBE=1` writes `/tmp/mutate-probe.log`,
+`GRAVEL_SEND_PROBE=1` writes `/tmp/send-probe.log`.
+
+Not started: the Archived settings page.

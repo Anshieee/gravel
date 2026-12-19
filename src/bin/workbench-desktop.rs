@@ -72,7 +72,7 @@ use anyhow::{Context as _, Result, bail, ensure};
 use clap::Parser;
 use egui::{self, Color32, RichText};
 use reqwest::{Client, Method, Url};
-use futures_util::{SinkExt as _, StreamExt as _};
+use futures_util::{FutureExt as _, SinkExt as _, StreamExt as _};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use tokio_tungstenite::{
@@ -1474,11 +1474,49 @@ fn spawn_command(
             } => {
                 let kind = spec.kind;
                 let thread_id = spec.thread_id;
-                let result = execute_mutation(&client, &origin, token.as_deref(), *spec).await;
+                let probe = std::env::var_os("GRAVEL_MUTATE_PROBE").is_some();
+                if probe {
+                    mutate_probe(format!(
+                        "mutate {} thread={thread_id:?} start",
+                        kind.key()
+                    ));
+                }
+                let outcome = std::panic::AssertUnwindSafe(execute_mutation(
+                    &client,
+                    &origin,
+                    token.as_deref(),
+                    *spec,
+                ))
+                .catch_unwind()
+                .await;
+                let result = match outcome {
+                    Ok(Ok(outcome)) => Ok(outcome),
+                    Ok(Err(error)) => Err(format!("{error:#}")),
+                    Err(panic) => {
+                        let detail = panic
+                            .downcast_ref::<&str>()
+                            .map(|text| (*text).to_owned())
+                            .or_else(|| panic.downcast_ref::<String>().cloned())
+                            .unwrap_or_else(|| "panic".to_owned());
+                        Err(format!("the {} task panicked: {detail}", kind.key()))
+                    }
+                };
+                if probe {
+                    mutate_probe(match &result {
+                        Ok(outcome) => format!(
+                            "mutate {} thread={thread_id:?} ok: {}",
+                            kind.key(),
+                            outcome.note
+                        ),
+                        Err(error) => {
+                            format!("mutate {} thread={thread_id:?} err: {error}", kind.key())
+                        }
+                    });
+                }
                 Msg::Mutation {
                     kind,
                     thread_id,
-                    result: result.map_err(|error| format!("{error:#}")),
+                    result,
                 }
             }
             Command::GitView {
@@ -9957,6 +9995,19 @@ fn parent_path(path: &str) -> Option<String> {
     match trimmed.rsplit_once('/') {
         Some((parent, _)) if !parent.is_empty() => Some(parent.to_owned()),
         _ => Some(".".to_owned()),
+    }
+}
+
+/// Append one line to the mutation probe file. Off unless
+/// `GRAVEL_MUTATE_PROBE` is set, so it costs nothing in a normal run.
+fn mutate_probe(line: String) {
+    if let Ok(mut file) = std::fs::OpenOptions::new()
+        .create(true)
+        .append(true)
+        .open("/tmp/mutate-probe.log")
+    {
+        use std::io::Write as _;
+        let _ = writeln!(file, "{line}");
     }
 }
 

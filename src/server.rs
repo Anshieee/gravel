@@ -977,6 +977,26 @@ impl App {
         }
     }
 
+    /// A scripted agent for the fixtures: it streams a few deltas with a
+    /// pause between them so a run can be watched, queued behind and
+    /// cancelled. Only reached when the server runs with
+    /// WORKBENCH_FAKE_AGENT=1.
+    async fn run_fake_agent(sender: mpsc::Sender<AgentEvent>, token: CancellationToken) {
+        for chunk in [
+            "Fake agent: ",
+            "this run exists so the client can be driven. ",
+            "It streams, it queues and it cancels.",
+        ] {
+            if token.is_cancelled() {
+                return;
+            }
+            if sender.send(AgentEvent::Delta(chunk.to_string())).await.is_err() {
+                return;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(1500)).await;
+        }
+    }
+
     async fn execute_turn(
         &self,
         id: i64,
@@ -1008,12 +1028,15 @@ impl App {
         let usage_provider = request.provider.clone();
         let usage_model = request.model.clone();
         let cancel = token.clone();
-        let child = tokio::spawn(provider::run_with_decisions(
-            request,
-            sender,
-            decision_rx,
-            cancel,
-        ));
+        let fake_agent = std::env::var_os("WORKBENCH_FAKE_AGENT").is_some();
+        let child = tokio::spawn(async move {
+            if fake_agent {
+                Self::run_fake_agent(sender, cancel).await;
+                Ok(())
+            } else {
+                provider::run_with_decisions(request, sender, decision_rx, cancel).await
+            }
+        });
         let mut persistence_error = None;
         let mut delta_message = None;
         while let Some(event) = receiver.recv().await {

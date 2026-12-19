@@ -3043,3 +3043,34 @@ States as run:
   and a run is never in flight. This is the blocker for both, and it is the same
   blocker for cancel-while-streaming. Next run needs either a fake agent that
   streams into a thread or a real provider wired to a scratch thread.
+
+## Run 38: a fake agent, and a harness that can type
+
+Two enablers landed in source (the release link was still running at the end of
+the run, so they are committed unrun):
+
+- `src/server.rs`: with `WORKBENCH_FAKE_AGENT=1` the server answers a turn with
+  `Self::run_fake_agent`, which streams three deltas 1.5 s apart and honours the
+  cancellation token. That gives cancel, queue-behind and streaming something to
+  act on without a provider or a key. The provider path is untouched when the
+  flag is absent.
+- `scripts/parity/clickcap.py`: a step can now be `type:TEXT` or `key:NAME`
+  besides `x,y[,holdms]`, so the composer can be driven end to end from the
+  harness. `xdo type --delay 40` types into the focused widget; `key:Return`
+  sends.
+
+Still to do from this list, and next run starts here:
+- Pin control in the desktop. The route works; there is no control. Put it in
+  the thread menu beside Archive, and a pin mark on the sidebar row so a pinned
+  thread reads as pinned.
+- Restore where a user would look. Today the only way to an archived thread is
+  the `Show archived threads` checkbox, which is not visible in the default
+  frame. T3 shows archived threads from the sidebar filter, so the sidebar is
+  where it belongs.
+- Then rerun unit 1 end to end on the fake agent: send, stream, queue behind a
+  running turn, cancel mid-stream, archive, restore, pin, unpin.
+
+Fixture recipe that works: copy the fixture dir, delete `server.lock`, then
+`WORKBENCH_FAKE_AGENT=1 ./target/release/workbench serve --data-dir <copy>
+--listen 127.0.0.1:<port>`, and point the harness at it with
+`RUN12_URL=http://127.0.0.1:<port>`.

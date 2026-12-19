@@ -139,6 +139,18 @@ try:
 
     shot("step0")
     for i, spec_s in enumerate(CLICKS, 1):
+        # A step is either "x,y[,holdms]" (a click), "type:TEXT" (typing into
+        # whatever has focus) or "key:NAME" (one key press, e.g. key:Return).
+        if spec_s.startswith("type:"):
+            xdo("type", "--window", str(win), "--delay", "40", spec_s[5:])
+            time.sleep(0.6)
+            shot("step%d" % i)
+            continue
+        if spec_s.startswith("key:"):
+            xdo("key", "--window", str(win), spec_s[4:])
+            time.sleep(0.6)
+            shot("step%d" % i)
+            continue
         parts = spec_s.split(",")
         x, y = int(float(parts[0])), int(float(parts[1]))
         hold = float(parts[2]) if len(parts) > 2 else 150.0

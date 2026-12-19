@@ -2705,3 +2705,25 @@ columns.
   build is seconds rather than a full relink.
 - After a server change, prefer desktop-only slices in the next runs so the
   server build is paid once.
+
+## Run 23: the usage chart is verified
+
+The chart slice landed: the endpoint returns `daily` buckets and the page draws
+Daily processed tokens as one stacked column per day, codex in the accent and
+other providers in slate blue. Frame at 1100 on c106d03c, fixture server on
+54696 serving a copy of the history fixture: five columns, two claude days then
+three codex days, above Limits and Totals. The page also scrolls inside the
+workspace column now, so Totals is reachable below the composer instead of
+being cut off.
+
+Build notes for the next runs, measured here: the incremental flag does not
+help the first time (c106d03c's build took 15m 09s because it was the crate's
+first incremental build); a stale cargo from an earlier timed-out call holds the
+build lock and makes every later build look slow, so check
+`ps -u t3code -o pid,etimes,args | grep cargo` and kill the stale one by pid
+before starting a build. Two servers cannot share one data dir (the second one
+fails with a lock error), so serve a copy: `cp -r <fixture> /tmp/<name>`, delete
+`server.lock`, then `serve --data-dir /tmp/<name>`.
+
+Next: issues surface, then pull requests, then the update pill, then the top bar
+panels. Prefer desktop-only slices where the data already exists.

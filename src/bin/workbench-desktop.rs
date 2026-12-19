@@ -7089,6 +7089,16 @@ fn t3_footer(
     /// grid. Every number comes from `/api/v1/usage/summary`, which sums the
     /// provider-reported rows in `usage_records`; nothing here is estimated.
     fn ui_usage_page(&mut self, ui: &mut egui::Ui, ctx: &egui::Context) {
+        // The page runs past one viewport once a window holds a chart and the
+        // totals row, so it scrolls inside the workspace column rather than
+        // being cut off by the composer.
+        egui::ScrollArea::vertical()
+            .id_salt("usage_page")
+            .auto_shrink([false, false])
+            .show(ui, |ui| self.ui_usage_page_body(ui, ctx));
+    }
+
+    fn ui_usage_page_body(&mut self, ui: &mut egui::Ui, ctx: &egui::Context) {
         let pal = t3_theme::LIGHT;
         ui.add_space(18.0);
         ui.horizontal(|ui| {

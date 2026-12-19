@@ -150,7 +150,7 @@ try:
             )
             xdo("windowactivate", "--sync", str(win))
             time.sleep(0.3)
-            xdo("type", "--clearmodifiers", "--delay", "40", spec_s[5:])
+            xdo("type", "--clearmodifiers", "--delay", "120", spec_s[5:])
             time.sleep(0.6)
             shot("step%d" % i)
             continue

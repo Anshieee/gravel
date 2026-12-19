@@ -10,11 +10,12 @@ sidebar, the composer, the message cards and their footers, the usage, issues
 and pull-request pages, and the right panel's tab strip. That is the shell, not
 the product.
 
-Behind it are 18 functional units. Two run end to end today: threads (create,
-list, open, archive, pin, queue, cancel) and the composer. Most of the rest are
-partial - the server route and the panel exist, but the behaviour has not been
-driven end to end - and worktrees, MCP and skills, voice, scheduled tasks, device
-access, i18n coverage and desktop packaging are absent or server-only.
+Behind it are 18 functional units. Three run end to end today: threads (create,
+list, open, archive, pin, queue, cancel), the composer, and the files panel
+(browse, open, edit, save with a dirty check). Most of the rest are partial - the
+server route and the panel exist, but the behaviour has not been driven end to
+end - and worktrees, MCP and skills, voice, scheduled tasks, device access, i18n
+coverage and desktop packaging are absent or server-only.
 [FUNCTIONAL-UNITS.md](scripts/parity/FUNCTIONAL-UNITS.md) records every unit with
 its state and the evidence for it.
 

@@ -370,6 +370,8 @@ struct Thread {
     cwd: String,
     archived: bool,
     #[serde(default)]
+    pinned: bool,
+    #[serde(default)]
     updated_at: Option<i64>,
 }
 
@@ -953,6 +955,7 @@ enum MutationKind {
     Cancel,
     Archive,
     Restore,
+    Pin,
     Settings,
     QueueStart,
     QueueRemove,
@@ -967,6 +970,7 @@ impl MutationKind {
             MutationKind::Send => "send",
             MutationKind::Cancel => "cancel",
             MutationKind::Archive | MutationKind::Restore => "archive",
+            MutationKind::Pin => "pin",
             MutationKind::Settings => "settings",
             MutationKind::QueueStart => "queue_start",
             MutationKind::QueueRemove => "queue_remove",
@@ -983,6 +987,7 @@ struct MutationSpec {
     thread_id: Option<i64>,
     prompt: Option<String>,
     archived: bool,
+    pinned: bool,
     queue_prompt_id: Option<i64>,
     approval: Option<workbench::provider::ApprovalDecision>,
     project_path: String,
@@ -1002,6 +1007,7 @@ impl MutationSpec {
             thread_id: None,
             prompt: None,
             archived: false,
+            pinned: false,
             queue_prompt_id: None,
             approval: None,
             project_path: String::new(),
@@ -2447,6 +2453,32 @@ async fn execute_mutation(
                     "Thread archived".into()
                 } else {
                     "Thread restored".into()
+                },
+                project_id: None,
+                thread_id: Some(thread.id),
+            })
+        }
+        MutationKind::Pin => {
+            let id = thread_id(&spec)?;
+            let body = serde_json::json!({ "pinned": spec.pinned });
+            let thread: Thread = body_json(
+                send_request(
+                    client,
+                    Method::POST,
+                    origin,
+                    token,
+                    format!("/threads/{id}/pin"),
+                    None,
+                    Some(body),
+                )
+                .await?,
+            )
+            .await?;
+            Ok(Outcome {
+                note: if thread.pinned {
+                    "Thread pinned".into()
+                } else {
+                    "Thread unpinned".into()
                 },
                 project_id: None,
                 thread_id: Some(thread.id),
@@ -5629,6 +5661,19 @@ impl DesktopApp {
                             egui::vec2(row_width, 40.0),
                             egui::Sense::click(),
                         );
+                        if thread.pinned {
+                            let pin_rect = egui::Rect::from_center_size(
+                                egui::pos2(row_rect.right() - 92.0, row_rect.top() + 20.0),
+                                egui::vec2(12.0, 12.0),
+                            );
+                            icons::paint(
+                                ui.painter(),
+                                pin_rect,
+                                icons::CIRCLE_DOT,
+                                t3_theme::LIGHT.text_muted,
+                                1.4,
+                            );
+                        }
                         // T3's open row is not a grey pill: it is the row
                         // fill `--sidebar-row-active` (white in the light
                         // theme) plus a 1px inset ring at 70% of the sidebar
@@ -7912,6 +7957,7 @@ fn t3_footer(
         // borrowing of the snapshot outlives the widgets that read it.
         let mut cancel_clicked = false;
         let mut archive_clicked = false;
+        let mut pin_clicked: Option<bool> = None;
         let mut restore_clicked = false;
         let mut queue_start_clicked = false;
         let mut refresh_clicked = false;
@@ -7920,6 +7966,7 @@ fn t3_footer(
         let mut approval_decision = None;
 
         if self.thread_menu_open {
+        let pin_label = if thread.pinned { "Unpin thread" } else { "Pin thread" };
         ui.horizontal_wrapped(|ui| {
             if running {
                 cancel_clicked = ui
@@ -7945,6 +7992,12 @@ fn t3_footer(
                         egui::Button::new("Archive thread"),
                     )
                     .clicked();
+            }
+            if ui
+                .add_enabled(!self.busy("pin"), egui::Button::new(pin_label))
+                .clicked()
+            {
+                pin_clicked = Some(!thread.pinned);
             }
             refresh_clicked = ui
                 .add_enabled(
@@ -8253,6 +8306,12 @@ fn t3_footer(
             // sent false on every archive click: the button ran, the server
             // answered 200, and the thread stayed exactly where it was.
             spec.archived = !restore_clicked;
+            self.mutate(ctx, spec);
+        }
+        if let Some(pinned) = pin_clicked {
+            let mut spec = MutationSpec::new(MutationKind::Pin);
+            spec.thread_id = Some(selected_id);
+            spec.pinned = pinned;
             self.mutate(ctx, spec);
         }
         if queue_start_clicked {

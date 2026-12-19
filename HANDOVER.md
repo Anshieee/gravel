@@ -2824,3 +2824,26 @@ Bug found by the same capture: opening Issues and then Pull requests leaves both
 pull request frame shows the issues page. Fix next run: clear the other flag
 when opening either page (`self.issues_open = false` in the pull request branch
 and the mirror), then capture the populated pull request list and credit it.
+
+## Run 25: one page field, and both forge pages populated
+
+The stale-flag bug is fixed as a rule, not a special case: the three page
+booleans are gone, replaced by `page: WorkspacePage { Thread, Usage, Issues,
+Pulls }` and one `match` in `ui_central`. Any page can now be opened from any
+other, and the back arrows set `WorkspacePage::Thread`.
+
+Verified at 1100 on e6c88fa4 with the forge fixture (shim + real public data):
+Issues lists #59894 and #59893 with their open state; Pull requests lists
+#59895, #59892, #59891 and #59890 with state, draft marker and head to base.
+
+Fixture gotcha found here: the pull request parser wants labels as objects
+(`{"name": "..."}`), so a shim that returns label names as bare strings fails
+with "invalid type: string ... expected struct RawLabel". `/tmp/fake-prs.json`
+is normalised now.
+
+The update pill is the last entry in that row and it needs something the build
+does not have: a way to know an update exists. Options for next run, in order of
+honesty: compare the server's own version against a published release endpoint
+(e.g. the repo's releases/latest) and draw the pill only when the server is
+behind; or leave the slot empty, which is what the rule against inert controls
+says to do. Do not draw a pill that never means anything.

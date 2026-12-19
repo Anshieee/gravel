@@ -2495,6 +2495,15 @@ fn first_line_truncated(message: &str, max_chars: usize) -> String {
     }
 }
 
+#[derive(Clone, Copy, PartialEq, Eq, Debug, Default)]
+enum WorkspacePage {
+    #[default]
+    Thread,
+    Usage,
+    Issues,
+    Pulls,
+}
+
 struct DesktopApp {
     /// Kept alive for the app's lifetime; dropping it aborts background tasks.
     _runtime: tokio::runtime::Runtime,
@@ -2610,9 +2619,11 @@ struct DesktopApp {
     /// Last usage summary fetched for the usage page, straight from
     /// `/api/v1/usage/summary`.
     usage: Option<serde_json::Value>,
-    usage_open: bool,
-    issues_open: bool,
-    pulls_open: bool,
+    /// Which page the workspace column is showing. One field, one value, so
+    /// opening a page cannot leave another page's flag set: the earlier
+    /// booleans did exactly that and the pull request page rendered the issues
+    /// page after both were opened.
+    page: WorkspacePage,
     usage_days: i64,
     settled_shelf_expanded: bool,
     sidebar_form: Option<SidebarForm>,
@@ -2785,9 +2796,7 @@ impl DesktopApp {
             sidebar_search_focused: false,
             settled_threads: Vec::new(),
             usage: None,
-            usage_open: false,
-            issues_open: false,
-            pulls_open: false,
+            page: WorkspacePage::Thread,
             usage_days: 7,
             settled_shelf_expanded: false,
             sidebar_form: None,
@@ -5240,15 +5249,15 @@ impl DesktopApp {
             if live {
                 if response.on_hover_text(label).clicked() {
                     if label == "Usage" {
-                        self.usage_open = true;
+                        self.page = WorkspacePage::Usage;
                         self.fetch_usage(ui.ctx());
                     } else if label == "Issues" {
-                        self.issues_open = true;
+                        self.page = WorkspacePage::Issues;
                         if let Some(thread_id) = self.selected_thread {
                             self.fetch_forge(ui.ctx(), thread_id);
                         }
                     } else if label == "Pull requests" {
-                        self.pulls_open = true;
+                        self.page = WorkspacePage::Pulls;
                         if let Some(thread_id) = self.selected_thread {
                             self.fetch_forge(ui.ctx(), thread_id);
                         }
@@ -7124,7 +7133,7 @@ fn t3_footer(
                 .on_hover_text("Back to the thread")
                 .clicked()
             {
-                self.pulls_open = false;
+                self.page = WorkspacePage::Thread;
             }
             ui.add_space(6.0);
             ui.label(
@@ -7228,7 +7237,7 @@ fn t3_footer(
                 .on_hover_text("Back to the thread")
                 .clicked()
             {
-                self.issues_open = false;
+                self.page = WorkspacePage::Thread;
             }
             ui.add_space(6.0);
             ui.label(
@@ -7325,7 +7334,7 @@ fn t3_footer(
                 .on_hover_text("Back to the thread")
                 .clicked()
             {
-                self.usage_open = false;
+                self.page = WorkspacePage::Thread;
             }
             ui.add_space(6.0);
             ui.label(
@@ -7569,17 +7578,20 @@ fn t3_footer(
 
     fn ui_central(&mut self, ui: &mut egui::Ui, ctx: &egui::Context) {
         self.ui_toast(ui, ctx);
-        if self.usage_open {
-            self.ui_usage_page(ui, ctx);
-            return;
-        }
-        if self.issues_open {
-            self.ui_issues_page(ui, ctx);
-            return;
-        }
-        if self.pulls_open {
-            self.ui_pulls_page(ui, ctx);
-            return;
+        match self.page {
+            WorkspacePage::Thread => {}
+            WorkspacePage::Usage => {
+                self.ui_usage_page(ui, ctx);
+                return;
+            }
+            WorkspacePage::Issues => {
+                self.ui_issues_page(ui, ctx);
+                return;
+            }
+            WorkspacePage::Pulls => {
+                self.ui_pulls_page(ui, ctx);
+                return;
+            }
         }
         let Some(selected_id) = self.selected_thread else {
             ui.vertical_centered(|ui| {

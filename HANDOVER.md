@@ -2920,3 +2920,34 @@ omissions, in rough cost order:
 Standing framing for reports: 25 of 25 elements is the end of the chrome
 catalogue, not parity. The functional units are the real work and the count is
 2 of 18.
+
+## Run 29: the header toggles are dead, and it is our control
+
+The right panel now draws the same tab strip as the workspace page and the
+selected surface inside it, and the panel/drawer/details guards no longer hang
+off the loaded snapshot (they take cwd and archive state from the thread list),
+so a selected thread whose snapshot had not landed can no longer leave every
+toggle looking dead.
+
+That second fix was a real bug but not the one that breaks the capture. What
+run 29 established:
+
+* The capture harness is fine. A click at the sidebar toggle (24,26) hides the
+  sidebar and the whole frame reflows; a click at the maximize control (1041,26)
+  maximizes the window. Both are in the same 52px strip as the toggles.
+* The three right-hand toggles do not respond at any of those coordinates:
+  (960,26), (952,30), a 500ms hold, and (928,20)/(896,20) all leave the frame
+  byte-identical. Their glyphs are painted in `ink` (76,70,70), not
+  `text_muted` (113,113,122), so `enabled` is true and the interact really is
+  created with `Sense::click`.
+* `println!` from the app does not reach the capture output, so the next probe
+  must write to a file (`/tmp/hdr-probe.log`) instead.
+
+Next run: instrument the loop with a file probe that records, per frame,
+`enabled`, the rect, `ui.clip_rect()`, `hover_pos`, and `response.hovered()` /
+`response.clicked()`; then fix whatever it names. Do not move the buttons: the
+glyph geometry already matches T3 at 1100 (896, 928, 960).
+
+Nothing from this run is credited. The tab strip and the panel are built,
+compiled and pushed, but no frame yet shows them, so the tally stays 24 of 25
+elements and 2 of 18 units.

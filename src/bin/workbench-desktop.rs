@@ -4848,6 +4848,7 @@ impl DesktopApp {
                 // scope here would advance the parent cursor below the strip.
                 let sense = if enabled { egui::Sense::click() } else { egui::Sense::hover() };
                 let response = ui.interact(rect, ui.id().with(("page_panel", i)), sense);
+
                 response.widget_info(|| egui::WidgetInfo::labeled(egui::WidgetType::Button, enabled, label));
                 if active || response.hovered() || response.has_focus() {
                     ui.painter().rect_filled(rect, 8.0, pal.chip);
@@ -7804,54 +7805,13 @@ fn t3_footer(
         });
         ui.label(format!("Working directory: {}", thread.cwd));
 
-        ui.horizontal_wrapped(|ui| {
-            // T3's surface order: Terminal, Files, Diff, Pull request, Linked
-            // items, each a glyph plus its label. Ours keeps Chat and Source
-            // control at the end because those are Gravel surfaces.
-            for (tab, glyph) in [
-                (WorkspaceTab::Terminal, Some(icons::PANEL_BOTTOM)),
-                (WorkspaceTab::Files, Some(icons::FOLDER_OPEN)),
-                (WorkspaceTab::Git, Some(icons::GIT_PULL_REQUEST)),
-                (WorkspaceTab::PullRequest, Some(icons::GIT_PULL_REQUEST)),
-                (WorkspaceTab::LinkedItems, Some(icons::CIRCLE_DOT)),
-                (WorkspaceTab::Chat, None),
-                (WorkspaceTab::SourceControl, None),
-            ] {
-                let active = self.workspace_tab == tab;
-                let text = tab.label(self.locale);
-                let response = ui
-                    .horizontal(|ui| {
-                        if let Some(glyph) = glyph {
-                            let (rect, _) =
-                                ui.allocate_exact_size(egui::vec2(13.0, 13.0), egui::Sense::hover());
-                            icons::paint(
-                                ui.painter(),
-                                rect,
-                                glyph,
-                                if active {
-                                    t3_theme::LIGHT.text
-                                } else {
-                                    t3_theme::LIGHT.text_muted
-                                },
-                                1.6,
-                            );
-                            ui.add_space(2.0);
-                        }
-                        ui.selectable_label(active, text).clicked()
-                    })
-                    .inner;
-                if response && !active {
-                    self.workspace_tab = tab;
-                    self.ensure_workspace_loaded(ctx, selected_id);
-                }
-            }
-        });
+        self.ui_workspace_tab_strip(ui, ctx, selected_id);
         }
 
         if self.workspace_tab != WorkspaceTab::Chat {
             let cwd = thread.cwd.clone();
             let archived = thread.archived;
-            self.ui_workspace_panel(ui, ctx, selected_id, &cwd, archived, running);
+            self.ui_workspace_panel(ui, ctx, selected_id, &cwd, archived, running, self.workspace_tab);
             return;
         }
 
@@ -8220,6 +8180,56 @@ fn t3_footer(
         }
     }
 
+    fn ui_workspace_tab_strip(
+        &mut self,
+        ui: &mut egui::Ui,
+        ctx: &egui::Context,
+        selected_id: i64,
+    ) {
+        ui.horizontal_wrapped(|ui| {
+            // T3's surface order: Terminal, Files, Diff, Pull request, Linked
+            // items, each a glyph plus its label. Ours keeps Chat and Source
+            // control at the end because those are Gravel surfaces.
+            for (tab, glyph) in [
+                (WorkspaceTab::Terminal, Some(icons::PANEL_BOTTOM)),
+                (WorkspaceTab::Files, Some(icons::FOLDER_OPEN)),
+                (WorkspaceTab::Git, Some(icons::GIT_PULL_REQUEST)),
+                (WorkspaceTab::PullRequest, Some(icons::GIT_PULL_REQUEST)),
+                (WorkspaceTab::LinkedItems, Some(icons::CIRCLE_DOT)),
+                (WorkspaceTab::Chat, None),
+                (WorkspaceTab::SourceControl, None),
+            ] {
+                let active = self.workspace_tab == tab;
+                let text = tab.label(self.locale);
+                let response = ui
+                    .horizontal(|ui| {
+                        if let Some(glyph) = glyph {
+                            let (rect, _) =
+                                ui.allocate_exact_size(egui::vec2(13.0, 13.0), egui::Sense::hover());
+                            icons::paint(
+                                ui.painter(),
+                                rect,
+                                glyph,
+                                if active {
+                                    t3_theme::LIGHT.text
+                                } else {
+                                    t3_theme::LIGHT.text_muted
+                                },
+                                1.6,
+                            );
+                            ui.add_space(2.0);
+                        }
+                        ui.selectable_label(active, text).clicked()
+                    })
+                    .inner;
+                if response && !active {
+                    self.workspace_tab = tab;
+                    self.ensure_workspace_loaded(ctx, selected_id);
+                }
+            }
+        });
+    }
+
     fn ui_workspace_panel(
         &mut self,
         ui: &mut egui::Ui,
@@ -8228,8 +8238,9 @@ fn t3_footer(
         cwd: &str,
         archived: bool,
         running: bool,
+        tab: WorkspaceTab,
     ) {
-        match self.workspace_tab {
+        match tab {
             WorkspaceTab::Chat => {}
             WorkspaceTab::Git => {
                 egui::ScrollArea::vertical()
@@ -9493,17 +9504,48 @@ impl egui_software_backend::App for DesktopApp {
                     self.ui_sidebar(ui, ctx);
                 });
         }
-        let active_thread = self.selected_thread
-            .and_then(|id| self.snapshot.as_ref().filter(|snap| snap.thread.id == id))
-            .map(|snap| (snap.thread.id, snap.thread.cwd.clone(), snap.thread.archived));
+        // The panel, drawer and details window used to hang off the loaded
+        // snapshot, so a selected thread whose snapshot had not landed yet (or
+        // had landed for a different thread) left every header toggle looking
+        // dead: the click flipped the flag and nothing drew. The thread list is
+        // the source for cwd and archive state; the snapshot only fills in when
+        // the list is cold.
+        let active_thread = self.selected_thread.map(|id| {
+            let listed = self.threads.iter().find(|thread| thread.id == id);
+            let cwd = listed
+                .map(|thread| thread.cwd.clone())
+                .or_else(|| {
+                    self.snapshot
+                        .as_ref()
+                        .filter(|snap| snap.thread.id == id)
+                        .map(|snap| snap.thread.cwd.clone())
+                })
+                .unwrap_or_default();
+            let archived = listed.is_some_and(|thread| thread.archived);
+            (id, cwd, archived)
+        });
         if let Some((id, cwd, archived)) = active_thread.filter(|_| self.workspace_tab == WorkspaceTab::Chat) {
             if self.header_workspace_open {
                 egui::SidePanel::right("header_workspace_panel")
                     .default_width(280.0)
                     .resizable(true)
                     .show(ctx, |ui| {
-                        ui.heading("Workspace");
-                        egui::ScrollArea::vertical().show(ui, |ui| self.ui_files_panel(ui, ctx, id, &cwd, archived));
+                        self.ui_workspace_tab_strip(ui, ctx, id);
+                        let tab = if self.workspace_tab == WorkspaceTab::Chat {
+                            WorkspaceTab::Files
+                        } else {
+                            self.workspace_tab
+                        };
+                        let running = self
+                            .snapshot
+                            .as_ref()
+                            .is_some_and(|snap| snap.thread.status == "running");
+                        egui::ScrollArea::vertical()
+                            .id_salt("right_panel_scroll")
+                            .auto_shrink([false, false])
+                            .show(ui, |ui| {
+                                self.ui_workspace_panel(ui, ctx, id, &cwd, archived, running, tab);
+                            });
                     });
             }
             if self.header_terminal_open {

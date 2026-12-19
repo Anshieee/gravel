@@ -3349,3 +3349,28 @@ will refuse the run:
 Write `/tmp/cap/bin-devfast.sha` after each `Finished`, the same way
 `/tmp/cap/bin.sha` is written for release. Say which profile a capture came
 from when reporting; release stays exactly as shipped.
+
+## Blocked: the PR diff needs a GitHub identity (Dec 19)
+
+`POST /api/pull-requests/diff` runs `pull_requests_diff` in `src/ws.rs`, which
+resolves the project's forge identity, calls `require_github_identity` (it only
+checks `identity.kind == "github"`), and then hands the work to
+`forge::pr_diff_patch(cwd, repository, number, cursor, path)`.
+
+The parity fixture has no GitHub identity and no GitHub credential, so the route
+cannot be driven there and the Pull request tab shows its empty state. This is
+an environment gap, not missing code: do not work around the identity check.
+
+What driving it needs, exactly:
+
+1. A fixture project whose forge identity is GitHub (a clone of a public repo
+   with a GitHub origin), so `require_github_identity` passes on its own terms.
+2. A GitHub credential for the server process: fine-grained token, public
+   repositories read-only, Pull requests read plus Contents read, seven days.
+   Supply it as `GH_TOKEN` in the fixture server's environment, read from a file
+   outside the repo (for example `/tmp/gh-pr-token`), never printed and never
+   committed, and delete the file and revoke the token once the diff has been
+   captured.
+
+Minting it is the user's step: a token that appears in an agent transcript is
+burned, so it is created outside the agent and dropped into that file.

@@ -956,6 +956,7 @@ enum MutationKind {
     Archive,
     Restore,
     Pin,
+    Delete,
     Settings,
     QueueStart,
     QueueRemove,
@@ -971,6 +972,7 @@ impl MutationKind {
             MutationKind::Cancel => "cancel",
             MutationKind::Archive | MutationKind::Restore => "archive",
             MutationKind::Pin => "pin",
+            MutationKind::Delete => "delete",
             MutationKind::Settings => "settings",
             MutationKind::QueueStart => "queue_start",
             MutationKind::QueueRemove => "queue_remove",
@@ -2522,6 +2524,24 @@ async fn execute_mutation(
                 thread_id: Some(thread.id),
             })
         }
+        MutationKind::Delete => {
+            let id = thread_id(&spec)?;
+            send_request(
+                client,
+                Method::POST,
+                origin,
+                token,
+                format!("/threads/{id}/delete"),
+                None,
+                None,
+            )
+            .await?;
+            Ok(Outcome {
+                note: "Thread deleted".into(),
+                project_id: None,
+                thread_id: Some(id),
+            })
+        }
         MutationKind::Settings => {
             let id = thread_id(&spec)?;
             let body = serde_json::json!({
@@ -2690,6 +2710,7 @@ enum WorkspacePage {
     Usage,
     Issues,
     Pulls,
+    Archived,
 }
 
 struct DesktopApp {
@@ -7620,6 +7641,114 @@ fn t3_footer(
             });
     }
 
+    /// T3 keeps archived threads on a settings page (`/settings/archived`,
+    /// ArchivedThreadsPanel.tsx): a title, one row per thread with a two-part
+    /// description, and Unarchive plus Delete on each row. This is that page.
+    fn ui_archived_page(&mut self, ui: &mut egui::Ui, ctx: &egui::Context) {
+        egui::ScrollArea::vertical()
+            .id_salt("archived_page")
+            .auto_shrink([false, false])
+            .show(ui, |ui| self.ui_archived_page_body(ui, ctx));
+    }
+
+    fn ui_archived_page_body(&mut self, ui: &mut egui::Ui, ctx: &egui::Context) {
+        let pal = t3_theme::LIGHT;
+        ui.add_space(18.0);
+        ui.horizontal(|ui| {
+            if ui
+                .add(egui::Button::new(RichText::new("\u{2190}").size(14.0)).frame(false))
+                .on_hover_text("Back to the thread")
+                .clicked()
+            {
+                self.page = WorkspacePage::Thread;
+            }
+            ui.add_space(4.0);
+            ui.label(RichText::new("Archived").font(t3_theme::medium(15.0)).color(pal.text));
+        });
+        ui.add_space(10.0);
+
+        let rows: Vec<Thread> = self
+            .threads
+            .iter()
+            .filter(|thread| thread.archived)
+            .cloned()
+            .collect();
+        if rows.is_empty() {
+            ui.add_space(40.0);
+            ui.vertical_centered(|ui| {
+                ui.label(RichText::new("No archived threads").font(t3_theme::medium(14.0)).color(pal.text));
+                ui.label(
+                    RichText::new("Threads you archive stay here and can be restored at any time.")
+                        .size(12.0)
+                        .color(pal.text_muted),
+                );
+            });
+            return;
+        }
+
+        let mut restore: Option<i64> = None;
+        let mut delete: Option<i64> = None;
+        for thread in rows {
+            let (row_rect, _) =
+                ui.allocate_exact_size(egui::vec2(ui.available_width(), 56.0), egui::Sense::hover());
+            ui.painter().line_segment(
+                [
+                    egui::pos2(row_rect.left(), row_rect.bottom()),
+                    egui::pos2(row_rect.right(), row_rect.bottom()),
+                ],
+                egui::Stroke::new(1.0, Color32::from_rgb(240, 238, 238)),
+            );
+            ui.painter().text(
+                egui::pos2(row_rect.left() + 4.0, row_rect.top() + 16.0),
+                egui::Align2::LEFT_CENTER,
+                &thread.title,
+                t3_theme::medium(13.0),
+                pal.text,
+            );
+            let when = thread.updated_at.map(relative_age).unwrap_or_default();
+            ui.painter().text(
+                egui::pos2(row_rect.left() + 4.0, row_rect.top() + 34.0),
+                egui::Align2::LEFT_CENTER,
+                format!("Archived \u{00b7} Updated {when}"),
+                egui::FontId::proportional(11.0),
+                pal.text_muted,
+            );
+            let restore_rect = egui::Rect::from_center_size(
+                egui::pos2(row_rect.right() - 58.0, row_rect.center().y),
+                egui::vec2(24.0, 24.0),
+            );
+            let delete_rect = egui::Rect::from_center_size(
+                egui::pos2(row_rect.right() - 26.0, row_rect.center().y),
+                egui::vec2(24.0, 24.0),
+            );
+            let restore_response = ui
+                .interact(restore_rect, ui.id().with(("archived_restore", thread.id)), egui::Sense::click())
+                .on_hover_text(format!("Unarchive {}", thread.title));
+            let delete_response = ui
+                .interact(delete_rect, ui.id().with(("archived_delete", thread.id)), egui::Sense::click())
+                .on_hover_text(format!("Delete {}", thread.title));
+            icons::paint(ui.painter(), restore_rect.shrink(5.0), icons::CHECK, pal.text_muted, 1.6);
+            icons::paint(ui.painter(), delete_rect.shrink(5.0), icons::X, pal.text_muted, 1.6);
+            if restore_response.clicked() {
+                restore = Some(thread.id);
+            }
+            if delete_response.clicked() {
+                delete = Some(thread.id);
+            }
+        }
+        if let Some(id) = restore {
+            let mut spec = MutationSpec::new(MutationKind::Restore);
+            spec.thread_id = Some(id);
+            spec.archived = false;
+            self.mutate(ctx, spec);
+        }
+        if let Some(id) = delete {
+            let mut spec = MutationSpec::new(MutationKind::Delete);
+            spec.thread_id = Some(id);
+            self.mutate(ctx, spec);
+        }
+    }
+
     fn ui_usage_page(&mut self, ui: &mut egui::Ui, ctx: &egui::Context) {
         // The page runs past one viewport once a window holds a chart and the
         // totals row, so it scrolls inside the workspace column rather than
@@ -7897,6 +8026,10 @@ fn t3_footer(
                 self.ui_pulls_page(ui, ctx);
                 return;
             }
+            WorkspacePage::Archived => {
+                self.ui_archived_page(ui, ctx);
+                return;
+            }
         }
         let Some(selected_id) = self.selected_thread else {
             ui.vertical_centered(|ui| {
@@ -8056,6 +8189,11 @@ fn t3_footer(
                 .clicked()
             {
                 pin_clicked = Some(!thread.pinned);
+            }
+            if ui.button("Archived threads").clicked() {
+                self.show_archived = true;
+                self.page = WorkspacePage::Archived;
+                self.fetch_threads(ctx);
             }
             refresh_clicked = ui
                 .add_enabled(
@@ -10004,6 +10142,24 @@ fn parent_path(path: &str) -> Option<String> {
     match trimmed.rsplit_once('/') {
         Some((parent, _)) if !parent.is_empty() => Some(parent.to_owned()),
         _ => Some(".".to_owned()),
+    }
+}
+
+/// "12m ago" from an epoch-millis timestamp, for the archived row description.
+fn relative_age(ms: i64) -> String {
+    let now = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|elapsed| elapsed.as_millis() as i64)
+        .unwrap_or(0);
+    let seconds = ((now - ms).max(0)) / 1000;
+    if seconds < 60 {
+        format!("{seconds}s ago")
+    } else if seconds < 3_600 {
+        format!("{}m ago", seconds / 60)
+    } else if seconds < 86_400 {
+        format!("{}h ago", seconds / 3_600)
+    } else {
+        format!("{}d ago", seconds / 86_400)
     }
 }
 

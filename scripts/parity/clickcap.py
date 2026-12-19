@@ -154,6 +154,20 @@ try:
             time.sleep(0.6)
             shot("step%d" % i)
             continue
+        if spec_s.startswith("combo:"):
+            # xdotool "key ctrl+Return" presses and releases the modifier inside
+            # one frame, which egui then sees without ctrl. Hold it across a
+            # sleep instead: combo:ctrl+Return.
+            combo = spec_s[6:]
+            modifier, _, key = combo.partition("+")
+            xdo("keydown", modifier)
+            time.sleep(0.15)
+            xdo("key", key)
+            time.sleep(0.15)
+            xdo("keyup", modifier)
+            time.sleep(0.6)
+            shot("step%d" % i)
+            continue
         if spec_s.startswith("key:"):
             xdo("key", spec_s[4:])
             time.sleep(0.6)

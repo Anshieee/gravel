@@ -3222,3 +3222,31 @@ Ctrl+Enter, measured and still broken:
   and releases Control within the same frame, so the frame that sees Return has
   no ctrl modifier. The next step is a keydown/sleep/keyup combo in the harness,
   not another change in the app.
+
+## Run 49-50: Ctrl+Enter was the harness, and the Archived page exists
+
+Ctrl+Enter was never an app bug. `xdotool key ctrl+Return` presses and releases
+Control inside one frame, so the frame that saw Return had no ctrl modifier.
+clickcap now has a `combo:ctrl+Return` step that does keydown, sleep 150 ms, key,
+sleep, keyup, and with it the composer sends: `mutate send ... ok: Prompt sent
+(run #20)`. Recorded here so nobody goes looking for an app fault that was never
+there. The app-side change from the run before (testing the text edit's own focus
+instead of the composer frame's) is still correct and stays.
+
+Archived threads page, built to T3's shape: `WorkspacePage::Archived` with a back
+arrow and the title "Archived", one row per archived thread carrying the title
+and `Archived · Updated <relative>`, and Unarchive (check) and Delete (x) icon
+actions on the right, each tooltipped with the thread title. Empty state reads
+"No archived threads" and "Threads you archive stay here and can be restored at
+any time." It is reached from the thread menu's "Archived threads" button, which
+is this build's settings entry; T3 reaches the same page from settings
+navigation, and this build has no settings nav yet, so that is the honest
+approximation to revisit.
+
+Run end to end on the fixture: archiving a thread puts it on the page, the check
+unarchives it (archived list empties, thread returns to the sidebar), and the x
+deletes it (gone from both lists). A Delete mutation kind was added for that.
+
+Unit 1 is therefore complete except thread creation, which I have not driven this
+session - the pencil control in the sidebar search row did not create a thread on
+a click, so that needs its own look rather than a claim.

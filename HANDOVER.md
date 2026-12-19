@@ -3510,3 +3510,22 @@ Confirmations to configure (one occurrence of "confirm" in the file), and no
 sidebar grouping or sort for the Sidebar section to switch. Those need their
 behaviour first, then the section. Composer's "send with Enter" is real
 (enter_pressed) and can become a setting with a behaviour behind it.
+
+## Dec 19, 8:35pm - Terminal unit closed: thread switching verified
+
+Unit 12 is real now, not partial. The last two open items were resize and
+thread switching. Resize was proven earlier (stty size 29 115 at 1100x780 and
+24 88 at 900x700 in one session). Thread switching was driven in run130: a
+second thread was created through the API (id 3, "Switch target"), a terminal
+was opened on it (Running, prompt in /tmp/popdata/proj), then the app switched
+to thread 1, whose Terminal tab showed thread 1's own session with its own
+stty history and not thread 3's, and then switched back to thread 3, whose
+session was still Running with the same output. So a session belongs to its
+thread, survives a switch, and does not leak into another thread's tab.
+
+Tally: 4 of 18 units (threads, composer on its send path, terminal, files
+panel), 25 of 25 elements.
+
+Still open on this unit in T3's own terms: the terminal drawer that T3 opens
+from the header is a different surface from the Terminal tab this build has,
+so the unit is real for the tab and does not cover the drawer.

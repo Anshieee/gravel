@@ -286,6 +286,8 @@ struct Thread {
     writable: bool,
     cwd: String,
     archived: bool,
+    #[serde(default)]
+    updated_at: Option<i64>,
 }
 
 #[derive(Debug, Clone, Deserialize)]
@@ -5044,6 +5046,33 @@ impl DesktopApp {
         self.sidebar_search_focused = ui.memory(|m| m.has_focus(search_id));
     }
 
+    /// T3's project row shows how long ago the project last moved: `6h`,
+    /// `3d`, `2w`. Newest thread timestamp in the project is the clock.
+    fn project_age(&self, project_id: i64) -> Option<String> {
+        let newest = self
+            .threads
+            .iter()
+            .filter(|thread| thread.project_id == project_id)
+            .filter_map(|thread| thread.updated_at)
+            .max()?;
+        let now = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .ok()?
+            .as_millis() as i64;
+        let secs = ((now - newest) / 1000).max(0);
+        Some(if secs < 60 {
+            "now".to_owned()
+        } else if secs < 3600 {
+            format!("{}m", secs / 60)
+        } else if secs < 86_400 {
+            format!("{}h", secs / 3600)
+        } else if secs < 604_800 {
+            format!("{}d", secs / 86_400)
+        } else {
+            format!("{}w", secs / 604_800)
+        })
+    }
+
     fn sidebar_query_matches(&self, thread: &Thread, query: &str) -> bool {
         thread.title.to_lowercase().contains(query)
             || self.project_name(thread.project_id).to_lowercase().contains(query)
@@ -5158,34 +5187,89 @@ impl DesktopApp {
             .id_salt("sidebar_scroll")
             .auto_shrink([false, false])
             .show(ui, |ui| {
-                // -- Project chip, as T3's sidebar head --------------------
+                // -- Project row, as T3's sidebar head ----------------------
+                // T3 puts the project row inside the same white card as the
+                // thread rows: a 24 px avatar tile with the project initials,
+                // the name at 14 px, and the project's age right-aligned. The
+                // add-project control replaces the age while the row is
+                // hovered, so nothing sits there that T3 does not draw.
                 let pal = t3_theme::LIGHT;
-                ui.horizontal(|ui| {
-                    if let Some(project) = self.projects.first().cloned() {
-                        egui::Frame::NONE
-                            .fill(pal.page)
-                            .stroke(t3_theme::hairline(&pal))
-                            .corner_radius(egui::CornerRadius::same(8))
-                            .inner_margin(egui::Margin::symmetric(8, 3))
-                            .show(ui, |ui| {
-                                ui.label(
-                                    RichText::new(project.name.clone())
-                                        .size(12.5)
-                                        .color(pal.text),
-                                );
-                            });
-                    }
-                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                        if ui
-                            .add(egui::Button::new(RichText::new("+").size(15.0)).frame(false))
-                            .on_hover_text("Add project or thread")
-                            .clicked()
-                        {
+                // T3 leaves 20 px between the search row and the card head.
+                ui.add_space(10.0);
+                let rows_top = ui.cursor().top();
+                let card_left = ui.max_rect().left();
+                let card_right = ui.max_rect().right();
+                let card_fill = ui.painter().add(egui::Shape::Noop);
+                let card_edge = ui.painter().add(egui::Shape::Noop);
+                if let Some(project) = self.projects.first().cloned() {
+                    let (proj_rect, proj_response) = ui.allocate_exact_size(
+                        egui::vec2(ui.available_width(), 32.0),
+                        egui::Sense::click(),
+                    );
+                    // T3 avatar tile measures 16x16 at x18, y112 in the
+                    // 1100 frame, five px below the row top.
+                    let avatar = egui::Rect::from_min_size(
+                        egui::pos2(proj_rect.min.x + 18.0, proj_rect.min.y + 5.0),
+                        egui::vec2(16.0, 16.0),
+                    );
+                    ui.painter().rect_filled(
+                        avatar,
+                        egui::CornerRadius::same(6),
+                        Color32::from_rgb(0xfd, 0xec, 0xe4),
+                    );
+                    let initials: String = project
+                        .name
+                        .chars()
+                        .filter(|c| c.is_alphanumeric())
+                        .take(2)
+                        .collect::<String>()
+                        .to_uppercase();
+                    ui.painter().text(
+                        avatar.center(),
+                        egui::Align2::CENTER_CENTER,
+                        &initials,
+                        egui::FontId::proportional(8.0),
+                        pal.accent,
+                    );
+                    ui.painter().text(
+                        egui::pos2(avatar.right() + 6.0, proj_rect.center().y),
+                        egui::Align2::LEFT_CENTER,
+                        &project.name,
+                        t3_theme::medium(14.0),
+                        pal.text,
+                    );
+                    if proj_response.hovered() {
+                        let plus_rect = egui::Rect::from_center_size(
+                            egui::pos2(proj_rect.right() - 16.0, proj_rect.center().y),
+                            egui::vec2(20.0, 20.0),
+                        );
+                        let plus = ui.interact(
+                            plus_rect,
+                            ui.id().with("sidebar_add_project"),
+                            egui::Sense::click(),
+                        );
+                        let ink = if plus.hovered() { pal.text } else { pal.text_muted };
+                        ui.painter().text(
+                            plus_rect.center(),
+                            egui::Align2::CENTER_CENTER,
+                            "+",
+                            egui::FontId::proportional(15.0),
+                            ink,
+                        );
+                        if plus.on_hover_text("Add project or thread").clicked() {
                             self.forms_open = !self.forms_open;
                             self.sidebar_form = None;
                         }
-                    });
-                });
+                    } else if let Some(age) = self.project_age(project.id) {
+                        ui.painter().text(
+                            egui::pos2(proj_rect.right() - 8.0, proj_rect.center().y),
+                            egui::Align2::RIGHT_CENTER,
+                            &age,
+                            egui::FontId::proportional(12.0),
+                            pal.text_muted,
+                        );
+                    }
+                }
                 if self.forms_open && self.sidebar_form != Some(SidebarForm::Thread) {
                 ui.label("Add project");
                 let path_response = ui.add(
@@ -5235,39 +5319,100 @@ impl DesktopApp {
                         } else {
                             thread.title.clone()
                         };
-                        if ui
-                            .selectable_label(
-                                selected,
-                                RichText::new(title).font(t3_theme::medium(14.0)),
-                            )
-                            .clicked()
-                        {
-                            clicked_thread = Some(thread.id);
-                        }
                         let subtitle = if self.environment_label.trim().is_empty() {
                             self.project_name(thread.project_id)
                         } else {
                             self.environment_label.clone()
                         };
-                        ui.horizontal(|ui| {
-                            ui.spacing_mut().item_spacing.x = 6.0;
-                            let (icon_rect, _) = ui.allocate_exact_size(
-                                egui::vec2(14.0, 14.0),
-                                egui::Sense::hover(),
+                        // T3 draws each thread as one rounded row: the title on
+                        // the first line, the cloud mark and environment label on
+                        // the second, the model mark at the right edge, and a
+                        // soft fill on the row of the open thread.
+                        let row_width = ui.available_width();
+                        let (row_rect, row_response) = ui.allocate_exact_size(
+                            egui::vec2(row_width, 40.0),
+                            egui::Sense::click(),
+                        );
+                        if selected {
+                            ui.painter().rect_filled(
+                                row_rect,
+                                egui::CornerRadius::same(8),
+                                t3_theme::LIGHT.chip,
                             );
-                            icons::paint(
-                                ui.painter(),
-                                icon_rect,
-                                icons::CLOUD,
+                        }
+                        ui.painter().text(
+                            row_rect.min + egui::vec2(8.0, 4.0),
+                            egui::Align2::LEFT_TOP,
+                            &title,
+                            t3_theme::medium(14.0),
+                            t3_theme::LIGHT.text,
+                        );
+                        let sub_origin =
+                            egui::pos2(row_rect.min.x + 8.0, row_rect.min.y + 23.0);
+                        let icon_rect =
+                            egui::Rect::from_min_size(sub_origin, egui::vec2(13.0, 13.0));
+                        icons::paint(
+                            ui.painter(),
+                            icon_rect,
+                            icons::CLOUD,
+                            t3_theme::LIGHT.text_muted,
+                            1.4,
+                        );
+                        ui.painter().text(
+                            egui::pos2(icon_rect.right() + 5.0, sub_origin.y + 1.0),
+                            egui::Align2::LEFT_TOP,
+                            &subtitle,
+                            egui::FontId::proportional(11.0),
+                            t3_theme::LIGHT.text_muted,
+                        );
+                        if let Some(texture) =
+                            provider_mark(ui.ctx(), &self.local_data_dir, &thread.provider)
+                        {
+                            let mark_rect = egui::Rect::from_center_size(
+                                egui::pos2(row_rect.right() - 16.0, row_rect.center().y),
+                                egui::vec2(16.0, 16.0),
+                            );
+                            ui.painter().image(
+                                texture,
+                                mark_rect,
+                                egui::Rect::from_min_max(
+                                    egui::pos2(0.0, 0.0),
+                                    egui::pos2(1.0, 1.0),
+                                ),
                                 t3_theme::LIGHT.text_muted,
-                                1.6,
                             );
-                            ui.label(
-                                RichText::new(subtitle)
-                                    .size(11.0)
-                                    .color(t3_theme::LIGHT.text_muted),
-                            );
-                        });
+                        }
+                        if row_response.hovered() {
+                            ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
+                        }
+                        if row_response.clicked() {
+                            clicked_thread = Some(thread.id);
+                        }
+                    }
+                    let rows_bottom = ui.cursor().top();
+                    if rows_bottom > rows_top + 4.0 {
+                        let card_rect = egui::Rect::from_min_max(
+                            egui::pos2(card_left, rows_top - 4.0),
+                            egui::pos2(card_right, rows_bottom + 4.0),
+                        );
+                        let pal = t3_theme::LIGHT;
+                        ui.painter().set(
+                            card_fill,
+                            egui::Shape::rect_filled(
+                                card_rect,
+                                egui::CornerRadius::same(10),
+                                Color32::WHITE,
+                            ),
+                        );
+                        ui.painter().set(
+                            card_edge,
+                            egui::Shape::rect_stroke(
+                                card_rect,
+                                egui::CornerRadius::same(10),
+                                t3_theme::hairline(&pal),
+                                egui::StrokeKind::Inside,
+                            ),
+                        );
                     }
                     if found == 0 && !query.is_empty() { ui.label("No matching threads"); }
                     if self.settled_shelf_expanded {

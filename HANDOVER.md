@@ -2441,3 +2441,35 @@ id 2) has no messages at all, and neither thread is archived, snoozed or
 pinned. So the one-row sidebar is the fixture, not the sidebar: a thread with
 no messages is not listed. Before redoing the row card, seed a second thread
 that has messages so the capture shows two rows.
+
+## Run 18: sidebar card and project row
+
+Two fixture traps cost most of the first half of this run and are now recorded.
+
+1. `scripts/parity/clickcap.py` launches the desktop with
+   `RUN12_URL=http://127.0.0.1:54499` and `--data-dir /tmp/popdesk`. A capture
+   against the isolated history fixture on 54691 needs
+   `RUN12_URL=http://127.0.0.1:54691` in front of the command, otherwise the
+   frame comes from whatever serves 54499 and the seeded threads never appear.
+2. The fixture's second thread had no messages, so the list showed one row and
+   I wrongly blamed the row rewrite for it. Seeded two messages into thread 2
+   (messages table: thread_id, role, text, created_at in seconds) and both rows
+   appear.
+
+Also: a build killed at the 115 s tool limit leaves its cargo holding the build
+lock, and the next build then blocks for minutes. Builds here now take about
+3 m 45 s, so launch detached and poll for `/bin/cargo build` to clear rather
+than waiting in the foreground.
+
+Built this run: the sidebar head is a single white card (fill 255, hairline
+edge, radius 10) wrapping a project row and the thread rows. Project row is
+16x16 avatar tile at x18..33 with initials in the accent colour, name at 14 px,
+age right-aligned; add-project appears in place of the age on hover. Thread
+rows keep title, cloud mark, environment label and model mark, with chip fill
+on the open row. At 1100 the card top is y103 in both, the avatar is 1 px high
+of the reference, verified on binary 8b1c6d09 with two rows and 0 invariant
+failures.
+
+Still open on this element: the selected row's fill is our chip grey where the
+reference looks lighter, and the reference's project row may show a favicon
+instead of initials when the project has one (not tested).

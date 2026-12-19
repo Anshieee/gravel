@@ -3202,3 +3202,23 @@ Probes are opt-in: `GRAVEL_MUTATE_PROBE=1` writes `/tmp/mutate-probe.log`,
 `GRAVEL_SEND_PROBE=1` writes `/tmp/send-probe.log`.
 
 Not started: the Archived settings page.
+
+## Run 48: queue verified, Ctrl+Enter still not firing
+
+Queue, verified: with a run in flight, two prompts sent in a row both came back
+`queued_id: 1` and `queued_id: 2`, the thread payload showed
+`queue [{id:1,prompt:"queue A"},{id:2,prompt:"queue B"}]` while running, and both
+then ran and finished in order with the queue empty afterwards. Sending while a
+run is active queues; the queue drains itself. That is the behaviour T3 has.
+
+Ctrl+Enter, measured and still broken:
+- The check used the composer frame's inner response, which never reports focus.
+  It now uses the text edit's own response, stored on the app
+  (`composer_edit_focused`), and the send probe confirms `edit_focused=true`.
+- With `edit_focused=true can_send=true`, Ctrl+Enter still produces no mutation,
+  while the send arrow produces one immediately. Plain Enter does reach the
+  widget (typing `line1`, Enter, `line2` renders two lines).
+- Most likely explanation, not yet proven: xdotool's `key ctrl+Return` presses
+  and releases Control within the same frame, so the frame that sees Return has
+  no ctrl modifier. The next step is a keydown/sleep/keyup combo in the harness,
+  not another change in the app.

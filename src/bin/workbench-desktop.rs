@@ -2799,6 +2799,10 @@ struct DesktopApp {
     header_details_open: bool,
     header_terminal_open: bool,
     header_workspace_open: bool,
+    /// Whether the composer's text edit itself holds focus. The frame's inner
+    /// response never reports focus, so the Ctrl+Enter check used to test the
+    /// wrong widget and could never fire.
+    composer_edit_focused: bool,
     sidebar_visible: bool,
     sidebar_search: String,
     sidebar_search_index: usize,
@@ -2981,6 +2985,7 @@ impl DesktopApp {
             header_details_open: false,
             header_terminal_open: false,
             header_workspace_open: false,
+            composer_edit_focused: false,
             sidebar_visible: true,
             sidebar_search: String::new(),
             sidebar_search_index: 0,
@@ -9426,7 +9431,7 @@ fn t3_accent_button(ui: &mut egui::Ui, label: &str, pal: &t3_theme::Palette) -> 
                 use std::io::Write as _;
                 let _ = writeln!(
                     f,
-                    "empty={empty} can_send={can_send} sendable={} ready={} origin={} token={} source={:?} connected={} busy_connect={} busy_send={}",
+                    "empty={empty} can_send={can_send} sendable={} ready={} origin={} token={} source={:?} connected={} busy_connect={} busy_send={} edit_focused={}",
                     self.sendable(),
                     self.ready(),
                     self.origin.is_some(),
@@ -9435,6 +9440,7 @@ fn t3_accent_button(ui: &mut egui::Ui, label: &str, pal: &t3_theme::Palette) -> 
                     self.connected,
                     self.busy("connect"),
                     self.busy("send"),
+                    self.composer_edit_focused,
                 );
             }
         }
@@ -9464,15 +9470,17 @@ fn t3_accent_button(ui: &mut egui::Ui, label: &str, pal: &t3_theme::Palette) -> 
                 let resp = ui.scope(|ui| {
                     // TextEdit applies weak_text_color over the hint's RichText colour.
                     ui.visuals_mut().weak_text_color = Some(composer_muted);
-                    ui.add_enabled(
+                    let edit = ui.add_enabled(
                         !thread.archived,
                         egui::TextEdit::multiline(&mut self.composer)
                             .frame(egui::Frame::NONE)
                             .hint_text(RichText::new("Ask anything. @ files, $ skills, / commands").size(14.0))
                             .desired_rows(2)
                             .desired_width(f32::INFINITY),
-                    )
-                }).inner;
+                    );
+                    edit
+                })
+                .inner;
                 ui.add_space(14.0);
                 ui.horizontal(|ui| {
                     let (r, _) = ui.allocate_exact_size(egui::vec2(18.0, 18.0), egui::Sense::hover());
@@ -9591,6 +9599,7 @@ fn t3_accent_button(ui: &mut egui::Ui, label: &str, pal: &t3_theme::Palette) -> 
                 }
                 resp
             });
+        self.composer_edit_focused = composer_frame.inner.has_focus();
         let edit_response = composer_frame.inner;
         // The pill sits 22 px above the composer's top edge; the composer is
         // laid out after the transcript, so this is read a frame later.
@@ -9605,7 +9614,7 @@ fn t3_accent_button(ui: &mut egui::Ui, label: &str, pal: &t3_theme::Palette) -> 
             self.try_send_composer(ctx);
         }
 
-        let ctrl_enter = edit_response.has_focus()
+        let ctrl_enter = self.composer_edit_focused
             && ctx.input(|input| {
                 input.key_pressed(egui::Key::Enter)
                     && (input.modifiers.ctrl || input.modifiers.command)

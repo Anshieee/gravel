@@ -3412,3 +3412,22 @@ holding the linked issue).
 Still open on this surface: the issue rows lay out wider than the panel, so a long
 title runs past the window edge instead of ellipsizing, and the Link action sits at
 the very right edge of the window. That is a layout defect, not a linking one.
+
+## Terminal resize: proven at two window sizes (Dec 19)
+
+Before the grid, stty size returned 24 80 at every window size because the
+desktop printed the PTY snapshot as text and never told the PTY its size.
+
+With the vt100 grid in place, the same command in the same session reports:
+
+- window 1100x780: 24 rows, 115 columns (run107/run108)
+- window 900x700: 24 rows, 88 columns (run112)
+
+So the panel measures the monospace cell, derives rows and columns from its own
+rect, and sends that size to POST /api/v1/threads/{id}/terminal/session as
+operation resize; the shell sees the change.
+
+Honest limit: the surface caps at 24 rows so it cannot swallow the panel and
+push its own input row off the page, so these two window sizes differ in columns
+but not rows. Filling the panel height (and moving the input row into a bottom
+bar the way T3 does) is the next step on this surface.

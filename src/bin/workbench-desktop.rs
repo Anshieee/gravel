@@ -10055,7 +10055,10 @@ fn t3_footer(
             (galley.size().x.max(1.0), fonts.row_height(&font))
         });
         let width = ui.available_width().max(cell_width * 20.0);
-        let height = ui.available_height().clamp(cell_height * 8.0, cell_height * 40.0);
+        // A terminal that swallows the whole panel pushes its own input row off
+        // the bottom of the page, so the surface stops at a normal 24 rows and
+        // takes less when the panel is short.
+        let height = (cell_height * 24.0).min(ui.available_height().max(cell_height * 8.0));
         let cols = ((width / cell_width).floor() as i64).clamp(20, 500) as u16;
         let rows = ((height / cell_height).floor() as i64).clamp(4, 500) as u16;
 

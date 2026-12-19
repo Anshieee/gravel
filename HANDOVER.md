@@ -2564,3 +2564,29 @@ Fixture note: the seeded history fixture now carries a third message in thread 1
 holding a rust fence, which is what the fence capture opens on.
 
 Tally: 23 of 25 elements, unit 1 at 14 of 14, unit 2 at 9 of 11.
+
+## Run 20, palette closed: pierre-light
+
+The fence palette is no longer a lookalike. T3 highlights with Shiki and its
+light code theme is `pierre-light`, shipped inside the app bundle as
+`/tmp/t3app-arm/t3-0.1.16-linux-arm64/client/assets/pierre-light-D3X6mB5a.js`,
+where the whole theme is a JSON string inside `JSON.parse(...)` (`editor.
+background` #ffffff, `editor.foreground` #0a0a0a, 248 token colours). The
+script that converts it to a TextMate plist is `/tmp/run20_theme.py`; the output
+is committed at `assets/themes/pierre-light.tmTheme` and loaded with
+`ThemeSet::load_from_reader` inside `DesktopApp::code_theme`, with syntect's
+InspiredGitHub only as a fallback.
+
+That is a stronger source than a frame for values, because a frame can only be
+sampled where glyphs happen to land. What is still open is a pixel comparison of
+our rendered fence against a T3 render of the same code: the Electron runtime
+that used to run the T3 bundle is gone (HANDOVER:2020-2028), so standing T3 up
+again needs its data-dir format. With the theme in hand the colours should now
+agree token for token; what a frame would add is the block's own padding and
+line spacing.
+
+Also changed: the header ink is `color-mix(foreground 72%)` over the block fill
+= 78/78/78, not the earlier 84/82/82.
+
+Tally stays 23 of 25 with this correction (the fence is credited on T3's own
+token colours now, not on a lookalike).

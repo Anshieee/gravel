@@ -6812,19 +6812,29 @@ fn syntax_set() -> &'static syntect::parsing::SyntaxSet {
 fn code_theme() -> &'static syntect::highlighting::Theme {
     static TH: std::sync::OnceLock<syntect::highlighting::Theme> = std::sync::OnceLock::new();
     TH.get_or_init(|| {
-        let set = syntect::highlighting::ThemeSet::load_defaults();
-        set.themes
-            .get("InspiredGitHub")
-            .or_else(|| set.themes.values().next())
-            .cloned()
-            .unwrap_or_default()
+        // T3 highlights with Shiki and its light code theme is `pierre-light`.
+        // The theme file here is that theme converted from the client bundle
+        // (assets/pierre-light-D3X6mB5a.js, 248 token colours, editor
+        // background #ffffff, foreground #0a0a0a) into a TextMate plist, so
+        // syntect paints T3s own token colours rather than a lookalike theme.
+        let mut cursor =
+            std::io::Cursor::new(include_str!("../../assets/themes/pierre-light.tmTheme"));
+        syntect::highlighting::ThemeSet::load_from_reader(&mut cursor).unwrap_or_else(|_| {
+            let set = syntect::highlighting::ThemeSet::load_defaults();
+            set.themes
+                .get("InspiredGitHub")
+                .or_else(|| set.themes.values().next())
+                .cloned()
+                .unwrap_or_default()
+        })
     })
 }
 
 fn t3_code_block(ui: &mut egui::Ui, code: &str, lang: &str, pal: &t3_theme::Palette) {
     let block_fill = Color32::from_rgb(254, 254, 254);
     let block_edge = Color32::from_rgb(233, 230, 230);
-    let header_ink = Color32::from_rgb(84, 82, 82);
+    // color-mix(foreground 72%, transparent) over the block fill.
+    let header_ink = Color32::from_rgb(78, 78, 78);
     egui::Frame::NONE
         .fill(block_fill)
         .stroke(egui::Stroke::new(1.0, block_edge))

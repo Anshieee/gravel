@@ -3295,3 +3295,35 @@ Deadline note for the report: with a day left, the units that cannot be finished
 are Electron packaging, the embedded browser, device pairing, worktrees and full
 i18n coverage. The order that matters is the one he set: projects, settings,
 terminal, files, diffs, source control, forge linking.
+
+
+## Gap: dark mode (a unit, not a settings detail)
+
+Recorded Dec 19. The rebuild has one palette and only one. `src/t3_theme.rs`
+exposes `pub static LIGHT: Palette` with 25 colour fields, and the desktop reads
+`t3_theme::LIGHT` at 41 call sites in `src/bin/workbench-desktop.rs` alone, plus
+the rest of the crate. There is no dark palette, no mode switch, and no setting
+that could select one.
+
+T3 ships five built-in families - `t3-chat`, `grove`, `ocean`, `ember`, `iris` -
+each with a light **and** a dark variant, defined over 61 colour roles
+(`THEME_COLOR_ROLES` in `packages/shared/src/themePalettes.ts`, 935 lines), on
+top of a custom-theme system and CSS variables.
+
+What closing it costs:
+
+1. Widen `Palette` from 25 fields to T3's 61 roles and port ten palettes (five
+   families times two modes) from `themePalettes.ts`.
+2. Replace every `t3_theme::LIGHT` read with a runtime palette lookup: 41 sites
+   in the desktop binary, more in the shared modules. This is the part that
+   cannot be done with a search and replace, because several call sites colour
+   hand-painted glyphs and measured rules.
+3. Add the theme setting, its persistence, and the Appearance page: family
+   picker, light/dark/system mode, and the preview T3 draws per family.
+4. Re-measure the parity captures in both modes. Every geometry and colour
+   measurement we hold was taken against the light palette, so dark is a second
+   measurement pass over all 25 catalogued elements, not a spot check.
+
+Realistically two to three full runs plus a re-measure pass. It cannot land
+before tomorrow night, and it should not be attempted as a settings detail: it
+touches every surface in the app.

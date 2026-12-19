@@ -7687,6 +7687,12 @@ fn t3_footer(
                     );
                     ui.add_space(10.0);
                     for section in SettingsSection::ALL {
+                        // T3's nav separates its groups with space alone where
+                        // the heading is hidden; General sits in Preferences and
+                        // Archive in More.
+                        if matches!(section, SettingsSection::Archive) {
+                            ui.add_space(12.0);
+                        }
                         let selected = self.settings_section == section;
                         let (rect, response) = ui.allocate_exact_size(
                             egui::vec2(186.0, 28.0),
@@ -10154,7 +10160,11 @@ impl egui_software_backend::App for DesktopApp {
                     .show(ctx, |ui| self.ui_terminal_panel(ui, ctx, id, &cwd, archived));
             }
         }
-        if self.selected_thread.is_some() && self.workspace_tab == WorkspaceTab::Chat {
+        // A settings page is a full-page route in T3: no composer under it.
+        if self.selected_thread.is_some()
+            && self.workspace_tab == WorkspaceTab::Chat
+            && matches!(self.page, WorkspacePage::Thread)
+        {
             egui::TopBottomPanel::bottom("composer_panel")
                 // Same as the top bar: egui's panel separator would paint a
                 // hairline at the panel's edge (y=642 at 1100x780), and T3 has

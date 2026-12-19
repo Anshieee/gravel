@@ -7981,7 +7981,9 @@ fn t3_footer(
                     if flag("shiftKey") {
                         parts.push("Shift");
                     }
-                    if flag("modifierKey") {
+                    // The server spells the platform modifier `modKey`; older
+                    // payloads used `modifierKey`.
+                    if flag("modKey") || flag("modifierKey") {
                         parts.push("Mod");
                     }
                     let key = shortcut.get("key").and_then(|v| v.as_str()).unwrap_or("");

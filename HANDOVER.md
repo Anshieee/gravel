@@ -1,5 +1,37 @@
 # Handover
 
+## Run 16 (Dec 20): source control becomes a unit, and the build trap that cost a night
+
+Unit 11 is closed in `scripts/parity/FUNCTIONAL-UNITS.md` at `real`, driven in
+the app rather than by curl: stage, commit, push, unstage, list branches and
+switch branch were each clicked and each left its evidence in the fixture repo
+`/tmp/forge-fixture` (`M  README.md` -> ` M`, `1f7b9e6` on the bare remote at
+`/tmp/fixture-remote.git`, `## parity-probe` after the switch).
+
+What that batch added, all behind one lib rebuild:
+
+- `Unstage path` next to `Stage path`, backed by `src/workspace.rs::unstage`
+  (`git restore --staged`) and `GitOperation::Unstage` in `src/panels.rs`.
+- A `Branch` row with `Switch branch` and `List branches`, backed by
+  `src/workspace.rs::switch_branch` / `branches` and
+  `GitOperation::Switch` / `GitOperation::Branches`.
+- `send_upstream_request` and `pull_requests_diff` for the PR diff surface, and
+  `ui_diff_block` to draw a multi-file patch.
+
+Build lesson, written down because it cost a whole run: one target directory per
+feature set (`CARGO_TARGET_DIR=target-server` for the server-only half), never
+`SIGSTOP` a build to serialise two of them (a stopped cargo keeps the lock, so
+the other one just waits and looks slow), and never kill-and-restart (the orphan
+`rustc` keeps competing for the same cores). `CARGO_BUILD_JOBS=2` on this box.
+
+Fixture rule that keeps fake data out of product code: the forge answers come
+from `/tmp/fakebin/gh` on `PATH` plus `WORKBENCH_FAKE_AGENT=1`, never from a
+branch inside the workbench. A canned PR patch was committed (`002d781`) and
+reverted for exactly that reason.
+
+Open next: the project-removal route and its sidebar control (unit 14), then
+Settings sidebar grouping, then the scheduled-tasks and devices panels.
+
 
 ## Run 10 (Dec 13): the table column rule lands, and the outer border goes
 

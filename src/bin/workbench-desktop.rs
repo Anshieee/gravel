@@ -1180,8 +1180,11 @@ impl MutationSpec {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum WorkspaceKind {
     GitStage,
+    GitUnstage,
     GitCommit,
     GitPush,
+    GitSwitch,
+    GitBranches,
     FileSave,
     TerminalOpen,
     TerminalInput,
@@ -1196,9 +1199,12 @@ enum WorkspaceKind {
 impl WorkspaceKind {
     fn key(self) -> &'static str {
         match self {
-            WorkspaceKind::GitStage | WorkspaceKind::GitCommit | WorkspaceKind::GitPush => {
-                "git_action"
-            }
+            WorkspaceKind::GitStage
+            | WorkspaceKind::GitUnstage
+            | WorkspaceKind::GitCommit
+            | WorkspaceKind::GitPush
+            | WorkspaceKind::GitSwitch
+            | WorkspaceKind::GitBranches => "git_action",
             WorkspaceKind::FileSave => "file_save",
             WorkspaceKind::TerminalOpen
             | WorkspaceKind::TerminalInput
@@ -2552,6 +2558,57 @@ async fn execute_workspace_mutation(
             .await?;
             Ok(with_output("Path staged", out.output))
         }
+        WorkspaceKind::GitUnstage => {
+            let out: OutputData = body_json(
+                send_request_multi(
+                    client,
+                    Method::POST,
+                    origin,
+                    token,
+                    format!("/threads/{id}/git"),
+                    Vec::new(),
+                    Some(serde_json::json!({ "operation": "unstage", "value": spec.value })),
+                    None,
+                )
+                .await?,
+            )
+            .await?;
+            Ok(with_output("Path unstaged", out.output))
+        }
+        WorkspaceKind::GitSwitch => {
+            let out: OutputData = body_json(
+                send_request_multi(
+                    client,
+                    Method::POST,
+                    origin,
+                    token,
+                    format!("/threads/{id}/git"),
+                    Vec::new(),
+                    Some(serde_json::json!({ "operation": "switch", "value": spec.value })),
+                    None,
+                )
+                .await?,
+            )
+            .await?;
+            Ok(with_output("Branch switched", out.output))
+        }
+        WorkspaceKind::GitBranches => {
+            let out: OutputData = body_json(
+                send_request_multi(
+                    client,
+                    Method::POST,
+                    origin,
+                    token,
+                    format!("/threads/{id}/git"),
+                    Vec::new(),
+                    Some(serde_json::json!({ "operation": "branches", "value": "" })),
+                    None,
+                )
+                .await?,
+            )
+            .await?;
+            Ok(with_output("Branches listed", out.output))
+        }
         WorkspaceKind::GitCommit => {
             let out: OutputData = body_json(
                 send_request_multi(
@@ -3307,6 +3364,8 @@ struct DesktopApp {
     git_view: Option<GitView>,
     git_thread: Option<i64>,
     git_stage_path: String,
+    git_branch: String,
+    git_branch_list: String,
     git_commit_message: String,
     git_output: Option<String>,
 
@@ -3497,6 +3556,8 @@ impl DesktopApp {
             git_view: None,
             git_thread: None,
             git_stage_path: String::new(),
+            git_branch: String::new(),
+            git_branch_list: String::new(),
             git_commit_message: String::new(),
             git_output: None,
             files_path: ".".to_owned(),
@@ -4223,6 +4284,8 @@ impl DesktopApp {
         self.git_stage_path.clear();
         self.git_commit_message.clear();
         self.git_output = None;
+        self.git_branch.clear();
+        self.git_branch_list.clear();
         self.files_path = ".".to_owned();
         self.files_entries.clear();
         self.files_loaded_thread = None;
@@ -4700,7 +4763,7 @@ impl DesktopApp {
                             self.error = None;
                             self.notice = Some(outcome.note.clone());
                             match kind {
-                                WorkspaceKind::GitStage => {
+                                WorkspaceKind::GitStage | WorkspaceKind::GitUnstage => {
                                     self.git_stage_path.clear();
                                     self.git_output = Some(
                                         outcome
@@ -4709,6 +4772,22 @@ impl DesktopApp {
                                             .unwrap_or_else(|| outcome.note.clone()),
                                     );
                                     self.fetch_git(ctx, thread_id);
+                                }
+                                WorkspaceKind::GitSwitch => {
+                                    self.git_branch.clear();
+                                    self.git_output = Some(
+                                        outcome
+                                            .output
+                                            .clone()
+                                            .unwrap_or_else(|| outcome.note.clone()),
+                                    );
+                                    self.fetch_git(ctx, thread_id);
+                                }
+                                WorkspaceKind::GitBranches => {
+                                    self.git_branch_list = outcome
+                                        .output
+                                        .clone()
+                                        .unwrap_or_else(|| outcome.note.clone());
                                 }
                                 WorkspaceKind::GitCommit => {
                                     self.git_commit_message.clear();
@@ -5134,6 +5213,42 @@ impl DesktopApp {
         }
         let mut spec = WorkspaceSpec::new(WorkspaceKind::GitStage, thread_id);
         spec.value = path.to_owned();
+        self.workspace_mutate(ctx, spec);
+    }
+
+    fn try_git_unstage(&mut self, ctx: &egui::Context) {
+        let Some(thread_id) = self.selected_thread else {
+            return;
+        };
+        let path = self.git_stage_path.trim();
+        if path.is_empty() || path.len() > 4096 || path.contains('\0') {
+            self.set_error("Enter a workspace-relative path to unstage (1 to 4096 bytes, no NUL).");
+            return;
+        }
+        let mut spec = WorkspaceSpec::new(WorkspaceKind::GitUnstage, thread_id);
+        spec.value = path.to_owned();
+        self.workspace_mutate(ctx, spec);
+    }
+
+    fn try_git_switch(&mut self, ctx: &egui::Context) {
+        let Some(thread_id) = self.selected_thread else {
+            return;
+        };
+        let branch = self.git_branch.trim().to_owned();
+        if branch.is_empty() {
+            self.set_error("Enter the branch to switch to.");
+            return;
+        }
+        let mut spec = WorkspaceSpec::new(WorkspaceKind::GitSwitch, thread_id);
+        spec.value = branch;
+        self.workspace_mutate(ctx, spec);
+    }
+
+    fn try_git_branches(&mut self, ctx: &egui::Context) {
+        let Some(thread_id) = self.selected_thread else {
+            return;
+        };
+        let spec = WorkspaceSpec::new(WorkspaceKind::GitBranches, thread_id);
         self.workspace_mutate(ctx, spec);
     }
 
@@ -10116,6 +10231,18 @@ fn t3_footer(
         if stage_clicked || (stage_entered && !actions_disabled) {
             self.try_git_stage(ctx);
         }
+        // T3 offers both directions on a path; the same field serves both.
+        if ui
+            .add_enabled(
+                !actions_disabled
+                    && !self.git_stage_path.trim().is_empty()
+                    && !self.busy("git_action"),
+                egui::Button::new("Unstage path"),
+            )
+            .clicked()
+        {
+            self.try_git_unstage(ctx);
+        }
 
         ui.label("Commit message (staged changes only)");
         ui.add_enabled(
@@ -10145,6 +10272,39 @@ fn t3_footer(
             .clicked()
         {
             self.try_git_push(ctx);
+        }
+
+        ui.label("Branch");
+        ui.horizontal_wrapped(|ui| {
+            ui.add_enabled(
+                !actions_disabled,
+                egui::TextEdit::singleline(&mut self.git_branch).id_salt("git_branch")
+                    .hint_text("feature/my-branch")
+                    .desired_width(360.0),
+            );
+            if ui
+                .add_enabled(
+                    !actions_disabled
+                        && !self.git_branch.trim().is_empty()
+                        && !self.busy("git_action"),
+                    egui::Button::new("Switch branch"),
+                )
+                .clicked()
+            {
+                self.try_git_switch(ctx);
+            }
+            if ui
+                .add_enabled(
+                    !actions_disabled && !self.busy("git_action"),
+                    egui::Button::new("List branches"),
+                )
+                .clicked()
+            {
+                self.try_git_branches(ctx);
+            }
+        });
+        if !self.git_branch_list.trim().is_empty() {
+            ui_code_block(ui, "git_branches", "Branches", &self.git_branch_list, 120.0);
         }
 
         ui_code_block(ui, "git_diff", "Diff", &view.diff, 260.0);

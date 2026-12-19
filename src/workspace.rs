@@ -113,6 +113,71 @@ pub async fn diff_opts(cwd: &Path, ignore_whitespace: bool) -> Result<String> {
 }
 
 /// Stage a single path (`git add -- <path>`). `path` is relative to `cwd`.
+/// Take a path back out of the index, the way T3's unstage does. The path is
+/// validated exactly as staging's is, because both end up in a git argv.
+pub async fn unstage(cwd: &Path, path: &str) -> Result<String> {
+    validate_stage_path(path)?;
+    let out = run_git_text(
+        cwd,
+        "git restore --staged",
+        &[
+            "restore".to_string(),
+            "--staged".to_string(),
+            "--".to_string(),
+            path.to_string(),
+        ],
+        GIT_TIMEOUT,
+    )
+    .await?;
+    let text = out.stdout.trim();
+    if text.is_empty() {
+        Ok(format!("unstaged: {path}"))
+    } else {
+        Ok(finish_text(out))
+    }
+}
+
+/// Switch the working tree to an existing branch.
+pub async fn switch_branch(cwd: &Path, branch: &str) -> Result<String> {
+    let branch = branch.trim();
+    if branch.is_empty()
+        || branch.len() > 255
+        || branch.contains('\0')
+        || branch.starts_with('-')
+        || branch.chars().any(char::is_whitespace)
+    {
+        bail!("Enter a branch name to switch to (1 to 255 bytes, no spaces, no leading dash).");
+    }
+    let out = run_git_text(
+        cwd,
+        "git switch",
+        &["switch".to_string(), branch.to_string()],
+        GIT_TIMEOUT,
+    )
+    .await?;
+    let text = out.stdout.trim();
+    if text.is_empty() {
+        Ok(format!("switched to {branch}"))
+    } else {
+        Ok(finish_text(out))
+    }
+}
+
+/// The repository's local branch names, one per line, for the branch picker.
+pub async fn branches(cwd: &Path) -> Result<String> {
+    let out = run_git_text(
+        cwd,
+        "git branch",
+        &[
+            "branch".to_string(),
+            "--format=%(refname:short)".to_string(),
+        ],
+        GIT_TIMEOUT,
+    )
+    .await?;
+    Ok(finish_text(out))
+}
+
 pub async fn stage(cwd: &Path, path: &str) -> Result<String> {
     validate_stage_path(path)?;
     let out = run_git_text(

@@ -1260,8 +1260,11 @@ async fn git_json(
 #[serde(rename_all = "snake_case")]
 enum GitOperation {
     Stage,
+    Unstage,
     Commit,
     Push,
+    Switch,
+    Branches,
 }
 
 #[derive(Deserialize)]
@@ -1285,8 +1288,11 @@ async fn run_git(thread: &Thread, action: GitAction) -> PanelResult<Output> {
     let cwd = Path::new(&thread.cwd);
     let output = match action.operation {
         GitOperation::Stage => workspace::stage(cwd, &action.value).await,
+        GitOperation::Unstage => workspace::unstage(cwd, &action.value).await,
         GitOperation::Commit => workspace::commit(cwd, &action.value).await,
         GitOperation::Push => workspace::push(cwd).await,
+        GitOperation::Switch => workspace::switch_branch(cwd, &action.value).await,
+        GitOperation::Branches => workspace::branches(cwd).await,
     }
     .map_err(ApiError::operation)?;
     Ok(Output { output })

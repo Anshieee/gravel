@@ -8102,9 +8102,13 @@ fn t3_footer(
         }
         for (label, value) in facts {
             ui.horizontal(|ui| {
-                ui.add_sized(
-                    [200.0, 18.0],
-                    egui::Label::new(RichText::new(label).size(13.0).color(pal.text_muted)),
+                // add_sized centres its child; T3 left-aligns the label column.
+                ui.allocate_ui_with_layout(
+                    egui::vec2(200.0, 18.0),
+                    egui::Layout::left_to_right(egui::Align::Center),
+                    |ui| {
+                        ui.label(RichText::new(label).size(13.0).color(pal.text_muted));
+                    },
                 );
                 ui.label(RichText::new(value).size(13.0).color(pal.text));
             });
@@ -8145,41 +8149,41 @@ fn t3_footer(
                 .and_then(|v| v.as_str())
                 .unwrap_or("");
             ui.horizontal(|ui| {
-                ui.add_sized(
-                    [70.0, 18.0],
-                    egui::Label::new(
+                for (width, text) in [
+                    (
+                        70.0,
                         RichText::new(pid.to_string())
                             .size(12.0)
                             .monospace()
                             .color(pal.text_muted),
                     ),
-                );
-                ui.add_sized(
-                    [70.0, 18.0],
-                    egui::Label::new(
+                    (
+                        70.0,
                         RichText::new(format!("{cpu:.1}%"))
                             .size(12.0)
                             .monospace()
                             .color(pal.text),
                     ),
-                );
-                ui.add_sized(
-                    [80.0, 18.0],
-                    egui::Label::new(
+                    (
+                        80.0,
                         RichText::new(format!("{:.0} MB", rss as f64 / 1_048_576.0))
                             .size(12.0)
                             .monospace()
                             .color(pal.text),
                     ),
-                );
-                ui.add_sized(
-                    [70.0, 18.0],
-                    egui::Label::new(
-                        RichText::new(status)
-                            .size(12.0)
-                            .color(pal.text_muted),
+                    (
+                        70.0,
+                        RichText::new(status).size(12.0).color(pal.text_muted),
                     ),
-                );
+                ] {
+                    ui.allocate_ui_with_layout(
+                        egui::vec2(width, 18.0),
+                        egui::Layout::left_to_right(egui::Align::Center),
+                        |ui| {
+                            ui.label(text);
+                        },
+                    );
+                }
                 ui.label(RichText::new(command).size(12.0).monospace().color(pal.text));
             });
         }

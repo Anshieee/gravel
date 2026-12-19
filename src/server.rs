@@ -342,6 +342,10 @@ impl Server {
                 get(|| async { Json(environment_json()) }),
             )
             .route("/api/v1/projects", get(projects).post(project_json))
+            .route(
+                "/api/v1/projects/{id}",
+                axum::routing::delete(delete_project_json),
+            )
             .route("/api/v1/threads", get(threads).post(thread_json))
             .route("/api/v1/usage/summary", get(usage_summary))
             .route("/api/v1/update", get(update_status))
@@ -2892,6 +2896,24 @@ async fn project_json(
     Json(form): Json<NewProject>,
 ) -> WebResult<impl IntoResponse> {
     Ok((StatusCode::CREATED, Json(app.add_project(form).await?)))
+}
+
+/// Remove a project the way T3's Projects > Danger row does: the project entry
+/// and its threads are deleted, the files on disk are not touched. This is the
+/// `project.delete` mutation with `force: true`, which is what the web settings
+/// page already calls; the desktop needs it because it has no HTML form.
+async fn delete_project_json(
+    State(app): State<App>,
+    RoutePath(id): RoutePath<i64>,
+) -> WebResult<impl IntoResponse> {
+    match app.store.delete_project_forced(id).map_err(ApiError::operation)? {
+        Some(project) => Ok(Json(json!({
+            "id": project.id,
+            "title": project.name,
+            "deleted": true,
+        }))),
+        None => Err(ApiError::missing(format!("No project with id {id}."))),
+    }
 }
 
 async fn thread_json(

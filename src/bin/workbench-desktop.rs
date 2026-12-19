@@ -1101,6 +1101,7 @@ fn absolutize(path: &str) -> std::result::Result<String, String> {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum MutationKind {
     AddProject,
+    RemoveProject,
     AddThread,
     Send,
     Cancel,
@@ -1118,6 +1119,7 @@ impl MutationKind {
     fn key(self) -> &'static str {
         match self {
             MutationKind::AddProject => "add_project",
+            MutationKind::RemoveProject => "remove_project",
             MutationKind::AddThread => "add_thread",
             MutationKind::Send => "send",
             MutationKind::Cancel => "cancel",
@@ -1145,6 +1147,8 @@ struct MutationSpec {
     approval: Option<workbench::provider::ApprovalDecision>,
     project_path: String,
     project_name: Option<String>,
+    /// Project targeted by [`MutationKind::RemoveProject`].
+    project_id: i64,
     thread_project: i64,
     title: String,
     provider: String,
@@ -1165,6 +1169,7 @@ impl MutationSpec {
             approval: None,
             project_path: String::new(),
             project_name: None,
+            project_id: 0,
             thread_project: 0,
             title: String::new(),
             provider: String::new(),
@@ -2859,6 +2864,31 @@ async fn execute_mutation(
                 thread_id: None,
             })
         }
+        MutationKind::RemoveProject => {
+            // T3's Projects > Danger row deletes with `force: true`: the
+            // project entry and its threads go, the files on disk stay.
+            let id = spec.project_id;
+            send_request(
+                client,
+                Method::DELETE,
+                origin,
+                token,
+                format!("/projects/{id}"),
+                None,
+                None,
+            )
+            .await?;
+            let name = spec
+                .project_name
+                .clone()
+                .filter(|name| !name.trim().is_empty())
+                .unwrap_or_else(|| format!("project {id}"));
+            Ok(Outcome {
+                note: format!("Project removed: {name}"),
+                project_id: Some(id),
+                thread_id: None,
+            })
+        }
         MutationKind::AddThread => {
             let body = serde_json::json!({
                 "project_id": spec.thread_project,
@@ -3186,14 +3216,16 @@ enum WorkspacePage {
 enum SettingsSection {
     General,
     Keybindings,
+    Projects,
     Diagnostics,
     Archive,
 }
 
 impl SettingsSection {
-    const ALL: [SettingsSection; 4] = [
+    const ALL: [SettingsSection; 5] = [
         SettingsSection::General,
         SettingsSection::Keybindings,
+        SettingsSection::Projects,
         SettingsSection::Diagnostics,
         SettingsSection::Archive,
     ];
@@ -3202,6 +3234,7 @@ impl SettingsSection {
         match self {
             SettingsSection::General => "General",
             SettingsSection::Keybindings => "Keybindings",
+            SettingsSection::Projects => "Projects",
             SettingsSection::Diagnostics => "Diagnostics",
             SettingsSection::Archive => "Archive",
         }
@@ -3341,6 +3374,9 @@ struct DesktopApp {
     /// page after both were opened.
     page: WorkspacePage,
     settings_section: SettingsSection,
+    /// Project whose Danger row asked to be removed; the confirm window reads
+    /// this and nothing is deleted until it is confirmed.
+    project_remove_confirm: Option<i64>,
     /// Effective keybindings for the settings page: command, shortcut, when.
     keybindings: Vec<serde_json::Value>,
     keybindings_fetched: bool,
@@ -3540,6 +3576,7 @@ impl DesktopApp {
             usage: None,
             page: WorkspacePage::Thread,
             settings_section: SettingsSection::General,
+            project_remove_confirm: None,
             keybindings: Vec::new(),
             keybindings_fetched: false,
             diagnostics: None,
@@ -4917,6 +4954,33 @@ impl DesktopApp {
                                     self.new_project_name.clear();
                                     if let Some(project_id) = outcome.project_id {
                                         self.new_thread_project = Some(project_id);
+                                    }
+                                    self.refresh_lists(ctx);
+                                }
+                                MutationKind::RemoveProject => {
+                                    self.project_remove_confirm = None;
+                                    // The removal takes the project's threads
+                                    // with it, so a selection inside it cannot
+                                    // survive: fall back to the first thread
+                                    // that is left.
+                                    if let Some(removed) = outcome.project_id {
+                                        let selected_gone = self
+                                            .selected_thread
+                                            .and_then(|id| {
+                                                self.threads
+                                                    .iter()
+                                                    .find(|thread| thread.id == id)
+                                                    .map(|thread| thread.project_id == removed)
+                                            })
+                                            .unwrap_or(false);
+                                        if selected_gone {
+                                            self.selected_thread = self
+                                                .threads
+                                                .iter()
+                                                .find(|thread| thread.project_id != removed)
+                                                .map(|thread| thread.id);
+                                            self.snapshot = None;
+                                        }
                                     }
                                     self.refresh_lists(ctx);
                                 }
@@ -8509,32 +8573,59 @@ fn t3_footer(
                             .color(pal.text),
                     );
                     ui.add_space(10.0);
-                    for section in SettingsSection::ALL {
-                        // T3's nav separates its groups with space alone where
-                        // the heading is hidden; General sits in Preferences and
-                        // Archive in More.
-                        // T3's More group holds Maintenance (Diagnostics lives
-                        // under it) and Archive; Preferences ends at Keybindings.
-                        if matches!(section, SettingsSection::Diagnostics) {
+                    // T3's own nav groups, in its order: Preferences and More
+                    // hide their headings (space alone sets them apart) and
+                    // Code shows its own. A group with no page in this build
+                    // draws nothing, so the list never shows an empty heading.
+                    let groups: [(&str, bool, &[SettingsSection]); 3] = [
+                        (
+                            "Preferences",
+                            false,
+                            &[SettingsSection::General, SettingsSection::Keybindings],
+                        ),
+                        ("Code", true, &[SettingsSection::Projects]),
+                        (
+                            "More",
+                            false,
+                            &[SettingsSection::Diagnostics, SettingsSection::Archive],
+                        ),
+                    ];
+                    let mut first_group = true;
+                    for (heading, heading_visible, sections) in groups {
+                        if sections.is_empty() {
+                            continue;
+                        }
+                        if !first_group {
                             ui.add_space(12.0);
                         }
-                        let selected = self.settings_section == section;
-                        let (rect, response) = ui.allocate_exact_size(
-                            egui::vec2(186.0, 28.0),
-                            egui::Sense::click(),
-                        );
-                        if selected || response.hovered() {
-                            ui.painter().rect_filled(rect, 6.0, pal.chip);
+                        first_group = false;
+                        if heading_visible {
+                            ui.label(
+                                RichText::new(heading)
+                                    .font(t3_theme::medium(11.0))
+                                    .color(pal.text_muted),
+                            );
+                            ui.add_space(4.0);
                         }
-                        ui.painter().text(
-                            egui::pos2(rect.left() + 8.0, rect.center().y),
-                            egui::Align2::LEFT_CENTER,
-                            section.label(),
-                            egui::FontId::proportional(13.0),
-                            if selected { pal.text } else { pal.text_muted },
-                        );
-                        if response.clicked() {
-                            self.settings_section = section;
+                        for section in sections.iter().copied() {
+                            let selected = self.settings_section == section;
+                            let (rect, response) = ui.allocate_exact_size(
+                                egui::vec2(186.0, 28.0),
+                                egui::Sense::click(),
+                            );
+                            if selected || response.hovered() {
+                                ui.painter().rect_filled(rect, 6.0, pal.chip);
+                            }
+                            ui.painter().text(
+                                egui::pos2(rect.left() + 8.0, rect.center().y),
+                                egui::Align2::LEFT_CENTER,
+                                section.label(),
+                                egui::FontId::proportional(13.0),
+                                if selected { pal.text } else { pal.text_muted },
+                            );
+                            if response.clicked() {
+                                self.settings_section = section;
+                            }
                         }
                     }
                 },
@@ -8551,6 +8642,7 @@ fn t3_footer(
                         match self.settings_section {
                             SettingsSection::General => self.ui_settings_general(ui, ctx),
                         SettingsSection::Keybindings => self.ui_settings_keybindings(ui, ctx),
+                        SettingsSection::Projects => self.ui_settings_projects(ui, ctx),
                         SettingsSection::Diagnostics => self.ui_settings_diagnostics(ui, ctx),
                             SettingsSection::Archive => self.ui_archived_page_body(ui, ctx, false),
                         }
@@ -8643,6 +8735,152 @@ fn t3_footer(
                 .size(12.0)
                 .color(pal.text_muted),
         );
+    }
+
+    fn ui_settings_projects(&mut self, ui: &mut egui::Ui, ctx: &egui::Context) {
+        let pal = t3_theme::LIGHT;
+        ui.label(
+            RichText::new("Projects")
+                .font(t3_theme::medium(15.0))
+                .color(pal.text),
+        );
+        ui.add_space(4.0);
+        ui.label(
+            RichText::new("Choose a project to manage its name, icon, checkouts and actions.")
+                .size(12.0)
+                .color(pal.text_muted),
+        );
+        ui.add_space(14.0);
+        if self.projects.is_empty() {
+            ui.label(
+                RichText::new("No projects yet. Add one from the sidebar.")
+                    .size(12.5)
+                    .color(pal.text_muted),
+            );
+            return;
+        }
+        let projects = self.projects.clone();
+        for project in projects {
+            ui.label(RichText::new(&project.name).strong());
+            ui.label(
+                RichText::new(&project.path)
+                    .size(11.5)
+                    .color(pal.text_muted),
+            );
+            ui.add_space(8.0);
+            // T3's Danger section, same wording, same destructive-outline
+            // shape: the button never deletes on its own, it opens the confirm.
+            ui.label(RichText::new("Danger").strong());
+            ui.add_space(2.0);
+            ui.label(
+                RichText::new("Deletes the project entry and its threads. Files on disk are not touched.")
+                    .size(12.0)
+                    .color(pal.text_muted),
+            );
+            ui.add_space(6.0);
+            let busy = self.busy("remove_project");
+            let remove = ui.add_enabled(
+                !busy,
+                egui::Button::new(
+                    RichText::new("Remove project")
+                        .size(12.5)
+                        .color(Color32::from_rgb(185, 28, 28)),
+                )
+                .fill(Color32::TRANSPARENT)
+                .stroke(egui::Stroke::new(1.0, Color32::from_rgb(220, 38, 38))),
+            );
+            if remove.clicked() {
+                self.project_remove_confirm = Some(project.id);
+            }
+            if remove.hovered() {
+                ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
+            }
+            let _ = ctx;
+            ui.add_space(16.0);
+            ui.separator();
+            ui.add_space(12.0);
+        }
+    }
+
+    fn ui_project_remove_window(&mut self, ctx: &egui::Context) {
+        let Some(project_id) = self.project_remove_confirm else {
+            return;
+        };
+        let Some(project) = self
+            .projects
+            .iter()
+            .find(|project| project.id == project_id)
+            .cloned()
+        else {
+            self.project_remove_confirm = None;
+            return;
+        };
+        let thread_count = self
+            .threads
+            .iter()
+            .filter(|thread| thread.project_id == project_id)
+            .count();
+        let mut open = true;
+        let mut confirmed = false;
+        let mut cancelled = false;
+        egui::Window::new("Remove project")
+            .id(egui::Id::new("project_remove_confirm"))
+            .collapsible(false)
+            .resizable(false)
+            .default_width(420.0)
+            .open(&mut open)
+            .show(ctx, |ui| {
+                // T3's confirmation message, single-checkout shape.
+                ui.label(if thread_count == 0 {
+                    format!("Remove project \"{}\"?", project.name)
+                } else {
+                    format!(
+                        "Remove project \"{}\" and delete its {} thread{}?",
+                        project.name,
+                        thread_count,
+                        if thread_count == 1 { "" } else { "s" }
+                    )
+                });
+                ui.label(format!("Path: {}", project.path));
+                ui.add_space(6.0);
+                ui.label(if thread_count > 0 {
+                    "Those threads and any archived threads are deleted from T3 Code. Provider sessions are kept."
+                } else {
+                    "Any archived threads are deleted from T3 Code. Provider sessions are kept."
+                });
+                ui.label("This removes only the project entries, not the files on disk.");
+                ui.label("This action cannot be undone.");
+                ui.add_space(10.0);
+                ui.horizontal(|ui| {
+                    if ui.button("Cancel").clicked() {
+                        cancelled = true;
+                    }
+                    let busy = self.busy("remove_project");
+                    let remove = ui.add_enabled(
+                        !busy,
+                        egui::Button::new(
+                            RichText::new("Remove project")
+                                .size(12.5)
+                                .color(Color32::from_rgb(185, 28, 28)),
+                        )
+                        .fill(Color32::TRANSPARENT)
+                        .stroke(egui::Stroke::new(1.0, Color32::from_rgb(220, 38, 38))),
+                    );
+                    if remove.clicked() {
+                        confirmed = true;
+                    }
+                });
+            });
+        if cancelled || !open {
+            self.project_remove_confirm = None;
+            return;
+        }
+        if confirmed {
+            let mut spec = MutationSpec::new(MutationKind::RemoveProject);
+            spec.project_id = project_id;
+            spec.project_name = Some(project.name.clone());
+            self.mutate(ctx, spec);
+        }
     }
 
     fn ui_settings_keybindings(&mut self, ui: &mut egui::Ui, ctx: &egui::Context) {
@@ -11625,6 +11863,7 @@ impl egui_software_backend::App for DesktopApp {
             }
         }
         self.ui_awareness_window(ctx);
+        self.ui_project_remove_window(ctx);
         self.ui_palette(ctx);
         self.ui_run_diff_window(ctx);
 

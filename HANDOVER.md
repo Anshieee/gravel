@@ -3017,3 +3017,29 @@ then i18n and Electron.
 The number stays 2 of 18 because a unit only counts when the behaviour runs end
 to end in the desktop and I have driven it. Most of the rest are partial or
 server-only today, and the file says which.
+
+## Run 37: unit 1 run, not read - and archive was inverted
+
+Ran the thread actions against a live fixture (copy of the pill fixture on
+127.0.0.1:54710, two idle threads) with the desktop driven by clicks.
+
+Found and fixed a real defect: `spec.archived = restore_clicked` meant the
+Archive button sent `{"archived": false}`. The click fired, the server answered
+200, and the thread stayed exactly where it was - which is why the button looked
+dead in the frame. It is now `!restore_clicked`. After the fix, one click on
+Archive thread takes the thread out of the sidebar and the API reports it
+archived.
+
+States as run:
+- Archive: WORKS through the UI (verified by server state and an empty sidebar).
+- Restore: same path now sends archived = false; verified at the API. The UI
+  entry point is the `Show archived threads` checkbox (workbench-desktop.rs
+  around 5045), which I could not reach in a frame, so restore is not credited.
+- Pin: the route works (`POST /api/v1/threads/{id}/pin` with `{"pinned":true}`,
+  200, list shows pinned true). There is no pin control anywhere in the desktop,
+  so it cannot be run from the UI.
+- Queue start and cancel: NOT run. The fixture threads are idle and there is no
+  agent behind the fixture that produces a run, so the queue is never non-empty
+  and a run is never in flight. This is the blocker for both, and it is the same
+  blocker for cancel-while-streaming. Next run needs either a fake agent that
+  streams into a thread or a real provider wired to a scratch thread.

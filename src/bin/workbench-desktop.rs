@@ -8248,7 +8248,11 @@ fn t3_footer(
                 MutationKind::Restore
             });
             spec.thread_id = Some(selected_id);
-            spec.archived = restore_clicked;
+            // Archive asks the server for archived = true and Restore for
+            // false. This used to be `spec.archived = restore_clicked`, which
+            // sent false on every archive click: the button ran, the server
+            // answered 200, and the thread stayed exactly where it was.
+            spec.archived = !restore_clicked;
             self.mutate(ctx, spec);
         }
         if queue_start_clicked {

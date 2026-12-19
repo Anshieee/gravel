@@ -1145,6 +1145,12 @@ enum Command {
         origin: Url,
         token: Option<String>,
     },
+    /// `GET /api/v1/keybindings`: the effective bindings, defaults merged with
+    /// the stored overrides.
+    Keybindings {
+        origin: Url,
+        token: Option<String>,
+    },
     LanguageSave {
         origin: Url,
         token: Option<String>,
@@ -1231,6 +1237,7 @@ enum Msg {
     },
     Lists(std::result::Result<ListsData, String>),
     LanguageFetched(std::result::Result<String, String>),
+    Keybindings(std::result::Result<serde_json::Value, String>),
     LanguageSaved(std::result::Result<(), String>),
     Awareness(std::result::Result<Vec<AwarenessDelivery>, String>),
     Threads(std::result::Result<Vec<Thread>, String>),
@@ -1414,6 +1421,10 @@ fn spawn_command(
                             .ok_or_else(|| "server settings had no language".to_string())
                     });
                 Msg::LanguageFetched(result)
+            }
+            Command::Keybindings { origin, token } => {
+                let result = get_keybindings(&client, &origin, token.as_deref()).await;
+                Msg::Keybindings(result.map_err(|error| format!("{error:#}")))
             }
             Command::LanguageSave {
                 origin,
@@ -1943,6 +1954,26 @@ async fn get_usage(
             token,
             "/usage/summary".into(),
             Some(("days", days.to_string())),
+            None,
+        )
+        .await?,
+    )
+    .await
+}
+
+async fn get_keybindings(
+    client: &Client,
+    origin: &Url,
+    token: Option<&str>,
+) -> Result<serde_json::Value> {
+    body_json(
+        send_request(
+            client,
+            Method::GET,
+            origin,
+            token,
+            "/keybindings".into(),
+            None,
             None,
         )
         .await?,
@@ -2725,15 +2756,18 @@ enum WorkspacePage {
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum SettingsSection {
     General,
+    Keybindings,
     Archive,
 }
 
 impl SettingsSection {
-    const ALL: [SettingsSection; 2] = [SettingsSection::General, SettingsSection::Archive];
+    const ALL: [SettingsSection; 3] =
+        [SettingsSection::General, SettingsSection::Keybindings, SettingsSection::Archive];
 
     fn label(self) -> &'static str {
         match self {
             SettingsSection::General => "General",
+            SettingsSection::Keybindings => "Keybindings",
             SettingsSection::Archive => "Archive",
         }
     }
@@ -2864,6 +2898,9 @@ struct DesktopApp {
     /// page after both were opened.
     page: WorkspacePage,
     settings_section: SettingsSection,
+    /// Effective keybindings for the settings page: command, shortcut, when.
+    keybindings: Vec<serde_json::Value>,
+    keybindings_fetched: bool,
     /// Last answer from `/api/v1/update`: the pill is drawn only when the
     /// server says this build is behind the published release.
     update: Option<serde_json::Value>,
@@ -3042,6 +3079,8 @@ impl DesktopApp {
             usage: None,
             page: WorkspacePage::Thread,
             settings_section: SettingsSection::General,
+            keybindings: Vec::new(),
+            keybindings_fetched: false,
             update: None,
             usage_days: 7,
             settled_shelf_expanded: false,
@@ -3381,6 +3420,23 @@ impl DesktopApp {
             .to_owned();
         let url = value.get("url").and_then(|v| v.as_str()).map(str::to_owned);
         Some((latest, url))
+    }
+
+    fn fetch_keybindings(&mut self, ctx: &egui::Context) {
+        if self.busy("keybindings") {
+            return;
+        }
+        let Some(origin) = self.origin.clone() else {
+            return;
+        };
+        self.pending.insert("keybindings");
+        self.spawn(
+            ctx,
+            Command::Keybindings {
+                origin,
+                token: self.token.clone(),
+            },
+        );
     }
 
     fn fetch_usage(&mut self, ctx: &egui::Context) {
@@ -3820,6 +3876,15 @@ impl DesktopApp {
                             self.connected = false;
                             self.set_error(message);
                         }
+                    }
+                }
+                Msg::Keybindings(result) => {
+                    self.pending.remove("keybindings");
+                    match result {
+                        Ok(value) => {
+                            self.keybindings = value.as_array().cloned().unwrap_or_default();
+                        }
+                        Err(error) => self.error = Some(error),
                     }
                 }
                 Msg::LanguageFetched(result) => {
@@ -7725,6 +7790,7 @@ fn t3_footer(
                         ui.add_space(18.0);
                         match self.settings_section {
                             SettingsSection::General => self.ui_settings_general(ui, ctx),
+                        SettingsSection::Keybindings => self.ui_settings_keybindings(ui, ctx),
                             SettingsSection::Archive => self.ui_archived_page_body(ui, ctx, false),
                         }
                     });
@@ -7789,6 +7855,54 @@ fn t3_footer(
                 .size(12.0)
                 .color(pal.text_muted),
         );
+    }
+
+    fn ui_settings_keybindings(&mut self, ui: &mut egui::Ui, ctx: &egui::Context) {
+        let pal = t3_theme::LIGHT;
+        ui.label(
+            RichText::new("Keybindings")
+                .font(t3_theme::medium(15.0))
+                .color(pal.text),
+        );
+        ui.add_space(4.0);
+        ui.label(
+            RichText::new("Every shortcut the app resolves, defaults merged with your overrides.")
+                .size(12.0)
+                .color(pal.text_muted),
+        );
+        ui.add_space(10.0);
+        if !self.keybindings_fetched {
+            self.keybindings_fetched = true;
+            self.fetch_keybindings(ctx);
+        }
+        if self.keybindings.is_empty() {
+            if self.busy("keybindings") {
+                ui.spinner();
+            } else {
+                ui.label(
+                    RichText::new("No keybindings reported by the server.")
+                        .size(13.0)
+                        .color(pal.text_muted),
+                );
+            }
+            return;
+        }
+        let rows = self.keybindings.clone();
+        for entry in rows {
+            let command = entry.get("command").and_then(|v| v.as_str()).unwrap_or("");
+            let shortcut = entry.get("shortcut").and_then(|v| v.as_str()).unwrap_or("");
+            let when = entry.get("when").and_then(|v| v.as_str()).unwrap_or("");
+            ui.horizontal(|ui| {
+                ui.add_sized(
+                    [280.0, 18.0],
+                    egui::Label::new(RichText::new(command).size(13.0).color(pal.text)),
+                );
+                ui.label(RichText::new(shortcut).size(12.0).monospace().color(pal.text));
+                if !when.is_empty() {
+                    ui.label(RichText::new(when).size(11.0).color(pal.text_muted));
+                }
+            });
+        }
     }
 
     fn ui_archived_page(&mut self, ui: &mut egui::Ui, ctx: &egui::Context) {

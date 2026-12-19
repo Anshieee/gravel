@@ -7778,11 +7778,24 @@ fn t3_footer(
                         egui::vec2(14.0, 14.0),
                     );
                     icons::paint(ui.painter(), glyph, icons::CIRCLE_DOT, pal.text_muted, 1.6);
-                    ui.painter().text(
-                        egui::pos2(glyph.right() + 8.0, row.min.y + 5.0),
-                        egui::Align2::LEFT_TOP,
+                    // Painted text does not clip itself, so a long issue title
+                    // ran off the right edge of the lane. Lay it out to the row
+                    // width and cut it with an ellipsis the way T3 does.
+                    let mut job = egui::text::LayoutJob::single_section(
                         format!("#{} {}", issue.number, issue.title),
-                        t3_theme::medium(13.0),
+                        egui::TextFormat {
+                            font_id: t3_theme::medium(13.0),
+                            color: pal.text,
+                            ..Default::default()
+                        },
+                    );
+                    job.wrap.max_width = (row.right() - 8.0) - (glyph.right() + 8.0);
+                    job.wrap.max_rows = 1;
+                    job.wrap.overflow_character = Some('\u{2026}');
+                    let galley = ui.painter().layout_job(job);
+                    ui.painter().galley(
+                        egui::pos2(glyph.right() + 8.0, row.min.y + 5.0),
+                        galley,
                         pal.text,
                     );
                     if !issue.state.is_empty() {

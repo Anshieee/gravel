@@ -2869,3 +2869,26 @@ with `WORKBENCH_UPDATE_FEED=http://127.0.0.1:<port>/latest.json`, and the pill
 should appear at 131.5 in the footer; without the feed override the real repo
 has no releases, so the pill must be absent, which is also worth capturing as
 the default state.
+
+## Run 27: the update pill verified, the footer row credited
+
+Both states captured at 1100 on 25230144:
+
+- Fake feed: `/tmp/update-feed/latest.json` served on 127.0.0.1:54698, server
+  started with `WORKBENCH_UPDATE_FEED=http://127.0.0.1:54698/latest.json`, and
+  `GET /api/v1/update` answers `behind: true, current 0.1.0, latest 9.9.9`. The
+  footer draws the circled up arrow at 131.5 and the settings gear moves to
+  167.5 (frame run27pill).
+- Default feed: no override, the real repo has no releases, the endpoint answers
+  `behind: false, latest null`, and the pill is absent with the gear back at
+  131.5 (frame run27nopill).
+
+That is the last surface in the sidebar footer row, so the row is credited.
+Tally: 24 of 25 elements, unit 2 at 10 of 11. The only element left on the
+catalogue is the top bar right-hand actions, whose panels do not hold T3s
+content yet.
+
+Build note that finally explained the slow builds: a cargo older than a few
+minutes holds the build lock, and a new build then waits invisibly. `ps -u
+t3code -o pid,etimes,args | grep -E "bin/cargo|rustc"` and killing by pid made
+the workbench build finish in 11 minutes instead of never.

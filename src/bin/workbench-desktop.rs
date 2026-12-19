@@ -1319,6 +1319,30 @@ struct ScheduleRow {
     project_name: String,
 }
 
+/// `GET /api/v1/schedules/{id}/runs` (`ScheduleRunRow` in `src/panels.rs`).
+#[derive(Debug, Clone, serde::Deserialize)]
+struct ScheduleRunRow {
+    prompt_id: i64,
+    /// Zero when the row predates the timestamp column: unknown, not guessed.
+    #[serde(default)]
+    dispatched_at: i64,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum ScheduleActionKind {
+    Create,
+    Stop,
+}
+
+impl ScheduleActionKind {
+    fn key(self) -> &'static str {
+        match self {
+            ScheduleActionKind::Create => "schedule_create",
+            ScheduleActionKind::Stop => "schedule_stop",
+        }
+    }
+}
+
 /// `GET /api/v1/auth/devices` (`Device` in `src/devices.rs`).
 #[derive(Debug, Clone, serde::Deserialize)]
 struct DeviceRow {
@@ -1480,6 +1504,21 @@ enum Command {
         origin: Url,
         token: Option<String>,
     },
+    ScheduleRuns {
+        origin: Url,
+        token: Option<String>,
+        schedule_id: i64,
+    },
+    ScheduleAction {
+        origin: Url,
+        token: Option<String>,
+        kind: ScheduleActionKind,
+        thread_id: i64,
+        schedule_id: i64,
+        prompt: String,
+        delay_seconds: i64,
+        interval_seconds: i64,
+    },
     AccessAction {
         origin: Url,
         token: Option<String>,
@@ -1568,6 +1607,14 @@ enum Msg {
     },
     Access {
         result: std::result::Result<AccessData, String>,
+    },
+    ScheduleRuns {
+        schedule_id: i64,
+        result: std::result::Result<Vec<ScheduleRunRow>, String>,
+    },
+    ScheduleAction {
+        kind: ScheduleActionKind,
+        result: std::result::Result<String, String>,
     },
     AccessAction {
         kind: AccessActionKind,
@@ -1974,6 +2021,45 @@ fn spawn_command(
             Command::Schedules { origin, token } => {
                 let result = get_schedules(&client, &origin, token.as_deref()).await;
                 Msg::Schedules {
+                    result: result.map_err(|error| format!("{error:#}")),
+                }
+            }
+            Command::ScheduleRuns {
+                origin,
+                token,
+                schedule_id,
+            } => {
+                let result =
+                    get_schedule_runs(&client, &origin, token.as_deref(), schedule_id).await;
+                Msg::ScheduleRuns {
+                    schedule_id,
+                    result: result.map_err(|error| format!("{error:#}")),
+                }
+            }
+            Command::ScheduleAction {
+                origin,
+                token,
+                kind,
+                thread_id,
+                schedule_id,
+                prompt,
+                delay_seconds,
+                interval_seconds,
+            } => {
+                let result = run_schedule_action(
+                    &client,
+                    &origin,
+                    token.as_deref(),
+                    kind,
+                    thread_id,
+                    schedule_id,
+                    &prompt,
+                    delay_seconds,
+                    interval_seconds,
+                )
+                .await;
+                Msg::ScheduleAction {
+                    kind,
                     result: result.map_err(|error| format!("{error:#}")),
                 }
             }
@@ -2611,6 +2697,87 @@ async fn get_awareness_deliveries(
     )
     .await?;
     Ok(data.deliveries)
+}
+
+async fn get_schedule_runs(
+    client: &Client,
+    origin: &Url,
+    token: Option<&str>,
+    schedule_id: i64,
+) -> Result<Vec<ScheduleRunRow>> {
+    let response = send_request(
+        client,
+        Method::GET,
+        origin,
+        token,
+        format!("/schedules/{schedule_id}/runs"),
+        None,
+        None,
+    )
+    .await?;
+    body_json(response).await
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn run_schedule_action(
+    client: &Client,
+    origin: &Url,
+    token: Option<&str>,
+    kind: ScheduleActionKind,
+    thread_id: i64,
+    schedule_id: i64,
+    prompt: &str,
+    delay_seconds: i64,
+    interval_seconds: i64,
+) -> Result<String> {
+    match kind {
+        ScheduleActionKind::Create => {
+            let schedule: serde_json::Value = body_json(
+                send_request(
+                    client,
+                    Method::POST,
+                    origin,
+                    token,
+                    format!("/threads/{thread_id}/schedules"),
+                    None,
+                    Some(serde_json::json!({
+                        "prompt": prompt,
+                        "delay_seconds": delay_seconds,
+                        "interval_seconds": interval_seconds,
+                    })),
+                )
+                .await?,
+            )
+            .await?;
+            Ok(format!(
+                "Scheduled task created for thread {thread_id} (schedule {})",
+                schedule
+                    .get("id")
+                    .and_then(serde_json::Value::as_i64)
+                    .unwrap_or_default()
+            ))
+        }
+        ScheduleActionKind::Stop => {
+            // The stop route answers 204 with no body.
+            let (status, bytes) = read_body(
+                send_request(
+                    client,
+                    Method::POST,
+                    origin,
+                    token,
+                    format!("/threads/{thread_id}/schedules/{schedule_id}/stop"),
+                    None,
+                    Some(serde_json::json!({})),
+                )
+                .await?,
+            )
+            .await?;
+            if !status.is_success() {
+                bail!("{}", server_error_detail(status, &bytes));
+            }
+            Ok(format!("Schedule {schedule_id} paused"))
+        }
+    }
 }
 
 async fn get_access_data(
@@ -3489,6 +3656,7 @@ enum WorkspacePage {
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum SettingsSection {
     General,
+    Chat,
     Keybindings,
     Projects,
     ScheduledTasks,
@@ -3498,8 +3666,9 @@ enum SettingsSection {
 }
 
 impl SettingsSection {
-    const ALL: [SettingsSection; 7] = [
+    const ALL: [SettingsSection; 8] = [
         SettingsSection::General,
+        SettingsSection::Chat,
         SettingsSection::Keybindings,
         SettingsSection::Projects,
         SettingsSection::ScheduledTasks,
@@ -3511,6 +3680,7 @@ impl SettingsSection {
     fn label(self) -> &'static str {
         match self {
             SettingsSection::General => "General",
+            SettingsSection::Chat => "Chat",
             SettingsSection::Keybindings => "Keybindings",
             SettingsSection::Projects => "Projects",
             SettingsSection::ScheduledTasks => "Scheduled tasks",
@@ -3657,6 +3827,12 @@ struct DesktopApp {
     /// Rows from `/api/v1/schedules`, read when the Scheduled tasks page opens.
     schedules: Vec<ScheduleRow>,
     schedules_error: Option<String>,
+    new_schedule_thread: Option<i64>,
+    new_schedule_prompt: String,
+    /// Zero means a one-off; otherwise the repeat interval in seconds.
+    new_schedule_interval: i64,
+    /// The schedule whose history is open, and its runs.
+    schedule_history: Option<(i64, Vec<ScheduleRunRow>)>,
     /// `/api/v1/auth/devices` and `/api/v1/auth/pairings`.
     devices: Vec<DeviceRow>,
     pairings: Vec<PairingRow>,
@@ -3868,6 +4044,10 @@ impl DesktopApp {
             settings_section: SettingsSection::General,
             schedules: Vec::new(),
             schedules_error: None,
+            new_schedule_thread: None,
+            new_schedule_prompt: String::new(),
+            new_schedule_interval: 0,
+            schedule_history: None,
             devices: Vec::new(),
             pairings: Vec::new(),
             access_error: None,
@@ -4553,6 +4733,57 @@ impl DesktopApp {
         );
     }
 
+    fn fetch_schedule_runs(&mut self, ctx: &egui::Context, schedule_id: i64) {
+        if self.busy("schedule_runs") || !self.ready() {
+            return;
+        }
+        let Some(origin) = self.origin.clone() else {
+            return;
+        };
+        self.pending.insert("schedule_runs");
+        self.spawn(
+            ctx,
+            Command::ScheduleRuns {
+                origin,
+                token: self.token.clone(),
+                schedule_id,
+            },
+        );
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn schedule_action(
+        &mut self,
+        ctx: &egui::Context,
+        kind: ScheduleActionKind,
+        thread_id: i64,
+        schedule_id: i64,
+        prompt: &str,
+        delay_seconds: i64,
+        interval_seconds: i64,
+    ) {
+        if self.busy(kind.key()) || !self.ready() {
+            return;
+        }
+        let Some(origin) = self.origin.clone() else {
+            return;
+        };
+        self.pending.insert(kind.key());
+        self.spawn(
+            ctx,
+            Command::ScheduleAction {
+                origin,
+                token: self.token.clone(),
+                kind,
+                thread_id,
+                schedule_id,
+                prompt: prompt.to_owned(),
+                delay_seconds,
+                interval_seconds,
+            },
+        );
+    }
+
     fn fetch_access(&mut self, ctx: &egui::Context) {
         if self.busy("access") || !self.ready() {
             return;
@@ -4764,11 +4995,27 @@ impl DesktopApp {
         if self.selected_thread == Some(thread_id) && !reseeding {
             return;
         }
+        // A draft written for one thread must never be sent to another: park
+        // it under the thread it was written for and restore that thread's own
+        // draft, which is T3's per-thread draft behaviour.
+        if let Some(previous) = self.selected_thread {
+            let key = previous.to_string();
+            if self.composer.trim().is_empty() {
+                self.desk.drafts.remove(&key);
+            } else {
+                self.desk.drafts.insert(key, self.composer.clone());
+            }
+            self.desk.save();
+        }
         self.selected_thread = Some(thread_id);
         self.snapshot = None;
         self.last_snapshot_at = None;
-        // A draft written for one thread must never be sent to another.
-        self.composer.clear();
+        self.composer = self
+            .desk
+            .drafts
+            .get(&thread_id.to_string())
+            .cloned()
+            .unwrap_or_default();
         self.pending_send_text = None;
         self.composer_focus = true;
         self.reset_workspace_data();
@@ -5064,6 +5311,30 @@ impl DesktopApp {
                             self.terminal_loaded_thread = Some(thread_id);
                         }
                         Err(message) => self.set_error(message),
+                    }
+                }
+                Msg::ScheduleRuns { schedule_id, result } => {
+                    self.pending.remove("schedule_runs");
+                    match result {
+                        Ok(rows) => {
+                            self.schedule_history = Some((schedule_id, rows));
+                            self.schedules_error = None;
+                        }
+                        Err(message) => self.schedules_error = Some(message),
+                    }
+                }
+                Msg::ScheduleAction { kind, result } => {
+                    self.pending.remove(kind.key());
+                    match result {
+                        Ok(note) => {
+                            self.schedules_error = None;
+                            self.notice = Some(note);
+                            if kind == ScheduleActionKind::Create {
+                                self.new_schedule_prompt.clear();
+                            }
+                            self.fetch_schedules(ctx);
+                        }
+                        Err(message) => self.schedules_error = Some(message),
                     }
                 }
                 Msg::Access { result } => {
@@ -5655,6 +5926,8 @@ impl DesktopApp {
             ));
             return;
         }
+        self.desk.drafts.remove(&thread_id.to_string());
+        self.desk.save();
         self.pending_send_text = Some(prompt.clone());
         let mut spec = MutationSpec::new(MutationKind::Send);
         spec.thread_id = Some(thread_id);
@@ -8977,7 +9250,11 @@ fn t3_footer(
                         (
                             "Preferences",
                             false,
-                            &[SettingsSection::General, SettingsSection::Keybindings],
+                            &[
+                                SettingsSection::General,
+                                SettingsSection::Chat,
+                                SettingsSection::Keybindings,
+                            ],
                         ),
                         ("Agents", true, &[SettingsSection::ScheduledTasks]),
                         ("Code", true, &[SettingsSection::Projects]),
@@ -9045,6 +9322,7 @@ fn t3_footer(
                         ui.add_space(18.0);
                         match self.settings_section {
                             SettingsSection::General => self.ui_settings_general(ui, ctx),
+                        SettingsSection::Chat => self.ui_settings_chat(ui, ctx),
                         SettingsSection::Keybindings => self.ui_settings_keybindings(ui, ctx),
                         SettingsSection::Projects => self.ui_settings_projects(ui, ctx),
                         SettingsSection::ScheduledTasks => self.ui_settings_scheduled_tasks(ui, ctx),
@@ -9323,6 +9601,73 @@ fn t3_footer(
             );
             ui.add_space(8.0);
         }
+        // Creating one, from the app rather than from curl.
+        ui.label(RichText::new("New task").strong());
+        ui.add_space(4.0);
+        ui.horizontal(|ui| {
+            let selected = self
+                .new_schedule_thread
+                .and_then(|id| self.threads.iter().find(|thread| thread.id == id))
+                .map(|thread| thread.title.clone())
+                .unwrap_or_else(|| "Choose a thread".to_string());
+            egui::ComboBox::from_id_salt("schedule_thread")
+                .selected_text(selected)
+                .show_ui(ui, |ui| {
+                    for thread in self.threads.clone() {
+                        ui.selectable_value(
+                            &mut self.new_schedule_thread,
+                            Some(thread.id),
+                            thread.title,
+                        );
+                    }
+                });
+            egui::ComboBox::from_id_salt("schedule_interval")
+                .selected_text(schedule_interval_label(self.new_schedule_interval))
+                .show_ui(ui, |ui| {
+                    for seconds in [0_i64, 900, 3600, 86_400] {
+                        ui.selectable_value(
+                            &mut self.new_schedule_interval,
+                            seconds,
+                            schedule_interval_label(seconds),
+                        );
+                    }
+                });
+        });
+        ui.add_space(4.0);
+        ui.add(
+            egui::TextEdit::singleline(&mut self.new_schedule_prompt)
+                .desired_width(420.0)
+                .hint_text("What should the task ask for?"),
+        );
+        ui.add_space(6.0);
+        let thread_id = self.new_schedule_thread;
+        let prompt = self.new_schedule_prompt.trim().to_string();
+        let interval = self.new_schedule_interval;
+        if ui
+            .add_enabled(
+                thread_id.is_some() && !prompt.is_empty() && !self.busy("schedule_create"),
+                egui::Button::new(RichText::new("Create task").size(12.5)),
+            )
+            .clicked()
+        {
+            if let Some(thread_id) = thread_id {
+                // A repeating task starts one interval from now; a one-off
+                // starts now.
+                let delay = if interval > 0 { interval } else { 0 };
+                self.schedule_action(
+                    ctx,
+                    ScheduleActionKind::Create,
+                    thread_id,
+                    0,
+                    &prompt,
+                    delay,
+                    interval,
+                );
+            }
+        }
+        ui.add_space(12.0);
+        ui.separator();
+        ui.add_space(12.0);
         if self.schedules.is_empty() {
             ui.label(RichText::new("No scheduled tasks yet").strong());
             ui.add_space(2.0);
@@ -9383,6 +9728,60 @@ fn t3_footer(
                         .size(11.5)
                         .color(pal.text_muted),
                 );
+            }
+            ui.add_space(4.0);
+            ui.horizontal(|ui| {
+                if row.enabled
+                    && ui
+                        .add_enabled(
+                            !self.busy("schedule_stop"),
+                            egui::Button::new(RichText::new("Pause").size(12.0)),
+                        )
+                        .clicked()
+                {
+                    self.schedule_action(
+                        ctx,
+                        ScheduleActionKind::Stop,
+                        row.thread_id,
+                        row.id,
+                        "",
+                        0,
+                        0,
+                    );
+                }
+                if ui
+                    .add_enabled(
+                        !self.busy("schedule_runs"),
+                        egui::Button::new(RichText::new("Show runs").size(12.0)),
+                    )
+                    .clicked()
+                {
+                    self.fetch_schedule_runs(ctx, row.id);
+                }
+            });
+            if let Some((open_id, runs)) = self.schedule_history.clone() {
+                if open_id == row.id {
+                    ui.add_space(4.0);
+                    if runs.is_empty() {
+                        ui.label(
+                            RichText::new("This task has not run yet.")
+                                .size(11.5)
+                                .color(pal.text_muted),
+                        );
+                    }
+                    for run in runs {
+                        let when = if run.dispatched_at > 0 {
+                            format_timestamp(run.dispatched_at)
+                        } else {
+                            "time unknown".to_string()
+                        };
+                        ui.label(
+                            RichText::new(format!("queued prompt {} · {when}", run.prompt_id))
+                                .size(11.5)
+                                .color(pal.text_muted),
+                        );
+                    }
+                }
             }
             ui.add_space(10.0);
             ui.separator();
@@ -9558,6 +9957,47 @@ fn t3_footer(
                     .color(pal.text),
             );
         }
+    }
+
+    fn ui_settings_chat(&mut self, ui: &mut egui::Ui, ctx: &egui::Context) {
+        let pal = t3_theme::LIGHT;
+        ui.label(
+            RichText::new("Chat")
+                .font(t3_theme::medium(15.0))
+                .color(pal.text),
+        );
+        ui.add_space(10.0);
+        // Upstream `sendShortcut` lives on the Chat page.
+        ui.label(RichText::new("Send shortcut").strong());
+        ui.add_space(6.0);
+        let current = send_shortcut_label(&self.desk.send_shortcut).to_string();
+        ui.horizontal(|ui| {
+            egui::ComboBox::from_id_salt("settings_send_shortcut")
+                .selected_text(current)
+                .show_ui(ui, |ui| {
+                    for value in ["enter", "mod-enter", "mod-enter-multiline"] {
+                        let mut chosen = self.desk.send_shortcut.clone();
+                        if ui
+                            .selectable_value(
+                                &mut chosen,
+                                value.to_string(),
+                                send_shortcut_label(value),
+                            )
+                            .clicked()
+                        {
+                            self.desk.send_shortcut = value.to_string();
+                            self.desk.save();
+                        }
+                    }
+                });
+        });
+        ui.add_space(4.0);
+        ui.label(
+            RichText::new("Enter sends on its own, or only with the modifier. Shift+Enter always breaks the line.")
+                .size(12.0)
+                .color(pal.text_muted),
+        );
+        let _ = ctx;
     }
 
     fn ui_settings_keybindings(&mut self, ui: &mut egui::Ui, ctx: &egui::Context) {
@@ -12228,13 +12668,28 @@ fn t3_accent_button(ui: &mut egui::Ui, label: &str, pal: &t3_theme::Palette) -> 
             self.try_send_composer(ctx);
         }
 
-        let ctrl_enter = self.composer_edit_focused
-            && ctx.input(|input| {
-                input.key_pressed(egui::Key::Enter)
-                    && (input.modifiers.ctrl || input.modifiers.command)
-            });
-        if ctrl_enter && can_send {
-            self.try_send_composer(ctx);
+        // T3's `sendShortcut`: `enter` sends on Enter (Shift+Enter breaks the
+        // line), `mod-enter` and `mod-enter-multiline` send on Mod+Enter.
+        let (enter_pressed, modifier, shift) = ctx.input(|input| {
+            (
+                input.key_pressed(egui::Key::Enter),
+                input.modifiers.command || input.modifiers.ctrl,
+                input.modifiers.shift,
+            )
+        });
+        if enter_pressed && self.composer_edit_focused && can_send {
+            let sends = match self.desk.send_shortcut.as_str() {
+                "mod-enter" | "mod-enter-multiline" => modifier,
+                _ => !modifier && !shift,
+            };
+            if sends {
+                // The editor also took the key, so drop the newline it added
+                // rather than sending a prompt that ends in one.
+                if self.composer.ends_with('\n') {
+                    self.composer.pop();
+                }
+                self.try_send_composer(ctx);
+            }
         }
     }
 }
@@ -12666,6 +13121,19 @@ struct DesktopSettings {
     /// Upstream `inAppNotificationsEnabled`. Default on, which is T3's.
     #[serde(default = "default_true")]
     in_app_notifications: bool,
+    /// Upstream `sendShortcut`: `enter`, `mod-enter-multiline` or `mod-enter`.
+    /// T3's default is `enter`, so plain Enter sends and Shift+Enter breaks the
+    /// line.
+    #[serde(default = "default_send_shortcut")]
+    send_shortcut: String,
+    /// Unsent composer text per thread id, the way T3 keeps a draft per thread
+    /// instead of one shared box.
+    #[serde(default)]
+    drafts: std::collections::BTreeMap<String, String>,
+}
+
+fn default_send_shortcut() -> String {
+    "enter".to_string()
 }
 
 fn default_true() -> bool {
@@ -12676,6 +13144,8 @@ impl Default for DesktopSettings {
     fn default() -> Self {
         Self {
             in_app_notifications: true,
+            send_shortcut: default_send_shortcut(),
+            drafts: std::collections::BTreeMap::new(),
         }
     }
 }
@@ -12764,6 +13234,23 @@ fn role_color(role: &str) -> Color32 {
 /// external crates (civil-from-days algorithm, as in the web UI).
 /// `Access` serialises kebab-case (`read-only`, `operator`, `admin`); older
 /// rows may carry the variant name, so both spellings land on the same label.
+fn send_shortcut_label(value: &str) -> &'static str {
+    match value {
+        "mod-enter" => "Mod+Enter",
+        "mod-enter-multiline" => "Mod+Enter (multiline)",
+        _ => "Enter",
+    }
+}
+
+fn schedule_interval_label(seconds: i64) -> String {
+    match seconds {
+        0 => "Once".to_string(),
+        value if value % 86_400 == 0 => format!("Every {} day(s)", value / 86_400),
+        value if value % 3600 == 0 => format!("Every {} hour(s)", value / 3600),
+        value => format!("Every {} minutes", value / 60),
+    }
+}
+
 fn access_label(value: &str) -> String {
     match value {
         "ReadOnly" | "read-only" => "read-only".to_string(),

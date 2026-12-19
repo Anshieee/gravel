@@ -3327,3 +3327,25 @@ What closing it costs:
 Realistically two to three full runs plus a re-measure pass. It cannot land
 before tomorrow night, and it should not be attempted as a settings detail: it
 touches every surface in the app.
+
+## Building for the drive-and-capture loop (Dec 19)
+
+`[profile.release]` keeps `lto = "thin"`, which is right for anything shipped
+and wrong for the loop: one desktop build cost ten to seventeen minutes today,
+the crate compile plus a thin-LTO link tail, single-core at 47%.
+
+Use the named profile instead for captures:
+
+    cargo build --profile dev-fast --features desktop --bin gravel
+
+It inherits release, sets `lto = false` and `debug-assertions = true`. The
+binary lands in `target/dev-fast/gravel`, so the capture harness needs both
+overrides, or it will pick up `target/release/gravel` and the freshness gate
+will refuse the run:
+
+    RUN12_BIN=target/dev-fast/gravel RUN12_HASH=/tmp/cap/bin-devfast.sha \
+      RUN12_URL=http://127.0.0.1:54710 python3 scripts/parity/clickcap.py ...
+
+Write `/tmp/cap/bin-devfast.sha` after each `Finished`, the same way
+`/tmp/cap/bin.sha` is written for release. Say which profile a capture came
+from when reporting; release stays exactly as shipped.

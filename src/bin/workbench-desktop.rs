@@ -4806,7 +4806,7 @@ impl DesktopApp {
             .resizable(false)
             .show(ctx, |ui| {
                 let response = ui.add(
-                    egui::TextEdit::singleline(&mut self.palette_query)
+                    egui::TextEdit::singleline(&mut self.palette_query).id_salt("palette_query")
                         .hint_text("Search threads and commands")
                         .desired_width(f32::INFINITY),
                 );
@@ -5167,7 +5167,7 @@ impl DesktopApp {
         ui.horizontal_wrapped(|ui| {
             ui.label(self.tr("server"));
             let url_response = ui.add(
-                egui::TextEdit::singleline(&mut self.server_url)
+                egui::TextEdit::singleline(&mut self.server_url).id_salt("server_url")
                     .hint_text(DEFAULT_URL)
                     .desired_width(300.0),
             );
@@ -5176,7 +5176,7 @@ impl DesktopApp {
             }
             ui.label("Token file");
             let path_response = ui.add(
-                egui::TextEdit::singleline(&mut self.token_path)
+                egui::TextEdit::singleline(&mut self.token_path).id_salt("token_path")
                     .hint_text("/path/to/access-token")
                     .desired_width(250.0),
             );
@@ -5185,7 +5185,7 @@ impl DesktopApp {
             }
             ui.label(self.tr("token"));
             let token_response = ui.add(
-                egui::TextEdit::singleline(&mut self.typed_token)
+                egui::TextEdit::singleline(&mut self.typed_token).id_salt("typed_token")
                     .password(true)
                     .hint_text("optional, this session only")
                     .desired_width(200.0),
@@ -5227,7 +5227,7 @@ impl DesktopApp {
                     }
                 });
             ui.add(
-                egui::TextEdit::singleline(&mut self.new_profile_label)
+                egui::TextEdit::singleline(&mut self.new_profile_label).id_salt("new_profile_label")
                     .hint_text("New profile label")
                     .desired_width(160.0),
             );
@@ -5684,13 +5684,13 @@ impl DesktopApp {
                 if self.forms_open && self.sidebar_form != Some(SidebarForm::Thread) {
                 ui.label("Add project");
                 let path_response = ui.add(
-                    egui::TextEdit::singleline(&mut self.new_project_path)
+                    egui::TextEdit::singleline(&mut self.new_project_path).id_salt("new_project_path")
                         .hint_text("/absolute/path/to/project")
                         .desired_width(f32::INFINITY),
                 );
                 let path_entered = enter_pressed(ui, &path_response);
                 let name_response = ui.add(
-                    egui::TextEdit::singleline(&mut self.new_project_name)
+                    egui::TextEdit::singleline(&mut self.new_project_name).id_salt("new_project_name")
                         .hint_text("Name (optional — defaults to the folder name)")
                         .desired_width(f32::INFINITY),
                 );
@@ -5918,7 +5918,7 @@ impl DesktopApp {
 
                 ui.label(self.tr("title"));
                 let title_response = ui.add(
-                    egui::TextEdit::singleline(&mut self.new_thread_title)
+                    egui::TextEdit::singleline(&mut self.new_thread_title).id_salt("new_thread_title")
                         .hint_text("Thread title")
                         .desired_width(f32::INFINITY),
                 );
@@ -5953,14 +5953,14 @@ impl DesktopApp {
 
                 ui.label(self.tr("local.model_optional"));
                 ui.add(
-                    egui::TextEdit::singleline(&mut self.new_thread_model)
+                    egui::TextEdit::singleline(&mut self.new_thread_model).id_salt("new_thread_model")
                         .hint_text(workbench::i18n::t(self.locale, "provider_default"))
                         .desired_width(f32::INFINITY),
                 );
                 ui.checkbox(&mut self.new_thread_writable, "Writable workspace");
                 ui.label(self.tr("local.branch_optional"));
                 ui.add(
-                    egui::TextEdit::singleline(&mut self.new_thread_branch)
+                    egui::TextEdit::singleline(&mut self.new_thread_branch).id_salt("new_thread_branch")
                         .hint_text(workbench::i18n::t(self.locale, "local.new_worktree_branch"))
                         .desired_width(f32::INFINITY),
                 );
@@ -5988,10 +5988,10 @@ impl DesktopApp {
         ui.label(RichText::new("Thread settings").strong());
         ui.horizontal_wrapped(|ui| {
             ui.label(self.tr("title"));
-            ui.add(egui::TextEdit::singleline(&mut self.settings_title).desired_width(280.0));
+            ui.add(egui::TextEdit::singleline(&mut self.settings_title).id_salt("settings_title").desired_width(280.0));
             ui.label(self.tr("model"));
             ui.add(
-                egui::TextEdit::singleline(&mut self.settings_model)
+                egui::TextEdit::singleline(&mut self.settings_model).id_salt("settings_model")
                     .hint_text(workbench::i18n::t(self.locale, "provider_default"))
                     .desired_width(220.0),
             );
@@ -8836,7 +8836,7 @@ fn t3_footer(
         ui.label("Stage path");
         let stage_response = ui.add_enabled(
             !actions_disabled,
-            egui::TextEdit::singleline(&mut self.git_stage_path)
+            egui::TextEdit::singleline(&mut self.git_stage_path).id_salt("git_stage_path")
                 .hint_text("src/lib.rs")
                 .desired_width(360.0),
         );
@@ -8856,7 +8856,7 @@ fn t3_footer(
         ui.label("Commit message (staged changes only)");
         ui.add_enabled(
             !actions_disabled,
-            egui::TextEdit::multiline(&mut self.git_commit_message)
+            egui::TextEdit::multiline(&mut self.git_commit_message).id_salt("git_commit_message")
                 .hint_text("Describe the staged changes")
                 .desired_rows(2)
                 .desired_width(520.0),
@@ -8935,7 +8935,7 @@ fn t3_footer(
                 }
             }
             let goto_response = ui.add(
-                egui::TextEdit::singleline(&mut self.files_goto)
+                egui::TextEdit::singleline(&mut self.files_goto).id_salt("files_goto")
                     .hint_text("Open path, e.g. src/lib.rs")
                     .desired_width(320.0),
             );
@@ -9168,7 +9168,7 @@ fn t3_footer(
         if running && !archived {
             ui.horizontal_wrapped(|ui| {
                 let input_response = ui.add(
-                    egui::TextEdit::singleline(&mut self.terminal_input)
+                    egui::TextEdit::singleline(&mut self.terminal_input).id_salt("terminal_input")
                         .hint_text("Command for the shell (Enter sends)")
                         .desired_width(420.0),
                 );
@@ -9206,7 +9206,7 @@ fn t3_footer(
         );
         ui.add_enabled(
             !archived,
-            egui::TextEdit::multiline(&mut self.terminal_command)
+            egui::TextEdit::multiline(&mut self.terminal_command).id_salt("terminal_command")
                 .hint_text("e.g. cargo test --quiet")
                 .desired_rows(3)
                 .desired_width(f32::INFINITY),
@@ -9382,16 +9382,16 @@ fn t3_footer(
         ui.label("Push the topic branch first (see the Git tab).");
         ui.label(self.tr("title"));
         ui.add(
-            egui::TextEdit::singleline(&mut self.forge_review_title).desired_width(f32::INFINITY),
+            egui::TextEdit::singleline(&mut self.forge_review_title).id_salt("forge_review_title").desired_width(f32::INFINITY),
         );
         ui.label("Description");
         ui.add(
-            egui::TextEdit::multiline(&mut self.forge_review_body)
+            egui::TextEdit::multiline(&mut self.forge_review_body).id_salt("forge_review_body")
                 .desired_rows(4)
                 .desired_width(f32::INFINITY),
         );
         ui.label("Base branch (optional — repository default)");
-        ui.add(egui::TextEdit::singleline(&mut self.forge_review_base).desired_width(280.0));
+        ui.add(egui::TextEdit::singleline(&mut self.forge_review_base).id_salt("forge_review_base").desired_width(280.0));
         ui.checkbox(&mut self.forge_review_draft, "Draft");
         ui.horizontal_wrapped(|ui| {
             if ui
@@ -9415,11 +9415,11 @@ fn t3_footer(
         ui.label(RichText::new("Create an issue").strong());
         ui.label(self.tr("title"));
         ui.add(
-            egui::TextEdit::singleline(&mut self.forge_issue_title).desired_width(f32::INFINITY),
+            egui::TextEdit::singleline(&mut self.forge_issue_title).id_salt("forge_issue_title").desired_width(f32::INFINITY),
         );
         ui.label("Description");
         ui.add(
-            egui::TextEdit::multiline(&mut self.forge_issue_body)
+            egui::TextEdit::multiline(&mut self.forge_issue_body).id_salt("forge_issue_body")
                 .desired_rows(4)
                 .desired_width(f32::INFINITY),
         );
@@ -9631,7 +9631,7 @@ fn t3_accent_button(ui: &mut egui::Ui, label: &str, pal: &t3_theme::Palette) -> 
                     ui.visuals_mut().weak_text_color = Some(composer_muted);
                     let edit = ui.add_enabled(
                         !thread.archived,
-                        egui::TextEdit::multiline(&mut self.composer)
+                        egui::TextEdit::multiline(&mut self.composer).id_salt("composer")
                             .frame(egui::Frame::NONE)
                             .hint_text(RichText::new("Ask anything. @ files, $ skills, / commands").size(14.0))
                             .desired_rows(2)

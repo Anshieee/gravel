@@ -1053,6 +1053,10 @@ enum Command {
         origin: Url,
         token: Option<String>,
     },
+    Update {
+        origin: Url,
+        token: Option<String>,
+    },
     Usage {
         origin: Url,
         token: Option<String>,
@@ -1130,6 +1134,7 @@ enum Msg {
     Awareness(std::result::Result<Vec<AwarenessDelivery>, String>),
     Threads(std::result::Result<Vec<Thread>, String>),
     Usage(std::result::Result<serde_json::Value, String>),
+    Update(std::result::Result<serde_json::Value, String>),
     Snapshot {
         thread_id: i64,
         result: std::result::Result<Snapshot, String>,
@@ -1343,6 +1348,10 @@ fn spawn_command(
             } => {
                 let result = get_threads(&client, &origin, token.as_deref(), archived).await;
                 Msg::Threads(result.map_err(|error| format!("{error:#}")))
+            }
+            Command::Update { origin, token } => {
+                let result = get_update(&client, &origin, token.as_deref()).await;
+                Msg::Update(result.map_err(|error| format!("{error:#}")))
             }
             Command::Usage {
                 origin,
@@ -1759,6 +1768,26 @@ async fn get_lists(
         threads: threads?,
         settled: settled.unwrap_or_default().settled,
     })
+}
+
+async fn get_update(
+    client: &Client,
+    origin: &Url,
+    token: Option<&str>,
+) -> Result<serde_json::Value> {
+    body_json(
+        send_request(
+            client,
+            Method::GET,
+            origin,
+            token,
+            "/update".into(),
+            None,
+            None,
+        )
+        .await?,
+    )
+    .await
 }
 
 async fn get_usage(
@@ -2624,6 +2653,9 @@ struct DesktopApp {
     /// booleans did exactly that and the pull request page rendered the issues
     /// page after both were opened.
     page: WorkspacePage,
+    /// Last answer from `/api/v1/update`: the pill is drawn only when the
+    /// server says this build is behind the published release.
+    update: Option<serde_json::Value>,
     usage_days: i64,
     settled_shelf_expanded: bool,
     sidebar_form: Option<SidebarForm>,
@@ -2797,6 +2829,7 @@ impl DesktopApp {
             settled_threads: Vec::new(),
             usage: None,
             page: WorkspacePage::Thread,
+            update: None,
             usage_days: 7,
             settled_shelf_expanded: false,
             sidebar_form: None,
@@ -3089,6 +3122,37 @@ impl DesktopApp {
         if let Some(mut server) = self.local_server.take() {
             let _ = server.stop();
         }
+    }
+
+    fn fetch_update(&mut self, ctx: &egui::Context) {
+        if self.busy("update") || self.busy("connect") {
+            return;
+        }
+        let Some(origin) = self.origin.clone() else {
+            return;
+        };
+        self.pending.insert("update");
+        self.spawn(
+            ctx,
+            Command::Update {
+                origin,
+                token: self.token.clone(),
+            },
+        );
+    }
+
+    fn update_behind(&self) -> Option<(String, Option<String>)> {
+        let value = self.update.as_ref()?;
+        if !value.get("behind").and_then(|v| v.as_bool()).unwrap_or(false) {
+            return None;
+        }
+        let latest = value
+            .get("latest")
+            .and_then(|v| v.as_str())
+            .unwrap_or("a newer release")
+            .to_owned();
+        let url = value.get("url").and_then(|v| v.as_str()).map(str::to_owned);
+        Some((latest, url))
     }
 
     fn fetch_usage(&mut self, ctx: &egui::Context) {
@@ -3472,6 +3536,7 @@ impl DesktopApp {
     }
 
     fn after_lists_loaded(&mut self, ctx: &egui::Context) {
+        self.fetch_update(ctx);
         if self.selected_thread.is_none()
             && let Some(first) = self.threads.first().map(|thread| thread.id)
         {
@@ -3593,6 +3658,13 @@ impl DesktopApp {
                             self.after_lists_loaded(ctx);
                         }
                         Err(message) => self.set_error(message),
+                    }
+                }
+                Msg::Update(result) => {
+                    self.pending.remove("update");
+                    match result {
+                        Ok(value) => self.update = Some(value),
+                        Err(_) => self.update = None,
                     }
                 }
                 Msg::Usage(result) => {
@@ -5210,6 +5282,31 @@ impl DesktopApp {
             self.settled_shelf_expanded = !self.settled_shelf_expanded;
         }
         let icons_y = rect.top() + 56.0;
+        // T3's update pill sits at 131.5 with a circled up arrow and only shows
+        // when there is a release to move to; the server decides that from its
+        // configured feed, so an unpublished repo simply never draws it.
+        if let Some((latest, url)) = self.update_behind() {
+            let center = egui::pos2(rect.left() + 131.5, icons_y);
+            let hit = egui::Rect::from_center_size(center, egui::vec2(26.0, 26.0));
+            let response = ui.interact(hit, ui.id().with("update_pill"), egui::Sense::click());
+            if response.hovered() {
+                ui.painter().rect_filled(hit, 6.0, pal.chip);
+            }
+            let circle = egui::Rect::from_center_size(center, egui::vec2(16.0, 16.0));
+            ui.painter()
+                .circle_stroke(circle.center(), 8.0, egui::Stroke::new(1.2, fg));
+            let glyph = egui::Rect::from_center_size(center, egui::vec2(9.0, 9.0));
+            icons::paint(ui.painter(), glyph, icons::ARROW_UP, fg, 1.8);
+            let tip = match &url {
+                Some(url) => format!("Update available: {latest}\n{url}"),
+                None => format!("Update available: {latest}"),
+            };
+            if response.on_hover_text(tip).clicked()
+                && let Some(url) = url
+            {
+                ui.ctx().open_url(egui::OpenUrl::new_tab(url));
+            }
+        }
         let settings_live = self.selected_thread.is_some();
         // T3 hides utility entries whose feature the environment does not
         // support (`pullRequestsSupported`, `issuesSupported`, the usage entry
@@ -5228,7 +5325,12 @@ impl DesktopApp {
             // Settings is ours, not one of T3's four row entries; it takes the
             // pill slot until the update pill exists, then moves to the top
             // cluster where T3 keeps it.
-            (131.5, icons::SETTINGS, "Settings", settings_live),
+            (
+                if self.update_behind().is_some() { 167.5 } else { 131.5 },
+                icons::SETTINGS,
+                "Settings",
+                settings_live,
+            ),
         ] {
             let center = egui::pos2(rect.left() + slot, icons_y);
             let hit = egui::Rect::from_center_size(center, egui::vec2(26.0, 26.0));

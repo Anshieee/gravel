@@ -2847,3 +2847,25 @@ honesty: compare the server's own version against a published release endpoint
 (e.g. the repo's releases/latest) and draw the pill only when the server is
 behind; or leave the slot empty, which is what the rule against inert controls
 says to do. Do not draw a pill that never means anything.
+
+## Run 26: the update pill (build in flight at the cap)
+
+Built, not yet verified: the server gained `GET /api/v1/update`, which asks the
+release feed (default `https://api.github.com/repos/Anshieee/gravel/releases/latest`,
+overridable with `WORKBENCH_UPDATE_FEED` so a self-hosted build can point at its
+own feed without a code change), compares the release tag with
+`CARGO_PKG_VERSION`, and answers `{current, latest, url, behind, feed}`. No feed,
+no release, or an unparseable tag all answer `behind: false`, so the control
+never appears for a repo with no releases.
+
+The desktop fetches that on connect and draws T3s pill at 131.5 with a circled
+up arrow only when `behind` is true; hovering shows the version and release URL,
+clicking opens it. While the pill is showing, our settings gear shifts one slot
+right to 167.5 so both stay reachable.
+
+Verification recipe for next run: serve a fake feed (a JSON file with
+`{"tag_name": "v9.9.9", "html_url": "..."}` on a local port), start the server
+with `WORKBENCH_UPDATE_FEED=http://127.0.0.1:<port>/latest.json`, and the pill
+should appear at 131.5 in the footer; without the feed override the real repo
+has no releases, so the pill must be absent, which is also worth capturing as
+the default state.

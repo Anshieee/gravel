@@ -344,6 +344,7 @@ impl Server {
             .route("/api/v1/projects", get(projects).post(project_json))
             .route("/api/v1/threads", get(threads).post(thread_json))
             .route("/api/v1/usage/summary", get(usage_summary))
+            .route("/api/v1/update", get(update_status))
             .route("/api/v1/threads/{id}", get(snapshot).post(settings_json))
             .route("/api/v1/skills", get(skills_json))
             .route("/api/v1/keybindings", get(keybindings_json))
@@ -2567,6 +2568,74 @@ async fn sidebar_settled_json(State(app): State<App>) -> WebResult<Json<serde_js
 
 async fn projects(State(app): State<App>) -> WebResult<Json<Vec<Project>>> {
     Ok(Json(app.store.projects()?))
+}
+
+/// Whether this build is behind the published release. The feed is the
+/// repository's `releases/latest` by default and can be pointed elsewhere with
+/// `WORKBENCH_UPDATE_FEED` (a self-hosted or private build uses its own feed
+/// without a code change). No feed reachable, no release published, or an
+/// unparseable tag all mean "not behind": the update control is drawn only when
+/// there is a newer release to move to.
+async fn update_status(State(app): State<App>) -> WebResult<Json<serde_json::Value>> {
+    let current = env!("CARGO_PKG_VERSION").to_string();
+    let feed = std::env::var("WORKBENCH_UPDATE_FEED").unwrap_or_else(|_| {
+        "https://api.github.com/repos/Anshieee/gravel/releases/latest".to_owned()
+    });
+    let client = reqwest::Client::builder()
+        .timeout(std::time::Duration::from_secs(6))
+        .build()
+        .map_err(|error| ApiError::operation(anyhow::Error::new(error)))?;
+    let mut latest = None;
+    let mut url = None;
+    if let Ok(response) = client
+        .get(&feed)
+        .header("accept", "application/vnd.github+json")
+        .header("user-agent", "gravel")
+        .send()
+        .await
+        && let Ok(value) = response.json::<serde_json::Value>().await
+    {
+        latest = value
+            .get("tag_name")
+            .and_then(|v| v.as_str())
+            .map(|tag| tag.trim_start_matches('v').to_owned());
+        url = value
+            .get("html_url")
+            .and_then(|v| v.as_str())
+            .map(str::to_owned);
+    }
+    let behind = match (&latest, version_key(&current), latest.as_deref().and_then(version_key)) {
+        (Some(_), Some(mine), Some(theirs)) => theirs > mine,
+        _ => false,
+    };
+    let _ = app;
+    Ok(Json(serde_json::json!({
+        "current": current,
+        "latest": latest,
+        "url": url,
+        "behind": behind,
+        "feed": feed,
+    })))
+}
+
+/// Comparable key for a dotted version: numbers only, missing parts as zero.
+fn version_key(value: &str) -> Option<Vec<u64>> {
+    let core = value
+        .split(['-', '+'])
+        .next()
+        .unwrap_or(value);
+    let mut parts = Vec::new();
+    for piece in core.split('.') {
+        parts.push(piece.trim().parse::<u64>().ok()?);
+    }
+    if parts.is_empty() {
+        None
+    } else {
+        while parts.len() < 3 {
+            parts.push(0);
+        }
+        Some(parts)
+    }
 }
 
 /// Token totals per provider for the usage page. Every figure is summed from

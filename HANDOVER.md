@@ -2618,3 +2618,39 @@ source in `/tmp/t3src` and the shipped assets (themes, icons) are the reference.
 - Next: read `UsagePage.tsx` for the layout and the empty state, seed a handful
   of `usage_records`, then build the surface in the sidebar footer order
   recorded above (usage, issues, pull requests, update pill).
+
+## Run 21: usage page, built but the build was still running at the cap
+
+**State: unverified.** The source below is committed; the two-bin build
+(`--bin gravel --bin workbench`) had not finished when this run hit its limit,
+so nothing here has been captured or credited. First job next run: let the build
+finish, restart the fixture server on 54691 with the new `workbench` binary, and
+capture the page.
+
+What was built:
+
+- `src/server.rs`: `GET /api/v1/usage/summary?days=N` returns
+  `{days, total_tokens, providers:[{provider, input, cached, cache_creation,
+  output, reasoning, runs, tokens}]}`, summed from `usage_records` between
+  `now - days` and now, sorted by tokens. No estimates: a provider that reports
+  nothing is absent.
+- `src/bin/workbench-desktop.rs`: `Msg::Usage`, `Command::Usage`,
+  `get_usage`, `DesktopApp::fetch_usage`, `usage/usage_open/usage_days` state,
+  and `ui_usage_page`, which draws T3's shape: a head reading Usage with 24h /
+  7d / 30d window buttons, the window total as one large tabular number with a
+  caption, a By provider section with share bars, and a Totals row of Input /
+  Cached input / Output / Reasoning. `ui_central` routes to it while open.
+- The sidebar footer's utility row now carries the usage entry in T3's own
+  measured slot (95.5 px; the row's slots are 23.5 / 59.5 / 95.5 and the pill at
+  131.5), with settings left at 23.5. Clicking it opens the page and fetches.
+- Fixture: five `usage_records` rows seeded (codex 19.18M tokens, claude 4.58M)
+  so the page has real numbers to show. Re-seed if the fixture is rebuilt:
+  `usage_records(thread_id, provider, model, uncached_input_tokens,
+  cached_input_tokens, cache_creation_tokens, output_tokens, reasoning_tokens,
+  recorded_at_ms)`.
+
+What is still T3's and not ours: the limits cards. T3's `UsageLimits` cards read
+provider quota (session and weekly windows with reset times) from the provider
+itself; our server records tokens only, so those cards need a quota source
+before they can show anything honest. The page's chart (UsageProviderChart) is
+also not built.

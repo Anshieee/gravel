@@ -1053,6 +1053,11 @@ enum Command {
         origin: Url,
         token: Option<String>,
     },
+    Usage {
+        origin: Url,
+        token: Option<String>,
+        days: i64,
+    },
     Threads {
         origin: Url,
         token: Option<String>,
@@ -1124,6 +1129,7 @@ enum Msg {
     LanguageSaved(std::result::Result<(), String>),
     Awareness(std::result::Result<Vec<AwarenessDelivery>, String>),
     Threads(std::result::Result<Vec<Thread>, String>),
+    Usage(std::result::Result<serde_json::Value, String>),
     Snapshot {
         thread_id: i64,
         result: std::result::Result<Snapshot, String>,
@@ -1337,6 +1343,14 @@ fn spawn_command(
             } => {
                 let result = get_threads(&client, &origin, token.as_deref(), archived).await;
                 Msg::Threads(result.map_err(|error| format!("{error:#}")))
+            }
+            Command::Usage {
+                origin,
+                token,
+                days,
+            } => {
+                let result = get_usage(&client, &origin, token.as_deref(), days).await;
+                Msg::Usage(result.map_err(|error| format!("{error:#}")))
             }
             Command::Snapshot {
                 origin,
@@ -1745,6 +1759,27 @@ async fn get_lists(
         threads: threads?,
         settled: settled.unwrap_or_default().settled,
     })
+}
+
+async fn get_usage(
+    client: &Client,
+    origin: &Url,
+    token: Option<&str>,
+    days: i64,
+) -> Result<serde_json::Value> {
+    body_json(
+        send_request(
+            client,
+            Method::GET,
+            origin,
+            token,
+            "/api/v1/usage/summary".into(),
+            Some(("days", days.to_string())),
+            None,
+        )
+        .await?,
+    )
+    .await
 }
 
 async fn get_threads(
@@ -2572,6 +2607,11 @@ struct DesktopApp {
     sidebar_search_index: usize,
     sidebar_search_focused: bool,
     settled_threads: Vec<i64>,
+    /// Last usage summary fetched for the usage page, straight from
+    /// `/api/v1/usage/summary`.
+    usage: Option<serde_json::Value>,
+    usage_open: bool,
+    usage_days: i64,
     settled_shelf_expanded: bool,
     sidebar_form: Option<SidebarForm>,
     thread_history: Vec<i64>,
@@ -2742,6 +2782,9 @@ impl DesktopApp {
             sidebar_search_index: 0,
             sidebar_search_focused: false,
             settled_threads: Vec::new(),
+            usage: None,
+            usage_open: false,
+            usage_days: 7,
             settled_shelf_expanded: false,
             sidebar_form: None,
             thread_history: Vec::new(),
@@ -3033,6 +3076,24 @@ impl DesktopApp {
         if let Some(mut server) = self.local_server.take() {
             let _ = server.stop();
         }
+    }
+
+    fn fetch_usage(&mut self, ctx: &egui::Context) {
+        if self.busy("usage") || self.busy("connect") {
+            return;
+        }
+        let Some(origin) = self.origin.clone() else {
+            return;
+        };
+        self.pending.insert("usage");
+        self.spawn(
+            ctx,
+            Command::Usage {
+                origin,
+                token: self.token.clone(),
+                days: self.usage_days,
+            },
+        );
     }
 
     fn refresh_lists(&mut self, ctx: &egui::Context) {
@@ -3518,6 +3579,13 @@ impl DesktopApp {
                             self.apply_lists(data);
                             self.after_lists_loaded(ctx);
                         }
+                        Err(message) => self.set_error(message),
+                    }
+                }
+                Msg::Usage(result) => {
+                    self.pending.remove("usage");
+                    match result {
+                        Ok(value) => self.usage = Some(value),
                         Err(message) => self.set_error(message),
                     }
                 }
@@ -5137,13 +5205,14 @@ impl DesktopApp {
         // drawn as controls that do nothing. Add each one here when its feature
         // lands; the measured positions are 23.5, 59.5, 95.5 and 131.5 at
         // y=56 inside this 80px footer.
-        for (index, (icon, label, live)) in [
-            (icons::SETTINGS, "Settings", settings_live),
-        ]
-        .into_iter()
-        .enumerate()
-        {
-            let center = egui::pos2(rect.left() + 23.5 + 36.0 * index as f32, icons_y);
+        // Slots are explicit: T3's row is pull requests, issues, usage at
+        // 23.5 / 59.5 / 95.5 and the update pill at 131.5. Only the entries
+        // whose surface exists are drawn, each in its own measured slot.
+        for (slot, icon, label, live) in [
+            (23.5, icons::SETTINGS, "Settings", settings_live),
+            (95.5, icons::CHART, "Usage", true),
+        ] {
+            let center = egui::pos2(rect.left() + slot, icons_y);
             let hit = egui::Rect::from_center_size(center, egui::vec2(26.0, 26.0));
             // T3 draws every utility glyph in the same muted grey at rest; only
             // hover adds a chip, so a control we cannot honour looks the same
@@ -5151,7 +5220,7 @@ impl DesktopApp {
             let ink = fg;
             let response = ui.interact(
                 hit,
-                ui.id().with(("sidebar_utility", index)),
+                ui.id().with(("sidebar_utility", slot as u32)),
                 if live { egui::Sense::click() } else { egui::Sense::hover() },
             );
             if live && (response.hovered() || response.has_focus()) {
@@ -5161,7 +5230,12 @@ impl DesktopApp {
             icons::paint(ui.painter(), glyph, icon, ink, 2.0);
             if live {
                 if response.on_hover_text(label).clicked() {
-                    self.thread_menu_open = true;
+                    if label == "Usage" {
+                        self.usage_open = true;
+                        self.fetch_usage(ui.ctx());
+                    } else {
+                        self.thread_menu_open = true;
+                    }
                 }
             } else {
                 response.on_hover_text(format!("{label}: not available in this build"));
@@ -6702,6 +6776,21 @@ fn t3_message(
 /// Message time the way T3 prints it: 12-hour clock, no leading zero, e.g.
 /// `5:33 PM`. T3 renders in the browser's zone, which is UTC on the reference
 /// box, so this stays UTC like the rest of the app's timestamps.
+/// Token figures the way T3's usage page prints them: one decimal and a
+/// magnitude suffix, tabular.
+fn format_tokens(value: i64) -> String {
+    let v = value.max(0) as f64;
+    if v >= 1_000_000_000.0 {
+        format!("{:.1}B", v / 1_000_000_000.0)
+    } else if v >= 1_000_000.0 {
+        format!("{:.1}M", v / 1_000_000.0)
+    } else if v >= 1_000.0 {
+        format!("{:.1}K", v / 1_000.0)
+    } else {
+        format!("{value}")
+    }
+}
+
 fn format_clock(ts: i64) -> String {
     // T3 formats in the host's own timezone: `formatTime` ends at
     // `Intl.DateTimeFormat` with no `timeZone` override
@@ -6994,8 +7083,188 @@ fn t3_footer(
     }
 }
 
+    /// Usage page, following T3's shape (UsagePage.tsx): a breadcrumb head
+    /// reading Usage, the window figure as one large tabular number with a
+    /// caption under it, a By provider section of share bars, and a Totals
+    /// grid. Every number comes from `/api/v1/usage/summary`, which sums the
+    /// provider-reported rows in `usage_records`; nothing here is estimated.
+    fn ui_usage_page(&mut self, ui: &mut egui::Ui, ctx: &egui::Context) {
+        let pal = t3_theme::LIGHT;
+        ui.add_space(18.0);
+        ui.horizontal(|ui| {
+            if ui
+                .add(egui::Button::new(RichText::new("\u{2190}").size(14.0)).frame(false))
+                .on_hover_text("Back to the thread")
+                .clicked()
+            {
+                self.usage_open = false;
+            }
+            ui.add_space(6.0);
+            ui.label(
+                RichText::new("Usage")
+                    .font(t3_theme::medium(14.0))
+                    .color(pal.text),
+            );
+            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                for days in [30i64, 7i64, 1i64] {
+                    let label = match days {
+                        1 => "24h",
+                        7 => "7d",
+                        _ => "30d",
+                    };
+                    let on = self.usage_days == days;
+                    if ui
+                        .add(
+                            egui::Button::new(
+                                RichText::new(label)
+                                    .size(12.0)
+                                    .color(if on { pal.text } else { pal.text_muted }),
+                            )
+                            .frame(on)
+                            .fill(pal.chip),
+                        )
+                        .clicked()
+                        && !on
+                    {
+                        self.usage_days = days;
+                        self.fetch_usage(ctx);
+                    }
+                }
+            });
+        });
+        ui.add_space(14.0);
+        let summary = self.usage.clone();
+        let empty = summary
+            .as_ref()
+            .map(|v| v.get("providers").and_then(|p| p.as_array()).map(|a| a.is_empty()).unwrap_or(true))
+            .unwrap_or(true);
+        if empty {
+            ui.label(
+                RichText::new(if self.busy("usage") {
+                    "Loading usage\u{2026}"
+                } else {
+                    "No usage recorded in this window."
+                })
+                .size(13.0)
+                .color(pal.text_muted),
+            );
+            return;
+        }
+        let total = summary
+            .as_ref()
+            .and_then(|v| v.get("total_tokens"))
+            .and_then(|v| v.as_i64())
+            .unwrap_or(0);
+        ui.label(
+            RichText::new(Self::format_tokens(total))
+                .font(t3_theme::medium(36.0))
+                .color(pal.text),
+        );
+        let provider_count = summary
+            .as_ref()
+            .and_then(|v| v.get("providers"))
+            .and_then(|p| p.as_array())
+            .map(|a| a.len())
+            .unwrap_or(0);
+        ui.label(
+            RichText::new(format!(
+                "processed tokens across {provider_count} provider{} in the last {}",
+                if provider_count == 1 { "" } else { "s" },
+                if self.usage_days == 1 {
+                    "24 hours".to_owned()
+                } else {
+                    format!("{} days", self.usage_days)
+                }
+            ))
+            .size(12.0)
+            .color(pal.text_muted),
+        );
+        ui.add_space(18.0);
+        ui.label(
+            RichText::new("By provider")
+                .font(t3_theme::medium(14.0))
+                .color(pal.text),
+        );
+        ui.add_space(8.0);
+        let providers = summary
+            .as_ref()
+            .and_then(|v| v.get("providers"))
+            .and_then(|p| p.as_array())
+            .cloned()
+            .unwrap_or_default();
+        for entry in &providers {
+            let name = entry.get("provider").and_then(|v| v.as_str()).unwrap_or("unknown");
+            let tokens = entry.get("tokens").and_then(|v| v.as_i64()).unwrap_or(0);
+            let share = if total > 0 { tokens as f32 / total as f32 } else { 0.0 };
+            ui.horizontal(|ui| {
+                ui.label(RichText::new(name).size(13.0).color(pal.text));
+                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    ui.label(
+                        RichText::new(format!(
+                            "{}  ·  {:.0}%",
+                            Self::format_tokens(tokens),
+                            share * 100.0
+                        ))
+                        .size(12.0)
+                        .color(pal.text_muted),
+                    );
+                });
+            });
+            let (bar, _) =
+                ui.allocate_exact_size(egui::vec2(ui.available_width(), 8.0), egui::Sense::hover());
+            ui.painter()
+                .rect_filled(bar, egui::CornerRadius::same(4), Color32::from_rgb(0xef, 0xec, 0xec));
+            let filled = egui::Rect::from_min_size(
+                bar.min,
+                egui::vec2(bar.width() * share.clamp(0.0, 1.0), bar.height()),
+            );
+            ui.painter()
+                .rect_filled(filled, egui::CornerRadius::same(4), pal.accent);
+            ui.add_space(8.0);
+        }
+        ui.add_space(10.0);
+        ui.label(
+            RichText::new("Totals")
+                .font(t3_theme::medium(14.0))
+                .color(pal.text),
+        );
+        ui.add_space(8.0);
+        let mut input = 0i64;
+        let mut cached = 0i64;
+        let mut output = 0i64;
+        let mut reasoning = 0i64;
+        for entry in &providers {
+            input += entry.get("input").and_then(|v| v.as_i64()).unwrap_or(0);
+            cached += entry.get("cached").and_then(|v| v.as_i64()).unwrap_or(0);
+            output += entry.get("output").and_then(|v| v.as_i64()).unwrap_or(0);
+            reasoning += entry.get("reasoning").and_then(|v| v.as_i64()).unwrap_or(0);
+        }
+        ui.horizontal_wrapped(|ui| {
+            for (label, value) in [
+                ("Input", input),
+                ("Cached input", cached),
+                ("Output", output),
+                ("Reasoning", reasoning),
+            ] {
+                ui.vertical(|ui| {
+                    ui.label(RichText::new(label).size(11.0).color(pal.text_muted));
+                    ui.label(
+                        RichText::new(Self::format_tokens(value))
+                            .size(15.0)
+                            .color(pal.text),
+                    );
+                });
+                ui.add_space(28.0);
+            }
+        });
+    }
+
     fn ui_central(&mut self, ui: &mut egui::Ui, ctx: &egui::Context) {
         self.ui_toast(ui, ctx);
+        if self.usage_open {
+            self.ui_usage_page(ui, ctx);
+            return;
+        }
         let Some(selected_id) = self.selected_thread else {
             ui.vertical_centered(|ui| {
                 ui.add_space(80.0);

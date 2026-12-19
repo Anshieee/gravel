@@ -343,6 +343,7 @@ impl Server {
             )
             .route("/api/v1/projects", get(projects).post(project_json))
             .route("/api/v1/threads", get(threads).post(thread_json))
+            .route("/api/v1/usage/summary", get(usage_summary))
             .route("/api/v1/threads/{id}", get(snapshot).post(settings_json))
             .route("/api/v1/skills", get(skills_json))
             .route("/api/v1/keybindings", get(keybindings_json))
@@ -2566,6 +2567,75 @@ async fn sidebar_settled_json(State(app): State<App>) -> WebResult<Json<serde_js
 
 async fn projects(State(app): State<App>) -> WebResult<Json<Vec<Project>>> {
     Ok(Json(app.store.projects()?))
+}
+
+/// Token totals per provider for the usage page. Every figure is summed from
+/// `usage_records`, which the server writes from provider-reported usage, so
+/// the page never estimates a number it was not told.
+async fn usage_summary(
+    State(app): State<App>,
+    Query(query): Query<UsageWindow>,
+) -> WebResult<Json<serde_json::Value>> {
+    let days = query.days.unwrap_or(7).clamp(1, 365);
+    let now_ms = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_millis() as i64)
+        .unwrap_or(0);
+    let since = now_ms - days * 86_400_000;
+    let records = app.store.usage_records_between(since, now_ms)?;
+    #[derive(Default, Clone)]
+    struct Row {
+        input: i64,
+        cached: i64,
+        cache_creation: i64,
+        output: i64,
+        reasoning: i64,
+        runs: i64,
+    }
+    let mut by_provider: std::collections::BTreeMap<String, Row> = Default::default();
+    for record in &records {
+        let row = by_provider.entry(record.provider.clone()).or_default();
+        row.input += record.uncached_input_tokens.max(0);
+        row.cached += record.cached_input_tokens.max(0);
+        row.cache_creation += record.cache_creation_tokens.max(0);
+        row.output += record.output_tokens.max(0);
+        row.reasoning += record.reasoning_tokens.max(0);
+        row.runs += 1;
+    }
+    let mut providers: Vec<serde_json::Value> = by_provider
+        .iter()
+        .map(|(provider, row)| {
+            serde_json::json!({
+                "provider": provider,
+                "input": row.input,
+                "cached": row.cached,
+                "cache_creation": row.cache_creation,
+                "output": row.output,
+                "reasoning": row.reasoning,
+                "runs": row.runs,
+                "tokens": row.input + row.cached + row.cache_creation + row.output,
+            })
+        })
+        .collect();
+    providers.sort_by(|a, b| {
+        let av = a.get("tokens").and_then(|v| v.as_i64()).unwrap_or(0);
+        let bv = b.get("tokens").and_then(|v| v.as_i64()).unwrap_or(0);
+        bv.cmp(&av)
+    });
+    let total: i64 = providers
+        .iter()
+        .map(|p| p.get("tokens").and_then(|v| v.as_i64()).unwrap_or(0))
+        .sum();
+    Ok(Json(serde_json::json!({
+        "days": days,
+        "total_tokens": total,
+        "providers": providers,
+    })))
+}
+
+#[derive(Debug, serde::Deserialize)]
+struct UsageWindow {
+    days: Option<i64>,
 }
 
 async fn threads(

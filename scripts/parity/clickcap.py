@@ -142,7 +142,15 @@ try:
         # A step is either "x,y[,holdms]" (a click), "type:TEXT" (typing into
         # whatever has focus) or "key:NAME" (one key press, e.g. key:Return).
         if spec_s.startswith("type:"):
-            xdo("type", "--delay", "40", spec_s[5:])
+            active = xdo("getactivewindow").stdout.strip()
+            focused = xdo("getwindowfocus").stdout.strip()
+            print(
+                "   focus: active=%s focused=%s win=%s" % (active, focused, win),
+                flush=True,
+            )
+            xdo("windowactivate", "--sync", str(win))
+            time.sleep(0.3)
+            xdo("type", "--clearmodifiers", "--delay", "40", spec_s[5:])
             time.sleep(0.6)
             shot("step%d" % i)
             continue

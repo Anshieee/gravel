@@ -2,6 +2,28 @@
 
 Workbench is a Rust port of [T3 Code](https://github.com/pingdotgg/t3code). Its specification is the [pinned upstream source](https://github.com/pingdotgg/t3code/tree/2d4fe89052d351bc99153ba25b3adf5bd1ad082e). Progress toward matching the upstream screens, endpoints, adapters, and behavior is recorded in [PARITY.md](PARITY.md).
 
+## Status
+
+The chrome is at parity: all 25 catalogued elements of the T3 Code window are
+matched against T3's own captures, down to the pixel, including the top bar, the
+sidebar, the composer, the message cards and their footers, the usage, issues
+and pull-request pages, and the right panel's tab strip. That is the shell, not
+the product.
+
+Behind it are 18 functional units. Two run end to end today: threads (create,
+list, open, archive, pin, queue, cancel) and the composer. Most of the rest are
+partial - the server route and the panel exist, but the behaviour has not been
+driven end to end - and worktrees, MCP and skills, voice, scheduled tasks, device
+access, i18n coverage and desktop packaging are absent or server-only.
+[FUNCTIONAL-UNITS.md](scripts/parity/FUNCTIONAL-UNITS.md) records every unit with
+its state and the evidence for it.
+
+Four T3 surfaces are queued build work rather than omissions: side chat (a second
+conversation per thread), subagents (the engine records runs and steps, not
+subagents), device pairing (the server has the tables; the panel and a device to
+pair are missing) and the embedded browser (needs a browser engine in the
+desktop).
+
 ## Run locally
 
 Install Rust 1.89 or newer, a system C compiler, and any provider CLI you want to use. Git is required for worktrees and source-control operations.

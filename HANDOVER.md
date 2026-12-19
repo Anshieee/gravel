@@ -2747,3 +2747,20 @@ panels. Prefer desktop-only slices where the data already exists.
   listing the selected thread's forge issues as rows (number, title, state,
   labels), empty state when the thread has none. Credit only what the frame
   shows.
+
+## Run 24: issues page (empty state verified)
+
+Built desktop-only (`--bin gravel`, 6m 51s with CARGO_INCREMENTAL=1): `issues_open`
+state, a footer entry at 59.5 using the circle-dot glyph, and `ui_issues_page`,
+which lists `forge_issues` as rows of number, title and state, offers Refresh
+(calls `fetch_forge(ctx, thread_id)`), and states plainly when the forge cannot
+be read. Verified at 1100 on 8634dd72: the page opens from the footer and shows
+"No issues linked to this thread." The fixture thread is not a forge repo, so
+the populated list could not be verified; that needs a thread whose cwd is a
+real GitHub checkout with `gh` authenticated.
+
+Slot decision for the next surface: T3's row is pull requests at 23.5, issues at
+59.5, usage at 95.5, update pill at 131.5. Our settings entry currently sits in
+the pull request slot. Move settings to the sidebar top cluster (where T3 keeps
+it, next to the folder and compose icons), then put pull requests at 23.5 so the
+row matches the reference order. Record the move in the checklist when it lands.

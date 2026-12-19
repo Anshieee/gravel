@@ -2611,6 +2611,7 @@ struct DesktopApp {
     /// `/api/v1/usage/summary`.
     usage: Option<serde_json::Value>,
     usage_open: bool,
+    issues_open: bool,
     usage_days: i64,
     settled_shelf_expanded: bool,
     sidebar_form: Option<SidebarForm>,
@@ -2784,6 +2785,7 @@ impl DesktopApp {
             settled_threads: Vec::new(),
             usage: None,
             usage_open: false,
+            issues_open: false,
             usage_days: 7,
             settled_shelf_expanded: false,
             sidebar_form: None,
@@ -5210,6 +5212,7 @@ impl DesktopApp {
         // whose surface exists are drawn, each in its own measured slot.
         for (slot, icon, label, live) in [
             (23.5, icons::SETTINGS, "Settings", settings_live),
+            (59.5, icons::CIRCLE_DOT, "Issues", true),
             (95.5, icons::CHART, "Usage", true),
         ] {
             let center = egui::pos2(rect.left() + slot, icons_y);
@@ -5233,6 +5236,8 @@ impl DesktopApp {
                     if label == "Usage" {
                         self.usage_open = true;
                         self.fetch_usage(ui.ctx());
+                    } else if label == "Issues" {
+                        self.issues_open = true;
                     } else {
                         self.thread_menu_open = true;
                     }
@@ -7088,6 +7093,98 @@ fn t3_footer(
     /// caption under it, a By provider section of share bars, and a Totals
     /// grid. Every number comes from `/api/v1/usage/summary`, which sums the
     /// provider-reported rows in `usage_records`; nothing here is estimated.
+    /// Issues page for the open thread: T3 lists forge issues as rows of
+    /// number, title and state (IssueRow.tsx). The list comes from the same
+    /// `/threads/{id}/forge/issues` call the details panel uses, so this page
+    /// shows exactly what the forge reports, and says so when the forge cannot
+    /// be reached instead of showing an empty list that looks like no issues.
+    fn ui_issues_page(&mut self, ui: &mut egui::Ui, ctx: &egui::Context) {
+        let pal = t3_theme::LIGHT;
+        ui.add_space(18.0);
+        ui.horizontal(|ui| {
+            if ui
+                .add(egui::Button::new(RichText::new("\u{2190}").size(14.0)).frame(false))
+                .on_hover_text("Back to the thread")
+                .clicked()
+            {
+                self.issues_open = false;
+            }
+            ui.add_space(6.0);
+            ui.label(
+                RichText::new("Issues")
+                    .font(t3_theme::medium(14.0))
+                    .color(pal.text),
+            );
+            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                if ui
+                    .add(egui::Button::new(RichText::new("Refresh").size(12.0)).frame(false))
+                    .clicked()
+                    && let Some(thread_id) = self.selected_thread
+                {
+                    self.fetch_forge(ctx, thread_id);
+                }
+            });
+        });
+        ui.add_space(14.0);
+        if let Some(error) = self.forge_issues_error.clone() {
+            ui.label(
+                RichText::new("This thread's forge could not be read.")
+                    .size(13.0)
+                    .color(pal.text),
+            );
+            ui.add_space(4.0);
+            ui.label(RichText::new(error).size(11.0).color(pal.text_muted));
+            return;
+        }
+        if self.forge_issues.is_empty() {
+            ui.label(
+                RichText::new("No issues linked to this thread.")
+                    .size(13.0)
+                    .color(pal.text_muted),
+            );
+            return;
+        }
+        egui::ScrollArea::vertical()
+            .id_salt("issues_page")
+            .auto_shrink([false, false])
+            .show(ui, |ui| {
+                for issue in self.forge_issues.clone() {
+                    let (row, response) = ui.allocate_exact_size(
+                        egui::vec2(ui.available_width(), 40.0),
+                        egui::Sense::click(),
+                    );
+                    if response.hovered() {
+                        ui.painter().rect_filled(
+                            row,
+                            egui::CornerRadius::same(6),
+                            Color32::from_rgb(250, 250, 250),
+                        );
+                    }
+                    let glyph = egui::Rect::from_min_size(
+                        egui::pos2(row.left() + 4.0, row.center().y - 7.0),
+                        egui::vec2(14.0, 14.0),
+                    );
+                    icons::paint(ui.painter(), glyph, icons::CIRCLE_DOT, pal.text_muted, 1.6);
+                    ui.painter().text(
+                        egui::pos2(glyph.right() + 8.0, row.min.y + 5.0),
+                        egui::Align2::LEFT_TOP,
+                        format!("#{} {}", issue.number, issue.title),
+                        t3_theme::medium(13.0),
+                        pal.text,
+                    );
+                    if !issue.state.is_empty() {
+                        ui.painter().text(
+                            egui::pos2(glyph.right() + 8.0, row.min.y + 22.0),
+                            egui::Align2::LEFT_TOP,
+                            issue.state.clone(),
+                            egui::FontId::proportional(11.0),
+                            pal.text_muted,
+                        );
+                    }
+                }
+            });
+    }
+
     fn ui_usage_page(&mut self, ui: &mut egui::Ui, ctx: &egui::Context) {
         // The page runs past one viewport once a window holds a chart and the
         // totals row, so it scrolls inside the workspace column rather than
@@ -7353,6 +7450,10 @@ fn t3_footer(
         self.ui_toast(ui, ctx);
         if self.usage_open {
             self.ui_usage_page(ui, ctx);
+            return;
+        }
+        if self.issues_open {
+            self.ui_issues_page(ui, ctx);
             return;
         }
         let Some(selected_id) = self.selected_thread else {

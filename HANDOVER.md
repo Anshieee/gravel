@@ -3445,3 +3445,27 @@ grid and keys go to the PTY byte for byte (printable text, Enter, Tab,
 Backspace, Escape, arrows, ctrl+C), which needed a `raw` flag on the server so a
 keystroke is not newline-terminated. Keys buffer while a terminal request is in
 flight; without that, `stty size` arrived as `stty sie` and Return was lost.
+
+## Dec 19, 8:18pm - Linked items row width (fixed, proven)
+
+run124-step2.png at 1100x780: the linked row now lays its title out to the
+action column and cuts it with an ellipsis (visible before "while Claude Code
+…"), the action column is a fixed 70px, and both lanes keep a 16px gutter from
+the panel edge so Unlink sits inside the panel with margin to its right. The
+Linked items lane had been painting its title with painter().text, which does
+not clip, while only the Issues lane used a LayoutJob; both use the LayoutJob
+now.
+
+## Dec 19, 8:18pm - scroll jump: cause found, not fixed
+
+run123: at 1100x780 a fresh window shows the thread header and tab strip, but
+after one click anywhere in the chat column the header and tabs are gone and
+"Recent runs" is at the top of the panel. The thread header, the tab strip, the
+queue and Recent runs sections and the transcript are all drawn in one ui that
+sits inside the same vertical scroller, and the transcript sticks to the
+bottom. So a long transcript scrolls the tabs off the top, and the tab strip
+cannot be reached at all without shortening the column. The "..." click that
+seemed to fix it only collapsed the Recent runs list, which made the column
+short enough for the header to come back. T3 pins the header and the tab strip
+above the transcript; that is the fix to make, by moving the tab body and the
+transcript out of the shared scroller.

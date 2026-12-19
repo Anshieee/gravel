@@ -8152,9 +8152,9 @@ fn t3_footer(
                     // Scroll content can be wider than the panel, and a row
                     // measured against that width paints its title and its
                     // action past the window edge. Measure what is visible.
-                    let row_width = ui
-                        .available_width()
+                    let row_width = (ui.available_width()
                         .min(ui.clip_rect().width())
+                        - 16.0)
                         .max(240.0);
                     let (row, response) = ui.allocate_exact_size(
                         egui::vec2(row_width, 40.0),
@@ -9735,30 +9735,59 @@ fn t3_footer(
                         }
                         let rows = self.linked_issues.clone();
                         for issue in rows {
-                            let row_width = ui
-                                .available_width()
+                            // A row measured to the clip edge puts its action
+                            // column on the window border. Keep a gutter.
+                            let row_width = (ui.available_width()
                                 .min(ui.clip_rect().width())
+                                - 16.0)
                                 .max(240.0);
                             let (row, _) = ui.allocate_exact_size(
                                 egui::vec2(row_width, 38.0),
                                 egui::Sense::hover(),
                             );
-                            ui.painter().text(
-                                egui::pos2(row.left() + 2.0, row.min.y + 4.0),
-                                egui::Align2::LEFT_TOP,
+                            // Painted text does not clip itself, so a long
+                            // title ran past the panel edge here while the
+                            // Issues lane ellipsized. Same treatment: one
+                            // line, laid out to the action column, cut with
+                            // an ellipsis.
+                            let title_left = row.left() + 2.0;
+                            let action_left = row.right() - ISSUE_ACTION_WIDTH;
+                            let mut title_job = egui::text::LayoutJob::single_section(
                                 format!("#{} {}", issue.key, issue.title),
-                                t3_theme::medium(13.0),
+                                egui::TextFormat {
+                                    font_id: t3_theme::medium(13.0),
+                                    color: t3_theme::LIGHT.text,
+                                    ..Default::default()
+                                },
+                            );
+                            title_job.wrap.max_width = (action_left - 10.0) - title_left;
+                            title_job.wrap.max_rows = 1;
+                            title_job.wrap.overflow_character = Some('\u{2026}');
+                            let title_galley = ui.painter().layout_job(title_job);
+                            ui.painter().galley(
+                                egui::pos2(title_left, row.min.y + 4.0),
+                                title_galley,
                                 t3_theme::LIGHT.text,
                             );
-                            ui.painter().text(
-                                egui::pos2(row.left() + 2.0, row.min.y + 21.0),
-                                egui::Align2::LEFT_TOP,
+                            let mut meta_job = egui::text::LayoutJob::single_section(
                                 format!("{} {}", issue.tracker, issue.scope),
-                                egui::FontId::proportional(11.0),
+                                egui::TextFormat {
+                                    font_id: egui::FontId::proportional(11.0),
+                                    color: t3_theme::LIGHT.text_muted,
+                                    ..Default::default()
+                                },
+                            );
+                            meta_job.wrap.max_width = (action_left - 10.0) - title_left;
+                            meta_job.wrap.max_rows = 1;
+                            meta_job.wrap.overflow_character = Some('\u{2026}');
+                            let meta_galley = ui.painter().layout_job(meta_job);
+                            ui.painter().galley(
+                                egui::pos2(title_left, row.min.y + 21.0),
+                                meta_galley,
                                 t3_theme::LIGHT.text_muted,
                             );
                             let unlink_rect = egui::Rect::from_min_max(
-                                egui::pos2(row.right() - ISSUE_ACTION_WIDTH, row.center().y - 11.0),
+                                egui::pos2(action_left, row.center().y - 11.0),
                                 egui::pos2(row.right() - 4.0, row.center().y + 11.0),
                             );
                             if ui

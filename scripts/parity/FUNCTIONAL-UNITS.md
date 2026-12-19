@@ -39,5 +39,7 @@ the order they block the most work.
 
 A unit only counts as done when the behaviour runs end to end in the desktop and
 I have run it, the same bar the element table uses. Server-only and partial rows
-above are the honest state today; the number is 9 of 18 because units 1, 2, 7, 10, 11, 12, 13, 14 and 17
-are the only ones I have driven start to finish.
+above are the honest state today; the number is 8 of 18 because units 1, 7, 10, 11, 12, 13, 14 and 17
+are the only ones I have driven start to finish. Composer (2) is the closest
+partial: send, keyboard send and per-thread drafts are driven; attachments and
+queue-vs-send are not.

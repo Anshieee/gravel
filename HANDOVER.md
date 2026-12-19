@@ -2764,3 +2764,23 @@ Slot decision for the next surface: T3's row is pull requests at 23.5, issues at
 the pull request slot. Move settings to the sidebar top cluster (where T3 keeps
 it, next to the folder and compose icons), then put pull requests at 23.5 so the
 row matches the reference order. Record the move in the checklist when it lands.
+
+## Run 24, second slice: pull requests page and the row order
+
+The footer row now matches the reference order: pull requests 23.5, issues 59.5,
+usage 95.5, and our settings gear parked in the pill slot at 131.5 until the
+update pill exists. Pull requests opens a page shaped like the issues page, from
+`forge_reviews` (number, title, state, draft, head → base), with Refresh.
+
+Verified at 1100 on 88330e11: the four-glyph row on the measured slots, and the
+pull request page in its empty state ("No open pull requests for this thread.").
+Both forge-backed lists (issues and pull requests) are only verifiable in their
+empty state until a fixture thread has a real forge: the page reads
+`/threads/{id}/forge/issues` and the reviews call, which shell out to `gh` in the
+thread cwd. Seeding `thread_issues` does not help, its CHECK only allows linear
+and jira and the desktop does not read that table for these pages.
+
+Two Rust gotchas that cost a build each this run, worth remembering: a `\u{{...}}`
+escape inside a Rust string literal is a compile error (the braces are doubled
+only inside the Python that writes the patch), and `fetch_forge` takes
+`(ctx, thread_id)`, not just the id.

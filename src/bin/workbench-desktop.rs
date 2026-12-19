@@ -2612,6 +2612,7 @@ struct DesktopApp {
     usage: Option<serde_json::Value>,
     usage_open: bool,
     issues_open: bool,
+    pulls_open: bool,
     usage_days: i64,
     settled_shelf_expanded: bool,
     sidebar_form: Option<SidebarForm>,
@@ -2786,6 +2787,7 @@ impl DesktopApp {
             usage: None,
             usage_open: false,
             issues_open: false,
+            pulls_open: false,
             usage_days: 7,
             settled_shelf_expanded: false,
             sidebar_form: None,
@@ -5211,9 +5213,13 @@ impl DesktopApp {
         // 23.5 / 59.5 / 95.5 and the update pill at 131.5. Only the entries
         // whose surface exists are drawn, each in its own measured slot.
         for (slot, icon, label, live) in [
-            (23.5, icons::SETTINGS, "Settings", settings_live),
+            (23.5, icons::GIT_PULL_REQUEST, "Pull requests", true),
             (59.5, icons::CIRCLE_DOT, "Issues", true),
             (95.5, icons::CHART, "Usage", true),
+            // Settings is ours, not one of T3's four row entries; it takes the
+            // pill slot until the update pill exists, then moves to the top
+            // cluster where T3 keeps it.
+            (131.5, icons::SETTINGS, "Settings", settings_live),
         ] {
             let center = egui::pos2(rect.left() + slot, icons_y);
             let hit = egui::Rect::from_center_size(center, egui::vec2(26.0, 26.0));
@@ -5238,6 +5244,8 @@ impl DesktopApp {
                         self.fetch_usage(ui.ctx());
                     } else if label == "Issues" {
                         self.issues_open = true;
+                    } else if label == "Pull requests" {
+                        self.pulls_open = true;
                     } else {
                         self.thread_menu_open = true;
                     }
@@ -7098,6 +7106,113 @@ fn t3_footer(
     /// `/threads/{id}/forge/issues` call the details panel uses, so this page
     /// shows exactly what the forge reports, and says so when the forge cannot
     /// be reached instead of showing an empty list that looks like no issues.
+    /// Pull request page for the open thread, the same shape as the issues
+    /// page: rows of number, title, then state, draft marker and head → base,
+    /// straight from the forge reviews the details panel already loads.
+    fn ui_pulls_page(&mut self, ui: &mut egui::Ui, ctx: &egui::Context) {
+        let pal = t3_theme::LIGHT;
+        ui.add_space(18.0);
+        ui.horizontal(|ui| {
+            if ui
+                .add(egui::Button::new(RichText::new("\u{2190}").size(14.0)).frame(false))
+                .on_hover_text("Back to the thread")
+                .clicked()
+            {
+                self.pulls_open = false;
+            }
+            ui.add_space(6.0);
+            ui.label(
+                RichText::new("Pull requests")
+                    .font(t3_theme::medium(14.0))
+                    .color(pal.text),
+            );
+            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                if ui
+                    .add(egui::Button::new(RichText::new("Refresh").size(12.0)).frame(false))
+                    .clicked()
+                    && let Some(thread_id) = self.selected_thread
+                {
+                    self.fetch_forge(ctx, thread_id);
+                }
+            });
+        });
+        ui.add_space(14.0);
+        if let Some(error) = self.forge_reviews_error.clone() {
+            ui.label(
+                RichText::new("This thread's forge could not be read.")
+                    .size(13.0)
+                    .color(pal.text),
+            );
+            ui.add_space(4.0);
+            ui.label(RichText::new(error).size(11.0).color(pal.text_muted));
+            return;
+        }
+        if self.forge_reviews.is_empty() {
+            ui.label(
+                RichText::new("No open pull requests for this thread.")
+                    .size(13.0)
+                    .color(pal.text_muted),
+            );
+            return;
+        }
+        egui::ScrollArea::vertical()
+            .id_salt("pulls_page")
+            .auto_shrink([false, false])
+            .show(ui, |ui| {
+                for review in self.forge_reviews.clone() {
+                    let (row, response) = ui.allocate_exact_size(
+                        egui::vec2(ui.available_width(), 44.0),
+                        egui::Sense::click(),
+                    );
+                    if response.hovered() {
+                        ui.painter().rect_filled(
+                            row,
+                            egui::CornerRadius::same(6),
+                            Color32::from_rgb(250, 250, 250),
+                        );
+                    }
+                    let glyph = egui::Rect::from_min_size(
+                        egui::pos2(row.left() + 4.0, row.min.y + 7.0),
+                        egui::vec2(14.0, 14.0),
+                    );
+                    icons::paint(
+                        ui.painter(),
+                        glyph,
+                        icons::GIT_PULL_REQUEST,
+                        pal.text_muted,
+                        1.6,
+                    );
+                    ui.painter().text(
+                        egui::pos2(glyph.right() + 8.0, row.min.y + 5.0),
+                        egui::Align2::LEFT_TOP,
+                        format!("#{} {}", review.number, review.title),
+                        t3_theme::medium(13.0),
+                        pal.text,
+                    );
+                    let mut parts: Vec<String> = Vec::new();
+                    if !review.state.trim().is_empty() {
+                        parts.push(review.state.clone());
+                    }
+                    if review.is_draft {
+                        parts.push("draft".to_owned());
+                    }
+                    if let (Some(head), Some(base)) = (&review.head_ref_name, &review.base_ref_name)
+                    {
+                        parts.push(format!("{head} \u{2192} {base}"));
+                    }
+                    if !parts.is_empty() {
+                        ui.painter().text(
+                            egui::pos2(glyph.right() + 8.0, row.min.y + 24.0),
+                            egui::Align2::LEFT_TOP,
+                            parts.join(" \u{00b7} "),
+                            egui::FontId::proportional(11.0),
+                            pal.text_muted,
+                        );
+                    }
+                }
+            });
+    }
+
     fn ui_issues_page(&mut self, ui: &mut egui::Ui, ctx: &egui::Context) {
         let pal = t3_theme::LIGHT;
         ui.add_space(18.0);
@@ -7454,6 +7569,10 @@ fn t3_footer(
         }
         if self.issues_open {
             self.ui_issues_page(ui, ctx);
+            return;
+        }
+        if self.pulls_open {
+            self.ui_pulls_page(ui, ctx);
             return;
         }
         let Some(selected_id) = self.selected_thread else {

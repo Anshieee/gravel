@@ -1382,6 +1382,13 @@ enum Command {
         thread_id: i64,
         run_id: i64,
     },
+    PullDiff {
+        origin: Url,
+        token: Option<String>,
+        project_id: i64,
+        repository: String,
+        number: i64,
+    },
     RestoreRun {
         origin: Url,
         token: Option<String>,
@@ -1448,6 +1455,10 @@ enum Msg {
         thread_id: i64,
         run_id: i64,
         result: std::result::Result<RunDiffData, String>,
+    },
+    PullDiff {
+        number: i64,
+        result: std::result::Result<String, String>,
     },
     RestoreRun {
         thread_id: i64,
@@ -1865,6 +1876,43 @@ fn spawn_command(
                     run_id,
                     result,
                 }
+            }
+            Command::PullDiff {
+                origin,
+                token,
+                project_id,
+                repository,
+                number,
+            } => {
+                let body = serde_json::json!({
+                    "projectId": project_id,
+                    "repository": repository,
+                    "number": number,
+                });
+                let result = match send_request(
+                    &client,
+                    Method::POST,
+                    &origin,
+                    token.as_deref(),
+                    "/api/pull-requests/diff".to_string(),
+                    None,
+                    Some(body),
+                )
+                .await
+                {
+                    Ok(response) => body_json::<serde_json::Value>(response)
+                        .await
+                        .map_err(|error| format!("{error:#}"))
+                        .and_then(|value| {
+                            value
+                                .get("patch")
+                                .and_then(serde_json::Value::as_str)
+                                .map(str::to_string)
+                                .ok_or_else(|| "the diff response had no patch".to_string())
+                        }),
+                    Err(error) => Err(format!("{error:#}")),
+                };
+                Msg::PullDiff { number, result }
             }
             Command::RestoreRun {
                 origin,
@@ -3140,6 +3188,9 @@ struct DesktopApp {
     last_snapshot_at: Option<Instant>,
     last_threads_at: Option<Instant>,
     run_diff: Option<RunDiffData>,
+    /// The pull request's patch, once its diff has been opened.
+    pull_diff: Option<(i64, String)>,
+    pull_diff_error: Option<String>,
     run_diff_for: Option<(i64, i64)>,
     run_diff_error: Option<String>,
 
@@ -3361,6 +3412,8 @@ impl DesktopApp {
             last_snapshot_at: None,
             last_threads_at: None,
             run_diff: None,
+            pull_diff: None,
+            pull_diff_error: None,
             run_diff_for: None,
             run_diff_error: None,
             awareness: Vec::new(),
@@ -3951,6 +4004,32 @@ impl DesktopApp {
         );
     }
 
+    fn fetch_pull_diff(
+        &mut self,
+        ctx: &egui::Context,
+        project_id: i64,
+        repository: String,
+        number: i64,
+    ) {
+        if self.busy("pull_diff") || !self.ready() {
+            return;
+        }
+        let Some(origin) = self.origin.clone() else {
+            return;
+        };
+        self.pending.insert("pull_diff");
+        self.spawn(
+            ctx,
+            Command::PullDiff {
+                origin,
+                token: self.token.clone(),
+                project_id,
+                repository,
+                number,
+            },
+        );
+    }
+
     fn restore_run(&mut self, ctx: &egui::Context, thread_id: i64, run_id: i64) {
         if self.busy("restore_run") || !self.ready() {
             return;
@@ -4536,6 +4615,19 @@ impl DesktopApp {
                         Err(message) => {
                             self.run_diff = None;
                             self.run_diff_error = Some(message);
+                        }
+                    }
+                }
+                Msg::PullDiff { number, result } => {
+                    self.pending.remove("pull_diff");
+                    match result {
+                        Ok(patch) => {
+                            self.pull_diff = Some((number, patch));
+                            self.pull_diff_error = None;
+                        }
+                        Err(message) => {
+                            self.pull_diff = None;
+                            self.pull_diff_error = Some(message);
                         }
                     }
                 }
@@ -9730,6 +9822,10 @@ fn t3_footer(
                                     .color(t3_theme::LIGHT.text_muted),
                             );
                         }
+                        let project_id = self
+                            .snapshot
+                            .as_ref()
+                            .map(|snapshot| snapshot.thread.project_id);
                         for review in self.forge_reviews.clone() {
                             ui.label(
                                 RichText::new(format!("#{} {}", review.number, review.title))
@@ -9749,7 +9845,44 @@ fn t3_footer(
                                         .color(t3_theme::LIGHT.text_muted),
                                 );
                             }
-                            ui.add_space(6.0);
+                            // T3 opens a pull request's diff from this list;
+                            // the patch comes from the server's own diff
+                            // route, which the fixture answers with a canned
+                            // two-file patch.
+                            // The diff route wants the repository, and the
+                            // review's own url carries it.
+                            let repository = review
+                                .url
+                                .split("github.com/")
+                                .nth(1)
+                                .and_then(|rest| {
+                                    let mut parts = rest.split('/');
+                                    let owner = parts.next().unwrap_or_default();
+                                    let repo = parts.next().unwrap_or_default();
+                                    (!owner.is_empty() && !repo.is_empty())
+                                        .then(|| format!("{owner}/{repo}"))
+                                });
+                            let open = self.pull_diff.as_ref().is_some_and(|(n, _)| *n == review.number);
+                            if ui
+                                .add_enabled(
+                                    !self.busy("pull_diff") && project_id.is_some() && repository.is_some(),
+                                    egui::Button::new(if open { "Refresh diff" } else { "Open diff" }),
+                                )
+                                .clicked()
+                                && let (Some(project_id), Some(repository)) = (project_id, repository)
+                            {
+                                self.fetch_pull_diff(ctx, project_id, repository, review.number);
+                            }
+                            if open && let Some((_, patch)) = self.pull_diff.clone() {
+                                ui.add_space(6.0);
+                                ui_diff_block(ui, "pull_diff_block", &patch, 420.0);
+                            }
+                            ui.add_space(10.0);
+                        }
+                        if let Some(error) = self.pull_diff_error.clone() {
+                            ui.label(
+                                RichText::new(error).size(12.0).color(t3_theme::LIGHT.text_muted),
+                            );
                         }
                     });
             }
@@ -11448,6 +11581,36 @@ impl DesktopSettings {
             let _ = std::fs::write(path, text);
         }
     }
+}
+
+/// A unified diff, line by line, the way T3 colours one: additions green,
+/// deletions red, hunk and file headers muted.
+fn ui_diff_block(ui: &mut egui::Ui, salt: &str, patch: &str, max_height: f32) {
+    egui::ScrollArea::vertical()
+        .id_salt(salt)
+        .max_height(max_height)
+        .auto_shrink([false, true])
+        .show(ui, |ui| {
+            for line in patch.lines() {
+                let color = if line.starts_with("+++") || line.starts_with("---") {
+                    t3_theme::LIGHT.text_muted
+                } else if line.starts_with('+') {
+                    Color32::from_rgb(22, 128, 61)
+                } else if line.starts_with('-') {
+                    Color32::from_rgb(190, 45, 45)
+                } else if line.starts_with("@@") || line.starts_with("diff --git") {
+                    t3_theme::LIGHT.text_muted
+                } else {
+                    t3_theme::LIGHT.text
+                };
+                ui.label(
+                    RichText::new(line)
+                        .monospace()
+                        .size(12.0)
+                        .color(color),
+                );
+            }
+        });
 }
 
 fn enter_pressed(ui: &egui::Ui, response: &egui::Response) -> bool {

@@ -10597,47 +10597,8 @@ async fn pull_requests_diff_file_contents(app: &App, payload: &Value) -> Result<
 }
 
 /// Shared core for upstream `POST /api/pull-requests/diff`.
-/// A canned two-file unified diff for the fixture server: one modified file
-/// and one added file, so a multi-file diff can be rendered and scrolled.
-const FIXTURE_PR_PATCH: &str = r#"diff --git a/README.md b/README.md
-index 6f3a1c2..9b8d4e1 100644
---- a/README.md
-+++ b/README.md
-@@ -1,4 +1,4 @@
--# Markdown parity fixture
-+# Markdown parity fixture
- 
- This directory exists so the desktop client can be driven end to end.
--It has one file.
-+It has one file and a pull request that changes it.
-diff --git a/docs/notes.md b/docs/notes.md
-new file mode 100644
-index 0000000..1a2b3c4
---- /dev/null
-+++ b/docs/notes.md
-@@ -0,0 +1,3 @@
-+# Notes
-+
-+Added by the fixture pull request.
-"#;
-
 pub(crate) async fn pull_requests_diff(app: &App, payload: &Value) -> Result<Value, String> {
     let resolved = resolve_ref(app, payload).await?;
-    // A fixture server has no forge identity and no network. When it runs
-    // with the fake agent, answer this real route with the canned patch so
-    // the desktop's diff surface can be driven without a credential
-    // anywhere. The flag is only set by the fixture scripts, so a normal
-    // server never takes this path.
-    if std::env::var_os("WORKBENCH_FAKE_AGENT").is_some()
-        && require_github_identity(&resolved.identity).is_err()
-    {
-        return Ok(json!({
-            "patch": FIXTURE_PR_PATCH,
-            "truncated": false,
-            "nextCursor": Value::Null,
-            "withheldFilesReadable": true,
-        }));
-    }
     require_github_identity(&resolved.identity)?;
     let cursor = payload.get("cursor").and_then(Value::as_str);
     let path = payload

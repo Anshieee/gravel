@@ -3529,3 +3529,49 @@ panel), 25 of 25 elements.
 Still open on this unit in T3's own terms: the terminal drawer that T3 opens
 from the header is a different surface from the Terminal tab this build has,
 so the unit is real for the tab and does not cover the drawer.
+
+## Dec 19, 9:37pm - the pull request diff, and a build trap worth remembering
+
+The PR diff is served by the fixture's own fake `gh`: `/tmp/fakebin/gh` now
+answers `api repos/OWNER/REPO/pulls/N/files`, returning `/tmp/fake-pr-files.json`,
+two files (a modified README.md and an added docs/notes.md) with real `patch`
+hunks. The server's real route runs unchanged: `ws::pull_requests_diff` ->
+`forge::pr_diff_patch` -> `gh api`. No product code serves fixture data, and no
+token exists anywhere. The earlier canned-patch change inside `ws.rs` (commit
+002d781) was reverted for exactly that reason; the fake `gh` is the right seam
+because it is what the code already shells out to.
+
+What the route needs in its payload: `projectId`, `repository` in owner/name
+form, and `number`. With only `projectId` it answers "repository required", and
+the desktop derives the repository from the review's own `url`.
+
+**Build trap:** `--features desktop` and plain builds do not share compiled
+dependencies, so alternating between `--bin gravel --features desktop` and
+`--bin workbench` makes cargo rebuild the whole dependency tree each time (24
+minutes for a one-line change, once). Pick the feature set the work needs and
+stay in it; if a server rebuild is unavoidable, expect the thrash and let it run
+under nohup instead of killing it and restarting, which leaves orphaned `rustc`
+processes competing with the next build for the same artifact.
+
+## Dec 19, 9:44pm - one target directory per feature set (build time fix)
+
+`--features desktop` and plain builds share a target directory but not compiled
+dependencies, so alternating between the desktop bin and the server bin rebuilt
+the whole tree each switch: a one-line server change cost 24 minutes, and then
+the next desktop build paid it back. Fixed by giving the server its own target
+directory:
+
+    # desktop (the main work; paths the capture harness uses stay the same)
+    cargo build --profile dev-fast --features desktop --bin gravel
+    # -> target/dev-fast/gravel
+
+    # server / fixture only
+    CARGO_TARGET_DIR=target-server cargo build --profile dev-fast --bin workbench
+    # -> target-server/dev-fast/workbench
+
+One full compile per directory, once, then neither invalidates the other. The
+fixture server should be started from `target-server/dev-fast/workbench` so the
+running server always matches the tree. Never kill a build and start another in
+the same directory: the killed `rustc` keeps running as an orphan and competes
+for the same artifact with the next build, which is how one change took 15+
+minutes of wall clock while looking idle.

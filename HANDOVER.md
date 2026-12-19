@@ -2590,3 +2590,31 @@ Also changed: the header ink is `color-mix(foreground 72%)` over the block fill
 
 Tally stays 23 of 25 with this correction (the fence is credited on T3's own
 token colours now, not on a lookalike).
+
+## Queued setup: stand a real T3 up (do this when the four surfaces land)
+
+Not a blocker, a setup item, and the right time for it is once the four footer
+surfaces and the top bar panels are built: those panels need real content to
+verify against, and a live T3 gives it. The Electron runtime that used to run
+the T3 bundle is gone (see the lost-tools note above), so this means rebuilding
+its launch: the bundle is at `/tmp/t3app-arm/t3-0.1.16-linux-arm64` with a
+`client/` web build and a `t3` binary, and `/tmp/stateW` holds the old seeded
+state fixture whose data-dir format is the thing to work out. Until then the
+source in `/tmp/t3src` and the shipped assets (themes, icons) are the reference.
+
+## Run 20: usage surface, what is there to build on
+
+- T3's usage surface is a family of components under
+  `/tmp/t3src/apps/web/src/components/usage/`: `UsagePage.tsx`,
+  `UsageLimits.tsx`, `UsageLimitsPooled.tsx`, `UsageProviderChart.tsx`,
+  `UsageShareBar.tsx`, `UsageAccessReads.tsx`, `UsageModelDialog.tsx`,
+  `UsagePriceTable.ts`, and the breakdown/shortcut helpers. The sidebar's usage
+  entry opens that page.
+- Our store already carries the numbers: `usage_records(id, thread_id,
+  provider, model, uncached_input_tokens, cached_input_tokens,
+  cache_creation_tokens, output_tokens, reasoning_tokens, recorded_at_ms)`. The
+  isolated fixture has zero rows, so the first capture of this surface needs
+  rows seeded before it can show anything but the empty state.
+- Next: read `UsagePage.tsx` for the layout and the empty state, seed a handful
+  of `usage_records`, then build the surface in the sidebar footer order
+  recorded above (usage, issues, pull requests, update pill).

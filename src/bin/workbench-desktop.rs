@@ -162,6 +162,86 @@ fn project_breadcrumb_mark(ui: &mut egui::Ui, project: &Project) {
     ui.painter().text(rect.center(), egui::Align2::CENTER_CENTER, label, egui::FontId::monospace(8.0), Color32::from_rgb(r, g, b));
 }
 
+
+// Run 29 probe: the three right-hand header toggles paint enabled, sit on the
+// measured coordinates, and never receive a click, while the sidebar toggle and
+// the window controls in the same strip do. This writes what the frame actually
+// sees to a file (app stdout does not reach the capture output).
+thread_local! {
+    static HDR_PROBE_N: std::cell::Cell<u32> = const { std::cell::Cell::new(0) };
+}
+
+fn probe_hdr(
+    ui: &egui::Ui,
+    tag: &str,
+    i: u8,
+    rect: egui::Rect,
+    header: egui::Rect,
+    enabled: bool,
+    response: &egui::Response,
+) {
+    if std::env::var_os("GRAVEL_HDR_PROBE").is_none() {
+        return;
+    }
+    let Some(pos) = ui.ctx().input(|inp| inp.pointer.hover_pos()) else {
+        return;
+    };
+    if !rect.expand(60.0).contains(pos) {
+        return;
+    }
+    let n = HDR_PROBE_N.with(|cell| {
+        let n = cell.get() + 1;
+        cell.set(n);
+        n
+    });
+    let down_now = ui.ctx().input(|inp| inp.pointer.any_down());
+    if n % 4 != 0 && !down_now && !response.clicked() {
+        return;
+    }
+    let clip = ui.clip_rect();
+    let layer_at = ui.ctx().layer_id_at(pos);
+    let down = ui.ctx().input(|inp| inp.pointer.any_down());
+    let Ok(mut f) = std::fs::OpenOptions::new()
+        .create(true)
+        .append(true)
+        .open("/tmp/hdr-probe.log")
+    else {
+        return;
+    };
+    use std::io::Write as _;
+    let (hovered_ids, contains_ids, clicked_id) = ui.ctx().interaction_snapshot(|snap| {
+        (
+            snap.hovered.iter().map(|id| format!("{id:?}")).collect::<Vec<_>>(),
+            snap
+                .contains_pointer
+                .iter()
+                .map(|id| format!("{id:?}"))
+                .collect::<Vec<_>>(),
+            snap.clicked,
+        )
+    });
+    let _ = writeln!(
+        f,
+        "{tag}[{i}] my_id={:?} hovered_set={hovered_ids:?} contains_set={contains_ids:?} clicked_id={clicked_id:?} rect=({:.1},{:.1})-({:.1},{:.1}) clip=({:.1},{:.1})-({:.1},{:.1}) hdr_right={:.1} pos=({:.1},{:.1}) layer_at={layer_at:?} layer={:?} enabled={enabled} inside={} hovered={} clicked={} down={down}",
+        response.id,
+        rect.min.x,
+        rect.min.y,
+        rect.max.x,
+        rect.max.y,
+        clip.min.x,
+        clip.min.y,
+        clip.max.x,
+        clip.max.y,
+        header.right(),
+        pos.x,
+        pos.y,
+        ui.layer_id(),
+        rect.contains(pos),
+        response.hovered(),
+        response.clicked()
+    );
+}
+
 fn main() -> Result<()> {
     let cli = Cli::parse();
     let data_dir = cli.data_dir.clone().unwrap_or_else(default_data_dir);
@@ -4848,6 +4928,7 @@ impl DesktopApp {
                 // scope here would advance the parent cursor below the strip.
                 let sense = if enabled { egui::Sense::click() } else { egui::Sense::hover() };
                 let response = ui.interact(rect, ui.id().with(("page_panel", i)), sense);
+                probe_hdr(ui, "page_panel", i as u8, rect, header, enabled, &response);
 
                 response.widget_info(|| egui::WidgetInfo::labeled(egui::WidgetType::Button, enabled, label));
                 if active || response.hovered() || response.has_focus() {
@@ -4896,6 +4977,7 @@ impl DesktopApp {
             let center = egui::pos2(header.right() - 96.0 + 37.0 * i as f32, y);
             let rect = egui::Rect::from_center_size(center, egui::vec2(24.0, 24.0));
             let response = ui.interact(rect, ui.id().with(("page_window", i)), egui::Sense::click());
+            probe_hdr(ui, "page_window", i as u8, rect, header, true, &response);
             response.widget_info(|| egui::WidgetInfo::labeled(egui::WidgetType::Button, true, label));
             let fill = if response.hovered() || response.has_focus() { Color32::from_gray(213) } else { Color32::from_rgb(232, 231, 230) };
             ui.painter().circle_filled(center, 12.0, fill);

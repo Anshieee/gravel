@@ -5628,37 +5628,6 @@ impl DesktopApp {
                 // -- Threads ----------------------------------------------
                 // T3 goes straight from the project row to thread rows: no
                 // section heading and no active counter above the list.
-                // The archived filter gets its own row: the search row is
-                // full (folder, new-thread and the field itself), and restore
-                // must not hide behind a menu, because that is the only route
-                // back to an archived thread.
-                {
-                    let (filter_rect, filter_response) = ui.allocate_exact_size(
-                        egui::vec2(ui.available_width(), 22.0),
-                        egui::Sense::click(),
-                    );
-                    let label = if self.show_archived {
-                        "Archived: on"
-                    } else {
-                        "Archived"
-                    };
-                    let ink = if self.show_archived {
-                        t3_theme::LIGHT.text
-                    } else {
-                        Color32::from_rgb(123, 113, 113)
-                    };
-                    ui.painter().text(
-                        egui::pos2(filter_rect.left() + 18.0, filter_rect.center().y),
-                        egui::Align2::LEFT_CENTER,
-                        label,
-                        egui::FontId::proportional(11.0),
-                        ink,
-                    );
-                    if filter_response.on_hover_text("Show archived threads").clicked() {
-                        self.show_archived = !self.show_archived;
-                        self.fetch_threads(ctx);
-                    }
-                }
                 if self.threads.is_empty() {
                     ui.label("No threads to show. Create one below.");
                 } else {

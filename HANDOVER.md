@@ -3103,3 +3103,40 @@ send again with the queue and check `queue` in the thread payload.
 README: it now carries a Status section (chrome closed at 25 of 25, units 2 of
 18 with the honest split, the four queued surfaces). That section is maintained
 on every push that changes the state.
+
+## Run 42: T3 has no archived control in the sidebar
+
+T3 surfaces archived threads on a settings page, not in the sidebar. Evidence
+from the pinned upstream source:
+
+- Route `/_chat/settings/archived` (`apps/web/src/routes/_chat.settings.archived.tsx`)
+  renders `components/settings/ArchivedThreadsPanel.tsx`.
+- Rows are `SettingsRow`: the thread title, then a description reading
+  `Archived <relative time> · Created <relative time>`, and two icon controls per
+  row - Unarchive (`ArchiveX`) and Delete (`Trash2Icon`) - each with a tooltip
+  ("Unarchive <title>", "Delete <title>"). Right-clicking a row opens the same
+  actions in a context menu.
+- Empty state: the archive icon, "No archived threads", "Threads you archive
+  stay here and can be restored at any time.", and two tiles - "Archive a
+  thread / From its menu in the sidebar" and a second with `CheckCheckIcon`.
+- Archiving itself shows an undo notice (`hooks/showThreadUndoNotice.ts`), and
+  the archive action is refused while the provider is active ("Cannot archive
+  while the provider is active.").
+
+So the sidebar row I invented in run 41 ("Archived: on") was a defect: a control
+T3 does not have, in a place T3 does not put one. It is removed. The honest state
+now is that restore has no UI in this build until the Settings -> Archived page
+exists, which is the next build item for unit 1 and needs: a settings page
+listing archived threads with Unarchive and Delete, reachable from wherever this
+build's settings navigation lives.
+
+## Queue start: blocked by can_send, not by the harness
+
+The harness types into the composer now (windowactivate before type), and the
+text lands - "probe one" was in the field in a captured frame. Sending is what
+fails: the send control renders in its disabled colour and neither Ctrl+Enter nor
+a click on the arrow sends, while the API accepts the same prompt. The composer's
+`can_send` is `!archived && !empty && !too_long && !has_nul && !busy("send") &&
+self.ready()`, so `self.ready()` is false at that moment. That is the thing to
+probe next, not the focus theory: log `ready()` and its inputs on the frame the
+send is attempted.

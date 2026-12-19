@@ -3431,3 +3431,17 @@ Honest limit: the surface caps at 24 rows so it cannot swallow the panel and
 push its own input row off the page, so these two window sizes differ in columns
 but not rows. Filling the panel height (and moving the input row into a bottom
 bar the way T3 does) is the next step on this surface.
+
+## Terminal: rows and columns both follow the window, and the grid takes keys
+
+Superseding the 24-row cap noted above: the surface fills the panel height while
+reserving room for the input row, and the grid is focusable.
+
+- window 1100x780: stty size reports 29 rows, 115 columns (run115-step6.png)
+- window 900x700: stty size reports 24 rows, 88 columns (run117-step7.png)
+
+Both were typed into the grid itself, not the command box: a click focuses the
+grid and keys go to the PTY byte for byte (printable text, Enter, Tab,
+Backspace, Escape, arrows, ctrl+C), which needed a `raw` flag on the server so a
+keystroke is not newline-terminated. Keys buffer while a terminal request is in
+flight; without that, `stty size` arrived as `stty sie` and Return was lost.

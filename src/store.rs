@@ -544,6 +544,14 @@ impl Store {
                 schedule_id INTEGER NOT NULL REFERENCES schedules(id),
                 dispatched_at INTEGER NOT NULL DEFAULT 0
             );
+            CREATE TABLE IF NOT EXISTS schedule_runs (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                schedule_id INTEGER NOT NULL REFERENCES schedules(id),
+                prompt_id INTEGER NOT NULL DEFAULT 0,
+                dispatched_at INTEGER NOT NULL
+            );
+            CREATE INDEX IF NOT EXISTS schedule_runs_schedule
+                ON schedule_runs(schedule_id, id);
             CREATE TABLE IF NOT EXISTS device_pairings (
                 id INTEGER PRIMARY KEY AUTOINCREMENT,
                 digest BLOB NOT NULL UNIQUE,
@@ -2805,14 +2813,14 @@ impl Store {
         })
     }
 
-    /// The last dispatches of one schedule, newest first: `(prompt_id,
-    /// dispatched_at)`. `dispatched_at` is zero for rows written before the
-    /// column existed, which the caller shows as unknown rather than guessing.
+    /// The last runs of one schedule, newest first: `(prompt_id,
+    /// dispatched_at)`. Runs fired before this table existed have no row, and
+    /// the caller shows what it has rather than inventing entries.
     pub fn schedule_runs(&self, schedule_id: i64) -> Result<Vec<(i64, i64)>> {
         self.query(|conn| {
             let mut stmt = conn.prepare(
-                "SELECT prompt_id, dispatched_at FROM scheduled_dispatches \
-                 WHERE schedule_id = ?1 ORDER BY prompt_id DESC LIMIT 20",
+                "SELECT prompt_id, dispatched_at FROM schedule_runs \
+                 WHERE schedule_id = ?1 ORDER BY id DESC LIMIT 20",
             )?;
             Ok(stmt
                 .query_map([schedule_id], |row| Ok((row.get(0)?, row.get(1)?)))?
@@ -3069,10 +3077,18 @@ impl Store {
                 )? == 0 {
                     continue;
                 }
+                let prompt_id = tx.last_insert_rowid();
                 tx.execute(
                     "INSERT INTO scheduled_dispatches (prompt_id, schedule_id, dispatched_at) \
                      VALUES (?1, ?2, ?3)",
-                    params![tx.last_insert_rowid(), item.id, now],
+                    params![prompt_id, item.id, now],
+                )?;
+                // The dispatch row above is deleted with the queued prompt
+                // once it is consumed, so the run itself is recorded here.
+                tx.execute(
+                    "INSERT INTO schedule_runs (schedule_id, prompt_id, dispatched_at) \
+                     VALUES (?1, ?2, ?3)",
+                    params![item.id, prompt_id, now],
                 )?;
                 tx.execute(
                     "UPDATE schedules SET last_run_at = ?2, run_count = run_count + 1, updated_at = ?2 WHERE id = ?1",

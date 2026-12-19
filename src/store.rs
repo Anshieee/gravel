@@ -94,6 +94,8 @@ pub struct Thread {
     pub archived: bool,
     pub pinned: bool,
     pub updated_at: i64,
+    pub created_at: i64,
+    pub archived_at: Option<i64>,
     #[serde(skip)]
     pub session_id: Option<String>,
     /// Snooze expiry (epoch millis) while snoozed; None = not snoozed.
@@ -303,7 +305,7 @@ pub struct Snapshot {
 const THREAD_COLUMNS: &str =
     "id, project_id, title, provider, model, status, writable, cwd, archived, session_id,
     EXISTS(SELECT 1 FROM thread_pins WHERE thread_id = threads.id) AS pinned, updated_at,
-    snoozed_until, snoozed_at, last_visited_at";
+    snoozed_until, snoozed_at, last_visited_at, created_at, archived_at";
 
 impl Store {
     pub fn open(path: &Path) -> Result<Self> {
@@ -372,6 +374,8 @@ impl Store {
                 archived INTEGER NOT NULL DEFAULT 0,
                 session_id TEXT,
                 updated_at INTEGER NOT NULL,
+                created_at INTEGER NOT NULL DEFAULT 0,
+                archived_at INTEGER,
                 snoozed_until INTEGER,
                 snoozed_at INTEGER,
                 last_visited_at INTEGER NOT NULL DEFAULT 0
@@ -826,6 +830,8 @@ impl Store {
             "snoozed_until INTEGER",
             "snoozed_at INTEGER",
             "last_visited_at INTEGER NOT NULL DEFAULT 0",
+            "created_at INTEGER NOT NULL DEFAULT 0",
+            "archived_at INTEGER",
         ] {
             let name = column.split(' ').next().unwrap_or_default();
             let exists = {
@@ -837,6 +843,15 @@ impl Store {
             };
             if !exists {
                 conn.execute(&format!("ALTER TABLE threads ADD COLUMN {column}"), [])?;
+                if name == "created_at" {
+                    // Existing threads were never given a creation time; their
+                    // last activity is the closest fact on record, so it is what
+                    // the column starts as rather than a made-up "now".
+                    conn.execute(
+                        "UPDATE threads SET created_at = updated_at WHERE created_at = 0",
+                        [],
+                    )?;
+                }
                 if name == "last_visited_at" {
                     // Legacy threads start read at their last activity.
                     conn.execute(
@@ -1697,8 +1712,8 @@ impl Store {
         self.query(|conn| {
             let tx = conn.transaction()?;
             tx.execute(
-                "INSERT INTO threads (project_id, title, provider, model, writable, cwd, updated_at)
-                VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)",
+                "INSERT INTO threads (project_id, title, provider, model, writable, cwd, updated_at, created_at)
+                VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)",
                 params![
                     project_id,
                     settings.title,
@@ -1706,6 +1721,7 @@ impl Store {
                     settings.model,
                     if full_access { 2 } else { i64::from(settings.writable) },
                     cwd,
+                    timestamp(),
                     timestamp(),
                 ],
             )?;
@@ -1746,7 +1762,8 @@ impl Store {
     pub fn archive(&self, id: i64, archived: bool) -> Result<bool> {
         self.query(|conn| {
             Ok(conn.execute(
-                "UPDATE threads SET archived = ?1, updated_at = ?2
+                "UPDATE threads SET archived = ?1, updated_at = ?2,
+                    archived_at = CASE WHEN ?1 THEN ?2 ELSE NULL END
                 WHERE id = ?3 AND status != 'running'",
                 params![archived, timestamp(), id],
             )? == 1)
@@ -3208,6 +3225,8 @@ fn thread_row(row: &Row<'_>) -> rusqlite::Result<Thread> {
         snoozed_until: row.get(12).unwrap_or(None),
         snoozed_at: row.get(13).unwrap_or(None),
         last_visited_at: row.get(14).unwrap_or(0),
+        created_at: row.get(15).unwrap_or(0),
+        archived_at: row.get(16).unwrap_or(None),
     })
 }
 

@@ -3250,3 +3250,25 @@ deletes it (gone from both lists). A Delete mutation kind was added for that.
 Unit 1 is therefore complete except thread creation, which I have not driven this
 session - the pencil control in the sidebar search row did not create a thread on
 a click, so that needs its own look rather than a claim.
+
+## Run 52: created_at and archived_at are real columns now
+
+The archived row said "Archived · Updated <rel>" because the store had no
+creation time and no archive time to print. T3 prints "Archived <rel> · Created
+<rel>", so the columns exist now rather than the wording being faked:
+
+- `threads.created_at INTEGER NOT NULL DEFAULT 0` and `threads.archived_at
+  INTEGER`, added to the schema and to the migration loop, so an existing
+  database gains them on open. Existing rows backfill `created_at` from
+  `updated_at` - their last activity is the only fact on record - rather than a
+  made-up "now".
+- New threads write `created_at` on insert; archiving sets `archived_at` to the
+  same timestamp it writes to `updated_at`, and restoring clears it.
+- The client reads both and the row now prints T3's string:
+  `Archived <rel> · Created <rel>`, with archivedAt falling back to createdAt
+  exactly as ArchivedThreadsPanel does.
+
+Verified against the fixture server: thread 1 came back with
+`created_at=1797669940652, archived_at=null`, and after archiving
+`archived_at=1797671752043`. The rendered string was not captured this run
+because the desktop link was still running when the run ended.

@@ -372,6 +372,10 @@ struct Thread {
     #[serde(default)]
     pinned: bool,
     #[serde(default)]
+    created_at: i64,
+    #[serde(default)]
+    archived_at: Option<i64>,
+    #[serde(default)]
     updated_at: Option<i64>,
 }
 
@@ -7705,11 +7709,15 @@ fn t3_footer(
                 t3_theme::medium(13.0),
                 pal.text,
             );
-            let when = thread.updated_at.map(relative_age).unwrap_or_default();
+            // T3's ArchivedThreadsPanel prints "Archived <relative> ·
+            // Created <relative>", using archivedAt with createdAt as its
+            // fallback. Both are stored now, so the string is T3's.
+            let archived_when = relative_age(thread.archived_at.unwrap_or(thread.created_at));
+            let created_when = relative_age(thread.created_at);
             ui.painter().text(
                 egui::pos2(row_rect.left() + 4.0, row_rect.top() + 34.0),
                 egui::Align2::LEFT_CENTER,
-                format!("Archived \u{00b7} Updated {when}"),
+                format!("Archived {archived_when} \u{00b7} Created {created_when}"),
                 egui::FontId::proportional(11.0),
                 pal.text_muted,
             );

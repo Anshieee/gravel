@@ -36,6 +36,7 @@ pub const LINK: &str = include_str!("../assets/icons/link.svg");
 /// T3's branch/fork glyph: lucide `reply`, a left arrow with the tail
 /// curving down at its right end (measured 10x7 px of ink at 14.4 px).
 pub const REPLY: &str = include_str!("../assets/icons/reply.svg");
+pub const GIT_FORK: &str = include_str!("../assets/icons/git-fork.svg");
 
 struct Poly {
     pts: Vec<Pos2>,

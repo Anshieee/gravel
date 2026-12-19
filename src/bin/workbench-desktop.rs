@@ -6659,7 +6659,14 @@ fn t3_message(
         "assistant" => {
             let body_top = ui.cursor().min;
             Self::t3_markdown(ui, text, pal.page);
-            let body = egui::Rect::from_min_max(body_top, ui.cursor().min);
+            // The cursor is a point on the column left edge, so the rect has to
+            // take its right edge from the column: from_min_max of two cursor
+            // points gives a zero-width strip, and the hover zone built from it
+            // never contains the pointer, which kept this footer invisible.
+            let body = egui::Rect::from_min_max(
+                body_top,
+                egui::pos2(ui.max_rect().right(), ui.cursor().min.y),
+            );
             // T3's assistant footer is `opacity-0` unless the assistant group
             // is hovered or focused (TimelineAssistantRows.tsx:244:
             // "opacity-0 ... focus-within:opacity-100
@@ -6866,7 +6873,9 @@ fn t3_footer(
         Self::t3_footer_icon(
             ui,
             at(left + 38.35),
-            icons::REPLY,
+            // T3 draws lucide GitForkIcon here (TimelineAssistantRows.tsx:196,
+            // size-3), not the reply arrow.
+            icons::GIT_FORK,
             egui::Id::new(("t3_footer_branch", id)),
             idle,
             hot,

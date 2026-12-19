@@ -2480,3 +2480,28 @@ card returns to sidebar 249 below y180. Ours paints chip 241/239/239 across the
 open row. So the reference frame has no selected row in it at all and the
 selected treatment is unmeasured; do not drop our fill on this evidence. Capture
 the reference with a thread open before touching it.
+
+## Run 19: assistant footer
+
+The assistant footer had never actually been visible on hover. `body` was built
+as `Rect::from_min_max(body_top, ui.cursor().min)`, and both of those are points
+on the column's left edge, so the rect came out zero-width (`[[400 590.8] - [400
+806.8]]` in the probe) and the hover zone built from it could not contain the
+pointer. Fixed by taking the right edge from `ui.max_rect().right()`. Proof in
+the pair: pointer in the sidebar, no ink in the footer band; pointer on the
+message, the row appears at y569..581 at 1100.
+
+Glyph: T3 uses lucide `GitForkIcon` at `size-3` here (TimelineAssistantRows.tsx
+line 196), not the reply arrow this row drew before. Added `assets/icons/
+git-fork.svg` from lucide-static and switched the assistant row to it; copy
+stays lucide `CopyIcon`. The old T3 footer frames (`f01-footer-default`,
+`f02-assistant-hover`) are not on the box any more, so the pick is grounded in
+the source and its Tailwind sizes (size-3 = 12 px icon, gap-2 = 8 px between
+items, text-xs = 12 px stamp) rather than a pixel capture; if a T3 footer frame
+turns up, measure the box positions against it.
+
+Capture method for hover states: `clickcap.py` moves the pointer for each click
+and leaves it there, so passing a click in the sidebar and then a click on the
+message gives an away/hover pair in one run (`run19away-step1/step2`).
+
+Tally after this: 22 of 25 elements, unit 1 at 13 of 14, unit 2 at 9 of 11.

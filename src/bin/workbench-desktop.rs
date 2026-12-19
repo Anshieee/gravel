@@ -1319,6 +1319,63 @@ struct ScheduleRow {
     project_name: String,
 }
 
+/// `GET /api/v1/auth/devices` (`Device` in `src/devices.rs`).
+#[derive(Debug, Clone, serde::Deserialize)]
+struct DeviceRow {
+    id: i64,
+    #[serde(default)]
+    label: String,
+    #[serde(default)]
+    access: String,
+    #[serde(default)]
+    created_at: i64,
+    #[serde(default)]
+    last_seen_at: i64,
+}
+
+/// `GET /api/v1/auth/pairings` (`Pairing` in `src/devices.rs`).
+#[derive(Debug, Clone, serde::Deserialize)]
+struct PairingRow {
+    id: i64,
+    #[serde(default)]
+    label: String,
+    #[serde(default)]
+    access: String,
+    #[serde(default)]
+    expires_at: i64,
+}
+
+/// `PairingCredential`: the pairing plus the code that is shown once.
+#[derive(Debug, Clone, serde::Deserialize)]
+struct PairingCredentialRow {
+    #[serde(default)]
+    label: String,
+    #[serde(default)]
+    code: String,
+}
+
+struct AccessData {
+    devices: Vec<DeviceRow>,
+    pairings: Vec<PairingRow>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum AccessActionKind {
+    RevokeDevice,
+    RevokePairing,
+    IssuePairing,
+}
+
+impl AccessActionKind {
+    fn key(self) -> &'static str {
+        match self {
+            AccessActionKind::RevokeDevice => "revoke_device",
+            AccessActionKind::RevokePairing => "revoke_pairing",
+            AccessActionKind::IssuePairing => "issue_pairing",
+        }
+    }
+}
+
 struct Outcome {
     note: String,
     project_id: Option<i64>,
@@ -1419,6 +1476,18 @@ enum Command {
         origin: Url,
         token: Option<String>,
     },
+    Access {
+        origin: Url,
+        token: Option<String>,
+    },
+    AccessAction {
+        origin: Url,
+        token: Option<String>,
+        kind: AccessActionKind,
+        id: i64,
+        label: String,
+        access: String,
+    },
     RunDiff {
         origin: Url,
         token: Option<String>,
@@ -1496,6 +1565,13 @@ enum Msg {
     },
     Schedules {
         result: std::result::Result<Vec<ScheduleRow>, String>,
+    },
+    Access {
+        result: std::result::Result<AccessData, String>,
+    },
+    AccessAction {
+        kind: AccessActionKind,
+        result: std::result::Result<(String, Option<String>), String>,
     },
     RunDiff {
         thread_id: i64,
@@ -1898,6 +1974,35 @@ fn spawn_command(
             Command::Schedules { origin, token } => {
                 let result = get_schedules(&client, &origin, token.as_deref()).await;
                 Msg::Schedules {
+                    result: result.map_err(|error| format!("{error:#}")),
+                }
+            }
+            Command::Access { origin, token } => {
+                let result = get_access_data(&client, &origin, token.as_deref()).await;
+                Msg::Access {
+                    result: result.map_err(|error| format!("{error:#}")),
+                }
+            }
+            Command::AccessAction {
+                origin,
+                token,
+                kind,
+                id,
+                label,
+                access,
+            } => {
+                let result = run_access_action(
+                    &client,
+                    &origin,
+                    token.as_deref(),
+                    kind,
+                    id,
+                    &label,
+                    &access,
+                )
+                .await;
+                Msg::AccessAction {
+                    kind,
                     result: result.map_err(|error| format!("{error:#}")),
                 }
             }
@@ -2506,6 +2611,116 @@ async fn get_awareness_deliveries(
     )
     .await?;
     Ok(data.deliveries)
+}
+
+async fn get_access_data(
+    client: &Client,
+    origin: &Url,
+    token: Option<&str>,
+) -> Result<AccessData> {
+    let devices: Vec<DeviceRow> = body_json(
+        send_request(
+            client,
+            Method::GET,
+            origin,
+            token,
+            "/auth/devices".to_string(),
+            None,
+            None,
+        )
+        .await?,
+    )
+    .await?;
+    let pairings: Vec<PairingRow> = body_json(
+        send_request(
+            client,
+            Method::GET,
+            origin,
+            token,
+            "/auth/pairings".to_string(),
+            None,
+            None,
+        )
+        .await?,
+    )
+    .await?;
+    Ok(AccessData { devices, pairings })
+}
+
+async fn run_access_action(
+    client: &Client,
+    origin: &Url,
+    token: Option<&str>,
+    kind: AccessActionKind,
+    id: i64,
+    label: &str,
+    access: &str,
+) -> Result<(String, Option<String>)> {
+    match kind {
+        AccessActionKind::RevokeDevice => {
+            // The revoke routes answer 204 with no body, so the status is the
+            // whole result: parsing it as JSON would turn success into an
+            // error.
+            let (status, bytes) = read_body(
+                send_request(
+                    client,
+                    Method::POST,
+                    origin,
+                    token,
+                    format!("/auth/devices/{id}/revoke"),
+                    None,
+                    Some(serde_json::json!({})),
+                )
+                .await?,
+            )
+            .await?;
+            if !status.is_success() {
+                bail!("{}", server_error_detail(status, &bytes));
+            }
+            Ok((format!("Device {id} revoked"), None))
+        }
+        AccessActionKind::RevokePairing => {
+            let (status, bytes) = read_body(
+                send_request(
+                    client,
+                    Method::POST,
+                    origin,
+                    token,
+                    format!("/auth/pairings/{id}/revoke"),
+                    None,
+                    Some(serde_json::json!({})),
+                )
+                .await?,
+            )
+            .await?;
+            if !status.is_success() {
+                bail!("{}", server_error_detail(status, &bytes));
+            }
+            Ok((format!("Pairing link {id} revoked"), None))
+        }
+        AccessActionKind::IssuePairing => {
+            let credential: PairingCredentialRow = body_json(
+                send_request(
+                    client,
+                    Method::POST,
+                    origin,
+                    token,
+                    "/auth/pairings".to_string(),
+                    None,
+                    Some(serde_json::json!({
+                        "label": label,
+                        "access": access,
+                    })),
+                )
+                .await?,
+            )
+            .await?;
+            Ok((
+                format!("Pairing link for {} created", credential.label),
+                Some(credential.code),
+            ))
+        }
+    }
 }
 
 async fn get_schedules(
@@ -3277,16 +3492,18 @@ enum SettingsSection {
     Keybindings,
     Projects,
     ScheduledTasks,
+    Access,
     Diagnostics,
     Archive,
 }
 
 impl SettingsSection {
-    const ALL: [SettingsSection; 6] = [
+    const ALL: [SettingsSection; 7] = [
         SettingsSection::General,
         SettingsSection::Keybindings,
         SettingsSection::Projects,
         SettingsSection::ScheduledTasks,
+        SettingsSection::Access,
         SettingsSection::Diagnostics,
         SettingsSection::Archive,
     ];
@@ -3297,6 +3514,7 @@ impl SettingsSection {
             SettingsSection::Keybindings => "Keybindings",
             SettingsSection::Projects => "Projects",
             SettingsSection::ScheduledTasks => "Scheduled tasks",
+            SettingsSection::Access => "Sharing & access",
             SettingsSection::Diagnostics => "Diagnostics",
             SettingsSection::Archive => "Archive",
         }
@@ -3439,6 +3657,13 @@ struct DesktopApp {
     /// Rows from `/api/v1/schedules`, read when the Scheduled tasks page opens.
     schedules: Vec<ScheduleRow>,
     schedules_error: Option<String>,
+    /// `/api/v1/auth/devices` and `/api/v1/auth/pairings`.
+    devices: Vec<DeviceRow>,
+    pairings: Vec<PairingRow>,
+    access_error: Option<String>,
+    pairing_label: String,
+    pairing_access: String,
+    pairing_code: Option<String>,
     /// Project whose Danger row asked to be removed; the confirm window reads
     /// this and nothing is deleted until it is confirmed.
     project_remove_confirm: Option<i64>,
@@ -3643,6 +3868,12 @@ impl DesktopApp {
             settings_section: SettingsSection::General,
             schedules: Vec::new(),
             schedules_error: None,
+            devices: Vec::new(),
+            pairings: Vec::new(),
+            access_error: None,
+            pairing_label: String::new(),
+            pairing_access: "operator".to_string(),
+            pairing_code: None,
             project_remove_confirm: None,
             keybindings: Vec::new(),
             keybindings_fetched: false,
@@ -4322,6 +4553,51 @@ impl DesktopApp {
         );
     }
 
+    fn fetch_access(&mut self, ctx: &egui::Context) {
+        if self.busy("access") || !self.ready() {
+            return;
+        }
+        let Some(origin) = self.origin.clone() else {
+            return;
+        };
+        self.pending.insert("access");
+        self.spawn(
+            ctx,
+            Command::Access {
+                origin,
+                token: self.token.clone(),
+            },
+        );
+    }
+
+    fn access_action(
+        &mut self,
+        ctx: &egui::Context,
+        kind: AccessActionKind,
+        id: i64,
+        label: &str,
+        access: &str,
+    ) {
+        if self.busy(kind.key()) || !self.ready() {
+            return;
+        }
+        let Some(origin) = self.origin.clone() else {
+            return;
+        };
+        self.pending.insert(kind.key());
+        self.spawn(
+            ctx,
+            Command::AccessAction {
+                origin,
+                token: self.token.clone(),
+                kind,
+                id,
+                label: label.to_owned(),
+                access: access.to_owned(),
+            },
+        );
+    }
+
     fn fetch_schedules(&mut self, ctx: &egui::Context) {
         if self.busy("schedules") || !self.ready() {
             return;
@@ -4788,6 +5064,32 @@ impl DesktopApp {
                             self.terminal_loaded_thread = Some(thread_id);
                         }
                         Err(message) => self.set_error(message),
+                    }
+                }
+                Msg::Access { result } => {
+                    self.pending.remove("access");
+                    match result {
+                        Ok(data) => {
+                            self.devices = data.devices;
+                            self.pairings = data.pairings;
+                            self.access_error = None;
+                        }
+                        Err(message) => self.access_error = Some(message),
+                    }
+                }
+                Msg::AccessAction { kind, result } => {
+                    self.pending.remove(kind.key());
+                    match result {
+                        Ok((note, code)) => {
+                            self.access_error = None;
+                            self.notice = Some(note);
+                            if kind == AccessActionKind::IssuePairing {
+                                self.pairing_code = code;
+                                self.pairing_label.clear();
+                            }
+                            self.fetch_access(ctx);
+                        }
+                        Err(message) => self.access_error = Some(message),
                     }
                 }
                 Msg::Schedules { result } => {
@@ -8671,7 +8973,7 @@ fn t3_footer(
                     // hide their headings (space alone sets them apart) and
                     // Code shows its own. A group with no page in this build
                     // draws nothing, so the list never shows an empty heading.
-                    let groups: [(&str, bool, &[SettingsSection]); 4] = [
+                    let groups: [(&str, bool, &[SettingsSection]); 5] = [
                         (
                             "Preferences",
                             false,
@@ -8679,6 +8981,7 @@ fn t3_footer(
                         ),
                         ("Agents", true, &[SettingsSection::ScheduledTasks]),
                         ("Code", true, &[SettingsSection::Projects]),
+                        ("Connections", true, &[SettingsSection::Access]),
                         (
                             "More",
                             false,
@@ -8723,6 +9026,9 @@ fn t3_footer(
                                 if matches!(section, SettingsSection::ScheduledTasks) {
                                     self.fetch_schedules(ctx);
                                 }
+                                if matches!(section, SettingsSection::Access) {
+                                    self.fetch_access(ctx);
+                                }
                             }
                         }
                     }
@@ -8742,6 +9048,7 @@ fn t3_footer(
                         SettingsSection::Keybindings => self.ui_settings_keybindings(ui, ctx),
                         SettingsSection::Projects => self.ui_settings_projects(ui, ctx),
                         SettingsSection::ScheduledTasks => self.ui_settings_scheduled_tasks(ui, ctx),
+                        SettingsSection::Access => self.ui_settings_access(ui, ctx),
                         SettingsSection::Diagnostics => self.ui_settings_diagnostics(ui, ctx),
                             SettingsSection::Archive => self.ui_archived_page_body(ui, ctx, false),
                         }
@@ -9080,6 +9387,176 @@ fn t3_footer(
             ui.add_space(10.0);
             ui.separator();
             ui.add_space(10.0);
+        }
+    }
+
+    fn ui_settings_access(&mut self, ui: &mut egui::Ui, ctx: &egui::Context) {
+        let pal = t3_theme::LIGHT;
+        ui.label(
+            RichText::new("Sharing & access")
+                .font(t3_theme::medium(15.0))
+                .color(pal.text),
+        );
+        ui.add_space(4.0);
+        ui.label(
+            RichText::new("Devices signed in to this server, and the pairing links that let another device sign in.")
+                .size(12.0)
+                .color(pal.text_muted),
+        );
+        ui.add_space(10.0);
+        ui.horizontal(|ui| {
+            if ui
+                .add_enabled(
+                    !self.busy("access"),
+                    egui::Button::new(RichText::new("Refresh").size(12.5)),
+                )
+                .clicked()
+            {
+                self.fetch_access(ctx);
+            }
+        });
+        ui.add_space(10.0);
+        if let Some(error) = &self.access_error {
+            ui.colored_label(
+                Color32::from_rgb(220, 38, 38),
+                format!("Could not load access: {error}"),
+            );
+            ui.add_space(8.0);
+        }
+
+        ui.label(RichText::new("Devices").strong());
+        ui.add_space(4.0);
+        if self.devices.is_empty() {
+            ui.label(
+                RichText::new("No devices are signed in.")
+                    .size(12.0)
+                    .color(pal.text_muted),
+            );
+        }
+        let devices = self.devices.clone();
+        for device in devices {
+            ui.horizontal(|ui| {
+                ui.label(RichText::new(&device.label).size(13.0).color(pal.text));
+                ui.label(
+                    RichText::new(format!(
+                        "{} · last seen {}",
+                        access_label(&device.access),
+                        format_timestamp(device.last_seen_at)
+                    ))
+                    .size(11.5)
+                    .color(pal.text_muted),
+                );
+                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    if ui
+                        .add_enabled(
+                            !self.busy("revoke_device"),
+                            egui::Button::new(RichText::new("Revoke").size(12.0)),
+                        )
+                        .clicked()
+                    {
+                        self.access_action(
+                            ctx,
+                            AccessActionKind::RevokeDevice,
+                            device.id,
+                            &device.label,
+                            &device.access,
+                        );
+                    }
+                });
+            });
+            ui.add_space(6.0);
+        }
+
+        ui.add_space(10.0);
+        ui.separator();
+        ui.add_space(10.0);
+        ui.label(RichText::new("Pairing links").strong());
+        ui.add_space(4.0);
+        if self.pairings.is_empty() {
+            ui.label(
+                RichText::new("No pairing links are open.")
+                    .size(12.0)
+                    .color(pal.text_muted),
+            );
+        }
+        let pairings = self.pairings.clone();
+        for pairing in pairings {
+            ui.horizontal(|ui| {
+                ui.label(RichText::new(&pairing.label).size(13.0).color(pal.text));
+                ui.label(
+                    RichText::new(format!(
+                        "{} · expires {}",
+                        access_label(&pairing.access),
+                        format_timestamp(pairing.expires_at)
+                    ))
+                    .size(11.5)
+                    .color(pal.text_muted),
+                );
+                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    if ui
+                        .add_enabled(
+                            !self.busy("revoke_pairing"),
+                            egui::Button::new(RichText::new("Revoke").size(12.0)),
+                        )
+                        .clicked()
+                    {
+                        self.access_action(
+                            ctx,
+                            AccessActionKind::RevokePairing,
+                            pairing.id,
+                            &pairing.label,
+                            &pairing.access,
+                        );
+                    }
+                });
+            });
+            ui.add_space(6.0);
+        }
+
+        ui.add_space(10.0);
+        ui.separator();
+        ui.add_space(10.0);
+        ui.label(RichText::new("Create a pairing link").strong());
+        ui.add_space(4.0);
+        ui.horizontal(|ui| {
+            ui.label(RichText::new("Label").size(12.5).color(pal.text));
+            ui.add(
+                egui::TextEdit::singleline(&mut self.pairing_label)
+                    .desired_width(180.0)
+                    .hint_text("Device name"),
+            );
+            ui.add_space(8.0);
+            egui::ComboBox::from_id_salt("pairing_access")
+                .selected_text(access_label(&self.pairing_access))
+                .show_ui(ui, |ui| {
+                    for value in ["operator", "read-only"] {
+                        ui.selectable_value(
+                            &mut self.pairing_access,
+                            value.to_string(),
+                            access_label(value),
+                        );
+                    }
+                });
+            ui.add_space(8.0);
+            let label = self.pairing_label.trim().to_string();
+            let access = self.pairing_access.clone();
+            if ui
+                .add_enabled(
+                    !label.is_empty() && !self.busy("issue_pairing"),
+                    egui::Button::new(RichText::new("Create link").size(12.5)),
+                )
+                .clicked()
+            {
+                self.access_action(ctx, AccessActionKind::IssuePairing, 0, &label, &access);
+            }
+        });
+        if let Some(code) = &self.pairing_code {
+            ui.add_space(6.0);
+            ui.label(
+                RichText::new(format!("Pairing code: {code}"))
+                    .size(12.0)
+                    .color(pal.text),
+            );
         }
     }
 
@@ -12285,6 +12762,17 @@ fn role_color(role: &str) -> Color32 {
 
 /// Format a Unix timestamp in seconds as `YYYY-MM-DD HH:MM:SS UTC` without
 /// external crates (civil-from-days algorithm, as in the web UI).
+/// `Access` serialises kebab-case (`read-only`, `operator`, `admin`); older
+/// rows may carry the variant name, so both spellings land on the same label.
+fn access_label(value: &str) -> String {
+    match value {
+        "ReadOnly" | "read-only" => "read-only".to_string(),
+        "Operator" | "operator" => "operator".to_string(),
+        "Admin" | "admin" => "admin".to_string(),
+        other => other.to_string(),
+    }
+}
+
 fn format_timestamp(ts: i64) -> String {
     let days = ts.div_euclid(86_400);
     let secs = ts.rem_euclid(86_400);

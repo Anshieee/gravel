@@ -2473,3 +2473,10 @@ failures.
 Still open on this element: the selected row's fill is our chip grey where the
 reference looks lighter, and the reference's project row may show a favicon
 instead of initials when the project has one (not tested).
+
+Measured the selected-row fill on the reference: at 1100 every pixel inside the
+reference rows is pure white 255 (samples at x100/200/230 on y136..175), and the
+card returns to sidebar 249 below y180. Ours paints chip 241/239/239 across the
+open row. So the reference frame has no selected row in it at all and the
+selected treatment is unmeasured; do not drop our fill on this evidence. Capture
+the reference with a thread open before touching it.

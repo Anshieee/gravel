@@ -2999,3 +2999,21 @@ and the Chat and Source control tabs fall back to the initials "C" and "S" in
 the narrow panel. The five T3 surfaces are the ones that matter; consider
 dropping our two extras from the panel strip and marking Files active while the
 panel is showing Files.
+
+## Run 35: chrome catalogue closed, functional units catalogued
+
+The three cosmetic defects in the right panel strip are fixed and verified in a
+frame: the narrow panel carries only the five surfaces T3 has there (no C and S
+initials), the Diff tab has its own document glyph instead of repeating the
+pull-request one, and Files reads as active while the panel is showing Files
+(the panel shows Files whenever the page tab is Chat).
+
+`scripts/parity/FUNCTIONAL-UNITS.md` is new: all 18 functional units with what
+each means, the state of this build (real / server-only / partial / absent), and
+the routes or files that ground each state. His order is preserved: threads,
+composer, providers, worktrees, MCP, then Connect and streaming, then forges,
+then i18n and Electron.
+
+The number stays 2 of 18 because a unit only counts when the behaviour runs end
+to end in the desktop and I have driven it. Most of the rest are partial or
+server-only today, and the file says which.

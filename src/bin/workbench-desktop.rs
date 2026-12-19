@@ -7898,7 +7898,7 @@ fn t3_footer(
         });
         ui.label(format!("Working directory: {}", thread.cwd));
 
-        self.ui_workspace_tab_strip(ui, ctx, selected_id, true);
+        self.ui_workspace_tab_strip(ui, ctx, selected_id, true, false);
         }
 
         if self.workspace_tab != WorkspaceTab::Chat {
@@ -8279,21 +8279,35 @@ fn t3_footer(
         ctx: &egui::Context,
         selected_id: i64,
         labels: bool,
+        compact: bool,
     ) {
         ui.horizontal_wrapped(|ui| {
             // T3's surface order: Terminal, Files, Diff, Pull request, Linked
             // items, each a glyph plus its label. Ours keeps Chat and Source
             // control at the end because those are Gravel surfaces.
-            for (tab, glyph) in [
+            // The narrow panel carries only the five surfaces T3 has there;
+            // Chat and Source control are Gravel surfaces and stay on the
+            // workspace page strip.
+            let mut tabs = vec![
                 (WorkspaceTab::Terminal, Some(icons::PANEL_BOTTOM)),
                 (WorkspaceTab::Files, Some(icons::FOLDER_OPEN)),
-                (WorkspaceTab::Git, Some(icons::GIT_PULL_REQUEST)),
+                (WorkspaceTab::Git, Some(icons::FILE_TEXT)),
                 (WorkspaceTab::PullRequest, Some(icons::GIT_PULL_REQUEST)),
                 (WorkspaceTab::LinkedItems, Some(icons::CIRCLE_DOT)),
-                (WorkspaceTab::Chat, None),
-                (WorkspaceTab::SourceControl, None),
-            ] {
-                let active = self.workspace_tab == tab;
+            ];
+            if !compact {
+                tabs.push((WorkspaceTab::Chat, None));
+                tabs.push((WorkspaceTab::SourceControl, None));
+            }
+            // With Chat selected the panel is showing Files, so Files is the
+            // tab that reads as active there.
+            let shown_tab = if compact && self.workspace_tab == WorkspaceTab::Chat {
+                WorkspaceTab::Files
+            } else {
+                self.workspace_tab
+            };
+            for (tab, glyph) in tabs {
+                let active = shown_tab == tab;
                 // Literal labels: the i18n catalog has no entry for the
                 // pull-request and linked-items keys, so the strip used to
                 // render raw keys ("linked_items") next to real words.
@@ -9667,7 +9681,7 @@ impl egui_software_backend::App for DesktopApp {
                     .default_width(280.0)
                     .resizable(true)
                     .show(ctx, |ui| {
-                        self.ui_workspace_tab_strip(ui, ctx, id, false);
+                        self.ui_workspace_tab_strip(ui, ctx, id, false, true);
                         let tab = if self.workspace_tab == WorkspaceTab::Chat {
                             WorkspaceTab::Files
                         } else {

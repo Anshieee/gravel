@@ -62,6 +62,12 @@ Window controls, top bar with project breadcrumb and the four right-hand
 actions, sidebar rail and thread list. Frames exist (`our-header`, `our-sidebar`,
 `s02-thread-default`) but the elements have not been catalogued or verified.
 
+## Functional units
+
+The behaviour behind the chrome lives in `FUNCTIONAL-UNITS.md` (18 units, with
+state and evidence per unit). The chrome catalogue is closed; the units are the
+real work.
+
 ## Units 3-18 (not catalogued)
 
 `00-onboarding`, `01-main-empty`, `02-settings-general`, `03-appearance`,

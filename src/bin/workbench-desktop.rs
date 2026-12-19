@@ -1291,6 +1291,34 @@ struct WorkspaceOutcome {
     created_url: Option<String>,
 }
 
+/// One row of `GET /api/v1/schedules` (`GlobalSchedule` in `src/panels.rs`,
+/// which flattens the schedule itself into the row).
+#[derive(Debug, Clone, serde::Deserialize)]
+struct ScheduleRow {
+    id: i64,
+    thread_id: i64,
+    #[serde(default)]
+    title: String,
+    #[serde(default)]
+    prompt: String,
+    #[serde(default)]
+    next_at: i64,
+    #[serde(default)]
+    interval_seconds: Option<i64>,
+    #[serde(default)]
+    enabled: bool,
+    #[serde(default)]
+    run_count: i64,
+    #[serde(default)]
+    last_run_at: Option<i64>,
+    #[serde(default)]
+    schedule_type: String,
+    #[serde(default)]
+    thread_title: String,
+    #[serde(default)]
+    project_name: String,
+}
+
 struct Outcome {
     note: String,
     project_id: Option<i64>,
@@ -1387,6 +1415,10 @@ enum Command {
         token: Option<String>,
         thread_id: i64,
     },
+    Schedules {
+        origin: Url,
+        token: Option<String>,
+    },
     RunDiff {
         origin: Url,
         token: Option<String>,
@@ -1461,6 +1493,9 @@ enum Msg {
     ForgeList {
         thread_id: i64,
         result: std::result::Result<ForgeData, String>,
+    },
+    Schedules {
+        result: std::result::Result<Vec<ScheduleRow>, String>,
     },
     RunDiff {
         thread_id: i64,
@@ -1857,6 +1892,12 @@ fn spawn_command(
                 let result = get_forge_data(&client, &origin, token.as_deref(), thread_id).await;
                 Msg::ForgeList {
                     thread_id,
+                    result: result.map_err(|error| format!("{error:#}")),
+                }
+            }
+            Command::Schedules { origin, token } => {
+                let result = get_schedules(&client, &origin, token.as_deref()).await;
+                Msg::Schedules {
                     result: result.map_err(|error| format!("{error:#}")),
                 }
             }
@@ -2465,6 +2506,24 @@ async fn get_awareness_deliveries(
     )
     .await?;
     Ok(data.deliveries)
+}
+
+async fn get_schedules(
+    client: &Client,
+    origin: &Url,
+    token: Option<&str>,
+) -> Result<Vec<ScheduleRow>> {
+    let response = send_request(
+        client,
+        Method::GET,
+        origin,
+        token,
+        "/schedules".to_string(),
+        None,
+        None,
+    )
+    .await?;
+    body_json(response).await
 }
 
 async fn get_forge_data(
@@ -3217,15 +3276,17 @@ enum SettingsSection {
     General,
     Keybindings,
     Projects,
+    ScheduledTasks,
     Diagnostics,
     Archive,
 }
 
 impl SettingsSection {
-    const ALL: [SettingsSection; 5] = [
+    const ALL: [SettingsSection; 6] = [
         SettingsSection::General,
         SettingsSection::Keybindings,
         SettingsSection::Projects,
+        SettingsSection::ScheduledTasks,
         SettingsSection::Diagnostics,
         SettingsSection::Archive,
     ];
@@ -3235,6 +3296,7 @@ impl SettingsSection {
             SettingsSection::General => "General",
             SettingsSection::Keybindings => "Keybindings",
             SettingsSection::Projects => "Projects",
+            SettingsSection::ScheduledTasks => "Scheduled tasks",
             SettingsSection::Diagnostics => "Diagnostics",
             SettingsSection::Archive => "Archive",
         }
@@ -3374,6 +3436,9 @@ struct DesktopApp {
     /// page after both were opened.
     page: WorkspacePage,
     settings_section: SettingsSection,
+    /// Rows from `/api/v1/schedules`, read when the Scheduled tasks page opens.
+    schedules: Vec<ScheduleRow>,
+    schedules_error: Option<String>,
     /// Project whose Danger row asked to be removed; the confirm window reads
     /// this and nothing is deleted until it is confirmed.
     project_remove_confirm: Option<i64>,
@@ -3576,6 +3641,8 @@ impl DesktopApp {
             usage: None,
             page: WorkspacePage::Thread,
             settings_section: SettingsSection::General,
+            schedules: Vec::new(),
+            schedules_error: None,
             project_remove_confirm: None,
             keybindings: Vec::new(),
             keybindings_fetched: false,
@@ -4255,6 +4322,23 @@ impl DesktopApp {
         );
     }
 
+    fn fetch_schedules(&mut self, ctx: &egui::Context) {
+        if self.busy("schedules") || !self.ready() {
+            return;
+        }
+        let Some(origin) = self.origin.clone() else {
+            return;
+        };
+        self.pending.insert("schedules");
+        self.spawn(
+            ctx,
+            Command::Schedules {
+                origin,
+                token: self.token.clone(),
+            },
+        );
+    }
+
     fn fetch_forge(&mut self, ctx: &egui::Context, thread_id: i64) {
         if self.busy("forge_list") || !self.ready() {
             return;
@@ -4704,6 +4788,16 @@ impl DesktopApp {
                             self.terminal_loaded_thread = Some(thread_id);
                         }
                         Err(message) => self.set_error(message),
+                    }
+                }
+                Msg::Schedules { result } => {
+                    self.pending.remove("schedules");
+                    match result {
+                        Ok(rows) => {
+                            self.schedules = rows;
+                            self.schedules_error = None;
+                        }
+                        Err(message) => self.schedules_error = Some(message),
                     }
                 }
                 Msg::ForgeList { thread_id, result } => {
@@ -8577,12 +8671,13 @@ fn t3_footer(
                     // hide their headings (space alone sets them apart) and
                     // Code shows its own. A group with no page in this build
                     // draws nothing, so the list never shows an empty heading.
-                    let groups: [(&str, bool, &[SettingsSection]); 3] = [
+                    let groups: [(&str, bool, &[SettingsSection]); 4] = [
                         (
                             "Preferences",
                             false,
                             &[SettingsSection::General, SettingsSection::Keybindings],
                         ),
+                        ("Agents", true, &[SettingsSection::ScheduledTasks]),
                         ("Code", true, &[SettingsSection::Projects]),
                         (
                             "More",
@@ -8625,6 +8720,9 @@ fn t3_footer(
                             );
                             if response.clicked() {
                                 self.settings_section = section;
+                                if matches!(section, SettingsSection::ScheduledTasks) {
+                                    self.fetch_schedules(ctx);
+                                }
                             }
                         }
                     }
@@ -8643,6 +8741,7 @@ fn t3_footer(
                             SettingsSection::General => self.ui_settings_general(ui, ctx),
                         SettingsSection::Keybindings => self.ui_settings_keybindings(ui, ctx),
                         SettingsSection::Projects => self.ui_settings_projects(ui, ctx),
+                        SettingsSection::ScheduledTasks => self.ui_settings_scheduled_tasks(ui, ctx),
                         SettingsSection::Diagnostics => self.ui_settings_diagnostics(ui, ctx),
                             SettingsSection::Archive => self.ui_archived_page_body(ui, ctx, false),
                         }
@@ -8883,6 +8982,104 @@ fn t3_footer(
             spec.project_id = project_id;
             spec.project_name = Some(project.name.clone());
             self.mutate(ctx, spec);
+        }
+    }
+
+    fn ui_settings_scheduled_tasks(&mut self, ui: &mut egui::Ui, ctx: &egui::Context) {
+        let pal = t3_theme::LIGHT;
+        ui.label(
+            RichText::new("Scheduled tasks")
+                .font(t3_theme::medium(15.0))
+                .color(pal.text),
+        );
+        ui.add_space(4.0);
+        ui.label(
+            RichText::new("A task runs a prompt on a schedule, in a project checkout or a new worktree, and shows up in the sidebar as a thread when it runs.")
+                .size(12.0)
+                .color(pal.text_muted),
+        );
+        ui.add_space(10.0);
+        if ui
+            .add_enabled(
+                !self.busy("schedules"),
+                egui::Button::new(RichText::new("Refresh").size(12.5)),
+            )
+            .clicked()
+        {
+            self.fetch_schedules(ctx);
+        }
+        ui.add_space(10.0);
+        if let Some(error) = &self.schedules_error {
+            ui.colored_label(
+                Color32::from_rgb(220, 38, 38),
+                format!("Could not load scheduled tasks: {error}"),
+            );
+            ui.add_space(8.0);
+        }
+        if self.schedules.is_empty() {
+            ui.label(RichText::new("No scheduled tasks yet").strong());
+            ui.add_space(2.0);
+            ui.label(
+                RichText::new("A task runs a prompt on a schedule, in a project checkout or a new worktree, and shows up in the sidebar as a thread when it runs.")
+                    .size(12.0)
+                    .color(pal.text_muted),
+            );
+            return;
+        }
+        let rows = self.schedules.clone();
+        for row in rows {
+            let title = if row.thread_title.trim().is_empty() {
+                row.title.clone()
+            } else {
+                row.thread_title.clone()
+            };
+            ui.label(RichText::new(title).strong());
+            if !row.project_name.trim().is_empty() {
+                ui.label(
+                    RichText::new(&row.project_name)
+                        .size(11.5)
+                        .color(pal.text_muted),
+                );
+            }
+            // The cadence, in the words the row actually carries: an interval,
+            // a one-off, a webhook or a wall-clock schedule.
+            let cadence = match (row.interval_seconds, row.schedule_type.as_str()) {
+                (Some(seconds), _) if seconds >= 3600 && seconds % 3600 == 0 => {
+                    format!("every {}h", seconds / 3600)
+                }
+                (Some(seconds), _) if seconds >= 60 => format!("every {}m", seconds / 60),
+                (Some(seconds), _) => format!("every {seconds}s"),
+                (None, "fixed_time") => "fixed time".to_string(),
+                (None, "") => "once".to_string(),
+                (None, other) => other.replace('_', " "),
+            };
+            let next = if row.next_at > 0 {
+                format!(" · next run {}", format_timestamp(row.next_at))
+            } else {
+                String::new()
+            };
+            let runs = if row.run_count == 1 {
+                " · 1 run".to_string()
+            } else {
+                format!(" · {} runs", row.run_count)
+            };
+            let state = if row.enabled { "" } else { " · paused" };
+            ui.label(
+                RichText::new(format!("{cadence}{next}{runs}{state}"))
+                    .size(12.0)
+                    .color(pal.text),
+            );
+            if !row.prompt.trim().is_empty() {
+                let prompt = row.prompt.lines().next().unwrap_or_default().trim();
+                ui.label(
+                    RichText::new(prompt)
+                        .size(11.5)
+                        .color(pal.text_muted),
+                );
+            }
+            ui.add_space(10.0);
+            ui.separator();
+            ui.add_space(10.0);
         }
     }
 

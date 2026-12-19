@@ -3469,3 +3469,18 @@ seemed to fix it only collapsed the Recent runs list, which made the column
 short enough for the header to come back. T3 pins the header and the tab strip
 above the transcript; that is the fix to make, by moving the tab body and the
 transcript out of the shared scroller.
+
+## Dec 19, 8:23pm - header and tab strip pinned (fixed, proven)
+
+The thread header (title, thread line, working directory) and the tab strip had
+been nested inside `if self.thread_menu_open`, the thread-actions menu, so they
+only appeared once the "..." control was clicked and the tabs were unreachable
+otherwise. That was the whole of the "scroll jump": the earlier reading of it as
+a scroll-to-bottom was wrong, and the "..." click that seemed to cure it was
+the menu toggle that revealed the header.
+
+Both are drawn unconditionally now, above the transcript, and the tab body has
+its own scroller. Proof at 1100x780: run125-step2.png has the transcript
+scrolled (the "second" bubble cut off at the top of the lane) with the header
+and all seven tabs still in place; run125-step3.png is a tab switched to Linked
+items after that scroll, header and tabs intact.

@@ -9120,7 +9120,10 @@ fn t3_footer(
                 self.thread_menu_open = !self.thread_menu_open;
             }
         }
-        if self.thread_menu_open {
+        // The header and the tab strip are pinned above the body: they are
+        // the thread's only navigation, so nothing scrolls them away. They
+        // had been nested inside the thread-actions menu, which meant the
+        // tabs could not be reached at all until the menu was opened.
         ui.heading(title);
         let model = thread
             .model
@@ -9144,7 +9147,6 @@ fn t3_footer(
         ui.label(format!("Working directory: {}", thread.cwd));
 
         self.ui_workspace_tab_strip(ui, ctx, selected_id, true, false);
-        }
 
         if self.workspace_tab != WorkspaceTab::Chat {
             let cwd = thread.cwd.clone();

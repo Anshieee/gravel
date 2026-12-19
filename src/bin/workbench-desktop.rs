@@ -547,6 +547,123 @@ struct TerminalSnapshotData {
     running: bool,
 }
 
+/// Width the Issues and Linked items rows reserve for their action, so a
+/// title ellipsizes before it instead of running under it.
+const ISSUE_ACTION_WIDTH: f32 = 70.0;
+
+/// Default grid the parser starts at before the panel measures itself.
+const TERMINAL_DEFAULT_ROWS: u16 = 24;
+const TERMINAL_DEFAULT_COLS: u16 = 80;
+/// Lines kept above the screen so scrolling back shows earlier output.
+const TERMINAL_SCROLLBACK: usize = 2000;
+
+/// A terminal screen: the PTY's escape sequences parsed into cells.
+///
+/// The panel used to print the session text with the escapes stripped, which
+/// is a log, not a terminal: no cursor, no colours, and no size the shell can
+/// see. Parsing into a grid gives all three, and the grid's real rows and
+/// columns are what the PTY is told about.
+struct TerminalGrid {
+    parser: vt100::Parser,
+    /// The session text already fed in. Each poll returns the whole session,
+    /// so only the part past this length is new.
+    seen: String,
+    rows: u16,
+    cols: u16,
+}
+
+impl TerminalGrid {
+    fn new(rows: u16, cols: u16) -> Self {
+        Self {
+            parser: vt100::Parser::new(rows, cols, TERMINAL_SCROLLBACK),
+            seen: String::new(),
+            rows,
+            cols,
+        }
+    }
+
+    /// Feed the session's full text. A poll that extends what the parser has
+    /// already seen only feeds the new tail; a poll whose text no longer
+    /// matches (the server's buffer rolled off the front, or the shell
+    /// restarted) starts the parser over so the screen is never a splice of
+    /// two different streams.
+    fn sync(&mut self, text: &str) {
+        if text.starts_with(self.seen.as_str()) {
+            let start = self.seen.len();
+            if text.len() > start {
+                let delta = text[start..].to_owned();
+                self.parser.process(delta.as_bytes());
+                self.seen.push_str(&delta);
+            }
+        } else if !self.seen.starts_with(text) {
+            self.parser = vt100::Parser::new(self.rows, self.cols, TERMINAL_SCROLLBACK);
+            self.parser.process(text.as_bytes());
+            self.seen.clear();
+            self.seen.push_str(text);
+        }
+    }
+
+    fn resize(&mut self, rows: u16, cols: u16) {
+        if (rows, cols) == (self.rows, self.cols) {
+            return;
+        }
+        self.rows = rows;
+        self.cols = cols;
+        self.parser.set_size(rows, cols);
+    }
+}
+
+/// One parsed colour turned into the pixel colour egui paints with.
+fn terminal_color(color: vt100::Color, pal: &t3_theme::Palette) -> egui::Color32 {
+    match color {
+        vt100::Color::Default => pal.text,
+        vt100::Color::Idx(index) => terminal_palette_color(index, pal),
+        vt100::Color::Rgb(red, green, blue) => egui::Color32::from_rgb(red, green, blue),
+    }
+}
+
+/// The 16 ANSI colours, on the terminal's own background.
+fn terminal_palette_color(index: u8, pal: &t3_theme::Palette) -> egui::Color32 {
+    const ANSI: [(u8, u8, u8); 16] = [
+        (0, 0, 0),
+        (205, 49, 49),
+        (13, 188, 121),
+        (229, 229, 16),
+        (36, 114, 200),
+        (188, 63, 188),
+        (17, 168, 205),
+        (229, 229, 229),
+        (102, 102, 102),
+        (241, 76, 76),
+        (35, 209, 139),
+        (245, 245, 67),
+        (59, 142, 234),
+        (214, 112, 214),
+        (41, 184, 219),
+        (255, 255, 255),
+    ];
+    match index {
+        0..=15 => {
+            let (red, green, blue) = ANSI[usize::from(index)];
+            egui::Color32::from_rgb(red, green, blue)
+        }
+        // 6x6x6 colour cube, then the 24-step grey ramp.
+        16..=231 => {
+            let value = index - 16;
+            let steps = [0u8, 95, 135, 175, 215, 255];
+            let red = steps[usize::from(value / 36) % 6];
+            let green = steps[usize::from((value / 6) % 6)];
+            let blue = steps[usize::from(value % 6)];
+            egui::Color32::from_rgb(red, green, blue)
+        }
+        232..=255 => {
+            let level = 8 + (index - 232) * 10;
+            egui::Color32::from_rgb(level, level, level)
+        }
+        _ => pal.text,
+    }
+}
+
 #[derive(Debug, Clone, Deserialize)]
 struct ForgeInfo {
     kind: String,
@@ -1052,6 +1169,7 @@ enum WorkspaceKind {
     TerminalInput,
     TerminalInterrupt,
     TerminalClose,
+    TerminalResize,
     TerminalCommand,
     ForgeCreateReview,
     ForgeCreateIssue,
@@ -1067,7 +1185,8 @@ impl WorkspaceKind {
             WorkspaceKind::TerminalOpen
             | WorkspaceKind::TerminalInput
             | WorkspaceKind::TerminalInterrupt
-            | WorkspaceKind::TerminalClose => "terminal_session",
+            | WorkspaceKind::TerminalClose
+            | WorkspaceKind::TerminalResize => "terminal_session",
             WorkspaceKind::TerminalCommand => "terminal_command",
             WorkspaceKind::ForgeCreateReview => "forge_review",
             WorkspaceKind::ForgeCreateIssue => "forge_issue",
@@ -1088,6 +1207,9 @@ struct WorkspaceSpec {
     file_revision: String,
     /// One line of input for the interactive terminal.
     terminal_input: String,
+    /// Grid size for a resize, so the shell lays out for the width it has.
+    terminal_rows: u16,
+    terminal_columns: u16,
     /// One-off shell command.
     command: String,
     forge_title: String,
@@ -1106,6 +1228,8 @@ impl WorkspaceSpec {
             file_text: String::new(),
             file_revision: String::new(),
             terminal_input: String::new(),
+            terminal_rows: 0,
+            terminal_columns: 0,
             command: String::new(),
             forge_title: String::new(),
             forge_body: String::new(),
@@ -2401,6 +2525,34 @@ async fn execute_workspace_mutation(
                 }
             }
         }
+        WorkspaceKind::TerminalResize => {
+            let body = serde_json::json!({
+                "operation": "resize",
+                "rows": spec.terminal_rows,
+                "columns": spec.terminal_columns,
+            });
+            let snapshot: Option<TerminalSnapshotData> = body_json(
+                send_request_multi(
+                    client,
+                    Method::POST,
+                    origin,
+                    token,
+                    format!("/threads/{id}/terminal/session"),
+                    Vec::new(),
+                    Some(body),
+                    None,
+                )
+                .await?,
+            )
+            .await?;
+            Ok(WorkspaceOutcome {
+                note: "Terminal resized".to_owned(),
+                output: None,
+                saved_file: None,
+                terminal: Some(snapshot),
+                created_url: None,
+            })
+        }
         WorkspaceKind::TerminalOpen
         | WorkspaceKind::TerminalInput
         | WorkspaceKind::TerminalInterrupt
@@ -3062,7 +3214,9 @@ struct DesktopApp {
     // Terminal
     terminal_session: Option<TerminalSnapshotData>,
     terminal_loaded_thread: Option<i64>,
-    terminal_display_text: String,
+    terminal_grid: Option<TerminalGrid>,
+    /// The size the server was last told about, so a resize is sent once.
+    terminal_sent_size: Option<(u16, u16)>,
     terminal_input: String,
     terminal_command: String,
     terminal_command_output: Option<String>,
@@ -3239,7 +3393,8 @@ impl DesktopApp {
             current_file_revision: String::new(),
             terminal_session: None,
             terminal_loaded_thread: None,
-            terminal_display_text: String::new(),
+            terminal_grid: None,
+            terminal_sent_size: None,
             terminal_input: String::new(),
             terminal_command: String::new(),
             terminal_command_output: None,
@@ -3900,9 +4055,18 @@ impl DesktopApp {
     }
 
     fn apply_terminal_snapshot(&mut self, snapshot: Option<TerminalSnapshotData>) {
-        self.terminal_display_text = snapshot
-            .as_ref()
-            .map_or_else(String::new, |session| strip_ansi(&session.text));
+        match snapshot.as_ref() {
+            Some(session) => {
+                let grid = self.terminal_grid.get_or_insert_with(|| {
+                    TerminalGrid::new(TERMINAL_DEFAULT_ROWS, TERMINAL_DEFAULT_COLS)
+                });
+                grid.sync(&session.text);
+            }
+            None => {
+                self.terminal_grid = None;
+                self.terminal_sent_size = None;
+            }
+        }
         self.terminal_session = snapshot;
     }
 
@@ -3926,7 +4090,8 @@ impl DesktopApp {
         self.current_file_revision.clear();
         self.terminal_session = None;
         self.terminal_loaded_thread = None;
-        self.terminal_display_text.clear();
+        self.terminal_grid = None;
+        self.terminal_sent_size = None;
         self.terminal_input.clear();
         self.terminal_command.clear();
         self.terminal_command_output = None;
@@ -4411,7 +4576,8 @@ impl DesktopApp {
                                 WorkspaceKind::TerminalOpen
                                 | WorkspaceKind::TerminalInput
                                 | WorkspaceKind::TerminalInterrupt
-                                | WorkspaceKind::TerminalClose => {
+                                | WorkspaceKind::TerminalClose
+                                | WorkspaceKind::TerminalResize => {
                                     if let Some(snapshot) = outcome.terminal {
                                         self.apply_terminal_snapshot(snapshot);
                                     }
@@ -7940,8 +8106,15 @@ fn t3_footer(
             .auto_shrink([false, false])
             .show(ui, |ui| {
                 for issue in self.forge_issues.clone() {
+                    // Scroll content can be wider than the panel, and a row
+                    // measured against that width paints its title and its
+                    // action past the window edge. Measure what is visible.
+                    let row_width = ui
+                        .available_width()
+                        .min(ui.clip_rect().width())
+                        .max(240.0);
                     let (row, response) = ui.allocate_exact_size(
-                        egui::vec2(ui.available_width(), 40.0),
+                        egui::vec2(row_width, 40.0),
                         egui::Sense::click(),
                     );
                     if response.hovered() {
@@ -7967,7 +8140,8 @@ fn t3_footer(
                             ..Default::default()
                         },
                     );
-                    job.wrap.max_width = (row.right() - 8.0) - (glyph.right() + 8.0);
+                    job.wrap.max_width =
+                        (row.right() - ISSUE_ACTION_WIDTH - 8.0) - (glyph.right() + 8.0);
                     job.wrap.max_rows = 1;
                     job.wrap.overflow_character = Some('\u{2026}');
                     let galley = ui.painter().layout_job(job);
@@ -7988,7 +8162,7 @@ fn t3_footer(
                     // Linking is the action T3 offers from this list: it records
                     // the issue against the thread, and Linked items reads it.
                     let link_rect = egui::Rect::from_min_max(
-                        egui::pos2(row.right() - 70.0, row.center().y - 11.0),
+                        egui::pos2(row.right() - ISSUE_ACTION_WIDTH, row.center().y - 11.0),
                         egui::pos2(row.right() - 4.0, row.center().y + 11.0),
                     );
                     if ui
@@ -9518,8 +9692,12 @@ fn t3_footer(
                         }
                         let rows = self.linked_issues.clone();
                         for issue in rows {
+                            let row_width = ui
+                                .available_width()
+                                .min(ui.clip_rect().width())
+                                .max(240.0);
                             let (row, _) = ui.allocate_exact_size(
-                                egui::vec2(ui.available_width(), 38.0),
+                                egui::vec2(row_width, 38.0),
                                 egui::Sense::hover(),
                             );
                             ui.painter().text(
@@ -9537,7 +9715,7 @@ fn t3_footer(
                                 t3_theme::LIGHT.text_muted,
                             );
                             let unlink_rect = egui::Rect::from_min_max(
-                                egui::pos2(row.right() - 70.0, row.center().y - 11.0),
+                                egui::pos2(row.right() - ISSUE_ACTION_WIDTH, row.center().y - 11.0),
                                 egui::pos2(row.right() - 4.0, row.center().y + 11.0),
                             );
                             if ui
@@ -9861,6 +10039,91 @@ fn t3_footer(
         }
     }
 
+
+    /// Draw the parsed grid at the panel's real size, and tell the PTY when
+    /// that size changes so the shell lays out for the width it actually has.
+    fn terminal_surface(
+        &mut self,
+        ui: &mut egui::Ui,
+        ctx: &egui::Context,
+        thread_id: i64,
+        running: bool,
+    ) {
+        let font = egui::FontId::monospace(12.0);
+        let (cell_width, cell_height) = ui.fonts_mut(|fonts| {
+            let galley = fonts.layout_no_wrap("M".to_owned(), font.clone(), egui::Color32::WHITE);
+            (galley.size().x.max(1.0), fonts.row_height(&font))
+        });
+        let width = ui.available_width().max(cell_width * 20.0);
+        let height = ui.available_height().clamp(cell_height * 8.0, cell_height * 40.0);
+        let cols = ((width / cell_width).floor() as i64).clamp(20, 500) as u16;
+        let rows = ((height / cell_height).floor() as i64).clamp(4, 500) as u16;
+
+        let size_changed = self
+            .terminal_grid
+            .as_ref()
+            .is_some_and(|grid| (grid.rows, grid.cols) != (rows, cols));
+        if let Some(grid) = self.terminal_grid.as_mut() {
+            grid.resize(rows, cols);
+        }
+        // The grid is the authority on its own size; the shell hears about a
+        // change once, not on every frame.
+        if running && (size_changed || self.terminal_sent_size != Some((rows, cols))) {
+            self.terminal_sent_size = Some((rows, cols));
+            let mut spec = WorkspaceSpec::new(WorkspaceKind::TerminalResize, thread_id);
+            spec.terminal_rows = rows;
+            spec.terminal_columns = cols;
+            self.workspace_mutate(ctx, spec);
+        }
+
+        let (rect, _response) =
+            ui.allocate_exact_size(egui::vec2(width, height), egui::Sense::hover());
+        let painter = ui.painter_at(rect);
+        let pal = t3_theme::LIGHT;
+        painter.rect_filled(rect, 4.0, pal.page);
+        let Some(grid) = self.terminal_grid.as_ref() else {
+            return;
+        };
+        let screen = grid.parser.screen();
+        for row in 0..rows {
+            let y = rect.top() + f32::from(row) * cell_height;
+            for col in 0..cols {
+                let Some(cell) = screen.cell(row, col) else {
+                    continue;
+                };
+                let x = rect.left() + f32::from(col) * cell_width;
+                if cell.has_contents() {
+                    let text = cell.contents();
+                    let color = terminal_color(cell.fgcolor(), &pal);
+                    painter.text(
+                        egui::pos2(x, y),
+                        egui::Align2::LEFT_TOP,
+                        text,
+                        font.clone(),
+                        color,
+                    );
+                }
+            }
+        }
+        // The cursor is part of a terminal: a block where the shell will
+        // write next, unless the program asked for it to be hidden.
+        if !screen.hide_cursor() && running {
+            let (cursor_row, cursor_col) = screen.cursor_position();
+            if cursor_row < rows && cursor_col < cols {
+                let x = rect.left() + f32::from(cursor_col) * cell_width;
+                let y = rect.top() + f32::from(cursor_row) * cell_height;
+                painter.rect_filled(
+                    egui::Rect::from_min_size(
+                        egui::pos2(x, y),
+                        egui::vec2(cell_width, cell_height),
+                    ),
+                    1.0,
+                    pal.text.gamma_multiply(0.35),
+                );
+            }
+        }
+    }
+
     fn ui_terminal_panel(
         &mut self,
         ui: &mut egui::Ui,
@@ -9944,20 +10207,8 @@ fn t3_footer(
 
         ui.label(RichText::new("Terminal output").strong());
         if has_session {
-            let text = self.terminal_display_text.clone();
-            egui::ScrollArea::vertical()
-                .id_salt("terminal_output")
-                .max_height(320.0)
-                .auto_shrink([false, true])
-                .stick_to_bottom(true)
-                .show(ui, |ui| {
-                    if text.trim().is_empty() {
-                        ui.label("No output yet.");
-                    } else {
-                        ui.label(RichText::new(text).monospace());
-                    }
-                });
-            ui.label("ANSI escape sequences are stripped for display. Output refreshes automatically while the shell is running.");
+            self.terminal_surface(ui, ctx, thread_id, running);
+            ui.label("Output refreshes automatically while the shell is running.");
         } else if self.terminal_loaded_thread == Some(thread_id) {
             ui.label("Terminal closed. Open a terminal to start a fresh shell.");
         } else {

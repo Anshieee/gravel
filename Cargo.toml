@@ -42,6 +42,9 @@ serde_json = "1.0"
 # Rasterises the ACP registry icons (SVG) the way the browser does; icons are
 # not text, so the text features stay off.
 resvg = { version = "0.45", default-features = false }
+# Parses the PTY stream into a cell grid: the terminal surface is a real
+# VT screen, not a text dump.
+vt100 = "0.15"
 strip-ansi-escapes = "0.2"
 subtle = "2.6"
 tempfile = "3.20"

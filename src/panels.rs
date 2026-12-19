@@ -1601,6 +1601,9 @@ enum TerminalOperation {
 struct TerminalAction {
     operation: TerminalOperation,
     input: Option<String>,
+    /// Keystrokes from the terminal surface go byte for byte; only the
+    /// command box wants the trailing newline.
+    raw: Option<bool>,
     rows: Option<u16>,
     columns: Option<u16>,
     /// Which of the thread's terminals (the PTY manager keys sessions by
@@ -1649,7 +1652,7 @@ async fn interactive_terminal(app: &App, thread: &Thread, form: TerminalAction) 
                     "Terminal input must contain at most 16,384 bytes of text",
                 ));
             }
-            if !input.ends_with('\n') {
+            if !input.ends_with('\n') && !form.raw.unwrap_or(false) {
                 input.push('\n');
             }
             terminal

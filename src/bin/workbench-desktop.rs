@@ -613,6 +613,24 @@ impl TerminalGrid {
     }
 }
 
+/// The bytes a key press sends to the shell. Printable text arrives as its
+/// own event; this covers the keys that are escape sequences on a terminal.
+fn terminal_key_bytes(key: egui::Key) -> Option<&'static str> {
+    match key {
+        egui::Key::Enter => Some("\r"),
+        egui::Key::Tab => Some("\t"),
+        egui::Key::Backspace => Some("\u{7f}"),
+        egui::Key::Escape => Some("\u{1b}"),
+        egui::Key::ArrowUp => Some("\u{1b}[A"),
+        egui::Key::ArrowDown => Some("\u{1b}[B"),
+        egui::Key::ArrowRight => Some("\u{1b}[C"),
+        egui::Key::ArrowLeft => Some("\u{1b}[D"),
+        egui::Key::Home => Some("\u{1b}[H"),
+        egui::Key::End => Some("\u{1b}[F"),
+        _ => None,
+    }
+}
+
 /// One parsed colour turned into the pixel colour egui paints with.
 fn terminal_color(color: vt100::Color, pal: &t3_theme::Palette) -> egui::Color32 {
     match color {
@@ -1207,6 +1225,8 @@ struct WorkspaceSpec {
     file_revision: String,
     /// One line of input for the interactive terminal.
     terminal_input: String,
+    /// Send the input byte for byte, without a trailing newline.
+    terminal_raw: bool,
     /// Grid size for a resize, so the shell lays out for the width it has.
     terminal_rows: u16,
     terminal_columns: u16,
@@ -1228,6 +1248,7 @@ impl WorkspaceSpec {
             file_text: String::new(),
             file_revision: String::new(),
             terminal_input: String::new(),
+            terminal_raw: false,
             terminal_rows: 0,
             terminal_columns: 0,
             command: String::new(),
@@ -2565,8 +2586,12 @@ async fn execute_workspace_mutation(
             };
             let mut body = serde_json::json!({ "operation": operation });
             if spec.kind == WorkspaceKind::TerminalInput {
-                // The server appends the newline if one is missing.
+                // The server appends the newline if one is missing, unless the
+                // input is a keystroke from the terminal surface.
                 body["input"] = serde_json::json!(spec.terminal_input);
+                if spec.terminal_raw {
+                    body["raw"] = serde_json::json!(true);
+                }
             }
             let snapshot: Option<TerminalSnapshotData> = body_json(
                 send_request_multi(
@@ -10055,23 +10080,20 @@ fn t3_footer(
             (galley.size().x.max(1.0), fonts.row_height(&font))
         });
         let width = ui.available_width().max(cell_width * 20.0);
-        // A terminal that swallows the whole panel pushes its own input row off
-        // the bottom of the page, so the surface stops at a normal 24 rows and
-        // takes less when the panel is short.
-        let height = (cell_height * 24.0).min(ui.available_height().max(cell_height * 8.0));
+        // Fill the panel the way T3's drawer does, but keep room for the input
+        // row and its note underneath, so the terminal can never push its own
+        // controls off the page.
+        let reserved = cell_height + 56.0;
+        let height = (ui.available_height() - reserved).max(cell_height * 8.0);
         let cols = ((width / cell_width).floor() as i64).clamp(20, 500) as u16;
         let rows = ((height / cell_height).floor() as i64).clamp(4, 500) as u16;
 
-        let size_changed = self
-            .terminal_grid
-            .as_ref()
-            .is_some_and(|grid| (grid.rows, grid.cols) != (rows, cols));
         if let Some(grid) = self.terminal_grid.as_mut() {
             grid.resize(rows, cols);
         }
         // The grid is the authority on its own size; the shell hears about a
         // change once, not on every frame.
-        if running && (size_changed || self.terminal_sent_size != Some((rows, cols))) {
+        if running && self.terminal_sent_size != Some((rows, cols)) {
             self.terminal_sent_size = Some((rows, cols));
             let mut spec = WorkspaceSpec::new(WorkspaceKind::TerminalResize, thread_id);
             spec.terminal_rows = rows;
@@ -10079,50 +10101,96 @@ fn t3_footer(
             self.workspace_mutate(ctx, spec);
         }
 
-        let (rect, _response) =
-            ui.allocate_exact_size(egui::vec2(width, height), egui::Sense::hover());
+        let (rect, response) =
+            ui.allocate_exact_size(egui::vec2(width, height), egui::Sense::click());
+        if response.clicked() {
+            response.request_focus();
+        }
         let painter = ui.painter_at(rect);
         let pal = t3_theme::LIGHT;
         painter.rect_filled(rect, 4.0, pal.page);
-        let Some(grid) = self.terminal_grid.as_ref() else {
-            return;
-        };
-        let screen = grid.parser.screen();
-        for row in 0..rows {
-            let y = rect.top() + f32::from(row) * cell_height;
-            for col in 0..cols {
-                let Some(cell) = screen.cell(row, col) else {
-                    continue;
-                };
-                let x = rect.left() + f32::from(col) * cell_width;
-                if cell.has_contents() {
-                    let text = cell.contents();
-                    let color = terminal_color(cell.fgcolor(), &pal);
-                    painter.text(
-                        egui::pos2(x, y),
-                        egui::Align2::LEFT_TOP,
-                        text,
-                        font.clone(),
-                        color,
-                    );
+
+        // Read the cells out of the grid before touching the app again: the
+        // key handling below needs a mutable borrow, so the grid borrow ends
+        // here.
+        let mut cells: Vec<(f32, f32, String, egui::Color32)> = Vec::new();
+        let mut cursor = None;
+        if let Some(grid) = self.terminal_grid.as_ref() {
+            let screen = grid.parser.screen();
+            for row in 0..rows {
+                let y = rect.top() + f32::from(row) * cell_height;
+                for col in 0..cols {
+                    let Some(cell) = screen.cell(row, col) else {
+                        continue;
+                    };
+                    if !cell.has_contents() {
+                        continue;
+                    }
+                    cells.push((
+                        rect.left() + f32::from(col) * cell_width,
+                        y,
+                        cell.contents(),
+                        terminal_color(cell.fgcolor(), &pal),
+                    ));
+                }
+            }
+            if !screen.hide_cursor() && running {
+                let (cursor_row, cursor_col) = screen.cursor_position();
+                if cursor_row < rows && cursor_col < cols {
+                    cursor = Some((
+                        rect.left() + f32::from(cursor_col) * cell_width,
+                        rect.top() + f32::from(cursor_row) * cell_height,
+                    ));
                 }
             }
         }
-        // The cursor is part of a terminal: a block where the shell will
-        // write next, unless the program asked for it to be hidden.
-        if !screen.hide_cursor() && running {
-            let (cursor_row, cursor_col) = screen.cursor_position();
-            if cursor_row < rows && cursor_col < cols {
-                let x = rect.left() + f32::from(cursor_col) * cell_width;
-                let y = rect.top() + f32::from(cursor_row) * cell_height;
-                painter.rect_filled(
-                    egui::Rect::from_min_size(
-                        egui::pos2(x, y),
-                        egui::vec2(cell_width, cell_height),
-                    ),
-                    1.0,
-                    pal.text.gamma_multiply(0.35),
-                );
+        for (x, y, text, color) in cells {
+            painter.text(
+                egui::pos2(x, y),
+                egui::Align2::LEFT_TOP,
+                text,
+                font.clone(),
+                color,
+            );
+        }
+        if let Some((x, y)) = cursor {
+            painter.rect_filled(
+                egui::Rect::from_min_size(egui::pos2(x, y), egui::vec2(cell_width, cell_height)),
+                1.0,
+                pal.text.gamma_multiply(0.35),
+            );
+        }
+
+        // Clicking the grid moves the keyboard into the terminal, the way a
+        // real terminal works: keys go to the shell byte for byte, so there is
+        // one place that holds focus rather than two.
+        if response.has_focus() && running {
+            let mut bytes = String::new();
+            ui.input(|input| {
+                for event in &input.events {
+                    match event {
+                        egui::Event::Text(text) => bytes.push_str(text),
+                        egui::Event::Key {
+                            key,
+                            pressed: true,
+                            modifiers,
+                            ..
+                        } => {
+                            if modifiers.ctrl && *key == egui::Key::C {
+                                bytes.push('\u{3}');
+                            } else if let Some(sequence) = terminal_key_bytes(*key) {
+                                bytes.push_str(sequence);
+                            }
+                        }
+                        _ => {}
+                    }
+                }
+            });
+            if !bytes.is_empty() {
+                let mut spec = WorkspaceSpec::new(WorkspaceKind::TerminalInput, thread_id);
+                spec.terminal_input = bytes;
+                spec.terminal_raw = true;
+                self.workspace_mutate(ctx, spec);
             }
         }
     }

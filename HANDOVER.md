@@ -47,6 +47,15 @@ Second batch in the same night, one lib build for two units:
   heading. Diagnostics sits in More because T3's nav highlights Maintenance
   when you are on `/settings/diagnostics`.
 
+Scheduled tasks (unit 17) closed later the same night. The lesson worth keeping:
+`scheduled_dispatches` cannot serve as a run history, because the row cascades
+away with the queued prompt the moment it is consumed - a schedule with one run
+still reported that it had never run. Runs now go into their own `schedule_runs`
+table at dispatch time, written inside the same transaction, and
+`GET /api/v1/schedules/{id}/runs` reads it back. Create and pause came from the
+page itself (thread + interval + prompt, then `Pause`), and a one-off correctly
+ends up paused with its `Pause` control gone.
+
 Still open on Settings (unit 15): no Appearance page, and the per-page pass T3
 does over General, Chat, Diffs, Keybindings and Diagnostics is not done.
 

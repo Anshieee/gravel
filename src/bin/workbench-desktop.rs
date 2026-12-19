@@ -3005,6 +3005,21 @@ impl DesktopApp {
             && !self.busy("connect")
     }
 
+    /// Sending only needs a resolved server and token. `ready()` also refuses
+    /// while a connect attempt is in flight, which left the composer accepting
+    /// text and then silently refusing to send whenever the app happened to be
+    /// reconnecting.
+    fn sendable(&self) -> bool {
+        // A server with no token configured hands the client TokenSource::None
+        // and no token at all, which is a working connection: the send probe
+        // showed origin=true, connected=true, token=false, source=None on a
+        // thread the API accepted prompts for. Requiring a token here made the
+        // composer refuse to send against exactly those servers.
+        self.origin.is_some()
+            && self.connected
+            && self.token_source != TokenSource::Unresolved
+    }
+
     fn set_error(&mut self, message: impl Into<String>) {
         self.error = Some(message.into());
         self.notice = None;
@@ -9363,7 +9378,28 @@ fn t3_accent_button(ui: &mut egui::Ui, label: &str, pal: &t3_theme::Palette) -> 
             && !too_long
             && !has_nul
             && !self.busy("send")
-            && self.ready();
+            && self.sendable();
+        if std::env::var_os("GRAVEL_SEND_PROBE").is_some() && !empty {
+            if let Ok(mut f) = std::fs::OpenOptions::new()
+                .create(true)
+                .append(true)
+                .open("/tmp/send-probe.log")
+            {
+                use std::io::Write as _;
+                let _ = writeln!(
+                    f,
+                    "empty={empty} can_send={can_send} sendable={} ready={} origin={} token={} source={:?} connected={} busy_connect={} busy_send={}",
+                    self.sendable(),
+                    self.ready(),
+                    self.origin.is_some(),
+                    self.token.is_some(),
+                    self.token_source,
+                    self.connected,
+                    self.busy("connect"),
+                    self.busy("send"),
+                );
+            }
+        }
         // T3 tags the model chip when the host has no provider it can start at
         // all (`noProviderAvailable`), not when this thread's provider is the
         // one missing: with any provider available the composer stays clean.

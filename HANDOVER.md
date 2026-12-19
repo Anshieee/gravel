@@ -3140,3 +3140,32 @@ a click on the arrow sends, while the API accepts the same prompt. The composer'
 self.ready()`, so `self.ready()` is false at that moment. That is the thing to
 probe next, not the focus theory: log `ready()` and its inputs on the frame the
 send is attempted.
+
+## Run 44: the composer's blocker, measured
+
+The send probe (`GRAVEL_SEND_PROBE=1` -> `/tmp/send-probe.log`, logs on any
+frame where the composer holds text) says:
+
+    empty=false can_send=false sendable=true ready=true origin=true token=false
+      source=None connected=true busy_connect=false busy_send=true
+
+Two findings, in order:
+
+1. `token=false source=None` is a working connection. A server with no token
+   hands the client `TokenSource::None` and no token, and the API accepts
+   prompts on it. `ready()` never required a token, but the first version of
+   `sendable()` did, which would have kept the composer dead on exactly those
+   servers. `sendable()` is now `origin && connected && token_source !=
+   Unresolved`, and the probe confirms `sendable=true` where it was false.
+2. The remaining blocker is `busy_send=true`: the app set the send flag and the
+   matching `Msg::Mutation` never came back, so `pending.remove("send")` never
+   ran and the composer stays dead for the rest of the session. The server is
+   not at fault - the same POST from curl returns 202 in milliseconds and the
+   run starts. So the send task in the client is either panicking or awaiting a
+   response that never arrives.
+
+Next run, and this is the whole of it: instrument `Command::Mutate`'s spawned
+task (entry, the request, the response or error, and a panic hook that writes to
+the same file), because a mutation that dies silently and leaves the UI busy
+forever is worse than one that fails loudly. Then re-run send, queue start and
+cancel from the UI in one pass.

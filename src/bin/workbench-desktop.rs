@@ -9034,6 +9034,7 @@ fn t3_footer(
                 ui.add_enabled(
                     !archived,
                     egui::TextEdit::multiline(&mut self.current_file_text)
+                        .id_salt("file_editor")
                         .desired_rows(12)
                         .desired_width(f32::INFINITY)
                         .font(egui::FontId::monospace(13.0)),

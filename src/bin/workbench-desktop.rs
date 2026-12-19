@@ -3240,6 +3240,10 @@ struct DesktopApp {
     terminal_session: Option<TerminalSnapshotData>,
     terminal_loaded_thread: Option<i64>,
     terminal_grid: Option<TerminalGrid>,
+    /// Keys typed into the grid that have not been sent yet. The terminal's
+    /// requests are single-flight, so a key pressed while one is in flight is
+    /// buffered here rather than dropped.
+    terminal_pending_keys: String,
     /// The size the server was last told about, so a resize is sent once.
     terminal_sent_size: Option<(u16, u16)>,
     terminal_input: String,
@@ -3419,6 +3423,7 @@ impl DesktopApp {
             terminal_session: None,
             terminal_loaded_thread: None,
             terminal_grid: None,
+            terminal_pending_keys: String::new(),
             terminal_sent_size: None,
             terminal_input: String::new(),
             terminal_command: String::new(),
@@ -4116,6 +4121,7 @@ impl DesktopApp {
         self.terminal_session = None;
         self.terminal_loaded_thread = None;
         self.terminal_grid = None;
+        self.terminal_pending_keys.clear();
         self.terminal_sent_size = None;
         self.terminal_input.clear();
         self.terminal_command.clear();
@@ -4817,6 +4823,18 @@ impl DesktopApp {
                 .terminal_session
                 .as_ref()
                 .is_some_and(|session| session.running);
+        // Keys typed into the grid go out as soon as the terminal is free, so
+        // a fast typist never loses a character to a request in flight.
+        if terminal_running
+            && !self.terminal_pending_keys.is_empty()
+            && !self.busy("terminal_session")
+        {
+            let bytes = std::mem::take(&mut self.terminal_pending_keys);
+            let mut spec = WorkspaceSpec::new(WorkspaceKind::TerminalInput, thread_id);
+            spec.terminal_input = bytes;
+            spec.terminal_raw = true;
+            self.workspace_mutate(ctx, spec);
+        }
         if terminal_running && !self.busy("terminal_get") {
             let due = self
                 .last_terminal_at
@@ -10187,10 +10205,7 @@ fn t3_footer(
                 }
             });
             if !bytes.is_empty() {
-                let mut spec = WorkspaceSpec::new(WorkspaceKind::TerminalInput, thread_id);
-                spec.terminal_input = bytes;
-                spec.terminal_raw = true;
-                self.workspace_mutate(ctx, spec);
+                self.terminal_pending_keys.push_str(&bytes);
             }
         }
     }

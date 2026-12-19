@@ -5244,8 +5244,14 @@ impl DesktopApp {
                         self.fetch_usage(ui.ctx());
                     } else if label == "Issues" {
                         self.issues_open = true;
+                        if let Some(thread_id) = self.selected_thread {
+                            self.fetch_forge(ui.ctx(), thread_id);
+                        }
                     } else if label == "Pull requests" {
                         self.pulls_open = true;
+                        if let Some(thread_id) = self.selected_thread {
+                            self.fetch_forge(ui.ctx(), thread_id);
+                        }
                     } else {
                         self.thread_menu_open = true;
                     }

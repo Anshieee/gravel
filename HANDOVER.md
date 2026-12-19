@@ -2809,3 +2809,18 @@ them, and opening the page does not trigger that. Next run: call
 (one line in the footer click handler), then capture both pages populated and
 credit them. The frame in this run shows the empty state again, so nothing moved
 in the tally.
+
+## Run 24, fourth slice: issues page populated and verified
+
+`fetch_forge(ctx, thread_id)` now runs when the issues or pull request entry is
+clicked, and the fixture serves real public rows through the gh shim. Frame at
+1100 on 43b9a332: the Issues page lists #59894 "[Bug]: Claude /goal shows ..."
+and #59893 "[Bug]: DeepSeek Harness provider probe ..." with their open state,
+under the page title and Refresh control. That is the populated issues list
+verified.
+
+Bug found by the same capture: opening Issues and then Pull requests leaves both
+`issues_open` and `pulls_open` set, and `ui_central` checks issues first, so the
+pull request frame shows the issues page. Fix next run: clear the other flag
+when opening either page (`self.issues_open = false` in the pull request branch
+and the mirror), then capture the populated pull request list and credit it.

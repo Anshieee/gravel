@@ -2715,6 +2715,28 @@ enum WorkspacePage {
     Issues,
     Pulls,
     Archived,
+    Settings,
+}
+
+/// T3's settings sections. Only the ones this build can honour are listed:
+/// a nav row that opens an empty page is a control that does nothing, so the
+/// rest arrive with the surfaces behind them. Labels and order follow
+/// apps/web/src/components/settings/settingsSearch.ts.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum SettingsSection {
+    General,
+    Archive,
+}
+
+impl SettingsSection {
+    const ALL: [SettingsSection; 2] = [SettingsSection::General, SettingsSection::Archive];
+
+    fn label(self) -> &'static str {
+        match self {
+            SettingsSection::General => "General",
+            SettingsSection::Archive => "Archive",
+        }
+    }
 }
 
 struct DesktopApp {
@@ -2841,6 +2863,7 @@ struct DesktopApp {
     /// booleans did exactly that and the pull request page rendered the issues
     /// page after both were opened.
     page: WorkspacePage,
+    settings_section: SettingsSection,
     /// Last answer from `/api/v1/update`: the pill is drawn only when the
     /// server says this build is behind the published release.
     update: Option<serde_json::Value>,
@@ -3018,6 +3041,7 @@ impl DesktopApp {
             settled_threads: Vec::new(),
             usage: None,
             page: WorkspacePage::Thread,
+            settings_section: SettingsSection::General,
             update: None,
             usage_days: 7,
             settled_shelf_expanded: false,
@@ -5571,7 +5595,7 @@ impl DesktopApp {
                             self.fetch_forge(ui.ctx(), thread_id);
                         }
                     } else {
-                        self.thread_menu_open = true;
+                        self.page = WorkspacePage::Settings;
                     }
                 }
             } else {
@@ -7648,28 +7672,143 @@ fn t3_footer(
     /// T3 keeps archived threads on a settings page (`/settings/archived`,
     /// ArchivedThreadsPanel.tsx): a title, one row per thread with a two-part
     /// description, and Unarchive plus Delete on each row. This is that page.
+    fn ui_settings_page(&mut self, ui: &mut egui::Ui, ctx: &egui::Context) {
+        let pal = t3_theme::LIGHT;
+        ui.horizontal_top(|ui| {
+            ui.allocate_ui_with_layout(
+                egui::vec2(210.0, ui.available_height()),
+                egui::Layout::top_down(egui::Align::Min),
+                |ui| {
+                    ui.add_space(18.0);
+                    ui.label(
+                        RichText::new("Settings")
+                            .font(t3_theme::medium(15.0))
+                            .color(pal.text),
+                    );
+                    ui.add_space(10.0);
+                    for section in SettingsSection::ALL {
+                        let selected = self.settings_section == section;
+                        let (rect, response) = ui.allocate_exact_size(
+                            egui::vec2(186.0, 28.0),
+                            egui::Sense::click(),
+                        );
+                        if selected || response.hovered() {
+                            ui.painter().rect_filled(rect, 6.0, pal.chip);
+                        }
+                        ui.painter().text(
+                            egui::pos2(rect.left() + 8.0, rect.center().y),
+                            egui::Align2::LEFT_CENTER,
+                            section.label(),
+                            egui::FontId::proportional(13.0),
+                            if selected { pal.text } else { pal.text_muted },
+                        );
+                        if response.clicked() {
+                            self.settings_section = section;
+                        }
+                    }
+                },
+            );
+            ui.separator();
+            egui::ScrollArea::vertical()
+                .id_salt("settings_page")
+                .auto_shrink([false, false])
+                .show(ui, |ui| {
+                    // The page sits inside a horizontal row, so the pane needs
+                    // its own vertical layout or every label lands on one line.
+                    ui.vertical(|ui| {
+                        ui.add_space(18.0);
+                        match self.settings_section {
+                            SettingsSection::General => self.ui_settings_general(ui, ctx),
+                            SettingsSection::Archive => self.ui_archived_page_body(ui, ctx, false),
+                        }
+                    });
+                });
+        });
+    }
+
+    fn ui_settings_general(&mut self, ui: &mut egui::Ui, ctx: &egui::Context) {
+        let pal = t3_theme::LIGHT;
+        ui.label(
+            RichText::new("General")
+                .font(t3_theme::medium(15.0))
+                .color(pal.text),
+        );
+        ui.add_space(14.0);
+        // T3 keeps the language row inside General > Display.
+        ui.label(RichText::new("Display").strong());
+        ui.add_space(6.0);
+        ui.horizontal(|ui| {
+            ui.label(RichText::new("Language").size(13.0).color(pal.text));
+            ui.add_space(12.0);
+            let current_text = if workbench::i18n::is_supported(&self.language_setting) {
+                workbench::i18n::native_language_name(&self.language_setting)
+            } else {
+                self.tr("system_default")
+            };
+            let mut picked: Option<String> = None;
+            egui::ComboBox::from_id_salt("settings_language")
+                .selected_text(current_text)
+                .show_ui(ui, |ui| {
+                    let mut chosen = self.language_setting.clone();
+                    if ui
+                        .selectable_value(
+                            &mut chosen,
+                            workbench::i18n::SYSTEM_LANGUAGE.to_string(),
+                            self.tr("system_default"),
+                        )
+                        .clicked()
+                    {
+                        picked = Some(chosen.clone());
+                    }
+                    for supported in workbench::i18n::SUPPORTED_LOCALES.iter() {
+                        if ui
+                            .selectable_value(
+                                &mut chosen,
+                                (*supported).to_string(),
+                                workbench::i18n::native_language_name(supported),
+                            )
+                            .clicked()
+                        {
+                            picked = Some(chosen.clone());
+                        }
+                    }
+                });
+            if let Some(language) = picked {
+                self.apply_language(ctx, language);
+            }
+        });
+        ui.add_space(4.0);
+        ui.label(
+            RichText::new("System default follows your OS language.")
+                .size(12.0)
+                .color(pal.text_muted),
+        );
+    }
+
     fn ui_archived_page(&mut self, ui: &mut egui::Ui, ctx: &egui::Context) {
         egui::ScrollArea::vertical()
             .id_salt("archived_page")
             .auto_shrink([false, false])
-            .show(ui, |ui| self.ui_archived_page_body(ui, ctx));
+            .show(ui, |ui| self.ui_archived_page_body(ui, ctx, true));
     }
 
-    fn ui_archived_page_body(&mut self, ui: &mut egui::Ui, ctx: &egui::Context) {
+    fn ui_archived_page_body(&mut self, ui: &mut egui::Ui, ctx: &egui::Context, header: bool) {
         let pal = t3_theme::LIGHT;
-        ui.add_space(18.0);
-        ui.horizontal(|ui| {
-            if ui
-                .add(egui::Button::new(RichText::new("\u{2190}").size(14.0)).frame(false))
-                .on_hover_text("Back to the thread")
-                .clicked()
-            {
-                self.page = WorkspacePage::Thread;
-            }
-            ui.add_space(4.0);
-            ui.label(RichText::new("Archived").font(t3_theme::medium(15.0)).color(pal.text));
-        });
-        ui.add_space(10.0);
+        if header {
+            ui.add_space(18.0);
+            ui.horizontal(|ui| {
+                if ui
+                    .add(egui::Button::new(RichText::new("\u{2190}").size(14.0)).frame(false))
+                    .on_hover_text("Back to the thread")
+                    .clicked()
+                {
+                    self.page = WorkspacePage::Thread;
+                }
+                ui.add_space(4.0);
+                ui.label(RichText::new("Archived").font(t3_theme::medium(15.0)).color(pal.text));
+            });
+            ui.add_space(10.0);
+        }
 
         let rows: Vec<Thread> = self
             .threads
@@ -8048,6 +8187,10 @@ fn t3_footer(
             }
             WorkspacePage::Archived => {
                 self.ui_archived_page(ui, ctx);
+                return;
+            }
+            WorkspacePage::Settings => {
+                self.ui_settings_page(ui, ctx);
                 return;
             }
         }

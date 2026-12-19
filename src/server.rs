@@ -348,6 +348,7 @@ impl Server {
             .route("/api/v1/threads/{id}", get(snapshot).post(settings_json))
             .route("/api/v1/skills", get(skills_json))
             .route("/api/v1/keybindings", get(keybindings_json))
+            .route("/api/v1/diagnostics", get(diagnostics_json))
             .route("/api/v1/sidebar/settled", get(sidebar_settled_json))
             .route("/api/v1/threads/{id}/send", post(send_json))
             .route("/api/v1/threads/{id}/delegate", post(delegate_json))
@@ -2080,6 +2081,41 @@ async fn settings_form(
 /// for clients that execute commands, e.g. the web palette.
 async fn keybindings_json(State(app): State<App>) -> Json<serde_json::Value> {
     Json(crate::ws::effective_keybindings_value(&app))
+}
+
+/// Process diagnostics for the desktop's Diagnostics section: the server, the
+/// host it runs on, and its live descendants, sampled on demand.
+async fn diagnostics_json() -> Json<serde_json::Value> {
+    let snapshot = crate::diagnostics::sample().await;
+    let processes: Vec<serde_json::Value> = snapshot
+        .processes
+        .processes
+        .iter()
+        .map(|process| {
+            serde_json::json!({
+                "pid": process.pid,
+                "cpuPercent": process.cpu_percent,
+                "rssBytes": process.rss_bytes,
+                "status": process.status,
+                "command": process.command,
+                "depth": process.depth,
+            })
+        })
+        .collect();
+    Json(serde_json::json!({
+        "serverPid": snapshot.processes.server_pid,
+        "readAt": snapshot.processes.read_at,
+        "processCount": snapshot.processes.process_count,
+        "totalRssBytes": snapshot.processes.total_rss_bytes,
+        "totalCpuPercent": snapshot.processes.total_cpu_percent,
+        "serverCpuPercent": snapshot.server_cpu_percent,
+        "serverRssBytes": snapshot.server_rss_bytes,
+        "hostCpuUtilization": snapshot.host.cpu_utilization,
+        "hostCpuCount": snapshot.host.cpu_count,
+        "hostAvailableMemoryBytes": snapshot.host.available_memory_bytes,
+        "hostTotalMemoryBytes": snapshot.host.total_memory_bytes,
+        "processes": processes,
+    }))
 }
 
 async fn skills_json(State(app): State<App>) -> WebResult<Json<serde_json::Value>> {

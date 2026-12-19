@@ -1151,6 +1151,11 @@ enum Command {
         origin: Url,
         token: Option<String>,
     },
+    /// `GET /api/v1/diagnostics`: the server, its host and its live descendants.
+    Diagnostics {
+        origin: Url,
+        token: Option<String>,
+    },
     LanguageSave {
         origin: Url,
         token: Option<String>,
@@ -1238,6 +1243,7 @@ enum Msg {
     Lists(std::result::Result<ListsData, String>),
     LanguageFetched(std::result::Result<String, String>),
     Keybindings(std::result::Result<serde_json::Value, String>),
+    Diagnostics(std::result::Result<serde_json::Value, String>),
     LanguageSaved(std::result::Result<(), String>),
     Awareness(std::result::Result<Vec<AwarenessDelivery>, String>),
     Threads(std::result::Result<Vec<Thread>, String>),
@@ -1425,6 +1431,10 @@ fn spawn_command(
             Command::Keybindings { origin, token } => {
                 let result = get_keybindings(&client, &origin, token.as_deref()).await;
                 Msg::Keybindings(result.map_err(|error| format!("{error:#}")))
+            }
+            Command::Diagnostics { origin, token } => {
+                let result = get_diagnostics(&client, &origin, token.as_deref()).await;
+                Msg::Diagnostics(result.map_err(|error| format!("{error:#}")))
             }
             Command::LanguageSave {
                 origin,
@@ -1954,6 +1964,26 @@ async fn get_usage(
             token,
             "/usage/summary".into(),
             Some(("days", days.to_string())),
+            None,
+        )
+        .await?,
+    )
+    .await
+}
+
+async fn get_diagnostics(
+    client: &Client,
+    origin: &Url,
+    token: Option<&str>,
+) -> Result<serde_json::Value> {
+    body_json(
+        send_request(
+            client,
+            Method::GET,
+            origin,
+            token,
+            "/diagnostics".into(),
+            None,
             None,
         )
         .await?,
@@ -2757,17 +2787,23 @@ enum WorkspacePage {
 enum SettingsSection {
     General,
     Keybindings,
+    Diagnostics,
     Archive,
 }
 
 impl SettingsSection {
-    const ALL: [SettingsSection; 3] =
-        [SettingsSection::General, SettingsSection::Keybindings, SettingsSection::Archive];
+    const ALL: [SettingsSection; 4] = [
+        SettingsSection::General,
+        SettingsSection::Keybindings,
+        SettingsSection::Diagnostics,
+        SettingsSection::Archive,
+    ];
 
     fn label(self) -> &'static str {
         match self {
             SettingsSection::General => "General",
             SettingsSection::Keybindings => "Keybindings",
+            SettingsSection::Diagnostics => "Diagnostics",
             SettingsSection::Archive => "Archive",
         }
     }
@@ -2901,6 +2937,8 @@ struct DesktopApp {
     /// Effective keybindings for the settings page: command, shortcut, when.
     keybindings: Vec<serde_json::Value>,
     keybindings_fetched: bool,
+    diagnostics: Option<serde_json::Value>,
+    diagnostics_fetched: bool,
     /// Last answer from `/api/v1/update`: the pill is drawn only when the
     /// server says this build is behind the published release.
     update: Option<serde_json::Value>,
@@ -3081,6 +3119,8 @@ impl DesktopApp {
             settings_section: SettingsSection::General,
             keybindings: Vec::new(),
             keybindings_fetched: false,
+            diagnostics: None,
+            diagnostics_fetched: false,
             update: None,
             usage_days: 7,
             settled_shelf_expanded: false,
@@ -3420,6 +3460,23 @@ impl DesktopApp {
             .to_owned();
         let url = value.get("url").and_then(|v| v.as_str()).map(str::to_owned);
         Some((latest, url))
+    }
+
+    fn fetch_diagnostics(&mut self, ctx: &egui::Context) {
+        if self.busy("diagnostics") {
+            return;
+        }
+        let Some(origin) = self.origin.clone() else {
+            return;
+        };
+        self.pending.insert("diagnostics");
+        self.spawn(
+            ctx,
+            Command::Diagnostics {
+                origin,
+                token: self.token.clone(),
+            },
+        );
     }
 
     fn fetch_keybindings(&mut self, ctx: &egui::Context) {
@@ -3876,6 +3933,13 @@ impl DesktopApp {
                             self.connected = false;
                             self.set_error(message);
                         }
+                    }
+                }
+                Msg::Diagnostics(result) => {
+                    self.pending.remove("diagnostics");
+                    match result {
+                        Ok(value) => self.diagnostics = Some(value),
+                        Err(error) => self.error = Some(error),
                     }
                 }
                 Msg::Keybindings(result) => {
@@ -7755,7 +7819,9 @@ fn t3_footer(
                         // T3's nav separates its groups with space alone where
                         // the heading is hidden; General sits in Preferences and
                         // Archive in More.
-                        if matches!(section, SettingsSection::Archive) {
+                        // T3's More group holds Maintenance (Diagnostics lives
+                        // under it) and Archive; Preferences ends at Keybindings.
+                        if matches!(section, SettingsSection::Diagnostics) {
                             ui.add_space(12.0);
                         }
                         let selected = self.settings_section == section;
@@ -7791,6 +7857,7 @@ fn t3_footer(
                         match self.settings_section {
                             SettingsSection::General => self.ui_settings_general(ui, ctx),
                         SettingsSection::Keybindings => self.ui_settings_keybindings(ui, ctx),
+                        SettingsSection::Diagnostics => self.ui_settings_diagnostics(ui, ctx),
                             SettingsSection::Archive => self.ui_archived_page_body(ui, ctx, false),
                         }
                     });
@@ -7901,6 +7968,171 @@ fn t3_footer(
                 if !when.is_empty() {
                     ui.label(RichText::new(when).size(11.0).color(pal.text_muted));
                 }
+            });
+        }
+    }
+
+    fn ui_settings_diagnostics(&mut self, ui: &mut egui::Ui, ctx: &egui::Context) {
+        let pal = t3_theme::LIGHT;
+        ui.label(
+            RichText::new("Diagnostics")
+                .font(t3_theme::medium(15.0))
+                .color(pal.text),
+        );
+        ui.add_space(4.0);
+        ui.label(
+            RichText::new("The server, its host and its live descendant processes, sampled on demand.")
+                .size(12.0)
+                .color(pal.text_muted),
+        );
+        ui.add_space(8.0);
+        if !self.diagnostics_fetched {
+            self.diagnostics_fetched = true;
+            self.fetch_diagnostics(ctx);
+        }
+        if ui
+            .add(egui::Button::new(RichText::new("Refresh").size(12.0)))
+            .clicked()
+        {
+            self.fetch_diagnostics(ctx);
+        }
+        ui.add_space(10.0);
+        let Some(value) = self.diagnostics.clone() else {
+            if self.busy("diagnostics") {
+                ui.spinner();
+            } else {
+                ui.label(
+                    RichText::new("No diagnostics yet.").size(13.0).color(pal.text_muted),
+                );
+            }
+            return;
+        };
+        let number = |key: &str| value.get(key).and_then(|v| v.as_f64());
+        let text = |key: &str| {
+            value
+                .get(key)
+                .and_then(|v| v.as_str())
+                .unwrap_or("")
+                .to_string()
+        };
+        let mut facts: Vec<(String, String)> = Vec::new();
+        if let Some(pid) = value.get("serverPid").and_then(|v| v.as_u64()) {
+            facts.push(("Server PID".into(), pid.to_string()));
+        }
+        let read_at = text("readAt");
+        if !read_at.is_empty() {
+            facts.push(("Sampled".into(), read_at));
+        }
+        if let Some(count) = value.get("processCount").and_then(|v| v.as_u64()) {
+            facts.push(("Descendant processes".into(), count.to_string()));
+        }
+        if let Some(cpu) = number("serverCpuPercent") {
+            facts.push(("Server CPU".into(), format!("{cpu:.1}%")));
+        }
+        if let Some(rss) = number("serverRssBytes") {
+            facts.push(("Server memory".into(), format!("{:.0} MB", rss / 1_048_576.0)));
+        }
+        if let Some(cpu) = number("hostCpuUtilization") {
+            let count = value
+                .get("hostCpuCount")
+                .and_then(|v| v.as_u64())
+                .unwrap_or(0);
+            facts.push(("Host CPU".into(), format!("{cpu:.1}% of {count} cores")));
+        }
+        if let (Some(available), Some(total)) = (
+            number("hostAvailableMemoryBytes"),
+            number("hostTotalMemoryBytes"),
+        ) {
+            facts.push((
+                "Host memory".into(),
+                format!(
+                    "{:.1} GB free of {:.1} GB",
+                    available / 1_073_741_824.0,
+                    total / 1_073_741_824.0
+                ),
+            ));
+        }
+        for (label, value) in facts {
+            ui.horizontal(|ui| {
+                ui.add_sized(
+                    [200.0, 18.0],
+                    egui::Label::new(RichText::new(label).size(13.0).color(pal.text_muted)),
+                );
+                ui.label(RichText::new(value).size(13.0).color(pal.text));
+            });
+        }
+        let processes = value
+            .get("processes")
+            .and_then(|v| v.as_array())
+            .cloned()
+            .unwrap_or_default();
+        if processes.is_empty() {
+            ui.add_space(6.0);
+            ui.label(
+                RichText::new("No descendant processes are running.")
+                    .size(13.0)
+                    .color(pal.text_muted),
+            );
+            return;
+        }
+        ui.add_space(12.0);
+        ui.label(RichText::new("Processes").strong());
+        ui.add_space(6.0);
+        for process in processes {
+            let pid = process.get("pid").and_then(|v| v.as_u64()).unwrap_or(0);
+            let cpu = process
+                .get("cpuPercent")
+                .and_then(|v| v.as_f64())
+                .unwrap_or(0.0);
+            let rss = process
+                .get("rssBytes")
+                .and_then(|v| v.as_u64())
+                .unwrap_or(0);
+            let status = process
+                .get("status")
+                .and_then(|v| v.as_str())
+                .unwrap_or("");
+            let command = process
+                .get("command")
+                .and_then(|v| v.as_str())
+                .unwrap_or("");
+            ui.horizontal(|ui| {
+                ui.add_sized(
+                    [70.0, 18.0],
+                    egui::Label::new(
+                        RichText::new(pid.to_string())
+                            .size(12.0)
+                            .monospace()
+                            .color(pal.text_muted),
+                    ),
+                );
+                ui.add_sized(
+                    [70.0, 18.0],
+                    egui::Label::new(
+                        RichText::new(format!("{cpu:.1}%"))
+                            .size(12.0)
+                            .monospace()
+                            .color(pal.text),
+                    ),
+                );
+                ui.add_sized(
+                    [80.0, 18.0],
+                    egui::Label::new(
+                        RichText::new(format!("{:.0} MB", rss as f64 / 1_048_576.0))
+                            .size(12.0)
+                            .monospace()
+                            .color(pal.text),
+                    ),
+                );
+                ui.add_sized(
+                    [70.0, 18.0],
+                    egui::Label::new(
+                        RichText::new(status)
+                            .size(12.0)
+                            .color(pal.text_muted),
+                    ),
+                );
+                ui.label(RichText::new(command).size(12.0).monospace().color(pal.text));
             });
         }
     }

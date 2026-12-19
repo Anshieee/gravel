@@ -29,8 +29,28 @@ from `/tmp/fakebin/gh` on `PATH` plus `WORKBENCH_FAKE_AGENT=1`, never from a
 branch inside the workbench. A canned PR patch was committed (`002d781`) and
 reverted for exactly that reason.
 
-Open next: the project-removal route and its sidebar control (unit 14), then
-Settings sidebar grouping, then the scheduled-tasks and devices panels.
+Second batch in the same night, one lib build for two units:
+
+- **Unit 14, project removal.** T3's Projects > Danger row, its description
+  word for word, and its confirm message built from T3's own `planProjectRemoval`
+  (`Remove project "<name>" and delete its N threads?`, `Path: ...`, the
+  provider-sessions line, `This action cannot be undone.`). The button only
+  opens the confirm; the delete is `DELETE /api/v1/projects/{id}` ->
+  `store.delete_project_forced`, which is T3's `project.delete` with
+  `force: true`, so the entry and its threads go and the files on disk stay.
+  Driven in run160: project 3 and thread 4 disappeared from both the API and
+  the app, and the selection fell back to a surviving thread.
+- **Settings nav groups.** The desktop nav now uses T3's own five groups and
+  order (`settingsSearch.ts` `ALL_SETTINGS_NAV_GROUPS`): Preferences and More
+  hide their headings and are set apart by space alone, Code shows its heading,
+  and a group with no page in this build draws nothing rather than an empty
+  heading. Diagnostics sits in More because T3's nav highlights Maintenance
+  when you are on `/settings/diagnostics`.
+
+Still open on Settings (unit 15): no Appearance page, and the per-page pass T3
+does over General, Chat, Diffs, Keybindings and Diagnostics is not done.
+
+Open next: scheduled tasks and devices panels.
 
 
 ## Run 10 (Dec 13): the table column rule lands, and the outer border goes

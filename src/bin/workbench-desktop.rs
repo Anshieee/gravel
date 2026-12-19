@@ -8827,7 +8827,10 @@ fn t3_footer(
             .id(egui::Id::new("project_remove_confirm"))
             .collapsible(false)
             .resizable(false)
-            .default_width(420.0)
+            // T3 centres its confirm dialog over the page; an unanchored
+            // egui window opens top-left and covers the settings nav.
+            .anchor(egui::Align2::CENTER_CENTER, egui::vec2(0.0, 0.0))
+            .default_width(460.0)
             .open(&mut open)
             .show(ctx, |ui| {
                 // T3's confirmation message, single-checkout shape.

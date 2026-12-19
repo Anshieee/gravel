@@ -3244,6 +3244,15 @@ fn upsert_project(conn: &Connection, path: &str, name: &str) -> Result<(Project,
          ON CONFLICT(path) DO NOTHING",
         params![path, name, now],
     )? == 1;
+    // A folder whose project entry was removed comes back when it is added
+    // again. Without this the upsert hands back the tombstone, so the project
+    // never reappears in a listing and its threads cannot be created: the
+    // removal's soft delete has to be cleared on the way in.
+    conn.execute(
+        "UPDATE projects SET deleted_at = NULL, updated_at = ?2 \
+         WHERE path = ?1 AND deleted_at IS NOT NULL",
+        params![path, now],
+    )?;
     let project = conn.query_row(
         &format!("SELECT {PROJECT_COLUMNS} FROM projects WHERE path = ?1"),
         [path],

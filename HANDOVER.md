@@ -2784,3 +2784,28 @@ Two Rust gotchas that cost a build each this run, worth remembering: a `\u{{...}
 escape inside a Rust string literal is a compile error (the braces are doubled
 only inside the Python that writes the patch), and `fetch_forge` takes
 `(ctx, thread_id)`, not just the id.
+
+## Run 24, third slice: the forge fixture works, the page needs fetch-on-open
+
+Unblocked the populated captures without installing gh or minting anything:
+`forge.rs` resolves the binary through `WORKBENCH_GH_BIN` (`gh_program()`), so a
+shim can stand in for it. Fixture built this run:
+
+- `/tmp/fake-gh` answers `issue list` from `/tmp/fake-issues.json` and
+  `pr list` from `/tmp/fake-prs.json`; both files hold real public
+  pingdotgg/t3code data fetched once from api.github.com (2 open issues, 4 open
+  pull requests). Nothing in the shim talks to GitHub.
+- `/tmp/forge-fixture` is a git repo whose origin is
+  https://github.com/pingdotgg/t3code.git, and the fixture threads cwd point at
+  it.
+- Serve with `WORKBENCH_GH_BIN=/tmp/fake-gh ./target/release/workbench serve
+  --data-dir /tmp/gravel-r24-forge --listen 127.0.0.1:54697`. Verified:
+  `GET /api/v1/threads/1/forge/issues` returns the real issue rows.
+
+Why the capture is still empty: the pages render `forge_issues` /
+`forge_reviews`, which are only filled when the thread details flow fetches
+them, and opening the page does not trigger that. Next run: call
+`fetch_forge(ctx, thread_id)` when the issues or pull request entry is clicked
+(one line in the footer click handler), then capture both pages populated and
+credit them. The frame in this run shows the empty state again, so nothing moved
+in the tally.

@@ -3152,6 +3152,11 @@ struct DesktopApp {
     awareness_open: bool,
     awareness_error: Option<String>,
 
+    // Desktop-local settings. T3 keeps these in a browser; this build keeps
+    // them in a small JSON file beside the data directory so a choice
+    // survives a restart the way it does in T3.
+    desk: DesktopSettings,
+
     // Forms.
     new_project_path: String,
     new_project_name: String,
@@ -3333,6 +3338,7 @@ impl DesktopApp {
             thread_menu_open: false,
             fonts_installed: false,
             toast_dismissed: false,
+            desk: DesktopSettings::load(),
             expanded_messages: std::collections::HashSet::new(),
             local_enabled: managed_local,
             local_status: LocalStatus::NotStarted,
@@ -4752,6 +4758,9 @@ impl DesktopApp {
     /// thread list (slower), single-flighted by the pending set.
     /// Poll the persisted notification inbox even with no thread selected.
     fn poll_awareness(&mut self, ctx: &egui::Context) {
+        if !self.desk.in_app_notifications {
+            return;
+        }
         if !self.ready() || self.busy("awareness") {
             return;
         }
@@ -8314,6 +8323,33 @@ fn t3_footer(
                 .font(t3_theme::medium(15.0))
                 .color(pal.text),
         );
+        // T3's General opens with Notifications (upstream General ->
+        // Notifications, `inAppNotificationsEnabled`). This toggle gates the
+        // inbox poll and its badge, so it changes what the app does rather
+        // than only what it stores.
+        ui.label(RichText::new("Notifications").strong());
+        ui.add_space(6.0);
+        let mut in_app = self.desk.in_app_notifications;
+        if ui
+            .checkbox(
+                &mut in_app,
+                RichText::new("In-app notifications").size(13.0),
+            )
+            .changed()
+        {
+            self.desk.in_app_notifications = in_app;
+            self.desk.save();
+            if !in_app {
+                self.awareness.clear();
+                self.awareness_initialized = false;
+            }
+        }
+        ui.add_space(2.0);
+        ui.label(
+            RichText::new("Show agent notifications in the app and badge the inbox.")
+                .size(12.0)
+                .color(pal.text_muted),
+        );
         ui.add_space(14.0);
         // T3 keeps the language row inside General > Display.
         ui.label(RichText::new("Display").strong());
@@ -11370,6 +11406,50 @@ fn mutate_probe(line: String) {
 
 /// Enter was pressed while a single-line field had focus (egui moves focus
 /// out of single-line edits on Enter, which is the signal used here).
+/// Desktop-local settings. T3 stores these in the browser; this build keeps
+/// them in a JSON file beside the server's data directory.
+#[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
+struct DesktopSettings {
+    /// Upstream `inAppNotificationsEnabled`. Default on, which is T3's.
+    #[serde(default = "default_true")]
+    in_app_notifications: bool,
+}
+
+fn default_true() -> bool {
+    true
+}
+
+impl Default for DesktopSettings {
+    fn default() -> Self {
+        Self {
+            in_app_notifications: true,
+        }
+    }
+}
+
+impl DesktopSettings {
+    fn path() -> PathBuf {
+        default_data_dir().join("desktop-settings.json")
+    }
+
+    fn load() -> Self {
+        std::fs::read_to_string(Self::path())
+            .ok()
+            .and_then(|text| serde_json::from_str(&text).ok())
+            .unwrap_or_default()
+    }
+
+    fn save(&self) {
+        let path = Self::path();
+        if let Some(parent) = path.parent() {
+            let _ = std::fs::create_dir_all(parent);
+        }
+        if let Ok(text) = serde_json::to_string_pretty(self) {
+            let _ = std::fs::write(path, text);
+        }
+    }
+}
+
 fn enter_pressed(ui: &egui::Ui, response: &egui::Response) -> bool {
     response.lost_focus() && ui.ctx().input(|input| input.key_pressed(egui::Key::Enter))
 }

@@ -3484,3 +3484,29 @@ its own scroller. Proof at 1100x780: run125-step2.png has the transcript
 scrolled (the "second" bubble cut off at the top of the lane) with the header
 and all seven tabs still in place; run125-step3.png is a tab switched to Linked
 items after that scroll, header and tabs intact.
+
+## Dec 19, 8:30pm - Settings: Notifications section, the first General section
+
+T3s
+
+## Dec 19, 8:30pm - Settings: Notifications section, the first General section
+
+T3's General page opens with Notifications, then Sidebar, then Confirmations,
+then Display. This build had only Display > Language. The Notifications section
+is in now: an "In-app notifications" checkbox bound to upstream
+`inAppNotificationsEnabled`, default on like T3.
+
+It is not a stored-only control. The choice lives in a new desktop-local
+settings file (`desktop-settings.json` in the data directory, since T3 keeps it
+in browser storage) and it gates `poll_awareness`, so turning it off stops the
+inbox poll and clears the badge. Verified at 1100x780: run127-step1.png shows
+the section above Display with the box checked, run128-step2.png shows it
+cleared after a click, and the file is written at
+<data-dir>/workbench/desktop-settings.json.
+
+The other four General sections are not written yet, and two of them cannot be
+written honestly yet: there is no confirmation anywhere in the desktop for
+Confirmations to configure (one occurrence of "confirm" in the file), and no
+sidebar grouping or sort for the Sidebar section to switch. Those need their
+behaviour first, then the section. Composer's "send with Enter" is real
+(enter_pressed) and can become a setting with a behaviour behind it.

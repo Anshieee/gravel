@@ -3575,3 +3575,50 @@ running server always matches the tree. Never kill a build and start another in
 the same directory: the killed `rustc` keeps running as an orphan and competes
 for the same artifact with the next build, which is how one change took 15+
 minutes of wall clock while looking idle.
+
+## Dec 19, 11:31pm - Forges and Diffs close, Source control gains push, and the build lesson
+
+**Units 7 (forges) and 10 (diffs) are real now.** Forges: repo detection shows
+`Forge: GitHub`, issues and pull requests list in both places, linking and
+unlinking are driven, and a pull request's diff opens from the list. Diffs: the
+git panel's working-tree diff and the PR diff both render, the PR one across two
+files, so the multi-file case is covered. That makes 6 of 18 units with 25 of 25
+elements.
+
+**Unit 11 (source control) stays partial, and the reason is absence, not
+untestedness.** Driven tonight: `Stage path` -> `staged: README.md`; commit
+message -> `Commit staged changes` produced `1f7b9e6 fixture parity source
+control`; `Push branch` pushed to the fixture's bare remote, where `git log`
+now shows that commit. Missing outright: there is no unstage control in the
+panel (only `Stage path`) and no branch switching control; the status line only
+reports `## master`. Both are T3 behaviours, so the unit cannot close until they
+exist.
+
+**A hit-target defect worth fixing:** the tab strip's clickable areas do not
+line up with their labels. Clicking the painted word "Diff" at x=450 does
+nothing; the tab opens when clicked at x=500, which is inside "Pull request"'s
+label. "Files" at x=373 likewise does nothing. Every tab is reachable, so this
+is not a blocker, but a tab you have to hunt for is not parity either. Look at
+the `ui.horizontal`/`interact` pair inside `ui_workspace_tab_strip`: the strip
+is `horizontal_wrapped`, and the response the code tests is not the inner
+label's rect.
+
+**Build lesson (the one that cost hours today):**
+- One target directory per feature set. Desktop builds stay in `target/`
+  (the capture harness paths depend on it); server builds go to
+  `CARGO_TARGET_DIR=target-server`. Otherwise every switch rebuilds the tree.
+- Never SIGSTOP a build to serialise two of them. A stopped cargo still holds
+  the build lock, so the other build prints "Blocking waiting for file lock on
+  build directory" and does nothing - which looks exactly like a slow build.
+  Kill it or wait for it.
+- Reverting a file that belongs to the `workbench` lib (src/server.rs, src/ws.rs)
+  invalidates the lib for the desktop build too, which is a 15-25 minute
+  recompile on a loaded box. Batch lib edits; keep bin-only edits for quick
+  iterations.
+- The fixture server now runs from `target-server/dev-fast/workbench`, so the
+  running server always matches the tree.
+
+**Fixture, for the next run:** `/tmp/fakebin/gh` answers `pr list`,
+`issue list` and `api repos/OWNER/REPO/pulls/N/files` (two files, real patches).
+The fixture repo's `origin` is `/tmp/fixture-remote.git`, a local bare repo, so
+push is exercised without touching anyone's GitHub.

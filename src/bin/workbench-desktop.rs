@@ -565,6 +565,10 @@ enum WorkspaceTab {
     Files,
     Terminal,
     SourceControl,
+    /// T3's right panel lists these two among its surfaces; both read data we
+    /// already fetch for the thread (forge reviews and forge issues).
+    PullRequest,
+    LinkedItems,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -580,6 +584,8 @@ impl WorkspaceTab {
                 WorkspaceTab::Files => "files",
                 WorkspaceTab::Terminal => "terminal",
                 WorkspaceTab::SourceControl => "source_control",
+                WorkspaceTab::PullRequest => "pull_request",
+                WorkspaceTab::LinkedItems => "linked_items",
             },
         )
     }
@@ -7799,18 +7805,42 @@ fn t3_footer(
         ui.label(format!("Working directory: {}", thread.cwd));
 
         ui.horizontal_wrapped(|ui| {
-            for tab in [
-                WorkspaceTab::Chat,
-                WorkspaceTab::Git,
-                WorkspaceTab::Files,
-                WorkspaceTab::Terminal,
-                WorkspaceTab::SourceControl,
+            // T3's surface order: Terminal, Files, Diff, Pull request, Linked
+            // items, each a glyph plus its label. Ours keeps Chat and Source
+            // control at the end because those are Gravel surfaces.
+            for (tab, glyph) in [
+                (WorkspaceTab::Terminal, Some(icons::PANEL_BOTTOM)),
+                (WorkspaceTab::Files, Some(icons::FOLDER_OPEN)),
+                (WorkspaceTab::Git, Some(icons::GIT_PULL_REQUEST)),
+                (WorkspaceTab::PullRequest, Some(icons::GIT_PULL_REQUEST)),
+                (WorkspaceTab::LinkedItems, Some(icons::CIRCLE_DOT)),
+                (WorkspaceTab::Chat, None),
+                (WorkspaceTab::SourceControl, None),
             ] {
-                if ui
-                    .selectable_label(self.workspace_tab == tab, tab.label(self.locale))
-                    .clicked()
-                    && self.workspace_tab != tab
-                {
+                let active = self.workspace_tab == tab;
+                let text = tab.label(self.locale);
+                let response = ui
+                    .horizontal(|ui| {
+                        if let Some(glyph) = glyph {
+                            let (rect, _) =
+                                ui.allocate_exact_size(egui::vec2(13.0, 13.0), egui::Sense::hover());
+                            icons::paint(
+                                ui.painter(),
+                                rect,
+                                glyph,
+                                if active {
+                                    t3_theme::LIGHT.text
+                                } else {
+                                    t3_theme::LIGHT.text_muted
+                                },
+                                1.6,
+                            );
+                            ui.add_space(2.0);
+                        }
+                        ui.selectable_label(active, text).clicked()
+                    })
+                    .inner;
+                if response && !active {
                     self.workspace_tab = tab;
                     self.ensure_workspace_loaded(ctx, selected_id);
                 }
@@ -8219,6 +8249,69 @@ fn t3_footer(
             }
             WorkspaceTab::Terminal => {
                 self.ui_terminal_panel(ui, ctx, thread_id, cwd, archived);
+            }
+            WorkspaceTab::PullRequest => {
+                egui::ScrollArea::vertical()
+                    .id_salt("pull_tab_scroll")
+                    .auto_shrink([false, false])
+                    .show(ui, |ui| {
+                        if self.forge_reviews.is_empty() {
+                            ui.label(
+                                RichText::new("No open pull requests for this thread.")
+                                    .size(13.0)
+                                    .color(t3_theme::LIGHT.text_muted),
+                            );
+                        }
+                        for review in self.forge_reviews.clone() {
+                            ui.label(
+                                RichText::new(format!("#{} {}", review.number, review.title))
+                                    .font(t3_theme::medium(13.0)),
+                            );
+                            let mut parts: Vec<String> = Vec::new();
+                            if !review.state.trim().is_empty() {
+                                parts.push(review.state.clone());
+                            }
+                            if review.is_draft {
+                                parts.push("draft".to_owned());
+                            }
+                            if !parts.is_empty() {
+                                ui.label(
+                                    RichText::new(parts.join(" \u{00b7} "))
+                                        .size(11.0)
+                                        .color(t3_theme::LIGHT.text_muted),
+                                );
+                            }
+                            ui.add_space(6.0);
+                        }
+                    });
+            }
+            WorkspaceTab::LinkedItems => {
+                egui::ScrollArea::vertical()
+                    .id_salt("linked_tab_scroll")
+                    .auto_shrink([false, false])
+                    .show(ui, |ui| {
+                        if self.forge_issues.is_empty() {
+                            ui.label(
+                                RichText::new("No issues linked to this thread.")
+                                    .size(13.0)
+                                    .color(t3_theme::LIGHT.text_muted),
+                            );
+                        }
+                        for issue in self.forge_issues.clone() {
+                            ui.label(
+                                RichText::new(format!("#{} {}", issue.number, issue.title))
+                                    .font(t3_theme::medium(13.0)),
+                            );
+                            if !issue.state.is_empty() {
+                                ui.label(
+                                    RichText::new(issue.state.clone())
+                                        .size(11.0)
+                                        .color(t3_theme::LIGHT.text_muted),
+                                );
+                            }
+                            ui.add_space(6.0);
+                        }
+                    });
             }
             WorkspaceTab::SourceControl => {
                 egui::ScrollArea::vertical()

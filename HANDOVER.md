@@ -2892,3 +2892,31 @@ Build note that finally explained the slow builds: a cargo older than a few
 minutes holds the build lock, and a new build then waits invisibly. `ps -u
 t3code -o pid,etimes,args | grep -E "bin/cargo|rustc"` and killing by pid made
 the workbench build finish in 11 minutes instead of never.
+
+## Run 28: the right panel's surfaces, and the four that are build work
+
+The right panel now offers T3's surface order with a glyph and label each:
+Terminal, Files, Diff, Pull request, Linked items, then our Chat and Source
+control. Pull request and Linked items are new tabs fed by data the thread
+already loads (`forge_reviews`, `forge_issues`), with their empty states.
+
+**Unverified:** the build succeeded (d5d2dab2) but the capture click at the
+right-panel toggle (953,30) did not open the panel, so no frame shows the new
+tabs yet. Next run: open the panel from the toggle and capture the strip.
+
+The four surfaces T3 has that this build cannot feed are queued work, not
+omissions, in rough cost order:
+
+1. Side chat: a second conversation per thread. Cheapest of the four, because
+   the thread machinery already exists; needs a side thread kind and a switch in
+   the composer.
+2. Subagents: needs the engine to record subagent runs (ours records runs and
+   steps, not subagents) plus a panel listing them.
+3. Device: needs the device pairing flow (pairing codes, a paired device list)
+   and something to pair with; the server already has pairing tables.
+4. Browser: needs an embedded browser engine in the desktop, which this build
+   does not carry; the largest of the four by far.
+
+Standing framing for reports: 25 of 25 elements is the end of the chrome
+catalogue, not parity. The functional units are the real work and the count is
+2 of 18.

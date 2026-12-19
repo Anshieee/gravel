@@ -2534,3 +2534,33 @@ Not built yet; the target is grounded so the next run can go straight at it.
   reads "renders, but not to T3 spec".
 
 Tally stays 22 of 25 with this note.
+
+## Run 20: syntect fences and the row selection
+
+syntect is in `Cargo.toml` (`default-features = false, features = ["default-fancy"]`,
+so it stays on the pure-Rust regex engine). Adding it needs a build *without*
+`--locked`, because the lock file has to gain the new tree; after that the lock
+is committed and `--locked` works again. First build with the new deps took
+about 7 minutes, later ones 4-7.
+
+The fence is now `DesktopApp::t3_code_block` in `src/bin/workbench-desktop.rs`,
+called from the markdown `End(CodeBlock)` arm: fill 254, border 233/230/230,
+radius 8, margin 12/6/12/10, header row with the language at 10 px monospace on
+the left and a copy control on the right, body 12 px monospace built from
+syntect spans. Theme is syntect's InspiredGitHub. T3 highlights with Shiki, so
+the palette is the one unverified part of the element: no T3 frame on the box
+shows a fence, and `run12-t3-fence-rest.png`'s fence is not where the earlier
+crop looked. Find the block in that frame before claiming colour parity.
+
+Selection on the sidebar row is fixed to T3's rule rather than a guess:
+`--sidebar-row-active` is `var(--color-white)` in the light theme and the row
+carries `light:ring-1 light:ring-inset light:ring-sidebar-border/70` at
+`rounded-md` (SidebarThreadRow.tsx:1185-1190). Ours now paints white plus a
+1 px inset ring at 238/236/236 with radius 6, and hover on an unselected row is
+zinc-25. That is why the earlier reference scan found white 255 across the open
+row and no grey fill: the row fill *is* white, the ring is the cue.
+
+Fixture note: the seeded history fixture now carries a third message in thread 1
+holding a rust fence, which is what the fence capture opens on.
+
+Tally: 23 of 25 elements, unit 1 at 14 of 14, unit 2 at 9 of 11.

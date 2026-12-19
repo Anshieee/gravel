@@ -5333,11 +5333,27 @@ impl DesktopApp {
                             egui::vec2(row_width, 40.0),
                             egui::Sense::click(),
                         );
+                        // T3's open row is not a grey pill: it is the row
+                        // fill `--sidebar-row-active` (white in the light
+                        // theme) plus a 1px inset ring at 70% of the sidebar
+                        // border, rounded-md (SidebarThreadRow.tsx:1185-1190).
+                        // Hover on an unselected row is `--sidebar-row-hover`,
+                        // zinc-25.
+                        let row_radius = egui::CornerRadius::same(6);
+                        let fill = row_rect.shrink(1.0);
                         if selected {
+                            ui.painter().rect_filled(fill, row_radius, Color32::WHITE);
+                            ui.painter().rect_stroke(
+                                fill,
+                                row_radius,
+                                egui::Stroke::new(1.0, Color32::from_rgb(238, 236, 236)),
+                                egui::StrokeKind::Inside,
+                            );
+                        } else if row_response.hovered() {
                             ui.painter().rect_filled(
-                                row_rect,
-                                egui::CornerRadius::same(8),
-                                t3_theme::LIGHT.chip,
+                                fill,
+                                row_radius,
+                                Color32::from_rgb(250, 250, 250),
                             );
                         }
                         ui.painter().text(
@@ -5788,16 +5804,8 @@ fn t3_markdown(ui: &mut egui::Ui, text: &str, table_surface: Color32) {
             }
             Event::End(TagEnd::CodeBlock) => {
                 let code = std::mem::take(&mut code_buf);
-                in_code = None;
-                egui::Frame::NONE
-                    .fill(Color32::from_rgb(0xf3, 0xf1, 0xf1))
-                    .stroke(t3_theme::hairline(&pal))
-                    .corner_radius(egui::CornerRadius::same(8))
-                    .inner_margin(egui::Margin::symmetric(12, 10))
-                    .show(ui, |ui| {
-                        ui.set_width(ui.available_width());
-                        ui.label(RichText::new(code.trim_end()).monospace().size(12.0).color(pal.text));
-                    });
+                let lang = in_code.take().unwrap_or_default();
+                DesktopApp::t3_code_block(ui, &code, &lang, &pal);
                 ui.add_space(8.0);
             }
             Event::Start(Tag::Emphasis) => italic = true,
@@ -6789,6 +6797,97 @@ fn civil_from_days(days: i64) -> (i64, u32, u32) {
 
 /// One footer icon: paints the glyph and reports a click. Resting colour is
 /// T3's footer grey, darkening to the muted text grey while hovered.
+/// T3's fenced code block, from MarkdownCodeBlock.tsx:68-100 and the code
+/// tokens in index.css:1633-1652. The block is `rounded-lg` with a border at
+/// 70% of the border colour over `--code-background` (card 90% over the page,
+/// which lands on 254), a header row holding the language at `text-2xs`
+/// monospace on the left and the copy control on the right, and the body in
+/// monospace. Colours come from syntect, which is the renderer he chose; T3
+/// itself highlights with Shiki, so the exact palette still wants a capture.
+fn syntax_set() -> &'static syntect::parsing::SyntaxSet {
+    static SS: std::sync::OnceLock<syntect::parsing::SyntaxSet> = std::sync::OnceLock::new();
+    SS.get_or_init(syntect::parsing::SyntaxSet::load_defaults_newlines)
+}
+
+fn code_theme() -> &'static syntect::highlighting::Theme {
+    static TH: std::sync::OnceLock<syntect::highlighting::Theme> = std::sync::OnceLock::new();
+    TH.get_or_init(|| {
+        let set = syntect::highlighting::ThemeSet::load_defaults();
+        set.themes
+            .get("InspiredGitHub")
+            .or_else(|| set.themes.values().next())
+            .cloned()
+            .unwrap_or_default()
+    })
+}
+
+fn t3_code_block(ui: &mut egui::Ui, code: &str, lang: &str, pal: &t3_theme::Palette) {
+    let block_fill = Color32::from_rgb(254, 254, 254);
+    let block_edge = Color32::from_rgb(233, 230, 230);
+    let header_ink = Color32::from_rgb(84, 82, 82);
+    egui::Frame::NONE
+        .fill(block_fill)
+        .stroke(egui::Stroke::new(1.0, block_edge))
+        .corner_radius(egui::CornerRadius::same(8))
+        .inner_margin(egui::Margin {
+            left: 12,
+            right: 12,
+            top: 6,
+            bottom: 10,
+        })
+        .show(ui, |ui| {
+            ui.set_width(ui.available_width());
+            ui.horizontal(|ui| {
+                let label = if lang.trim().is_empty() {
+                    "text".to_owned()
+                } else {
+                    lang.trim().to_lowercase()
+                };
+                ui.label(
+                    RichText::new(label)
+                        .monospace()
+                        .size(10.0)
+                        .color(header_ink),
+                );
+                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    let (icon_rect, resp) = ui.allocate_exact_size(
+                        egui::vec2(12.0, 12.0),
+                        egui::Sense::click(),
+                    );
+                    let ink = if resp.hovered() { pal.text } else { header_ink };
+                    icons::paint(ui.painter(), icon_rect, icons::COPY, ink, 2.0);
+                    if resp.on_hover_text("Copy code").clicked() {
+                        ui.ctx().copy_text(code.trim_end().to_owned());
+                    }
+                });
+            });
+            ui.add_space(2.0);
+            let ss = DesktopApp::syntax_set();
+            let theme = DesktopApp::code_theme();
+            let syntax = ss
+                .find_syntax_by_token(lang.trim())
+                .unwrap_or_else(|| ss.find_syntax_plain_text());
+            let mut highlighter = syntect::easy::HighlightLines::new(syntax, theme);
+            let mut job = egui::text::LayoutJob::default();
+            for line in syntect::util::LinesWithEndings::from(code) {
+                let ranges = highlighter.highlight_line(line, ss).unwrap_or_default();
+                for (style, text) in ranges {
+                    let c = style.foreground;
+                    job.append(
+                        text,
+                        0.0,
+                        egui::TextFormat {
+                            font_id: egui::FontId::monospace(12.0),
+                            color: Color32::from_rgb(c.r, c.g, c.b),
+                            ..Default::default()
+                        },
+                    );
+                }
+            }
+            ui.label(job);
+        });
+}
+
 fn t3_footer_icon(
     ui: &mut egui::Ui,
     rect: egui::Rect,

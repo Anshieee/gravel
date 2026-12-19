@@ -3074,3 +3074,32 @@ Fixture recipe that works: copy the fixture dir, delete `server.lock`, then
 `WORKBENCH_FAKE_AGENT=1 ./target/release/workbench serve --data-dir <copy>
 --listen 127.0.0.1:<port>`, and point the harness at it with
 `RUN12_URL=http://127.0.0.1:<port>`.
+
+## Run 41: unit 1 driven end to end, and the harness learned to type
+
+Typing into the desktop from the harness works now. The window was not focused:
+`xdotool getactivewindow` reported a different id than the app's window, so
+keystrokes went elsewhere. clickcap now calls `windowactivate --sync` before
+`type --clearmodifiers`, and the composer accepts text. The composer sends on
+Ctrl+Enter (plain Enter inserts a newline), so a send step is `key:ctrl+Return`.
+
+Verified by running, on the fixture server with WORKBENCH_FAKE_AGENT=1:
+- Send from the composer: message appears, run goes to running, deltas stream in.
+- Cancel from the thread menu mid-stream: status cancelled, "Run cancelled." row.
+- Pin: "Unpin thread" when pinned, and the click flips the server state.
+- Archive: thread leaves the sidebar, API reports archived.
+- Archived filter: new sidebar row above the thread list; "Archived: on" lists
+  archived threads. Clicking one opens it, and its menu offers Restore, which
+  puts it back (API archived=false afterwards).
+- Fake agent itself: send 202 -> running, deltas persisted into one assistant
+  message, cancel 202 -> cancelled.
+
+Not verified: queue start from the UI. Two sends in a row do not both land:
+the first send lands on some runs and not others with identical clicks, which
+looks like composer focus timing in the harness rather than the app, but I have
+not proved that. Next run should send once, confirm the run is running, then
+send again with the queue and check `queue` in the thread payload.
+
+README: it now carries a Status section (chrome closed at 25 of 25, units 2 of
+18 with the honest split, the four queued surfaces). That section is maintained
+on every push that changes the state.

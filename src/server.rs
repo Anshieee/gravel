@@ -349,6 +349,14 @@ impl Server {
             .route("/api/v1/skills", get(skills_json))
             .route("/api/v1/keybindings", get(keybindings_json))
             .route("/api/v1/diagnostics", get(diagnostics_json))
+            .route(
+                "/api/v1/threads/{id}/linked-issues",
+                get(linked_issues_json).post(link_issue_json),
+            )
+            .route(
+                "/api/v1/threads/{id}/linked-issues/unlink",
+                post(unlink_issue_json),
+            )
             .route("/api/v1/sidebar/settled", get(sidebar_settled_json))
             .route("/api/v1/threads/{id}/send", post(send_json))
             .route("/api/v1/threads/{id}/delegate", post(delegate_json))
@@ -2081,6 +2089,62 @@ async fn settings_form(
 /// for clients that execute commands, e.g. the web palette.
 async fn keybindings_json(State(app): State<App>) -> Json<serde_json::Value> {
     Json(crate::ws::effective_keybindings_value(&app))
+}
+
+/// Issues linked to a thread, the list the Linked items tab reads.
+async fn linked_issues_json(
+    State(app): State<App>,
+    Path(id): Path<i64>,
+) -> WebResult<Json<serde_json::Value>> {
+    let issues = app.store.thread_issues(id).map_err(ApiError::bad)?;
+    Ok(Json(serde_json::json!({ "issues": issues })))
+}
+
+#[derive(Deserialize)]
+struct LinkIssueBody {
+    /// Upstream links GitHub issues through the same table as Linear and Jira.
+    #[serde(default = "default_tracker")]
+    tracker: String,
+    #[serde(default)]
+    host: String,
+    scope: String,
+    key: String,
+    title: String,
+}
+
+fn default_tracker() -> String {
+    "github".to_string()
+}
+
+async fn link_issue_json(
+    State(app): State<App>,
+    Path(id): Path<i64>,
+    Json(body): Json<LinkIssueBody>,
+) -> WebResult<Json<serde_json::Value>> {
+    let linked = app
+        .store
+        .link_issue_with_host(
+            id,
+            &body.tracker,
+            &body.host,
+            &body.scope,
+            &body.key,
+            &body.title,
+        )
+        .map_err(ApiError::bad)?;
+    let issues = app.store.thread_issues(id).map_err(ApiError::bad)?;
+    Ok(Json(serde_json::json!({ "linked": linked, "issues": issues })))
+}
+
+async fn unlink_issue_json(
+    State(app): State<App>,
+    Path(id): Path<i64>,
+    Json(body): Json<serde_json::Value>,
+) -> WebResult<Json<serde_json::Value>> {
+    let link_id = body.get("linkId").and_then(|value| value.as_i64()).unwrap_or(0);
+    let removed = app.store.unlink_issue(id, link_id).map_err(ApiError::bad)?;
+    let issues = app.store.thread_issues(id).map_err(ApiError::bad)?;
+    Ok(Json(serde_json::json!({ "removed": removed, "issues": issues })))
 }
 
 /// Process diagnostics for the desktop's Diagnostics section: the server, the

@@ -416,6 +416,18 @@ struct Snapshot {
     approvals: Vec<PendingApproval>,
 }
 
+/// One issue linked to a thread (upstream `issues.linkedThreads`).
+#[derive(Debug, Clone, Deserialize)]
+struct LinkedIssue {
+    id: i64,
+    tracker: String,
+    scope: String,
+    key: String,
+    title: String,
+    #[serde(default)]
+    host: String,
+}
+
 #[derive(Debug, Clone, Deserialize)]
 struct RunDiffData {
     run_id: i64,
@@ -1156,6 +1168,14 @@ enum Command {
         origin: Url,
         token: Option<String>,
     },
+    /// Linked issues for one thread: read them, link one, or unlink one.
+    LinkedIssues {
+        origin: Url,
+        token: Option<String>,
+        thread_id: i64,
+        link: Option<(String, String, String)>,
+        unlink: Option<i64>,
+    },
     LanguageSave {
         origin: Url,
         token: Option<String>,
@@ -1244,6 +1264,10 @@ enum Msg {
     LanguageFetched(std::result::Result<String, String>),
     Keybindings(std::result::Result<serde_json::Value, String>),
     Diagnostics(std::result::Result<serde_json::Value, String>),
+    LinkedIssues {
+        thread_id: i64,
+        result: std::result::Result<serde_json::Value, String>,
+    },
     LanguageSaved(std::result::Result<(), String>),
     Awareness(std::result::Result<Vec<AwarenessDelivery>, String>),
     Threads(std::result::Result<Vec<Thread>, String>),
@@ -1435,6 +1459,46 @@ fn spawn_command(
             Command::Diagnostics { origin, token } => {
                 let result = get_diagnostics(&client, &origin, token.as_deref()).await;
                 Msg::Diagnostics(result.map_err(|error| format!("{error:#}")))
+            }
+            Command::LinkedIssues {
+                origin,
+                token,
+                thread_id,
+                link,
+                unlink,
+            } => {
+                let route = format!("/threads/{thread_id}/linked-issues");
+                let result = if let Some((scope, key, title)) = link {
+                    post_json(
+                        &client,
+                        &origin,
+                        token.as_deref(),
+                        &route,
+                        serde_json::json!({
+                            "tracker": "github",
+                            "host": "github.com",
+                            "scope": scope,
+                            "key": key,
+                            "title": title,
+                        }),
+                    )
+                    .await
+                } else if let Some(link_id) = unlink {
+                    post_json(
+                        &client,
+                        &origin,
+                        token.as_deref(),
+                        &format!("{route}/unlink"),
+                        serde_json::json!({ "linkId": link_id }),
+                    )
+                    .await
+                } else {
+                    get_json(&client, &origin, token.as_deref(), &route).await
+                };
+                Msg::LinkedIssues {
+                    thread_id,
+                    result: result.map_err(|error| format!("{error:#}")),
+                }
             }
             Command::LanguageSave {
                 origin,
@@ -1969,6 +2033,30 @@ async fn get_usage(
         .await?,
     )
     .await
+}
+
+async fn post_json(
+    client: &Client,
+    origin: &Url,
+    token: Option<&str>,
+    route: &str,
+    body: serde_json::Value,
+) -> Result<serde_json::Value> {
+    body_json(
+        send_request(client, Method::POST, origin, token, route.to_string(), None, Some(body))
+            .await?,
+    )
+    .await
+}
+
+async fn get_json(
+    client: &Client,
+    origin: &Url,
+    token: Option<&str>,
+    route: &str,
+) -> Result<serde_json::Value> {
+    body_json(send_request(client, Method::GET, origin, token, route.to_string(), None, None).await?)
+        .await
 }
 
 async fn get_diagnostics(
@@ -2939,6 +3027,11 @@ struct DesktopApp {
     keybindings_fetched: bool,
     diagnostics: Option<serde_json::Value>,
     diagnostics_fetched: bool,
+    /// Issues linked to the selected thread, read from the server's link table.
+    linked_issues: Vec<LinkedIssue>,
+    linked_issues_loaded: bool,
+    /// Thread the cached link list belongs to.
+    linked_issues_thread: Option<i64>,
     /// Last answer from `/api/v1/update`: the pill is drawn only when the
     /// server says this build is behind the published release.
     update: Option<serde_json::Value>,
@@ -3121,6 +3214,9 @@ impl DesktopApp {
             keybindings_fetched: false,
             diagnostics: None,
             diagnostics_fetched: false,
+            linked_issues: Vec::new(),
+            linked_issues_loaded: false,
+            linked_issues_thread: None,
             update: None,
             usage_days: 7,
             settled_shelf_expanded: false,
@@ -3460,6 +3556,71 @@ impl DesktopApp {
             .to_owned();
         let url = value.get("url").and_then(|v| v.as_str()).map(str::to_owned);
         Some((latest, url))
+    }
+
+    fn fetch_linked_issues(&mut self, ctx: &egui::Context) {
+        if self.linked_issues_thread != self.selected_thread {
+            self.linked_issues_thread = self.selected_thread;
+            self.linked_issues.clear();
+        }
+        if self.busy("linked_issues") {
+            return;
+        }
+        let (Some(origin), Some(thread_id)) = (self.origin.clone(), self.selected_thread) else {
+            return;
+        };
+        self.pending.insert("linked_issues");
+        self.spawn(
+            ctx,
+            Command::LinkedIssues {
+                origin,
+                token: self.token.clone(),
+                thread_id,
+                link: None,
+                unlink: None,
+            },
+        );
+    }
+
+    fn link_issue_to_thread(
+        &mut self,
+        ctx: &egui::Context,
+        thread_id: i64,
+        scope: String,
+        key: String,
+        title: String,
+    ) {
+        let Some(origin) = self.origin.clone() else {
+            return;
+        };
+        self.pending.insert("linked_issues");
+        self.spawn(
+            ctx,
+            Command::LinkedIssues {
+                origin,
+                token: self.token.clone(),
+                thread_id,
+                link: Some((scope, key, title)),
+                unlink: None,
+            },
+        );
+    }
+
+    fn unlink_issue_from_thread(&mut self, ctx: &egui::Context, thread_id: i64, link_id: i64) {
+        let Some(origin) = self.origin.clone() else {
+            return;
+        };
+        self.pending.insert("linked_issues");
+        self.spawn(
+            ctx,
+            Command::LinkedIssues {
+                origin,
+                token: self.token.clone(),
+                thread_id,
+                link: None,
+                unlink: Some(link_id),
+            },
+        );
     }
 
     fn fetch_diagnostics(&mut self, ctx: &egui::Context) {
@@ -3932,6 +4093,23 @@ impl DesktopApp {
                         Err(message) => {
                             self.connected = false;
                             self.set_error(message);
+                        }
+                    }
+                }
+                Msg::LinkedIssues { thread_id, result } => {
+                    self.pending.remove("linked_issues");
+                    if self.selected_thread == Some(thread_id) {
+                        match result {
+                            Ok(value) => {
+                                self.linked_issues = value
+                                    .get("issues")
+                                    .cloned()
+                                    .and_then(|issues| {
+                                        serde_json::from_value::<Vec<LinkedIssue>>(issues).ok()
+                                    })
+                                    .unwrap_or_default();
+                            }
+                            Err(error) => self.error = Some(error),
                         }
                     }
                 }
@@ -7807,6 +7985,40 @@ fn t3_footer(
                             pal.text_muted,
                         );
                     }
+                    // Linking is the action T3 offers from this list: it records
+                    // the issue against the thread, and Linked items reads it.
+                    let link_rect = egui::Rect::from_min_max(
+                        egui::pos2(row.right() - 70.0, row.center().y - 11.0),
+                        egui::pos2(row.right() - 4.0, row.center().y + 11.0),
+                    );
+                    if ui
+                        .put(
+                            link_rect,
+                            egui::Button::new(RichText::new("Link").size(11.0)).frame(false),
+                        )
+                        .clicked()
+                        && let Some(thread_id) = self.selected_thread
+                    {
+                        let scope = issue
+                            .url
+                            .split("github.com/")
+                            .nth(1)
+                            .map(|rest| {
+                                let mut parts = rest.split('/');
+                                let owner = parts.next().unwrap_or_default();
+                                let repo = parts.next().unwrap_or_default();
+                                format!("{owner}/{repo}")
+                            })
+                            .unwrap_or_default();
+                        self.link_issue_to_thread(
+                            ctx,
+                            thread_id,
+                            scope,
+                            issue.number.to_string(),
+                            issue.title.clone(),
+                        );
+                        self.linked_issues_loaded = false;
+                    }
                 }
             });
     }
@@ -9287,30 +9499,57 @@ fn t3_footer(
                     });
             }
             WorkspaceTab::LinkedItems => {
+                // T3 lists the issues actually linked to the thread, not the
+                // repository's issue list, so this reads the link table.
+                if !self.linked_issues_loaded {
+                    self.linked_issues_loaded = true;
+                    self.fetch_linked_issues(ctx);
+                }
                 egui::ScrollArea::vertical()
                     .id_salt("linked_tab_scroll")
                     .auto_shrink([false, false])
                     .show(ui, |ui| {
-                        if self.forge_issues.is_empty() {
+                        if self.linked_issues.is_empty() {
                             ui.label(
                                 RichText::new("No issues linked to this thread.")
                                     .size(13.0)
                                     .color(t3_theme::LIGHT.text_muted),
                             );
                         }
-                        for issue in self.forge_issues.clone() {
-                            ui.label(
-                                RichText::new(format!("#{} {}", issue.number, issue.title))
-                                    .font(t3_theme::medium(13.0)),
+                        let rows = self.linked_issues.clone();
+                        for issue in rows {
+                            let (row, _) = ui.allocate_exact_size(
+                                egui::vec2(ui.available_width(), 38.0),
+                                egui::Sense::hover(),
                             );
-                            if !issue.state.is_empty() {
-                                ui.label(
-                                    RichText::new(issue.state.clone())
-                                        .size(11.0)
-                                        .color(t3_theme::LIGHT.text_muted),
-                                );
+                            ui.painter().text(
+                                egui::pos2(row.left() + 2.0, row.min.y + 4.0),
+                                egui::Align2::LEFT_TOP,
+                                format!("#{} {}", issue.key, issue.title),
+                                t3_theme::medium(13.0),
+                                t3_theme::LIGHT.text,
+                            );
+                            ui.painter().text(
+                                egui::pos2(row.left() + 2.0, row.min.y + 21.0),
+                                egui::Align2::LEFT_TOP,
+                                format!("{} {}", issue.tracker, issue.scope),
+                                egui::FontId::proportional(11.0),
+                                t3_theme::LIGHT.text_muted,
+                            );
+                            let unlink_rect = egui::Rect::from_min_max(
+                                egui::pos2(row.right() - 70.0, row.center().y - 11.0),
+                                egui::pos2(row.right() - 4.0, row.center().y + 11.0),
+                            );
+                            if ui
+                                .put(
+                                    unlink_rect,
+                                    egui::Button::new(RichText::new("Unlink").size(11.0))
+                                        .frame(false),
+                                )
+                                .clicked()
+                            {
+                                self.unlink_issue_from_thread(ctx, thread_id, issue.id);
                             }
-                            ui.add_space(6.0);
                         }
                     });
             }

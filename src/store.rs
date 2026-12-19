@@ -434,7 +434,7 @@ impl Store {
             CREATE TABLE IF NOT EXISTS thread_issues (
                 id INTEGER PRIMARY KEY AUTOINCREMENT,
                 thread_id INTEGER NOT NULL REFERENCES threads(id) ON DELETE CASCADE,
-                tracker TEXT NOT NULL CHECK (tracker IN ('linear', 'jira')),
+                tracker TEXT NOT NULL CHECK (tracker IN ('linear', 'jira', 'github')),
                 scope TEXT NOT NULL,
                 issue_key TEXT NOT NULL,
                 title TEXT NOT NULL,
@@ -865,6 +865,38 @@ impl Store {
                 conn.execute(
                     "ALTER TABLE thread_issues ADD COLUMN host TEXT NOT NULL DEFAULT ''",
                     [],
+                )?;
+            }
+        }
+        // Older databases: thread issues only accepted the Linear and Jira
+        // trackers. A GitHub issue links the same way, and SQLite cannot widen
+        // a CHECK in place, so the table is rebuilt once when its stored SQL
+        // predates 'github'.
+        {
+            let sql: String = conn
+                .query_row(
+                    "SELECT sql FROM sqlite_master WHERE type = 'table' AND name = 'thread_issues'",
+                    [],
+                    |row| row.get(0),
+                )
+                .unwrap_or_default();
+            if !sql.is_empty() && !sql.contains("'github'") {
+                conn.execute_batch(
+                    "ALTER TABLE thread_issues RENAME TO thread_issues_old;
+                     CREATE TABLE thread_issues (
+                         id INTEGER PRIMARY KEY AUTOINCREMENT,
+                         thread_id INTEGER NOT NULL REFERENCES threads(id) ON DELETE CASCADE,
+                         tracker TEXT NOT NULL CHECK (tracker IN ('linear', 'jira', 'github')),
+                         scope TEXT NOT NULL,
+                         issue_key TEXT NOT NULL,
+                         title TEXT NOT NULL,
+                         host TEXT NOT NULL DEFAULT '',
+                         UNIQUE (thread_id, tracker, scope, issue_key)
+                     );
+                     INSERT INTO thread_issues (id, thread_id, tracker, scope, issue_key, title, host)
+                         SELECT id, thread_id, tracker, scope, issue_key, title, host
+                         FROM thread_issues_old;
+                     DROP TABLE thread_issues_old;",
                 )?;
             }
         }
@@ -1944,6 +1976,29 @@ impl Store {
                 issues,
                 pull_requests,
             }))
+        })
+    }
+
+    /// Issues linked to one thread, oldest link first.
+    pub fn thread_issues(&self, thread_id: i64) -> Result<Vec<ThreadIssue>> {
+        self.query(|conn| {
+            let mut stmt = conn.prepare(
+                "SELECT id, tracker, scope, issue_key, title, host FROM thread_issues \
+                 WHERE thread_id = ?1 ORDER BY id",
+            )?;
+            let issues = stmt
+                .query_map([thread_id], |row| {
+                    Ok(ThreadIssue {
+                        id: row.get(0)?,
+                        tracker: row.get(1)?,
+                        scope: row.get(2)?,
+                        key: row.get(3)?,
+                        title: row.get(4)?,
+                        host: row.get(5)?,
+                    })
+                })?
+                .collect::<rusqlite::Result<Vec<_>>>()?;
+            Ok(issues)
         })
     }
 

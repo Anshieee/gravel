@@ -2694,3 +2694,14 @@ it finish, restart the fixture server on the new workbench binary, open the page
 and capture. The chart only has data when the window holds more than one day of
 records, and the seeded rows span five days, so the capture should show five
 columns.
+
+### Build cost: how to keep it inside a run
+
+- Build only the bin that changed: `--bin gravel` for desktop-only slices,
+  `--bin workbench` for server-only ones, and both only when the change really
+  touches both. A chart on an existing endpoint is desktop-only once the
+  endpoint is in.
+- Release defaults incremental off; use `CARGO_INCREMENTAL=1` so a repeated
+  build is seconds rather than a full relink.
+- After a server change, prefer desktop-only slices in the next runs so the
+  server build is paid once.

@@ -3272,3 +3272,26 @@ Verified against the fixture server: thread 1 came back with
 `created_at=1797669940652, archived_at=null`, and after archiving
 `archived_at=1797671752043`. The rendered string was not captured this run
 because the desktop link was still running when the run ended.
+
+## Run 53-57: created_at stays unknown when it is unknown, and unit 1 closes
+
+Corrected the backfill: `created_at` is nullable, nothing fills it from
+`updated_at`, and the archived row omits the Created half when the value is
+absent instead of printing a guess. New threads write it on insert, so anything
+created from now on shows both halves. A row with both reads
+`Archived 24s ago · Created 31s ago` - captured on a thread created through the
+UI and then archived, which is T3's string with T3's fields.
+
+Thread creation from the pencil is verified end to end: pencil opens the New
+thread form, the Title field takes text, the form scrolls to its Model, branch
+and Create thread controls, and Create thread makes the thread (id 2, "deadline
+fixture", with created_at set). clickcap gained a `wheel:N` step for that scroll.
+
+Unit 1 is therefore complete and every one of its behaviours was run: create,
+list, open, pin and unpin, archive, restore through the Archived page, delete,
+queue behind a running turn, cancel mid-stream.
+
+Deadline note for the report: with a day left, the units that cannot be finished
+are Electron packaging, the embedded browser, device pairing, worktrees and full
+i18n coverage. The order that matters is the one he set: projects, settings,
+terminal, files, diffs, source control, forge linking.

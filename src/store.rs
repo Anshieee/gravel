@@ -94,7 +94,7 @@ pub struct Thread {
     pub archived: bool,
     pub pinned: bool,
     pub updated_at: i64,
-    pub created_at: i64,
+    pub created_at: Option<i64>,
     pub archived_at: Option<i64>,
     #[serde(skip)]
     pub session_id: Option<String>,
@@ -374,7 +374,7 @@ impl Store {
                 archived INTEGER NOT NULL DEFAULT 0,
                 session_id TEXT,
                 updated_at INTEGER NOT NULL,
-                created_at INTEGER NOT NULL DEFAULT 0,
+                created_at INTEGER,
                 archived_at INTEGER,
                 snoozed_until INTEGER,
                 snoozed_at INTEGER,
@@ -830,7 +830,7 @@ impl Store {
             "snoozed_until INTEGER",
             "snoozed_at INTEGER",
             "last_visited_at INTEGER NOT NULL DEFAULT 0",
-            "created_at INTEGER NOT NULL DEFAULT 0",
+            "created_at INTEGER",
             "archived_at INTEGER",
         ] {
             let name = column.split(' ').next().unwrap_or_default();
@@ -843,15 +843,6 @@ impl Store {
             };
             if !exists {
                 conn.execute(&format!("ALTER TABLE threads ADD COLUMN {column}"), [])?;
-                if name == "created_at" {
-                    // Existing threads were never given a creation time; their
-                    // last activity is the closest fact on record, so it is what
-                    // the column starts as rather than a made-up "now".
-                    conn.execute(
-                        "UPDATE threads SET created_at = updated_at WHERE created_at = 0",
-                        [],
-                    )?;
-                }
                 if name == "last_visited_at" {
                     // Legacy threads start read at their last activity.
                     conn.execute(
@@ -1722,7 +1713,7 @@ impl Store {
                     if full_access { 2 } else { i64::from(settings.writable) },
                     cwd,
                     timestamp(),
-                    timestamp(),
+                    Some(timestamp()),
                 ],
             )?;
             let child_id = tx.last_insert_rowid();
@@ -3225,7 +3216,7 @@ fn thread_row(row: &Row<'_>) -> rusqlite::Result<Thread> {
         snoozed_until: row.get(12).unwrap_or(None),
         snoozed_at: row.get(13).unwrap_or(None),
         last_visited_at: row.get(14).unwrap_or(0),
-        created_at: row.get(15).unwrap_or(0),
+        created_at: row.get(15).unwrap_or(None),
         archived_at: row.get(16).unwrap_or(None),
     })
 }

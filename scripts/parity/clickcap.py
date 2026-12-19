@@ -154,6 +154,14 @@ try:
             time.sleep(0.6)
             shot("step%d" % i)
             continue
+        if spec_s.startswith("wheel:"):
+            # wheel:N scrolls N notches down at the current pointer.
+            for _ in range(int(spec_s[6:])):
+                xdo("click", "5")
+                time.sleep(0.05)
+            time.sleep(0.4)
+            shot("step%d" % i)
+            continue
         if spec_s.startswith("combo:"):
             # xdotool "key ctrl+Return" presses and releases the modifier inside
             # one frame, which egui then sees without ctrl. Hold it across a

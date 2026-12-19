@@ -372,7 +372,7 @@ struct Thread {
     #[serde(default)]
     pinned: bool,
     #[serde(default)]
-    created_at: i64,
+    created_at: Option<i64>,
     #[serde(default)]
     archived_at: Option<i64>,
     #[serde(default)]
@@ -7712,12 +7712,24 @@ fn t3_footer(
             // T3's ArchivedThreadsPanel prints "Archived <relative> ·
             // Created <relative>", using archivedAt with createdAt as its
             // fallback. Both are stored now, so the string is T3's.
-            let archived_when = relative_age(thread.archived_at.unwrap_or(thread.created_at));
-            let created_when = relative_age(thread.created_at);
+            // T3's ArchivedThreadsPanel prints "Archived <relative> \
+            // u{00b7} Created <relative>". A thread that predates the
+            // created_at column has no creation time, and a guess is worse than
+            // saying less, so that half is omitted rather than filled.
+            let description = match (thread.archived_at, thread.created_at) {
+                (archived, Some(created)) => format!(
+                    "Archived {} \u{00b7} Created {}",
+                    relative_age(archived.unwrap_or(created)),
+                    relative_age(created)
+                ),
+                (Some(archived), None) => format!("Archived {}", relative_age(archived)),
+                (None, Some(created)) => format!("Created {}", relative_age(created)),
+                (None, None) => "Archived".to_owned(),
+            };
             ui.painter().text(
                 egui::pos2(row_rect.left() + 4.0, row_rect.top() + 34.0),
                 egui::Align2::LEFT_CENTER,
-                format!("Archived {archived_when} \u{00b7} Created {created_when}"),
+                description,
                 egui::FontId::proportional(11.0),
                 pal.text_muted,
             );

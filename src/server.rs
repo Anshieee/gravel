@@ -2622,6 +2622,28 @@ async fn usage_summary(
         let bv = b.get("tokens").and_then(|v| v.as_i64()).unwrap_or(0);
         bv.cmp(&av)
     });
+    // Daily buckets for the chart, keyed by UTC day start, one entry per
+    // provider per day so the desktop can stack them.
+    let mut daily: std::collections::BTreeMap<i64, std::collections::BTreeMap<String, i64>> =
+        Default::default();
+    for record in &records {
+        let day = record.recorded_at_ms.div_euclid(86_400_000) * 86_400_000;
+        let bucket = daily.entry(day).or_default();
+        *bucket.entry(record.provider.clone()).or_default() += record.uncached_input_tokens.max(0)
+            + record.cached_input_tokens.max(0)
+            + record.cache_creation_tokens.max(0)
+            + record.output_tokens.max(0);
+    }
+    let daily_json: Vec<serde_json::Value> = daily
+        .iter()
+        .map(|(day, by_provider)| {
+            let values: serde_json::Map<String, serde_json::Value> = by_provider
+                .iter()
+                .map(|(provider, tokens)| (provider.clone(), serde_json::json!(tokens)))
+                .collect();
+            serde_json::json!({ "day_ms": day, "providers": values })
+        })
+        .collect();
     let total: i64 = providers
         .iter()
         .map(|p| p.get("tokens").and_then(|v| v.as_i64()).unwrap_or(0))
@@ -2630,6 +2652,7 @@ async fn usage_summary(
         "days": days,
         "total_tokens": total,
         "providers": providers,
+        "daily": daily_json,
     })))
 }
 

@@ -2679,3 +2679,18 @@ itself; until our server has a quota source there is nothing true to draw.
 
 Next in the footer order: the provider chart on this page, then issues, pull
 requests, the update pill, then the top bar panels.
+
+## Run 22, second slice: the provider chart (unverified build)
+
+The usage endpoint now also returns `daily: [{day_ms, providers: {name: tokens}}]`
+(UTC day buckets, one entry per provider per day), and the page draws T3s chart
+above Limits: one stacked column per day, 120 px tall, columns at 55% of their
+slot, codex in the accent and other providers in a slate blue, built from those
+buckets. The chart is titled Daily processed tokens.
+
+**Unverified:** the two-bin build (gravel + workbench, the endpoint changed) was
+still running at the cap, so no frame exists for this slice yet. Next run: let
+it finish, restart the fixture server on the new workbench binary, open the page
+and capture. The chart only has data when the window holds more than one day of
+records, and the seeded rows span five days, so the capture should show five
+columns.

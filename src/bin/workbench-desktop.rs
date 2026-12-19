@@ -7222,6 +7222,68 @@ fn t3_footer(
                 .rect_filled(filled, egui::CornerRadius::same(4), pal.accent);
             ui.add_space(8.0);
         }
+        // T3's chart: one stacked column per day, provider colours from the
+        // share bar palette, drawn from the server's daily buckets.
+        let daily = summary
+            .as_ref()
+            .and_then(|v| v.get("daily"))
+            .and_then(|d| d.as_array())
+            .cloned()
+            .unwrap_or_default();
+        if !daily.is_empty() {
+            ui.add_space(16.0);
+            ui.label(
+                RichText::new("Daily processed tokens")
+                    .font(t3_theme::medium(14.0))
+                    .color(pal.text),
+            );
+            ui.add_space(8.0);
+            let (chart, _) = ui.allocate_exact_size(
+                egui::vec2(ui.available_width().min(560.0), 120.0),
+                egui::Sense::hover(),
+            );
+            let day_max = daily
+                .iter()
+                .map(|entry| {
+                    entry
+                        .get("providers")
+                        .and_then(|p| p.as_object())
+                        .map(|map| {
+                            map.values().filter_map(|v| v.as_i64()).sum::<i64>()
+                        })
+                        .unwrap_or(0)
+                })
+                .max()
+                .unwrap_or(0)
+                .max(1);
+            let slot = chart.width() / daily.len().max(1) as f32;
+            let bar_w = (slot * 0.55).clamp(6.0, 28.0);
+            for (index, entry) in daily.iter().enumerate() {
+                let x = chart.left() + slot * index as f32 + (slot - bar_w) * 0.5;
+                let mut y = chart.bottom();
+                if let Some(map) = entry.get("providers").and_then(|p| p.as_object()) {
+                    for (provider, value) in map {
+                        let tokens = value.as_i64().unwrap_or(0).max(0);
+                        if tokens == 0 {
+                            continue;
+                        }
+                        let height = chart.height() * (tokens as f32 / day_max as f32);
+                        let segment =
+                            egui::Rect::from_min_max(egui::pos2(x, y - height), egui::pos2(x + bar_w, y));
+                        ui.painter().rect_filled(
+                            segment,
+                            egui::CornerRadius::same(2),
+                            if provider == "codex" {
+                                pal.accent
+                            } else {
+                                Color32::from_rgb(0x6b, 0x8f, 0xd6)
+                            },
+                        );
+                        y -= height;
+                    }
+                }
+            }
+        }
         ui.add_space(16.0);
         // T3's Limits cards read the provider's own quota (session and weekly
         // windows with reset times). This server records tokens only, so the

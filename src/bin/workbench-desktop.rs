@@ -3721,6 +3721,9 @@ struct DesktopApp {
     /// Thread metadata, tabs and settings live behind the header's menu so the
     /// transcript view matches T3's clean reading surface.
     thread_menu_open: bool,
+    /// T3 opens the model picker from the composer chip; the chip is a real
+    /// control here for the same reason.
+    model_picker_open: bool,
     fonts_installed: bool,
     /// Set once the provider toast has been dismissed this session.
     toast_dismissed: bool,
@@ -3977,6 +3980,7 @@ impl DesktopApp {
             palette_query: String::new(),
             forms_open: false,
             thread_menu_open: false,
+            model_picker_open: false,
             fonts_installed: false,
             toast_dismissed: false,
             desk: DesktopSettings::load(),
@@ -9486,6 +9490,83 @@ fn t3_footer(
         }
     }
 
+    /// T3's composer model picker: the thread's provider and model, chosen
+    /// from the chip in the composer footer. It writes through the same
+    /// `/api/v1/threads/{id}` settings call the header menu uses, so the next
+    /// run starts under the model picked here.
+    fn ui_model_picker_window(&mut self, ctx: &egui::Context) {
+        if !self.model_picker_open {
+            return;
+        }
+        if self.selected_thread.is_none() {
+            self.model_picker_open = false;
+            return;
+        }
+        let pal = t3_theme::LIGHT;
+        let mut open = true;
+        let mut apply = false;
+        let mut cancel = false;
+        egui::Window::new("Model")
+            .id(egui::Id::new("composer_model_picker"))
+            .collapsible(false)
+            .resizable(false)
+            .anchor(egui::Align2::RIGHT_BOTTOM, egui::vec2(-24.0, -96.0))
+            .default_width(300.0)
+            .open(&mut open)
+            .show(ctx, |ui| {
+                ui.label(RichText::new("Provider").size(12.0).color(pal.text_muted));
+                let providers = self.providers.clone();
+                let mut clicked_provider = None;
+                for provider in &providers {
+                    let selected = self.settings_provider == provider.id;
+                    let label = if provider.available {
+                        provider.label.clone()
+                    } else {
+                        format!("{} (unavailable)", provider.label)
+                    };
+                    if ui
+                        .selectable_label(selected, label)
+                        .on_hover_text(&provider.command)
+                        .clicked()
+                    {
+                        clicked_provider = Some(provider.id.clone());
+                    }
+                }
+                if let Some(provider_id) = clicked_provider {
+                    if self.settings_provider != provider_id {
+                        // T3 drops the model when the provider changes: the
+                        // old identifier means nothing to the new provider.
+                        self.settings_model.clear();
+                    }
+                    self.settings_provider = provider_id;
+                }
+                ui.add_space(6.0);
+                ui.label(RichText::new("Model").size(12.0).color(pal.text_muted));
+                ui.add(
+                    egui::TextEdit::singleline(&mut self.settings_model)
+                        .id_salt("picker_model")
+                        .hint_text("Provider default")
+                        .desired_width(f32::INFINITY),
+                );
+                ui.add_space(8.0);
+                ui.horizontal(|ui| {
+                    if ui.button("Apply").clicked() {
+                        apply = true;
+                    }
+                    if ui.button("Cancel").clicked() {
+                        cancel = true;
+                    }
+                });
+            });
+        if apply {
+            self.try_save_settings(ctx);
+            self.model_picker_open = false;
+        }
+        if cancel || !open {
+            self.model_picker_open = false;
+        }
+    }
+
     fn ui_project_remove_window(&mut self, ctx: &egui::Context) {
         let Some(project_id) = self.project_remove_confirm else {
             return;
@@ -12642,6 +12723,20 @@ fn t3_accent_button(ui: &mut egui::Ui, label: &str, pal: &t3_theme::Palette) -> 
                             chip_background,
                             egui::Shape::rect_filled(chip_rect, egui::CornerRadius::same(8), chip_fill),
                         );
+                        // T3's chip opens the model picker. The chip is painted
+                        // by hand, so give it a click sense of its own; the id
+                        // is stable across frames.
+                        let chip_click = ui.interact(
+                            chip_rect,
+                            egui::Id::new("composer_model_chip"),
+                            egui::Sense::click(),
+                        );
+                        if chip_click.clicked() {
+                            self.model_picker_open = true;
+                        }
+                        if chip_click.hovered() {
+                            ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
+                        }
                     });
                 });
                 if too_long {
@@ -13000,6 +13095,7 @@ impl egui_software_backend::App for DesktopApp {
         }
         self.ui_awareness_window(ctx);
         self.ui_project_remove_window(ctx);
+        self.ui_model_picker_window(ctx);
         self.ui_palette(ctx);
         self.ui_run_diff_window(ctx);
 

@@ -3737,3 +3737,34 @@ Shift+Enter newline, per-thread drafts that park on a switch and come back, the
 Chat settings page with T3's three send-shortcut modes, and queue-vs-send (two
 prompts queued during a run, drained in order). What it still lacks is
 attachments and T3's follow-up/steer mode.
+
+## Dec 20, 6:35am - per-thread model choice is driven, and the chip opens a picker
+
+Unit 3 was counted partial with nothing behind it. Two things are now real.
+
+The registry read: `/api/v1/providers` is fetched on start and the provider rows show
+each provider's availability with the host's own `(unavailable)` tag - Codex,
+OpenCode and Codex-with-approvals available on this box, Claude, ACP, Cursor, Pi,
+Kiro, Muse, fx and Google Antigravity not (runs 192, 195).
+
+Per-thread model choice, end to end: the header `...` editor set thread 3's model to
+`gpt-5.4`; the thread payload came back `provider: codex, model: gpt-5.4`, the header
+line read `Provider: codex (gpt-5.4)`, the composer chip read `gpt-5.4`, and the next
+prompt ran as run 28 under those settings (run 193). The composer chip was inert
+before; it now opens a Model window that lists the providers with their availability,
+carries the model identifier, and applies through the same `/api/v1/threads/{id}`
+settings call the header editor uses. Choosing `gpt-5.3-codex` there moved the header
+and the chip (runs 195, 196). Changing provider clears the model, because an
+identifier from the old provider means nothing to the new one.
+
+What it still is not: T3's picker is a menu that reads a model catalogue from the
+server, with a per-model effort column; here the model is a free-text identifier and
+the window is a plain egui window, not T3's menu. The server does accept an
+`model#effort` suffix, so the effort column can land on top of this without a schema
+change. Provider settings and credentials screens are still absent.
+
+One build trap worth keeping: `cargo build --target-dir target/dev-fast` from the repo
+root produced `target/dev-fast/dev-fast/gravel`, not `target/dev-fast/gravel`. The
+harness was launching the stale binary and the first capture still showed the removed
+glyphs. Pass an absolute `--target-dir` and check the binary's mtime before trusting a
+capture.

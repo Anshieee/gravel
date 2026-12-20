@@ -573,6 +573,15 @@ struct TerminalSnapshotData {
     running: bool,
 }
 
+/// One event from the terminal's stream: a full snapshot on connect, a chunk of
+/// raw output after that, and a request to resync when the server's buffer was
+/// cleared or the client fell behind it.
+enum TerminalEvent {
+    Snapshot(TerminalSnapshotData),
+    Output(Vec<u8>),
+    Resync,
+}
+
 /// Width the Issues and Linked items rows reserve for their action, so a
 /// title ellipsizes before it instead of running under it.
 const ISSUE_ACTION_WIDTH: f32 = 70.0;
@@ -627,6 +636,18 @@ impl TerminalGrid {
             self.seen.clear();
             self.seen.push_str(text);
         }
+    }
+
+    /// Feed raw output bytes from the terminal's stream. The bytes are the
+    /// same escape-coded output the poll's full text carries, so the parser
+    /// takes them directly and `seen` grows with them - a later full-text
+    /// sync then continues from the right place instead of starting over.
+    fn feed(&mut self, bytes: &[u8]) {
+        if bytes.is_empty() {
+            return;
+        }
+        self.parser.process(bytes);
+        self.seen.push_str(&String::from_utf8_lossy(bytes));
     }
 
     fn resize(&mut self, rows: u16, cols: u16) {
@@ -1509,6 +1530,15 @@ enum Command {
         generation: std::sync::Arc<std::sync::atomic::AtomicU64>,
         epoch: u64,
     },
+    /// The server's event stream for one thread's terminal
+    /// (`/threads/{id}/terminal/events`). Also reports many times.
+    SubscribeTerminal {
+        origin: Url,
+        token: Option<String>,
+        thread_id: i64,
+        generation: std::sync::Arc<std::sync::atomic::AtomicU64>,
+        epoch: u64,
+    },
     Mutate {
         origin: Url,
         token: Option<String>,
@@ -1664,6 +1694,14 @@ enum Msg {
     /// The thread's stream ended (or never opened). The app falls back to
     /// polling and retries the stream after a pause.
     StreamClosed {
+        thread_id: i64,
+        reason: String,
+    },
+    TerminalEvent {
+        thread_id: i64,
+        event: TerminalEvent,
+    },
+    TerminalStreamClosed {
         thread_id: i64,
         reason: String,
     },
@@ -1933,6 +1971,92 @@ async fn follow_event_stream(
     Ok(())
 }
 
+/// Follow the server's terminal stream (`GET /api/v1/threads/{id}/terminal/
+/// events`): a snapshot on connect, then a chunk of raw output per write, with
+/// `cleared` and `reset` asking for a resync. The same per-request timeout as
+/// the transcript stream, for the same reason - the client's 30 second default
+/// would cut a healthy stream in half.
+async fn stream_terminal_events(
+    client: &Client,
+    origin: &Url,
+    token: Option<&str>,
+    thread_id: i64,
+    generation: std::sync::Arc<std::sync::atomic::AtomicU64>,
+    epoch: u64,
+    tx: &Sender<Msg>,
+    ctx: &egui::Context,
+) {
+    let reason = match send_request_multi(
+        client,
+        Method::GET,
+        origin,
+        token,
+        format!("/threads/{thread_id}/terminal/events"),
+        Vec::new(),
+        None,
+        Some(STREAM_REQUEST_TIMEOUT),
+    )
+    .await
+    {
+        Ok(response) => {
+            match follow_terminal_stream(response, thread_id, &generation, epoch, tx, ctx).await {
+                Ok(()) => "the stream ended".to_owned(),
+                Err(error) => format!("{error:#}"),
+            }
+        }
+        Err(error) => format!("{error:#}"),
+    };
+    let _ = tx.send(Msg::TerminalStreamClosed { thread_id, reason });
+    ctx.request_repaint();
+}
+
+async fn follow_terminal_stream(
+    mut response: reqwest::Response,
+    thread_id: i64,
+    generation: &std::sync::atomic::AtomicU64,
+    epoch: u64,
+    tx: &Sender<Msg>,
+    ctx: &egui::Context,
+) -> Result<()> {
+    let mut buffer = String::new();
+    while let Some(chunk) = response.chunk().await? {
+        if generation.load(std::sync::atomic::Ordering::Relaxed) != epoch {
+            return Ok(());
+        }
+        buffer.push_str(&String::from_utf8_lossy(&chunk));
+        while let Some(end) = buffer.find("\n\n") {
+            let block = buffer[..end].to_owned();
+            buffer.drain(..end + 2);
+            let mut name = String::new();
+            let mut data = String::new();
+            for line in block.lines() {
+                if let Some(value) = line.strip_prefix("event:") {
+                    name = value.trim().to_owned();
+                } else if let Some(value) = line.strip_prefix("data:") {
+                    data.push_str(value.trim());
+                }
+            }
+            if data.is_empty() {
+                continue;
+            }
+            let event = match name.as_str() {
+                "snapshot" => {
+                    serde_json::from_str::<TerminalSnapshotData>(&data).map(TerminalEvent::Snapshot)?
+                }
+                "output" => serde_json::from_str::<Vec<u8>>(&data).map(TerminalEvent::Output)?,
+                "cleared" | "reset" => TerminalEvent::Resync,
+                _ => continue,
+            };
+            if std::env::var_os("WB_STREAM_DEBUG").is_some() {
+                eprintln!("stream: terminal thread={thread_id} event={name}");
+            }
+            let _ = tx.send(Msg::TerminalEvent { thread_id, event });
+            ctx.request_repaint();
+        }
+    }
+    Ok(())
+}
+
 /// Run one command on the background runtime and report back. The egui
 /// context is woken so the result is applied on the very next frame.
 fn spawn_command(
@@ -1943,6 +2067,27 @@ fn spawn_command(
     command: Command,
 ) {
     handle.spawn(async move {
+        if let Command::SubscribeTerminal {
+            origin,
+            token,
+            thread_id,
+            generation,
+            epoch,
+        } = &command
+        {
+            stream_terminal_events(
+                &client,
+                origin,
+                token.as_deref(),
+                *thread_id,
+                generation.clone(),
+                *epoch,
+                &tx,
+                &ctx,
+            )
+            .await;
+            return;
+        }
         if let Command::Subscribe {
             origin,
             token,
@@ -1966,6 +2111,7 @@ fn spawn_command(
         }
         let msg = match command {
             Command::Subscribe { .. } => unreachable!("the thread stream reports on its own"),
+            Command::SubscribeTerminal { .. } => unreachable!("the terminal stream reports on its own"),
             Command::Connect {
                 origin,
                 typed_token,
@@ -4299,6 +4445,10 @@ struct DesktopApp {
     stream_retry_at: Option<Instant>,
     /// Bumped on every subscribe so a stream for an abandoned thread stops.
     stream_generation: std::sync::Arc<std::sync::atomic::AtomicU64>,
+    /// The thread whose terminal stream is open, if any.
+    streamed_terminal: Option<i64>,
+    terminal_retry_at: Option<Instant>,
+    terminal_generation: std::sync::Arc<std::sync::atomic::AtomicU64>,
     run_diff: Option<RunDiffData>,
     /// The pull request's patch, once its diff has been opened.
     pull_diff: Option<(i64, String)>,
@@ -4582,6 +4732,9 @@ impl DesktopApp {
             streamed_thread: None,
             stream_retry_at: None,
             stream_generation: std::sync::Arc::new(std::sync::atomic::AtomicU64::new(0)),
+            streamed_terminal: None,
+            terminal_retry_at: None,
+            terminal_generation: std::sync::Arc::new(std::sync::atomic::AtomicU64::new(0)),
             run_diff: None,
             pull_diff: None,
             pull_diff_error: None,
@@ -5980,6 +6133,35 @@ impl DesktopApp {
                         ctx.request_repaint();
                     }
                 }
+                Msg::TerminalEvent { thread_id, event } => {
+                    if self.selected_thread != Some(thread_id) {
+                        continue;
+                    }
+                    self.last_terminal_at = Some(Instant::now());
+                    match event {
+                        TerminalEvent::Snapshot(snapshot) => {
+                            self.apply_terminal_snapshot(Some(snapshot));
+                            self.terminal_loaded_thread = Some(thread_id);
+                        }
+                        TerminalEvent::Output(bytes) => {
+                            if let Some(grid) = self.terminal_grid.as_mut() {
+                                grid.feed(&bytes);
+                            }
+                        }
+                        TerminalEvent::Resync => self.fetch_terminal(ctx, thread_id),
+                    }
+                    ctx.request_repaint();
+                }
+                Msg::TerminalStreamClosed { thread_id, reason } => {
+                    if std::env::var_os("WB_STREAM_DEBUG").is_some() {
+                        eprintln!("stream: terminal thread={thread_id} closed: {reason}");
+                    }
+                    if self.streamed_terminal == Some(thread_id) {
+                        self.streamed_terminal = None;
+                        self.terminal_retry_at = Some(Instant::now() + Duration::from_secs(10));
+                        ctx.request_repaint();
+                    }
+                }
                 Msg::Threads(result) => {
                     self.pending.remove("threads");
                     self.last_threads_at = Some(Instant::now());
@@ -6634,10 +6816,46 @@ impl DesktopApp {
             spec.terminal_raw = true;
             self.workspace_mutate(ctx, spec);
         }
+        // The terminal's stream is its primary source and the timer is the
+        // watchdog, the same arrangement the transcript has. Leaving the tab
+        // bumps the generation, which stops the stream.
+        if terminal_running {
+            let retry_ready = self
+                .terminal_retry_at
+                .is_none_or(|at| Instant::now() >= at);
+            if self.streamed_terminal != Some(thread_id) && retry_ready {
+                if let Some(origin) = self.origin.clone() {
+                    let epoch = self
+                        .terminal_generation
+                        .fetch_add(1, std::sync::atomic::Ordering::Relaxed)
+                        + 1;
+                    self.streamed_terminal = Some(thread_id);
+                    self.terminal_retry_at = None;
+                    self.spawn(
+                        ctx,
+                        Command::SubscribeTerminal {
+                            origin,
+                            token: self.token.clone(),
+                            thread_id,
+                            generation: self.terminal_generation.clone(),
+                            epoch,
+                        },
+                    );
+                }
+            }
+        } else if self.streamed_terminal.take().is_some() {
+            self.terminal_generation
+                .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        }
         if terminal_running && !self.busy("terminal_get") {
+            let interval = if self.streamed_terminal == Some(thread_id) {
+                STREAM_WATCHDOG
+            } else {
+                POLL_TERMINAL
+            };
             let due = self
                 .last_terminal_at
-                .is_none_or(|last| last.elapsed() >= POLL_TERMINAL);
+                .is_none_or(|last| last.elapsed() >= interval);
             if due {
                 self.fetch_terminal(ctx, thread_id);
             }

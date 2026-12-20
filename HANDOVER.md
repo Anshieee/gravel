@@ -1,5 +1,30 @@
 # Handover
 
+## Run 38 (Dec 21, early): the terminal streams too
+
+The terminal had the same arrangement as the transcript and the same gap. The server serves
+`GET /api/v1/threads/{id}/terminal/events` (panels.rs:149, handler at :1803): a snapshot on
+connect, then a chunk of raw output per write, with `cleared` and `reset` events asking for
+a resync. The client polled `POST /threads/{id}/terminal` every two seconds and never opened
+it.
+
+It subscribes now. `SubscribeTerminal` reuses the reader's shape: chunks are buffered and cut
+on the blank line that ends an event, `snapshot` is parsed into the same
+`TerminalSnapshotData` the poll produced, `output` is fed straight into the terminal grid's
+parser through a new `TerminalGrid::feed` (which also grows `seen`, so a later full-text sync
+continues from the right place instead of starting over), and `cleared` or `reset` triggers
+one resync fetch. The route carries `STREAM_REQUEST_TIMEOUT`, so the thirty second cut that
+bit the transcript cannot happen here. Polling is the watchdog - twelve seconds of silence -
+and the fallback, and leaving the Terminal tab bumps a generation counter that stops the
+stream.
+
+Driven (run394): a new terminal in thread 1, then
+`for i in 1 2 3; do echo tick $i; sleep 1; done`. The frames show `tick 1` and `tick 2`
+appearing while the shell is still running, and the stream log reports one `output` event per
+write. Worth keeping: the terminal's panel is still a text view with a grid behind it, so a
+command that clears the screen or moves the cursor is drawn by the grid, and the poll and the
+stream feed that same grid.
+
 ## Run 37 (Dec 21, early): the transcript streams instead of polling
 
 Correction to an earlier note in this file: the server has had a thread event stream all

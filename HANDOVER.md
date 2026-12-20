@@ -1,5 +1,26 @@
 # Handover
 
+## Run 30 (Dec 20, night): composer context strip
+
+Appearance gained T3's `persistComposerContextStrip` row, in T3's own Advanced
+section, with T3's wording: "Keep composer context visible in active threads" and
+"Keep branch and worktree controls below the composer after a thread starts." Off
+by default, which is T3's default.
+
+Its effect is on the thread page, not in Settings: with it on, a thread that has at
+least one run carries a muted line under the composer - "Worktree: master .
+/tmp/forge-fixture" for the fixture's thread - so the place a prompt will run is
+visible where the prompt is written. A thread with no runs draws nothing.
+
+Driven in one process: on, the strip appears under the composer (run356); toggled
+off again, the composer has nothing beneath it (run358 step 10). Note that each
+harness run starts from a fresh data dir, so a setting has to be turned on and
+then off inside a single run for both states to be captured - run357 tried to
+uncheck a value that had never been set in that process.
+
+Appearance now carries six of T3's eighteen controls: theme, chat width, sidebar
+row layout, effort display, thread details, composer context strip.
+
 ## Run 29 (Dec 20, late): the Navigation entries row, and a coordinate trap worth remembering
 
 General gained T3's Navigation entries row: the section heading, the label, a

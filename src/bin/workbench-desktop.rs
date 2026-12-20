@@ -11418,6 +11418,26 @@ fn t3_footer(
         );
         ui.add_space(14.0);
         // Upstream Appearance > `thread-details-items`.
+        ui.label(RichText::new("Advanced").strong());
+        ui.add_space(6.0);
+        let mut strip = self.desk.persist_composer_context_strip;
+        if ui
+            .checkbox(
+                &mut strip,
+                RichText::new("Keep composer context visible in active threads").size(12.5),
+            )
+            .changed()
+        {
+            self.desk.persist_composer_context_strip = strip;
+            self.desk.save();
+        }
+        ui.add_space(2.0);
+        ui.label(
+            RichText::new("Keep branch and worktree controls below the composer after a thread starts.")
+                .size(11.5)
+                .color(pal.text_muted),
+        );
+        ui.add_space(14.0);
         ui.label(RichText::new("Thread details").strong());
         ui.add_space(6.0);
         for (item, label) in [
@@ -14050,6 +14070,48 @@ fn t3_accent_button(ui: &mut egui::Ui, label: &str, pal: &t3_theme::Palette) -> 
         }
     }
 
+    /// T3's `persistComposerContextStrip`. Once a thread has started, the branch
+    /// and the working directory stay under the composer, so the place a prompt
+    /// will run is visible where the prompt is written instead of only in the
+    /// header. Nothing is drawn before the thread has a run to its name.
+    fn ui_composer_context_strip(&mut self, ui: &mut egui::Ui) {
+        if !self.desk.persist_composer_context_strip {
+            return;
+        }
+        let Some(selected_id) = self.selected_thread else {
+            return;
+        };
+        let Some((started, thread)) = self
+            .snapshot
+            .as_ref()
+            .filter(|snapshot| snapshot.thread.id == selected_id)
+            .map(|snapshot| (!snapshot.runs.is_empty(), snapshot.thread.clone()))
+        else {
+            return;
+        };
+        if !started {
+            return;
+        }
+        let branch = self.worktree_branch(&thread);
+        let pal = t3_theme::LIGHT;
+        ui.add_space(4.0);
+        ui.horizontal(|ui| {
+            if let Some(branch) = branch {
+                ui.label(
+                    RichText::new(format!("Worktree: {branch}"))
+                        .size(11.5)
+                        .color(pal.text_muted),
+                );
+                ui.label(RichText::new("·").size(11.5).color(pal.text_muted));
+            }
+            ui.label(
+                RichText::new(thread.cwd.clone())
+                    .size(11.5)
+                    .color(pal.text_muted),
+            );
+        });
+    }
+
     fn ui_composer(&mut self, ui: &mut egui::Ui, ctx: &egui::Context) {
         let Some(selected_id) = self.selected_thread else {
             return;
@@ -14707,7 +14769,10 @@ impl egui_software_backend::App for DesktopApp {
                         ui.allocate_ui_with_layout(
                             egui::vec2(width, 0.0),
                             egui::Layout::top_down(egui::Align::Min),
-                            |ui| self.ui_composer(ui, ctx),
+                            |ui| {
+                                self.ui_composer(ui, ctx);
+                                self.ui_composer_context_strip(ui);
+                            },
                         );
                     });
                 });
@@ -14926,6 +14991,11 @@ struct DesktopSettings {
     /// links are hidden. Settings is never hideable, so it is not stored here.
     #[serde(default)]
     hidden_nav_entries: Vec<String>,
+    /// Upstream `persistComposerContextStrip`: once a thread has started, keep
+    /// the branch and worktree controls below the composer instead of leaving
+    /// them only in the thread header.
+    #[serde(default)]
+    persist_composer_context_strip: bool,
 }
 
 fn default_chat_width() -> String {
@@ -14971,6 +15041,7 @@ impl Default for DesktopSettings {
             chat_width: default_chat_width(),
             project_order: Vec::new(),
             hidden_nav_entries: Vec::new(),
+            persist_composer_context_strip: false,
         }
     }
 }

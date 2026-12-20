@@ -29,6 +29,15 @@ tall, 1.4 px stroke, in the muted ink - which reads like T3's stroke chevron and
 inside the button border (run388; the Language combo beside them keeps egui's own filled
 triangle, so the two shapes differ slightly and both are visible on the same page).
 
+That triangle turned out to be a ComboBox, and a note further down the page already said
+this build's ComboBox popups do not open on a click. The Language row is now a chevron
+menu button too: the page has one chevron shape, and the language list opens - System
+default, English, Deutsch, Espanol, Francais, Polski, Portugues (Brasil), Russkij,
+Svenska (run389). Two honest caveats from that frame: several native language names draw
+as boxes because the bundled font has no CJK or Devanagari glyphs, and the run's follow-up
+click landed on the row below the menu, so no language was actually applied that run - the
+save path (`apply_language`) is the same code the ComboBox used.
+
 ## Run 35 (Dec 20, late): General's time format row, driven
 
 General > Display carries T3's Time format row under Language: a menu button reading

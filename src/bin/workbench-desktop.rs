@@ -10402,9 +10402,11 @@ fn t3_footer(
                 self.tr("system_default")
             };
             let mut picked: Option<String> = None;
-            egui::ComboBox::from_id_salt("settings_language")
-                .selected_text(current_text)
-                .show_ui(ui, |ui| {
+            // A chevron menu button like the rows beside it. This build's
+            // ComboBox popups do not open on a click (the note below the
+            // Navigation row says as much), and its filled triangle sat next to
+            // three stroked chevrons on the same page.
+            Self::chevron_menu_button(ui, &current_text, |ui| {
                     let mut chosen = self.language_setting.clone();
                     if ui
                         .selectable_value(

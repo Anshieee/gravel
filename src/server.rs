@@ -364,6 +364,7 @@ impl Server {
             .route("/api/v1/sidebar/settled", get(sidebar_settled_json))
             .route("/api/v1/threads/{id}/send", post(send_json))
             .route("/api/v1/threads/{id}/delegate", post(delegate_json))
+            .route("/api/v1/threads/{id}/guest-share", post(create_guest_share_json))
             .route("/api/v1/threads/{id}/queue/start", post(start_queue_json))
             .route(
                 "/api/v1/threads/{id}/queue/{prompt_id}/remove",
@@ -3607,6 +3608,36 @@ async fn send_json(
     Json(form): Json<Prompt>,
 ) -> WebResult<impl IntoResponse> {
     Ok((StatusCode::ACCEPTED, Json(app.send(id, form.prompt).await?)))
+}
+
+/// `POST /api/v1/threads/{id}/guest-share`: the HTTP twin of the
+/// `guestShare.create` websocket method, so the desktop client can mint the
+/// same link the web app does. The same `guestSharingEnabled` setting T3 keeps
+/// in Settings > Labs gates it, and the credential appears in the link exactly
+/// once because only its hash is stored.
+async fn create_guest_share_json(
+    State(app): State<App>,
+    RoutePath(id): RoutePath<i64>,
+) -> WebResult<Json<serde_json::Value>> {
+    if app
+        .store
+        .thread(id)
+        .map_err(|error| ApiError::bad(error.to_string()))?
+        .is_none()
+    {
+        return Err(ApiError::bad("This thread cannot be shared."));
+    }
+    let settings = crate::ws::merged_server_settings(&app).map_err(ApiError::bad)?;
+    if settings.get("guestSharingEnabled") != Some(&serde_json::Value::Bool(true)) {
+        return Err(ApiError::forbidden(
+            "Guest links are off. Turn them on in Settings > Labs.",
+        ));
+    }
+    let created = crate::guest::create_share(&app, id).map_err(ApiError::bad)?;
+    Ok(Json(serde_json::json!({
+        "url": format!("/guest?share={}&credential={}", created.id, created.credential),
+        "shareId": created.id,
+    })))
 }
 
 async fn cancel_json(

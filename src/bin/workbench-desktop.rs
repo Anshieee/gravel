@@ -287,11 +287,20 @@ fn main() -> Result<()> {
     if std::env::var_os("WB_NO_TRIS_TO_RECTS").is_some() {
         settings.convert_tris_to_rects = false;
     }
+    // T3's desktop shell reopens the window it was closed at. Without this the
+    // app came back at a fixed 1280x800 on every launch, whatever the screen and
+    // whatever the user had resized it to.
+    let saved = DesktopSettings::load();
+    let start_size = egui::Vec2::new(
+        if saved.window_width >= 720.0 { saved.window_width } else { 1280.0 },
+        if saved.window_height >= 480.0 { saved.window_height } else { 800.0 },
+    );
     settings.viewport_builder = egui::ViewportBuilder::default()
         .with_title("Gravel")
         .with_icon(icon)
         .with_app_id("workbench-desktop")
-        .with_inner_size(egui::Vec2::new(1280.0, 800.0))
+        .with_inner_size(start_size)
+        .with_maximized(saved.window_maximized)
         .with_min_inner_size(egui::Vec2::new(720.0, 480.0));
     // The backend's app factory is `FnMut`, so the state it hands to the app is
     // taken once out of an Option. If the backend ever called the factory more
@@ -4542,6 +4551,9 @@ struct DesktopApp {
     stream_retry_at: Option<Instant>,
     /// Bumped on every subscribe so a stream for an abandoned thread stops.
     stream_generation: std::sync::Arc<std::sync::atomic::AtomicU64>,
+    /// The window size last written to the settings file, and when.
+    window_size_saved: Option<(u32, u32)>,
+    window_saved_at: Option<Instant>,
     /// The skill catalogue behind the composer's `$` menu, and whether it has
     /// been asked for yet.
     skills: Vec<SkillInfo>,
@@ -4838,6 +4850,8 @@ impl DesktopApp {
             streamed_thread: None,
             stream_retry_at: None,
             stream_generation: std::sync::Arc::new(std::sync::atomic::AtomicU64::new(0)),
+            window_size_saved: None,
+            window_saved_at: None,
             skills: Vec::new(),
             skills_fetched: false,
             composer_files_list: Vec::new(),
@@ -15673,6 +15687,54 @@ impl egui_software_backend::App for DesktopApp {
             timestamp_format_code(&self.desk.timestamp_format),
             std::sync::atomic::Ordering::Relaxed,
         );
+        // Keep the saved window size current. A resize is written at most once a
+        // second, and a maximised window does not overwrite the size it will
+        // return to when it is restored.
+        // The window's own size. `screen_rect` is what this backend reports for
+        // the inner area; `viewport().inner_rect` is empty here, which is why the
+        // first attempt at this saved nothing.
+        let viewport = ui.ctx().input(|i| {
+            (
+                i.viewport()
+                    .inner_rect
+                    .map(|rect| rect.size())
+                    .or_else(|| Some(i.screen_rect().size())),
+                i.viewport().maximized.unwrap_or(false),
+            )
+        });
+
+        if let (Some(size), maximized) = viewport {
+            let rounded = (size.x.round() as u32, size.y.round() as u32);
+            let stale = if maximized {
+                !self.desk.window_maximized
+            } else {
+                self.window_size_saved != Some(rounded)
+            };
+            let due = self
+                .window_saved_at
+                .is_none_or(|at| at.elapsed() >= Duration::from_secs(1));
+            if stale && !due {
+                // A resize does not necessarily ask for another frame, so the
+                // save would wait for the next unrelated repaint. Ask for one.
+                ui.ctx().request_repaint_after(Duration::from_millis(300));
+            }
+            if stale && due {
+                if !maximized {
+                    self.window_size_saved = Some(rounded);
+                    self.desk.window_width = rounded.0 as f32;
+                    self.desk.window_height = rounded.1 as f32;
+                }
+                self.desk.window_maximized = maximized;
+                self.window_saved_at = Some(Instant::now());
+                self.desk.save();
+                if std::env::var_os("WB_WINDOW_DEBUG").is_some() {
+                    eprintln!(
+                        "window: saved {rounded:?} maximized={maximized} at {}",
+                        DesktopSettings::path().display()
+                    );
+                }
+            }
+        }
         let animation = self.desk.panel_animation_ms.min(400) as f32 / 1000.0;
         theme_ctx.style_mut(|style| style.animation_time = animation);
         t3_theme::apply(&theme_ctx, &t3_theme::palette());
@@ -16101,6 +16163,14 @@ struct DesktopSettings {
     /// that is not in the list yet sits after the ones that are.
     #[serde(default)]
     project_order: Vec<String>,
+    /// The window's size when it was last not maximised, and whether it was
+    /// maximised. T3's shell restores both on launch.
+    #[serde(default)]
+    window_width: f32,
+    #[serde(default)]
+    window_height: f32,
+    #[serde(default)]
+    window_maximized: bool,
     /// Upstream `sidebarProjectSortOrder`: `manual`, `created_at` or
     /// `updated_at`. Manual is the dragged order kept in `project_order`; the
     /// other two sort the sidebar's project cards by a timestamp, newest first.
@@ -16193,6 +16263,9 @@ impl Default for DesktopSettings {
             chat_width: default_chat_width(),
             project_order: Vec::new(),
             sidebar_project_sort: default_sidebar_project_sort(),
+            window_width: 0.0,
+            window_height: 0.0,
+            window_maximized: false,
             hidden_nav_entries: Vec::new(),
             persist_composer_context_strip: false,
             contrast: default_contrast(),

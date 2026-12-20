@@ -1,5 +1,29 @@
 # Handover
 
+## Run 42 (Dec 21, early): the window reopens at the size it was closed at
+
+T3's desktop shell restores its window; this build opened at a fixed 1280x800 every launch,
+whatever the screen and whatever the user had resized it to. That is a papercut every
+session, so it came before the rest of unit 9.
+
+`DesktopSettings` now carries `window_width`, `window_height` and `window_maximized`. The
+window is built at the saved size (with the minimum enforced), the live size is written back
+at most once a second when it changes, and a maximised window records that it was maximised
+without overwriting the size it returns to.
+
+Two things this needed, both worth keeping. `viewport().inner_rect` is always empty in this
+software backend, so the size has to come from `screen_rect`, which does follow a resize
+(1280x800 became 1000x700 in the log the moment xdotool resized the window). And a resize
+does not necessarily ask for another frame, so the save would have waited for an unrelated
+repaint; the app now asks for one while a change is pending.
+
+Driven with two launches on the same data directory: the first opened at 1280x800, was
+resized to 1000x700, and the settings file then held `window_width: 1000.0`,
+`window_height: 700.0`; a second launch with nothing else running opened at 1000x700.
+
+Unit 9 is still mostly absent - packaging, an installer, deep links and single-instance
+behaviour are untouched, and the update pill still reads a release feed without installing
+anything - so the row stays partial rather than real.
 ## Run 41 (Dec 21, early): the composer's `/` menu, and the placeholder is honest
 
 The last of the three menus the placeholder promises. Typing `/` at the start of the prompt

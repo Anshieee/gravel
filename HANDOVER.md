@@ -1,5 +1,20 @@
 # Handover
 
+## Run 26 (Dec 20): the header says only what the setting allows
+
+Appearance gained T3's Thread details items: Project, Provider and model, and
+Read-only or writable. Unchecking one removes that fact from the line under a
+thread's title - with Provider and model off the header read `Thread #1 completed
+Project: proj Read-only`, where the same thread had carried `Provider: codex
+(gpt-5.6-terra)` (run321 against run313). The thread's own status and id stay,
+because they are the row's identity rather than one of its details.
+
+Appearance now carries five of T3's eighteen controls: theme, chat width, sidebar
+row layout, effort display, thread details. The rest still have no setting or
+surface behind them, and the sidebar's navigation entries and project ordering
+need sidebar work (multiple project cards, a configurable entry list) before
+either can be a setting at all.
+
 ## Run 25 (Dec 20): effort on the chip, label or bars
 
 Appearance gained T3's Effort display control. It changes what the composer chip

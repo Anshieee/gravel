@@ -11227,6 +11227,42 @@ fn t3_footer(
                 .size(13.0)
                 .color(pal.text_muted),
         );
+        ui.add_space(14.0);
+        // Upstream Appearance > `thread-details-items`.
+        ui.label(RichText::new("Thread details").strong());
+        ui.add_space(6.0);
+        for (item, label) in [
+            ("project", "Project"),
+            ("provider", "Provider and model"),
+            ("access", "Read-only or writable"),
+        ] {
+            let enabled = self
+                .desk
+                .thread_details
+                .split(',')
+                .any(|part| part.trim() == item);
+            let mut next = enabled;
+            if ui.checkbox(&mut next, RichText::new(label).size(12.5)).changed() {
+                let mut items: Vec<String> = self
+                    .desk
+                    .thread_details
+                    .split(',')
+                    .map(|part| part.trim().to_string())
+                    .filter(|part| !part.is_empty() && part != item)
+                    .collect();
+                if next {
+                    items.push(item.to_string());
+                }
+                self.desk.thread_details = items.join(",");
+                self.desk.save();
+            }
+        }
+        ui.add_space(4.0);
+        ui.label(
+            RichText::new("The facts written under a thread's title.")
+                .size(13.0)
+                .color(pal.text_muted),
+        );
     }
 
     fn ui_settings_chat(&mut self, ui: &mut egui::Ui, ctx: &egui::Context) {
@@ -12081,12 +12117,24 @@ fn t3_footer(
             "Read-only"
         };
         let archived = if thread.archived { " · Archived" } else { "" };
+        let shows = |item: &str| {
+            self.desk
+                .thread_details
+                .split(',')
+                .any(|part| part.trim() == item)
+        };
         ui.horizontal_wrapped(|ui| {
             ui.label(format!("Thread #{}", thread.id));
             ui.colored_label(status_color(&thread.status), thread.status.clone());
-            ui.label(format!("Project: {}", self.project_name(thread.project_id)));
-            ui.label(format!("Provider: {} ({model})", thread.provider));
-            ui.label(format!("{access}{archived}"));
+            if shows("project") {
+                ui.label(format!("Project: {}", self.project_name(thread.project_id)));
+            }
+            if shows("provider") {
+                ui.label(format!("Provider: {} ({model})", thread.provider));
+            }
+            if shows("access") {
+                ui.label(format!("{access}{archived}"));
+            }
         });
         ui.horizontal_wrapped(|ui| {
             ui.label(format!("Working directory: {}", thread.cwd));
@@ -14665,6 +14713,10 @@ struct DesktopSettings {
     /// chip, as its name (`label`) or as a small bar glyph (`bars`).
     #[serde(default = "default_effort_display")]
     effort_display: String,
+    /// Upstream `threadDetailsItems`: which facts the line under a thread's
+    /// title carries, as a comma list of item names.
+    #[serde(default = "default_thread_details")]
+    thread_details: String,
     /// Unsent composer text per thread id, the way T3 keeps a draft per thread
     /// instead of one shared box.
     #[serde(default)]
@@ -14695,6 +14747,10 @@ fn default_effort_display() -> String {
     "label".to_string()
 }
 
+fn default_thread_details() -> String {
+    "project,provider,access".to_string()
+}
+
 fn default_true() -> bool {
     true
 }
@@ -14709,6 +14765,7 @@ impl Default for DesktopSettings {
             confirm_archive: false,
             sidebar_row_layout: default_sidebar_row_layout(),
             effort_display: default_effort_display(),
+            thread_details: default_thread_details(),
             drafts: std::collections::BTreeMap::new(),
             chat_width: default_chat_width(),
         }

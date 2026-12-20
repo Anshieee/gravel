@@ -1,5 +1,26 @@
 # Handover
 
+## Run 36 (Dec 21, early): General's project order row, driven
+
+General > Sidebar carries T3's Project order row (Manual / Created at / Last user
+message) with T3's own sentence, and it moves the sidebar's project cards rather than
+storing a value. Manual keeps the order the cards were dragged into; the two timestamp
+orders sort the cards newest first with ties broken by name, which is how T3's
+`sortProjectsByActivity` does it. `Last user message` reads each project's newest
+non-archived thread and falls back to the project's own `updated_at` when it has none.
+
+Driven on the fixture's three projects, whose manual order is proj, forge-fixture,
+scratch-removal: Created at put scratch-removal on top and proj at the bottom (run386),
+and Last user message put proj back on top because its thread was the most recently
+active (run387). The cards reorder on the settings page and stay that way after leaving
+it.
+
+Two things worth keeping. `GET /api/v1/projects` has always carried `created_at` and
+`updated_at`; the client's `Project` struct simply did not read them, so this row needed
+no server change. And dragging a card while a timestamp order is in force switches the row
+back to Manual and saves the new order - otherwise the sort would put the card straight
+back and the drag would read as broken.
+
 ## Run 35 (Dec 20, late): General's time format row, driven
 
 General > Display carries T3's Time format row under Language: a menu button reading

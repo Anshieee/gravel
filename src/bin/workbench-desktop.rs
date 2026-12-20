@@ -355,6 +355,12 @@ struct Project {
     id: i64,
     name: String,
     path: String,
+    /// Epoch seconds from `GET /api/v1/projects`, which has always sent them;
+    /// the client ignored them until the sidebar's project order needed one.
+    #[serde(default)]
+    created_at: Option<i64>,
+    #[serde(default)]
+    updated_at: Option<i64>,
 }
 
 #[derive(Debug, Clone, Deserialize)]
@@ -7831,7 +7837,55 @@ impl DesktopApp {
             .iter()
             .map(|project| project.id.to_string())
             .collect();
+        // A drag is a manual arrangement: if a timestamp order is in force the
+        // cards would spring back, so the row switches to Manual and the drag
+        // does what it looks like it does.
+        self.desk.sidebar_project_sort = "manual".to_owned();
         self.desk.save();
+    }
+
+    /// The sidebar's project order, T3's `sidebarProjectSortOrder` (its
+    /// `sortProjectsByActivity`): Manual keeps the order the cards were dragged
+    /// into, and the two timestamp orders put the newest project first and break
+    /// ties by name. `Last user message` reads each project's newest thread,
+    /// skipping archived ones, the way T3's list does.
+    fn ordered_projects(&self) -> Vec<Project> {
+        let mut ordered = self.projects.clone();
+        let by_name = |a: &Project, b: &Project| {
+            a.name.to_lowercase().cmp(&b.name.to_lowercase())
+        };
+        match self.desk.sidebar_project_sort.as_str() {
+            "created_at" => {
+                ordered.sort_by(|a, b| {
+                    b.created_at
+                        .unwrap_or(0)
+                        .cmp(&a.created_at.unwrap_or(0))
+                        .then_with(|| by_name(a, b))
+                });
+            }
+            "updated_at" => {
+                let stamp = |project: &Project| -> i64 {
+                    self.threads
+                        .iter()
+                        .filter(|thread| thread.project_id == project.id && !thread.archived)
+                        .filter_map(|thread| thread.updated_at)
+                        .max()
+                        .unwrap_or_else(|| project.updated_at.unwrap_or(0))
+                };
+                ordered.sort_by(|a, b| stamp(b).cmp(&stamp(a)).then_with(|| by_name(a, b)));
+            }
+            _ => {
+                ordered.sort_by_key(|project| {
+                    let key = project.id.to_string();
+                    self.desk
+                        .project_order
+                        .iter()
+                        .position(|saved| *saved == key)
+                        .unwrap_or(usize::MAX)
+                });
+            }
+        }
+        ordered
     }
 
     fn ui_sidebar(&mut self, ui: &mut egui::Ui, ctx: &egui::Context) {
@@ -7871,15 +7925,7 @@ impl DesktopApp {
                 // T3 keeps the sidebar's project order in its UI state store as
                 // `projectOrder` and sets it by dragging a project row, so the
                 // order lives in the saved state rather than behind a toggle.
-                let mut ordered = self.projects.clone();
-                ordered.sort_by_key(|project| {
-                    let key = project.id.to_string();
-                    self.desk
-                        .project_order
-                        .iter()
-                        .position(|saved| *saved == key)
-                        .unwrap_or(usize::MAX)
-                });
+                let ordered = self.ordered_projects();
                 let listed: Vec<_> = ordered.iter().map(|p| p.id).collect();
                 let mut groups: Vec<(Option<usize>, Vec<Thread>)> = Vec::new();
                 for (index, project) in ordered.iter().enumerate() {
@@ -10233,6 +10279,44 @@ fn t3_footer(
         ui.add_space(2.0);
         ui.label(
             RichText::new("Show agent notifications in the app and badge the inbox.")
+                .size(12.0)
+                .color(pal.text_muted),
+        );
+        ui.add_space(14.0);
+        // T3's General > Sidebar: `sidebarProjectSortOrder`, "Order of projects
+        // in the sidebar project picker and command palette". Manual is the
+        // order the cards are dragged into; the other two sort the cards by a
+        // timestamp, so the row changes the sidebar rather than a stored value.
+        ui.label(RichText::new("Sidebar").strong());
+        ui.add_space(6.0);
+        ui.horizontal(|ui| {
+            ui.label(RichText::new("Project order").size(13.0).color(pal.text));
+            ui.add_space(12.0);
+            let current = match self.desk.sidebar_project_sort.as_str() {
+                "created_at" => "Created at",
+                "updated_at" => "Last user message",
+                _ => "Manual",
+            };
+            ui.menu_button(format!("{current}  \u{25be}"), |ui| {
+                for (value, label) in [
+                    ("manual", "Manual"),
+                    ("created_at", "Created at"),
+                    ("updated_at", "Last user message"),
+                ] {
+                    if ui
+                        .selectable_label(self.desk.sidebar_project_sort == value, label)
+                        .clicked()
+                    {
+                        self.desk.sidebar_project_sort = value.to_owned();
+                        self.desk.save();
+                        ui.close_menu();
+                    }
+                }
+            });
+        });
+        ui.add_space(4.0);
+        ui.label(
+            RichText::new("Order of projects in the sidebar project picker and command palette.")
                 .size(12.0)
                 .color(pal.text_muted),
         );
@@ -15133,6 +15217,11 @@ struct DesktopSettings {
     /// that is not in the list yet sits after the ones that are.
     #[serde(default)]
     project_order: Vec<String>,
+    /// Upstream `sidebarProjectSortOrder`: `manual`, `created_at` or
+    /// `updated_at`. Manual is the dragged order kept in `project_order`; the
+    /// other two sort the sidebar's project cards by a timestamp, newest first.
+    #[serde(default = "default_sidebar_project_sort")]
+    sidebar_project_sort: String,
     /// Upstream's `hiddenNavigationEntries` (localStorage key
     /// `t3code.hiddenNavigationEntries`): which of the sidebar's optional
     /// links are hidden. Settings is never hideable, so it is not stored here.
@@ -15163,6 +15252,10 @@ struct DesktopSettings {
 
 fn default_timestamp_format() -> String {
     "locale".to_owned()
+}
+
+fn default_sidebar_project_sort() -> String {
+    "manual".to_owned()
 }
 
 fn default_glass_opacity() -> f32 {
@@ -15215,6 +15308,7 @@ impl Default for DesktopSettings {
             drafts: std::collections::BTreeMap::new(),
             chat_width: default_chat_width(),
             project_order: Vec::new(),
+            sidebar_project_sort: default_sidebar_project_sort(),
             hidden_nav_entries: Vec::new(),
             persist_composer_context_strip: false,
             contrast: default_contrast(),

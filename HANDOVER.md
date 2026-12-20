@@ -1,5 +1,27 @@
 # Handover
 
+## Run 41 (Dec 21, early): the composer's `/` menu, and the placeholder is honest
+
+The last of the three menus the placeholder promises. Typing `/` at the start of the prompt
+lists the commands this build can actually carry out, and picking one does it: `/model` opens
+the composer's own model picker, `/clear` empties the prompt. Only those two are listed,
+because they are the only ones with something behind them here - T3 also lists provider slash
+commands (this build's provider payload carries none) and `/side`, and neither has a surface,
+so they are a named gap rather than rows that would do nothing.
+
+Driven: `/` in thread 1 listed `/model` ("Choose the model this thread runs on.") and
+`/clear` ("Clear the prompt.") (run406), and picking `/model` opened the Model window with
+the provider, the model list, the effort row and Apply/Cancel, leaving the composer empty.
+
+A `/` only counts at the start of the prompt, the way T3 treats a slash command: a `/` inside
+a sentence is a path, not a command. The three menus share one rule for which is open - the
+last marker typed wins - so `@`, `$` and `/` never stack.
+
+With this, the composer's placeholder is honest: all three of `@ files`, `$ skills` and
+`/ commands` open something real. The gaps that remain in each are named in HANDOVER and in
+the unit table: `@` lists the working directory's root rather than searching the tree, and
+`/` offers two commands where T3 offers more.
+
 ## Run 40 (Dec 21, early): the composer's `@` menu, on the thread's own files
 
 The second of the placeholder's three menus. Typing `@` lists the thread's working

@@ -14849,6 +14849,94 @@ fn t3_accent_button(ui: &mut egui::Ui, label: &str, pal: &t3_theme::Palette) -> 
     /// and the working directory stay under the composer, so the place a prompt
     /// will run is visible where the prompt is written instead of only in the
     /// header. Nothing is drawn before the thread has a run to its name.
+    /// T3's composer `/` menu. Only commands this build can actually carry out
+    /// are listed: `/model` opens the composer's own model picker and `/clear`
+    /// empties the prompt. T3 also lists provider slash commands and `/side`,
+    /// and neither has a surface here, so they are named in HANDOVER rather than
+    /// drawn as rows that would do nothing.
+    fn ui_composer_slash_menu(&mut self, ctx: &egui::Context, editor: egui::Rect) {
+        let Some((start, query)) = mention_token(&self.composer, '/') else {
+            return;
+        };
+        // Only at the start of the prompt, the way T3 treats a slash command:
+        // a `/` inside a sentence is a path, not a command.
+        if start != 0 {
+            return;
+        }
+        if !self.composer_edit_focused {
+            let stored = ctx.data(|d| {
+                d.get_temp::<egui::Rect>(egui::Id::new("composer_slash_menu_rect"))
+            });
+            let hovering = ctx
+                .pointer_hover_pos()
+                .is_some_and(|pointer| stored.is_some_and(|rect| rect.contains(pointer)));
+            if !hovering {
+                return;
+            }
+        }
+        let query = query.to_lowercase();
+        let commands = [
+            ("model", "Choose the model this thread runs on."),
+            ("clear", "Clear the prompt."),
+        ];
+        let matches: Vec<(&str, &str)> = commands
+            .iter()
+            .filter(|(name, description)| {
+                query.is_empty()
+                    || name.contains(&query)
+                    || description.to_lowercase().contains(&query)
+            })
+            .copied()
+            .collect();
+        if matches.is_empty() {
+            return;
+        }
+        let pal = t3_theme::palette();
+        let mut picked: Option<&str> = None;
+        let height = 12.0 + matches.len() as f32 * 29.0;
+        let area = egui::Area::new(egui::Id::new("composer_slash_menu"))
+            .order(egui::Order::Foreground)
+            .fixed_pos(egui::pos2(editor.left(), editor.top() - 8.0 - height))
+            .show(ctx, |ui| {
+                egui::Frame::NONE
+                    .fill(pal.card)
+                    .stroke(egui::Stroke::new(1.0, pal.hairline))
+                    .corner_radius(egui::CornerRadius::same(pal.radius_card))
+                    .inner_margin(egui::Margin::same(6))
+                    .show(ui, |ui| {
+                        ui.set_min_width(320.0);
+                        for (name, description) in &matches {
+                            let response = ui.add(
+                                egui::Button::new(
+                                    RichText::new(format!("/{name}")).size(12.5).color(pal.text),
+                                )
+                                .fill(Color32::TRANSPARENT)
+                                .stroke(egui::Stroke::NONE)
+                                .min_size(egui::vec2(ui.available_width(), 0.0)),
+                            );
+                            if response.clicked() {
+                                picked = Some(name);
+                            }
+                            ui.label(
+                                RichText::new(*description).size(11.0).color(pal.text_muted),
+                            );
+                            ui.add_space(2.0);
+                        }
+                    });
+            });
+        ctx.data_mut(|d| {
+            d.insert_temp(egui::Id::new("composer_slash_menu_rect"), area.response.rect)
+        });
+        if let Some(name) = picked {
+            self.composer.clear();
+            match name {
+                "model" => self.model_picker_open = true,
+                "clear" => {}
+                _ => self.composer = format!("/{name} "),
+            }
+        }
+    }
+
     /// T3's composer `@` menu: typing `@` lists the thread's files and picking
     /// one writes its path into the prompt. The list is the thread's own working
     /// directory, read once per thread through the Files tab's route.
@@ -15460,13 +15548,24 @@ fn t3_accent_button(ui: &mut egui::Ui, label: &str, pal: &t3_theme::Palette) -> 
         // The `$` menu hangs off the editor's own rect and only while the editor
         // has the caret, so it never floats over a transcript the user is reading.
         if let Some(editor) = composer_edit_rect {
-            // One menu at a time: whichever marker is the last thing typed wins.
+            // One menu at a time: whichever marker is the last thing typed wins,
+            // and a `/` only counts at the start of the prompt.
             let at = self.composer.rfind('@');
             let dollar = self.composer.rfind('$');
-            match (at, dollar) {
-                (Some(a), Some(d)) if a > d => self.ui_composer_files_menu(ctx, editor),
-                (Some(_), None) => self.ui_composer_files_menu(ctx, editor),
-                _ => self.ui_composer_skills_menu(ctx, editor),
+            let slash = self.composer.rfind('/').filter(|start| *start == 0);
+            let last = [
+                (at, 0u8),
+                (dollar, 1),
+                (slash, 2),
+            ]
+            .into_iter()
+            .filter_map(|(position, kind)| position.map(|position| (position, kind)))
+            .max_by_key(|(position, _)| *position);
+            match last {
+                Some((_, 0)) => self.ui_composer_files_menu(ctx, editor),
+                Some((_, 1)) => self.ui_composer_skills_menu(ctx, editor),
+                Some((_, 2)) => self.ui_composer_slash_menu(ctx, editor),
+                _ => {}
             }
         }
         if self.composer_focus {

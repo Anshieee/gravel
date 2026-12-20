@@ -262,6 +262,14 @@ fn main() -> Result<()> {
         .map(|path| path.display().to_string())
         .unwrap_or_else(|| data_dir.join("access-token").display().to_string());
 
+    // One instance per data directory, the way T3's shell behaves: a second
+    // launch asks the window that is already open to come forward and exits,
+    // instead of starting a second copy over the same data.
+    if claim_instance(&data_dir) == InstanceClaim::Raised {
+        println!("Gravel is already running; asked the open window to come forward.");
+        return Ok(());
+    }
+
     let runtime = tokio::runtime::Builder::new_multi_thread()
         .enable_all()
         .build()
@@ -353,6 +361,69 @@ fn main() -> Result<()> {
     )
     .map_err(|error| anyhow::anyhow!("{error}"))?;
     Ok(())
+}
+
+/// Set by the instance listener when another launch asked this window to come
+/// forward. The UI thread takes it on its next frame.
+static RAISE_REQUESTED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+/// The UI's context, so the instance listener can ask for a frame. Without this
+/// the request sat in the flag until some unrelated repaint, which on an idle
+/// window means never.
+static APP_CONTEXT: std::sync::OnceLock<egui::Context> = std::sync::OnceLock::new();
+
+#[derive(PartialEq, Eq)]
+enum InstanceClaim {
+    /// This process owns the data directory and should draw the window.
+    Primary,
+    /// Another process already had it; this launch asked it to come forward.
+    Raised,
+}
+
+/// Take the data directory's instance socket. A second launch connects to the
+/// first and writes `raise`, which the first turns into a focus request. The
+/// socket is a plain Unix socket in the data directory, so it disappears with
+/// the process; a stale file left by a crash is removed before binding, and a
+/// directory that cannot be claimed at all lets the app run rather than
+/// refusing to start.
+fn claim_instance(data_dir: &std::path::Path) -> InstanceClaim {
+    use std::io::{Read, Write};
+    use std::os::unix::net::{UnixListener, UnixStream};
+    let path = data_dir.join("instance.sock");
+    let _ = std::fs::create_dir_all(data_dir);
+    if let Ok(mut stream) = UnixStream::connect(&path) {
+        let _ = stream.write_all(b"raise\n");
+        return InstanceClaim::Raised;
+    }
+    let _ = std::fs::remove_file(&path);
+    let listener = match UnixListener::bind(&path) {
+        Ok(listener) => listener,
+        Err(error) => {
+            // Someone won the race between the connect and the bind.
+            if let Ok(mut stream) = UnixStream::connect(&path) {
+                let _ = stream.write_all(b"raise\n");
+                return InstanceClaim::Raised;
+            }
+            eprintln!("instance: could not listen on {}: {error}", path.display());
+            return InstanceClaim::Primary;
+        }
+    };
+    std::thread::spawn(move || {
+        for stream in listener.incoming() {
+            let Ok(mut stream) = stream else { continue };
+            let mut buffer = [0u8; 16];
+            let _ = stream.read(&mut buffer);
+            if buffer.starts_with(b"raise") {
+                if std::env::var_os("WB_INSTANCE_DEBUG").is_some() {
+                    eprintln!("instance: another launch asked this window to come forward");
+                }
+                RAISE_REQUESTED.store(true, std::sync::atomic::Ordering::Relaxed);
+                if let Some(context) = APP_CONTEXT.get() {
+                    context.request_repaint();
+                }
+            }
+        }
+    });
+    InstanceClaim::Primary
 }
 
 /// Same default data directory as the `workbench` CLI.
@@ -15673,6 +15744,14 @@ impl egui_software_backend::App for DesktopApp {
     }
 
     fn ui(&mut self, ui: &mut egui::Ui, _backend: &mut egui_software_backend::SoftwareBackend) {
+        // Another launch asked this window to come forward.
+        let _ = APP_CONTEXT.set(ui.ctx().clone());
+        if RAISE_REQUESTED.swap(false, std::sync::atomic::Ordering::Relaxed) {
+            if std::env::var_os("WB_INSTANCE_DEBUG").is_some() {
+                eprintln!("instance: raising the open window");
+            }
+            ui.ctx().send_viewport_cmd(egui::ViewportCommand::Focus);
+        }
         let theme_ctx = ui.ctx().clone();
         if !self.fonts_installed {
             t3_theme::install_fonts(&theme_ctx);

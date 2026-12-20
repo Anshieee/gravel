@@ -1,5 +1,27 @@
 # Handover
 
+## Run 43 (Dec 21, early): one instance per data directory
+
+T3's shell is a single instance: a second launch brings the open window forward instead of
+starting a second copy over the same data. This build opened a second full window, with its
+own streams, over the same settings file.
+
+The data directory now holds an `instance.sock` Unix socket. The first launch binds it and
+listens; a later launch connects, writes `raise`, prints that Gravel is already running and
+exits. The listening process turns the message into a focus request for its window. A stale
+socket from a crash is removed before binding, a lost race between the connect and the bind
+is retried as a connect, and a directory that cannot be claimed at all lets the app run
+rather than refusing to start.
+
+One bug on the way, worth keeping: the listener set the flag but nothing asked the window for
+a frame, so on an idle window the request sat there indefinitely. The listener now keeps the
+egui context and requests a repaint with the flag.
+
+Driven: instance A opened and was the active window; minimising it moved focus away; a second
+launch of the same data directory printed "Gravel is already running; asked the open window
+to come forward", exited 0, added no window, and focus came back to A (run 43).
+
+Unit 9 still has no packaging, installer or deep links, so the row stays partial.
 ## Run 42 (Dec 21, early): the window reopens at the size it was closed at
 
 T3's desktop shell restores its window; this build opened at a fixed 1280x800 every launch,

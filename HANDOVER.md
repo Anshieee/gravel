@@ -1,5 +1,27 @@
 # Handover
 
+## Run 19 (Dec 20): guest links end to end, and the switch that turns them on
+
+Unit 18 closes on a guest flow driven through the app rather than around it.
+Settings > Labs carries T3's own Guest links row over the `guestSharingEnabled`
+setting the server already gated every guest route on; the thread menu's Share
+with a guest mints the share over a new HTTP route (the websocket-only
+`guestShare.create` was unreachable for this client) and draws the link with a
+Copy control; the guest side then redeems that exact link - invite form, 303
+with the per-share cookie, and a guest view showing the thread title, the guest's
+name and its message box.
+
+What a guest cannot do yet: hand work to the owner. T3 lists a guest's proposed
+messages in the thread with Send and Dismiss, and this build has no surface for
+them, so a guest can watch and submit while the owner cannot act on it. That is
+thread-view work, named in FUNCTIONAL-UNITS row 18 so it is not read as done.
+
+Server additions this run, both type-checked before commit: `POST
+/api/v1/threads/{id}/guest-share` (the HTTP twin of the websocket method, same
+`guestSharingEnabled` gate, credential in the link once because only its hash is
+stored) and `GET`/`POST /api/v1/settings` (the merged settings, and a one-pair
+write so a toggle never has to hold the whole blob).
+
 ## Run 18 (Dec 20): Connect is a page now, and what it says about streaming
 
 Settings > Connect draws what T3 Connect can actually see of this environment,

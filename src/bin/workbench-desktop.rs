@@ -1527,6 +1527,17 @@ enum Command {
         token: Option<String>,
         probe: bool,
     },
+    /// `GET /api/v1/settings`, and the single-pair write the Labs toggles use.
+    SettingsRead {
+        origin: Url,
+        token: Option<String>,
+    },
+    SettingsWrite {
+        origin: Url,
+        token: Option<String>,
+        key: String,
+        value: serde_json::Value,
+    },
     /// `POST /api/v1/threads/{id}/guest-share`: mint a guest link for a thread.
     GuestShare {
         origin: Url,
@@ -1651,6 +1662,12 @@ enum Msg {
         result: std::result::Result<(), String>,
     },
     GuestShare {
+        result: std::result::Result<serde_json::Value, String>,
+    },
+    SettingsRead {
+        result: std::result::Result<serde_json::Value, String>,
+    },
+    SettingsWrite {
         result: std::result::Result<serde_json::Value, String>,
     },
     ScheduleRuns {
@@ -2121,6 +2138,24 @@ fn spawn_command(
             } => {
                 let result = read_connect(&client, &origin, token.as_deref(), probe).await;
                 Msg::ConnectRead {
+                    result: result.map_err(|error| format!("{error:#}")),
+                }
+            }
+            Command::SettingsRead { origin, token } => {
+                let result = read_server_settings(&client, &origin, token.as_deref()).await;
+                Msg::SettingsRead {
+                    result: result.map_err(|error| format!("{error:#}")),
+                }
+            }
+            Command::SettingsWrite {
+                origin,
+                token,
+                key,
+                value,
+            } => {
+                let result =
+                    write_server_setting(&client, &origin, token.as_deref(), &key, value).await;
+                Msg::SettingsWrite {
                     result: result.map_err(|error| format!("{error:#}")),
                 }
             }
@@ -2955,6 +2990,48 @@ async fn write_connect_prefs(
     )
     .await?;
     Ok(())
+}
+
+async fn read_server_settings(
+    client: &Client,
+    origin: &Url,
+    token: Option<&str>,
+) -> Result<serde_json::Value> {
+    body_json(
+        send_request(
+            client,
+            Method::GET,
+            origin,
+            token,
+            "/settings".to_string(),
+            None,
+            None,
+        )
+        .await?,
+    )
+    .await
+}
+
+async fn write_server_setting(
+    client: &Client,
+    origin: &Url,
+    token: Option<&str>,
+    key: &str,
+    value: serde_json::Value,
+) -> Result<serde_json::Value> {
+    body_json(
+        send_request(
+            client,
+            Method::POST,
+            origin,
+            token,
+            "/settings".to_string(),
+            None,
+            Some(serde_json::json!({ "key": key, "value": value })),
+        )
+        .await?,
+    )
+    .await
 }
 
 async fn create_guest_share_link(
@@ -3862,12 +3939,13 @@ enum SettingsSection {
     Appearance,
     Connect,
     Access,
+    Labs,
     Diagnostics,
     Archive,
 }
 
 impl SettingsSection {
-    const ALL: [SettingsSection; 10] = [
+    const ALL: [SettingsSection; 11] = [
         SettingsSection::General,
         SettingsSection::Appearance,
         SettingsSection::Chat,
@@ -3876,6 +3954,7 @@ impl SettingsSection {
         SettingsSection::ScheduledTasks,
         SettingsSection::Connect,
         SettingsSection::Access,
+        SettingsSection::Labs,
         SettingsSection::Diagnostics,
         SettingsSection::Archive,
     ];
@@ -3890,6 +3969,7 @@ impl SettingsSection {
             SettingsSection::ScheduledTasks => "Scheduled tasks",
             SettingsSection::Connect => "Connect",
             SettingsSection::Access => "Sharing & access",
+            SettingsSection::Labs => "Labs",
             SettingsSection::Diagnostics => "Diagnostics",
             SettingsSection::Archive => "Archive",
         }
@@ -4051,6 +4131,9 @@ struct DesktopApp {
     /// The guest link minted for the open thread, with its one-time credential.
     guest_share_link: Option<String>,
     guest_share_error: Option<String>,
+    /// `GET /api/v1/settings`: the merged server settings, as the server sees them.
+    server_settings: Option<serde_json::Value>,
+    settings_error: Option<String>,
     /// `GET /api/connect/link-state`: what T3 Connect can see of this host.
     connect_link: Option<serde_json::Value>,
     /// The last reachability probe, either from link-state or a fresh check.
@@ -4274,6 +4357,8 @@ impl DesktopApp {
             access_error: None,
             guest_share_link: None,
             guest_share_error: None,
+            server_settings: None,
+            settings_error: None,
             connect_link: None,
             connect_reachability: None,
             connect_error: None,
@@ -5037,6 +5122,47 @@ impl DesktopApp {
         );
     }
 
+    fn fetch_server_settings(&mut self, ctx: &egui::Context) {
+        if self.busy("settings") || !self.ready() {
+            return;
+        }
+        let Some(origin) = self.origin.clone() else {
+            return;
+        };
+        self.pending.insert("settings");
+        self.spawn(
+            ctx,
+            Command::SettingsRead {
+                origin,
+                token: self.token.clone(),
+            },
+        );
+    }
+
+    fn set_server_setting(
+        &mut self,
+        ctx: &egui::Context,
+        key: &str,
+        value: serde_json::Value,
+    ) {
+        if self.busy("settings") || !self.ready() {
+            return;
+        }
+        let Some(origin) = self.origin.clone() else {
+            return;
+        };
+        self.pending.insert("settings");
+        self.spawn(
+            ctx,
+            Command::SettingsWrite {
+                origin,
+                token: self.token.clone(),
+                key: key.to_string(),
+                value,
+            },
+        );
+    }
+
     fn create_guest_share(&mut self, ctx: &egui::Context, thread_id: i64) {
         if self.busy("guest_share") || !self.ready() {
             return;
@@ -5691,6 +5817,26 @@ impl DesktopApp {
                             self.fetch_connect(ctx, false);
                         }
                         Err(message) => self.connect_error = Some(message),
+                    }
+                }
+                Msg::SettingsRead { result } => {
+                    self.pending.remove("settings");
+                    match result {
+                        Ok(value) => {
+                            self.server_settings = Some(value);
+                            self.settings_error = None;
+                        }
+                        Err(message) => self.settings_error = Some(message),
+                    }
+                }
+                Msg::SettingsWrite { result } => {
+                    self.pending.remove("settings");
+                    match result {
+                        Ok(value) => {
+                            self.server_settings = Some(value);
+                            self.settings_error = None;
+                        }
+                        Err(message) => self.settings_error = Some(message),
                     }
                 }
                 Msg::GuestShare { result } => {
@@ -9657,7 +9803,7 @@ fn t3_footer(
                         (
                             "More",
                             false,
-                            &[SettingsSection::Diagnostics, SettingsSection::Archive],
+                            &[SettingsSection::Labs, SettingsSection::Diagnostics, SettingsSection::Archive],
                         ),
                     ];
                     let mut first_group = true;
@@ -9704,6 +9850,9 @@ fn t3_footer(
                                 if matches!(section, SettingsSection::Connect) {
                                     self.fetch_connect(ctx, false);
                                 }
+                                if matches!(section, SettingsSection::Labs) {
+                                    self.fetch_server_settings(ctx);
+                                }
                                 if matches!(section, SettingsSection::Archive) {
                                     // The thread list omits archived threads
                                     // unless it is asked for them, so the page
@@ -9734,6 +9883,7 @@ fn t3_footer(
                         SettingsSection::ScheduledTasks => self.ui_settings_scheduled_tasks(ui, ctx),
                         SettingsSection::Access => self.ui_settings_access(ui, ctx),
                         SettingsSection::Connect => self.ui_settings_connect(ui, ctx),
+                        SettingsSection::Labs => self.ui_settings_labs(ui, ctx),
                         SettingsSection::Diagnostics => self.ui_settings_diagnostics(ui, ctx),
                             SettingsSection::Archive => self.ui_archived_page_body(ui, ctx, false),
                         }
@@ -10335,6 +10485,66 @@ fn t3_footer(
     /// that decide what leaves the host. Linking itself needs a hosted account
     /// this build does not have, so the page says that instead of drawing a
     /// Link button that could not work.
+    /// T3's Labs page (`LabsSettingsPanel.tsx`). This build has one beta
+    /// switch: guest links, which the server already gates every guest route
+    /// on. The row keeps T3's own words and says what is different here - T3
+    /// sends guests through T3 Connect, this build serves the guest page from
+    /// this host.
+    fn ui_settings_labs(&mut self, ui: &mut egui::Ui, ctx: &egui::Context) {
+        let pal = t3_theme::LIGHT;
+        if self.server_settings.is_none() && self.settings_error.is_none() && !self.busy("settings")
+        {
+            self.fetch_server_settings(ctx);
+        }
+        ui.label(
+            RichText::new("Labs")
+                .font(t3_theme::medium(15.0))
+                .color(pal.text),
+        );
+        ui.add_space(4.0);
+        ui.label(
+            RichText::new("Features still in beta on this server.")
+                .size(12.0)
+                .color(pal.text_muted),
+        );
+        ui.add_space(10.0);
+        if let Some(error) = &self.settings_error {
+            ui.colored_label(
+                Color32::from_rgb(220, 38, 38),
+                format!("Could not read the server settings: {error}"),
+            );
+            ui.add_space(8.0);
+        }
+        let mut guest_links = self
+            .server_settings
+            .as_ref()
+            .and_then(|settings| settings.get("guestSharingEnabled"))
+            .and_then(|value| value.as_bool())
+            .unwrap_or(false);
+        let before = guest_links;
+        ui.add_enabled_ui(!self.busy("settings") && self.server_settings.is_some(), |ui| {
+            ui.checkbox(&mut guest_links, RichText::new("Guest links").size(13.0));
+        });
+        ui.add_space(2.0);
+        ui.label(
+            RichText::new("Share a thread with a guest who watches it live in a browser and sends messages you approve.")
+                .size(12.0)
+                .color(pal.text_muted),
+        );
+        ui.label(
+            RichText::new("T3 sends guests through T3 Connect. This build serves the guest page from this host directly.")
+                .size(11.5)
+                .color(pal.text_muted),
+        );
+        if guest_links != before {
+            self.set_server_setting(ctx, "guestSharingEnabled", serde_json::json!(guest_links));
+        }
+        if self.busy("settings") {
+            ui.add_space(6.0);
+            ui.spinner();
+        }
+    }
+
     fn ui_settings_connect(&mut self, ui: &mut egui::Ui, ctx: &egui::Context) {
         let pal = t3_theme::LIGHT;
         if self.connect_link.is_none() && self.connect_error.is_none() && !self.busy("connect") {

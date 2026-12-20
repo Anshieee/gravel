@@ -1,5 +1,23 @@
 # Handover
 
+## Run 40 (Dec 21, early): the composer's `@` menu, on the thread's own files
+
+The second of the placeholder's three menus. Typing `@` lists the thread's working
+directory through the same route the Files tab reads (`GET /threads/{id}/files`, a listing
+rather than a file), filtered by whatever follows the `@`, and picking one writes `@path`
+into the prompt. The list is read once per thread and refreshed when the thread changes.
+
+Driven: `@` in thread 1 listed `README.md`, the only file in that fixture's root, and
+clicking it left `@README.md` in the composer (run404, run405).
+
+Named gap: the list is the working directory's root, not a recursive search - T3 searches
+the tree - and directories are not offered as a way to descend. Both are worth doing when
+the menu earns more than its root listing; the route already takes a path, so descending is
+a click handler away.
+
+The `$` and `@` menus share one rule for when they are open, so only one is up at a time:
+whichever marker was typed last wins.
+
 ## Run 39 (Dec 21, early): the composer's `$` menu, on the server's own skill list
 
 The composer's placeholder has promised `@ files, $ skills, / commands` since the composer

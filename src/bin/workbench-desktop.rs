@@ -1545,6 +1545,13 @@ enum Command {
         generation: std::sync::Arc<std::sync::atomic::AtomicU64>,
         epoch: u64,
     },
+    /// One directory of the thread's workspace (`GET /threads/{id}/files`),
+    /// read when the composer's `@` menu is first opened.
+    Files {
+        origin: Url,
+        token: Option<String>,
+        thread_id: i64,
+    },
     /// The skill catalogue (`GET /api/v1/skills`), read when the composer's `$`
     /// menu is first opened.
     Skills {
@@ -1709,6 +1716,10 @@ enum Msg {
     Usage(std::result::Result<serde_json::Value, String>),
     Update(std::result::Result<serde_json::Value, String>),
     Skills(std::result::Result<Vec<SkillInfo>, String>),
+    Files {
+        thread_id: i64,
+        result: std::result::Result<Vec<FileEntryData>, String>,
+    },
     Snapshot {
         thread_id: i64,
         result: std::result::Result<Snapshot, String>,
@@ -2132,6 +2143,17 @@ fn spawn_command(
             return;
         }
         let msg = match command {
+            Command::Files {
+                origin,
+                token,
+                thread_id,
+            } => {
+                let result = get_file_entries(&client, &origin, token.as_deref(), thread_id).await;
+                Msg::Files {
+                    thread_id,
+                    result: result.map_err(|error| format!("{error:#}")),
+                }
+            }
             Command::Skills { origin, token } => {
                 let result = get_skills(&client, &origin, token.as_deref()).await;
                 Msg::Skills(result.map_err(|error| format!("{error:#}")))
@@ -2685,11 +2707,11 @@ fn spawn_command(
     });
 }
 
-/// The `$` token being typed at the end of the composer: where it starts and
-/// what has been typed after the `$`. None when the caret is not in such a
-/// token, which is what keeps the menu closed while ordinary text is typed.
-fn skills_token(text: &str) -> Option<(usize, String)> {
-    let start = text.rfind('$')?;
+/// The `@` or `$` token being typed at the end of the composer: where it starts
+/// and what has been typed after the marker. None when the caret is not in such
+/// a token, which is what keeps the menus closed while ordinary text is typed.
+fn mention_token(text: &str, marker: char) -> Option<(usize, String)> {
+    let start = text.rfind(marker)?;
     let after = &text[start + 1..];
     if after.contains(char::is_whitespace) {
         return None;
@@ -3156,6 +3178,20 @@ async fn get_terminal_session(
         .await?,
     )
     .await
+}
+
+/// The thread's working directory, for the composer's `@` menu. The same route
+/// the Files tab reads, asking for a listing rather than a file.
+async fn get_file_entries(
+    client: &Client,
+    origin: &Url,
+    token: Option<&str>,
+    thread_id: i64,
+) -> Result<Vec<FileEntryData>> {
+    match get_file_content(client, origin, token, thread_id, "", false).await? {
+        FileContentData::Directory { entries } => Ok(entries),
+        FileContentData::File { .. } => Ok(Vec::new()),
+    }
 }
 
 /// `GET /api/v1/skills`: the skills the composer's `$` menu offers.
@@ -4510,6 +4546,11 @@ struct DesktopApp {
     /// been asked for yet.
     skills: Vec<SkillInfo>,
     skills_fetched: bool,
+    /// The thread's root listing behind the composer's `@` menu, the thread it
+    /// belongs to, and whether it has been asked for yet.
+    composer_files_list: Vec<FileEntryData>,
+    composer_files_thread: Option<i64>,
+    composer_files_fetched: bool,
     /// The thread whose terminal stream is open, if any.
     streamed_terminal: Option<i64>,
     terminal_retry_at: Option<Instant>,
@@ -4799,6 +4840,9 @@ impl DesktopApp {
             stream_generation: std::sync::Arc::new(std::sync::atomic::AtomicU64::new(0)),
             skills: Vec::new(),
             skills_fetched: false,
+            composer_files_list: Vec::new(),
+            composer_files_thread: None,
+            composer_files_fetched: false,
             streamed_terminal: None,
             terminal_retry_at: None,
             terminal_generation: std::sync::Arc::new(std::sync::atomic::AtomicU64::new(0)),
@@ -6198,6 +6242,15 @@ impl DesktopApp {
                         self.streamed_thread = None;
                         self.stream_retry_at = Some(Instant::now() + Duration::from_secs(10));
                         ctx.request_repaint();
+                    }
+                }
+                Msg::Files { thread_id, result } => {
+                    self.pending.remove("files");
+                    self.composer_files_fetched = true;
+                    self.composer_files_thread = Some(thread_id);
+                    match result {
+                        Ok(entries) => self.composer_files_list = entries,
+                        Err(message) => self.set_error(message),
                     }
                 }
                 Msg::Skills(result) => {
@@ -14796,11 +14849,107 @@ fn t3_accent_button(ui: &mut egui::Ui, label: &str, pal: &t3_theme::Palette) -> 
     /// and the working directory stay under the composer, so the place a prompt
     /// will run is visible where the prompt is written instead of only in the
     /// header. Nothing is drawn before the thread has a run to its name.
+    /// T3's composer `@` menu: typing `@` lists the thread's files and picking
+    /// one writes its path into the prompt. The list is the thread's own working
+    /// directory, read once per thread through the Files tab's route.
+    fn ui_composer_files_menu(&mut self, ctx: &egui::Context, editor: egui::Rect) {
+        let Some(thread_id) = self.selected_thread else {
+            return;
+        };
+        let Some((start, query)) = mention_token(&self.composer, '@') else {
+            return;
+        };
+        if !self.composer_edit_focused {
+            let stored = ctx.data(|d| {
+                d.get_temp::<egui::Rect>(egui::Id::new("composer_files_menu_rect"))
+            });
+            let hovering = ctx
+                .pointer_hover_pos()
+                .is_some_and(|pointer| stored.is_some_and(|rect| rect.contains(pointer)));
+            if !hovering {
+                return;
+            }
+        }
+        if (!self.composer_files_fetched || self.composer_files_thread != Some(thread_id))
+            && !self.busy("files")
+        {
+            if let Some(origin) = self.origin.clone() {
+                self.pending.insert("files");
+                self.spawn(
+                    ctx,
+                    Command::Files {
+                        origin,
+                        token: self.token.clone(),
+                        thread_id,
+                    },
+                );
+            }
+        }
+        let query = query.to_lowercase();
+        let matches: Vec<FileEntryData> = self
+            .composer_files_list
+            .iter()
+            .filter(|entry| !entry.directory)
+            .filter(|entry| {
+                query.is_empty()
+                    || entry.path.to_lowercase().contains(&query)
+                    || entry.name.to_lowercase().contains(&query)
+            })
+            .take(8)
+            .cloned()
+            .collect();
+        if matches.is_empty() {
+            return;
+        }
+        let pal = t3_theme::palette();
+        let mut picked: Option<String> = None;
+        let height = 12.0 + matches.len() as f32 * 22.0;
+        let area = egui::Area::new(egui::Id::new("composer_files_menu"))
+            .order(egui::Order::Foreground)
+            .fixed_pos(egui::pos2(editor.left(), editor.top() - 8.0 - height))
+            .show(ctx, |ui| {
+                egui::Frame::NONE
+                    .fill(pal.card)
+                    .stroke(egui::Stroke::new(1.0, pal.hairline))
+                    .corner_radius(egui::CornerRadius::same(pal.radius_card))
+                    .inner_margin(egui::Margin::same(6))
+                    .show(ui, |ui| {
+                        ui.set_min_width(320.0);
+                        for entry in &matches {
+                            let response = ui.add(
+                                egui::Button::new(
+                                    RichText::new(&entry.path).size(12.5).color(pal.text),
+                                )
+                                .fill(Color32::TRANSPARENT)
+                                .stroke(egui::Stroke::NONE)
+                                .min_size(egui::vec2(ui.available_width(), 0.0)),
+                            );
+                            if response.clicked() {
+                                picked = Some(entry.path.clone());
+                            }
+                        }
+                    });
+            });
+        ctx.data_mut(|d| {
+            d.insert_temp(egui::Id::new("composer_files_menu_rect"), area.response.rect)
+        });
+        if let Some(path) = picked {
+            let rest = self.composer[start..].to_owned();
+            let after = rest
+                .find(char::is_whitespace)
+                .map_or_else(String::new, |index| rest[index..].to_owned());
+            self.composer = format!("{}{}@{path}{}", &self.composer[..start], "", after);
+            if !self.composer.ends_with(' ') && after.is_empty() {
+                self.composer.push(' ');
+            }
+        }
+    }
+
     /// T3's composer `$` menu: typing `$` opens the skill list, and the token
     /// after it filters by name and description. Picking one writes the skill's
     /// name into the composer where the token was, so the prompt carries it.
     fn ui_composer_skills_menu(&mut self, ctx: &egui::Context, editor: egui::Rect) {
-        let Some((start, query)) = skills_token(&self.composer) else {
+        let Some((start, query)) = mention_token(&self.composer, '$') else {
             return;
         };
         // A click outside the editor clears its focus before the click is
@@ -15311,7 +15460,14 @@ fn t3_accent_button(ui: &mut egui::Ui, label: &str, pal: &t3_theme::Palette) -> 
         // The `$` menu hangs off the editor's own rect and only while the editor
         // has the caret, so it never floats over a transcript the user is reading.
         if let Some(editor) = composer_edit_rect {
-            self.ui_composer_skills_menu(ctx, editor);
+            // One menu at a time: whichever marker is the last thing typed wins.
+            let at = self.composer.rfind('@');
+            let dollar = self.composer.rfind('$');
+            match (at, dollar) {
+                (Some(a), Some(d)) if a > d => self.ui_composer_files_menu(ctx, editor),
+                (Some(_), None) => self.ui_composer_files_menu(ctx, editor),
+                _ => self.ui_composer_skills_menu(ctx, editor),
+            }
         }
         if self.composer_focus {
             edit_response.request_focus();

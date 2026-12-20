@@ -365,6 +365,10 @@ impl Server {
             .route("/api/v1/threads/{id}/send", post(send_json))
             .route("/api/v1/threads/{id}/delegate", post(delegate_json))
             .route("/api/v1/threads/{id}/guest-share", post(create_guest_share_json))
+            .route(
+                "/api/v1/settings",
+                get(server_settings_read_json).post(server_settings_write_json),
+            )
             .route("/api/v1/threads/{id}/queue/start", post(start_queue_json))
             .route(
                 "/api/v1/threads/{id}/queue/{prompt_id}/remove",
@@ -3638,6 +3642,43 @@ async fn create_guest_share_json(
         "url": format!("/guest?share={}&credential={}", created.id, created.credential),
         "shareId": created.id,
     })))
+}
+
+/// `GET /api/v1/settings`: the merged server settings, the same object the
+/// settings UI reads. `POST` takes one `{key, value}` pair and merges it, so a
+/// single toggle can be written without the caller holding the whole blob.
+async fn server_settings_read_json(State(app): State<App>) -> WebResult<Json<serde_json::Value>> {
+    let settings = crate::ws::merged_server_settings(&app).map_err(ApiError::bad)?;
+    Ok(Json(settings))
+}
+
+#[derive(Deserialize)]
+struct ServerSettingPatch {
+    key: String,
+    value: serde_json::Value,
+}
+
+async fn server_settings_write_json(
+    State(app): State<App>,
+    Json(patch): Json<ServerSettingPatch>,
+) -> WebResult<Json<serde_json::Value>> {
+    if patch.key.trim().is_empty() || patch.key.starts_with("__") {
+        return Err(ApiError::bad("That setting cannot be written here."));
+    }
+    let mut stored: serde_json::Map<String, serde_json::Value> = app
+        .store
+        .server_settings_json()
+        .map_err(|error| ApiError::bad(error.to_string()))?
+        .and_then(|text| serde_json::from_str(&text).ok())
+        .unwrap_or_default();
+    stored.insert(patch.key.trim().to_string(), patch.value);
+    let text = serde_json::to_string(&serde_json::Value::Object(stored))
+        .map_err(|error| ApiError::bad(error.to_string()))?;
+    app.store
+        .set_server_settings_json(&text)
+        .map_err(|error| ApiError::bad(error.to_string()))?;
+    let settings = crate::ws::merged_server_settings(&app).map_err(ApiError::bad)?;
+    Ok(Json(settings))
 }
 
 async fn cancel_json(

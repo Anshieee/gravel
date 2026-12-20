@@ -1,5 +1,28 @@
 # Handover
 
+## Run 35 (Dec 20, late): General's time format row, driven
+
+General > Display carries T3's Time format row under Language: a menu button reading
+System default, with System default / 12-hour / 24-hour, and T3's own sentence
+("System default follows your browser or OS clock preference."). The choice reaches the
+message footer's stamp through the same `format_clock` the transcript already used for
+`5:33 PM`.
+
+Driven inside one session (run384): hovering the `second` bubble in Thread #1 shows
+`yesterday at 8:28 AM`; picking 24-hour in General, coming back and hovering the same
+bubble shows `yesterday at 08:28`. The value is saved to `desktop-settings.json` on the
+click, like every other row on the page, so it survives a restart. The parity harness
+gives each run a fresh HOME and XDG dirs, which is why a before-and-after like this has to
+be captured in a single run - a setting read back in a later run would be the default
+again and look broken.
+
+Two things to know about the row. The button's glyph is the text chevron `▾`, and egui's
+bundled font has no glyph for it, so it draws a small box where T3 draws a Lucide
+chevron-down - the same box the Navigation entries button beside it draws. Cosmetic, and
+worth a drawn icon the next time icons are touched. And the format only reaches the
+transcript's footer stamp and day-aware dates; the Recent runs table keeps its fixed
+`2026-12-19 08:45:36 UTC` form, which is a separate format in T3 too.
+
 ## Run 34 (Dec 20, late): glass opacity on the floating surfaces
 
 Appearance has T3's glass opacity row: slider 40..100, default 80, T3's wording

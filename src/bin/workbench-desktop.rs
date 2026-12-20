@@ -9521,7 +9521,10 @@ fn format_clock(ts: i64) -> String {
         other => other,
     };
     let suffix = if hour24 < 12 { "AM" } else { "PM" };
-    let time = format!("{hour}:{minute:02} {suffix}");
+    let time = match TIMESTAMP_FORMAT.load(std::sync::atomic::Ordering::Relaxed) {
+        2 => format!("{hour24:02}:{minute:02}"),
+        _ => format!("{hour}:{minute:02} {suffix}"),
+    };
     // T3's day-aware stamp (apps/web/src/timestampFormat.ts:271-291,
     // `formatDayAwareTimestamp`): the bare time for today and for anything not
     // in the past, `yesterday at 5:33 PM` for the previous calendar day, and
@@ -10320,6 +10323,39 @@ fn t3_footer(
         ui.add_space(4.0);
         ui.label(
             RichText::new("System default follows your OS language.")
+                .size(12.0)
+                .color(pal.text_muted),
+        );
+        ui.add_space(12.0);
+        // T3's `timestampFormat`, under General > Display beside the language.
+        ui.horizontal(|ui| {
+            ui.label(RichText::new("Time format").size(13.0).color(pal.text));
+            ui.add_space(12.0);
+            let current = match self.desk.timestamp_format.as_str() {
+                "12-hour" => "12-hour",
+                "24-hour" => "24-hour",
+                _ => "System default",
+            };
+            ui.menu_button(format!("{current}  \u{25be}"), |ui| {
+                for (value, label) in [
+                    ("locale", "System default"),
+                    ("12-hour", "12-hour"),
+                    ("24-hour", "24-hour"),
+                ] {
+                    if ui
+                        .selectable_label(self.desk.timestamp_format == value, label)
+                        .clicked()
+                    {
+                        self.desk.timestamp_format = value.to_owned();
+                        self.desk.save();
+                        ui.close_menu();
+                    }
+                }
+            });
+        });
+        ui.add_space(4.0);
+        ui.label(
+            RichText::new("System default follows your browser or OS clock preference.")
                 .size(12.0)
                 .color(pal.text_muted),
         );
@@ -14665,6 +14701,10 @@ impl egui_software_backend::App for DesktopApp {
         // next time it was moved.
         t3_theme::set_contrast(self.desk.contrast / 100.0);
         t3_theme::set_glass_opacity(self.desk.glass_opacity);
+        TIMESTAMP_FORMAT.store(
+            timestamp_format_code(&self.desk.timestamp_format),
+            std::sync::atomic::Ordering::Relaxed,
+        );
         let animation = self.desk.panel_animation_ms.min(400) as f32 / 1000.0;
         theme_ctx.style_mut(|style| style.animation_time = animation);
         t3_theme::apply(&theme_ctx, &t3_theme::palette());
@@ -15031,6 +15071,20 @@ fn mutate_probe(line: String) {
 /// out of single-line edits on Enter, which is the signal used here).
 /// Desktop-local settings. T3 stores these in the browser; this build keeps
 /// them in a JSON file beside the server's data directory.
+/// T3's `timestampFormat`: 0 = locale (what this build already did), 1 = 12-hour,
+/// 2 = 24-hour. A global because the timestamp formatter is a plain function
+/// called from deep inside the transcript, where threading the settings would
+/// touch every call site.
+static TIMESTAMP_FORMAT: std::sync::atomic::AtomicU8 = std::sync::atomic::AtomicU8::new(0);
+
+fn timestamp_format_code(value: &str) -> u8 {
+    match value {
+        "12-hour" => 1,
+        "24-hour" => 2,
+        _ => 0,
+    }
+}
+
 #[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
 struct DesktopSettings {
     /// Upstream `inAppNotificationsEnabled`. Default on, which is T3's.
@@ -15102,6 +15156,13 @@ struct DesktopSettings {
     /// surfaces are, read by the theme when it builds the window fill.
     #[serde(default = "default_glass_opacity")]
     glass_opacity: f32,
+    /// Upstream `timestampFormat`: `locale`, `12-hour` or `24-hour`.
+    #[serde(default = "default_timestamp_format")]
+    timestamp_format: String,
+}
+
+fn default_timestamp_format() -> String {
+    "locale".to_owned()
 }
 
 fn default_glass_opacity() -> f32 {
@@ -15159,6 +15220,7 @@ impl Default for DesktopSettings {
             contrast: default_contrast(),
             panel_animation_ms: 0,
             glass_opacity: default_glass_opacity(),
+            timestamp_format: default_timestamp_format(),
         }
     }
 }

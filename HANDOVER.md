@@ -1,5 +1,24 @@
 # Handover
 
+## Run 32 (Dec 20, night): panel animation duration, wired but not yet driven
+
+Appearance gained T3's panel animation row: a slider 0..400 ms in steps of 25, with
+T3's description ("Set how fast panels open and close."). The value is fed to
+egui's own animation time every frame (`style.animation_time`), so it changes how
+fast menus and panels open rather than storing a number nothing reads. Default 0,
+which is T3's default. Build clean.
+
+Not yet driven, and therefore not credited: the harness screenshots half a second
+after a click, which is longer than the 400 ms the setting can produce, so a still
+frame cannot show the difference between 0 ms and 400 ms. Proving it needs a step
+that captures immediately after the press - the next run should add `fast:x,y`
+(click, screenshot with no wait) and compare a menu opened at 0 ms against the same
+menu opened at 400 ms, where the popup should still be fading in.
+
+Appearance now has eight of T3's eighteen controls once this one is driven:
+contrast, panel animation duration, theme, chat width, sidebar row layout, effort
+display, thread details, composer context strip.
+
 ## Run 31 (Dec 20, night): contrast moves the palette itself
 
 Appearance opens with T3's first row: a Contrast slider, 0..100, neutral at 50,

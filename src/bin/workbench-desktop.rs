@@ -11347,6 +11347,28 @@ fn t3_footer(
                 .color(pal.text_muted),
         );
         ui.add_space(14.0);
+        // T3's row pairs the slider with a "N ms" readout and a live preview;
+        // the preview here is the readout, and the effect is egui's own
+        // animation time, so menus and panels open at the speed it sets.
+        ui.label(RichText::new("Panel animation duration").strong());
+        ui.add_space(6.0);
+        ui.horizontal(|ui| {
+            let mut ms = self.desk.panel_animation_ms as f32;
+            if ui
+                .add(egui::Slider::new(&mut ms, 0.0..=400.0).step_by(25.0).suffix(" ms"))
+                .changed()
+            {
+                self.desk.panel_animation_ms = ms.round() as u32;
+                self.desk.save();
+            }
+        });
+        ui.add_space(2.0);
+        ui.label(
+            RichText::new("Set how fast panels open and close.")
+                .size(11.5)
+                .color(pal.text_muted),
+        );
+        ui.add_space(14.0);
         ui.label(RichText::new("Theme").strong());
         ui.add_space(4.0);
         ui.label(
@@ -14598,6 +14620,8 @@ impl egui_software_backend::App for DesktopApp {
         // or a slider position restored from disk would only take effect the
         // next time it was moved.
         t3_theme::set_contrast(self.desk.contrast / 100.0);
+        let animation = self.desk.panel_animation_ms.min(400) as f32 / 1000.0;
+        theme_ctx.style_mut(|style| style.animation_time = animation);
         t3_theme::apply(&theme_ctx, &t3_theme::palette());
         let ctx: &egui::Context = ui.ctx();
         if std::env::var_os("WB_INPUT_DEBUG").is_some() {
@@ -15024,6 +15048,11 @@ struct DesktopSettings {
     /// itself - ink and hairlines - not kept as a flag that changes nothing.
     #[serde(default = "default_contrast")]
     contrast: f32,
+    /// Upstream `panelAnimationDurationMs`: 0..400, default 0. Fed to egui's
+    /// own animation time, so it changes how fast panels open and close rather
+    /// than storing a number nothing reads.
+    #[serde(default)]
+    panel_animation_ms: u32,
 }
 
 fn default_contrast() -> f32 {
@@ -15075,6 +15104,7 @@ impl Default for DesktopSettings {
             hidden_nav_entries: Vec::new(),
             persist_composer_context_strip: false,
             contrast: default_contrast(),
+            panel_animation_ms: 0,
         }
     }
 }

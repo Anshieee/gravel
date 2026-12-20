@@ -1,5 +1,32 @@
 # Handover
 
+## Run 37 (Dec 21, early): the transcript streams instead of polling
+
+Correction to an earlier note in this file: the server has had a thread event stream all
+along - `GET /api/v1/threads/{id}/events` (server.rs:382), SSE, subscribing to the app's
+broadcast of thread ids, one `snapshot` event on connect and one per store mutation for that
+thread, with keep-alive. Nothing on the server side needed writing. What was missing was the
+client: it polled every 2 s while a thread ran and every 5 s idle, and never opened the
+route.
+
+The client opens it now. `Command::Subscribe` is handled before the one-message command
+match, because it reports many times: `stream_thread_events` reads the SSE body a chunk at a
+time, cuts it on the blank line that ends an event, and posts each snapshot through the same
+`Msg::Snapshot` the polling fetch produced, so every consumer of a snapshot is unchanged.
+Polling became the watchdog: while the stream is open the timer only fires after 12 s of
+silence, a closed stream puts the row back on the poll interval and retries after 10 s, and a
+generation counter stops the stream for a thread the user has left.
+
+Driven: run390 delivered `messages=37` and `38` with `status=running` as the transcript
+updated, then showed the first real defect - `operation timed out` at about thirty seconds,
+because reqwest's client-wide 30 second timeout applies to the whole response body. A
+per-request timeout replaces it on this route (six hours; the server's keep-alive is what
+detects a dead connection). Run391 then ran 56 seconds with the stream open throughout: two
+streamed snapshots and a single watchdog poll, and no closure.
+
+Worth knowing for the next unit-6 piece: the same client-wide timeout would cut the
+terminal's SSE stream too, if anything ever reads it; nothing does yet, the terminal still
+polls.
 ## Run 36 (Dec 21, early): General's project order row, driven
 
 General > Sidebar carries T3's Project order row (Manual / Created at / Last user

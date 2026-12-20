@@ -15,9 +15,11 @@
 //! next frame. Requests are single-flight per kind (polling included) via a
 //! pending-key set, so a slow server cannot pile up duplicate work.
 //!
-//! Transcript updates use polling of `GET /threads/{id}` (the server also
-//! offers an SSE stream at `/threads/{id}/events`, but polling reconnects
-//! trivially after errors and matches the web transcript's refresh model).
+//! Transcript updates follow the server's SSE stream at
+//! `GET /threads/{id}/events`, which sends a snapshot on connect and one per
+//! change to that thread. Polling of `GET /threads/{id}` remains as the
+//! watchdog (12 s of silence while streaming) and as the fallback when the
+//! stream closes; it is the only source when the stream cannot be opened.
 //!
 //! Besides the transcript, each thread has workspace tabs backed by the
 //! server's JSON APIs: Git status/diff with explicit stage/commit/push,
@@ -94,6 +96,12 @@ const MAX_RESPONSE_BYTES: usize = 16 * 1024 * 1024;
 const POLL_RUNNING: Duration = Duration::from_secs(2);
 const POLL_IDLE: Duration = Duration::from_secs(5);
 const POLL_THREADS: Duration = Duration::from_secs(10);
+/// While the event stream is open the timer only guards against a stream that
+/// has gone quiet, so it is slower than any poll interval was.
+const STREAM_WATCHDOG: Duration = Duration::from_secs(12);
+/// The event stream's own request timeout: long enough that the client's
+/// default never cuts a healthy stream, short enough to end a hung one.
+const STREAM_REQUEST_TIMEOUT: Duration = Duration::from_secs(6 * 60 * 60);
 const POLL_TERMINAL: Duration = Duration::from_secs(2);
 /// Mirrors the server's terminal input/command limits in `panels.rs`.
 const MAX_TERMINAL_INPUT_BYTES: usize = 16_384;
@@ -1491,6 +1499,16 @@ enum Command {
         token: Option<String>,
         thread_id: i64,
     },
+    /// The server's event stream for one thread (`/threads/{id}/events`).
+    /// Unlike every other command this one reports many times, so it is handled
+    /// before the one-message match in `spawn_command`.
+    Subscribe {
+        origin: Url,
+        token: Option<String>,
+        thread_id: i64,
+        generation: std::sync::Arc<std::sync::atomic::AtomicU64>,
+        epoch: u64,
+    },
     Mutate {
         origin: Url,
         token: Option<String>,
@@ -1642,6 +1660,12 @@ enum Msg {
     Snapshot {
         thread_id: i64,
         result: std::result::Result<Snapshot, String>,
+    },
+    /// The thread's stream ended (or never opened). The app falls back to
+    /// polling and retries the stream after a pause.
+    StreamClosed {
+        thread_id: i64,
+        reason: String,
     },
     Mutation {
         kind: MutationKind,
@@ -1815,6 +1839,100 @@ async fn ws_rpc_call(
     }
 }
 
+/// Follow the server's thread event stream (`GET /api/v1/threads/{id}/events`)
+/// and report every snapshot it sends. The server sends one snapshot on
+/// subscribe and one per change to that thread, so a run's messages arrive as
+/// they are written instead of on the next poll. When the stream ends - a
+/// dropped connection, a restarted server, an expired session - the app is told
+/// and falls back to polling until it retries.
+async fn stream_thread_events(
+    client: &Client,
+    origin: &Url,
+    token: Option<&str>,
+    thread_id: i64,
+    generation: std::sync::Arc<std::sync::atomic::AtomicU64>,
+    epoch: u64,
+    tx: &Sender<Msg>,
+    ctx: &egui::Context,
+) {
+    // The client's default 30 second timeout applies to the whole response
+    // body, which for a stream means the connection is cut half a minute in -
+    // observed as `operation timed out` on the first run of this reader. A
+    // per-request timeout replaces it; the server's keep-alives are what
+    // actually detect a dead connection.
+    let reason = match send_request_multi(
+        client,
+        Method::GET,
+        origin,
+        token,
+        format!("/threads/{thread_id}/events"),
+        Vec::new(),
+        None,
+        Some(STREAM_REQUEST_TIMEOUT),
+    )
+    .await
+    {
+        Ok(response) => match follow_event_stream(response, thread_id, &generation, epoch, tx, ctx)
+            .await
+        {
+            Ok(()) => "the stream ended".to_owned(),
+            Err(error) => format!("{error:#}"),
+        },
+        Err(error) => format!("{error:#}"),
+    };
+    let _ = tx.send(Msg::StreamClosed { thread_id, reason });
+    ctx.request_repaint();
+}
+
+/// Read an SSE body a chunk at a time and hand every `snapshot` event to the
+/// app. A chunk is not a frame, so the text is buffered and cut on the blank
+/// line that ends an event; keep-alive comments carry no `data:` line and fall
+/// through. The generation counter lets a stream for a thread the user has left
+/// stop instead of running for the life of the app.
+async fn follow_event_stream(
+    mut response: reqwest::Response,
+    thread_id: i64,
+    generation: &std::sync::atomic::AtomicU64,
+    epoch: u64,
+    tx: &Sender<Msg>,
+    ctx: &egui::Context,
+) -> Result<()> {
+    let mut buffer = String::new();
+    while let Some(chunk) = response.chunk().await? {
+        if generation.load(std::sync::atomic::Ordering::Relaxed) != epoch {
+            return Ok(());
+        }
+        buffer.push_str(&String::from_utf8_lossy(&chunk));
+        while let Some(end) = buffer.find("\n\n") {
+            let block = buffer[..end].to_owned();
+            buffer.drain(..end + 2);
+            for line in block.lines() {
+                let Some(data) = line.strip_prefix("data:") else {
+                    continue;
+                };
+                let data = data.trim();
+                if data.is_empty() {
+                    continue;
+                }
+                let snapshot: Snapshot = serde_json::from_str(data)?;
+                if std::env::var_os("WB_STREAM_DEBUG").is_some() {
+                    eprintln!(
+                        "stream: snapshot thread={thread_id} messages={} status={}",
+                        snapshot.messages.len(),
+                        snapshot.thread.status
+                    );
+                }
+                let _ = tx.send(Msg::Snapshot {
+                    thread_id,
+                    result: Ok(snapshot),
+                });
+                ctx.request_repaint();
+            }
+        }
+    }
+    Ok(())
+}
+
 /// Run one command on the background runtime and report back. The egui
 /// context is woken so the result is applied on the very next frame.
 fn spawn_command(
@@ -1825,7 +1943,29 @@ fn spawn_command(
     command: Command,
 ) {
     handle.spawn(async move {
+        if let Command::Subscribe {
+            origin,
+            token,
+            thread_id,
+            generation,
+            epoch,
+        } = &command
+        {
+            stream_thread_events(
+                &client,
+                origin,
+                token.as_deref(),
+                *thread_id,
+                generation.clone(),
+                *epoch,
+                &tx,
+                &ctx,
+            )
+            .await;
+            return;
+        }
         let msg = match command {
+            Command::Subscribe { .. } => unreachable!("the thread stream reports on its own"),
             Command::Connect {
                 origin,
                 typed_token,
@@ -4152,6 +4292,13 @@ struct DesktopApp {
     snapshot: Option<Snapshot>,
     last_snapshot_at: Option<Instant>,
     last_threads_at: Option<Instant>,
+    /// The thread whose event stream is open, if any. Polling is the watchdog
+    /// while this is set and the only source when it is not.
+    streamed_thread: Option<i64>,
+    /// The stream may be retried once this instant has passed.
+    stream_retry_at: Option<Instant>,
+    /// Bumped on every subscribe so a stream for an abandoned thread stops.
+    stream_generation: std::sync::Arc<std::sync::atomic::AtomicU64>,
     run_diff: Option<RunDiffData>,
     /// The pull request's patch, once its diff has been opened.
     pull_diff: Option<(i64, String)>,
@@ -4432,6 +4579,9 @@ impl DesktopApp {
             snapshot: None,
             last_snapshot_at: None,
             last_threads_at: None,
+            streamed_thread: None,
+            stream_retry_at: None,
+            stream_generation: std::sync::Arc::new(std::sync::atomic::AtomicU64::new(0)),
             run_diff: None,
             pull_diff: None,
             pull_diff_error: None,
@@ -5024,6 +5174,9 @@ impl DesktopApp {
             return;
         };
         self.pending.insert("snapshot");
+        if std::env::var_os("WB_STREAM_DEBUG").is_some() {
+            eprintln!("poll: snapshot thread={thread_id}");
+        }
         self.last_snapshot_at = Some(Instant::now());
         self.spawn(
             ctx,
@@ -5817,6 +5970,16 @@ impl DesktopApp {
                         Err(message) => self.set_error(message),
                     }
                 }
+                Msg::StreamClosed { thread_id, reason } => {
+                    if std::env::var_os("WB_STREAM_DEBUG").is_some() {
+                        eprintln!("stream: thread {thread_id} closed: {reason}");
+                    }
+                    if self.streamed_thread == Some(thread_id) {
+                        self.streamed_thread = None;
+                        self.stream_retry_at = Some(Instant::now() + Duration::from_secs(10));
+                        ctx.request_repaint();
+                    }
+                }
                 Msg::Threads(result) => {
                     self.pending.remove("threads");
                     self.last_threads_at = Some(Instant::now());
@@ -6398,17 +6561,46 @@ impl DesktopApp {
         if !self.ready() || self.busy("snapshot") {
             return;
         }
-        let interval = self
-            .snapshot
-            .as_ref()
-            .filter(|snapshot| snapshot.thread.id == thread_id)
-            .map_or(Duration::ZERO, |snapshot| {
-                if snapshot.thread.status == "running" || !snapshot.queue.is_empty() {
-                    POLL_RUNNING
-                } else {
-                    POLL_IDLE
-                }
-            });
+        // The stream is the primary source. Subscribe when the thread changes,
+        // and again after a closed stream's pause has passed.
+        let retry_ready = self
+            .stream_retry_at
+            .is_none_or(|at| Instant::now() >= at);
+        if self.streamed_thread != Some(thread_id) && retry_ready {
+            if let Some(origin) = self.origin.clone() {
+                let epoch = self
+                    .stream_generation
+                    .fetch_add(1, std::sync::atomic::Ordering::Relaxed)
+                    + 1;
+                self.streamed_thread = Some(thread_id);
+                self.stream_retry_at = None;
+                self.spawn(
+                    ctx,
+                    Command::Subscribe {
+                        origin,
+                        token: self.token.clone(),
+                        thread_id,
+                        generation: self.stream_generation.clone(),
+                        epoch,
+                    },
+                );
+            }
+        }
+        let streaming = self.streamed_thread == Some(thread_id);
+        let interval = if streaming {
+            STREAM_WATCHDOG
+        } else {
+            self.snapshot
+                .as_ref()
+                .filter(|snapshot| snapshot.thread.id == thread_id)
+                .map_or(Duration::ZERO, |snapshot| {
+                    if snapshot.thread.status == "running" || !snapshot.queue.is_empty() {
+                        POLL_RUNNING
+                    } else {
+                        POLL_IDLE
+                    }
+                })
+        };
         let due = self
             .last_snapshot_at
             .is_none_or(|last| last.elapsed() >= interval);

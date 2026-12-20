@@ -267,6 +267,11 @@ try:
             tail = [l for l in LOG if any(k in l for k in WATCH)][-3:]
         for l in tail:
             print("   ", l[:200], flush=True)
+    stream = [l for l in list(LOG) if l.startswith("stream:") or l.startswith("poll:")]
+    if stream:
+        print("stream log (%d lines):" % len(stream), flush=True)
+        for l in stream[-40:]:
+            print("   ", l[:200], flush=True)
     fails = [l for l in list(LOG) if "RECT-INVARIANT-FAIL" in l]
     print("invariant failures:", len(fails), flush=True)
 finally:

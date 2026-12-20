@@ -9762,6 +9762,35 @@ fn t3_footer_icon(
     resp.clicked()
 }
 
+/// A menu button with T3's chevron-down. egui's bundled font carries no glyph
+/// for the text chevron, so the button drew a hollow box where T3 draws a Lucide
+/// chevron-down - the one visible defect on three settings rows. The trailing
+/// spaces in the label keep the room, and the chevron is painted into it: 8 px
+/// wide, 4 px tall, 1.4 px stroke, the same shape as the triangle egui's own
+/// combo box draws beside it.
+fn chevron_menu_button(
+    ui: &mut egui::Ui,
+    label: &str,
+    add: impl FnOnce(&mut egui::Ui),
+) -> egui::Response {
+    let inner = ui.menu_button(format!("{label}   "), add);
+    let rect = inner.response.rect;
+    let ink = t3_theme::palette().text_muted;
+    let cx = rect.right() - 10.0;
+    let cy = rect.center().y + 0.5;
+    let stroke = egui::Stroke::new(1.4, ink);
+    let painter = ui.painter();
+    painter.line_segment(
+        [egui::pos2(cx - 4.0, cy - 2.0), egui::pos2(cx, cy + 2.0)],
+        stroke,
+    );
+    painter.line_segment(
+        [egui::pos2(cx, cy + 2.0), egui::pos2(cx + 4.0, cy - 2.0)],
+        stroke,
+    );
+    inner.response
+}
+
 /// T3's message footer row, measured off its frames in
 /// `scripts/parity/FOOTERS.md`. The assistant row is left-aligned to the
 /// transcript column and reads copy, branch, time; the user row hangs off the
@@ -10297,7 +10326,7 @@ fn t3_footer(
                 "updated_at" => "Last user message",
                 _ => "Manual",
             };
-            ui.menu_button(format!("{current}  \u{25be}"), |ui| {
+            Self::chevron_menu_button(ui, current, |ui| {
                 for (value, label) in [
                     ("manual", "Manual"),
                     ("created_at", "Created at"),
@@ -10420,7 +10449,7 @@ fn t3_footer(
                 "24-hour" => "24-hour",
                 _ => "System default",
             };
-            ui.menu_button(format!("{current}  \u{25be}"), |ui| {
+            Self::chevron_menu_button(ui, current, |ui| {
                 for (value, label) in [
                     ("locale", "System default"),
                     ("12-hour", "12-hour"),
@@ -10463,7 +10492,7 @@ fn t3_footer(
             // not open on a click (the Language row and every other ComboBox in
             // Settings behaves the same), and T3's control is a button that
             // opens a menu of checkbox items anyway.
-            let nav_menu = ui.menu_button(format!("{visible} of {} on  \u{25be}", entries.len()), |ui| {
+            let nav_menu = Self::chevron_menu_button(ui, &format!("{visible} of {} on", entries.len()), |ui| {
                     for entry in entries {
                         let mut shown = !self
                             .desk
@@ -10488,8 +10517,8 @@ fn t3_footer(
             if std::env::var("WB_NAVROW_DEBUG").is_ok() {
                 eprintln!(
                     "probe: nav menu clicked={} hovered={}",
-                    nav_menu.response.clicked(),
-                    nav_menu.response.hovered()
+                    nav_menu.clicked(),
+                    nav_menu.hovered()
                 );
             }
             if !self.desk.hidden_nav_entries.is_empty()

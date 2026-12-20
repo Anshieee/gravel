@@ -21,6 +21,14 @@ no server change. And dragging a card while a timestamp order is in force switch
 back to Manual and saves the new order - otherwise the sort would put the card straight
 back and the drag would read as broken.
 
+One defect fixed on the way, because it was the first thing visible on the page: the three
+menu buttons (Time format, Project order, Navigation entries) drew the text chevron with
+`\u{25be}`, and egui's bundled font has no glyph for it, so each showed a hollow box where
+T3 draws a Lucide chevron-down. They now paint the chevron themselves - 8 px wide, 4 px
+tall, 1.4 px stroke, in the muted ink - which reads like T3's stroke chevron and sits
+inside the button border (run388; the Language combo beside them keeps egui's own filled
+triangle, so the two shapes differ slightly and both are visible on the same page).
+
 ## Run 35 (Dec 20, late): General's time format row, driven
 
 General > Display carries T3's Time format row under Language: a menu button reading

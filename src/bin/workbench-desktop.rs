@@ -573,6 +573,21 @@ struct TerminalSnapshotData {
     running: bool,
 }
 
+/// One skill from `GET /api/v1/skills`: what T3 lists under the composer's `$`
+/// menu. `providers` names the agents the skill applies to, and `enabled` is the
+/// server's own state for it.
+#[derive(Debug, Clone, Deserialize)]
+#[allow(dead_code)]
+struct SkillInfo {
+    name: String,
+    #[serde(default)]
+    description: String,
+    #[serde(default)]
+    providers: Vec<String>,
+    #[serde(default)]
+    enabled: bool,
+}
+
 /// One event from the terminal's stream: a full snapshot on connect, a chunk of
 /// raw output after that, and a request to resync when the server's buffer was
 /// cleared or the client fell behind it.
@@ -1530,6 +1545,12 @@ enum Command {
         generation: std::sync::Arc<std::sync::atomic::AtomicU64>,
         epoch: u64,
     },
+    /// The skill catalogue (`GET /api/v1/skills`), read when the composer's `$`
+    /// menu is first opened.
+    Skills {
+        origin: Url,
+        token: Option<String>,
+    },
     /// The server's event stream for one thread's terminal
     /// (`/threads/{id}/terminal/events`). Also reports many times.
     SubscribeTerminal {
@@ -1687,6 +1708,7 @@ enum Msg {
     Threads(std::result::Result<Vec<Thread>, String>),
     Usage(std::result::Result<serde_json::Value, String>),
     Update(std::result::Result<serde_json::Value, String>),
+    Skills(std::result::Result<Vec<SkillInfo>, String>),
     Snapshot {
         thread_id: i64,
         result: std::result::Result<Snapshot, String>,
@@ -2110,6 +2132,10 @@ fn spawn_command(
             return;
         }
         let msg = match command {
+            Command::Skills { origin, token } => {
+                let result = get_skills(&client, &origin, token.as_deref()).await;
+                Msg::Skills(result.map_err(|error| format!("{error:#}")))
+            }
             Command::Subscribe { .. } => unreachable!("the thread stream reports on its own"),
             Command::SubscribeTerminal { .. } => unreachable!("the terminal stream reports on its own"),
             Command::Connect {
@@ -2659,6 +2685,24 @@ fn spawn_command(
     });
 }
 
+/// The `$` token being typed at the end of the composer: where it starts and
+/// what has been typed after the `$`. None when the caret is not in such a
+/// token, which is what keeps the menu closed while ordinary text is typed.
+fn skills_token(text: &str) -> Option<(usize, String)> {
+    let start = text.rfind('$')?;
+    let after = &text[start + 1..];
+    if after.contains(char::is_whitespace) {
+        return None;
+    }
+    if start > 0 {
+        let before = text[..start].chars().next_back()?;
+        if !before.is_whitespace() {
+            return None;
+        }
+    }
+    Some((start, after.to_owned()))
+}
+
 fn api_url(origin: &Url, route: &str) -> Url {
     let mut url = origin.clone();
     url.set_path(&format!("/api/v1{route}"));
@@ -3106,6 +3150,23 @@ async fn get_terminal_session(
             origin,
             token,
             format!("/threads/{thread_id}/terminal/session"),
+            None,
+            None,
+        )
+        .await?,
+    )
+    .await
+}
+
+/// `GET /api/v1/skills`: the skills the composer's `$` menu offers.
+async fn get_skills(client: &Client, origin: &Url, token: Option<&str>) -> Result<Vec<SkillInfo>> {
+    body_json(
+        send_request(
+            client,
+            Method::GET,
+            origin,
+            token,
+            "/skills".to_owned(),
             None,
             None,
         )
@@ -4445,6 +4506,10 @@ struct DesktopApp {
     stream_retry_at: Option<Instant>,
     /// Bumped on every subscribe so a stream for an abandoned thread stops.
     stream_generation: std::sync::Arc<std::sync::atomic::AtomicU64>,
+    /// The skill catalogue behind the composer's `$` menu, and whether it has
+    /// been asked for yet.
+    skills: Vec<SkillInfo>,
+    skills_fetched: bool,
     /// The thread whose terminal stream is open, if any.
     streamed_terminal: Option<i64>,
     terminal_retry_at: Option<Instant>,
@@ -4732,6 +4797,8 @@ impl DesktopApp {
             streamed_thread: None,
             stream_retry_at: None,
             stream_generation: std::sync::Arc::new(std::sync::atomic::AtomicU64::new(0)),
+            skills: Vec::new(),
+            skills_fetched: false,
             streamed_terminal: None,
             terminal_retry_at: None,
             terminal_generation: std::sync::Arc::new(std::sync::atomic::AtomicU64::new(0)),
@@ -6131,6 +6198,14 @@ impl DesktopApp {
                         self.streamed_thread = None;
                         self.stream_retry_at = Some(Instant::now() + Duration::from_secs(10));
                         ctx.request_repaint();
+                    }
+                }
+                Msg::Skills(result) => {
+                    self.pending.remove("skills");
+                    self.skills_fetched = true;
+                    match result {
+                        Ok(skills) => self.skills = skills,
+                        Err(message) => self.set_error(message),
                     }
                 }
                 Msg::TerminalEvent { thread_id, event } => {
@@ -14721,6 +14796,112 @@ fn t3_accent_button(ui: &mut egui::Ui, label: &str, pal: &t3_theme::Palette) -> 
     /// and the working directory stay under the composer, so the place a prompt
     /// will run is visible where the prompt is written instead of only in the
     /// header. Nothing is drawn before the thread has a run to its name.
+    /// T3's composer `$` menu: typing `$` opens the skill list, and the token
+    /// after it filters by name and description. Picking one writes the skill's
+    /// name into the composer where the token was, so the prompt carries it.
+    fn ui_composer_skills_menu(&mut self, ctx: &egui::Context, editor: egui::Rect) {
+        let Some((start, query)) = skills_token(&self.composer) else {
+            return;
+        };
+        // A click outside the editor clears its focus before the click is
+        // handled, so gating on focus alone closed the menu on the frame the
+        // click arrived and nothing was ever selected. The menu stays up while
+        // the pointer is over it.
+        if !self.composer_edit_focused {
+            let stored = ctx.data(|d| {
+                d.get_temp::<egui::Rect>(egui::Id::new("composer_skills_menu_rect"))
+            });
+            let hovering = ctx
+                .pointer_hover_pos()
+                .is_some_and(|pointer| stored.is_some_and(|rect| rect.contains(pointer)));
+            if !hovering {
+                return;
+            }
+        }
+        if !self.skills_fetched && !self.busy("skills") {
+            if let Some(origin) = self.origin.clone() {
+                self.pending.insert("skills");
+                self.spawn(
+                    ctx,
+                    Command::Skills {
+                        origin,
+                        token: self.token.clone(),
+                    },
+                );
+            }
+        }
+        let query = query.to_lowercase();
+        let matches: Vec<SkillInfo> = self
+            .skills
+            .iter()
+            .filter(|skill| skill.enabled)
+            .filter(|skill| {
+                query.is_empty()
+                    || skill.name.to_lowercase().contains(&query)
+                    || skill.description.to_lowercase().contains(&query)
+            })
+            .take(8)
+            .cloned()
+            .collect();
+        if matches.is_empty() {
+            return;
+        }
+        let pal = t3_theme::palette();
+        let mut picked: Option<String> = None;
+        // The menu sits above the composer, and its top-left is computed rather
+        // than pivoted: a pivot moves what is painted without moving where the
+        // rows are laid out, so the first frame's rows are not where they look.
+        // 12 px of frame padding plus one row of name, description and gap each.
+        let height = 12.0 + matches.len() as f32 * 29.0;
+        let area = egui::Area::new(egui::Id::new("composer_skills_menu"))
+            .order(egui::Order::Foreground)
+            .fixed_pos(egui::pos2(editor.left(), editor.top() - 8.0 - height))
+            .show(ctx, |ui| {
+                egui::Frame::NONE
+                    .fill(pal.card)
+                    .stroke(egui::Stroke::new(1.0, pal.hairline))
+                    .corner_radius(egui::CornerRadius::same(pal.radius_card))
+                    .inner_margin(egui::Margin::same(6))
+                    .show(ui, |ui| {
+                        ui.set_min_width(320.0);
+                        for skill in &matches {
+                            let label = format!("${}", skill.name);
+                            let response = ui.add(
+                                egui::Button::new(
+                                    RichText::new(&label).size(12.5).color(pal.text),
+                                )
+                                .fill(Color32::TRANSPARENT)
+                                .stroke(egui::Stroke::NONE)
+                                .min_size(egui::vec2(ui.available_width(), 0.0)),
+                            );
+                            if response.clicked() {
+                                picked = Some(skill.name.clone());
+                            }
+                            if !skill.description.is_empty() {
+                                let short: String = skill.description.chars().take(70).collect();
+                                ui.label(
+                                    RichText::new(short).size(11.0).color(pal.text_muted),
+                                );
+                            }
+                            ui.add_space(2.0);
+                        }
+                    });
+            });
+        ctx.data_mut(|d| {
+            d.insert_temp(egui::Id::new("composer_skills_menu_rect"), area.response.rect)
+        });
+        if let Some(name) = picked {
+            let rest = self.composer[start..].to_owned();
+            let after = rest
+                .find(char::is_whitespace)
+                .map_or_else(String::new, |index| rest[index..].to_owned());
+            self.composer = format!("{}{}${name}{}", &self.composer[..start], "", after);
+            if !self.composer.ends_with(' ') && after.is_empty() {
+                self.composer.push(' ');
+            }
+        }
+    }
+
     fn ui_composer_context_strip(&mut self, ui: &mut egui::Ui) {
         if !self.desk.persist_composer_context_strip {
             return;
@@ -14921,6 +15102,7 @@ fn t3_accent_button(ui: &mut egui::Ui, label: &str, pal: &t3_theme::Palette) -> 
         // (ComposerSurface.tsx:14). The hairline is a warm grey and measured
         // 231/228/228 where T3's border is a neutral 234/234/234.
         let composer_border = egui::Stroke::new(1.0, Color32::from_rgba_unmultiplied(0, 0, 0, 18));
+        let mut composer_edit_rect: Option<egui::Rect> = None;
         let composer_frame = egui::Frame::NONE
             .fill(pal.card)
             .stroke(composer_border)
@@ -14939,6 +15121,7 @@ fn t3_accent_button(ui: &mut egui::Ui, label: &str, pal: &t3_theme::Palette) -> 
                             .desired_rows(2)
                             .desired_width(f32::INFINITY),
                     );
+                    composer_edit_rect = Some(edit.rect);
                     edit
                 })
                 .inner;
@@ -15125,6 +15308,11 @@ fn t3_accent_button(ui: &mut egui::Ui, label: &str, pal: &t3_theme::Palette) -> 
         ui.ctx().data_mut(|d| {
             d.insert_temp(egui::Id::new("t3_composer_rect"), composer_frame.response.rect)
         });
+        // The `$` menu hangs off the editor's own rect and only while the editor
+        // has the caret, so it never floats over a transcript the user is reading.
+        if let Some(editor) = composer_edit_rect {
+            self.ui_composer_skills_menu(ctx, editor);
+        }
         if self.composer_focus {
             edit_response.request_focus();
             self.composer_focus = false;

@@ -1,5 +1,28 @@
 # Handover
 
+## Run 39 (Dec 21, early): the composer's `$` menu, on the server's own skill list
+
+The composer's placeholder has promised `@ files, $ skills, / commands` since the composer
+was built, and none of the three opened anything - a hint advertising controls that were not
+there. `$` now does: typing `$` in the composer lists the skills the server already serves
+(`GET /api/v1/skills`), filtered by whatever is typed after the `$`, and picking one writes
+`$name` into the prompt. The list is the server's, so it shows the real catalogue with each
+skill's own description, and only the skills the server reports as enabled.
+
+Two defects found while driving it, both worth keeping. The menu was first placed with
+`Area::pivot`, which moves what is painted without moving where the rows are laid out, so the
+first frame's rows were not where they looked; the top-left is computed from the row count
+instead. And gating the menu on the editor having focus closed it on the very frame a click
+arrived, because a click anywhere else clears focus first - the menu now stays up while the
+pointer is over it, which is what made selection work at all.
+
+Driven: `$` in thread 1's composer listed $create-statusline, $imagegen, $openai-docs,
+$review-agent, $skill-creator and $skill-installer with their descriptions (run397), and
+clicking $review-agent left `$review-agent` in the composer (run403).
+
+Still open, named rather than faked: `@` files and `/` commands in that same hint have no menu
+yet, so the placeholder is still ahead of two of its three promises.
+
 ## Run 38 (Dec 21, early): the terminal streams too
 
 The terminal had the same arrangement as the transcript and the same gap. The server serves

@@ -1,5 +1,28 @@
 # Handover
 
+## Run 18 (Dec 20): Connect is a page now, and what it says about streaming
+
+Settings > Connect draws what T3 Connect can actually see of this environment,
+from the server's own answers rather than from a client-side guess. Driven:
+`Check reachability` posts to `/api/connect/reachability` and the page shows the
+reply - `unreachable - checked 2026-12-20T06:23:26Z`, cause `not_linked`, the
+"No hosted account is configured on this host" hint and its fix line. The two
+preferences are wired to `POST /api/connect/preferences`; clicking Publish agent
+activity turned `publishAgentActivity` true in the server's link-state, and the
+checkbox reads back checked from the server on the next load, so it cannot show
+a state the server does not hold.
+
+The page does not offer a Link button. This host has no hosted account to link
+to, and a button that cannot work is the same defect as a muted glyph: the page
+says linking is unavailable here, and why.
+
+Streaming, named honestly: the client runs no websocket and no event stream. It
+polls the thread snapshot, so the page reports that - connected to the origin,
+seconds since the last snapshot - and says T3 runs threads on a live stream while
+this build does not. The server has no thread event stream route either (only
+`/api/auth/websocket-ticket` and the preview stream), so unit 6 stays `partial`:
+Connect state is surfaced, the streaming half is not built.
+
 ## Run 17 (Dec 20): the Appearance page, and a settings page you can leave
 
 Settings gained T3's Appearance page (`AppearanceSettingsPanel.tsx`) with the two

@@ -1520,6 +1520,20 @@ enum Command {
         origin: Url,
         token: Option<String>,
     },
+    /// `GET /api/connect/link-state`, plus the reachability probe
+    /// `POST /api/connect/reachability` when asked for one.
+    ConnectRead {
+        origin: Url,
+        token: Option<String>,
+        probe: bool,
+    },
+    /// `POST /api/connect/preferences`: T3's two Connect switches.
+    ConnectPrefs {
+        origin: Url,
+        token: Option<String>,
+        publish: bool,
+        hold: bool,
+    },
     ScheduleRuns {
         origin: Url,
         token: Option<String>,
@@ -1623,6 +1637,12 @@ enum Msg {
     },
     Access {
         result: std::result::Result<AccessData, String>,
+    },
+    ConnectRead {
+        result: std::result::Result<ConnectData, String>,
+    },
+    ConnectPrefs {
+        result: std::result::Result<(), String>,
     },
     ScheduleRuns {
         schedule_id: i64,
@@ -2082,6 +2102,27 @@ fn spawn_command(
             Command::Access { origin, token } => {
                 let result = get_access_data(&client, &origin, token.as_deref()).await;
                 Msg::Access {
+                    result: result.map_err(|error| format!("{error:#}")),
+                }
+            }
+            Command::ConnectRead {
+                origin,
+                token,
+                probe,
+            } => {
+                let result = read_connect(&client, &origin, token.as_deref(), probe).await;
+                Msg::ConnectRead {
+                    result: result.map_err(|error| format!("{error:#}")),
+                }
+            }
+            Command::ConnectPrefs {
+                origin,
+                token,
+                publish,
+                hold,
+            } => {
+                let result = write_connect_prefs(&client, &origin, token.as_deref(), publish, hold).await;
+                Msg::ConnectPrefs {
                     result: result.map_err(|error| format!("{error:#}")),
                 }
             }
@@ -2794,6 +2835,107 @@ async fn run_schedule_action(
             Ok(format!("Schedule {schedule_id} paused"))
         }
     }
+}
+
+/// What the Connect page draws: the link state T3 Connect reports, and the
+/// last reachability probe when there is one.
+#[derive(Clone, Debug, Default)]
+struct ConnectData {
+    link: serde_json::Value,
+    reachability: Option<serde_json::Value>,
+}
+
+/// T3's Connect routes sit at `/api/connect/*`, outside the `/api/v1` prefix
+/// [`api_url`] adds, so they get their own URL builder.
+fn connect_url(origin: &Url, route: &str) -> Url {
+    let mut url = origin.clone();
+    url.set_path(route);
+    url.set_query(None);
+    url.set_fragment(None);
+    url
+}
+
+async fn connect_get(
+    client: &Client,
+    origin: &Url,
+    token: Option<&str>,
+    route: &str,
+) -> Result<serde_json::Value> {
+    let mut request = client.get(connect_url(origin, route));
+    if let Some(token) = token {
+        request = request.bearer_auth(token);
+    }
+    let response = request
+        .send()
+        .await
+        .with_context(|| format!("GET {route} failed"))?;
+    body_json(response).await
+}
+
+async fn connect_post(
+    client: &Client,
+    origin: &Url,
+    token: Option<&str>,
+    route: &str,
+    body: serde_json::Value,
+) -> Result<serde_json::Value> {
+    let mut request = client.post(connect_url(origin, route));
+    if let Some(token) = token {
+        request = request.bearer_auth(token);
+    }
+    let response = request
+        .json(&body)
+        .send()
+        .await
+        .with_context(|| format!("POST {route} failed"))?;
+    body_json(response).await
+}
+
+async fn read_connect(
+    client: &Client,
+    origin: &Url,
+    token: Option<&str>,
+    probe: bool,
+) -> Result<ConnectData> {
+    let link = connect_get(client, origin, token, "/api/connect/link-state").await?;
+    let reachability = if probe {
+        Some(
+            connect_post(
+                client,
+                origin,
+                token,
+                "/api/connect/reachability",
+                serde_json::json!({}),
+            )
+            .await?,
+        )
+    } else {
+        link.get("reachability")
+            .filter(|value| !value.is_null())
+            .cloned()
+    };
+    Ok(ConnectData { link, reachability })
+}
+
+async fn write_connect_prefs(
+    client: &Client,
+    origin: &Url,
+    token: Option<&str>,
+    publish: bool,
+    hold: bool,
+) -> Result<()> {
+    connect_post(
+        client,
+        origin,
+        token,
+        "/api/connect/preferences",
+        serde_json::json!({
+            "publishAgentActivity": publish,
+            "holdWebhooksWhileOffline": hold,
+        }),
+    )
+    .await?;
+    Ok(())
 }
 
 async fn get_access_data(
@@ -3678,19 +3820,21 @@ enum SettingsSection {
     Projects,
     ScheduledTasks,
     Appearance,
+    Connect,
     Access,
     Diagnostics,
     Archive,
 }
 
 impl SettingsSection {
-    const ALL: [SettingsSection; 9] = [
+    const ALL: [SettingsSection; 10] = [
         SettingsSection::General,
         SettingsSection::Appearance,
         SettingsSection::Chat,
         SettingsSection::Keybindings,
         SettingsSection::Projects,
         SettingsSection::ScheduledTasks,
+        SettingsSection::Connect,
         SettingsSection::Access,
         SettingsSection::Diagnostics,
         SettingsSection::Archive,
@@ -3704,6 +3848,7 @@ impl SettingsSection {
             SettingsSection::Keybindings => "Keybindings",
             SettingsSection::Projects => "Projects",
             SettingsSection::ScheduledTasks => "Scheduled tasks",
+            SettingsSection::Connect => "Connect",
             SettingsSection::Access => "Sharing & access",
             SettingsSection::Diagnostics => "Diagnostics",
             SettingsSection::Archive => "Archive",
@@ -3863,6 +4008,11 @@ struct DesktopApp {
     devices: Vec<DeviceRow>,
     pairings: Vec<PairingRow>,
     access_error: Option<String>,
+    /// `GET /api/connect/link-state`: what T3 Connect can see of this host.
+    connect_link: Option<serde_json::Value>,
+    /// The last reachability probe, either from link-state or a fresh check.
+    connect_reachability: Option<serde_json::Value>,
+    connect_error: Option<String>,
     pairing_label: String,
     pairing_access: String,
     pairing_code: Option<String>,
@@ -4079,6 +4229,9 @@ impl DesktopApp {
             devices: Vec::new(),
             pairings: Vec::new(),
             access_error: None,
+            connect_link: None,
+            connect_reachability: None,
+            connect_error: None,
             pairing_label: String::new(),
             pairing_access: "operator".to_string(),
             pairing_code: None,
@@ -4839,6 +4992,43 @@ impl DesktopApp {
         );
     }
 
+    fn fetch_connect(&mut self, ctx: &egui::Context, probe: bool) {
+        if self.busy("connect") || !self.ready() {
+            return;
+        }
+        let Some(origin) = self.origin.clone() else {
+            return;
+        };
+        self.pending.insert("connect");
+        self.spawn(
+            ctx,
+            Command::ConnectRead {
+                origin,
+                token: self.token.clone(),
+                probe,
+            },
+        );
+    }
+
+    fn set_connect_prefs(&mut self, ctx: &egui::Context, publish: bool, hold: bool) {
+        if self.busy("connect") || !self.ready() {
+            return;
+        }
+        let Some(origin) = self.origin.clone() else {
+            return;
+        };
+        self.pending.insert("connect");
+        self.spawn(
+            ctx,
+            Command::ConnectPrefs {
+                origin,
+                token: self.token.clone(),
+                publish,
+                hold,
+            },
+        );
+    }
+
     fn fetch_access(&mut self, ctx: &egui::Context) {
         if self.busy("access") || !self.ready() {
             return;
@@ -5416,6 +5606,27 @@ impl DesktopApp {
                             self.access_error = None;
                         }
                         Err(message) => self.access_error = Some(message),
+                    }
+                }
+                Msg::ConnectRead { result } => {
+                    self.pending.remove("connect");
+                    match result {
+                        Ok(data) => {
+                            self.connect_link = Some(data.link);
+                            self.connect_reachability = data.reachability;
+                            self.connect_error = None;
+                        }
+                        Err(message) => self.connect_error = Some(message),
+                    }
+                }
+                Msg::ConnectPrefs { result } => {
+                    self.pending.remove("connect");
+                    match result {
+                        Ok(()) => {
+                            self.connect_error = None;
+                            self.fetch_connect(ctx, false);
+                        }
+                        Err(message) => self.connect_error = Some(message),
                     }
                 }
                 Msg::AccessAction { kind, result } => {
@@ -9358,7 +9569,7 @@ fn t3_footer(
                         ),
                         ("Agents", true, &[SettingsSection::ScheduledTasks]),
                         ("Code", true, &[SettingsSection::Projects]),
-                        ("Connections", true, &[SettingsSection::Access]),
+                        ("Connections", true, &[SettingsSection::Access, SettingsSection::Connect]),
                         (
                             "More",
                             false,
@@ -9406,6 +9617,9 @@ fn t3_footer(
                                 if matches!(section, SettingsSection::Access) {
                                     self.fetch_access(ctx);
                                 }
+                                if matches!(section, SettingsSection::Connect) {
+                                    self.fetch_connect(ctx, false);
+                                }
                                 if matches!(section, SettingsSection::Archive) {
                                     // The thread list omits archived threads
                                     // unless it is asked for them, so the page
@@ -9435,6 +9649,7 @@ fn t3_footer(
                         SettingsSection::Projects => self.ui_settings_projects(ui, ctx),
                         SettingsSection::ScheduledTasks => self.ui_settings_scheduled_tasks(ui, ctx),
                         SettingsSection::Access => self.ui_settings_access(ui, ctx),
+                        SettingsSection::Connect => self.ui_settings_connect(ui, ctx),
                         SettingsSection::Diagnostics => self.ui_settings_diagnostics(ui, ctx),
                             SettingsSection::Archive => self.ui_archived_page_body(ui, ctx, false),
                         }
@@ -10029,6 +10244,200 @@ fn t3_footer(
             ui.separator();
             ui.add_space(10.0);
         }
+    }
+
+    /// T3 keeps Connect on its own settings page: the link state of this
+    /// environment, whether the relay can reach it, and the two preferences
+    /// that decide what leaves the host. Linking itself needs a hosted account
+    /// this build does not have, so the page says that instead of drawing a
+    /// Link button that could not work.
+    fn ui_settings_connect(&mut self, ui: &mut egui::Ui, ctx: &egui::Context) {
+        let pal = t3_theme::LIGHT;
+        if self.connect_link.is_none() && self.connect_error.is_none() && !self.busy("connect") {
+            self.fetch_connect(ctx, false);
+        }
+        ui.label(
+            RichText::new("Connect")
+                .font(t3_theme::medium(15.0))
+                .color(pal.text),
+        );
+        ui.add_space(4.0);
+        ui.label(
+            RichText::new(
+                "What this environment shows T3 Connect, and what T3 Connect can see of it.",
+            )
+            .size(12.0)
+            .color(pal.text_muted),
+        );
+        ui.add_space(10.0);
+        ui.horizontal(|ui| {
+            if ui
+                .add_enabled(
+                    !self.busy("connect"),
+                    egui::Button::new(RichText::new("Refresh").size(12.5)),
+                )
+                .clicked()
+            {
+                self.fetch_connect(ctx, false);
+            }
+            if ui
+                .add_enabled(
+                    !self.busy("connect"),
+                    egui::Button::new(RichText::new("Check reachability").size(12.5)),
+                )
+                .clicked()
+            {
+                self.fetch_connect(ctx, true);
+            }
+        });
+        ui.add_space(10.0);
+        if let Some(error) = &self.connect_error {
+            ui.colored_label(
+                Color32::from_rgb(220, 38, 38),
+                format!("Could not read Connect: {error}"),
+            );
+            ui.add_space(8.0);
+        }
+
+        let link = self.connect_link.clone().unwrap_or(serde_json::Value::Null);
+        let linked = link.get("linked").and_then(|v| v.as_bool()).unwrap_or(false);
+        let linkable = link
+            .get("linkableHere")
+            .and_then(|v| v.as_bool())
+            .unwrap_or(false);
+        let relay = link
+            .get("relayUrl")
+            .and_then(|v| v.as_str())
+            .map(str::to_owned);
+
+        ui.label(RichText::new("Link state").strong());
+        ui.add_space(4.0);
+        if linked {
+            let who = link
+                .get("cloudUserId")
+                .and_then(|v| v.as_str())
+                .unwrap_or("this account");
+            ui.label(RichText::new(format!("Linked as {who}.")).size(12.5).color(pal.text));
+        } else if linkable {
+            ui.label(
+                RichText::new("Not linked. This host can link, and linking is not done here yet.")
+                    .size(12.5)
+                    .color(pal.text),
+            );
+        } else {
+            ui.label(
+                RichText::new("Not linked. Linking is not available on this host: there is no hosted account to link to, so this page does not offer a Link button.")
+                    .size(12.5)
+                    .color(pal.text),
+            );
+        }
+        ui.add_space(2.0);
+        ui.label(
+            RichText::new(match &relay {
+                Some(url) => format!("Relay: {url}"),
+                None => "Relay: none configured on this host.".to_string(),
+            })
+            .size(12.0)
+            .color(pal.text_muted),
+        );
+        ui.add_space(12.0);
+
+        ui.label(RichText::new("Reachability").strong());
+        ui.add_space(4.0);
+        match &self.connect_reachability {
+            Some(reach) => {
+                let status = reach
+                    .get("status")
+                    .and_then(|v| v.as_str())
+                    .unwrap_or("unknown");
+                let checked = reach.get("checkedAt").and_then(|v| v.as_str()).unwrap_or("");
+                let mut head = format!("{status}");
+                if !checked.is_empty() {
+                    head.push_str(&format!(" · checked {checked}"));
+                }
+                ui.label(RichText::new(head).size(12.5).color(pal.text));
+                for (key, label) in [
+                    ("cause", "Cause"),
+                    ("reason", "Reason"),
+                    ("hint", "Hint"),
+                    ("fix", "Fix"),
+                ] {
+                    if let Some(value) = reach.get(key).and_then(|v| v.as_str()) {
+                        ui.label(
+                            RichText::new(format!("{label}: {value}"))
+                                .size(11.5)
+                                .color(pal.text_muted),
+                        );
+                    }
+                }
+            }
+            None => {
+                ui.label(
+                    RichText::new("Not checked yet. Check reachability asks this host whether T3 Connect can reach it.")
+                        .size(12.0)
+                        .color(pal.text_muted),
+                );
+            }
+        }
+        ui.add_space(12.0);
+
+        ui.label(RichText::new("Preferences").strong());
+        ui.add_space(4.0);
+        let mut publish = link
+            .get("publishAgentActivity")
+            .and_then(|v| v.as_bool())
+            .unwrap_or(false);
+        let mut hold = link
+            .get("holdWebhooksWhileOffline")
+            .and_then(|v| v.as_bool())
+            .unwrap_or(false);
+        let (was_publish, was_hold) = (publish, hold);
+        ui.add_enabled_ui(!self.busy("connect") && self.connect_link.is_some(), |ui| {
+            ui.checkbox(
+                &mut publish,
+                RichText::new("Publish agent activity").size(12.5),
+            );
+            ui.checkbox(
+                &mut hold,
+                RichText::new("Hold webhooks while offline").size(12.5),
+            );
+        });
+        if (publish, hold) != (was_publish, was_hold) {
+            self.set_connect_prefs(ctx, publish, hold);
+        }
+        ui.add_space(12.0);
+
+        ui.label(RichText::new("Live updates").strong());
+        ui.add_space(4.0);
+        let origin = self
+            .origin
+            .as_ref()
+            .map(|url| url.as_str().trim_end_matches('/').to_string())
+            .unwrap_or_else(|| "no server".to_string());
+        if self.connected {
+            ui.label(
+                RichText::new(format!("Connected to {origin}."))
+                    .size(12.5)
+                    .color(pal.text),
+            );
+        } else {
+            ui.label(
+                RichText::new(format!("Not connected to {origin}."))
+                    .size(12.5)
+                    .color(pal.text),
+            );
+        }
+        let last = self
+            .last_snapshot_at
+            .map(|at| at.elapsed().as_secs())
+            .map(|secs| format!("last thread update {secs}s ago"))
+            .unwrap_or_else(|| "no thread update yet".to_string());
+        ui.label(RichText::new(last).size(11.5).color(pal.text_muted));
+        ui.label(
+            RichText::new("Threads update by polling the thread snapshot. T3 runs them on a live event stream; this build does not, so this is the connection the app actually has.")
+                .size(11.5)
+                .color(pal.text_muted),
+        );
     }
 
     fn ui_settings_access(&mut self, ui: &mut egui::Ui, ctx: &egui::Context) {

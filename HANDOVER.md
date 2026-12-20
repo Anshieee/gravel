@@ -1,5 +1,33 @@
 # Handover
 
+## Run 33 (Dec 20, late): two Appearance rows that need a feature first
+
+Checked both before building, and both fail the thin-surface test, so neither was
+drawn:
+
+**HTML preview width** ("Let HTML previews in a chat grow wider than its messages,
+which stay centered"). T3 renders a fenced ```html block in a message as a preview
+surface - `HtmlPreview` in apps/web/src/components/chat/ChatCanvas.tsx - inside a
+sandboxed frame. This build has no HTML renderer at all: grep for html in the
+desktop binary finds nothing that draws a page. A width setting would widen
+nothing. The setting needs an HTML surface first, and that is a renderer or an
+embedded webview, not a settings row.
+
+**Render math** ("Typeset LaTeX math, such as $x^2$ or \[x^2\], in messages and
+Markdown previews. The composer keeps TeX source editable."). This build's
+Markdown renders text only, and there is no TeX layout engine in the binary. A
+setting that toggles nothing is the muted-glyph defect; the surface has to exist
+first.
+
+Both are named on row 15 as gaps, in the same class as provider credentials,
+environment identification and the guest's proposed messages: real T3 features
+whose setting cannot honestly exist before the thing it configures.
+
+Appearance stands at eight driven controls out of eighteen; of the remaining ten,
+these two need features, environment identification needs artwork this build does
+not ship, and glass opacity is the next one that can be done as a row - it needs
+alpha on the surfaces the composer and popups are painted from.
+
 ## Run 32 (Dec 20, night): panel animation duration, proved by a burst capture
 
 Appearance has T3's panel animation row: a slider 0..400 ms in steps of 25, with a

@@ -11352,6 +11352,24 @@ fn t3_footer(
                 .color(pal.text_muted),
         );
         ui.add_space(14.0);
+        ui.label(RichText::new("Glass opacity").strong());
+        ui.add_space(6.0);
+        let mut glass = self.desk.glass_opacity;
+        if ui
+            .add(egui::Slider::new(&mut glass, 40.0..=100.0).show_value(true))
+            .changed()
+        {
+            self.desk.glass_opacity = glass;
+            t3_theme::set_glass_opacity(glass);
+            self.desk.save();
+        }
+        ui.add_space(2.0);
+        ui.label(
+            RichText::new("Higher values make menus, dialogs, and the composer more solid.")
+                .size(11.5)
+                .color(pal.text_muted),
+        );
+        ui.add_space(14.0);
         // T3's row pairs the slider with a "N ms" readout and a live preview;
         // the preview here is the readout, and the effect is egui's own
         // animation time, so menus and panels open at the speed it sets.
@@ -14646,6 +14664,7 @@ impl egui_software_backend::App for DesktopApp {
         // or a slider position restored from disk would only take effect the
         // next time it was moved.
         t3_theme::set_contrast(self.desk.contrast / 100.0);
+        t3_theme::set_glass_opacity(self.desk.glass_opacity);
         let animation = self.desk.panel_animation_ms.min(400) as f32 / 1000.0;
         theme_ctx.style_mut(|style| style.animation_time = animation);
         t3_theme::apply(&theme_ctx, &t3_theme::palette());
@@ -15079,6 +15098,14 @@ struct DesktopSettings {
     /// than storing a number nothing reads.
     #[serde(default)]
     panel_animation_ms: u32,
+    /// Upstream `glassOpacity`: 40..100, default 80. How solid the floating
+    /// surfaces are, read by the theme when it builds the window fill.
+    #[serde(default = "default_glass_opacity")]
+    glass_opacity: f32,
+}
+
+fn default_glass_opacity() -> f32 {
+    80.0
 }
 
 fn default_contrast() -> f32 {
@@ -15131,6 +15158,7 @@ impl Default for DesktopSettings {
             persist_composer_context_strip: false,
             contrast: default_contrast(),
             panel_animation_ms: 0,
+            glass_opacity: default_glass_opacity(),
         }
     }
 }

@@ -1,5 +1,27 @@
 # Handover
 
+## Run 34 (Dec 20, late): glass opacity on the floating surfaces
+
+Appearance has T3's glass opacity row: slider 40..100, default 80, T3's wording
+("Higher values make menus, dialogs, and the composer more solid."). The value is
+applied where the theme builds the window fill, so it reaches every floating
+window this build draws - the run diff, Commands, Notifications, the model picker,
+Remove project, Thread details - and leaves the page and the sidebar opaque, which
+is what T3 does too.
+
+Driven: the run diff window opened over the sidebar at 40 lets the sidebar rows
+show through noticeably more than the same window at 80 (run378 against run379).
+The difference is real but subtle, because the only floating surface in this build
+that overlaps dense content is that window; T3's dialogs sit over the transcript,
+where translucency is much easier to see. Worth knowing before calling the setting
+finished: it is honest, but the surface it has to work on is thin.
+
+Appearance now has nine of T3's eighteen controls, all driven: contrast, glass
+opacity, panel animation duration, theme, chat width, sidebar row layout, effort
+display, thread details, composer context strip. The other nine: HTML preview width
+and render math need features, environment identification needs artwork, and the
+rest are T3's typography and theme-picker rows.
+
 ## Run 33 (Dec 20, late): two Appearance rows that need a feature first
 
 Checked both before building, and both fail the thin-surface test, so neither was

@@ -68,6 +68,21 @@ pub const TRANSCRIPT_LEFT: f32 = 313.0;
 /// panel gives us (8 px panel margin + 256 px sidebar).
 pub const TRANSCRIPT_INSET: f32 = 49.0;
 
+/// T3's `glassOpacity` setting, 0..100 with 80 the default. Only the floating
+/// surfaces read it.
+static GLASS: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0x42A0_0000);
+
+pub fn set_glass_opacity(value: f32) {
+    GLASS.store(
+        value.clamp(0.0, 100.0).to_bits(),
+        std::sync::atomic::Ordering::Relaxed,
+    );
+}
+
+pub fn glass_opacity() -> f32 {
+    f32::from_bits(GLASS.load(std::sync::atomic::Ordering::Relaxed))
+}
+
 /// T3's `contrast` setting: 0..100 with 50 neutral, "adjust the contrast of
 /// colors and borders across the interface". Kept as an atomic so the palette
 /// can be built from it anywhere without threading a config through every
@@ -128,7 +143,11 @@ pub fn apply(ctx: &egui::Context, p: &Palette) {
     v.override_text_color = Some(p.text);
     v.weak_text_color = Some(p.text_muted);
     v.panel_fill = p.page;
-    v.window_fill = p.card;
+    // T3's `glassOpacity`, 40..100, default 80: how solid the floating surfaces
+    // are. Applied to the window fill only - the page and the sidebar are opaque
+    // in T3 too - so a dialog over the transcript lets it show through.
+    let glass = (glass_opacity() / 100.0).clamp(0.4, 1.0);
+    v.window_fill = p.card.gamma_multiply(glass);
     v.extreme_bg_color = p.card;
     v.faint_bg_color = p.sidebar;
     v.window_stroke = hairline(p);

@@ -1,5 +1,35 @@
 # Handover
 
+## Run 21 (Dec 20): queue or steer, proven by what the server does with the send
+
+Settings > Chat carries T3's Follow-ups section - Queue or Steer, T3's own
+description, default Steer - and the choice now reaches the server: a send that
+arrives while the agent is running either queues behind the run or cancels it and
+starts the new prompt.
+
+Driven both ways on the same thread, differing only by that control:
+
+- Steer: sending during run 48 cancelled it and started the next one; the same
+  again cancelled run 49 (runs 280-282).
+- Queue: two sends during run 51 both sat in the queue, run untouched (run285).
+
+Getting there needed two fixes, both real:
+
+- The client decided "is this thread running" from the polled snapshot, which
+  lags the send it just made, so a steer sent moments after a prompt was queued
+  instead. It now keeps a local "just sent to this thread" mark, cleared only by
+  a snapshot that reports a finished run - clearing on an idle poll would have
+  the same bug back.
+- The fake agent's run lasted 4.5 seconds, shorter than the capture harness needs
+  to type and click two sends, so the difference could not be observed at all.
+  `WORKBENCH_FAKE_AGENT_PAUSE_MS` (fixture-only, behind the same
+  `WORKBENCH_FAKE_AGENT=1` gate) stretches it; the drive used 15000.
+
+Still open in the composer, named in the row: T3's modifier flip (the opposite
+modifier does the other thing for one message) is not wired, attachments arrive
+by dropping a file because this build has no native file dialog, and images are
+not staged because the server refuses them.
+
 ## Run 20 (Dec 20): composer attachments, and why there is no paperclip
 
 A file dropped on the window becomes a composer chip with its own remove control,

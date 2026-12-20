@@ -1056,7 +1056,15 @@ impl App {
             if sender.send(AgentEvent::Delta(chunk.to_string())).await.is_err() {
                 return;
             }
-            tokio::time::sleep(std::time::Duration::from_millis(1500)).await;
+            // The pause is the only thing that keeps a run alive long enough to
+            // watch, queue behind or steer, so the fixture can stretch it with
+            // WORKBENCH_FAKE_AGENT_PAUSE_MS without changing what the fake agent
+            // says or when it finishes on its own.
+            let pause = std::env::var("WORKBENCH_FAKE_AGENT_PAUSE_MS")
+                .ok()
+                .and_then(|value| value.parse::<u64>().ok())
+                .unwrap_or(1500);
+            tokio::time::sleep(std::time::Duration::from_millis(pause)).await;
         }
     }
 

@@ -6578,6 +6578,13 @@ impl DesktopApp {
         });
         let running = running || self.optimistic_running == Some(thread_id);
         let steer = self.desk.follow_up_behavior == "steer" && running;
+        if std::env::var_os("GRAVEL_SEND_PROBE").is_some() {
+            eprintln!(
+                "follow-up probe: behavior={} running={running} steer={steer} files={}",
+                self.desk.follow_up_behavior,
+                self.composer_files.len()
+            );
+        }
         if steer || !self.composer_files.is_empty() {
             if self.busy("send") || !self.ready() {
                 return;

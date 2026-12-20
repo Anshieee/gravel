@@ -1,27 +1,33 @@
 # Handover
 
-## Run 29 (Dec 20, late): the Navigation entries row renders, its control does not open
+## Run 29 (Dec 20, late): the Navigation entries row, and a coordinate trap worth remembering
 
 General gained T3's Navigation entries row: the section heading, the label, a
-button reading "3 of 3 on" and T3's description ("Choose which links appear in
-the sidebar. Settings always stays visible. Saved on this device."), plus a
-"Show all" reset once anything is hidden. The footer already honours
-`hidden_nav_entries`, so the row is the only thing that was missing from the
-feature. It renders (run340) and the build is clean.
+button reading "3 of 3 on", T3's description ("Choose which links appear in the
+sidebar. Settings always stays visible. Saved on this device.") and a "Show all"
+reset once anything is hidden. The footer honours `hidden_nav_entries`, so this
+row was the last piece of the feature.
 
-What is not proven, and is why unit 15 stays open: the button does not open its
-menu in a driven run, and neither does the Language ComboBox beside it
-(run341-346). The same runs show that General's own "In-app notifications"
-checkbox does not toggle on a click (run347, run349) while Appearance's chat
-width segments do (run348). So the failure is in the General page's click path,
-not in this row's control: it was built as `menu_button` first and as a
-`ComboBox` before that, and neither opens.
+Driven: the menu opens with Pull requests, Issues and Usage checked; unchecking
+Usage and leaving Settings removes its glyph from the footer's third slot, which
+is empty afterwards (run351 opened the menu, run352 shows the footer with two
+entry glyphs and the gear).
 
-Next run's first job is that defect, not more settings. The probes are in place:
-`WB_NAVROW_DEBUG=1` prints when the notifications checkbox changes and what the
-nav menu's response reports each frame. The harness gained a `move:x,y` step in
-this run, which is how a popup that opens on a click can be given the extra frame
-it needs - worth ruling out before hunting deeper.
+The trap that cost an hour: the harness clicks in window pixels, but the frames
+read back are 1337x859 for a 1400x900 window, so a coordinate read off a frame
+lands about 4.7% short. Wide targets absorb that - the 186 px settings rows and
+the thread rows always took the click - while a checkbox box, a dropdown button
+and a combo arrow do not. Runs 341-349 concluded that General's widgets were
+inert and that a regression had landed since the morning's confirmations drive.
+Neither was true: every one of those clicks was a few pixels off, and clicking
+the same targets at frame x 1.047 works first time (run351 toggled the
+notifications checkbox off and opened the menu). Convert a frame coordinate
+before using it; do not conclude a widget is dead until the click is aimed
+correctly.
+
+`WB_NAVROW_DEBUG=1` still prints when the notifications checkbox changes and what
+the nav menu's response reports each frame. The harness also gained `move:x,y` and
+`drag:x1,y1,x2,y2` steps in these runs.
 
 The fixture's chat width was left on Wide by run348.
 

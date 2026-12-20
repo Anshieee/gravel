@@ -3768,3 +3768,27 @@ root produced `target/dev-fast/dev-fast/gravel`, not `target/dev-fast/gravel`. T
 harness was launching the stale binary and the first capture still showed the removed
 glyphs. Pass an absolute `--target-dir` and check the binary's mtime before trusting a
 capture.
+
+## Dec 20, 6:50am - the effort column is driven, and upstream has no models endpoint
+
+Effort, end to end: the Model window now carries T3's reasoning levels as a column under
+the model field - Default, Low, Medium, High, Extra high, the four levels the server's
+`effort` field accepts. Choosing Medium applied through `/api/v1/threads/{id}` and the
+thread payload came back `gpt-5.3-codex#medium` (run 198). Reopening the picker shows
+Medium selected, and the header line and the composer chip both show `gpt-5.3-codex`,
+not the raw `#medium` suffix (run 199). The suffix is stripped for display in two places,
+so a future change to the display has to keep both in step.
+
+The upstream question, answered from T3's own source: there is no models endpoint. Each
+provider's status payload carries the catalogue as `models: ServerProviderModel[]` -
+slug, name, shortName, aliases, badge, isCustom, isDefault, capabilities - with
+`subProviders` for grouping (fx's backends) and `optionDescriptors` for effort
+(`packages/contracts/src/server.ts:328-337`; built by
+`packages/provider-core/src/server/ModelCatalog.ts`; per-provider catalogues live in
+`packages/provider-kiro/src/server/status.ts` and its siblings). The picker asks the
+server for the provider status on every open, so "newly released models" arrive through
+that same payload.
+
+That is the shape to match here: add a `models` array to `/api/v1/providers` with slug
+and name, and have the picker list it instead of a free-text field. Until then the model
+stays free text, which is a recorded limit, not a guess.

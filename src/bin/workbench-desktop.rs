@@ -1153,6 +1153,9 @@ struct MutationSpec {
     title: String,
     provider: String,
     model: Option<String>,
+    /// T3's effort column: `Some("")` clears an encoded `model#effort`
+    /// suffix, `Some(level)` sets it, `None` leaves the stored model alone.
+    effort: Option<String>,
     writable: bool,
     branch: Option<String>,
 }
@@ -1174,6 +1177,7 @@ impl MutationSpec {
             title: String::new(),
             provider: String::new(),
             model: None,
+            effort: None,
             writable: false,
             branch: None,
         }
@@ -3483,6 +3487,7 @@ async fn execute_mutation(
                 "title": spec.title,
                 "provider": spec.provider,
                 "model": spec.model,
+                "effort": spec.effort,
                 "writable": spec.writable,
             });
             let _: Thread = body_json(
@@ -3792,6 +3797,9 @@ struct DesktopApp {
     settings_title: String,
     settings_provider: String,
     settings_model: String,
+    /// T3's effort column, kept apart from the model identifier. The server
+    /// stores it as a `model#effort` suffix.
+    settings_effort: String,
     settings_writable: bool,
     /// Bumped on every Connect attempt; with the selected thread id it
     /// keys the settings-editor seed (ids collide across servers).
@@ -4027,6 +4035,7 @@ impl DesktopApp {
             settings_title: String::new(),
             settings_provider: String::new(),
             settings_model: String::new(),
+            settings_effort: String::new(),
             settings_writable: false,
             connection_generation: 0,
             settings_seeded_for: None,
@@ -5033,7 +5042,13 @@ impl DesktopApp {
             if let Some(thread) = self.threads.iter().find(|thread| thread.id == thread_id) {
                 self.settings_title = thread.title.clone();
                 self.settings_provider = thread.provider.clone();
-                self.settings_model = thread.model.clone().unwrap_or_default();
+                let stored = thread.model.clone().unwrap_or_default();
+                let (base, effort) = match stored.rsplit_once('#') {
+                    Some((base, effort)) => (base.to_owned(), effort.to_owned()),
+                    None => (stored, String::new()),
+                };
+                self.settings_model = base;
+                self.settings_effort = effort;
                 self.settings_writable = thread.writable;
                 self.settings_seeded_for = Some((self.connection_generation, thread_id));
             }
@@ -5911,6 +5926,7 @@ impl DesktopApp {
         spec.title = title.to_owned();
         spec.provider = self.settings_provider.clone();
         spec.model = model;
+        spec.effort = Some(self.settings_effort.clone());
         spec.writable = self.settings_writable;
         self.mutate(ctx, spec);
     }
@@ -9548,6 +9564,26 @@ fn t3_footer(
                         .hint_text("Provider default")
                         .desired_width(f32::INFINITY),
                 );
+                // T3 puts the model's reasoning levels in a column under the
+                // header that names it; the server accepts exactly these four.
+                ui.add_space(6.0);
+                ui.label(RichText::new("Effort").size(12.0).color(pal.text_muted));
+                ui.horizontal_wrapped(|ui| {
+                    for (value, label) in [
+                        ("", "Default"),
+                        ("low", "Low"),
+                        ("medium", "Medium"),
+                        ("high", "High"),
+                        ("xhigh", "Extra high"),
+                    ] {
+                        if ui
+                            .selectable_label(self.settings_effort == value, label)
+                            .clicked()
+                        {
+                            self.settings_effort = value.to_owned();
+                        }
+                    }
+                });
                 ui.add_space(8.0);
                 ui.horizontal(|ui| {
                     if ui.button("Apply").clicked() {
@@ -10845,7 +10881,15 @@ fn t3_footer(
             .as_deref()
             .map(str::trim)
             .filter(|model| !model.is_empty())
-            .map_or("(default model)".to_owned(), |model| model.to_owned());
+            // The effort rides in the stored model as a `#level` suffix; T3
+            // shows the model and the level separately, never the raw suffix.
+            .map(|model| {
+                model
+                    .rsplit_once('#')
+                    .map_or(model, |(base, _)| base)
+                    .to_owned()
+            })
+            .map_or("(default model)".to_owned(), |model| model);
         let access = if thread.writable {
             "Writable"
         } else {
@@ -12588,7 +12632,8 @@ fn t3_accent_button(ui: &mut egui::Ui, label: &str, pal: &t3_theme::Palette) -> 
             .as_deref()
             .map(str::trim)
             .filter(|m| !m.is_empty())
-            .map_or_else(|| thread.provider.clone(), str::to_owned);
+            .map(|m| m.rsplit_once('#').map_or(m, |(base, _)| base).to_owned())
+            .map_or_else(|| thread.provider.clone(), |label| label);
         let mut send_clicked = false;
         // T3's composer border is its own token, not the chrome hairline:
         // `--chat-composer-outline: rgb(0 0 0 / 8%)` composited over the page

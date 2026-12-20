@@ -1,5 +1,33 @@
 # Handover
 
+## Run 31 (Dec 20, night): contrast moves the palette itself
+
+Appearance opens with T3's first row: a Contrast slider, 0..100, neutral at 50,
+with T3's description ("Adjust the contrast of colors and borders across the
+interface."). It is not a stored flag: `t3_theme::palette()` builds the light
+palette from the current contrast, deepening ink and hairlines above neutral and
+fading them below, so borders and muted text change across every screen at once.
+Every `t3_theme::LIGHT` in the desktop binary now reads `t3_theme::palette()`
+(62 sites), and the saved value is pushed into the palette before the first frame
+so a restored slider position is honoured without being touched.
+
+Driven: the slider takes a value (80 after a click at the track's right end) and
+the thread page's hairlines and muted ink are visibly darker than the same page at
+50 (run360 at 50, run361 step 4 at 80, step 6 back on the thread).
+
+Still open in Appearance: glass opacity, HTML preview width, render math, panel
+animation duration, environment identification. Glass opacity needs alpha on the
+surfaces the composer and popups are painted from, which is a real change to the
+palette rather than a slider over an existing value, so it is its own run.
+Environment identification is about Dev/Nightly artwork in the sidebar header, and
+this build ships no such artwork: T3's modes are artwork / nightly-artwork /
+dev-artwork / pill / none, and four of those five would draw nothing here. Named
+as a gap rather than faked with a pill.
+
+The binary is a three minute build even when `src/t3_theme.rs` changes - the theme
+is a module of the bin crate, not of the workbench library - so contrast and glass
+opacity did not need batching after all.
+
 ## Run 30 (Dec 20, night): composer context strip
 
 Appearance gained T3's `persistComposerContextStrip` row, in T3's own Advanced

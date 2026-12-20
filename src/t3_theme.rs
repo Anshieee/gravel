@@ -68,6 +68,52 @@ pub const TRANSCRIPT_LEFT: f32 = 313.0;
 /// panel gives us (8 px panel margin + 256 px sidebar).
 pub const TRANSCRIPT_INSET: f32 = 49.0;
 
+/// T3's `contrast` setting: 0..100 with 50 neutral, "adjust the contrast of
+/// colors and borders across the interface". Kept as an atomic so the palette
+/// can be built from it anywhere without threading a config through every
+/// drawing call; 0x3F000000 is 0.5f32.
+static CONTRAST: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0x3F00_0000);
+
+pub fn set_contrast(value: f32) {
+    CONTRAST.store(
+        value.clamp(0.0, 1.0).to_bits(),
+        std::sync::atomic::Ordering::Relaxed,
+    );
+}
+
+pub fn contrast() -> f32 {
+    f32::from_bits(CONTRAST.load(std::sync::atomic::Ordering::Relaxed))
+}
+
+fn mix(from: Color32, to: Color32, t: f32) -> Color32 {
+    let t = t.clamp(0.0, 1.0);
+    let blend = |a: u8, b: u8| (a as f32 + (b as f32 - a as f32) * t).round() as u8;
+    Color32::from_rgb(
+        blend(from.r(), to.r()),
+        blend(from.g(), to.g()),
+        blend(from.b(), to.b()),
+    )
+}
+
+/// The light palette with the user's contrast applied. Above neutral the ink
+/// and the hairlines deepen; below it they fade. Surfaces and the accent stay
+/// put, so contrast changes the edges of things rather than the colour of the
+/// app.
+pub fn palette() -> Palette {
+    let mut p = LIGHT;
+    let amount = (contrast() - 0.5) * 2.0;
+    if amount > 0.0 {
+        p.text = mix(LIGHT.text, Color32::from_rgb(0, 0, 0), amount);
+        p.text_muted = mix(LIGHT.text_muted, Color32::from_rgb(0x3a, 0x3a, 0x42), amount);
+        p.hairline = mix(LIGHT.hairline, Color32::from_rgb(0xa8, 0xa2, 0xa2), amount);
+    } else if amount < 0.0 {
+        let fade = -amount;
+        p.text_muted = mix(LIGHT.text_muted, Color32::from_rgb(0x9a, 0x9a, 0xa4), fade);
+        p.hairline = mix(LIGHT.hairline, Color32::from_rgb(0xf3, 0xf1, 0xf1), fade);
+    }
+    p
+}
+
 pub fn hairline(p: &Palette) -> Stroke {
     Stroke::new(1.0, p.hairline)
 }

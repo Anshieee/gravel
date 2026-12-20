@@ -7134,7 +7134,7 @@ impl DesktopApp {
     /// T3's main-view header: project / thread breadcrumb on the left,
     /// window and panel actions on the right, hairline underneath.
     fn ui_header(&mut self, ui: &mut egui::Ui, ctx: &egui::Context) {
-        let p = t3_theme::LIGHT;
+        let p = t3_theme::palette();
         let title = self
             .selected_thread
             .and_then(|id| self.threads.iter().find(|t| t.id == id).cloned());
@@ -7207,7 +7207,7 @@ impl DesktopApp {
     }
 
     fn ui_sidebar_titlebar(&mut self, ui: &mut egui::Ui, ctx: &egui::Context, header: egui::Rect) {
-        let pal = t3_theme::LIGHT;
+        let pal = t3_theme::palette();
         let y = header.top() + t3_theme::HEADER_HEIGHT / 2.0;
         let fg = Color32::from_rgb(123, 113, 113);
         let name = if self.sidebar_visible { "Hide sidebar" } else { "Show sidebar" };
@@ -7246,7 +7246,7 @@ impl DesktopApp {
     }
 
     fn ui_header_actions(&mut self, ui: &mut egui::Ui, ctx: &egui::Context, header: egui::Rect) {
-        let pal = t3_theme::LIGHT;
+        let pal = t3_theme::palette();
         let ink = Color32::from_rgb(76, 70, 70);
         let y = header.top() + t3_theme::HEADER_HEIGHT / 2.0;
         let enabled = self.selected_thread.is_some() && self.workspace_tab == WorkspaceTab::Chat;
@@ -7611,7 +7611,7 @@ impl DesktopApp {
             let response = ui.interact(rect, ui.id().with(("sidebar_form", index)), egui::Sense::click());
             response.widget_info(|| egui::WidgetInfo::labeled(egui::WidgetType::Button, true, label));
             if response.hovered() || response.has_focus() {
-                ui.painter().rect_filled(rect, 6.0, t3_theme::LIGHT.chip);
+                ui.painter().rect_filled(rect, 6.0, t3_theme::palette().chip);
             }
             icons::paint(ui.painter(), egui::Rect::from_center_size(center, egui::vec2(16.0, 16.0)), icon, fg, 2.0);
             if response.on_hover_text(label).clicked() {
@@ -7661,7 +7661,7 @@ impl DesktopApp {
     /// x223..238 is T3's update pill; Gravel has no update channel, so it is
     /// not drawn rather than drawn inert.
     fn ui_sidebar_footer(&mut self, ui: &mut egui::Ui, _ctx: &egui::Context) {
-        let pal = t3_theme::LIGHT;
+        let pal = t3_theme::palette();
         let (rect, _) = ui.allocate_exact_size(
             egui::vec2(ui.available_width(), 80.0),
             egui::Sense::hover(),
@@ -7839,7 +7839,7 @@ impl DesktopApp {
             egui::TopBottomPanel::bottom("sidebar_footer")
                 .exact_height(80.0)
                 .show_separator_line(false)
-                .frame(egui::Frame::NONE.fill(t3_theme::LIGHT.page))
+                .frame(egui::Frame::NONE.fill(t3_theme::palette().page))
                 .show_inside(ui, |ui| self.ui_sidebar_footer(ui, ctx));
         }
         let query = self.sidebar_search.trim().to_lowercase();
@@ -7853,7 +7853,7 @@ impl DesktopApp {
                 // the name at 14 px, and the project's age right-aligned. The
                 // add-project control replaces the age while the row is
                 // hovered, so nothing sits there that T3 does not draw.
-                let pal = t3_theme::LIGHT;
+                let pal = t3_theme::palette();
                 // T3 leaves 20 px between the search row and the card head.
                 ui.add_space(10.0);
                 let card_left = ui.max_rect().left();
@@ -8058,7 +8058,7 @@ impl DesktopApp {
                                 ui.painter(),
                                 pin_rect,
                                 icons::CIRCLE_DOT,
-                                t3_theme::LIGHT.text_muted,
+                                t3_theme::palette().text_muted,
                                 1.4,
                             );
                         }
@@ -8095,7 +8095,7 @@ impl DesktopApp {
                             egui::Align2::LEFT_TOP,
                             &title,
                             t3_theme::medium(14.0),
-                            t3_theme::LIGHT.text,
+                            t3_theme::palette().text,
                         );
                         if !compact_rows {
                         let sub_origin =
@@ -8106,7 +8106,7 @@ impl DesktopApp {
                             ui.painter(),
                             icon_rect,
                             icons::CLOUD,
-                            t3_theme::LIGHT.text_muted,
+                            t3_theme::palette().text_muted,
                             1.4,
                         );
                         ui.painter().text(
@@ -8114,7 +8114,7 @@ impl DesktopApp {
                             egui::Align2::LEFT_TOP,
                             &subtitle,
                             egui::FontId::proportional(11.0),
-                            t3_theme::LIGHT.text_muted,
+                            t3_theme::palette().text_muted,
                         );
                         if let Some(texture) =
                             provider_mark(ui.ctx(), &self.local_data_dir, &thread.provider)
@@ -8130,7 +8130,7 @@ impl DesktopApp {
                                     egui::pos2(0.0, 0.0),
                                     egui::pos2(1.0, 1.0),
                                 ),
-                                t3_theme::LIGHT.text_muted,
+                                t3_theme::palette().text_muted,
                             );
                         }
                         }
@@ -8150,7 +8150,7 @@ impl DesktopApp {
                         if let Some(index) = project_index {
                             card_rects.push((index, card_rect));
                         }
-                        let pal = t3_theme::LIGHT;
+                        let pal = t3_theme::palette();
                         ui.painter().set(
                             card_fill,
                             egui::Shape::rect_filled(
@@ -8184,7 +8184,7 @@ impl DesktopApp {
                             ui.label(
                                 RichText::new("Settled")
                                     .size(11.0)
-                                    .color(t3_theme::LIGHT.text_muted),
+                                    .color(t3_theme::palette().text_muted),
                             );
                             for (id, title) in settled {
                                 let label = if title.trim().is_empty() {
@@ -8428,7 +8428,7 @@ fn t3_markdown(ui: &mut egui::Ui, text: &str, table_surface: Color32) {
         galley.rect.max.y = galley.rows.len() as f32 * TABLE_LINE_HEIGHT;
         galley.mesh_bounds = mesh_bounds;
     }
-    let pal = t3_theme::LIGHT;
+    let pal = t3_theme::palette();
     let body = egui::FontId::proportional(14.0);
     let mono = egui::FontId::monospace(12.0);
     let mut opts = Options::empty();
@@ -9082,7 +9082,7 @@ fn t3_message(
     expanded: bool,
     created_at: i64,
 ) -> bool {
-    let pal = t3_theme::LIGHT;
+    let pal = t3_theme::palette();
     // Per-message "this card has been expanded before" flag, cleared whenever
     // the card is collapsed so every collapsed -> expanded transition counts.
     let expanded_seen = egui::Id::new(("t3_expanded_seen", id));
@@ -9802,7 +9802,7 @@ fn t3_footer(
     /// page: rows of number, title, then state, draft marker and head → base,
     /// straight from the forge reviews the details panel already loads.
     fn ui_pulls_page(&mut self, ui: &mut egui::Ui, ctx: &egui::Context) {
-        let pal = t3_theme::LIGHT;
+        let pal = t3_theme::palette();
         ui.add_space(18.0);
         ui.horizontal(|ui| {
             if ui
@@ -9906,7 +9906,7 @@ fn t3_footer(
     }
 
     fn ui_issues_page(&mut self, ui: &mut egui::Ui, ctx: &egui::Context) {
-        let pal = t3_theme::LIGHT;
+        let pal = t3_theme::palette();
         ui.add_space(18.0);
         ui.horizontal(|ui| {
             if ui
@@ -10051,7 +10051,7 @@ fn t3_footer(
     /// ArchivedThreadsPanel.tsx): a title, one row per thread with a two-part
     /// description, and Unarchive plus Delete on each row. This is that page.
     fn ui_settings_page(&mut self, ui: &mut egui::Ui, ctx: &egui::Context) {
-        let pal = t3_theme::LIGHT;
+        let pal = t3_theme::palette();
         ui.add_space(18.0);
         ui.horizontal(|ui| {
             if ui
@@ -10192,7 +10192,7 @@ fn t3_footer(
     }
 
     fn ui_settings_general(&mut self, ui: &mut egui::Ui, ctx: &egui::Context) {
-        let pal = t3_theme::LIGHT;
+        let pal = t3_theme::palette();
         ui.label(
             RichText::new("General")
                 .font(t3_theme::medium(15.0))
@@ -10391,7 +10391,7 @@ fn t3_footer(
     }
 
     fn ui_settings_projects(&mut self, ui: &mut egui::Ui, ctx: &egui::Context) {
-        let pal = t3_theme::LIGHT;
+        let pal = t3_theme::palette();
         ui.label(
             RichText::new("Projects")
                 .font(t3_theme::medium(15.0))
@@ -10467,7 +10467,7 @@ fn t3_footer(
             self.model_picker_open = false;
             return;
         }
-        let pal = t3_theme::LIGHT;
+        let pal = t3_theme::palette();
         let mut open = true;
         let mut apply = false;
         let mut cancel = false;
@@ -10674,7 +10674,7 @@ fn t3_footer(
     }
 
     fn ui_settings_scheduled_tasks(&mut self, ui: &mut egui::Ui, ctx: &egui::Context) {
-        let pal = t3_theme::LIGHT;
+        let pal = t3_theme::palette();
         ui.label(
             RichText::new("Scheduled tasks")
                 .font(t3_theme::medium(15.0))
@@ -10903,7 +10903,7 @@ fn t3_footer(
     /// sends guests through T3 Connect, this build serves the guest page from
     /// this host.
     fn ui_settings_labs(&mut self, ui: &mut egui::Ui, ctx: &egui::Context) {
-        let pal = t3_theme::LIGHT;
+        let pal = t3_theme::palette();
         if self.server_settings.is_none() && self.settings_error.is_none() && !self.busy("settings")
         {
             self.fetch_server_settings(ctx);
@@ -10958,7 +10958,7 @@ fn t3_footer(
     }
 
     fn ui_settings_connect(&mut self, ui: &mut egui::Ui, ctx: &egui::Context) {
-        let pal = t3_theme::LIGHT;
+        let pal = t3_theme::palette();
         if self.connect_link.is_none() && self.connect_error.is_none() && !self.busy("connect") {
             self.fetch_connect(ctx, false);
         }
@@ -11147,7 +11147,7 @@ fn t3_footer(
     }
 
     fn ui_settings_access(&mut self, ui: &mut egui::Ui, ctx: &egui::Context) {
-        let pal = t3_theme::LIGHT;
+        let pal = t3_theme::palette();
         ui.label(
             RichText::new("Sharing & access")
                 .font(t3_theme::medium(15.0))
@@ -11320,13 +11320,33 @@ fn t3_footer(
     /// theme is light, stated rather than offered as a picker that would do
     /// nothing, and the chat width changes the transcript lane for real.
     fn ui_settings_appearance(&mut self, ui: &mut egui::Ui, _ctx: &egui::Context) {
-        let pal = t3_theme::LIGHT;
+        let pal = t3_theme::palette();
         ui.label(
             RichText::new("Appearance")
                 .font(t3_theme::medium(15.0))
                 .color(pal.text),
         );
         ui.add_space(10.0);
+        // T3's first Appearance row: contrast, 0..100, neutral at 50. It moves
+        // the palette itself, so borders and muted ink change everywhere.
+        ui.label(RichText::new("Contrast").strong());
+        ui.add_space(6.0);
+        let mut contrast = self.desk.contrast;
+        if ui
+            .add(egui::Slider::new(&mut contrast, 0.0..=100.0).show_value(true))
+            .changed()
+        {
+            self.desk.contrast = contrast;
+            t3_theme::set_contrast(contrast / 100.0);
+            self.desk.save();
+        }
+        ui.add_space(2.0);
+        ui.label(
+            RichText::new("Adjust the contrast of colors and borders across the interface.")
+                .size(11.5)
+                .color(pal.text_muted),
+        );
+        ui.add_space(14.0);
         ui.label(RichText::new("Theme").strong());
         ui.add_space(4.0);
         ui.label(
@@ -11475,7 +11495,7 @@ fn t3_footer(
     }
 
     fn ui_settings_chat(&mut self, ui: &mut egui::Ui, ctx: &egui::Context) {
-        let pal = t3_theme::LIGHT;
+        let pal = t3_theme::palette();
         ui.label(
             RichText::new("Chat")
                 .font(t3_theme::medium(15.0))
@@ -11548,7 +11568,7 @@ fn t3_footer(
     }
 
     fn ui_settings_keybindings(&mut self, ui: &mut egui::Ui, ctx: &egui::Context) {
-        let pal = t3_theme::LIGHT;
+        let pal = t3_theme::palette();
         ui.label(
             RichText::new("Keybindings")
                 .font(t3_theme::medium(15.0))
@@ -11644,7 +11664,7 @@ fn t3_footer(
     }
 
     fn ui_settings_diagnostics(&mut self, ui: &mut egui::Ui, ctx: &egui::Context) {
-        let pal = t3_theme::LIGHT;
+        let pal = t3_theme::palette();
         ui.label(
             RichText::new("Diagnostics")
                 .font(t3_theme::medium(15.0))
@@ -11820,7 +11840,7 @@ fn t3_footer(
     }
 
     fn ui_archived_page_body(&mut self, ui: &mut egui::Ui, ctx: &egui::Context, header: bool) {
-        let pal = t3_theme::LIGHT;
+        let pal = t3_theme::palette();
         if header {
             ui.add_space(18.0);
             ui.horizontal(|ui| {
@@ -11946,7 +11966,7 @@ fn t3_footer(
     }
 
     fn ui_usage_page_body(&mut self, ui: &mut egui::Ui, ctx: &egui::Context) {
-        let pal = t3_theme::LIGHT;
+        let pal = t3_theme::palette();
         ui.add_space(18.0);
         ui.horizontal(|ui| {
             if ui
@@ -12287,7 +12307,7 @@ fn t3_footer(
                 .interact(rect, egui::Id::new("thread_actions"), egui::Sense::click())
                 .on_hover_cursor(egui::CursorIcon::PointingHand)
                 .on_hover_text("Thread actions");
-            let pal = &t3_theme::LIGHT;
+            let pal = &t3_theme::palette();
             ui.painter().text(
                 rect.center(),
                 egui::Align2::CENTER_CENTER,
@@ -12461,7 +12481,7 @@ fn t3_footer(
                 ui.label(
                     RichText::new("Guest link, good for 24 hours:")
                         .size(12.0)
-                        .color(t3_theme::LIGHT.text_muted),
+                        .color(t3_theme::palette().text_muted),
                 );
                 ui.label(RichText::new(&link).size(12.0).monospace());
                 if ui.button("Copy link").clicked() {
@@ -12864,9 +12884,9 @@ fn t3_footer(
                                 rect,
                                 glyph,
                                 if active {
-                                    t3_theme::LIGHT.text
+                                    t3_theme::palette().text
                                 } else {
-                                    t3_theme::LIGHT.text_muted
+                                    t3_theme::palette().text_muted
                                 },
                                 1.6,
                             );
@@ -12889,7 +12909,7 @@ fn t3_footer(
                     let (rect, resp) =
                         ui.allocate_exact_size(egui::vec2(26.0, 26.0), egui::Sense::click());
                     if active || resp.hovered() {
-                        ui.painter().rect_filled(rect, 6.0, t3_theme::LIGHT.chip);
+                        ui.painter().rect_filled(rect, 6.0, t3_theme::palette().chip);
                     }
                     if let Some(glyph) = glyph {
                         let icon_rect = egui::Rect::from_center_size(rect.center(), egui::vec2(13.0, 13.0));
@@ -12898,9 +12918,9 @@ fn t3_footer(
                             icon_rect,
                             glyph,
                             if active {
-                                t3_theme::LIGHT.text
+                                t3_theme::palette().text
                             } else {
-                                t3_theme::LIGHT.text_muted
+                                t3_theme::palette().text_muted
                             },
                             1.6,
                         );
@@ -12910,7 +12930,7 @@ fn t3_footer(
                             egui::Align2::CENTER_CENTER,
                             &text[..1],
                             egui::FontId::proportional(11.0),
-                            if active { t3_theme::LIGHT.text } else { t3_theme::LIGHT.text_muted },
+                            if active { t3_theme::palette().text } else { t3_theme::palette().text_muted },
                         );
                     }
                     resp.on_hover_text(text).clicked()
@@ -12963,7 +12983,7 @@ fn t3_footer(
                             ui.label(
                                 RichText::new("No open pull requests for this thread.")
                                     .size(13.0)
-                                    .color(t3_theme::LIGHT.text_muted),
+                                    .color(t3_theme::palette().text_muted),
                             );
                         }
                         let project_id = self
@@ -12986,7 +13006,7 @@ fn t3_footer(
                                 ui.label(
                                     RichText::new(parts.join(" \u{00b7} "))
                                         .size(11.0)
-                                        .color(t3_theme::LIGHT.text_muted),
+                                        .color(t3_theme::palette().text_muted),
                                 );
                             }
                             // T3 opens a pull request's diff from this list;
@@ -13025,7 +13045,7 @@ fn t3_footer(
                         }
                         if let Some(error) = self.pull_diff_error.clone() {
                             ui.label(
-                                RichText::new(error).size(12.0).color(t3_theme::LIGHT.text_muted),
+                                RichText::new(error).size(12.0).color(t3_theme::palette().text_muted),
                             );
                         }
                     });
@@ -13045,7 +13065,7 @@ fn t3_footer(
                             ui.label(
                                 RichText::new("No issues linked to this thread.")
                                     .size(13.0)
-                                    .color(t3_theme::LIGHT.text_muted),
+                                    .color(t3_theme::palette().text_muted),
                             );
                         }
                         let rows = self.linked_issues.clone();
@@ -13071,7 +13091,7 @@ fn t3_footer(
                                 format!("#{} {}", issue.key, issue.title),
                                 egui::TextFormat {
                                     font_id: t3_theme::medium(13.0),
-                                    color: t3_theme::LIGHT.text,
+                                    color: t3_theme::palette().text,
                                     ..Default::default()
                                 },
                             );
@@ -13082,13 +13102,13 @@ fn t3_footer(
                             ui.painter().galley(
                                 egui::pos2(title_left, row.min.y + 4.0),
                                 title_galley,
-                                t3_theme::LIGHT.text,
+                                t3_theme::palette().text,
                             );
                             let mut meta_job = egui::text::LayoutJob::single_section(
                                 format!("{} {}", issue.tracker, issue.scope),
                                 egui::TextFormat {
                                     font_id: egui::FontId::proportional(11.0),
-                                    color: t3_theme::LIGHT.text_muted,
+                                    color: t3_theme::palette().text_muted,
                                     ..Default::default()
                                 },
                             );
@@ -13099,7 +13119,7 @@ fn t3_footer(
                             ui.painter().galley(
                                 egui::pos2(title_left, row.min.y + 21.0),
                                 meta_galley,
-                                t3_theme::LIGHT.text_muted,
+                                t3_theme::palette().text_muted,
                             );
                             let unlink_rect = egui::Rect::from_min_max(
                                 egui::pos2(action_left, row.center().y - 11.0),
@@ -13514,7 +13534,7 @@ fn t3_footer(
             response.request_focus();
         }
         let painter = ui.painter_at(rect);
-        let pal = t3_theme::LIGHT;
+        let pal = t3_theme::palette();
         painter.rect_filled(rect, 4.0, pal.page);
 
         // Read the cells out of the grid before touching the app again: the
@@ -14003,7 +14023,7 @@ fn t3_accent_button(ui: &mut egui::Ui, label: &str, pal: &t3_theme::Palette) -> 
         let Some(provider) = self.providers.iter().find(|provider| !provider.available).cloned() else {
             return;
         };
-        let pal = t3_theme::LIGHT;
+        let pal = t3_theme::palette();
         let area = ui.max_rect();
         let width = 480.0;
         let mut dismissed = false;
@@ -14093,7 +14113,7 @@ fn t3_accent_button(ui: &mut egui::Ui, label: &str, pal: &t3_theme::Palette) -> 
             return;
         }
         let branch = self.worktree_branch(&thread);
-        let pal = t3_theme::LIGHT;
+        let pal = t3_theme::palette();
         ui.add_space(4.0);
         ui.horizontal(|ui| {
             if let Some(branch) = branch {
@@ -14136,7 +14156,7 @@ fn t3_accent_button(ui: &mut egui::Ui, label: &str, pal: &t3_theme::Palette) -> 
         if thread.archived {
             ui.label("This thread is archived. Restore it to send new prompts.");
         }
-        let pal = t3_theme::LIGHT;
+        let pal = t3_theme::palette();
         let composer_muted = Color32::from_rgb(123, 113, 113);
         let byte_count = self.composer.len();
         let too_long = byte_count > MAX_PROMPT_BYTES;
@@ -14574,7 +14594,11 @@ impl egui_software_backend::App for DesktopApp {
             t3_theme::install_fonts(&theme_ctx);
             self.fonts_installed = true;
         }
-        t3_theme::apply(&theme_ctx, &t3_theme::LIGHT);
+        // The saved contrast has to reach the palette before anything is drawn,
+        // or a slider position restored from disk would only take effect the
+        // next time it was moved.
+        t3_theme::set_contrast(self.desk.contrast / 100.0);
+        t3_theme::apply(&theme_ctx, &t3_theme::palette());
         let ctx: &egui::Context = ui.ctx();
         if std::env::var_os("WB_INPUT_DEBUG").is_some() {
             let (pressed, down, released, clicked, pos, latest, has, nev, ptrbtn) = ctx.input(|i| {
@@ -14676,14 +14700,14 @@ impl egui_software_backend::App for DesktopApp {
                 // 1100/1440 captures). The sidebar keeps its separator, because
                 // T3 does draw a border at x=255.
                 .show_separator_line(false)
-                .frame(egui::Frame::NONE.fill(t3_theme::LIGHT.page));
+                .frame(egui::Frame::NONE.fill(t3_theme::palette().page));
         }
         top_bar.show(ctx, |ui| self.ui_top_bar(ui, ctx));
         if self.sidebar_visible || !self.connected {
             egui::SidePanel::left("sidebar")
                 .exact_width(t3_theme::SIDEBAR_WIDTH)
                 .resizable(false)
-                .frame(egui::Frame::NONE.fill(t3_theme::LIGHT.sidebar))
+                .frame(egui::Frame::NONE.fill(t3_theme::palette().sidebar))
                 .show(ctx, |ui| {
                     self.ui_sidebar(ui, ctx);
                 });
@@ -14751,7 +14775,7 @@ impl egui_software_backend::App for DesktopApp {
                 .show_separator_line(false)
                 .frame(
                     egui::Frame::NONE
-                        .fill(t3_theme::LIGHT.page)
+                        .fill(t3_theme::palette().page)
                         .inner_margin(egui::Margin {
                             left: 48,
                             right: 48,
@@ -14786,7 +14810,7 @@ impl egui_software_backend::App for DesktopApp {
         egui::CentralPanel::default()
             .frame(
                 egui::Frame::NONE
-                    .fill(t3_theme::LIGHT.page)
+                    .fill(t3_theme::palette().page)
                     .inner_margin(egui::Margin {
                         left: 8,
                         right: 8,
@@ -14996,6 +15020,14 @@ struct DesktopSettings {
     /// them only in the thread header.
     #[serde(default)]
     persist_composer_context_strip: bool,
+    /// Upstream `contrast`: 0..100 with 50 neutral. Applied to the palette
+    /// itself - ink and hairlines - not kept as a flag that changes nothing.
+    #[serde(default = "default_contrast")]
+    contrast: f32,
+}
+
+fn default_contrast() -> f32 {
+    50.0
 }
 
 fn default_chat_width() -> String {
@@ -15042,6 +15074,7 @@ impl Default for DesktopSettings {
             project_order: Vec::new(),
             hidden_nav_entries: Vec::new(),
             persist_composer_context_strip: false,
+            contrast: default_contrast(),
         }
     }
 }
@@ -15079,15 +15112,15 @@ fn ui_diff_block(ui: &mut egui::Ui, salt: &str, patch: &str, max_height: f32) {
         .show(ui, |ui| {
             for line in patch.lines() {
                 let color = if line.starts_with("+++") || line.starts_with("---") {
-                    t3_theme::LIGHT.text_muted
+                    t3_theme::palette().text_muted
                 } else if line.starts_with('+') {
                     Color32::from_rgb(22, 128, 61)
                 } else if line.starts_with('-') {
                     Color32::from_rgb(190, 45, 45)
                 } else if line.starts_with("@@") || line.starts_with("diff --git") {
-                    t3_theme::LIGHT.text_muted
+                    t3_theme::palette().text_muted
                 } else {
-                    t3_theme::LIGHT.text
+                    t3_theme::palette().text
                 };
                 ui.label(
                     RichText::new(line)
@@ -15384,7 +15417,7 @@ mod tests {
             ("red", Color32::from_rgb(255, 0, 0)),
             ("green", Color32::from_rgb(0, 255, 0)),
             ("blue", Color32::from_rgb(0, 0, 255)),
-            ("accent", t3_theme::LIGHT.accent),
+            ("accent", t3_theme::palette().accent),
             ("grey", Color32::from_rgb(0x80, 0x80, 0x80)),
         ];
         let size = 48usize;

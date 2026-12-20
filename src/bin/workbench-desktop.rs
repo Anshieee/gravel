@@ -7819,12 +7819,48 @@ impl DesktopApp {
                 let pal = t3_theme::LIGHT;
                 // T3 leaves 20 px between the search row and the card head.
                 ui.add_space(10.0);
-                let rows_top = ui.cursor().top();
                 let card_left = ui.max_rect().left();
                 let card_right = ui.max_rect().right();
+                // T3's sidebar is one card per project: the project's head,
+                // then that project's own threads. One card wrapped around
+                // every project's threads made the app read as a viewer of a
+                // single project - the second project never appeared at all,
+                // and its threads sat loose under the first project's name.
+                let listed: Vec<_> = self.projects.iter().map(|p| p.id).collect();
+                let mut groups: Vec<(Option<usize>, Vec<Thread>)> = Vec::new();
+                for (index, project) in self.projects.iter().enumerate() {
+                    let mine: Vec<Thread> = self
+                        .threads
+                        .iter()
+                        .filter(|thread| thread.project_id == project.id)
+                        .cloned()
+                        .collect();
+                    groups.push((Some(index), mine));
+                }
+                // A thread whose project is no longer listed still has to be
+                // reachable: it gets a headless card of its own at the end
+                // rather than disappearing from the sidebar.
+                let loose: Vec<Thread> = self
+                    .threads
+                    .iter()
+                    .filter(|thread| !listed.contains(&thread.project_id))
+                    .cloned()
+                    .collect();
+                if !loose.is_empty() {
+                    groups.push((None, loose));
+                }
+                let group_count = groups.len();
+                let mut clicked_thread: Option<i64> = None;
+                let mut found = 0usize;
+                for (group_index, (project_index, group_threads)) in groups.into_iter().enumerate() {
+                if group_index > 0 {
+                    ui.add_space(8.0);
+                }
+                let rows_top = ui.cursor().top();
                 let card_fill = ui.painter().add(egui::Shape::Noop);
                 let card_edge = ui.painter().add(egui::Shape::Noop);
-                if let Some(project) = self.projects.first().cloned() {
+                let group_project = project_index.and_then(|index| self.projects.get(index).cloned());
+                if let Some(project) = group_project {
                     let (proj_rect, proj_response) = ui.allocate_exact_size(
                         egui::vec2(ui.available_width(), 32.0),
                         egui::Sense::click(),
@@ -7893,7 +7929,7 @@ impl DesktopApp {
                         );
                     }
                 }
-                if self.forms_open && self.sidebar_form != Some(SidebarForm::Thread) {
+                if group_index == 0 && self.forms_open && self.sidebar_form != Some(SidebarForm::Thread) {
                 ui.label("Add project");
                 let path_response = ui.add(
                     egui::TextEdit::singleline(&mut self.new_project_path).id_salt("new_project_path")
@@ -7926,9 +7962,7 @@ impl DesktopApp {
                 if self.threads.is_empty() {
                     ui.label("No threads to show. Create one below.");
                 } else {
-                    let mut clicked_thread = None;
-                    let mut found = 0;
-                    for thread in &self.threads {
+                    for thread in &group_threads {
                         if self.settled_threads.contains(&thread.id) { continue; }
                         if !self.sidebar_query_matches(thread, &query) { continue; }
                         let selected = if query.is_empty() {
@@ -8074,8 +8108,10 @@ impl DesktopApp {
                             ),
                         );
                     }
-                    if found == 0 && !query.is_empty() { ui.label("No matching threads"); }
-                    if self.settled_shelf_expanded {
+                    if group_index + 1 == group_count && found == 0 && !query.is_empty() {
+                        ui.label("No matching threads");
+                    }
+                    if group_index + 1 == group_count && self.settled_shelf_expanded {
                         let settled: Vec<(i64, String)> = self
                             .threads
                             .iter()
@@ -8107,9 +8143,10 @@ impl DesktopApp {
                             }
                         }
                     }
-                    if let Some(thread_id) = clicked_thread {
-                        self.select_thread(ctx, thread_id);
-                    }
+                }
+                if let Some(thread_id) = clicked_thread {
+                    self.select_thread(ctx, thread_id);
+                }
                 }
 
                 if self.forms_open && self.sidebar_form != Some(SidebarForm::Project) {

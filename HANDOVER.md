@@ -1,5 +1,21 @@
 # Handover
 
+## Run 25 (Dec 20): effort on the chip, label or bars
+
+Appearance gained T3's Effort display control. It changes what the composer chip
+says about the thread's own `model#effort`: with Label the chip reads `· medium`
+after the model name (run313); with Bars the same chip draws three small bars with
+the first two filled for medium (run312). A thread without an effort shows neither,
+because the value comes from the thread rather than from a default.
+
+T3's sidebar navigation entries and project ordering were checked against this
+build and deliberately not drawn: the sidebar renders a single project card and
+has no configurable entry list, so neither setting has anything to change yet.
+That is a gap in the sidebar, not in Settings.
+
+Appearance now carries four of T3's eighteen controls: theme, chat width, sidebar
+row layout, effort display.
+
 ## Run 24 (Dec 20): a settings control whose effect is the sidebar itself
 
 Appearance gained T3's Sidebar row layout control - Comfortable or Compact - and

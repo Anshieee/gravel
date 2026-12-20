@@ -11198,6 +11198,35 @@ fn t3_footer(
                 .size(13.0)
                 .color(pal.text_muted),
         );
+        ui.add_space(14.0);
+        // Upstream Appearance > `effort-display`.
+        ui.label(RichText::new("Effort display").strong());
+        ui.add_space(6.0);
+        let bars = self.desk.effort_display == "bars";
+        ui.horizontal(|ui| {
+            if ui
+                .selectable_label(!bars, RichText::new("Label").size(12.5))
+                .clicked()
+                && bars
+            {
+                self.desk.effort_display = "label".to_string();
+                self.desk.save();
+            }
+            if ui
+                .selectable_label(bars, RichText::new("Bars").size(12.5))
+                .clicked()
+                && !bars
+            {
+                self.desk.effort_display = "bars".to_string();
+                self.desk.save();
+            }
+        });
+        ui.add_space(4.0);
+        ui.label(
+            RichText::new("The reasoning effort a thread runs at, written on the model chip as its name or as bars.")
+                .size(13.0)
+                .color(pal.text_muted),
+        );
     }
 
     fn ui_settings_chat(&mut self, ui: &mut egui::Ui, ctx: &egui::Context) {
@@ -13853,6 +13882,14 @@ fn t3_accent_button(ui: &mut egui::Ui, label: &str, pal: &t3_theme::Palette) -> 
             .filter(|m| !m.is_empty())
             .map(|m| m.rsplit_once('#').map_or(m, |(base, _)| base).to_owned())
             .map_or_else(|| thread.provider.clone(), |label| label);
+        // T3's `effortDisplay`: the effort the model was asked for, either as
+        // its name or as bars, on the same chip as the model.
+        let model_effort = thread
+            .model
+            .as_deref()
+            .and_then(|m| m.rsplit_once('#'))
+            .map(|(_, effort)| effort.trim().to_string())
+            .filter(|effort| !effort.is_empty());
         let mut send_clicked = false;
         // T3 accepts a dropped file as a composer attachment. The server stages
         // UTF-8 text files only, up to 10 of them, 32 KiB each and 48 KiB in
@@ -14037,6 +14074,46 @@ fn t3_accent_button(ui: &mut egui::Ui, label: &str, pal: &t3_theme::Palette) -> 
                                     );
                                 }
                                 ui.label(RichText::new(&model_label).size(14.0).color(pal.text));
+                                if let Some(effort) = &model_effort {
+                                    ui.add_space(5.0);
+                                    if self.desk.effort_display == "bars" {
+                                        // Three bars, the first `level` filled.
+                                        let level = match effort.as_str() {
+                                            "low" | "minimal" => 1,
+                                            "high" => 3,
+                                            _ => 2,
+                                        };
+                                        let (bars_rect, _) = ui.allocate_exact_size(
+                                            egui::vec2(11.0, 10.0),
+                                            egui::Sense::hover(),
+                                        );
+                                        for index in 0..3 {
+                                            let height = 4.0 + index as f32 * 3.0;
+                                            let bar = egui::Rect::from_min_size(
+                                                egui::pos2(
+                                                    bars_rect.left() + index as f32 * 4.0,
+                                                    bars_rect.bottom() - height,
+                                                ),
+                                                egui::vec2(2.5, height),
+                                            );
+                                            ui.painter().rect_filled(
+                                                bar,
+                                                egui::CornerRadius::same(1),
+                                                if (index as i32) < level {
+                                                    pal.text_muted
+                                                } else {
+                                                    Color32::from_rgb(214, 210, 210)
+                                                },
+                                            );
+                                        }
+                                    } else {
+                                        ui.label(
+                                            RichText::new(format!("· {effort}"))
+                                                .size(12.0)
+                                                .color(pal.text_muted),
+                                        );
+                                    }
+                                }
                                 ui.add_space(6.0);
                                 if let Some(texture) = provider_mark(ui.ctx(), &self.local_data_dir, &thread.provider) {
                                     let (mark_rect, _) = ui
@@ -14584,6 +14661,10 @@ struct DesktopSettings {
     /// the compact one is the title alone.
     #[serde(default = "default_sidebar_row_layout")]
     sidebar_row_layout: String,
+    /// Upstream `effortDisplay`: the model's reasoning effort on the composer
+    /// chip, as its name (`label`) or as a small bar glyph (`bars`).
+    #[serde(default = "default_effort_display")]
+    effort_display: String,
     /// Unsent composer text per thread id, the way T3 keeps a draft per thread
     /// instead of one shared box.
     #[serde(default)]
@@ -14610,6 +14691,10 @@ fn default_sidebar_row_layout() -> String {
     "comfortable".to_string()
 }
 
+fn default_effort_display() -> String {
+    "label".to_string()
+}
+
 fn default_true() -> bool {
     true
 }
@@ -14623,6 +14708,7 @@ impl Default for DesktopSettings {
             confirm_unpin: false,
             confirm_archive: false,
             sidebar_row_layout: default_sidebar_row_layout(),
+            effort_display: default_effort_display(),
             drafts: std::collections::BTreeMap::new(),
             chat_width: default_chat_width(),
         }

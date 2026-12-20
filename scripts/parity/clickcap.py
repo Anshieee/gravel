@@ -135,9 +135,24 @@ try:
         w, h, bpl, buf = g
         png(path, w, h, buf)
         print("shot", path, w, h, flush=True)
+        return w, h
         return path
 
-    shot("step0")
+    frame = shot("step0")
+    # Coordinates in the steps are WINDOW pixels, and the PNG this harness
+    # writes is the same size - so a coordinate measured on the PNG needs no
+    # conversion. What does need one is a coordinate measured on a *displayed*
+    # copy of the PNG: a 1400x900 grab shown at 1337x859 makes every reading
+    # 4.7% short, and small targets (a checkbox box, a dropdown button, a combo
+    # arrow) then swallow the click while the wide rows around them still take
+    # it. That is what made General's widgets look inert on Dec 20 and sent a
+    # run hunting a regression that did not exist. Multiply by
+    # png_width / displayed_width before using a measured coordinate.
+    print(
+        "coordinate space: %dx%d window pixels (PNG is the same size; scale a "
+        "measured coordinate if your viewer shows it smaller)" % (frame or (0, 0)),
+        flush=True,
+    )
     for i, spec_s in enumerate(CLICKS, 1):
         # A step is either "x,y[,holdms]" (a click), "type:TEXT" (typing into
         # whatever has focus) or "key:NAME" (one key press, e.g. key:Return).

@@ -3792,3 +3792,23 @@ that same payload.
 That is the shape to match here: add a `models` array to `/api/v1/providers` with slug
 and name, and have the picker list it instead of a free-text field. Until then the model
 stays free text, which is a recorded limit, not a guess.
+
+## Dec 20, 6:55am - the provider payload carries a models array
+
+`/api/v1/providers` now serves `models: [{slug, name, isDefault}]` per provider, the
+same field name and shape T3's provider status uses
+(`packages/contracts/src/server.ts:334`). The list is not invented: it is the set of
+identifiers T3's contracts name for each provider - codex `gpt-6.3-astra` (default),
+`gpt-6-astra`, `gpt-5.6-sol`, `gpt-5.6-terra`, `gpt-5.4`, `gpt-5.3-codex`,
+`gpt-5.3-codex-spark`; claude `claude-opus-5-5` (default), `claude-haiku-5-5`,
+`claude-sonnet-4-6`, `claude-opus-4-6`; opencode `openai/gpt-5` (default). Every other
+provider reports an empty array, and the picker says so rather than filling the gap.
+
+The difference from upstream, recorded: T3 asks each provider CLI for its catalogue at
+runtime and refreshes it in the background, so a newly released model appears without a
+release. This layer has no probe, so the list is the contract constants; adding a probe
+is what closes that gap.
+
+The desktop picker lists the served models as selectable rows (default marked) and keeps
+the text field below for an identifier the list does not carry. The effort column sits
+under it unchanged.

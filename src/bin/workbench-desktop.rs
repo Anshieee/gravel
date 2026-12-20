@@ -469,12 +469,24 @@ struct AwarenessDeliveries {
 }
 
 #[derive(Debug, Clone, Deserialize)]
+struct ProviderModelInfo {
+    slug: String,
+    name: String,
+    #[serde(rename = "isDefault", default)]
+    is_default: bool,
+}
+
+#[derive(Debug, Clone, Deserialize)]
 struct ProviderInfo {
     id: String,
     label: String,
     #[allow(dead_code)]
     command: String,
     available: bool,
+    /// T3 carries each provider's catalogue in its status payload; the picker
+    /// lists these instead of asking for a typed identifier.
+    #[serde(default)]
+    models: Vec<ProviderModelInfo>,
 }
 
 #[derive(Debug, Clone, Deserialize)]
@@ -9558,6 +9570,31 @@ fn t3_footer(
                 }
                 ui.add_space(6.0);
                 ui.label(RichText::new("Model").size(12.0).color(pal.text_muted));
+                let models = self
+                    .providers
+                    .iter()
+                    .find(|provider| provider.id == self.settings_provider)
+                    .map(|provider| provider.models.clone())
+                    .unwrap_or_default();
+                if models.is_empty() {
+                    ui.label(
+                        RichText::new("This provider lists no models; enter an identifier.")
+                            .size(12.0)
+                            .color(pal.text_muted),
+                    );
+                }
+                for model in &models {
+                    let selected = self.settings_model == model.slug;
+                    let label = if model.is_default {
+                        format!("{}  (default)", model.name)
+                    } else {
+                        model.name.clone()
+                    };
+                    if ui.selectable_label(selected, label).clicked() {
+                        self.settings_model = model.slug.clone();
+                    }
+                }
+                ui.add_space(4.0);
                 ui.add(
                     egui::TextEdit::singleline(&mut self.settings_model)
                         .id_salt("picker_model")

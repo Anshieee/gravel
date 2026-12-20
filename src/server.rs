@@ -335,7 +335,7 @@ impl Server {
             .route("/api/pull-requests/diff", post(pull_requests_diff_json))
             .route(
                 "/api/v1/providers",
-                get(|| async { Json(provider::providers()) }),
+                get(|| async { Json(provider::providers_json()) }),
             )
             .route(
                 "/api/v1/environment",

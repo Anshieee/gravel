@@ -122,6 +122,77 @@ pub struct ProviderInfo {
     pub available: bool,
 }
 
+/// One model a provider can be asked for, in the shape T3's provider status
+/// carries: `slug`, `name` and `isDefault`.
+///
+/// T3 probes each provider CLI at runtime for its catalogue. This layer has no
+/// probe, so the list is the set of identifiers T3's own contracts name for
+/// each provider (`packages/contracts/src/model.ts`: `DEFAULT_MODEL`,
+/// `DEFAULT_MODEL_BY_PROVIDER`, `MODEL_SLUG_ALIASES_BY_PROVIDER`). A provider
+/// whose models are not known here reports an empty list rather than a guess.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct ProviderModel {
+    pub slug: &'static str,
+    pub name: &'static str,
+    #[serde(rename = "isDefault")]
+    pub is_default: bool,
+}
+
+const CODEX_MODELS: &[(&str, bool)] = &[
+    ("gpt-6.3-astra", true),
+    ("gpt-6-astra", false),
+    ("gpt-5.6-sol", false),
+    ("gpt-5.6-terra", false),
+    ("gpt-5.4", false),
+    ("gpt-5.3-codex", false),
+    ("gpt-5.3-codex-spark", false),
+];
+
+const CLAUDE_MODELS: &[(&str, bool)] = &[
+    ("claude-opus-5-5", true),
+    ("claude-haiku-5-5", false),
+    ("claude-sonnet-4-6", false),
+    ("claude-opus-4-6", false),
+];
+
+const OPENCODE_MODELS: &[(&str, bool)] = &[("openai/gpt-5", true)];
+
+/// The models this layer can name for a provider id. Unknown providers report
+/// nothing: an empty list is the honest answer, not a filled-in guess.
+pub fn models_for(id: &str) -> Vec<ProviderModel> {
+    let (slugs, default): (&[(&str, bool)], &str) = match id {
+        "codex" | "codex-app" => (CODEX_MODELS, "gpt-6.3-astra"),
+        "claude" => (CLAUDE_MODELS, "claude-opus-5-5"),
+        "opencode" => (OPENCODE_MODELS, "openai/gpt-5"),
+        _ => (&[], ""),
+    };
+    let _ = default;
+    slugs
+        .iter()
+        .map(|(slug, is_default)| ProviderModel {
+            slug,
+            name: slug,
+            is_default: *is_default,
+        })
+        .collect()
+}
+
+/// [`providers`] with each entry's `models` attached, which is what the HTTP
+/// surface serves.
+pub fn providers_json() -> Vec<Value> {
+    providers()
+        .into_iter()
+        .map(|info| {
+            let models = models_for(info.id);
+            let mut value = serde_json::to_value(&info).unwrap_or(Value::Null);
+            if let Value::Object(map) = &mut value {
+                map.insert("models".into(), serde_json::to_value(&models).unwrap_or(Value::Null));
+            }
+            value
+        })
+        .collect()
+}
+
 /// One agent run request.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct RunRequest {

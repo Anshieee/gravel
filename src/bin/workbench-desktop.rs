@@ -7732,12 +7732,12 @@ impl DesktopApp {
         }
         let settings_live = self.selected_thread.is_some();
         // T3 hides utility entries whose feature the environment does not
-        // support (`pullRequestsSupported`, `issuesSupported`, the usage entry
-        // and the update pill are all conditional). Gravel has no pull request,
-        // issue, usage or update surface yet, so those are left out rather than
-        // drawn as controls that do nothing. Add each one here when its feature
-        // lands; the measured positions are 23.5, 59.5, 95.5 and 131.5 at
-        // y=56 inside this 80px footer.
+        // support, and hides the ones the user turned off in Settings (its
+        // `hiddenNavigationEntries`); Settings itself is never hideable. All
+        // four surfaces exist in Gravel now - Pull requests and Issues through
+        // the forge pages, Usage through WorkspacePage::Usage - so the row
+        // draws them and `hidden_nav_entries` is what removes one. The update
+        // pill at 131.5 stays conditional on there being a release to move to.
         // Slots are explicit: T3's row is pull requests, issues, usage at
         // 23.5 / 59.5 / 95.5 and the update pill at 131.5. Only the entries
         // whose surface exists are drawn, each in its own measured slot.
@@ -7755,6 +7755,15 @@ impl DesktopApp {
                 settings_live,
             ),
         ] {
+            if label != "Settings"
+                && self
+                    .desk
+                    .hidden_nav_entries
+                    .iter()
+                    .any(|hidden| hidden == label)
+            {
+                continue;
+            }
             let center = egui::pos2(rect.left() + slot, icons_y);
             let hit = egui::Rect::from_center_size(center, egui::vec2(26.0, 26.0));
             // T3 draws every utility glyph in the same muted grey at rest; only
@@ -14839,6 +14848,11 @@ struct DesktopSettings {
     /// that is not in the list yet sits after the ones that are.
     #[serde(default)]
     project_order: Vec<String>,
+    /// Upstream's `hiddenNavigationEntries` (localStorage key
+    /// `t3code.hiddenNavigationEntries`): which of the sidebar's optional
+    /// links are hidden. Settings is never hideable, so it is not stored here.
+    #[serde(default)]
+    hidden_nav_entries: Vec<String>,
 }
 
 fn default_chat_width() -> String {
@@ -14883,6 +14897,7 @@ impl Default for DesktopSettings {
             drafts: std::collections::BTreeMap::new(),
             chat_width: default_chat_width(),
             project_order: Vec::new(),
+            hidden_nav_entries: Vec::new(),
         }
     }
 }

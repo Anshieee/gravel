@@ -3833,3 +3833,30 @@ identifier field, the effort column and the buttons visible at once (run 203).
 What still keeps unit 3 partial is not the picker: provider credential and setup screens
 do not exist here, and T3 has them. The catalogue difference stands too - T3 probes each
 CLI at runtime, this layer serves the contract constants.
+
+## Dec 20, 9:35am - a worktree thread is created in the app, and its directory goes with it
+
+The create path was blocked by the sidebar, not the server: with eleven providers drawn as
+rows, the new-thread form's branch field and Create button sat below the bottom of the
+sidebar and could not be reached. The provider list scrolls inside a fixed height now, and
+the rest of the form stays visible.
+
+Driven (run 216, 1100x1000 frame): project `forge-fixture`, title `Worktree fixture`,
+branch `wt-fixture`. Thread 5 came back with `cwd /tmp/gravel-r38/worktrees/2/a601728d...`,
+the directory holds the checkout and `git rev-parse --abbrev-ref HEAD` there says
+`wt-fixture`.
+
+Cleanup, driven: archiving and deleting thread 5 removed that directory and left
+`worktrees/2` empty. The guard is in the code: only a path under the managed worktrees root
+is removed, so a thread whose working directory is the project itself can never take the
+project with it.
+
+Two things still missing for the unit: T3 shows the worktree's branch in the thread, and
+here it is only the working-directory path; and the delete was driven through
+`POST /api/v1/threads/{id}/delete`, the endpoint the Archived page calls, rather than by
+clicking that page for a worktree thread.
+
+A note for the next attempt at this form: the sidebar's project and provider rows are
+`selectable_label`s, so a click has to land on the text (x about 30), not on the empty
+space to its right, or nothing is selected and the thread is created in the default
+project - which fails silently when that project is not a git repository.

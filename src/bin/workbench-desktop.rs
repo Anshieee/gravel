@@ -7487,22 +7487,33 @@ impl DesktopApp {
                 } else {
                     let providers = self.providers.clone();
                     let mut clicked_provider = None;
-                    for provider in &providers {
-                        let selected = self.new_thread_provider == provider.id;
-                        let text = if provider.available {
-                            format!("{} ({})", provider.label, provider.command)
-                        } else {
-                            format!("{} ({}) (unavailable)", provider.label, provider.command)
-                        };
-                        let response = if provider.available {
-                            ui.selectable_label(selected, text)
-                        } else {
-                            ui.add_enabled(false, egui::Button::selectable(selected, text))
-                        };
-                        if response.clicked() && provider.available {
-                            clicked_provider = Some(provider.id.clone());
-                        }
-                    }
+                    // Eleven providers as plain rows pushed the branch field and
+                    // the Create button off the bottom of the sidebar with no
+                    // way to reach them, so the list scrolls inside a fixed
+                    // height and the fields below it stay visible.
+                    egui::ScrollArea::vertical()
+                        .id_salt("new_thread_providers")
+                        // Three rows: with the list any taller the branch field
+                        // and the Create button fall below the fold.
+                        .max_height(84.0)
+                        .show(ui, |ui| {
+                            for provider in &providers {
+                                let selected = self.new_thread_provider == provider.id;
+                                let text = if provider.available {
+                                    format!("{} ({})", provider.label, provider.command)
+                                } else {
+                                    format!("{} ({}) (unavailable)", provider.label, provider.command)
+                                };
+                                let response = if provider.available {
+                                    ui.selectable_label(selected, text)
+                                } else {
+                                    ui.add_enabled(false, egui::Button::selectable(selected, text))
+                                };
+                                if response.clicked() && provider.available {
+                                    clicked_provider = Some(provider.id.clone());
+                                }
+                            }
+                        });
                     if let Some(provider_id) = clicked_provider {
                         self.new_thread_provider = provider_id;
                     }

@@ -5039,6 +5039,9 @@ impl DesktopApp {
     }
 
     fn select_thread(&mut self, ctx: &egui::Context, thread_id: i64) {
+        // T3's sidebar is the app's navigation: picking a thread leaves
+        // whatever page (settings, usage, issues, pulls, archived) was open.
+        self.page = WorkspacePage::Thread;
         if self.thread_history.get(self.thread_history_index) != Some(&thread_id) {
             self.thread_history.truncate(self.thread_history_index + 1);
             self.thread_history.push(thread_id);
@@ -9309,6 +9312,23 @@ fn t3_footer(
     /// description, and Unarchive plus Delete on each row. This is that page.
     fn ui_settings_page(&mut self, ui: &mut egui::Ui, ctx: &egui::Context) {
         let pal = t3_theme::LIGHT;
+        ui.add_space(18.0);
+        ui.horizontal(|ui| {
+            if ui
+                .add(egui::Button::new(RichText::new("\u{2190}").size(14.0)).frame(false))
+                .on_hover_text("Back to the thread")
+                .clicked()
+            {
+                self.page = WorkspacePage::Thread;
+            }
+            ui.add_space(6.0);
+            ui.label(
+                RichText::new("Settings")
+                    .font(t3_theme::medium(14.0))
+                    .color(pal.text),
+            );
+        });
+        ui.add_space(6.0);
         ui.horizontal_top(|ui| {
             ui.allocate_ui_with_layout(
                 egui::vec2(210.0, ui.available_height()),

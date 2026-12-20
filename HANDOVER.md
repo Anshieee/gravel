@@ -3812,3 +3812,24 @@ is what closes that gap.
 The desktop picker lists the served models as selectable rows (default marked) and keeps
 the text field below for an identifier the list does not carry. The effort column sits
 under it unchanged.
+
+## Dec 20, 8:00am - the picker reads the served catalogue, and the window fits
+
+The fixture now runs the rebuilt server (`target-server/dev-fast/workbench`, same data dir
+and token). `/api/v1/providers` returns seven codex models, four claude models and one
+opencode model, each list with its default marked, and empty arrays for every provider
+whose models this layer cannot name.
+
+Driven end to end: the Model window lists the served models, choosing `gpt-5.6-terra`
+moved the header to `Provider: codex (gpt-5.6-terra)`, the composer chip to
+`gpt-5.6-terra`, and the stored thread to `codex` / `gpt-5.6-terra#medium`; the next
+prompt ran as run 30 under those settings (runs 200-203).
+
+One defect found and fixed on the way: with eleven providers drawn as rows the window was
+taller than the screen and its title went off the top edge. The provider list is a
+dropdown now, as T3's menu is, and the whole window fits with the model list, the custom
+identifier field, the effort column and the buttons visible at once (run 203).
+
+What still keeps unit 3 partial is not the picker: provider credential and setup screens
+do not exist here, and T3 has them. The catalogue difference stands too - T3 probes each
+CLI at runtime, this layer serves the contract constants.

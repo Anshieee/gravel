@@ -9543,23 +9543,35 @@ fn t3_footer(
             .open(&mut open)
             .show(ctx, |ui| {
                 ui.label(RichText::new("Provider").size(12.0).color(pal.text_muted));
+                // T3 lists providers in a menu. Drawn as a column here the
+                // eleven rows pushed the window past the top of the screen, so
+                // the list is a dropdown and the window keeps its height.
                 let providers = self.providers.clone();
+                let current = providers
+                    .iter()
+                    .find(|provider| provider.id == self.settings_provider)
+                    .map(|provider| provider.label.clone())
+                    .unwrap_or_else(|| self.settings_provider.clone());
                 let mut clicked_provider = None;
-                for provider in &providers {
-                    let selected = self.settings_provider == provider.id;
-                    let label = if provider.available {
-                        provider.label.clone()
-                    } else {
-                        format!("{} (unavailable)", provider.label)
-                    };
-                    if ui
-                        .selectable_label(selected, label)
-                        .on_hover_text(&provider.command)
-                        .clicked()
-                    {
-                        clicked_provider = Some(provider.id.clone());
-                    }
-                }
+                egui::ComboBox::from_id_salt("picker_provider")
+                    .selected_text(current)
+                    .width(260.0)
+                    .show_ui(ui, |ui| {
+                        for provider in &providers {
+                            let label = if provider.available {
+                                provider.label.clone()
+                            } else {
+                                format!("{} (unavailable)", provider.label)
+                            };
+                            if ui
+                                .selectable_label(self.settings_provider == provider.id, label)
+                                .on_hover_text(&provider.command)
+                                .clicked()
+                            {
+                                clicked_provider = Some(provider.id.clone());
+                            }
+                        }
+                    });
                 if let Some(provider_id) = clicked_provider {
                     if self.settings_provider != provider_id {
                         // T3 drops the model when the provider changes: the

@@ -1,5 +1,33 @@
 # Handover
 
+## Run 17 (Dec 20): the Appearance page, and a settings page you can leave
+
+Settings gained T3's Appearance page (`AppearanceSettingsPanel.tsx`) with the two
+controls this build can honestly carry: Theme, which says what is true rather
+than offering a dark mode that does not exist ("Light. The dark theme is not
+built in this version."), and Chat width, Comfortable or Wide, which sets the
+transcript lane. It is stored as `chat_width` on `DesktopSettings` next to the
+notification and draft flags, so it survives a restart like the rest.
+
+Both lanes were measured rather than assumed, because a chip that lights up is
+not a layout that moves. At a 1400 px window, Comfortable holds the transcript
+at T3's 733 px lane (message card x 607-1196, scroll content 932 px); clicking
+Wide moves the highlight, saves the value, and the lane opens to 980 px (card x
+534-1318, content 1054 px). The earlier attempt looked like it did nothing
+because the 733 px lane already fits inside the panel at 1100 px - there was no
+room for the change to show.
+
+Two navigation bugs found by driving it, both fixed:
+
+- Picking a thread in the sidebar from any full page (Settings, Usage, Issues,
+  Pulls, Archive) changed the selection but left the page open, so the app
+  looked stuck on Settings. `select_thread` now returns to the thread first.
+- The Settings page was the only full page without the back arrow the others
+  carry. It has one now, at the same place.
+
+Settings now draws nine pages in T3's own nav order. Unit 15 stays `partial`: the
+per-page pass against T3 is still owed, and dark mode is still absent.
+
 ## Run 16 (Dec 20): source control becomes a unit, and the build trap that cost a night
 
 Unit 11 is closed in `scripts/parity/FUNCTIONAL-UNITS.md` at `real`, driven in
@@ -56,8 +84,9 @@ table at dispatch time, written inside the same transaction, and
 page itself (thread + interval + prompt, then `Pause`), and a one-off correctly
 ends up paused with its `Pause` control gone.
 
-Still open on Settings (unit 15): no Appearance page, and the per-page pass T3
-does over General, Chat, Diffs, Keybindings and Diagnostics is not done.
+Still open on Settings (unit 15): the per-page pass T3 does over General, Chat,
+Diffs, Keybindings and Diagnostics is not done, and the Appearance page (added in
+run 17) covers only theme and chat width of what T3's page carries.
 
 Open next: scheduled tasks and devices panels.
 

@@ -1527,6 +1527,15 @@ enum Command {
         token: Option<String>,
         probe: bool,
     },
+    /// `POST /thread/{id}/send` as multipart: the prompt plus text attachments,
+    /// the same form the browser composer posts.
+    SendFiles {
+        origin: Url,
+        token: Option<String>,
+        thread_id: i64,
+        prompt: String,
+        files: Vec<(String, String)>,
+    },
     /// `GET /api/v1/settings`, and the single-pair write the Labs toggles use.
     SettingsRead {
         origin: Url,
@@ -1666,6 +1675,9 @@ enum Msg {
     },
     SettingsRead {
         result: std::result::Result<serde_json::Value, String>,
+    },
+    SendFiles {
+        result: std::result::Result<(), String>,
     },
     SettingsWrite {
         result: std::result::Result<serde_json::Value, String>,
@@ -2138,6 +2150,26 @@ fn spawn_command(
             } => {
                 let result = read_connect(&client, &origin, token.as_deref(), probe).await;
                 Msg::ConnectRead {
+                    result: result.map_err(|error| format!("{error:#}")),
+                }
+            }
+            Command::SendFiles {
+                origin,
+                token,
+                thread_id,
+                prompt,
+                files,
+            } => {
+                let result = send_prompt_with_files(
+                    &client,
+                    &origin,
+                    token.as_deref(),
+                    thread_id,
+                    &prompt,
+                    &files,
+                )
+                .await;
+                Msg::SendFiles {
                     result: result.map_err(|error| format!("{error:#}")),
                 }
             }
@@ -2990,6 +3022,65 @@ async fn write_connect_prefs(
     )
     .await?;
     Ok(())
+}
+
+/// `POST /thread/{id}/send` with a multipart body. reqwest is built without
+/// its `multipart` feature here, and the body is small and fixed, so the parts
+/// are written by hand: a `prompt` field, then one part per text attachment.
+async fn send_prompt_with_files(
+    client: &Client,
+    origin: &Url,
+    token: Option<&str>,
+    thread_id: i64,
+    prompt: &str,
+    files: &[(String, String)],
+) -> Result<()> {
+    let stamp = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_nanos())
+        .unwrap_or(0);
+    let boundary = format!("----gravelboundary{stamp}");
+    let mut body: Vec<u8> = Vec::new();
+    body.extend_from_slice(
+        format!("--{boundary}\r\nContent-Disposition: form-data; name=\"prompt\"\r\n\r\n")
+            .as_bytes(),
+    );
+    body.extend_from_slice(prompt.as_bytes());
+    body.extend_from_slice(b"\r\n");
+    for (name, text) in files {
+        let safe: String = name
+            .chars()
+            .map(|c| if c == '"' || c.is_control() { '_' } else { c })
+            .collect();
+        body.extend_from_slice(
+            format!(
+                "--{boundary}\r\nContent-Disposition: form-data; name=\"attachment\"; filename=\"{safe}\"\r\nContent-Type: text/plain; charset=utf-8\r\n\r\n"
+            )
+            .as_bytes(),
+        );
+        body.extend_from_slice(text.as_bytes());
+        body.extend_from_slice(b"\r\n");
+    }
+    body.extend_from_slice(format!("--{boundary}--\r\n").as_bytes());
+    let mut url = origin.clone();
+    url.set_path(&format!("/thread/{thread_id}/send"));
+    url.set_query(None);
+    url.set_fragment(None);
+    let mut request = client
+        .post(url)
+        .header(
+            reqwest::header::CONTENT_TYPE,
+            format!("multipart/form-data; boundary={boundary}"),
+        )
+        .body(body);
+    if let Some(token) = token {
+        request = request.bearer_auth(token);
+    }
+    let response = request
+        .send()
+        .await
+        .with_context(|| format!("POST /thread/{thread_id}/send failed"))?;
+    body_ok(response).await
 }
 
 async fn read_server_settings(
@@ -4131,6 +4222,10 @@ struct DesktopApp {
     /// The guest link minted for the open thread, with its one-time credential.
     guest_share_link: Option<String>,
     guest_share_error: Option<String>,
+    /// Files dropped on the composer, held as (name, UTF-8 text) until the
+    /// prompt is sent. The server takes text attachments only, so the text is
+    /// read once on drop and the file is never re-read at send time.
+    composer_files: Vec<(String, String)>,
     /// `GET /api/v1/settings`: the merged server settings, as the server sees them.
     server_settings: Option<serde_json::Value>,
     settings_error: Option<String>,
@@ -4357,6 +4452,7 @@ impl DesktopApp {
             access_error: None,
             guest_share_link: None,
             guest_share_error: None,
+            composer_files: Vec::new(),
             server_settings: None,
             settings_error: None,
             connect_link: None,
@@ -5819,6 +5915,18 @@ impl DesktopApp {
                         Err(message) => self.connect_error = Some(message),
                     }
                 }
+                Msg::SendFiles { result } => {
+                    self.pending.remove("send");
+                    match result {
+                        Ok(()) => {
+                            self.composer.clear();
+                            self.composer_files.clear();
+                            self.pending_send_text = None;
+                            self.last_snapshot_at = None;
+                        }
+                        Err(message) => self.set_error(message),
+                    }
+                }
                 Msg::SettingsRead { result } => {
                     self.pending.remove("settings");
                     match result {
@@ -6440,6 +6548,27 @@ impl DesktopApp {
         }
         self.desk.drafts.remove(&thread_id.to_string());
         self.desk.save();
+        if !self.composer_files.is_empty() {
+            if self.busy("send") || !self.ready() {
+                return;
+            }
+            let Some(origin) = self.origin.clone() else {
+                return;
+            };
+            self.pending.insert("send");
+            self.pending_send_text = Some(prompt.clone());
+            self.spawn(
+                ctx,
+                Command::SendFiles {
+                    origin,
+                    token: self.token.clone(),
+                    thread_id,
+                    prompt,
+                    files: self.composer_files.clone(),
+                },
+            );
+            return;
+        }
         self.pending_send_text = Some(prompt.clone());
         let mut spec = MutationSpec::new(MutationKind::Send);
         spec.thread_id = Some(thread_id);
@@ -13547,6 +13676,85 @@ fn t3_accent_button(ui: &mut egui::Ui, label: &str, pal: &t3_theme::Palette) -> 
             .map(|m| m.rsplit_once('#').map_or(m, |(base, _)| base).to_owned())
             .map_or_else(|| thread.provider.clone(), |label| label);
         let mut send_clicked = false;
+        // T3 accepts a dropped file as a composer attachment. The server stages
+        // UTF-8 text files only, up to 10 of them, 32 KiB each and 48 KiB in
+        // total, so a drop is checked here against those limits and refused with
+        // the reason rather than sent to be rejected.
+        // A window-manager drop cannot be scripted from the capture harness, so
+        // `GRAVEL_DROP_TEST=<path>` stages one file through the same path a drop
+        // takes. It is inert unless the variable is set.
+        if self.composer_files.is_empty()
+            && let Ok(path) = std::env::var("GRAVEL_DROP_TEST")
+            && let Ok(text) = std::fs::read_to_string(&path)
+        {
+            let name = std::path::Path::new(&path)
+                .file_name()
+                .map(|name| name.to_string_lossy().to_string())
+                .unwrap_or_else(|| "file".to_string());
+            self.composer_files.push((name, text));
+        }
+        let dropped = ctx.input(|input| input.raw.dropped_files.clone());
+        for file in dropped {
+            let Some(path) = file.path else { continue };
+            let name = path
+                .file_name()
+                .map(|name| name.to_string_lossy().to_string())
+                .unwrap_or_else(|| "file".to_string());
+            match std::fs::read_to_string(&path) {
+                Ok(text) => {
+                    let total: usize = self
+                        .composer_files
+                        .iter()
+                        .map(|(_, existing)| existing.len())
+                        .sum();
+                    if self.composer_files.len() >= 10 {
+                        self.set_error("Attach at most 10 text files.");
+                    } else if text.len() > 32 * 1024 {
+                        self.set_error(format!(
+                            "`{name}` is too large; one attachment may contain at most 32 KiB."
+                        ));
+                    } else if total + text.len() > 48 * 1024 {
+                        self.set_error(
+                            "Attachments together are too large; 48 KiB in total.".to_string(),
+                        );
+                    } else {
+                        self.composer_files.push((name, text));
+                    }
+                }
+                Err(_) => self.set_error(format!(
+                    "`{name}` is not UTF-8 text. The server takes text attachments only."
+                )),
+            }
+        }
+        if !self.composer_files.is_empty() {
+            let mut remove: Option<usize> = None;
+            ui.horizontal_wrapped(|ui| {
+                ui.spacing_mut().item_spacing.x = 6.0;
+                for (index, (name, text)) in self.composer_files.iter().enumerate() {
+                    let label = format!("{name} · {} B", text.len());
+                    egui::Frame::NONE
+                        .fill(pal.chip)
+                        .corner_radius(egui::CornerRadius::same(6))
+                        .inner_margin(egui::Margin { left: 8, right: 4, top: 3, bottom: 3 })
+                        .show(ui, |ui| {
+                            ui.horizontal(|ui| {
+                                ui.label(RichText::new(label).size(12.0).color(pal.text));
+                                if ui
+                                    .add(egui::Button::new(RichText::new("\u{00d7}").size(12.0)).frame(false))
+                                    .on_hover_text("Remove this attachment")
+                                    .clicked()
+                                {
+                                    remove = Some(index);
+                                }
+                            });
+                        });
+                }
+            });
+            if let Some(index) = remove {
+                self.composer_files.remove(index);
+            }
+            ui.add_space(4.0);
+        }
         // T3's composer border is its own token, not the chrome hairline:
         // `--chat-composer-outline: rgb(0 0 0 / 8%)` composited over the page
         // (ComposerSurface.tsx:14). The hairline is a warm grey and measured

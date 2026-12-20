@@ -1,5 +1,33 @@
 # Handover
 
+## Run 20 (Dec 20): composer attachments, and why there is no paperclip
+
+A file dropped on the window becomes a composer chip with its own remove control,
+and sending posts the multipart form the browser composer uses - `POST
+/thread/{id}/send` with a `prompt` field and one part per file - rather than the
+JSON route, which takes text only. Proven at the server, not at the chip: after
+the send, the thread's own snapshot read `Summarise_this_file` followed by
+`--- attached text file 1 of 1: drop-probe.txt ---`, the file's two lines, and
+the closing marker.
+
+The body is written by hand because reqwest is built without its `multipart`
+feature and turning it on would rebuild the shared lib for one request shape; a
+few hundred bytes of boundary string is cheaper than that.
+
+Limits are the server's, checked before the request so nothing is sent to be
+rejected: 10 files, 32 KiB each, 48 KiB in total, UTF-8 text only. Images are
+refused by the server itself (`SUPPORTS_IMAGE_ATTACHMENTS = false`), so a PNG is
+rejected with a sentence rather than silently dropped.
+
+No paperclip, deliberately. This build has no native file dialog, and a
+paperclip that cannot open one is the muted-glyph defect again. Attachments
+arrive by dropping a file on the window, which is also how T3 takes them; the
+glyph comes back the day a picker exists.
+
+For driving only: `GRAVEL_DROP_TEST=<path>` stages one file through the same path
+a drop takes, because the capture harness cannot simulate a window-manager drop.
+It is inert unless set.
+
 ## Run 19 (Dec 20): guest links end to end, and the switch that turns them on
 
 Unit 18 closes on a guest flow driven through the app rather than around it.

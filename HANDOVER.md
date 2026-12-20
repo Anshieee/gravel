@@ -1,27 +1,32 @@
 # Handover
 
-## Run 32 (Dec 20, night): panel animation duration, wired but not yet driven
+## Run 32 (Dec 20, night): panel animation duration, proved by a burst capture
 
-Appearance gained T3's panel animation row: a slider 0..400 ms in steps of 25, with
-T3's description ("Set how fast panels open and close."). The value is fed to
-egui's own animation time every frame (`style.animation_time`), so it changes how
-fast menus and panels open rather than storing a number nothing reads. Default 0,
-which is T3's default. Build clean.
+Appearance has T3's panel animation row: a slider 0..400 ms in steps of 25, with a
+"N ms" readout and T3's description ("Set how fast panels open and close.").
+Default 0, which is T3's default. The value goes into egui's `style.animation_time`
+every frame, and the thread menu's fade is computed from it, so the setting changes
+how fast a panel opens rather than storing a number.
 
-Not yet driven, and therefore not credited: the harness screenshots half a second
-after a click, which is longer than the 400 ms the setting can produce, so a still
-frame cannot show the difference between 0 ms and 400 ms.
+Two things had to be learned to prove it. egui's own menus do not animate at all,
+and `ctx.animate_bool_with_time` initialises to its target, so it never showed a
+ramp: the fade is computed from `ctx.input(|i| i.time)` against the moment the menu
+opened, and repaints are requested while it runs. A probe that forced
+`ui.multiply_opacity(0.35)` showed the opacity path does reach the menu, which is
+what ruled the widget out and pointed at the animation value.
 
-A `fast:x,y` step now exists for this - press, release, screenshot with no wait -
-but three attempts (run363, run365, run366) failed to open the thread menu with it,
-at a 50 ms and then a 120 ms press, while the same coordinate opens the menu with a
-normal click. The likely cause is the shorter settle: a normal click moves the
-pointer, waits 250 ms, then presses, and this menu is drawn on hover, so a 150 ms
-settle can press before the button is there. Next run: give `fast:` the same 250 ms
-settle and shorten only the wait *after* the release, then compare the menu at 0 ms
-against the same menu at 400 ms.
+Proof, with the harness's `burst:x,y` step (click, then three shots 0 ms, 120 ms
+and 200 ms apart):
 
-Appearance now has eight of T3's eighteen controls once this one is driven:
+- at 225 ms the three frames are all different - no menu, a partly faded menu, then
+  the full menu (run375: a 23e9be, b c08c22, c fed605)
+- at 0 ms the last two frames are byte-identical, because the menu is simply there
+  (run376: b and c both fed605)
+
+Comparing hashes is the cheap version of the two-screenshot idea; it needs no image
+diffing and the answer is binary.
+
+Appearance now has eight of T3's eighteen controls driven:
 contrast, panel animation duration, theme, chat width, sidebar row layout, effort
 display, thread details, composer context strip.
 

@@ -4208,6 +4208,10 @@ struct DesktopApp {
     /// The project card currently being dragged, as its index in the ordered
     /// card list. T3 reorders projects by dragging their rows.
     sidebar_drag_project: Option<usize>,
+    /// When the thread menu was opened, in egui's own clock. The menu's fade is
+    /// computed from this rather than from `animate_bool`, which initialises to
+    /// the target and so never showed a ramp.
+    thread_menu_opened_at: Option<f64>,
     sidebar_search_index: usize,
     sidebar_search_focused: bool,
     settled_threads: Vec<i64>,
@@ -4459,6 +4463,7 @@ impl DesktopApp {
             sidebar_visible: true,
             sidebar_search: String::new(),
             sidebar_drag_project: None,
+            thread_menu_opened_at: None,
             sidebar_search_index: 0,
             sidebar_search_focused: false,
             settled_threads: Vec::new(),
@@ -12417,7 +12422,28 @@ fn t3_footer(
         let mut run_diff_clicked: Option<i64> = None;
         let mut approval_decision = None;
 
+        // T3's panels open at the speed its animation setting names. egui's own
+        // menus do not animate, and `animate_bool` initialises to its target so
+        // it never ramps here: the fade is computed from the clock instead, over
+        // `panel_animation_ms`, and 0 means the menu is simply there.
+        let now = ctx.input(|input| input.time);
         if self.thread_menu_open {
+            if self.thread_menu_opened_at.is_none() {
+                self.thread_menu_opened_at = Some(now);
+            }
+        } else {
+            self.thread_menu_opened_at = None;
+        }
+        let menu_fade = match self.thread_menu_opened_at {
+            Some(opened) if self.desk.panel_animation_ms > 0 => {
+                ctx.request_repaint();
+                (((now - opened) as f32 * 1000.0) / self.desk.panel_animation_ms as f32)
+                    .clamp(0.0, 1.0)
+            }
+            _ => 1.0,
+        };
+        if self.thread_menu_open {
+        ui.multiply_opacity(menu_fade);
         let pin_label = if thread.pinned { "Unpin thread" } else { "Pin thread" };
         ui.horizontal_wrapped(|ui| {
             if running {

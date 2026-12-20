@@ -191,13 +191,31 @@ try:
             time.sleep(0.6)
             shot("step%d" % i)
             continue
+        if spec_s.startswith("burst:"):
+            # burst:x,y opens whatever is at the point and takes two shots a
+            # short interval apart. A popup that fades in differs between them;
+            # one drawn instantly is byte-identical. That is how a setting whose
+            # whole effect is timing gets proved in still frames.
+            bx, by = [int(float(v)) for v in spec_s[6:].split(",")]
+            xdo("mousemove", "--window", str(win), str(bx), str(by))
+            time.sleep(0.25)
+            xdo("mousedown", "1")
+            time.sleep(0.06)
+            xdo("mouseup", "1")
+            shot("step%d-a" % i)
+            time.sleep(0.12)
+            shot("step%d-b" % i)
+            time.sleep(0.2)
+            shot("step%d-c" % i)
+            time.sleep(0.3)
+            continue
         if spec_s.startswith("fast:"):
             # fast:x,y clicks and screenshots with no wait, so a frame caught
             # mid-animation is visible - the 500 ms wait a normal click takes is
             # longer than any animation this build can produce.
             fx, fy = [int(float(v)) for v in spec_s[5:].split(",")]
             xdo("mousemove", "--window", str(win), str(fx), str(fy))
-            time.sleep(0.15)
+            time.sleep(0.25)
             xdo("mousedown", "1")
             time.sleep(0.12)
             xdo("mouseup", "1")

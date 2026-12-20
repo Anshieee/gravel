@@ -4702,6 +4702,33 @@ impl DesktopApp {
         );
     }
 
+    /// The branch a worktree thread is checked out on.
+    ///
+    /// A thread is in a worktree when its working directory is not the
+    /// project's own path. The branch comes from the git view's status line
+    /// (`## <branch>`); a detached HEAD has no branch to name, so it returns
+    /// nothing rather than a placeholder.
+    fn worktree_branch(&self, thread: &Thread) -> Option<String> {
+        let project = self
+            .projects
+            .iter()
+            .find(|project| project.id == thread.project_id)?;
+        if project.path == thread.cwd {
+            return None;
+        }
+        let view = self
+            .git_view
+            .as_ref()
+            .filter(|_| self.git_thread == Some(thread.id))?;
+        let line = view.status.lines().find(|line| line.starts_with("## "))?;
+        let name = line.trim_start_matches("## ").split("...").next()?.trim();
+        if name.is_empty() || name == "HEAD" {
+            None
+        } else {
+            Some(name.to_owned())
+        }
+    }
+
     fn fetch_git(&mut self, ctx: &egui::Context, thread_id: i64) {
         if self.busy("git_view") || !self.ready() {
             return;
@@ -4977,7 +5004,13 @@ impl DesktopApp {
     /// load does not turn into a retry loop (panels have Refresh buttons).
     fn ensure_workspace_loaded(&mut self, ctx: &egui::Context, thread_id: i64) {
         match self.workspace_tab {
-            WorkspaceTab::Chat => {}
+            // The Chat header names the worktree's branch, which comes from
+            // the git view's status line, so the view is loaded here as well.
+            WorkspaceTab::Chat => {
+                if self.git_thread != Some(thread_id) {
+                    self.fetch_git(ctx, thread_id);
+                }
+            }
             WorkspaceTab::Git if self.git_thread != Some(thread_id) => {
                 self.fetch_git(ctx, thread_id);
             }
@@ -9349,6 +9382,13 @@ fn t3_footer(
                                 if matches!(section, SettingsSection::Access) {
                                     self.fetch_access(ctx);
                                 }
+                                if matches!(section, SettingsSection::Archive) {
+                                    // The thread list omits archived threads
+                                    // unless it is asked for them, so the page
+                                    // read as empty however many there were.
+                                    self.show_archived = true;
+                                    self.fetch_threads(ctx);
+                                }
                             }
                         }
                     }
@@ -10963,7 +11003,13 @@ fn t3_footer(
             ui.label(format!("Provider: {} ({model})", thread.provider));
             ui.label(format!("{access}{archived}"));
         });
-        ui.label(format!("Working directory: {}", thread.cwd));
+        ui.horizontal_wrapped(|ui| {
+            ui.label(format!("Working directory: {}", thread.cwd));
+            // T3 marks a thread that runs in a worktree with its branch.
+            if let Some(branch) = self.worktree_branch(&thread) {
+                ui.label(format!("· Worktree: {branch}"));
+            }
+        });
 
         self.ui_workspace_tab_strip(ui, ctx, selected_id, true, false);
 

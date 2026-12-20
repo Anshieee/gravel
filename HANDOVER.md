@@ -3860,3 +3860,25 @@ A note for the next attempt at this form: the sidebar's project and provider row
 `selectable_label`s, so a click has to land on the text (x about 30), not on the empty
 space to its right, or nothing is selected and the thread is created in the default
 project - which fails silently when that project is not a git repository.
+
+## Dec 20, 10:36am - Worktrees closes: branch in the header, delete from the Archived page
+
+Three pieces, each driven.
+
+The header names the worktree's branch. The Chat header reads `Working directory:
+/tmp/gravel-r38/worktrees/2/12dbf5... · Worktree: wt-header`. The branch comes from the
+git view's `## <branch>` status line, and the line only appears when the thread's working
+directory is not the project's own path - a plain thread says nothing extra. A detached
+HEAD has no branch to name, so it shows nothing rather than a placeholder (run 217).
+
+Deleting from the Archived page now works, and it removes the worktree. Archiving from the
+thread menu and clicking the row's delete icon took the thread and its worktree directory
+with it, leaving the project's worktree root empty (runs 218-221).
+
+The reason the Archived page had been empty is worth remembering: the thread list omits
+archived threads unless the request asks for them (`show_archived`), and only the thread
+menu's "Archived threads" button set that flag. Reaching the page through Settings > Archive
+left it unset, so the page read "No archived threads" however many there were. Selecting
+Archive in the settings nav now sets the flag and refetches.
+
+Unit 4 is real: 9 of 18.

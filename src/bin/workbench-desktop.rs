@@ -4242,6 +4242,10 @@ struct DesktopApp {
     /// follow-up choice has to be made from what the app knows locally, or a
     /// steer sent moments after a prompt would be queued instead.
     optimistic_running: Option<i64>,
+    /// The inline thread-menu actions that are waiting for their second click
+    /// because a confirmation setting is on.
+    archive_armed: bool,
+    unpin_armed: bool,
     /// `GET /api/v1/settings`: the merged server settings, as the server sees them.
     server_settings: Option<serde_json::Value>,
     settings_error: Option<String>,
@@ -4470,6 +4474,8 @@ impl DesktopApp {
             guest_share_error: None,
             composer_files: Vec::new(),
             optimistic_running: None,
+            archive_armed: false,
+            unpin_armed: false,
             server_settings: None,
             settings_error: None,
             connect_link: None,
@@ -10096,6 +10102,46 @@ fn t3_footer(
                 .color(pal.text_muted),
         );
         ui.add_space(14.0);
+        // T3's General > Confirmations: both switches gate a real second click
+        // on the inline thread actions, not just a stored flag.
+        ui.label(RichText::new("Confirmations").strong());
+        ui.add_space(6.0);
+        let mut confirm_unpin = self.desk.confirm_unpin;
+        if ui
+            .checkbox(
+                &mut confirm_unpin,
+                RichText::new("Confirm thread unpinning").size(12.5),
+            )
+            .changed()
+        {
+            self.desk.confirm_unpin = confirm_unpin;
+            self.desk.save();
+        }
+        ui.add_space(2.0);
+        ui.label(
+            RichText::new("Ask before unpinning a thread from the pinned section.")
+                .size(11.5)
+                .color(pal.text_muted),
+        );
+        ui.add_space(8.0);
+        let mut confirm_archive = self.desk.confirm_archive;
+        if ui
+            .checkbox(
+                &mut confirm_archive,
+                RichText::new("Archive confirmation").size(12.5),
+            )
+            .changed()
+        {
+            self.desk.confirm_archive = confirm_archive;
+            self.desk.save();
+        }
+        ui.add_space(2.0);
+        ui.label(
+            RichText::new("Require a second click on the inline archive action before a thread is archived.")
+                .size(11.5)
+                .color(pal.text_muted),
+        );
+        ui.add_space(14.0);
         // T3 keeps the language row inside General > Display.
         ui.label(RichText::new("Display").strong());
         ui.add_space(6.0);
@@ -12027,18 +12073,41 @@ fn t3_footer(
                     .add_enabled(!self.busy("archive"), egui::Button::new("Restore thread"))
                     .clicked();
             } else {
-                archive_clicked = ui
+                let archive_label = if self.desk.confirm_archive && self.archive_armed {
+                    "Confirm archive"
+                } else {
+                    "Archive thread"
+                };
+                if ui
                     .add_enabled(
                         !running && !self.busy("archive"),
-                        egui::Button::new("Archive thread"),
+                        egui::Button::new(archive_label),
                     )
-                    .clicked();
+                    .clicked()
+                {
+                    if self.desk.confirm_archive && !self.archive_armed {
+                        self.archive_armed = true;
+                    } else {
+                        archive_clicked = true;
+                        self.archive_armed = false;
+                    }
+                }
             }
+            let pin_label = if self.desk.confirm_unpin && thread.pinned && self.unpin_armed {
+                "Confirm unpin"
+            } else {
+                pin_label
+            };
             if ui
                 .add_enabled(!self.busy("pin"), egui::Button::new(pin_label))
                 .clicked()
             {
-                pin_clicked = Some(!thread.pinned);
+                if self.desk.confirm_unpin && thread.pinned && !self.unpin_armed {
+                    self.unpin_armed = true;
+                } else {
+                    pin_clicked = Some(!thread.pinned);
+                    self.unpin_armed = false;
+                }
             }
             guest_share_clicked = ui
                 .add_enabled(
@@ -14468,6 +14537,12 @@ struct DesktopSettings {
     /// starting this prompt instead. T3 defaults to steer.
     #[serde(default = "default_follow_up_behavior")]
     follow_up_behavior: String,
+    /// Upstream `confirmThreadUnpin` / `confirmThreadArchive`: the two
+    /// confirmations T3 keeps on General.
+    #[serde(default)]
+    confirm_unpin: bool,
+    #[serde(default)]
+    confirm_archive: bool,
     /// Unsent composer text per thread id, the way T3 keeps a draft per thread
     /// instead of one shared box.
     #[serde(default)]
@@ -14500,6 +14575,8 @@ impl Default for DesktopSettings {
             in_app_notifications: true,
             send_shortcut: default_send_shortcut(),
             follow_up_behavior: default_follow_up_behavior(),
+            confirm_unpin: false,
+            confirm_archive: false,
             drafts: std::collections::BTreeMap::new(),
             chat_width: default_chat_width(),
         }

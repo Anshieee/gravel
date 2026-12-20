@@ -1,5 +1,20 @@
 # Handover
 
+## Run 22 (Dec 20): the settings pass starts at General, and confirms before it archives
+
+General gained T3's Confirmations section between Notifications and Display, with
+T3's two rows and T3's own descriptions. They are not stored flags: with Archive
+confirmation on, the thread menu's archive button becomes `Confirm archive` on
+the first click and only the second click archives - driven in run291, and the
+thread's own `archived` came back true afterwards. The unpin row shares that code
+path; only the archive half was driven.
+
+What T3 has on these two pages and this build does not, recorded instead of
+drawn as dead rows: General's Sidebar section (project grouping, sidebar
+navigation) and its per-event notification rows; on Chat, the Composer, Side
+threads, Activity and Screen reader sections. None of them has a setting or a
+behaviour behind it here yet, so none of them is drawn.
+
 ## Run 21 (Dec 20): queue or steer, proven by what the server does with the send
 
 Settings > Chat carries T3's Follow-ups section - Queue or Steer, T3's own

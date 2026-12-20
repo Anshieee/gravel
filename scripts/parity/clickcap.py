@@ -176,6 +176,15 @@ try:
             time.sleep(0.6)
             shot("step%d" % i)
             continue
+        if spec_s.startswith("move:"):
+            # move:x,y moves the pointer without pressing. egui repaints on the
+            # pointer event, which is what makes a popup that opened on the last
+            # click actually appear in the next frame.
+            mx, my = [int(float(v)) for v in spec_s[5:].split(",")]
+            xdo("mousemove", "--window", str(win), str(mx), str(my))
+            time.sleep(0.5)
+            shot("step%d" % i)
+            continue
         if spec_s.startswith("drag:"):
             # drag:x1,y1,x2,y2 presses at the first point, moves in steps and
             # releases at the second, which is how egui sees a row drag.

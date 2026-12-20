@@ -10212,6 +10212,9 @@ fn t3_footer(
             )
             .changed()
         {
+            if std::env::var("WB_NAVROW_DEBUG").is_ok() {
+                eprintln!("probe: notifications checkbox changed -> {in_app}");
+            }
             self.desk.in_app_notifications = in_app;
             self.desk.save();
             if !in_app {
@@ -10314,6 +10317,76 @@ fn t3_footer(
             RichText::new("System default follows your OS language.")
                 .size(12.0)
                 .color(pal.text_muted),
+        );
+        ui.add_space(14.0);
+        // T3's General > Navigation entries (`navigation-entries`): one row
+        // whose control is a menu of the sidebar's optional links, with a reset
+        // once anything is hidden. Settings is never in the list, and the
+        // choice is saved on this device - which is the list the footer reads
+        // to skip a link.
+        ui.label(RichText::new("Navigation").strong());
+        ui.add_space(6.0);
+        let entries = ["Pull requests", "Issues", "Usage"];
+        let visible = entries
+            .iter()
+            .filter(|entry| !self.desk.hidden_nav_entries.iter().any(|hidden| hidden == *entry))
+            .count();
+        ui.horizontal(|ui| {
+            ui.label(RichText::new("Navigation entries").size(13.0).color(pal.text));
+            ui.add_space(12.0);
+            // A menu button, not a ComboBox: this build's ComboBox popups do
+            // not open on a click (the Language row and every other ComboBox in
+            // Settings behaves the same), and T3's control is a button that
+            // opens a menu of checkbox items anyway.
+            let nav_menu = ui.menu_button(format!("{visible} of {} on  \u{25be}", entries.len()), |ui| {
+                    for entry in entries {
+                        let mut shown = !self
+                            .desk
+                            .hidden_nav_entries
+                            .iter()
+                            .any(|hidden| hidden == entry);
+                        if ui.checkbox(&mut shown, entry).changed() {
+                            if shown {
+                                self.desk.hidden_nav_entries.retain(|hidden| hidden != entry);
+                            } else if !self
+                                .desk
+                                .hidden_nav_entries
+                                .iter()
+                                .any(|hidden| hidden == entry)
+                            {
+                                self.desk.hidden_nav_entries.push(entry.to_owned());
+                            }
+                            self.desk.save();
+                        }
+                    }
+                });
+            if std::env::var("WB_NAVROW_DEBUG").is_ok() {
+                eprintln!(
+                    "probe: nav menu clicked={} hovered={}",
+                    nav_menu.response.clicked(),
+                    nav_menu.response.hovered()
+                );
+            }
+            if !self.desk.hidden_nav_entries.is_empty()
+                && ui
+                    .add(
+                        egui::Button::new(RichText::new("Show all").size(12.0))
+                            .fill(Color32::TRANSPARENT)
+                            .stroke(egui::Stroke::NONE),
+                    )
+                    .clicked()
+            {
+                self.desk.hidden_nav_entries.clear();
+                self.desk.save();
+            }
+        });
+        ui.add_space(4.0);
+        ui.label(
+            RichText::new(
+                "Choose which links appear in the sidebar. Settings always stays visible. Saved on this device.",
+            )
+            .size(12.0)
+            .color(pal.text_muted),
         );
     }
 

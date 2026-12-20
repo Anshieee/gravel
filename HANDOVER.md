@@ -1,5 +1,30 @@
 # Handover
 
+## Run 29 (Dec 20, late): the Navigation entries row renders, its control does not open
+
+General gained T3's Navigation entries row: the section heading, the label, a
+button reading "3 of 3 on" and T3's description ("Choose which links appear in
+the sidebar. Settings always stays visible. Saved on this device."), plus a
+"Show all" reset once anything is hidden. The footer already honours
+`hidden_nav_entries`, so the row is the only thing that was missing from the
+feature. It renders (run340) and the build is clean.
+
+What is not proven, and is why unit 15 stays open: the button does not open its
+menu in a driven run, and neither does the Language ComboBox beside it
+(run341-346). The same runs show that General's own "In-app notifications"
+checkbox does not toggle on a click (run347, run349) while Appearance's chat
+width segments do (run348). So the failure is in the General page's click path,
+not in this row's control: it was built as `menu_button` first and as a
+`ComboBox` before that, and neither opens.
+
+Next run's first job is that defect, not more settings. The probes are in place:
+`WB_NAVROW_DEBUG=1` prints when the notifications checkbox changes and what the
+nav menu's response reports each frame. The harness gained a `move:x,y` step in
+this run, which is how a popup that opens on a click can be given the extra frame
+it needs - worth ruling out before hunting deeper.
+
+The fixture's chat width was left on Wide by run348.
+
 ## Run 28 (Dec 20, night): project cards reorder by dragging
 
 T3 keeps the sidebar project order in its UI state store as `projectOrder`, a list

@@ -1,5 +1,23 @@
 # Handover
 
+## Run 27 (Dec 20, evening): the sidebar is a workspace, not a project viewer
+
+The sidebar drew one white card around every project's threads and built its head
+from `projects.first()`. A second project was invisible: its threads appeared as
+loose rows under the first project's name. It now draws one card per project - the
+head (avatar, name, age, the hover "+") and then that project's own threads - and
+a thread whose project is no longer listed gets a headless card of its own instead
+of disappearing. The add-project form still opens inside the first card, the
+empty-search label and the Settled shelf are drawn once, by the last card, and the
+click is collected across all cards before the thread opens.
+
+Driven with three projects in the fixture: `proj` with Markdown parity,
+`forge-fixture` as a head-only card, `scratch-removal` with Removal scratch.
+Clicking the row inside the third card opened Thread #4 (run330, run331).
+
+Still open on the sidebar: ordering is server order with no setting behind it, and
+T3's navigation entry list is absent.
+
 ## Run 26 (Dec 20): the header says only what the setting allows
 
 Appearance gained T3's Thread details items: Project, Provider and model, and

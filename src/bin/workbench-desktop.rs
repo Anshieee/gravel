@@ -3677,14 +3677,16 @@ enum SettingsSection {
     Keybindings,
     Projects,
     ScheduledTasks,
+    Appearance,
     Access,
     Diagnostics,
     Archive,
 }
 
 impl SettingsSection {
-    const ALL: [SettingsSection; 8] = [
+    const ALL: [SettingsSection; 9] = [
         SettingsSection::General,
+        SettingsSection::Appearance,
         SettingsSection::Chat,
         SettingsSection::Keybindings,
         SettingsSection::Projects,
@@ -3697,6 +3699,7 @@ impl SettingsSection {
     fn label(self) -> &'static str {
         match self {
             SettingsSection::General => "General",
+            SettingsSection::Appearance => "Appearance",
             SettingsSection::Chat => "Chat",
             SettingsSection::Keybindings => "Keybindings",
             SettingsSection::Projects => "Projects",
@@ -9328,6 +9331,7 @@ fn t3_footer(
                             false,
                             &[
                                 SettingsSection::General,
+                                SettingsSection::Appearance,
                                 SettingsSection::Chat,
                                 SettingsSection::Keybindings,
                             ],
@@ -9405,6 +9409,7 @@ fn t3_footer(
                         ui.add_space(18.0);
                         match self.settings_section {
                             SettingsSection::General => self.ui_settings_general(ui, ctx),
+                        SettingsSection::Appearance => self.ui_settings_appearance(ui, ctx),
                         SettingsSection::Chat => self.ui_settings_chat(ui, ctx),
                         SettingsSection::Keybindings => self.ui_settings_keybindings(ui, ctx),
                         SettingsSection::Projects => self.ui_settings_projects(ui, ctx),
@@ -10174,6 +10179,50 @@ fn t3_footer(
                     .color(pal.text),
             );
         }
+    }
+
+    /// T3's Appearance page. Only what this build can honour is drawn: the
+    /// theme is light, stated rather than offered as a picker that would do
+    /// nothing, and the chat width changes the transcript lane for real.
+    fn ui_settings_appearance(&mut self, ui: &mut egui::Ui, _ctx: &egui::Context) {
+        let pal = t3_theme::LIGHT;
+        ui.label(
+            RichText::new("Appearance")
+                .font(t3_theme::medium(15.0))
+                .color(pal.text),
+        );
+        ui.add_space(10.0);
+        ui.label(RichText::new("Theme").strong());
+        ui.add_space(4.0);
+        ui.label(
+            RichText::new("Light. The dark theme is not built in this version.")
+                .size(13.0)
+                .color(pal.text_muted),
+        );
+        ui.add_space(14.0);
+        ui.label(RichText::new("Chat width").strong());
+        ui.add_space(6.0);
+        ui.horizontal(|ui| {
+            for (value, label) in [("comfortable", "Comfortable"), ("wide", "Wide")] {
+                if ui
+                    .selectable_label(self.desk.chat_width == value, label)
+                    .clicked()
+                    && self.desk.chat_width != value
+                {
+                    self.desk.chat_width = value.to_string();
+                    self.desk.save();
+                }
+            }
+        });
+        ui.add_space(4.0);
+        ui.label(
+            RichText::new(
+                "Comfortable reads in T3's 733 px lane. Wide lets the transcript use the \
+                 panel, up to 980 px.",
+            )
+            .size(13.0)
+            .color(pal.text_muted),
+        );
     }
 
     fn ui_settings_chat(&mut self, ui: &mut egui::Ui, ctx: &egui::Context) {
@@ -11182,9 +11231,14 @@ fn t3_footer(
         // per side reproduces T3's total inset. 980: 724 - 96 = 628px.
         let panel_left = ui.max_rect().left();
         let panel_w = ui.available_width();
-        let col_w = (panel_w - 80.0)
-            .min(t3_theme::CONTENT_LANE_MAX)
-            .max(320.0);
+        // T3's chatWidth setting: the reading lane widens to 980 px when the
+        // user picks Wide, and stays at T3's 733 px lane otherwise.
+        let lane_max = if self.desk.chat_width == "wide" {
+            980.0
+        } else {
+            t3_theme::CONTENT_LANE_MAX
+        };
+        let col_w = (panel_w - 80.0).min(lane_max).max(320.0);
         let col_left = panel_left + (panel_w - col_w) * 0.5;
         let mut tr_sa = egui::ScrollArea::vertical()
             .id_salt("transcript")
@@ -13381,6 +13435,14 @@ struct DesktopSettings {
     /// instead of one shared box.
     #[serde(default)]
     drafts: std::collections::BTreeMap<String, String>,
+    /// Upstream's `chatWidth`: `comfortable` keeps T3's 733 px reading lane,
+    /// `wide` lets the transcript use up to 980 px.
+    #[serde(default = "default_chat_width")]
+    chat_width: String,
+}
+
+fn default_chat_width() -> String {
+    "comfortable".to_string()
 }
 
 fn default_send_shortcut() -> String {
@@ -13397,6 +13459,7 @@ impl Default for DesktopSettings {
             in_app_notifications: true,
             send_shortcut: default_send_shortcut(),
             drafts: std::collections::BTreeMap::new(),
+            chat_width: default_chat_width(),
         }
     }
 }

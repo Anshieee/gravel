@@ -1,5 +1,20 @@
 # Handover
 
+## Run 23 (Dec 20): what T3's settings have that this build does not
+
+The per-page pass produced two things: General's Confirmations section (built and
+driven) and this inventory, which is worth as much - the pages T3 has and this
+build does not are now written into row 15 instead of being discovered later:
+Snooze, Usage limits, Auto-settle, Text generation, Updates, Background activity,
+About, Legal, Diffs, Pull requests, New projects, plus the storage and
+project-defaults pages. T3's Appearance alone carries eighteen controls where
+this build carries two.
+
+None of them can be backed yet - the setting has no server field, or the surface
+it describes does not exist - so none is drawn. That is the rule the pass settled
+on: every control drawn acts on something real, and what could not be built is
+named in a sentence (dark mode, guest message approval, provider credentials).
+
 ## Run 22 (Dec 20): the settings pass starts at General, and confirms before it archives
 
 General gained T3's Confirmations section between Notifications and Display, with

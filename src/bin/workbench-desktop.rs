@@ -7952,11 +7952,12 @@ impl DesktopApp {
                         // the second, the model mark at the right edge, and a
                         // soft fill on the row of the open thread.
                         let row_width = ui.available_width();
+                        let compact_rows = self.desk.sidebar_row_layout == "compact";
                         let (row_rect, row_response) = ui.allocate_exact_size(
-                            egui::vec2(row_width, 40.0),
+                            egui::vec2(row_width, if compact_rows { 28.0 } else { 40.0 }),
                             egui::Sense::click(),
                         );
-                        if thread.pinned {
+                        if thread.pinned && !compact_rows {
                             let pin_rect = egui::Rect::from_center_size(
                                 egui::pos2(row_rect.right() - 92.0, row_rect.top() + 20.0),
                                 egui::vec2(12.0, 12.0),
@@ -7992,13 +7993,19 @@ impl DesktopApp {
                                 Color32::from_rgb(250, 250, 250),
                             );
                         }
+                        let title_y = if compact_rows {
+                            row_rect.center().y - 9.0
+                        } else {
+                            row_rect.min.y + 4.0
+                        };
                         ui.painter().text(
-                            row_rect.min + egui::vec2(8.0, 4.0),
+                            egui::pos2(row_rect.min.x + 8.0, title_y),
                             egui::Align2::LEFT_TOP,
                             &title,
                             t3_theme::medium(14.0),
                             t3_theme::LIGHT.text,
                         );
+                        if !compact_rows {
                         let sub_origin =
                             egui::pos2(row_rect.min.x + 8.0, row_rect.min.y + 23.0);
                         let icon_rect =
@@ -8033,6 +8040,7 @@ impl DesktopApp {
                                 ),
                                 t3_theme::LIGHT.text_muted,
                             );
+                        }
                         }
                         if row_response.hovered() {
                             ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
@@ -11160,6 +11168,35 @@ fn t3_footer(
             )
             .size(13.0)
             .color(pal.text_muted),
+        );
+        ui.add_space(14.0);
+        // Upstream Appearance > `sidebar-row-layout`.
+        ui.label(RichText::new("Sidebar row layout").strong());
+        ui.add_space(6.0);
+        let compact = self.desk.sidebar_row_layout == "compact";
+        ui.horizontal(|ui| {
+            if ui
+                .selectable_label(!compact, RichText::new("Comfortable").size(12.5))
+                .clicked()
+                && compact
+            {
+                self.desk.sidebar_row_layout = "comfortable".to_string();
+                self.desk.save();
+            }
+            if ui
+                .selectable_label(compact, RichText::new("Compact").size(12.5))
+                .clicked()
+                && !compact
+            {
+                self.desk.sidebar_row_layout = "compact".to_string();
+                self.desk.save();
+            }
+        });
+        ui.add_space(4.0);
+        ui.label(
+            RichText::new("Comfortable shows the environment line under each thread. Compact keeps the title alone.")
+                .size(13.0)
+                .color(pal.text_muted),
         );
     }
 
@@ -14543,6 +14580,10 @@ struct DesktopSettings {
     confirm_unpin: bool,
     #[serde(default)]
     confirm_archive: bool,
+    /// Upstream `sidebarRowLayout`: T3's comfortable row carries a second line,
+    /// the compact one is the title alone.
+    #[serde(default = "default_sidebar_row_layout")]
+    sidebar_row_layout: String,
     /// Unsent composer text per thread id, the way T3 keeps a draft per thread
     /// instead of one shared box.
     #[serde(default)]
@@ -14565,6 +14606,10 @@ fn default_follow_up_behavior() -> String {
     "steer".to_string()
 }
 
+fn default_sidebar_row_layout() -> String {
+    "comfortable".to_string()
+}
+
 fn default_true() -> bool {
     true
 }
@@ -14577,6 +14622,7 @@ impl Default for DesktopSettings {
             follow_up_behavior: default_follow_up_behavior(),
             confirm_unpin: false,
             confirm_archive: false,
+            sidebar_row_layout: default_sidebar_row_layout(),
             drafts: std::collections::BTreeMap::new(),
             chat_width: default_chat_width(),
         }

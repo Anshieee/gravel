@@ -1,5 +1,20 @@
 # Handover
 
+## Run 24 (Dec 20): a settings control whose effect is the sidebar itself
+
+Appearance gained T3's Sidebar row layout control - Comfortable or Compact - and
+Compact does what it says to the sidebar: the environment line and the cloud mark
+go, and each thread row tightens from 40 px to 28 (driven in run301 against the
+same sidebar at Comfortable in run300). It is stored on the desktop settings, so
+it survives a restart like the chat width beside it.
+
+That makes three of T3's eighteen Appearance controls real here (theme, chat
+width, sidebar row layout). The other fifteen - contrast, glass opacity, diff
+colour scheme, HTML preview width, thread detail items, effort display, math
+rendering, panel animations, environment identification, four font families with
+their smoothing, word wrap - have no setting or surface behind them yet and are
+not drawn.
+
 ## Run 23 (Dec 20): what T3's settings have that this build does not
 
 The per-page pass produced two things: General's Confirmations section (built and

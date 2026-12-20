@@ -12537,8 +12537,11 @@ fn t3_accent_button(ui: &mut egui::Ui, label: &str, pal: &t3_theme::Palette) -> 
                 .inner;
                 ui.add_space(14.0);
                 ui.horizontal(|ui| {
-                    let (r, _) = ui.allocate_exact_size(egui::vec2(18.0, 18.0), egui::Sense::hover());
-                    icons::paint(ui.painter(), r.shrink(1.0).translate(egui::vec2(-3.0, 0.0)), icons::PAPERCLIP, composer_muted, 2.0);
+                    // T3 draws an attachment paperclip here. Attachments have no
+                    // client surface yet, so the slot is left empty rather than
+                    // painted as a control that cannot do anything; the glyph
+                    // returns with the upload path (HANDOVER: composer gaps).
+                    ui.add_space(18.0);
                     ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                         let (rect, send) = ui.allocate_exact_size(egui::vec2(32.0, 32.0), egui::Sense::click());
                         let fill = if can_send { pal.fill_dark } else { Color32::from_gray(226) };
@@ -12556,8 +12559,9 @@ fn t3_accent_button(ui: &mut egui::Ui, label: &str, pal: &t3_theme::Palette) -> 
                         // T3's footer spaces the primary action and the mic about
                         // 29 px apart at the icon edges.
                         ui.add_space(5.0);
-                        let (r, _) = ui.allocate_exact_size(egui::vec2(16.0, 16.0), egui::Sense::hover());
-                        icons::paint(ui.painter(), r.shrink(1.0).translate(egui::vec2(-3.0, 0.0)), icons::MIC, composer_muted, 2.0);
+                        // T3 puts a dictation mic here; voice has no desktop
+                        // surface yet, so the width stays and the glyph does not.
+                        ui.add_space(16.0);
                         // T3 tags a model that the host cannot actually start,
                         // and the tag reflects the provider list the server
                         // reported, not a static label.

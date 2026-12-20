@@ -4205,6 +4205,9 @@ struct DesktopApp {
     composer_edit_focused: bool,
     sidebar_visible: bool,
     sidebar_search: String,
+    /// The project card currently being dragged, as its index in the ordered
+    /// card list. T3 reorders projects by dragging their rows.
+    sidebar_drag_project: Option<usize>,
     sidebar_search_index: usize,
     sidebar_search_focused: bool,
     settled_threads: Vec<i64>,
@@ -4455,6 +4458,7 @@ impl DesktopApp {
             composer_edit_focused: false,
             sidebar_visible: true,
             sidebar_search: String::new(),
+            sidebar_drag_project: None,
             sidebar_search_index: 0,
             sidebar_search_focused: false,
             settled_threads: Vec::new(),
@@ -7792,6 +7796,30 @@ impl DesktopApp {
         }
     }
 
+    /// Move a project card to another card's place and keep the result, the way
+    /// T3's `reorderProjects` writes its `projectOrder` list.
+    fn move_project(&mut self, from: usize, to: usize) {
+        let mut ordered = self.projects.clone();
+        ordered.sort_by_key(|project| {
+            let key = project.id.to_string();
+            self.desk
+                .project_order
+                .iter()
+                .position(|saved| *saved == key)
+                .unwrap_or(usize::MAX)
+        });
+        if from >= ordered.len() || to >= ordered.len() {
+            return;
+        }
+        let moved = ordered.remove(from);
+        ordered.insert(to, moved);
+        self.desk.project_order = ordered
+            .iter()
+            .map(|project| project.id.to_string())
+            .collect();
+        self.desk.save();
+    }
+
     fn ui_sidebar(&mut self, ui: &mut egui::Ui, ctx: &egui::Context) {
         if self.connected {
             self.ui_sidebar_search(ui, ctx);
@@ -7826,9 +7854,21 @@ impl DesktopApp {
                 // every project's threads made the app read as a viewer of a
                 // single project - the second project never appeared at all,
                 // and its threads sat loose under the first project's name.
-                let listed: Vec<_> = self.projects.iter().map(|p| p.id).collect();
+                // T3 keeps the sidebar's project order in its UI state store as
+                // `projectOrder` and sets it by dragging a project row, so the
+                // order lives in the saved state rather than behind a toggle.
+                let mut ordered = self.projects.clone();
+                ordered.sort_by_key(|project| {
+                    let key = project.id.to_string();
+                    self.desk
+                        .project_order
+                        .iter()
+                        .position(|saved| *saved == key)
+                        .unwrap_or(usize::MAX)
+                });
+                let listed: Vec<_> = ordered.iter().map(|p| p.id).collect();
                 let mut groups: Vec<(Option<usize>, Vec<Thread>)> = Vec::new();
-                for (index, project) in self.projects.iter().enumerate() {
+                for (index, project) in ordered.iter().enumerate() {
                     let mine: Vec<Thread> = self
                         .threads
                         .iter()
@@ -7852,6 +7892,7 @@ impl DesktopApp {
                 let group_count = groups.len();
                 let mut clicked_thread: Option<i64> = None;
                 let mut found = 0usize;
+                let mut card_rects: Vec<(usize, egui::Rect)> = Vec::new();
                 for (group_index, (project_index, group_threads)) in groups.into_iter().enumerate() {
                 if group_index > 0 {
                     ui.add_space(8.0);
@@ -7859,11 +7900,11 @@ impl DesktopApp {
                 let rows_top = ui.cursor().top();
                 let card_fill = ui.painter().add(egui::Shape::Noop);
                 let card_edge = ui.painter().add(egui::Shape::Noop);
-                let group_project = project_index.and_then(|index| self.projects.get(index).cloned());
+                let group_project = project_index.and_then(|index| ordered.get(index).cloned());
                 if let Some(project) = group_project {
                     let (proj_rect, proj_response) = ui.allocate_exact_size(
                         egui::vec2(ui.available_width(), 32.0),
-                        egui::Sense::click(),
+                        egui::Sense::click_and_drag(),
                     );
                     // T3 avatar tile measures 16x16 at x18, y112 in the
                     // 1100 frame, five px below the row top.
@@ -7927,6 +7968,14 @@ impl DesktopApp {
                             egui::FontId::proportional(12.0),
                             pal.text_muted,
                         );
+                    }
+                    if proj_response.drag_started() {
+                        if let Some(index) = project_index {
+                            self.sidebar_drag_project = Some(index);
+                        }
+                    }
+                    if self.sidebar_drag_project == project_index {
+                        ui.ctx().set_cursor_icon(egui::CursorIcon::Grabbing);
                     }
                 }
                 if group_index == 0 && self.forms_open && self.sidebar_form != Some(SidebarForm::Thread) {
@@ -8089,6 +8138,9 @@ impl DesktopApp {
                             egui::pos2(card_left, rows_top - 4.0),
                             egui::pos2(card_right, rows_bottom + 4.0),
                         );
+                        if let Some(index) = project_index {
+                            card_rects.push((index, card_rect));
+                        }
                         let pal = t3_theme::LIGHT;
                         ui.painter().set(
                             card_fill,
@@ -8142,6 +8194,24 @@ impl DesktopApp {
                                 }
                             }
                         }
+                    }
+                }
+                if let Some(dragged) = self.sidebar_drag_project {
+                    if ctx.input(|input| input.pointer.any_released()) {
+                        let target = ctx
+                            .input(|input| input.pointer.interact_pos())
+                            .and_then(|pos| {
+                                card_rects
+                                    .iter()
+                                    .find(|(_, rect)| rect.contains(pos))
+                                    .map(|(index, _)| *index)
+                            });
+                        if let Some(target) = target {
+                            if target != dragged {
+                                self.move_project(dragged, target);
+                            }
+                        }
+                        self.sidebar_drag_project = None;
                     }
                 }
                 if let Some(thread_id) = clicked_thread {
@@ -14762,6 +14832,13 @@ struct DesktopSettings {
     /// `wide` lets the transcript use up to 980 px.
     #[serde(default = "default_chat_width")]
     chat_width: String,
+    /// Upstream keeps the sidebar's project order in its UI state store as
+    /// `projectOrder`, a list of project keys, and sets it by dragging a
+    /// project row - it is not a settings toggle there either. Stored the same
+    /// way here: project ids in the order the user arranged them. A project
+    /// that is not in the list yet sits after the ones that are.
+    #[serde(default)]
+    project_order: Vec<String>,
 }
 
 fn default_chat_width() -> String {
@@ -14805,6 +14882,7 @@ impl Default for DesktopSettings {
             thread_details: default_thread_details(),
             drafts: std::collections::BTreeMap::new(),
             chat_width: default_chat_width(),
+            project_order: Vec::new(),
         }
     }
 }

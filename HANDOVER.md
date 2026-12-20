@@ -1,5 +1,24 @@
 # Handover
 
+## Run 28 (Dec 20, night): project cards reorder by dragging
+
+T3 keeps the sidebar project order in its UI state store as `projectOrder`, a list
+of project keys, and sets it by dragging a project row - it is not a settings
+toggle there either, so it is not one here. The card head is a drag handle
+(`Sense::click_and_drag`), the dragged card shows a grabbing cursor, and a drop over
+another card moves the dragged project to that card's place. The order is saved in
+the desktop settings as `project_order` and applied when the cards are built; a
+project missing from the list sits after the ones that are, so a new project
+appears at the bottom rather than vanishing.
+
+Driven: dragging `scratch-removal` above `proj` put its card and its thread first,
+then `proj` with Markdown parity, then the head-only `forge-fixture` card (run332).
+
+The harness gained a `drag:x1,y1,x2,y2` step for this - press, eight interpolated
+moves, release - so a future drag control can be driven instead of hand-checked.
+
+Still absent on the sidebar: T3's navigation entry list.
+
 ## Run 27 (Dec 20, evening): the sidebar is a workspace, not a project viewer
 
 The sidebar drew one white card around every project's threads and built its head

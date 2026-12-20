@@ -176,6 +176,25 @@ try:
             time.sleep(0.6)
             shot("step%d" % i)
             continue
+        if spec_s.startswith("drag:"):
+            # drag:x1,y1,x2,y2 presses at the first point, moves in steps and
+            # releases at the second, which is how egui sees a row drag.
+            x1, y1, x2, y2 = [int(float(v)) for v in spec_s[5:].split(",")]
+            xdo("mousemove", "--window", str(win), str(x1), str(y1))
+            time.sleep(0.25)
+            xdo("mousedown", "1")
+            time.sleep(0.2)
+            steps = 8
+            for s_i in range(1, steps + 1):
+                mx = x1 + (x2 - x1) * s_i // steps
+                my = y1 + (y2 - y1) * s_i // steps
+                xdo("mousemove", "--window", str(win), str(mx), str(my))
+                time.sleep(0.06)
+            time.sleep(0.2)
+            xdo("mouseup", "1")
+            time.sleep(0.6)
+            shot("step%d" % i)
+            continue
         if spec_s.startswith("key:"):
             xdo("key", spec_s[4:])
             time.sleep(0.6)

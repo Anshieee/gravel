@@ -10,10 +10,16 @@ which is T3's default. Build clean.
 
 Not yet driven, and therefore not credited: the harness screenshots half a second
 after a click, which is longer than the 400 ms the setting can produce, so a still
-frame cannot show the difference between 0 ms and 400 ms. Proving it needs a step
-that captures immediately after the press - the next run should add `fast:x,y`
-(click, screenshot with no wait) and compare a menu opened at 0 ms against the same
-menu opened at 400 ms, where the popup should still be fading in.
+frame cannot show the difference between 0 ms and 400 ms.
+
+A `fast:x,y` step now exists for this - press, release, screenshot with no wait -
+but three attempts (run363, run365, run366) failed to open the thread menu with it,
+at a 50 ms and then a 120 ms press, while the same coordinate opens the menu with a
+normal click. The likely cause is the shorter settle: a normal click moves the
+pointer, waits 250 ms, then presses, and this menu is drawn on hover, so a 150 ms
+settle can press before the button is there. Next run: give `fast:` the same 250 ms
+settle and shorten only the wait *after* the release, then compare the menu at 0 ms
+against the same menu at 400 ms.
 
 Appearance now has eight of T3's eighteen controls once this one is driven:
 contrast, panel animation duration, theme, chat width, sidebar row layout, effort

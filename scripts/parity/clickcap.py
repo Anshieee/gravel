@@ -191,6 +191,20 @@ try:
             time.sleep(0.6)
             shot("step%d" % i)
             continue
+        if spec_s.startswith("fast:"):
+            # fast:x,y clicks and screenshots with no wait, so a frame caught
+            # mid-animation is visible - the 500 ms wait a normal click takes is
+            # longer than any animation this build can produce.
+            fx, fy = [int(float(v)) for v in spec_s[5:].split(",")]
+            xdo("mousemove", "--window", str(win), str(fx), str(fy))
+            time.sleep(0.15)
+            xdo("mousedown", "1")
+            time.sleep(0.12)
+            xdo("mouseup", "1")
+            time.sleep(0.02)
+            shot("step%d" % i)
+            time.sleep(0.4)
+            continue
         if spec_s.startswith("move:"):
             # move:x,y moves the pointer without pressing. egui repaints on the
             # pointer event, which is what makes a popup that opened on the last

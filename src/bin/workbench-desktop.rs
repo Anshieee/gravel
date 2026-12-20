@@ -1535,6 +1535,7 @@ enum Command {
         thread_id: i64,
         prompt: String,
         files: Vec<(String, String)>,
+        steer: bool,
     },
     /// `GET /api/v1/settings`, and the single-pair write the Labs toggles use.
     SettingsRead {
@@ -2159,6 +2160,7 @@ fn spawn_command(
                 thread_id,
                 prompt,
                 files,
+                steer,
             } => {
                 let result = send_prompt_with_files(
                     &client,
@@ -2167,6 +2169,7 @@ fn spawn_command(
                     thread_id,
                     &prompt,
                     &files,
+                    steer,
                 )
                 .await;
                 Msg::SendFiles {
@@ -3034,6 +3037,7 @@ async fn send_prompt_with_files(
     thread_id: i64,
     prompt: &str,
     files: &[(String, String)],
+    steer: bool,
 ) -> Result<()> {
     let stamp = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
@@ -3047,6 +3051,13 @@ async fn send_prompt_with_files(
     );
     body.extend_from_slice(prompt.as_bytes());
     body.extend_from_slice(b"\r\n");
+    body.extend_from_slice(
+        format!(
+            "--{boundary}\r\nContent-Disposition: form-data; name=\"follow_up_behavior\"\r\n\r\n{}\r\n",
+            if steer { "steer" } else { "queue" }
+        )
+        .as_bytes(),
+    );
     for (name, text) in files {
         let safe: String = name
             .chars()
@@ -4226,6 +4237,11 @@ struct DesktopApp {
     /// prompt is sent. The server takes text attachments only, so the text is
     /// read once on drop and the file is never re-read at send time.
     composer_files: Vec<(String, String)>,
+    /// A thread this app just sent to. The snapshot polls on its own schedule,
+    /// so right after a send the snapshot still says the thread is idle; the
+    /// follow-up choice has to be made from what the app knows locally, or a
+    /// steer sent moments after a prompt would be queued instead.
+    optimistic_running: Option<i64>,
     /// `GET /api/v1/settings`: the merged server settings, as the server sees them.
     server_settings: Option<serde_json::Value>,
     settings_error: Option<String>,
@@ -4453,6 +4469,7 @@ impl DesktopApp {
             guest_share_link: None,
             guest_share_error: None,
             composer_files: Vec::new(),
+            optimistic_running: None,
             server_settings: None,
             settings_error: None,
             connect_link: None,
@@ -5801,6 +5818,9 @@ impl DesktopApp {
                             {
                                 *entry = snapshot.thread.clone();
                             }
+                            if snapshot.thread.status != "running" && snapshot.queue.is_empty() {
+                                self.optimistic_running = None;
+                            }
                             self.snapshot = Some(snapshot);
                             self.last_snapshot_at = Some(Instant::now());
                         }
@@ -6548,7 +6568,17 @@ impl DesktopApp {
         }
         self.desk.drafts.remove(&thread_id.to_string());
         self.desk.save();
-        if !self.composer_files.is_empty() {
+        // T3's `followUpBehavior`: while the agent is running, a send either
+        // queues behind the run or steers it. Both, and every send with files,
+        // go through the browser-form route because only it carries
+        // `follow_up_behavior` and attachments.
+        let running = self.snapshot.as_ref().is_some_and(|snapshot| {
+            snapshot.thread.id == thread_id
+                && (snapshot.thread.status == "running" || !snapshot.queue.is_empty())
+        });
+        let running = running || self.optimistic_running == Some(thread_id);
+        let steer = self.desk.follow_up_behavior == "steer" && running;
+        if steer || !self.composer_files.is_empty() {
             if self.busy("send") || !self.ready() {
                 return;
             }
@@ -6556,6 +6586,7 @@ impl DesktopApp {
                 return;
             };
             self.pending.insert("send");
+            self.optimistic_running = Some(thread_id);
             self.pending_send_text = Some(prompt.clone());
             self.spawn(
                 ctx,
@@ -6565,11 +6596,13 @@ impl DesktopApp {
                     thread_id,
                     prompt,
                     files: self.composer_files.clone(),
+                    steer,
                 },
             );
             return;
         }
         self.pending_send_text = Some(prompt.clone());
+        self.optimistic_running = Some(thread_id);
         let mut spec = MutationSpec::new(MutationKind::Send);
         spec.thread_id = Some(thread_id);
         spec.prompt = Some(prompt);
@@ -11115,6 +11148,38 @@ fn t3_footer(
                 .size(12.0)
                 .color(pal.text_muted),
         );
+        ui.add_space(14.0);
+        // Upstream `followUpBehavior`, its own Follow-ups section on the Chat
+        // page: what a send does while the agent is still running.
+        ui.label(RichText::new("Follow-ups").strong());
+        ui.add_space(6.0);
+        let follow_up_label = if self.desk.follow_up_behavior == "queue" {
+            "Queue"
+        } else {
+            "Steer"
+        };
+        ui.horizontal(|ui| {
+            egui::ComboBox::from_id_salt("settings_follow_up")
+                .selected_text(follow_up_label)
+                .show_ui(ui, |ui| {
+                    for (value, label) in [("queue", "Queue"), ("steer", "Steer")] {
+                        let mut chosen = self.desk.follow_up_behavior.clone();
+                        if ui
+                            .selectable_value(&mut chosen, value.to_string(), label)
+                            .clicked()
+                        {
+                            self.desk.follow_up_behavior = value.to_string();
+                            self.desk.save();
+                        }
+                    }
+                });
+        });
+        ui.add_space(4.0);
+        ui.label(
+            RichText::new("Queue follow-ups while the agent runs or steer the current run.")
+                .size(12.0)
+                .color(pal.text_muted),
+        );
         let _ = ctx;
     }
 
@@ -14391,6 +14456,11 @@ struct DesktopSettings {
     /// line.
     #[serde(default = "default_send_shortcut")]
     send_shortcut: String,
+    /// Upstream `followUpBehavior`: what a send does while the agent is
+    /// running - queue behind the run, or steer it by interrupting the run and
+    /// starting this prompt instead. T3 defaults to steer.
+    #[serde(default = "default_follow_up_behavior")]
+    follow_up_behavior: String,
     /// Unsent composer text per thread id, the way T3 keeps a draft per thread
     /// instead of one shared box.
     #[serde(default)]
@@ -14409,6 +14479,10 @@ fn default_send_shortcut() -> String {
     "enter".to_string()
 }
 
+fn default_follow_up_behavior() -> String {
+    "steer".to_string()
+}
+
 fn default_true() -> bool {
     true
 }
@@ -14418,6 +14492,7 @@ impl Default for DesktopSettings {
         Self {
             in_app_notifications: true,
             send_shortcut: default_send_shortcut(),
+            follow_up_behavior: default_follow_up_behavior(),
             drafts: std::collections::BTreeMap::new(),
             chat_width: default_chat_width(),
         }

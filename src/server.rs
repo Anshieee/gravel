@@ -680,7 +680,8 @@ impl App {
                 "Wait for the run to finish before deleting the thread",
             ));
         }
-        if !self.thread(id)?.archived {
+        let thread = self.thread(id)?;
+        if !thread.archived {
             return Err(ApiError::conflict("Archive the thread before deleting it"));
         }
         let deleted = self
@@ -688,9 +689,53 @@ impl App {
             .delete_thread(id)
             .map_err(ApiError::operation)?;
         if deleted {
+            // T3 removes the worktree it created along with the thread.
+            self.remove_managed_worktree(&thread);
             let _ = self.updates.send(id);
         }
         Ok(deleted)
+    }
+
+    /// Remove the worktree a deleted thread was working in.
+    ///
+    /// Only a path under the managed worktrees root is touched. A thread whose
+    /// working directory is the project itself must never take that directory
+    /// with it, so anything outside the root is left alone.
+    fn remove_managed_worktree(&self, thread: &Thread) {
+        let cwd = std::path::PathBuf::from(&thread.cwd);
+        if !cwd.starts_with(&self.worktrees) || !cwd.exists() {
+            return;
+        }
+        let project = self
+            .store
+            .project(thread.project_id)
+            .ok()
+            .flatten();
+        let removed_by_git = project.is_some_and(|project| {
+            std::process::Command::new("git")
+                .arg("-C")
+                .arg(&project.path)
+                .arg("worktree")
+                .arg("remove")
+                .arg("--force")
+                .arg(&cwd)
+                .status()
+                .map(|status| status.success())
+                .unwrap_or(false)
+        });
+        if !removed_by_git {
+            // Git refused or the project is gone: drop the directory and let
+            // git prune the stale registration on its next run.
+            let _ = std::fs::remove_dir_all(&cwd);
+            if let Some(project) = self.store.project(thread.project_id).ok().flatten() {
+                let _ = std::process::Command::new("git")
+                    .arg("-C")
+                    .arg(&project.path)
+                    .arg("worktree")
+                    .arg("prune")
+                    .status();
+            }
+        }
     }
 
     pub(crate) fn pin(&self, id: i64, pinned: bool) -> WebResult<Thread> {

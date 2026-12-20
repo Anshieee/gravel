@@ -1527,6 +1527,12 @@ enum Command {
         token: Option<String>,
         probe: bool,
     },
+    /// `POST /api/v1/threads/{id}/guest-share`: mint a guest link for a thread.
+    GuestShare {
+        origin: Url,
+        token: Option<String>,
+        thread_id: i64,
+    },
     /// `POST /api/connect/preferences`: T3's two Connect switches.
     ConnectPrefs {
         origin: Url,
@@ -1643,6 +1649,9 @@ enum Msg {
     },
     ConnectPrefs {
         result: std::result::Result<(), String>,
+    },
+    GuestShare {
+        result: std::result::Result<serde_json::Value, String>,
     },
     ScheduleRuns {
         schedule_id: i64,
@@ -2112,6 +2121,16 @@ fn spawn_command(
             } => {
                 let result = read_connect(&client, &origin, token.as_deref(), probe).await;
                 Msg::ConnectRead {
+                    result: result.map_err(|error| format!("{error:#}")),
+                }
+            }
+            Command::GuestShare {
+                origin,
+                token,
+                thread_id,
+            } => {
+                let result = create_guest_share_link(&client, &origin, token.as_deref(), thread_id).await;
+                Msg::GuestShare {
                     result: result.map_err(|error| format!("{error:#}")),
                 }
             }
@@ -2936,6 +2955,27 @@ async fn write_connect_prefs(
     )
     .await?;
     Ok(())
+}
+
+async fn create_guest_share_link(
+    client: &Client,
+    origin: &Url,
+    token: Option<&str>,
+    thread_id: i64,
+) -> Result<serde_json::Value> {
+    body_json(
+        send_request(
+            client,
+            Method::POST,
+            origin,
+            token,
+            format!("/threads/{thread_id}/guest-share"),
+            None,
+            Some(serde_json::json!({})),
+        )
+        .await?,
+    )
+    .await
 }
 
 async fn get_access_data(
@@ -4008,6 +4048,9 @@ struct DesktopApp {
     devices: Vec<DeviceRow>,
     pairings: Vec<PairingRow>,
     access_error: Option<String>,
+    /// The guest link minted for the open thread, with its one-time credential.
+    guest_share_link: Option<String>,
+    guest_share_error: Option<String>,
     /// `GET /api/connect/link-state`: what T3 Connect can see of this host.
     connect_link: Option<serde_json::Value>,
     /// The last reachability probe, either from link-state or a fresh check.
@@ -4229,6 +4272,8 @@ impl DesktopApp {
             devices: Vec::new(),
             pairings: Vec::new(),
             access_error: None,
+            guest_share_link: None,
+            guest_share_error: None,
             connect_link: None,
             connect_reachability: None,
             connect_error: None,
@@ -4992,6 +5037,25 @@ impl DesktopApp {
         );
     }
 
+    fn create_guest_share(&mut self, ctx: &egui::Context, thread_id: i64) {
+        if self.busy("guest_share") || !self.ready() {
+            return;
+        }
+        let Some(origin) = self.origin.clone() else {
+            return;
+        };
+        self.pending.insert("guest_share");
+        self.guest_share_error = None;
+        self.spawn(
+            ctx,
+            Command::GuestShare {
+                origin,
+                token: self.token.clone(),
+                thread_id,
+            },
+        );
+    }
+
     fn fetch_connect(&mut self, ctx: &egui::Context, probe: bool) {
         if self.busy("connect") || !self.ready() {
             return;
@@ -5627,6 +5691,26 @@ impl DesktopApp {
                             self.fetch_connect(ctx, false);
                         }
                         Err(message) => self.connect_error = Some(message),
+                    }
+                }
+                Msg::GuestShare { result } => {
+                    self.pending.remove("guest_share");
+                    match result {
+                        Ok(value) => {
+                            let path = value
+                                .get("url")
+                                .and_then(|v| v.as_str())
+                                .unwrap_or_default()
+                                .to_string();
+                            let base = self
+                                .origin
+                                .as_ref()
+                                .map(|url| url.as_str().trim_end_matches('/').to_string())
+                                .unwrap_or_default();
+                            self.guest_share_link = Some(format!("{base}{path}"));
+                            self.guest_share_error = None;
+                        }
+                        Err(message) => self.guest_share_error = Some(message),
                     }
                 }
                 Msg::AccessAction { kind, result } => {
@@ -11502,6 +11586,7 @@ fn t3_footer(
         // borrowing of the snapshot outlives the widgets that read it.
         let mut cancel_clicked = false;
         let mut archive_clicked = false;
+        let mut guest_share_clicked = false;
         let mut pin_clicked: Option<bool> = None;
         let mut restore_clicked = false;
         let mut queue_start_clicked = false;
@@ -11544,6 +11629,12 @@ fn t3_footer(
             {
                 pin_clicked = Some(!thread.pinned);
             }
+            guest_share_clicked = ui
+                .add_enabled(
+                    !self.busy("guest_share"),
+                    egui::Button::new("Share with a guest"),
+                )
+                .clicked();
             if ui.button("Archived threads").clicked() {
                 self.show_archived = true;
                 self.page = WorkspacePage::Archived;
@@ -11561,6 +11652,25 @@ fn t3_footer(
         });
         if !thread.archived && running {
             ui.label("Archiving is available once the run finishes.");
+        }
+        if let Some(link) = self.guest_share_link.clone() {
+            ui.horizontal_wrapped(|ui| {
+                ui.label(
+                    RichText::new("Guest link, good for 24 hours:")
+                        .size(12.0)
+                        .color(t3_theme::LIGHT.text_muted),
+                );
+                ui.label(RichText::new(&link).size(12.0).monospace());
+                if ui.button("Copy link").clicked() {
+                    ui.ctx().copy_text(link.clone());
+                }
+            });
+        }
+        if let Some(error) = self.guest_share_error.clone() {
+            ui.colored_label(
+                Color32::from_rgb(220, 38, 38),
+                format!("Could not create a guest link: {error}"),
+            );
         }
 
         ui.separator();
@@ -11848,6 +11958,9 @@ fn t3_footer(
             let mut spec = MutationSpec::new(MutationKind::Cancel);
             spec.thread_id = Some(selected_id);
             self.mutate(ctx, spec);
+        }
+        if guest_share_clicked {
+            self.create_guest_share(ctx, selected_id);
         }
         if archive_clicked || restore_clicked {
             let mut spec = MutationSpec::new(if archive_clicked {

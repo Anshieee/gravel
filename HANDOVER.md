@@ -5237,3 +5237,31 @@ The predicate took two tries: the reach-the-server failure is stored in `error`,
 Note for anyone driving this screen: it is the one place with a real menu bar (File, View),
 because it draws its own top panel; the connected window's top-left button is the sidebar
 toggle, not a menu.
+
+## Dec 21, 8:15pm - The new-thread and Add-project forms on a clean install
+
+Last of the first-run surfaces: the two sidebar forms, driven on a fresh data dir
+(`/tmp/clean-A`) with no project and no thread.
+
+**Add project** (folder icon, top of the sidebar) opens, and its "Add project" button is
+correctly disabled while the path is empty - clicking it does nothing because it is not
+live, not because it is a dead control (`add_enabled(can_add, ...)` where `can_add`
+requires a non-empty trimmed path). One real defect: the name field's hint was
+"Name (optional - defaults to the folder name)" in a sidebar narrower than that sentence,
+so it rendered cut mid-word as "defaults to the folde...". It now reads "Name (optional)".
+
+**New thread** (compose icon) said the right thing - "Add a project first: the folder
+button at the top of the sidebar opens the form." - and then drew the entire form anyway:
+title field, provider chips, model field, Writable workspace toggle, branch field and a
+Create thread button that could never enable, because `can_create` needs a project. That
+is the same defect as an inert control, one step quieter: a screen of fields inviting work
+that cannot be completed. The form now stops at the sentence when there are no projects
+(`if !self.projects.is_empty()` around the body); the sentence is the whole form.
+
+Driven after the change: `fix2-s3.png` (new thread: heading, Project, the sentence,
+nothing else) and `fix2-addproject.png` (Add project with the shortened hint).
+
+What is still not credited on these two forms: the Add project form has no folder picker,
+only a typed absolute path (T3 has a native picker); a path that is not a directory and a
+path that is already a project are rejected only after the request, with the error landing
+where the form cannot show it.

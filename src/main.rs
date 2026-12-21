@@ -630,8 +630,12 @@ fn watch_parent_process() {
                     .unwrap_or(false);
             }
             if !alive {
-                tracing::warn!(parent, "desktop client exited; stopping managed server");
-                std::process::exit(0);
+                // The client that started this server is gone. `_exit` rather
+                // than `exit`: there is nothing to flush and nobody left to
+                // read it, and the ordinary exit path can block on a stdio
+                // lock when another thread is mid-write - which is exactly the
+                // state a server with a dead stderr pipe is in.
+                unsafe { libc::_exit(0) };
             }
         }
     });

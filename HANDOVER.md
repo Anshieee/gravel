@@ -21,10 +21,20 @@ One defect on the way, worth keeping: the first build's picker closed on the sam
 it opened, because the click that opened it was also read as a click outside it. The
 picker now ignores outside clicks on the frame it opens (`composer_attach_armed`).
 
+The whole path is proven, not just the chip: after picking README.md, typing a prompt
+and pressing send, the thread's own snapshot carries the prompt `Summarise` and two
+`attached text file` markers with the file's name (run 441). So the picker stages
+through the same multipart form the browser composer posts.
+
 Still open in this unit: images. The server refuses them outright
-(`attachments.rs` `SUPPORTS_IMAGE_ATTACHMENTS = false`) and explains the refusal, so
-nothing is silently dropped - but staging a PNG needs the server to take a binary part,
-store it, and hand it to the provider, which is a lib-side change and its own run.
+(`attachments.rs` `SUPPORTS_IMAGE_ATTACHMENTS = false`) and says why, so nothing is
+silently dropped - but it is not a flag to flip. Everything downstream is text:
+`TextAttachment` holds a UTF-8 body, `into_prompt` renders `--- attached text file ---`
+blocks into the prompt string, and the provider receives that string. Images need a
+binary attachment type carried separately to the provider (a base64 image part or a
+file the CLI can open), storage for the bytes, and a decision about what a model that
+cannot see images should do with one. That is a lib-side change with its own run, and
+the fake agent cannot prove it end to end.
 ## Run 52 (Dec 21, morning): all five families, both appearances
 
 The Theme row was one palette in two modes. T3 ships five built-in families - T3 Chat,

@@ -5085,3 +5085,37 @@ Related, and worth a line of its own: pointing `T3_CODEX_BIN` at a binary that f
 `codex` on PATH and the turn completed (79309 input tokens). A configured provider binary
 is being silently swapped when it does not answer quickly. That is a second way a run can
 say nothing about what it actually used.
+
+## Dec 21, 2:52pm - Answered: the stderr was never lost, the server was old
+
+The open question above has a cause, and it is not the stderr capture. The provider's
+stderr was arriving fine; the process that failed was an *old server binary*. The app
+started at 2:14pm was talking to a `workbench` built at 11:31am, which predates the change
+that appends `; stderr: <tail>` to a failed turn's error. So the app's own display code was
+new and the thing that produced the message was not, and the message read as if the reason
+had been thrown away.
+
+Rebuilding both binaries and restarting the server made the same forced failure explain
+itself on the first try:
+
+```
+codex exited with exit status: 101; stderr: error: failed to start app-server: provider credentials missing
+```
+
+A failed turn now shows that line once. The per-line `stderr:` rows are hidden when the
+turn's own error line already carries the tail, because otherwise the same sentence appears
+twice (run 528 showed both, run 530 after the change showed one). On a turn that succeeds,
+stderr stays out of the transcript entirely.
+
+The real gap this exposed is the one already named in this file: a managed server outlives
+its client, and a later app adopts it. That is not only a 401 hazard - it means the app can
+run against code older than itself, and everything the app was tested for can be silently
+absent in the thing that actually does the work. Any result read off a walk is only as new
+as the server it talked to. Restart the server as part of a walk after rebuilding, and when
+a behaviour looks wrong, check the server binary's mtime before reading the source.
+
+The diagnostic that settled it was four env-gated `eprintln!`s in `provider.rs`
+(`GRAVEL_STDERR_DEBUG=1` prints drain start, each line's length, the tail size at EOF, and
+the tail size at the non-zero exit). They did their job and were reverted; if this class of
+question comes up again, that is the shape to reach for, and the server's stderr has to be
+redirected to a file because the app does not capture it.

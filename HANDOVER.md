@@ -5144,3 +5144,34 @@ is in how the app starts it, not in the check. That is the next thing to look at
 whether the app's spawn path reaches `serve()` at all, and whether the thread is created:
 `ls /proc/<pid>/task` plus a `eprintln!` at the top of `watch_parent_process` in a debug build
 settles both in one run.
+
+## Dec 21, 4:15pm - Closed: the server now goes when its client goes
+
+The open question in the entry above is answered, and the answer was in the exit path, not
+in the watch.
+
+The watchdog did run in the app-spawned server - an env-gated file log proved it, with one
+poll line every 2s and `alive=false` on the poll after the app was killed. It then stayed
+alive anyway. The same server started by hand with a *live* stderr reader exited correctly,
+so the difference was the pipe: the app captures the server's stderr, and when the app dies
+that pipe has no reader. The exit path logged `tracing::warn!` to that dead pipe and then
+called `std::process::exit(0)`, and the process never left. Reproduced without the app at
+all: run the server with `2>&1 | head -1`, kill its parent, and it hangs with `alive=false`
+already written. `_exit(0)` instead of `exit(0)` closes it - there is nothing to flush and
+nobody left to read it, and the ordinary exit path can block on a stdio lock while another
+thread is mid-write.
+
+Verified both ways on the installed binary, each on a fresh data dir: SIGKILL the app and
+its server is gone within a poll or two (workbench count 1 -> 0); close the window and the
+server is gone too, as before.
+
+How it works, for the next reader: the desktop passes `WORKBENCH_PARENT_PID` and
+`WORKBENCH_PARENT_COMM` when it starts a managed server. The server polls every 2s and treats
+a missing pid, or a pid whose `/proc/<pid>/comm` no longer matches, as a dead client. The
+comm check is not decoration - the first version used the pid alone and a reused pid read as
+a living parent. A server started by hand has neither variable and is left alone, which is
+what you want when the server is the point. The watch is `#[cfg(unix)]`: on Windows the drop
+path is still the whole story, and a Windows build would need a job object.
+
+Nothing to do with the desktop's own quit path: that already worked, through `Drop` on
+`ManagedLocalServer`.

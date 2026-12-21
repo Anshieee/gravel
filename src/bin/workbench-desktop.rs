@@ -8999,7 +8999,7 @@ impl DesktopApp {
                 let path_entered = enter_pressed(ui, &path_response);
                 let name_response = ui.add(
                     egui::TextEdit::singleline(&mut self.new_project_name).id_salt("new_project_name")
-                        .hint_text("Name (optional — defaults to the folder name)")
+                        .hint_text("Name (optional)")
                         .desired_width(f32::INFINITY),
                 );
                 let name_entered = enter_pressed(ui, &name_response);
@@ -9243,7 +9243,7 @@ impl DesktopApp {
                 let path_entered = enter_pressed(ui, &path_response);
                 let name_response = ui.add(
                     egui::TextEdit::singleline(&mut self.new_project_name).id_salt("new_project_name")
-                        .hint_text("Name (optional — defaults to the folder name)")
+                        .hint_text("Name (optional)")
                         .desired_width(f32::INFINITY),
                 );
                 let name_entered = enter_pressed(ui, &name_response);
@@ -9284,6 +9284,11 @@ impl DesktopApp {
                     }
                 }
 
+                // With no project there is nothing a thread could belong to,
+                // so the form stops at the sentence that says what to do
+                // instead of drawing fields and a Create button that cannot
+                // be used.
+                if !self.projects.is_empty() {
                 ui.label(self.tr("title"));
                 let title_response = ui.add(
                     egui::TextEdit::singleline(&mut self.new_thread_title).id_salt("new_thread_title")
@@ -9358,6 +9363,7 @@ impl DesktopApp {
                     || title_entered
                 {
                     self.try_create_thread(ctx);
+                }
                 }
                 }
             });

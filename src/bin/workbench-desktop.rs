@@ -4826,6 +4826,13 @@ struct DesktopApp {
     /// prompt is sent. The server takes text attachments only, so the text is
     /// read once on drop and the file is never re-read at send time.
     composer_files: Vec<(String, String)>,
+    /// The attach picker's open flag, and the file whose text is on its way
+    /// back from the server to be staged as an attachment.
+    composer_attach_open: bool,
+    composer_attach_pending: Option<String>,
+    /// False on the frame the picker opens, so the click that opened it is
+    /// not also read as a click outside it.
+    composer_attach_armed: bool,
     /// A thread this app just sent to. The snapshot polls on its own schedule,
     /// so right after a send the snapshot still says the thread is idle; the
     /// follow-up choice has to be made from what the app knows locally, or a
@@ -5081,6 +5088,9 @@ impl DesktopApp {
             guest_share_link: None,
             guest_share_error: None,
             composer_files: Vec::new(),
+            composer_attach_open: false,
+            composer_attach_pending: None,
+            composer_attach_armed: false,
             optimistic_running: None,
             archive_armed: false,
             unpin_armed: false,
@@ -5764,6 +5774,27 @@ impl DesktopApp {
                 thread_id,
             },
         );
+    }
+
+    /// Stage a composer attachment, with the server's own limits checked here
+    /// so a file it would refuse is explained instead of sent and bounced.
+    fn stage_composer_attachment(&mut self, name: String, text: String) {
+        let total: usize = self
+            .composer_files
+            .iter()
+            .map(|(_, existing)| existing.len())
+            .sum();
+        if self.composer_files.len() >= 10 {
+            self.set_error("Attach at most 10 text files.");
+        } else if text.len() > 32 * 1024 {
+            self.set_error(format!(
+                "`{name}` is too large; one attachment may contain at most 32 KiB."
+            ));
+        } else if total + text.len() > 48 * 1024 {
+            self.set_error("Attachments together are too large; 48 KiB in total.".to_string());
+        } else {
+            self.composer_files.push((name, text));
+        }
     }
 
     fn fetch_files(&mut self, ctx: &egui::Context, thread_id: i64, path: String, file: bool) {
@@ -6522,6 +6553,21 @@ impl DesktopApp {
                     result,
                 } => {
                     self.pending.remove("files");
+                    if self.composer_attach_pending.as_deref() == Some(path.as_str()) {
+                        self.composer_attach_pending = None;
+                        let name = std::path::Path::new(&path)
+                            .file_name()
+                            .map(|name| name.to_string_lossy().to_string())
+                            .unwrap_or_else(|| path.clone());
+                        match result {
+                            Ok(FileContentData::File { text, .. }) => {
+                                self.stage_composer_attachment(name, text);
+                            }
+                            Ok(_) => self.set_error(format!("`{name}` is not a file.")),
+                            Err(message) => self.set_error(message),
+                        }
+                        continue;
+                    }
                     if self.selected_thread != Some(thread_id) {
                         continue;
                     }
@@ -15471,6 +15517,95 @@ fn t3_accent_button(ui: &mut egui::Ui, label: &str, pal: &t3_theme::Palette) -> 
     /// T3's composer `@` menu: typing `@` lists the thread's files and picking
     /// one writes its path into the prompt. The list is the thread's own working
     /// directory, read once per thread through the Files tab's route.
+    /// The paperclip's picker: the thread workspace's files, from the same
+    /// listing the `@` menu reads. Picking one fetches its text and stages it.
+    fn ui_composer_attach_menu(&mut self, ctx: &egui::Context, editor: egui::Rect) {
+        if !self.composer_attach_open {
+            return;
+        }
+        let Some(thread_id) = self.selected_thread else {
+            self.composer_attach_open = false;
+            return;
+        };
+        if (!self.composer_files_fetched || self.composer_files_thread != Some(thread_id))
+            && !self.busy("files")
+            && let Some(origin) = self.origin.clone()
+        {
+            self.pending.insert("files");
+            self.spawn(
+                ctx,
+                Command::Files {
+                    origin,
+                    token: self.token.clone(),
+                    thread_id,
+                },
+            );
+        }
+        let files: Vec<FileEntryData> = self
+            .composer_files_list
+            .iter()
+            .filter(|entry| !entry.directory)
+            .take(10)
+            .cloned()
+            .collect();
+        let pal = t3_theme::palette();
+        let mut picked: Option<String> = None;
+        let height = 14.0 + files.len().max(1) as f32 * 22.0;
+        let area = egui::Area::new(egui::Id::new("composer_attach_menu"))
+            .order(egui::Order::Foreground)
+            .fixed_pos(egui::pos2(editor.left(), editor.top() - 8.0 - height))
+            .show(ctx, |ui| {
+                egui::Frame::NONE
+                    .fill(pal.card)
+                    .stroke(egui::Stroke::new(1.0, pal.hairline))
+                    .corner_radius(egui::CornerRadius::same(8))
+                    .inner_margin(egui::Margin::same(6))
+                    .show(ui, |ui| {
+                        ui.set_width(300.0);
+                        if files.is_empty() {
+                            ui.label(
+                                RichText::new("No files in this thread's workspace.")
+                                    .size(type_scale::small())
+                                    .color(pal.text_muted),
+                            );
+                        }
+                        for entry in &files {
+                            if ui
+                                .add(
+                                    egui::Button::new(
+                                        RichText::new(&entry.path)
+                                            .size(type_scale::small())
+                                            .color(pal.text),
+                                    )
+                                    .frame(false),
+                                )
+                                .clicked()
+                            {
+                                picked = Some(entry.path.clone());
+                            }
+                        }
+                    });
+            });
+        if let Some(path) = picked {
+            self.composer_attach_pending = Some(path.clone());
+            self.fetch_files(ctx, thread_id, path, true);
+            self.composer_attach_open = false;
+            return;
+        }
+        if !self.composer_attach_armed {
+            self.composer_attach_armed = true;
+            return;
+        }
+        let inside = ctx
+            .pointer_hover_pos()
+            .is_some_and(|pointer| area.response.rect.contains(pointer));
+        if (ctx.input(|input| input.pointer.any_click()) && !inside)
+            || ctx.input(|input| input.key_pressed(egui::Key::Escape))
+        {
+            self.composer_attach_open = false;
+        }
+    }
+
     fn ui_composer_files_menu(&mut self, ctx: &egui::Context, editor: egui::Rect) {
         let Some(thread_id) = self.selected_thread else {
             return;
@@ -15811,26 +15946,7 @@ fn t3_accent_button(ui: &mut egui::Ui, label: &str, pal: &t3_theme::Palette) -> 
                 .map(|name| name.to_string_lossy().to_string())
                 .unwrap_or_else(|| "file".to_string());
             match std::fs::read_to_string(&path) {
-                Ok(text) => {
-                    let total: usize = self
-                        .composer_files
-                        .iter()
-                        .map(|(_, existing)| existing.len())
-                        .sum();
-                    if self.composer_files.len() >= 10 {
-                        self.set_error("Attach at most 10 text files.");
-                    } else if text.len() > 32 * 1024 {
-                        self.set_error(format!(
-                            "`{name}` is too large; one attachment may contain at most 32 KiB."
-                        ));
-                    } else if total + text.len() > 48 * 1024 {
-                        self.set_error(
-                            "Attachments together are too large; 48 KiB in total.".to_string(),
-                        );
-                    } else {
-                        self.composer_files.push((name, text));
-                    }
-                }
+                Ok(text) => self.stage_composer_attachment(name, text),
                 Err(_) => self.set_error(format!(
                     "`{name}` is not UTF-8 text. The server takes text attachments only."
                 )),
@@ -15895,11 +16011,28 @@ fn t3_accent_button(ui: &mut egui::Ui, label: &str, pal: &t3_theme::Palette) -> 
                 .inner;
                 ui.add_space(14.0);
                 ui.horizontal(|ui| {
-                    // T3 draws an attachment paperclip here. Attachments have no
-                    // client surface yet, so the slot is left empty rather than
-                    // painted as a control that cannot do anything; the glyph
-                    // returns with the upload path (HANDOVER: composer gaps).
-                    ui.add_space(18.0);
+                    // T3's paperclip. It opens the thread's own workspace, since
+                    // this build has no native file dialog: the same listing the
+                    // Files tab and the `@` menu read, and a click stages that
+                    // file's text as an attachment.
+                    let (clip_rect, clip) =
+                        ui.allocate_exact_size(egui::vec2(22.0, 22.0), egui::Sense::click());
+                    icons::paint(
+                        ui.painter(),
+                        clip_rect.shrink(4.0),
+                        icons::PAPERCLIP,
+                        if clip.hovered() || self.composer_attach_open {
+                            pal.text
+                        } else {
+                            pal.text_muted
+                        },
+                        1.6,
+                    );
+                    if clip.on_hover_text("Attach a file from the workspace").clicked() {
+                        self.composer_attach_open = !self.composer_attach_open;
+                        self.composer_attach_armed = false;
+                    }
+                    ui.add_space(2.0);
                     ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                         let (rect, send) = ui.allocate_exact_size(egui::vec2(32.0, 32.0), egui::Sense::click());
                         let fill = if can_send { pal.fill_dark } else { pal.chip };
@@ -16092,6 +16225,7 @@ fn t3_accent_button(ui: &mut egui::Ui, label: &str, pal: &t3_theme::Palette) -> 
             .into_iter()
             .filter_map(|(position, kind)| position.map(|position| (position, kind)))
             .max_by_key(|(position, _)| *position);
+            self.ui_composer_attach_menu(ctx, editor);
             match last {
                 Some((_, 0)) => self.ui_composer_files_menu(ctx, editor),
                 Some((_, 1)) => self.ui_composer_skills_menu(ctx, editor),

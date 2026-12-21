@@ -1,5 +1,30 @@
 # Handover
 
+## Run 53 (Dec 21, morning): the paperclip, and where an attachment can come from
+
+Attachments could only arrive by dropping a file on the window, which needs a file
+manager open beside the app and cannot be done at all on a machine where the user has
+no way to drag. T3 puts a paperclip in the composer footer; this build left that slot
+empty on purpose, with a note saying the glyph returns when there is an upload path.
+
+The paperclip is there now, and it opens the thread's own workspace - the same listing
+the Files tab and the `@` menu read - because this build has no native file dialog.
+Picking a file fetches its text through the Files route and stages it through the same
+limit checks a drop goes through: one helper, `stage_composer_attachment`, so the two
+paths cannot drift apart.
+
+Driven (runs 438 and 439): clicking the paperclip opens the picker with the thread
+workspace's `README.md`, and picking it puts `README.md · 88 B ×` above the composer
+with its remove control.
+
+One defect on the way, worth keeping: the first build's picker closed on the same frame
+it opened, because the click that opened it was also read as a click outside it. The
+picker now ignores outside clicks on the frame it opens (`composer_attach_armed`).
+
+Still open in this unit: images. The server refuses them outright
+(`attachments.rs` `SUPPORTS_IMAGE_ATTACHMENTS = false`) and explains the refusal, so
+nothing is silently dropped - but staging a PNG needs the server to take a binary part,
+store it, and hand it to the provider, which is a lib-side change and its own run.
 ## Run 52 (Dec 21, morning): all five families, both appearances
 
 The Theme row was one palette in two modes. T3 ships five built-in families - T3 Chat,

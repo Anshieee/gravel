@@ -25,6 +25,16 @@ pub struct Palette {
     pub fill_dark: Color32,
     pub accent: Color32,
     pub accent_text: Color32,
+    /// Control hover fill, so a hovered button reads in either mode.
+    pub hover: Color32,
+    /// Control pressed fill.
+    pub active: Color32,
+    /// The accent button's hover fill.
+    pub accent_hover: Color32,
+    /// The selected sidebar row's fill (T3's `--sidebar-row-active`).
+    pub row_active: Color32,
+    /// The 1px ring around that row (T3's `--sidebar-border`).
+    pub row_active_ring: Color32,
     pub radius_card: u8,
     pub radius_control: u8,
 }
@@ -41,9 +51,53 @@ pub const LIGHT: Palette = Palette {
     fill_dark: Color32::from_rgb(0x0a, 0x0a, 0x0a),
     accent: Color32::from_rgb(0xd8, 0x4e, 0x1b),
     accent_text: Color32::from_rgb(0xff, 0xff, 0xff),
+    hover: Color32::from_rgb(0xf2, 0xf1, 0xf1),
+    active: Color32::from_rgb(0xec, 0xea, 0xea),
+    accent_hover: Color32::from_rgb(0xc2, 0x45, 0x16),
+    row_active: Color32::from_rgb(0xff, 0xff, 0xff),
+    row_active_ring: Color32::from_rgb(0xee, 0xec, 0xec),
     radius_card: 12,
     radius_control: 8,
 };
+
+/// T3's dark mode: the `t3-chat` theme's `variants.dark` block from
+/// `packages/shared/src/themePalettes.ts`, converted from OKLCH to sRGB
+/// (canvas, sidebar, surfaceRaised, messageSurface, surface, border, text,
+/// textMuted, accent, accentForeground, toolbarControlHover, toolbarControl,
+/// messageActionHover). Same roles the light palette was measured from, so the
+/// two modes are the same design with one substitution.
+pub const DARK: Palette = Palette {
+    page: Color32::from_rgb(0x1f, 0x1a, 0x24),
+    sidebar: Color32::from_rgb(0x17, 0x10, 0x18),
+    card: Color32::from_rgb(0x2c, 0x26, 0x31),
+    bubble: Color32::from_rgb(0x2b, 0x24, 0x31),
+    chip: Color32::from_rgb(0x29, 0x23, 0x2d),
+    hairline: Color32::from_rgb(0x27, 0x24, 0x2c),
+    text: Color32::from_rgb(0xf9, 0xf8, 0xfb),
+    text_muted: Color32::from_rgb(0xe7, 0xd0, 0xdd),
+    fill_dark: Color32::from_rgb(0xf9, 0xf8, 0xfb),
+    accent: Color32::from_rgb(0xa3, 0x00, 0x4c),
+    accent_text: Color32::from_rgb(0xfb, 0xd0, 0xe8),
+    hover: Color32::from_rgb(0x46, 0x37, 0x53),
+    active: Color32::from_rgb(0x36, 0x2d, 0x3d),
+    accent_hover: Color32::from_rgb(0xa2, 0x00, 0x4c),
+    row_active: Color32::from_rgb(0x26, 0x19, 0x22),
+    row_active_ring: Color32::from_rgb(0x32, 0x20, 0x28),
+    radius_card: 12,
+    radius_control: 8,
+};
+
+/// Which palette `palette()` hands out. One flag, set from the Appearance row
+/// before anything draws.
+static DARK_MODE: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+pub fn set_dark_mode(dark: bool) {
+    DARK_MODE.store(dark, Ordering::Relaxed);
+}
+
+pub fn dark_mode() -> bool {
+    DARK_MODE.load(Ordering::Relaxed)
+}
 
 /// Default light Markdown table ink. T3's user Markdown applies
 /// text-message-foreground (TimelineUserMessageRow.tsx:1448), which inherits
@@ -189,16 +243,45 @@ fn mix(from: Color32, to: Color32, t: f32) -> Color32 {
 /// put, so contrast changes the edges of things rather than the colour of the
 /// app.
 pub fn palette() -> Palette {
-    let mut p = LIGHT;
+    let dark = dark_mode();
+    let mut p = if dark { DARK } else { LIGHT };
+    // The contrast row still works in either mode: "more" pushes the ink away
+    // from the surface and the hairlines toward it, "less" does the reverse,
+    // with the far ends taken from whichever palette is in play.
     let amount = (contrast() - 0.5) * 2.0;
     if amount > 0.0 {
-        p.text = mix(LIGHT.text, Color32::from_rgb(0, 0, 0), amount);
-        p.text_muted = mix(LIGHT.text_muted, Color32::from_rgb(0x3a, 0x3a, 0x42), amount);
-        p.hairline = mix(LIGHT.hairline, Color32::from_rgb(0xa8, 0xa2, 0xa2), amount);
+        let ink = if dark {
+            Color32::from_rgb(0xff, 0xff, 0xff)
+        } else {
+            Color32::from_rgb(0, 0, 0)
+        };
+        p.text = mix(p.text, ink, amount);
+        let muted = if dark {
+            Color32::from_rgb(0xff, 0xff, 0xff)
+        } else {
+            Color32::from_rgb(0x3a, 0x3a, 0x42)
+        };
+        p.text_muted = mix(p.text_muted, muted, amount);
+        let line = if dark {
+            Color32::from_rgb(0x55, 0x4c, 0x60)
+        } else {
+            Color32::from_rgb(0xa8, 0xa2, 0xa2)
+        };
+        p.hairline = mix(p.hairline, line, amount);
     } else if amount < 0.0 {
         let fade = -amount;
-        p.text_muted = mix(LIGHT.text_muted, Color32::from_rgb(0x9a, 0x9a, 0xa4), fade);
-        p.hairline = mix(LIGHT.hairline, Color32::from_rgb(0xf3, 0xf1, 0xf1), fade);
+        let muted = if dark {
+            Color32::from_rgb(0x9c, 0x8e, 0x9a)
+        } else {
+            Color32::from_rgb(0x9a, 0x9a, 0xa4)
+        };
+        p.text_muted = mix(p.text_muted, muted, fade);
+        let line = if dark {
+            Color32::from_rgb(0x1d, 0x1a, 0x22)
+        } else {
+            Color32::from_rgb(0xf3, 0xf1, 0xf1)
+        };
+        p.hairline = mix(p.hairline, line, fade);
     }
     p
 }
@@ -238,13 +321,13 @@ pub fn apply(ctx: &egui::Context, p: &Palette) {
     v.widgets.inactive.bg_stroke = hairline(p);
     v.widgets.inactive.fg_stroke = Stroke::new(1.0, p.text);
     v.widgets.inactive.corner_radius = CornerRadius::same(p.radius_control);
-    v.widgets.hovered.bg_fill = Color32::from_rgb(0xf2, 0xf1, 0xf1);
-    v.widgets.hovered.weak_bg_fill = Color32::from_rgb(0xf2, 0xf1, 0xf1);
+    v.widgets.hovered.bg_fill = p.hover;
+    v.widgets.hovered.weak_bg_fill = p.hover;
     v.widgets.hovered.bg_stroke = hairline(p);
     v.widgets.hovered.fg_stroke = Stroke::new(1.0, p.text);
     v.widgets.hovered.corner_radius = CornerRadius::same(p.radius_control);
-    v.widgets.active.bg_fill = Color32::from_rgb(0xec, 0xea, 0xea);
-    v.widgets.active.weak_bg_fill = Color32::from_rgb(0xec, 0xea, 0xea);
+    v.widgets.active.bg_fill = p.active;
+    v.widgets.active.weak_bg_fill = p.active;
     v.widgets.active.bg_stroke = hairline(p);
     v.widgets.active.fg_stroke = Stroke::new(1.0, p.text);
     v.widgets.active.corner_radius = CornerRadius::same(p.radius_control);

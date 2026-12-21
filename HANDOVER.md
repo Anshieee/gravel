@@ -1,5 +1,37 @@
 # Handover
 
+## Run 50 (Dec 21, morning): dark mode, from T3's own palette
+
+Appearance said "Light. The dark theme is not built in this version." It now has a
+**Theme** row with Light and Dark, and Dark is T3's own dark palette, not a hand-picked
+one: `packages/shared/src/themePalettes.ts` in the upstream checkout carries
+`variants.dark` for the `t3-chat` family as 61 OKLCH roles, and `t3_theme::DARK` is the
+same eleven roles the light palette was measured from - canvas, sidebar, surfaceRaised,
+messageSurface, surface, border, text, textMuted, accent, accentForeground, and the
+hover/pressed/active controls - converted to sRGB. The conversion is in the run notes;
+the values are T3's.
+
+Driven (run 416): clicking Dark repaints the whole app - page, sidebar, project cards,
+transcript, user bubbles, composer, tab row - and switching back to Light restores it.
+The mode is stored in the settings file and applied before anything draws.
+
+Three things had to follow the palette, and did:
+
+- The sidebar's selected row and the project cards were painted `Color32::WHITE`
+  literally, so dark mode showed white cards with white text (run 415). They now use
+  `row_active`, `row_active_ring` and `card`.
+- The accent button's hover fill and egui's widget hover/pressed fills were light
+  literals; they are palette fields now (`accent_hover`, `hover`, `active`).
+- `palette()`'s contrast maths was anchored to `LIGHT`; it now takes the base from
+  whichever mode is active, so the Contrast row still works in dark.
+
+Markdown table ink follows `palette().text` rather than a light-only constant (the two
+are the same value in light: 0x18181b).
+
+Not built, and named: the other four families (grove, ocean, ember, iris) and a System
+mode that follows the OS. T3 has both; this build has one family in two appearances.
+The workspace tab row's selected pill still reads too bright in dark - it is painted
+from a light literal somewhere in the tab strip, and it is the next thing to fix.
 ## Run 49 (Dec 21, morning): the type scale is named, and it proves itself a no-op
 
 Every text size in the desktop was a literal at its call site - 175 `.size(...)`

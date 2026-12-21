@@ -8840,11 +8840,11 @@ impl DesktopApp {
                         let row_radius = egui::CornerRadius::same(6);
                         let fill = row_rect.shrink(1.0);
                         if selected {
-                            ui.painter().rect_filled(fill, row_radius, Color32::WHITE);
+                            ui.painter().rect_filled(fill, row_radius, t3_theme::palette().row_active);
                             ui.painter().rect_stroke(
                                 fill,
                                 row_radius,
-                                egui::Stroke::new(1.0, Color32::from_rgb(238, 236, 236)),
+                                egui::Stroke::new(1.0, t3_theme::palette().row_active_ring),
                                 egui::StrokeKind::Inside,
                             );
                         } else if row_response.hovered() {
@@ -8925,7 +8925,7 @@ impl DesktopApp {
                             egui::Shape::rect_filled(
                                 card_rect,
                                 egui::CornerRadius::same(10),
-                                Color32::WHITE,
+                                pal.card,
                             ),
                         );
                         ui.painter().set(
@@ -9388,7 +9388,7 @@ fn t3_markdown(ui: &mut egui::Ui, text: &str, table_surface: Color32) {
                             // no-op assignment; it stays because a future theme
                             // may separate the two inks again.
                             if format.color == pal.text {
-                                format.color = t3_theme::MARKDOWN_TABLE_INK;
+                                format.color = t3_theme::palette().text;
                             }
                         }
                     }
@@ -12281,9 +12281,21 @@ fn t3_footer(
         );
         ui.add_space(14.0);
         ui.label(RichText::new("Theme").strong());
-        ui.add_space(4.0);
+        ui.add_space(6.0);
+        ui.horizontal(|ui| {
+            for (label, mode) in [("Light", "light"), ("Dark", "dark")] {
+                let selected = self.desk.theme_mode == mode;
+                if ui.selectable_label(selected, label).clicked() {
+                    self.desk.theme_mode = mode.to_owned();
+                    t3_theme::set_dark_mode(mode == "dark");
+                    t3_theme::apply(ui.ctx(), &t3_theme::palette());
+                    self.desk.save();
+                }
+            }
+        });
+        ui.add_space(2.0);
         ui.label(
-            RichText::new("Light. The dark theme is not built in this version.")
+            RichText::new("T3's T3 Chat palette in both modes. The other four families and following the system setting are not built yet.")
                 .size(type_scale::body())
                 .color(pal.text_muted),
         );
@@ -15102,7 +15114,7 @@ fn t3_accent_button(ui: &mut egui::Ui, label: &str, pal: &t3_theme::Palette) -> 
     let size = egui::vec2(galley.size().x + 20.0, 26.0);
     let (rect, response) = ui.allocate_exact_size(size, egui::Sense::click());
     let fill = if response.hovered() {
-        Color32::from_rgb(0xc2, 0x45, 0x16)
+        pal.accent_hover
     } else {
         pal.accent
     };
@@ -16145,6 +16157,11 @@ impl egui_software_backend::App for DesktopApp {
         // The type scale is one table in `t3_theme`; the preference is applied
         // before anything draws so every size in the frame agrees.
         t3_theme::set_type_scale_percent(self.desk.type_scale_percent);
+        let dark = self.desk.theme_mode == "dark";
+        if t3_theme::dark_mode() != dark {
+            t3_theme::set_dark_mode(dark);
+            t3_theme::apply(ui.ctx(), &t3_theme::palette());
+        }
         // Another launch asked this window to come forward, and possibly asked
         // for a particular thread - a deep link arriving while the app runs.
         let _ = APP_CONTEXT.set(ui.ctx().clone());
@@ -16612,10 +16629,17 @@ fn default_type_scale_percent() -> u32 {
     100
 }
 
+/// Light is what this build has always looked like.
+fn default_theme_mode() -> String {
+    "light".to_owned()
+}
+
 #[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
 struct DesktopSettings {
     /// Type size, in percent of the base scale. 100 is T3's own sizes.
     type_scale_percent: u32,
+    /// "light" or "dark"; the Appearance row sets it.
+    theme_mode: String,
     /// Upstream `inAppNotificationsEnabled`. Default on, which is T3's.
     #[serde(default = "default_true")]
     in_app_notifications: bool,
@@ -16751,6 +16775,7 @@ impl Default for DesktopSettings {
     fn default() -> Self {
         Self {
             type_scale_percent: default_type_scale_percent(),
+            theme_mode: default_theme_mode(),
             in_app_notifications: true,
             send_shortcut: default_send_shortcut(),
             follow_up_behavior: default_follow_up_behavior(),
@@ -16797,6 +16822,8 @@ impl DesktopSettings {
         if let Some(map) = value.as_object_mut() {
             map.entry("type_scale_percent")
                 .or_insert_with(|| serde_json::json!(default_type_scale_percent()));
+            map.entry("theme_mode")
+                .or_insert_with(|| serde_json::json!(default_theme_mode()));
         }
         serde_json::from_value(value).unwrap_or_default()
     }

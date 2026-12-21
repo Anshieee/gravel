@@ -2839,6 +2839,42 @@ fn spawn_command(
     });
 }
 
+/// The name a server keybinding uses for an egui key (`b`, `f6`, `[`). Only the
+/// keys the server's table actually uses are spelled out; anything else is `""`
+/// and simply never matches.
+fn shortcut_key_name(key: egui::Key) -> &'static str {
+    match key {
+        egui::Key::A => "a", egui::Key::B => "b", egui::Key::C => "c",
+        egui::Key::D => "d", egui::Key::E => "e", egui::Key::F => "f",
+        egui::Key::G => "g", egui::Key::H => "h", egui::Key::I => "i",
+        egui::Key::J => "j", egui::Key::K => "k", egui::Key::L => "l",
+        egui::Key::M => "m", egui::Key::N => "n", egui::Key::O => "o",
+        egui::Key::P => "p", egui::Key::Q => "q", egui::Key::R => "r",
+        egui::Key::S => "s", egui::Key::T => "t", egui::Key::U => "u",
+        egui::Key::V => "v", egui::Key::W => "w", egui::Key::X => "x",
+        egui::Key::Y => "y", egui::Key::Z => "z",
+        egui::Key::Num0 => "0", egui::Key::Num1 => "1", egui::Key::Num2 => "2",
+        egui::Key::Num3 => "3", egui::Key::Num4 => "4", egui::Key::Num5 => "5",
+        egui::Key::Num6 => "6", egui::Key::Num7 => "7", egui::Key::Num8 => "8",
+        egui::Key::Num9 => "9",
+        egui::Key::F1 => "f1", egui::Key::F2 => "f2", egui::Key::F3 => "f3",
+        egui::Key::F4 => "f4", egui::Key::F5 => "f5", egui::Key::F6 => "f6",
+        egui::Key::F7 => "f7", egui::Key::F8 => "f8", egui::Key::F9 => "f9",
+        egui::Key::F10 => "f10", egui::Key::F11 => "f11", egui::Key::F12 => "f12",
+        egui::Key::OpenBracket => "[",
+        egui::Key::CloseBracket => "]",
+        egui::Key::Comma => ",",
+        egui::Key::Period => ".",
+        egui::Key::Slash => "/",
+        egui::Key::Backslash => "\\",
+        egui::Key::Escape => "escape",
+        egui::Key::Enter => "enter",
+        egui::Key::Tab => "tab",
+        egui::Key::Space => " ",
+        _ => "",
+    }
+}
+
 /// The `@` or `$` token being typed at the end of the composer: where it starts
 /// and what has been typed after the marker. None when the caret is not in such
 /// a token, which is what keeps the menus closed while ordinary text is typed.
@@ -7053,6 +7089,9 @@ impl DesktopApp {
             .is_none_or(|last| last.elapsed() >= interval);
         if due {
             self.fetch_snapshot(ctx, thread_id);
+        }
+        if self.keybindings.is_empty() && !self.busy("keybindings") && self.ready() {
+            self.fetch_keybindings(ctx);
         }
         let threads_due = self
             .last_threads_at
@@ -14986,6 +15025,136 @@ fn t3_accent_button(ui: &mut egui::Ui, label: &str, pal: &t3_theme::Palette) -> 
     /// and the working directory stay under the composer, so the place a prompt
     /// will run is visible where the prompt is written instead of only in the
     /// header. Nothing is drawn before the thread has a run to its name.
+    /// The command the server's keybinding table assigns to the keys pressed
+    /// this frame, if any. The Keybindings page lists this same table, so the
+    /// page and the behaviour cannot drift apart.
+    fn shortcut_command(&self, ctx: &egui::Context) -> Option<String> {
+        if self.keybindings.is_empty() {
+            return None;
+        }
+        let mut pressed: Vec<(&'static str, bool, bool, bool)> = Vec::new();
+        let mut matches: Vec<String> = Vec::new();
+        ctx.input(|input| {
+            for event in &input.events {
+                if let egui::Event::Key {
+                    key,
+                    pressed: true,
+                    modifiers,
+                    ..
+                } = event
+                {
+                    pressed.push((
+                        shortcut_key_name(*key),
+                        modifiers.command,
+                        modifiers.shift,
+                        modifiers.alt,
+                    ));
+                }
+            }
+        });
+        for (name, module, shift, alt) in pressed {
+            if name.is_empty() {
+                continue;
+            }
+            for entry in &self.keybindings {
+                let Some(shortcut) = entry.get("shortcut") else {
+                    continue;
+                };
+                let key = shortcut.get("key").and_then(|v| v.as_str()).unwrap_or_default();
+                let flag = |field: &str| {
+                    shortcut.get(field).and_then(|v| v.as_bool()).unwrap_or(false)
+                };
+                // Only the platform-modifier form is matched here; the table's
+                // explicit ctrl/meta variants belong to panels this build does
+                // not draw.
+                if key != name
+                    || !flag("modKey")
+                    || flag("ctrlKey")
+                    || flag("metaKey")
+                    || flag("shiftKey") != shift
+                    || flag("altKey") != alt
+                {
+                    continue;
+                }
+                if let Some(command) = entry.get("command").and_then(|v| v.as_str()) {
+                    matches.push(command.to_owned());
+                }
+            }
+        }
+        if matches.is_empty() {
+            return None;
+        }
+        // Several commands can share a key: T3 resolves them by context, so a
+        // terminal split and a diff toggle are both Mod+D. The terminal's own
+        // commands win while the terminal is showing, and everything else wins
+        // elsewhere - the same rule, one level simpler.
+        let terminal = self.workspace_tab == WorkspaceTab::Terminal;
+        matches
+            .iter()
+            .find(|command| command.starts_with("terminal.") == terminal)
+            .or_else(|| matches.first())
+            .cloned()
+    }
+
+    /// Act on a keybinding. Commands whose surface this build does not draw are
+    /// ignored rather than half-done.
+    fn run_shortcut(&mut self, ctx: &egui::Context, command: &str) {
+        let tabs = [
+            WorkspaceTab::Chat,
+            WorkspaceTab::Git,
+            WorkspaceTab::Files,
+            WorkspaceTab::Terminal,
+            WorkspaceTab::SourceControl,
+            WorkspaceTab::PullRequest,
+            WorkspaceTab::LinkedItems,
+        ];
+        let step = |current: WorkspaceTab, forward: bool| {
+            let index = tabs.iter().position(|tab| *tab == current).unwrap_or(0);
+            let next = if forward {
+                (index + 1) % tabs.len()
+            } else {
+                (index + tabs.len() - 1) % tabs.len()
+            };
+            tabs[next]
+        };
+        match command {
+            "sidebar.toggle" => self.sidebar_visible = !self.sidebar_visible,
+            "terminal.toggle" => {
+                self.workspace_tab = if self.workspace_tab == WorkspaceTab::Terminal {
+                    WorkspaceTab::Chat
+                } else {
+                    WorkspaceTab::Terminal
+                };
+            }
+            "diff.toggle" => {
+                self.workspace_tab = if self.workspace_tab == WorkspaceTab::Git {
+                    WorkspaceTab::Chat
+                } else {
+                    WorkspaceTab::Git
+                };
+            }
+            "workspace.focusNext" => self.workspace_tab = step(self.workspace_tab, true),
+            "workspace.focusPrevious" => self.workspace_tab = step(self.workspace_tab, false),
+            "navigation.back" if self.thread_history_index > 0 => {
+                self.thread_history_index -= 1;
+                if let Some(&id) = self.thread_history.get(self.thread_history_index) {
+                    self.open_thread(ctx, id);
+                }
+            }
+            "navigation.forward" if self.thread_history_index + 1 < self.thread_history.len() => {
+                self.thread_history_index += 1;
+                if let Some(&id) = self.thread_history.get(self.thread_history_index) {
+                    self.open_thread(ctx, id);
+                }
+            }
+            _ => return,
+        }
+        if std::env::var_os("WB_KEYS_DEBUG").is_some() {
+            eprintln!("keys: {command}");
+        }
+        ctx.request_repaint();
+    }
+
     /// T3's composer `/` menu. Only commands this build can actually carry out
     /// are listed: `/model` opens the composer's own model picker and `/clear`
     /// empties the prompt. T3 also lists provider slash commands and `/side`,
@@ -15799,6 +15968,9 @@ impl egui_software_backend::App for DesktopApp {
         // Another launch asked this window to come forward, and possibly asked
         // for a particular thread - a deep link arriving while the app runs.
         let _ = APP_CONTEXT.set(ui.ctx().clone());
+        if let Some(command) = self.shortcut_command(ui.ctx()) {
+            self.run_shortcut(ui.ctx(), &command);
+        }
         let open = PENDING_OPEN_THREAD.swap(0, std::sync::atomic::Ordering::Relaxed);
         if open != 0 {
             if std::env::var_os("WB_INSTANCE_DEBUG").is_some() {

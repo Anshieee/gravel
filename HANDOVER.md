@@ -1,5 +1,29 @@
 # Handover
 
+## Run 47 (Dec 21, morning): the shortcuts come from the server's table
+
+The desktop read no keybindings at all: every command in the app was a button or a
+menu item, and the keys T3 binds to them did nothing. It now fetches the server's
+`GET /api/v1/keybindings` table once it is connected and matches this frame's
+key presses against it - key plus `modKey`, with shift and alt as the table spells
+them - so the bindings are whatever the server says they are rather than a second
+list compiled into the client.
+
+Wired, and driven: `ctrl+b` hides and shows the sidebar, `ctrl+j` opens the Terminal
+tab, `ctrl+d` opens the Diff tab. Runs 407 and 408 captured all three, plus the
+workspace focus commands and history back/forward.
+
+One thing the driving caught: `ctrl+d` did nothing on the first build. The table
+binds `terminal.split` and `diff.toggle` to the same key, and the client took the
+first row that matched - the terminal's - and ignored it, because a terminal split
+is not a surface here. It now picks by context: the terminal's own commands win
+while the terminal is showing, everything else wins elsewhere. That is T3's rule,
+one level simpler.
+
+Still ignored, because the surface they act on does not exist yet: the right panel
+and preview toggles, dictation, terminal split, and terminal new/close. They stay
+in the table and do nothing, which is the same as before this run, and they are
+named here rather than half-wired.
 ## Run 46 (Dec 21, morning): the installer, and the archive a user would actually get
 
 `packaging/package.sh` builds the release archive - `dist/gravel-<version>-<arch>-<os>.tar.gz`,

@@ -1,5 +1,31 @@
 # Handover
 
+## Run 59 (Dec 21, midday): the settings surface in German, and codex-app answers too
+
+`codex-app` (Codex with approvals) runs the same `codex` binary, so it shares the same
+sign-in. It is in the status table now, and the Providers page reads `Signed in · Logged in
+using ChatGPT` on both Codex rows (run 460).
+
+The settings surface answers in the app's language instead of only the shell doing so.
+Settings sections carry a catalog id (`settings_general`, `settings_appearance`,
+`settings_chat`, `settings_keybindings`, `settings_providers`, `settings_projects`,
+`settings_scheduled_tasks`, `connect`, `settings_sharing_access`, `settings_labs`,
+`settings_diagnostics`, `settings_archive`), and the nav row, the page heading and the nav
+group headings (`nav_preferences`, `nav_agents`, `nav_code`, `nav_connections`, `nav_more`)
+all read through `workbench::i18n::t`, as do both "Settings" titles. One id per section
+means the nav and the heading cannot drift apart.
+
+Driven, not assumed: the same build with `WORKBENCH_LANGUAGE=de` reads Einstellungen,
+Allgemein, Darstellung, Tastenkürzel, Agenten, Anbieter, Geplante Aufgaben, Projekte,
+Verbindungen, Freigabe & Zugriff, Verbinden, Diagnose, Archivieren (run 461); with no
+language override the same surface is English (run 460).
+
+Still English, named rather than glossed: settings row titles and descriptions (the body
+copy inside each page), the Archive page heading (drawn outside `ui_settings_archive`), and
+Intl date/number formatting. T3's screen-reader announcement rows stay unbuilt on purpose:
+with no screen reader behind them they would be the same empty control in a different
+costume.
+
 ## Run 58 (Dec 21, midday): the Providers page asks each CLI who it is
 
 T3's provider sign-in is a managed account flow - `AddCodexAccountDialog` creates a Codex

@@ -4657,21 +4657,27 @@ impl SettingsSection {
         SettingsSection::Archive,
     ];
 
-    fn label(self) -> &'static str {
+    /// The catalog id for this section. The nav row and the page heading read
+    /// from the same id, so they cannot drift apart.
+    fn message_id(self) -> &'static str {
         match self {
-            SettingsSection::General => "General",
-            SettingsSection::Appearance => "Appearance",
-            SettingsSection::Chat => "Chat",
-            SettingsSection::Keybindings => "Keybindings",
-            SettingsSection::Providers => "Providers",
-            SettingsSection::Projects => "Projects",
-            SettingsSection::ScheduledTasks => "Scheduled tasks",
-            SettingsSection::Connect => "Connect",
-            SettingsSection::Access => "Sharing & access",
-            SettingsSection::Labs => "Labs",
-            SettingsSection::Diagnostics => "Diagnostics",
-            SettingsSection::Archive => "Archive",
+            SettingsSection::General => "settings_general",
+            SettingsSection::Appearance => "settings_appearance",
+            SettingsSection::Chat => "settings_chat",
+            SettingsSection::Keybindings => "settings_keybindings",
+            SettingsSection::Providers => "settings_providers",
+            SettingsSection::Projects => "settings_projects",
+            SettingsSection::ScheduledTasks => "settings_scheduled_tasks",
+            SettingsSection::Connect => "connect",
+            SettingsSection::Access => "settings_sharing_access",
+            SettingsSection::Labs => "settings_labs",
+            SettingsSection::Diagnostics => "settings_diagnostics",
+            SettingsSection::Archive => "settings_archive",
         }
+    }
+
+    fn label(self, locale: &str) -> String {
+        workbench::i18n::t(locale, self.message_id())
     }
 }
 
@@ -11004,7 +11010,7 @@ fn t3_footer(
             }
             ui.add_space(6.0);
             ui.label(
-                RichText::new("Settings")
+                RichText::new(workbench::i18n::t(self.locale, "settings"))
                     .font(t3_theme::medium(14.0))
                     .color(pal.text),
             );
@@ -11017,7 +11023,7 @@ fn t3_footer(
                 |ui| {
                     ui.add_space(18.0);
                     ui.label(
-                        RichText::new("Settings")
+                        RichText::new(workbench::i18n::t(self.locale, "settings"))
                             .font(t3_theme::medium(15.0))
                             .color(pal.text),
                     );
@@ -11028,7 +11034,7 @@ fn t3_footer(
                     // draws nothing, so the list never shows an empty heading.
                     let groups: [(&str, bool, &[SettingsSection]); 5] = [
                         (
-                            "Preferences",
+                            "nav_preferences",
                             false,
                             &[
                                 SettingsSection::General,
@@ -11038,14 +11044,14 @@ fn t3_footer(
                             ],
                         ),
                         (
-                            "Agents",
+                            "nav_agents",
                             true,
                             &[SettingsSection::Providers, SettingsSection::ScheduledTasks],
                         ),
-                        ("Code", true, &[SettingsSection::Projects]),
-                        ("Connections", true, &[SettingsSection::Access, SettingsSection::Connect]),
+                        ("nav_code", true, &[SettingsSection::Projects]),
+                        ("nav_connections", true, &[SettingsSection::Access, SettingsSection::Connect]),
                         (
-                            "More",
+                            "nav_more",
                             false,
                             &[SettingsSection::Labs, SettingsSection::Diagnostics, SettingsSection::Archive],
                         ),
@@ -11061,7 +11067,7 @@ fn t3_footer(
                         first_group = false;
                         if heading_visible {
                             ui.label(
-                                RichText::new(heading)
+                                RichText::new(workbench::i18n::t(self.locale, heading))
                                     .font(t3_theme::medium(11.0))
                                     .color(pal.text_muted),
                             );
@@ -11079,7 +11085,7 @@ fn t3_footer(
                             ui.painter().text(
                                 egui::pos2(rect.left() + 8.0, rect.center().y),
                                 egui::Align2::LEFT_CENTER,
-                                section.label(),
+                                section.label(self.locale),
                                 egui::FontId::proportional(13.0),
                                 if selected { pal.text } else { pal.text_muted },
                             );
@@ -11140,7 +11146,7 @@ fn t3_footer(
     fn ui_settings_general(&mut self, ui: &mut egui::Ui, ctx: &egui::Context) {
         let pal = t3_theme::palette();
         ui.label(
-            RichText::new("General")
+            RichText::new(workbench::i18n::t(self.locale, "settings_general"))
                 .font(t3_theme::medium(15.0))
                 .color(pal.text),
         );
@@ -11457,7 +11463,7 @@ fn t3_footer(
     fn ui_settings_projects(&mut self, ui: &mut egui::Ui, ctx: &egui::Context) {
         let pal = t3_theme::palette();
         ui.label(
-            RichText::new("Projects")
+            RichText::new(workbench::i18n::t(self.locale, "settings_projects"))
                 .font(t3_theme::medium(15.0))
                 .color(pal.text),
         );
@@ -11740,7 +11746,7 @@ fn t3_footer(
     fn ui_settings_scheduled_tasks(&mut self, ui: &mut egui::Ui, ctx: &egui::Context) {
         let pal = t3_theme::palette();
         ui.label(
-            RichText::new("Scheduled tasks")
+            RichText::new(workbench::i18n::t(self.locale, "settings_scheduled_tasks"))
                 .font(t3_theme::medium(15.0))
                 .color(pal.text),
         );
@@ -11973,7 +11979,7 @@ fn t3_footer(
             self.fetch_server_settings(ctx);
         }
         ui.label(
-            RichText::new("Labs")
+            RichText::new(workbench::i18n::t(self.locale, "settings_labs"))
                 .font(t3_theme::medium(15.0))
                 .color(pal.text),
         );
@@ -12027,7 +12033,7 @@ fn t3_footer(
             self.fetch_connect(ctx, false);
         }
         ui.label(
-            RichText::new("Connect")
+            RichText::new(workbench::i18n::t(self.locale, "connect"))
                 .font(t3_theme::medium(15.0))
                 .color(pal.text),
         );
@@ -12213,7 +12219,7 @@ fn t3_footer(
     fn ui_settings_access(&mut self, ui: &mut egui::Ui, ctx: &egui::Context) {
         let pal = t3_theme::palette();
         ui.label(
-            RichText::new("Sharing & access")
+            RichText::new(workbench::i18n::t(self.locale, "settings_sharing_access"))
                 .font(t3_theme::medium(15.0))
                 .color(pal.text),
         );
@@ -12386,7 +12392,7 @@ fn t3_footer(
     fn ui_settings_appearance(&mut self, ui: &mut egui::Ui, _ctx: &egui::Context) {
         let pal = t3_theme::palette();
         ui.label(
-            RichText::new("Appearance")
+            RichText::new(workbench::i18n::t(self.locale, "settings_appearance"))
                 .font(t3_theme::medium(15.0))
                 .color(pal.text),
         );
@@ -12662,7 +12668,7 @@ fn t3_footer(
     fn ui_settings_chat(&mut self, ui: &mut egui::Ui, ctx: &egui::Context) {
         let pal = t3_theme::palette();
         ui.label(
-            RichText::new("Chat")
+            RichText::new(workbench::i18n::t(self.locale, "settings_chat"))
                 .font(t3_theme::medium(15.0))
                 .color(pal.text),
         );
@@ -12868,7 +12874,7 @@ fn shortcut_is_wired(command: &str) -> bool {
         let pal = t3_theme::palette();
         let _ = ctx;
         ui.label(
-            RichText::new("Providers")
+            RichText::new(workbench::i18n::t(self.locale, "settings_providers"))
                 .font(t3_theme::medium(15.0))
                 .color(pal.text),
         );
@@ -12984,7 +12990,7 @@ fn shortcut_is_wired(command: &str) -> bool {
     fn ui_settings_keybindings(&mut self, ui: &mut egui::Ui, ctx: &egui::Context) {
         let pal = t3_theme::palette();
         ui.label(
-            RichText::new("Keybindings")
+            RichText::new(workbench::i18n::t(self.locale, "settings_keybindings"))
                 .font(t3_theme::medium(15.0))
                 .color(pal.text),
         );
@@ -13144,7 +13150,7 @@ fn shortcut_is_wired(command: &str) -> bool {
     fn ui_settings_diagnostics(&mut self, ui: &mut egui::Ui, ctx: &egui::Context) {
         let pal = t3_theme::palette();
         ui.label(
-            RichText::new("Diagnostics")
+            RichText::new(workbench::i18n::t(self.locale, "settings_diagnostics"))
                 .font(t3_theme::medium(15.0))
                 .color(pal.text),
         );

@@ -12717,6 +12717,44 @@ fn t3_footer(
                 .size(type_scale::small())
                 .color(pal.text_muted),
         );
+        ui.add_space(14.0);
+        ui.label(RichText::new("Composer").strong());
+        ui.add_space(6.0);
+        let mut skills_in_slash = self.desk.skills_in_slash_menu;
+        if ui
+            .checkbox(
+                &mut skills_in_slash,
+                RichText::new("Skills in the / menu").size(type_scale::body()),
+            )
+            .changed()
+        {
+            self.desk.skills_in_slash_menu = skills_in_slash;
+            self.desk.save();
+        }
+        ui.add_space(2.0);
+        ui.label(
+            RichText::new("Also include skills in the / command menu. Skills always appear when you type $.")
+                .size(type_scale::small())
+                .color(pal.text_muted),
+        );
+        ui.add_space(14.0);
+        ui.label(RichText::new("Activity").strong());
+        ui.add_space(6.0);
+        ui.horizontal(|ui| {
+            for (label, value) in [("Show all", "show_all"), ("Hide all", "hide_all")] {
+                let selected = self.desk.tool_call_visibility == value;
+                if ui.selectable_label(selected, label).clicked() {
+                    self.desk.tool_call_visibility = value.to_owned();
+                    self.desk.save();
+                }
+            }
+        });
+        ui.add_space(2.0);
+        ui.label(
+            RichText::new("Hide the commands, edits, and searches agents run. T3's Hide successful and Zen modes are not built here.")
+                .size(type_scale::small())
+                .color(pal.text_muted),
+        );
         let _ = ctx;
     }
 
@@ -14085,6 +14123,13 @@ fn shortcut_is_wired(command: &str) -> bool {
                         // `pt-1 sm:pt-2` = 8 px (:1436).
                         ui.add_space(24.0);
                         for message in &snapshot.messages {
+                            // T3's tool-call visibility. This build has two of
+                            // T3's four modes: the transcript either shows the
+                            // tool and status lines or hides them.
+                            let is_tool_row = matches!(message.role.as_str(), "tool" | "status");
+                            if is_tool_row && self.desk.tool_call_visibility == "hide_all" {
+                                continue;
+                            }
                             let expanded = self.expanded_messages.contains(&message.id);
                             if Self::t3_message(
                                 ui,
@@ -15681,20 +15726,47 @@ fn t3_accent_button(ui: &mut egui::Ui, label: &str, pal: &t3_theme::Palette) -> 
             ("model", "Choose the model this thread runs on."),
             ("clear", "Clear the prompt."),
         ];
-        let matches: Vec<(&str, &str)> = commands
+        // T3's `showSkillsInSlashMenu`: skills always answer `$`, and this
+        // adds them to `/` as well when the row is on. The list is fetched by
+        // the `$` menu, so opening `/` first has to ask for it too.
+        if self.desk.skills_in_slash_menu && !self.skills_fetched && !self.busy("skills") {
+            if let Some(origin) = self.origin.clone() {
+                self.pending.insert("skills");
+                self.spawn(
+                    ctx,
+                    Command::Skills {
+                        origin,
+                        token: self.token.clone(),
+                    },
+                );
+            }
+        }
+        let skills: Vec<(String, String)> = if self.desk.skills_in_slash_menu {
+            self.skills
+                .iter()
+                .map(|skill| (skill.name.clone(), skill.description.clone()))
+                .collect()
+        } else {
+            Vec::new()
+        };
+        let matches_query = |name: &str, description: &str| {
+            query.is_empty() || name.contains(&query) || description.to_lowercase().contains(&query)
+        };
+        let mut matches: Vec<(&str, &str, bool)> = commands
             .iter()
-            .filter(|(name, description)| {
-                query.is_empty()
-                    || name.contains(&query)
-                    || description.to_lowercase().contains(&query)
-            })
-            .copied()
+            .filter(|(name, description)| matches_query(name, description))
+            .map(|(name, description)| (*name, *description, false))
             .collect();
+        for (name, description) in &skills {
+            if matches_query(name, description) {
+                matches.push((name.as_str(), description.as_str(), true));
+            }
+        }
         if matches.is_empty() {
             return;
         }
         let pal = t3_theme::palette();
-        let mut picked: Option<&str> = None;
+        let mut picked: Option<(&str, bool)> = None;
         let height = 12.0 + matches.len() as f32 * 29.0;
         let area = egui::Area::new(egui::Id::new("composer_slash_menu"))
             .order(egui::Order::Foreground)
@@ -15707,17 +15779,22 @@ fn t3_accent_button(ui: &mut egui::Ui, label: &str, pal: &t3_theme::Palette) -> 
                     .inner_margin(egui::Margin::same(6))
                     .show(ui, |ui| {
                         ui.set_min_width(320.0);
-                        for (name, description) in &matches {
+                        for (name, description, is_skill) in &matches {
+                            let shown = if *is_skill {
+                                format!("${name}")
+                            } else {
+                                format!("/{name}")
+                            };
                             let response = ui.add(
                                 egui::Button::new(
-                                    RichText::new(format!("/{name}")).size(type_scale::meta()).color(pal.text),
+                                    RichText::new(shown).size(type_scale::meta()).color(pal.text),
                                 )
                                 .fill(Color32::TRANSPARENT)
                                 .stroke(egui::Stroke::NONE)
                                 .min_size(egui::vec2(ui.available_width(), 0.0)),
                             );
                             if response.clicked() {
-                                picked = Some(name);
+                                picked = Some((*name, *is_skill));
                             }
                             ui.label(
                                 RichText::new(*description).size(type_scale::caption()).color(pal.text_muted),
@@ -15729,12 +15806,17 @@ fn t3_accent_button(ui: &mut egui::Ui, label: &str, pal: &t3_theme::Palette) -> 
         ctx.data_mut(|d| {
             d.insert_temp(egui::Id::new("composer_slash_menu_rect"), area.response.rect)
         });
-        if let Some(name) = picked {
+        if let Some((name, is_skill)) = picked {
             self.composer.clear();
-            match name {
-                "model" => self.model_picker_open = true,
-                "clear" => {}
-                _ => self.composer = format!("/{name} "),
+            if is_skill {
+                // A skill chosen from `/` is written the way `$` writes it.
+                self.composer = format!("${name} ");
+            } else {
+                match name {
+                    "model" => self.model_picker_open = true,
+                    "clear" => {}
+                    _ => self.composer = format!("/{name} "),
+                }
             }
         }
     }
@@ -17122,6 +17204,10 @@ struct DesktopSettings {
     type_scale_percent: u32,
     /// "light" or "dark"; the Appearance row sets it.
     theme_mode: String,
+    /// T3's `toolCallVisibility`: "show_all" or "hide_all" here.
+    tool_call_visibility: String,
+    /// T3's `showSkillsInSlashMenu`.
+    skills_in_slash_menu: bool,
     /// Which phases this desktop wants to hear about. The server filters
     /// deliveries per registered device, so these are not display filters.
     notify_on_approval: bool,
@@ -17268,6 +17354,8 @@ impl Default for DesktopSettings {
         Self {
             type_scale_percent: default_type_scale_percent(),
             theme_mode: default_theme_mode(),
+            tool_call_visibility: "show_all".to_owned(),
+            skills_in_slash_menu: false,
             notify_on_approval: true,
             notify_on_input: true,
             notify_on_completion: true,
@@ -17322,6 +17410,10 @@ impl DesktopSettings {
                 .or_insert_with(|| serde_json::json!(default_type_scale_percent()));
             map.entry("theme_mode")
                 .or_insert_with(|| serde_json::json!(default_theme_mode()));
+            map.entry("tool_call_visibility")
+                .or_insert_with(|| serde_json::json!("show_all"));
+            map.entry("skills_in_slash_menu")
+                .or_insert_with(|| serde_json::json!(false));
             map.entry("theme_family")
                 .or_insert_with(|| serde_json::json!(default_theme_family()));
             map.entry("notify_on_approval")

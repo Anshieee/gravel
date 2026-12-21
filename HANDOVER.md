@@ -1,5 +1,33 @@
 # Handover
 
+## Run 57 (Dec 21, late morning): T3's Chat page, and the two rows that change the thread
+
+Settings > Chat now carries T3's own rows, with T3's descriptions: Send shortcut (Enter /
+Modifier+Enter), Follow-ups (Steer / Queue), Composer > Skills in the / menu, and Activity
+> Show all / Hide all. The first two were already wired; the last two are new and both
+change what the thread shows, so both were driven rather than drawn.
+
+**Show all / Hide all** is a real filter. Run 455 (default `show_all`) scrolled thread 1 to
+the `cancel pass` exchange and the monospace `Run cancelled.` status row sat under the
+agent's reply. Run 457 clicked Hide all, backed out of Settings, scrolled to the same
+exchange: the reply and the following `second` prompt are still there, the status row is
+gone. The setting persisted as `toolCallVisibility: hide_all` in the desktop settings file.
+
+**Skills in the / menu** is off by default, as in T3. With it off (run 450) `/` lists only
+`/model` and `/clear`. With it on (run 457) `/` lists `/model`, `/clear`, then the
+installed skills with `$` in front - `$create-statusline`, `$imagegen`, `$openai-docs`,
+`$review-agent`, `$skill-creator`, `$skill-installer` - each with its description, and
+picking one writes `$name ` into the composer. One fix fell out of driving it: the skill
+list is fetched by the `$` menu, so opening `/` first showed an empty list until the `/`
+menu started asking for the fetch itself.
+
+Two gaps, named rather than dressed up: T3 has four tool-call modes - Show all, Hide
+successful, Hide all, Zen - and this build has two, Show all and Hide all. The description
+under the row says so on the page. T3's screen-reader announcement rows are not built.
+
+The parity harness also learned to scroll up: `wheel:-N` sends wheel-up, so a frame can be
+taken of any part of a long transcript instead of only the tail.
+
 ## Run 56 (Dec 21, morning): the delivery that was not arriving, and the four rows it unblocks
 
 Run 55 held four notification rows back because no delivery ever appeared. The dispatch

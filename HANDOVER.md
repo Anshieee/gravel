@@ -5175,3 +5175,22 @@ path is still the whole story, and a Windows build would need a job object.
 
 Nothing to do with the desktop's own quit path: that already worked, through `Drop` on
 `ManagedLocalServer`.
+
+## Dec 21, 6:10pm - Settings opens without a thread
+
+The settings icon was drawn in the sidebar utility row but `settings_live` was tied to
+`selected_thread`, so on a fresh data dir - no project, no thread, exactly the state a person
+is in after installing - the gear was there and clicking it did nothing. It is live whenever
+the row is drawn now, and driven: fresh data dir, no thread, click the gear, the Settings
+page opens on General (run 564).
+
+The same frame shows the server line from the entry below, on a fresh install:
+`Server workbench 0.1.0 · pid 884924 · built 11m ago · older than this app (built 1m ago)`,
+with the binary path under it. That warning was accurate - the app had just been rebuilt and
+the server had not.
+
+For the next person driving this: the settings icon prints its rect under `GRAVEL_RECT_LOG`
+(`RECT icon-Settings x=118.5 y=863.0 w=26.0 h=26.0`), so it can be clicked from the widget
+rather than from the picture, the same way the paperclip and the send arrow are. And a first
+click in a fresh script run can be swallowed after a focus change - click something harmless
+first, then the target.

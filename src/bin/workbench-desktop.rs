@@ -8680,7 +8680,6 @@ impl DesktopApp {
                 ui.ctx().open_url(egui::OpenUrl::new_tab(url));
             }
         }
-        let settings_live = self.selected_thread.is_some();
         // T3 hides utility entries whose feature the environment does not
         // support, and hides the ones the user turned off in Settings (its
         // `hiddenNavigationEntries`); Settings itself is never hideable. All
@@ -8698,11 +8697,14 @@ impl DesktopApp {
             // Settings is ours, not one of T3's four row entries; it takes the
             // pill slot until the update pill exists, then moves to the top
             // cluster where T3 keeps it.
+            // Settings is not a property of the open thread - a person who has
+            // just installed the app has no thread and still needs it - so it
+            // is live whenever the row is drawn.
             (
                 if self.update_behind().is_some() { 167.5 } else { 131.5 },
                 icons::SETTINGS,
                 "Settings",
-                settings_live,
+                true,
             ),
         ] {
             if label != "Settings"

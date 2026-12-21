@@ -8355,7 +8355,9 @@ fn default_server_settings() -> serde_json::Map<String, Value> {
     ])
 }
 
-fn stored_server_settings(app: &App) -> Result<serde_json::Map<String, Value>, String> {
+pub(crate) fn stored_server_settings(
+    app: &App,
+) -> Result<serde_json::Map<String, Value>, String> {
     match app
         .store
         .server_settings_json()

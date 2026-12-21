@@ -32,6 +32,7 @@ mod onboarding;
 mod panels;
 mod preview;
 pub mod provider;
+pub mod provider_instances;
 pub(crate) mod pty;
 pub mod server;
 mod settings_diagnostics;

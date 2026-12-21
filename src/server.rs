@@ -369,6 +369,10 @@ impl Server {
                 "/api/v1/settings",
                 get(server_settings_read_json).post(server_settings_write_json),
             )
+            .route(
+                "/api/v1/provider-instances",
+                get(provider_instances_json).post(provider_instances_mutate_json),
+            )
             .route("/api/v1/threads/{id}/queue/start", post(start_queue_json))
             .route(
                 "/api/v1/threads/{id}/queue/{prompt_id}/remove",
@@ -3700,6 +3704,26 @@ async fn server_settings_write_json(
         .map_err(|error| ApiError::bad(error.to_string()))?;
     let settings = crate::ws::merged_server_settings(&app).map_err(ApiError::bad)?;
     Ok(Json(settings))
+}
+
+/// `GET /api/v1/provider-instances`: every stored provider instance, each with
+/// its own live sign-in state (its driver's status command, run with that
+/// instance's environment). `POST` takes one `ProviderInstanceMutation`.
+async fn provider_instances_json(State(app): State<App>) -> WebResult<Json<serde_json::Value>> {
+    let list = crate::provider_instances::list_json(&app)
+        .await
+        .map_err(ApiError::bad)?;
+    Ok(Json(list))
+}
+
+async fn provider_instances_mutate_json(
+    State(app): State<App>,
+    Json(body): Json<serde_json::Value>,
+) -> WebResult<Json<serde_json::Value>> {
+    let result = crate::provider_instances::mutate(&app, &body)
+        .await
+        .map_err(ApiError::bad)?;
+    Ok(Json(result))
 }
 
 async fn cancel_json(

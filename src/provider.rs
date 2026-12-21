@@ -216,6 +216,14 @@ const AUTH_STATUS: &[(&str, &[&str])] = &[
 ];
 
 async fn auth_for(info: &ProviderInfo) -> ProviderAuth {
+    auth_with_env(info, &[]).await
+}
+
+/// The same question asked of one account rather than of the default one:
+/// the driver's status command run with the environment that account needs
+/// (a second `CODEX_HOME`, a different key). No environment means the default
+/// account, which is what `auth_for` asks about.
+pub async fn auth_with_env(info: &ProviderInfo, env: &[(String, String)]) -> ProviderAuth {
     let unknown = ProviderAuth { state: "unknown", detail: String::new() };
     let Some((_, args)) = AUTH_STATUS.iter().find(|(id, _)| *id == info.id) else {
         return unknown;
@@ -226,6 +234,7 @@ async fn auth_for(info: &ProviderInfo) -> ProviderAuth {
     let mut command = tokio::process::Command::new(info.command);
     command
         .args(*args)
+        .envs(env.iter().map(|(name, value)| (name.as_str(), value.as_str())))
         .stdin(std::process::Stdio::null())
         .kill_on_drop(true);
     // A status command that hangs must not hold the settings page open.

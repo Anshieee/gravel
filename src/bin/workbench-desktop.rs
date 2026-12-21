@@ -3235,6 +3235,21 @@ async fn post_json(
     .await
 }
 
+/// "2h 14m ago" for a wall-clock millisecond stamp.
+fn ago_since_ms(stamp: u64) -> String {
+    let now = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|since| since.as_millis() as u64)
+        .unwrap_or(stamp);
+    let secs = now.saturating_sub(stamp) / 1_000;
+    match secs {
+        0..=59 => format!("{secs}s ago"),
+        60..=3_599 => format!("{}m ago", secs / 60),
+        3_600..=86_399 => format!("{}h {}m ago", secs / 3_600, (secs % 3_600) / 60),
+        _ => format!("{}d ago", secs / 86_400),
+    }
+}
+
 async fn get_json(
     client: &Client,
     origin: &Url,
@@ -8705,6 +8720,16 @@ impl DesktopApp {
             // hover adds a chip, so a control we cannot honour looks the same
             // as one we can until the pointer is on it.
             let ink = fg;
+            if std::env::var_os("GRAVEL_RECT_LOG").is_some() {
+                eprintln!(
+                    "RECT icon-{label} x={:.1} y={:.1} w={:.1} h={:.1} ppp={:.3}",
+                    hit.left(),
+                    hit.top(),
+                    hit.width(),
+                    hit.height(),
+                    ui.ctx().pixels_per_point()
+                );
+            }
             let response = ui.interact(
                 hit,
                 ui.id().with(("sidebar_utility", slot as u32)),
@@ -11305,6 +11330,59 @@ fn t3_footer(
                 .font(t3_theme::medium(15.0))
                 .color(pal.text),
         );
+        // Which server, and how old the binary behind it. Fetched here rather
+        // than only in the Diagnostics section because this is where a person
+        // checks what they are connected to.
+        if !self.diagnostics_fetched && self.ready() {
+            self.diagnostics_fetched = true;
+            self.fetch_diagnostics(ctx);
+        }
+        if let Some(info) = self.diagnostics.as_ref() {
+            let version = info
+                .get("serverVersion")
+                .and_then(|value| value.as_str())
+                .unwrap_or("unknown");
+            let binary = info
+                .get("serverBinary")
+                .and_then(|value| value.as_str())
+                .unwrap_or("unknown");
+            let pid = info.get("serverPid").and_then(|value| value.as_u64());
+            let built = info.get("serverBuiltMs").and_then(|value| value.as_u64());
+            let client_built = std::env::current_exe()
+                .ok()
+                .and_then(|path| std::fs::metadata(path).ok())
+                .and_then(|meta| meta.modified().ok())
+                .and_then(|time| time.duration_since(std::time::UNIX_EPOCH).ok())
+                .map(|since| since.as_millis() as u64);
+            let mut line = format!("Server workbench {version}");
+            if let Some(pid) = pid {
+                line.push_str(&format!(" · pid {pid}"));
+            }
+            if let Some(built) = built {
+                line.push_str(&format!(" · built {}", ago_since_ms(built)));
+            }
+            let older = matches!(
+                (built, client_built),
+                (Some(server), Some(client)) if server + 1_000 < client
+            );
+            ui.horizontal_wrapped(|ui| {
+                if older {
+                    let client = client_built.unwrap_or_default();
+                    ui.label(
+                        RichText::new(format!(
+                            "{line} · older than this app (built {})",
+                            ago_since_ms(client)
+                        ))
+                        .color(egui::Color32::from_rgb(0xB4, 0x54, 0x09)),
+                    );
+                } else {
+                    ui.label(RichText::new(line));
+                }
+            });
+            ui.horizontal_wrapped(|ui| {
+                ui.label(format!("Server binary {binary}"));
+            });
+        }
         // T3's General opens with Notifications (upstream General ->
         // Notifications, `inAppNotificationsEnabled`). This toggle gates the
         // inbox poll and its badge, so it changes what the app does rather

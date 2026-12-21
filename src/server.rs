@@ -2241,6 +2241,19 @@ async fn diagnostics_json() -> Json<serde_json::Value> {
         "hostAvailableMemoryBytes": snapshot.host.available_memory_bytes,
         "hostTotalMemoryBytes": snapshot.host.total_memory_bytes,
         "processes": processes,
+        // Which server is answering, and how old the binary behind it is. An
+        // app can end up talking to a server built before itself, and then
+        // everything it shows comes from older code than the app asked for.
+        "serverVersion": env!("CARGO_PKG_VERSION"),
+        "serverBinary": std::env::current_exe()
+            .map(|path| path.display().to_string())
+            .unwrap_or_default(),
+        "serverBuiltMs": std::env::current_exe()
+            .ok()
+            .and_then(|path| std::fs::metadata(path).ok())
+            .and_then(|meta| meta.modified().ok())
+            .and_then(|time| time.duration_since(std::time::UNIX_EPOCH).ok())
+            .map(|since| since.as_millis() as u64),
     }))
 }
 

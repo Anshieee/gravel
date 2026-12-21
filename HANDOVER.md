@@ -5119,3 +5119,28 @@ The diagnostic that settled it was four env-gated `eprintln!`s in `provider.rs`
 the tail size at the non-zero exit). They did their job and were reverted; if this class of
 question comes up again, that is the shape to reach for, and the server's stderr has to be
 redirected to a file because the app does not capture it.
+
+## Dec 21, 3:23pm - The orphan server: clean quit was fine, the kill case is not
+
+Correcting an earlier entry in this file: a *clean* quit already stopped its server. `Drop`
+for `ManagedLocalServer` sends SIGTERM, and closing the window took the server down with it
+(run 535: one server while the app ran, none after the window closed). What left orphans was
+my own harness killing the app with a signal, which skips every destructor - so the 11:49am
+note overstated the gap.
+
+The gap that is real: SIGKILL the app and the server stays on the port. The fix in progress
+is for the server to watch its client. The desktop passes `WORKBENCH_PARENT_PID` and
+`WORKBENCH_PARENT_COMM` when it starts a managed server; the server polls every 2s, treats a
+missing pid *or* a pid whose `/proc/<pid>/comm` no longer matches as a dead client, and
+exits. The pid alone is not enough because pids are reused - the first version used only the
+pid and the reused number read as a living parent.
+
+Status: the watchdog works when driven by hand (a server started with a parent pid that then
+dies exits within 2s and logs "desktop client exited; stopping managed server"), and it does
+**not** fire for a server started by the app. Checked on the failing server: it is the fresh
+binary, its environment carries the right pid and comm, the parent pid is genuinely gone
+(`kill -0` says no such process), and it is still listening a minute later. So the difference
+is in how the app starts it, not in the check. That is the next thing to look at - start with
+whether the app's spawn path reaches `serve()` at all, and whether the thread is created:
+`ls /proc/<pid>/task` plus a `eprintln!` at the top of `watch_parent_process` in a debug build
+settles both in one run.

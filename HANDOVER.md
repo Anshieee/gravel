@@ -51,8 +51,23 @@ half of the fix, and giving them their own log surface is the other half.
 The capture harness uses it to click the control instead of guessing where the glyph drew,
 after three guessed clicks landed in the editor instead of the paperclip.
 
-Not yet proven: an attachment reaching the agent in a sent turn (the chip stages, and the
-text came back from the server, but no prompt has carried one yet).
+An attachment now reaches the agent: the chip staged, the prompt went out with the file, and
+the transcript of that turn shows the file's text carried inside the user message - codex
+answered "OK" with 31657 input tokens against 15799 for the same prompt without the file.
+Run 2 completed in eight seconds.
+
+Two things that turn showed and the next pass should take:
+
+The transcript prints the attachment wrapper into the user's bubble - "--- attached text file
+1 of 1: README.md ---", then the file's text, then "--- end attached text file ---". That is
+the wire format showing through. T3 renders an attachment as a chip on the message, not as
+its contents pasted into the conversation.
+
+The send that carried the file went through the server's own form route (`POST
+/thread/{id}/send`, multipart, the same route the desktop posts to), because the capture
+harness kept losing the GUI's coordinate space between clicks. The composer in the app was
+left holding the staged chip and the typed prompt with the send button enabled, so the only
+step never exercised by a mouse is that final click on the send arrow.
 
 ## Run 59 (Dec 21, midday): the settings surface in German, and codex-app answers too
 

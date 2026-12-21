@@ -9143,6 +9143,36 @@ impl DesktopApp {
                 }
                 }
 
+                if self.projects.is_empty()
+                    && self.forms_open
+                    && self.sidebar_form != Some(SidebarForm::Thread)
+                {
+                ui.label("Add project");
+                let path_response = ui.add(
+                    egui::TextEdit::singleline(&mut self.new_project_path).id_salt("new_project_path")
+                        .hint_text("/absolute/path/to/project")
+                        .desired_width(f32::INFINITY),
+                );
+                let path_entered = enter_pressed(ui, &path_response);
+                let name_response = ui.add(
+                    egui::TextEdit::singleline(&mut self.new_project_name).id_salt("new_project_name")
+                        .hint_text("Name (optional — defaults to the folder name)")
+                        .desired_width(f32::INFINITY),
+                );
+                let name_entered = enter_pressed(ui, &name_response);
+                let can_add = !self.new_project_path.trim().is_empty()
+                    && !self.busy("add_project")
+                    && self.ready();
+                if ui
+                    .add_enabled(can_add, egui::Button::new("Add project"))
+                    .clicked()
+                    || path_entered
+                    || name_entered
+                {
+                    self.try_add_project(ctx);
+                }
+                }
+
                 if self.forms_open && self.sidebar_form != Some(SidebarForm::Project) {
                 ui.separator();
 
@@ -9150,7 +9180,7 @@ impl DesktopApp {
                 ui.label(RichText::new(self.tr("new_thread")).strong());
                 ui.label(self.tr("project"));
                 if self.projects.is_empty() {
-                    ui.label("Add a project first.");
+                    ui.label("Add a project first: the folder button at the top of the sidebar opens the form.");
                 } else {
                     let mut clicked_project = None;
                     for project in &self.projects {

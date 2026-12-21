@@ -10079,6 +10079,62 @@ fn t3_markdown(ui: &mut egui::Ui, text: &str, table_surface: Color32) {
 /// T3 clamps a long user message to a fixed height, fades its last lines into
 /// the bubble and offers "Show full message". Returns true when the reader
 /// asked to expand or collapse it.
+    /// Pull the server's inline attachment blocks out of a user message.
+    /// Returns the prompt and one (name, byte count) per attached file.
+    fn split_attached_files(text: &str) -> (String, Vec<(String, usize)>) {
+        let mut prompt = String::new();
+        let mut files: Vec<(String, usize)> = Vec::new();
+        let mut rest = text;
+        while let Some(start) = rest.find("--- attached text file ") {
+            prompt.push_str(&rest[..start]);
+            let Some(header_end) = rest[start..].find(" ---\n").map(|i| start + i) else {
+                prompt.push_str(&rest[start..]);
+                return (prompt.trim_end().to_string(), files);
+            };
+            let header = &rest[start..header_end];
+            let name = header
+                .rsplit_once(": ")
+                .map(|(_, name)| name.trim().to_string())
+                .unwrap_or_else(|| "attachment".to_string());
+            let body = &rest[header_end + 5..];
+            let Some(end_pos) = body.find("--- end attached text file") else {
+                prompt.push_str(&rest[start..]);
+                return (prompt.trim_end().to_string(), files);
+            };
+            files.push((name, body[..end_pos].len()));
+            let after = &body[end_pos..];
+            rest = after.find('\n').map(|i| &after[i + 1..]).unwrap_or("");
+        }
+        prompt.push_str(rest);
+        (prompt.trim_end().to_string(), files)
+    }
+
+    /// One chip per attachment, the way T3 marks a file on the message.
+    fn attached_file_chips(
+        ui: &mut egui::Ui,
+        files: &[(String, usize)],
+        fill: egui::Color32,
+        text: egui::Color32,
+    ) {
+        if files.is_empty() {
+            return;
+        }
+        ui.add_space(6.0);
+        for (name, bytes) in files {
+            egui::Frame::NONE
+                .fill(fill)
+                .corner_radius(egui::CornerRadius::same(6))
+                .inner_margin(egui::Margin::symmetric(8, 3))
+                .show(ui, |ui| {
+                    ui.label(
+                        RichText::new(format!("{name} · {bytes} B"))
+                            .size(type_scale::small())
+                            .color(text),
+                    );
+                });
+        }
+    }
+
 fn t3_message(
     ui: &mut egui::Ui,
     role: &str,
@@ -10096,6 +10152,13 @@ fn t3_message(
     }
     match role {
         "user" => {
+            // The server embeds an attachment's whole text inside the message:
+            // `--- attached text file 1 of 1: README.md ---` then the file then
+            // `--- end attached text file ... ---`. That is the wire format, not
+            // conversation, and T3 shows an attachment as a chip on the message
+            // instead of pasting its contents into the bubble.
+            let (prompt_text, attached) = Self::split_attached_files(text);
+            let text: &str = &prompt_text;
             let mut toggle = false;
             let mut bubble_rect: Option<egui::Rect> = None;
             let available = ui.available_width();
@@ -10158,6 +10221,7 @@ fn t3_message(
                             ui.vertical(|ui| {
                                 ui.set_max_width(w);
                                 Self::t3_markdown(ui, text, pal.bubble);
+                                Self::attached_file_chips(ui, &attached, pal.chip, pal.text);
                                 // A hand-allocated rect paints in the right place
                                 // but never reports a click here, so this is a
                                 // real widget with its own id: right-aligned
@@ -10298,6 +10362,7 @@ fn t3_message(
                             let card_clip = region.intersect(ui.clip_rect());
                             child.set_clip_rect(if no_clamp { measure } else { card_clip });
                             Self::t3_markdown(&mut child, text, pal.bubble);
+                            Self::attached_file_chips(&mut child, &attached, pal.chip, pal.text);
                             let full_height = child.min_rect().height();
                             if std::env::var_os("WB_CARD_DEBUG").is_some() {
                                 eprintln!(

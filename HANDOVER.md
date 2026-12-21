@@ -56,12 +56,13 @@ the transcript of that turn shows the file's text carried inside the user messag
 answered "OK" with 31657 input tokens against 15799 for the same prompt without the file.
 Run 2 completed in eight seconds.
 
-Two things that turn showed and the next pass should take:
-
-The transcript prints the attachment wrapper into the user's bubble - "--- attached text file
-1 of 1: README.md ---", then the file's text, then "--- end attached text file ---". That is
-the wire format showing through. T3 renders an attachment as a chip on the message, not as
-its contents pasted into the conversation.
+The transcript used to print the attachment wrapper into the user's bubble - "--- attached
+text file 1 of 1: README.md ---", then the file's text, then the end marker. That was the
+wire format showing through. The bubble now carries the prompt and a chip per file
+("README.md . 53 B"), the way T3 marks an attachment on the message; the file's contents are
+no longer pasted into the conversation. `split_attached_files` pulls the blocks out of the
+message text and `attached_file_chips` draws one chip each, in both the collapsed and the
+expanded card.
 
 The send that carried the file went through the server's own form route (`POST
 /thread/{id}/send`, multipart, the same route the desktop posts to), because the capture

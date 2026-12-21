@@ -1,5 +1,26 @@
 # Handover
 
+## Run 49 (Dec 21, morning): the type scale is named, and it proves itself a no-op
+
+Every text size in the desktop was a literal at its call site - 175 `.size(...)`
+calls, 154 of them numbers, spread over eight distinct values (12.0 x55, 13.0 x29,
+12.5 x29, 11.5 x20, 11.0 x11, 14.0 x8, 15.0 and 10.0 once each). That is why a
+type-size control could not be honest: a setting would have had nothing to move.
+
+`t3_theme::type_scale` now names the eight sizes - MICRO, CAPTION, LABEL, SMALL,
+META, BODY, LEAD, TITLE - and all 154 literals point at those names. Colours went
+through the same indirection earlier (`palette()` at 65 sites), which is what made
+contrast and glass possible; type now matches it.
+
+The change is provably invisible: the Appearance page was captured before and after
+(runs 411 and 412) and the two frames are byte-identical, sha256 `2e027cbf...`. Same
+pixels, one table instead of 154 numbers.
+
+What this unlocks, and what is still to do: the type-size row on Appearance now has
+a single place to multiply, so it is one visible change rather than 154 silent ones.
+Not done yet - no setting reads the scale, and the sizes are still `const` rather
+than runtime values, so the setting needs the table to become a function of the
+stored preference before the control appears.
 ## Run 48 (Dec 21, morning): the Keybindings page reads like a keybindings page
 
 The page listed the server's table as raw ids in one flat column - `sidebar.toggle`,

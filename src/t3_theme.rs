@@ -51,6 +51,31 @@ pub const LIGHT: Palette = Palette {
 pub const MARKDOWN_TABLE_INK: Color32 = Color32::from_rgb(24, 24, 27);
 
 /// Geometry measured off the same frames.
+/// The type scale, named once.
+///
+/// Every size the desktop draws text at is one of these eight, measured off
+/// T3's frames. Naming them is what makes a type-size setting possible at all:
+/// a control over 154 scattered literals would change nothing on screen, while
+/// a control over this table moves every label at once.
+pub mod type_scale {
+    /// The smallest mark in the app: badge counts, timestamps in tight rows.
+    pub const MICRO: f32 = 10.0;
+    /// Secondary text inside dense rows.
+    pub const CAPTION: f32 = 11.0;
+    /// Labels and chips that sit beside a control.
+    pub const LABEL: f32 = 11.5;
+    /// The default supporting size: hints, helper copy, table cells.
+    pub const SMALL: f32 = 12.0;
+    /// Row titles and list text.
+    pub const META: f32 = 12.5;
+    /// Body text: composer input, transcript paragraphs.
+    pub const BODY: f32 = 13.0;
+    /// Emphasis inside body text, section rows.
+    pub const LEAD: f32 = 14.0;
+    /// Page and section headings.
+    pub const TITLE: f32 = 15.0;
+}
+
 pub const SIDEBAR_WIDTH: f32 = 256.0;
 pub const COMPOSER_WIDTH: f32 = 733.0;
 /// T3's content lane cap: `--chat-content-max-width: 46rem` at the fixture's

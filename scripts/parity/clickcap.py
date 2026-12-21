@@ -170,9 +170,12 @@ try:
             shot("step%d" % i)
             continue
         if spec_s.startswith("wheel:"):
-            # wheel:N scrolls N notches down at the current pointer.
-            for _ in range(int(spec_s[6:])):
-                xdo("click", "5")
+            # wheel:N scrolls N notches down at the current pointer; a negative
+            # N scrolls up.
+            notches = int(spec_s[6:])
+            button = "5" if notches >= 0 else "4"
+            for _ in range(abs(notches)):
+                xdo("click", button)
                 time.sleep(0.05)
             time.sleep(0.4)
             shot("step%d" % i)

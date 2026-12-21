@@ -27,6 +27,12 @@ Approval needed, Waiting for input, Agent finished, Agent failed, each with T3's
 description. They are not display filters: a change re-registers this desktop, the server
 stores the preferences per device, and `phase_enabled` decides what it will deliver.
 
+And the switch stops what it says it stops: with `Agent finished` on, a completed run
+created delivery 1 for `gravel-desktop`; switching the row off re-registered the device
+(the server then read `notifyOnCompletion: false`), a second prompt was sent, run 61
+completed, and the deliveries route still held exactly that one row (run 448). Same
+action, one delivery, then none.
+
 The instrumentation is out of the tree again - it did its job and it does not belong in a
 shipped build.
 ## Run 55 (Dec 21, morning): the desktop registers as an awareness device, and why the four rows are not drawn

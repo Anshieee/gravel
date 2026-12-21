@@ -14332,6 +14332,15 @@ fn shortcut_is_wired(command: &str) -> bool {
                                             || m.text.contains("failed"))
                                 })
                             });
+                        // A failed turn's own error line already carries the
+                        // stderr tail, so the per-line rows would repeat it.
+                        let stderr_carried = failing_from
+                            .map(|start| {
+                                snapshot.messages[start + 1..]
+                                    .iter()
+                                    .any(|m| m.text.contains("; stderr: "))
+                            })
+                            .unwrap_or(false);
                         for (idx, message) in snapshot.messages.iter().enumerate() {
                             // T3's tool-call visibility. This build has two of
                             // T3's four modes: the transcript either shows the
@@ -14347,7 +14356,9 @@ fn shortcut_is_wired(command: &str) -> bool {
                             // warnings as chat makes the app look unfinished.
                             // Other status rows (turn started/completed) stay.
                             if message.role == "status" && message.text.starts_with("stderr:") {
-                                if !failing_from.map(|start| idx > start).unwrap_or(false) {
+                                let in_failing_turn =
+                                    failing_from.map(|start| idx > start).unwrap_or(false);
+                                if !in_failing_turn || stderr_carried {
                                     continue;
                                 }
                             }

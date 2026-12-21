@@ -582,6 +582,7 @@ async fn serve(options: Serve, data_dir: &Path, token_file: &Path) -> Result<()>
         "Workbench is listening at {}",
         public.unwrap_or_else(|| format!("http://{local}"))
     );
+    watch_parent_process();
     server.start_scheduler();
     server.start_workflow_engine();
 
@@ -595,6 +596,45 @@ async fn serve(options: Serve, data_dir: &Path, token_file: &Path) -> Result<()>
     server.shutdown_signal().cancel();
     server.wait_for_workers().await;
     result.context("HTTP server failed")
+}
+
+/// Exits this process when the desktop client that started it has gone.
+///
+/// The managed local server start passes `WORKBENCH_PARENT_PID`; a server
+/// started by hand has no such variable and is left alone. Without this, a
+/// client that dies without running its drop path (a crash, a kill, a logout)
+/// leaves a server behind on the port: a stray process the person cannot see
+/// and did not ask for, and one that a later app can adopt and then run
+/// against code older than itself.
+fn watch_parent_process() {
+    let Some(parent) = std::env::var("WORKBENCH_PARENT_PID")
+        .ok()
+        .and_then(|value| value.trim().parse::<i32>().ok())
+    else {
+        return;
+    };
+    // The pid alone is not enough: pids are reused, and a reused pid would
+    // read as a parent that is still there. The client names itself so the
+    // check can tell its process from whatever inherits the number.
+    let parent_comm = std::env::var("WORKBENCH_PARENT_COMM").unwrap_or_default();
+    #[cfg(unix)]
+    std::thread::spawn(move || {
+        loop {
+            std::thread::sleep(std::time::Duration::from_secs(2));
+            // SAFETY: signal 0 performs the existence and permission checks
+            // without delivering anything.
+            let mut alive = unsafe { libc::kill(parent, 0) } == 0;
+            if alive && !parent_comm.is_empty() {
+                alive = std::fs::read_to_string(format!("/proc/{parent}/comm"))
+                    .map(|comm| comm.trim() == parent_comm)
+                    .unwrap_or(false);
+            }
+            if !alive {
+                tracing::warn!(parent, "desktop client exited; stopping managed server");
+                std::process::exit(0);
+            }
+        }
+    });
 }
 
 fn open_database(data_dir: &Path) -> Result<(PathBuf, fs::File, Store)> {

@@ -362,6 +362,18 @@ impl ManagedLocalServer {
             // desktop's own environment must not redirect its data dir,
             // token file, listen address, or auth mode.
             .env("WORKBENCH_DATA_DIR", &config.data_dir)
+            // The server watches this pid and exits with it, so a client that
+            // dies without stopping it does not leave it running.
+            .env("WORKBENCH_PARENT_PID", std::process::id().to_string())
+            .env(
+                "WORKBENCH_PARENT_COMM",
+                std::env::current_exe()
+                    .ok()
+                    .and_then(|path| {
+                        path.file_name().map(|name| name.to_string_lossy().into_owned())
+                    })
+                    .unwrap_or_default(),
+            )
             .env("WORKBENCH_TOKEN_FILE", config.token_path())
             .env_remove("WORKBENCH_LISTEN")
             .env_remove("WORKBENCH_PUBLIC_ORIGIN")

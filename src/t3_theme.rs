@@ -35,6 +35,9 @@ pub struct Palette {
     pub row_active: Color32,
     /// The 1px ring around that row (T3's `--sidebar-border`).
     pub row_active_ring: Color32,
+    /// The workspace tab strip's selected pill, and the same pill hovered.
+    pub tab_active: Color32,
+    pub tab_active_hover: Color32,
     pub radius_card: u8,
     pub radius_control: u8,
 }
@@ -56,6 +59,8 @@ pub const LIGHT: Palette = Palette {
     accent_hover: Color32::from_rgb(0xc2, 0x45, 0x16),
     row_active: Color32::from_rgb(0xff, 0xff, 0xff),
     row_active_ring: Color32::from_rgb(0xee, 0xec, 0xec),
+    tab_active: Color32::from_rgb(232, 231, 230),
+    tab_active_hover: Color32::from_gray(213),
     radius_card: 12,
     radius_control: 8,
 };
@@ -83,6 +88,8 @@ pub const DARK: Palette = Palette {
     accent_hover: Color32::from_rgb(0xa2, 0x00, 0x4c),
     row_active: Color32::from_rgb(0x26, 0x19, 0x22),
     row_active_ring: Color32::from_rgb(0x32, 0x20, 0x28),
+    tab_active: Color32::from_rgb(0x2c, 0x26, 0x31),
+    tab_active_hover: Color32::from_rgb(0x36, 0x2d, 0x3d),
     radius_card: 12,
     radius_control: 8,
 };

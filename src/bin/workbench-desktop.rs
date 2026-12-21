@@ -8042,7 +8042,8 @@ impl DesktopApp {
             let response = ui.interact(rect, ui.id().with(("page_window", i)), egui::Sense::click());
             probe_hdr(ui, "page_window", i as u8, rect, header, true, &response);
             response.widget_info(|| egui::WidgetInfo::labeled(egui::WidgetType::Button, true, label));
-            let fill = if response.hovered() || response.has_focus() { Color32::from_gray(213) } else { Color32::from_rgb(232, 231, 230) };
+            let pal = t3_theme::palette();
+            let fill = if response.hovered() || response.has_focus() { pal.tab_active_hover } else { pal.tab_active };
             ui.painter().circle_filled(center, 12.0, fill);
             icons::paint(ui.painter(), egui::Rect::from_center_size(center, egui::vec2(12.0, 12.0)), icon, ink, 3.0);
             if response.on_hover_text(label).clicked() {
@@ -13852,7 +13853,7 @@ fn shortcut_is_wired(command: &str) -> bool {
                     Color32::from_rgba_unmultiplied(0, 0, 0, 10),
                 );
                 painter.rect_filled(rect, 11.0, Color32::from_rgb(0xf0, 0xee, 0xee));
-                painter.rect_filled(rect.shrink(1.0), 10.0, Color32::from_rgb(0xfc, 0xfc, 0xfc));
+                painter.rect_filled(rect.shrink(1.0), 10.0, t3_theme::palette().page);
                 let ink = Color32::from_rgb(27, 24, 24);
                 let galley = painter.layout_no_wrap(
                     "Scroll to end".to_owned(),
@@ -15866,7 +15867,7 @@ fn t3_accent_button(ui: &mut egui::Ui, label: &str, pal: &t3_theme::Palette) -> 
                     ui.add_space(18.0);
                     ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                         let (rect, send) = ui.allocate_exact_size(egui::vec2(32.0, 32.0), egui::Sense::click());
-                        let fill = if can_send { pal.fill_dark } else { Color32::from_gray(226) };
+                        let fill = if can_send { pal.fill_dark } else { pal.chip };
                         ui.painter().circle_filled(rect.center() - egui::vec2(2.0, 0.0), 16.0, fill);
                         icons::paint(
                             ui.painter(),

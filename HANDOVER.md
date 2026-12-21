@@ -28,10 +28,17 @@ Three things had to follow the palette, and did:
 Markdown table ink follows `palette().text` rather than a light-only constant (the two
 are the same value in light: 0x18181b).
 
+The tab strip followed too: its selected pill was a literal 232,231,230 and a grey
+hover, and the page fill and disabled send button had their own light literals. They are
+`tab_active`, `tab_active_hover`, `page` and `chip` now, so nothing on the thread screen
+stays light in dark mode (run 417).
+
+The mode is written to `desktop-settings.json`; a run that clicked Dark left
+`"theme_mode": "dark"` there, which is the persistence check the capture harness cannot
+show on its own (each run gets a fresh data directory).
+
 Not built, and named: the other four families (grove, ocean, ember, iris) and a System
 mode that follows the OS. T3 has both; this build has one family in two appearances.
-The workspace tab row's selected pill still reads too bright in dark - it is painted
-from a light literal somewhere in the tab strip, and it is the next thing to fix.
 ## Run 49 (Dec 21, morning): the type scale is named, and it proves itself a no-op
 
 Every text size in the desktop was a literal at its call site - 175 `.size(...)`

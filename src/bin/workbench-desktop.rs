@@ -637,6 +637,18 @@ struct ProviderInfo {
     /// lists these instead of asking for a typed identifier.
     #[serde(default)]
     models: Vec<ProviderModelInfo>,
+    /// What the provider's own CLI says about its sign-in. Absent when the
+    /// server could not ask.
+    #[serde(default)]
+    auth: Option<ProviderAuthInfo>,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+struct ProviderAuthInfo {
+    /// `signed_in`, `signed_out` or `unknown`.
+    state: String,
+    #[serde(default)]
+    detail: String,
 }
 
 #[derive(Debug, Clone, Deserialize)]
@@ -12864,7 +12876,8 @@ fn shortcut_is_wired(command: &str) -> bool {
         ui.label(
             RichText::new(
                 "Each provider is the vendor's own CLI, run in the thread's working directory. \
-                 It signs in itself, so there is no key to paste here.",
+                 It signs in itself, so there is no key to paste here. The line under each \
+                 provider is what that CLI's own status command says right now.",
             )
             .size(type_scale::small())
             .color(pal.text_muted),
@@ -12941,6 +12954,27 @@ fn shortcut_is_wired(command: &str) -> bool {
                                 .size(type_scale::caption())
                                 .color(pal.text_muted),
                         );
+                    }
+                    // Read from the CLI on this fetch, so it says what is true
+                    // now rather than what a stored flag remembered.
+                    if let Some(auth) = &provider.auth {
+                        let line = match auth.state.as_str() {
+                            "signed_in" => Some(("Signed in", true)),
+                            "signed_out" => Some(("Not signed in", false)),
+                            _ => None,
+                        };
+                        if let Some((label, signed_in)) = line {
+                            let text = if auth.detail.is_empty() {
+                                label.to_string()
+                            } else {
+                                format!("{label} · {}", auth.detail)
+                            };
+                            ui.label(
+                                RichText::new(text)
+                                    .size(type_scale::caption())
+                                    .color(if signed_in { pal.text } else { pal.text_muted }),
+                            );
+                        }
                     }
                 });
             ui.add_space(6.0);

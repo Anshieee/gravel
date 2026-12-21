@@ -1,5 +1,29 @@
 # Handover
 
+## Run 58 (Dec 21, midday): the Providers page asks each CLI who it is
+
+T3's provider sign-in is a managed account flow - `AddCodexAccountDialog` creates a Codex
+instance and the setup panel runs the driver's own login. This layer has no account store
+and holds no token, so the honest equivalent is not a key field: it is asking the CLI the
+question the CLI already answers about itself. `providers_json_with_auth` runs each
+provider's status command (`codex login status`), five-second timeout, on the same request
+that serves `/api/v1/providers`, and attaches what came back.
+
+The page now says it: under Codex, `Signed in · Logged in using ChatGPT`. A provider that
+is not installed, or has no status command in the table, reports `unknown` and draws no
+line at all rather than guessing "signed out".
+
+That line is live, not a constant. Same binary, same data directory, one environment
+variable changed between two runs: with the normal environment the page reads
+`Signed in · Logged in using ChatGPT` (run 458); with `CODEX_HOME` pointed at an empty
+directory the CLI answers `Not logged in` and the page reads `Not signed in · Not logged
+in` (run 459). The server was restarted normally afterwards.
+
+Named gaps: `codex-app` (Codex with approvals) runs the same `codex` binary and shares its
+sign-in, but it is not in the status table yet, so it draws no line. T3's multiple-account
+wizard is not built, and there is deliberately no key field and no button that does
+nothing.
+
 ## Run 57 (Dec 21, late morning): T3's Chat page, and the two rows that change the thread
 
 Settings > Chat now carries T3's own rows, with T3's descriptions: Send shortcut (Enter /

@@ -193,6 +193,74 @@ pub fn providers_json() -> Vec<Value> {
         .collect()
 }
 
+/// What a provider's own CLI says about its sign-in.
+///
+/// T3 runs a managed setup for a new account; this layer asks the question the
+/// CLI already answers about itself (`codex login status`) instead of holding a
+/// token of its own. A provider with no status command, or one that does not
+/// answer, reports `unknown` - an empty answer, not a guessed "signed out".
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct ProviderAuth {
+    /// `signed_in`, `signed_out` or `unknown`.
+    pub state: &'static str,
+    /// The CLI's own words, verbatim: its first line that is not a warning.
+    pub detail: String,
+}
+
+/// The status command for each provider id. Providers absent from this table
+/// report `unknown`.
+const AUTH_STATUS: &[(&str, &[&str])] = &[("codex", &["login", "status"])];
+
+async fn auth_for(info: &ProviderInfo) -> ProviderAuth {
+    let unknown = ProviderAuth { state: "unknown", detail: String::new() };
+    let Some((_, args)) = AUTH_STATUS.iter().find(|(id, _)| *id == info.id) else {
+        return unknown;
+    };
+    if !info.available {
+        return unknown;
+    }
+    let mut command = tokio::process::Command::new(info.command);
+    command
+        .args(*args)
+        .stdin(std::process::Stdio::null())
+        .kill_on_drop(true);
+    // A status command that hangs must not hold the settings page open.
+    let Ok(Ok(output)) =
+        tokio::time::timeout(std::time::Duration::from_secs(5), command.output()).await
+    else {
+        return unknown;
+    };
+    let stdout = String::from_utf8_lossy(&output.stdout).to_string();
+    let stderr = String::from_utf8_lossy(&output.stderr).to_string();
+    let text = if stdout.trim().is_empty() { stderr } else { stdout };
+    let detail = text
+        .lines()
+        .map(str::trim)
+        .find(|line| !line.is_empty() && !line.starts_with("WARNING"))
+        .unwrap_or_default()
+        .to_string();
+    ProviderAuth {
+        state: if output.status.success() { "signed_in" } else { "signed_out" },
+        detail,
+    }
+}
+
+/// [`providers_json`] with each provider's own sign-in state attached.
+pub async fn providers_json_with_auth() -> Vec<Value> {
+    let mut out = Vec::new();
+    for info in providers() {
+        let models = models_for(info.id);
+        let auth = auth_for(&info).await;
+        let mut value = serde_json::to_value(&info).unwrap_or(Value::Null);
+        if let Value::Object(map) = &mut value {
+            map.insert("models".into(), serde_json::to_value(&models).unwrap_or(Value::Null));
+            map.insert("auth".into(), serde_json::to_value(&auth).unwrap_or(Value::Null));
+        }
+        out.push(value);
+    }
+    out
+}
+
 /// One agent run request.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct RunRequest {

@@ -10947,17 +10947,29 @@ fn t3_footer(
                     .font(t3_theme::medium(14.0))
                     .color(pal.text),
             );
-            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                if ui
-                    .add(egui::Button::new(RichText::new("Refresh").size(type_scale::small())).frame(false))
-                    .clicked()
-                    && let Some(thread_id) = self.selected_thread
-                {
-                    self.fetch_forge(ctx, thread_id);
-                }
-            });
+            // A page that names the thread cannot offer to refresh one when no
+            // thread is open: the button would look live and do nothing.
+            if self.selected_thread.is_some() {
+                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    if ui
+                        .add(egui::Button::new(RichText::new("Refresh").size(type_scale::small())).frame(false))
+                        .clicked()
+                        && let Some(thread_id) = self.selected_thread
+                    {
+                        self.fetch_forge(ctx, thread_id);
+                    }
+                });
+            }
         });
         ui.add_space(14.0);
+        if self.selected_thread.is_none() {
+            ui.label(
+                RichText::new("Select a thread to see its pull requests.")
+                    .size(type_scale::body())
+                    .color(pal.text_muted),
+            );
+            return;
+        }
         if let Some(error) = self.forge_reviews_error.clone() {
             ui.label(
                 RichText::new("This thread's forge could not be read.")
@@ -11051,17 +11063,27 @@ fn t3_footer(
                     .font(t3_theme::medium(14.0))
                     .color(pal.text),
             );
-            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                if ui
-                    .add(egui::Button::new(RichText::new("Refresh").size(type_scale::small())).frame(false))
-                    .clicked()
-                    && let Some(thread_id) = self.selected_thread
-                {
-                    self.fetch_forge(ctx, thread_id);
-                }
-            });
+            if self.selected_thread.is_some() {
+                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    if ui
+                        .add(egui::Button::new(RichText::new("Refresh").size(type_scale::small())).frame(false))
+                        .clicked()
+                        && let Some(thread_id) = self.selected_thread
+                    {
+                        self.fetch_forge(ctx, thread_id);
+                    }
+                });
+            }
         });
         ui.add_space(14.0);
+        if self.selected_thread.is_none() {
+            ui.label(
+                RichText::new("Select a thread to see its issues.")
+                    .size(type_scale::body())
+                    .color(pal.text_muted),
+            );
+            return;
+        }
         if let Some(error) = self.forge_issues_error.clone() {
             ui.label(
                 RichText::new("This thread's forge could not be read.")

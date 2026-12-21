@@ -5194,3 +5194,24 @@ For the next person driving this: the settings icon prints its rect under `GRAVE
 rather than from the picture, the same way the paperclip and the send arrow are. And a first
 click in a fresh script run can be swallowed after a focus change - click something harmless
 first, then the target.
+
+## Dec 21, 6:52pm - The first-run row: two pages that claimed a thread that was not open
+
+Walked the other three sidebar icons in a window with no project and no thread, the state a
+person is in after installing.
+
+Usage was honest: "No usage recorded in this window." is true with no thread.
+
+Pull requests and Issues were not. Both said "No open pull requests for this thread." and "No
+issues linked to this thread." with no thread open - a statement about something that does not
+exist - and both drew a live `Refresh` whose click was gated on `selected_thread`, so it
+looked pressable and did nothing. They now say "Select a thread to see its pull requests." /
+"...its issues.", and `Refresh` is not drawn at all when no thread is open (runs 570-571).
+
+Back and Forward in the title row were already right: they are gated on the thread history
+index, so they are inert until there is history to move through. The top-left button that
+looks like a menu is the sidebar toggle, and it works.
+
+The general rule this keeps proving: a control whose effect depends on a selection must
+either say so or not be drawn. Inert-with-a-tooltip is not enough on a first run, because
+nothing on screen tells the person what they are missing.

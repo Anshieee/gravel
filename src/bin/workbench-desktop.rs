@@ -141,6 +141,10 @@ struct Cli {
     /// to it and this process exits.
     #[arg(long, env = "WORKBENCH_OPEN")]
     open: Option<String>,
+    /// The same link passed positionally, which is how a desktop hands one over
+    /// from a `%u` in the desktop entry (`Exec=gravel %u`).
+    #[arg(value_name = "LINK")]
+    link: Option<String>,
     /// Start the managed local server at launch when the server URL is
     /// loopback HTTP; an already-running server is adopted, not owned.
     /// Remote/HTTPS URLs are unaffected (plain Connect).
@@ -270,7 +274,11 @@ fn main() -> Result<()> {
     // One instance per data directory, the way T3's shell behaves: a second
     // launch asks the window that is already open to come forward and exits,
     // instead of starting a second copy over the same data.
-    let open = cli.open.as_deref().and_then(parse_deep_link);
+    let open = cli
+        .open
+        .as_deref()
+        .or(cli.link.as_deref())
+        .and_then(parse_deep_link);
     if let Some(thread_id) = open {
         PENDING_OPEN_THREAD.store(thread_id, std::sync::atomic::Ordering::Relaxed);
     }

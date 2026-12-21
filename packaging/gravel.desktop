@@ -1,0 +1,12 @@
+[Desktop Entry]
+Type=Application
+Name=Gravel
+GenericName=T3 Code client
+Comment=The T3 Code desktop client, rebuilt in Rust
+Exec=gravel %u
+Icon=gravel
+Terminal=false
+Categories=Development;
+MimeType=x-scheme-handler/gravel;x-scheme-handler/t3code;
+StartupNotify=true
+StartupWMClass=workbench-desktop

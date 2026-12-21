@@ -1,5 +1,37 @@
 # Handover
 
+## Run 45 (Dec 21, morning): packaging, and the scheme a browser can actually reach
+
+`packaging/` now carries what a desktop needs: `gravel.desktop` (with
+`MimeType=x-scheme-handler/gravel;x-scheme-handler/t3code;`, `Exec=gravel %u`,
+`StartupWMClass=workbench-desktop`), `install.sh`, and a README. The script installs the
+binary into `~/.local/bin`, the entry into `~/.local/share/applications`, the icon into the
+hicolor theme, and registers both schemes as the default handler - through `xdg-mime` when it
+is there, and by writing the `[Default Applications]` section of `mimeapps.list` when it is
+not, which is the same thing done by hand. Everything follows `XDG_DATA_HOME` and
+`XDG_CONFIG_HOME`, so it can be installed into a prefix and tested without touching the real
+session.
+
+One real gap came out of the first attempt: `gio open gravel://thread/1` found the entry,
+launched it, and the app refused the argument with "unexpected argument". A desktop hands a
+link over as a positional `%u`, not as `--open`, so the CLI now takes the link positionally
+too and treats it exactly like `--open`.
+
+Driven end to end (run 45): the install wrote all four paths and the `mimeapps.list` section;
+with one instance running from the default data directory, `gio open gravel://thread/1` - the
+call a browser makes through the desktop's scheme handler - printed "Gravel is already
+running; opened thread 1 in it.", exited, left exactly one instance running, and that
+instance logged the message, opened thread 1 and raised itself.
+
+Worth knowing: `gio mime x-scheme-handler/gravel` still answers "No default applications"
+even though `gio open` resolves and launches correctly. The query reads the desktop database,
+which `update-desktop-database` builds and this box does not have; the launch path reads
+`mimeapps.list` directly. On a normal desktop the script's `update-desktop-database` call
+covers it.
+
+Not done, and honestly out of reach here: a distributable archive, Windows and macOS
+packaging (the entry is Linux-only), code signing, and a macOS `CFBundleURLTypes` or Windows
+registry equivalent of the scheme registration.
 ## Run 44 (Dec 21, morning): deep links, through the instance socket
 
 `gravel --open gravel://thread/3` (also `t3code://thread/3`, a bare `thread/3`, and the

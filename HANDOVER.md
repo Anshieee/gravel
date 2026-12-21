@@ -1,5 +1,34 @@
 # Handover
 
+## Run 56 (Dec 21, morning): the delivery that was not arriving, and the four rows it unblocks
+
+Run 55 held four notification rows back because no delivery ever appeared. The dispatch
+was instrumented - `eprintln!` at `spawn_notification`, at the top of `deliver`, per
+registered device, and after the insert - the server binary rebuilt and restarted on the
+same data directory, and one run driven to completion.
+
+What the log said:
+
+    aware: spawn thread=1 phase=completed has_runtime=true
+    aware: deliver thread=1 phase=completed
+    aware: 1 devices registered
+    aware: device gravel-desktop inserted=true status=delivered
+
+So the whole path works: the fake agent's completion goes through `run_agent`, the same
+hook a real run takes, the device registered in run 55 is picked up, and the delivery row
+is written (`id 1`, `channel: inbox`, `status: delivered`, `headline: Agent finished`,
+`deviceId: gravel-desktop`). The earlier zero was a measurement, not a fault: the first
+check ran while the fake agent's 15-second pauses were still playing out, so the run had
+not completed and nothing had been dispatched yet. Worth remembering as a fixture fact -
+a fake-agent turn takes 45 seconds, not the moment the prompt is sent.
+
+With the delivery proven, the four per-event rows are back on Settings > General:
+Approval needed, Waiting for input, Agent finished, Agent failed, each with T3's
+description. They are not display filters: a change re-registers this desktop, the server
+stores the preferences per device, and `phase_enabled` decides what it will deliver.
+
+The instrumentation is out of the tree again - it did its job and it does not belong in a
+shipped build.
 ## Run 55 (Dec 21, morning): the desktop registers as an awareness device, and why the four rows are not drawn
 
 The server already carries T3's whole notification model: `AwarenessPreferences` with

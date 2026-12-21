@@ -11162,14 +11162,51 @@ fn t3_footer(
                 .size(type_scale::small())
                 .color(pal.text_muted),
         );
-        // T3's four per-event rows (approval, input, completion, failure) are
-        // held back deliberately: the server has the whole model - preferences
-        // per device, `phase_enabled`, a delivery row per phase - and this
-        // desktop now registers itself with them, but nothing is delivered in
-        // this build: a run that completes creates no delivery row at all
-        // (run 445, checked at the route). Rows that switch a filter nothing
-        // passes through would be the muted-control defect, so they are not
-        // drawn until a delivery can be seen stopping.
+        ui.add_space(8.0);
+        // T3's per-event rows. Not display filters: the server keeps a delivery
+        // row per registered device and phase, so switching one off means that
+        // phase stops arriving for this desktop at all.
+        let mut changed = false;
+        for (label, description, value) in [
+            (
+                "Approval needed",
+                "A run is waiting for you to approve a command.",
+                &mut self.desk.notify_on_approval,
+            ),
+            (
+                "Waiting for input",
+                "A run has a question for you.",
+                &mut self.desk.notify_on_input,
+            ),
+            (
+                "Agent finished",
+                "A run completes.",
+                &mut self.desk.notify_on_completion,
+            ),
+            (
+                "Agent failed",
+                "A run ends in an error.",
+                &mut self.desk.notify_on_failure,
+            ),
+        ] {
+            if ui
+                .checkbox(value, RichText::new(label).size(type_scale::body()))
+                .changed()
+            {
+                changed = true;
+            }
+            ui.add_space(1.0);
+            ui.label(
+                RichText::new(description)
+                    .size(type_scale::caption())
+                    .color(pal.text_muted),
+            );
+            ui.add_space(4.0);
+        }
+        if changed {
+            self.desk.save();
+            self.register_awareness_device(ctx);
+        }
         ui.add_space(14.0);
         // T3's General > Sidebar: `sidebarProjectSortOrder`, "Order of projects
         // in the sidebar project picker and command palette". Manual is the

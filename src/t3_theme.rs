@@ -94,6 +94,193 @@ pub const DARK: Palette = Palette {
     radius_control: 8,
 };
 
+/// The four other families, each with its light and dark variant, converted
+/// from `packages/shared/src/themePalettes.ts` the same way the `t3-chat` pair
+/// was: same roles, same source, OKLCH to sRGB.
+pub const GROVE_LIGHT: Palette = Palette {
+    page: Color32::from_rgb(0xf3, 0xf7, 0xf4),
+    sidebar: Color32::from_rgb(0xe2, 0xed, 0xe7),
+    card: Color32::from_rgb(0xec, 0xef, 0xed),
+    bubble: Color32::from_rgb(0xcc, 0xe1, 0xd7),
+    chip: Color32::from_rgb(0xf3, 0xf7, 0xf4),
+    hairline: Color32::from_rgb(0xcb, 0xd5, 0xd1),
+    text: Color32::from_rgb(0x24, 0x15, 0x23),
+    text_muted: Color32::from_rgb(0x74, 0x6c, 0x73),
+    fill_dark: Color32::from_rgb(0x24, 0x15, 0x23),
+    accent: Color32::from_rgb(0x1b, 0x7d, 0x50),
+    accent_text: Color32::from_rgb(0xff, 0xfa, 0xff),
+    hover: Color32::from_rgb(0xd5, 0xe6, 0xdd),
+    active: Color32::from_rgb(0xe2, 0xed, 0xe7),
+    accent_hover: Color32::from_rgb(0x7e, 0x58, 0x0e),
+    row_active: Color32::from_rgb(0xba, 0xd7, 0xc9),
+    row_active_ring: Color32::from_rgb(0xcb, 0xd3, 0xd0),
+    tab_active: Color32::from_rgb(0xec, 0xef, 0xed),
+    tab_active_hover: Color32::from_rgb(0xd5, 0xe6, 0xdd),
+    radius_card: 12,
+    radius_control: 8,
+};
+
+pub const GROVE_DARK: Palette = Palette {
+    page: Color32::from_rgb(0x1b, 0x28, 0x21),
+    sidebar: Color32::from_rgb(0x21, 0x36, 0x2b),
+    card: Color32::from_rgb(0x36, 0x41, 0x3c),
+    bubble: Color32::from_rgb(0x37, 0x66, 0x4d),
+    chip: Color32::from_rgb(0x1b, 0x28, 0x21),
+    hairline: Color32::from_rgb(0x41, 0x5f, 0x4f),
+    text: Color32::from_rgb(0xff, 0xfa, 0xff),
+    text_muted: Color32::from_rgb(0x91, 0x95, 0x95),
+    fill_dark: Color32::from_rgb(0xff, 0xfa, 0xff),
+    accent: Color32::from_rgb(0x69, 0xd6, 0x9a),
+    accent_text: Color32::from_rgb(0x24, 0x15, 0x23),
+    hover: Color32::from_rgb(0x32, 0x5c, 0x46),
+    active: Color32::from_rgb(0x2a, 0x4b, 0x39),
+    accent_hover: Color32::from_rgb(0xe6, 0xbc, 0x63),
+    row_active: Color32::from_rgb(0x2f, 0x56, 0x41),
+    row_active_ring: Color32::from_rgb(0x6f, 0x7a, 0x75),
+    tab_active: Color32::from_rgb(0x36, 0x41, 0x3c),
+    tab_active_hover: Color32::from_rgb(0x32, 0x5c, 0x46),
+    radius_card: 12,
+    radius_control: 8,
+};
+
+pub const OCEAN_LIGHT: Palette = Palette {
+    page: Color32::from_rgb(0xf5, 0xf7, 0xf8),
+    sidebar: Color32::from_rgb(0xe4, 0xec, 0xf2),
+    card: Color32::from_rgb(0xed, 0xef, 0xf1),
+    bubble: Color32::from_rgb(0xd0, 0xdf, 0xeb),
+    chip: Color32::from_rgb(0xf5, 0xf7, 0xf8),
+    hairline: Color32::from_rgb(0xcd, 0xd4, 0xdc),
+    text: Color32::from_rgb(0x24, 0x15, 0x23),
+    text_muted: Color32::from_rgb(0x74, 0x6c, 0x75),
+    fill_dark: Color32::from_rgb(0x24, 0x15, 0x23),
+    accent: Color32::from_rgb(0x26, 0x72, 0xaf),
+    accent_text: Color32::from_rgb(0xff, 0xfa, 0xff),
+    hover: Color32::from_rgb(0xd8, 0xe4, 0xee),
+    active: Color32::from_rgb(0xe4, 0xec, 0xf2),
+    accent_hover: Color32::from_rgb(0x09, 0x62, 0x67),
+    row_active: Color32::from_rgb(0xbe, 0xd4, 0xe5),
+    row_active_ring: Color32::from_rgb(0xcd, 0xd2, 0xd9),
+    tab_active: Color32::from_rgb(0xed, 0xef, 0xf1),
+    tab_active_hover: Color32::from_rgb(0xd8, 0xe4, 0xee),
+    radius_card: 12,
+    radius_control: 8,
+};
+
+pub const OCEAN_DARK: Palette = Palette {
+    page: Color32::from_rgb(0x17, 0x21, 0x2b),
+    sidebar: Color32::from_rgb(0x1e, 0x2d, 0x3b),
+    card: Color32::from_rgb(0x33, 0x3b, 0x45),
+    bubble: Color32::from_rgb(0x37, 0x58, 0x71),
+    chip: Color32::from_rgb(0x17, 0x21, 0x2b),
+    hairline: Color32::from_rgb(0x40, 0x55, 0x67),
+    text: Color32::from_rgb(0xff, 0xfa, 0xff),
+    text_muted: Color32::from_rgb(0x8d, 0x8f, 0x97),
+    fill_dark: Color32::from_rgb(0xff, 0xfa, 0xff),
+    accent: Color32::from_rgb(0x70, 0xb9, 0xee),
+    accent_text: Color32::from_rgb(0x24, 0x15, 0x23),
+    hover: Color32::from_rgb(0x32, 0x4e, 0x66),
+    active: Color32::from_rgb(0x29, 0x3f, 0x52),
+    accent_hover: Color32::from_rgb(0x6f, 0xd6, 0xdb),
+    row_active: Color32::from_rgb(0x2f, 0x49, 0x5f),
+    row_active_ring: Color32::from_rgb(0x6d, 0x75, 0x7f),
+    tab_active: Color32::from_rgb(0x33, 0x3b, 0x45),
+    tab_active_hover: Color32::from_rgb(0x32, 0x4e, 0x66),
+    radius_card: 12,
+    radius_control: 8,
+};
+
+pub const EMBER_LIGHT: Palette = Palette {
+    page: Color32::from_rgb(0xf9, 0xf7, 0xf5),
+    sidebar: Color32::from_rgb(0xf3, 0xea, 0xe5),
+    card: Color32::from_rgb(0xf1, 0xef, 0xee),
+    bubble: Color32::from_rgb(0xeb, 0xda, 0xd1),
+    chip: Color32::from_rgb(0xf9, 0xf7, 0xf5),
+    hairline: Color32::from_rgb(0xdd, 0xd2, 0xce),
+    text: Color32::from_rgb(0x24, 0x15, 0x23),
+    text_muted: Color32::from_rgb(0x76, 0x6c, 0x74),
+    fill_dark: Color32::from_rgb(0x24, 0x15, 0x23),
+    accent: Color32::from_rgb(0xae, 0x55, 0x2a),
+    accent_text: Color32::from_rgb(0xff, 0xfa, 0xff),
+    hover: Color32::from_rgb(0xee, 0xe0, 0xd9),
+    active: Color32::from_rgb(0xf3, 0xea, 0xe5),
+    accent_hover: Color32::from_rgb(0x9d, 0x2f, 0x2f),
+    row_active: Color32::from_rgb(0xe5, 0xcc, 0xc0),
+    row_active_ring: Color32::from_rgb(0xda, 0xd0, 0xce),
+    tab_active: Color32::from_rgb(0xf1, 0xef, 0xee),
+    tab_active_hover: Color32::from_rgb(0xee, 0xe0, 0xd9),
+    radius_card: 12,
+    radius_control: 8,
+};
+
+pub const EMBER_DARK: Palette = Palette {
+    page: Color32::from_rgb(0x29, 0x1e, 0x1a),
+    sidebar: Color32::from_rgb(0x39, 0x28, 0x1f),
+    card: Color32::from_rgb(0x43, 0x38, 0x35),
+    bubble: Color32::from_rgb(0x70, 0x4b, 0x34),
+    chip: Color32::from_rgb(0x29, 0x1e, 0x1a),
+    hairline: Color32::from_rgb(0x66, 0x4c, 0x3f),
+    text: Color32::from_rgb(0xff, 0xfa, 0xff),
+    text_muted: Color32::from_rgb(0x96, 0x8e, 0x8f),
+    fill_dark: Color32::from_rgb(0xff, 0xfa, 0xff),
+    accent: Color32::from_rgb(0xf0, 0x9a, 0x64),
+    accent_text: Color32::from_rgb(0x24, 0x15, 0x23),
+    hover: Color32::from_rgb(0x64, 0x43, 0x30),
+    active: Color32::from_rgb(0x51, 0x37, 0x28),
+    accent_hover: Color32::from_rgb(0xf8, 0x98, 0x8a),
+    row_active: Color32::from_rgb(0x5d, 0x3f, 0x2d),
+    row_active_ring: Color32::from_rgb(0x7e, 0x71, 0x6e),
+    tab_active: Color32::from_rgb(0x43, 0x38, 0x35),
+    tab_active_hover: Color32::from_rgb(0x64, 0x43, 0x30),
+    radius_card: 12,
+    radius_control: 8,
+};
+
+pub const IRIS_LIGHT: Palette = Palette {
+    page: Color32::from_rgb(0xf8, 0xf7, 0xf9),
+    sidebar: Color32::from_rgb(0xed, 0xea, 0xf4),
+    card: Color32::from_rgb(0xf0, 0xef, 0xf2),
+    bubble: Color32::from_rgb(0xe0, 0xd9, 0xee),
+    chip: Color32::from_rgb(0xf8, 0xf7, 0xf9),
+    hairline: Color32::from_rgb(0xd6, 0xd1, 0xde),
+    text: Color32::from_rgb(0x24, 0x15, 0x23),
+    text_muted: Color32::from_rgb(0x76, 0x6c, 0x76),
+    fill_dark: Color32::from_rgb(0x24, 0x15, 0x23),
+    accent: Color32::from_rgb(0x72, 0x53, 0xb9),
+    accent_text: Color32::from_rgb(0xff, 0xfa, 0xff),
+    hover: Color32::from_rgb(0xe5, 0xe0, 0xf0),
+    active: Color32::from_rgb(0xed, 0xea, 0xf4),
+    accent_hover: Color32::from_rgb(0x94, 0x27, 0x77),
+    row_active: Color32::from_rgb(0xd4, 0xcc, 0xe8),
+    row_active_ring: Color32::from_rgb(0xd5, 0xd0, 0xdb),
+    tab_active: Color32::from_rgb(0xf0, 0xef, 0xf2),
+    tab_active_hover: Color32::from_rgb(0xe5, 0xe0, 0xf0),
+    radius_card: 12,
+    radius_control: 8,
+};
+
+pub const IRIS_DARK: Palette = Palette {
+    page: Color32::from_rgb(0x1d, 0x19, 0x29),
+    sidebar: Color32::from_rgb(0x27, 0x21, 0x39),
+    card: Color32::from_rgb(0x38, 0x34, 0x43),
+    bubble: Color32::from_rgb(0x4b, 0x3d, 0x72),
+    chip: Color32::from_rgb(0x1d, 0x19, 0x29),
+    hairline: Color32::from_rgb(0x4d, 0x43, 0x66),
+    text: Color32::from_rgb(0xff, 0xfa, 0xff),
+    text_muted: Color32::from_rgb(0x8e, 0x8a, 0x95),
+    fill_dark: Color32::from_rgb(0xff, 0xfa, 0xff),
+    accent: Color32::from_rgb(0x9d, 0x7d, 0xf2),
+    accent_text: Color32::from_rgb(0x24, 0x15, 0x23),
+    hover: Color32::from_rgb(0x43, 0x37, 0x65),
+    active: Color32::from_rgb(0x36, 0x2d, 0x51),
+    accent_hover: Color32::from_rgb(0xf2, 0xa5, 0xdd),
+    row_active: Color32::from_rgb(0x3f, 0x34, 0x5e),
+    row_active_ring: Color32::from_rgb(0x73, 0x6d, 0x7e),
+    tab_active: Color32::from_rgb(0x38, 0x34, 0x43),
+    tab_active_hover: Color32::from_rgb(0x43, 0x37, 0x65),
+    radius_card: 12,
+    radius_control: 8,
+};
+
 /// Which palette `palette()` hands out. One flag, set from the Appearance row
 /// before anything draws.
 static DARK_MODE: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
@@ -104,6 +291,26 @@ pub fn set_dark_mode(dark: bool) {
 
 pub fn dark_mode() -> bool {
     DARK_MODE.load(Ordering::Relaxed)
+}
+
+/// The selected family, as an index into [`THEME_FAMILIES`].
+static THEME_FAMILY: AtomicU32 = AtomicU32::new(0);
+
+pub const THEME_FAMILIES: [&str; 5] = ["t3-chat", "grove", "ocean", "ember", "iris"];
+
+/// The label T3 gives each family, for the picker.
+pub const THEME_FAMILY_LABELS: [&str; 5] = ["T3 Chat", "Grove", "Ocean", "Ember", "Iris"];
+
+pub fn set_theme_family(name: &str) {
+    let index = THEME_FAMILIES
+        .iter()
+        .position(|family| *family == name)
+        .unwrap_or(0);
+    THEME_FAMILY.store(index as u32, Ordering::Relaxed);
+}
+
+pub fn theme_family_name() -> &'static str {
+    THEME_FAMILIES[(THEME_FAMILY.load(Ordering::Relaxed) as usize).min(THEME_FAMILIES.len() - 1)]
 }
 
 /// Default light Markdown table ink. T3's user Markdown applies
@@ -251,7 +458,18 @@ fn mix(from: Color32, to: Color32, t: f32) -> Color32 {
 /// app.
 pub fn palette() -> Palette {
     let dark = dark_mode();
-    let mut p = if dark { DARK } else { LIGHT };
+    let mut p = match (THEME_FAMILY.load(Ordering::Relaxed), dark) {
+        (1, false) => GROVE_LIGHT,
+        (1, true) => GROVE_DARK,
+        (2, false) => OCEAN_LIGHT,
+        (2, true) => OCEAN_DARK,
+        (3, false) => EMBER_LIGHT,
+        (3, true) => EMBER_DARK,
+        (4, false) => IRIS_LIGHT,
+        (4, true) => IRIS_DARK,
+        (_, true) => DARK,
+        (_, false) => LIGHT,
+    };
     // The contrast row still works in either mode: "more" pushes the ink away
     // from the surface and the hairlines toward it, "less" does the reverse,
     // with the far ends taken from whichever palette is in play.

@@ -12286,12 +12286,37 @@ fn t3_footer(
                 .color(pal.text_muted),
         );
         ui.add_space(14.0);
+        ui.label(RichText::new("Theme family").strong());
+        ui.add_space(6.0);
+        ui.horizontal_wrapped(|ui| {
+            for (index, label) in t3_theme::THEME_FAMILY_LABELS.iter().enumerate() {
+                let name = t3_theme::THEME_FAMILIES[index];
+                let selected = self.desk.theme_family == name;
+                if ui.selectable_label(selected, *label).clicked() {
+                    self.desk.theme_family = name.to_owned();
+                    t3_theme::set_theme_family(name);
+                    t3_theme::apply(ui.ctx(), &t3_theme::palette());
+                    self.desk.save();
+                }
+            }
+        });
+        ui.add_space(2.0);
+        ui.label(
+            RichText::new("T3's five built-in families, each with its light and dark variant.")
+                .size(type_scale::label())
+                .color(pal.text_muted),
+        );
+        ui.add_space(14.0);
         ui.label(RichText::new("Theme").strong());
         ui.add_space(6.0);
         ui.horizontal(|ui| {
             for (label, mode) in [("Light", "light"), ("Dark", "dark"), ("System", "system")] {
                 let selected = self.desk.theme_mode == mode;
-                if ui.selectable_label(selected, label).clicked() {
+                let response = ui.selectable_label(selected, label);
+                if response.clicked() {
+                    if std::env::var("WB_THEME_DEBUG").as_deref() == Ok("1") {
+                        eprintln!("theme: clicked {} at {:?}", mode, response.rect);
+                    }
                     self.desk.theme_mode = mode.to_owned();
                     // Re-read the desktop's preference straight away rather
                     // than showing the previous answer for a frame or two.
@@ -12306,7 +12331,7 @@ fn t3_footer(
         });
         ui.add_space(2.0);
         ui.label(
-            RichText::new("T3's T3 Chat palette in both modes. System follows the desktop's own light or dark setting. The other four families are not built yet.")
+            RichText::new("System follows the desktop's own light or dark setting.")
                 .size(type_scale::body())
                 .color(pal.text_muted),
         );
@@ -16168,6 +16193,10 @@ impl egui_software_backend::App for DesktopApp {
         // The type scale is one table in `t3_theme`; the preference is applied
         // before anything draws so every size in the frame agrees.
         t3_theme::set_type_scale_percent(self.desk.type_scale_percent);
+        if t3_theme::theme_family_name() != self.desk.theme_family {
+            t3_theme::set_theme_family(&self.desk.theme_family);
+            t3_theme::apply(ui.ctx(), &t3_theme::palette());
+        }
         let dark = match self.desk.theme_mode.as_str() {
             "dark" => true,
             "light" => false,
@@ -16708,6 +16737,11 @@ fn os_prefers_dark() -> bool {
     false
 }
 
+/// T3's own default family.
+fn default_theme_family() -> String {
+    "t3-chat".to_owned()
+}
+
 /// Light is what this build has always looked like.
 fn default_theme_mode() -> String {
     "light".to_owned()
@@ -16719,6 +16753,8 @@ struct DesktopSettings {
     type_scale_percent: u32,
     /// "light" or "dark"; the Appearance row sets it.
     theme_mode: String,
+    /// One of `t3_theme::THEME_FAMILIES`.
+    theme_family: String,
     /// Upstream `inAppNotificationsEnabled`. Default on, which is T3's.
     #[serde(default = "default_true")]
     in_app_notifications: bool,
@@ -16855,6 +16891,7 @@ impl Default for DesktopSettings {
         Self {
             type_scale_percent: default_type_scale_percent(),
             theme_mode: default_theme_mode(),
+            theme_family: default_theme_family(),
             in_app_notifications: true,
             send_shortcut: default_send_shortcut(),
             follow_up_behavior: default_follow_up_behavior(),
@@ -16903,6 +16940,8 @@ impl DesktopSettings {
                 .or_insert_with(|| serde_json::json!(default_type_scale_percent()));
             map.entry("theme_mode")
                 .or_insert_with(|| serde_json::json!(default_theme_mode()));
+            map.entry("theme_family")
+                .or_insert_with(|| serde_json::json!(default_theme_family()));
         }
         serde_json::from_value(value).unwrap_or_default()
     }

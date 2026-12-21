@@ -1,5 +1,32 @@
 # Handover
 
+## Run 52 (Dec 21, morning): all five families, both appearances
+
+The Theme row was one palette in two modes. T3 ships five built-in families - T3 Chat,
+Grove, Ocean, Ember, Iris - each with a light and a dark variant, and all ten are now
+in the build, generated from `packages/shared/src/themePalettes.ts` rather than typed
+by hand: the same eighteen roles the palette uses, read out of each family's `colors`
+block and its `variants.dark` block, converted from OKLCH to sRGB.
+
+`t3_theme::palette()` picks family and mode from two atomics, so every one of the
+existing `palette()` call sites follows without a change. Appearance gained a **Theme
+family** row above the Theme row, with T3's five labels; the choice is stored in the
+settings file next to the mode.
+
+Driven: Ocean light (run 426), Ember light (run 427) and Ember dark (run 435), each
+repainting the whole window and each leaving `"theme_family": "…"` with the matching
+mode in the settings file. The contrast row keeps working on every family, since it
+still applies on top of whichever base palette is selected.
+
+One thing the driving cost, worth keeping: I could not hit the Theme row's buttons by
+measuring the capture, and three runs of clicks at the coordinates the frame suggested
+did nothing. Printing the widget's own rect under `WB_THEME_DEBUG=1` showed it at
+y 681-709 when the frame put it at 652 - the capture is scaled, and after a new row is
+inserted above, the scaled measurement drifts further than the button is tall. Ask the
+widget where it is instead of measuring a picture of it.
+
+Not built: a custom theme (T3 lets a user define their own palette), and the family
+picker's per-family swatch preview.
 ## Run 51 (Dec 21, morning): System mode, and it follows the desktop while it runs
 
 The Theme row's third option is System, and it means it: the app asks the desktop what

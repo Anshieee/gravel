@@ -1,5 +1,28 @@
 # Handover
 
+## Run 48 (Dec 21, morning): the Keybindings page reads like a keybindings page
+
+The page listed the server's table as raw ids in one flat column - `sidebar.toggle`,
+`terminal.split` - which answers "what is bound" for someone who already knows the
+app's internals and for nobody else.
+
+It now renders the table the way T3 does: grouped (Navigation, Threads, Composer,
+Terminal, Preview & diff, Appearance, Project scripts, Other), sorted by label within
+each group, with a human label per command instead of its id, the chord in monospace,
+and the when clause as a muted chip. A search field at the top filters on label or id;
+typing `term` leaves the Terminal group alone (run 410).
+
+Two honest details came out of it. Rows whose command this client does not act on now
+say "not wired in this build" instead of looking like a binding that works - the list
+of wired commands is one function, `shortcut_is_wired`, and it is the same set the
+dispatcher runs. And the table legitimately serves the same command twice, once for
+macOS and once for everything else (`Next terminal` is `Cmd+Shift+]` under `isMac` and
+`Ctrl+Alt+]` under `!isMac`); the when chip is what tells them apart, which is why it
+is shown even when it is short.
+
+Still absent, and T3 has them: the per-row recorder, reset-to-default on an overridden
+command, Default badges, and conflict flags over normalized chords. The overrides wire
+is overrides-only, so a recorder needs the server side first.
 ## Run 47 (Dec 21, morning): the shortcuts come from the server's table
 
 The desktop read no keybindings at all: every command in the app was a button or a

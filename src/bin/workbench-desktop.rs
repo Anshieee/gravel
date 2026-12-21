@@ -4850,6 +4850,7 @@ struct DesktopApp {
     /// Effective keybindings for the settings page: command, shortcut, when.
     keybindings: Vec<serde_json::Value>,
     keybindings_fetched: bool,
+        keybindings_filter: String,
     diagnostics: Option<serde_json::Value>,
     diagnostics_fetched: bool,
     /// Issues linked to the selected thread, read from the server's link table.
@@ -5089,6 +5090,7 @@ impl DesktopApp {
             project_remove_confirm: None,
             keybindings: Vec::new(),
             keybindings_fetched: false,
+            keybindings_filter: String::new(),
             diagnostics: None,
             diagnostics_fetched: false,
             linked_issues: Vec::new(),
@@ -12477,6 +12479,96 @@ fn t3_footer(
         let _ = ctx;
     }
 
+/// T3 groups its keybindings page the same way; the order is upstream's.
+const KEYBINDING_GROUPS: [&str; 8] = [
+    "Navigation",
+    "Threads",
+    "Composer",
+    "Terminal",
+    "Preview & diff",
+    "Appearance",
+    "Project scripts",
+    "Other",
+];
+
+fn keybinding_group(command: &str) -> &'static str {
+    let head = command.split('.').next().unwrap_or("");
+    match head {
+        "navigation" | "sidebar" | "workspace" => "Navigation",
+        "chat" | "thread" | "threads" => "Threads",
+        "composer" => "Composer",
+        "terminal" => "Terminal",
+        "rightPanel" | "preview" | "diff" => "Preview & diff",
+        "view" | "theme" | "appearance" => "Appearance",
+        "script" => "Project scripts",
+        _ => "Other",
+    }
+}
+
+/// T3 shows a human label per command, not the id. The ids this build serves
+/// are named here; anything else falls back to its last segment, split out of
+/// camelCase, so a new server command still reads as words.
+fn keybinding_label(command: &str) -> String {
+    let named = match command {
+        "sidebar.toggle" => "Toggle sidebar",
+        "workspace.focusNext" => "Focus next workspace",
+        "workspace.focusPrevious" => "Focus previous workspace",
+        "navigation.back" => "Go back",
+        "navigation.forward" => "Go forward",
+        "terminal.toggle" => "Toggle terminal",
+        "terminal.split" => "Split terminal",
+        "terminal.splitVertical" => "Split terminal vertically",
+        "terminal.new" => "New terminal",
+        "terminal.close" => "Close terminal",
+        "terminal.previous" => "Previous terminal",
+        "terminal.next" => "Next terminal",
+        "rightPanel.toggle" => "Toggle right panel",
+        "rightPanel.toggleMaximized" => "Maximise right panel",
+        "rightPanel.new" => "New right panel",
+        "rightPanel.close" => "Close right panel",
+        "threadPanel.toggle" => "Toggle thread panel",
+        "composer.dictation" => "Start dictation",
+        "view.reopenClosed" => "Reopen closed view",
+        "diff.toggle" => "Toggle diff",
+        "chat.new" => "New thread",
+        "chat.newLocal" => "New local thread",
+        "chat.newWithoutProject" => "New thread without a project",
+        "commandPalette.toggle" => "Toggle command palette",
+        _ => "",
+    };
+    if !named.is_empty() {
+        return named.to_owned();
+    }
+    let tail = command.rsplit('.').next().unwrap_or(command);
+    let mut words = String::new();
+    for (index, ch) in tail.chars().enumerate() {
+        if ch.is_uppercase() && index > 0 {
+            words.push(' ');
+            words.push(ch);
+        } else if index == 0 {
+            words.extend(ch.to_uppercase());
+        } else {
+            words.push(ch);
+        }
+    }
+    words
+}
+
+/// Which commands this client actually acts on. A row that is not listed is
+/// shown with that stated, rather than looking like a binding that works.
+fn shortcut_is_wired(command: &str) -> bool {
+    matches!(
+        command,
+        "sidebar.toggle"
+            | "terminal.toggle"
+            | "diff.toggle"
+            | "workspace.focusNext"
+            | "workspace.focusPrevious"
+            | "navigation.back"
+            | "navigation.forward"
+    )
+}
+
     fn ui_settings_keybindings(&mut self, ui: &mut egui::Ui, ctx: &egui::Context) {
         let pal = t3_theme::palette();
         ui.label(
@@ -12507,9 +12599,21 @@ fn t3_footer(
             }
             return;
         }
+        ui.add(
+            egui::TextEdit::singleline(&mut self.keybindings_filter)
+                .hint_text("Search shortcuts")
+                .desired_width(260.0),
+        );
+        ui.add_space(10.0);
+        let query = self.keybindings_filter.trim().to_lowercase();
         let rows = self.keybindings.clone();
+        let mut grouped: Vec<Vec<(String, String, String, String, bool)>> =
+            Self::KEYBINDING_GROUPS.iter().map(|_| Vec::new()).collect();
         for entry in rows {
             let command = entry.get("command").and_then(|v| v.as_str()).unwrap_or("");
+            if command.is_empty() {
+                continue;
+            }
             // `shortcut` is an object, not a string: key plus one flag per
             // modifier (resolved_keybindings in src/ws.rs).
             let shortcut = entry
@@ -12551,25 +12655,77 @@ fn t3_footer(
                 })
                 .unwrap_or_default();
             let when = entry.get("when").and_then(|v| v.as_str()).unwrap_or("");
-            ui.horizontal(|ui| {
-                ui.allocate_ui_with_layout(
-                    egui::vec2(240.0, 18.0),
-                    egui::Layout::left_to_right(egui::Align::Center),
-                    |ui| {
-                        ui.label(RichText::new(command).size(13.0).color(pal.text));
-                    },
-                );
-                ui.allocate_ui_with_layout(
-                    egui::vec2(150.0, 18.0),
-                    egui::Layout::left_to_right(egui::Align::Center),
-                    |ui| {
-                        ui.label(RichText::new(shortcut).size(12.0).monospace().color(pal.text));
-                    },
-                );
-                if !when.is_empty() {
-                    ui.label(RichText::new(when).size(11.0).color(pal.text_muted));
-                }
-            });
+            let label = Self::keybinding_label(command);
+            if !query.is_empty()
+                && !label.to_lowercase().contains(&query)
+                && !command.to_lowercase().contains(&query)
+            {
+                continue;
+            }
+            let group = Self::keybinding_group(command);
+            let slot = Self::KEYBINDING_GROUPS
+                .iter()
+                .position(|name| *name == group)
+                .unwrap_or(Self::KEYBINDING_GROUPS.len() - 1);
+            grouped[slot].push((
+                label,
+                shortcut,
+                when.to_owned(),
+                command.to_owned(),
+                Self::shortcut_is_wired(command),
+            ));
+        }
+        let mut shown = 0usize;
+        for (index, mut entries) in grouped.into_iter().enumerate() {
+            if entries.is_empty() {
+                continue;
+            }
+            entries.sort_by(|left, right| left.0.cmp(&right.0));
+            ui.add_space(6.0);
+            ui.label(
+                RichText::new(Self::KEYBINDING_GROUPS[index])
+                    .size(12.0)
+                    .color(pal.text_muted),
+            );
+            ui.add_space(2.0);
+            for (label, shortcut, when, command, wired) in entries {
+                shown += 1;
+                ui.horizontal(|ui| {
+                    ui.allocate_ui_with_layout(
+                        egui::vec2(240.0, 18.0),
+                        egui::Layout::left_to_right(egui::Align::Center),
+                        |ui| {
+                            ui.label(RichText::new(label).size(13.0).color(pal.text));
+                        },
+                    );
+                    ui.allocate_ui_with_layout(
+                        egui::vec2(150.0, 18.0),
+                        egui::Layout::left_to_right(egui::Align::Center),
+                        |ui| {
+                            ui.label(RichText::new(shortcut).size(12.0).monospace().color(pal.text));
+                        },
+                    );
+                    if !when.is_empty() {
+                        ui.label(RichText::new(when).size(11.0).color(pal.text_muted));
+                    }
+                    if !wired {
+                        ui.label(
+                            RichText::new("not wired in this build")
+                                .size(11.0)
+                                .color(pal.text_muted),
+                        );
+                    }
+                    let _ = &command;
+                });
+            }
+        }
+        if shown == 0 {
+            ui.add_space(6.0);
+            ui.label(
+                RichText::new("No shortcut matches that search.")
+                    .size(13.0)
+                    .color(pal.text_muted),
+            );
         }
     }
 

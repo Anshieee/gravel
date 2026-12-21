@@ -2421,6 +2421,7 @@ mod tests {
 
     fn req(prompt: &str) -> RunRequest {
         RunRequest {
+            env: Vec::new(),
             provider: "codex".to_string(),
             model: None,
             cwd: PathBuf::from("/tmp"),
@@ -3146,6 +3147,7 @@ for raw in sys.stdin:
         std::fs::create_dir(&workspace).unwrap();
         let (script, log_path) = write_fake_app_server(dir.path());
         let request = RunRequest {
+            env: Vec::new(),
             provider: "codex".to_string(),
             model: None,
             cwd: workspace,
@@ -3358,6 +3360,7 @@ for raw in sys.stdin:
         std::fs::create_dir(&workspace).unwrap();
         let (script, log_path) = write_fake_app_server(dir.path());
         let request = RunRequest {
+            env: Vec::new(),
             provider: "codex".to_string(),
             model: None,
             cwd: workspace,

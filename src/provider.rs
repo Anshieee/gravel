@@ -295,6 +295,10 @@ pub struct RunRequest {
     pub writable: bool,
     /// Explicitly request an unrestricted runtime for a supporting provider.
     pub full_access: bool,
+    /// The environment this run's account needs: `CODEX_HOME` for a second
+    /// Codex account, a key for a second Claude one. Empty is the default
+    /// account, which is all there was before provider instances existed.
+    pub env: Vec<(String, String)>,
 }
 
 pub(crate) fn supports_full_access(provider: &str) -> bool {
@@ -493,6 +497,12 @@ async fn run_with_program(
 
     let mut cmd = Command::new(&program);
     cmd.args(&built.args)
+        .envs(
+            request
+                .env
+                .iter()
+                .map(|(name, value)| (name.as_str(), value.as_str())),
+        )
         .current_dir(&request.cwd)
         .stdin(if prompt_on_stdin {
             Stdio::piped()
@@ -1696,6 +1706,7 @@ mod tests {
 
     fn req(provider: &str, prompt: &str) -> RunRequest {
         RunRequest {
+            env: Vec::new(),
             provider: provider.to_string(),
             model: None,
             cwd: PathBuf::from("/tmp"),

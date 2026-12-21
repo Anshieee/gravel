@@ -5265,3 +5265,20 @@ What is still not credited on these two forms: the Add project form has no folde
 only a typed absolute path (T3 has a native picker); a path that is not a directory and a
 path that is already a project are rejected only after the request, with the error landing
 where the form cannot show it.
+
+## Provider instances, run half (Dec 21, 9:33pm UTC)
+
+A thread's provider string now names a provider instance when the store has one
+under that id, and a driver otherwise - T3's `defaultInstanceIdForDriver`, so a
+second account needs no schema change. `provider_instances::resolve` returns the
+driver plus that instance's readable environment, and `RunRequest::env` carries it
+to the spawned process, so `codex-b` really runs with its own `CODEX_HOME`.
+
+Proved on a fresh data dir: a thread created with provider `codex-b` (the same
+codex binary on an empty `CODEX_HOME`) ran as that unauthenticated account and
+failed with 401 Missing bearer; the same thread switched to `codex` answered
+"ready", with no second-home environment in its rows.
+
+Still missing, in order: a screen that offers an instance (the wizard), so a
+person can pick a second account without the API; the per-instance auth line on
+that screen; and T3's rule that an instance may not shadow a driver id.

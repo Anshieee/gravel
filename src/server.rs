@@ -779,7 +779,7 @@ impl App {
         if snapshot.thread.archived {
             return Err(ApiError::conflict("Restore this thread to send a prompt"));
         }
-        check_available(&snapshot.thread.provider)?;
+        check_available(&crate::provider_instances::resolve(self, &snapshot.thread.provider).driver)?;
         if steer && (snapshot.thread.status == "running" || !snapshot.queue.is_empty()) {
             let queued = self
                 .store
@@ -814,7 +814,7 @@ impl App {
             self.launch(
                 &mut runs,
                 run_id,
-                run_request(thread, &snapshot, &prompt),
+                run_request(self, thread, &snapshot, &prompt),
                 id,
             );
             return Ok(AcceptedRun {
@@ -841,7 +841,7 @@ impl App {
                 self.launch(
                     &mut runs,
                     run_id,
-                    run_request(thread, &snapshot, &prompt),
+                    run_request(self, thread, &snapshot, &prompt),
                     id,
                 );
                 Some(run_id)
@@ -860,7 +860,7 @@ impl App {
         self.launch(
             &mut runs,
             run_id,
-            run_request(thread, &snapshot, prompt),
+            run_request(self, thread, &snapshot, prompt),
             id,
         );
         Ok(AcceptedRun {
@@ -900,7 +900,7 @@ impl App {
         self.launch(
             &mut runs,
             run_id,
-            run_request(thread, &snapshot, &prompt),
+            run_request(self, thread, &snapshot, &prompt),
             id,
         );
         Ok(AcceptedRun {
@@ -1029,12 +1029,13 @@ impl App {
 
     fn next_queued_job(&self, id: i64) -> Option<(i64, RunRequest)> {
         let snapshot = self.snapshot(id).ok()?;
-        if snapshot.queue.is_empty() || check_available(&snapshot.thread.provider).is_err() {
+        let driver = crate::provider_instances::resolve(self, &snapshot.thread.provider).driver;
+        if snapshot.queue.is_empty() || check_available(&driver).is_err() {
             return None;
         }
         match self.store.start_queued_run(id, false) {
             Ok(Some((thread, run_id, prompt))) => {
-                Some((run_id, run_request(thread, &snapshot, &prompt)))
+                Some((run_id, run_request(self, thread, &snapshot, &prompt)))
             }
             Ok(None) => None,
             Err(error) => {
@@ -1275,9 +1276,13 @@ pub(crate) fn validate_prompt(prompt: &str) -> WebResult<&str> {
     Ok(prompt)
 }
 
-fn run_request(thread: Thread, snapshot: &Snapshot, prompt: &str) -> RunRequest {
+fn run_request(app: &App, thread: Thread, snapshot: &Snapshot, prompt: &str) -> RunRequest {
+    // The thread's provider string may name a provider instance; a run needs
+    // the driver behind it and that instance's environment.
+    let resolved = crate::provider_instances::resolve(app, &thread.provider);
     RunRequest {
-        provider: thread.provider,
+        provider: resolved.driver,
+        env: resolved.env,
         model: thread.model,
         cwd: PathBuf::from(thread.cwd),
         prompt: if thread.session_id.is_none() {
@@ -1345,7 +1350,11 @@ impl Settings {
     pub(crate) fn validate(self) -> WebResult<ThreadSettings> {
         let title = validate_label(&self.title, 240, "Thread title")?.to_owned();
         let provider = self.provider.trim();
-        if !provider::providers().iter().any(|item| item.id == provider) {
+        // A thread may name a provider instance rather than a driver (T3's
+        // `defaultInstanceIdForDriver`). Whether that instance exists is the
+        // store's business, settled where a run resolves it.
+        let known = provider::providers().iter().any(|item| item.id == provider);
+        if !known && !crate::provider_instances::valid_instance_id(provider) {
             return Err(ApiError::bad("Select a supported provider"));
         }
         let model = nonempty(self.model);
@@ -2085,7 +2094,7 @@ async fn draft_form(State(app): State<App>, request: Request) -> Response {
             back = draft_url(draft_id, project_id, scratch);
         }
         let provider = field("provider").cloned().unwrap_or_else(|| "codex".into());
-        check_available(&provider)?;
+        check_available(&crate::provider_instances::resolve(&app, &provider).driver)?;
         let title: String = input
             .prompt
             .trim()

@@ -1941,6 +1941,7 @@ mod tests {
 
     fn workspace_req() -> RunRequest {
         RunRequest {
+            env: Vec::new(),
             provider: "acp".to_string(),
             model: None,
             cwd: PathBuf::from("/tmp"),
@@ -2697,6 +2698,7 @@ for raw in sys.stdin:
             ],
         };
         let request = RunRequest {
+            env: Vec::new(),
             provider: "acp".to_string(),
             model: None,
             cwd: workspace,

@@ -1180,6 +1180,7 @@ mod tests {
 
     fn req(provider: &str, prompt: &str) -> RunRequest {
         RunRequest {
+            env: Vec::new(),
             provider: provider.to_string(),
             model: None,
             cwd: PathBuf::from("/tmp"),

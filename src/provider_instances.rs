@@ -25,7 +25,7 @@ const ID_MAX_CHARS: usize = 64;
 /// T3's rule for environment variable names.
 const ENV_NAME_MAX_CHARS: usize = 128;
 
-fn valid_instance_id(id: &str) -> bool {
+pub(crate) fn valid_instance_id(id: &str) -> bool {
     let mut chars = id.chars();
     match chars.next() {
         Some(first) if first.is_ascii_alphabetic() => {}
@@ -224,4 +224,34 @@ pub async fn mutate(app: &App, body: &Value) -> Result<Value, String> {
     }
     save_map(app, &map)?;
     Ok(json!({ "instanceId": id, "operation": operation, "providerInstances": map }))
+}
+
+/// What a provider name on a thread means.
+///
+/// T3's `defaultInstanceIdForDriver`: a thread's stored provider string names
+/// an instance when one is stored under that id, and otherwise names a driver.
+/// That is why a second account needs no schema change - the string a thread
+/// already stores is the only place the choice lives.
+pub struct Resolved {
+    pub driver: String,
+    pub env: Vec<(String, String)>,
+    pub instance: Option<String>,
+}
+
+/// Resolve a provider name from a thread, a queue row or a one-off command.
+///
+/// A settings file this layer cannot parse must not stop a run on the default
+/// account, so the fallback is the name itself; the settings page is where a
+/// corrupt map gets reported.
+pub fn resolve(app: &App, name: &str) -> Resolved {
+    let map = stored_map(app).unwrap_or_default();
+    if let Some(instance) = map.get(name) {
+        let (env, _unreadable) = environment_of(instance);
+        return Resolved {
+            driver: driver_of(instance).unwrap_or_default().to_string(),
+            env,
+            instance: Some(name.to_string()),
+        };
+    }
+    Resolved { driver: name.to_string(), env: Vec::new(), instance: None }
 }

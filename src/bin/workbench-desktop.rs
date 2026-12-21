@@ -14260,6 +14260,15 @@ fn shortcut_is_wired(command: &str) -> bool {
                             if is_tool_row && self.desk.tool_call_visibility == "hide_all" {
                                 continue;
                             }
+                            // The adapters forward each provider's stderr as a
+                            // capped `stderr: ...` status row. That is process
+                            // noise, not conversation: T3's timeline never shows
+                            // it, and a first run reading codex's approval
+                            // warnings as chat makes the app look unfinished.
+                            // Other status rows (turn started/completed) stay.
+                            if message.role == "status" && message.text.starts_with("stderr:") {
+                                continue;
+                            }
                             let expanded = self.expanded_messages.contains(&message.id);
                             if Self::t3_message(
                                 ui,
@@ -16454,6 +16463,20 @@ fn t3_accent_button(ui: &mut egui::Ui, label: &str, pal: &t3_theme::Palette) -> 
                     // file's text as an attachment.
                     let (clip_rect, clip) =
                         ui.allocate_exact_size(egui::vec2(22.0, 22.0), egui::Sense::click());
+                    // `GRAVEL_RECT_LOG=1` prints the paperclip's rectangle in
+                    // window pixels so a capture harness can click the control
+                    // instead of guessing where the glyph landed. Inert unless
+                    // the variable is set.
+                    if std::env::var_os("GRAVEL_RECT_LOG").is_some() {
+                        let ppp = ui.ctx().pixels_per_point();
+                        eprintln!(
+                            "RECT attach x={:.1} y={:.1} w={:.1} h={:.1} ppp={ppp:.3}",
+                            clip_rect.left() * ppp,
+                            clip_rect.top() * ppp,
+                            clip_rect.width() * ppp,
+                            clip_rect.height() * ppp
+                        );
+                    }
                     icons::paint(
                         ui.painter(),
                         clip_rect.shrink(4.0),

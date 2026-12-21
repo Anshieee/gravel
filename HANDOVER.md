@@ -35,10 +35,24 @@ running, unowned, when its client quits - stopping it is a separate gap.
 
 Walked in this pass, on the installed tarball with a never-used data directory: clean start,
 add project, create thread, a real codex run (prompt answered "ready", turn completed,
-15799 in / 5 out tokens), the one-off command box, and the interactive terminal (Running,
-live prompt in the project directory). Not yet walked: attaching a file, and quitting and
-reopening the app. Raw provider stderr still prints in the transcript and is the next thing
-that reads as unfinished.
+15799 in / 5 out tokens), the one-off command box, the interactive terminal (Running, live
+prompt in the project directory), attaching a file (the paperclip opens the thread
+workspace's own file list, and picking README.md staged a "README.md . 53 B" chip in the
+composer), and quitting and reopening the app (relaunched on the same data directory, back
+on the same thread with the transcript intact).
+
+Provider stderr no longer prints in the transcript. Each adapter forwards a provider's
+stderr as capped `stderr: ...` status rows; the timeline now skips those and keeps the
+status rows that carry meaning (turn started, turn completed with token counts). The rows
+are still stored, so a run log can read them later - hiding them at render is the display
+half of the fix, and giving them their own log surface is the other half.
+
+`GRAVEL_RECT_LOG=1` prints the composer paperclip's rectangle in window pixels to stderr.
+The capture harness uses it to click the control instead of guessing where the glyph drew,
+after three guessed clicks landed in the editor instead of the paperclip.
+
+Not yet proven: an attachment reaching the agent in a sent turn (the chip stages, and the
+text came back from the server, but no prompt has carried one yet).
 
 ## Run 59 (Dec 21, midday): the settings surface in German, and codex-app answers too
 

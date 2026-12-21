@@ -14317,7 +14317,22 @@ fn shortcut_is_wired(command: &str) -> bool {
                         // (MessagesTimeline.tsx:187) plus the user row's
                         // `pt-1 sm:pt-2` = 8 px (:1436).
                         ui.add_space(24.0);
-                        for message in &snapshot.messages {
+                        // A failing turn is the one case where the provider's
+                        // own stderr is the only explanation the user gets, so
+                        // it is shown for that turn only.
+                        let failing_from = snapshot
+                            .messages
+                            .iter()
+                            .rposition(|m| m.role == "status" && m.text.starts_with("turn started"))
+                            .filter(|start| {
+                                snapshot.messages[start + 1..].iter().any(|m| {
+                                    m.role == "status"
+                                        && ((m.text.contains("exited with exit status:")
+                                            && !m.text.contains("exit status: 0"))
+                                            || m.text.contains("failed"))
+                                })
+                            });
+                        for (idx, message) in snapshot.messages.iter().enumerate() {
                             // T3's tool-call visibility. This build has two of
                             // T3's four modes: the transcript either shows the
                             // tool and status lines or hides them.
@@ -14332,7 +14347,9 @@ fn shortcut_is_wired(command: &str) -> bool {
                             // warnings as chat makes the app look unfinished.
                             // Other status rows (turn started/completed) stay.
                             if message.role == "status" && message.text.starts_with("stderr:") {
-                                continue;
+                                if !failing_from.map(|start| idx > start).unwrap_or(false) {
+                                    continue;
+                                }
                             }
                             let expanded = self.expanded_messages.contains(&message.id);
                             if Self::t3_message(

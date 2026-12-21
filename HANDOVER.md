@@ -5031,3 +5031,57 @@ left it unset, so the page read "No archived threads" however many there were. S
 Archive in the settings nav now sets the flag and refetches.
 
 Unit 4 is real: 9 of 18.
+
+## Dec 21, 2:25pm - The first hour, driven end to end on the installed tarball
+
+Everything below was driven through the GUI against a fresh data dir
+(`/tmp/firstrun-dataB`) and the scratch project `/tmp/firstrun-proj`, not posted to the
+routes by hand: install the tarball, start with no data dir, add the project, create a
+thread, run a real codex turn ("ready", 15799 input / 5 output tokens), run a one-off
+command, open an interactive terminal (state Running, live prompt), attach README.md with
+the paperclip, type the prompt, click the send arrow, quit, reopen (same thread, transcript
+intact).
+
+Two things this walk changed:
+
+- The provider's stderr no longer reaches the transcript as chat. It used to arrive as
+  `stderr: ...` status rows and read like wire format leaking into a first run. The rows
+  are hidden now, and shown only for a turn that failed, where they are the only
+  explanation the user gets.
+- An attached file shows as a chip on the user's bubble (`README.md · 53 B`) instead of its
+  pasted contents. The server still stores the prompt with the file's text inlined; the
+  desktop splits that back out at render time (`split_attached_files` /
+  `attached_file_chips`).
+
+Both the paperclip and the send arrow print their own rect when `GRAVEL_RECT_LOG=1` is set
+(`RECT attach|send x= y= w= h= ppp=` on stderr, which the launch script writes to
+`/tmp/firstrun/app.log`). Drive clicks from those rects, not from the picture: the captures
+are scaled, and a click placed by eye lands on whatever row happens to be under that point.
+Run the click and the typing in ONE script: the first click of a fresh script after a focus
+change can land on the previously focused widget, which is what made the send arrow look
+dead for several runs when it was fine.
+
+## Dec 21, 2:25pm - Open: a failed run explains nothing, and the stderr is lost
+
+A real codex turn failed once with `codex exited with exit status: 101` (Run #3). Three
+identical sends afterwards succeeded, so it was a transient codex crash, not the install.
+But the failure left no diagnostic anywhere: the transcript said only the exit status, the
+`runs` table is `id/thread_id/status/started_at/ended_at`, there is no log file in the data
+dir, and the app writes no tracing output. `HANDOVER` is the only place the shape of it
+survives.
+
+It reproduces without codex: launch the app with
+`T3_CODEX_BIN=/tmp/fakebin/codex-fail`, where that script prints one line to stderr and
+exits 101. The run fails with the same bare message. The stderr capture that should supply
+the reason looks correct on the page - `drain_stderr` reads to EOF and keeps a bounded tail,
+`finish_stderr` waits 2s for it, and the bail at `provider.rs:615` appends
+`; stderr: <tail>` when the tail is not empty - so the tail is arriving empty for a process
+that wrote one line and exited. Find out why before adding a second capture path: the next
+unit is to keep that tail with the run (`runs` has no column for it yet) and show it under
+the failed turn, which is what the display half in `workbench-desktop.rs` already expects.
+
+Related, and worth a line of its own: pointing `T3_CODEX_BIN` at a binary that fails
+*slowly* (prints, sleeps 2s, exits 101) does not fail the run at all - the app fell back to
+`codex` on PATH and the turn completed (79309 input tokens). A configured provider binary
+is being silently swapped when it does not answer quickly. That is a second way a run can
+say nothing about what it actually used.

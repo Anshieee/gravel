@@ -53,8 +53,24 @@ config="${XDG_CONFIG_HOME:-$HOME/.config}"
 apps="$data/applications"
 icons="$data/icons/hicolor/256x256/apps"
 
+# The client talks to a server. A packaged archive carries both binaries; the
+# client's managed local server is spawned from a sibling of this executable,
+# so the server has to land in the same directory or a fresh install has
+# nothing to talk to.
+server=""
+for candidate in "$here/bin/workbench" "$(dirname "$bin")/workbench" "$repo/target/release/workbench" "$repo/target/dev-fast/dev-fast/workbench"; do
+    if [ -x "$candidate" ]; then server="$candidate"; break; fi
+done
+
 mkdir -p "$prefix/bin" "$apps" "$icons" "$config"
 install -m 0755 "$bin" "$prefix/bin/gravel"
+if [ -n "$server" ]; then
+    install -m 0755 "$server" "$prefix/bin/workbench"
+else
+    echo "Note: no workbench server binary found beside the client. The app starts its" >&2
+    echo "own server with --managed-local and will not connect until one is on PATH" >&2
+    echo "or passed with --server-bin; build it with cargo build --release --bin workbench." >&2
+fi
 install -m 0644 "$desktop" "$apps/gravel.desktop"
 install -m 0644 "$icon" "$icons/gravel.png"
 
@@ -82,7 +98,8 @@ if command -v update-desktop-database >/dev/null 2>&1; then
 fi
 
 echo "Installed:"
-echo "  binary   $prefix/bin/gravel"
+echo "  binary   $prefix/bin/gravel
+  server   ${server:-none (see the note above)}"
 echo "  entry    $apps/gravel.desktop"
 echo "  icon     $icons/gravel.png"
 echo "  schemes  gravel:// and t3code:// -> gravel.desktop"

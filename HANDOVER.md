@@ -1,5 +1,37 @@
 # Handover
 
+## Run 60 (Dec 21, midday): a first hour with the installed app, and the two dead ends in it
+
+The tarball was unpacked and installed the way a person would: `dist/gravel-0.1.0-aarch64-linux.tar.gz`,
+`install.sh --prefix`, a throwaway XDG dir, then the installed binary with a data directory
+that had never been used. Three things showed up, in the order a new user meets them.
+
+**The archive carries no server.** `bin/` holds `gravel` alone, and the desktop entry was
+`Exec=gravel %u`. The client's managed local server is spawned from a sibling of its own
+executable or from `PATH`, so an installed app had nothing to talk to: it points at
+`127.0.0.1:7878` and never starts anything there. `install.sh` now installs `workbench`
+when it sits beside the client, says what to do when it does not, and prints which server it
+installed; the entry is `Exec=gravel --managed-local %u`, so a launched app owns its server.
+Verified by installing into a throwaway prefix: both binaries land in `bin/` and the entry
+reads `Exec=gravel --managed-local %u`.
+
+**A fresh install could not add a project.** With no projects, the sidebar's per-project
+loop never runs, and the Add project form was drawn inside that loop: the folder button
+toggled a form that had nowhere to draw, and New thread answered "Add a project first."
+with nothing to click. A new user was stuck on an empty shell. The form now also draws when
+there are no projects - and it has to sit outside the thread-form branch to do so; the first
+attempt put it inside that branch and still drew nothing, which the capture caught before
+it was committed. The New thread line also names the folder button now. Run 472 shows the
+form open on a clean data directory.
+
+**The managed server outlives its client.** Start a client, quit it, start another with a
+different data directory: the app finds the first server on 7878, adopts it as "external;
+not owned, will not be stopped", gets a 401 from the token it does not have, and offers no
+Stop button because it does not own it. Recovery is manual. Not fixed, named here.
+
+Not yet walked in this pass: creating a thread, a real provider run, the terminal, an
+attachment, and closing and reopening the app. That is where the next pass starts.
+
 ## Run 59 (Dec 21, midday): the settings surface in German, and codex-app answers too
 
 `codex-app` (Codex with approvals) runs the same `codex` binary, so it shares the same

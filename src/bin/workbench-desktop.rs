@@ -91,6 +91,18 @@ use workbench::desktop_local::{
 };
 
 const DEFAULT_URL: &str = "http://127.0.0.1:7878";
+
+/// Port this app falls back to when the default one is held by a server it
+/// did not spawn. Derived from the data directory so the same install always
+/// lands on the same port and can re-adopt its own server after a restart.
+fn local_fallback_port(data_dir: &std::path::Path) -> u16 {
+    let mut hash: u64 = 0xcbf2_9ce4_8422_2325;
+    for byte in data_dir.display().to_string().as_bytes() {
+        hash ^= u64::from(*byte);
+        hash = hash.wrapping_mul(0x0000_0100_0000_01b3);
+    }
+    8800 + (hash % 200) as u16
+}
 /// Mirrors the server's prompt size limit (`MAX_PROMPT` in `server.rs`).
 const MAX_PROMPT_BYTES: usize = 60_000;
 /// Upper bound on a single API response body the desktop will parse.
@@ -4723,6 +4735,8 @@ struct DesktopApp {
     // Managed local server (session-only enable flag; no persisted
     // setting and no relaunch-on-toggle, unlike upstream).
     local_enabled: bool,
+    /// Managed starts that had to move off a port another server owned.
+    local_port_fallbacks: u8,
     local_status: LocalStatus,
     local_server: Option<ManagedLocalServer>,
     local_server_bin: Option<PathBuf>,
@@ -5046,6 +5060,7 @@ impl DesktopApp {
             desk: DesktopSettings::load(),
             expanded_messages: std::collections::HashSet::new(),
             local_enabled: managed_local,
+            local_port_fallbacks: 0,
             local_status: LocalStatus::NotStarted,
             local_server: None,
             local_server_bin: server_bin,
@@ -5400,6 +5415,48 @@ impl DesktopApp {
             self.local_data_dir.clone(),
             &origin,
         )
+    }
+
+    /// A managed-local app that adopted a server it did not spawn has no
+    /// way in: the only token it holds belongs to its own data directory,
+    /// so Connect can answer nothing but 401 and retrying never clears it.
+    /// Move to a port derived from the data directory, where this app can
+    /// run (or re-adopt) its own server, instead of leaving the person
+    /// stuck. Derived rather than random so a restart reuses the server the
+    /// previous session left running.
+    fn retry_on_adopted_server(&mut self, message: &str, ctx: &egui::Context) -> bool {
+        if !self.local_enabled
+            || !matches!(self.local_status, LocalStatus::External(_))
+            || self.local_port_fallbacks >= 4
+            || !message.contains("401")
+        {
+            return false;
+        }
+        let next = format!(
+            "http://127.0.0.1:{}",
+            local_fallback_port(&self.local_data_dir)
+        );
+        if self.server_url.trim_end_matches('/') == next {
+            return false;
+        }
+        let adopted = self.server_url.trim_end_matches('/').to_owned();
+        self.local_port_fallbacks += 1;
+        self.server_url = next.clone();
+        self.token_path = self
+            .local_data_dir
+            .join("access-token")
+            .display()
+            .to_string();
+        self.typed_token.clear();
+        self.origin = None;
+        self.token = None;
+        self.local_status = LocalStatus::NotStarted;
+        self.error = None;
+        self.notice = Some(format!(
+            "Another server was already using {adopted} and it belongs to a different data directory, so this app cannot sign in to it. Running its own server on {next} instead."
+        ));
+        self.start_local(ctx);
+        true
     }
 
     fn start_local(&mut self, ctx: &egui::Context) {
@@ -6411,6 +6468,9 @@ impl DesktopApp {
                         }
                         Err(message) => {
                             self.connected = false;
+                            if self.retry_on_adopted_server(&message, ctx) {
+                                continue;
+                            }
                             self.set_error(message);
                         }
                     }

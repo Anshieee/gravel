@@ -26,11 +26,19 @@ form open on a clean data directory.
 
 **The managed server outlives its client.** Start a client, quit it, start another with a
 different data directory: the app finds the first server on 7878, adopts it as "external;
-not owned, will not be stopped", gets a 401 from the token it does not have, and offers no
-Stop button because it does not own it. Recovery is manual. Not fixed, named here.
+not owned, will not be stopped", and gets a 401 from the token it does not have. Fixed in
+run 59: when a managed start adopts a server it did not spawn and Connect comes back 401,
+the app moves to a port derived from its own data directory (8800-8999, so a restart lands
+on the same one) and runs its own server there. Driven with two data directories: the
+second app connected on 8827 instead of sitting on the 401. The first server is still left
+running, unowned, when its client quits - stopping it is a separate gap.
 
-Not yet walked in this pass: creating a thread, a real provider run, the terminal, an
-attachment, and closing and reopening the app. That is where the next pass starts.
+Walked in this pass, on the installed tarball with a never-used data directory: clean start,
+add project, create thread, a real codex run (prompt answered "ready", turn completed,
+15799 in / 5 out tokens), the one-off command box, and the interactive terminal (Running,
+live prompt in the project directory). Not yet walked: attaching a file, and quitting and
+reopening the app. Raw provider stderr still prints in the transcript and is the next thing
+that reads as unfinished.
 
 ## Run 59 (Dec 21, midday): the settings surface in German, and codex-app answers too
 

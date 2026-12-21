@@ -1,5 +1,32 @@
 # Handover
 
+## Run 44 (Dec 21, morning): deep links, through the instance socket
+
+`gravel --open gravel://thread/3` (also `t3code://thread/3`, a bare `thread/3`, and the
+`WORKBENCH_OPEN` environment variable) opens that thread. With no instance running the app
+starts on it; with one already running the link travels down the same `instance.sock` the
+single-instance work introduced, and the open window switches thread and comes forward while
+the second process prints which thread it opened and exits.
+
+The protocol is one line of text on the socket - `raise` or `open <id>` - so the two
+behaviours share one path. A link arriving while the app runs is applied on the next frame
+through the same `select_thread` a sidebar click uses, so drafts, history and the workspace
+tabs behave exactly as they do for a click.
+
+Driven (run 44): a cold launch with `--open gravel://thread/3` logged `instance: opening
+thread 3`; a second launch with `--open t3code://thread/1` printed "Gravel is already running;
+opened thread 1 in it.", exited 0, and the running window logged the message, opened thread 1
+and raised itself - the screenshot shows Thread #1 "Markdown parity" in the window that had
+been on thread 3.
+
+One bug worth keeping: the socket read used a zero-filled buffer as the whole message, so
+`open 1` arrived as `open 1` followed by NULs. The id failed to parse while the raise still
+happened, which looked like a link that half-worked. Only the bytes actually read are used now.
+
+What is not done, and would be needed for real OS-level links: registering the URL scheme
+with the desktop (a `.desktop` entry or Windows registry key) so a `gravel://` link in a
+browser reaches the binary at all. The app side of the link is complete; the OS side belongs
+with packaging.
 ## Run 43 (Dec 21, early): one instance per data directory
 
 T3's shell is a single instance: a second launch brings the open window forward instead of

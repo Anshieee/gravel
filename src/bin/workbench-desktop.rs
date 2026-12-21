@@ -136,6 +136,11 @@ struct Cli {
     /// per-user Workbench data directory.
     #[arg(long, env = "WORKBENCH_DATA_DIR")]
     data_dir: Option<PathBuf>,
+    /// A deep link to open: `gravel://thread/<id>`, `t3code://thread/<id>` or a
+    /// bare `thread/<id>`. With an instance already running the link is handed
+    /// to it and this process exits.
+    #[arg(long, env = "WORKBENCH_OPEN")]
+    open: Option<String>,
     /// Start the managed local server at launch when the server URL is
     /// loopback HTTP; an already-running server is adopted, not owned.
     /// Remote/HTTPS URLs are unaffected (plain Connect).
@@ -265,8 +270,17 @@ fn main() -> Result<()> {
     // One instance per data directory, the way T3's shell behaves: a second
     // launch asks the window that is already open to come forward and exits,
     // instead of starting a second copy over the same data.
-    if claim_instance(&data_dir) == InstanceClaim::Raised {
-        println!("Gravel is already running; asked the open window to come forward.");
+    let open = cli.open.as_deref().and_then(parse_deep_link);
+    if let Some(thread_id) = open {
+        PENDING_OPEN_THREAD.store(thread_id, std::sync::atomic::Ordering::Relaxed);
+    }
+    if claim_instance(&data_dir, open) == InstanceClaim::Raised {
+        match open {
+            Some(thread_id) => {
+                println!("Gravel is already running; opened thread {thread_id} in it.")
+            }
+            None => println!("Gravel is already running; asked the open window to come forward."),
+        }
         return Ok(());
     }
 
@@ -366,6 +380,21 @@ fn main() -> Result<()> {
 /// Set by the instance listener when another launch asked this window to come
 /// forward. The UI thread takes it on its next frame.
 static RAISE_REQUESTED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+/// A thread a deep link asked for, applied on the next frame. Zero means none.
+static PENDING_OPEN_THREAD: std::sync::atomic::AtomicI64 = std::sync::atomic::AtomicI64::new(0);
+
+/// The thread id in a deep link: `gravel://thread/3`, `t3code://thread/3` and a
+/// bare `thread/3` all read the same, and anything after `?` or `#` is ignored.
+fn parse_deep_link(link: &str) -> Option<i64> {
+    let rest = link.split_once("://").map_or(link, |(_, rest)| rest);
+    let rest = rest.trim_start_matches('/');
+    let rest = rest.split(['?', '#']).next().unwrap_or(rest);
+    let mut parts = rest.split('/');
+    if parts.next()? != "thread" {
+        return None;
+    }
+    parts.next()?.parse().ok()
+}
 /// The UI's context, so the instance listener can ask for a frame. Without this
 /// the request sat in the flag until some unrelated repaint, which on an idle
 /// window means never.
@@ -385,13 +414,17 @@ enum InstanceClaim {
 /// the process; a stale file left by a crash is removed before binding, and a
 /// directory that cannot be claimed at all lets the app run rather than
 /// refusing to start.
-fn claim_instance(data_dir: &std::path::Path) -> InstanceClaim {
+fn claim_instance(data_dir: &std::path::Path, open: Option<i64>) -> InstanceClaim {
     use std::io::{Read, Write};
     use std::os::unix::net::{UnixListener, UnixStream};
     let path = data_dir.join("instance.sock");
+    let message = match open {
+        Some(thread_id) => format!("open {thread_id}\n"),
+        None => "raise\n".to_owned(),
+    };
     let _ = std::fs::create_dir_all(data_dir);
     if let Ok(mut stream) = UnixStream::connect(&path) {
-        let _ = stream.write_all(b"raise\n");
+        let _ = stream.write_all(message.as_bytes());
         return InstanceClaim::Raised;
     }
     let _ = std::fs::remove_file(&path);
@@ -400,7 +433,7 @@ fn claim_instance(data_dir: &std::path::Path) -> InstanceClaim {
         Err(error) => {
             // Someone won the race between the connect and the bind.
             if let Ok(mut stream) = UnixStream::connect(&path) {
-                let _ = stream.write_all(b"raise\n");
+                let _ = stream.write_all(message.as_bytes());
                 return InstanceClaim::Raised;
             }
             eprintln!("instance: could not listen on {}: {error}", path.display());
@@ -410,16 +443,27 @@ fn claim_instance(data_dir: &std::path::Path) -> InstanceClaim {
     std::thread::spawn(move || {
         for stream in listener.incoming() {
             let Ok(mut stream) = stream else { continue };
-            let mut buffer = [0u8; 16];
-            let _ = stream.read(&mut buffer);
-            if buffer.starts_with(b"raise") {
-                if std::env::var_os("WB_INSTANCE_DEBUG").is_some() {
-                    eprintln!("instance: another launch asked this window to come forward");
+            let mut buffer = [0u8; 32];
+            // Only the bytes actually read: the buffer is zero-filled, and the
+            // trailing NULs made `open 3` unparseable while still raising the
+            // window, which looked like the link half-working.
+            let read = stream.read(&mut buffer).unwrap_or(0);
+            let text = String::from_utf8_lossy(&buffer[..read]).trim().to_owned();
+            if let Some(rest) = text.strip_prefix("open ") {
+                if let Ok(thread_id) = rest.trim().parse::<i64>() {
+                    PENDING_OPEN_THREAD.store(thread_id, std::sync::atomic::Ordering::Relaxed);
                 }
                 RAISE_REQUESTED.store(true, std::sync::atomic::Ordering::Relaxed);
-                if let Some(context) = APP_CONTEXT.get() {
-                    context.request_repaint();
-                }
+            } else if text.starts_with("raise") {
+                RAISE_REQUESTED.store(true, std::sync::atomic::Ordering::Relaxed);
+            } else {
+                continue;
+            }
+            if std::env::var_os("WB_INSTANCE_DEBUG").is_some() {
+                eprintln!("instance: another launch sent \"{text}\"");
+            }
+            if let Some(context) = APP_CONTEXT.get() {
+                context.request_repaint();
             }
         }
     });
@@ -15744,8 +15788,16 @@ impl egui_software_backend::App for DesktopApp {
     }
 
     fn ui(&mut self, ui: &mut egui::Ui, _backend: &mut egui_software_backend::SoftwareBackend) {
-        // Another launch asked this window to come forward.
+        // Another launch asked this window to come forward, and possibly asked
+        // for a particular thread - a deep link arriving while the app runs.
         let _ = APP_CONTEXT.set(ui.ctx().clone());
+        let open = PENDING_OPEN_THREAD.swap(0, std::sync::atomic::Ordering::Relaxed);
+        if open != 0 {
+            if std::env::var_os("WB_INSTANCE_DEBUG").is_some() {
+                eprintln!("instance: opening thread {open}");
+            }
+            self.select_thread(ui.ctx(), open);
+        }
         if RAISE_REQUESTED.swap(false, std::sync::atomic::Ordering::Relaxed) {
             if std::env::var_os("WB_INSTANCE_DEBUG").is_some() {
                 eprintln!("instance: raising the open window");

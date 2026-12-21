@@ -7902,7 +7902,7 @@ impl DesktopApp {
                                             .color(Color32::from_rgb(123, 113, 113)),
                                     );
                                 });
-                                ui.label(RichText::new("/").color(Color32::from_rgb(123, 113, 113)).size(type_scale::LEAD));
+                                ui.label(RichText::new("/").color(Color32::from_rgb(123, 113, 113)).size(type_scale::lead()));
                             }
                             let label = title.as_ref().map_or("Gravel", |thread| thread.title.as_str());
                             ui.add(egui::Label::new(RichText::new(label).font(t3_theme::medium(14.0)).color(p.text)).truncate());
@@ -8952,7 +8952,7 @@ impl DesktopApp {
                             ui.add_space(6.0);
                             ui.label(
                                 RichText::new("Settled")
-                                    .size(type_scale::CAPTION)
+                                    .size(type_scale::caption())
                                     .color(t3_theme::palette().text_muted),
                             );
                             for (id, title) in settled {
@@ -10209,7 +10209,7 @@ fn t3_message(
             toggle
         }
         "tool" | "status" => {
-            ui.label(RichText::new(text).monospace().size(type_scale::SMALL).color(pal.text_muted));
+            ui.label(RichText::new(text).monospace().size(type_scale::small()).color(pal.text_muted));
             false
         }
         "assistant" => {
@@ -10422,7 +10422,7 @@ fn t3_code_block(ui: &mut egui::Ui, code: &str, lang: &str, pal: &t3_theme::Pale
                 ui.label(
                     RichText::new(label)
                         .monospace()
-                        .size(type_scale::MICRO)
+                        .size(type_scale::micro())
                         .color(header_ink),
                 );
                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
@@ -10607,7 +10607,7 @@ fn t3_footer(
         ui.add_space(18.0);
         ui.horizontal(|ui| {
             if ui
-                .add(egui::Button::new(RichText::new("\u{2190}").size(type_scale::LEAD)).frame(false))
+                .add(egui::Button::new(RichText::new("\u{2190}").size(type_scale::lead())).frame(false))
                 .on_hover_text("Back to the thread")
                 .clicked()
             {
@@ -10621,7 +10621,7 @@ fn t3_footer(
             );
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                 if ui
-                    .add(egui::Button::new(RichText::new("Refresh").size(type_scale::SMALL)).frame(false))
+                    .add(egui::Button::new(RichText::new("Refresh").size(type_scale::small())).frame(false))
                     .clicked()
                     && let Some(thread_id) = self.selected_thread
                 {
@@ -10633,17 +10633,17 @@ fn t3_footer(
         if let Some(error) = self.forge_reviews_error.clone() {
             ui.label(
                 RichText::new("This thread's forge could not be read.")
-                    .size(type_scale::BODY)
+                    .size(type_scale::body())
                     .color(pal.text),
             );
             ui.add_space(4.0);
-            ui.label(RichText::new(error).size(type_scale::CAPTION).color(pal.text_muted));
+            ui.label(RichText::new(error).size(type_scale::caption()).color(pal.text_muted));
             return;
         }
         if self.forge_reviews.is_empty() {
             ui.label(
                 RichText::new("No open pull requests for this thread.")
-                    .size(type_scale::BODY)
+                    .size(type_scale::body())
                     .color(pal.text_muted),
             );
             return;
@@ -10711,7 +10711,7 @@ fn t3_footer(
         ui.add_space(18.0);
         ui.horizontal(|ui| {
             if ui
-                .add(egui::Button::new(RichText::new("\u{2190}").size(type_scale::LEAD)).frame(false))
+                .add(egui::Button::new(RichText::new("\u{2190}").size(type_scale::lead())).frame(false))
                 .on_hover_text("Back to the thread")
                 .clicked()
             {
@@ -10725,7 +10725,7 @@ fn t3_footer(
             );
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                 if ui
-                    .add(egui::Button::new(RichText::new("Refresh").size(type_scale::SMALL)).frame(false))
+                    .add(egui::Button::new(RichText::new("Refresh").size(type_scale::small())).frame(false))
                     .clicked()
                     && let Some(thread_id) = self.selected_thread
                 {
@@ -10737,17 +10737,17 @@ fn t3_footer(
         if let Some(error) = self.forge_issues_error.clone() {
             ui.label(
                 RichText::new("This thread's forge could not be read.")
-                    .size(type_scale::BODY)
+                    .size(type_scale::body())
                     .color(pal.text),
             );
             ui.add_space(4.0);
-            ui.label(RichText::new(error).size(type_scale::CAPTION).color(pal.text_muted));
+            ui.label(RichText::new(error).size(type_scale::caption()).color(pal.text_muted));
             return;
         }
         if self.forge_issues.is_empty() {
             ui.label(
                 RichText::new("No issues linked to this thread.")
-                    .size(type_scale::BODY)
+                    .size(type_scale::body())
                     .color(pal.text_muted),
             );
             return;
@@ -10819,7 +10819,7 @@ fn t3_footer(
                     if ui
                         .put(
                             link_rect,
-                            egui::Button::new(RichText::new("Link").size(type_scale::CAPTION)).frame(false),
+                            egui::Button::new(RichText::new("Link").size(type_scale::caption())).frame(false),
                         )
                         .clicked()
                         && let Some(thread_id) = self.selected_thread
@@ -10856,7 +10856,7 @@ fn t3_footer(
         ui.add_space(18.0);
         ui.horizontal(|ui| {
             if ui
-                .add(egui::Button::new(RichText::new("\u{2190}").size(type_scale::LEAD)).frame(false))
+                .add(egui::Button::new(RichText::new("\u{2190}").size(type_scale::lead())).frame(false))
                 .on_hover_text("Back to the thread")
                 .clicked()
             {
@@ -11009,7 +11009,7 @@ fn t3_footer(
         if ui
             .checkbox(
                 &mut in_app,
-                RichText::new("In-app notifications").size(type_scale::BODY),
+                RichText::new("In-app notifications").size(type_scale::body()),
             )
             .changed()
         {
@@ -11026,7 +11026,7 @@ fn t3_footer(
         ui.add_space(2.0);
         ui.label(
             RichText::new("Show agent notifications in the app and badge the inbox.")
-                .size(type_scale::SMALL)
+                .size(type_scale::small())
                 .color(pal.text_muted),
         );
         ui.add_space(14.0);
@@ -11037,7 +11037,7 @@ fn t3_footer(
         ui.label(RichText::new("Sidebar").strong());
         ui.add_space(6.0);
         ui.horizontal(|ui| {
-            ui.label(RichText::new("Project order").size(type_scale::BODY).color(pal.text));
+            ui.label(RichText::new("Project order").size(type_scale::body()).color(pal.text));
             ui.add_space(12.0);
             let current = match self.desk.sidebar_project_sort.as_str() {
                 "created_at" => "Created at",
@@ -11064,7 +11064,7 @@ fn t3_footer(
         ui.add_space(4.0);
         ui.label(
             RichText::new("Order of projects in the sidebar project picker and command palette.")
-                .size(type_scale::SMALL)
+                .size(type_scale::small())
                 .color(pal.text_muted),
         );
         ui.add_space(14.0);
@@ -11076,7 +11076,7 @@ fn t3_footer(
         if ui
             .checkbox(
                 &mut confirm_unpin,
-                RichText::new("Confirm thread unpinning").size(type_scale::META),
+                RichText::new("Confirm thread unpinning").size(type_scale::meta()),
             )
             .changed()
         {
@@ -11086,7 +11086,7 @@ fn t3_footer(
         ui.add_space(2.0);
         ui.label(
             RichText::new("Ask before unpinning a thread from the pinned section.")
-                .size(type_scale::LABEL)
+                .size(type_scale::label())
                 .color(pal.text_muted),
         );
         ui.add_space(8.0);
@@ -11094,7 +11094,7 @@ fn t3_footer(
         if ui
             .checkbox(
                 &mut confirm_archive,
-                RichText::new("Archive confirmation").size(type_scale::META),
+                RichText::new("Archive confirmation").size(type_scale::meta()),
             )
             .changed()
         {
@@ -11104,7 +11104,7 @@ fn t3_footer(
         ui.add_space(2.0);
         ui.label(
             RichText::new("Require a second click on the inline archive action before a thread is archived.")
-                .size(type_scale::LABEL)
+                .size(type_scale::label())
                 .color(pal.text_muted),
         );
         ui.add_space(14.0);
@@ -11112,7 +11112,7 @@ fn t3_footer(
         ui.label(RichText::new("Display").strong());
         ui.add_space(6.0);
         ui.horizontal(|ui| {
-            ui.label(RichText::new("Language").size(type_scale::BODY).color(pal.text));
+            ui.label(RichText::new("Language").size(type_scale::body()).color(pal.text));
             ui.add_space(12.0);
             let current_text = if workbench::i18n::is_supported(&self.language_setting) {
                 workbench::i18n::native_language_name(&self.language_setting)
@@ -11156,13 +11156,13 @@ fn t3_footer(
         ui.add_space(4.0);
         ui.label(
             RichText::new("System default follows your OS language.")
-                .size(type_scale::SMALL)
+                .size(type_scale::small())
                 .color(pal.text_muted),
         );
         ui.add_space(12.0);
         // T3's `timestampFormat`, under General > Display beside the language.
         ui.horizontal(|ui| {
-            ui.label(RichText::new("Time format").size(type_scale::BODY).color(pal.text));
+            ui.label(RichText::new("Time format").size(type_scale::body()).color(pal.text));
             ui.add_space(12.0);
             let current = match self.desk.timestamp_format.as_str() {
                 "12-hour" => "12-hour",
@@ -11189,7 +11189,7 @@ fn t3_footer(
         ui.add_space(4.0);
         ui.label(
             RichText::new("System default follows your browser or OS clock preference.")
-                .size(type_scale::SMALL)
+                .size(type_scale::small())
                 .color(pal.text_muted),
         );
         ui.add_space(14.0);
@@ -11206,7 +11206,7 @@ fn t3_footer(
             .filter(|entry| !self.desk.hidden_nav_entries.iter().any(|hidden| hidden == *entry))
             .count();
         ui.horizontal(|ui| {
-            ui.label(RichText::new("Navigation entries").size(type_scale::BODY).color(pal.text));
+            ui.label(RichText::new("Navigation entries").size(type_scale::body()).color(pal.text));
             ui.add_space(12.0);
             // A menu button, not a ComboBox: this build's ComboBox popups do
             // not open on a click (the Language row and every other ComboBox in
@@ -11244,7 +11244,7 @@ fn t3_footer(
             if !self.desk.hidden_nav_entries.is_empty()
                 && ui
                     .add(
-                        egui::Button::new(RichText::new("Show all").size(type_scale::SMALL))
+                        egui::Button::new(RichText::new("Show all").size(type_scale::small()))
                             .fill(Color32::TRANSPARENT)
                             .stroke(egui::Stroke::NONE),
                     )
@@ -11259,7 +11259,7 @@ fn t3_footer(
             RichText::new(
                 "Choose which links appear in the sidebar. Settings always stays visible. Saved on this device.",
             )
-            .size(type_scale::SMALL)
+            .size(type_scale::small())
             .color(pal.text_muted),
         );
     }
@@ -11274,14 +11274,14 @@ fn t3_footer(
         ui.add_space(4.0);
         ui.label(
             RichText::new("Choose a project to manage its name, icon, checkouts and actions.")
-                .size(type_scale::SMALL)
+                .size(type_scale::small())
                 .color(pal.text_muted),
         );
         ui.add_space(14.0);
         if self.projects.is_empty() {
             ui.label(
                 RichText::new("No projects yet. Add one from the sidebar.")
-                    .size(type_scale::META)
+                    .size(type_scale::meta())
                     .color(pal.text_muted),
             );
             return;
@@ -11291,7 +11291,7 @@ fn t3_footer(
             ui.label(RichText::new(&project.name).strong());
             ui.label(
                 RichText::new(&project.path)
-                    .size(type_scale::LABEL)
+                    .size(type_scale::label())
                     .color(pal.text_muted),
             );
             ui.add_space(8.0);
@@ -11301,7 +11301,7 @@ fn t3_footer(
             ui.add_space(2.0);
             ui.label(
                 RichText::new("Deletes the project entry and its threads. Files on disk are not touched.")
-                    .size(type_scale::SMALL)
+                    .size(type_scale::small())
                     .color(pal.text_muted),
             );
             ui.add_space(6.0);
@@ -11310,7 +11310,7 @@ fn t3_footer(
                 !busy,
                 egui::Button::new(
                     RichText::new("Remove project")
-                        .size(type_scale::META)
+                        .size(type_scale::meta())
                         .color(Color32::from_rgb(185, 28, 28)),
                 )
                 .fill(Color32::TRANSPARENT)
@@ -11353,7 +11353,7 @@ fn t3_footer(
             .default_width(300.0)
             .open(&mut open)
             .show(ctx, |ui| {
-                ui.label(RichText::new("Provider").size(type_scale::SMALL).color(pal.text_muted));
+                ui.label(RichText::new("Provider").size(type_scale::small()).color(pal.text_muted));
                 // T3 lists providers in a menu. Drawn as a column here the
                 // eleven rows pushed the window past the top of the screen, so
                 // the list is a dropdown and the window keeps its height.
@@ -11392,7 +11392,7 @@ fn t3_footer(
                     self.settings_provider = provider_id;
                 }
                 ui.add_space(6.0);
-                ui.label(RichText::new("Model").size(type_scale::SMALL).color(pal.text_muted));
+                ui.label(RichText::new("Model").size(type_scale::small()).color(pal.text_muted));
                 let models = self
                     .providers
                     .iter()
@@ -11402,7 +11402,7 @@ fn t3_footer(
                 if models.is_empty() {
                     ui.label(
                         RichText::new("This provider lists no models; enter an identifier.")
-                            .size(type_scale::SMALL)
+                            .size(type_scale::small())
                             .color(pal.text_muted),
                     );
                 }
@@ -11427,7 +11427,7 @@ fn t3_footer(
                 // T3 puts the model's reasoning levels in a column under the
                 // header that names it; the server accepts exactly these four.
                 ui.add_space(6.0);
-                ui.label(RichText::new("Effort").size(type_scale::SMALL).color(pal.text_muted));
+                ui.label(RichText::new("Effort").size(type_scale::small()).color(pal.text_muted));
                 ui.horizontal_wrapped(|ui| {
                     for (value, label) in [
                         ("", "Default"),
@@ -11524,7 +11524,7 @@ fn t3_footer(
                         !busy,
                         egui::Button::new(
                             RichText::new("Remove project")
-                                .size(type_scale::META)
+                                .size(type_scale::meta())
                                 .color(Color32::from_rgb(185, 28, 28)),
                         )
                         .fill(Color32::TRANSPARENT)
@@ -11557,14 +11557,14 @@ fn t3_footer(
         ui.add_space(4.0);
         ui.label(
             RichText::new("A task runs a prompt on a schedule, in a project checkout or a new worktree, and shows up in the sidebar as a thread when it runs.")
-                .size(type_scale::SMALL)
+                .size(type_scale::small())
                 .color(pal.text_muted),
         );
         ui.add_space(10.0);
         if ui
             .add_enabled(
                 !self.busy("schedules"),
-                egui::Button::new(RichText::new("Refresh").size(type_scale::META)),
+                egui::Button::new(RichText::new("Refresh").size(type_scale::meta())),
             )
             .clicked()
         {
@@ -11623,7 +11623,7 @@ fn t3_footer(
         if ui
             .add_enabled(
                 thread_id.is_some() && !prompt.is_empty() && !self.busy("schedule_create"),
-                egui::Button::new(RichText::new("Create task").size(type_scale::META)),
+                egui::Button::new(RichText::new("Create task").size(type_scale::meta())),
             )
             .clicked()
         {
@@ -11650,7 +11650,7 @@ fn t3_footer(
             ui.add_space(2.0);
             ui.label(
                 RichText::new("A task runs a prompt on a schedule, in a project checkout or a new worktree, and shows up in the sidebar as a thread when it runs.")
-                    .size(type_scale::SMALL)
+                    .size(type_scale::small())
                     .color(pal.text_muted),
             );
             return;
@@ -11666,7 +11666,7 @@ fn t3_footer(
             if !row.project_name.trim().is_empty() {
                 ui.label(
                     RichText::new(&row.project_name)
-                        .size(type_scale::LABEL)
+                        .size(type_scale::label())
                         .color(pal.text_muted),
                 );
             }
@@ -11695,14 +11695,14 @@ fn t3_footer(
             let state = if row.enabled { "" } else { " · paused" };
             ui.label(
                 RichText::new(format!("{cadence}{next}{runs}{state}"))
-                    .size(type_scale::SMALL)
+                    .size(type_scale::small())
                     .color(pal.text),
             );
             if !row.prompt.trim().is_empty() {
                 let prompt = row.prompt.lines().next().unwrap_or_default().trim();
                 ui.label(
                     RichText::new(prompt)
-                        .size(type_scale::LABEL)
+                        .size(type_scale::label())
                         .color(pal.text_muted),
                 );
             }
@@ -11712,7 +11712,7 @@ fn t3_footer(
                     && ui
                         .add_enabled(
                             !self.busy("schedule_stop"),
-                            egui::Button::new(RichText::new("Pause").size(type_scale::SMALL)),
+                            egui::Button::new(RichText::new("Pause").size(type_scale::small())),
                         )
                         .clicked()
                 {
@@ -11729,7 +11729,7 @@ fn t3_footer(
                 if ui
                     .add_enabled(
                         !self.busy("schedule_runs"),
-                        egui::Button::new(RichText::new("Show runs").size(type_scale::SMALL)),
+                        egui::Button::new(RichText::new("Show runs").size(type_scale::small())),
                     )
                     .clicked()
                 {
@@ -11742,7 +11742,7 @@ fn t3_footer(
                     if runs.is_empty() {
                         ui.label(
                             RichText::new("This task has not run yet.")
-                                .size(type_scale::LABEL)
+                                .size(type_scale::label())
                                 .color(pal.text_muted),
                         );
                     }
@@ -11754,7 +11754,7 @@ fn t3_footer(
                         };
                         ui.label(
                             RichText::new(format!("queued prompt {} · {when}", run.prompt_id))
-                                .size(type_scale::LABEL)
+                                .size(type_scale::label())
                                 .color(pal.text_muted),
                         );
                     }
@@ -11790,7 +11790,7 @@ fn t3_footer(
         ui.add_space(4.0);
         ui.label(
             RichText::new("Features still in beta on this server.")
-                .size(type_scale::SMALL)
+                .size(type_scale::small())
                 .color(pal.text_muted),
         );
         ui.add_space(10.0);
@@ -11809,17 +11809,17 @@ fn t3_footer(
             .unwrap_or(false);
         let before = guest_links;
         ui.add_enabled_ui(!self.busy("settings") && self.server_settings.is_some(), |ui| {
-            ui.checkbox(&mut guest_links, RichText::new("Guest links").size(type_scale::BODY));
+            ui.checkbox(&mut guest_links, RichText::new("Guest links").size(type_scale::body()));
         });
         ui.add_space(2.0);
         ui.label(
             RichText::new("Share a thread with a guest who watches it live in a browser and sends messages you approve.")
-                .size(type_scale::SMALL)
+                .size(type_scale::small())
                 .color(pal.text_muted),
         );
         ui.label(
             RichText::new("T3 sends guests through T3 Connect. This build serves the guest page from this host directly.")
-                .size(type_scale::LABEL)
+                .size(type_scale::label())
                 .color(pal.text_muted),
         );
         if guest_links != before {
@@ -11846,7 +11846,7 @@ fn t3_footer(
             RichText::new(
                 "What this environment shows T3 Connect, and what T3 Connect can see of it.",
             )
-            .size(type_scale::SMALL)
+            .size(type_scale::small())
             .color(pal.text_muted),
         );
         ui.add_space(10.0);
@@ -11854,7 +11854,7 @@ fn t3_footer(
             if ui
                 .add_enabled(
                     !self.busy("connect"),
-                    egui::Button::new(RichText::new("Refresh").size(type_scale::META)),
+                    egui::Button::new(RichText::new("Refresh").size(type_scale::meta())),
                 )
                 .clicked()
             {
@@ -11863,7 +11863,7 @@ fn t3_footer(
             if ui
                 .add_enabled(
                     !self.busy("connect"),
-                    egui::Button::new(RichText::new("Check reachability").size(type_scale::META)),
+                    egui::Button::new(RichText::new("Check reachability").size(type_scale::meta())),
                 )
                 .clicked()
             {
@@ -11897,17 +11897,17 @@ fn t3_footer(
                 .get("cloudUserId")
                 .and_then(|v| v.as_str())
                 .unwrap_or("this account");
-            ui.label(RichText::new(format!("Linked as {who}.")).size(type_scale::META).color(pal.text));
+            ui.label(RichText::new(format!("Linked as {who}.")).size(type_scale::meta()).color(pal.text));
         } else if linkable {
             ui.label(
                 RichText::new("Not linked. This host can link, and linking is not done here yet.")
-                    .size(type_scale::META)
+                    .size(type_scale::meta())
                     .color(pal.text),
             );
         } else {
             ui.label(
                 RichText::new("Not linked. Linking is not available on this host: there is no hosted account to link to, so this page does not offer a Link button.")
-                    .size(type_scale::META)
+                    .size(type_scale::meta())
                     .color(pal.text),
             );
         }
@@ -11917,7 +11917,7 @@ fn t3_footer(
                 Some(url) => format!("Relay: {url}"),
                 None => "Relay: none configured on this host.".to_string(),
             })
-            .size(type_scale::SMALL)
+            .size(type_scale::small())
             .color(pal.text_muted),
         );
         ui.add_space(12.0);
@@ -11935,7 +11935,7 @@ fn t3_footer(
                 if !checked.is_empty() {
                     head.push_str(&format!(" · checked {checked}"));
                 }
-                ui.label(RichText::new(head).size(type_scale::META).color(pal.text));
+                ui.label(RichText::new(head).size(type_scale::meta()).color(pal.text));
                 for (key, label) in [
                     ("cause", "Cause"),
                     ("reason", "Reason"),
@@ -11945,7 +11945,7 @@ fn t3_footer(
                     if let Some(value) = reach.get(key).and_then(|v| v.as_str()) {
                         ui.label(
                             RichText::new(format!("{label}: {value}"))
-                                .size(type_scale::LABEL)
+                                .size(type_scale::label())
                                 .color(pal.text_muted),
                         );
                     }
@@ -11954,7 +11954,7 @@ fn t3_footer(
             None => {
                 ui.label(
                     RichText::new("Not checked yet. Check reachability asks this host whether T3 Connect can reach it.")
-                        .size(type_scale::SMALL)
+                        .size(type_scale::small())
                         .color(pal.text_muted),
                 );
             }
@@ -11975,11 +11975,11 @@ fn t3_footer(
         ui.add_enabled_ui(!self.busy("connect") && self.connect_link.is_some(), |ui| {
             ui.checkbox(
                 &mut publish,
-                RichText::new("Publish agent activity").size(type_scale::META),
+                RichText::new("Publish agent activity").size(type_scale::meta()),
             );
             ui.checkbox(
                 &mut hold,
-                RichText::new("Hold webhooks while offline").size(type_scale::META),
+                RichText::new("Hold webhooks while offline").size(type_scale::meta()),
             );
         });
         if (publish, hold) != (was_publish, was_hold) {
@@ -11997,13 +11997,13 @@ fn t3_footer(
         if self.connected {
             ui.label(
                 RichText::new(format!("Connected to {origin}."))
-                    .size(type_scale::META)
+                    .size(type_scale::meta())
                     .color(pal.text),
             );
         } else {
             ui.label(
                 RichText::new(format!("Not connected to {origin}."))
-                    .size(type_scale::META)
+                    .size(type_scale::meta())
                     .color(pal.text),
             );
         }
@@ -12012,10 +12012,10 @@ fn t3_footer(
             .map(|at| at.elapsed().as_secs())
             .map(|secs| format!("last thread update {secs}s ago"))
             .unwrap_or_else(|| "no thread update yet".to_string());
-        ui.label(RichText::new(last).size(type_scale::LABEL).color(pal.text_muted));
+        ui.label(RichText::new(last).size(type_scale::label()).color(pal.text_muted));
         ui.label(
             RichText::new("Threads update by polling the thread snapshot. T3 runs them on a live event stream; this build does not, so this is the connection the app actually has.")
-                .size(type_scale::LABEL)
+                .size(type_scale::label())
                 .color(pal.text_muted),
         );
     }
@@ -12030,7 +12030,7 @@ fn t3_footer(
         ui.add_space(4.0);
         ui.label(
             RichText::new("Devices signed in to this server, and the pairing links that let another device sign in.")
-                .size(type_scale::SMALL)
+                .size(type_scale::small())
                 .color(pal.text_muted),
         );
         ui.add_space(10.0);
@@ -12038,7 +12038,7 @@ fn t3_footer(
             if ui
                 .add_enabled(
                     !self.busy("access"),
-                    egui::Button::new(RichText::new("Refresh").size(type_scale::META)),
+                    egui::Button::new(RichText::new("Refresh").size(type_scale::meta())),
                 )
                 .clicked()
             {
@@ -12059,28 +12059,28 @@ fn t3_footer(
         if self.devices.is_empty() {
             ui.label(
                 RichText::new("No devices are signed in.")
-                    .size(type_scale::SMALL)
+                    .size(type_scale::small())
                     .color(pal.text_muted),
             );
         }
         let devices = self.devices.clone();
         for device in devices {
             ui.horizontal(|ui| {
-                ui.label(RichText::new(&device.label).size(type_scale::BODY).color(pal.text));
+                ui.label(RichText::new(&device.label).size(type_scale::body()).color(pal.text));
                 ui.label(
                     RichText::new(format!(
                         "{} · last seen {}",
                         access_label(&device.access),
                         format_timestamp(device.last_seen_at)
                     ))
-                    .size(type_scale::LABEL)
+                    .size(type_scale::label())
                     .color(pal.text_muted),
                 );
                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                     if ui
                         .add_enabled(
                             !self.busy("revoke_device"),
-                            egui::Button::new(RichText::new("Revoke").size(type_scale::SMALL)),
+                            egui::Button::new(RichText::new("Revoke").size(type_scale::small())),
                         )
                         .clicked()
                     {
@@ -12105,28 +12105,28 @@ fn t3_footer(
         if self.pairings.is_empty() {
             ui.label(
                 RichText::new("No pairing links are open.")
-                    .size(type_scale::SMALL)
+                    .size(type_scale::small())
                     .color(pal.text_muted),
             );
         }
         let pairings = self.pairings.clone();
         for pairing in pairings {
             ui.horizontal(|ui| {
-                ui.label(RichText::new(&pairing.label).size(type_scale::BODY).color(pal.text));
+                ui.label(RichText::new(&pairing.label).size(type_scale::body()).color(pal.text));
                 ui.label(
                     RichText::new(format!(
                         "{} · expires {}",
                         access_label(&pairing.access),
                         format_timestamp(pairing.expires_at)
                     ))
-                    .size(type_scale::LABEL)
+                    .size(type_scale::label())
                     .color(pal.text_muted),
                 );
                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                     if ui
                         .add_enabled(
                             !self.busy("revoke_pairing"),
-                            egui::Button::new(RichText::new("Revoke").size(type_scale::SMALL)),
+                            egui::Button::new(RichText::new("Revoke").size(type_scale::small())),
                         )
                         .clicked()
                     {
@@ -12149,7 +12149,7 @@ fn t3_footer(
         ui.label(RichText::new("Create a pairing link").strong());
         ui.add_space(4.0);
         ui.horizontal(|ui| {
-            ui.label(RichText::new("Label").size(type_scale::META).color(pal.text));
+            ui.label(RichText::new("Label").size(type_scale::meta()).color(pal.text));
             ui.add(
                 egui::TextEdit::singleline(&mut self.pairing_label)
                     .desired_width(180.0)
@@ -12173,7 +12173,7 @@ fn t3_footer(
             if ui
                 .add_enabled(
                     !label.is_empty() && !self.busy("issue_pairing"),
-                    egui::Button::new(RichText::new("Create link").size(type_scale::META)),
+                    egui::Button::new(RichText::new("Create link").size(type_scale::meta())),
                 )
                 .clicked()
             {
@@ -12184,7 +12184,7 @@ fn t3_footer(
             ui.add_space(6.0);
             ui.label(
                 RichText::new(format!("Pairing code: {code}"))
-                    .size(type_scale::SMALL)
+                    .size(type_scale::small())
                     .color(pal.text),
             );
         }
@@ -12217,7 +12217,26 @@ fn t3_footer(
         ui.add_space(2.0);
         ui.label(
             RichText::new("Adjust the contrast of colors and borders across the interface.")
-                .size(type_scale::LABEL)
+                .size(type_scale::label())
+                .color(pal.text_muted),
+        );
+        ui.add_space(14.0);
+        ui.label(RichText::new("Type size").strong());
+        ui.add_space(6.0);
+        ui.horizontal(|ui| {
+            for (label, percent) in [("Small", 90u32), ("Default", 100u32), ("Large", 110u32)] {
+                let selected = self.desk.type_scale_percent == percent;
+                if ui.selectable_label(selected, label).clicked() {
+                    self.desk.type_scale_percent = percent;
+                    t3_theme::set_type_scale_percent(percent);
+                    self.desk.save();
+                }
+            }
+        });
+        ui.add_space(2.0);
+        ui.label(
+            RichText::new("Scales every label, heading and line of text in the app together.")
+                .size(type_scale::small())
                 .color(pal.text_muted),
         );
         ui.add_space(14.0);
@@ -12235,7 +12254,7 @@ fn t3_footer(
         ui.add_space(2.0);
         ui.label(
             RichText::new("Higher values make menus, dialogs, and the composer more solid.")
-                .size(type_scale::LABEL)
+                .size(type_scale::label())
                 .color(pal.text_muted),
         );
         ui.add_space(14.0);
@@ -12257,7 +12276,7 @@ fn t3_footer(
         ui.add_space(2.0);
         ui.label(
             RichText::new("Set how fast panels open and close.")
-                .size(type_scale::LABEL)
+                .size(type_scale::label())
                 .color(pal.text_muted),
         );
         ui.add_space(14.0);
@@ -12265,7 +12284,7 @@ fn t3_footer(
         ui.add_space(4.0);
         ui.label(
             RichText::new("Light. The dark theme is not built in this version.")
-                .size(type_scale::BODY)
+                .size(type_scale::body())
                 .color(pal.text_muted),
         );
         ui.add_space(14.0);
@@ -12289,7 +12308,7 @@ fn t3_footer(
                 "Comfortable reads in T3's 733 px lane. Wide lets the transcript use the \
                  panel, up to 980 px.",
             )
-            .size(type_scale::BODY)
+            .size(type_scale::body())
             .color(pal.text_muted),
         );
         ui.add_space(14.0);
@@ -12299,7 +12318,7 @@ fn t3_footer(
         let compact = self.desk.sidebar_row_layout == "compact";
         ui.horizontal(|ui| {
             if ui
-                .selectable_label(!compact, RichText::new("Comfortable").size(type_scale::META))
+                .selectable_label(!compact, RichText::new("Comfortable").size(type_scale::meta()))
                 .clicked()
                 && compact
             {
@@ -12307,7 +12326,7 @@ fn t3_footer(
                 self.desk.save();
             }
             if ui
-                .selectable_label(compact, RichText::new("Compact").size(type_scale::META))
+                .selectable_label(compact, RichText::new("Compact").size(type_scale::meta()))
                 .clicked()
                 && !compact
             {
@@ -12318,7 +12337,7 @@ fn t3_footer(
         ui.add_space(4.0);
         ui.label(
             RichText::new("Comfortable shows the environment line under each thread. Compact keeps the title alone.")
-                .size(type_scale::BODY)
+                .size(type_scale::body())
                 .color(pal.text_muted),
         );
         ui.add_space(14.0);
@@ -12328,7 +12347,7 @@ fn t3_footer(
         let bars = self.desk.effort_display == "bars";
         ui.horizontal(|ui| {
             if ui
-                .selectable_label(!bars, RichText::new("Label").size(type_scale::META))
+                .selectable_label(!bars, RichText::new("Label").size(type_scale::meta()))
                 .clicked()
                 && bars
             {
@@ -12336,7 +12355,7 @@ fn t3_footer(
                 self.desk.save();
             }
             if ui
-                .selectable_label(bars, RichText::new("Bars").size(type_scale::META))
+                .selectable_label(bars, RichText::new("Bars").size(type_scale::meta()))
                 .clicked()
                 && !bars
             {
@@ -12347,7 +12366,7 @@ fn t3_footer(
         ui.add_space(4.0);
         ui.label(
             RichText::new("The reasoning effort a thread runs at, written on the model chip as its name or as bars.")
-                .size(type_scale::BODY)
+                .size(type_scale::body())
                 .color(pal.text_muted),
         );
         ui.add_space(14.0);
@@ -12358,7 +12377,7 @@ fn t3_footer(
         if ui
             .checkbox(
                 &mut strip,
-                RichText::new("Keep composer context visible in active threads").size(type_scale::META),
+                RichText::new("Keep composer context visible in active threads").size(type_scale::meta()),
             )
             .changed()
         {
@@ -12368,7 +12387,7 @@ fn t3_footer(
         ui.add_space(2.0);
         ui.label(
             RichText::new("Keep branch and worktree controls below the composer after a thread starts.")
-                .size(type_scale::LABEL)
+                .size(type_scale::label())
                 .color(pal.text_muted),
         );
         ui.add_space(14.0);
@@ -12385,7 +12404,7 @@ fn t3_footer(
                 .split(',')
                 .any(|part| part.trim() == item);
             let mut next = enabled;
-            if ui.checkbox(&mut next, RichText::new(label).size(type_scale::META)).changed() {
+            if ui.checkbox(&mut next, RichText::new(label).size(type_scale::meta())).changed() {
                 let mut items: Vec<String> = self
                     .desk
                     .thread_details
@@ -12403,7 +12422,7 @@ fn t3_footer(
         ui.add_space(4.0);
         ui.label(
             RichText::new("The facts written under a thread's title.")
-                .size(type_scale::BODY)
+                .size(type_scale::body())
                 .color(pal.text_muted),
         );
     }
@@ -12443,7 +12462,7 @@ fn t3_footer(
         ui.add_space(4.0);
         ui.label(
             RichText::new("Enter sends on its own, or only with the modifier. Shift+Enter always breaks the line.")
-                .size(type_scale::SMALL)
+                .size(type_scale::small())
                 .color(pal.text_muted),
         );
         ui.add_space(14.0);
@@ -12475,7 +12494,7 @@ fn t3_footer(
         ui.add_space(4.0);
         ui.label(
             RichText::new("Queue follow-ups while the agent runs or steer the current run.")
-                .size(type_scale::SMALL)
+                .size(type_scale::small())
                 .color(pal.text_muted),
         );
         let _ = ctx;
@@ -12581,7 +12600,7 @@ fn shortcut_is_wired(command: &str) -> bool {
         ui.add_space(4.0);
         ui.label(
             RichText::new("Every shortcut the app resolves, defaults merged with your overrides.")
-                .size(type_scale::SMALL)
+                .size(type_scale::small())
                 .color(pal.text_muted),
         );
         ui.add_space(10.0);
@@ -12595,7 +12614,7 @@ fn shortcut_is_wired(command: &str) -> bool {
             } else {
                 ui.label(
                     RichText::new("No keybindings reported by the server.")
-                        .size(type_scale::BODY)
+                        .size(type_scale::body())
                         .color(pal.text_muted),
                 );
             }
@@ -12686,7 +12705,7 @@ fn shortcut_is_wired(command: &str) -> bool {
             ui.add_space(6.0);
             ui.label(
                 RichText::new(Self::KEYBINDING_GROUPS[index])
-                    .size(type_scale::SMALL)
+                    .size(type_scale::small())
                     .color(pal.text_muted),
             );
             ui.add_space(2.0);
@@ -12697,23 +12716,23 @@ fn shortcut_is_wired(command: &str) -> bool {
                         egui::vec2(240.0, 18.0),
                         egui::Layout::left_to_right(egui::Align::Center),
                         |ui| {
-                            ui.label(RichText::new(label).size(type_scale::BODY).color(pal.text));
+                            ui.label(RichText::new(label).size(type_scale::body()).color(pal.text));
                         },
                     );
                     ui.allocate_ui_with_layout(
                         egui::vec2(150.0, 18.0),
                         egui::Layout::left_to_right(egui::Align::Center),
                         |ui| {
-                            ui.label(RichText::new(shortcut).size(type_scale::SMALL).monospace().color(pal.text));
+                            ui.label(RichText::new(shortcut).size(type_scale::small()).monospace().color(pal.text));
                         },
                     );
                     if !when.is_empty() {
-                        ui.label(RichText::new(when).size(type_scale::CAPTION).color(pal.text_muted));
+                        ui.label(RichText::new(when).size(type_scale::caption()).color(pal.text_muted));
                     }
                     if !wired {
                         ui.label(
                             RichText::new("not wired in this build")
-                                .size(type_scale::CAPTION)
+                                .size(type_scale::caption())
                                 .color(pal.text_muted),
                         );
                     }
@@ -12725,7 +12744,7 @@ fn shortcut_is_wired(command: &str) -> bool {
             ui.add_space(6.0);
             ui.label(
                 RichText::new("No shortcut matches that search.")
-                    .size(type_scale::BODY)
+                    .size(type_scale::body())
                     .color(pal.text_muted),
             );
         }
@@ -12741,7 +12760,7 @@ fn shortcut_is_wired(command: &str) -> bool {
         ui.add_space(4.0);
         ui.label(
             RichText::new("The server, its host and its live descendant processes, sampled on demand.")
-                .size(type_scale::SMALL)
+                .size(type_scale::small())
                 .color(pal.text_muted),
         );
         ui.add_space(8.0);
@@ -12750,7 +12769,7 @@ fn shortcut_is_wired(command: &str) -> bool {
             self.fetch_diagnostics(ctx);
         }
         if ui
-            .add(egui::Button::new(RichText::new("Refresh").size(type_scale::SMALL)))
+            .add(egui::Button::new(RichText::new("Refresh").size(type_scale::small())))
             .clicked()
         {
             self.fetch_diagnostics(ctx);
@@ -12761,7 +12780,7 @@ fn shortcut_is_wired(command: &str) -> bool {
                 ui.spinner();
             } else {
                 ui.label(
-                    RichText::new("No diagnostics yet.").size(type_scale::BODY).color(pal.text_muted),
+                    RichText::new("No diagnostics yet.").size(type_scale::body()).color(pal.text_muted),
                 );
             }
             return;
@@ -12818,10 +12837,10 @@ fn shortcut_is_wired(command: &str) -> bool {
                     egui::vec2(200.0, 18.0),
                     egui::Layout::left_to_right(egui::Align::Center),
                     |ui| {
-                        ui.label(RichText::new(label).size(type_scale::BODY).color(pal.text_muted));
+                        ui.label(RichText::new(label).size(type_scale::body()).color(pal.text_muted));
                     },
                 );
-                ui.label(RichText::new(value).size(type_scale::BODY).color(pal.text));
+                ui.label(RichText::new(value).size(type_scale::body()).color(pal.text));
             });
         }
         let processes = value
@@ -12833,7 +12852,7 @@ fn shortcut_is_wired(command: &str) -> bool {
             ui.add_space(6.0);
             ui.label(
                 RichText::new("No descendant processes are running.")
-                    .size(type_scale::BODY)
+                    .size(type_scale::body())
                     .color(pal.text_muted),
             );
             return;
@@ -12864,27 +12883,27 @@ fn shortcut_is_wired(command: &str) -> bool {
                     (
                         70.0,
                         RichText::new(pid.to_string())
-                            .size(type_scale::SMALL)
+                            .size(type_scale::small())
                             .monospace()
                             .color(pal.text_muted),
                     ),
                     (
                         70.0,
                         RichText::new(format!("{cpu:.1}%"))
-                            .size(type_scale::SMALL)
+                            .size(type_scale::small())
                             .monospace()
                             .color(pal.text),
                     ),
                     (
                         80.0,
                         RichText::new(format!("{:.0} MB", rss as f64 / 1_048_576.0))
-                            .size(type_scale::SMALL)
+                            .size(type_scale::small())
                             .monospace()
                             .color(pal.text),
                     ),
                     (
                         70.0,
-                        RichText::new(status).size(type_scale::SMALL).color(pal.text_muted),
+                        RichText::new(status).size(type_scale::small()).color(pal.text_muted),
                     ),
                 ] {
                     ui.allocate_ui_with_layout(
@@ -12895,7 +12914,7 @@ fn shortcut_is_wired(command: &str) -> bool {
                         },
                     );
                 }
-                ui.label(RichText::new(command).size(type_scale::SMALL).monospace().color(pal.text));
+                ui.label(RichText::new(command).size(type_scale::small()).monospace().color(pal.text));
             });
         }
     }
@@ -12913,7 +12932,7 @@ fn shortcut_is_wired(command: &str) -> bool {
             ui.add_space(18.0);
             ui.horizontal(|ui| {
                 if ui
-                    .add(egui::Button::new(RichText::new("\u{2190}").size(type_scale::LEAD)).frame(false))
+                    .add(egui::Button::new(RichText::new("\u{2190}").size(type_scale::lead())).frame(false))
                     .on_hover_text("Back to the thread")
                     .clicked()
                 {
@@ -12937,7 +12956,7 @@ fn shortcut_is_wired(command: &str) -> bool {
                 ui.label(RichText::new("No archived threads").font(t3_theme::medium(14.0)).color(pal.text));
                 ui.label(
                     RichText::new("Threads you archive stay here and can be restored at any time.")
-                        .size(type_scale::SMALL)
+                        .size(type_scale::small())
                         .color(pal.text_muted),
                 );
             });
@@ -13038,7 +13057,7 @@ fn shortcut_is_wired(command: &str) -> bool {
         ui.add_space(18.0);
         ui.horizontal(|ui| {
             if ui
-                .add(egui::Button::new(RichText::new("\u{2190}").size(type_scale::LEAD)).frame(false))
+                .add(egui::Button::new(RichText::new("\u{2190}").size(type_scale::lead())).frame(false))
                 .on_hover_text("Back to the thread")
                 .clicked()
             {
@@ -13062,7 +13081,7 @@ fn shortcut_is_wired(command: &str) -> bool {
                         .add(
                             egui::Button::new(
                                 RichText::new(label)
-                                    .size(type_scale::SMALL)
+                                    .size(type_scale::small())
                                     .color(if on { pal.text } else { pal.text_muted }),
                             )
                             .frame(on)
@@ -13090,7 +13109,7 @@ fn shortcut_is_wired(command: &str) -> bool {
                 } else {
                     "No usage recorded in this window."
                 })
-                .size(type_scale::BODY)
+                .size(type_scale::body())
                 .color(pal.text_muted),
             );
             return;
@@ -13121,7 +13140,7 @@ fn shortcut_is_wired(command: &str) -> bool {
                     format!("{} days", self.usage_days)
                 }
             ))
-            .size(type_scale::SMALL)
+            .size(type_scale::small())
             .color(pal.text_muted),
         );
         ui.add_space(18.0);
@@ -13142,7 +13161,7 @@ fn shortcut_is_wired(command: &str) -> bool {
             let tokens = entry.get("tokens").and_then(|v| v.as_i64()).unwrap_or(0);
             let share = if total > 0 { tokens as f32 / total as f32 } else { 0.0 };
             ui.horizontal(|ui| {
-                ui.label(RichText::new(name).size(type_scale::BODY).color(pal.text));
+                ui.label(RichText::new(name).size(type_scale::body()).color(pal.text));
                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                     ui.label(
                         RichText::new(format!(
@@ -13150,7 +13169,7 @@ fn shortcut_is_wired(command: &str) -> bool {
                             Self::format_tokens(tokens),
                             share * 100.0
                         ))
-                        .size(type_scale::SMALL)
+                        .size(type_scale::small())
                         .color(pal.text_muted),
                     );
                 });
@@ -13244,7 +13263,7 @@ fn shortcut_is_wired(command: &str) -> bool {
             RichText::new(
                 "This server does not report provider quotas, so there are no limit windows to show.",
             )
-            .size(type_scale::SMALL)
+            .size(type_scale::small())
             .color(pal.text_muted),
         );
         ui.add_space(16.0);
@@ -13272,10 +13291,10 @@ fn shortcut_is_wired(command: &str) -> bool {
                 ("Reasoning", reasoning),
             ] {
                 ui.vertical(|ui| {
-                    ui.label(RichText::new(label).size(type_scale::CAPTION).color(pal.text_muted));
+                    ui.label(RichText::new(label).size(type_scale::caption()).color(pal.text_muted));
                     ui.label(
                         RichText::new(Self::format_tokens(value))
-                            .size(type_scale::TITLE)
+                            .size(type_scale::title())
                             .color(pal.text),
                     );
                 });
@@ -13569,10 +13588,10 @@ fn shortcut_is_wired(command: &str) -> bool {
             ui.horizontal_wrapped(|ui| {
                 ui.label(
                     RichText::new("Guest link, good for 24 hours:")
-                        .size(type_scale::SMALL)
+                        .size(type_scale::small())
                         .color(t3_theme::palette().text_muted),
                 );
-                ui.label(RichText::new(&link).size(type_scale::SMALL).monospace());
+                ui.label(RichText::new(&link).size(type_scale::small()).monospace());
                 if ui.button("Copy link").clicked() {
                     ui.ctx().copy_text(link.clone());
                 }
@@ -14071,7 +14090,7 @@ fn shortcut_is_wired(command: &str) -> bool {
                         if self.forge_reviews.is_empty() {
                             ui.label(
                                 RichText::new("No open pull requests for this thread.")
-                                    .size(type_scale::BODY)
+                                    .size(type_scale::body())
                                     .color(t3_theme::palette().text_muted),
                             );
                         }
@@ -14094,7 +14113,7 @@ fn shortcut_is_wired(command: &str) -> bool {
                             if !parts.is_empty() {
                                 ui.label(
                                     RichText::new(parts.join(" \u{00b7} "))
-                                        .size(type_scale::CAPTION)
+                                        .size(type_scale::caption())
                                         .color(t3_theme::palette().text_muted),
                                 );
                             }
@@ -14134,7 +14153,7 @@ fn shortcut_is_wired(command: &str) -> bool {
                         }
                         if let Some(error) = self.pull_diff_error.clone() {
                             ui.label(
-                                RichText::new(error).size(type_scale::SMALL).color(t3_theme::palette().text_muted),
+                                RichText::new(error).size(type_scale::small()).color(t3_theme::palette().text_muted),
                             );
                         }
                     });
@@ -14153,7 +14172,7 @@ fn shortcut_is_wired(command: &str) -> bool {
                         if self.linked_issues.is_empty() {
                             ui.label(
                                 RichText::new("No issues linked to this thread.")
-                                    .size(type_scale::BODY)
+                                    .size(type_scale::body())
                                     .color(t3_theme::palette().text_muted),
                             );
                         }
@@ -14217,7 +14236,7 @@ fn shortcut_is_wired(command: &str) -> bool {
                             if ui
                                 .put(
                                     unlink_rect,
-                                    egui::Button::new(RichText::new("Unlink").size(type_scale::CAPTION))
+                                    egui::Button::new(RichText::new("Unlink").size(type_scale::caption()))
                                         .frame(false),
                                 )
                                 .clicked()
@@ -15153,7 +15172,7 @@ fn t3_accent_button(ui: &mut egui::Ui, label: &str, pal: &t3_theme::Palette) -> 
                                 );
                                 ui.label(
                                     RichText::new("Install it and sign in. It takes about a minute.")
-                                        .size(type_scale::BODY)
+                                        .size(type_scale::body())
                                         .color(pal.text_muted),
                                 );
                             });
@@ -15372,7 +15391,7 @@ fn t3_accent_button(ui: &mut egui::Ui, label: &str, pal: &t3_theme::Palette) -> 
                         for (name, description) in &matches {
                             let response = ui.add(
                                 egui::Button::new(
-                                    RichText::new(format!("/{name}")).size(type_scale::META).color(pal.text),
+                                    RichText::new(format!("/{name}")).size(type_scale::meta()).color(pal.text),
                                 )
                                 .fill(Color32::TRANSPARENT)
                                 .stroke(egui::Stroke::NONE)
@@ -15382,7 +15401,7 @@ fn t3_accent_button(ui: &mut egui::Ui, label: &str, pal: &t3_theme::Palette) -> 
                                 picked = Some(name);
                             }
                             ui.label(
-                                RichText::new(*description).size(type_scale::CAPTION).color(pal.text_muted),
+                                RichText::new(*description).size(type_scale::caption()).color(pal.text_muted),
                             );
                             ui.add_space(2.0);
                         }
@@ -15470,7 +15489,7 @@ fn t3_accent_button(ui: &mut egui::Ui, label: &str, pal: &t3_theme::Palette) -> 
                         for entry in &matches {
                             let response = ui.add(
                                 egui::Button::new(
-                                    RichText::new(&entry.path).size(type_scale::META).color(pal.text),
+                                    RichText::new(&entry.path).size(type_scale::meta()).color(pal.text),
                                 )
                                 .fill(Color32::TRANSPARENT)
                                 .stroke(egui::Stroke::NONE)
@@ -15569,7 +15588,7 @@ fn t3_accent_button(ui: &mut egui::Ui, label: &str, pal: &t3_theme::Palette) -> 
                             let label = format!("${}", skill.name);
                             let response = ui.add(
                                 egui::Button::new(
-                                    RichText::new(&label).size(type_scale::META).color(pal.text),
+                                    RichText::new(&label).size(type_scale::meta()).color(pal.text),
                                 )
                                 .fill(Color32::TRANSPARENT)
                                 .stroke(egui::Stroke::NONE)
@@ -15581,7 +15600,7 @@ fn t3_accent_button(ui: &mut egui::Ui, label: &str, pal: &t3_theme::Palette) -> 
                             if !skill.description.is_empty() {
                                 let short: String = skill.description.chars().take(70).collect();
                                 ui.label(
-                                    RichText::new(short).size(type_scale::CAPTION).color(pal.text_muted),
+                                    RichText::new(short).size(type_scale::caption()).color(pal.text_muted),
                                 );
                             }
                             ui.add_space(2.0);
@@ -15628,14 +15647,14 @@ fn t3_accent_button(ui: &mut egui::Ui, label: &str, pal: &t3_theme::Palette) -> 
             if let Some(branch) = branch {
                 ui.label(
                     RichText::new(format!("Worktree: {branch}"))
-                        .size(type_scale::LABEL)
+                        .size(type_scale::label())
                         .color(pal.text_muted),
                 );
-                ui.label(RichText::new("·").size(type_scale::LABEL).color(pal.text_muted));
+                ui.label(RichText::new("·").size(type_scale::label()).color(pal.text_muted));
             }
             ui.label(
                 RichText::new(thread.cwd.clone())
-                    .size(type_scale::LABEL)
+                    .size(type_scale::label())
                     .color(pal.text_muted),
             );
         });
@@ -15781,9 +15800,9 @@ fn t3_accent_button(ui: &mut egui::Ui, label: &str, pal: &t3_theme::Palette) -> 
                         .inner_margin(egui::Margin { left: 8, right: 4, top: 3, bottom: 3 })
                         .show(ui, |ui| {
                             ui.horizontal(|ui| {
-                                ui.label(RichText::new(label).size(type_scale::SMALL).color(pal.text));
+                                ui.label(RichText::new(label).size(type_scale::small()).color(pal.text));
                                 if ui
-                                    .add(egui::Button::new(RichText::new("\u{00d7}").size(type_scale::SMALL)).frame(false))
+                                    .add(egui::Button::new(RichText::new("\u{00d7}").size(type_scale::small())).frame(false))
                                     .on_hover_text("Remove this attachment")
                                     .clicked()
                                 {
@@ -15818,7 +15837,7 @@ fn t3_accent_button(ui: &mut egui::Ui, label: &str, pal: &t3_theme::Palette) -> 
                         !thread.archived,
                         egui::TextEdit::multiline(&mut self.composer).id_salt("composer")
                             .frame(egui::Frame::NONE)
-                            .hint_text(RichText::new("Ask anything. @ files, $ skills, / commands").size(type_scale::LEAD))
+                            .hint_text(RichText::new("Ask anything. @ files, $ skills, / commands").size(type_scale::lead()))
                             .desired_rows(2)
                             .desired_width(f32::INFINITY),
                     );
@@ -15903,7 +15922,7 @@ fn t3_accent_button(ui: &mut egui::Ui, label: &str, pal: &t3_theme::Palette) -> 
                                         pal.text,
                                     );
                                 }
-                                ui.label(RichText::new(&model_label).size(type_scale::LEAD).color(pal.text));
+                                ui.label(RichText::new(&model_label).size(type_scale::lead()).color(pal.text));
                                 if let Some(effort) = &model_effort {
                                     ui.add_space(5.0);
                                     if self.desk.effort_display == "bars" {
@@ -15939,7 +15958,7 @@ fn t3_accent_button(ui: &mut egui::Ui, label: &str, pal: &t3_theme::Palette) -> 
                                     } else {
                                         ui.label(
                                             RichText::new(format!("· {effort}"))
-                                                .size(type_scale::SMALL)
+                                                .size(type_scale::small())
                                                 .color(pal.text_muted),
                                         );
                                     }
@@ -16123,6 +16142,9 @@ impl egui_software_backend::App for DesktopApp {
     }
 
     fn ui(&mut self, ui: &mut egui::Ui, _backend: &mut egui_software_backend::SoftwareBackend) {
+        // The type scale is one table in `t3_theme`; the preference is applied
+        // before anything draws so every size in the frame agrees.
+        t3_theme::set_type_scale_percent(self.desk.type_scale_percent);
         // Another launch asked this window to come forward, and possibly asked
         // for a particular thread - a deep link arriving while the app runs.
         let _ = APP_CONTEXT.set(ui.ctx().clone());
@@ -16584,8 +16606,16 @@ fn timestamp_format_code(value: &str) -> u8 {
     }
 }
 
+/// 100 is T3's own type sizes, so a settings file written before this row
+/// existed reads as the app always looked.
+fn default_type_scale_percent() -> u32 {
+    100
+}
+
 #[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
 struct DesktopSettings {
+    /// Type size, in percent of the base scale. 100 is T3's own sizes.
+    type_scale_percent: u32,
     /// Upstream `inAppNotificationsEnabled`. Default on, which is T3's.
     #[serde(default = "default_true")]
     in_app_notifications: bool,
@@ -16720,6 +16750,7 @@ fn default_true() -> bool {
 impl Default for DesktopSettings {
     fn default() -> Self {
         Self {
+            type_scale_percent: default_type_scale_percent(),
             in_app_notifications: true,
             send_shortcut: default_send_shortcut(),
             follow_up_behavior: default_follow_up_behavior(),
@@ -16751,10 +16782,23 @@ impl DesktopSettings {
     }
 
     fn load() -> Self {
-        std::fs::read_to_string(Self::path())
-            .ok()
-            .and_then(|text| serde_json::from_str(&text).ok())
-            .unwrap_or_default()
+        let Some(text) = std::fs::read_to_string(Self::path()).ok() else {
+            return Self::default();
+        };
+        if let Ok(settings) = serde_json::from_str(&text) {
+            return settings;
+        }
+        // A settings file written before a field existed would otherwise fail
+        // to parse and silently reset everything the user has set. Fill the
+        // fields this build added and read the rest back as written.
+        let Ok(mut value) = serde_json::from_str::<serde_json::Value>(&text) else {
+            return Self::default();
+        };
+        if let Some(map) = value.as_object_mut() {
+            map.entry("type_scale_percent")
+                .or_insert_with(|| serde_json::json!(default_type_scale_percent()));
+        }
+        serde_json::from_value(value).unwrap_or_default()
     }
 
     fn save(&self) {
@@ -16791,7 +16835,7 @@ fn ui_diff_block(ui: &mut egui::Ui, salt: &str, patch: &str, max_height: f32) {
                 ui.label(
                     RichText::new(line)
                         .monospace()
-                        .size(type_scale::SMALL)
+                        .size(type_scale::small())
                         .color(color),
                 );
             }

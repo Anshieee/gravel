@@ -6,6 +6,7 @@
 //! set and the other theme families come after the first screen is matched.
 
 use egui::{Color32, CornerRadius, Stroke};
+use std::sync::atomic::{AtomicU32, Ordering};
 
 pub struct Palette {
     pub page: Color32,
@@ -58,22 +59,70 @@ pub const MARKDOWN_TABLE_INK: Color32 = Color32::from_rgb(24, 24, 27);
 /// a control over 154 scattered literals would change nothing on screen, while
 /// a control over this table moves every label at once.
 pub mod type_scale {
+    /// The base sizes, measured off T3's frames. The functions below apply the
+    /// user's type-size preference on top; call those, not these.
+    pub const MICRO_BASE: f32 = 10.0;
+    pub const CAPTION_BASE: f32 = 11.0;
+    pub const LABEL_BASE: f32 = 11.5;
+    pub const SMALL_BASE: f32 = 12.0;
+    pub const META_BASE: f32 = 12.5;
+    pub const BODY_BASE: f32 = 13.0;
+    pub const LEAD_BASE: f32 = 14.0;
+    pub const TITLE_BASE: f32 = 15.0;
+
     /// The smallest mark in the app: badge counts, timestamps in tight rows.
-    pub const MICRO: f32 = 10.0;
+    pub fn micro() -> f32 {
+        super::scaled(MICRO_BASE)
+    }
     /// Secondary text inside dense rows.
-    pub const CAPTION: f32 = 11.0;
+    pub fn caption() -> f32 {
+        super::scaled(CAPTION_BASE)
+    }
     /// Labels and chips that sit beside a control.
-    pub const LABEL: f32 = 11.5;
+    pub fn label() -> f32 {
+        super::scaled(LABEL_BASE)
+    }
     /// The default supporting size: hints, helper copy, table cells.
-    pub const SMALL: f32 = 12.0;
+    pub fn small() -> f32 {
+        super::scaled(SMALL_BASE)
+    }
     /// Row titles and list text.
-    pub const META: f32 = 12.5;
+    pub fn meta() -> f32 {
+        super::scaled(META_BASE)
+    }
     /// Body text: composer input, transcript paragraphs.
-    pub const BODY: f32 = 13.0;
+    pub fn body() -> f32 {
+        super::scaled(BODY_BASE)
+    }
     /// Emphasis inside body text, section rows.
-    pub const LEAD: f32 = 14.0;
+    pub fn lead() -> f32 {
+        super::scaled(LEAD_BASE)
+    }
     /// Page and section headings.
-    pub const TITLE: f32 = 15.0;
+    pub fn title() -> f32 {
+        super::scaled(TITLE_BASE)
+    }
+}
+
+/// The user's type-size preference, in percent of the base scale, held as
+/// thousandths so the atomic stays an integer. 100 is T3's own sizes.
+static TYPE_SCALE_PERMILLE: AtomicU32 = AtomicU32::new(1000);
+
+/// Set the type-size preference. Clamped to the range the Appearance row
+/// offers, so a hand-edited settings file cannot make the app unreadable.
+pub fn set_type_scale_percent(percent: u32) {
+    TYPE_SCALE_PERMILLE.store(percent.clamp(85, 125) * 10, Ordering::Relaxed);
+}
+
+/// The preference as a percentage, for the settings row to display.
+pub fn type_scale_percent() -> u32 {
+    TYPE_SCALE_PERMILLE.load(Ordering::Relaxed) / 10
+}
+
+/// Every text size in the app goes through here, so one setting moves all of
+/// them together.
+pub fn scaled(size: f32) -> f32 {
+    size * TYPE_SCALE_PERMILLE.load(Ordering::Relaxed) as f32 / 1000.0
 }
 
 pub const SIDEBAR_WIDTH: f32 = 256.0;
@@ -215,7 +264,7 @@ pub fn apply(ctx: &egui::Context, p: &Palette) {
 
 /// Bold face name registered by [`install_fonts`].
 pub fn bold(size: f32) -> egui::FontId {
-    egui::FontId::new(size, egui::FontFamily::Name("Inter-Bold".into()))
+    egui::FontId::new(scaled(size), egui::FontFamily::Name("Inter-Bold".into()))
 }
 
 pub(crate) const TABLE_SEMIBOLD: &str = "Inter-Table-600";
@@ -233,7 +282,7 @@ pub(crate) fn table_font_bytes(font: &egui::FontId) -> &'static [u8] {
 }
 
 pub fn medium(size: f32) -> egui::FontId {
-    egui::FontId::new(size, egui::FontFamily::Name("Inter-Medium".into()))
+    egui::FontId::new(scaled(size), egui::FontFamily::Name("Inter-Medium".into()))
 }
 
 /// T3 Code ships Inter (variable, SIL OFL 1.1) as its sans face and resolves

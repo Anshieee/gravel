@@ -21,6 +21,19 @@ a single place to multiply, so it is one visible change rather than 154 silent o
 Not done yet - no setting reads the scale, and the sizes are still `const` rather
 than runtime values, so the setting needs the table to become a function of the
 stored preference before the control appears.
+The setting that reads it is now there too: Appearance has a **Type size** row
+(Small / Default / Large, 90/100/110 percent), the scale is held as an atomic
+thousandths value in `t3_theme`, applied once per frame before anything draws, and
+`bold()`/`medium()` scale with it so headings move too. Driven in run 414: clicking
+Large grows every label, helper line and the sidebar text on the page.
+
+Two things worth keeping from the wiring. The settings file is serde JSON read with
+`unwrap_or_default()`, so adding a field would have made every existing settings file
+fail to parse and silently reset - `load()` now fills fields this build added and reads
+the rest back as written. And the row first landed in the wrong struct: `keybindings_*`
+lives on the app struct, not on `DesktopSettings`, which is why the build caught it as
+"no field on DesktopSettings" rather than as a typo.
+
 ## Run 48 (Dec 21, morning): the Keybindings page reads like a keybindings page
 
 The page listed the server's table as raw ids in one flat column - `sidebar.toggle`,

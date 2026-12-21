@@ -1,5 +1,32 @@
 # Handover
 
+## Run 55 (Dec 21, morning): the desktop registers as an awareness device, and why the four rows are not drawn
+
+The server already carries T3's whole notification model: `AwarenessPreferences` with
+`notify_on_approval` / `input` / `completion` / `failure`, `phase_enabled` filtering a
+delivery by phase, a delivery row per device, and `POST /api/v1/agent-awareness/devices`
+to register one. The desktop showed a single master toggle and had never registered
+itself as a device at all.
+
+That part is done: the desktop registers as `gravel-desktop` on connect and again
+whenever a preference changes, and its inbox now keeps only its own device's rows. The
+registration is a server-side fact, checked at the route: `GET
+/api/v1/agent-awareness/devices` returns the row with all four preferences and the
+master switch (run 444).
+
+The four per-event rows are **not** drawn, and the reason is the interesting part. With
+the device registered and a run driven to completion, the deliveries route returned
+zero rows - not just for this device, none at all. The completion path is there
+(`server.rs` maps a `completed` run status to `Phase::Completed` and calls
+`spawn_notification`), `phase_enabled` would pass, `activity_state_for` has everything it
+needs for this thread, and the delivery still does not appear. Something in
+`spawn_notification` → `deliver` is not landing, and finding it needs the lib rebuilt
+(15-25 minutes) with the dispatch instrumented.
+
+So the rows wait. Four switches over a filter that nothing passes through would be
+exactly the muted-control defect this pass keeps refusing: a control that stores a value
+and changes nothing a person can see. The plumbing they will sit on is in place, and the
+sentence in the page says so.
 ## Run 54 (Dec 21, morning): Settings > Providers, the first page a fresh install needs
 
 Unit 3's picker existed; the place a person goes to see what a provider *is* and whether

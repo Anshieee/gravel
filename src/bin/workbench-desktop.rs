@@ -594,6 +594,8 @@ struct PendingApproval {
 #[derive(Debug, Clone, Deserialize)]
 struct AwarenessDelivery {
     id: i64,
+    #[serde(default, rename = "deviceId")]
+    device_id: String,
     #[serde(default, rename = "threadId")]
     thread_id: String,
     #[serde(default)]
@@ -1650,6 +1652,11 @@ enum Command {
         origin: Url,
         token: Option<String>,
     },
+    AwarenessRegister {
+        origin: Url,
+        token: Option<String>,
+        body: serde_json::Value,
+    },
     Update {
         origin: Url,
         token: Option<String>,
@@ -1846,6 +1853,7 @@ enum Msg {
     },
     LanguageSaved(std::result::Result<(), String>),
     Awareness(std::result::Result<Vec<AwarenessDelivery>, String>),
+    AwarenessRegistered(std::result::Result<serde_json::Value, String>),
     Threads(std::result::Result<Vec<Thread>, String>),
     Usage(std::result::Result<serde_json::Value, String>),
     Update(std::result::Result<serde_json::Value, String>),
@@ -2388,6 +2396,21 @@ fn spawn_command(
                 .await
                 .map(|_| ());
                 Msg::LanguageSaved(result)
+            }
+            Command::AwarenessRegister {
+                origin,
+                token,
+                body,
+            } => {
+                let result = post_json(
+                    &client,
+                    &origin,
+                    token.as_deref(),
+                    "/agent-awareness/devices",
+                    body,
+                )
+                .await;
+                Msg::AwarenessRegistered(result.map_err(|error| format!("{error:#}")))
             }
             Command::Awareness { origin, token } => {
                 let result = get_awareness_deliveries(&client, &origin, token.as_deref()).await;
@@ -4743,6 +4766,8 @@ struct DesktopApp {
     awareness: Vec<AwarenessDelivery>,
     awareness_seen_id: i64,
     awareness_initialized: bool,
+    /// Whether this session has registered its device and preferences yet.
+    awareness_registered: bool,
     awareness_last_at: Option<Instant>,
     awareness_open: bool,
     awareness_error: Option<String>,
@@ -5043,6 +5068,7 @@ impl DesktopApp {
             awareness: Vec::new(),
             awareness_seen_id: 0,
             awareness_initialized: false,
+            awareness_registered: false,
             awareness_last_at: None,
             awareness_open: false,
             awareness_error: None,
@@ -5800,6 +5826,39 @@ impl DesktopApp {
         }
     }
 
+    /// Register (or update) this desktop as an awareness device, so the server
+    /// creates a delivery for the phases it asked for and none for the rest.
+    fn register_awareness_device(&mut self, ctx: &egui::Context) {
+        if !self.ready() || self.busy("awareness_register") {
+            return;
+        }
+        let Some(origin) = self.origin.clone() else {
+            return;
+        };
+        let body = serde_json::json!({
+            "deviceId": self.desk.awareness_device_id,
+            "label": "Gravel desktop",
+            "platform": "web",
+            "preferences": {
+                "liveActivitiesEnabled": false,
+                "notificationsEnabled": self.desk.in_app_notifications,
+                "notifyOnApproval": self.desk.notify_on_approval,
+                "notifyOnInput": self.desk.notify_on_input,
+                "notifyOnCompletion": self.desk.notify_on_completion,
+                "notifyOnFailure": self.desk.notify_on_failure,
+            },
+        });
+        self.pending.insert("awareness_register");
+        self.spawn(
+            ctx,
+            Command::AwarenessRegister {
+                origin,
+                token: self.token.clone(),
+                body,
+            },
+        );
+    }
+
     fn fetch_files(&mut self, ctx: &egui::Context, thread_id: i64, path: String, file: bool) {
         if self.busy("files") || !self.ready() {
             return;
@@ -6316,6 +6375,7 @@ impl DesktopApp {
                             self.awareness.clear();
                             self.awareness_seen_id = 0;
                             self.awareness_initialized = false;
+                            self.awareness_registered = false;
                             self.awareness_last_at = None;
                             self.awareness_error = None;
                             self.reset_workspace_data();
@@ -6391,10 +6451,23 @@ impl DesktopApp {
                         ));
                     }
                 }
+                Msg::AwarenessRegistered(result) => {
+                    self.pending.remove("awareness_register");
+                    if let Err(message) = result {
+                        self.awareness_error = Some(message);
+                    }
+                }
                 Msg::Awareness(result) => {
                     self.pending.remove("awareness");
                     match result {
                         Ok(mut deliveries) => {
+                            // The server creates a delivery per registered
+                            // device and phase, so filtering by device is what
+                            // makes this desktop's inbox its own.
+                            deliveries.retain(|delivery| {
+                                delivery.device_id.is_empty()
+                                    || delivery.device_id == self.desk.awareness_device_id
+                            });
                             deliveries.sort_by(|a, b| b.id.cmp(&a.id));
                             let newest = deliveries.iter().map(|d| d.id).max().unwrap_or(0);
                             if self.awareness_initialized && newest > self.awareness_seen_id {
@@ -11089,6 +11162,14 @@ fn t3_footer(
                 .size(type_scale::small())
                 .color(pal.text_muted),
         );
+        // T3's four per-event rows (approval, input, completion, failure) are
+        // held back deliberately: the server has the whole model - preferences
+        // per device, `phase_enabled`, a delivery row per phase - and this
+        // desktop now registers itself with them, but nothing is delivered in
+        // this build: a run that completes creates no delivery row at all
+        // (run 445, checked at the route). Rows that switch a filter nothing
+        // passes through would be the muted-control defect, so they are not
+        // drawn until a delivery can be seen stopping.
         ui.add_space(14.0);
         // T3's General > Sidebar: `sidebarProjectSortOrder`, "Order of projects
         // in the sidebar project picker and command palette". Manual is the
@@ -16434,6 +16515,10 @@ impl egui_software_backend::App for DesktopApp {
         // The type scale is one table in `t3_theme`; the preference is applied
         // before anything draws so every size in the frame agrees.
         t3_theme::set_type_scale_percent(self.desk.type_scale_percent);
+        if !self.awareness_registered && self.ready() {
+            self.awareness_registered = true;
+            self.register_awareness_device(ui.ctx());
+        }
         if t3_theme::theme_family_name() != self.desk.theme_family {
             t3_theme::set_theme_family(&self.desk.theme_family);
             t3_theme::apply(ui.ctx(), &t3_theme::palette());
@@ -16983,6 +17068,12 @@ fn default_theme_family() -> String {
     "t3-chat".to_owned()
 }
 
+/// One desktop per server is the common case; the id only has to be stable
+/// across launches so the device row is updated rather than duplicated.
+fn default_awareness_device_id() -> String {
+    "gravel-desktop".to_owned()
+}
+
 /// Light is what this build has always looked like.
 fn default_theme_mode() -> String {
     "light".to_owned()
@@ -16994,6 +17085,14 @@ struct DesktopSettings {
     type_scale_percent: u32,
     /// "light" or "dark"; the Appearance row sets it.
     theme_mode: String,
+    /// Which phases this desktop wants to hear about. The server filters
+    /// deliveries per registered device, so these are not display filters.
+    notify_on_approval: bool,
+    notify_on_input: bool,
+    notify_on_completion: bool,
+    notify_on_failure: bool,
+    /// The id this desktop registers under, so its inbox is its own.
+    awareness_device_id: String,
     /// One of `t3_theme::THEME_FAMILIES`.
     theme_family: String,
     /// Upstream `inAppNotificationsEnabled`. Default on, which is T3's.
@@ -17132,6 +17231,11 @@ impl Default for DesktopSettings {
         Self {
             type_scale_percent: default_type_scale_percent(),
             theme_mode: default_theme_mode(),
+            notify_on_approval: true,
+            notify_on_input: true,
+            notify_on_completion: true,
+            notify_on_failure: true,
+            awareness_device_id: default_awareness_device_id(),
             theme_family: default_theme_family(),
             in_app_notifications: true,
             send_shortcut: default_send_shortcut(),
@@ -17183,6 +17287,16 @@ impl DesktopSettings {
                 .or_insert_with(|| serde_json::json!(default_theme_mode()));
             map.entry("theme_family")
                 .or_insert_with(|| serde_json::json!(default_theme_family()));
+            map.entry("notify_on_approval")
+                .or_insert_with(|| serde_json::json!(true));
+            map.entry("notify_on_input")
+                .or_insert_with(|| serde_json::json!(true));
+            map.entry("notify_on_completion")
+                .or_insert_with(|| serde_json::json!(true));
+            map.entry("notify_on_failure")
+                .or_insert_with(|| serde_json::json!(true));
+            map.entry("awareness_device_id")
+                .or_insert_with(|| serde_json::json!(default_awareness_device_id()));
         }
         serde_json::from_value(value).unwrap_or_default()
     }

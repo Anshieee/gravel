@@ -4595,6 +4595,7 @@ enum SettingsSection {
     General,
     Chat,
     Keybindings,
+    Providers,
     Projects,
     ScheduledTasks,
     Appearance,
@@ -4606,11 +4607,12 @@ enum SettingsSection {
 }
 
 impl SettingsSection {
-    const ALL: [SettingsSection; 11] = [
+    const ALL: [SettingsSection; 12] = [
         SettingsSection::General,
         SettingsSection::Appearance,
         SettingsSection::Chat,
         SettingsSection::Keybindings,
+        SettingsSection::Providers,
         SettingsSection::Projects,
         SettingsSection::ScheduledTasks,
         SettingsSection::Connect,
@@ -4626,6 +4628,7 @@ impl SettingsSection {
             SettingsSection::Appearance => "Appearance",
             SettingsSection::Chat => "Chat",
             SettingsSection::Keybindings => "Keybindings",
+            SettingsSection::Providers => "Providers",
             SettingsSection::Projects => "Projects",
             SettingsSection::ScheduledTasks => "Scheduled tasks",
             SettingsSection::Connect => "Connect",
@@ -10949,7 +10952,11 @@ fn t3_footer(
                                 SettingsSection::Keybindings,
                             ],
                         ),
-                        ("Agents", true, &[SettingsSection::ScheduledTasks]),
+                        (
+                            "Agents",
+                            true,
+                            &[SettingsSection::Providers, SettingsSection::ScheduledTasks],
+                        ),
                         ("Code", true, &[SettingsSection::Projects]),
                         ("Connections", true, &[SettingsSection::Access, SettingsSection::Connect]),
                         (
@@ -11031,6 +11038,7 @@ fn t3_footer(
                         SettingsSection::Appearance => self.ui_settings_appearance(ui, ctx),
                         SettingsSection::Chat => self.ui_settings_chat(ui, ctx),
                         SettingsSection::Keybindings => self.ui_settings_keybindings(ui, ctx),
+                            SettingsSection::Providers => self.ui_settings_providers(ui, ctx),
                         SettingsSection::Projects => self.ui_settings_projects(ui, ctx),
                         SettingsSection::ScheduledTasks => self.ui_settings_scheduled_tasks(ui, ctx),
                         SettingsSection::Access => self.ui_settings_access(ui, ctx),
@@ -12683,6 +12691,105 @@ fn shortcut_is_wired(command: &str) -> bool {
             | "navigation.forward"
     )
 }
+
+    /// Settings > Providers: what each provider is, and whether its CLI is
+    /// there. T3 probes a provider for its connection state after a sign-in;
+    /// this build runs the vendor's own CLI, which signs itself in, so the
+    /// honest thing to report is whether that CLI resolves on PATH.
+    fn ui_settings_providers(&mut self, ui: &mut egui::Ui, ctx: &egui::Context) {
+        let pal = t3_theme::palette();
+        let _ = ctx;
+        ui.label(
+            RichText::new("Providers")
+                .font(t3_theme::medium(15.0))
+                .color(pal.text),
+        );
+        ui.add_space(4.0);
+        ui.label(
+            RichText::new(
+                "Each provider is the vendor's own CLI, run in the thread's working directory. \
+                 It signs in itself, so there is no key to paste here.",
+            )
+            .size(type_scale::small())
+            .color(pal.text_muted),
+        );
+        ui.add_space(12.0);
+        if self.providers.is_empty() {
+            ui.label(
+                RichText::new("Loading providers… (connect to the server first)")
+                    .size(type_scale::small())
+                    .color(pal.text_muted),
+            );
+            return;
+        }
+        let providers = self.providers.clone();
+        for provider in providers {
+            egui::Frame::NONE
+                .fill(pal.card)
+                .stroke(egui::Stroke::new(1.0, pal.hairline))
+                .corner_radius(egui::CornerRadius::same(10))
+                .inner_margin(egui::Margin {
+                    left: 12,
+                    right: 12,
+                    top: 10,
+                    bottom: 10,
+                })
+                .show(ui, |ui| {
+                    ui.horizontal(|ui| {
+                        ui.label(
+                            RichText::new(&provider.label)
+                                .font(t3_theme::medium(13.0))
+                                .color(pal.text),
+                        );
+                        ui.label(
+                            RichText::new(&provider.id)
+                                .size(type_scale::caption())
+                                .color(pal.text_muted),
+                        );
+                        ui.with_layout(
+                            egui::Layout::right_to_left(egui::Align::Center),
+                            |ui| {
+                                // The palette has no "positive" colour, and the
+                                // accent reads as a warning next to the muted
+                                // rows, so available is plain ink.
+                                let (text, color) = if provider.available {
+                                    ("Installed", pal.text)
+                                } else {
+                                    ("Not installed", pal.text_muted)
+                                };
+                                ui.label(
+                                    RichText::new(text)
+                                        .size(type_scale::caption())
+                                        .color(color),
+                                );
+                            },
+                        );
+                    });
+                    ui.add_space(2.0);
+                    ui.label(
+                        // Some providers are found through a variable rather
+                        // than a binary name (ACP agent), so this says what the
+                        // server looks for instead of promising a PATH lookup.
+                        RichText::new(format!("command: `{}`", provider.command))
+                            .size(type_scale::caption())
+                            .color(pal.text_muted),
+                    );
+                    if !provider.models.is_empty() {
+                        let names: Vec<String> = provider
+                            .models
+                            .iter()
+                            .map(|model| model.name.clone())
+                            .collect();
+                        ui.label(
+                            RichText::new(names.join(" · "))
+                                .size(type_scale::caption())
+                                .color(pal.text_muted),
+                        );
+                    }
+                });
+            ui.add_space(6.0);
+        }
+    }
 
     fn ui_settings_keybindings(&mut self, ui: &mut egui::Ui, ctx: &egui::Context) {
         let pal = t3_theme::palette();

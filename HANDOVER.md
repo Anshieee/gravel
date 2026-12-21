@@ -1,5 +1,28 @@
 # Handover
 
+## Run 54 (Dec 21, morning): Settings > Providers, the first page a fresh install needs
+
+Unit 3's picker existed; the place a person goes to see what a provider *is* and whether
+it will run did not. Settings > Agents now has **Providers**, above Scheduled tasks.
+
+Each provider gets a card with its label, its id, whether the server found it
+(`Installed` / `Not installed`), the command it looks for, and the model slugs it
+serves. All of it is the server's own `/api/v1/providers` payload - `available` is
+already computed there by resolving the command on PATH - so nothing on the page is a
+claim the server did not make. On this box that reads Codex, OpenCode and Codex with
+approvals as installed, Claude Code, ACP agent, Cursor Agent, Pi and the rest as not.
+
+Two phrasing decisions worth keeping: `Installed` is plain ink, not the accent, because
+the accent beside muted grey rows reads as a warning rather than a positive; and the
+line says `command: …` rather than "on PATH", because one provider is found through a
+variable (`WORKBENCH_ACP_COMMAND`) and "on PATH" would be a promise the page cannot keep
+for it.
+
+What the page does not do, and T3 does: a sign-in action per provider and a connection
+probe afterwards. This build's providers are the vendor's own CLIs, which sign
+themselves in outside the app, so the page says that in a sentence instead of drawing a
+key field with nothing behind it. The catalogue difference already recorded stands too:
+T3 probes each CLI for its model list, this layer serves the contract constants.
 ## Run 53 (Dec 21, morning): the paperclip, and where an attachment can come from
 
 Attachments could only arrive by dropping a file on the window, which needs a file

@@ -5215,3 +5215,25 @@ looks like a menu is the sidebar toggle, and it works.
 The general rule this keeps proving: a control whose effect depends on a selection must
 either say so or not be drawn. Inert-with-a-tooltip is not enough on a first run, because
 nothing on screen tells the person what they are missing.
+
+## Dec 21, 7:34pm - The connection screen: the main pane was inviting a thread that could not exist
+
+Audited the screen a person lands on when nothing is connected. Most of it held up: Start
+local server is genuinely disabled while the Managed local server box is unticked, Stop local
+server is disabled with nothing running, and Remove profile is disabled until a profile
+exists. Save profile with an empty label does the sensible thing and names the profile after
+the URL (`127.0.0.1:7878`), which then enables Remove profile.
+
+What was wrong was the main pane. With no connection it said "Select a thread - Choose a
+thread in the sidebar to read its transcript and send prompts, or create a new thread to get
+started", while the sidebar was empty and no thread could be created. It now says "Not
+connected - Set the server URL and token above, then Connect." whenever there is a connection
+error, and keeps the select-a-thread copy for the case it describes: connected, with no
+thread open (conn4 and connected-empty).
+
+The predicate took two tries: the reach-the-server failure is stored in `error`, not
+`connect_error`, so the first version changed nothing and looked like it had not been applied.
+
+Note for anyone driving this screen: it is the one place with a real menu bar (File, View),
+because it draws its own top panel; the connected window's top-left button is the sidebar
+toggle, not a menu.

@@ -13985,11 +13985,20 @@ fn shortcut_is_wired(command: &str) -> bool {
         let Some(selected_id) = self.selected_thread else {
             ui.vertical_centered(|ui| {
                 ui.add_space(80.0);
-                ui.heading(self.tr("select_a_thread"));
-                ui.label(
-                    "Choose a thread in the sidebar to read its transcript and send \
-                     prompts, or create a new thread to get started.",
-                );
+                if self.connect_error.is_some() || self.error.is_some() {
+                    // Nothing is connected, so there is no sidebar to choose a
+                    // thread from and no thread to create. Saying "select a
+                    // thread" here sends a person looking for controls that
+                    // are not on screen.
+                    ui.heading("Not connected");
+                    ui.label("Set the server URL and token above, then Connect.");
+                } else {
+                    ui.heading(self.tr("select_a_thread"));
+                    ui.label(
+                        "Choose a thread in the sidebar to read its transcript and send \
+                         prompts, or create a new thread to get started.",
+                    );
+                }
                 if self.busy("connect") {
                     ui.spinner();
                     ui.label("Connecting to the server…");

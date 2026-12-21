@@ -5,3 +5,6 @@ __pycache__/
 
 # server-only build target (see HANDOVER: one target dir per feature set)
 target-server/
+
+# Packaging output
+dist/

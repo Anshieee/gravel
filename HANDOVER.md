@@ -1,5 +1,26 @@
 # Handover
 
+## Run 46 (Dec 21, morning): the installer, and the archive a user would actually get
+
+`packaging/package.sh` builds the release archive - `dist/gravel-<version>-<arch>-<os>.tar.gz`,
+with `bin/gravel`, the desktop entry, the icon, `install.sh` and the README inside - and
+`install.sh` now works from either an unpacked archive or the checkout, finding the binary,
+the entry and the icon in whichever layout it is sitting in.
+
+Driven the way a user would meet it: the archive was unpacked into an empty directory, its own
+`install.sh` was run with a clean `HOME` and XDG directories, and it wrote the four paths and
+the `mimeapps.list` section. The installed binary then opened its window, and
+`gio open gravel://thread/1` - the browser's path through the desktop entry - forwarded to that
+running instance: "Gravel is already running; opened thread 1 in it.", the window logged the
+open and the raise, and exactly one instance was left running.
+
+The archive is 12 MB for a 32 MB binary, packaged from the dev-fast build for this test; a
+release build is the same script with `--bin target/release/gravel`, which is its default.
+`dist/` is git-ignored: the archive is a build product, not a source file.
+
+What this leaves in unit 9, stated plainly: Linux packaging and its installer are real and
+driven; Windows and macOS packaging, their scheme registration, code signing, and an
+auto-update path are not, and the update pill still only reads a release feed.
 ## Run 45 (Dec 21, morning): packaging, and the scheme a browser can actually reach
 
 `packaging/` now carries what a desktop needs: `gravel.desktop` (with

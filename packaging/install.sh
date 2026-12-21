@@ -1,13 +1,15 @@
 #!/bin/sh
 # Install Gravel for the current user: the binary, the icon, the desktop entry
-# and the gravel:// / t3code:// URL scheme, so a link clicked anywhere reaches
+# and the gravel:// / t3code:// URL schemes, so a link clicked anywhere reaches
 # the app.
 #
-#   ./install.sh                 # uses target/release/gravel if it exists
+# Works from an unpacked release archive and from the repository checkout:
+#
+#   ./install.sh                 # the binary beside this script, or a local build
 #   ./install.sh --bin PATH      # install a particular build
 #   ./install.sh --prefix DIR    # default: ~/.local
 #
-# Everything goes under $XDG_DATA_HOME (default ~/.local/share) and
+# Everything else follows $XDG_DATA_HOME (default ~/.local/share) and
 # $XDG_CONFIG_HOME (default ~/.config), which is what a desktop session reads.
 set -eu
 
@@ -17,20 +19,32 @@ while [ $# -gt 0 ]; do
     case "$1" in
         --bin) bin="${2:?--bin needs a path}"; shift 2 ;;
         --prefix) prefix="${2:?--prefix needs a path}"; shift 2 ;;
-        -h|--help) sed -n '2,12p' "$0"; exit 0 ;;
+        -h|--help) sed -n '2,16p' "$0"; exit 0 ;;
         *) echo "unknown argument: $1" >&2; exit 2 ;;
     esac
 done
 
 here=$(cd "$(dirname "$0")" && pwd)
 repo=$(dirname "$here")
+
+# The archive layout keeps everything under share/; the checkout keeps the
+# entry and the icon in the repository.
+desktop="$here/share/applications/gravel.desktop"
+icon="$here/share/icons/hicolor/256x256/apps/gravel.png"
+if [ ! -f "$desktop" ]; then desktop="$here/gravel.desktop"; fi
+if [ ! -f "$icon" ]; then icon="$repo/assets/t3-code-icon.png"; fi
+
 if [ -z "$bin" ]; then
-    for candidate in "$repo/target/release/gravel" "$repo/target/dev-fast/dev-fast/gravel"; do
+    for candidate in "$here/bin/gravel" "$repo/target/release/gravel" "$repo/target/dev-fast/dev-fast/gravel"; do
         if [ -x "$candidate" ]; then bin="$candidate"; break; fi
     done
 fi
 if [ -z "$bin" ] || [ ! -x "$bin" ]; then
     echo "No gravel binary found. Build one (cargo build --release --bin gravel) or pass --bin PATH." >&2
+    exit 1
+fi
+if [ ! -f "$desktop" ] || [ ! -f "$icon" ]; then
+    echo "This install.sh needs gravel.desktop and the icon beside it (or a repository checkout)." >&2
     exit 1
 fi
 
@@ -41,8 +55,8 @@ icons="$data/icons/hicolor/256x256/apps"
 
 mkdir -p "$prefix/bin" "$apps" "$icons" "$config"
 install -m 0755 "$bin" "$prefix/bin/gravel"
-install -m 0644 "$here/gravel.desktop" "$apps/gravel.desktop"
-install -m 0644 "$repo/assets/t3-code-icon.png" "$icons/gravel.png"
+install -m 0644 "$desktop" "$apps/gravel.desktop"
+install -m 0644 "$icon" "$icons/gravel.png"
 
 # The scheme has to point at the entry, and the entry has to be on the session's
 # search path; both are plain files under the user's data directory.

@@ -209,7 +209,11 @@ pub struct ProviderAuth {
 
 /// The status command for each provider id. Providers absent from this table
 /// report `unknown`.
-const AUTH_STATUS: &[(&str, &[&str])] = &[("codex", &["login", "status"])];
+const AUTH_STATUS: &[(&str, &[&str])] = &[
+    ("codex", &["login", "status"]),
+    // Codex with approvals runs the same binary, so it shares the same sign-in.
+    ("codex-app", &["login", "status"]),
+];
 
 async fn auth_for(info: &ProviderInfo) -> ProviderAuth {
     let unknown = ProviderAuth { state: "unknown", detail: String::new() };

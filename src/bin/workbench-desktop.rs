@@ -16560,6 +16560,19 @@ fn t3_accent_button(ui: &mut egui::Ui, label: &str, pal: &t3_theme::Palette) -> 
                     ui.add_space(2.0);
                     ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                         let (rect, send) = ui.allocate_exact_size(egui::vec2(32.0, 32.0), egui::Sense::click());
+                        // Same hook as the paperclip: `GRAVEL_RECT_LOG=1` prints
+                        // the send arrow's rectangle in window pixels so the
+                        // capture harness can click the control itself.
+                        if std::env::var_os("GRAVEL_RECT_LOG").is_some() {
+                            let ppp = ui.ctx().pixels_per_point();
+                            eprintln!(
+                                "RECT send x={:.1} y={:.1} w={:.1} h={:.1} ppp={ppp:.3}",
+                                rect.left() * ppp,
+                                rect.top() * ppp,
+                                rect.width() * ppp,
+                                rect.height() * ppp
+                            );
+                        }
                         let fill = if can_send { pal.fill_dark } else { pal.chip };
                         ui.painter().circle_filled(rect.center() - egui::vec2(2.0, 0.0), 16.0, fill);
                         icons::paint(

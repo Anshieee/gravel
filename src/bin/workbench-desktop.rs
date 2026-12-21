@@ -4853,6 +4853,9 @@ struct DesktopApp {
     keybindings: Vec<serde_json::Value>,
     keybindings_fetched: bool,
         keybindings_filter: String,
+        /// The OS preference, refreshed while the theme is set to System.
+        system_dark: bool,
+        system_checked: Option<std::time::Instant>,
     diagnostics: Option<serde_json::Value>,
     diagnostics_fetched: bool,
     /// Issues linked to the selected thread, read from the server's link table.
@@ -5093,6 +5096,8 @@ impl DesktopApp {
             keybindings: Vec::new(),
             keybindings_fetched: false,
             keybindings_filter: String::new(),
+            system_dark: false,
+            system_checked: None,
             diagnostics: None,
             diagnostics_fetched: false,
             linked_issues: Vec::new(),
@@ -12284,19 +12289,24 @@ fn t3_footer(
         ui.label(RichText::new("Theme").strong());
         ui.add_space(6.0);
         ui.horizontal(|ui| {
-            for (label, mode) in [("Light", "light"), ("Dark", "dark")] {
+            for (label, mode) in [("Light", "light"), ("Dark", "dark"), ("System", "system")] {
                 let selected = self.desk.theme_mode == mode;
                 if ui.selectable_label(selected, label).clicked() {
                     self.desk.theme_mode = mode.to_owned();
-                    t3_theme::set_dark_mode(mode == "dark");
-                    t3_theme::apply(ui.ctx(), &t3_theme::palette());
+                    // Re-read the desktop's preference straight away rather
+                    // than showing the previous answer for a frame or two.
+                    self.system_checked = None;
+                    if mode != "system" {
+                        t3_theme::set_dark_mode(mode == "dark");
+                        t3_theme::apply(ui.ctx(), &t3_theme::palette());
+                    }
                     self.desk.save();
                 }
             }
         });
         ui.add_space(2.0);
         ui.label(
-            RichText::new("T3's T3 Chat palette in both modes. The other four families and following the system setting are not built yet.")
+            RichText::new("T3's T3 Chat palette in both modes. System follows the desktop's own light or dark setting. The other four families are not built yet.")
                 .size(type_scale::body())
                 .color(pal.text_muted),
         );
@@ -16158,7 +16168,28 @@ impl egui_software_backend::App for DesktopApp {
         // The type scale is one table in `t3_theme`; the preference is applied
         // before anything draws so every size in the frame agrees.
         t3_theme::set_type_scale_percent(self.desk.type_scale_percent);
-        let dark = self.desk.theme_mode == "dark";
+        let dark = match self.desk.theme_mode.as_str() {
+            "dark" => true,
+            "light" => false,
+            // System: follow the desktop, and keep looking so a change lands
+            // without a relaunch. Reading the preference spawns gsettings, so
+            // it happens at most every five seconds rather than every frame.
+            _ => {
+                let stale = self
+                    .system_checked
+                    .map_or(true, |at| at.elapsed() >= std::time::Duration::from_secs(5));
+                if stale {
+                    self.system_dark = os_prefers_dark();
+                    self.system_checked = Some(std::time::Instant::now());
+                    if std::env::var("WB_THEME_DEBUG").as_deref() == Ok("1") {
+                        eprintln!("theme: system reports dark={}", self.system_dark);
+                    }
+                }
+                ui.ctx()
+                    .request_repaint_after(std::time::Duration::from_secs(5));
+                self.system_dark
+            }
+        };
         if t3_theme::dark_mode() != dark {
             t3_theme::set_dark_mode(dark);
             t3_theme::apply(ui.ctx(), &t3_theme::palette());
@@ -16628,6 +16659,53 @@ fn timestamp_format_code(value: &str) -> u8 {
 /// existed reads as the app always looked.
 fn default_type_scale_percent() -> u32 {
     100
+}
+
+/// What the desktop itself is set to.
+///
+/// The software-rendered build has no windowing toolkit handing it a theme, so
+/// it asks the desktop the way a shell would: the freedesktop colour-scheme
+/// setting first, then whether the GTK theme is a dark one. `WORKBENCH_SYSTEM_THEME`
+/// (a literal `dark`/`light`) and `WORKBENCH_SYSTEM_THEME_FILE` (a file holding
+/// one of those words) override both, which is how the capture harness drives
+/// the System setting on a box that reports `default`.
+fn os_prefers_dark() -> bool {
+    let word = |text: &str| match text.trim().trim_matches(|c| c == '"' || c == '\'').to_lowercase() {
+        ref value if value.contains("dark") => Some(true),
+        ref value if value.contains("light") => Some(false),
+        _ => None,
+    };
+    if let Ok(value) = std::env::var("WORKBENCH_SYSTEM_THEME") {
+        if let Some(dark) = word(&value) {
+            return dark;
+        }
+    }
+    if let Ok(path) = std::env::var("WORKBENCH_SYSTEM_THEME_FILE") {
+        if let Ok(text) = std::fs::read_to_string(path) {
+            if let Some(dark) = word(&text) {
+                return dark;
+            }
+        }
+    }
+    let read = |key: &str| {
+        std::process::Command::new("gsettings")
+            .args(["get", "org.gnome.desktop.interface", key])
+            .output()
+            .ok()
+            .filter(|out| out.status.success())
+            .map(|out| String::from_utf8_lossy(&out.stdout).to_string())
+    };
+    if let Some(scheme) = read("color-scheme") {
+        if let Some(dark) = word(&scheme) {
+            return dark;
+        }
+    }
+    if let Some(theme) = read("gtk-theme") {
+        if let Some(dark) = word(&theme) {
+            return dark;
+        }
+    }
+    false
 }
 
 /// Light is what this build has always looked like.

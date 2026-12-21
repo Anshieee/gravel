@@ -1,5 +1,32 @@
 # Handover
 
+## Run 51 (Dec 21, morning): System mode, and it follows the desktop while it runs
+
+The Theme row's third option is System, and it means it: the app asks the desktop what
+it is set to, and keeps asking, so changing the desktop's appearance repaints the open
+window without a relaunch.
+
+Where the answer comes from, in order: `WORKBENCH_SYSTEM_THEME` (a literal `dark` or
+`light`), then `WORKBENCH_SYSTEM_THEME_FILE` (a file holding one of those words), then
+the freedesktop colour-scheme through `gsettings get org.gnome.desktop.interface
+color-scheme`, then whether `gtk-theme` is a dark theme, and light if none of them
+answers. The two environment hooks exist because the software-rendered build has no
+windowing toolkit handing it a theme, and because the capture box reports `default`.
+
+The poll is every five seconds, not every frame: reading the preference spawns
+`gsettings`, and an idle window should not spawn a process sixty times a second. The
+window asks for a repaint at the same interval so the check actually happens when
+nothing else is going on.
+
+Driven (runs 424 and 425): with System selected and the preference reporting dark the
+app opens dark; the preference was then flipped to light from outside the app mid-run,
+and a later capture of the same session shows the whole window light with System still
+selected - no click, no relaunch. `WB_THEME_DEBUG=1` prints `theme: system reports
+dark=…` on each re-read, which is how that was checked rather than assumed, and the
+capture harness now passes those lines through with the stream log.
+
+Not built: the other four families (grove, ocean, ember, iris). T3 has five; this build
+has one in three modes.
 ## Run 50 (Dec 21, morning): dark mode, from T3's own palette
 
 Appearance said "Light. The dark theme is not built in this version." It now has a

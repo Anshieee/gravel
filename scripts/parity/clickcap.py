@@ -267,7 +267,7 @@ try:
             tail = [l for l in LOG if any(k in l for k in WATCH)][-3:]
         for l in tail:
             print("   ", l[:200], flush=True)
-    stream = [l for l in list(LOG) if l.startswith("stream:") or l.startswith("poll:")]
+    stream = [l for l in list(LOG) if l.startswith("stream:") or l.startswith("poll:") or l.startswith("theme:")]
     if stream:
         print("stream log (%d lines):" % len(stream), flush=True)
         for l in stream[-40:]:

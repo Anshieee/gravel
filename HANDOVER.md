@@ -1,5 +1,59 @@
 # Handover
 
+## Run 31 (Dec 23, ~21:40 UTC): the suite runs again, a clean fixture, and Settings > MCP
+
+**The full suite ran for the first time since the provider-auth work**: 437 lib
+tests (2 ignored), 16 i18n, 3 desktop-local and 139 http. Five http tests failed
+and every one was a stale test rather than the code. Four asserted the old name
+in strings the app has carried since the rename to Gravel - the default theme
+card's label, the agent-awareness aggregate title, the thread page's `<title>`
+suffix, the PR-links setting's copy and the theme-file hint - and one asserted
+the old provider-auth contract (a single `cli` method, a `start` that always
+refused, a message saying credentials were or were not found). The four string
+tests now assert what the pages say; the auth one drives the contract runs 28-30
+built: the methods are the provider's own (`chatgpt`, `apiKey`), the state is
+`idle` with the account's own line, and a method the provider does not offer is
+refused by name. It no longer asks `provider.auth.start` for a real flow, which
+would run the host's own CLI inside a test.
+
+**Compiling the bin's tests found a defect nothing had run into**: the desktop's
+`palette_commands_include_actions_and_threads` did not compile, because the
+client-side `Thread` gained `pinned`, `created_at`, `archived_at` and
+`updated_at` and the test's struct literal was never brought along. The bin's
+test target had not been built since. The literal now carries all four.
+
+**A rename miss the desktop still showed**: the project-removal confirmation
+read "Those threads and any archived threads are deleted from T3 Code." It says
+Gravel now, like every other string on that page.
+
+**The fixture is clean.** Threads #1 ("acct-b 401") and #2 ("run30 account
+picker") were archived and then deleted through the API - the server refuses a
+delete before an archive, which is T3's own rule - and the throwaway accounts
+`codex-b` and `codex-tmp` were removed from `providerInstances`. What is left is
+what a fresh user has: project `proj`, no threads, no provider instances, no
+schedules, no devices. Left alone because they sit outside the data directory:
+`/tmp/gravel23/homeB` and the `codex-b` home under
+`.local/share/gravel-parity/run23`.
+
+**Settings > MCP exists (unit 5's first surface).** A new route,
+`GET /api/v1/mcp/servers`, serves `agent_mcp::list_servers()` - the same merge
+the websocket's `tools.agentMcpServers` answers with, reading `.mcp.json`,
+`.claude.json` and Codex's `config.toml` - and a new settings section under
+Agents draws it: each server with its transport and the config files it came
+from, an honest empty state when the machine has none, and below it the skill
+catalogue the composer's `$` menu reads, with a toggle per skill that writes the
+server's `disabledSkills` setting. Driven on the fresh fixture: the page drew
+"MCP servers / No MCP servers are configured for the agents on this host." and
+six skills; unchecking `create-statusline` wrote
+`disabledSkills: ["create-statusline"]` and `GET /api/v1/skills` came back with
+that skill `enabled: false`, which is the state the composer's `$` menu filters
+on. The setting was cleared again after the capture, so the fixture is as it was.
+
+Not built, and named rather than faked: adding or editing a server from the app
+(this build reads the agents' config files and does not write them), and a tool
+call the agent can actually make - codex is signed out on this host, so no run
+can carry one.
+
 ## Run 23 (Dec 23, ~00:50 UTC): the catalogue is the CLI's, and the wizard can configure an account
 
 **The provider catalogue is now probed at runtime, which was the last named

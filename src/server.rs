@@ -352,6 +352,7 @@ impl Server {
             .route("/api/v1/update", get(update_status))
             .route("/api/v1/threads/{id}", get(snapshot).post(settings_json))
             .route("/api/v1/skills", get(skills_json))
+            .route("/api/v1/mcp/servers", get(mcp_servers_json))
             .route("/api/v1/keybindings", get(keybindings_json))
             .route("/api/v1/diagnostics", get(diagnostics_json))
             .route(
@@ -2301,6 +2302,17 @@ async fn diagnostics_json() -> Json<serde_json::Value> {
 async fn skills_json(State(app): State<App>) -> WebResult<Json<serde_json::Value>> {
     let tools = crate::ws::tools_list(&app).map_err(ApiError::bad)?;
     Ok(Json(tools.get("skills").cloned().unwrap_or_else(|| serde_json::json!([]))))
+}
+
+/// `GET /api/v1/mcp/servers`: the MCP servers the agents on this host are
+/// already configured with, merged out of their own config files by
+/// `agent_mcp::list_servers` - the same merge `tools.agentMcpServers` answers
+/// over the websocket. This build does not write those files, so the route is
+/// read only; each server carries the files it came from.
+async fn mcp_servers_json() -> WebResult<Json<serde_json::Value>> {
+    Ok(Json(
+        serde_json::json!({ "servers": crate::agent_mcp::list_servers() }),
+    ))
 }
 
 async fn message_image(

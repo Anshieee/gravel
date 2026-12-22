@@ -1839,6 +1839,12 @@ enum Command {
         origin: Url,
         token: Option<String>,
     },
+    /// The MCP servers the agents' own config files name
+    /// (`GET /api/v1/mcp/servers`), read when Settings > MCP is first opened.
+    McpServers {
+        origin: Url,
+        token: Option<String>,
+    },
     /// The server's event stream for one thread's terminal
     /// (`/threads/{id}/terminal/events`). Also reports many times.
     SubscribeTerminal {
@@ -2021,6 +2027,7 @@ enum Msg {
     Usage(std::result::Result<serde_json::Value, String>),
     Update(std::result::Result<serde_json::Value, String>),
     Skills(std::result::Result<Vec<SkillInfo>, String>),
+    McpServers(std::result::Result<Vec<serde_json::Value>, String>),
     Files {
         thread_id: i64,
         result: std::result::Result<Vec<FileEntryData>, String>,
@@ -2476,6 +2483,10 @@ fn spawn_command(
             Command::Skills { origin, token } => {
                 let result = get_skills(&client, &origin, token.as_deref()).await;
                 Msg::Skills(result.map_err(|error| format!("{error:#}")))
+            }
+            Command::McpServers { origin, token } => {
+                let result = get_mcp_servers(&client, &origin, token.as_deref()).await;
+                Msg::McpServers(result.map_err(|error| format!("{error:#}")))
             }
             Command::Subscribe { .. } => unreachable!("the thread stream reports on its own"),
             Command::SubscribeTerminal { .. } => unreachable!("the terminal stream reports on its own"),
@@ -3883,6 +3894,33 @@ async fn get_skills(client: &Client, origin: &Url, token: Option<&str>) -> Resul
     .await
 }
 
+/// `GET /api/v1/mcp/servers`: the MCP servers the agents' own config files
+/// name, merged by the server.
+async fn get_mcp_servers(
+    client: &Client,
+    origin: &Url,
+    token: Option<&str>,
+) -> Result<Vec<serde_json::Value>> {
+    let data: serde_json::Value = body_json(
+        send_request(
+            client,
+            Method::GET,
+            origin,
+            token,
+            "/mcp/servers".to_owned(),
+            None,
+            None,
+        )
+        .await?,
+    )
+    .await?;
+    Ok(data
+        .get("servers")
+        .and_then(|servers| servers.as_array())
+        .cloned()
+        .unwrap_or_default())
+}
+
 /// `GET /api/v1/agent-awareness/deliveries` (the same persisted inbox the
 /// mobile Notifications screen polls).
 async fn get_awareness_deliveries(
@@ -5127,6 +5165,7 @@ enum SettingsSection {
     Chat,
     Keybindings,
     Providers,
+    Mcp,
     Projects,
     ScheduledTasks,
     Appearance,
@@ -5138,12 +5177,13 @@ enum SettingsSection {
 }
 
 impl SettingsSection {
-    const ALL: [SettingsSection; 12] = [
+    const ALL: [SettingsSection; 13] = [
         SettingsSection::General,
         SettingsSection::Appearance,
         SettingsSection::Chat,
         SettingsSection::Keybindings,
         SettingsSection::Providers,
+        SettingsSection::Mcp,
         SettingsSection::Projects,
         SettingsSection::ScheduledTasks,
         SettingsSection::Connect,
@@ -5162,6 +5202,7 @@ impl SettingsSection {
             SettingsSection::Chat => "settings_chat",
             SettingsSection::Keybindings => "settings_keybindings",
             SettingsSection::Providers => "settings_providers",
+            SettingsSection::Mcp => "settings_mcp",
             SettingsSection::Projects => "settings_projects",
             SettingsSection::ScheduledTasks => "settings_scheduled_tasks",
             SettingsSection::Connect => "connect",
@@ -5274,6 +5315,10 @@ struct DesktopApp {
     /// been asked for yet.
     skills: Vec<SkillInfo>,
     skills_fetched: bool,
+    /// The MCP servers read from the agents' own config files, and whether
+    /// Settings > MCP has asked for them yet.
+    mcp_servers: Vec<serde_json::Value>,
+    mcp_fetched: bool,
     /// The thread's root listing behind the composer's `@` menu, the thread it
     /// belongs to, and whether it has been asked for yet.
     composer_files_list: Vec<FileEntryData>,
@@ -5593,6 +5638,8 @@ impl DesktopApp {
             window_saved_at: None,
             skills: Vec::new(),
             skills_fetched: false,
+            mcp_servers: Vec::new(),
+            mcp_fetched: false,
             composer_files_list: Vec::new(),
             composer_files_thread: None,
             composer_files_fetched: false,
@@ -7505,6 +7552,14 @@ impl DesktopApp {
                     self.skills_fetched = true;
                     match result {
                         Ok(skills) => self.skills = skills,
+                        Err(message) => self.set_error(message),
+                    }
+                }
+                Msg::McpServers(result) => {
+                    self.pending.remove("mcp");
+                    self.mcp_fetched = true;
+                    match result {
+                        Ok(servers) => self.mcp_servers = servers,
                         Err(message) => self.set_error(message),
                     }
                 }
@@ -12286,7 +12341,11 @@ fn t3_footer(
                         (
                             "nav_agents",
                             true,
-                            &[SettingsSection::Providers, SettingsSection::ScheduledTasks],
+                            &[
+                                SettingsSection::Providers,
+                                SettingsSection::Mcp,
+                                SettingsSection::ScheduledTasks,
+                            ],
                         ),
                         ("nav_code", true, &[SettingsSection::Projects]),
                         ("nav_connections", true, &[SettingsSection::Access, SettingsSection::Connect]),
@@ -12374,6 +12433,7 @@ fn t3_footer(
                         SettingsSection::ScheduledTasks => self.ui_settings_scheduled_tasks(ui, ctx),
                         SettingsSection::Access => self.ui_settings_access(ui, ctx),
                         SettingsSection::Connect => self.ui_settings_connect(ui, ctx),
+                        SettingsSection::Mcp => self.ui_settings_mcp(ui, ctx),
                         SettingsSection::Labs => self.ui_settings_labs(ui, ctx),
                         SettingsSection::Diagnostics => self.ui_settings_diagnostics(ui, ctx),
                             SettingsSection::Archive => self.ui_archived_page_body(ui, ctx, false),
@@ -12997,9 +13057,9 @@ fn t3_footer(
                 ui.label(format!("Path: {}", project.path));
                 ui.add_space(6.0);
                 ui.label(if thread_count > 0 {
-                    "Those threads and any archived threads are deleted from T3 Code. Provider sessions are kept."
+                    "Those threads and any archived threads are deleted from Gravel. Provider sessions are kept."
                 } else {
-                    "Any archived threads are deleted from T3 Code. Provider sessions are kept."
+                    "Any archived threads are deleted from Gravel. Provider sessions are kept."
                 });
                 ui.label("This removes only the project entries, not the files on disk.");
                 ui.label("This action cannot be undone.");
@@ -13315,6 +13375,201 @@ fn t3_footer(
             self.set_server_setting(ctx, "guestSharingEnabled", serde_json::json!(guest_links));
         }
         if self.busy("settings") {
+            ui.add_space(6.0);
+            ui.spinner();
+        }
+    }
+
+    /// Settings > MCP: the tool servers the agents on this host are already
+    /// configured with, and the skill catalogue the composer's `$` menu reads.
+    ///
+    /// T3 keeps both behind settings pages; this build reads the servers out of
+    /// the agents' own config files (`agent_mcp::list_servers`, served at
+    /// `GET /api/v1/mcp/servers`) and toggles skills through the server's own
+    /// `disabledSkills` setting, which `/api/v1/skills` already honours - so a
+    /// skill turned off here is not offered in the composer and not sent to the
+    /// agent. Nothing on this page invents a server: a row is a file that
+    /// exists, and the file is named on the row.
+    fn ui_settings_mcp(&mut self, ui: &mut egui::Ui, ctx: &egui::Context) {
+        let pal = t3_theme::palette();
+        if self.server_settings.is_none() && self.settings_error.is_none() && !self.busy("settings")
+        {
+            self.fetch_server_settings(ctx);
+        }
+        if !self.mcp_fetched && !self.busy("mcp") {
+            if let Some(origin) = self.origin.clone() {
+                self.pending.insert("mcp");
+                self.spawn(
+                    ctx,
+                    Command::McpServers {
+                        origin,
+                        token: self.token.clone(),
+                    },
+                );
+            }
+        }
+        if !self.skills_fetched && !self.busy("skills") {
+            if let Some(origin) = self.origin.clone() {
+                self.pending.insert("skills");
+                self.spawn(
+                    ctx,
+                    Command::Skills {
+                        origin,
+                        token: self.token.clone(),
+                    },
+                );
+            }
+        }
+        ui.label(
+            RichText::new(workbench::i18n::t(self.locale, "settings_mcp"))
+                .font(t3_theme::medium(15.0))
+                .color(pal.text),
+        );
+        ui.add_space(4.0);
+        ui.label(
+            RichText::new("Tool servers and skills the agents on this host can use.")
+                .size(type_scale::small())
+                .color(pal.text_muted),
+        );
+        ui.add_space(12.0);
+
+        ui.label(
+            RichText::new("MCP servers")
+                .size(type_scale::body())
+                .color(pal.text),
+        );
+        ui.add_space(2.0);
+        ui.label(
+            RichText::new("Read from each agent's own configuration files. This build does not write them.")
+                .size(type_scale::small())
+                .color(pal.text_muted),
+        );
+        ui.add_space(6.0);
+        if self.mcp_servers.is_empty() {
+            ui.label(
+                RichText::new(if self.mcp_fetched {
+                    "No MCP servers are configured for the agents on this host."
+                } else {
+                    "Reading the agents' configuration..."
+                })
+                .size(type_scale::small())
+                .color(pal.text_muted),
+            );
+        } else {
+            for server in self.mcp_servers.clone() {
+                let name = server
+                    .get("name")
+                    .and_then(|value| value.as_str())
+                    .unwrap_or("server");
+                let transport = server
+                    .get("transport")
+                    .and_then(|value| value.as_str())
+                    .unwrap_or("stdio");
+                let mut sources: Vec<String> = Vec::new();
+                if let Some(list) = server.get("sources").and_then(|value| value.as_array()) {
+                    for source in list {
+                        let file = source
+                            .get("file")
+                            .and_then(|value| value.as_str())
+                            .unwrap_or("");
+                        let agent = source
+                            .get("agent")
+                            .and_then(|value| value.as_str())
+                            .unwrap_or("agent");
+                        sources.push(format!("{agent} · {file}"));
+                    }
+                }
+                ui.horizontal(|ui| {
+                    ui.label(RichText::new(name).size(type_scale::body()).color(pal.text));
+                    ui.label(
+                        RichText::new(transport)
+                            .size(type_scale::label())
+                            .color(pal.text_muted),
+                    );
+                });
+                if !sources.is_empty() {
+                    ui.label(
+                        RichText::new(sources.join(", "))
+                            .size(type_scale::label())
+                            .color(pal.text_muted),
+                    );
+                }
+                ui.add_space(6.0);
+            }
+        }
+
+        ui.add_space(12.0);
+        ui.label(
+            RichText::new("Skills")
+                .size(type_scale::body())
+                .color(pal.text),
+        );
+        ui.add_space(2.0);
+        ui.label(
+            RichText::new("What the composer's $ menu offers. A skill turned off here is not offered and is not sent to the agent.")
+                .size(type_scale::small())
+                .color(pal.text_muted),
+        );
+        ui.add_space(6.0);
+        if self.skills.is_empty() {
+            ui.label(
+                RichText::new(if self.skills_fetched {
+                    "No skills are installed for the agents on this host."
+                } else {
+                    "Reading the skill catalogue..."
+                })
+                .size(type_scale::small())
+                .color(pal.text_muted),
+            );
+        } else {
+            for skill in self.skills.clone() {
+                let mut on = skill.enabled;
+                let before = on;
+                ui.horizontal(|ui| {
+                    ui.add_enabled_ui(!self.busy("settings") && self.server_settings.is_some(), |ui| {
+                        ui.checkbox(&mut on, RichText::new(&skill.name).size(type_scale::body()));
+                    });
+                    if !skill.providers.is_empty() {
+                        ui.label(
+                            RichText::new(skill.providers.join(", "))
+                                .size(type_scale::label())
+                                .color(pal.text_muted),
+                        );
+                    }
+                });
+                if !skill.description.is_empty() {
+                    ui.label(
+                        RichText::new(skill.description.as_str())
+                            .size(type_scale::small())
+                            .color(pal.text_muted),
+                    );
+                }
+                ui.add_space(6.0);
+                if on != before {
+                    let mut disabled: Vec<String> = self
+                        .server_settings
+                        .as_ref()
+                        .and_then(|settings| settings.get("disabledSkills"))
+                        .and_then(|value| value.as_array())
+                        .map(|list| {
+                            list.iter()
+                                .filter_map(|value| value.as_str().map(str::to_string))
+                                .collect()
+                        })
+                        .unwrap_or_default();
+                    if on {
+                        disabled.retain(|name| name != &skill.name);
+                    } else if !disabled.contains(&skill.name) {
+                        disabled.push(skill.name.clone());
+                    }
+                    self.set_server_setting(ctx, "disabledSkills", serde_json::json!(disabled));
+                    // The catalogue's own `enabled` flags come from the server, so
+                    // read it again after the write instead of trusting the click.
+                    self.skills_fetched = false;
+                }
+            }
+        }
+        if self.busy("settings") || self.busy("mcp") || self.busy("skills") {
             ui.add_space(6.0);
             ui.spinner();
         }
@@ -20194,6 +20449,10 @@ mod tests {
             writable: true,
             cwd: "/repo".into(),
             archived: false,
+            pinned: false,
+            created_at: None,
+            archived_at: None,
+            updated_at: None,
         };
         let commands = palette_commands(&[thread]);
         assert!(commands

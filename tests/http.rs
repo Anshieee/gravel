@@ -2305,7 +2305,7 @@ async fn appearance_theme_library_sidebar_layout_effort_and_math() -> Result<()>
         "Themes",
         "Create theme",
         "Add theme",
-        "T3 Code",
+        "Gravel",
         "T3 Chat",
         "Grove",
         "Ocean",
@@ -2319,7 +2319,7 @@ async fn appearance_theme_library_sidebar_layout_effort_and_math() -> Result<()>
         "Add dynamic workflows to mobile",
         "Search community themes",
         "OR IMPORT A FILE",
-        "Drop T3 Code or VS Code .json files",
+        "Drop Gravel or VS Code .json files",
         "Theme JSON",
         "Dracula",
         "Catppuccin",
@@ -11032,24 +11032,28 @@ async fn provider_setup_states_feedback_and_acp_prepare_uninstall() -> Result<()
     .await?;
     let frame = recv_json(&mut socket).await?;
     assert_eq!(frame["values"][0]["phase"], "idle", "{frame}");
-    assert_eq!(frame["values"][0]["methods"][0]["id"], "cli", "{frame}");
+    // The methods are the provider's own, the way T3's CodexCliAuth names them,
+    // not a single "use the CLI" row: this build runs the CLI itself.
+    assert_eq!(frame["values"][0]["methods"][0]["id"], "chatgpt", "{frame}");
+    assert_eq!(frame["values"][0]["methods"][1]["id"], "apiKey", "{frame}");
+    assert_eq!(frame["values"][0]["methods"][0]["type"], "agent", "{frame}");
     assert!(
-        matches!(frame["values"][0]["message"].as_str(), Some(
-            "Codex credentials were found on this host" |
-            "No Codex credentials were found on this host; sign in with the provider CLI on the host"
-        )),
+        frame["values"][0]["message"].as_str().is_some_and(|m| !m.is_empty()),
         "{frame}"
     );
     send_json(&mut socket, json!({"_tag": "Interrupt", "requestId": 8})).await?;
+    // A method the provider does not offer is refused, and the refusal names it;
+    // starting a real flow would run the host's own CLI, so the guard is what
+    // this test drives.
     let reply = request(
         &mut socket,
         9,
         "provider.auth.start",
-        json!({ "instanceId": "codex" }),
+        json!({ "instanceId": "codex", "methodId": "nope" }),
     )
     .await?;
     assert!(
-        reply["exit"]["cause"][0]["defect"].as_str().unwrap().contains("provider CLI"),
+        reply["exit"]["cause"][0]["defect"].as_str().unwrap().contains("not a sign-in method"),
         "{reply}"
     );
     let reply = request(
@@ -13452,7 +13456,7 @@ async fn agent_awareness_registration_requires_auth_and_round_trips() -> Result<
     )
     .await?;
     let snapshot: Value = serde_json::from_str(&text(snapshot).await?)?;
-    assert_eq!(snapshot["aggregate"]["title"], "T3 Code");
+    assert_eq!(snapshot["aggregate"]["title"], "Gravel");
     assert!(snapshot["aggregate"]["activities"].as_array().is_some());
     let deliveries = auth_request(
         &app,
@@ -14714,7 +14718,7 @@ async fn chat_settings_preferences_persist_and_drive_thread_page() -> Result<()>
     assert!(page.contains("data-sr-announcements=\"messages\""), "{page}");
     assert!(page.contains("assistant answer"), "{page}");
     let page = with_cookies(&router, &thread_url, "workbench_sr_window_title=1").await?;
-    assert!(page.contains("<title>Done · Chat seg thread · T3 Code</title>"), "{page}");
+    assert!(page.contains("<title>Done · Chat seg thread · Gravel</title>"), "{page}");
     let page = text(get(&router, &thread_url).await?).await?;
     assert!(!page.contains("<title>Done ·"), "{page}");
 
@@ -15312,8 +15316,8 @@ async fn diffs_settings_viewer_preferences_and_proactive_panels() -> Result<()> 
         "value=\"red-green\" selected",
         "Open pull requests and changes panels proactively",
         "Open linked pull requests first. Otherwise, open Changes for edits to at least 3 files or 50 lines.",
-        "Open pull requests in T3 Code",
-        "Clicking a pull request link opens it in T3 Code. Turn off to open pull request links like any other link, on your git host.",
+        "Open pull requests in Gravel",
+        "Clicking a pull request link opens it in Gravel. Turn off to open pull request links like any other link, on your git host.",
         "name=\"pr_links_in_app\" value=\"1\" checked",
     ] {
         assert!(page.contains(needle), "missing {needle}: {page}");

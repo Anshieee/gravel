@@ -9233,6 +9233,16 @@ impl DesktopApp {
                 ui.id().with(("sidebar_utility", slot as u32)),
                 if live { egui::Sense::click() } else { egui::Sense::hover() },
             );
+            if std::env::var_os("GRAVEL_RECT_LOG").is_some() {
+                let pos = ui.ctx().pointer_interact_pos();
+                eprintln!(
+                    "RECT-UTIL {label} slot={slot:.1} rect=({:.1},{:.1})-({:.1},{:.1}) clip=({:.1},{:.1})-({:.1},{:.1}) vis={} pos={:?} hover={} click={} layer={:?}",
+                    hit.left(), hit.top(), hit.right(), hit.bottom(),
+                    ui.clip_rect().left(), ui.clip_rect().top(), ui.clip_rect().right(), ui.clip_rect().bottom(),
+                    ui.is_rect_visible(hit), pos, response.hovered(), response.clicked(),
+                    pos.map(|q| ui.ctx().layer_id_at(q))
+                );
+            }
             if live && (response.hovered() || response.has_focus()) {
                 ui.painter().rect_filled(hit, 6.0, pal.chip);
             }
@@ -14077,6 +14087,18 @@ fn shortcut_is_wired(command: &str) -> bool {
                                     draft.environment.iter_mut().enumerate()
                                 {
                                     ui.horizontal(|ui| {
+                                        // The value field must not ask for
+                                        // f32::INFINITY here: inside a
+                                        // horizontal layout that is a real
+                                        // width request, and a Window sizes
+                                        // itself to content, so one added row
+                                        // widened this dialog past the screen
+                                        // edge and dragged it off centre
+                                        // (found by driving run 24). Take the
+                                        // row's own width instead, capped so a
+                                        // narrow window cannot overflow it.
+                                        let value_width = (ui.available_width() - 172.0)
+                                            .clamp(120.0, 320.0);
                                         ui.add(
                                             egui::TextEdit::singleline(name)
                                                 .hint_text("CODEX_HOME")
@@ -14085,7 +14107,7 @@ fn shortcut_is_wired(command: &str) -> bool {
                                         ui.add(
                                             egui::TextEdit::singleline(value)
                                                 .hint_text("/home/you/.codex-work")
-                                                .desired_width(f32::INFINITY),
+                                                .desired_width(value_width),
                                         );
                                         if ui.small_button("x").clicked() {
                                             remove_row = Some(index);

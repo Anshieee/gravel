@@ -101,7 +101,7 @@ if _exp and not _act.startswith(_exp):
 
 LOG = collections.deque(maxlen=20000)
 _lock = threading.Lock()
-WATCH = ("RECT-INVARIANT-FAIL", "tab probe", "table bar probe", "table overlay probe", "transcript probe",
+WATCH = ("RECT-INVARIANT-FAIL", "RECT-UTIL", "RECT icon", "tab probe", "table bar probe", "table overlay probe", "transcript probe",
          "card frame rect", "assistant footer probe")
 
 

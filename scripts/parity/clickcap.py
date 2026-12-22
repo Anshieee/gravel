@@ -101,7 +101,7 @@ if _exp and not _act.startswith(_exp):
 
 LOG = collections.deque(maxlen=20000)
 _lock = threading.Lock()
-WATCH = ("RECT-INVARIANT-FAIL", "RECT-UTIL", "RECT icon", "tab probe", "table bar probe", "table overlay probe", "transcript probe",
+WATCH = ("RECT-INVARIANT-FAIL", "RECT-UTIL", "RECT icon", "RECT send", "RECT attach", "keys:", "tab probe", "table bar probe", "table overlay probe", "transcript probe",
          "card frame rect", "assistant footer probe")
 
 
@@ -156,6 +156,12 @@ try:
     for i, spec_s in enumerate(CLICKS, 1):
         # A step is either "x,y[,holdms]" (a click), "type:TEXT" (typing into
         # whatever has focus) or "key:NAME" (one key press, e.g. key:Return).
+        if spec_s.startswith("sleep:"):
+            # sleep:N waits N seconds without clicking, so a run started by the
+            # previous step can stream before the next shot.
+            time.sleep(float(spec_s[6:]))
+            shot("step%d" % i)
+            continue
         if spec_s.startswith("type:"):
             active = xdo("getactivewindow").stdout.strip()
             focused = xdo("getwindowfocus").stdout.strip()

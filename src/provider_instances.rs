@@ -11,10 +11,10 @@
 //! environment*, so a second account reports what it is rather than inheriting
 //! the first account's answer.
 //!
-//! What it does not own, and does not pretend to: a run does not yet pick an
-//! instance. `provider::RunRequest::provider` carries a driver id only, so a
-//! thread still runs on the default account. Until that path carries an
-//! instance, no screen should offer one as a way to run anything.
+//! A run picks an instance by the name the thread already stores: `resolve`
+//! returns the driver and that instance's environment, and the run is spawned
+//! with it, so a thread naming `codex-b` runs on `codex-b`'s own `CODEX_HOME`
+//! rather than the default account's.
 
 use serde_json::{json, Map, Value};
 

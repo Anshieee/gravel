@@ -1709,6 +1709,13 @@ enum Command {
         token: Option<String>,
         body: serde_json::Value,
     },
+    /// The same route, for an account that already exists: T3's
+    /// `ProviderInstanceMutation` with `operation: "remove"` or `"upsert"`.
+    ProviderInstanceMutate {
+        origin: Url,
+        token: Option<String>,
+        body: serde_json::Value,
+    },
     /// `GET /api/v1/diagnostics`: the server, its host and its live descendants.
     Diagnostics {
         origin: Url,
@@ -1942,6 +1949,7 @@ enum Msg {
     Keybindings(std::result::Result<serde_json::Value, String>),
     ProviderInstances(std::result::Result<serde_json::Value, String>),
     ProviderInstanceCreated(std::result::Result<serde_json::Value, String>),
+    ProviderInstanceMutated(std::result::Result<serde_json::Value, String>),
     Diagnostics(std::result::Result<serde_json::Value, String>),
     LinkedIssues {
         thread_id: i64,
@@ -2467,6 +2475,21 @@ fn spawn_command(
                 )
                 .await;
                 Msg::ProviderInstanceCreated(result.map_err(|error| format!("{error:#}")))
+            }
+            Command::ProviderInstanceMutate {
+                origin,
+                token,
+                body,
+            } => {
+                let result = post_json(
+                    &client,
+                    &origin,
+                    token.as_deref(),
+                    "/provider-instances",
+                    body,
+                )
+                .await;
+                Msg::ProviderInstanceMutated(result.map_err(|error| format!("{error:#}")))
             }
             Command::Diagnostics { origin, token } => {
                 let result = get_diagnostics(&client, &origin, token.as_deref()).await;
@@ -5041,6 +5064,8 @@ struct DesktopApp {
     provider_instances_fetched: bool,
     /// The add-provider wizard, open while this is `Some`.
     add_provider: Option<AddProviderDraft>,
+    /// The account row whose remove confirmation is open.
+    remove_instance: Option<String>,
     projects: Vec<Project>,
     threads: Vec<Thread>,
     show_archived: bool,
@@ -5364,6 +5389,7 @@ impl DesktopApp {
             provider_instances: Vec::new(),
             provider_instances_fetched: false,
             add_provider: None,
+            remove_instance: None,
             projects: Vec::new(),
             threads: Vec::new(),
             show_archived: false,
@@ -6033,6 +6059,27 @@ impl DesktopApp {
         self.spawn(
             ctx,
             Command::ProviderInstanceCreate {
+                origin,
+                token: self.token.clone(),
+                body,
+            },
+        );
+    }
+
+    /// Remove a stored account through the same route the wizard writes to.
+    fn remove_provider_instance(&mut self, ctx: &egui::Context, id: &str) {
+        if self.busy("provider_instance_mutate") {
+            return;
+        }
+        let Some(origin) = self.origin.clone() else {
+            self.error = Some("Connect to the server first.".to_string());
+            return;
+        };
+        let body = serde_json::json!({ "operation": "remove", "instanceId": id });
+        self.pending.insert("provider_instance_mutate");
+        self.spawn(
+            ctx,
+            Command::ProviderInstanceMutate {
                 origin,
                 token: self.token.clone(),
                 body,
@@ -6978,6 +7025,18 @@ impl DesktopApp {
                             }
                             self.error = Some(error);
                         }
+                    }
+                }
+                Msg::ProviderInstanceMutated(result) => {
+                    self.pending.remove("provider_instance_mutate");
+                    match result {
+                        Ok(_) => {
+                            self.remove_instance = None;
+                            // The list is the server's answer, not the row the
+                            // dialog closed on, so read it back.
+                            self.provider_instances_fetched = false;
+                        }
+                        Err(error) => self.error = Some(error),
                     }
                 }
                 Msg::LanguageFetched(result) => {
@@ -13681,6 +13740,7 @@ fn shortcut_is_wired(command: &str) -> bool {
     /// honest thing to report is whether that CLI resolves on PATH.
     fn ui_settings_providers(&mut self, ui: &mut egui::Ui, ctx: &egui::Context) {
         let pal = t3_theme::palette();
+        let mut remove_requested: Option<String> = None;
         if !self.provider_instances_fetched
             && !self.busy("provider_instances")
             && self.origin.is_some()
@@ -13932,12 +13992,74 @@ fn shortcut_is_wired(command: &str) -> bool {
                                 .color(pal.text_muted),
                             );
                         }
+                        ui.add_space(4.0);
+                        ui.horizontal(|ui| {
+                            if ui.button("Remove").clicked() {
+                                remove_requested = Some(id.clone());
+                            }
+                        });
                     });
                 ui.add_space(6.0);
             }
         }
 
+        if let Some(id) = remove_requested {
+            self.remove_instance = Some(id);
+        }
+        self.ui_remove_instance_dialog(ctx);
         self.ui_add_provider_wizard(ctx);
+    }
+
+    /// The confirmation T3 puts in front of deleting an account: the row goes
+    /// only after a second click, and the dialog says what the threads that
+    /// name it will do instead.
+    fn ui_remove_instance_dialog(&mut self, ctx: &egui::Context) {
+        let Some(id) = self.remove_instance.clone() else {
+            return;
+        };
+        let pal = t3_theme::palette();
+        let mut open = true;
+        let mut confirmed = false;
+        let mut cancelled = false;
+        egui::Window::new("Remove account")
+            .collapsible(false)
+            .resizable(false)
+            .open(&mut open)
+            .show(ctx, |ui| {
+                ui.set_max_width(420.0);
+                ui.label(
+                    RichText::new(format!("Remove the account \"{id}\"?"))
+                        .font(t3_theme::medium(13.0))
+                        .color(pal.text),
+                );
+                ui.add_space(2.0);
+                ui.label(
+                    RichText::new(
+                        "Threads that name it fall back to the provider's default account. \
+                         The account's own sign-in files are left where they are.",
+                    )
+                    .size(type_scale::small())
+                    .color(pal.text_muted),
+                );
+                ui.add_space(8.0);
+                ui.horizontal(|ui| {
+                    let busy = self.busy("provider_instance_mutate");
+                    if ui
+                        .add_enabled(!busy, egui::Button::new("Remove account"))
+                        .clicked()
+                    {
+                        confirmed = true;
+                    }
+                    if ui.button("Cancel").clicked() {
+                        cancelled = true;
+                    }
+                });
+            });
+        if confirmed {
+            self.remove_provider_instance(ctx, &id);
+        } else if cancelled || !open {
+            self.remove_instance = None;
+        }
     }
 
     /// T3's `AddProviderInstanceDialog`: Provider, then Identity, then the

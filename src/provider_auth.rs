@@ -496,6 +496,10 @@ fn absorb(instance_id: &str, flow_id: &str, line: &str, device_code: bool) {
     if flow.flow_id != flow_id {
         return;
     }
+    if text.starts_with("Starting local login server") && flow.phase == "starting" {
+        flow.message = Some("Codex is listening for the browser's answer on this host.".to_string());
+        return;
+    }
     if let Some(url) = sign_in_url(text) {
         flow.authorization_url = Some(url);
         if flow.user_code.is_some() || !device_code {
@@ -516,9 +520,6 @@ fn absorb(instance_id: &str, flow_id: &str, line: &str, device_code: bool) {
         }
         return;
     }
-    if text.starts_with("Starting local login server") && flow.phase == "starting" {
-        flow.message = Some("Codex is listening for the browser's answer on this host.".to_string());
-    }
 }
 
 /// A sign-in URL is the only line this server copies out of the CLI's output.
@@ -535,6 +536,20 @@ fn sign_in_url(text: &str) -> Option<String> {
         .chars()
         .any(|c| c.is_whitespace() || c == '"' || c == '\'' || c == '<' || c == '>')
     {
+        return None;
+    }
+    // The CLI also prints its own callback listener. That is a port on this
+    // machine, not somewhere a person can go: handing it over would open a
+    // page that cannot work on their own computer.
+    let host = candidate
+        .split("://")
+        .nth(1)
+        .unwrap_or_default()
+        .split(['/', ':', '?'])
+        .next()
+        .unwrap_or_default()
+        .to_ascii_lowercase();
+    if matches!(host.as_str(), "localhost" | "127.0.0.1" | "0.0.0.0" | "[::1]") {
         return None;
     }
     Some(candidate.to_string())
@@ -771,7 +786,12 @@ mod tests {
                 .as_deref(),
             Some("https://auth.openai.com/oauth/authorize?response_type=code&state=abc")
         );
-        assert_eq!(sign_in_url("Starting local login server on http://localhost:1455.").as_deref(), None);
+        // The CLI's own listener is a port on this host, not a link to open.
+        assert_eq!(
+            sign_in_url("Starting local login server on http://localhost:1455."),
+            None
+        );
+        assert_eq!(sign_in_url("http://127.0.0.1:1455/auth/callback"), None);
     }
 
     #[test]

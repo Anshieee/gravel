@@ -5462,3 +5462,44 @@ sized from the outer spacing always ended part-way into a row. Rather than chase
 that pitch, the box went away.
 
 Fixture left clean: no threads, no provider instances, project proj only.
+
+## MCP servers, write half (Dec 23, run 33)
+
+Settings > MCP now edits the environment's own servers, the way T3 does it:
+they live in the server settings record `mcpServers` (`{enabled, transport}`,
+transport either `{type: "stdio", command, args, env}` or
+`{type: "http", url, headers}`, variables as `{name, value, sensitive}` rows),
+not in any file on disk. Upstream's `AgentMcpServers.ts` is read-only on
+purpose ("T3 never writes a provider's config"), and its own servers are
+settings, so a `.mcp.json` write would have been a difference, not parity.
+
+- `src/mcp_config.rs`: T3's `McpServerName` rules (lowercase start, `[a-z0-9_-]`,
+  48 chars, `t3-code` reserved), transport checks, the row summary
+  (`command args...` or the URL), `configured()` for the page, and `apply()`
+  which sets or (`null`) removes one server in a settings record.
+- `POST /api/v1/mcp/servers` `{name, config}` writes it; `config: null` removes.
+  Answers the list read back from the store. `GET /api/v1/mcp/servers` now
+  sends `configured` beside the agent-file `servers`.
+- Desktop: the page's first section is the environment's servers with
+  `Add server`, per-row `Edit` and a two-click `Remove`; the form is T3's
+  `McpServerDialog` (name, stdio/http, command, one argument per line, env or
+  header rows with a `secret` switch). A rename stores the new name and then
+  removes the old one. The agent-file list stays read-only below it.
+
+Driven (1100x780, server /tmp/gravel23): Add server with command `npx`, args
+`@modelcontextprotocol/server-filesystem` and `/tmp`, saved from the form; the
+store then held `mcpServers.files` in the shape above and the list drew
+`npx @modelcontextprotocol/server-filesystem /tmp`. Edit changed the command to
+`node` (store and list both read `node @modelcontextprotocol/...`), and Remove
+(two clicks) emptied the record back to `{}` with the page's empty state.
+By API, on the same server: an http server with a header reference stored and
+listed (`summary` = its URL), an invalid name answered 400, and removing it
+left `mcpServers: {}`.
+
+Not built, and not to be claimed: a saved server does not reach a run. The
+provider session path still sends `mcpServers: []` (T3 hands its settings
+servers to each session), so a live tool call needs that plus a signed-in
+provider; codex is signed out on this host. There is no secret store here
+either: a `sensitive` value is stored in the settings row as typed, where T3
+moves it behind its vault. The http transport was proved through the route, not
+by hand in the form.

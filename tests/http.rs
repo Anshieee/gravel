@@ -59,6 +59,10 @@ async fn text(response: Response) -> Result<String> {
     Ok(String::from_utf8(bytes.to_vec())?)
 }
 
+async fn json_body(response: Response) -> Result<Value> {
+    Ok(serde_json::from_str(&text(response).await?)?)
+}
+
 async fn auth_request(
     app: &Router,
     method: Method,
@@ -24704,5 +24708,182 @@ async fn terminal_close_keep_history_serves_the_final_scrollback() -> Result<()>
     let reply = recv_until(&mut socket, 7).await?;
     assert_eq!(reply["exit"]["_tag"], "Failure", "{reply}");
     serve.abort();
+    Ok(())
+}
+
+/// Settings > MCP's write half: the environment's own servers are stored in the
+/// settings record T3 uses (`mcpServers`, each with `enabled` and `transport`),
+/// added, edited and removed through `POST /api/v1/mcp/servers`, and read back
+/// from the store rather than from the request that wrote them.
+#[tokio::test]
+async fn mcp_servers_are_stored_edited_removed_and_validated() -> Result<()> {
+    let directory = tempfile::tempdir()?;
+    let store = Store::open(Path::new(":memory:"))?;
+    store.add_project(directory.path().to_str().unwrap(), "Folders")?;
+    let server = Server::new(store.clone(), directory.path().join("wt"), None, None)?;
+    let router = server.router();
+
+    let listed = json_body(get(&router, "/api/v1/mcp/servers").await?).await?;
+    assert_eq!(listed["configured"], json!([]), "{listed}");
+
+    // A stdio server with arguments and an environment variable.
+    let added = json_post(
+        &router,
+        "/api/v1/mcp/servers",
+        json!({"name": "files", "config": {"enabled": true, "transport": {
+            "type": "stdio",
+            "command": " npx ",
+            "args": ["-y", "@modelcontextprotocol/server-filesystem", "/tmp"],
+            "env": [{"name": "ROOT", "value": "/tmp", "sensitive": false}],
+        }}}),
+    )
+    .await?;
+    assert_eq!(added.status(), StatusCode::OK, "{added:?}");
+    let body = json_body(added).await?;
+    assert_eq!(body["configured"][0]["name"], json!("files"), "{body}");
+    assert_eq!(
+        body["configured"][0]["summary"],
+        json!("npx -y @modelcontextprotocol/server-filesystem /tmp"),
+        "{body}"
+    );
+    assert_eq!(
+        body["configured"][0]["transport"]["env"][0]["name"],
+        json!("ROOT"),
+        "{body}"
+    );
+
+    // The proof is the store: the record the route wrote, in T3's shape.
+    let stored = store.server_settings_json()?.expect("settings saved");
+    let stored: Value = serde_json::from_str(&stored)?;
+    assert_eq!(
+        stored["mcpServers"]["files"],
+        json!({"enabled": true, "transport": {
+            "type": "stdio",
+            "command": "npx",
+            "args": ["-y", "@modelcontextprotocol/server-filesystem", "/tmp"],
+            "env": [{"name": "ROOT", "value": "/tmp", "sensitive": false}],
+        }}),
+        "{stored}"
+    );
+    // The same record is what the settings page reads.
+    let settings = json_body(get(&router, "/api/v1/settings").await?).await?;
+    assert_eq!(
+        settings["mcpServers"]["files"]["transport"]["command"],
+        json!("npx")
+    );
+
+    // Edit: the command, the arguments and a sensitive value replace the old ones.
+    let edited = json_post(
+        &router,
+        "/api/v1/mcp/servers",
+        json!({"name": "files", "config": {"enabled": true, "transport": {
+            "type": "stdio",
+            "command": "node",
+            "args": ["server.js"],
+            "env": [{"name": "API_TOKEN", "value": "s3cret", "sensitive": true}],
+        }}}),
+    )
+    .await?;
+    assert_eq!(edited.status(), StatusCode::OK, "{edited:?}");
+    let body = json_body(edited).await?;
+    assert_eq!(body["configured"][0]["summary"], json!("node server.js"), "{body}");
+    assert_eq!(
+        body["configured"][0]["transport"]["env"][0]["sensitive"],
+        json!(true)
+    );
+
+    // A server on the other transport: http with a header reference.
+    let remote = json_post(
+        &router,
+        "/api/v1/mcp/servers",
+        json!({"name": "docs", "config": {"transport": {
+            "type": "http",
+            "url": "https://mcp.example.com/mcp",
+            "headers": [{"name": "Authorization", "value": "Bearer ${DOCS_TOKEN}", "sensitive": false}],
+        }}}),
+    )
+    .await?;
+    assert_eq!(remote.status(), StatusCode::OK, "{remote:?}");
+    let body = json_body(remote).await?;
+    assert_eq!(body["configured"].as_array().map(Vec::len), Some(2), "{body}");
+    // Sorted by name, and the switch is on when the request leaves it out.
+    assert_eq!(body["configured"][0]["name"], json!("docs"), "{body}");
+    assert_eq!(body["configured"][0]["enabled"], json!(true), "{body}");
+    assert_eq!(body["configured"][1]["name"], json!("files"), "{body}");
+    let stored = store.server_settings_json()?.expect("settings saved");
+    let stored: Value = serde_json::from_str(&stored)?;
+    assert_eq!(
+        stored["mcpServers"]["docs"]["transport"]["headers"][0]["value"],
+        json!("Bearer ${DOCS_TOKEN}"),
+        "{stored}"
+    );
+
+    // Refusals, each with the reason the form shows.
+    let mut stdio = |command: &str| {
+        json!({"transport": {"type": "stdio", "command": command}})
+    };
+    for (body, needle) in [
+        (json!({"name": "Files", "config": stdio("npx")}), "lowercase"),
+        (json!({"name": "t3-code", "config": stdio("npx")}), "reserved"),
+        (json!({"name": "empty", "config": stdio("  ")}), "command"),
+        (
+            json!({"name": "nourl", "config": {"transport": {"type": "http", "url": ""}}}),
+            "URL",
+        ),
+        (
+            json!({"name": "sse", "config": {"transport": {"type": "sse", "url": "https://x.example"}}}),
+            "sse",
+        ),
+        (
+            json!({"name": "files", "config": {"transport": {"type": "stdio", "command": "npx",
+                "env": [{"name": "A", "value": "", "sensitive": true}]}}}),
+            "needs a value",
+        ),
+    ] {
+        let refused = json_post(&router, "/api/v1/mcp/servers", body.clone()).await?;
+        assert_eq!(refused.status(), StatusCode::BAD_REQUEST, "{body}");
+        let message = text(refused).await?;
+        assert!(message.contains(needle), "{body}: {message}");
+    }
+    // A refusal left the record alone.
+    let stored = store.server_settings_json()?.expect("settings saved");
+    let stored: Value = serde_json::from_str(&stored)?;
+    assert_eq!(
+        stored["mcpServers"]["files"]["transport"]["command"],
+        json!("node"),
+        "{stored}"
+    );
+
+    // Remove: `config: null` drops one server, and only that one.
+    let removed = json_post(
+        &router,
+        "/api/v1/mcp/servers",
+        json!({"name": "files", "config": null}),
+    )
+    .await?;
+    assert_eq!(removed.status(), StatusCode::OK, "{removed:?}");
+    let body = json_body(removed).await?;
+    assert_eq!(body["configured"].as_array().map(Vec::len), Some(1), "{body}");
+    assert_eq!(body["configured"][0]["name"], json!("docs"), "{body}");
+    let gone = json_post(
+        &router,
+        "/api/v1/mcp/servers",
+        json!({"name": "files", "config": null}),
+    )
+    .await?;
+    assert_eq!(gone.status(), StatusCode::BAD_REQUEST, "{gone:?}");
+
+    let cleared = json_post(
+        &router,
+        "/api/v1/mcp/servers",
+        json!({"name": "docs", "config": null}),
+    )
+    .await?;
+    assert_eq!(cleared.status(), StatusCode::OK, "{cleared:?}");
+    let body = json_body(cleared).await?;
+    assert_eq!(body["configured"], json!([]), "{body}");
+    let stored = store.server_settings_json()?.expect("settings saved");
+    let stored: Value = serde_json::from_str(&stored)?;
+    assert_eq!(stored["mcpServers"], json!({}), "{stored}");
     Ok(())
 }

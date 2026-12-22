@@ -352,7 +352,7 @@ impl Server {
             .route("/api/v1/update", get(update_status))
             .route("/api/v1/threads/{id}", get(snapshot).post(settings_json))
             .route("/api/v1/skills", get(skills_json))
-            .route("/api/v1/mcp/servers", get(mcp_servers_json))
+            .route("/api/v1/mcp/servers", get(mcp_servers_json).post(mcp_server_write_json))
             .route("/api/v1/keybindings", get(keybindings_json))
             .route("/api/v1/diagnostics", get(diagnostics_json))
             .route(
@@ -2307,12 +2307,59 @@ async fn skills_json(State(app): State<App>) -> WebResult<Json<serde_json::Value
 /// `GET /api/v1/mcp/servers`: the MCP servers the agents on this host are
 /// already configured with, merged out of their own config files by
 /// `agent_mcp::list_servers` - the same merge `tools.agentMcpServers` answers
-/// over the websocket. This build does not write those files, so the route is
-/// read only; each server carries the files it came from.
-async fn mcp_servers_json() -> WebResult<Json<serde_json::Value>> {
-    Ok(Json(
-        serde_json::json!({ "servers": crate::agent_mcp::list_servers() }),
-    ))
+/// over the websocket - plus the environment's own servers, which T3 keeps in
+/// its settings store under `mcpServers`. The files stay read-only (upstream
+/// never writes a provider's config); `configured` is the editable list.
+async fn mcp_servers_json(State(app): State<App>) -> WebResult<Json<serde_json::Value>> {
+    let settings = crate::ws::merged_server_settings(&app).map_err(ApiError::bad)?;
+    Ok(Json(serde_json::json!({
+        "servers": crate::agent_mcp::list_servers(),
+        "configured": crate::mcp_config::configured(&settings),
+    })))
+}
+
+#[derive(Deserialize)]
+struct McpServerChange {
+    name: String,
+    /// T3's `updateSettings` shape: a config sets the server, `null` removes it.
+    #[serde(default)]
+    config: Option<serde_json::Value>,
+}
+
+/// `POST /api/v1/mcp/servers`: one `{name, config}` change to the environment's
+/// servers, stored in the same settings record T3 uses (`mcpServers`, with each
+/// server's `enabled` and `transport`). Answers the list read back from the
+/// store, so the caller never has to trust its own form.
+async fn mcp_server_write_json(
+    State(app): State<App>,
+    Json(change): Json<McpServerChange>,
+) -> WebResult<Json<serde_json::Value>> {
+    let mut stored: serde_json::Map<String, serde_json::Value> = app
+        .store
+        .server_settings_json()
+        .map_err(|error| ApiError::bad(error.to_string()))?
+        .and_then(|text| serde_json::from_str(&text).ok())
+        .unwrap_or_default();
+    let next = crate::mcp_config::apply(
+        stored.get("mcpServers"),
+        &change.name,
+        change.config.as_ref(),
+    )
+    .map_err(ApiError::bad)?;
+    stored.insert("mcpServers".to_string(), next);
+    let text = serde_json::to_string(&serde_json::Value::Object(stored))
+        .map_err(|error| ApiError::bad(error.to_string()))?;
+    app.store
+        .set_server_settings_json(&text)
+        .map_err(|error| ApiError::bad(error.to_string()))?;
+    let settings = crate::ws::merged_server_settings(&app).map_err(ApiError::bad)?;
+    Ok(Json(serde_json::json!({
+        "configured": crate::mcp_config::configured(&settings),
+        "mcpServers": settings
+            .get("mcpServers")
+            .cloned()
+            .unwrap_or(serde_json::Value::Null),
+    })))
 }
 
 async fn message_image(

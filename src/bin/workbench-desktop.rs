@@ -1845,6 +1845,14 @@ enum Command {
         origin: Url,
         token: Option<String>,
     },
+    /// One `{name, config}` change to the environment's own servers
+    /// (`POST /api/v1/mcp/servers`): a config sets the server, `None` removes it.
+    McpServerSave {
+        origin: Url,
+        token: Option<String>,
+        name: String,
+        config: Option<Value>,
+    },
     /// The server's event stream for one thread's terminal
     /// (`/threads/{id}/terminal/events`). Also reports many times.
     SubscribeTerminal {
@@ -2027,7 +2035,8 @@ enum Msg {
     Usage(std::result::Result<serde_json::Value, String>),
     Update(std::result::Result<serde_json::Value, String>),
     Skills(std::result::Result<Vec<SkillInfo>, String>),
-    McpServers(std::result::Result<Vec<serde_json::Value>, String>),
+    McpServers(std::result::Result<(Vec<serde_json::Value>, Vec<serde_json::Value>), String>),
+    McpServerSaved(std::result::Result<serde_json::Value, String>),
     Files {
         thread_id: i64,
         result: std::result::Result<Vec<FileEntryData>, String>,
@@ -2487,6 +2496,16 @@ fn spawn_command(
             Command::McpServers { origin, token } => {
                 let result = get_mcp_servers(&client, &origin, token.as_deref()).await;
                 Msg::McpServers(result.map_err(|error| format!("{error:#}")))
+            }
+            Command::McpServerSave {
+                origin,
+                token,
+                name,
+                config,
+            } => {
+                let result =
+                    save_mcp_server(&client, &origin, token.as_deref(), &name, config).await;
+                Msg::McpServerSaved(result.map_err(|error| format!("{error:#}")))
             }
             Command::Subscribe { .. } => unreachable!("the thread stream reports on its own"),
             Command::SubscribeTerminal { .. } => unreachable!("the terminal stream reports on its own"),
@@ -3554,6 +3573,152 @@ struct SignInDialog {
     error: Option<String>,
 }
 
+/// One environment variable or header row in the server form.
+#[derive(Clone)]
+struct McpVarDraft {
+    name: String,
+    value: String,
+    sensitive: bool,
+}
+
+/// The Add/Edit MCP server form (T3's `McpServerDialog`): a name, a transport,
+/// the command or URL, and its variables. Nothing is saved until the server
+/// accepts it; the row that appears comes from the server's own answer.
+#[derive(Clone)]
+struct McpForm {
+    /// The name being edited; a rename stores the new name, then removes this one.
+    editing: Option<String>,
+    name: String,
+    kind: String,
+    command: String,
+    /// One argument per line, so an argument can hold a space (T3's rule).
+    args: String,
+    url: String,
+    variables: Vec<McpVarDraft>,
+    /// The server's switch, carried over when editing.
+    enabled: bool,
+    error: Option<String>,
+}
+
+fn mcp_variable_drafts(transport: &Value, key: &str) -> Vec<McpVarDraft> {
+    transport
+        .get(key)
+        .and_then(Value::as_array)
+        .map(|items| {
+            items
+                .iter()
+                .map(|item| McpVarDraft {
+                    name: item
+                        .get("name")
+                        .and_then(Value::as_str)
+                        .unwrap_or("")
+                        .to_string(),
+                    value: item
+                        .get("value")
+                        .and_then(Value::as_str)
+                        .unwrap_or("")
+                        .to_string(),
+                    sensitive: item
+                        .get("sensitive")
+                        .and_then(Value::as_bool)
+                        .unwrap_or(false),
+                })
+                .collect()
+        })
+        .unwrap_or_default()
+}
+
+impl McpForm {
+    fn new() -> Self {
+        Self {
+            editing: None,
+            name: String::new(),
+            kind: "stdio".to_string(),
+            command: String::new(),
+            args: String::new(),
+            url: String::new(),
+            variables: Vec::new(),
+            enabled: true,
+            error: None,
+        }
+    }
+
+    /// The form filled from a stored server, as T3's `draftOf` does.
+    fn editing(server: &Value) -> Self {
+        let mut form = Self::new();
+        form.editing = server
+            .get("name")
+            .and_then(Value::as_str)
+            .map(str::to_string);
+        form.name = form.editing.clone().unwrap_or_default();
+        form.enabled = server
+            .get("enabled")
+            .and_then(Value::as_bool)
+            .unwrap_or(true);
+        let transport = server.get("transport").cloned().unwrap_or(Value::Null);
+        form.kind = transport
+            .get("type")
+            .and_then(Value::as_str)
+            .unwrap_or("stdio")
+            .to_string();
+        if form.kind == "http" {
+            form.url = transport
+                .get("url")
+                .and_then(Value::as_str)
+                .unwrap_or("")
+                .to_string();
+            form.variables = mcp_variable_drafts(&transport, "headers");
+        } else {
+            form.command = transport
+                .get("command")
+                .and_then(Value::as_str)
+                .unwrap_or("")
+                .to_string();
+            form.args = transport
+                .get("args")
+                .and_then(Value::as_array)
+                .map(|items| {
+                    items
+                        .iter()
+                        .filter_map(Value::as_str)
+                        .collect::<Vec<_>>()
+                        .join("\n")
+                })
+                .unwrap_or_default();
+            form.variables = mcp_variable_drafts(&transport, "env");
+        }
+        form
+    }
+
+    /// The `{enabled, transport}` config to save, in T3's shape.
+    fn config(&self) -> Value {
+        let variables: Vec<Value> = self
+            .variables
+            .iter()
+            .map(|variable| {
+                serde_json::json!({
+                    "name": variable.name.trim(),
+                    "value": variable.value,
+                    "sensitive": variable.sensitive,
+                })
+            })
+            .collect();
+        let transport = if self.kind == "http" {
+            serde_json::json!({ "type": "http", "url": self.url.trim(), "headers": variables })
+        } else {
+            let args: Vec<Value> = self
+                .args
+                .lines()
+                .map(str::trim)
+                .filter(|line| !line.is_empty())
+                .map(|line| serde_json::json!(line))
+                .collect();
+            serde_json::json!({ "type": "stdio", "command": self.command.trim(), "args": args, "env": variables })
+        };
+        serde_json::json!({ "enabled": self.enabled, "transport": transport })
+    }
+}
+
 /// The add-provider wizard's own state (T3's `AddProviderInstanceDialog`).
 #[derive(Clone)]
 struct AddProviderDraft {
@@ -3896,11 +4061,13 @@ async fn get_skills(client: &Client, origin: &Url, token: Option<&str>) -> Resul
 
 /// `GET /api/v1/mcp/servers`: the MCP servers the agents' own config files
 /// name, merged by the server.
+/// `GET /api/v1/mcp/servers`: the servers the agents' own config files name,
+/// and the ones this environment defines (T3's settings-owned `mcpServers`).
 async fn get_mcp_servers(
     client: &Client,
     origin: &Url,
     token: Option<&str>,
-) -> Result<Vec<serde_json::Value>> {
+) -> Result<(Vec<serde_json::Value>, Vec<serde_json::Value>)> {
     let data: serde_json::Value = body_json(
         send_request(
             client,
@@ -3914,11 +4081,32 @@ async fn get_mcp_servers(
         .await?,
     )
     .await?;
-    Ok(data
-        .get("servers")
-        .and_then(|servers| servers.as_array())
-        .cloned()
-        .unwrap_or_default())
+    let list = |key: &str| {
+        data.get(key)
+            .and_then(|servers| servers.as_array())
+            .cloned()
+            .unwrap_or_default()
+    };
+    Ok((list("servers"), list("configured")))
+}
+
+/// `POST /api/v1/mcp/servers`: one `{name, config}` change - a config sets the
+/// server, `None` removes it - answered with the list read back from the store.
+async fn save_mcp_server(
+    client: &Client,
+    origin: &Url,
+    token: Option<&str>,
+    name: &str,
+    config: Option<serde_json::Value>,
+) -> Result<serde_json::Value> {
+    post_json(
+        client,
+        origin,
+        token,
+        "/mcp/servers",
+        serde_json::json!({ "name": name, "config": config }),
+    )
+    .await
 }
 
 /// `GET /api/v1/agent-awareness/deliveries` (the same persisted inbox the
@@ -5318,6 +5506,14 @@ struct DesktopApp {
     /// The MCP servers read from the agents' own config files, and whether
     /// Settings > MCP has asked for them yet.
     mcp_servers: Vec<serde_json::Value>,
+    /// The servers this environment defines (T3's settings-owned `mcpServers`).
+    mcp_configured: Vec<serde_json::Value>,
+    /// The Add/Edit form, when it is open.
+    mcp_form: Option<McpForm>,
+    /// The server whose Remove is waiting on a second click.
+    mcp_removing: Option<String>,
+    /// A rename's old name: removed once the new one is stored.
+    mcp_pending_remove: Option<String>,
     mcp_fetched: bool,
     /// The thread's root listing behind the composer's `@` menu, the thread it
     /// belongs to, and whether it has been asked for yet.
@@ -5639,6 +5835,10 @@ impl DesktopApp {
             skills: Vec::new(),
             skills_fetched: false,
             mcp_servers: Vec::new(),
+            mcp_configured: Vec::new(),
+            mcp_form: None,
+            mcp_removing: None,
+            mcp_pending_remove: None,
             mcp_fetched: false,
             composer_files_list: Vec::new(),
             composer_files_thread: None,
@@ -7559,8 +7759,31 @@ impl DesktopApp {
                     self.pending.remove("mcp");
                     self.mcp_fetched = true;
                     match result {
-                        Ok(servers) => self.mcp_servers = servers,
+                        Ok((servers, configured)) => {
+                            self.mcp_servers = servers;
+                            self.mcp_configured = configured;
+                        }
                         Err(message) => self.set_error(message),
+                    }
+                }
+                Msg::McpServerSaved(result) => {
+                    self.pending.remove("mcp");
+                    match result {
+                        Ok(value) => {
+                            if let Some(list) = value.get("configured").and_then(Value::as_array) {
+                                self.mcp_configured = list.clone();
+                            }
+                            self.mcp_form = None;
+                            self.mcp_removing = None;
+                            // A rename is two writes: the new name is stored, now the old one goes.
+                            if let Some(old) = self.mcp_pending_remove.take() {
+                                self.save_mcp_server(ctx, &old, None);
+                            }
+                        }
+                        Err(message) => match self.mcp_form.as_mut() {
+                            Some(form) => form.error = Some(message),
+                            None => self.set_error(message),
+                        },
                     }
                 }
                 Msg::TerminalEvent { thread_id, event } => {
@@ -13532,7 +13755,124 @@ fn t3_footer(
         );
         ui.add_space(2.0);
         ui.label(
-            RichText::new("Read from each agent's own configuration files. This build does not write them.")
+            RichText::new(
+                "Servers this environment gives every agent. T3 keeps them in its \
+                 settings, and this build stores them in the same record.",
+            )
+            .size(type_scale::small())
+            .color(pal.text_muted),
+        );
+        ui.add_space(6.0);
+        if ui
+            .add_enabled(
+                self.mcp_fetched && !self.busy("mcp"),
+                egui::Button::new("Add server"),
+            )
+            .clicked()
+        {
+            self.mcp_form = Some(McpForm::new());
+            self.mcp_removing = None;
+        }
+        ui.add_space(6.0);
+        if self.mcp_configured.is_empty() {
+            ui.label(
+                RichText::new(if self.mcp_fetched {
+                    "No servers are configured for this environment."
+                } else {
+                    "Reading this environment's servers..."
+                })
+                .size(type_scale::small())
+                .color(pal.text_muted),
+            );
+        } else {
+            for server in self.mcp_configured.clone() {
+                let name = server
+                    .get("name")
+                    .and_then(Value::as_str)
+                    .unwrap_or("server")
+                    .to_string();
+                let summary = server
+                    .get("summary")
+                    .and_then(Value::as_str)
+                    .unwrap_or("")
+                    .to_string();
+                let kind = server
+                    .get("transport")
+                    .and_then(|transport| transport.get("type"))
+                    .and_then(Value::as_str)
+                    .unwrap_or("stdio");
+                let enabled = server.get("enabled").and_then(Value::as_bool).unwrap_or(true);
+                ui.horizontal(|ui| {
+                    ui.label(RichText::new(&name).size(type_scale::body()).color(pal.text));
+                    ui.label(
+                        RichText::new(kind)
+                            .size(type_scale::label())
+                            .color(pal.text_muted),
+                    );
+                    if !enabled {
+                        ui.label(
+                            RichText::new("off")
+                                .size(type_scale::label())
+                                .color(pal.text_muted),
+                        );
+                    }
+                    ui.with_layout(
+                        egui::Layout::right_to_left(egui::Align::Center),
+                        |ui| {
+                            if self.mcp_removing.as_deref() == Some(name.as_str()) {
+                                if ui
+                                    .add_enabled(!self.busy("mcp"), egui::Button::new("Remove"))
+                                    .clicked()
+                                {
+                                    self.save_mcp_server(ctx, &name, None);
+                                    self.mcp_removing = None;
+                                }
+                                if ui.button("Cancel").clicked() {
+                                    self.mcp_removing = None;
+                                }
+                                ui.label(
+                                    RichText::new(format!("Remove {name}?"))
+                                        .size(type_scale::small())
+                                        .color(pal.text_muted),
+                                );
+                            } else {
+                                if ui
+                                    .add_enabled(!self.busy("mcp"), egui::Button::new("Remove"))
+                                    .clicked()
+                                {
+                                    self.mcp_removing = Some(name.clone());
+                                }
+                                if ui
+                                    .add_enabled(!self.busy("mcp"), egui::Button::new("Edit"))
+                                    .clicked()
+                                {
+                                    self.mcp_form = Some(McpForm::editing(&server));
+                                    self.mcp_removing = None;
+                                }
+                            }
+                        },
+                    );
+                });
+                if !summary.is_empty() {
+                    ui.label(
+                        RichText::new(summary)
+                            .size(type_scale::label())
+                            .color(pal.text_muted),
+                    );
+                }
+                ui.add_space(6.0);
+            }
+        }
+
+        ui.add_space(12.0);
+        ui.label(
+            RichText::new("From the agents' own config files")
+                .size(type_scale::body())
+                .color(pal.text),
+        );
+        ui.add_space(2.0);
+        ui.label(
+            RichText::new("Read from each agent's own configuration files. This build does not write them; a server added above belongs to this environment instead.")
                 .size(type_scale::small())
                 .color(pal.text_muted),
         );
@@ -13555,6 +13895,7 @@ fn t3_footer(
                     .unwrap_or("server");
                 let transport = server
                     .get("transport")
+                    .and_then(|value| value.get("type"))
                     .and_then(|value| value.as_str())
                     .unwrap_or("stdio");
                 let mut sources: Vec<String> = Vec::new();
@@ -13664,6 +14005,212 @@ fn t3_footer(
         if self.busy("settings") || self.busy("mcp") || self.busy("skills") {
             ui.add_space(6.0);
             ui.spinner();
+        }
+        self.ui_mcp_form(ctx);
+    }
+
+    /// `POST /api/v1/mcp/servers` for one server: `Some(config)` sets it,
+    /// `None` removes it. The list the page draws comes from the answer, not
+    /// from the click.
+    fn save_mcp_server(&mut self, ctx: &egui::Context, name: &str, config: Option<Value>) {
+        if self.busy("mcp") || !self.ready() {
+            return;
+        }
+        let Some(origin) = self.origin.clone() else {
+            return;
+        };
+        self.pending.insert("mcp");
+        self.spawn(
+            ctx,
+            Command::McpServerSave {
+                origin,
+                token: self.token.clone(),
+                name: name.to_string(),
+                config,
+            },
+        );
+    }
+
+    /// T3's `McpServerDialog`, on the page's own Foreground layer.
+    fn ui_mcp_form(&mut self, ctx: &egui::Context) {
+        let pal = t3_theme::palette();
+        let Some(mut form) = self.mcp_form.clone() else {
+            return;
+        };
+        let mut open = true;
+        let mut save = false;
+        let mut cancel = false;
+        let mut remove_row = None;
+        let editing = form.editing.is_some();
+        egui::Window::new(if editing {
+            "Edit MCP server"
+        } else {
+            "Add MCP server"
+        })
+        .id(egui::Id::new("mcp_server_form"))
+        .collapsible(false)
+        .resizable(false)
+        .order(egui::Order::Foreground)
+        .anchor(egui::Align2::CENTER_CENTER, egui::vec2(0.0, 0.0))
+        .default_width(520.0)
+        .frame(egui::Frame::window(&ctx.style()).fill(pal.card))
+        .open(&mut open)
+        .show(ctx, |ui| {
+            ui.label(
+                RichText::new("Name")
+                    .font(t3_theme::medium(13.0))
+                    .color(pal.text),
+            );
+            ui.label(
+                RichText::new(
+                    "Lowercase letters, digits, - and _; it starts with a letter.",
+                )
+                .size(type_scale::caption())
+                .color(pal.text_muted),
+            );
+            ui.add(
+                egui::TextEdit::singleline(&mut form.name)
+                    .hint_text("files")
+                    .desired_width(f32::INFINITY),
+            );
+            ui.add_space(8.0);
+            ui.label(
+                RichText::new("Transport")
+                    .font(t3_theme::medium(13.0))
+                    .color(pal.text),
+            );
+            ui.horizontal(|ui| {
+                ui.selectable_value(&mut form.kind, "stdio".to_string(), "stdio");
+                ui.selectable_value(&mut form.kind, "http".to_string(), "http");
+            });
+            ui.add_space(8.0);
+            if form.kind == "http" {
+                ui.label(
+                    RichText::new("URL")
+                        .font(t3_theme::medium(13.0))
+                        .color(pal.text),
+                );
+                ui.add(
+                    egui::TextEdit::singleline(&mut form.url)
+                        .hint_text("https://mcp.example.com/mcp")
+                        .desired_width(f32::INFINITY),
+                );
+            } else {
+                ui.label(
+                    RichText::new("Command")
+                        .font(t3_theme::medium(13.0))
+                        .color(pal.text),
+                );
+                ui.add(
+                    egui::TextEdit::singleline(&mut form.command)
+                        .hint_text("npx")
+                        .desired_width(f32::INFINITY),
+                );
+                ui.add_space(8.0);
+                ui.label(
+                    RichText::new("Arguments")
+                        .font(t3_theme::medium(13.0))
+                        .color(pal.text),
+                );
+                ui.label(
+                    RichText::new("One per line, so an argument can hold a space.")
+                        .size(type_scale::caption())
+                        .color(pal.text_muted),
+                );
+                ui.add(
+                    egui::TextEdit::multiline(&mut form.args)
+                        .hint_text("-y\n@modelcontextprotocol/server-filesystem\n/tmp")
+                        .desired_rows(3)
+                        .desired_width(f32::INFINITY),
+                );
+            }
+            ui.add_space(8.0);
+            let label = if form.kind == "http" { "Headers" } else { "Environment" };
+            ui.label(
+                RichText::new(label)
+                    .font(t3_theme::medium(13.0))
+                    .color(pal.text),
+            );
+            ui.label(
+                RichText::new(if form.kind == "http" {
+                    "Sent with every request. A sensitive value is stored in this environment's settings."
+                } else {
+                    "Passed to the command. A sensitive value is stored in this environment's settings."
+                })
+                .size(type_scale::caption())
+                .color(pal.text_muted),
+            );
+            egui::ScrollArea::vertical()
+                .id_salt("mcp_server_variables")
+                .max_height(140.0)
+                .show(ui, |ui| {
+                    for (index, variable) in form.variables.iter_mut().enumerate() {
+                        ui.horizontal(|ui| {
+                            let value_width = (ui.available_width() - 200.0).clamp(100.0, 300.0);
+                            ui.add(
+                                egui::TextEdit::singleline(&mut variable.name)
+                                    .hint_text(if form.kind == "http" { "X-Api-Key" } else { "API_KEY" })
+                                    .desired_width(140.0),
+                            );
+                            ui.add(
+                                egui::TextEdit::singleline(&mut variable.value)
+                                    .hint_text("value")
+                                    .desired_width(value_width),
+                            );
+                            ui.checkbox(&mut variable.sensitive, "secret");
+                            if ui.small_button("x").clicked() {
+                                remove_row = Some(index);
+                            }
+                        });
+                    }
+                });
+            if let Some(index) = remove_row {
+                form.variables.remove(index);
+            }
+            if ui.button(if form.kind == "http" { "Add header" } else { "Add variable" }).clicked() {
+                form.variables.push(McpVarDraft {
+                    name: String::new(),
+                    value: String::new(),
+                    sensitive: false,
+                });
+            }
+            if let Some(error) = &form.error {
+                ui.add_space(6.0);
+                ui.label(
+                    RichText::new(error)
+                        .size(type_scale::small())
+                        .color(egui::Color32::from_rgb(220, 38, 38)),
+                );
+            }
+            ui.add_space(10.0);
+            ui.horizontal(|ui| {
+                if ui
+                    .add_enabled(
+                        !self.busy("mcp"),
+                        egui::Button::new(if editing { "Save changes" } else { "Add server" }),
+                    )
+                    .clicked()
+                {
+                    save = true;
+                }
+                if ui.button("Cancel").clicked() {
+                    cancel = true;
+                }
+            });
+        });
+        if cancel || !open {
+            self.mcp_form = None;
+            self.mcp_pending_remove = None;
+            return;
+        }
+        if save {
+            let name = form.name.trim().to_string();
+            // A rename is two writes: store the new name, then drop the old one.
+            self.mcp_pending_remove = form.editing.clone().filter(|old| old != &name);
+            self.mcp_form = Some(form.clone());
+            self.save_mcp_server(ctx, &name, Some(form.config()));
+        } else {
+            self.mcp_form = Some(form);
         }
     }
 

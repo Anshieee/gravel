@@ -98,7 +98,7 @@ use std::time::Duration;
 
 use anyhow::{Context, Result, bail};
 use serde::{Deserialize, Serialize};
-use serde_json::Value;
+use serde_json::{Value, json};
 use tokio::io::{AsyncBufRead, AsyncBufReadExt, AsyncWriteExt, BufReader};
 use tokio::process::{Child, Command};
 use tokio::sync::mpsc::Sender;
@@ -602,6 +602,7 @@ async fn run_with_program(
         session_id.as_deref(),
         request.writable,
     );
+    insert_mcp_args(kind, &mut built.args, &request.mcp_servers);
     if request.full_access {
         if let Some(index) = built.args.iter().position(|arg| arg == "--sandbox") {
             built.args[index + 1] = "danger-full-access".into();
@@ -1073,6 +1074,113 @@ fn build_command(
         program: kind.command().to_string(),
         args,
     }
+}
+
+// ---------------------------------------------------------------------------
+// MCP servers a provider session receives
+// ---------------------------------------------------------------------------
+
+/// A variable row as a provider config wants it: `{name, value}` pairs become
+/// one map. A later row of the same name wins, as upstream's record does.
+fn variable_map(value: Option<&Value>) -> serde_json::Map<String, Value> {
+    let mut map = serde_json::Map::new();
+    let Some(items) = value.and_then(Value::as_array) else {
+        return map;
+    };
+    for item in items {
+        let Some(name) = item.get("name").and_then(Value::as_str) else {
+            continue;
+        };
+        if name.is_empty() {
+            continue;
+        }
+        map.insert(
+            name.to_string(),
+            json!(item.get("value").and_then(Value::as_str).unwrap_or("")),
+        );
+    }
+    map
+}
+
+/// Codex's `-c mcp_servers={...}`: one table entry per server, in the shape
+/// `mcp_servers.<name>` takes in `config.toml`. Upstream builds the same
+/// entries per server (`codexUserMcpServers` in
+/// `apps/server/src/orchestration-v2/Adapters/CodexAdapter.ts`); a table
+/// override merges into the loaded config, so the user's own file is untouched.
+fn codex_mcp_overrides(servers: &[Value]) -> Option<String> {
+    let mut map = serde_json::Map::new();
+    for server in servers {
+        let Some(name) = server.get("name").and_then(Value::as_str) else {
+            continue;
+        };
+        let entry = if server.get("type").and_then(Value::as_str) == Some("http") {
+            json!({
+                "url": server.get("url").and_then(Value::as_str).unwrap_or(""),
+                "http_headers": variable_map(server.get("headers")),
+            })
+        } else {
+            json!({
+                "command": server.get("command").and_then(Value::as_str).unwrap_or(""),
+                "args": server.get("args").cloned().unwrap_or_else(|| json!([])),
+                "env": variable_map(server.get("env")),
+            })
+        };
+        map.insert(name.to_string(), entry);
+    }
+    (!map.is_empty()).then(|| Value::Object(map).to_string())
+}
+
+/// Claude's `--mcp-config`: the SDK's `mcpServers` map, which the CLI reads
+/// from that flag. Upstream passes the same map as SDK options
+/// (`claudeUserMcpServers` in `apps/server/src/orchestration-v2/Adapters/
+/// ClaudeAdapter.ts`).
+fn claude_mcp_config(servers: &[Value]) -> Option<String> {
+    let mut map = serde_json::Map::new();
+    for server in servers {
+        let Some(name) = server.get("name").and_then(Value::as_str) else {
+            continue;
+        };
+        let entry = if server.get("type").and_then(Value::as_str) == Some("http") {
+            json!({
+                "type": "http",
+                "url": server.get("url").and_then(Value::as_str).unwrap_or(""),
+                "headers": variable_map(server.get("headers")),
+            })
+        } else {
+            json!({
+                "type": "stdio",
+                "command": server.get("command").and_then(Value::as_str).unwrap_or(""),
+                "args": server.get("args").cloned().unwrap_or_else(|| json!([])),
+                "env": variable_map(server.get("env")),
+            })
+        };
+        map.insert(name.to_string(), entry);
+    }
+    (!map.is_empty()).then(|| json!({ "mcpServers": Value::Object(map) }).to_string())
+}
+
+/// Adds the provider's own MCP flags to an argv, ahead of the `--` that ends
+/// option parsing. OpenCode registers servers through its app's own MCP API at
+/// runtime (upstream's `client.mcp.add`), so a one-shot `opencode run` has no
+/// flag that carries them; nothing is invented for it here.
+fn insert_mcp_args(kind: ProviderKind, args: &mut Vec<String>, servers: &[Value]) {
+    let extra: Vec<String> = match kind {
+        ProviderKind::Codex => codex_mcp_overrides(servers)
+            .map(|config| vec!["-c".to_string(), format!("mcp_servers={config}")])
+            .unwrap_or_default(),
+        ProviderKind::Claude => claude_mcp_config(servers)
+            .map(|config| vec!["--mcp-config".to_string(), config])
+            .unwrap_or_default(),
+        ProviderKind::OpenCode => Vec::new(),
+    };
+    if extra.is_empty() {
+        return;
+    }
+    let at = args
+        .iter()
+        .rposition(|arg| arg == "--")
+        .unwrap_or(args.len());
+    args.splice(at..at, extra);
 }
 
 // ---------------------------------------------------------------------------
@@ -2023,6 +2131,99 @@ mod tests {
     }
 
     // -- argv construction ------------------------------------------------
+
+    #[test]
+    fn codex_carries_the_environments_servers_as_config_overrides() {
+        let mut args = build_command(
+            ProviderKind::Codex,
+            Path::new("/work"),
+            "hi",
+            None,
+            None,
+            false,
+        )
+        .args;
+        let servers = vec![
+            json!({
+                "name": "files",
+                "command": "npx",
+                "args": ["-y", "srv"],
+                "env": [{"name": "ROOT", "value": "/work"}],
+            }),
+            json!({
+                "type": "http",
+                "name": "search",
+                "url": "https://mcp.example.com/mcp",
+                "headers": [{"name": "X-Tenant", "value": "acme"}],
+            }),
+        ];
+        insert_mcp_args(ProviderKind::Codex, &mut args, &servers);
+        let at = args.iter().position(|arg| arg == "-c").expect("-c override");
+        let payload = args[at + 1]
+            .strip_prefix("mcp_servers=")
+            .expect("mcp_servers table");
+        let parsed: Value = serde_json::from_str(payload).unwrap();
+        assert_eq!(parsed["files"]["command"], "npx");
+        assert_eq!(parsed["files"]["args"], json!(["-y", "srv"]));
+        assert_eq!(parsed["files"]["env"]["ROOT"], "/work");
+        assert_eq!(parsed["search"]["url"], "https://mcp.example.com/mcp");
+        assert_eq!(parsed["search"]["http_headers"]["X-Tenant"], "acme");
+        // Ahead of the `--` that ends option parsing, so codex reads it as a flag.
+        let separator = args.iter().position(|arg| arg == "--").unwrap();
+        assert!(at < separator, "args: {args:?}");
+        assert_eq!(args.last().unwrap(), "hi");
+    }
+
+    #[test]
+    fn claude_carries_the_environments_servers_as_mcp_config() {
+        let mut args = build_command(
+            ProviderKind::Claude,
+            Path::new("/work"),
+            "hi",
+            None,
+            None,
+            false,
+        )
+        .args;
+        let servers = vec![
+            json!({
+                "name": "files",
+                "command": "npx",
+                "args": ["-y", "srv"],
+                "env": [{"name": "ROOT", "value": "/work"}],
+            }),
+            json!({
+                "type": "http",
+                "name": "search",
+                "url": "https://mcp.example.com/mcp",
+                "headers": [{"name": "X-Tenant", "value": "acme"}],
+            }),
+        ];
+        insert_mcp_args(ProviderKind::Claude, &mut args, &servers);
+        let at = args
+            .iter()
+            .position(|arg| arg == "--mcp-config")
+            .expect("--mcp-config");
+        let parsed: Value = serde_json::from_str(&args[at + 1]).unwrap();
+        assert_eq!(parsed["mcpServers"]["files"]["type"], "stdio");
+        assert_eq!(parsed["mcpServers"]["files"]["command"], "npx");
+        assert_eq!(parsed["mcpServers"]["files"]["env"]["ROOT"], "/work");
+        assert_eq!(parsed["mcpServers"]["search"]["type"], "http");
+        assert_eq!(parsed["mcpServers"]["search"]["headers"]["X-Tenant"], "acme");
+        assert!(at < args.iter().position(|arg| arg == "--").unwrap());
+        assert_eq!(args.last().unwrap(), "hi");
+    }
+
+    #[test]
+    fn no_servers_adds_no_flags() {
+        for kind in [ProviderKind::Codex, ProviderKind::Claude, ProviderKind::OpenCode] {
+            let mut args = build_command(kind, Path::new("/work"), "hi", None, None, false).args;
+            let before = args.clone();
+            insert_mcp_args(kind, &mut args, &[]);
+            assert_eq!(args, before);
+        }
+    }
+
 
     #[test]
     fn codex_fresh_readonly_args() {

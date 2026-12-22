@@ -5576,3 +5576,66 @@ already has the redaction convention for provider instances
 (`provider_instances::environment_of` blanks values on the way out and drops a
 reference it cannot read); the store itself is the new piece, and nothing else
 here depends on it.
+
+## The session gets the servers, and two drivers carry them (Dec 23, run 35)
+
+**Captured frame.** Built HEAD (`dev-fast`) and served it on a fresh data dir
+with `WORKBENCH_ACP_COMMAND=python3` and `WORKBENCH_ACP_ARGS` pointing at the
+same fake agent `acp.rs`'s tests use, which logs every frame it receives.
+Project created, two servers saved through `POST /api/v1/mcp/servers` (stdio
+with args and an env var; http with two headers, one marked sensitive), a thread
+on provider `acp`, one prompt through `POST /api/v1/threads/1/send`. The agent
+logged `initialize`, `session/new`, `session/prompt`, and the `session/new`
+params carried `mcpServers` with both servers: stdio untyped
+(`name/command/args/env`), http typed (`type: "http", name, url, headers`),
+variables as `{name, value}` pairs. So "the session got them" is a capture now,
+not a builder test. Scratch that made it: `/tmp/p35/capture.sh` (steps) and
+`/tmp/p35/received.jsonl` (frames), on the VM, disposable.
+
+**What the frame does not show.** The sensitive-marked header is in the frame in
+clear. The redaction rule that exists (`mcp_config::variable_pairs` drops a
+variable marked redacted with an empty value) cannot fire from the app because
+there is no secret store: the write path stores a sensitive value as typed and
+refuses a sensitive row with an empty value. The capture proves the transport,
+not redaction; the store described in the previous section is still the missing
+piece, and until it exists a `sensitive` switch is a label.
+
+**Codex and Claude carry the environment's servers.** `provider.rs` gained
+`insert_mcp_args`, which adds the provider's own flags ahead of the `--` that
+ends option parsing. Codex gets one `-c mcp_servers={...}` table (one entry per
+server: `command/args/env`, or `url/http_headers`); Claude gets `--mcp-config`
+with the `{"mcpServers": {...}}` map (`type: "stdio"` with `command/args/env`,
+`type: "http"` with `url/headers`). Both follow upstream's builders
+(`codexUserMcpServers` in `apps/server/src/orchestration-v2/Adapters/
+CodexAdapter.ts`, `claudeUserMcpServers` in `ClaudeAdapter.ts`), and neither
+writes the provider's config file. Three unit tests cover the two payloads and
+the empty case. Not driven live: codex is signed out on this host and claude is
+not installed, so the proof is the argv the tests pin.
+
+**What is left, and why.** OpenCode has no flag to carry servers: upstream
+registers them through the OpenCode app's own MCP API at runtime
+(`client.mcp.add` in `packages/provider-opencode/src/server/v2/adapter.ts`), so a
+one-shot `opencode run` has nothing to attach them to and nothing was invented.
+`extra_providers.rs`'s `[]` is upstream-faithful for kiro, fx and antigravity
+(provider-kiro and provider-fx never pass servers; `AntigravityDriver.ts` passes
+`mcpServers: []` at both its session and text-generation runtimes), and pi and
+muse receive T3's own gateway server rather than the user's (`provider-muse`
+builds `mcpServers["t3-code"]` as streamableHttp at the session endpoint;
+`provider-pi`'s extension connects to the same gateway). Those five can only
+carry the user's servers once this build has a gateway.
+
+**tools.list answers the servers.** Upstream returns
+`{mcpServers: [{name, summary, definedBy, settingsEnabled, enabled}], skills:
+[{name, description?, providers, settingsEnabled, enabled}]}`
+(`apps/server/src/ws.ts` plus `listAgentTools` in
+`apps/server/src/mcp/resolveAgentTools.ts`). The websocket method now answers the
+environment's servers from the settings store in that shape (`definedBy` always
+`"settings"`, both switches the stored `enabled`, `summary` the command line or
+URL and never a secret) and the same skills as before. Project-level and
+per-thread server overrides do not exist here, so there is no `"project"` value
+and the thread input is ignored.
+
+Suite after the last edit: 441 lib (439 passed, 2 ignored), 3 i18n, 140 http, 3
+desktop-local - all green, run as `cargo test --profile dev-fast --lib --tests`.
+Plain `cargo test` also builds `examples/table_scroll.rs`, which needs
+`--features desktop` and fails without it; that is pre-existing and unrelated.

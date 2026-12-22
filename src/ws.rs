@@ -1230,9 +1230,12 @@ fn payload_str<'a>(payload: &'a Value, field: &str) -> Result<&'a str, String> {
         .ok_or_else(|| format!("{field} required"))
 }
 
-/// `tools.list`: T3-configured MCP servers (none configured here —
-/// the gateway registry is empty) plus skills discovered from the
-/// providers' own skills directories.
+/// `tools.list`: the environment's own MCP servers, in the shape upstream
+/// answers (`AgentToolsMcpServer` in `packages/contracts/src/agentTools.ts`:
+/// `name`, `summary`, `definedBy`, `settingsEnabled`, `enabled`), plus skills
+/// discovered from the providers' own skills directories. This build has no
+/// project-level server overrides, so `definedBy` is always the environment and
+/// the two switches carry the same value.
 pub(crate) fn tools_list(app: &App) -> Result<Value, String> {
     let settings = merged_server_settings(app)?;
     let disabled: Vec<String> = settings
@@ -1249,7 +1252,23 @@ pub(crate) fn tools_list(app: &App) -> Result<Value, String> {
     let skills = dirs_home().map_or_else(Vec::new, |home| {
         crate::agent_mcp::discover_skills(&home, &disabled)
     });
-    Ok(json!({ "mcpServers": [], "skills": skills }))
+    let mcp_servers: Vec<Value> = crate::mcp_config::configured(&settings)
+        .into_iter()
+        .map(|row| {
+            let enabled = row
+                .get("enabled")
+                .and_then(Value::as_bool)
+                .unwrap_or(true);
+            json!({
+                "name": row.get("name").cloned().unwrap_or(Value::Null),
+                "summary": row.get("summary").cloned().unwrap_or(Value::Null),
+                "definedBy": "settings",
+                "settingsEnabled": enabled,
+                "enabled": enabled,
+            })
+        })
+        .collect();
+    Ok(json!({ "mcpServers": mcp_servers, "skills": skills }))
 }
 
 /// `server.refreshProviders` success (`{providers: ServerProviders}`).

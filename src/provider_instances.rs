@@ -11,6 +11,10 @@
 //! environment*, so a second account reports what it is rather than inheriting
 //! the first account's answer.
 //!
+//! Editing an instance is the same write, and the read path blanks every
+//! environment value, so an upsert carries a stored value over when the
+//! incoming entry leaves it blank - see `carry_over_redacted`.
+//!
 //! A run picks an instance by the name the thread already stores: `resolve`
 //! returns the driver and that instance's environment, and the run is spawned
 //! with it, so a thread naming `codex-b` runs on `codex-b`'s own `CODEX_HOME`
@@ -101,6 +105,83 @@ fn environment_of(instance: &Value) -> (Vec<(String, String)>, Vec<String>) {
     (env, unreadable)
 }
 
+/// Blank every environment value on the way out.
+///
+/// Nothing leaves the server with a value in it, so a screen can show that a
+/// variable is set but never what it is set to. Its counterpart is
+/// [`carry_over_redacted`]: what a screen sends back blank means "unchanged".
+fn redact_environment(entries: Option<&mut Vec<Value>>) {
+    let Some(entries) = entries else {
+        return;
+    };
+    for entry in entries.iter_mut() {
+        if let Value::Object(entry) = entry {
+            if entry.contains_key("value") {
+                entry.insert("value".into(), Value::String(String::new()));
+                entry.insert("valueRedacted".into(), Value::Bool(true));
+            }
+        }
+    }
+}
+
+/// Carry the stored value over an entry that came back redacted.
+///
+/// An upsert replaces the whole instance, so a dialog can only send back what
+/// the read path showed it, and the read path shows every value as empty. A
+/// write taken literally would replace a real `CODEX_HOME` with an empty
+/// string and quietly move that account onto the default home: a working
+/// account broken by an edit that only meant to change its label. So an empty
+/// value on a variable name the stored instance already sets means
+/// "unchanged", and the stored value is carried over. A variable the incoming
+/// instance leaves out is still a removal (deleting a row is how a variable is
+/// dropped), and a non-empty incoming value still wins.
+fn carry_over_redacted(stored: Option<&Value>, incoming: &Value) -> Value {
+    let mut incoming = incoming.clone();
+    let stored_entries = stored
+        .and_then(|stored| stored.get("environment"))
+        .and_then(Value::as_array);
+    let Some(entries) = incoming.get_mut("environment").and_then(Value::as_array_mut) else {
+        return incoming;
+    };
+    for entry in entries.iter_mut() {
+        let Some(name) = entry
+            .get("name")
+            .and_then(Value::as_str)
+            .map(str::to_string)
+        else {
+            continue;
+        };
+        let blank = entry
+            .get("value")
+            .and_then(Value::as_str)
+            .map(str::is_empty)
+            .unwrap_or(true)
+            || entry.get("valueRedacted") == Some(&Value::Bool(true));
+        if !blank {
+            continue;
+        }
+        let Some(stored_value) = stored_entries
+            .and_then(|entries| {
+                entries.iter().find(|candidate| {
+                    candidate.get("name").and_then(Value::as_str) == Some(name.as_str())
+                })
+            })
+            .and_then(|candidate| candidate.get("value"))
+            .and_then(Value::as_str)
+        else {
+            continue;
+        };
+        if stored_value.is_empty() {
+            continue;
+        }
+        if let Some(object) = entry.as_object_mut() {
+            object.insert("value".into(), Value::String(stored_value.to_string()));
+            object.remove("valueRedacted");
+        }
+    }
+    incoming
+}
+
 fn driver_of(instance: &Value) -> Option<&str> {
     instance.get("driver").and_then(Value::as_str)
 }
@@ -164,16 +245,7 @@ async fn instance_json(id: &str, instance: &Value) -> Value {
         );
         // Values never leave the server, sensitive or not: a second account's
         // key is as private as the first's.
-        if let Some(entries) = map.get_mut("environment").and_then(Value::as_array_mut) {
-            for entry in entries {
-                if let Value::Object(entry) = entry {
-                    if entry.contains_key("value") {
-                        entry.insert("value".into(), Value::String(String::new()));
-                        entry.insert("valueRedacted".into(), Value::Bool(true));
-                    }
-                }
-            }
-        }
+        redact_environment(map.get_mut("environment").and_then(Value::as_array_mut));
     }
     out
 }
@@ -214,16 +286,27 @@ pub async fn mutate(app: &App, body: &Value) -> Result<Value, String> {
             let instance = body
                 .get("instance")
                 .ok_or_else(|| format!("`{operation}` needs an `instance`"))?;
-            validate(id, instance)?;
+            // What the client could see was redacted; what it could not see is
+            // still stored. Carry that over before validating, so a write keeps
+            // the account it was meant to edit.
+            let instance = carry_over_redacted(map.get(id), instance);
+            validate(id, &instance)?;
             if operation == "create" && map.contains_key(id) {
                 return Err(format!("an instance `{id}` already exists"));
             }
-            map.insert(id.to_string(), instance.clone());
+            map.insert(id.to_string(), instance);
         }
         other => return Err(format!("unknown operation `{other}`")),
     }
     save_map(app, &map)?;
-    Ok(json!({ "instanceId": id, "operation": operation, "providerInstances": map }))
+    // The write route answers with the map it just stored, so it blanks the
+    // values the same way the read route does: a dialog that writes once must
+    // not be handed the keys it was never allowed to read.
+    let mut redacted = map.clone();
+    for instance in redacted.values_mut() {
+        redact_environment(instance.get_mut("environment").and_then(Value::as_array_mut));
+    }
+    Ok(json!({ "instanceId": id, "operation": operation, "providerInstances": redacted }))
 }
 
 /// What a provider name on a thread means.
@@ -254,4 +337,119 @@ pub fn resolve(app: &App, name: &str) -> Resolved {
         };
     }
     Resolved { driver: name.to_string(), env: Vec::new(), instance: None }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn instance(label: &str, env: &[(&str, &str)]) -> Value {
+        json!({
+            "driver": "codex",
+            "enabled": true,
+            "displayName": label,
+            "environment": env
+                .iter()
+                .map(|(name, value)| json!({ "name": name, "value": value }))
+                .collect::<Vec<_>>(),
+        })
+    }
+
+    fn stored_value(instance: &Value, name: &str) -> Option<String> {
+        instance
+            .get("environment")
+            .and_then(Value::as_array)
+            .and_then(|entries| {
+                entries
+                    .iter()
+                    .find(|entry| entry.get("name").and_then(Value::as_str) == Some(name))
+            })
+            .and_then(|entry| entry.get("value"))
+            .and_then(Value::as_str)
+            .map(str::to_string)
+    }
+
+    /// The read path shows every value as empty, so this is the shape a dialog
+    /// sends back for an account nobody touched.
+    fn as_displayed(instance: &Value) -> Value {
+        let mut shown = instance.clone();
+        redact_environment(shown.get_mut("environment").and_then(Value::as_array_mut));
+        shown
+    }
+
+    /// The trap this exists for: an edit that only changes the label must not
+    /// blank a real CODEX_HOME.
+    #[test]
+    fn a_blank_value_keeps_the_stored_one() {
+        let stored = instance("Work", &[("CODEX_HOME", "/home/you/.codex-work")]);
+        let mut incoming = as_displayed(&stored);
+        incoming["displayName"] = json!("Work account");
+        let merged = carry_over_redacted(Some(&stored), &incoming);
+        assert_eq!(
+            stored_value(&merged, "CODEX_HOME").as_deref(),
+            Some("/home/you/.codex-work")
+        );
+        assert_eq!(merged["displayName"], json!("Work account"));
+        assert!(merged["environment"][0].get("valueRedacted").is_none());
+    }
+
+    #[test]
+    fn a_typed_value_wins_over_the_stored_one() {
+        let stored = instance("Work", &[("CODEX_HOME", "/home/you/.codex-work")]);
+        let mut incoming = as_displayed(&stored);
+        incoming["environment"][0]["value"] = json!("/home/you/.codex-other");
+        let merged = carry_over_redacted(Some(&stored), &incoming);
+        assert_eq!(
+            stored_value(&merged, "CODEX_HOME").as_deref(),
+            Some("/home/you/.codex-other")
+        );
+    }
+
+    /// Deleting a row is how a variable is dropped, so a name the incoming
+    /// instance leaves out stays gone even though the stored instance sets it.
+    #[test]
+    fn a_dropped_row_is_still_a_removal() {
+        let stored = instance(
+            "Work",
+            &[("CODEX_HOME", "/home/you/.codex-work"), ("KEEP", "1")],
+        );
+        let mut incoming = as_displayed(&stored);
+        incoming["environment"] = json!([{ "name": "CODEX_HOME", "value": "", "valueRedacted": true }]);
+        let merged = carry_over_redacted(Some(&stored), &incoming);
+        assert_eq!(stored_value(&merged, "KEEP"), None);
+        assert_eq!(
+            stored_value(&merged, "CODEX_HOME").as_deref(),
+            Some("/home/you/.codex-work")
+        );
+    }
+
+    #[test]
+    fn a_new_variable_is_written_as_sent() {
+        let stored = instance("Work", &[("CODEX_HOME", "/home/you/.codex-work")]);
+        let mut incoming = as_displayed(&stored);
+        incoming["environment"]
+            .as_array_mut()
+            .unwrap()
+            .push(json!({ "name": "EXTRA", "value": "on" }));
+        let merged = carry_over_redacted(Some(&stored), &incoming);
+        assert_eq!(stored_value(&merged, "EXTRA").as_deref(), Some("on"));
+    }
+
+    #[test]
+    fn a_create_has_nothing_to_carry_over() {
+        let incoming = json!({
+            "driver": "codex",
+            "environment": [{ "name": "CODEX_HOME", "value": "", "valueRedacted": true }],
+        });
+        let merged = carry_over_redacted(None, &incoming);
+        assert_eq!(stored_value(&merged, "CODEX_HOME").as_deref(), Some(""));
+    }
+
+    #[test]
+    fn the_read_path_blanks_every_value() {
+        let stored = instance("Work", &[("CODEX_HOME", "/home/you/.codex-work")]);
+        let shown = as_displayed(&stored);
+        assert_eq!(shown["environment"][0]["value"], json!(""));
+        assert_eq!(shown["environment"][0]["valueRedacted"], json!(true));
+    }
 }

@@ -3436,6 +3436,27 @@ impl AddProviderDraft {
     }
 }
 
+/// The account the edit dialog is open on: what the read path showed, kept
+/// apart from what is only ever written.
+#[derive(Clone)]
+struct EditInstanceDraft {
+    id: String,
+    label: String,
+    /// Every other stored field as the server reported it, minus the ones the
+    /// read path computes (`id`, `available`, `auth`, `unreadableEnvironment`).
+    /// An upsert replaces the whole instance, so a field this dialog does not
+    /// edit has to travel back untouched or the write drops it.
+    base: serde_json::Map<String, Value>,
+    /// Variable name and the value to write. An empty value means "unchanged":
+    /// the server carries the stored value over, which is the only way an edit
+    /// can leave alone a value it was never allowed to read.
+    environment: Vec<(String, String)>,
+    /// Names whose stored value the server did not show, so the row can say so
+    /// instead of looking like an empty value nobody set.
+    redacted: Vec<String>,
+    error: Option<String>,
+}
+
 /// T3's `validateInstanceId`, plus the rule that an instance may not shadow a
 /// provider's own id: a stored instance under `codex` would silently change
 /// what every thread naming `codex` runs.
@@ -5066,6 +5087,8 @@ struct DesktopApp {
     add_provider: Option<AddProviderDraft>,
     /// The account row whose remove confirmation is open.
     remove_instance: Option<String>,
+    /// The account the edit dialog is open on.
+    edit_instance: Option<EditInstanceDraft>,
     projects: Vec<Project>,
     threads: Vec<Thread>,
     show_archived: bool,
@@ -5390,6 +5413,7 @@ impl DesktopApp {
             provider_instances_fetched: false,
             add_provider: None,
             remove_instance: None,
+            edit_instance: None,
             projects: Vec::new(),
             threads: Vec::new(),
             show_archived: false,
@@ -6076,6 +6100,107 @@ impl DesktopApp {
             return;
         };
         let body = serde_json::json!({ "operation": "remove", "instanceId": id });
+        self.pending.insert("provider_instance_mutate");
+        self.spawn(
+            ctx,
+            Command::ProviderInstanceMutate {
+                origin,
+                token: self.token.clone(),
+                body,
+            },
+        );
+    }
+
+    /// Open the edit dialog on a stored account, from the row the server sent.
+    fn open_edit_instance(&mut self, id: &str) {
+        let Some(instance) = self
+            .provider_instances
+            .iter()
+            .find(|instance| instance.get("id").and_then(Value::as_str) == Some(id))
+            .cloned()
+        else {
+            return;
+        };
+        let mut base = instance.as_object().cloned().unwrap_or_default();
+        for computed in ["id", "available", "auth", "unreadableEnvironment"] {
+            base.remove(computed);
+        }
+        let mut environment: Vec<(String, String)> = Vec::new();
+        let mut redacted: Vec<String> = Vec::new();
+        if let Some(entries) = instance.get("environment").and_then(Value::as_array) {
+            for entry in entries {
+                let Some(name) = entry.get("name").and_then(Value::as_str) else {
+                    continue;
+                };
+                // A value the server redacted comes back as "": the field stays
+                // empty here so saving an untouched row writes nothing over it.
+                let value = entry.get("value").and_then(Value::as_str).unwrap_or_default();
+                if entry.get("valueRedacted").and_then(Value::as_bool) == Some(true) {
+                    redacted.push(name.to_string());
+                }
+                environment.push((name.to_string(), value.to_string()));
+            }
+        }
+        let label = instance
+            .get("displayName")
+            .and_then(Value::as_str)
+            .unwrap_or_default()
+            .to_string();
+        self.edit_instance = Some(EditInstanceDraft {
+            id: id.to_string(),
+            label,
+            base,
+            environment,
+            redacted,
+            error: None,
+        });
+    }
+
+    /// Write the edit back as an upsert: the stored fields as they came, with
+    /// the label and the environment replaced by what the dialog now says.
+    fn save_provider_instance(&mut self, ctx: &egui::Context) {
+        if self.busy("provider_instance_mutate") {
+            return;
+        }
+        let Some(draft) = self.edit_instance.clone() else {
+            return;
+        };
+        let Some(origin) = self.origin.clone() else {
+            if let Some(draft) = self.edit_instance.as_mut() {
+                draft.error = Some("Connect to the server first.".to_string());
+            }
+            return;
+        };
+        let mut instance = draft.base.clone();
+        let label = draft.label.trim();
+        if label.is_empty() {
+            instance.remove("displayName");
+        } else {
+            instance.insert("displayName".into(), Value::String(label.to_string()));
+        }
+        let environment: Vec<Value> = draft
+            .environment
+            .iter()
+            .filter_map(|(name, value)| {
+                let name = name.trim();
+                if name.is_empty() {
+                    return None;
+                }
+                // Blank is the server's "keep what is stored": a value this
+                // dialog never saw must not be written over.
+                Some(serde_json::json!({ "name": name, "value": value.trim() }))
+            })
+            .collect();
+        if environment.is_empty() {
+            instance.remove("environment");
+        } else {
+            instance.insert("environment".into(), Value::Array(environment));
+        }
+        let body = serde_json::json!({
+            "operation": "upsert",
+            "instanceId": draft.id,
+            "instance": Value::Object(instance),
+        });
         self.pending.insert("provider_instance_mutate");
         self.spawn(
             ctx,
@@ -7032,11 +7157,19 @@ impl DesktopApp {
                     match result {
                         Ok(_) => {
                             self.remove_instance = None;
+                            self.edit_instance = None;
                             // The list is the server's answer, not the row the
                             // dialog closed on, so read it back.
                             self.provider_instances_fetched = false;
                         }
-                        Err(error) => self.error = Some(error),
+                        Err(error) => {
+                            // The dialog stays open with the server's reason:
+                            // a rejected write must not look like a saved one.
+                            if let Some(draft) = self.edit_instance.as_mut() {
+                                draft.error = Some(error.clone());
+                            }
+                            self.error = Some(error);
+                        }
                     }
                 }
                 Msg::LanguageFetched(result) => {
@@ -13741,6 +13874,7 @@ fn shortcut_is_wired(command: &str) -> bool {
     fn ui_settings_providers(&mut self, ui: &mut egui::Ui, ctx: &egui::Context) {
         let pal = t3_theme::palette();
         let mut remove_requested: Option<String> = None;
+        let mut edit_requested: Option<String> = None;
         if !self.provider_instances_fetched
             && !self.busy("provider_instances")
             && self.origin.is_some()
@@ -13994,6 +14128,9 @@ fn shortcut_is_wired(command: &str) -> bool {
                         }
                         ui.add_space(4.0);
                         ui.horizontal(|ui| {
+                            if ui.button("Edit").clicked() {
+                                edit_requested = Some(id.clone());
+                            }
                             if ui.button("Remove").clicked() {
                                 remove_requested = Some(id.clone());
                             }
@@ -14006,7 +14143,11 @@ fn shortcut_is_wired(command: &str) -> bool {
         if let Some(id) = remove_requested {
             self.remove_instance = Some(id);
         }
+        if let Some(id) = edit_requested {
+            self.open_edit_instance(&id);
+        }
         self.ui_remove_instance_dialog(ctx);
+        self.ui_edit_instance_dialog(ctx);
         self.ui_add_provider_wizard(ctx);
     }
 
@@ -14059,6 +14200,137 @@ fn shortcut_is_wired(command: &str) -> bool {
             self.remove_provider_instance(ctx, &id);
         } else if cancelled || !open {
             self.remove_instance = None;
+        }
+    }
+
+    /// Edit a stored account: its label and its environment. A value the
+    /// server redacted shows as a hint rather than as text, and leaving it
+    /// alone leaves the stored value alone.
+    fn ui_edit_instance_dialog(&mut self, ctx: &egui::Context) {
+        let Some(mut draft) = self.edit_instance.take() else {
+            return;
+        };
+        let pal = t3_theme::palette();
+        let mut open = true;
+        let mut save = false;
+        let mut cancel = false;
+        let mut remove_row: Option<usize> = None;
+        let mut add_row = false;
+        egui::Window::new("Edit account")
+            .id(egui::Id::new("edit_provider_instance"))
+            .collapsible(false)
+            .resizable(false)
+            .anchor(egui::Align2::CENTER_CENTER, egui::vec2(0.0, 0.0))
+            .default_width(520.0)
+            .frame(egui::Frame::window(&ctx.style()).fill(pal.card))
+            .open(&mut open)
+            .show(ctx, |ui| {
+                ui.label(
+                    RichText::new(format!("Edit the account \"{}\"", draft.id))
+                        .font(t3_theme::medium(13.0))
+                        .color(pal.text),
+                );
+                ui.label(
+                    RichText::new(
+                        "Threads that name this account keep running on it. Its sign-in \
+                         files are not touched.",
+                    )
+                    .size(type_scale::small())
+                    .color(pal.text_muted),
+                );
+                ui.add_space(8.0);
+                ui.label(
+                    RichText::new("Label")
+                        .font(t3_theme::medium(13.0))
+                        .color(pal.text),
+                );
+                ui.add(
+                    egui::TextEdit::singleline(&mut draft.label)
+                        .hint_text("e.g. Work")
+                        .desired_width(f32::INFINITY),
+                );
+                ui.add_space(10.0);
+                ui.label(
+                    RichText::new("Environment")
+                        .font(t3_theme::medium(13.0))
+                        .color(pal.text),
+                );
+                ui.label(
+                    RichText::new(
+                        "A value this server cannot show stays as it is unless you type \
+                         over it. Deleting a row unsets that variable.",
+                    )
+                    .size(type_scale::caption())
+                    .color(pal.text_muted),
+                );
+                egui::ScrollArea::vertical()
+                    .id_salt("edit_provider_environment")
+                    .max_height(140.0)
+                    .show(ui, |ui| {
+                        for (index, (name, value)) in draft.environment.iter_mut().enumerate() {
+                            let stored = draft
+                                .redacted
+                                .iter()
+                                .any(|redacted| redacted.as_str() == name.as_str());
+                            ui.horizontal(|ui| {
+                                // Same width rule as the wizard's rows: never
+                                // ask for infinity inside a horizontal layout,
+                                // or the dialog widens past the screen.
+                                let value_width = (ui.available_width() - 172.0)
+                                    .clamp(120.0, 320.0);
+                                ui.add(
+                                    egui::TextEdit::singleline(name)
+                                        .hint_text("CODEX_HOME")
+                                        .desired_width(140.0),
+                                );
+                                ui.add(
+                                    egui::TextEdit::singleline(value)
+                                        .hint_text(if stored {
+                                            "stored, unchanged"
+                                        } else {
+                                            "value"
+                                        })
+                                        .desired_width(value_width),
+                                );
+                                if ui.small_button("x").clicked() {
+                                    remove_row = Some(index);
+                                }
+                            });
+                        }
+                    });
+                if let Some(index) = remove_row {
+                    draft.environment.remove(index);
+                }
+                if ui.button("Add variable").clicked() {
+                    add_row = true;
+                }
+                if let Some(error) = &draft.error {
+                    ui.add_space(4.0);
+                    ui.colored_label(egui::Color32::from_rgb(220, 38, 38), error);
+                }
+                ui.add_space(8.0);
+                ui.horizontal(|ui| {
+                    let busy = self.busy("provider_instance_mutate");
+                    if ui
+                        .add_enabled(!busy, egui::Button::new("Save"))
+                        .clicked()
+                    {
+                        save = true;
+                    }
+                    if ui.button("Cancel").clicked() {
+                        cancel = true;
+                    }
+                });
+            });
+        if add_row {
+            draft.environment.push((String::new(), String::new()));
+        }
+        let closing = cancel || !open;
+        self.edit_instance = Some(draft);
+        if save {
+            self.save_provider_instance(ctx);
+        } else if closing {
+            self.edit_instance = None;
         }
     }
 
@@ -15900,6 +16172,9 @@ fn shortcut_is_wired(command: &str) -> bool {
                     resp.on_hover_text(text).clicked()
                 };
                 if response && !active {
+                    if std::env::var_os("WB_EVENT_DEBUG").is_some() {
+                        eprintln!("evt tab strip switched to {tab:?}");
+                    }
                     self.workspace_tab = tab;
                     self.ensure_workspace_loaded(ctx, selected_id);
                 }
@@ -17089,6 +17364,16 @@ fn t3_accent_button(ui: &mut egui::Ui, label: &str, pal: &t3_theme::Palette) -> 
             if name.is_empty() {
                 continue;
             }
+            // Every binding this loop can match is a platform-modifier
+            // command (`!flag("modKey")` below rejects the rest), so the press
+            // has to carry that modifier. Comparing only the key is how typing
+            // a "d" in the composer fired `diff.toggle` and moved the
+            // workspace to Diff under the draft: the letter reached the text
+            // field and the shortcut table in the same frame. The table's own
+            // `modKey` flag says what the binding is, not what was pressed.
+            if !module {
+                continue;
+            }
             for entry in &self.keybindings {
                 let Some(shortcut) = entry.get("shortcut") else {
                     continue;
@@ -18205,6 +18490,28 @@ impl egui_software_backend::App for DesktopApp {
         // Another launch asked this window to come forward, and possibly asked
         // for a particular thread - a deep link arriving while the app runs.
         let _ = APP_CONTEXT.set(ui.ctx().clone());
+        if std::env::var_os("WB_EVENT_DEBUG").is_some() {
+            ui.ctx().input(|input| {
+                for event in &input.events {
+                    match event {
+                        egui::Event::Key {
+                            key,
+                            pressed,
+                            modifiers,
+                            ..
+                        } => eprintln!("evt key {key:?} pressed={pressed} mods={modifiers:?}"),
+                        egui::Event::PointerButton {
+                            pos,
+                            button,
+                            pressed,
+                            ..
+                        } => eprintln!("evt ptr {button:?} pressed={pressed} pos={pos:?}"),
+                        egui::Event::Text(text) => eprintln!("evt text {text:?}"),
+                        _ => {}
+                    }
+                }
+            });
+        }
         if let Some(command) = self.shortcut_command(ui.ctx()) {
             self.run_shortcut(ui.ctx(), &command);
         }

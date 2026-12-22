@@ -283,6 +283,15 @@ try:
             print("   ", l[:200], flush=True)
     fails = [l for l in list(LOG) if "RECT-INVARIANT-FAIL" in l]
     print("invariant failures:", len(fails), flush=True)
+    # WB_EVENT_DEBUG makes the app print every key, pointer button and text
+    # event it received plus which path moved the workspace tab. A click step
+    # only shows the last three watched lines, which is not enough to tell a
+    # stray modifier from a click, so the whole trace is printed at the end.
+    if os.environ.get("WB_EVENT_DEBUG"):
+        trace = [l for l in list(LOG) if l.startswith("evt ")]
+        print("event trace (%d lines):" % len(trace), flush=True)
+        for line in trace[-200:]:
+            print("   ", line[:200], flush=True)
 finally:
     p.terminate()
     for _ in range(20):

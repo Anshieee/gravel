@@ -3301,7 +3301,10 @@ impl AddProviderDraft {
             .collect::<Vec<_>>()
             .join("-");
         if squashed.is_empty() {
-            self.driver.clone()
+            // No label yet: there is no id to derive. Returning the driver
+            // name here made step one fail the shadow check and pinned Next
+            // disabled before the label could ever be typed.
+            String::new()
         } else {
             format!("{}-{}", self.driver, squashed)
         }
@@ -13645,6 +13648,10 @@ fn shortcut_is_wired(command: &str) -> bool {
             .resizable(false)
             .anchor(egui::Align2::CENTER_CENTER, egui::vec2(0.0, 0.0))
             .default_width(520.0)
+            // The window fill is the theme glass surface (T3 glassOpacity), and
+            // at 80% the page behind a form reads through it line for line.
+            // A dialog that gets filled in needs its own solid card.
+            .frame(egui::Frame::window(&ctx.style()).fill(pal.card))
             .open(&mut open)
             .show(ctx, |ui| {
                 ui.label(
@@ -13770,10 +13777,17 @@ fn shortcut_is_wired(command: &str) -> bool {
                                     .and_then(|auth| auth.get("detail"))
                                     .and_then(Value::as_str)
                                     .unwrap_or_default();
+                                // Same wording as the provider cards above: the
+                                // raw state token is an API value, not a sentence.
+                                let label = match state {
+                                    "signed_in" => "Signed in",
+                                    "signed_out" => "Not signed in",
+                                    _ => "Unknown",
+                                };
                                 let line = if detail.is_empty() {
-                                    state.to_string()
+                                    label.to_string()
                                 } else {
-                                    format!("{state} · {detail}")
+                                    format!("{label} · {detail}")
                                 };
                                 ui.label(
                                     RichText::new(format!("{id}: {line}"))
@@ -13832,8 +13846,11 @@ fn shortcut_is_wired(command: &str) -> bool {
                         }
                     }
                     if draft.step < 2 {
+                        // Identity is only a question on step two; step one
+                        // has nothing to validate yet.
+                        let can_advance = draft.step != 1 || id_error.is_none();
                         if ui
-                            .add_enabled(!busy && id_error.is_none(), egui::Button::new("Next"))
+                            .add_enabled(!busy && can_advance, egui::Button::new("Next"))
                             .clicked()
                         {
                             advance = true;

@@ -374,6 +374,16 @@ impl Server {
                 "/api/v1/provider-instances",
                 get(provider_instances_json).post(provider_instances_mutate_json),
             )
+            .route("/api/v1/provider-auth/state", post(provider_auth_state_json))
+            .route("/api/v1/provider-auth/start", post(provider_auth_start_json))
+            .route(
+                "/api/v1/provider-auth/respond",
+                post(provider_auth_respond_json),
+            )
+            .route(
+                "/api/v1/provider-auth/cancel",
+                post(provider_auth_cancel_json),
+            )
             .route("/api/v1/threads/{id}/queue/start", post(start_queue_json))
             .route(
                 "/api/v1/threads/{id}/queue/{prompt_id}/remove",
@@ -3764,6 +3774,52 @@ async fn provider_instances_mutate_json(
     let result = crate::provider_instances::mutate(&app, &body)
         .await
         .map_err(ApiError::bad)?;
+    Ok(Json(result))
+}
+
+/// `POST /api/v1/provider-auth/state`: the live sign-in flow for one
+/// instance, or idle with that account's own CLI answer. T3 carries this over
+/// `provider.auth.subscribe`; the desktop asks for it while a dialog is open,
+/// so the same state is one request here.
+async fn provider_auth_state_json(
+    State(app): State<App>,
+    Json(body): Json<serde_json::Value>,
+) -> WebResult<Json<serde_json::Value>> {
+    let state = crate::provider_auth::state(&app, &body)
+        .await
+        .map_err(ApiError::bad)?;
+    Ok(Json(state))
+}
+
+/// `POST /api/v1/provider-auth/start`: begin one method's flow for an instance.
+async fn provider_auth_start_json(
+    State(app): State<App>,
+    Json(body): Json<serde_json::Value>,
+) -> WebResult<Json<serde_json::Value>> {
+    let state = crate::provider_auth::start(&app, &body)
+        .await
+        .map_err(ApiError::bad)?;
+    Ok(Json(state))
+}
+
+/// `POST /api/v1/provider-auth/respond`: the credential form's values, or the
+/// browser prompt's answer.
+async fn provider_auth_respond_json(
+    State(app): State<App>,
+    Json(body): Json<serde_json::Value>,
+) -> WebResult<Json<serde_json::Value>> {
+    let state = crate::provider_auth::respond(&app, &body)
+        .await
+        .map_err(ApiError::bad)?;
+    Ok(Json(state))
+}
+
+/// `POST /api/v1/provider-auth/cancel`: stop the flow running on an instance.
+async fn provider_auth_cancel_json(
+    State(_app): State<App>,
+    Json(body): Json<serde_json::Value>,
+) -> WebResult<Json<serde_json::Value>> {
+    let result = crate::provider_auth::cancel(&body).map_err(ApiError::bad)?;
     Ok(Json(result))
 }
 

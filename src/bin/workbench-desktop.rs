@@ -696,6 +696,24 @@ struct ProviderInfo {
     /// server could not ask.
     #[serde(default)]
     auth: Option<ProviderAuthInfo>,
+    /// The sign-in methods this build runs for the provider. Empty means the
+    /// credential is the CLI's alone on this host, so no control is drawn.
+    #[serde(default, rename = "signInMethods")]
+    sign_in_methods: Vec<SignInMethodInfo>,
+}
+
+/// One method a provider offers for signing in; `provider.auth.start` takes
+/// its `id`.
+#[derive(Debug, Clone, Deserialize)]
+#[allow(dead_code)]
+struct SignInMethodInfo {
+    id: String,
+    name: String,
+    #[serde(default)]
+    description: Option<String>,
+    /// `agent`, `terminal` or `credentials`.
+    #[serde(default, rename = "type")]
+    kind: String,
 }
 
 #[derive(Debug, Clone, Deserialize)]
@@ -1716,6 +1734,42 @@ enum Command {
         token: Option<String>,
         body: serde_json::Value,
     },
+    /// `GET /api/v1/providers`: the catalogue and each provider's own sign-in
+    /// line, without re-reading threads and projects.
+    Providers {
+        origin: Url,
+        token: Option<String>,
+    },
+    /// `POST /api/v1/provider-auth/state`: the flow running on one instance,
+    /// or idle with the account's own CLI answer.
+    ProviderAuthState {
+        origin: Url,
+        token: Option<String>,
+        instance_id: String,
+    },
+    /// `POST /api/v1/provider-auth/start`: begin one method's flow. T3 picks
+    /// the interaction by `callbackMode`: `server` for the browser link the
+    /// CLI's own listener serves, `client` for a device code.
+    ProviderAuthStart {
+        origin: Url,
+        token: Option<String>,
+        instance_id: String,
+        method_id: String,
+        callback_mode: String,
+    },
+    /// `POST /api/v1/provider-auth/respond`: the credential form's values.
+    ProviderAuthRespond {
+        origin: Url,
+        token: Option<String>,
+        body: serde_json::Value,
+    },
+    /// `POST /api/v1/provider-auth/cancel`: stop the flow on an instance.
+    ProviderAuthCancel {
+        origin: Url,
+        token: Option<String>,
+        instance_id: String,
+        flow_id: String,
+    },
     /// `GET /api/v1/diagnostics`: the server, its host and its live descendants.
     Diagnostics {
         origin: Url,
@@ -1950,6 +2004,11 @@ enum Msg {
     ProviderInstances(std::result::Result<serde_json::Value, String>),
     ProviderInstanceCreated(std::result::Result<serde_json::Value, String>),
     ProviderInstanceMutated(std::result::Result<serde_json::Value, String>),
+    Providers(std::result::Result<Vec<ProviderInfo>, String>),
+    ProviderAuthState(std::result::Result<serde_json::Value, String>),
+    ProviderAuthStarted(std::result::Result<serde_json::Value, String>),
+    ProviderAuthResponded(std::result::Result<serde_json::Value, String>),
+    ProviderAuthCancelled(std::result::Result<serde_json::Value, String>),
     Diagnostics(std::result::Result<serde_json::Value, String>),
     LinkedIssues {
         thread_id: i64,
@@ -2490,6 +2549,88 @@ fn spawn_command(
                 )
                 .await;
                 Msg::ProviderInstanceMutated(result.map_err(|error| format!("{error:#}")))
+            }
+            Command::Providers { origin, token } => {
+                let result = get_json(&client, &origin, token.as_deref(), "/providers")
+                    .await
+                    .and_then(|value| {
+                        serde_json::from_value::<Vec<ProviderInfo>>(value)
+                            .map_err(|error| anyhow::anyhow!("providers: {error}"))
+                    });
+                Msg::Providers(result.map_err(|error| format!("{error:#}")))
+            }
+            Command::ProviderAuthState {
+                origin,
+                token,
+                instance_id,
+            } => {
+                let body = serde_json::json!({ "instanceId": instance_id });
+                let result = post_json(
+                    &client,
+                    &origin,
+                    token.as_deref(),
+                    "/provider-auth/state",
+                    body,
+                )
+                .await;
+                Msg::ProviderAuthState(result.map_err(|error| format!("{error:#}")))
+            }
+            Command::ProviderAuthStart {
+                origin,
+                token,
+                instance_id,
+                method_id,
+                callback_mode,
+            } => {
+                let body = serde_json::json!({
+                    "instanceId": instance_id,
+                    "methodId": method_id,
+                    "callbackMode": callback_mode,
+                });
+                let result = post_json(
+                    &client,
+                    &origin,
+                    token.as_deref(),
+                    "/provider-auth/start",
+                    body,
+                )
+                .await;
+                Msg::ProviderAuthStarted(result.map_err(|error| format!("{error:#}")))
+            }
+            Command::ProviderAuthRespond {
+                origin,
+                token,
+                body,
+            } => {
+                let result = post_json(
+                    &client,
+                    &origin,
+                    token.as_deref(),
+                    "/provider-auth/respond",
+                    body,
+                )
+                .await;
+                Msg::ProviderAuthResponded(result.map_err(|error| format!("{error:#}")))
+            }
+            Command::ProviderAuthCancel {
+                origin,
+                token,
+                instance_id,
+                flow_id,
+            } => {
+                let body = serde_json::json!({
+                    "instanceId": instance_id,
+                    "flowId": flow_id,
+                });
+                let result = post_json(
+                    &client,
+                    &origin,
+                    token.as_deref(),
+                    "/provider-auth/cancel",
+                    body,
+                )
+                .await;
+                Msg::ProviderAuthCancelled(result.map_err(|error| format!("{error:#}")))
             }
             Command::Diagnostics { origin, token } => {
                 let result = get_diagnostics(&client, &origin, token.as_deref()).await;
@@ -3379,6 +3520,27 @@ async fn post_json(
             .await?,
     )
     .await
+}
+
+/// The sign-in dialog's own state (T3's `ProviderAuthDialog`): which instance
+/// it follows, the methods the server listed, and the phase the server last
+/// reported. Nothing here decides the phase - the server does.
+#[derive(Clone)]
+struct SignInDialog {
+    instance_id: String,
+    /// What the row called this account, for the title.
+    label: String,
+    phase: String,
+    flow_id: Option<String>,
+    authorization_url: Option<String>,
+    #[allow(dead_code)]
+    expires_at: Option<String>,
+    message: Option<String>,
+    methods: Vec<Value>,
+    interaction: Option<Value>,
+    /// The key field, cleared as soon as it is sent.
+    credential_value: String,
+    error: Option<String>,
 }
 
 /// The add-provider wizard's own state (T3's `AddProviderInstanceDialog`).
@@ -5089,6 +5251,8 @@ struct DesktopApp {
     remove_instance: Option<String>,
     /// The account the edit dialog is open on.
     edit_instance: Option<EditInstanceDraft>,
+    /// The sign-in dialog, open while this is `Some`.
+    sign_in: Option<SignInDialog>,
     projects: Vec<Project>,
     threads: Vec<Thread>,
     show_archived: bool,
@@ -5414,6 +5578,7 @@ impl DesktopApp {
             add_provider: None,
             remove_instance: None,
             edit_instance: None,
+            sign_in: None,
             projects: Vec::new(),
             threads: Vec::new(),
             show_archived: false,
@@ -7169,6 +7334,57 @@ impl DesktopApp {
                                 draft.error = Some(error.clone());
                             }
                             self.error = Some(error);
+                        }
+                    }
+                }
+                Msg::Providers(result) => {
+                    self.pending.remove("providers");
+                    match result {
+                        Ok(providers) => self.providers = providers,
+                        Err(error) => self.error = Some(error),
+                    }
+                }
+                Msg::ProviderAuthState(result) => {
+                    self.pending.remove("provider_auth_state");
+                    match result {
+                        Ok(state) => self.apply_provider_auth_state(ctx, state),
+                        Err(error) => {
+                            if let Some(dialog) = self.sign_in.as_mut() {
+                                dialog.error = Some(error);
+                            }
+                        }
+                    }
+                }
+                Msg::ProviderAuthStarted(result) => {
+                    self.pending.remove("provider_auth_start");
+                    match result {
+                        Ok(state) => self.apply_provider_auth_state(ctx, state),
+                        Err(error) => {
+                            if let Some(dialog) = self.sign_in.as_mut() {
+                                dialog.error = Some(error);
+                            }
+                        }
+                    }
+                }
+                Msg::ProviderAuthResponded(result) => {
+                    self.pending.remove("provider_auth_respond");
+                    match result {
+                        Ok(state) => self.apply_provider_auth_state(ctx, state),
+                        Err(error) => {
+                            if let Some(dialog) = self.sign_in.as_mut() {
+                                dialog.error = Some(error);
+                            }
+                        }
+                    }
+                }
+                Msg::ProviderAuthCancelled(result) => {
+                    self.pending.remove("provider_auth_cancel");
+                    match result {
+                        Ok(state) => self.apply_provider_auth_state(ctx, state),
+                        Err(error) => {
+                            if let Some(dialog) = self.sign_in.as_mut() {
+                                dialog.error = Some(error);
+                            }
                         }
                     }
                 }
@@ -13875,6 +14091,7 @@ fn shortcut_is_wired(command: &str) -> bool {
         let pal = t3_theme::palette();
         let mut remove_requested: Option<String> = None;
         let mut edit_requested: Option<String> = None;
+        let mut sign_in_requested: Option<(String, String)> = None;
         if !self.provider_instances_fetched
             && !self.busy("provider_instances")
             && self.origin.is_some()
@@ -14015,6 +14232,15 @@ fn shortcut_is_wired(command: &str) -> bool {
                             );
                         }
                     }
+                    // The control appears only where this build runs a flow for
+                    // the driver, so it never promises what cannot work.
+                    if !provider.sign_in_methods.is_empty() {
+                        ui.add_space(4.0);
+                        if ui.button("Sign in").clicked() {
+                            sign_in_requested =
+                                Some((provider.id.clone(), provider.label.clone()));
+                        }
+                    }
                 });
             ui.add_space(6.0);
         }
@@ -14047,6 +14273,7 @@ fn shortcut_is_wired(command: &str) -> bool {
                     .filter(|name| !name.trim().is_empty())
                     .unwrap_or(&id)
                     .to_string();
+                let sign_in_supported = self.provider_sign_in_supported(&driver);
                 egui::Frame::NONE
                     .fill(pal.card)
                     .stroke(egui::Stroke::new(1.0, pal.hairline))
@@ -14134,6 +14361,9 @@ fn shortcut_is_wired(command: &str) -> bool {
                             if ui.button("Remove").clicked() {
                                 remove_requested = Some(id.clone());
                             }
+                            if sign_in_supported && ui.button("Sign in").clicked() {
+                                sign_in_requested = Some((id.clone(), label.clone()));
+                            }
                         });
                     });
                 ui.add_space(6.0);
@@ -14146,9 +14376,467 @@ fn shortcut_is_wired(command: &str) -> bool {
         if let Some(id) = edit_requested {
             self.open_edit_instance(&id);
         }
+        if let Some((id, label)) = sign_in_requested {
+            self.open_sign_in(ctx, &id, &label);
+        }
         self.ui_remove_instance_dialog(ctx);
         self.ui_edit_instance_dialog(ctx);
         self.ui_add_provider_wizard(ctx);
+        self.ui_sign_in_dialog(ctx);
+    }
+
+    /// Whether this build runs a sign-in flow for a driver, so an account row
+    /// only offers a control that can work.
+    fn provider_sign_in_supported(&self, driver: &str) -> bool {
+        self.providers
+            .iter()
+            .find(|provider| provider.id == driver)
+            .map(|provider| !provider.sign_in_methods.is_empty())
+            .unwrap_or(false)
+    }
+
+    /// `GET /api/v1/providers`: the catalogue and each provider's own sign-in
+    /// line, without re-reading threads and projects.
+    fn fetch_providers(&mut self, ctx: &egui::Context) {
+        if self.busy("providers") {
+            return;
+        }
+        let Some(origin) = self.origin.clone() else {
+            return;
+        };
+        self.pending.insert("providers");
+        self.spawn(
+            ctx,
+            Command::Providers {
+                origin,
+                token: self.token.clone(),
+            },
+        );
+    }
+
+    /// Open the sign-in dialog on one instance and read the flow it is in.
+    fn open_sign_in(&mut self, ctx: &egui::Context, instance_id: &str, label: &str) {
+        self.sign_in = Some(SignInDialog {
+            instance_id: instance_id.to_string(),
+            label: label.to_string(),
+            phase: "idle".to_string(),
+            flow_id: None,
+            authorization_url: None,
+            expires_at: None,
+            message: None,
+            methods: Vec::new(),
+            interaction: None,
+            credential_value: String::new(),
+            error: None,
+        });
+        self.fetch_provider_auth_state(ctx);
+    }
+
+    fn fetch_provider_auth_state(&mut self, ctx: &egui::Context) {
+        if self.busy("provider_auth_state") {
+            return;
+        }
+        let Some(instance_id) = self
+            .sign_in
+            .as_ref()
+            .map(|dialog| dialog.instance_id.clone())
+        else {
+            return;
+        };
+        let Some(origin) = self.origin.clone() else {
+            if let Some(dialog) = self.sign_in.as_mut() {
+                dialog.error = Some("Connect to the server first.".to_string());
+            }
+            return;
+        };
+        self.pending.insert("provider_auth_state");
+        self.spawn(
+            ctx,
+            Command::ProviderAuthState {
+                origin,
+                token: self.token.clone(),
+                instance_id,
+            },
+        );
+    }
+
+    fn start_provider_auth(&mut self, ctx: &egui::Context, method_id: &str, callback_mode: &str) {
+        if self.busy("provider_auth_start") {
+            return;
+        }
+        let Some(instance_id) = self
+            .sign_in
+            .as_ref()
+            .map(|dialog| dialog.instance_id.clone())
+        else {
+            return;
+        };
+        let Some(origin) = self.origin.clone() else {
+            if let Some(dialog) = self.sign_in.as_mut() {
+                dialog.error = Some("Connect to the server first.".to_string());
+            }
+            return;
+        };
+        self.pending.insert("provider_auth_start");
+        self.spawn(
+            ctx,
+            Command::ProviderAuthStart {
+                origin,
+                token: self.token.clone(),
+                instance_id,
+                method_id: method_id.to_string(),
+                callback_mode: callback_mode.to_string(),
+            },
+        );
+    }
+
+    /// Send the key the person typed. The field is cleared first: a key does
+    /// not sit in a widget after it has been handed over.
+    fn respond_provider_auth_key(&mut self, ctx: &egui::Context) {
+        if self.busy("provider_auth_respond") {
+            return;
+        }
+        let Some(dialog) = self.sign_in.as_mut() else {
+            return;
+        };
+        let key = dialog.credential_value.trim().to_string();
+        if key.is_empty() {
+            dialog.error = Some("Enter an OpenAI API key.".to_string());
+            return;
+        }
+        let Some(flow_id) = dialog.flow_id.clone() else {
+            dialog.error = Some("The sign-in flow is no longer running.".to_string());
+            return;
+        };
+        let interaction_id = dialog
+            .interaction
+            .as_ref()
+            .and_then(|interaction| interaction.get("id"))
+            .and_then(Value::as_str)
+            .unwrap_or("apiKey")
+            .to_string();
+        let instance_id = dialog.instance_id.clone();
+        dialog.credential_value.clear();
+        dialog.error = None;
+        let Some(origin) = self.origin.clone() else {
+            if let Some(dialog) = self.sign_in.as_mut() {
+                dialog.error = Some("Connect to the server first.".to_string());
+            }
+            return;
+        };
+        let body = serde_json::json!({
+            "instanceId": instance_id,
+            "flowId": flow_id,
+            "interactionId": interaction_id,
+            "response": {
+                "type": "credentials",
+                "values": { "apiKey": key },
+            },
+        });
+        self.pending.insert("provider_auth_respond");
+        self.spawn(
+            ctx,
+            Command::ProviderAuthRespond {
+                origin,
+                token: self.token.clone(),
+                body,
+            },
+        );
+    }
+
+    fn cancel_provider_auth(&mut self, ctx: &egui::Context) {
+        if self.busy("provider_auth_cancel") {
+            return;
+        }
+        let Some(dialog) = self.sign_in.as_ref() else {
+            return;
+        };
+        let Some(flow_id) = dialog.flow_id.clone() else {
+            return;
+        };
+        let instance_id = dialog.instance_id.clone();
+        let Some(origin) = self.origin.clone() else {
+            return;
+        };
+        self.pending.insert("provider_auth_cancel");
+        self.spawn(
+            ctx,
+            Command::ProviderAuthCancel {
+                origin,
+                token: self.token.clone(),
+                instance_id,
+                flow_id,
+            },
+        );
+    }
+
+    /// Fold the server's answer into the open dialog. When a flow ends, the
+    /// rows behind it are re-read rather than patched: they are the server's
+    /// answer about the account, not this dialog's memory of it.
+    fn apply_provider_auth_state(&mut self, ctx: &egui::Context, state: serde_json::Value) {
+        let Some(dialog) = self.sign_in.as_mut() else {
+            return;
+        };
+        if state.get("instanceId").and_then(Value::as_str) != Some(dialog.instance_id.as_str()) {
+            return;
+        }
+        let phase = state
+            .get("phase")
+            .and_then(Value::as_str)
+            .unwrap_or("idle")
+            .to_string();
+        let was_running = matches!(dialog.phase.as_str(), "starting" | "waiting" | "verifying");
+        let ended = matches!(phase.as_str(), "succeeded" | "failed" | "cancelled");
+        dialog.phase = phase;
+        dialog.flow_id = state
+            .get("flowId")
+            .and_then(Value::as_str)
+            .map(str::to_string);
+        dialog.authorization_url = state
+            .get("authorizationUrl")
+            .and_then(Value::as_str)
+            .map(str::to_string);
+        dialog.expires_at = state
+            .get("expiresAt")
+            .and_then(Value::as_str)
+            .map(str::to_string);
+        dialog.message = state
+            .get("message")
+            .and_then(Value::as_str)
+            .map(str::to_string);
+        dialog.interaction = state
+            .get("interaction")
+            .filter(|value| !value.is_null())
+            .cloned();
+        if let Some(methods) = state.get("methods").and_then(Value::as_array) {
+            dialog.methods = methods.clone();
+        }
+        dialog.error = None;
+        if ended && was_running {
+            self.provider_instances_fetched = false;
+            self.fetch_providers(ctx);
+        }
+    }
+
+    /// T3's `ProviderAuthDialog`: the method list, then whatever the flow needs
+    /// from the person, then the server's own verdict. While a flow runs the
+    /// dialog follows the server on a short tick.
+    fn ui_sign_in_dialog(&mut self, ctx: &egui::Context) {
+        let Some(mut dialog) = self.sign_in.take() else {
+            return;
+        };
+        let pal = t3_theme::palette();
+        let mut open = true;
+        let mut start: Option<(String, String)> = None;
+        let mut submit_key = false;
+        let mut cancel_flow = false;
+        let mut close = false;
+        let phase = dialog.phase.clone();
+        let running = matches!(phase.as_str(), "starting" | "waiting" | "verifying");
+        egui::Window::new("Sign in")
+            .id(egui::Id::new("provider_sign_in"))
+            .collapsible(false)
+            .resizable(false)
+            .anchor(egui::Align2::CENTER_CENTER, egui::vec2(0.0, 0.0))
+            .default_width(520.0)
+            .frame(egui::Frame::window(&ctx.style()).fill(pal.card))
+            .open(&mut open)
+            .show(ctx, |ui| {
+                // A fixed body width keeps the longer lines wrapping inside
+                // the frame instead of running past its edge.
+                ui.set_max_width(480.0);
+                ui.label(
+                    RichText::new(format!("Sign in to {}", dialog.label))
+                        .font(t3_theme::medium(13.0))
+                        .color(pal.text),
+                );
+                if let Some(message) = dialog.message.clone() {
+                    ui.label(
+                        RichText::new(message)
+                            .size(type_scale::small())
+                            .color(pal.text_muted),
+                    );
+                }
+                ui.add_space(8.0);
+                match phase.as_str() {
+                    "starting" => {
+                        ui.horizontal(|ui| {
+                            ui.spinner();
+                            ui.label(
+                                RichText::new("Starting the provider's own sign-in…")
+                                    .size(type_scale::small())
+                                    .color(pal.text_muted),
+                            );
+                        });
+                    }
+                    "verifying" => {
+                        ui.horizontal(|ui| {
+                            ui.spinner();
+                            ui.label(
+                                RichText::new("Checking the account…")
+                                    .size(type_scale::small())
+                                    .color(pal.text_muted),
+                            );
+                        });
+                    }
+                    "waiting" => {
+                        let kind = dialog
+                            .interaction
+                            .as_ref()
+                            .and_then(|interaction| interaction.get("type"))
+                            .and_then(Value::as_str)
+                            .unwrap_or_default()
+                            .to_string();
+                        if kind == "credentials" {
+                            ui.label(
+                                RichText::new("OpenAI API key")
+                                    .font(t3_theme::medium(13.0))
+                                    .color(pal.text),
+                            );
+                            ui.add(
+                                egui::TextEdit::singleline(&mut dialog.credential_value)
+                                    .password(true)
+                                    .hint_text("sk-…")
+                                    .desired_width(f32::INFINITY),
+                            );
+                            ui.add_space(6.0);
+                            ui.horizontal(|ui| {
+                                let busy = self.busy("provider_auth_respond");
+                                if ui
+                                    .add_enabled(!busy, egui::Button::new("Save key"))
+                                    .clicked()
+                                {
+                                    submit_key = true;
+                                }
+                                if ui.button("Cancel").clicked() {
+                                    cancel_flow = true;
+                                }
+                            });
+                        } else if !kind.is_empty() {
+                            let url = dialog
+                                .interaction
+                                .as_ref()
+                                .and_then(|interaction| interaction.get("url"))
+                                .and_then(Value::as_str)
+                                .unwrap_or_default()
+                                .to_string();
+                            let code = dialog
+                                .interaction
+                                .as_ref()
+                                .and_then(|interaction| interaction.get("userCode"))
+                                .and_then(Value::as_str)
+                                .map(str::to_string);
+                            ui.label(
+                                RichText::new(if code.is_some() {
+                                    "Open this link and enter the code"
+                                } else {
+                                    "Open this link to finish signing in"
+                                })
+                                .size(type_scale::small())
+                                .color(pal.text_muted),
+                            );
+                            ui.horizontal(|ui| {
+                                ui.label(RichText::new(url.clone()).monospace().color(pal.text));
+                                if ui.small_button("Copy").clicked() {
+                                    ui.ctx().copy_text(url.clone());
+                                }
+                            });
+                            if let Some(code) = code {
+                                ui.add_space(6.0);
+                                ui.horizontal(|ui| {
+                                    ui.label(
+                                        RichText::new(code.clone())
+                                            .monospace()
+                                            .size(20.0)
+                                            .color(pal.text),
+                                    );
+                                    if ui.small_button("Copy").clicked() {
+                                        ui.ctx().copy_text(code.clone());
+                                    }
+                                });
+                            }
+                            ui.add_space(6.0);
+                            ui.label(
+                                RichText::new(
+                                    "This page follows along; it flips to signed in when the                                      provider finishes.",
+                                )
+                                .size(type_scale::caption())
+                                .color(pal.text_muted),
+                            );
+                            if ui.button("Cancel").clicked() {
+                                cancel_flow = true;
+                            }
+                        }
+                    }
+                    "succeeded" => {}
+                    _ => {
+                        // idle, failed or cancelled: the methods again.
+                        if dialog.methods.is_empty() {
+                            ui.label(
+                                RichText::new(
+                                    "This build does not run sign-in for this provider; its own                                      CLI holds the credential on this host.",
+                                )
+                                .size(type_scale::small())
+                                .color(pal.text_muted),
+                            );
+                        }
+                        for method in &dialog.methods {
+                            let id = method
+                                .get("id")
+                                .and_then(Value::as_str)
+                                .unwrap_or_default()
+                                .to_string();
+                            let name = method
+                                .get("name")
+                                .and_then(Value::as_str)
+                                .unwrap_or(&id)
+                                .to_string();
+                            let kind = method
+                                .get("type")
+                                .and_then(Value::as_str)
+                                .unwrap_or_default()
+                                .to_string();
+                            ui.add_space(4.0);
+                            if kind == "credentials" {
+                                if ui.button(name).clicked() {
+                                    start = Some((id, "server".to_string()));
+                                }
+                            } else {
+                                ui.horizontal(|ui| {
+                                    if ui.button(format!("{name} · browser link")).clicked() {
+                                        start = Some((id.clone(), "server".to_string()));
+                                    }
+                                    if ui.button(format!("{name} · device code")).clicked() {
+                                        start = Some((id, "client".to_string()));
+                                    }
+                                });
+                            }
+                        }
+                    }
+                }
+                if let Some(error) = dialog.error.clone() {
+                    ui.add_space(6.0);
+                    ui.colored_label(egui::Color32::from_rgb(220, 38, 38), error);
+                }
+                ui.add_space(8.0);
+                if !running && ui.button("Close").clicked() {
+                    close = true;
+                }
+            });
+        let closing = close || !open;
+        self.sign_in = Some(dialog);
+        if let Some((method, mode)) = start {
+            self.start_provider_auth(ctx, &method, &mode);
+        } else if submit_key {
+            self.respond_provider_auth_key(ctx);
+        } else if cancel_flow {
+            self.cancel_provider_auth(ctx);
+        } else if closing {
+            self.sign_in = None;
+        } else if running {
+            ctx.request_repaint_after(std::time::Duration::from_millis(700));
+            self.fetch_provider_auth_state(ctx);
+        }
     }
 
     /// The confirmation T3 puts in front of deleting an account: the row goes

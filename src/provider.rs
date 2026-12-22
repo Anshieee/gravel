@@ -387,6 +387,12 @@ pub async fn providers_json_with_auth() -> Vec<Value> {
             map.insert("models".into(), serde_json::to_value(&models).unwrap_or(Value::Null));
             map.insert("modelsSource".into(), Value::String(source.to_string()));
             map.insert("auth".into(), serde_json::to_value(&auth).unwrap_or(Value::Null));
+            // Empty means this build does not run that driver's sign-in, so no
+            // control is drawn for it.
+            map.insert(
+                "signInMethods".into(),
+                crate::provider_auth::methods_for(&info.id),
+            );
         }
         out.push(value);
     }

@@ -801,10 +801,16 @@ async fn handle_unary(
         "provider.install.start" => provider_install_start(app, payload),
         "provider.install.cancel" => provider_install_state(app, payload),
         "provider.install.remove" => provider_install_remove(app, payload),
-        "provider.auth.start" => provider_auth_start(app, payload),
-        "provider.auth.respond" | "provider.auth.complete" | "provider.auth.cancel" => {
-            provider_auth_no_flow(payload)
-        }
+        "provider.auth.start" => crate::provider_auth::start(app, payload).await,
+        "provider.auth.respond" => crate::provider_auth::respond(app, payload).await,
+        "provider.auth.cancel" => crate::provider_auth::cancel(payload),
+        // The provider CLI listens for its own callback on this host, so there
+        // is no callback for a client to hand back.
+        "provider.auth.complete" => Err(
+            "This server cannot take a sign-in callback: the provider CLI listens for its own \
+             callback on this host"
+                .to_string(),
+        ),
         "provider.auth.removeMethod" => provider_auth_remove_method(app, payload),
         "provider.auth.logout" => provider_auth_logout(app, payload),
         "provider.consumeResetCredit" => provider_consume_reset_credit(payload),
@@ -17173,43 +17179,6 @@ fn provider_credentials_present(provider_id: &str) -> bool {
     candidates.iter().any(|path| path.is_file())
 }
 
-fn provider_auth_state_value(app: &App, payload: &Value) -> Result<Value, String> {
-    let instance_id = payload
-        .get("instanceId")
-        .and_then(Value::as_str)
-        .ok_or_else(|| "instanceId required".to_string())?;
-    let provider = resolve_catalog_provider(instance_id)?;
-    let _ = app;
-    let signed_in = provider_credentials_present(provider.id);
-    Ok(json!({
-        "instanceId": provider.id,
-        "phase": "idle",
-        "flowId": Value::Null,
-        "authorizationUrl": Value::Null,
-        "expiresAt": Value::Null,
-        "message": if signed_in {
-            format!("{} credentials were found on this host", provider.label)
-        } else {
-            format!("No {} credentials were found on this host; sign in with the provider CLI on the host", provider.label)
-        },
-        "methods": [{
-            "id": "cli",
-            "name": format!("{} CLI sign-in", provider.label),
-            "description": format!("Run `{}` sign-in on this host, then reopen this page", provider.command),
-            "type": "terminal",
-            "canRemove": false,
-        }],
-        "interaction": Value::Null,
-        "credentialOwner": "provider",
-    }))
-}
-
-fn provider_auth_defect(instance_id: &str) -> String {
-    format!(
-        "Provider sign-in flows are not run by this server for {instance_id}; sign in with the provider CLI on the host"
-    )
-}
-
 fn required_payload_id(payload: &Value, field: &str) -> Result<String, String> {
     payload
         .get(field)
@@ -17218,21 +17187,6 @@ fn required_payload_id(payload: &Value, field: &str) -> Result<String, String> {
         .filter(|text| !text.is_empty())
         .ok_or_else(|| format!("{field} required"))
         .map(str::to_string)
-}
-
-fn provider_auth_start(app: &App, payload: &Value) -> Result<Value, String> {
-    let instance_id = required_payload_id(payload, "instanceId")?;
-    let _ = app;
-    let _provider = resolve_catalog_provider(&instance_id)?;
-    Err(provider_auth_defect(&instance_id))
-}
-
-fn provider_auth_no_flow(payload: &Value) -> Result<Value, String> {
-    let instance_id = required_payload_id(payload, "instanceId")?;
-    let flow_id = required_payload_id(payload, "flowId")?;
-    Err(format!(
-        "No provider sign-in flow {flow_id} is in progress for {instance_id}"
-    ))
 }
 
 fn provider_auth_remove_method(_app: &App, payload: &Value) -> Result<Value, String> {
@@ -17348,11 +17302,24 @@ async fn provider_auth_subscribe_stream(
     id: &Value,
     tx: &mpsc::Sender<String>,
 ) -> Result<(), String> {
-    let state = provider_auth_state_value(app, payload)?;
-    tx.send(chunk_frame(id, vec![state]))
-        .await
-        .map_err(|_| "connection closed".to_string())?;
-    hold_open_stream(app).await
+    // T3 streams every change of the flow; the state is cheap to build (it
+    // only runs a status command when no flow is live), so this follows it on
+    // a short tick and sends only what changed.
+    let mut last = String::new();
+    loop {
+        let state = crate::provider_auth::state(app, payload).await?;
+        let text = state.to_string();
+        if text != last {
+            tx.send(chunk_frame(id, vec![state]))
+                .await
+                .map_err(|_| "connection closed".to_string())?;
+            last = text;
+        }
+        tokio::select! {
+            _ = tokio::time::sleep(std::time::Duration::from_millis(400)) => {}
+            _ = app.shutdown.cancelled() => return Ok(()),
+        }
+    }
 }
 
 async fn chatgpt_handoff_stream(

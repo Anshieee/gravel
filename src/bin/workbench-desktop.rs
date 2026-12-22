@@ -3367,6 +3367,10 @@ struct AddProviderDraft {
     label: String,
     /// Empty means "derive it from the label", as T3 does.
     instance_id: String,
+    /// The variables this account's CLI runs with. A second Codex account is
+    /// a second `CODEX_HOME`, so without these every instance would be the
+    /// default account under another name.
+    environment: Vec<(String, String)>,
     /// The instance the server created; the Account step shows its sign-in
     /// line instead of closing.
     created: Option<String>,
@@ -3429,6 +3433,38 @@ fn validate_instance_id(id: &str, taken: &[String]) -> Option<String> {
     }
     if taken.iter().any(|existing| existing == id) {
         return Some(format!("An instance named '{id}' already exists."));
+    }
+    None
+}
+
+/// What the Identity step's environment rows must satisfy, in the server's own
+/// terms: a variable name this layer can pass on, and a value to pass. A row
+/// left completely empty is not an error, it is a row nobody filled in.
+fn environment_error(rows: &[(String, String)]) -> Option<String> {
+    let mut seen: Vec<&str> = Vec::new();
+    for (name, value) in rows {
+        let name = name.trim();
+        let value = value.trim();
+        if name.is_empty() && value.is_empty() {
+            continue;
+        }
+        if name.is_empty() {
+            return Some("A variable needs a name.".to_string());
+        }
+        let mut chars = name.chars();
+        let starts_ok = matches!(chars.next(), Some(c) if c.is_ascii_alphabetic() || c == '_');
+        if !starts_ok || !chars.all(|c| c.is_ascii_alphanumeric() || c == '_') {
+            return Some(format!(
+                "`{name}` is not a variable name: letters, digits and '_' only, starting with a letter or '_'."
+            ));
+        }
+        if value.is_empty() {
+            return Some(format!("`{name}` needs a value."));
+        }
+        if seen.contains(&name) {
+            return Some(format!("`{name}` is listed twice."));
+        }
+        seen.push(name);
     }
     None
 }
@@ -5972,6 +6008,21 @@ impl DesktopApp {
         let label = draft.label.trim();
         if !label.is_empty() {
             instance.insert("displayName".into(), Value::String(label.to_string()));
+        }
+        let environment: Vec<Value> = draft
+            .environment
+            .iter()
+            .filter_map(|(name, value)| {
+                let name = name.trim();
+                let value = value.trim();
+                if name.is_empty() && value.is_empty() {
+                    return None;
+                }
+                Some(serde_json::json!({ "name": name, "value": value }))
+            })
+            .collect();
+        if !environment.is_empty() {
+            instance.insert("environment".into(), Value::Array(environment));
         }
         let body = serde_json::json!({
             "operation": "create",
@@ -13657,6 +13708,7 @@ fn shortcut_is_wired(command: &str) -> bool {
                     driver,
                     label: String::new(),
                     instance_id: String::new(),
+                    environment: Vec::new(),
                     created: None,
                     error: None,
                 });
@@ -13894,6 +13946,7 @@ fn shortcut_is_wired(command: &str) -> bool {
         let providers = self.providers.clone();
         let resolved = draft.resolved_instance_id();
         let id_error = validate_instance_id(&resolved, &taken);
+        let env_error = environment_error(&draft.environment);
         egui::Window::new("Add provider")
             .id(egui::Id::new("add_provider_wizard"))
             .collapsible(false)
@@ -14001,6 +14054,51 @@ fn shortcut_is_wired(command: &str) -> bool {
                                 .size(type_scale::caption())
                                 .color(pal.text_muted),
                         );
+                        ui.add_space(10.0);
+                        ui.label(
+                            RichText::new("Environment")
+                                .font(t3_theme::medium(13.0))
+                                .color(pal.text),
+                        );
+                        ui.label(
+                            RichText::new(
+                                "Variables this account's CLI runs with. A second Codex \
+                                 account is a second CODEX_HOME.",
+                            )
+                            .size(type_scale::caption())
+                            .color(pal.text_muted),
+                        );
+                        let mut remove_row: Option<usize> = None;
+                        egui::ScrollArea::vertical()
+                            .id_salt("add_provider_environment")
+                            .max_height(120.0)
+                            .show(ui, |ui| {
+                                for (index, (name, value)) in
+                                    draft.environment.iter_mut().enumerate()
+                                {
+                                    ui.horizontal(|ui| {
+                                        ui.add(
+                                            egui::TextEdit::singleline(name)
+                                                .hint_text("CODEX_HOME")
+                                                .desired_width(140.0),
+                                        );
+                                        ui.add(
+                                            egui::TextEdit::singleline(value)
+                                                .hint_text("/home/you/.codex-work")
+                                                .desired_width(f32::INFINITY),
+                                        );
+                                        if ui.small_button("x").clicked() {
+                                            remove_row = Some(index);
+                                        }
+                                    });
+                                }
+                            });
+                        if let Some(index) = remove_row {
+                            draft.environment.remove(index);
+                        }
+                        if ui.button("Add variable").clicked() {
+                            draft.environment.push((String::new(), String::new()));
+                        }
                     }
                     _ => {
                         let created = draft.created.clone();
@@ -14053,7 +14151,7 @@ fn shortcut_is_wired(command: &str) -> bool {
                             None => {
                                 ui.label(
                                     RichText::new(
-                                        "This driver has no required configuration.                                          You can add the instance now.",
+                                        "No further configuration is needed. Add the instance when the details above are right.",
                                     )
                                     .size(type_scale::small())
                                     .color(pal.text_muted),
@@ -14070,15 +14168,15 @@ fn shortcut_is_wired(command: &str) -> bool {
                             .color(Color32::from_rgb(185, 28, 28)),
                     );
                 }
-                if draft.step == 1
-                    && let Some(error) = &id_error
-                {
-                    ui.add_space(6.0);
-                    ui.label(
-                        RichText::new(error)
-                            .size(type_scale::caption())
-                            .color(Color32::from_rgb(185, 28, 28)),
-                    );
+                if draft.step == 1 {
+                    for error in [id_error.as_ref(), env_error.as_ref()].into_iter().flatten() {
+                        ui.add_space(6.0);
+                        ui.label(
+                            RichText::new(error)
+                                .size(type_scale::caption())
+                                .color(Color32::from_rgb(185, 28, 28)),
+                        );
+                    }
                 }
                 ui.add_space(10.0);
                 ui.horizontal(|ui| {
@@ -14100,7 +14198,8 @@ fn shortcut_is_wired(command: &str) -> bool {
                     if draft.step < 2 {
                         // Identity is only a question on step two; step one
                         // has nothing to validate yet.
-                        let can_advance = draft.step != 1 || id_error.is_none();
+                        let can_advance = draft.step != 1
+                            || (id_error.is_none() && env_error.is_none());
                         if ui
                             .add_enabled(!busy && can_advance, egui::Button::new("Next"))
                             .clicked()

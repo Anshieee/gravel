@@ -1,5 +1,51 @@
 # Handover
 
+## Run 23 (Dec 23, ~00:50 UTC): the catalogue is the CLI's, and the wizard can configure an account
+
+**The provider catalogue is now probed at runtime, which was the last named
+catalogue gap.** `codex debug models` renders Codex's own catalogue as JSON;
+the server asks the installed CLI (ten-second timeout, five-minute cache, one
+fork per five minutes rather than one per snapshot) and serves the models it
+lists, filtered to `visibility: "list"` and ordered by the CLI's own priority,
+the first marked default. Claude and OpenCode stay on the identifiers T3's
+contracts name - neither binary is installed here, so a probe for them would be
+code nobody has seen answer. Each provider's payload now carries `modelsSource`
+(`cli`, `contract` or `none`) so a contract list that has drifted is visible
+rather than silent.
+
+Driven against a fresh data dir and the real installed Codex 0.175.0:
+`GET /api/v1/providers` returned `codex` with `modelsSource: "cli"` and nine
+listed models - `gpt-6.3-astra` (default), `gpt-6.2-sol`, `gpt-6.2-astra`,
+`gpt-6.1-terra`, `gpt-6.1-sol`, `gpt-6-astra`, `gpt-6-sol`, `gpt-6-luna`,
+`gpt-5.6-luna` - where the build used to serve seven hand-typed slugs that
+included `gpt-5.4` and `gpt-5.3-codex`, neither of which this CLI lists. The
+same payload reported the CLI's own line for the default account:
+`Logged in using ChatGPT`. `claude` and `opencode` came back `contract`,
+`acp` and the harness providers `none`. Unit tests cover the parser (listed-only,
+priority order, first is default) and the contract fallback.
+
+**The Add provider wizard can now give an instance its own environment**, which
+is what a second account actually is. The Identity step gained an Environment
+section - name/value rows with add and remove, validated with the server's own
+rule (a variable name this layer can pass on, a value to pass, no duplicates) -
+and `Add instance` sends them as the instance's `environment`. Before this the
+wizard created instances with a driver and a label only, so a "second account"
+made through the UI was the default account under another name: there was no
+way to give it a `CODEX_HOME` at all. The Account step's wording for a driver
+with no configuration lost a stray run of spaces while it was there.
+
+**Not driven yet, and the reason:** the wizard's new Environment rows and the
+account-bound run that follows them were not walked through the desktop in this
+run. Reaching Settings > Providers hit a defect: at 1100x780, with one project
+and no thread selected, the sidebar's Settings icon (centre 131.5, `rect.top()
++ 56`) does not respond to a click, while the compose icon beside it does. Four
+clicks across three runs, one with a hover first and one with a repeated click,
+produced byte-identical frames. The handler looks right on the page
+(`live: true`, `self.page = WorkspacePage::Settings`), so the next run should
+check the utility row's hit rects rather than the page. Until Settings opens,
+Providers cannot be reached in the UI at all, so the unit stays partial and
+nothing was credited.
+
 ## VM image driver (Dec 22–23, after d109147)
 
 The desktop paperclip opens the workspace list and now stages real PNG/JPEG

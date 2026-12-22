@@ -125,15 +125,19 @@ pub struct ProviderInfo {
 /// One model a provider can be asked for, in the shape T3's provider status
 /// carries: `slug`, `name` and `isDefault`.
 ///
-/// T3 probes each provider CLI at runtime for its catalogue. This layer has no
-/// probe, so the list is the set of identifiers T3's own contracts name for
-/// each provider (`packages/contracts/src/model.ts`: `DEFAULT_MODEL`,
-/// `DEFAULT_MODEL_BY_PROVIDER`, `MODEL_SLUG_ALIASES_BY_PROVIDER`). A provider
-/// whose models are not known here reports an empty list rather than a guess.
+/// T3 probes each provider CLI at runtime for its catalogue, and so does this
+/// layer wherever the CLI can answer: `codex debug models` renders Codex's own
+/// catalogue as JSON, and the models it lists are served in its own priority
+/// order with the first marked default. A provider whose CLI has no such
+/// command, or whose binary is not installed, falls back to the identifiers
+/// T3's own contracts name (`packages/contracts/src/model.ts`:
+/// `DEFAULT_MODEL`, `DEFAULT_MODEL_BY_PROVIDER`, `MODEL_SLUG_ALIASES_BY_PROVIDER`).
+/// The payload's `modelsSource` says which of the two answered, so a contract
+/// list that has drifted from the installed CLI is visible instead of silent.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub struct ProviderModel {
-    pub slug: &'static str,
-    pub name: &'static str,
+    pub slug: String,
+    pub name: String,
     #[serde(rename = "isDefault")]
     pub is_default: bool,
 }
@@ -157,40 +161,153 @@ const CLAUDE_MODELS: &[(&str, bool)] = &[
 
 const OPENCODE_MODELS: &[(&str, bool)] = &[("openai/gpt-5", true)];
 
-/// The models this layer can name for a provider id. Unknown providers report
-/// nothing: an empty list is the honest answer, not a filled-in guess.
-pub fn models_for(id: &str) -> Vec<ProviderModel> {
-    let (slugs, default): (&[(&str, bool)], &str) = match id {
-        "codex" | "codex-app" => (CODEX_MODELS, "gpt-6.3-astra"),
-        "claude" => (CLAUDE_MODELS, "claude-opus-5-5"),
-        "opencode" => (OPENCODE_MODELS, "openai/gpt-5"),
-        _ => (&[], ""),
+/// The contract list for a provider id, used when its CLI cannot be asked.
+fn contract_models(id: &str) -> Vec<ProviderModel> {
+    let slugs: &[(&str, bool)] = match id {
+        "codex" | "codex-app" => CODEX_MODELS,
+        "claude" => CLAUDE_MODELS,
+        "opencode" => OPENCODE_MODELS,
+        _ => &[],
     };
-    let _ = default;
     slugs
         .iter()
         .map(|(slug, is_default)| ProviderModel {
-            slug,
-            name: slug,
+            slug: slug.to_string(),
+            name: slug.to_string(),
             is_default: *is_default,
         })
         .collect()
 }
 
-/// [`providers`] with each entry's `models` attached, which is what the HTTP
-/// surface serves.
-pub fn providers_json() -> Vec<Value> {
-    providers()
-        .into_iter()
-        .map(|info| {
-            let models = models_for(info.id);
-            let mut value = serde_json::to_value(&info).unwrap_or(Value::Null);
-            if let Value::Object(map) = &mut value {
-                map.insert("models".into(), serde_json::to_value(&models).unwrap_or(Value::Null));
-            }
-            value
+/// The CLIs that can enumerate their own catalogue, and the argv that asks.
+///
+/// Claude Code and OpenCode have no catalogue command this build can run - the
+/// `claude` and `opencode` binaries are not installed on the host this was
+/// driven on - so they stay on the contract list rather than gaining a probe
+/// nobody has seen answer.
+const MODELS_PROBE: &[(&str, &[&str])] = &[
+    ("codex", &["debug", "models"]),
+    ("codex-app", &["debug", "models"]),
+];
+
+/// Parse `codex debug models`: `{"models":[{slug, display_name, visibility,
+/// priority, ...}]}`. Only `visibility: "list"` entries are offered - the rest
+/// are internal (`gpt-reserve`, `codex-auto-review`) - and the CLI's priority
+/// order is kept, the first listed model being the one T3 calls the default.
+fn parse_codex_catalogue(text: &str) -> Option<Vec<ProviderModel>> {
+    let value: Value = serde_json::from_str(text).ok()?;
+    let mut listed: Vec<(i64, ProviderModel)> = value
+        .get("models")?
+        .as_array()?
+        .iter()
+        .filter(|model| model.get("visibility").and_then(Value::as_str) == Some("list"))
+        .filter_map(|model| {
+            let slug = model.get("slug").and_then(Value::as_str)?.to_string();
+            let name = model
+                .get("display_name")
+                .and_then(Value::as_str)
+                .unwrap_or(&slug)
+                .to_string();
+            let priority = model
+                .get("priority")
+                .and_then(Value::as_i64)
+                .unwrap_or(i64::MAX);
+            Some((priority, ProviderModel { slug, name, is_default: false }))
         })
-        .collect()
+        .collect();
+    if listed.is_empty() {
+        return None;
+    }
+    listed.sort_by_key(|(priority, _)| *priority);
+    let mut models: Vec<ProviderModel> = listed.into_iter().map(|(_, model)| model).collect();
+    if let Some(first) = models.first_mut() {
+        first.is_default = true;
+    }
+    Some(models)
+}
+
+/// How long a probed catalogue is reused. The desktop asks for providers on
+/// every snapshot, so a probe per request would fork a CLI several times a
+/// second, and a catalogue does not change between two polls.
+const CATALOGUE_TTL: Duration = Duration::from_secs(300);
+
+struct Catalogue {
+    at: std::time::Instant,
+    by_driver: Vec<(&'static str, Vec<ProviderModel>)>,
+}
+
+static CATALOGUE_CACHE: std::sync::Mutex<Option<Catalogue>> = std::sync::Mutex::new(None);
+
+fn cached_catalogue(id: &str) -> Option<Vec<ProviderModel>> {
+    let cache = CATALOGUE_CACHE.lock().ok()?;
+    let catalogue = cache.as_ref()?;
+    if catalogue.at.elapsed() > CATALOGUE_TTL {
+        return None;
+    }
+    catalogue
+        .by_driver
+        .iter()
+        .find(|(driver, _)| *driver == id)
+        .map(|(_, models)| models.clone())
+}
+
+fn remember_catalogue(id: &'static str, models: &[ProviderModel]) {
+    let Ok(mut cache) = CATALOGUE_CACHE.lock() else {
+        return;
+    };
+    let stale = cache
+        .as_ref()
+        .map(|catalogue| catalogue.at.elapsed() > CATALOGUE_TTL)
+        .unwrap_or(true);
+    if stale {
+        *cache = Some(Catalogue { at: std::time::Instant::now(), by_driver: Vec::new() });
+    }
+    let Some(catalogue) = cache.as_mut() else {
+        return;
+    };
+    match catalogue.by_driver.iter_mut().find(|(driver, _)| *driver == id) {
+        Some((_, existing)) => *existing = models.to_vec(),
+        None => catalogue.by_driver.push((id, models.to_vec())),
+    }
+}
+
+/// Ask a provider's own CLI for its catalogue. `None` means the CLI could not
+/// answer: no probe for that provider, not installed, a non-zero exit, a
+/// payload this layer cannot read, or a call that did not finish in ten
+/// seconds.
+async fn probe_catalogue(info: &ProviderInfo) -> Option<Vec<ProviderModel>> {
+    let (_, args) = MODELS_PROBE.iter().find(|(id, _)| *id == info.id)?;
+    if !info.available {
+        return None;
+    }
+    let mut command = tokio::process::Command::new(info.command);
+    command
+        .args(*args)
+        .stdin(Stdio::null())
+        .kill_on_drop(true);
+    let Ok(Ok(output)) = tokio::time::timeout(Duration::from_secs(10), command.output()).await else {
+        return None;
+    };
+    if !output.status.success() {
+        return None;
+    }
+    parse_codex_catalogue(&String::from_utf8_lossy(&output.stdout))
+}
+
+/// One provider's catalogue and where it came from: `cli` when the provider's
+/// own binary answered, `contract` when this build's identifiers did, `none`
+/// when neither had anything to offer.
+pub async fn models_for(info: &ProviderInfo) -> (Vec<ProviderModel>, &'static str) {
+    if let Some(models) = cached_catalogue(info.id) {
+        return (models, "cli");
+    }
+    if let Some(models) = probe_catalogue(info).await {
+        remember_catalogue(info.id, &models);
+        return (models, "cli");
+    }
+    let models = contract_models(info.id);
+    let source = if models.is_empty() { "none" } else { "contract" };
+    (models, source)
 }
 
 /// What a provider's own CLI says about its sign-in.
@@ -258,15 +375,17 @@ pub async fn auth_with_env(info: &ProviderInfo, env: &[(String, String)]) -> Pro
     }
 }
 
-/// [`providers_json`] with each provider's own sign-in state attached.
+/// [`providers`] with each provider's catalogue and its own sign-in state
+/// attached, which is what the HTTP surface serves.
 pub async fn providers_json_with_auth() -> Vec<Value> {
     let mut out = Vec::new();
     for info in providers() {
-        let models = models_for(info.id);
+        let (models, source) = models_for(&info).await;
         let auth = auth_for(&info).await;
         let mut value = serde_json::to_value(&info).unwrap_or(Value::Null);
         if let Value::Object(map) = &mut value {
             map.insert("models".into(), serde_json::to_value(&models).unwrap_or(Value::Null));
+            map.insert("modelsSource".into(), Value::String(source.to_string()));
             map.insert("auth".into(), serde_json::to_value(&auth).unwrap_or(Value::Null));
         }
         out.push(value);
@@ -1746,6 +1865,39 @@ mod tests {
 
     fn argv(parts: &[&str]) -> Vec<String> {
         parts.iter().map(|p| p.to_string()).collect()
+    }
+
+    // -- catalogues ------------------------------------------------------
+
+    #[test]
+    fn codex_catalogue_keeps_listed_models_in_the_clis_priority_order() {
+        let raw = r#"{"models":[
+            {"slug":"gpt-6.3-astra","display_name":"GPT-6.3-Astra","visibility":"list","priority":1},
+            {"slug":"gpt-reserve","display_name":"GPT-Reserve","visibility":"hide","priority":5},
+            {"slug":"gpt-6.2-sol","display_name":"GPT-6.2-Sol","visibility":"list","priority":2},
+            {"slug":"codex-auto-review","display_name":"Codex Auto Review","visibility":"hide","priority":13}
+        ]}"#;
+        let models = parse_codex_catalogue(raw).expect("a listed catalogue");
+        let slugs: Vec<&str> = models.iter().map(|model| model.slug.as_str()).collect();
+        assert_eq!(slugs, ["gpt-6.3-astra", "gpt-6.2-sol"]);
+        assert_eq!(models[0].name, "GPT-6.3-Astra");
+        assert!(models[0].is_default);
+        assert!(!models[1].is_default);
+    }
+
+    #[test]
+    fn codex_catalogue_with_nothing_listed_is_not_a_catalogue() {
+        assert!(parse_codex_catalogue(r#"{"models":[{"slug":"x","visibility":"hide"}]}"#).is_none());
+        assert!(parse_codex_catalogue(r#"{"total":3}"#).is_none());
+        assert!(parse_codex_catalogue("not json").is_none());
+    }
+
+    #[test]
+    fn contract_catalogue_answers_for_a_provider_with_no_probe() {
+        let claude = contract_models("claude");
+        assert_eq!(claude.first().map(|model| model.slug.as_str()), Some("claude-opus-5-5"));
+        assert!(claude[0].is_default);
+        assert!(contract_models("acp").is_empty());
     }
 
     // -- providers() / naming -------------------------------------------

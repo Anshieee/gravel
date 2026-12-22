@@ -14637,6 +14637,7 @@ fn shortcut_is_wired(command: &str) -> bool {
             .id(egui::Id::new("provider_sign_in"))
             .collapsible(false)
             .resizable(false)
+            .order(egui::Order::Foreground)
             .anchor(egui::Align2::CENTER_CENTER, egui::vec2(0.0, 0.0))
             .default_width(520.0)
             .frame(egui::Frame::window(&ctx.style()).fill(pal.card))
@@ -14650,12 +14651,17 @@ fn shortcut_is_wired(command: &str) -> bool {
                         .font(t3_theme::medium(13.0))
                         .color(pal.text),
                 );
-                if let Some(message) = dialog.message.clone() {
-                    ui.label(
-                        RichText::new(message)
-                            .size(type_scale::small())
-                            .color(pal.text_muted),
-                    );
+                // A cancelled flow keeps the last thing it said; on the idle
+                // dialog that line is stale ("...cancel"), so it is dropped
+                // and the account's own status line is what remains.
+                if phase != "cancelled" {
+                    if let Some(message) = dialog.message.clone() {
+                        ui.label(
+                            RichText::new(message)
+                                .size(type_scale::small())
+                                .color(pal.text_muted),
+                        );
+                    }
                 }
                 ui.add_space(8.0);
                 match phase.as_str() {
@@ -14726,15 +14732,9 @@ fn shortcut_is_wired(command: &str) -> bool {
                                 .and_then(|interaction| interaction.get("userCode"))
                                 .and_then(Value::as_str)
                                 .map(str::to_string);
-                            ui.label(
-                                RichText::new(if code.is_some() {
-                                    "Open this link and enter the code"
-                                } else {
-                                    "Open this link to finish signing in"
-                                })
-                                .size(type_scale::small())
-                                .color(pal.text_muted),
-                            );
+                            // The server's own message above already says
+                            // what to do with the link and the code; a second
+                            // instruction here read as a duplicate line.
                             ui.horizontal(|ui| {
                                 ui.label(RichText::new(url.clone()).monospace().color(pal.text));
                                 if ui.small_button("Copy").clicked() {
@@ -14758,7 +14758,7 @@ fn shortcut_is_wired(command: &str) -> bool {
                             ui.add_space(6.0);
                             ui.label(
                                 RichText::new(
-                                    "This page follows along; it flips to signed in when the                                      provider finishes.",
+                                    "This page follows along; it flips to signed in when the provider finishes.",
                                 )
                                 .size(type_scale::caption())
                                 .color(pal.text_muted),
@@ -14774,7 +14774,7 @@ fn shortcut_is_wired(command: &str) -> bool {
                         if dialog.methods.is_empty() {
                             ui.label(
                                 RichText::new(
-                                    "This build does not run sign-in for this provider; its own                                      CLI holds the credential on this host.",
+                                    "This build does not run sign-in for this provider; its own CLI holds the credential on this host.",
                                 )
                                 .size(type_scale::small())
                                 .color(pal.text_muted),
@@ -14796,17 +14796,26 @@ fn shortcut_is_wired(command: &str) -> bool {
                                 .and_then(Value::as_str)
                                 .unwrap_or_default()
                                 .to_string();
+                            ui.add_space(10.0);
+                            // A method is a heading with its own controls
+                            // under it. Two long labels sharing one row wrapped
+                            // into the frame edge and read as a broken row.
+                            ui.label(
+                                RichText::new(name)
+                                    .font(t3_theme::medium(13.0))
+                                    .color(pal.text),
+                            );
                             ui.add_space(4.0);
                             if kind == "credentials" {
-                                if ui.button(name).clicked() {
+                                if ui.button("Enter a key").clicked() {
                                     start = Some((id, "server".to_string()));
                                 }
                             } else {
                                 ui.horizontal(|ui| {
-                                    if ui.button(format!("{name} · browser link")).clicked() {
+                                    if ui.button("Browser link").clicked() {
                                         start = Some((id.clone(), "server".to_string()));
                                     }
-                                    if ui.button(format!("{name} · device code")).clicked() {
+                                    if ui.button("Device code").clicked() {
                                         start = Some((id, "client".to_string()));
                                     }
                                 });
@@ -14818,7 +14827,9 @@ fn shortcut_is_wired(command: &str) -> bool {
                     ui.add_space(6.0);
                     ui.colored_label(egui::Color32::from_rgb(220, 38, 38), error);
                 }
-                ui.add_space(8.0);
+                ui.add_space(10.0);
+                ui.separator();
+                ui.add_space(6.0);
                 if !running && ui.button("Close").clicked() {
                     close = true;
                 }
@@ -14853,6 +14864,7 @@ fn shortcut_is_wired(command: &str) -> bool {
         egui::Window::new("Remove account")
             .collapsible(false)
             .resizable(false)
+            .order(egui::Order::Foreground)
             .open(&mut open)
             .show(ctx, |ui| {
                 ui.set_max_width(420.0);
@@ -14908,6 +14920,7 @@ fn shortcut_is_wired(command: &str) -> bool {
             .id(egui::Id::new("edit_provider_instance"))
             .collapsible(false)
             .resizable(false)
+            .order(egui::Order::Foreground)
             .anchor(egui::Align2::CENTER_CENTER, egui::vec2(0.0, 0.0))
             .default_width(520.0)
             .frame(egui::Frame::window(&ctx.style()).fill(pal.card))
@@ -15043,6 +15056,7 @@ fn shortcut_is_wired(command: &str) -> bool {
             .id(egui::Id::new("add_provider_wizard"))
             .collapsible(false)
             .resizable(false)
+            .order(egui::Order::Foreground)
             .anchor(egui::Align2::CENTER_CENTER, egui::vec2(0.0, 0.0))
             .default_width(520.0)
             // The window fill is the theme glass surface (T3 glassOpacity), and

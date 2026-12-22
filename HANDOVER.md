@@ -5503,3 +5503,76 @@ provider; codex is signed out on this host. There is no secret store here
 either: a `sensitive` value is stored in the settings row as typed, where T3
 moves it behind its vault. The http transport was proved through the route, not
 by hand in the form.
+
+## A saved server reaches a session (Dec 23, run 34)
+
+**What changed.** `RunRequest` carries `mcp_servers` now: the environment's
+servers in the shape upstream sends over ACP (`acpUserMcpServers` in
+`packages/provider-acp/src/server/adapter.ts`). Enabled servers only, sorted by
+name; stdio as `{name, command, args, env}` with no `type`, http as
+`{type: "http", name, url, headers}`; every variable a `{name, value}` pair; a
+value that is redacted and empty dropped (upstream's `mcpServerVariableRecord`);
+a bare command resolved on the agent's PATH, with the server's own variables
+able to move it, falling back to the text as typed (upstream's
+`resolveExecutable`). `mcp_config::session_servers` builds that list,
+`server.rs::run_request` reads the merged settings at the run so a server saved
+a moment ago reaches the next turn (a settings record that cannot be read
+refuses the send rather than running without the user's tools), and `acp.rs`
+sends the list in `session/new` and `session/load` where it sent `[]`.
+
+**What proves it, and what does not.** Unit tests cover the payload builder
+(`mcp_config`: sorting, enabled-only, stdio/http shapes, redacted-empty dropped,
+PATH resolution) and the ACP request builder (`acp`:
+`session_params_use_absolute_cwd_and_carry_the_servers`). What is not yet
+captured is the wire: no run has been driven against a fake ACP agent that logs
+the `session/new` params it received, so "the session actually got them" rests
+on the builders and the read at `run_request`, not on a captured frame. That
+capture is the first thing to do next - the fake agent in `acp.rs`'s tests
+already logs every frame, and the same script run under a real server would
+prove the whole path.
+
+**Where the servers still do not reach.** Only the generic ACP adapter carries
+them. `extra_providers.rs` (kiro, fx, antigravity, pi, muse) has its own ACP
+client and still sends `mcpServers: []`; the codex, claude and opencode drivers
+have no MCP injection at all, where upstream hands servers to each of them its
+own way (Claude through the SDK's `mcpServers`, Codex through its config). The
+websocket `tools.list` still answers an empty gateway list. A live tool call
+also needs a signed-in provider, and codex is signed out on this host.
+
+## The sensitive value has no secret store here (named gap)
+
+**Upstream.** A `sensitive` MCP variable never sits in `settings.json`. The row
+keeps `{value: "", valueRedacted: true}` and the value lives in
+`<state>/secrets/<name>.bin` - directory 0700, file 0600, written to a temp
+file and renamed (`apps/server/src/auth/ServerSecretStore.ts`). The name is
+derived from where the server lives and which variable it is
+(`mcp-<env|project-<b64 id>>-<b64 server>-<env|header|oauth>-<b64 variable>`,
+`mcpServerSecretName` in `apps/server/src/mcpServerSecrets.ts`). Every client
+read passes through `redactMcpServerSecrets`, and session preparation
+materialises the value (`materializeSettingsSecrets`), so the provider session
+gets the real value in its env or headers while the settings file, the settings
+API and the UI only ever see the redacted row. Sending a redacted row back keeps
+the stored secret; a rename carries `storedAs` so the value moves with it.
+
+**Here.** There is no secret store, so a `sensitive` switch is a label, not a
+protection: `POST /api/v1/mcp/servers` stores the value as typed in the settings
+record, `GET /api/v1/settings` and `GET /api/v1/mcp/servers` return it in clear,
+the dialog shows it, and `session_servers` passes it as typed. Anything that can
+read the settings - a client of this server, a paired device, a copy of the data
+directory - sees the value. That is the difference: upstream's row is a pointer,
+this build's row is the secret.
+
+**What it would take.** (1) A file store: one file per secret under
+`<data dir>/secrets`, dir 0700, file 0600, temp-and-rename, named from (owner,
+server, variable kind, variable name) the way upstream names it. (2) Redaction
+on every read - `configured()`, the settings GET, the page - blanking a
+sensitive value and setting `valueRedacted`, with a "stored" placeholder in the
+dialog. (3) `apply()` treating `{value: "", valueRedacted: true}` as
+keep-the-stored-secret, and moving the value on a rename (`storedAs`).
+(4) Materialisation inside `session_servers`, dropping a value that is not in
+the store (that rule is already there). (5) Tests: a sensitive value never
+appears in a settings read, and the session payload carries it. This build
+already has the redaction convention for provider instances
+(`provider_instances::environment_of` blanks values on the way out and drops a
+reference it cannot read); the store itself is the new piece, and nothing else
+here depends on it.

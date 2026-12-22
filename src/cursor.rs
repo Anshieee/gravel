@@ -1189,6 +1189,7 @@ mod tests {
             session_id: None,
             writable: false,
             full_access: false,
+            mcp_servers: Vec::new(),
         }
     }
 

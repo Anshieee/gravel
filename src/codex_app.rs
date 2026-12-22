@@ -2436,6 +2436,7 @@ mod tests {
             session_id: None,
             writable: false,
             full_access: false,
+            mcp_servers: Vec::new(),
         }
     }
 
@@ -3175,6 +3176,7 @@ for raw in sys.stdin:
             session_id: session_id.map(str::to_string),
             writable,
             full_access: false,
+            mcp_servers: Vec::new(),
         };
         let (tx, mut rx) = mpsc::channel::<AgentEvent>(256);
         let (dec_tx, dec_rx) = mpsc::channel::<ApprovalDecision>(16);
@@ -3389,6 +3391,7 @@ for raw in sys.stdin:
             session_id: None,
             writable: false,
             full_access: false,
+            mcp_servers: Vec::new(),
         };
         let (tx, mut rx) = mpsc::channel::<AgentEvent>(256);
         let (_dec_tx, dec_rx) = mpsc::channel::<ApprovalDecision>(16);

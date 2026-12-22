@@ -426,6 +426,10 @@ pub struct RunRequest {
     /// Codex account, a key for a second Claude one. Empty is the default
     /// account, which is all there was before provider instances existed.
     pub env: Vec<(String, String)>,
+    /// The environment's MCP servers, in the shape a provider session takes
+    /// (`crate::mcp_config::session_servers`): what T3 hands every session.
+    /// Empty when none is configured.
+    pub mcp_servers: Vec<serde_json::Value>,
 }
 
 pub(crate) fn supports_images(provider: &str) -> bool {
@@ -1866,6 +1870,7 @@ mod tests {
             session_id: None,
             writable: false,
             full_access: false,
+            mcp_servers: Vec::new(),
         }
     }
 

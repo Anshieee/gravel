@@ -276,6 +276,128 @@ pub(crate) fn apply(
     Ok(Value::Object(map))
 }
 
+/// A variable row as a provider session wants it: `{name, value}`. A value
+/// that is redacted and empty was never materialised, so it is dropped -
+/// upstream's `mcpServerVariableRecord`. A later row of the same name wins, as
+/// a record would.
+fn variable_pairs(value: Option<&Value>) -> Vec<Value> {
+    let mut out: Vec<Value> = Vec::new();
+    let Some(items) = value.and_then(Value::as_array) else {
+        return out;
+    };
+    for item in items {
+        let name = item.get("name").and_then(Value::as_str).unwrap_or("");
+        if name.is_empty() {
+            continue;
+        }
+        let value = item.get("value").and_then(Value::as_str).unwrap_or("");
+        let redacted = item
+            .get("valueRedacted")
+            .and_then(Value::as_bool)
+            .unwrap_or(false);
+        if redacted && value.is_empty() {
+            continue;
+        }
+        out.retain(|pair| pair.get("name").and_then(Value::as_str) != Some(name));
+        out.push(json!({ "name": name, "value": value }));
+    }
+    out
+}
+
+#[cfg(unix)]
+fn is_executable(path: &std::path::Path) -> bool {
+    use std::os::unix::fs::PermissionsExt;
+    std::fs::metadata(path)
+        .map(|meta| meta.is_file() && meta.permissions().mode() & 0o111 != 0)
+        .unwrap_or(false)
+}
+
+#[cfg(not(unix))]
+fn is_executable(path: &std::path::Path) -> bool {
+    std::fs::metadata(path).map(|meta| meta.is_file()).unwrap_or(false)
+}
+
+/// Upstream hands ACP an absolute command (`resolveExecutable`): a bare name is
+/// looked up on the agent's PATH, which the server's own variables may move,
+/// and is sent as typed when it is not found.
+fn resolve_command(command: &str, env: &[Value]) -> String {
+    if command.is_empty() || command.contains('/') {
+        return command.to_string();
+    }
+    let mut path = std::env::var("PATH").unwrap_or_default();
+    for pair in env {
+        if pair.get("name").and_then(Value::as_str) == Some("PATH") {
+            path = pair
+                .get("value")
+                .and_then(Value::as_str)
+                .unwrap_or("")
+                .to_string();
+        }
+    }
+    for dir in std::env::split_paths(&path) {
+        let candidate = dir.join(command);
+        if is_executable(&candidate) {
+            return candidate.to_string_lossy().into_owned();
+        }
+    }
+    command.to_string()
+}
+
+/// The servers a provider session receives, in the shape upstream sends over
+/// ACP (`acpUserMcpServers` in `packages/provider-acp/src/server/adapter.ts`):
+/// enabled servers only, sorted by name; stdio as `{name, command, args, env}`
+/// with no `type`, http as `{type: "http", name, url, headers}`; every variable
+/// a `{name, value}` pair.
+pub(crate) fn session_servers(settings: &Value) -> Vec<Value> {
+    let Some(map) = settings.get("mcpServers").and_then(Value::as_object) else {
+        return Vec::new();
+    };
+    let mut names: Vec<&String> = map.keys().collect();
+    names.sort();
+    let mut out = Vec::new();
+    for name in names {
+        let Some(config) = map.get(name).and_then(Value::as_object) else {
+            continue;
+        };
+        let enabled = config
+            .get("enabled")
+            .and_then(Value::as_bool)
+            .unwrap_or(true);
+        if !enabled {
+            continue;
+        }
+        let Some(transport) = config.get("transport") else {
+            continue;
+        };
+        if transport.get("type").and_then(Value::as_str) == Some("http") {
+            out.push(json!({
+                "type": "http",
+                "name": name,
+                "url": transport.get("url").and_then(Value::as_str).unwrap_or(""),
+                "headers": variable_pairs(transport.get("headers")),
+            }));
+            continue;
+        }
+        let env = variable_pairs(transport.get("env"));
+        let args: Vec<Value> = transport
+            .get("args")
+            .and_then(Value::as_array)
+            .map(|items| items.iter().filter_map(Value::as_str).map(|arg| json!(arg)).collect())
+            .unwrap_or_default();
+        let command = transport
+            .get("command")
+            .and_then(Value::as_str)
+            .unwrap_or("");
+        out.push(json!({
+            "name": name,
+            "command": resolve_command(command, &env),
+            "args": args,
+            "env": env,
+        }));
+    }
+    out
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -284,6 +406,51 @@ mod tests {
         json!({ "enabled": true, "transport": {
             "type": "stdio", "command": command, "args": args, "env": env,
         } })
+    }
+
+    #[test]
+    fn a_session_receives_the_enabled_servers_sorted_and_resolved() {
+        let settings = json!({ "mcpServers": {
+            "zeta": { "enabled": true, "transport": {
+                "type": "stdio", "command": "sh", "args": ["-c", "true"],
+                "env": [{ "name": "TOKEN", "value": "", "sensitive": true, "valueRedacted": true }],
+            } },
+            "alpha": { "enabled": false, "transport": {
+                "type": "stdio", "command": "npx", "args": [],
+            } },
+            "docs": { "transport": { "type": "http", "url": "https://mcp.example.com/mcp",
+                "headers": [{ "name": "Authorization", "value": "Bearer t" }] } },
+        } });
+        let servers = session_servers(&settings);
+        assert_eq!(servers.len(), 2, "{servers:?}");
+        assert_eq!(servers[0]["name"], json!("docs"));
+        assert_eq!(servers[0]["type"], json!("http"));
+        assert_eq!(servers[0]["url"], json!("https://mcp.example.com/mcp"));
+        assert_eq!(servers[0]["headers"][0]["value"], json!("Bearer t"));
+        assert_eq!(servers[1]["name"], json!("zeta"));
+        assert!(
+            servers[1].get("type").is_none(),
+            "a stdio entry carries no type: {servers:?}"
+        );
+        assert_eq!(servers[1]["args"], json!(["-c", "true"]));
+        assert!(
+            servers[1]["command"]
+                .as_str()
+                .unwrap_or("")
+                .ends_with("/sh"),
+            "a bare command is looked up on PATH: {servers:?}"
+        );
+        assert_eq!(
+            servers[1]["env"],
+            json!([]),
+            "a redacted, empty value was never materialised: {servers:?}"
+        );
+    }
+
+    #[test]
+    fn a_session_gets_nothing_when_nothing_is_configured() {
+        assert!(session_servers(&json!({})).is_empty());
+        assert!(session_servers(&json!({ "mcpServers": {} })).is_empty());
     }
 
     #[test]

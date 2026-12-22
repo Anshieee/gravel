@@ -839,7 +839,7 @@ impl App {
             self.launch(
                 &mut runs,
                 run_id,
-                run_request(self, thread, &snapshot, &prompt, images),
+                run_request(self, thread, &snapshot, &prompt, images)?,
                 id,
             );
             return Ok(AcceptedRun {
@@ -866,7 +866,7 @@ impl App {
                 self.launch(
                     &mut runs,
                     run_id,
-                    run_request(self, thread, &snapshot, &prompt, images),
+                    run_request(self, thread, &snapshot, &prompt, images)?,
                     id,
                 );
                 Some(run_id)
@@ -885,7 +885,7 @@ impl App {
         self.launch(
             &mut runs,
             run_id,
-            run_request(self, thread, &snapshot, prompt, images),
+            run_request(self, thread, &snapshot, prompt, images)?,
             id,
         );
         Ok(AcceptedRun {
@@ -925,7 +925,7 @@ impl App {
         self.launch(
             &mut runs,
             run_id,
-            run_request(self, thread, &snapshot, &prompt, images),
+            run_request(self, thread, &snapshot, &prompt, images)?,
             id,
         );
         Ok(AcceptedRun {
@@ -1060,7 +1060,17 @@ impl App {
         }
         match self.store.start_queued_run(id, false) {
             Ok(Some((thread, run_id, prompt, images))) => {
-                Some((run_id, run_request(self, thread, &snapshot, &prompt, images)))
+                match run_request(self, thread, &snapshot, &prompt, images) {
+                    Ok(request) => Some((run_id, request)),
+                    Err(error) => {
+                        tracing::error!(
+                            ?error,
+                            thread = id,
+                            "Could not read the environment's MCP servers for the queued prompt"
+                        );
+                        None
+                    }
+                }
             }
             Ok(None) => None,
             Err(error) => {
@@ -1301,11 +1311,22 @@ pub(crate) fn validate_prompt(prompt: &str) -> WebResult<&str> {
     Ok(prompt)
 }
 
-fn run_request(app: &App, thread: Thread, snapshot: &Snapshot, prompt: &str, images: Vec<ComposerImage>) -> RunRequest {
+fn run_request(
+    app: &App,
+    thread: Thread,
+    snapshot: &Snapshot,
+    prompt: &str,
+    images: Vec<ComposerImage>,
+) -> WebResult<RunRequest> {
     // The thread's provider string may name a provider instance; a run needs
     // the driver behind it and that instance's environment.
     let resolved = crate::provider_instances::resolve(app, &thread.provider);
-    RunRequest {
+    // T3 hands the environment's MCP servers to every session. They are read
+    // here, at the run, so a server saved a moment ago reaches the next turn;
+    // a settings record that cannot be read refuses the send rather than
+    // running without the user's tools.
+    let settings = crate::ws::merged_server_settings(app).map_err(ApiError::bad)?;
+    Ok(RunRequest {
         images,
         provider: resolved.driver,
         env: resolved.env,
@@ -1319,7 +1340,8 @@ fn run_request(app: &App, thread: Thread, snapshot: &Snapshot, prompt: &str, ima
         session_id: thread.session_id,
         writable: thread.writable,
         full_access: thread.full_access,
-    }
+        mcp_servers: crate::mcp_config::session_servers(&settings),
+    })
 }
 
 fn handoff_prompt(snapshot: &Snapshot, prompt: &str) -> String {

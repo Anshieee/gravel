@@ -31,8 +31,10 @@
 //!    Replay `session/update` notifications sent during the load are
 //!    suppressed (they are history, not this turn's output), then a
 //!    [`AgentEvent::Session`] for the loaded id is emitted.
-//!    Otherwise `session/new` with the canonical absolute `cwd` and
-//!    `mcpServers: []`; the returned `sessionId` is emitted when the agent supports resumption.
+//!    Otherwise `session/new` with the canonical absolute `cwd` and the
+//!    environment's MCP servers (`RunRequest::mcp_servers`, empty when none is
+//!    configured); the returned `sessionId` is emitted when the agent supports
+//!    resumption.
 //! 3. `session/prompt` with a single `{type: "text"}` content block.
 //!
 //! `RunRequest::model` is not sent: ACP v1 has no standard per-session
@@ -293,18 +295,18 @@ fn build_initialize_params() -> Value {
     })
 }
 
-fn build_new_session_params(cwd: &Path) -> Value {
+fn build_new_session_params(cwd: &Path, mcp_servers: &[Value]) -> Value {
     json!({
         "cwd": cwd.to_string_lossy(),
-        "mcpServers": [],
+        "mcpServers": mcp_servers,
     })
 }
 
-fn build_load_session_params(cwd: &Path, session_id: &str) -> Value {
+fn build_load_session_params(cwd: &Path, session_id: &str, mcp_servers: &[Value]) -> Value {
     json!({
         "sessionId": session_id,
         "cwd": cwd.to_string_lossy(),
-        "mcpServers": [],
+        "mcpServers": mcp_servers,
     })
 }
 
@@ -1727,7 +1729,7 @@ async fn run_with_config(
                                 request_value(
                                     pending.id,
                                     "session/load",
-                                    build_load_session_params(&cwd, &want),
+                                    build_load_session_params(&cwd, &want, &request.mcp_servers),
                                 ),
                             ) {
                                 loop_end = Some(LoopEnd {
@@ -1748,7 +1750,7 @@ async fn run_with_config(
                                 request_value(
                                     pending.id,
                                     "session/new",
-                                    build_new_session_params(&cwd),
+                                    build_new_session_params(&cwd, &request.mcp_servers),
                                 ),
                             ) {
                                 loop_end = Some(LoopEnd {
@@ -1950,6 +1952,7 @@ mod tests {
             session_id: None,
             writable: false,
             full_access: false,
+            mcp_servers: Vec::new(),
         }
     }
 
@@ -2040,17 +2043,26 @@ mod tests {
     }
 
     #[test]
-    fn session_params_use_absolute_cwd_and_no_mcp_servers() {
+    fn session_params_use_absolute_cwd_and_carry_the_servers() {
         let cwd = Path::new("/tmp/work");
-        assert_eq!(build_new_session_params(cwd)["cwd"], "/tmp/work");
-        assert_eq!(
-            build_new_session_params(cwd)["mcpServers"],
-            serde_json::json!([])
-        );
-        let load = build_load_session_params(cwd, "sess-9");
+        let servers = vec![serde_json::json!({
+            "name": "files",
+            "command": "/usr/bin/npx",
+            "args": ["-y", "server"],
+            "env": [{"name": "ROOT", "value": "/tmp"}],
+        })];
+        let new = build_new_session_params(cwd, &servers);
+        assert_eq!(new["cwd"], "/tmp/work");
+        assert_eq!(new["mcpServers"], serde_json::json!(servers));
+        let load = build_load_session_params(cwd, "sess-9", &servers);
         assert_eq!(load["sessionId"], "sess-9");
         assert_eq!(load["cwd"], "/tmp/work");
-        assert_eq!(load["mcpServers"], serde_json::json!([]));
+        assert_eq!(load["mcpServers"], serde_json::json!(servers));
+        // Nothing configured still sends the field, as an empty list.
+        assert_eq!(
+            build_new_session_params(cwd, &[])["mcpServers"],
+            serde_json::json!([])
+        );
     }
 
     #[test]
@@ -2708,6 +2720,7 @@ for raw in sys.stdin:
             session_id: session_id.map(str::to_string),
             writable,
             full_access: false,
+            mcp_servers: Vec::new(),
         };
         let (tx, mut rx) = mpsc::channel::<AgentEvent>(256);
         let cancel = CancellationToken::new();

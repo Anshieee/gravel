@@ -8306,9 +8306,29 @@ impl DesktopApp {
     }
 
     fn provider_available(&self, provider_id: &str) -> bool {
-        self.providers
+        if let Some(provider) = self
+            .providers
             .iter()
-            .any(|provider| provider.id == provider_id && provider.available)
+            .find(|provider| provider.id == provider_id)
+        {
+            return provider.available;
+        }
+        // A thread may name a stored account rather than a driver; the server
+        // resolves that name to the account's own environment, so the only
+        // question here is whether the account and its CLI can run.
+        self.provider_instances.iter().any(|instance| {
+            instance.get("id").and_then(Value::as_str) == Some(provider_id)
+                && instance.get("available").and_then(Value::as_bool).unwrap_or(false)
+                && instance
+                    .get("driver")
+                    .and_then(Value::as_str)
+                    .map(|driver| {
+                        self.providers
+                            .iter()
+                            .any(|provider| provider.id == driver && provider.available)
+                    })
+                    .unwrap_or(false)
+        })
     }
 
     // -- Form submissions (shared by buttons and Enter keys) --------------
@@ -10212,10 +10232,20 @@ impl DesktopApp {
                 let title_entered = enter_pressed(ui, &title_response);
 
                 ui.label(self.tr("provider"));
+                if !self.provider_instances_fetched
+                    && !self.busy("provider_instances")
+                    && self.origin.is_some()
+                {
+                    // The list below names each driver's accounts, so it needs
+                    // them as soon as the form is on screen rather than only
+                    // after Settings > Providers has been visited.
+                    self.fetch_provider_instances(ctx);
+                }
                 if self.providers.is_empty() {
                     ui.label("Loading providers… (connect to the server first)");
                 } else {
                     let providers = self.providers.clone();
+                    let instances = self.provider_instances.clone();
                     let mut clicked_provider = None;
                     // Eleven providers as plain rows pushed the branch field and
                     // the Create button off the bottom of the sidebar with no
@@ -10241,6 +10271,52 @@ impl DesktopApp {
                                 };
                                 if response.clicked() && provider.available {
                                     clicked_provider = Some(provider.id.clone());
+                                }
+                                // The accounts stored under this driver, one
+                                // row each, indented under it. A thread's
+                                // provider string names an account when one is
+                                // stored under that id, so picking a row here is
+                                // the whole of "run this thread on that
+                                // account". Without these rows a second
+                                // signed-in account could not be chosen and
+                                // every thread silently ran on the driver's
+                                // default.
+                                for instance in &instances {
+                                    if instance.get("driver").and_then(Value::as_str)
+                                        != Some(provider.id.as_str())
+                                    {
+                                        continue;
+                                    }
+                                    let Some(id) = instance.get("id").and_then(Value::as_str)
+                                    else {
+                                        continue;
+                                    };
+                                    let label = instance
+                                        .get("displayName")
+                                        .and_then(Value::as_str)
+                                        .filter(|name| !name.trim().is_empty())
+                                        .unwrap_or(id);
+                                    let available = provider.available
+                                        && instance
+                                            .get("available")
+                                            .and_then(Value::as_bool)
+                                            .unwrap_or(false);
+                                    let text = format!("    {label} ({id})");
+                                    let selected = self.new_thread_provider == id;
+                                    let response = if available {
+                                        ui.selectable_label(selected, text)
+                                    } else {
+                                        ui.add_enabled(
+                                            false,
+                                            egui::Button::selectable(
+                                                selected,
+                                                format!("{text} (unavailable)"),
+                                            ),
+                                        )
+                                    };
+                                    if response.clicked() && available {
+                                        clicked_provider = Some(id.to_string());
+                                    }
                                 }
                             }
                         });

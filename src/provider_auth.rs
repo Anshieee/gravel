@@ -38,6 +38,11 @@ const FLOW_TTL: Duration = Duration::from_secs(15 * 60);
 const KEY_MAX_CHARS: usize = 16_384;
 /// The drivers whose sign-in this build runs itself.
 const DRIVEN: [&str; 2] = ["codex", "codex-app"];
+/// How long a finished flow's verdict is worth showing. A flow that has ended
+/// is not a flow: after this the account's own status line is the answer, so a
+/// stale message can never sit in front of the person when they open the
+/// dialog again.
+const SETTLED_TTL: Duration = Duration::from_secs(120);
 
 /// One flow, as the client sees it plus what this server needs to stop it.
 struct Flow {
@@ -51,6 +56,25 @@ struct Flow {
     expires_at: Option<String>,
     /// A signalled cancel reaches the runner, which kills its own child.
     cancel: Option<tokio::sync::mpsc::Sender<()>>,
+    /// The pid this flow's child was given. The signal above is the polite
+    /// path; the pid is the one that holds when a flow is replaced and its
+    /// runner has already left its loop, so a replaced flow cannot outlive
+    /// itself.
+    pid: Option<u32>,
+    /// When the flow reached an outcome rather than a step.
+    settled: Option<std::time::Instant>,
+}
+
+impl Flow {
+    /// Whether this flow is still something to report. A cancelled flow is
+    /// gone; a finished one keeps its verdict only for a short while.
+    fn is_live(&self) -> bool {
+        if matches!(self.phase, "cancelled") {
+            return false;
+        }
+        self.settled
+            .map_or(true, |at| at.elapsed() < SETTLED_TTL)
+    }
 }
 
 fn flows() -> &'static Mutex<HashMap<String, Flow>> {
@@ -184,22 +208,41 @@ pub(crate) async fn state(app: &App, payload: &Value) -> Result<Value, String> {
     let instance_id = required_id(payload, "instanceId")?;
     let (driver, env) = resolve(app, &instance_id)?;
     let methods = methods_for(&driver);
-    let running = flows()
-        .lock()
-        .map_err(|_| "provider sign-in registry is poisoned".to_string())?
-        .get(&instance_id)
-        .map(|flow| {
+    let snapshot = {
+        let registry = flows()
+            .lock()
+            .map_err(|_| "provider sign-in registry is poisoned".to_string())?;
+        registry.get(&instance_id).map(|flow| {
             (
-                flow.flow_id.clone(),
-                flow.driver.clone(),
-                flow.method.clone(),
-                flow.phase,
-                flow.authorization_url.clone(),
-                flow.user_code.clone(),
-                flow.message.clone(),
-                flow.expires_at.clone(),
+                flow.is_live(),
+                (
+                    flow.flow_id.clone(),
+                    flow.driver.clone(),
+                    flow.method.clone(),
+                    flow.phase,
+                    flow.authorization_url.clone(),
+                    flow.user_code.clone(),
+                    flow.message.clone(),
+                    flow.expires_at.clone(),
+                ),
             )
-        });
+        })
+    };
+    // A flow that has ended is not a flow: its last line is the past, and the
+    // account's own status line below is the answer. Cancelling drops the entry
+    // outright; a finished flow keeps its verdict for a short while and then
+    // stops being served, so nothing stale is handed to a dialog that opens
+    // later.
+    let running = match snapshot {
+        Some((true, fields)) => Some(fields),
+        Some((false, _)) => {
+            if let Ok(mut registry) = flows().lock() {
+                registry.remove(&instance_id);
+            }
+            None
+        }
+        None => None,
+    };
     if let Some((flow_id, driver, method, phase, url, code, message, expires_at)) = running {
         let flow = Flow {
             flow_id,
@@ -211,6 +254,8 @@ pub(crate) async fn state(app: &App, payload: &Value) -> Result<Value, String> {
             message,
             expires_at,
             cancel: None,
+            pid: None,
+            settled: None,
         };
         return Ok(flow_json(&instance_id, &flow, &methods));
     }
@@ -293,6 +338,8 @@ pub(crate) async fn start(app: &App, payload: &Value) -> Result<Value, String> {
             ),
             expires_at: Some(expiry_iso(FLOW_TTL)),
             cancel: None,
+            pid: None,
+            settled: None,
         };
         flows()
             .lock()
@@ -311,6 +358,8 @@ pub(crate) async fn start(app: &App, payload: &Value) -> Result<Value, String> {
         message: Some(format!("Starting `{}` sign-in…", driver)),
         expires_at: Some(expiry_iso(FLOW_TTL)),
         cancel: Some(cancel_tx),
+        pid: None,
+        settled: None,
     };
     flows()
         .lock()
@@ -424,9 +473,12 @@ pub(crate) async fn respond(app: &App, payload: &Value) -> Result<Value, String>
     state(app, payload).await
 }
 
-/// `provider.auth.cancel`: kill the flow's child, or mark a credential form
-/// closed. Cancelling nothing is a mistake worth reporting, as T3 does.
-pub(crate) fn cancel(payload: &Value) -> Result<Value, String> {
+/// `provider.auth.cancel`: kill the flow's child and forget the flow. What
+/// comes back is the account's own state, not the cancelled flow's last line:
+/// a dialog that cancels must land on "what this account is now", which is the
+/// same answer an idle `state` gives. Cancelling nothing is a mistake worth
+/// reporting, as T3 does.
+pub(crate) async fn cancel(app: &App, payload: &Value) -> Result<Value, String> {
     let instance_id = required_id(payload, "instanceId")?;
     let flow_id = payload
         .get("flowId")
@@ -439,29 +491,90 @@ pub(crate) fn cancel(payload: &Value) -> Result<Value, String> {
             "No provider sign-in flow is in progress for {instance_id}"
         ));
     }
-    Ok(json!({ "instanceId": instance_id, "cancelled": true }))
+    let mut state = state(app, payload).await?;
+    if let Value::Object(map) = &mut state {
+        map.insert("cancelled".into(), Value::Bool(true));
+    }
+    Ok(state)
 }
 
-/// Signal one flow to stop and mark it cancelled. Returns whether there was a
-/// flow to stop.
+/// Stop one flow for good: signal its runner, kill the child it owns, and take
+/// the entry out of the registry so nothing can serve its last line afterwards.
+/// Returns whether there was a flow to stop.
 fn stop(instance_id: &str, flow_id: Option<&str>) -> bool {
     let Ok(mut registry) = flows().lock() else {
         return false;
     };
-    let Some(flow) = registry.get_mut(instance_id) else {
+    let Some(current) = registry.get(instance_id) else {
         return false;
     };
     if let Some(expected) = flow_id {
-        if flow.flow_id != expected {
+        if current.flow_id != expected {
             return false;
         }
     }
-    if let Some(cancel) = flow.cancel.take() {
+    let Some(flow) = registry.remove(instance_id) else {
+        return false;
+    };
+    drop(registry);
+    if let Some(cancel) = flow.cancel {
         let _ = cancel.try_send(());
     }
-    flow.phase = "cancelled";
-    flow.message = Some("Sign-in cancelled.".to_string());
+    // The runner kills its own child when the signal reaches it. This covers
+    // the case the signal does not: a flow replaced while its runner is already
+    // on its way out, which used to leave `codex login` alive as this server's
+    // own child for minutes after two cancels had both answered `cancelled`.
+    if let Some(pid) = flow.pid {
+        kill_flow_child(pid);
+    }
     true
+}
+
+/// Kill the child a flow owns, and the process group it leads, so nothing it
+/// started survives it. The pid is only signalled while it is still this
+/// server's own child, so a recycled pid is never a target.
+fn kill_flow_child(pid: u32) {
+    if pid == 0 || !is_our_child(pid) {
+        return;
+    }
+    let pid = pid as i32;
+    // The child is its own group leader (`process_group(0)` at spawn), so the
+    // negative pid reaches everything `codex login` started as well.
+    unsafe {
+        libc::kill(-pid, libc::SIGKILL);
+        libc::kill(pid, libc::SIGKILL);
+    }
+}
+
+/// Whether `pid` is still a direct child of this process.
+fn is_our_child(pid: u32) -> bool {
+    let Ok(stat) = std::fs::read_to_string(format!("/proc/{pid}/stat")) else {
+        return false;
+    };
+    // `pid (comm) state ppid ...`: the command name is parenthesised and may
+    // hold spaces or parentheses of its own, so the fields start after the last
+    // ')'.
+    let Some((_, rest)) = stat.rsplit_once(')') else {
+        return false;
+    };
+    rest.split_whitespace()
+        .nth(1)
+        .and_then(|ppid| ppid.parse::<u32>().ok())
+        == Some(std::process::id())
+}
+
+/// Record the pid a flow's child was given, if that flow is still the one on
+/// the instance.
+fn set_pid(instance_id: &str, flow_id: &str, pid: Option<u32>) {
+    let Ok(mut registry) = flows().lock() else {
+        return;
+    };
+    let Some(flow) = registry.get_mut(instance_id) else {
+        return;
+    };
+    if flow.flow_id == flow_id {
+        flow.pid = pid;
+    }
 }
 
 fn set_phase(instance_id: &str, flow_id: &str, phase: &'static str, message: Option<String>) {
@@ -478,6 +591,9 @@ fn set_phase(instance_id: &str, flow_id: &str, phase: &'static str, message: Opt
     flow.phase = phase;
     if message.is_some() {
         flow.message = message;
+    }
+    if matches!(phase, "succeeded" | "failed" | "cancelled") {
+        flow.settled = Some(std::time::Instant::now());
     }
 }
 
@@ -701,6 +817,13 @@ async fn run_login(
     if device_code {
         command.arg("--device-auth");
     }
+    // Its own group, so stopping the flow stops everything the CLI started
+    // under it rather than only the process this server can see.
+    #[cfg(unix)]
+    {
+        use std::os::unix::process::CommandExt;
+        command.as_std_mut().process_group(0);
+    }
     let spawned = command
         .envs(env.iter().map(|(name, value)| (name.as_str(), value.as_str())))
         .stdin(std::process::Stdio::null())
@@ -720,6 +843,7 @@ async fn run_login(
             return;
         }
     };
+    set_pid(&instance_id, &flow_id, child.id());
     let (line_tx, mut line_rx) = tokio::sync::mpsc::channel::<String>(32);
     if let Some(stdout) = child.stdout.take() {
         spawn_reader(stdout, line_tx.clone());
@@ -746,11 +870,17 @@ async fn run_login(
                 return;
             }
             _ = cancel.recv() => {
+                if let Some(pid) = child.id() {
+                    kill_flow_child(pid);
+                }
                 let _ = child.start_kill();
                 set_phase(&instance_id, &flow_id, "cancelled", Some("Sign-in cancelled.".to_string()));
                 return;
             }
             _ = tokio::time::sleep_until(deadline) => {
+                if let Some(pid) = child.id() {
+                    kill_flow_child(pid);
+                }
                 let _ = child.start_kill();
                 set_phase(&instance_id, &flow_id, "failed", Some("Sign-in did not finish within fifteen minutes. Start again.".to_string()));
                 return;
@@ -803,6 +933,82 @@ mod tests {
             safe_detail("Codex could not reach the auth server."),
             "Codex could not reach the auth server."
         );
+    }
+
+    fn test_flow(flow_id: &str, phase: &'static str) -> Flow {
+        Flow {
+            flow_id: flow_id.to_string(),
+            driver: "codex".to_string(),
+            method: "chatgpt".to_string(),
+            phase,
+            authorization_url: None,
+            user_code: None,
+            message: Some("waiting".to_string()),
+            expires_at: None,
+            cancel: None,
+            pid: None,
+            settled: None,
+        }
+    }
+
+    #[test]
+    fn a_cancelled_flow_leaves_the_registry_instead_of_being_served() {
+        let instance = "codex-cancel-unit";
+        flows()
+            .lock()
+            .unwrap()
+            .insert(instance.to_string(), test_flow("flow-cancel", "waiting"));
+        assert!(stop(instance, Some("flow-cancel")));
+        assert!(
+            flows().lock().unwrap().get(instance).is_none(),
+            "a cancelled flow must not stay in the registry for state() to serve"
+        );
+        // Nothing is left to stop, so a second cancel is the honest refusal.
+        assert!(!stop(instance, None));
+    }
+
+    #[test]
+    fn a_flow_for_another_id_is_left_alone() {
+        let instance = "codex-other-unit";
+        flows()
+            .lock()
+            .unwrap()
+            .insert(instance.to_string(), test_flow("flow-live", "waiting"));
+        assert!(!stop(instance, Some("flow-gone")));
+        assert!(flows().lock().unwrap().get(instance).is_some());
+        assert!(stop(instance, Some("flow-live")));
+    }
+
+    #[test]
+    fn a_finished_flow_stops_being_served_once_its_verdict_is_old() {
+        let mut flow = test_flow("flow-settled", "failed");
+        assert!(flow.is_live(), "a fresh verdict is worth showing");
+        flow.settled = Some(std::time::Instant::now() - SETTLED_TTL - Duration::from_secs(1));
+        assert!(!flow.is_live(), "an old verdict must not be served");
+        let mut cancelled = test_flow("flow-cancelled", "cancelled");
+        cancelled.settled = Some(std::time::Instant::now());
+        assert!(!cancelled.is_live(), "a cancelled flow is never served");
+    }
+
+    #[tokio::test]
+    async fn a_replaced_flow_takes_its_child_with_it() {
+        // The defect run 29 found: a child outlived the flow that owned it.
+        let mut child = tokio::process::Command::new("sleep")
+            .arg("30")
+            .spawn()
+            .expect("sleep starts");
+        let pid = child.id().expect("a pid");
+        let instance = "codex-child-unit";
+        let mut flow = test_flow("flow-child", "waiting");
+        flow.pid = Some(pid);
+        flows()
+            .lock()
+            .unwrap()
+            .insert(instance.to_string(), flow);
+        assert!(stop(instance, None));
+        let _ = child.wait().await;
+        // The kernel has reaped it: no such process is left to answer.
+        assert!(!std::path::Path::new(&format!("/proc/{pid}")).exists());
     }
 
     #[test]

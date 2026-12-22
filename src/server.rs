@@ -3814,12 +3814,15 @@ async fn provider_auth_respond_json(
     Ok(Json(state))
 }
 
-/// `POST /api/v1/provider-auth/cancel`: stop the flow running on an instance.
+/// `POST /api/v1/provider-auth/cancel`: stop the flow running on an instance
+/// and answer with that account's own state, not the cancelled flow's line.
 async fn provider_auth_cancel_json(
-    State(_app): State<App>,
+    State(app): State<App>,
     Json(body): Json<serde_json::Value>,
 ) -> WebResult<Json<serde_json::Value>> {
-    let result = crate::provider_auth::cancel(&body).map_err(ApiError::bad)?;
+    let result = crate::provider_auth::cancel(&app, &body)
+        .await
+        .map_err(ApiError::bad)?;
     Ok(Json(result))
 }
 

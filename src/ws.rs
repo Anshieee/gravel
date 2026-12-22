@@ -803,7 +803,7 @@ async fn handle_unary(
         "provider.install.remove" => provider_install_remove(app, payload),
         "provider.auth.start" => crate::provider_auth::start(app, payload).await,
         "provider.auth.respond" => crate::provider_auth::respond(app, payload).await,
-        "provider.auth.cancel" => crate::provider_auth::cancel(payload),
+        "provider.auth.cancel" => crate::provider_auth::cancel(app, payload).await,
         // The provider CLI listens for its own callback on this host, so there
         // is no callback for a client to hand back.
         "provider.auth.complete" => Err(

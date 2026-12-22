@@ -5436,3 +5436,29 @@ failed with 401 Missing bearer; the same thread switched to `codex` answered
 Still missing, in order: a screen that offers an instance (the wizard), so a
 person can pick a second account without the API; the per-instance auth line on
 that screen; and T3's rule that an instance may not shadow a driver id.
+
+## Dec 23, 3:45am - The new-thread account list: no cut rows, no names past the panel
+
+The picker pass run 31 deferred, driven with four codex accounts (one named
+"work - acme corp (chatgpt business)") and opencode with a single account, at
+1100x780.
+
+What the old list did, in a shot: an account name ran past the sidebar's edge and
+was cut mid-word with no sign it had been; the third row was cut through its
+middle by the fixed 84 px box; and the Model label sat hard against the cut
+text. It did scroll, but nothing said so.
+
+What it does now: each row is a full-width target whose name elides with an
+ellipsis and whose id keeps its width at the far end of the row (the id is what
+the thread stores, so it does not give way to the name); a name that elided
+carries the full text as its hover text. The box around the list is gone: the
+sidebar's own scroll reaches every row, so nothing is ever cut through, and the
+Model label keeps its normal spacing after the last row. Clicking a row still
+moves the selection - driven, the pill moved from Codex to OpenCode.
+
+The numbers behind "the box cut a row": inside a ScrollArea the rows were laid
+out at a 26 px pitch while the same rows outside it are 29.7 px apart, so a box
+sized from the outer spacing always ended part-way into a row. Rather than chase
+that pitch, the box went away.
+
+Fixture left clean: no threads, no provider instances, project proj only.

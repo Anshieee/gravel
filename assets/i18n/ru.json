@@ -378,5 +378,6 @@
   "local.closed_at": "Закрыто",
   "local.author": "Автор",
   "local.internal_note": "Внутренняя заметка",
-  "snoozed": "Отложено"
+  "snoozed": "Отложено",
+  "settings_mcp": "MCP"
 }

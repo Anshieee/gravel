@@ -10305,25 +10305,127 @@ impl DesktopApp {
                     // Eleven providers as plain rows pushed the branch field and
                     // the Create button off the bottom of the sidebar with no
                     // way to reach them, so the list scrolls inside a fixed
-                    // height and the fields below it stay visible.
-                    egui::ScrollArea::vertical()
-                        .id_salt("new_thread_providers")
-                        // Three rows: with the list any taller the branch field
-                        // and the Create button fall below the fold.
-                        .max_height(84.0)
-                        .show(ui, |ui| {
+                    // height and the fields below it stay visible. The box is
+                    // three whole rows: the old 84 px cut the fourth row through
+                    // its middle, which read as a broken list and left the Model
+                    // label jammed against the cut text.
+                    let row_h = ui.text_style_height(&egui::TextStyle::Body)
+                        + ui.spacing().button_padding.y * 2.0;
+                    let pad_y = ui.spacing().button_padding.y;
+                    // No box around the list: the sidebar's own scroll
+                    // reaches every row, and a fixed height always ended by
+                    // cutting a row through its middle - which is what left the
+                    // Model label jammed against half a row of text.
+                    {
+                            // One row is one full-width target that elides
+                            // instead of overflowing. The sidebar is narrower
+                            // than a long account name, and these rows used to
+                            // run past its edge and be cut mid-word with no sign
+                            // that anything was missing.
+                            let row = |ui: &mut egui::Ui,
+                                       indent: f32,
+                                       name: &str,
+                                       trailing: Option<&str>,
+                                       selected: bool,
+                                       enabled: bool|
+                             -> egui::Response {
+                                let font = egui::TextStyle::Body.resolve(ui.style());
+                                let visuals = ui.visuals().clone();
+                                let sense = if enabled {
+                                    egui::Sense::click()
+                                } else {
+                                    egui::Sense::hover()
+                                };
+                                let (rect, response) = ui.allocate_exact_size(
+                                    egui::vec2(ui.available_width(), row_h),
+                                    sense,
+                                );
+                                if selected {
+                                    ui.painter()
+                                        .rect_filled(rect, 4.0, visuals.selection.bg_fill);
+                                } else if enabled && response.hovered() {
+                                    ui.painter().rect_filled(
+                                        rect,
+                                        4.0,
+                                        visuals.widgets.hovered.weak_bg_fill,
+                                    );
+                                }
+                                let color = if selected {
+                                    visuals.selection.stroke.color
+                                } else if enabled {
+                                    visuals.text_color()
+                                } else {
+                                    visuals.weak_text_color()
+                                };
+                                let inner = rect.shrink2(egui::vec2(indent + 4.0, pad_y));
+                                let mut name_w = inner.width();
+                                if let Some(trailing) = trailing {
+                                    // The id is what the thread stores and it is
+                                    // short, so it keeps its width at the far
+                                    // end of the row and the name gives way.
+                                    let trailing_w = ui
+                                        .painter()
+                                        .layout_no_wrap(
+                                            trailing.to_owned(),
+                                            font.clone(),
+                                            visuals.weak_text_color(),
+                                        )
+                                        .size()
+                                        .x
+                                        .min(inner.width() * 0.6);
+                                    name_w = (inner.width() - trailing_w - 8.0).max(0.0);
+                                    ui.put(
+                                        egui::Rect::from_min_size(
+                                            egui::pos2(inner.max.x - trailing_w, inner.min.y),
+                                            egui::vec2(trailing_w, inner.height()),
+                                        ),
+                                        egui::Label::new(
+                                            egui::RichText::new(trailing)
+                                                .color(visuals.weak_text_color()),
+                                        )
+                                        .truncate()
+                                        .selectable(false),
+                                    );
+                                }
+                                let full_w = ui
+                                    .painter()
+                                    .layout_no_wrap(name.to_owned(), font.clone(), color)
+                                    .size()
+                                    .x;
+                                let elided = full_w > name_w + 0.5;
+                                ui.put(
+                                    egui::Rect::from_min_size(
+                                        inner.min,
+                                        egui::vec2(name_w, inner.height()),
+                                    ),
+                                    egui::Label::new(egui::RichText::new(name).color(color))
+                                        .truncate()
+                                        .selectable(false),
+                                );
+                                if elided {
+                                    response.on_hover_text(match trailing {
+                                        Some(trailing) => format!("{name} ({trailing})"),
+                                        None => name.to_owned(),
+                                    })
+                                } else {
+                                    response
+                                }
+                            };
                             for provider in &providers {
                                 let selected = self.new_thread_provider == provider.id;
-                                let text = if provider.available {
-                                    format!("{} ({})", provider.label, provider.command)
+                                let name = if provider.available {
+                                    provider.label.clone()
                                 } else {
-                                    format!("{} ({}) (unavailable)", provider.label, provider.command)
+                                    format!("{} (unavailable)", provider.label)
                                 };
-                                let response = if provider.available {
-                                    ui.selectable_label(selected, text)
-                                } else {
-                                    ui.add_enabled(false, egui::Button::selectable(selected, text))
-                                };
+                                let response = row(
+                                    ui,
+                                    0.0,
+                                    &name,
+                                    Some(&provider.command),
+                                    selected,
+                                    provider.available,
+                                );
                                 if response.clicked() && provider.available {
                                     clicked_provider = Some(provider.id.clone());
                                 }
@@ -10356,25 +10458,15 @@ impl DesktopApp {
                                             .get("available")
                                             .and_then(Value::as_bool)
                                             .unwrap_or(false);
-                                    let text = format!("    {label} ({id})");
                                     let selected = self.new_thread_provider == id;
-                                    let response = if available {
-                                        ui.selectable_label(selected, text)
-                                    } else {
-                                        ui.add_enabled(
-                                            false,
-                                            egui::Button::selectable(
-                                                selected,
-                                                format!("{text} (unavailable)"),
-                                            ),
-                                        )
-                                    };
+                                    let response =
+                                        row(ui, 14.0, label, Some(id), selected, available);
                                     if response.clicked() && available {
                                         clicked_provider = Some(id.to_string());
                                     }
                                 }
                             }
-                        });
+                    }
                     if let Some(provider_id) = clicked_provider {
                         self.new_thread_provider = provider_id;
                     }

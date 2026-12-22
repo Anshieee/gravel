@@ -378,5 +378,6 @@
   "local.closed_at": "Zamknięto",
   "local.author": "Autor",
   "local.internal_note": "Notatka wewnętrzna",
-  "snoozed": "Wstrzymany"
+  "snoozed": "Wstrzymany",
+  "settings_mcp": "MCP"
 }

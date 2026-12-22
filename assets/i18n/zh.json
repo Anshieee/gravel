@@ -378,5 +378,6 @@
   "local.closed_at": "关闭时间",
   "local.author": "作者",
   "local.internal_note": "内部备注",
-  "snoozed": "已暂停"
+  "snoozed": "已暂停",
+  "settings_mcp": "MCP"
 }

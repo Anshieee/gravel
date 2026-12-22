@@ -378,5 +378,6 @@
   "local.closed_at": "Stängd",
   "local.author": "Författare",
   "local.internal_note": "Intern anteckning",
-  "snoozed": "Vilande"
+  "snoozed": "Vilande",
+  "settings_mcp": "MCP"
 }

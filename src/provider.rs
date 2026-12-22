@@ -277,6 +277,8 @@ pub async fn providers_json_with_auth() -> Vec<Value> {
 /// One agent run request.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct RunRequest {
+    /// Binary images for the latest turn, separate from the prompt string.
+    pub images: Vec<crate::composer_image::ComposerImage>,
     /// Provider id or accepted alias (see module docs), e.g. `"codex"`.
     pub provider: String,
     /// Optional provider model selector, passed through verbatim:
@@ -299,6 +301,10 @@ pub struct RunRequest {
     /// Codex account, a key for a second Claude one. Empty is the default
     /// account, which is all there was before provider instances existed.
     pub env: Vec<(String, String)>,
+}
+
+pub(crate) fn supports_images(provider: &str) -> bool {
+    matches!(provider, "codex" | "codex-app")
 }
 
 pub(crate) fn supports_full_access(provider: &str) -> bool {
@@ -393,6 +399,8 @@ pub async fn run(
         !request.full_access || request.provider == "codex",
         "Full access is unavailable for this provider"
     );
+    anyhow::ensure!(request.images.is_empty() || request.provider == "codex",
+        "Image attachments are not supported by this provider");
     if request.provider == "acp" {
         return crate::acp::run(request, events, cancel).await;
     }
@@ -473,6 +481,24 @@ async fn run_with_program(
             .args
             .splice(0..0, ["--ask-for-approval".into(), "never".into()]);
     }
+    // A private directory lives as long as the child. User filenames never
+    // become paths or options, and each run only sees its own attachments.
+    let _image_dir = if request.images.is_empty() {
+        None
+    } else {
+        anyhow::ensure!(kind == ProviderKind::Codex, "Image attachments are not supported by this provider");
+        let dir = tempfile::tempdir().context("Could not open temporary image storage")?;
+        let mut args = Vec::with_capacity(request.images.len() * 2);
+        for (index, image) in request.images.iter().enumerate() {
+            let extension = if image.mime == "image/png" { "png" } else { "jpg" };
+            let path = dir.path().join(format!("{index}.{extension}"));
+            tokio::fs::write(&path, &image.bytes).await.context("Could not stage image for Codex")?;
+            args.extend(["--image".to_owned(), path.to_string_lossy().into_owned()]);
+        }
+        let end_of_options = built.args.iter().position(|arg| arg == "--").expect("Codex arguments delimit options");
+        built.args.splice(end_of_options..end_of_options, args);
+        Some(dir)
+    };
     let prompt_on_stdin = kind == ProviderKind::Codex;
     if prompt_on_stdin {
         *built
@@ -1706,6 +1732,7 @@ mod tests {
 
     fn req(provider: &str, prompt: &str) -> RunRequest {
         RunRequest {
+            images: Vec::new(),
             env: Vec::new(),
             provider: provider.to_string(),
             model: None,

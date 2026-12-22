@@ -8,7 +8,7 @@ publish = false
 default-run = "workbench"
 
 [features]
-desktop = ["dep:egui_software_backend", "dep:egui", "dep:image", "dep:tokio-tungstenite", "dep:rustybuzz", "dep:unicode-linebreak"]
+desktop = ["dep:egui_software_backend", "dep:egui", "dep:tokio-tungstenite", "dep:rustybuzz", "dep:unicode-linebreak"]
 
 [[bin]]
 name = "gravel"
@@ -28,7 +28,7 @@ egui = { version = "0.34", optional = true }
 rustybuzz = { version = "0.20.1", optional = true }
 unicode-linebreak = { version = "0.1.5", optional = true }
 egui_software_backend = { version = "0.0.3", optional = true }
-image = { version = "0.25", default-features = false, features = ["png"], optional = true }
+image = { version = "0.25", default-features = false, features = ["png", "jpeg"] }
 getrandom = "0.4"
 libc = "0.2"
 portable-pty = "0.9"

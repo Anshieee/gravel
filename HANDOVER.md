@@ -1,5 +1,59 @@
 # Handover
 
+## VM image driver (Dec 22–23, after d109147)
+
+The desktop paperclip opens the workspace list and now stages real PNG/JPEG
+bytes, not a filename or a pasted block. A thumbnail is drawn in the composer;
+its remove control removes the bytes too. Image bytes are separate from text
+through multipart parsing, the queue, and SQLite. Multipart text attachments
+keep their old prompt delimiters. The desktop receives image metadata in the
+snapshot and fetches bytes separately on the authenticated, thread-scoped route.
+
+Driven on the Oracle VM (`--profile dev-fast --features desktop`) with a clean
+loopback fixture and the installed Codex 0.175.0, not `WORKBENCH_FAKE_AGENT`:
+
+- Desktop thread 4: clicked paperclip, selected `fixture-stripes.png`, saw the
+  staged image, entered text, clicked Send, saw the image above the text and
+  the composer clear. Exactly one run completed. Switching away and back kept
+  an unsent image only in its own thread; clicking its remove control cleared
+  it. The installed CLI posted a
+  Responses `input_image` with the same SHA-256 as the upload. The local
+  fixture's reply reports byte receipt; it is not an inference result.
+- Codex App Server thread 2: posted the PNG to the normal multipart form;
+  `turn/start` carried typed image input and the actual Codex App Server sent
+  the same bytes to the test endpoint as an `input_image`.
+- Thread 3: sent a JPEG while a text-only turn was running. Observed it queued,
+  then both runs completed. The JPEG matched at the provider boundary after
+  `codex exec resume` and at the authenticated transcript image route. No
+  credential returned 401. Pairing its message ID with the wrong thread returned
+  404. Snapshots carry only the filename and position, not the bytes.
+- The first click-through found a duplicate-send trap: the form had committed
+  but the desktop rejected the successful 303 and left the sent prompt and
+  image in the composer. The client now accepts only a 303 back to the specific
+  thread, not a redirect to login. The next drive showed the empty composer.
+
+Focused tests passed: all 18 composer-form tests, all 7 Store unit tests, all
+27 Codex App adapter tests, and the image-filtered unit run (6, overlapping).
+The malformed-image and empty-prompt POSTs also returned 400 in the fixture
+without adding another run.
+
+Evidence: `staged-final.png`, `sent-final.png` and `picker-final.png` under
+`~/.local/share/gravel-parity/vm-image-driver/` on the VM. The screenshot of a
+single sent image uses the upstream 12rem height and aspect-fit treatment; no
+matched T3 frame for this path was captured in this run. The local Responses
+fixture can be restarted with `scripts/parity/image-transport-fixture.py`.
+
+Gaps, not claimed: hosted model image interpretation; image-only sends (Codex
+CLI rejects an empty stdin prompt); other adapters; assistant-generated images;
+T3's broader file formats/limits, local native chooser and clipboard, draft
+image storage across desktop restarts, click-to-enlarge and multi-image collage
+parity. This is a proven outbound Codex slice, not a completed Composer unit.
+
+The immediately preceding provider wizard (d109147) proves navigation, per-account
+instance creation, and the Accounts list rendering the probe's own sign-in
+status. It used a status stub and does not prove a real sign-in or distinct
+live account execution from the wizard. The Provider unit remains partial.
+
 ## Run 60 (Dec 21, midday): a first hour with the installed app, and the two dead ends in it
 
 The tarball was unpacked and installed the way a person would: `dist/gravel-0.1.0-aarch64-linux.tar.gz`,

@@ -9,7 +9,7 @@ use anyhow::{Context, Result};
 use rusqlite::{Connection, OptionalExtension, Row, Transaction, params};
 use serde::Serialize;
 
-use crate::import_t3::LegacyDb;
+use crate::{composer_image::{self, ComposerImage}, import_t3::LegacyDb};
 
 #[derive(Clone)]
 pub struct Store(Arc<Mutex<Connection>>);
@@ -129,12 +129,20 @@ pub struct ThreadSettings {
 }
 
 #[derive(Debug, Clone, Serialize)]
+pub struct MessageImage {
+    pub position: i64,
+    pub filename: String,
+}
+
+#[derive(Debug, Clone, Serialize)]
 pub struct Message {
     pub id: i64,
     pub thread_id: i64,
     pub role: String,
     pub text: String,
     pub created_at: i64,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub images: Vec<MessageImage>,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -426,6 +434,20 @@ impl Store {
                 prompt TEXT NOT NULL
             );
             CREATE INDEX IF NOT EXISTS prompt_queue_thread ON prompt_queue(thread_id, id);
+            CREATE TABLE IF NOT EXISTS message_images (
+                parent INTEGER NOT NULL REFERENCES messages(id) ON DELETE CASCADE,
+                position INTEGER NOT NULL,
+                filename TEXT NOT NULL,
+                bytes BLOB NOT NULL,
+                PRIMARY KEY(parent, position)
+            );
+            CREATE TABLE IF NOT EXISTS queued_images (
+                parent INTEGER NOT NULL REFERENCES prompt_queue(id) ON DELETE CASCADE,
+                position INTEGER NOT NULL,
+                filename TEXT NOT NULL,
+                bytes BLOB NOT NULL,
+                PRIMARY KEY(parent, position)
+            );
             CREATE TABLE IF NOT EXISTS delegations (
                 child_id INTEGER PRIMARY KEY REFERENCES threads(id),
                 parent_id INTEGER NOT NULL REFERENCES threads(id)
@@ -1937,9 +1959,24 @@ impl Store {
                 "SELECT id, thread_id, role, text, created_at
                 FROM messages WHERE thread_id = ?1 ORDER BY id",
             )?;
-            let messages = stmt
+            let mut messages = stmt
                 .query_map([id], message_row)?
-                .collect::<rusqlite::Result<_>>()?;
+                .collect::<rusqlite::Result<Vec<_>>>()?;
+            let mut stmt = conn.prepare(
+                "SELECT i.parent, i.position, i.filename FROM message_images i
+                 JOIN messages m ON m.id = i.parent WHERE m.thread_id = ?1
+                 ORDER BY i.parent, i.position",
+            )?;
+            for image in stmt.query_map([id], |row| {
+                Ok((row.get::<_, i64>(0)?, MessageImage {
+                    position: row.get(1)?, filename: row.get(2)?,
+                }))
+            })? {
+                let (parent, meta) = image?;
+                if let Ok(index) = messages.binary_search_by_key(&parent, |m| m.id) {
+                    messages[index].images.push(meta);
+                }
+            }
             let mut stmt = conn.prepare(
                 "SELECT id, thread_id, status, started_at, ended_at
                 FROM runs WHERE thread_id = ?1 ORDER BY id",
@@ -2393,23 +2430,44 @@ impl Store {
     }
 
     pub fn start_run(&self, thread_id: i64, prompt: &str) -> Result<Option<(Thread, i64)>> {
+        self.start_run_with_images(thread_id, prompt, &[])
+    }
+
+    pub(crate) fn message_image(&self, thread: i64, message: i64, position: i64) -> Result<Option<Vec<u8>>> {
+        self.query(|conn| Ok(conn.query_row(
+            "SELECT i.bytes FROM message_images i JOIN messages m ON m.id = i.parent
+             WHERE m.thread_id = ?1 AND m.id = ?2 AND i.position = ?3",
+            params![thread, message, position], |row| row.get(0),
+        ).optional()?))
+    }
+
+    pub(crate) fn start_run_with_images(&self, thread_id: i64, prompt: &str, images: &[ComposerImage]) -> Result<Option<(Thread, i64)>> {
         self.query(|conn| {
             let tx = conn.transaction()?;
-            let started = start_run(&tx, thread_id, prompt)?;
+            let started = start_run(&tx, thread_id, prompt, images)?;
             tx.commit()?;
             Ok(started)
         })
     }
 
     pub fn enqueue(&self, thread_id: i64, prompt: &str) -> Result<Option<i64>> {
+        self.enqueue_with_images(thread_id, prompt, &[])
+    }
+
+    pub(crate) fn enqueue_with_images(&self, thread_id: i64, prompt: &str, images: &[ComposerImage]) -> Result<Option<i64>> {
         self.query(|conn| {
-            let inserted = conn.execute(
+            let tx = conn.transaction()?;
+            let inserted = tx.execute(
                 "INSERT INTO prompt_queue (thread_id, prompt)
                 SELECT id, ?2 FROM threads WHERE id = ?1 AND NOT archived
                     AND (SELECT COUNT(*) FROM prompt_queue WHERE thread_id = ?1) < 20",
                 params![thread_id, prompt],
             )?;
-            Ok((inserted == 1).then(|| conn.last_insert_rowid()))
+            if inserted == 0 { return Ok(None); }
+            let id = tx.last_insert_rowid();
+            insert_images(&tx, "queued_images", id, images)?;
+            tx.commit()?;
+            Ok(Some(id))
         })
     }
 
@@ -2426,7 +2484,7 @@ impl Store {
         &self,
         thread_id: i64,
         scheduled: bool,
-    ) -> Result<Option<(Thread, i64, String)>> {
+    ) -> Result<Option<(Thread, i64, String, Vec<ComposerImage>)>> {
         self.query(|conn| {
             let tx = conn.transaction()?;
             let entry = tx
@@ -2439,12 +2497,13 @@ impl Store {
                 )
                 .optional()?;
             let Some(entry) = entry else { return Ok(None) };
-            let Some((thread, run_id)) = start_run(&tx, thread_id, &entry.prompt)? else {
+            let images = read_queued_images(&tx, entry.id)?;
+            let Some((thread, run_id)) = start_run(&tx, thread_id, &entry.prompt, &images)? else {
                 return Ok(None);
             };
             tx.execute("DELETE FROM prompt_queue WHERE id = ?1", [entry.id])?;
             tx.commit()?;
-            Ok(Some((thread, run_id, entry.prompt)))
+            Ok(Some((thread, run_id, entry.prompt, images)))
         })
     }
 
@@ -2454,7 +2513,7 @@ impl Store {
         &self,
         thread_id: i64,
         prompt_id: i64,
-    ) -> Result<Option<(Thread, i64, String)>> {
+    ) -> Result<Option<(Thread, i64, String, Vec<ComposerImage>)>> {
         self.query(|conn| {
             let tx = conn.transaction()?;
             let entry = tx
@@ -2465,12 +2524,13 @@ impl Store {
                 )
                 .optional()?;
             let Some(entry) = entry else { return Ok(None) };
-            let Some((thread, run_id)) = start_run(&tx, thread_id, &entry.prompt)? else {
+            let images = read_queued_images(&tx, entry.id)?;
+            let Some((thread, run_id)) = start_run(&tx, thread_id, &entry.prompt, &images)? else {
                 return Ok(None)
             };
             tx.execute("DELETE FROM prompt_queue WHERE id = ?1", [entry.id])?;
             tx.commit()?;
-            Ok(Some((thread, run_id, entry.prompt)))
+            Ok(Some((thread, run_id, entry.prompt, images)))
         })
     }
 
@@ -3218,7 +3278,27 @@ impl Store {
     }
 }
 
-fn start_run(tx: &Transaction<'_>, thread_id: i64, prompt: &str) -> Result<Option<(Thread, i64)>> {
+fn insert_images(tx: &Transaction<'_>, table: &str, id: i64, images: &[ComposerImage]) -> Result<()> {
+    if images.is_empty() {
+        return Ok(());
+    }
+    let mut stmt = tx.prepare(&format!("INSERT INTO {table} (parent, position, filename, bytes) VALUES (?1, ?2, ?3, ?4)"))?;
+    for (position, image) in images.iter().enumerate() {
+        stmt.execute(params![id, position as i64, image.filename, image.bytes])?;
+    }
+    Ok(())
+}
+
+fn read_queued_images(tx: &Transaction<'_>, id: i64) -> Result<Vec<ComposerImage>> {
+    let mut stmt = tx.prepare("SELECT filename, bytes FROM queued_images WHERE parent = ?1 ORDER BY position")?;
+    stmt.query_map([id], |row| Ok((row.get::<_, String>(0)?, row.get::<_, Vec<u8>>(1)?)))?
+        .map(|row| {
+            let (filename, bytes) = row?;
+            Ok(ComposerImage { filename, mime: composer_image::image_mime(&bytes)?, bytes })
+        }).collect()
+}
+
+fn start_run(tx: &Transaction<'_>, thread_id: i64, prompt: &str, images: &[ComposerImage]) -> Result<Option<(Thread, i64)>> {
     if tx.execute(
         "UPDATE threads SET status = 'running', updated_at = ?1
         WHERE id = ?2 AND status != 'running' AND NOT archived",
@@ -3232,7 +3312,8 @@ fn start_run(tx: &Transaction<'_>, thread_id: i64, prompt: &str) -> Result<Optio
         "DELETE FROM thread_settlements WHERE thread_id = ?1",
         [thread_id],
     )?;
-    insert_message(tx, thread_id, "user", prompt)?;
+    let message = insert_message(tx, thread_id, "user", prompt)?;
+    insert_images(tx, "message_images", message, images)?;
     tx.execute(
         "INSERT INTO runs (thread_id, status, started_at) VALUES (?1, 'running', ?2)",
         params![thread_id, timestamp()],
@@ -3350,6 +3431,7 @@ fn message_row(row: &Row<'_>) -> rusqlite::Result<Message> {
         role: row.get(2)?,
         text: row.get(3)?,
         created_at: row.get(4)?,
+        images: Vec::new(),
     })
 }
 
@@ -3662,6 +3744,38 @@ mod tests {
     }
 
     #[test]
+    fn queued_image_moves_to_the_right_thread_message() -> Result<()> {
+        use image::{ImageEncoder, codecs::png::PngEncoder};
+        let disk = tempfile::tempdir()?;
+        let path = disk.path().join("queue.db");
+        let settings = ThreadSettings { title: "image".into(), provider: "codex".into(), model: None, writable: false };
+        let mut bytes = Vec::new();
+        PngEncoder::new(&mut bytes).write_image(&[3, 7, 11], 1, 1, image::ExtendedColorType::Rgb8)?;
+        let image = ComposerImage { filename: "sample.png".to_owned(), mime: "image/png", bytes };
+        let (thread, other) = {
+            let store = Store::open(&path)?;
+            let project = store.add_project("/repo", "Repo")?;
+            let thread = store.add_thread(project.id, "/repo", &settings)?.id;
+            let other = store.add_thread(project.id, "/repo", &settings)?.id;
+            store.enqueue_with_images(thread, "queued test", std::slice::from_ref(&image))?.unwrap();
+            (thread, other)
+        };
+        let store = Store::open(&path)?;
+        let (_, _, prompt, images) = store.start_queued_run(thread, false)?.unwrap();
+        assert_eq!(prompt, "queued test");
+        assert_eq!(images, vec![image.clone()]);
+        let snapshot = store.snapshot(thread)?.unwrap();
+        assert!(snapshot.queue.is_empty());
+        let msg = &snapshot.messages[0];
+        assert_eq!(msg.text, "queued test");
+        assert_eq!(msg.images[0].filename, "sample.png");
+        assert!(serde_json::to_value(msg)?["images"][0].get("bytes").is_none());
+        assert_eq!(store.message_image(thread, msg.id, 0)?, Some(image.bytes));
+        assert_eq!(store.message_image(other, msg.id, 0)?, None);
+        Ok(())
+    }
+
+    #[test]
     fn auto_settle_sweeps_idle_threads_and_keeps_linked_prs() -> Result<()> {
         let store = Store::open(Path::new(":memory:"))?;
         let project = store.add_project("/repo", "Repo")?;
@@ -3724,7 +3838,7 @@ mod tests {
         let (changed, ready) = store.dispatch_schedules()?;
         assert!(changed.is_empty());
         assert_eq!(ready, vec![id]);
-        let (_, run_id, prompt) = store.start_queued_run(id, true)?.unwrap();
+        let (_, run_id, prompt, _) = store.start_queued_run(id, true)?.unwrap();
         assert_eq!(prompt, "Run once");
         assert!(store.start_queued_run(id, true)?.is_none());
         store.finish_run(id, run_id, "completed", None)?;

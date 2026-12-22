@@ -1941,6 +1941,7 @@ mod tests {
 
     fn workspace_req() -> RunRequest {
         RunRequest {
+            images: Vec::new(),
             env: Vec::new(),
             provider: "acp".to_string(),
             model: None,
@@ -2698,6 +2699,7 @@ for raw in sys.stdin:
             ],
         };
         let request = RunRequest {
+            images: Vec::new(),
             env: Vec::new(),
             provider: "acp".to_string(),
             model: None,

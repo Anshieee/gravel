@@ -26,6 +26,7 @@ use tokio_util::{sync::CancellationToken, task::TaskTracker};
 use crate::{
     attachments,
     auth::{self, Auth, Principal},
+    composer_image::{self, ComposerImage},
     mcp, panels,
     provider::{self, AgentEvent, ApprovalDecision, RunRequest},
     pty::Terminals,
@@ -384,6 +385,7 @@ impl Server {
             .route("/api/v1/threads/{id}/delete", post(delete_thread_json))
             .route("/api/v1/threads/{id}/pin", post(pin_json))
             .route("/api/v1/threads/{id}/events", get(events))
+            .route("/api/v1/threads/{id}/messages/{message}/images/{position}", get(message_image))
             .route("/api/orchestration/shell", get(orchestration_shell_snapshot))
             .route(
                 "/api/orchestration/threads/{thread_id}",
@@ -768,7 +770,15 @@ impl App {
         prompt: String,
         steer: bool,
     ) -> WebResult<AcceptedRun> {
-        let prompt = validate_prompt(&prompt)?;
+        self.send_with_images(id, prompt, steer, Vec::new()).await
+    }
+
+    async fn send_with_images(&self, id: i64, prompt: String, steer: bool, images: Vec<ComposerImage>) -> WebResult<AcceptedRun> {
+        let prompt = if !images.is_empty() && prompt.trim().is_empty() {
+            return Err(ApiError::bad("Add a message to send with the image"));
+        } else {
+            validate_prompt(&prompt)?
+        };
         if self.shutdown.is_cancelled() {
             return Err(ApiError(
                 StatusCode::SERVICE_UNAVAILABLE,
@@ -779,11 +789,15 @@ impl App {
         if snapshot.thread.archived {
             return Err(ApiError::conflict("Restore this thread to send a prompt"));
         }
-        check_available(&crate::provider_instances::resolve(self, &snapshot.thread.provider).driver)?;
+        let driver = crate::provider_instances::resolve(self, &snapshot.thread.provider).driver;
+        check_available(&driver)?;
+        if !images.is_empty() && !provider::supports_images(&driver) {
+            return Err(ApiError::bad("Image attachments are only supported on Codex threads"));
+        }
         if steer && (snapshot.thread.status == "running" || !snapshot.queue.is_empty()) {
             let queued = self
                 .store
-                .enqueue(id, prompt)?
+                .enqueue_with_images(id, prompt, &images)?
                 .ok_or_else(|| ApiError::conflict("The thread is archived or its queue is full"))?;
             let _ = self.updates.send(id);
             // Interrupt the active run (if any) and wait for its
@@ -807,14 +821,14 @@ impl App {
             }
             let mut runs = self.runs.lock().await;
             let snapshot = self.snapshot(id)?;
-            let (thread, run_id, prompt) = self
+            let (thread, run_id, prompt, images) = self
                 .store
                 .start_specific_queued_run(id, queued)?
                 .ok_or_else(|| ApiError::conflict("The steered prompt is no longer queued"))?;
             self.launch(
                 &mut runs,
                 run_id,
-                run_request(self, thread, &snapshot, &prompt),
+                run_request(self, thread, &snapshot, &prompt, images),
                 id,
             );
             return Ok(AcceptedRun {
@@ -828,20 +842,20 @@ impl App {
         if snapshot.thread.status == "running" || !snapshot.queue.is_empty() {
             let queued = self
                 .store
-                .enqueue(id, prompt)?
+                .enqueue_with_images(id, prompt, &images)?
                 .ok_or_else(|| ApiError::conflict("The thread is archived or its queue is full"))?;
             let _ = self.updates.send(id);
             let run_id = if snapshot.thread.status == "running" {
                 None
             } else {
-                let (thread, run_id, prompt) = self
+                let (thread, run_id, prompt, images) = self
                     .store
                     .start_queued_run(id, false)?
                     .ok_or_else(|| ApiError::conflict("Could not start queued run"))?;
                 self.launch(
                     &mut runs,
                     run_id,
-                    run_request(self, thread, &snapshot, &prompt),
+                    run_request(self, thread, &snapshot, &prompt, images),
                     id,
                 );
                 Some(run_id)
@@ -855,12 +869,12 @@ impl App {
 
         let (thread, run_id) = self
             .store
-            .start_run(id, prompt)?
+            .start_run_with_images(id, prompt, &images)?
             .ok_or_else(|| ApiError::conflict("This thread already has a run in progress"))?;
         self.launch(
             &mut runs,
             run_id,
-            run_request(self, thread, &snapshot, prompt),
+            run_request(self, thread, &snapshot, prompt, images),
             id,
         );
         Ok(AcceptedRun {
@@ -893,14 +907,14 @@ impl App {
         }
         let snapshot = self.snapshot(id)?;
         check_available(&snapshot.thread.provider)?;
-        let (thread, run_id, prompt) = self
+        let (thread, run_id, prompt, images) = self
             .store
             .start_queued_run(id, scheduled)?
             .ok_or_else(|| ApiError::conflict("No queued prompt is ready to run"))?;
         self.launch(
             &mut runs,
             run_id,
-            run_request(self, thread, &snapshot, &prompt),
+            run_request(self, thread, &snapshot, &prompt, images),
             id,
         );
         Ok(AcceptedRun {
@@ -1034,8 +1048,8 @@ impl App {
             return None;
         }
         match self.store.start_queued_run(id, false) {
-            Ok(Some((thread, run_id, prompt))) => {
-                Some((run_id, run_request(self, thread, &snapshot, &prompt)))
+            Ok(Some((thread, run_id, prompt, images))) => {
+                Some((run_id, run_request(self, thread, &snapshot, &prompt, images)))
             }
             Ok(None) => None,
             Err(error) => {
@@ -1276,11 +1290,12 @@ pub(crate) fn validate_prompt(prompt: &str) -> WebResult<&str> {
     Ok(prompt)
 }
 
-fn run_request(app: &App, thread: Thread, snapshot: &Snapshot, prompt: &str) -> RunRequest {
+fn run_request(app: &App, thread: Thread, snapshot: &Snapshot, prompt: &str, images: Vec<ComposerImage>) -> RunRequest {
     // The thread's provider string may name a provider instance; a run needs
     // the driver behind it and that instance's environment.
     let resolved = crate::provider_instances::resolve(app, &thread.provider);
     RunRequest {
+        images,
         provider: resolved.driver,
         env: resolved.env,
         model: thread.model,
@@ -2122,8 +2137,11 @@ async fn draft_form(State(app): State<App>, request: Request) -> Response {
         let branch = field("branch").cloned();
         let model = field("model").cloned();
         let draft_id = draft_id.cloned();
-        let prompt = input.into_prompt()?;
+        let prompt = input.render_text()?;
         validate_prompt(&prompt)?;
+        if !input.images.is_empty() && !provider::supports_images(&crate::provider_instances::resolve(&app, &provider).driver) {
+            return Err(ApiError::bad("Image attachments are only supported on Codex threads"));
+        }
         let form = NewThread {
             project_id: match (scratch, project_id) {
                 (true, None) => crate::draft_workspace::ensure_scratch(&app).await?.id,
@@ -2140,7 +2158,7 @@ async fn draft_form(State(app): State<App>, request: Request) -> Response {
             },
         };
         let thread = app.add_thread_with_access(form, full_access).await?;
-        app.send(thread.id, prompt).await?;
+        app.send_with_images(thread.id, prompt, false, input.images).await?;
         let mut url = thread_url(thread.id);
         if let Some(draft_id) = draft_id {
             use std::fmt::Write;
@@ -2275,6 +2293,20 @@ async fn skills_json(State(app): State<App>) -> WebResult<Json<serde_json::Value
     Ok(Json(tools.get("skills").cloned().unwrap_or_else(|| serde_json::json!([]))))
 }
 
+async fn message_image(
+    State(app): State<App>,
+    RoutePath((thread, message, position)): RoutePath<(i64, i64, i64)>,
+) -> WebResult<Response> {
+    let bytes = app.store.message_image(thread, message, position)?
+        .ok_or_else(|| ApiError::missing("Image not found"))?;
+    let mime = composer_image::image_mime(&bytes)?;
+    Ok(([
+        (header::CONTENT_TYPE, mime),
+        (header::CACHE_CONTROL, "private, no-store"),
+        (header::X_CONTENT_TYPE_OPTIONS, "nosniff"),
+    ], bytes).into_response())
+}
+
 async fn send_form(
     State(app): State<App>,
     RoutePath(id): RoutePath<i64>,
@@ -2294,8 +2326,8 @@ async fn send_form(
             .find(|(name, _)| name == "follow_up_behavior")
             .map(|(_, value)| value == "steer")
             .unwrap_or(cookie_steer);
-        let prompt = input.into_prompt()?;
-        app.send_with_follow_up(id, prompt, steer).await
+        let prompt = input.render_text()?;
+        app.send_with_images(id, prompt, steer, input.images).await
     }
     .await;
     thread_response(id, result)

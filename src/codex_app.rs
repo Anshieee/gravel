@@ -16,7 +16,7 @@
 //!    thread id (`RunRequest::session_id`) and `excludeTurns: true` so
 //!    history is never replayed as new output. The returned thread id is
 //!    emitted once as [`AgentEvent::Session`].
-//! 3. `turn/start` with the prompt as a single `{type: "text"}` input item.
+//! 3. `turn/start` with typed text and any separate image input items.
 //! 4. `item/agentMessage/delta` notifications become [`AgentEvent::Delta`]
 //!    token deltas; a completed `agentMessage` item becomes
 //!    [`AgentEvent::Text`] only when no deltas were seen for it, so answers
@@ -364,13 +364,17 @@ fn build_turn_start_params(
     model: Option<&str>,
     writable: bool,
     full_access: bool,
+    images: &[crate::composer_image::ComposerImage],
 ) -> Value {
+    use base64::{Engine as _, engine::general_purpose::STANDARD};
     let mut params = Map::new();
     params.insert("threadId".to_string(), Value::String(thread_id.to_string()));
-    params.insert(
-        "input".to_string(),
-        json!([{ "type": "text", "text": prompt }]),
-    );
+    let mut input = vec![json!({ "type": "text", "text": prompt })];
+    input.extend(images.iter().map(|image| json!({
+        "type": "image",
+        "url": format!("data:{};base64,{}", image.mime, STANDARD.encode(&image.bytes)),
+    })));
+    params.insert("input".to_string(), Value::Array(input));
     params.insert(
         "cwd".to_string(),
         Value::String(cwd.to_string_lossy().into_owned()),
@@ -1754,6 +1758,7 @@ async fn run_inner(
 
     let mut cmd = Command::new(&program);
     cmd.args(&program_args)
+        .envs(request.env.iter().map(|(name, value)| (name.as_str(), value.as_str())))
         .current_dir(&cwd)
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
@@ -2095,6 +2100,7 @@ async fn run_inner(
                                             model.as_deref(),
                                             writable,
                                             full_access,
+                                            &request.images,
                                         ),
                                     ),
                                 ) {
@@ -2421,6 +2427,7 @@ mod tests {
 
     fn req(prompt: &str) -> RunRequest {
         RunRequest {
+            images: Vec::new(),
             env: Vec::new(),
             provider: "codex".to_string(),
             model: None,
@@ -2430,6 +2437,18 @@ mod tests {
             writable: false,
             full_access: false,
         }
+    }
+
+    #[test]
+    fn codex_app_sends_typed_images_after_text() {
+        let images = [crate::composer_image::ComposerImage {
+            filename: "fixture.jpg".into(), mime: "image/jpeg", bytes: vec![1, 2, 3],
+        }];
+        let params = build_turn_start_params("t-1", Path::new("/tmp"), "look", None, false, false, &images);
+        assert_eq!(params["input"], json!([
+            { "type": "text", "text": "look" },
+            { "type": "image", "url": "data:image/jpeg;base64,AQID" },
+        ]));
     }
 
     // -- binary resolution ---------------------------------------------------
@@ -2506,7 +2525,7 @@ mod tests {
             assert_eq!(resume["approvalsReviewer"], "user");
             assert!(resume.get("model").is_none());
 
-            let turn = build_turn_start_params("t-1", cwd, "hello\nworld", None, writable, false);
+            let turn = build_turn_start_params("t-1", cwd, "hello\nworld", None, writable, false, &[]);
             assert_eq!(turn["threadId"], "t-1");
             assert_eq!(turn["input"][0]["type"], "text");
             assert_eq!(turn["input"][0]["text"], "hello\nworld");
@@ -3147,6 +3166,7 @@ for raw in sys.stdin:
         std::fs::create_dir(&workspace).unwrap();
         let (script, log_path) = write_fake_app_server(dir.path());
         let request = RunRequest {
+            images: Vec::new(),
             env: Vec::new(),
             provider: "codex".to_string(),
             model: None,
@@ -3360,6 +3380,7 @@ for raw in sys.stdin:
         std::fs::create_dir(&workspace).unwrap();
         let (script, log_path) = write_fake_app_server(dir.path());
         let request = RunRequest {
+            images: Vec::new(),
             env: Vec::new(),
             provider: "codex".to_string(),
             model: None,

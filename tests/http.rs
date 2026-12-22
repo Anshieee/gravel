@@ -19016,11 +19016,12 @@ async fn thread_queue_preserves_enqueue_order_and_removes_prompts() -> Result<()
     let first = store.enqueue(thread.id, "first prompt")?.expect("first");
     let second = store.enqueue(thread.id, "second prompt")?.expect("second");
     assert!(first < second);
-    let (started_thread, run_id, prompt) = store
+    let (started_thread, run_id, prompt, images) = store
         .start_queued_run(thread.id, false)?
         .expect("start queued run");
     assert_eq!(started_thread.id, thread.id);
     assert_eq!(prompt, "first prompt");
+    assert!(images.is_empty());
     assert!(run_id > 0);
     let remaining = store.snapshot(thread.id)?.expect("snapshot").queue;
     assert_eq!(remaining.len(), 1, "{remaining:?}");

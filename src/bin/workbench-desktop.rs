@@ -66,7 +66,7 @@ mod icons;
 #[path = "../provider_registry.rs"]
 mod provider_registry;
 use std::{
-    collections::HashSet,
+    collections::{HashMap, HashSet},
     path::{Path, PathBuf},
     sync::mpsc::{Receiver, Sender, channel},
     time::{Duration, Instant},
@@ -547,6 +547,49 @@ struct Message {
     role: String,
     text: String,
     created_at: i64,
+    #[serde(default)]
+    images: Vec<MessageImage>,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+struct MessageImage {
+    position: i64,
+    filename: String,
+}
+
+#[derive(Clone)]
+struct ComposerFile {
+    name: String,
+    bytes: Vec<u8>,
+    mime: &'static str,
+    thumbnail: Option<egui::TextureHandle>,
+}
+
+enum ImagePreview {
+    Loading,
+    Ready(egui::TextureHandle),
+    Failed,
+}
+
+fn image_thumb(bytes: &[u8]) -> Result<egui::ColorImage> {
+    let rgba = workbench::composer_image::decode(bytes)?.thumbnail(640, 480).to_rgba8();
+    Ok(egui::ColorImage::from_rgba_unmultiplied(
+        [rgba.width() as usize, rgba.height() as usize], rgba.as_raw(),
+    ))
+}
+
+fn is_composer_image_path(path: &str) -> bool {
+    path.rsplit_once('.').is_some_and(|(_, ext)| matches!(ext.to_ascii_lowercase().as_str(), "png" | "jpg" | "jpeg"))
+}
+
+fn fit_image(size: egui::Vec2, max: egui::Vec2) -> egui::Vec2 {
+    size * (max.x / size.x).min(max.y / size.y)
+}
+
+fn cover_rect(original: egui::Vec2, target: egui::Vec2) -> egui::Rect {
+    let ratio = (original.x / original.y) / (target.x / target.y);
+    let size = if ratio > 1.0 { egui::vec2(1.0 / ratio, 1.0) } else { egui::vec2(1.0, ratio) };
+    egui::Rect::from_center_size(egui::pos2(0.5, 0.5), size)
 }
 
 #[derive(Debug, Clone, Deserialize)]
@@ -1786,14 +1829,29 @@ enum Command {
         token: Option<String>,
         probe: bool,
     },
-    /// `POST /thread/{id}/send` as multipart: the prompt plus text attachments,
-    /// the same form the browser composer posts.
+    LoadComposerImage {
+        origin: Url,
+        token: Option<String>,
+        workspace_epoch: u64,
+        path: String,
+        thread_id: i64,
+    },
+    MessageImage {
+        origin: Url,
+        token: Option<String>,
+        workspace_epoch: u64,
+        thread_id: i64,
+        message: i64,
+        position: i64,
+    },
+    /// `POST /thread/{id}/send` as multipart, shared with the web composer.
     SendFiles {
+        connection_generation: u64,
         origin: Url,
         token: Option<String>,
         thread_id: i64,
         prompt: String,
-        files: Vec<(String, String)>,
+        files: Vec<ComposerFile>,
         steer: bool,
     },
     /// `GET /api/v1/settings`, and the single-pair write the Labs toggles use.
@@ -1958,7 +2016,21 @@ enum Msg {
     SettingsRead {
         result: std::result::Result<serde_json::Value, String>,
     },
+    ComposerImage {
+        workspace_epoch: u64,
+        path: String,
+        result: std::result::Result<Vec<u8>, String>,
+    },
+    MessageImage {
+        workspace_epoch: u64,
+        message: i64,
+        position: i64,
+        result: std::result::Result<egui::ColorImage, String>,
+    },
     SendFiles {
+        connection_generation: u64,
+        thread_id: i64,
+        prompt: String,
         result: std::result::Result<(), String>,
     },
     SettingsWrite {
@@ -2709,7 +2781,21 @@ fn spawn_command(
                     result: result.map_err(|error| format!("{error:#}")),
                 }
             }
+            Command::LoadComposerImage { origin, token, workspace_epoch, path, thread_id } => {
+                let result = fetch_image_bytes(&client, &origin, token.as_deref(),
+                    format!("/threads/{thread_id}/file"), Some(("path", path.clone()))).await;
+                Msg::ComposerImage { workspace_epoch, path, result: result.map_err(|error| format!("{error:#}")) }
+            }
+            Command::MessageImage { origin, token, workspace_epoch, thread_id, message, position } => {
+                let result = async {
+                    let bytes = fetch_image_bytes(&client, &origin, token.as_deref(),
+                        format!("/threads/{thread_id}/messages/{message}/images/{position}"), None).await?;
+                    tokio::task::spawn_blocking(move || image_thumb(&bytes)).await?
+                }.await;
+                Msg::MessageImage { workspace_epoch, message, position, result: result.map_err(|error| format!("{error:#}")) }
+            }
             Command::SendFiles {
+                connection_generation,
                 origin,
                 token,
                 thread_id,
@@ -2728,6 +2814,9 @@ fn spawn_command(
                 )
                 .await;
                 Msg::SendFiles {
+                    connection_generation,
+                    thread_id,
+                    prompt,
                     result: result.map_err(|error| format!("{error:#}")),
                 }
             }
@@ -3757,16 +3846,35 @@ async fn write_connect_prefs(
     Ok(())
 }
 
+async fn fetch_image_bytes(
+    client: &Client,
+    origin: &Url,
+    token: Option<&str>,
+    route: String,
+    query: Option<(&str, String)>,
+) -> Result<Vec<u8>> {
+    let mut response = send_request(client, Method::GET, origin, token, route, query, None).await?;
+    ensure!(response.status().is_success(), "Image request failed ({})", response.status());
+    let max = workbench::composer_image::MAX_IMAGE_BYTES;
+    ensure!(response.content_length().is_none_or(|len| len <= max as u64), "Each image may be at most 1 MiB");
+    let mut bytes = Vec::new();
+    while let Some(chunk) = response.chunk().await? {
+        ensure!(bytes.len() + chunk.len() <= max, "Each image may be at most 1 MiB");
+        bytes.extend_from_slice(&chunk);
+    }
+    Ok(bytes)
+}
+
 /// `POST /thread/{id}/send` with a multipart body. reqwest is built without
 /// its `multipart` feature here, and the body is small and fixed, so the parts
-/// are written by hand: a `prompt` field, then one part per text attachment.
+/// are written by hand: a `prompt` field, then one part per attachment.
 async fn send_prompt_with_files(
     client: &Client,
     origin: &Url,
     token: Option<&str>,
     thread_id: i64,
     prompt: &str,
-    files: &[(String, String)],
+    files: &[ComposerFile],
     steer: bool,
 ) -> Result<()> {
     let stamp = std::time::SystemTime::now()
@@ -3788,18 +3896,18 @@ async fn send_prompt_with_files(
         )
         .as_bytes(),
     );
-    for (name, text) in files {
-        let safe: String = name
+    for file in files {
+        let safe: String = file.name
             .chars()
-            .map(|c| if c == '"' || c.is_control() { '_' } else { c })
+            .map(|c| if c == '"' || c == '\\' || c.is_control() { '_' } else { c })
             .collect();
         body.extend_from_slice(
             format!(
-                "--{boundary}\r\nContent-Disposition: form-data; name=\"attachment\"; filename=\"{safe}\"\r\nContent-Type: text/plain; charset=utf-8\r\n\r\n"
+                "--{boundary}\r\nContent-Disposition: form-data; name=\"attachment\"; filename=\"{safe}\"\r\nContent-Type: {}\r\n\r\n", file.mime
             )
             .as_bytes(),
         );
-        body.extend_from_slice(text.as_bytes());
+        body.extend_from_slice(&file.bytes);
         body.extend_from_slice(b"\r\n");
     }
     body.extend_from_slice(format!("--{boundary}--\r\n").as_bytes());
@@ -3821,6 +3929,16 @@ async fn send_prompt_with_files(
         .send()
         .await
         .with_context(|| format!("POST /thread/{thread_id}/send failed"))?;
+    // The native HTTP client deliberately never follows redirects. The web
+    // form acknowledges a committed send with a 303 back to this exact thread,
+    // not a 2xx. Do not mistake a redirect to sign-in for a successful send.
+    let expected = format!("/?thread={thread_id}");
+    if response.status() == reqwest::StatusCode::SEE_OTHER
+        && response.headers().get(reqwest::header::LOCATION)
+            .and_then(|value| value.to_str().ok()) == Some(expected.as_str())
+    {
+        return Ok(());
+    }
     body_ok(response).await
 }
 
@@ -5013,10 +5131,13 @@ struct DesktopApp {
     /// The guest link minted for the open thread, with its one-time credential.
     guest_share_link: Option<String>,
     guest_share_error: Option<String>,
-    /// Files dropped on the composer, held as (name, UTF-8 text) until the
-    /// prompt is sent. The server takes text attachments only, so the text is
-    /// read once on drop and the file is never re-read at send time.
-    composer_files: Vec<(String, String)>,
+    /// Read once; parked per thread while this connection is open.
+    composer_files: Vec<ComposerFile>,
+    composer_file_drafts: HashMap<i64, Vec<ComposerFile>>,
+    composer_image_pending: bool,
+    workspace_epoch: u64,
+    message_images: HashMap<(i64, i64), ImagePreview>,
+    message_images_loading: usize,
     /// The attach picker's open flag, and the file whose text is on its way
     /// back from the server to be staged as an attachment.
     composer_attach_open: bool,
@@ -5284,6 +5405,11 @@ impl DesktopApp {
             guest_share_link: None,
             guest_share_error: None,
             composer_files: Vec::new(),
+            composer_file_drafts: HashMap::new(),
+            composer_image_pending: false,
+            workspace_epoch: 0,
+            message_images: HashMap::new(),
+            message_images_loading: 0,
             composer_attach_open: false,
             composer_attach_pending: None,
             composer_attach_armed: false,
@@ -5450,6 +5576,13 @@ impl DesktopApp {
                 self.connected = false;
                 self.language_fetched = false;
                 self.connection_generation = self.connection_generation.wrapping_add(1);
+                self.composer_files.clear();
+                self.composer_file_drafts.clear();
+                self.pending.remove("send");
+                self.workspace_epoch = self.workspace_epoch.wrapping_add(1);
+                self.message_images.clear();
+                self.message_images_loading = 0;
+                self.composer_image_pending = false;
                 self.thread_history.clear();
                 self.thread_history_index = 0;
                 self.error = None;
@@ -6091,12 +6224,9 @@ impl DesktopApp {
     /// Stage a composer attachment, with the server's own limits checked here
     /// so a file it would refuse is explained instead of sent and bounced.
     fn stage_composer_attachment(&mut self, name: String, text: String) {
-        let total: usize = self
-            .composer_files
-            .iter()
-            .map(|(_, existing)| existing.len())
-            .sum();
-        if self.composer_files.len() >= 10 {
+        let items: Vec<_> = self.composer_files.iter().filter(|file| file.thumbnail.is_none()).collect();
+        let total: usize = items.iter().map(|file| file.bytes.len()).sum();
+        if items.len() >= 10 {
             self.set_error("Attach at most 10 text files.");
         } else if text.len() > 32 * 1024 {
             self.set_error(format!(
@@ -6105,8 +6235,39 @@ impl DesktopApp {
         } else if total + text.len() > 48 * 1024 {
             self.set_error("Attachments together are too large; 48 KiB in total.".to_string());
         } else {
-            self.composer_files.push((name, text));
+            self.composer_files.push(ComposerFile { name, bytes: text.into_bytes(), mime: "text/plain; charset=utf-8", thumbnail: None });
         }
+    }
+
+    fn stage_composer_image(&mut self, ctx: &egui::Context, name: String, bytes: Vec<u8>) -> Result<()> {
+        use workbench::composer_image::{MAX_IMAGE_FILES, MAX_IMAGE_TOTAL_BYTES, image_mime};
+        let images: Vec<_> = self.composer_files.iter().filter(|file| file.thumbnail.is_some()).collect();
+        ensure!(images.len() < MAX_IMAGE_FILES, "Attach at most {MAX_IMAGE_FILES} images");
+        ensure!(images.iter().map(|file| file.bytes.len()).sum::<usize>() + bytes.len() <= MAX_IMAGE_TOTAL_BYTES,
+            "Images together may be at most 1.5 MiB");
+        let mime = image_mime(&bytes)?;
+        let thumb = image_thumb(&bytes)?;
+        let thumbnail = Some(ctx.load_texture(&name, thumb, egui::TextureOptions::LINEAR));
+        self.composer_files.push(ComposerFile { name, bytes, mime, thumbnail });
+        Ok(())
+    }
+
+    fn stage_dropped_file(&mut self, ctx: &egui::Context, path: &std::path::Path) -> Result<()> {
+        use std::io::Read as _;
+        let name = path.file_name().context("File has no name")?.to_string_lossy().into_owned();
+        ensure!(std::fs::metadata(path)?.is_file(), "`{name}` is not a regular file");
+        let image = is_composer_image_path(&name);
+        let limit = if image { workbench::composer_image::MAX_IMAGE_BYTES } else { 32 * 1024 };
+        let mut bytes = Vec::new();
+        std::fs::File::open(path)?.take((limit + 1) as u64).read_to_end(&mut bytes)?;
+        ensure!(bytes.len() <= limit, "`{name}` exceeds the {limit}-byte attachment limit");
+        if image {
+            self.stage_composer_image(ctx, name, bytes)?;
+        } else {
+            let text = String::from_utf8(bytes).context("Attach a UTF-8 text file or a PNG or JPEG image")?;
+            self.stage_composer_attachment(name, text);
+        }
+        Ok(())
     }
 
     /// Register (or update) this desktop as an awareness device, so the server
@@ -6451,6 +6612,12 @@ impl DesktopApp {
     /// tab). Called when the selected thread or the server changes so one
     /// thread's Git/Files/Terminal state can never leak into another's.
     fn reset_workspace_data(&mut self) {
+        self.workspace_epoch = self.workspace_epoch.wrapping_add(1);
+        self.message_images.clear();
+        self.message_images_loading = 0;
+        self.composer_image_pending = false;
+        self.composer_attach_pending = None;
+        self.composer_attach_open = false;
         self.git_view = None;
         self.git_thread = None;
         self.git_stage_path.clear();
@@ -6560,6 +6727,12 @@ impl DesktopApp {
             }
             self.desk.save();
         }
+        if let Some(previous) = self.selected_thread {
+            if !self.composer_files.is_empty() {
+                self.composer_file_drafts.insert(previous, std::mem::take(&mut self.composer_files));
+            }
+        }
+        self.composer_files = self.composer_file_drafts.remove(&thread_id).unwrap_or_default();
         self.selected_thread = Some(thread_id);
         self.snapshot = None;
         self.last_snapshot_at = None;
@@ -6955,7 +7128,9 @@ impl DesktopApp {
                     result,
                 } => {
                     self.pending.remove("files");
-                    if self.composer_attach_pending.as_deref() == Some(path.as_str()) {
+                    if self.selected_thread == Some(thread_id)
+                        && self.composer_attach_pending.as_deref() == Some(path.as_str())
+                    {
                         self.composer_attach_pending = None;
                         let name = std::path::Path::new(&path)
                             .file_name()
@@ -7059,16 +7234,48 @@ impl DesktopApp {
                         Err(message) => self.connect_error = Some(message),
                     }
                 }
-                Msg::SendFiles { result } => {
+                Msg::ComposerImage { workspace_epoch, path, result } => {
+                    if self.workspace_epoch != workspace_epoch { continue; }
+                    self.composer_image_pending = false;
+                    let name = std::path::Path::new(&path).file_name().map(|name| name.to_string_lossy().into_owned()).unwrap_or(path);
+                    if let Err(message) = result.and_then(|bytes| self.stage_composer_image(ctx, name, bytes).map_err(|error| format!("{error:#}"))) {
+                        self.set_error(message);
+                    }
+                }
+                Msg::MessageImage { workspace_epoch, message, position, result } => {
+                    if self.workspace_epoch != workspace_epoch { continue; }
+                    self.message_images_loading = self.message_images_loading.saturating_sub(1);
+                    let texture = result.ok().map(|pixels| ctx.load_texture(
+                        format!("message-image-{message}-{position}"), pixels, egui::TextureOptions::LINEAR,
+                    ));
+                    self.message_images.insert((message, position), texture.map_or(ImagePreview::Failed, ImagePreview::Ready));
+                }
+                Msg::SendFiles { connection_generation, thread_id, prompt, result } => {
+                    if self.connection_generation != connection_generation { continue; }
                     self.pending.remove("send");
                     match result {
                         Ok(()) => {
-                            self.composer.clear();
-                            self.composer_files.clear();
-                            self.pending_send_text = None;
-                            self.last_snapshot_at = None;
+                            if self.selected_thread == Some(thread_id) {
+                                self.error = None;
+                                if prompt == self.composer {
+                                    self.composer.clear();
+                                }
+                                self.composer_files.clear();
+                                self.pending_send_text = None;
+                                self.last_snapshot_at = None;
+                            } else {
+                                self.composer_file_drafts.remove(&thread_id);
+                            }
+                            let draft_key = thread_id.to_string();
+                            if self.desk.drafts.get(&draft_key) == Some(&prompt) {
+                                self.desk.drafts.remove(&draft_key);
+                            }
+                            self.desk.save();
                         }
-                        Err(message) => self.set_error(message),
+                        Err(message) => {
+                            if self.optimistic_running == Some(thread_id) { self.optimistic_running = None; }
+                            self.set_error(message);
+                        }
                     }
                 }
                 Msg::SettingsRead { result } => {
@@ -7758,8 +7965,10 @@ impl DesktopApp {
             ));
             return;
         }
-        self.desk.drafts.remove(&thread_id.to_string());
-        self.desk.save();
+        if self.composer_image_pending || self.composer_attach_pending.is_some() {
+            self.set_error("Wait for the attachment to finish loading.");
+            return;
+        }
         // T3's `followUpBehavior`: while the agent is running, a send either
         // queues behind the run or steers it. Both, and every send with files,
         // go through the browser-form route because only it carries
@@ -7790,6 +7999,7 @@ impl DesktopApp {
             self.spawn(
                 ctx,
                 Command::SendFiles {
+                    connection_generation: self.connection_generation,
                     origin,
                     token: self.token.clone(),
                     thread_id,
@@ -7800,6 +8010,8 @@ impl DesktopApp {
             );
             return;
         }
+        self.desk.drafts.remove(&thread_id.to_string());
+        self.desk.save();
         self.pending_send_text = Some(prompt.clone());
         self.optimistic_running = Some(thread_id);
         let mut spec = MutationSpec::new(MutationKind::Send);
@@ -10401,8 +10613,47 @@ fn t3_markdown(ui: &mut egui::Ui, text: &str, table_surface: Color32) {
         }
     }
 
+/// A single image with text sits above the right-aligned bubble; its
+/// natural aspect ratio is preserved at T3's 12rem image height.
+fn transcript_images(
+    ui: &mut egui::Ui,
+    message: i64,
+    images: &[MessageImage],
+    thumbnails: &HashMap<(i64, i64), ImagePreview>,
+    reads: &mut Vec<(i64, i64)>,
+) {
+    if images.is_empty() { return; }
+    let single = images.len() == 1;
+    ui.with_layout(egui::Layout::right_to_left(egui::Align::Min).with_main_wrap(true), |ui| {
+        for image in images.iter().rev() {
+            let key = (message, image.position);
+            let width = ui.available_width().max(32.0);
+            let max = if single { egui::vec2(width, 192.0) } else { egui::vec2(width.min(156.0), 112.0) };
+            match thumbnails.get(&key) {
+                Some(ImagePreview::Ready(texture)) => {
+                    let size = fit_image(texture.size_vec2(), max);
+                    ui.add(egui::Image::new((texture.id(), size))
+                        .corner_radius(egui::CornerRadius { nw: 16, ne: 16, sw: 16, se: 6 }))
+                        .on_hover_text(&image.filename);
+                }
+                Some(ImagePreview::Failed) => {
+                    ui.label(&image.filename).on_hover_text("Image preview unavailable");
+                }
+                state => {
+                    let (rect, _) = ui.allocate_exact_size(egui::vec2(max.x.min(116.0), 62.0), egui::Sense::hover());
+                    if state.is_none() && ui.is_rect_visible(rect) { reads.push(key); }
+                }
+            }
+        }
+    });
+    ui.add_space(4.0);
+}
+
 fn t3_message(
     ui: &mut egui::Ui,
+    images: &[MessageImage],
+    thumbnails: &HashMap<(i64, i64), ImagePreview>,
+    image_reads: &mut Vec<(i64, i64)>,
     role: &str,
     text: &str,
     id: i64,
@@ -10434,6 +10685,7 @@ fn t3_message(
             // 502, at 736 it measures 589.
             let bubble_w = (available * 0.8).min(available);
             let pad = (available - bubble_w).max(0.0);
+            Self::transcript_images(ui, id, images, thumbnails, image_reads);
             ui.horizontal(|ui| {
                 ui.add_space(pad);
                 // The bubble frame used to be created straight on this
@@ -15031,6 +15283,7 @@ fn shortcut_is_wired(command: &str) -> bool {
                 tr_sa = tr_sa.vertical_scroll_offset(req);
             }
         }
+        let mut image_reads = Vec::new();
         let tr_out = tr_sa
             .show(ui, |ui| {
                 let Some(snapshot) = self
@@ -15107,6 +15360,9 @@ fn shortcut_is_wired(command: &str) -> bool {
                             let expanded = self.expanded_messages.contains(&message.id);
                             if Self::t3_message(
                                 ui,
+                                &message.images,
+                                &self.message_images,
+                                &mut image_reads,
                                 &message.role,
                                 &message.text,
                                 message.id,
@@ -15124,6 +15380,25 @@ fn shortcut_is_wired(command: &str) -> bool {
                 });
             });
 
+        if let Some(origin) = self.origin.clone() {
+            for (message, position) in image_reads.into_iter().take(4_usize.saturating_sub(self.message_images_loading)) {
+                // Insert a placeholder to avoid submitting the same request on successive frames.
+                if self.message_images.contains_key(&(message, position)) { continue; }
+                // Keep thumbnail textures bounded for very long threads.
+                if self.message_images.len() >= 96 {
+                    if let Some(stale) = self.message_images.iter().filter(|(key, value)| key.0.abs_diff(message) > 8 && !matches!(value, ImagePreview::Loading))
+                        .max_by_key(|(key, _)| key.0.abs_diff(message)).map(|(key, _)| *key) {
+                        self.message_images.remove(&stale);
+                    }
+                }
+                self.message_images.insert((message, position), ImagePreview::Loading);
+                self.message_images_loading += 1;
+                self.spawn(ui.ctx(), Command::MessageImage {
+                    origin: origin.clone(), token: self.token.clone(), workspace_epoch: self.workspace_epoch,
+                    thread_id: selected_id, message, position,
+                });
+            }
+        }
         if std::env::var_os("WB_SCROLL_DEBUG").is_some() {
             eprintln!(
                 "transcript probe: off={:.1},{:.1} content={:.1}x{:.1} view={:.1},{:.1}-{:.1},{:.1}",
@@ -16868,8 +17143,18 @@ fn t3_accent_button(ui: &mut egui::Ui, label: &str, pal: &t3_theme::Palette) -> 
                     });
             });
         if let Some(path) = picked {
-            self.composer_attach_pending = Some(path.clone());
-            self.fetch_files(ctx, thread_id, path, true);
+            if self.busy("send") || self.composer_image_pending { return; }
+            if is_composer_image_path(&path) {
+                if let Some(origin) = self.origin.clone() {
+                    self.composer_image_pending = true;
+                    self.spawn(ctx, Command::LoadComposerImage {
+                        origin, token: self.token.clone(), workspace_epoch: self.workspace_epoch, path, thread_id,
+                    });
+                }
+            } else {
+                self.composer_attach_pending = Some(path.clone());
+                self.fetch_files(ctx, thread_id, path, true);
+            }
             self.composer_attach_open = false;
             return;
         }
@@ -17202,43 +17487,46 @@ fn t3_accent_button(ui: &mut egui::Ui, label: &str, pal: &t3_theme::Palette) -> 
             .map(|(_, effort)| effort.trim().to_string())
             .filter(|effort| !effort.is_empty());
         let mut send_clicked = false;
-        // T3 accepts a dropped file as a composer attachment. The server stages
-        // UTF-8 text files only, up to 10 of them, 32 KiB each and 48 KiB in
-        // total, so a drop is checked here against those limits and refused with
-        // the reason rather than sent to be rejected.
-        // A window-manager drop cannot be scripted from the capture harness, so
-        // `GRAVEL_DROP_TEST=<path>` stages one file through the same path a drop
-        // takes. It is inert unless the variable is set.
-        if self.composer_files.is_empty()
-            && let Ok(path) = std::env::var("GRAVEL_DROP_TEST")
-            && let Ok(text) = std::fs::read_to_string(&path)
-        {
-            let name = std::path::Path::new(&path)
-                .file_name()
-                .map(|name| name.to_string_lossy().to_string())
-                .unwrap_or_else(|| "file".to_string());
-            self.composer_files.push((name, text));
-        }
-        let dropped = ctx.input(|input| input.raw.dropped_files.clone());
-        for file in dropped {
-            let Some(path) = file.path else { continue };
-            let name = path
-                .file_name()
-                .map(|name| name.to_string_lossy().to_string())
-                .unwrap_or_else(|| "file".to_string());
-            match std::fs::read_to_string(&path) {
-                Ok(text) => self.stage_composer_attachment(name, text),
-                Err(_) => self.set_error(format!(
-                    "`{name}` is not UTF-8 text. The server takes text attachments only."
-                )),
+        // Stage from the native drop event and the same bounded path the
+        // capture harness uses on Xvfb, where no file manager is running.
+        if !self.busy("send") && !thread.archived {
+            let mut paths: Vec<_> = ctx.input(|input| input.raw.dropped_files.iter().filter_map(|file| file.path.clone()).collect());
+            let probe = egui::Id::new("composer_drop_probe_used");
+            if !ctx.data(|data| data.get_temp::<bool>(probe).unwrap_or(false))
+                && let Some(path) = std::env::var_os("GRAVEL_DROP_TEST")
+            {
+                ctx.data_mut(|data| data.insert_temp(probe, true));
+                paths.push(path.into());
+            }
+            for path in paths {
+                if let Err(error) = self.stage_dropped_file(ctx, &path) { self.set_error(format!("{error:#}")); }
             }
         }
         if !self.composer_files.is_empty() {
             let mut remove: Option<usize> = None;
             ui.horizontal_wrapped(|ui| {
                 ui.spacing_mut().item_spacing.x = 6.0;
-                for (index, (name, text)) in self.composer_files.iter().enumerate() {
-                    let label = format!("{name} · {} B", text.len());
+                for (index, file) in self.composer_files.iter().enumerate() {
+                    if let Some(texture) = &file.thumbnail {
+                        let (rect, response) = ui.allocate_exact_size(egui::Vec2::splat(64.0), egui::Sense::hover());
+                        response.on_hover_text(&file.name);
+                        egui::Image::new((texture.id(), texture.size_vec2()))
+                            .uv(cover_rect(texture.size_vec2(), rect.size()))
+                            .corner_radius(8)
+                            .paint_at(ui, rect);
+                        if !self.busy("send") {
+                            let remove_rect = egui::Rect::from_min_size(rect.right_top() + egui::vec2(-23.0, 3.0), egui::Vec2::splat(20.0));
+                            let response = ui.interact(remove_rect, ui.id().with(("remove-image", index)), egui::Sense::click());
+                            ui.painter().circle_filled(remove_rect.center(), 9.0, Color32::from_black_alpha(175));
+                            ui.painter().text(remove_rect.center(), egui::Align2::CENTER_CENTER, "×",
+                                egui::FontId::proportional(14.0), Color32::WHITE);
+                            if response.on_hover_text(format!("Remove {}", file.name)).clicked() {
+                                remove = Some(index);
+                            }
+                        }
+                        continue;
+                    }
+                    let label = format!("{} · {} B", file.name, file.bytes.len());
                     egui::Frame::NONE
                         .fill(pal.chip)
                         .corner_radius(egui::CornerRadius::same(6))
@@ -17246,7 +17534,7 @@ fn t3_accent_button(ui: &mut egui::Ui, label: &str, pal: &t3_theme::Palette) -> 
                         .show(ui, |ui| {
                             ui.horizontal(|ui| {
                                 ui.label(RichText::new(label).size(type_scale::small()).color(pal.text));
-                                if ui
+                                if !self.busy("send") && ui
                                     .add(egui::Button::new(RichText::new("\u{00d7}").size(type_scale::small())).frame(false))
                                     .on_hover_text("Remove this attachment")
                                     .clicked()
@@ -17294,8 +17582,8 @@ fn t3_accent_button(ui: &mut egui::Ui, label: &str, pal: &t3_theme::Palette) -> 
                 ui.horizontal(|ui| {
                     // T3's paperclip. It opens the thread's own workspace, since
                     // this build has no native file dialog: the same listing the
-                    // Files tab and the `@` menu read, and a click stages that
-                    // file's text as an attachment.
+                    // Files tab and the `@` menu read, and a click stages the
+                    // selected text file or PNG/JPEG image.
                     let (clip_rect, clip) =
                         ui.allocate_exact_size(egui::vec2(22.0, 22.0), egui::Sense::click());
                     // `GRAVEL_RECT_LOG=1` prints the paperclip's rectangle in
@@ -17323,7 +17611,9 @@ fn t3_accent_button(ui: &mut egui::Ui, label: &str, pal: &t3_theme::Palette) -> 
                         },
                         1.6,
                     );
-                    if clip.on_hover_text("Attach a file from the workspace").clicked() {
+                    if clip.on_hover_text("Attach a file from the workspace").clicked()
+                        && !self.busy("send") && !self.composer_image_pending && !thread.archived
+                    {
                         self.composer_attach_open = !self.composer_attach_open;
                         self.composer_attach_armed = false;
                     }

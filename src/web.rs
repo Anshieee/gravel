@@ -382,12 +382,15 @@ fn message_html(
     } else {
         format!("<p class=\"message-text\">{}</p>", esc(&message.text))
     };
+    let images = message.images.iter().map(|image| {
+        format!("<img loading=\"lazy\" style=\"max-width:100%;max-height:240px;object-fit:contain\" src=\"/api/v1/threads/{}/messages/{}/images/{}\" alt=\"{}\">", message.thread_id, message.id, image.position, esc(&image.filename))
+    }).collect::<String>();
     format!(
         "<li id=\"message-{id}\" class=\"message {role_class}\">\
          <div class=\"message-head\">\
          <span class=\"message-role\" data-role=\"{role_token}\">{role}</span>{time_html}\
          </div>\
-         {content}\
+         {images}{content}\
          </li>",
         id = message.id,
         role_token = esc(&role_token),
@@ -3123,11 +3126,14 @@ mod tests {
             snoozed_until: None,
             snoozed_at: None,
             last_visited_at: 1_700_000_000,
+            created_at: Some(1_700_000_000),
+            archived_at: None,
         }
     }
 
     fn message() -> Message {
         Message {
+            images: Vec::new(),
             id: 1,
             thread_id: 7,
             role: "user".to_string(),

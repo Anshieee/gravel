@@ -1,4 +1,4 @@
-//! Browser-form parsing for composer prompts and text attachments.
+//! Browser-form parsing for composer prompts, text files, and binary images.
 //!
 //! The server integration owns the routes and enables Axum's `multipart`
 //! feature. This module only parses an already-received request: it never
@@ -11,6 +11,7 @@ use axum::{
 };
 use serde::Deserialize;
 
+use crate::composer_image::{self, ComposerImage, MAX_IMAGE_BYTES, MAX_IMAGE_FILES, MAX_IMAGE_TOTAL_BYTES};
 use crate::server::ApiError;
 
 /// Maximum number of text attachments accepted from one composer form.
@@ -38,29 +39,24 @@ pub(crate) const MAX_EXTRA_FIELD_BYTES: usize = 4 * 1024;
 pub(crate) const MAX_FIELD_NAME_BYTES: usize = 128;
 /// Maximum size of a sanitized attachment filename, in bytes.
 pub(crate) const MAX_FILENAME_BYTES: usize = 128;
-/// Whether image attachments can be staged as provider inputs.
-///
-/// This milestone stages UTF-8 text attachments only. Image files are
-/// rejected with a message saying so rather than being silently treated as
-/// text or ignored.
-pub(crate) const SUPPORTS_IMAGE_ATTACHMENTS: bool = false;
 /// Human-readable description of the attachment kinds that are supported.
 pub(crate) const SUPPORTED_ATTACHMENT_DESCRIPTION: &str = "UTF-8 text files";
 
 /// A composer submission parsed from a browser form.
 ///
-/// For the send route, call [`ComposerInput::into_prompt`] and pass its
+/// For the send route, call [`ComposerInput::render_text`] and pass its
 /// result to the existing send path. For a draft route, keep this value as
 /// editable state: `prompt`, `attachments`, and `extra_fields` preserve the
 /// submitted text and attachment contents without rendering a provider
 /// prompt. An empty `prompt` with no attachments is a valid parsed input
-/// (for example, clearing a draft); `into_prompt` rejects it for sending.
+/// (for example, clearing a draft); `render_text` rejects it for sending.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub(crate) struct ComposerInput {
     /// The submitted `prompt` text, exactly as sent.
     pub(crate) prompt: String,
     /// Accepted UTF-8 text attachments, in submission order.
     pub(crate) attachments: Vec<TextAttachment>,
+    pub(crate) images: Vec<ComposerImage>,
     /// Other small text fields from a multipart form, in submission order.
     ///
     /// The urlencoded form does not collect extra fields; only `prompt` is
@@ -88,7 +84,7 @@ impl ComposerInput {
     /// existing send behaviour. When attachments are present they are
     /// appended after the prompt (or alone, for attachment-only input),
     /// each inside clearly delimited markers naming the sanitized file.
-    pub(crate) fn into_prompt(self) -> Result<String, ApiError> {
+    pub(crate) fn render_text(&self) -> Result<String, ApiError> {
         if self.prompt.contains('\0')
             || self
                 .attachments
@@ -101,8 +97,8 @@ impl ComposerInput {
         }
         let rendered = render_prompt(&self.prompt, &self.attachments);
         let rendered = rendered.trim_end();
-        if rendered.is_empty() {
-            return Err(ApiError::bad("Enter a prompt or attach a text file"));
+        if rendered.is_empty() && self.images.is_empty() {
+            return Err(ApiError::bad("Enter a prompt or attach a file"));
         }
         if rendered.len() > MAX_PROVIDER_PROMPT_BYTES {
             return Err(ApiError::bad(format!(
@@ -119,8 +115,8 @@ impl ComposerInput {
 /// `application/x-www-form-urlencoded` requests keep the existing behaviour:
 /// the `prompt` field is read and no attachments are present.
 /// `multipart/form-data` requests read the same `prompt` text field plus
-/// file fields as text attachments (the native form should name its file
-/// input `attachments`).
+/// file fields as UTF-8 text attachments or bounded PNG/JPEG images (the
+/// native form should name its file input `attachments`).
 ///
 /// Errors are reported as `ApiError::bad` (400) with a message suitable for
 /// showing to the user. Attachment contents are bounded while they are
@@ -168,6 +164,7 @@ async fn prompt_from_urlencoded(request: Request) -> Result<ComposerInput, ApiEr
     Ok(ComposerInput {
         prompt,
         attachments: Vec::new(),
+        images: Vec::new(),
         extra_fields: Vec::new(),
     })
 }
@@ -184,6 +181,8 @@ async fn prompt_from_multipart(request: Request) -> Result<ComposerInput, ApiErr
 
     let mut prompt: Option<String> = None;
     let mut attachments: Vec<TextAttachment> = Vec::new();
+    let mut images = Vec::new();
+    let mut image_bytes = 0;
     let mut extra_fields: Vec<(String, String)> = Vec::new();
     let mut counted_bytes: usize = 0;
     let mut attachment_bytes: usize = 0;
@@ -242,11 +241,29 @@ async fn prompt_from_multipart(request: Request) -> Result<ComposerInput, ApiErr
 
         if let Some(raw_file_name) = raw_file_name {
             let filename = sanitize_filename(&raw_file_name);
-            if declared_content_type
-                .as_deref()
-                .is_some_and(is_image_content_type)
+            if declared_content_type.as_deref().is_some_and(is_image_content_type)
+                || has_image_extension(&filename)
             {
-                return Err(image_attachment_error(&filename));
+                if images.len() >= MAX_IMAGE_FILES {
+                    return Err(ApiError::bad(format!("Attach at most {MAX_IMAGE_FILES} images")));
+                }
+                let bytes = read_field_bounded(
+                    field,
+                    MAX_IMAGE_BYTES.min(MAX_IMAGE_TOTAL_BYTES.saturating_sub(image_bytes)),
+                    "Images are limited to 1 MiB each and 1.5 MiB combined",
+                ).await?;
+                let mime = composer_image::image_mime(&bytes)
+                    .map_err(|error| ApiError::bad(format!("Image `{filename}`: {error}")))?;
+                // Decode once before enqueueing, so malformed or oversized image
+                // headers cannot be stored or sent to a provider.
+                let bytes = tokio::task::spawn_blocking(move || {
+                    composer_image::decode(&bytes)?;
+                    Ok::<_, anyhow::Error>(bytes)
+                }).await.map_err(|_| ApiError::bad("Could not validate image"))?
+                    .map_err(|error| ApiError::bad(format!("Image `{filename}`: {error}")))?;
+                image_bytes += bytes.len();
+                images.push(ComposerImage { filename, mime, bytes });
+                continue;
             }
             if attachments.len() >= MAX_ATTACHMENTS {
                 return Err(ApiError::bad(format!(
@@ -334,6 +351,7 @@ async fn prompt_from_multipart(request: Request) -> Result<ComposerInput, ApiErr
     Ok(ComposerInput {
         prompt: prompt.unwrap_or_default(),
         attachments,
+        images,
         extra_fields,
     })
 }
@@ -543,22 +561,12 @@ fn has_image_extension(filename: &str) -> bool {
     )
 }
 
-fn image_attachment_error(filename: &str) -> ApiError {
-    ApiError::bad(format!(
-        "Attachment `{filename}` is an image, and image attachments are not supported in this build (image support: {SUPPORTS_IMAGE_ATTACHMENTS}). Attach a {SUPPORTED_ATTACHMENT_DESCRIPTION} file instead"
-    ))
-}
-
-/// Reject attachments that declare themselves non-text, unless the filename
-/// or the contents show they are a text file a browser mislabelled (for
-/// example `application/octet-stream` for a `.rs` file). The UTF-8 and
-/// control-character checks that follow are the final content gate.
 fn validate_attachment_kind(
     filename: &str,
     declared_content_type: Option<&str>,
 ) -> Result<(), ApiError> {
     if declared_content_type.is_some_and(is_image_content_type) || has_image_extension(filename) {
-        return Err(image_attachment_error(filename));
+        return Err(ApiError::bad("Only PNG and JPEG images are supported"));
     }
     let Some(declared) = declared_content_type else {
         return Ok(());
@@ -671,7 +679,7 @@ mod tests {
             .unwrap();
         assert_eq!(input.prompt, "hello world!");
         assert!(input.attachments.is_empty());
-        assert_eq!(input.into_prompt().unwrap(), "hello world!");
+        assert_eq!(input.render_text().unwrap(), "hello world!");
     }
 
     #[tokio::test]
@@ -680,7 +688,7 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(input.prompt, "");
-        let error = input.into_prompt().unwrap_err();
+        let error = input.render_text().unwrap_err();
         assert!(error.message().contains("Enter a prompt"));
     }
 
@@ -705,7 +713,7 @@ mod tests {
             Some("text/plain")
         );
         assert_eq!(input.attachments[0].text, "line one\nline two");
-        let rendered = input.into_prompt().unwrap();
+        let rendered = input.render_text().unwrap();
         assert!(rendered.starts_with("Summarize this\n\n"));
         assert!(rendered.contains("--- attached text file 1 of 1: notes.txt ---\n"));
         assert!(rendered.contains("line one\nline two\n"));
@@ -727,7 +735,7 @@ mod tests {
             input.attachments[0].content_type.as_deref(),
             Some("text/plain")
         );
-        let rendered = input.into_prompt().unwrap();
+        let rendered = input.render_text().unwrap();
         assert!(rendered.starts_with("Attached text file(s) follow.\n"));
         assert!(rendered.contains("only attachment"));
     }
@@ -759,7 +767,31 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn multipart_rejects_image_attachment() {
+    async fn multipart_keeps_image_bytes_out_of_prompt() {
+        use image::{ImageEncoder, codecs::png::PngEncoder};
+        let mut png = Vec::new();
+        PngEncoder::new(&mut png).write_image(&[3, 7, 11], 1, 1, image::ExtendedColorType::Rgb8).unwrap();
+        let input = prompt_from_request(multipart_request(vec![
+            text_part("prompt", "Check this"),
+            file_part("attachments", "capture.png", "application/octet-stream", &png),
+        ])).await.unwrap();
+        assert_eq!(input.render_text().unwrap(), "Check this");
+        assert!(input.attachments.is_empty());
+        assert_eq!(input.images.len(), 1);
+        assert_eq!(input.images[0].mime, "image/png");
+        assert_eq!(input.images[0].bytes, png);
+    }
+
+    #[tokio::test]
+    async fn multipart_rejects_oversize_image() {
+        let error = prompt_from_request(multipart_request(vec![file_part(
+            "attachments", "too-big.png", "image/png", &vec![0; MAX_IMAGE_BYTES + 1],
+        )])).await.unwrap_err();
+        assert!(error.message().contains("1 MiB each"));
+    }
+
+    #[tokio::test]
+    async fn multipart_rejects_malformed_image() {
         let error = prompt_from_request(multipart_request(vec![file_part(
             "attachments",
             "screenshot.png",
@@ -772,7 +804,7 @@ mod tests {
         assert!(
             error
                 .message()
-                .contains("image attachments are not supported")
+                .contains("Only PNG and JPEG images")
         );
     }
 
@@ -843,7 +875,7 @@ mod tests {
         .await
         .unwrap();
         assert_eq!(input.attachments[0].filename, "notes.txt");
-        let rendered = input.into_prompt().unwrap();
+        let rendered = input.render_text().unwrap();
         assert!(!rendered.contains("secret"));
     }
 
@@ -889,9 +921,10 @@ mod tests {
                 content_type: Some("text/plain".to_owned()),
                 text: "y".to_owned(),
             }],
+            images: Vec::new(),
             extra_fields: Vec::new(),
         };
-        let error = input.into_prompt().unwrap_err();
+        let error = input.render_text().unwrap_err();
         assert!(error.message().contains("too large"));
     }
 }

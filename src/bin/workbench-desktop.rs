@@ -1654,6 +1654,18 @@ enum Command {
         origin: Url,
         token: Option<String>,
     },
+    /// `GET /api/v1/provider-instances`: every stored instance with the
+    /// sign-in state its own CLI reports under that instance's environment.
+    ProviderInstances {
+        origin: Url,
+        token: Option<String>,
+    },
+    /// `POST /api/v1/provider-instances` with `{operation, instanceId, instance}`.
+    ProviderInstanceCreate {
+        origin: Url,
+        token: Option<String>,
+        body: serde_json::Value,
+    },
     /// `GET /api/v1/diagnostics`: the server, its host and its live descendants.
     Diagnostics {
         origin: Url,
@@ -1870,6 +1882,8 @@ enum Msg {
     Lists(std::result::Result<ListsData, String>),
     LanguageFetched(std::result::Result<String, String>),
     Keybindings(std::result::Result<serde_json::Value, String>),
+    ProviderInstances(std::result::Result<serde_json::Value, String>),
+    ProviderInstanceCreated(std::result::Result<serde_json::Value, String>),
     Diagnostics(std::result::Result<serde_json::Value, String>),
     LinkedIssues {
         thread_id: i64,
@@ -2361,6 +2375,26 @@ fn spawn_command(
             Command::Keybindings { origin, token } => {
                 let result = get_keybindings(&client, &origin, token.as_deref()).await;
                 Msg::Keybindings(result.map_err(|error| format!("{error:#}")))
+            }
+            Command::ProviderInstances { origin, token } => {
+                let result =
+                    get_json(&client, &origin, token.as_deref(), "/provider-instances").await;
+                Msg::ProviderInstances(result.map_err(|error| format!("{error:#}")))
+            }
+            Command::ProviderInstanceCreate {
+                origin,
+                token,
+                body,
+            } => {
+                let result = post_json(
+                    &client,
+                    &origin,
+                    token.as_deref(),
+                    "/provider-instances",
+                    body,
+                )
+                .await;
+                Msg::ProviderInstanceCreated(result.map_err(|error| format!("{error:#}")))
             }
             Command::Diagnostics { origin, token } => {
                 let result = get_diagnostics(&client, &origin, token.as_deref()).await;
@@ -3233,6 +3267,78 @@ async fn post_json(
             .await?,
     )
     .await
+}
+
+/// The add-provider wizard's own state (T3's `AddProviderInstanceDialog`).
+#[derive(Clone)]
+struct AddProviderDraft {
+    /// 0 Provider, 1 Identity, 2 Account - T3's `ADD_PROVIDER_WIZARD_STEPS`.
+    step: u8,
+    driver: String,
+    label: String,
+    /// Empty means "derive it from the label", as T3 does.
+    instance_id: String,
+    /// The instance the server created; the Account step shows its sign-in
+    /// line instead of closing.
+    created: Option<String>,
+    error: Option<String>,
+}
+
+impl AddProviderDraft {
+    /// T3's `deriveInstanceId`: the label slugged onto the driver name.
+    fn derived_instance_id(&self) -> String {
+        let slug: String = self
+            .label
+            .trim()
+            .to_lowercase()
+            .chars()
+            .map(|c| if c.is_ascii_alphanumeric() { c } else { '-' })
+            .collect();
+        let slug = slug.trim_matches('-').to_string();
+        let squashed = slug
+            .split('-')
+            .filter(|part| !part.is_empty())
+            .collect::<Vec<_>>()
+            .join("-");
+        if squashed.is_empty() {
+            self.driver.clone()
+        } else {
+            format!("{}-{}", self.driver, squashed)
+        }
+    }
+
+    fn resolved_instance_id(&self) -> String {
+        let typed = self.instance_id.trim();
+        if typed.is_empty() {
+            self.derived_instance_id()
+        } else {
+            typed.to_string()
+        }
+    }
+}
+
+/// T3's `validateInstanceId`, plus the rule that an instance may not shadow a
+/// provider's own id: a stored instance under `codex` would silently change
+/// what every thread naming `codex` runs.
+fn validate_instance_id(id: &str, taken: &[String]) -> Option<String> {
+    if id.is_empty() {
+        return Some("Instance ID is required.".to_string());
+    }
+    if id.len() > 64 {
+        return Some("Instance ID must be 64 characters or fewer.".to_string());
+    }
+    let mut chars = id.chars();
+    let starts_ok = chars.next().map(|c| c.is_ascii_alphabetic()).unwrap_or(false);
+    if !starts_ok || !chars.all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '_') {
+        return Some(
+            "Instance ID must start with a letter and use only letters, digits, '-', or '_'."
+                .to_string(),
+        );
+    }
+    if taken.iter().any(|existing| existing == id) {
+        return Some(format!("An instance named '{id}' already exists."));
+    }
+    None
 }
 
 /// "2h 14m ago" for a wall-clock millisecond stamp.
@@ -4771,6 +4877,13 @@ struct DesktopApp {
 
     // Server data.
     providers: Vec<ProviderInfo>,
+    /// Provider instances: a second account for one provider CLI, each with
+    /// its own environment (`GET /api/v1/provider-instances`). The wizard
+    /// writes through the same route.
+    provider_instances: Vec<serde_json::Value>,
+    provider_instances_fetched: bool,
+    /// The add-provider wizard, open while this is `Some`.
+    add_provider: Option<AddProviderDraft>,
     projects: Vec<Project>,
     threads: Vec<Thread>,
     show_archived: bool,
@@ -5088,6 +5201,9 @@ impl DesktopApp {
             language_explicit,
             language_fetched: false,
             providers: Vec::new(),
+            provider_instances: Vec::new(),
+            provider_instances_fetched: false,
+            add_provider: None,
             projects: Vec::new(),
             threads: Vec::new(),
             show_archived: false,
@@ -5674,6 +5790,80 @@ impl DesktopApp {
                 token: self.token.clone(),
             },
         );
+    }
+
+    fn fetch_provider_instances(&mut self, ctx: &egui::Context) {
+        if self.busy("provider_instances") {
+            return;
+        }
+        let Some(origin) = self.origin.clone() else {
+            return;
+        };
+        self.pending.insert("provider_instances");
+        self.spawn(
+            ctx,
+            Command::ProviderInstances {
+                origin,
+                token: self.token.clone(),
+            },
+        );
+    }
+
+    /// Write the wizard's draft through `POST /api/v1/provider-instances`.
+    fn create_provider_instance(&mut self, ctx: &egui::Context) {
+        if self.busy("provider_instance_create") {
+            return;
+        }
+        let Some(origin) = self.origin.clone() else {
+            if let Some(draft) = self.add_provider.as_mut() {
+                draft.error = Some("Connect to the server first.".to_string());
+            }
+            return;
+        };
+        let Some(draft) = self.add_provider.clone() else {
+            return;
+        };
+        let instance_id = draft.resolved_instance_id();
+        if let Some(error) = validate_instance_id(&instance_id, &self.taken_instance_ids()) {
+            if let Some(draft) = self.add_provider.as_mut() {
+                draft.error = Some(error);
+            }
+            return;
+        }
+        let mut instance = serde_json::Map::new();
+        instance.insert("driver".into(), Value::String(draft.driver.clone()));
+        instance.insert("enabled".into(), Value::Bool(true));
+        let label = draft.label.trim();
+        if !label.is_empty() {
+            instance.insert("displayName".into(), Value::String(label.to_string()));
+        }
+        let body = serde_json::json!({
+            "operation": "create",
+            "instanceId": instance_id,
+            "instance": Value::Object(instance),
+        });
+        self.pending.insert("provider_instance_create");
+        self.spawn(
+            ctx,
+            Command::ProviderInstanceCreate {
+                origin,
+                token: self.token.clone(),
+                body,
+            },
+        );
+    }
+
+    /// Ids an instance may not take: every provider's own id (a shadowing
+    /// instance would change what a thread naming that provider runs) and
+    /// every instance already stored.
+    fn taken_instance_ids(&self) -> Vec<String> {
+        let mut taken: Vec<String> = self.providers.iter().map(|p| p.id.clone()).collect();
+        for instance in &self.provider_instances {
+            if let Some(id) = instance.get("id").and_then(Value::as_str) {
+                taken.push(id.to_string());
+            }
+        }
+        taken
     }
 
     fn fetch_usage(&mut self, ctx: &egui::Context) {
@@ -6521,6 +6711,46 @@ impl DesktopApp {
                             self.keybindings = value.as_array().cloned().unwrap_or_default();
                         }
                         Err(error) => self.error = Some(error),
+                    }
+                }
+                Msg::ProviderInstances(result) => {
+                    self.pending.remove("provider_instances");
+                    match result {
+                        Ok(value) => {
+                            self.provider_instances =
+                                value.as_array().cloned().unwrap_or_default();
+                            self.provider_instances_fetched = true;
+                        }
+                        // A settings map this build cannot read must not read
+                        // as "no accounts": say so and keep the last list.
+                        Err(error) => self.error = Some(error),
+                    }
+                }
+                Msg::ProviderInstanceCreated(result) => {
+                    self.pending.remove("provider_instance_create");
+                    match result {
+                        Ok(value) => {
+                            let id = value
+                                .get("instanceId")
+                                .and_then(Value::as_str)
+                                .unwrap_or_default()
+                                .to_string();
+                            if let Some(draft) = self.add_provider.as_mut() {
+                                draft.error = None;
+                                draft.created = Some(id);
+                                draft.step = 2;
+                            }
+                            // The account row under the wizard is the server's
+                            // own answer, so it is read back rather than
+                            // built from the form.
+                            self.provider_instances_fetched = false;
+                        }
+                        Err(error) => {
+                            if let Some(draft) = self.add_provider.as_mut() {
+                                draft.error = Some(error.clone());
+                            }
+                            self.error = Some(error);
+                        }
                     }
                 }
                 Msg::LanguageFetched(result) => {
@@ -13135,7 +13365,12 @@ fn shortcut_is_wired(command: &str) -> bool {
     /// honest thing to report is whether that CLI resolves on PATH.
     fn ui_settings_providers(&mut self, ui: &mut egui::Ui, ctx: &egui::Context) {
         let pal = t3_theme::palette();
-        let _ = ctx;
+        if !self.provider_instances_fetched
+            && !self.busy("provider_instances")
+            && self.origin.is_some()
+        {
+            self.fetch_provider_instances(ctx);
+        }
         ui.label(
             RichText::new(workbench::i18n::t(self.locale, "settings_providers"))
                 .font(t3_theme::medium(15.0))
@@ -13151,6 +13386,30 @@ fn shortcut_is_wired(command: &str) -> bool {
             .size(type_scale::small())
             .color(pal.text_muted),
         );
+        ui.add_space(8.0);
+        ui.horizontal(|ui| {
+            // T3 opens `AddProviderInstanceDialog` from this button; the
+            // wizard is the only way to a second account without the API.
+            if ui.button("Add provider").clicked() {
+                let driver = self
+                    .providers
+                    .iter()
+                    .find(|provider| provider.available)
+                    .map(|provider| provider.id.clone())
+                    .unwrap_or_else(|| "codex".to_string());
+                self.add_provider = Some(AddProviderDraft {
+                    step: 0,
+                    driver,
+                    label: String::new(),
+                    instance_id: String::new(),
+                    created: None,
+                    error: None,
+                });
+            }
+            if self.busy("provider_instances") {
+                ui.spinner();
+            }
+        });
         ui.add_space(12.0);
         if self.providers.is_empty() {
             ui.label(
@@ -13247,6 +13506,355 @@ fn shortcut_is_wired(command: &str) -> bool {
                     }
                 });
             ui.add_space(6.0);
+        }
+
+        // Accounts: one row per stored instance, each with the sign-in line
+        // its own CLI reported under that instance's environment.
+        if !self.provider_instances.is_empty() {
+            ui.add_space(6.0);
+            ui.label(
+                RichText::new("Accounts")
+                    .font(t3_theme::medium(13.0))
+                    .color(pal.text),
+            );
+            ui.add_space(6.0);
+            let instances = self.provider_instances.clone();
+            for instance in &instances {
+                let id = instance
+                    .get("id")
+                    .and_then(Value::as_str)
+                    .unwrap_or_default()
+                    .to_string();
+                let driver = instance
+                    .get("driver")
+                    .and_then(Value::as_str)
+                    .unwrap_or_default()
+                    .to_string();
+                let label = instance
+                    .get("displayName")
+                    .and_then(Value::as_str)
+                    .filter(|name| !name.trim().is_empty())
+                    .unwrap_or(&id)
+                    .to_string();
+                egui::Frame::NONE
+                    .fill(pal.card)
+                    .stroke(egui::Stroke::new(1.0, pal.hairline))
+                    .corner_radius(egui::CornerRadius::same(10))
+                    .inner_margin(egui::Margin {
+                        left: 12,
+                        right: 12,
+                        top: 10,
+                        bottom: 10,
+                    })
+                    .show(ui, |ui| {
+                        ui.horizontal(|ui| {
+                            ui.label(
+                                RichText::new(&label)
+                                    .font(t3_theme::medium(13.0))
+                                    .color(pal.text),
+                            );
+                            ui.label(
+                                RichText::new(&id)
+                                    .size(type_scale::caption())
+                                    .color(pal.text_muted),
+                            );
+                            ui.with_layout(
+                                egui::Layout::right_to_left(egui::Align::Center),
+                                |ui| {
+                                    ui.label(
+                                        RichText::new(&driver)
+                                            .size(type_scale::caption())
+                                            .color(pal.text_muted),
+                                    );
+                                },
+                            );
+                        });
+                        ui.add_space(2.0);
+                        let auth = instance.get("auth");
+                        let state = auth
+                            .and_then(|auth| auth.get("state"))
+                            .and_then(Value::as_str)
+                            .unwrap_or("unknown");
+                        let detail = auth
+                            .and_then(|auth| auth.get("detail"))
+                            .and_then(Value::as_str)
+                            .unwrap_or_default();
+                        let (text, signed_in) = match state {
+                            "signed_in" => ("Signed in".to_string(), true),
+                            "signed_out" => ("Not signed in".to_string(), false),
+                            other => (format!("Sign-in unknown ({other})"), false),
+                        };
+                        let line = if detail.is_empty() {
+                            text
+                        } else {
+                            format!("{text} · {detail}")
+                        };
+                        ui.label(
+                            RichText::new(line)
+                                .size(type_scale::caption())
+                                .color(if signed_in { pal.text } else { pal.text_muted }),
+                        );
+                        let unreadable: Vec<String> = instance
+                            .get("unreadableEnvironment")
+                            .and_then(Value::as_array)
+                            .map(|names| {
+                                names
+                                    .iter()
+                                    .filter_map(Value::as_str)
+                                    .map(str::to_string)
+                                    .collect()
+                            })
+                            .unwrap_or_default();
+                        if !unreadable.is_empty() {
+                            ui.label(
+                                RichText::new(format!(
+                                    "{} set from a secret this server cannot read",
+                                    unreadable.join(", ")
+                                ))
+                                .size(type_scale::caption())
+                                .color(pal.text_muted),
+                            );
+                        }
+                    });
+                ui.add_space(6.0);
+            }
+        }
+
+        self.ui_add_provider_wizard(ctx);
+    }
+
+    /// T3's `AddProviderInstanceDialog`: Provider, then Identity, then the
+    /// new instance's own sign-in line. Nothing is written until Add instance.
+    fn ui_add_provider_wizard(&mut self, ctx: &egui::Context) {
+        let Some(mut draft) = self.add_provider.take() else {
+            return;
+        };
+        let pal = t3_theme::palette();
+        let mut open = true;
+        let mut close = false;
+        let mut advance = false;
+        let mut back = false;
+        let mut create = false;
+        let taken = self.taken_instance_ids();
+        let providers = self.providers.clone();
+        let resolved = draft.resolved_instance_id();
+        let id_error = validate_instance_id(&resolved, &taken);
+        egui::Window::new("Add provider")
+            .id(egui::Id::new("add_provider_wizard"))
+            .collapsible(false)
+            .resizable(false)
+            .anchor(egui::Align2::CENTER_CENTER, egui::vec2(0.0, 0.0))
+            .default_width(520.0)
+            .open(&mut open)
+            .show(ctx, |ui| {
+                ui.label(
+                    RichText::new(format!(
+                        "Add an account or configure a provider on {}.",
+                        self.environment_label
+                    ))
+                    .size(type_scale::small())
+                    .color(pal.text_muted),
+                );
+                ui.add_space(8.0);
+                ui.horizontal(|ui| {
+                    for (index, name) in ["Provider", "Identity", "Account"].iter().enumerate() {
+                        let index = index as u8;
+                        let selected = draft.step == index;
+                        let text = RichText::new(format!("{}. {name}", index + 1))
+                            .size(type_scale::caption())
+                            .color(if selected { pal.text } else { pal.text_muted });
+                        if ui.selectable_label(selected, text).clicked() && index < draft.step {
+                            back = true;
+                            draft.step = index;
+                        }
+                        ui.add_space(6.0);
+                    }
+                });
+                ui.add_space(8.0);
+                match draft.step {
+                    0 => {
+                        ui.label(
+                            RichText::new("Provider")
+                                .font(t3_theme::medium(13.0))
+                                .color(pal.text),
+                        );
+                        ui.add_space(6.0);
+                        for provider in &providers {
+                            let selected = draft.driver == provider.id;
+                            let label = if provider.available {
+                                provider.label.clone()
+                            } else {
+                                format!("{} (not installed)", provider.label)
+                            };
+                            let mark = if selected { "● " } else { "○ " };
+                            if ui
+                                .add_enabled(
+                                    provider.available,
+                                    egui::Button::new(format!("{mark}{label}")),
+                                )
+                                .clicked()
+                            {
+                                draft.driver = provider.id.clone();
+                            }
+                        }
+                    }
+                    1 => {
+                        ui.label(
+                            RichText::new("Label")
+                                .font(t3_theme::medium(13.0))
+                                .color(pal.text),
+                        );
+                        ui.label(
+                            RichText::new("Shown in the provider list.")
+                                .size(type_scale::caption())
+                                .color(pal.text_muted),
+                        );
+                        ui.add(
+                            egui::TextEdit::singleline(&mut draft.label)
+                                .hint_text("e.g. Work")
+                                .desired_width(f32::INFINITY),
+                        );
+                        ui.add_space(8.0);
+                        ui.label(
+                            RichText::new("Instance ID")
+                                .font(t3_theme::medium(13.0))
+                                .color(pal.text),
+                        );
+                        ui.label(
+                            RichText::new("Letters, digits, '-', or '_'. Not a provider's own id.")
+                                .size(type_scale::caption())
+                                .color(pal.text_muted),
+                        );
+                        let mut typed = draft.instance_id.clone();
+                        if ui
+                            .add(
+                                egui::TextEdit::singleline(&mut typed)
+                                    .hint_text(draft.derived_instance_id())
+                                    .desired_width(f32::INFINITY),
+                            )
+                            .changed()
+                        {
+                            draft.instance_id = typed;
+                        }
+                        let shown = draft.resolved_instance_id();
+                        ui.label(
+                            RichText::new(format!("Threads name this account '{shown}'."))
+                                .size(type_scale::caption())
+                                .color(pal.text_muted),
+                        );
+                    }
+                    _ => {
+                        let created = draft.created.clone();
+                        match created {
+                            Some(id) => {
+                                ui.label(
+                                    RichText::new("Account")
+                                        .font(t3_theme::medium(13.0))
+                                        .color(pal.text),
+                                );
+                                ui.add_space(4.0);
+                                let auth = self
+                                    .provider_instances
+                                    .iter()
+                                    .find(|instance| {
+                                        instance.get("id").and_then(Value::as_str) == Some(&id)
+                                    })
+                                    .and_then(|instance| instance.get("auth").cloned());
+                                let state = auth
+                                    .as_ref()
+                                    .and_then(|auth| auth.get("state"))
+                                    .and_then(Value::as_str)
+                                    .unwrap_or("unknown");
+                                let detail = auth
+                                    .as_ref()
+                                    .and_then(|auth| auth.get("detail"))
+                                    .and_then(Value::as_str)
+                                    .unwrap_or_default();
+                                let line = if detail.is_empty() {
+                                    state.to_string()
+                                } else {
+                                    format!("{state} · {detail}")
+                                };
+                                ui.label(
+                                    RichText::new(format!("{id}: {line}"))
+                                        .size(type_scale::small())
+                                        .color(pal.text),
+                                );
+                                if self.busy("provider_instances") {
+                                    ui.spinner();
+                                }
+                            }
+                            None => {
+                                ui.label(
+                                    RichText::new(
+                                        "This driver has no required configuration.                                          You can add the instance now.",
+                                    )
+                                    .size(type_scale::small())
+                                    .color(pal.text_muted),
+                                );
+                            }
+                        }
+                    }
+                }
+                if let Some(error) = &draft.error {
+                    ui.add_space(6.0);
+                    ui.label(
+                        RichText::new(error)
+                            .size(type_scale::caption())
+                            .color(Color32::from_rgb(185, 28, 28)),
+                    );
+                }
+                if draft.step == 1
+                    && let Some(error) = &id_error
+                {
+                    ui.add_space(6.0);
+                    ui.label(
+                        RichText::new(error)
+                            .size(type_scale::caption())
+                            .color(Color32::from_rgb(185, 28, 28)),
+                    );
+                }
+                ui.add_space(10.0);
+                ui.horizontal(|ui| {
+                    let busy = self.busy("provider_instance_create");
+                    if draft.created.is_some() {
+                        if ui.add_enabled(!busy, egui::Button::new("Done")).clicked() {
+                            close = true;
+                        }
+                        return;
+                    }
+                    if ui.button(if draft.step == 0 { "Cancel" } else { "Back" }).clicked() {
+                        if draft.step == 0 {
+                            close = true;
+                        } else {
+                            back = true;
+                            draft.step -= 1;
+                        }
+                    }
+                    if draft.step < 2 {
+                        if ui
+                            .add_enabled(!busy && id_error.is_none(), egui::Button::new("Next"))
+                            .clicked()
+                        {
+                            advance = true;
+                            draft.step += 1;
+                        }
+                    } else if ui
+                        .add_enabled(!busy && id_error.is_none(), egui::Button::new("Add instance"))
+                        .clicked()
+                    {
+                        create = true;
+                    }
+                });
+            });
+        if !open || close {
+            self.add_provider = None;
+            return;
+        }
+        let _ = (advance, back);
+        self.add_provider = Some(draft);
+        if create {
+            self.create_provider_instance(ctx);
         }
     }
 

@@ -151,12 +151,15 @@ fn carry_over_redacted(stored: Option<&Value>, incoming: &Value) -> Value {
         else {
             continue;
         };
+        // A value the client typed wins even when it still carries the
+        //  mark it was shown with: the mark says the field was
+        // hidden, not that what came back is empty. Only an empty (or absent)
+        // value means "unchanged".
         let blank = entry
             .get("value")
             .and_then(Value::as_str)
             .map(str::is_empty)
-            .unwrap_or(true)
-            || entry.get("valueRedacted") == Some(&Value::Bool(true));
+            .unwrap_or(true);
         if !blank {
             continue;
         }

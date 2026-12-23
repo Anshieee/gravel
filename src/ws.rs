@@ -8415,7 +8415,12 @@ pub(crate) fn merged_server_settings(app: &App) -> Result<Value, String> {
         }
         merged.insert(key, value);
     }
-    Ok(Value::Object(merged))
+    // A sensitive MCP value never leaves the server (upstream
+    // `redactMcpServerSecrets`): the row keeps its mark and an empty value, and
+    // `mcp_config::session_servers` materialises the real one for a session.
+    let mut merged = Value::Object(merged);
+    crate::mcp_config::redact_secrets(&mut merged);
+    Ok(merged)
 }
 
 fn server_settings_value(app: &App) -> Result<Value, String> {

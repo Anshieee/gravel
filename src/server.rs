@@ -43,6 +43,8 @@ pub(crate) struct App {
     pub(crate) store: Store,
     pub(crate) auth: Auth,
     pub(crate) worktrees: PathBuf,
+    /// Where this host keeps its own state; the secret store lives under it.
+    pub(crate) data_dir: PathBuf,
     pub(crate) workflows: Arc<crate::workflows::WorkflowsState>,
     pub(crate) workflow_engine: Arc<crate::wf_engine::Engine>,
     pub(crate) acp_catalog: Arc<crate::acp_registry::Catalog>,
@@ -108,6 +110,13 @@ struct ApprovalInbox {
     requests: BTreeMap<String, ApprovalRequest>,
 }
 
+impl App {
+    /// The secret store behind sensitive MCP variables (`<data dir>/secrets`).
+    pub(crate) fn secrets(&self) -> crate::mcp_secrets::SecretStore {
+        crate::mcp_secrets::SecretStore::new(&self.data_dir)
+    }
+}
+
 impl FromRef<App> for Auth {
     fn from_ref(app: &App) -> Self {
         app.auth.clone()
@@ -135,6 +144,10 @@ impl Server {
             app: App {
                 auth: Auth::new(public_origin, token, store.clone())?,
                 store,
+                data_dir: worktrees
+                    .parent()
+                    .map(|parent| parent.to_path_buf())
+                    .unwrap_or_default(),
                 worktrees,
                 workflows: Arc::new(crate::workflows::WorkflowsState::new()),
                 workflow_engine: Arc::new(crate::wf_engine::Engine::new()),
@@ -170,6 +183,13 @@ impl Server {
 
     pub fn shutdown_signal(&self) -> CancellationToken {
         self.app.shutdown.clone()
+    }
+
+    /// Where this host keeps its own state (the data directory `serve` was
+    /// given), so the secret store sits under it rather than under a worktrees
+    /// directory that may have been moved.
+    pub fn set_data_dir(&mut self, path: &std::path::Path) {
+        self.app.data_dir = path.to_path_buf();
     }
 
     pub fn enable_mcp_delegation(&mut self) -> Result<()> {
@@ -1340,7 +1360,7 @@ fn run_request(
         session_id: thread.session_id,
         writable: thread.writable,
         full_access: thread.full_access,
-        mcp_servers: crate::mcp_config::session_servers(&settings),
+        mcp_servers: crate::mcp_config::session_servers(&settings, &app.secrets()),
     })
 }
 
@@ -2366,6 +2386,7 @@ async fn mcp_server_write_json(
         stored.get("mcpServers"),
         &change.name,
         change.config.as_ref(),
+        &app.secrets(),
     )
     .map_err(ApiError::bad)?;
     stored.insert("mcpServers".to_string(), next);
@@ -3828,7 +3849,14 @@ async fn server_settings_write_json(
         .map_err(|error| ApiError::bad(error.to_string()))?
         .and_then(|text| serde_json::from_str(&text).ok())
         .unwrap_or_default();
-    stored.insert(patch.key.trim().to_string(), patch.value);
+    let mut value = patch.value;
+    if patch.key.trim() == "mcpServers" {
+        // The same extraction as the MCP route: a sensitive value written
+        // through the generic settings route still goes to the store.
+        crate::mcp_config::ingest_settings(stored.get("mcpServers"), &mut value, &app.secrets())
+            .map_err(ApiError::bad)?;
+    }
+    stored.insert(patch.key.trim().to_string(), value);
     let text = serde_json::to_string(&serde_json::Value::Object(stored))
         .map_err(|error| ApiError::bad(error.to_string()))?;
     app.store

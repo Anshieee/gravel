@@ -22,6 +22,8 @@
 
 use serde_json::{Map, Value, json};
 
+use crate::mcp_secrets::{ENVIRONMENT, SecretStore, secret_name};
+
 pub(crate) const NAME_MAX_CHARS: usize = 48;
 /// T3's own servers, which every session already gets.
 const RESERVED_NAMES: [&str; 2] = ["t3-code", "t3-code-direct"];
@@ -113,7 +115,13 @@ fn variables(value: Option<&Value>, label: &str) -> Result<Vec<Value>, String> {
             .get("sensitive")
             .and_then(Value::as_bool)
             .unwrap_or(false);
-        if sensitive && value.is_empty() {
+        // An empty value beside the redacted mark is "keep the stored one":
+        // the dialog can only send back what the read path showed it.
+        let redacted = item
+            .get("valueRedacted")
+            .and_then(Value::as_bool)
+            .unwrap_or(false);
+        if sensitive && value.is_empty() && !redacted {
             return Err(format!("\"{name}\" needs a value."));
         }
         out.push(json!({ "name": name, "value": value, "sensitive": sensitive }));
@@ -121,9 +129,9 @@ fn variables(value: Option<&Value>, label: &str) -> Result<Vec<Value>, String> {
     Ok(out)
 }
 
-/// One transport, checked and normalised to T3's shape. Values are stored as
-/// typed: this build has no secret store, so a `sensitive` value sits in the
-/// settings row rather than behind a vault.
+/// One transport, checked and normalised to T3's shape. A value marked
+/// `sensitive` does not stay here: [`store_secrets`] takes it out of the row and
+/// keeps it in the secret store.
 pub(crate) fn transport(value: &Value) -> Result<Value, String> {
     let kind = value.get("type").and_then(Value::as_str).unwrap_or("stdio");
     match kind {
@@ -236,10 +244,16 @@ pub(crate) fn configured(settings: &Value) -> Vec<Value> {
 /// Apply one `{name, config}` change the way T3's `updateSettings` does: a
 /// config sets the server, `null` removes it. Returns the new `mcpServers`
 /// record for the caller to store.
+///
+/// A sensitive value never lands in that record: [`store_secrets`] moves it into
+/// the secret store and leaves `{ "value": "", "valueRedacted": true }` behind,
+/// the way upstream's `updateSettings` does. A rename carries `storedAs` (the
+/// server's previous name) so the value moves with it.
 pub(crate) fn apply(
     current: Option<&Value>,
     name: &str,
     config: Option<&Value>,
+    secrets: &SecretStore,
 ) -> Result<Value, String> {
     let name = name.trim();
     if let Some(problem) = name_problem(name) {
@@ -251,9 +265,10 @@ pub(crate) fn apply(
         .unwrap_or_default();
     match config {
         None => {
-            if map.remove(name).is_none() {
+            let Some(previous) = map.remove(name) else {
                 return Err(format!("No MCP server is named \"{name}\"."));
-            }
+            };
+            remove_server_secrets(secrets, name, previous.get("transport"));
         }
         Some(config) => {
             let Some(config) = config.as_object() else {
@@ -262,7 +277,23 @@ pub(crate) fn apply(
             let Some(raw) = config.get("transport") else {
                 return Err("A server needs a transport.".to_string());
             };
-            let transport = transport(raw)?;
+            let mut transport = transport(raw)?;
+            let stored_as = config
+                .get("storedAs")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|old| !old.is_empty() && *old != name);
+            let previous = map.get(name).and_then(|row| row.get("transport")).cloned();
+            store_secrets(secrets, name, previous.as_ref(), &mut transport, stored_as)?;
+            if let Some(old) = stored_as {
+                // A rename: the value has moved and the old row is gone.
+                remove_server_secrets(
+                    secrets,
+                    old,
+                    map.get(old).and_then(|row| row.get("transport")),
+                );
+                map.remove(old);
+            }
             let enabled = config
                 .get("enabled")
                 .and_then(Value::as_bool)
@@ -276,11 +307,175 @@ pub(crate) fn apply(
     Ok(Value::Object(map))
 }
 
-/// A variable row as a provider session wants it: `{name, value}`. A value
-/// that is redacted and empty was never materialised, so it is dropped -
-/// upstream's `mcpServerVariableRecord`. A later row of the same name wins, as
-/// a record would.
-fn variable_pairs(value: Option<&Value>) -> Vec<Value> {
+fn variables_of<'a>(transport: Option<&'a Value>, key: &str) -> &'a [Value] {
+    transport
+        .and_then(|transport| transport.get(key))
+        .and_then(Value::as_array)
+        .map(Vec::as_slice)
+        .unwrap_or(&[])
+}
+
+/// Move every sensitive value out of one transport and into the store, leaving
+/// the redacted row upstream keeps. An empty value beside the redacted mark means
+/// "keep the stored one" - a dialog can only send back what the read path showed
+/// it - and a value the store does not have is refused rather than silently
+/// dropped. A variable that is gone takes its secret with it.
+fn store_secrets(
+    secrets: &SecretStore,
+    server: &str,
+    previous: Option<&Value>,
+    transport: &mut Value,
+    stored_as: Option<&str>,
+) -> Result<(), String> {
+    for (key, kind) in [("env", "env"), ("headers", "header")] {
+        let Some(entries) = transport.get_mut(key).and_then(Value::as_array_mut) else {
+            continue;
+        };
+        for entry in entries.iter_mut() {
+            let Some(object) = entry.as_object_mut() else {
+                continue;
+            };
+            let variable = object
+                .get("name")
+                .and_then(Value::as_str)
+                .unwrap_or("")
+                .to_string();
+            let sensitive = object
+                .get("sensitive")
+                .and_then(Value::as_bool)
+                .unwrap_or(false);
+            let redacted = object
+                .get("valueRedacted")
+                .and_then(Value::as_bool)
+                .unwrap_or(false);
+            if !sensitive && !redacted {
+                continue;
+            }
+            let name = secret_name(ENVIRONMENT, server, kind, &variable);
+            let value = object
+                .get("value")
+                .and_then(Value::as_str)
+                .unwrap_or("")
+                .to_string();
+            if !value.is_empty() {
+                secrets.write(&name, &value)?;
+            } else if secrets.read(&name).is_none() {
+                let carried = stored_as.and_then(|old| {
+                    let old = secret_name(ENVIRONMENT, old, kind, &variable);
+                    let value = secrets.read(&old)?;
+                    secrets.write(&name, &value).ok()?;
+                    secrets.remove(&old);
+                    Some(())
+                });
+                if carried.is_none() {
+                    return Err(format!("\"{variable}\" needs a value."));
+                }
+            }
+            object.insert("value".into(), Value::String(String::new()));
+            object.insert("sensitive".into(), Value::Bool(true));
+            object.insert("valueRedacted".into(), Value::Bool(true));
+        }
+    }
+    for (key, kind) in [("env", "env"), ("headers", "header")] {
+        let kept: Vec<String> = variables_of(Some(&*transport), key)
+            .iter()
+            .filter_map(|entry| entry.get("name").and_then(Value::as_str))
+            .map(str::to_string)
+            .collect();
+        for entry in variables_of(previous, key) {
+            let Some(variable) = entry.get("name").and_then(Value::as_str) else {
+                continue;
+            };
+            if !kept.iter().any(|name| name == variable) {
+                secrets.remove(&secret_name(ENVIRONMENT, server, kind, variable));
+            }
+        }
+    }
+    Ok(())
+}
+
+/// Drop every secret a server's transport holds, for a whole-server removal.
+fn remove_server_secrets(secrets: &SecretStore, server: &str, transport: Option<&Value>) {
+    for (key, kind) in [("env", "env"), ("headers", "header")] {
+        for entry in variables_of(transport, key) {
+            if let Some(variable) = entry.get("name").and_then(Value::as_str) {
+                secrets.remove(&secret_name(ENVIRONMENT, server, kind, variable));
+            }
+        }
+    }
+}
+
+/// A whole `mcpServers` record written through the generic settings route goes
+/// through the same extraction, so that route is no way around the store.
+pub(crate) fn ingest_settings(
+    current: Option<&Value>,
+    next: &mut Value,
+    secrets: &SecretStore,
+) -> Result<(), String> {
+    let Some(incoming) = next.as_object().cloned() else {
+        return Err("The MCP servers record must be an object.".to_string());
+    };
+    let mut accumulated = Value::Object(Map::new());
+    for (name, config) in &incoming {
+        accumulated = apply(Some(&accumulated), name, Some(config), secrets)?;
+    }
+    let previous: Vec<String> = current
+        .and_then(Value::as_object)
+        .map(|map| map.keys().cloned().collect())
+        .unwrap_or_default();
+    for name in previous {
+        if incoming.contains_key(&name) {
+            continue;
+        }
+        accumulated = apply(Some(&accumulated), &name, None, secrets)?;
+    }
+    *next = accumulated;
+    Ok(())
+}
+
+/// Every client read passes through this (upstream `redactMcpServerSecrets`): a
+/// sensitive variable keeps its name and its mark and loses its value, so the
+/// settings file, the settings API and the page never show it.
+/// [`session_servers`] is where the value comes back.
+pub(crate) fn redact_secrets(settings: &mut Value) {
+    let Some(map) = settings.get_mut("mcpServers").and_then(Value::as_object_mut) else {
+        return;
+    };
+    for config in map.values_mut() {
+        let Some(transport) = config.get_mut("transport") else {
+            continue;
+        };
+        for key in ["env", "headers"] {
+            let Some(entries) = transport.get_mut(key).and_then(Value::as_array_mut) else {
+                continue;
+            };
+            for entry in entries {
+                let marked = entry.get("sensitive").and_then(Value::as_bool) == Some(true)
+                    || entry.get("valueRedacted").and_then(Value::as_bool) == Some(true);
+                if !marked {
+                    continue;
+                }
+                if let Some(object) = entry.as_object_mut() {
+                    object.insert("value".into(), Value::String(String::new()));
+                    object.insert("valueRedacted".into(), Value::Bool(true));
+                }
+            }
+        }
+    }
+}
+
+/// A variable row as a provider session wants it: `{name, value}`, with a
+/// sensitive value read back out of the store - upstream's
+/// `materializeSettingsSecrets` and `mcpServerVariableRecord`. A redacted row
+/// whose secret the store does not have is dropped rather than sent empty: an
+/// absent token is honest, an empty one is a wrong value. A later row of the
+/// same name wins, as a record would.
+fn variable_pairs(
+    value: Option<&Value>,
+    server: &str,
+    kind: &str,
+    secrets: &SecretStore,
+) -> Vec<Value> {
     let mut out: Vec<Value> = Vec::new();
     let Some(items) = value.and_then(Value::as_array) else {
         return out;
@@ -290,14 +485,19 @@ fn variable_pairs(value: Option<&Value>) -> Vec<Value> {
         if name.is_empty() {
             continue;
         }
-        let value = item.get("value").and_then(Value::as_str).unwrap_or("");
-        let redacted = item
-            .get("valueRedacted")
-            .and_then(Value::as_bool)
-            .unwrap_or(false);
-        if redacted && value.is_empty() {
-            continue;
-        }
+        let sensitive = item.get("sensitive").and_then(Value::as_bool) == Some(true)
+            || item.get("valueRedacted").and_then(Value::as_bool) == Some(true);
+        let value = if sensitive {
+            let Some(stored) = secrets.read(&secret_name(ENVIRONMENT, server, kind, name)) else {
+                continue;
+            };
+            stored
+        } else {
+            item.get("value")
+                .and_then(Value::as_str)
+                .unwrap_or("")
+                .to_string()
+        };
         out.retain(|pair| pair.get("name").and_then(Value::as_str) != Some(name));
         out.push(json!({ "name": name, "value": value }));
     }
@@ -348,7 +548,7 @@ fn resolve_command(command: &str, env: &[Value]) -> String {
 /// enabled servers only, sorted by name; stdio as `{name, command, args, env}`
 /// with no `type`, http as `{type: "http", name, url, headers}`; every variable
 /// a `{name, value}` pair.
-pub(crate) fn session_servers(settings: &Value) -> Vec<Value> {
+pub(crate) fn session_servers(settings: &Value, secrets: &SecretStore) -> Vec<Value> {
     let Some(map) = settings.get("mcpServers").and_then(Value::as_object) else {
         return Vec::new();
     };
@@ -374,11 +574,11 @@ pub(crate) fn session_servers(settings: &Value) -> Vec<Value> {
                 "type": "http",
                 "name": name,
                 "url": transport.get("url").and_then(Value::as_str).unwrap_or(""),
-                "headers": variable_pairs(transport.get("headers")),
+                "headers": variable_pairs(transport.get("headers"), name, "header", secrets),
             }));
             continue;
         }
-        let env = variable_pairs(transport.get("env"));
+        let env = variable_pairs(transport.get("env"), name, "env", secrets);
         let args: Vec<Value> = transport
             .get("args")
             .and_then(Value::as_array)
@@ -402,6 +602,26 @@ pub(crate) fn session_servers(settings: &Value) -> Vec<Value> {
 mod tests {
     use super::*;
 
+    fn temp_store() -> (tempfile::TempDir, SecretStore) {
+        let dir = tempfile::tempdir().unwrap();
+        let store = SecretStore::new(dir.path());
+        (dir, store)
+    }
+
+    fn apply_stored(
+        current: Option<&Value>,
+        name: &str,
+        config: Option<&Value>,
+    ) -> Result<Value, String> {
+        let (_dir, store) = temp_store();
+        apply(current, name, config, &store)
+    }
+
+    fn session(settings: &Value) -> Vec<Value> {
+        let (_dir, store) = temp_store();
+        session_servers(settings, &store)
+    }
+
     fn stdio(command: &str, args: &[&str], env: Value) -> Value {
         json!({ "enabled": true, "transport": {
             "type": "stdio", "command": command, "args": args, "env": env,
@@ -421,7 +641,7 @@ mod tests {
             "docs": { "transport": { "type": "http", "url": "https://mcp.example.com/mcp",
                 "headers": [{ "name": "Authorization", "value": "Bearer t" }] } },
         } });
-        let servers = session_servers(&settings);
+        let servers = session(&settings);
         assert_eq!(servers.len(), 2, "{servers:?}");
         assert_eq!(servers[0]["name"], json!("docs"));
         assert_eq!(servers[0]["type"], json!("http"));
@@ -449,13 +669,13 @@ mod tests {
 
     #[test]
     fn a_session_gets_nothing_when_nothing_is_configured() {
-        assert!(session_servers(&json!({})).is_empty());
-        assert!(session_servers(&json!({ "mcpServers": {} })).is_empty());
+        assert!(session(&json!({})).is_empty());
+        assert!(session(&json!({ "mcpServers": {} })).is_empty());
     }
 
     #[test]
     fn a_stdio_server_is_stored_in_t3_shape() {
-        let next = apply(
+        let next = apply_stored(
             None,
             "files",
             Some(&stdio(
@@ -480,7 +700,7 @@ mod tests {
 
     #[test]
     fn an_http_server_keeps_its_headers_and_reports_its_url() {
-        let next = apply(
+        let next = apply_stored(
             None,
             "docs",
             Some(&json!({ "transport": {
@@ -501,14 +721,14 @@ mod tests {
 
     #[test]
     fn a_url_may_be_supplied_by_a_reference() {
-        let next = apply(
+        let next = apply_stored(
             None,
             "docs",
             Some(&json!({ "transport": { "type": "http", "url": "${DOCS_URL}" } })),
         )
         .unwrap();
         assert_eq!(next["docs"]["transport"]["url"], json!("${DOCS_URL}"));
-        assert!(apply(
+        assert!(apply_stored(
             None,
             "docs",
             Some(&json!({ "transport": { "type": "http", "url": "ftp://example.com" } })),
@@ -519,32 +739,32 @@ mod tests {
     #[test]
     fn names_follow_t3_rules() {
         for bad in ["", "Files", "9lives", "has space", "dot.name", "t3-code", "t3-code-direct"] {
-            assert!(apply(None, bad, Some(&stdio("npx", &[], json!([])))).is_err(), "{bad}");
+            assert!(apply_stored(None, bad, Some(&stdio("npx", &[], json!([])))).is_err(), "{bad}");
         }
         let long = "a".repeat(NAME_MAX_CHARS + 1);
-        assert!(apply(None, &long, Some(&stdio("npx", &[], json!([])))).is_err());
-        assert!(apply(None, &"a".repeat(NAME_MAX_CHARS), Some(&stdio("npx", &[], json!([])))).is_ok());
+        assert!(apply_stored(None, &long, Some(&stdio("npx", &[], json!([])))).is_err());
+        assert!(apply_stored(None, &"a".repeat(NAME_MAX_CHARS), Some(&stdio("npx", &[], json!([])))).is_ok());
     }
 
     #[test]
     fn a_bad_transport_is_refused_with_its_reason() {
-        let missing_command = apply(None, "files", Some(&stdio("  ", &[], json!([])))).unwrap_err();
+        let missing_command = apply_stored(None, "files", Some(&stdio("  ", &[], json!([])))).unwrap_err();
         assert!(missing_command.contains("command"), "{missing_command}");
-        let no_url = apply(
+        let no_url = apply_stored(
             None,
             "docs",
             Some(&json!({ "transport": { "type": "http", "url": " " } })),
         )
         .unwrap_err();
         assert!(no_url.contains("URL"), "{no_url}");
-        let sse = apply(
+        let sse = apply_stored(
             None,
             "old",
             Some(&json!({ "transport": { "type": "sse", "url": "https://x.example" } })),
         )
         .unwrap_err();
         assert!(sse.contains("sse"), "{sse}");
-        let duplicate = apply(
+        let duplicate = apply_stored(
             None,
             "docs",
             Some(&json!({ "transport": { "type": "http", "url": "https://x.example",
@@ -552,7 +772,7 @@ mod tests {
         )
         .unwrap_err();
         assert!(duplicate.contains("twice"), "{duplicate}");
-        let empty_secret = apply(
+        let empty_secret = apply_stored(
             None,
             "files",
             Some(&stdio("npx", &[], json!([{ "name": "TOKEN", "value": "", "sensitive": true }]))),
@@ -563,16 +783,174 @@ mod tests {
 
     #[test]
     fn a_config_replaces_and_null_removes() {
-        let first = apply(None, "files", Some(&stdio("npx", &["-y", "one"], json!([])))).unwrap();
-        let edited = apply(
+        let first = apply_stored(None, "files", Some(&stdio("npx", &["-y", "one"], json!([])))).unwrap();
+        let edited = apply_stored(
             Some(&first),
             "files",
             Some(&stdio("node", &["server.js"], json!([]))),
         )
         .unwrap();
         assert_eq!(edited["files"]["transport"]["command"], json!("node"));
-        let removed = apply(Some(&edited), "files", None).unwrap();
+        let removed = apply_stored(Some(&edited), "files", None).unwrap();
         assert_eq!(removed, json!({}));
-        assert!(apply(Some(&removed), "files", None).is_err());
+        assert!(apply_stored(Some(&removed), "files", None).is_err());
+    }
+
+    #[test]
+    fn a_sensitive_value_leaves_the_row_and_only_the_session_sees_it() {
+        let (_dir, store) = temp_store();
+        let next = apply(
+            None,
+            "docs",
+            Some(&json!({ "transport": {
+                "type": "http",
+                "url": "https://mcp.example.com/mcp",
+                "headers": [
+                    { "name": "X-Tenant", "value": "acme" },
+                    { "name": "Authorization", "value": "Bearer sk-live-2f9c41", "sensitive": true },
+                ],
+            } })),
+            &store,
+        )
+        .unwrap();
+        assert_eq!(next["docs"]["transport"]["headers"][1]["value"], json!(""));
+        assert_eq!(
+            next["docs"]["transport"]["headers"][1]["valueRedacted"],
+            json!(true)
+        );
+        assert!(!next.to_string().contains("sk-live"), "{next}");
+        // Every client read is redacted, so the settings object a caller sees
+        // never holds the value.
+        let mut settings = json!({ "mcpServers": next });
+        redact_secrets(&mut settings);
+        assert!(!settings.to_string().contains("sk-live"), "{settings}");
+        assert_eq!(
+            configured(&settings)[0]["transport"]["headers"][1]["value"],
+            json!("")
+        );
+        // The session is where it materialises.
+        let servers = session_servers(&settings, &store);
+        assert_eq!(
+            servers[0]["headers"][0],
+            json!({ "name": "X-Tenant", "value": "acme" })
+        );
+        assert_eq!(
+            servers[0]["headers"][1],
+            json!({ "name": "Authorization", "value": "Bearer sk-live-2f9c41" })
+        );
+    }
+
+    #[test]
+    fn an_empty_redacted_row_keeps_the_stored_secret() {
+        let (_dir, store) = temp_store();
+        let first = apply(
+            None,
+            "files",
+            Some(&stdio(
+                "npx",
+                &[],
+                json!([{ "name": "TOKEN", "value": "s3cret", "sensitive": true }]),
+            )),
+            &store,
+        )
+        .unwrap();
+        // A dialog can only send back what the read path showed it.
+        let edited = apply(
+            Some(&first),
+            "files",
+            Some(&stdio(
+                "node",
+                &[],
+                json!([{ "name": "TOKEN", "value": "", "sensitive": true, "valueRedacted": true }]),
+            )),
+            &store,
+        )
+        .unwrap();
+        assert_eq!(edited["files"]["transport"]["env"][0]["value"], json!(""));
+        let servers = session_servers(&json!({ "mcpServers": edited }), &store);
+        assert_eq!(servers[0]["env"][0]["value"], json!("s3cret"));
+        // Empty without the mark is still refused: it is not a stored value.
+        assert!(
+            apply(
+                Some(&edited),
+                "files",
+                Some(&stdio(
+                    "node",
+                    &[],
+                    json!([{ "name": "TOKEN", "value": "", "sensitive": true }]),
+                )),
+                &store,
+            )
+            .is_err()
+        );
+    }
+
+    #[test]
+    fn removing_a_server_removes_its_secret() {
+        let (dir, store) = temp_store();
+        let name = secret_name(ENVIRONMENT, "docs", "header", "Authorization");
+        let first = apply(
+            None,
+            "docs",
+            Some(&json!({ "transport": { "type": "http",
+                "url": "https://mcp.example.com/mcp",
+                "headers": [{ "name": "Authorization", "value": "Bearer t", "sensitive": true }] } })),
+            &store,
+        )
+        .unwrap();
+        assert!(store.read(&name).is_some());
+        let removed = apply(Some(&first), "docs", None, &store).unwrap();
+        assert_eq!(removed, json!({}));
+        assert_eq!(store.read(&name), None);
+        assert!(
+            !dir.path()
+                .join(crate::mcp_secrets::DIRECTORY)
+                .join(format!("{name}.bin"))
+                .exists()
+        );
+    }
+
+    #[test]
+    fn a_rename_carries_the_value_across() {
+        let (_dir, store) = temp_store();
+        let first = apply(
+            None,
+            "docs",
+            Some(&json!({ "transport": { "type": "http",
+                "url": "https://mcp.example.com/mcp",
+                "headers": [{ "name": "Authorization", "value": "Bearer t", "sensitive": true }] } })),
+            &store,
+        )
+        .unwrap();
+        let renamed = apply(
+            Some(&first),
+            "docs2",
+            Some(&json!({
+                "storedAs": "docs",
+                "transport": { "type": "http", "url": "https://mcp.example.com/mcp",
+                    "headers": [{ "name": "Authorization", "value": "", "sensitive": true, "valueRedacted": true }] },
+            })),
+            &store,
+        )
+        .unwrap();
+        assert!(renamed.get("docs").is_none(), "{renamed}");
+        assert_eq!(
+            store.read(&secret_name(ENVIRONMENT, "docs", "header", "Authorization")),
+            None
+        );
+        let servers = session_servers(&json!({ "mcpServers": renamed }), &store);
+        assert_eq!(servers[0]["name"], json!("docs2"));
+        assert_eq!(servers[0]["headers"][0]["value"], json!("Bearer t"));
+    }
+
+    #[test]
+    fn a_redacted_row_whose_secret_is_missing_reaches_no_session() {
+        let (_dir, store) = temp_store();
+        let settings = json!({ "mcpServers": { "docs": { "enabled": true, "transport": {
+            "type": "http", "url": "https://mcp.example.com/mcp",
+            "headers": [{ "name": "Authorization", "value": "", "sensitive": true, "valueRedacted": true }],
+        } } } });
+        let servers = session_servers(&settings, &store);
+        assert_eq!(servers[0]["headers"], json!([]), "{servers:?}");
     }
 }

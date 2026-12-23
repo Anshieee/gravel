@@ -5639,3 +5639,38 @@ Suite after the last edit: 441 lib (439 passed, 2 ignored), 3 i18n, 140 http, 3
 desktop-local - all green, run as `cargo test --profile dev-fast --lib --tests`.
 Plain `cargo test` also builds `examples/table_scroll.rs`, which needs
 `--features desktop` and fails without it; that is pre-existing and unrelated.
+
+## The sensitive value has a store (Dec 23, run 36)
+
+**What changed.** A `sensitive` MCP variable no longer sits in the settings
+record. `src/mcp_secrets.rs` is the store upstream has: `<data dir>/secrets`,
+directory 0700, one file per value at 0600, written to a temp file in the same
+directory and renamed, named the way upstream's `mcpServerSecretName` names it
+(`mcp-env-<b64 server>-<env|header>-<b64 variable>`, base64url, no padding).
+`mcp_config::apply` takes the value out of the row and leaves
+`{ "value": "", "sensitive": true, "valueRedacted": true }`; `redact_secrets`
+runs on every merged settings read, so `GET /api/v1/settings`,
+`GET /api/v1/mcp/servers`, the settings page and the generic settings route
+never carry the value; `session_servers` materialises it from the store and
+drops a redacted row whose file is gone rather than sending an empty token. A
+row that comes back empty with the redacted mark keeps the stored value (the
+trap run 27 hit on provider instances), a rename carries `storedAs` so the value
+moves with it, and removing a server removes its files. The generic
+`POST /api/v1/settings` route with `mcpServers` goes through the same
+extraction, so it is not a way around the store.
+
+**The capture.** The same fake agent as run 35, under a real server on a fresh
+data dir: a stdio server and an http server whose `Authorization` header was
+saved sensitive through `POST /api/v1/mcp/servers`. `GET /api/v1/settings` and
+`GET /api/v1/mcp/servers` both show `value: ""` with `valueRedacted: true`, and
+neither body contains the value; the file is `0600` under `secrets/`; and the
+`session/new` the agent logged carries `{"name": "Authorization", "value":
+"Bearer sk-live-2f9c41"}`. Steps and frames: `/tmp/p36/capture.sh` and
+`/tmp/p36/received.jsonl` on the VM, disposable.
+
+**Left.** The settings page still shows an empty field rather than a "stored"
+placeholder for a redacted value; project-scoped servers (the
+`project-<b64 id>` owner segment) do not exist here, so the owner segment is
+always `env`; and the other drivers still inject nothing (previous section).
+
+Suite after the last edit: 448 lib passed (2 ignored), 3 main, 0 desktop-local, 141 http, 3 i18n - all green via `cargo test --profile dev-fast --lib --tests`.

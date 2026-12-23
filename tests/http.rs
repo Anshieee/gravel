@@ -24887,3 +24887,95 @@ async fn mcp_servers_are_stored_edited_removed_and_validated() -> Result<()> {
     assert_eq!(stored["mcpServers"], json!({}), "{stored}");
     Ok(())
 }
+
+/// A sensitive MCP variable lives in the secret store, not in the settings
+/// record: the settings read and the server list never show it, an empty
+/// redacted row keeps it, and removing the server removes its file.
+#[tokio::test]
+async fn a_sensitive_mcp_value_never_appears_in_a_settings_read() -> Result<()> {
+    let directory = tempfile::tempdir()?;
+    let store = Store::open(Path::new(":memory:"))?;
+    let server = Server::new(store.clone(), directory.path().join("wt"), None, None)?;
+    let router = server.router();
+
+    let saved = json_post(
+        &router,
+        "/api/v1/mcp/servers",
+        json!({"name": "search-gateway", "config": {"enabled": true, "transport": {
+            "type": "http",
+            "url": "https://mcp.example.com/mcp",
+            "headers": [
+                {"name": "X-Tenant", "value": "acme"},
+                {"name": "Authorization", "value": "Bearer sk-live-2f9c41", "sensitive": true},
+            ],
+        }}}),
+    )
+    .await?;
+    assert_eq!(saved.status(), StatusCode::OK, "{saved:?}");
+
+    // The record on disk is a pointer, not the value.
+    let stored = store.server_settings_json()?.expect("settings saved");
+    assert!(!stored.contains("sk-live"), "{stored}");
+    let stored: Value = serde_json::from_str(&stored)?;
+    assert_eq!(
+        stored["mcpServers"]["search-gateway"]["transport"]["headers"][1],
+        json!({"name": "Authorization", "value": "", "sensitive": true, "valueRedacted": true}),
+        "{stored}"
+    );
+
+    // Neither read shows it.
+    for route in ["/api/v1/settings", "/api/v1/mcp/servers"] {
+        let body = json_body(get(&router, route).await?).await?;
+        assert!(!body.to_string().contains("sk-live"), "{route}: {body}");
+    }
+    let settings = json_body(get(&router, "/api/v1/settings").await?).await?;
+    assert_eq!(
+        settings["mcpServers"]["search-gateway"]["transport"]["headers"][1]["valueRedacted"],
+        json!(true),
+        "{settings}"
+    );
+    let listed = json_body(get(&router, "/api/v1/mcp/servers").await?).await?;
+    assert_eq!(
+        listed["configured"][0]["transport"]["headers"][1]["value"],
+        json!(""),
+        "{listed}"
+    );
+
+    // The value is in the store, in its own private file.
+    let name = "mcp-env-c2VhcmNoLWdhdGV3YXk-header-QXV0aG9yaXphdGlvbg.bin";
+    let path = directory.path().join("secrets").join(name);
+    assert_eq!(std::fs::read_to_string(&path)?, "Bearer sk-live-2f9c41");
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        assert_eq!(std::fs::metadata(&path)?.permissions().mode() & 0o777, 0o600);
+    }
+
+    // A dialog sends the row back as it was shown: the stored secret stays.
+    let edited = json_post(
+        &router,
+        "/api/v1/mcp/servers",
+        json!({"name": "search-gateway", "config": {"enabled": true, "transport": {
+            "type": "http",
+            "url": "https://mcp.example.com/mcp",
+            "headers": [
+                {"name": "X-Tenant", "value": "acme"},
+                {"name": "Authorization", "value": "", "sensitive": true, "valueRedacted": true},
+            ],
+        }}}),
+    )
+    .await?;
+    assert_eq!(edited.status(), StatusCode::OK, "{edited:?}");
+    assert_eq!(std::fs::read_to_string(&path)?, "Bearer sk-live-2f9c41");
+
+    // Removing the server removes its secret file.
+    let removed = json_post(
+        &router,
+        "/api/v1/mcp/servers",
+        json!({"name": "search-gateway", "config": null}),
+    )
+    .await?;
+    assert_eq!(removed.status(), StatusCode::OK, "{removed:?}");
+    assert!(!path.exists(), "the secret file is gone with the server");
+    Ok(())
+}

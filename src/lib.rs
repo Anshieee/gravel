@@ -29,6 +29,7 @@ mod issue_tracker;
 mod local_servers;
 mod mcp;
 pub(crate) mod mcp_config;
+mod mcp_secrets;
 mod more_forges;
 mod onboarding;
 mod panels;

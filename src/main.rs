@@ -568,6 +568,7 @@ async fn serve(options: Serve, data_dir: &Path, token_file: &Path) -> Result<()>
         options.public_origin.as_deref(),
         token,
     )?;
+    server.set_data_dir(&data_dir);
     if options.mcp_delegation {
         server.enable_mcp_delegation()?;
     }

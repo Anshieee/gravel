@@ -14470,11 +14470,31 @@ fn t3_footer(
             .map(|secs| format!("last thread update {secs}s ago"))
             .unwrap_or_else(|| "no thread update yet".to_string());
         ui.label(RichText::new(last).size(type_scale::label()).color(pal.text_muted));
-        ui.label(
-            RichText::new("Threads update by polling the thread snapshot. T3 runs them on a live event stream; this build does not, so this is the connection the app actually has.")
-                .size(type_scale::label())
-                .color(pal.text_muted),
-        );
+        // The truth about how the transcript arrives, which changed when the
+        // client started subscribing to the thread's SSE route. Polling is no
+        // longer the transport: it is the watchdog after 12s of silence and the
+        // fallback while a stream is being retried, so the page says which of
+        // the two the open thread is actually on.
+        let stream = match (self.selected_thread, self.streamed_thread) {
+            (None, _) => "No thread is open, so no thread stream is held.".to_string(),
+            (Some(thread_id), Some(streamed)) if streamed == thread_id => {
+                "Live event stream attached to the open thread, as T3 holds one; the snapshot poll is the watchdog after 12s of silence."
+                    .to_string()
+            }
+            _ => {
+                let retry = self
+                    .stream_retry_at
+                    .map(|at| at.saturating_duration_since(Instant::now()).as_secs());
+                match retry {
+                    Some(secs) if secs > 0 => format!(
+                        "Live event stream reconnecting in {secs}s; the snapshot poll covers the gap."
+                    ),
+                    _ => "Live event stream attaching; the snapshot poll covers the gap."
+                        .to_string(),
+                }
+            }
+        };
+        ui.label(RichText::new(stream).size(type_scale::label()).color(pal.text_muted));
     }
 
     fn ui_settings_access(&mut self, ui: &mut egui::Ui, ctx: &egui::Context) {
@@ -20164,6 +20184,15 @@ fn t3_accent_button(ui: &mut egui::Ui, label: &str, pal: &t3_theme::Palette) -> 
             };
             let intent =
                 workbench::composer::intent(&self.desk.send_shortcut, &self.composer, chord, running);
+            // The decision itself, under the same opt-in the send path uses:
+            // which shortcut the composer is actually reading, which chord the
+            // frame saw, and what came out of them.
+            if std::env::var_os("GRAVEL_SEND_PROBE").is_some() {
+                eprintln!(
+                    "key probe: shortcut={} modifier={modifier} shift={shift} alt={alt} running={running} intent={intent:?}",
+                    self.desk.send_shortcut
+                );
+            }
             let alternate = match intent {
                 // `Next` is a send that would then advance to the next thread;
                 // this build has no next-thread surface, so the send happens and

@@ -1,5 +1,59 @@
 # Handover
 
+## Run 46 (Dec 23, ~03:50 UTC): the shortcut question settled, and Connect says what it does
+
+**Picking the send shortcut by clicking the dropdown is not a stale read.** Three
+drives picked `Ctrl + Enter always` through Settings > Chat in the session they
+then typed in, and the composer's own probe read the new value the moment the
+click landed: plain Enter came out `shortcut=mod-enter modifier=false
+intent=None` (it broke the line, nothing sent) and Ctrl+Enter came out
+`modifier=true intent=Some(Foreground)` and sent (`click path three`, `probe
+decision`, `fast chord` on thread 1 of 54760, each steering the live run as
+`behavior=steer alternate=false running=true steer=true`). The page's own
+Follow-ups sentence flipped to `Ctrl + Shift + Enter` in the same frame, and
+`$XDG_DATA_HOME/workbench/desktop-settings.json` holds `mod-enter` afterwards.
+
+**Why one earlier attempt did not send, and what now makes that attributable.**
+Two harness facts, both fixed in `scripts/parity/click.py`:
+
+* `click:"Ctrl + Enter always"` used to crash the driver: a `+` in a step is the
+  click-offset syntax, so the label's own plus was read as `+ Enter always` and
+  the float parse threw. The suffix now counts as an offset only when it parses
+  as `dx,dy`.
+* `xdotool key ctrl+Return` presses and releases both keys in one batch. A slow
+  frame can process the pair together and see Enter with Ctrl already up, and
+  the app then correctly reads a plain Enter - under `mod-enter` that is a
+  newline, not a send. Run 45's failing drive ran while the test suite was
+  compiling on the same two cores, which is exactly when frames get that slow.
+  The driver now has `slowkey:ctrl+Return`, which holds the modifier across two
+  frames, and both chords are used deliberately: the fast one to reproduce the
+  artifact, the slow one to drive the behaviour.
+
+**The probe names the decision.** Under `GRAVEL_SEND_PROBE` the key handler now
+prints `key probe: shortcut=<mode> modifier=<m> shift=<s> alt=<a>
+running=<r> intent=<i>` before it acts, so a future "did not send" is a line of
+evidence rather than an anecdote.
+
+**`click.py --home-root`** pins one HOME/XDG tree across runs (the launch root is
+printed either way). Without it a setting picked in the UI dies with the run,
+because each run gets a fresh tempdir - which is why run 45 had to seed the file
+before launch. `log:probe` and `log:evt` now filter the app's stderr by kind.
+
+**Connect and streaming (unit 6) told a lie, now corrected.** The Live updates
+panel said "Threads update by polling the thread snapshot... this build does
+not [run a stream]", which stopped being true when the client began subscribing
+to `GET /api/v1/threads/{id}/events`. It now reports the transport the open
+thread is actually on - `Live event stream attached to the open thread, as T3
+holds one; the snapshot poll is the watchdog after 12s of silence` - or the
+reconnect countdown with the poll covering the gap, or "no thread is open".
+Driven with thread 1 open and the page captured.
+
+**Re-stamp: 9 of 18, unchanged.** Composer (2) stays partial - every behaviour in
+its row is driven, but five named T3 behaviours have no surface here and two of
+those are structural (send-and-advance-to-next-thread, the queued-message
+chord). Connect and streaming (6) stays partial for the hosted-account link.
+Partial: 2, 3, 5, 6, 8, 15. Server-only: 16. Absent: 9.
+
 ## Run 45 (Dec 23, ~03:20 UTC): the transcript fix lands, the composer driven
 
 **Committed: the transcript fix.** The full suite went green on the tree run 44

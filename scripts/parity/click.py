@@ -123,9 +123,15 @@ class Driver:
 
     # ---------------------------------------------------------------- app
     def launch(self):
-        root = tempfile.mkdtemp(prefix="click-")
+        # A setting picked in the UI only survives into another run if both runs
+        # see the same HOME/XDG tree, so --home-root pins one instead of the
+        # fresh tempdir a single run gets. The root is printed either way: the
+        # desktop settings a run writes live under its XDG_DATA_HOME, and a
+        # drive that needs to read them back needs the path.
+        root = self.args.home_root or tempfile.mkdtemp(prefix="click-")
         for sub in ("home", "cfg", "data", "cache"):
             os.makedirs(os.path.join(root, sub), exist_ok=True)
+        print("launch root", root, flush=True)
         env = dict(
             os.environ,
             DISPLAY=self.display,
@@ -349,8 +355,15 @@ class Driver:
                     value = value[:-1]
                 dx = dy = 0.0
                 if "+" in value:
-                    value, _, off = value.rpartition("+")
-                    dx, dy = [float(v) for v in off.split(",")]
+                    # `label+dx,dy` is a click offset, but T3's own option
+                    # labels contain a plus ("Ctrl + Enter always"), so the
+                    # suffix only counts as an offset when it parses as one.
+                    label_part, _, off = value.rpartition("+")
+                    try:
+                        dx, dy = [float(v) for v in off.split(",")]
+                        value = label_part
+                    except ValueError:
+                        dx = dy = 0.0
                 idx = 0
                 if "@" in value:
                     value, _, n = value.rpartition("@")
@@ -396,6 +409,25 @@ class Driver:
                 time.sleep(0.6)
                 print("key %r" % value, flush=True)
                 self.shot("after-key-%s" % value.lower())
+            elif kind == "slowkey":
+                # A chord whose modifier has to be down in a frame of its own:
+                # `key ctrl+Return` presses and releases both inside one X
+                # event batch, so the app can see Enter with Ctrl already up
+                # and read a plain Enter. This holds the modifier across two
+                # frames, which is what a person's hand does.
+                parts = value.split("+")
+                mods, last = parts[:-1], parts[-1]
+                for mod in mods:
+                    self.xdo("keydown", mod)
+                    time.sleep(0.2)
+                time.sleep(0.2)
+                self.xdo("key", last)
+                time.sleep(0.3)
+                for mod in reversed(mods):
+                    self.xdo("keyup", mod)
+                    time.sleep(0.2)
+                print("slowkey %r" % value, flush=True)
+                self.shot("after-slowkey-%s" % re.sub(r"[^a-z0-9]+", "-", value.lower()).strip("-"))
             elif kind == "wheel":
                 button = "5" if int(value) >= 0 else "4"
                 for _ in range(abs(int(value))):
@@ -408,8 +440,11 @@ class Driver:
                 self.xdo("mousemove", "--window", str(self.win), str(x), str(y))
                 time.sleep(0.4)
             elif kind == "log":
+                # log:evt for the input trace, log:probe for the app's own
+                # send decisions, bare log: for both.
+                want = [value] if value else ["evt", "probe"]
                 with self.lock:
-                    tail = [l for l in self.log if "evt" in l][-25:]
+                    tail = [l for l in self.log if any(w in l for w in want)][-25:]
                 print("event trace (%d lines):" % len(tail), flush=True)
                 for line in tail:
                     print("   ", line[:180], flush=True)
@@ -450,6 +485,11 @@ def main():
         help="tesseract confidence floor; hint text is low contrast, so a field\'s placeholder needs a lower one",
     )
     p.add_argument("--settle", type=float, default=3.0)
+    p.add_argument(
+        "--home-root",
+        default=None,
+        help="reuse one HOME/XDG tree across runs, so a setting picked in the UI survives a relaunch (default: a fresh tempdir per run)",
+    )
     p.add_argument("--hash-file", default=None, help="refuse to capture if the binary no longer matches this file")
     args = p.parse_args()
 

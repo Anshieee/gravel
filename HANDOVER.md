@@ -32,6 +32,22 @@ closes the popup with the same fill and a hairline border; the Follow-ups popup
 opens the same way around `Steer`. Screenshots `r47a-step06-s3.png` and
 `r47b-step08-b3.png`.
 
+**The `@` menu walks the tree now.** It used to list the thread's root and
+stop there: directories were filtered out, so a file in a subfolder could not
+be mentioned at all. `Command::Files` carries a `path` now, `get_file_entries`
+asks the route for it (the route always took one), and the menu splits the
+typed token at its last `/`: everything up to and including that slash is the
+directory to list, the rest filters names. Directories are drawn with a
+trailing slash, picking one writes `@<dir>/` back into the composer and hands
+focus to the editor so the next level is listed at once, and picking a file
+writes `@<path> ` as before. Names starting with `.` are left out, which is why
+`.git` does not appear beside `src/`. Driven on thread 1 of 54760 with a
+`src/` added to its workspace: `@` lists `src/` beside the three files,
+`@src/` lists `src/lib.rs` and `src/main.rs`, clicking `src/` leaves the
+composer at `@src/` with that list under it, and clicking `src/lib.rs` leaves
+`@src/lib.rs`. Screenshots `r47d-step06-u2.png`, `r47f-step05-w1.png`,
+`r47f-step07-w2.png`.
+
 **The same state is shared.** `widgets.open` is also what egui's menu buttons
 paint with while their menu is open (`egui/src/menu.rs`), so the File/View menu
 buttons and the five chevron menu buttons (`chevron_menu_button`: model, access,

@@ -1864,6 +1864,9 @@ enum Command {
         origin: Url,
         token: Option<String>,
         thread_id: i64,
+        /// Empty for the thread's root listing, otherwise the directory the
+        /// composer's `@` token has walked into.
+        path: String,
     },
     /// The skill catalogue (`GET /api/v1/skills`), read when the composer's `$`
     /// menu is first opened.
@@ -2071,6 +2074,7 @@ enum Msg {
     McpServerSaved(std::result::Result<serde_json::Value, String>),
     Files {
         thread_id: i64,
+        path: String,
         result: std::result::Result<Vec<FileEntryData>, String>,
     },
     Snapshot {
@@ -2514,10 +2518,13 @@ fn spawn_command(
                 origin,
                 token,
                 thread_id,
+                path,
             } => {
-                let result = get_file_entries(&client, &origin, token.as_deref(), thread_id).await;
+                let result =
+                    get_file_entries(&client, &origin, token.as_deref(), thread_id, &path).await;
                 Msg::Files {
                     thread_id,
+                    path,
                     result: result.map_err(|error| format!("{error:#}")),
                 }
             }
@@ -4045,8 +4052,9 @@ async fn get_file_entries(
     origin: &Url,
     token: Option<&str>,
     thread_id: i64,
+    path: &str,
 ) -> Result<Vec<FileEntryData>> {
-    match get_file_content(client, origin, token, thread_id, "", false).await? {
+    match get_file_content(client, origin, token, thread_id, path, false).await? {
         FileContentData::Directory { entries } => Ok(entries),
         FileContentData::File { .. } => Ok(Vec::new()),
     }
@@ -5530,6 +5538,10 @@ struct DesktopApp {
     composer_files_list: Vec<FileEntryData>,
     composer_files_thread: Option<i64>,
     composer_files_fetched: bool,
+    /// The listing behind the `@` menu once the typed path walks into a
+    /// directory, and which directory that listing is for.
+    composer_files_sub: Vec<FileEntryData>,
+    composer_files_sub_dir: String,
     /// The thread whose terminal stream is open, if any.
     streamed_terminal: Option<i64>,
     terminal_retry_at: Option<Instant>,
@@ -5853,6 +5865,8 @@ impl DesktopApp {
             composer_files_list: Vec::new(),
             composer_files_thread: None,
             composer_files_fetched: false,
+            composer_files_sub: Vec::new(),
+            composer_files_sub_dir: String::new(),
             streamed_terminal: None,
             terminal_retry_at: None,
             terminal_generation: std::sync::Arc::new(std::sync::atomic::AtomicU64::new(0)),
@@ -7748,12 +7762,22 @@ impl DesktopApp {
                         ctx.request_repaint();
                     }
                 }
-                Msg::Files { thread_id, result } => {
+                Msg::Files {
+                    thread_id,
+                    path,
+                    result,
+                } => {
                     self.pending.remove("files");
-                    self.composer_files_fetched = true;
-                    self.composer_files_thread = Some(thread_id);
                     match result {
-                        Ok(entries) => self.composer_files_list = entries,
+                        Ok(entries) if path.is_empty() => {
+                            self.composer_files_fetched = true;
+                            self.composer_files_thread = Some(thread_id);
+                            self.composer_files_list = entries;
+                        }
+                        Ok(entries) => {
+                            self.composer_files_sub_dir = path;
+                            self.composer_files_sub = entries;
+                        }
                         Err(message) => self.set_error(message),
                     }
                 }
@@ -19420,6 +19444,7 @@ fn t3_accent_button(ui: &mut egui::Ui, label: &str, pal: &t3_theme::Palette) -> 
                     origin,
                     token: self.token.clone(),
                     thread_id,
+                    path: String::new(),
                 },
             );
         }
@@ -19516,31 +19541,59 @@ fn t3_accent_button(ui: &mut egui::Ui, label: &str, pal: &t3_theme::Palette) -> 
                 return;
             }
         }
+        if self.composer_files_thread != Some(thread_id) {
+            self.composer_files_sub.clear();
+            self.composer_files_sub_dir.clear();
+        }
         if (!self.composer_files_fetched || self.composer_files_thread != Some(thread_id))
             && !self.busy("files")
+            && let Some(origin) = self.origin.clone()
         {
-            if let Some(origin) = self.origin.clone() {
-                self.pending.insert("files");
-                self.spawn(
-                    ctx,
-                    Command::Files {
-                        origin,
-                        token: self.token.clone(),
-                        thread_id,
-                    },
-                );
-            }
+            self.pending.insert("files");
+            self.spawn(
+                ctx,
+                Command::Files {
+                    origin,
+                    token: self.token.clone(),
+                    thread_id,
+                    path: String::new(),
+                },
+            );
         }
         let query = query.to_lowercase();
-        let matches: Vec<FileEntryData> = self
-            .composer_files_list
+        // T3's `@` menu walks the tree: everything up to and including the last
+        // `/` names the directory to list, and the part after it filters what is
+        // in there. A typed path the menu has not read yet is fetched the way
+        // the root listing is.
+        let (dir, leaf) = match query.rfind('/') {
+            Some(index) => (query[..=index].to_owned(), query[index + 1..].to_owned()),
+            None => (String::new(), query.clone()),
+        };
+        if !dir.is_empty()
+            && self.composer_files_sub_dir != dir
+            && !self.busy("files")
+            && let Some(origin) = self.origin.clone()
+        {
+            self.pending.insert("files");
+            self.spawn(
+                ctx,
+                Command::Files {
+                    origin,
+                    token: self.token.clone(),
+                    thread_id,
+                    path: dir.clone(),
+                },
+            );
+        }
+        let listing = if dir.is_empty() {
+            &self.composer_files_list
+        } else {
+            &self.composer_files_sub
+        };
+        let matches: Vec<FileEntryData> = listing
             .iter()
-            .filter(|entry| !entry.directory)
-            .filter(|entry| {
-                query.is_empty()
-                    || entry.path.to_lowercase().contains(&query)
-                    || entry.name.to_lowercase().contains(&query)
-            })
+            .filter(|entry| !entry.name.starts_with('.'))
+            .filter(|entry| leaf.is_empty() || entry.name.to_lowercase().contains(&leaf))
             .take(8)
             .cloned()
             .collect();
@@ -19548,7 +19601,7 @@ fn t3_accent_button(ui: &mut egui::Ui, label: &str, pal: &t3_theme::Palette) -> 
             return;
         }
         let pal = t3_theme::palette();
-        let mut picked: Option<String> = None;
+        let mut picked: Option<(String, bool)> = None;
         let height = 12.0 + matches.len() as f32 * 22.0;
         let area = egui::Area::new(egui::Id::new("composer_files_menu"))
             .order(egui::Order::Foreground)
@@ -19562,16 +19615,21 @@ fn t3_accent_button(ui: &mut egui::Ui, label: &str, pal: &t3_theme::Palette) -> 
                     .show(ui, |ui| {
                         ui.set_min_width(320.0);
                         for entry in &matches {
+                            let label = if entry.directory {
+                                format!("{}/", entry.name)
+                            } else {
+                                entry.path.clone()
+                            };
                             let response = ui.add(
                                 egui::Button::new(
-                                    RichText::new(&entry.path).size(type_scale::meta()).color(pal.text),
+                                    RichText::new(label).size(type_scale::meta()).color(pal.text),
                                 )
                                 .fill(Color32::TRANSPARENT)
                                 .stroke(egui::Stroke::NONE)
                                 .min_size(egui::vec2(ui.available_width(), 0.0)),
                             );
                             if response.clicked() {
-                                picked = Some(entry.path.clone());
+                                picked = Some((entry.path.clone(), entry.directory));
                             }
                         }
                     });
@@ -19579,14 +19637,30 @@ fn t3_accent_button(ui: &mut egui::Ui, label: &str, pal: &t3_theme::Palette) -> 
         ctx.data_mut(|d| {
             d.insert_temp(egui::Id::new("composer_files_menu_rect"), area.response.rect)
         });
-        if let Some(path) = picked {
-            let rest = self.composer[start..].to_owned();
-            let after = rest
-                .find(char::is_whitespace)
-                .map_or_else(String::new, |index| rest[index..].to_owned());
-            self.composer = format!("{}{}@{path}{}", &self.composer[..start], "", after);
-            if !self.composer.ends_with(' ') && after.is_empty() {
-                self.composer.push(' ');
+        if let Some((path, directory)) = picked {
+            if directory {
+                // A directory is a step, not a choice: it stays inside the
+                // token with a trailing slash so the menu lists what is under
+                // it, the way T3's `@` picker walks down.
+                self.composer =
+                    format!("{}@{}", &self.composer[..start], path.trim_end_matches('/'));
+                if !self.composer.ends_with('/') {
+                    self.composer.push('/');
+                }
+                // The click landed outside the editor, so the editor lost focus
+                // and the menu's focus gate would close it on the next frame.
+                // Hand the focus back: the walk down should end with the next
+                // level listed, not with an empty menu.
+                self.composer_focus = true;
+            } else {
+                let rest = self.composer[start..].to_owned();
+                let after = rest
+                    .find(char::is_whitespace)
+                    .map_or_else(String::new, |index| rest[index..].to_owned());
+                self.composer = format!("{}{}@{path}{}", &self.composer[..start], "", after);
+                if !self.composer.ends_with(' ') && after.is_empty() {
+                    self.composer.push(' ');
+                }
             }
         }
     }

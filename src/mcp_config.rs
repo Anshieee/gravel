@@ -581,7 +581,13 @@ pub(crate) fn ingest_settings(
         if incoming.contains_key(&name) {
             continue;
         }
-        accumulated = apply(Some(&accumulated), &name, None, secrets)?;
+        // The server is gone from the incoming record: take its secrets with it.
+        // It is not in `accumulated`, so this cannot go through `apply` (that
+        // refuses a removal of a server the record does not hold).
+        let transport = current
+            .and_then(|current| current.get(&name))
+            .and_then(|row| row.get("transport"));
+        remove_server_secrets(secrets, &name, transport);
     }
     *next = accumulated;
     Ok(())

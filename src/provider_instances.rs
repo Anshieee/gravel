@@ -62,10 +62,7 @@ fn stored_map(app: &App) -> Result<Map<String, Value>, String> {
 fn save_map(app: &App, map: &Map<String, Value>) -> Result<(), String> {
     let mut stored = crate::ws::stored_server_settings(app)?;
     stored.insert("providerInstances".to_string(), Value::Object(map.clone()));
-    let text = serde_json::to_string(&Value::Object(stored)).map_err(|error| error.to_string())?;
-    app.store
-        .set_server_settings_json(&text)
-        .map_err(|error| error.to_string())
+    crate::ws::save_server_settings(app, &mut stored)
 }
 
 /// The environment an instance asks its driver to run with.

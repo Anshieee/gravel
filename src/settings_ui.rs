@@ -1329,10 +1329,7 @@ pub(crate) fn persist_language_setting(app: &App, language: &str) -> Result<(), 
         None => serde_json::Map::new(),
     };
     stored.insert("language".to_string(), Value::String(language.to_string()));
-    let text = serde_json::to_string(&Value::Object(stored)).map_err(|error| error.to_string())?;
-    app.store
-        .set_server_settings_json(&text)
-        .map_err(|error| error.to_string())
+    crate::ws::save_server_settings(app, &mut stored)
 }
 
 /// Catalog locale for a web request: cookie setting, then stored server

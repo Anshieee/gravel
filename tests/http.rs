@@ -24711,6 +24711,108 @@ async fn terminal_close_keep_history_serves_the_final_scrollback() -> Result<()>
     Ok(())
 }
 
+/// `server.updateSettings` is the other route into the same record, and it used
+/// to write whatever a client sent straight into the blob. A sensitive MCP value
+/// goes to the secret store from here too, so the stored record and both reads
+/// stay redacted whichever route carried the write.
+#[tokio::test]
+async fn update_settings_route_keeps_a_secret_out_of_the_settings_blob() -> Result<()> {
+    use futures_util::{SinkExt as _, StreamExt as _};
+
+    let directory = tempfile::tempdir()?;
+    let store = Store::open(Path::new(":memory:"))?;
+    store.add_project(directory.path().to_str().unwrap(), "Demo")?;
+    let server = Server::new(
+        store.clone(),
+        directory.path().join("worktrees"),
+        None,
+        None,
+    )?;
+    let router = server.router();
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
+    let addr = listener.local_addr()?;
+    let serve_router = server.router();
+    let serve = tokio::spawn(async move {
+        let _ = axum::serve(listener, serve_router).await;
+    });
+
+    let (mut socket, _) =
+        tokio_tungstenite::connect_async(format!("ws://{addr}/ws?orchestrationProtocol=2")).await?;
+    type ClientSocket = tokio_tungstenite::WebSocketStream<
+        tokio_tungstenite::MaybeTlsStream<tokio::net::TcpStream>,
+    >;
+    async fn recv_json(socket: &mut ClientSocket) -> Result<Value> {
+        let message = tokio::time::timeout(Duration::from_secs(10), socket.next())
+            .await?
+            .expect("frame")?;
+        Ok(serde_json::from_str(&message.into_text()?)?)
+    }
+    async fn send_json(socket: &mut ClientSocket, value: Value) -> Result<()> {
+        socket
+            .send(tokio_tungstenite::tungstenite::Message::Text(
+                value.to_string().into(),
+            ))
+            .await?;
+        Ok(())
+    }
+
+    send_json(
+        &mut socket,
+        json!({"_tag": "Request", "id": 1, "tag": "server.updateSettings", "payload": {"patch": {
+            "mcpServers": {"dialogs": {"enabled": true, "transport": {
+                "type": "stdio",
+                "command": "npx",
+                "args": ["-y", "server-filesystem"],
+                "env": [{"name": "API_TOKEN", "value": "tok-123", "sensitive": true}],
+            }}}
+        }}, "headers": []}),
+    )
+    .await?;
+    let reply = recv_json(&mut socket).await?;
+    assert!(!reply.to_string().contains("tok-123"), "{reply}");
+    assert_eq!(
+        reply["exit"]["value"]["mcpServers"]["dialogs"]["transport"]["env"][0]["valueRedacted"],
+        json!(true),
+        "{reply}"
+    );
+    drop(socket);
+
+    // The blob holds the redacted row, not the value.
+    let stored = store.server_settings_json()?.expect("settings saved");
+    assert!(!stored.contains("tok-123"), "{stored}");
+    let parsed: Value = serde_json::from_str(&stored)?;
+    assert_eq!(
+        parsed["mcpServers"]["dialogs"]["transport"]["env"][0],
+        json!({"name": "API_TOKEN", "value": "", "sensitive": true, "valueRedacted": true}),
+        "{stored}"
+    );
+
+    // The value is in its own private file.
+    let secrets = directory.path().join("secrets");
+    let files: Vec<std::path::PathBuf> = std::fs::read_dir(&secrets)?
+        .map(|entry| entry.map(|entry| entry.path()))
+        .collect::<std::io::Result<Vec<_>>>()?;
+    assert_eq!(files.len(), 1, "{files:?}");
+    assert_eq!(std::fs::read_to_string(&files[0])?, "tok-123");
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        assert_eq!(
+            std::fs::metadata(&files[0])?.permissions().mode() & 0o777,
+            0o600
+        );
+    }
+
+    // Neither read shows it.
+    for route in ["/api/v1/settings", "/api/v1/mcp/servers"] {
+        let body = json_body(get(&router, route).await?).await?;
+        assert!(!body.to_string().contains("tok-123"), "{route}: {body}");
+    }
+
+    serve.abort();
+    Ok(())
+}
+
 /// Settings > MCP's write half: the environment's own servers are stored in the
 /// settings record T3 uses (`mcpServers`, each with `enabled` and `transport`),
 /// added, edited and removed through `POST /api/v1/mcp/servers`, and read back

@@ -2543,11 +2543,7 @@ async fn mcp_server_write_json(
     )
     .map_err(ApiError::bad)?;
     stored.insert("mcpServers".to_string(), next);
-    let text = serde_json::to_string(&serde_json::Value::Object(stored))
-        .map_err(|error| ApiError::bad(error.to_string()))?;
-    app.store
-        .set_server_settings_json(&text)
-        .map_err(|error| ApiError::bad(error.to_string()))?;
+    crate::ws::save_server_settings(&app, &mut stored).map_err(ApiError::bad)?;
     let settings = crate::ws::merged_server_settings(&app).map_err(ApiError::bad)?;
     Ok(Json(serde_json::json!({
         "configured": crate::mcp_config::configured(&settings),
@@ -4034,19 +4030,10 @@ async fn server_settings_write_json(
         .map_err(|error| ApiError::bad(error.to_string()))?
         .and_then(|text| serde_json::from_str(&text).ok())
         .unwrap_or_default();
-    let mut value = patch.value;
-    if patch.key.trim() == "mcpServers" {
-        // The same extraction as the MCP route: a sensitive value written
-        // through the generic settings route still goes to the store.
-        crate::mcp_config::ingest_settings(stored.get("mcpServers"), &mut value, &app.secrets())
-            .map_err(ApiError::bad)?;
-    }
-    stored.insert(patch.key.trim().to_string(), value);
-    let text = serde_json::to_string(&serde_json::Value::Object(stored))
-        .map_err(|error| ApiError::bad(error.to_string()))?;
-    app.store
-        .set_server_settings_json(&text)
-        .map_err(|error| ApiError::bad(error.to_string()))?;
+    stored.insert(patch.key.trim().to_string(), patch.value);
+    // The same gate as every other route: a sensitive MCP value written through
+    // the generic settings route still goes to the store, never to the blob.
+    crate::ws::save_server_settings(&app, &mut stored).map_err(ApiError::bad)?;
     let settings = crate::ws::merged_server_settings(&app).map_err(ApiError::bad)?;
     Ok(Json(settings))
 }

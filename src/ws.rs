@@ -5957,10 +5957,7 @@ fn mirror_project_settings(
         "projectSettingsOverrides".to_string(),
         Value::Object(overrides),
     );
-    let text = serde_json::to_string(&Value::Object(stored)).map_err(|e| e.to_string())?;
-    app.store
-        .set_server_settings_json(&text)
-        .map_err(|error| error.to_string())
+    save_server_settings(app, &mut stored)
 }
 
 pub(crate) async fn projects_mutate(app: &App, payload: &Value) -> Result<Value, String> {
@@ -8400,6 +8397,28 @@ pub(crate) fn stored_server_settings(
     }
 }
 
+/// The one write path for the server-settings record. Every route persists
+/// through here - the `server.updateSettings` RPC, the HTTP settings and MCP
+/// routes, the settings page, provider instances, workflows, keybindings and
+/// the device service - so a sensitive MCP value cannot reach the settings blob
+/// whichever route carried it: `ingest_settings` moves the value into the secret
+/// store and leaves the redacted row behind, the shape upstream's
+/// `updateSettings` writes. A row that still holds a raw value (written before
+/// this gate existed) is healed by the next write.
+pub(crate) fn save_server_settings(
+    app: &App,
+    stored: &mut serde_json::Map<String, Value>,
+) -> Result<(), String> {
+    if let Some(next) = stored.get_mut("mcpServers").filter(|next| next.is_object()) {
+        let previous = stored_server_settings(app)?.get("mcpServers").cloned();
+        crate::mcp_config::ingest_settings(previous.as_ref(), next, &app.secrets())?;
+    }
+    let text = serde_json::to_string(&Value::Object(stored.clone())).map_err(|e| e.to_string())?;
+    app.store
+        .set_server_settings_json(&text)
+        .map_err(|error| error.to_string())
+}
+
 pub(crate) fn merged_server_settings(app: &App) -> Result<Value, String> {
     let mut merged = default_server_settings();
     for (key, value) in stored_server_settings(app)? {
@@ -8789,10 +8808,7 @@ pub(crate) async fn server_update_settings(app: &App, payload: &Value) -> Result
         .ok_or_else(|| "patch required".to_string())?;
     let mut stored = stored_server_settings(app)?;
     apply_settings_patch(&mut stored, patch);
-    let text = serde_json::to_string(&Value::Object(stored)).map_err(|e| e.to_string())?;
-    app.store
-        .set_server_settings_json(&text)
-        .map_err(|error| error.to_string())?;
+    save_server_settings(app, &mut stored)?;
     let merged = merged_server_settings(app)?;
     // Sparse wire reply (upstream): only when the client proves its
     // defaults match ours via the compiled digest.
@@ -13183,10 +13199,7 @@ pub(crate) fn stored_cleanup_report(app: &App) -> Option<Value> {
 fn persist_cleanup_report(app: &App, report: &Value) -> Result<(), String> {
     let mut stored = stored_server_settings(app)?;
     stored.insert("__storage_cleanup_report".to_string(), report.clone());
-    let text = serde_json::to_string(&Value::Object(stored)).map_err(|e| e.to_string())?;
-    app.store
-        .set_server_settings_json(&text)
-        .map_err(|error| error.to_string())
+    save_server_settings(app, &mut stored)
 }
 
 pub(crate) async fn run_storage_cleanup(app: &App) -> Result<Value, String> {
@@ -14946,10 +14959,7 @@ fn rule_identity(rule: &Value) -> (String, String, String) {
 fn persist_keybindings(app: &App, rules: Vec<Value>) -> Result<Value, String> {
     let mut stored = stored_server_settings(app)?;
     stored.insert("__keybindings".to_string(), Value::Array(rules));
-    let text = serde_json::to_string(&Value::Object(stored)).map_err(|e| e.to_string())?;
-    app.store
-        .set_server_settings_json(&text)
-        .map_err(|error| error.to_string())?;
+    save_server_settings(app, &mut stored)?;
     Ok(json!({
         "keybindings": keybindings_value(app),
         "issues": [],
@@ -18544,10 +18554,7 @@ pub(crate) fn device_persist_prefs(
             "onboardingCompleted": prefs.onboarding_completed,
         }),
     );
-    let text = Value::Object(stored).to_string();
-    app.store
-        .set_server_settings_json(&text)
-        .map_err(|error| error.to_string())
+    save_server_settings(app, &mut stored)
 }
 
 fn device_service_state_value(app: &App) -> Value {

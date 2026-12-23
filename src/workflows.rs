@@ -258,10 +258,7 @@ pub(crate) fn set_enabled(app: &App, on: bool) -> Result<(), String> {
         _ => serde_json::Map::new(),
     };
     object.insert("workflowsEnabled".to_string(), Value::Bool(on));
-    let text = serde_json::to_string(&Value::Object(object)).map_err(|error| error.to_string())?;
-    app.store
-        .set_server_settings_json(&text)
-        .map_err(|error| error.to_string())
+    crate::ws::save_server_settings(app, &mut object)
 }
 
 fn directory_string(directory: &Path) -> String {

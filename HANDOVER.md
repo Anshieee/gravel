@@ -5843,3 +5843,60 @@ worktree of the project, only in the managed layout, only when it is clean,
 with a five-minute timeout; a dirty one is kept and logged. `worktreePath` on
 the thread record was already right. Three tests pin the layout and reuse, the
 setup script plus recreate, and the removal rules.
+
+## Run 41-42 (Dec 23, 01:40-02:30 UTC): one write path, four proofs, and the shared-branch rule
+
+**One write path (commit c1f5cb8, 7 files +144/-51).** The settings RPC behind
+the settings page merged a patch straight into the stored blob, so a sensitive
+MCP value written that way landed with no secret store behind it; the leak seen
+in situ was worse still, because the fixture's server had been started from a
+build older than the store and had no redaction at all. Every writer of the
+record now goes through `ws::save_server_settings` (the `server.updateSettings`
+RPC, the HTTP settings and MCP routes, the settings page, provider instances,
+workflows, keybindings, the cleanup report, the device service), so the ingest
+gate runs first and no route can carry a value into the blob.
+`ingest_settings` drops a removed server's secrets instead of orphaning them -
+and that exposed a latent 400: removal refused a name the new record no longer
+held.
+
+**The four proofs (`/tmp/proof42.sh`):** the save reply carries no value and the
+row reads back `valueRedacted`; `GET /api/v1/settings` and
+`GET /api/v1/mcp/servers` carry the value nowhere; the `server_settings` blob
+holds no value while `/tmp/p40/server/secrets/mcp-env-...-QXV0aG9yaXphdGlvbg.bin`
+is 0600 and holds `Bearer sk-run40-proof`; the `session/new` frame the fake agent
+receives carries `Authorization: Bearer sk-run40-proof`. Pixels on :193:
+`/tmp/cap/sec5-step13-typed.png` (Add MCP server, DEMO_TOKEN masked) and
+`/tmp/cap/sec6-step05-savedfield.png` (Settings > MCP > Edit, "Saved. Type to
+replace it.").
+
+The staged `/tmp/proof40.sh` could not run: its token was 32 base64 characters
+where `main.rs` wants 64 hex, and `WORKBENCH_ACP_COMMAND` is one argv[0] with no
+shell, so the fake agent needs `WORKBENCH_ACP_COMMAND=/usr/bin/python3` with
+`WORKBENCH_ACP_ARGS` as a JSON array.
+
+**Worktrees (commit 0709003), and the shared-branch answer.** A thread on a
+branch gets `<root>/<repo>/<branch>`; a second thread on the same branch reuses
+it; a turn whose worktree is gone recreates it and runs the project's
+`runOnWorktreeCreate` scripts; deletion removes only a clean linked worktree in
+the managed layout, with a five-minute timeout. Run 41 left one behaviour open:
+deleting one of two threads on a branch removed the worktree the other thread
+was still on. Upstream keeps it. `getOrphanedWorktreePathForThread`
+(`/tmp/t3src/apps/web/src/worktreeCleanup.ts`) answers a path only when no other
+thread and no project checkout is on or inside it, and the delete dialog says
+"This thread is the only one linked to this worktree"; the server's own
+`thread.delete` never touches the worktree (`ThreadDeletion.ts` has no worktree
+reference), and storage cleanup keeps a folder "shared by N threads". Recreate
+before a turn is the separate net for a worktree that goes missing. So
+`remove_managed_worktree` now keeps a worktree another thread, or a project
+checkout, occupies, and
+`deleting_one_of_two_threads_on_a_branch_keeps_their_worktree` pins it: with two
+threads on one branch, deleting the first leaves the folder, and the last one
+takes it.
+
+**Fixture healed.** The 54733 fixture's `leakcheck` row was written before the
+gate. Restarted on the new binary and written once through
+`POST /api/v1/mcp/servers` with its own config, the row reads back
+`valueRedacted`, its secret lives in a 0600 file under
+`/tmp/gravel23/server/secrets/`, and `GET /api/v1/mcp/servers` no longer answers
+`tok-123`. The proof, pixel and worktree servers (54740, 54745, 54746) and their
+`/tmp/p40`, `/tmp/p43`, `/tmp/p44` data dirs are gone.

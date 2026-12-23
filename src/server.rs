@@ -890,6 +890,18 @@ impl App {
         if !is_linked_worktree(&project.path, &cwd) {
             return;
         }
+        // Upstream keeps a worktree another thread is still on: its web client
+        // only offers to delete one when the deleted thread is the only owner
+        // (`getOrphanedWorktreePathForThread`), and storage cleanup keeps a
+        // folder "shared by N threads" instead of removing it. A worktree that
+        // goes missing is laid out again before its next turn either way.
+        if self.worktree_has_another_owner(thread, &cwd) {
+            tracing::info!(
+                path = %cwd.display(),
+                "Keeping the worktree: another thread is still on it"
+            );
+            return;
+        }
         if !worktree_is_clean(&cwd) {
             tracing::info!(
                 path = %cwd.display(),
@@ -927,6 +939,34 @@ impl App {
                 }
             }
         }
+    }
+
+    /// Whether a thread other than `thread` works in this worktree or in a
+    /// folder inside it, or a project checkout sits inside it. Upstream's
+    /// `getOrphanedWorktreePathForThread` keeps such a folder for the threads
+    /// that are still on it.
+    fn worktree_has_another_owner(&self, thread: &Thread, cwd: &Path) -> bool {
+        let occupies = |other: &str| {
+            let other = Path::new(other);
+            other == cwd || other.starts_with(cwd)
+        };
+        let another_thread = [false, true].into_iter().any(|archived| {
+            self.store
+                .threads(archived)
+                .map(|threads| {
+                    threads
+                        .iter()
+                        .any(|other| other.id != thread.id && occupies(&other.cwd))
+                })
+                .unwrap_or(false)
+        });
+        if another_thread {
+            return true;
+        }
+        self.store
+            .projects()
+            .map(|projects| projects.iter().any(|project| occupies(&project.path)))
+            .unwrap_or(false)
     }
 
     pub(crate) fn pin(&self, id: i64, pinned: bool) -> WebResult<Thread> {
@@ -4358,6 +4398,41 @@ mod tests {
         let thread = app.store.add_thread(project.id, &project.path, &settings)?;
         app.remove_managed_worktree(&thread);
         assert!(Path::new(&project.path).exists());
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn deleting_one_of_two_threads_on_a_branch_keeps_their_worktree() -> Result<()> {
+        let holder = tempfile::tempdir()?;
+        let repo = holder.path().join("demo");
+        repo_with_one_commit(&repo)?;
+        let store = Store::open(Path::new(":memory:"))?;
+        let project = store.add_project(repo.to_str().unwrap(), "Demo")?;
+        let server = Server::new(store, holder.path().join("worktrees"), None, None)?;
+        let app = &server.app;
+        let settings = ThreadSettings {
+            title: "Worktree thread".into(),
+            provider: "codex".into(),
+            model: None,
+            writable: false,
+        };
+
+        // One branch, one folder: the second thread joins the worktree the
+        // first one made.
+        let path = app.worktree(&project, "wt-shared").await.map_err(web)?;
+        let first = app.store.add_thread(project.id, &path, &settings)?;
+        let second = app.store.add_thread(project.id, &path, &settings)?;
+
+        // Deleting one of them keeps the folder the other still works in, as
+        // upstream does when the worktree is not orphaned.
+        app.remove_managed_worktree(&first);
+        assert!(Path::new(&path).exists(), "the other thread is still on it");
+
+        // The last thread on it takes the folder with it.
+        app.store.archive(first.id, true)?;
+        app.store.delete_thread(first.id)?;
+        app.remove_managed_worktree(&second);
+        assert!(!Path::new(&path).exists());
         Ok(())
     }
 

@@ -1,5 +1,46 @@
 # Handover
 
+## Run 47 (Dec 23, ~04:00 UTC): an open control keeps its page, and the ring says it is open
+
+**The dark slab was one unset field.** egui paints an open widget's frame from
+`widgets.open.weak_bg_fill` and its label from `widgets.open.fg_stroke`. The
+theme set `bg_fill`, `bg_stroke`, `fg_stroke` and `corner_radius` on `open` and
+never touched `weak_bg_fill`, so the fill fell back to the framework default
+while the label stayed the palette's ink: a black box with no readable text.
+That is what the Send shortcut trigger showed while its popup was open
+(`r46b-step04-popup.png`).
+
+**The fix is the fill plus the ring, not the fill alone.** Upstream's
+`selectTriggerVariants` default variant keeps `bg-background` and moves only a
+`focus-visible:ring-[3px] ring-inset` in `ring-ring/24`; `--ring` resolves to
+`--app-theme-focus`, which `themePalette.ts` fills from the accent. So:
+
+* `t3_theme::apply` now sets `open.weak_bg_fill = p.page`, `open.expansion = 0`
+  and leaves the hairline stroke, which is upstream's `border-input` on a page.
+* `t3_theme::focus_ring` returns the accent at 24%, 3 px wide.
+* `t3_select` (in `workbench-desktop.rs`) is now the only way the app builds a
+  combo box: it wraps `ComboBox`, reads the popup's open state back through the
+  same id egui builds, and paints the ring inset on the trigger's own rect while
+  the popup is open or the trigger holds focus. All eight combo boxes go through
+  it (Send shortcut, Follow-ups, Language, Server profile, the provider picker,
+  the two scheduled-task rows, pairing access).
+
+**Driven** (Settings > Chat, 1200x800, `click.py --home-root`): with the Send
+shortcut popup open the trigger reads `Enter` on the page fill inside a 3 px
+accent ring, and the three options sit under it; picking `Ctrl + Enter always`
+closes the popup with the same fill and a hairline border; the Follow-ups popup
+opens the same way around `Steer`. Screenshots `r47a-step06-s3.png` and
+`r47b-step08-b3.png`.
+
+**The same state is shared.** `widgets.open` is also what egui's menu buttons
+paint with while their menu is open (`egui/src/menu.rs`), so the File/View menu
+buttons and the five chevron menu buttons (`chevron_menu_button`: model, access,
+effort and the two nav pickers) were drawing the same dark slab and now keep the
+page fill. None of them had a ring before this and none has one now: upstream's
+`ghost` variant, which those triggers are, rings at 2 px on focus only, and the
+open ghost trigger takes `bg-accent` rather than the page. That difference is
+noted here rather than guessed at.
+
 ## Run 46 (Dec 23, ~03:50 UTC): the shortcut question settled, and Connect says what it does
 
 **Picking the send shortcut by clicking the dropdown is not a stale read.** Three

@@ -65,6 +65,38 @@ mod markdown_measure;
 mod icons;
 #[path = "../provider_registry.rs"]
 mod provider_registry;
+
+/// T3's `Select` trigger: `border-input bg-background` with the state carried
+/// by a `focus-visible` 3 px inset ring rather than by the fill, so opening the
+/// popup does not change what sits behind the label. egui paints the trigger's
+/// frame from `widgets.open` (which the theme points at the page) and draws no
+/// inset ring of its own, so the ring is painted here over the same rect.
+fn t3_select<R>(
+    ui: &mut egui::Ui,
+    id_salt: &str,
+    selected: impl Into<egui::WidgetText>,
+    width: Option<f32>,
+    add: impl FnOnce(&mut egui::Ui) -> R,
+) -> egui::InnerResponse<Option<R>> {
+    // The same id egui's own `show_ui` builds, so the open state can be read back.
+    let button_id = ui.make_persistent_id(egui::Id::new(id_salt));
+    let mut combo = egui::ComboBox::from_id_salt(id_salt).selected_text(selected);
+    if let Some(width) = width {
+        combo = combo.width(width);
+    }
+    let out = combo.show_ui(ui, add);
+    if egui::ComboBox::is_open(ui.ctx(), button_id) || out.response.has_focus() {
+        let pal = t3_theme::palette();
+        ui.painter().rect_stroke(
+            out.response.rect,
+            egui::CornerRadius::same(pal.radius_control),
+            t3_theme::focus_ring(&pal),
+            egui::StrokeKind::Inside,
+        );
+    }
+    out
+}
+
 use std::{
     collections::{HashMap, HashSet},
     path::{Path, PathBuf},
@@ -9560,9 +9592,7 @@ impl DesktopApp {
             ui.label("Server profile");
             let current = self.current_profile_label();
             let profiles = self.connections.profiles.clone();
-            egui::ComboBox::from_id_salt("connection-profile")
-                .selected_text(current.clone())
-                .show_ui(ui, |ui| {
+            t3_select(ui, "connection-profile", current.clone(), None, |ui| {
                     if profiles.is_empty() {
                         ui.label("No saved profiles yet");
                     }
@@ -9625,9 +9655,7 @@ impl DesktopApp {
                 self.tr("system_default")
             };
             let mut picked: Option<String> = None;
-            egui::ComboBox::from_id_salt("desktop-language")
-                .selected_text(current_text)
-                .show_ui(ui, |ui| {
+            t3_select(ui, "desktop-language", current_text, None, |ui| {
                     let mut chosen = self.language_setting.clone();
                     if ui
                         .selectable_value(
@@ -13278,10 +13306,7 @@ fn t3_footer(
                     .map(|provider| provider.label.clone())
                     .unwrap_or_else(|| self.settings_provider.clone());
                 let mut clicked_provider = None;
-                egui::ComboBox::from_id_salt("picker_provider")
-                    .selected_text(current)
-                    .width(260.0)
-                    .show_ui(ui, |ui| {
+                t3_select(ui, "picker_provider", current, Some(260.0), |ui| {
                         for provider in &providers {
                             let label = if provider.available {
                                 provider.label.clone()
@@ -13501,9 +13526,7 @@ fn t3_footer(
                 .and_then(|id| self.threads.iter().find(|thread| thread.id == id))
                 .map(|thread| thread.title.clone())
                 .unwrap_or_else(|| "Choose a thread".to_string());
-            egui::ComboBox::from_id_salt("schedule_thread")
-                .selected_text(selected)
-                .show_ui(ui, |ui| {
+            t3_select(ui, "schedule_thread", selected, None, |ui| {
                     for thread in self.threads.clone() {
                         ui.selectable_value(
                             &mut self.new_schedule_thread,
@@ -13512,9 +13535,7 @@ fn t3_footer(
                         );
                     }
                 });
-            egui::ComboBox::from_id_salt("schedule_interval")
-                .selected_text(schedule_interval_label(self.new_schedule_interval))
-                .show_ui(ui, |ui| {
+            t3_select(ui, "schedule_interval", schedule_interval_label(self.new_schedule_interval), None, |ui| {
                     for seconds in [0_i64, 900, 3600, 86_400] {
                         ui.selectable_value(
                             &mut self.new_schedule_interval,
@@ -14633,9 +14654,7 @@ fn t3_footer(
                     .hint_text("Device name"),
             );
             ui.add_space(8.0);
-            egui::ComboBox::from_id_salt("pairing_access")
-                .selected_text(access_label(&self.pairing_access))
-                .show_ui(ui, |ui| {
+            t3_select(ui, "pairing_access", access_label(&self.pairing_access), None, |ui| {
                     for value in ["operator", "read-only"] {
                         ui.selectable_value(
                             &mut self.pairing_access,
@@ -14959,9 +14978,7 @@ fn t3_footer(
         ui.add_space(6.0);
         let current = send_shortcut_label(&self.desk.send_shortcut).to_string();
         ui.horizontal(|ui| {
-            egui::ComboBox::from_id_salt("settings_send_shortcut")
-                .selected_text(current)
-                .show_ui(ui, |ui| {
+            t3_select(ui, "settings_send_shortcut", current, None, |ui| {
                     for value in ["enter", "mod-enter", "mod-enter-multiline"] {
                         let mut chosen = self.desk.send_shortcut.clone();
                         if ui
@@ -14995,9 +15012,7 @@ fn t3_footer(
             "Steer"
         };
         ui.horizontal(|ui| {
-            egui::ComboBox::from_id_salt("settings_follow_up")
-                .selected_text(follow_up_label)
-                .show_ui(ui, |ui| {
+            t3_select(ui, "settings_follow_up", follow_up_label, None, |ui| {
                     for (value, label) in [("queue", "Queue"), ("steer", "Steer")] {
                         let mut chosen = self.desk.follow_up_behavior.clone();
                         if ui

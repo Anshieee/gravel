@@ -515,6 +515,14 @@ pub fn hairline(p: &Palette) -> Stroke {
     Stroke::new(1.0, p.hairline)
 }
 
+/// T3's focus ring on a control: `focus-visible:ring-[3px] ring-inset` in
+/// `ring-ring/24`. `--ring` resolves to the theme's accent
+/// (`themePalette.ts`: `focus: themeRgbToThemeColor(accentRgb)`), so the ring is
+/// the accent at 24%.
+pub fn focus_ring(p: &Palette) -> Stroke {
+    Stroke::new(3.0, p.accent.gamma_multiply(0.24))
+}
+
 /// Install the palette and the metrics that go with it. Safe to call every
 /// frame; egui's style is cheap to overwrite and this keeps the theme in one
 /// place while the screen is being matched.
@@ -557,6 +565,13 @@ pub fn apply(ctx: &egui::Context, p: &Palette) {
     v.widgets.active.fg_stroke = Stroke::new(1.0, p.text);
     v.widgets.active.corner_radius = CornerRadius::same(p.radius_control);
     v.widgets.open.bg_fill = p.card;
+    // egui paints an open widget's frame from `weak_bg_fill` and its label from
+    // `fg_stroke`. Left at the framework default the fill stayed a dark slab
+    // under dark text, so every open combo trigger and menu button read as a
+    // black box with no label. T3's trigger keeps `bg-background` while its
+    // popup is open and moves only its ring, so the fill stays the page here.
+    v.widgets.open.weak_bg_fill = p.page;
+    v.widgets.open.expansion = 0.0;
     v.widgets.open.bg_stroke = hairline(p);
     v.widgets.open.fg_stroke = Stroke::new(1.0, p.text);
     v.widgets.open.corner_radius = CornerRadius::same(p.radius_control);

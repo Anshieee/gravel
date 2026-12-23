@@ -14183,7 +14183,13 @@ fn t3_footer(
                     )
                     .clicked()
                 {
-                    match workbench::mcp_config::variable_problem(&form.variables, &form.kind) {
+                    // The name is checked here, with the server's own rule, so a
+                    // nameless server never leaves the dialog: upstream refuses
+                    // it in the form, and a raw 400 at the bottom of the dialog
+                    // says less than the field's own rule does.
+                    match workbench::mcp_config::name_problem(form.name.trim())
+                        .or_else(|| workbench::mcp_config::variable_problem(&form.variables, &form.kind))
+                    {
                         Some(problem) => form.error = Some(problem),
                         None => save = true,
                     }

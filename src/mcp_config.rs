@@ -30,7 +30,7 @@ const RESERVED_NAMES: [&str; 2] = ["t3-code", "t3-code-direct"];
 
 /// T3's `McpServerName`: lowercase, starts with a letter, `-`/`_` allowed, at
 /// most 48 characters, and never one of T3's own.
-fn name_problem(name: &str) -> Option<String> {
+pub fn name_problem(name: &str) -> Option<String> {
     if name.is_empty() {
         return Some("A server needs a name.".to_string());
     }

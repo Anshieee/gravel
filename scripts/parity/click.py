@@ -31,7 +31,8 @@ Steps
   click:LABEL~           fuzzy match (OCR misreads: 0/O, l/1)
   clickat:X,Y            a raw coordinate, for the rare spot with no text
   clickicon:Settings     click the app's own RECT icon-<label> box
-  type:TEXT              type into whatever has focus (stdin, so "-y" is safe)
+  type:TEXT              type into whatever has focus (stdin, so "-y" is safe);
+                         newlines become Return, one line at a time
   key:Return             one key press
   wheel:N                N notches at the pointer; negative scrolls up
   move:X,Y               move the pointer without pressing
@@ -57,9 +58,10 @@ Known limits, measured 2026-12-23
   and `windowfocus`/`windowactivate` do not move it, so clicks land but keystrokes
   go nowhere. Run against a display with no WM (:193, `Xvfb :193 -screen
   0 1280x900x24`) and typing works. Clicks work on either.
-* Newlines. `xdotool type` does not turn a "\n" in the payload into Return; the
-  Arguments field wants one line per argument, so send `key:Return` between lines
-  instead of embedding newlines.
+* Newlines. `xdotool type` does not turn a "\n" in the payload into Return, so
+  `type:` splits its text on newlines and presses Return between them: one
+  `type:"-y\n@modelcontextprotocol/server-filesystem\n/tmp"` fills the Arguments
+  field with three lines.
 * A field is focused by clicking its hint text (`click:files`, `click:npx`), which
   is what the empty field draws; a label + offset (`click:Name+0,25`) is less
   reliable because the label sits above the box.
@@ -239,7 +241,7 @@ class Driver:
                 conf = float(f[10])
             except ValueError:
                 continue
-            if conf < 30:
+            if conf < self.args.ocr_min_conf:
                 continue
             words.append(
                 {
@@ -311,16 +313,25 @@ class Driver:
             print("   refocusing: focus was %s, want %s" % (focused, self.win), flush=True)
         else:
             raise SystemExit("could not focus the app window for typing")
-        # stdin, not argv: a payload starting with "-" must not be read as a flag
-        r = subprocess.run(
-            ["xdotool", "type", "--clearmodifiers", "--delay", "80", "--file", "-"],
-            input=text,
-            text=True,
-            env=self.env,
-            capture_output=True,
-        )
-        if r.returncode != 0:
-            raise SystemExit("xdotool type failed: %s" % (r.stderr or r.stdout))
+        # One line at a time, with a real Return between them: `xdotool type`
+        # writes a "\n" into the field as a character the widget ignores, so a
+        # multi-line field (Arguments, one per line) came out run together.
+        for index, line in enumerate(text.split("\n")):
+            if index:
+                self.xdo("key", "Return")
+                time.sleep(0.2)
+            if not line:
+                continue
+            # stdin, not argv: a payload starting with "-" must not be read as a flag
+            r = subprocess.run(
+                ["xdotool", "type", "--clearmodifiers", "--delay", "80", "--file", "-"],
+                input=line,
+                text=True,
+                env=self.env,
+                capture_output=True,
+            )
+            if r.returncode != 0:
+                raise SystemExit("xdotool type failed: %s" % (r.stderr or r.stdout))
         time.sleep(0.5)
 
     # ---------------------------------------------------------------- run
@@ -429,6 +440,12 @@ def main():
     p.add_argument("--height", type=int, default=900)
     p.add_argument("--shots", default="/tmp/cap")
     p.add_argument("--ocr-scale", type=int, default=2)
+    p.add_argument(
+        "--ocr-min-conf",
+        type=float,
+        default=30.0,
+        help="tesseract confidence floor; hint text is low contrast, so a field\'s placeholder needs a lower one",
+    )
     p.add_argument("--settle", type=float, default=3.0)
     p.add_argument("--hash-file", default=None, help="refuse to capture if the binary no longer matches this file")
     args = p.parse_args()

@@ -4,6 +4,7 @@ mod agent_awareness;
 pub(crate) mod agent_mcp;
 mod assets;
 mod attachments;
+pub mod composer;
 pub mod composer_image;
 mod auth;
 mod browser;

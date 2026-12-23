@@ -8685,7 +8685,10 @@ impl DesktopApp {
         self.mutate(ctx, spec);
     }
 
-    fn try_send_composer(&mut self, ctx: &egui::Context) {
+    /// Send the composer's text. `alternate` is T3's modifier flip: the same
+    /// send, with the opposite follow-up behavior for this one message (queue
+    /// where the setting steers, steer where it queues).
+    fn try_send_composer(&mut self, ctx: &egui::Context, alternate: bool) {
         let Some(thread_id) = self.selected_thread else {
             return;
         };
@@ -8707,16 +8710,19 @@ impl DesktopApp {
         // T3's `followUpBehavior`: while the agent is running, a send either
         // queues behind the run or steers it. Both, and every send with files,
         // go through the browser-form route because only it carries
-        // `follow_up_behavior` and attachments.
+        // `follow_up_behavior` and attachments. The flip (`alternate`) asks for
+        // the other behavior for this one message; the decision itself is
+        // `composer::dispatch_steers`, which is upstream's
+        // `resolveComposerDispatchMode` with its tests.
         let running = self.snapshot.as_ref().is_some_and(|snapshot| {
-            snapshot.thread.id == thread_id
-                && (snapshot.thread.status == "running" || !snapshot.queue.is_empty())
+            snapshot.thread.id == thread_id && snapshot.thread.status == "running"
         });
         let running = running || self.optimistic_running == Some(thread_id);
-        let steer = self.desk.follow_up_behavior == "steer" && running;
+        let default_steer = self.desk.follow_up_behavior == workbench::composer::FOLLOW_UP_STEER;
+        let steer = workbench::composer::dispatch_steers(running, alternate, default_steer, true);
         if std::env::var_os("GRAVEL_SEND_PROBE").is_some() {
             eprintln!(
-                "follow-up probe: behavior={} running={running} steer={steer} files={}",
+                "follow-up probe: behavior={} alternate={alternate} running={running} steer={steer} files={}",
                 self.desk.follow_up_behavior,
                 self.composer_files.len()
             );
@@ -14888,7 +14894,7 @@ fn t3_footer(
         });
         ui.add_space(4.0);
         ui.label(
-            RichText::new("Enter sends on its own, or only with the modifier. Shift+Enter always breaks the line.")
+            RichText::new("Choose when Enter sends a prompt or inserts a new line")
                 .size(type_scale::small())
                 .color(pal.text_muted),
         );
@@ -14919,10 +14925,14 @@ fn t3_footer(
                 });
         });
         ui.add_space(4.0);
+        // T3's own sentence, which names the flip chord the current send
+        // shortcut leaves over.
         ui.label(
-            RichText::new("Queue follow-ups while the agent runs or steer the current run.")
-                .size(type_scale::small())
-                .color(pal.text_muted),
+            RichText::new(workbench::composer::follow_up_description(
+                &self.desk.send_shortcut,
+            ))
+            .size(type_scale::small())
+            .color(pal.text_muted),
         );
         ui.add_space(14.0);
         ui.label(RichText::new("Composer").strong());
@@ -19631,7 +19641,14 @@ fn t3_accent_button(ui: &mut egui::Ui, label: &str, pal: &t3_theme::Palette) -> 
                 .as_ref()
                 .filter(|snapshot| snapshot.thread.id == selected_id)
                 .is_some_and(|snapshot| !snapshot.queue.is_empty());
-        let action = if busy { "Queue prompt" } else { "Send prompt" };
+        // T3's send button names the flip while a turn is live: what a click
+        // does, and the two ways to do the opposite.
+        let action = workbench::composer::send_tooltip(
+            thread.status == "running",
+            self.desk.follow_up_behavior == workbench::composer::FOLLOW_UP_STEER,
+            &self.desk.send_shortcut,
+            &self.composer,
+        );
         if thread.archived {
             ui.label("This thread is archived. Restore it to send new prompts.");
         }
@@ -19689,6 +19706,7 @@ fn t3_accent_button(ui: &mut egui::Ui, label: &str, pal: &t3_theme::Palette) -> 
             .map(|(_, effort)| effort.trim().to_string())
             .filter(|effort| !effort.is_empty());
         let mut send_clicked = false;
+        let mut send_alternate = false;
         // Stage from the native drop event and the same bounded path the
         // capture harness uses on Xvfb, where no file manager is running.
         if !self.busy("send") && !thread.archived {
@@ -19844,8 +19862,12 @@ fn t3_accent_button(ui: &mut egui::Ui, label: &str, pal: &t3_theme::Palette) -> 
                             if can_send { pal.card } else { composer_muted },
                             2.2,
                         );
-                        if send.on_hover_text(action).clicked() && can_send {
+                        if send.on_hover_text(&action).clicked() && can_send {
+                            // T3 reads the click's own modifier: Ctrl-click is
+                            // the flip, the same as the keyboard chord.
                             send_clicked = true;
+                            send_alternate = thread.status == "running"
+                                && ui.input(|input| input.modifiers.command || input.modifiers.ctrl);
                         }
                         // T3's footer spaces the primary action and the mic about
                         // 29 px apart at the icon edges.
@@ -20038,30 +20060,50 @@ fn t3_accent_button(ui: &mut egui::Ui, label: &str, pal: &t3_theme::Palette) -> 
             self.composer_focus = false;
         }
         if send_clicked {
-            self.try_send_composer(ctx);
+            self.try_send_composer(ctx, send_alternate);
         }
 
-        // T3's `sendShortcut`: `enter` sends on Enter (Shift+Enter breaks the
-        // line), `mod-enter` and `mod-enter-multiline` send on Mod+Enter.
-        let (enter_pressed, modifier, shift) = ctx.input(|input| {
+        // T3's `sendShortcut` and its modifier flip: `enter` sends on Enter and
+        // makes Mod+Enter the opposite follow-up for one message, while
+        // `mod-enter` and `mod-enter-multiline` send on Mod+Enter and move the
+        // flip to Mod+Shift+Enter. `composer::intent` is upstream's
+        // `composerSubmissionIntentForKey`, pinned by its own test table.
+        let (enter_pressed, modifier, shift, alt) = ctx.input(|input| {
             (
                 input.key_pressed(egui::Key::Enter),
                 input.modifiers.command || input.modifiers.ctrl,
                 input.modifiers.shift,
+                input.modifiers.alt,
             )
         });
         if enter_pressed && self.composer_edit_focused && can_send {
-            let sends = match self.desk.send_shortcut.as_str() {
-                "mod-enter" | "mod-enter-multiline" => modifier,
-                _ => !modifier && !shift,
+            let running = thread.status == "running";
+            let chord = workbench::composer::EnterChord {
+                modifier,
+                shift,
+                alt,
             };
-            if sends {
+            let intent =
+                workbench::composer::intent(&self.desk.send_shortcut, &self.composer, chord, running);
+            let alternate = match intent {
+                // `Next` is a send that would then advance to the next thread;
+                // this build has no next-thread surface, so the send happens and
+                // the advance is a named gap rather than a silent no-op.
+                Some(workbench::composer::ComposerIntent::Foreground)
+                | Some(workbench::composer::ComposerIntent::Next) => false,
+                Some(workbench::composer::ComposerIntent::Alternate) => true,
+                None => {
+                    // The editor keeps its newline; nothing to send.
+                    false
+                }
+            };
+            if intent.is_some() {
                 // The editor also took the key, so drop the newline it added
                 // rather than sending a prompt that ends in one.
                 if self.composer.ends_with('\n') {
                     self.composer.pop();
                 }
-                self.try_send_composer(ctx);
+                self.try_send_composer(ctx, alternate);
             }
         }
     }
@@ -21017,10 +21059,12 @@ fn role_color(role: &str) -> Color32 {
 /// external crates (civil-from-days algorithm, as in the web UI).
 /// `Access` serialises kebab-case (`read-only`, `operator`, `admin`); older
 /// rows may carry the variant name, so both spellings land on the same label.
+/// T3's own option labels for `sendShortcut` (Settings > Chat), with the
+/// modifier spelled the way a Linux T3 spells it.
 fn send_shortcut_label(value: &str) -> &'static str {
     match value {
-        "mod-enter" => "Mod+Enter",
-        "mod-enter-multiline" => "Mod+Enter (multiline)",
+        "mod-enter" => "Ctrl + Enter always",
+        "mod-enter-multiline" => "Ctrl + Enter for multiline prompts",
         _ => "Enter",
     }
 }

@@ -5741,3 +5741,47 @@ exists here. `kiro`, `fx` and `antigravity` get nothing from upstream either, so
 this build's empty list already matches them. Codex and claude are done (argv
 flags, three unit tests). The remaining work is one unit: build the gateway path,
 then wire all three at once.
+
+## The click driver is back, and where it still stops (Dec 23, run 38)
+
+`scripts/parity/click.py` (commit 4bd0ce1) is the driver the last two runs
+missed: it grabs the window, OCRs it (tesseract, installed on the VM 2026-12-23),
+finds a label's box and clicks its centre. Icons come from the app's own
+`RECT icon-<label>` hook under `GRAVEL_RECT_LOG=1`. Text goes to xdotool on
+stdin (`type --file -`), which is the fix for the `-y` that run 33 lost to option
+parsing. Steps: `shot:`, `click:LABEL[@n][~][+dx,dy]`, `clickicon:Name`,
+`clickat:x,y`, `type:`, `key:`, `wheel:`, `move:`, `sleep:`, `expect:`, `rect:`,
+`log:`.
+
+**Proven.** On the 5fd398a build: `clickicon:Settings` opened Settings, `click:MCP`
+opened the MCP section, `click:"Add server"` opened the dialog, all by label
+(`/tmp/cap/mcp8-*.png`). Typing lands on :193.
+
+**Where it stops, measured.** :192 has an Openbox WM whose 1x1 window holds the
+X focus; `windowfocus` and `windowactivate` do not move it, so clicks land and
+keystrokes vanish. Use `Xvfb :193 -screen 0 1280x900x24` (no WM) for typing.
+Two more limits: `xdotool type` does not turn a newline into Return (send
+`key:Return` between argument lines), and a field is best focused by clicking its
+hint text (`click:files`, `click:npx`) rather than a label + offset.
+
+**Next run, in this order.** (1) Finish the save on :193: `clickicon:Settings
+click:MCP click:"Add server" click:files type:clicktest click:npx type:npx
+click:Arguments+0,45 type:"-y" key:Return type:"@modelcontextprotocol/server-filesystem"
+key:Return type:"/tmp/gravel23/proj" click:"Add server" shot:saved`, then read
+`GET /api/v1/mcp/servers` to confirm the saved args still carry `-y`. (2) The
+secret pair: on the same form `click:"Add variable"`, type a name, click the value
+field, type a value, leave "secret" checked, save; then `click:Edit` and shoot the
+row that now reads "Saved. Type to replace it." - that pair is the before/after.
+
+**Worktrees (unit 4) were not started this run.** The upstream shape and the plan
+are the two sections above and stand unchanged. What is already in the tree:
+`add_thread`/`delegate` take `branch` and call `Server::worktree`
+(`<data dir>/worktrees/<project id>/<random hex>`, `git worktree add -b`), and
+`delete_thread` removes it with `git worktree remove --force`. What upstream has
+and this does not: the managed `<root>/<repo>/<branch>` layout, reuse when a second
+thread asks for the same branch, recreate-before-a-turn when the folder is gone,
+the project's `runOnWorktreeCreate` script once per worktree (env
+`T3CODE_PROJECT_ROOT` / `T3CODE_WORKTREE_PATH`), `worktreePath` on the thread
+record, and removal only for a linked worktree, after a clean check, with a
+timeout. `resolve_worktrees_dir` in main.rs already resolves the setting and has
+tests but has no callers yet.

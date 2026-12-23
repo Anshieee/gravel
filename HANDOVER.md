@@ -1,5 +1,97 @@
 # Handover
 
+## Run 45 (Dec 23, ~03:20 UTC): the transcript fix lands, the composer driven
+
+**Committed: the transcript fix.** The full suite went green on the tree run 44
+left (lib, bin and integration targets, one command:
+`cargo test --profile dev-fast --features desktop --lib --tests`). Before that
+one of `assistant_text`'s own vectors was still red - `body\n`★ Insight ───`\tbody`
+- and the vector was wrong, not the port: upstream's second alternative ends
+`[ \t]*(?![^\r\n])`, so a tab may follow the closing backtick only when the line
+ends there. The vector now ends the line and the false case is pinned beside it.
+
+**Driven: Follow-ups set to Queue, and the flip in both directions.** Settings >
+Chat's Follow-ups dropdown switched to Queue in the session (the description
+under it changes with the send shortcut, as upstream's copy does). Against
+thread #1 on 54760 with the fixture's 40-second agent: plain Enter on a live run
+queued (`Queued prompts (1)`, `queued by enter`, run #4 untouched), then
+Ctrl+Enter cancelled run #4 (`cancelled` + `Run cancelled.`) and started #5.
+Server-side the same sequence reads queue `[{"id":3,"prompt":"queued by
+enter"}]`, runs `(4, cancelled)`, `(5, running)`.
+
+**Driven: the paperclip.** `clickicon:attach` (the app's own `RECT attach` hook)
+opens the thread workspace's file list; picking `README.md` staged the chip
+`README.md · 10 B` with its own remove control, and picking a 64 px PNG staged
+it beside the chip as a thumbnail with its own remove control. The chip drive
+needed one harness change: `click.py` only read `RECT icon-<label>`, so the
+paperclip and send arrow had no name to click; its pattern now reads both forms.
+
+**Re-shot: the two-turn frame** (`run45h-step10`). The user's two-line prompt
+now draws as two lines in their bubble, the interrupted row ends in the
+`cancelled` badge with `Run cancelled.` as a muted caption under it, and the
+badge sits 6 px under the row rather than 20. The assistant echo still reads as
+one line, which is what T3 does with soft breaks.
+
+**Driven: the modifier-shortcut mode and its own flip.** With Settings > Chat's
+Send shortcut set to `Ctrl + Enter always`, plain Enter inserts a newline and
+Ctrl+Enter sends; on a live run Ctrl+Enter steered it (the app's own probe read
+`alternate=false running=true steer=true`) and Ctrl+Shift+Enter flipped to a
+queue (`alternate=true running=true steer=false`), leaving the run untouched:
+`Queued prompts (1)`, queue `[{"id":7,"prompt":"flip by ctrl shift enter"}]`.
+
+One harness fact the drives turned up: `click.py` gives every run a fresh
+HOME/XDG tree, so a shortcut picked in Settings does not survive into the next
+launch and a second run starts back on `enter`. The drive therefore writes
+`send_shortcut` into `$XDG_DATA_HOME/workbench/desktop-settings.json` (the real
+HOME's file is `/home/t3code/.local/share/workbench/desktop-settings.json`)
+before launching. In the session where the shortcut was picked by clicking the
+dropdown, Ctrl+Enter did not send; with the same value loaded at launch it does,
+so the click path is worth one more look before it is called a defect.
+
+`GRAVEL_SEND_PROBE=1` is the fastest read on any of this: it prints the app's
+own follow-up decision on every send.
+
+
+## Run 44 (Dec 23, ~02:30 UTC): the composer flip lands, and a turn reads as a turn
+
+**The composer commit is in** (`be1de2a`), after the full suite went green on
+the work run 43 left uncommitted: 463 lib tests (2 ignored), 3 main, 142 http,
+3 i18n. `src/composer.rs` ports upstream's two submission functions and the
+dispatch-mode resolver with their own tables, and the desktop wires them: the
+send chord, the flip, Ctrl-click on Send, and T3's copy in Settings > Chat and
+the Send tooltip.
+
+**A user's own line break was being thrown away.** `t3_markdown` had one rule
+for every caller, so a soft break in markdown always became a space, which is
+what T3 does for assistant text - `ChatMarkdown` defaults `lineBreaks` to
+false and only `shouldPreserveAssistantLineBreaks` (a `★ Insight` line) turns
+it on for an assistant row. But `TimelineUserMessageRow.tsx:1449` passes
+`lineBreaks` unconditionally, so a prompt typed as two lines shows as two
+lines in T3 and showed as one here. `t3_markdown` now takes the flag, user
+messages pass true, assistant messages pass
+`assistant_text::preserves_line_breaks` (upstream's regex, ported with its own
+tests), and everything else keeps markdown's rule.
+
+**A run's status now reads as a status.** T3 draws an interrupted item's state
+as `AssistantStatusBadge` (`TimelineAssistantRows.tsx:326`): rounded-full,
+hairline border, `px-1.5 py-0.5`, mono at the smallest size, muted, `mt-1.5`
+under the row. This build printed status rows as bare monospace lines with the
+same 20 px message gap above and below, so "cancelled" and "Run cancelled."
+read as two more lines of the message. Status words now draw as that badge, a
+status sentence draws as muted caption text, and a work row that follows a
+message takes 6 px instead of 20 so the badge sits under what it describes.
+
+Not driven this run, and it is the next run's first job: the three composer
+drives run 43 listed (Follow-ups switched to Queue with Ctrl+Enter steering
+the other way, the paperclip's text-file chip, image staging, and
+Ctrl+Shift+Enter under a modifier shortcut) and the re-shot two-turn frame.
+The transcript change above compiles with `--features desktop` (green) and is
+uncommitted: the full suite is not green yet. Its first run was red on two of
+`assistant_text`s own test vectors, both asserting cases upstream does not match
+(a colon straight after the insight marker, and a marker line with trailing
+spaces); both vectors are corrected in the tree, so the next run runs the suite
+and commits. No frame has been shot of the transcript change yet.
+
 ## Run 31 (Dec 23, ~21:40 UTC): the suite runs again, a clean fixture, and Settings > MCP
 
 **The full suite ran for the first time since the provider-auth work**: 437 lib

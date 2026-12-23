@@ -10777,7 +10777,7 @@ impl DesktopApp {
 /// renderer shows in a message - headings, bullets, ordered items, quotes,
 /// tables and plain paragraphs. Deliberately small and readable rather than a
 /// full CommonMark pass; the web UI keeps the complete renderer.
-fn t3_markdown(ui: &mut egui::Ui, text: &str, table_surface: Color32) {
+fn t3_markdown(ui: &mut egui::Ui, text: &str, table_surface: Color32, line_breaks: bool) {
     use egui::text::{LayoutJob, TextFormat};
     use pulldown_cmark::{Event, HeadingLevel, Options, Parser, Tag, TagEnd};
     // ChatMarkdown.tsx:2390-2393 uses leading-relaxed. index.css:2460-2467
@@ -11437,7 +11437,17 @@ fn t3_markdown(ui: &mut egui::Ui, text: &str, table_surface: Color32) {
                 }
             }
             Event::Code(t) => job.append(&t, 0.0, fmt(size, bold, italic, true, link)),
-            Event::SoftBreak => job.append(" ", 0.0, fmt(size, bold, italic, false, link)),
+            // T3 renders markdown with `lineBreaks` off unless a surface asks
+            // for it (`ChatMarkdown.tsx:2380` `breaks: lineBreaks`), so an
+            // ordinary paragraph's soft break is a space. A user message and
+            // an insight opt in (`TimelineUserMessageRow.tsx:1449`,
+            // `TimelineAssistantRows.tsx:85`), and for those the line the
+            // author typed stays a line.
+            Event::SoftBreak => job.append(
+                if line_breaks { "\n" } else { " " },
+                0.0,
+                fmt(size, bold, italic, false, link),
+            ),
             Event::HardBreak => job.append("\n", 0.0, fmt(size, bold, italic, false, link)),
             Event::Rule => {
                 flush!();
@@ -11548,6 +11558,42 @@ fn transcript_images(
     ui.add_space(4.0);
 }
 
+/// Whether a status row is a status word ("cancelled", "turn started") that
+/// T3 would draw as a badge, rather than the run's own notice sentence
+/// ("Run cancelled."), which reads as caption text.
+fn status_is_badge(text: &str) -> bool {
+    let text = text.trim();
+    !text.is_empty()
+        && text.len() <= 24
+        && !text.ends_with('.')
+        && text.split_whitespace().count() <= 2
+}
+
+/// T3's `AssistantStatusBadge`: `rounded-full border border-border/70 px-1.5
+/// py-0.5 font-mono text-3xs text-muted-foreground`.
+fn t3_status_badge(ui: &mut egui::Ui, label: &str, pal: &t3_theme::Palette) {
+    let galley = ui.painter().layout_no_wrap(
+        label.to_owned(),
+        egui::FontId::monospace(type_scale::micro()),
+        pal.text_muted,
+    );
+    let pad_x = 6.0; // px-1.5
+    let pad_y = 2.0; // py-0.5
+    let size = egui::vec2(galley.size().x + pad_x * 2.0, galley.size().y + pad_y * 2.0);
+    let (rect, _) = ui.allocate_exact_size(size, egui::Sense::hover());
+    ui.painter().rect_stroke(
+        rect,
+        egui::CornerRadius::same((size.y / 2.0).round() as u8),
+        egui::Stroke::new(1.0, pal.hairline),
+        egui::StrokeKind::Inside,
+    );
+    ui.painter().galley(
+        egui::pos2(rect.left() + pad_x, rect.top() + pad_y),
+        galley,
+        pal.text_muted,
+    );
+}
+
 fn t3_message(
     ui: &mut egui::Ui,
     images: &[MessageImage],
@@ -11637,7 +11683,7 @@ fn t3_message(
                             }
                             ui.vertical(|ui| {
                                 ui.set_max_width(w);
-                                Self::t3_markdown(ui, text, pal.bubble);
+                                Self::t3_markdown(ui, text, pal.bubble, true);
                                 Self::attached_file_chips(ui, &attached, pal.chip, pal.text);
                                 // A hand-allocated rect paints in the right place
                                 // but never reports a click here, so this is a
@@ -11778,7 +11824,7 @@ fn t3_message(
                             // to the card AND the scroll viewport.
                             let card_clip = region.intersect(ui.clip_rect());
                             child.set_clip_rect(if no_clamp { measure } else { card_clip });
-                            Self::t3_markdown(&mut child, text, pal.bubble);
+                            Self::t3_markdown(&mut child, text, pal.bubble, true);
                             Self::attached_file_chips(&mut child, &attached, pal.chip, pal.text);
                             let full_height = child.min_rect().height();
                             if std::env::var_os("WB_CARD_DEBUG").is_some() {
@@ -11926,13 +11972,33 @@ fn t3_message(
             }
             toggle
         }
-        "tool" | "status" => {
+        // T3 draws a row's own status as `AssistantStatusBadge`
+        // (TimelineAssistantRows.tsx:326): a rounded-full pill in the mono
+        // face at the smallest size with a hairline border and muted ink,
+        // sitting `mt-1.5` under the row it describes. A status row that is a
+        // sentence rather than a status word is the run's notice, and it
+        // reads as muted caption text, so neither looks like another line of
+        // the message body.
+        "status" => {
+            if Self::status_is_badge(text) {
+                Self::t3_status_badge(ui, text.trim(), &pal);
+            } else {
+                ui.label(RichText::new(text).size(type_scale::small()).color(pal.text_muted));
+            }
+            false
+        }
+        "tool" => {
             ui.label(RichText::new(text).monospace().size(type_scale::small()).color(pal.text_muted));
             false
         }
         "assistant" => {
             let body_top = ui.cursor().min;
-            Self::t3_markdown(ui, text, pal.page);
+            Self::t3_markdown(
+                ui,
+                text,
+                pal.page,
+                workbench::assistant_text::preserves_line_breaks(text),
+            );
             // The cursor is a point on the column left edge, so the rect has to
             // take its right edge from the column: from_min_max of two cursor
             // points gives a zero-width strip, and the hover zone built from it
@@ -11959,7 +12025,7 @@ fn t3_message(
             false
         }
         _ => {
-            Self::t3_markdown(ui, text, pal.page);
+            Self::t3_markdown(ui, text, pal.page, false);
             false
         }
     }
@@ -17572,8 +17638,21 @@ fn shortcut_is_wired(command: &str) -> bool {
                             }
                             // Card bottom to the next message's first body
                             // ink: 52 px in T3's t3w8-1100x780 and 48 here at a
-                            // 16 px gap, so the gap is 20.
-                            ui.add_space(20.0);
+                            // 16 px gap, so the gap is 20. A work row that
+                            // follows takes T3's `mt-1.5` instead, so a
+                            // status badge sits under the message it
+                            // describes rather than floating between two.
+                            let next_is_work = snapshot
+                                .messages
+                                .get(idx + 1)
+                                .filter(|next| {
+                                    self.desk.tool_call_visibility != "hide_all"
+                                        && matches!(next.role.as_str(), "tool" | "status")
+                                })
+                                .is_some_and(|next| {
+                                    next.role == "tool" || !next.text.starts_with("stderr:")
+                                });
+                            ui.add_space(if next_is_work { 6.0 } else { 20.0 });
                         }
                     });
                 });

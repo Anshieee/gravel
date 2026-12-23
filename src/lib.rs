@@ -2,6 +2,7 @@ mod acp;
 mod acp_registry;
 mod agent_awareness;
 pub(crate) mod agent_mcp;
+pub mod assistant_text;
 mod assets;
 mod attachments;
 pub mod composer;

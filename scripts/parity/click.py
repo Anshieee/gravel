@@ -31,6 +31,9 @@ Steps
   click:LABEL~           fuzzy match (OCR misreads: 0/O, l/1)
   clickat:X,Y            a raw coordinate, for the rare spot with no text
   clickicon:Settings     click the app's own RECT icon-<label> box
+  clickicon:attach       the same hook for a control with no icon- prefix:
+                         the composer's paperclip (`RECT attach`) and its
+                         send arrow (`RECT send`)
   type:TEXT              type into whatever has focus (stdin, so "-y" is safe);
                          newlines become Return, one line at a time
   key:Return             one key press
@@ -171,7 +174,7 @@ class Driver:
 
     def _drain(self, pipe):
         pat = re.compile(
-            r"RECT icon-(?P<label>.+?) x=(?P<x>-?[\d.]+) y=(?P<y>-?[\d.]+) "
+            r"RECT (?:icon-)?(?P<label>[A-Za-z0-9_.-]+?) x=(?P<x>-?[\d.]+) y=(?P<y>-?[\d.]+) "
             r"w=(?P<w>[\d.]+) h=(?P<h>[\d.]+) ppp=(?P<ppp>[\d.]+)"
         )
         for raw in iter(pipe.readline, b""):

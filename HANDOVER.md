@@ -5785,3 +5785,61 @@ the project's `runOnWorktreeCreate` script once per worktree (env
 record, and removal only for a linked worktree, after a clean check, with a
 timeout. `resolve_worktrees_dir` in main.rs already resolves the setting and has
 tests but has no callers yet.
+
+## Run 39 (Dec 23, ~01:20 UTC): the dialog's own rule, a multi-line driver, and worktrees
+
+**The 400 was an empty field, not a late commit.** The two frames settle it:
+on :192 (`mcp8-step05`) the Name, Command and Arguments boxes show "files",
+"npx" and the three-line hint in the placeholder grey, with no focus ring, and
+the three shots either side of the typing are byte-identical - nothing was
+typed. On :193 (`t193-step05`) the Name box shows "clicktest" in the text
+colour inside a focus ring. egui's `TextEdit` writes into the bound
+`form.name` during the same frame's draw, and the button is evaluated after
+that draw, so the submit reads exactly what the field shows; there is no
+focus-loss buffer and no second variable. What was missing is the rule: the
+dialog sent a nameless server and printed the server's raw 400. It now checks
+the name with `mcp_config::name_problem` (the server's own rule, now `pub`)
+before it sends, so "A server needs a name." appears at the field and no
+request leaves.
+
+**Other forms checked.** Settings > Edit account (stores its draft back each
+frame before saving; no field read is stale), the Add provider wizard
+(`validate_instance_id` and `environment_error` already refuse before it
+posts), the MCP dialog (the only one that posted a field it never validated).
+The composer's Enter path is the only `lost_focus` in the desktop and it is
+not a dialog submit.
+
+**Driver.** `type:` splits its text on newlines and presses Return between
+lines, so one step fills a multi-line field; `--ocr-min-conf` was added
+because a field's placeholder is low contrast (tesseract never read "npx" at
+30). Both are documented in the script.
+
+**Proven by pixels on :193** (`/tmp/cap/mcp11-*`): Settings > MCP > Add server,
+name `clicktest`, command `npx`, three argument lines, one variable
+`DEMO_TOKEN` typed with "secret" on, then Add server. The dialog closed, the
+row drew, and `GET /api/v1/mcp/servers` answers
+`summary: "npx -y @modelcontextprotocol/server-filesystem /tmp"` with
+`args: ["-y","@modelcontextprotocol/server-filesystem","/tmp"]` - the three
+separate arguments the newline fix was for.
+
+**Open hole found while proving it.** `GET /api/v1/settings` returns that
+sensitive variable's value in clear (`"value": "tok-123"`, `sensitive: true`)
+and no secret file appears under the data dir. Run 37's redaction therefore
+does not hold on this path: either `store_secrets` keeps the value when the
+store write fails, or the settings read materialises it again. That is the
+next run's first job, and until it is closed the settings page is not safe to
+call secret-safe.
+
+**Unit 4, worktrees: built.** A thread on a branch gets
+`<root>/<repo>/<branch>` (upstream's managed layout, `repo` = the project
+folder's name), and a second thread asking for the same branch reuses the
+worktree that is there instead of failing on a second checkout. `git worktree
+prune` runs before an add, so a folder deleted by hand can be laid out again at
+the same path; a turn whose managed worktree is gone recreates it first and
+runs the project's `runOnWorktreeCreate` scripts once with
+`T3CODE_PROJECT_ROOT` and `T3CODE_WORKTREE_PATH`, failing with upstream's line
+"Setup script exited with N in '<path>'". Deletion removes only a linked
+worktree of the project, only in the managed layout, only when it is clean,
+with a five-minute timeout; a dirty one is kept and logged. `worktreePath` on
+the thread record was already right. Three tests pin the layout and reuse, the
+setup script plus recreate, and the removal rules.

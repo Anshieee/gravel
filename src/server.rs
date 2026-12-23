@@ -36,6 +36,9 @@ use crate::{
 
 const MAX_PROMPT: usize = attachments::MAX_PROVIDER_PROMPT_BYTES;
 const DELEGATE_PROVIDER: &str = "opencode";
+/// Upstream's setup-script and worktree-removal limits.
+const WORKTREE_SETUP_TIMEOUT: Duration = Duration::from_secs(300);
+const WORKTREE_REMOVE_TIMEOUT: Duration = Duration::from_secs(300);
 const DELEGATE_MODEL: &str = "opencode/muse-ember-1.1-free";
 
 #[derive(Clone)]
@@ -631,15 +634,62 @@ impl App {
         }
     }
 
+    /// Where a project's managed worktrees live: `<root>/<repo>/<branch>`, the
+    /// layout upstream's `makeIsManagedWorktreePath` builds and recognises.
+    pub(crate) fn managed_worktree_path(&self, project: &Project, branch: &str) -> PathBuf {
+        let repo = Path::new(&project.path)
+            .file_name()
+            .and_then(|name| name.to_str())
+            .unwrap_or("repo");
+        self.worktrees.join(repo).join(branch)
+    }
+
+    /// The `(repo, branch)` a path names inside the managed root, or `None`
+    /// when it is not in that layout at all. A client-supplied worktree path
+    /// is untrusted: only a path this shape is ever recreated or removed.
+    pub(crate) fn managed_worktree_parts(&self, path: &Path) -> Option<(String, String)> {
+        let rest = path.strip_prefix(&self.worktrees).ok()?;
+        let mut parts = rest.components();
+        let repo = parts.next()?.as_os_str().to_str()?.to_string();
+        let branch = parts.as_path().to_str()?.to_string();
+        (!repo.is_empty() && !branch.is_empty()).then_some((repo, branch))
+    }
+
+    /// Create (or reuse) the worktree a thread on `branch` works in.
+    ///
+    /// Upstream reuses the managed path, so a second thread asking for the
+    /// same branch joins the worktree that is already there rather than
+    /// failing on a second checkout of one branch.
     pub(crate) async fn worktree(&self, project: &Project, branch: &str) -> WebResult<String> {
-        let directory = self.worktrees.join(project.id.to_string());
-        tokio::fs::create_dir_all(&directory)
-            .await
-            .context("Creating worktree directory")?;
-        let destination = directory.join(random_hex::<16>()?);
+        let destination = self.managed_worktree_path(project, branch);
         let cwd = destination
             .to_str()
-            .ok_or_else(|| ApiError::bad("Worktree path must be UTF-8"))?;
+            .ok_or_else(|| ApiError::bad("Worktree path must be UTF-8"))?
+            .to_string();
+        if destination.exists() {
+            if workspace::linked_worktree_branch(Path::new(&project.path), &destination)
+                .await
+                .as_deref()
+                == Some(branch)
+            {
+                return Ok(cwd);
+            }
+            // A folder with no registration behind it is a leftover: git
+            // refuses to add a worktree over one.
+            tokio::fs::remove_dir_all(&destination)
+                .await
+                .context("Clearing a stale worktree")
+                .map_err(ApiError::operation)?;
+        }
+        if let Some(parent) = destination.parent() {
+            tokio::fs::create_dir_all(parent)
+                .await
+                .context("Creating worktree directory")
+                .map_err(ApiError::operation)?;
+        }
+        workspace::prune_worktrees(Path::new(&project.path))
+            .await
+            .map_err(ApiError::operation)?;
         workspace::worktree(Path::new(&project.path), &destination, branch, None)
             .await
             .map_err(ApiError::operation)?;
@@ -649,7 +699,91 @@ impl App {
             let _ = tokio::fs::remove_dir_all(&destination).await;
             return Err(ApiError::operation(anyhow::anyhow!(error)));
         }
-        Ok(cwd.into())
+        self.run_worktree_setup(project, &destination).await?;
+        Ok(cwd)
+    }
+
+    /// The project's `runOnWorktreeCreate` actions, once for a worktree that
+    /// was just laid out, with upstream's environment and its failure line.
+    async fn run_worktree_setup(&self, project: &Project, path: &Path) -> WebResult<()> {
+        let scripts: Vec<serde_json::Value> =
+            serde_json::from_str(&project.scripts_json).unwrap_or_default();
+        for script in scripts {
+            if script.get("runOnWorktreeCreate").and_then(|on| on.as_bool()) != Some(true) {
+                continue;
+            }
+            let Some(command) = script
+                .get("command")
+                .and_then(|command| command.as_str())
+                .map(str::trim)
+                .filter(|command| !command.is_empty())
+            else {
+                continue;
+            };
+            let mut child = tokio::process::Command::new("sh")
+                .arg("-lc")
+                .arg(command)
+                .current_dir(path)
+                .env("T3CODE_PROJECT_ROOT", &project.path)
+                .env("T3CODE_WORKTREE_PATH", path)
+                .stdin(std::process::Stdio::null())
+                .stdout(std::process::Stdio::null())
+                .stderr(std::process::Stdio::null())
+                .spawn()
+                .context("Running the project's worktree setup script")
+                .map_err(ApiError::operation)?;
+            let status = tokio::time::timeout(WORKTREE_SETUP_TIMEOUT, child.wait())
+                .await
+                .map_err(|_| {
+                    ApiError::operation(anyhow::anyhow!(
+                        "Setup script timed out in '{}'",
+                        path.display()
+                    ))
+                })?
+                .context("Running the project's worktree setup script")
+                .map_err(ApiError::operation)?;
+            if !status.success() {
+                let code = status.code().unwrap_or(-1);
+                return Err(ApiError::operation(anyhow::anyhow!(
+                    "Setup script exited with {code} in '{}'",
+                    path.display()
+                )));
+            }
+        }
+        Ok(())
+    }
+
+    /// Upstream recreates a managed worktree that has gone missing before the
+    /// turn starts, then runs the setup script once for the new folder.
+    async fn ensure_worktree(&self, thread: &Thread) -> WebResult<()> {
+        let cwd = PathBuf::from(&thread.cwd);
+        if cwd.exists() {
+            return Ok(());
+        }
+        let Some((_repo, branch)) = self.managed_worktree_parts(&cwd) else {
+            return Ok(());
+        };
+        let Some(project) = self.store.project(thread.project_id).ok().flatten() else {
+            return Ok(());
+        };
+        // Only this project's own managed path is recreated: anything else the
+        // thread names is left alone and fails the way it would have.
+        if self.managed_worktree_path(&project, &branch) != cwd {
+            return Ok(());
+        }
+        if let Some(parent) = cwd.parent() {
+            tokio::fs::create_dir_all(parent)
+                .await
+                .context("Recreating the worktree directory")
+                .map_err(ApiError::operation)?;
+        }
+        workspace::prune_worktrees(Path::new(&project.path))
+            .await
+            .map_err(ApiError::operation)?;
+        workspace::worktree(Path::new(&project.path), &cwd, &branch, None)
+            .await
+            .map_err(ApiError::operation)?;
+        self.run_worktree_setup(&project, &cwd).await
     }
 
     pub(crate) async fn delegate(&self, id: i64, form: Delegate) -> WebResult<Delegation> {
@@ -740,42 +874,57 @@ impl App {
 
     /// Remove the worktree a deleted thread was working in.
     ///
-    /// Only a path under the managed worktrees root is touched. A thread whose
-    /// working directory is the project itself must never take that directory
-    /// with it, so anything outside the root is left alone.
+    /// Upstream's `removeLinkedWorktree` rules: only a linked worktree of this
+    /// project, only in the managed layout, only when it has nothing
+    /// uncommitted, and never by deleting the folder behind git's back - a
+    /// thread working in the project itself must not take that directory with
+    /// it, and an uncommitted change is kept rather than destroyed.
     fn remove_managed_worktree(&self, thread: &Thread) {
-        let cwd = std::path::PathBuf::from(&thread.cwd);
-        if !cwd.starts_with(&self.worktrees) || !cwd.exists() {
+        let cwd = PathBuf::from(&thread.cwd);
+        if !cwd.exists() || self.managed_worktree_parts(&cwd).is_none() {
             return;
         }
-        let project = self
-            .store
-            .project(thread.project_id)
-            .ok()
-            .flatten();
-        let removed_by_git = project.is_some_and(|project| {
-            std::process::Command::new("git")
-                .arg("-C")
-                .arg(&project.path)
-                .arg("worktree")
-                .arg("remove")
-                .arg("--force")
-                .arg(&cwd)
-                .status()
-                .map(|status| status.success())
-                .unwrap_or(false)
-        });
-        if !removed_by_git {
-            // Git refused or the project is gone: drop the directory and let
-            // git prune the stale registration on its next run.
-            let _ = std::fs::remove_dir_all(&cwd);
-            if let Some(project) = self.store.project(thread.project_id).ok().flatten() {
-                let _ = std::process::Command::new("git")
-                    .arg("-C")
-                    .arg(&project.path)
-                    .arg("worktree")
-                    .arg("prune")
-                    .status();
+        let Ok(Some(project)) = self.store.project(thread.project_id) else {
+            return;
+        };
+        if !is_linked_worktree(&project.path, &cwd) {
+            return;
+        }
+        if !worktree_is_clean(&cwd) {
+            tracing::info!(
+                path = %cwd.display(),
+                "Keeping the worktree: it has uncommitted changes"
+            );
+            return;
+        }
+        let spawned = std::process::Command::new("git")
+            .arg("-C")
+            .arg(&project.path)
+            .arg("worktree")
+            .arg("remove")
+            .arg(&cwd)
+            .stdin(std::process::Stdio::null())
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
+            .spawn();
+        let Ok(mut child) = spawned else {
+            return;
+        };
+        let deadline = std::time::Instant::now() + WORKTREE_REMOVE_TIMEOUT;
+        loop {
+            match child.try_wait() {
+                Ok(Some(_)) => break,
+                Ok(None) if std::time::Instant::now() < deadline => {
+                    std::thread::sleep(Duration::from_millis(100));
+                }
+                _ => {
+                    let _ = child.kill();
+                    tracing::info!(
+                        path = %cwd.display(),
+                        "The worktree was not removed in time; leaving it in place"
+                    );
+                    break;
+                }
             }
         }
     }
@@ -825,6 +974,10 @@ impl App {
         if !images.is_empty() && !provider::supports_images(&driver) {
             return Err(ApiError::bad("Image attachments are only supported on Codex threads"));
         }
+        // A worktree that has gone missing is laid out again before the turn,
+        // as upstream does, so a run never starts in a directory that is not
+        // there.
+        self.ensure_worktree(&snapshot.thread).await?;
         if steer && (snapshot.thread.status == "running" || !snapshot.queue.is_empty()) {
             let queued = self
                 .store
@@ -3402,6 +3555,38 @@ pub(crate) fn pull_request_links_value(
     )
 }
 
+/// Whether `path` is a linked worktree of the repository at `project_path`,
+/// as `git worktree list` reports it.
+fn is_linked_worktree(project_path: &str, path: &Path) -> bool {
+    std::process::Command::new("git")
+        .arg("-C")
+        .arg(project_path)
+        .arg("worktree")
+        .arg("list")
+        .arg("--porcelain")
+        .output()
+        .map(|out| {
+            out.status.success()
+                && String::from_utf8_lossy(&out.stdout).lines().any(|line| {
+                    line.strip_prefix("worktree ")
+                        .is_some_and(|listed| Path::new(listed.trim()) == path)
+                })
+        })
+        .unwrap_or(false)
+}
+
+/// Whether a worktree has nothing uncommitted in it.
+fn worktree_is_clean(path: &Path) -> bool {
+    std::process::Command::new("git")
+        .arg("-C")
+        .arg(path)
+        .arg("status")
+        .arg("--porcelain")
+        .output()
+        .map(|out| out.status.success() && String::from_utf8_lossy(&out.stdout).trim().is_empty())
+        .unwrap_or(false)
+}
+
 fn app_thread(
     thread: &Thread,
     parent_id: Option<i64>,
@@ -4052,6 +4237,142 @@ pub fn local_url(url: &reqwest::Url) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn git(dir: &Path, args: &[&str]) -> Result<()> {
+        let status = std::process::Command::new("git")
+            .arg("-C")
+            .arg(dir)
+            .args(args)
+            .env("GIT_AUTHOR_NAME", "Gravel")
+            .env("GIT_AUTHOR_EMAIL", "gravel@local")
+            .env("GIT_COMMITTER_NAME", "Gravel")
+            .env("GIT_COMMITTER_EMAIL", "gravel@local")
+            .status()?;
+        assert!(status.success(), "git {args:?} failed");
+        Ok(())
+    }
+
+    fn repo_with_one_commit(dir: &Path) -> Result<()> {
+        std::fs::create_dir_all(dir)?;
+        git(dir, &["init", "-q", "-b", "main"])?;
+        std::fs::write(dir.join("README.md"), "fixture\n")?;
+        git(dir, &["add", "README.md"])?;
+        git(dir, &["commit", "-qm", "init"])?;
+        Ok(())
+    }
+
+    fn web(error: ApiError) -> anyhow::Error {
+        anyhow::anyhow!("{}: {}", error.status(), error.message())
+    }
+
+    #[tokio::test]
+    async fn a_worktree_thread_gets_the_managed_path_and_reuses_it() -> Result<()> {
+        let holder = tempfile::tempdir()?;
+        let repo = holder.path().join("demo");
+        repo_with_one_commit(&repo)?;
+        let store = Store::open(Path::new(":memory:"))?;
+        let project = store.add_project(repo.to_str().unwrap(), "Demo")?;
+        let server = Server::new(store, holder.path().join("worktrees"), None, None)?;
+        let app = &server.app;
+
+        // Upstream's layout: <root>/<repo>/<branch>.
+        let first = app.worktree(&project, "feature/one").await.map_err(web)?;
+        let expected = app.worktrees.join("demo").join("feature/one");
+        assert_eq!(Path::new(&first), expected);
+        assert!(expected.join(".git").exists());
+
+        // A second thread on the same branch joins the worktree that is there
+        // instead of failing on a second checkout of one branch.
+        let again = app.worktree(&project, "feature/one").await.map_err(web)?;
+        assert_eq!(again, first);
+
+        // A path outside the managed root is not one of ours.
+        assert!(app.managed_worktree_parts(&repo).is_none());
+        assert_eq!(
+            app.managed_worktree_parts(&expected),
+            Some(("demo".to_string(), "feature/one".to_string()))
+        );
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn the_setup_script_runs_for_a_new_worktree_and_again_after_a_recreate() -> Result<()> {
+        let holder = tempfile::tempdir()?;
+        let repo = holder.path().join("demo");
+        repo_with_one_commit(&repo)?;
+        let store = Store::open(Path::new(":memory:"))?;
+        let project = store.add_project(repo.to_str().unwrap(), "Demo")?;
+        let mut patch = crate::store::ProjectPatch::default();
+        patch.scripts_json = Some(
+            serde_json::json!([{
+                "id": "setup",
+                "name": "Setup",
+                "command": "printf '%s|%s' \"$T3CODE_PROJECT_ROOT\" \"$T3CODE_WORKTREE_PATH\" > setup.txt",
+                "icon": "play",
+                "runOnWorktreeCreate": true
+            }])
+            .to_string(),
+        );
+        store.update_project_full(project.id, &patch)?;
+        let project = store.project(project.id)?.expect("project");
+        let server = Server::new(store, holder.path().join("worktrees"), None, None)?;
+        let app = &server.app;
+
+        let path = app.worktree(&project, "wt-setup").await.map_err(web)?;
+        let marker = std::fs::read_to_string(Path::new(&path).join("setup.txt"))?;
+        assert_eq!(marker, format!("{}|{}", project.path, path));
+
+        // The folder goes missing: the next turn lays it out again, setup too.
+        std::fs::remove_dir_all(&path)?;
+        let thread = app.store.add_thread(
+            project.id,
+            &path,
+            &ThreadSettings {
+                title: "Worktree thread".into(),
+                provider: "codex".into(),
+                model: None,
+                writable: false,
+            },
+        )?;
+        app.ensure_worktree(&thread).await.map_err(web)?;
+        assert!(Path::new(&path).join(".git").exists());
+        assert!(Path::new(&path).join("setup.txt").exists());
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn deleting_a_thread_removes_a_clean_worktree_and_keeps_a_dirty_one() -> Result<()> {
+        let holder = tempfile::tempdir()?;
+        let repo = holder.path().join("demo");
+        repo_with_one_commit(&repo)?;
+        let store = Store::open(Path::new(":memory:"))?;
+        let project = store.add_project(repo.to_str().unwrap(), "Demo")?;
+        let server = Server::new(store, holder.path().join("worktrees"), None, None)?;
+        let app = &server.app;
+        let settings = ThreadSettings {
+            title: "Worktree thread".into(),
+            provider: "codex".into(),
+            model: None,
+            writable: false,
+        };
+
+        let clean = app.worktree(&project, "wt-clean").await.map_err(web)?;
+        let thread = app.store.add_thread(project.id, &clean, &settings)?;
+        app.remove_managed_worktree(&thread);
+        assert!(!Path::new(&clean).exists());
+
+        let dirty = app.worktree(&project, "wt-dirty").await.map_err(web)?;
+        std::fs::write(Path::new(&dirty).join("notes.txt"), "uncommitted\n")?;
+        let thread = app.store.add_thread(project.id, &dirty, &settings)?;
+        app.remove_managed_worktree(&thread);
+        assert!(Path::new(&dirty).exists(), "an uncommitted change is kept");
+
+        // A thread working in the project itself never takes it with it.
+        let thread = app.store.add_thread(project.id, &project.path, &settings)?;
+        app.remove_managed_worktree(&thread);
+        assert!(Path::new(&project.path).exists());
+        Ok(())
+    }
 
     #[tokio::test]
     async fn approval_can_only_be_consumed_once_in_its_own_thread() -> Result<()> {

@@ -335,6 +335,50 @@ pub async fn worktree(
     Ok(())
 }
 
+/// Drop registrations for worktrees whose directory is gone, so a managed
+/// path can be laid out again at the same place (git refuses to add a
+/// worktree at a path it still has registered).
+pub async fn prune_worktrees(root: &Path) -> Result<()> {
+    run_git_text(
+        root,
+        "git worktree prune",
+        &["worktree".to_string(), "prune".to_string()],
+        GIT_TIMEOUT,
+    )
+    .await?;
+    Ok(())
+}
+
+/// The branch a linked worktree of `project_root` has checked out at `path`,
+/// as `git worktree list` reports it. `None` when the path is not a linked
+/// worktree of that repository - the check upstream makes before it treats a
+/// worktree path as one of its own.
+pub async fn linked_worktree_branch(project_root: &Path, path: &Path) -> Option<String> {
+    let out = run_git_text(
+        project_root,
+        "git worktree list",
+        &[
+            "worktree".to_string(),
+            "list".to_string(),
+            "--porcelain".to_string(),
+        ],
+        GIT_TIMEOUT,
+    )
+    .await
+    .ok()?;
+    let mut current: Option<&str> = None;
+    for line in out.stdout.lines() {
+        if let Some(listed) = line.strip_prefix("worktree ") {
+            current = Some(listed.trim());
+        } else if let Some(branch) = line.strip_prefix("branch refs/heads/") {
+            if current.map(Path::new) == Some(path) {
+                return Some(branch.trim().to_string());
+            }
+        }
+    }
+    None
+}
+
 /// Recent commit subjects, newest first (`git log --oneline`).
 pub async fn log(cwd: &Path, limit: usize) -> Result<String> {
     if limit == 0 || limit > 1_000 {

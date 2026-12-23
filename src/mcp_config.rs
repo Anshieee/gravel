@@ -124,7 +124,15 @@ fn variables(value: Option<&Value>, label: &str) -> Result<Vec<Value>, String> {
         if sensitive && value.is_empty() && !redacted {
             return Err(format!("\"{name}\" needs a value."));
         }
-        out.push(json!({ "name": name, "value": value, "sensitive": sensitive }));
+        let mut row = json!({ "name": name, "value": value, "sensitive": sensitive });
+        // A renamed variable says where its value was saved, so the store can move
+        // it instead of refusing the save (upstream's per-variable `storedAs`).
+        if let Some(saved) = item.get("storedAs") {
+            if saved.is_object() {
+                row["storedAs"] = saved.clone();
+            }
+        }
+        out.push(row);
     }
     Ok(out)
 }
@@ -307,6 +315,136 @@ pub(crate) fn apply(
     Ok(Value::Object(map))
 }
 
+/// One environment variable or header as the settings form holds it. A value the
+/// secret store keeps comes back redacted, so the row remembers where it was
+/// saved: the form can say the environment holds one instead of showing a blank
+/// field, and a save that leaves it empty keeps it (upstream's `savedAs`).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct VariableDraft {
+    pub name: String,
+    pub value: String,
+    pub sensitive: bool,
+    /// The variable the environment saved this value under; the value itself is never sent.
+    pub saved_as: Option<String>,
+}
+
+impl VariableDraft {
+    /// A saved secret the user has not replaced: the server keeps it when it comes back empty.
+    pub fn keeps_saved_value(&self) -> bool {
+        self.saved_as.is_some() && self.value.is_empty()
+    }
+}
+
+/// The rows a stored transport carries, as the form shows them.
+pub fn variable_drafts(transport: &Value, key: &str) -> Vec<VariableDraft> {
+    variables_of(Some(transport), key)
+        .iter()
+        .map(|item| {
+            let name = item
+                .get("name")
+                .and_then(Value::as_str)
+                .unwrap_or("")
+                .to_string();
+            let redacted = item.get("valueRedacted").and_then(Value::as_bool) == Some(true);
+            VariableDraft {
+                saved_as: redacted.then(|| name.clone()),
+                name,
+                value: item
+                    .get("value")
+                    .and_then(Value::as_str)
+                    .unwrap_or("")
+                    .to_string(),
+                sensitive: item
+                    .get("sensitive")
+                    .and_then(Value::as_bool)
+                    .unwrap_or(false),
+            }
+        })
+        .collect()
+}
+
+/// The rows to save, in T3's shape. A kept secret goes back as the empty, redacted
+/// row the read showed; a renamed variable says where its value was saved
+/// (`storedAs`), so the server moves it rather than asking for it again.
+pub fn variables_json(saved_server: &str, server: &str, drafts: &[VariableDraft]) -> Vec<Value> {
+    drafts
+        .iter()
+        .map(|draft| {
+            let name = draft.name.trim();
+            if !draft.keeps_saved_value() {
+                return json!({
+                    "name": name,
+                    "value": draft.value,
+                    "sensitive": draft.sensitive,
+                });
+            }
+            let mut row = json!({
+                "name": name,
+                "value": "",
+                "sensitive": true,
+                "valueRedacted": true,
+            });
+            if let Some(saved_as) = draft.saved_as.as_deref().map(str::trim) {
+                if saved_as != name {
+                    row["storedAs"] = json!({ "server": saved_server, "variable": saved_as });
+                }
+            }
+            row
+        })
+        .collect()
+}
+
+/// The first thing stopping a save, if any: upstream's `draftProblem` for the
+/// variable rows. `kind` is the transport type; header names compare without case.
+pub fn variable_problem(drafts: &[VariableDraft], kind: &str) -> Option<String> {
+    let http = kind == "http";
+    let mut seen: Vec<String> = Vec::new();
+    for draft in drafts {
+        let name = draft.name.trim();
+        if name.is_empty() || name.contains('=') || name.contains(':') || name.chars().any(char::is_whitespace) {
+            return Some(if http {
+                "A header needs a name.".to_string()
+            } else {
+                "A variable needs a name.".to_string()
+            });
+        }
+        let key = if http {
+            name.to_lowercase()
+        } else {
+            name.to_string()
+        };
+        if seen.contains(&key) {
+            return Some(format!("\"{name}\" is listed twice."));
+        }
+        seen.push(key);
+        if draft.sensitive && draft.value.is_empty() && !draft.keeps_saved_value() {
+            return Some(format!("\"{name}\" needs a value."));
+        }
+    }
+    None
+}
+
+/// Where a row says its value was saved, upstream's `storedAs`: the server and
+/// variable a renamed variable's secret lives under.
+fn stored_as_of(object: &Map<String, Value>) -> (Option<String>, Option<String>) {
+    let Some(saved) = object.get("storedAs").and_then(Value::as_object) else {
+        return (None, None);
+    };
+    let server = saved
+        .get("server")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|value| !value.is_empty())
+        .map(str::to_string);
+    let variable = saved
+        .get("variable")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|value| !value.is_empty())
+        .map(str::to_string);
+    (server, variable)
+}
+
 fn variables_of<'a>(transport: Option<&'a Value>, key: &str) -> &'a [Value] {
     transport
         .and_then(|transport| transport.get(key))
@@ -360,17 +498,33 @@ fn store_secrets(
             if !value.is_empty() {
                 secrets.write(&name, &value)?;
             } else if secrets.read(&name).is_none() {
-                let carried = stored_as.and_then(|old| {
-                    let old = secret_name(ENVIRONMENT, old, kind, &variable);
-                    let value = secrets.read(&old)?;
-                    secrets.write(&name, &value).ok()?;
-                    secrets.remove(&old);
-                    Some(())
-                });
+                // Where the value was saved before: this row's own `storedAs` (for
+                // a renamed variable), or the server's previous name for a rename.
+                let (row_server, row_variable) = stored_as_of(object);
+                let mut carried = None;
+                for (old_server, old_variable) in [
+                    (row_server.as_deref(), row_variable.as_deref()),
+                    (stored_as, Some(variable.as_str())),
+                ] {
+                    let Some(old_server) = old_server else { continue };
+                    let old = secret_name(
+                        ENVIRONMENT,
+                        old_server,
+                        kind,
+                        old_variable.unwrap_or(variable.as_str()),
+                    );
+                    if let Some(value) = secrets.read(&old) {
+                        secrets.write(&name, &value)?;
+                        secrets.remove(&old);
+                        carried = Some(());
+                        break;
+                    }
+                }
                 if carried.is_none() {
                     return Err(format!("\"{variable}\" needs a value."));
                 }
             }
+            object.remove("storedAs");
             object.insert("value".into(), Value::String(String::new()));
             object.insert("sensitive".into(), Value::Bool(true));
             object.insert("valueRedacted".into(), Value::Bool(true));
@@ -952,5 +1106,179 @@ mod tests {
         } } } });
         let servers = session_servers(&settings, &store);
         assert_eq!(servers[0]["headers"], json!([]), "{servers:?}");
+    }
+}
+
+#[cfg(test)]
+mod form_draft_tests {
+    use super::*;
+
+    fn temp_store() -> (tempfile::TempDir, SecretStore) {
+        let dir = tempfile::tempdir().unwrap();
+        let store = SecretStore::new(dir.path());
+        (dir, store)
+    }
+
+    fn http_with(headers: Value) -> Value {
+        json!({ "enabled": true, "transport": {
+            "type": "http", "url": "https://mcp.example.com/mcp", "headers": headers,
+        } })
+    }
+
+    fn header(name: &str, value: &str, sensitive: bool) -> Value {
+        json!({ "name": name, "value": value, "sensitive": sensitive })
+    }
+
+    #[test]
+    fn a_redacted_row_reads_as_saved_rather_than_blank() {
+        let transport = json!({ "type": "http", "url": "https://mcp.example.com/mcp",
+            "headers": [
+                { "name": "X-Tenant", "value": "acme", "sensitive": false },
+                { "name": "Authorization", "value": "", "sensitive": true, "valueRedacted": true },
+            ] });
+        let drafts = variable_drafts(&transport, "headers");
+        assert!(!drafts[0].keeps_saved_value());
+        assert!(drafts[1].keeps_saved_value());
+        assert_eq!(drafts[1].saved_as.as_deref(), Some("Authorization"));
+        // A save that types nothing keeps it: the row goes back as it was read.
+        let rows = variables_json("docs", "docs", &drafts);
+        assert_eq!(
+            rows[1],
+            json!({ "name": "Authorization", "value": "", "sensitive": true, "valueRedacted": true })
+        );
+    }
+
+    #[test]
+    fn typing_over_a_saved_value_replaces_it() {
+        let (_dir, store) = temp_store();
+        let first = apply(
+            None,
+            "docs",
+            Some(&http_with(json!([header("Authorization", "Bearer old", true)]))),
+            &store,
+        )
+        .unwrap();
+        let redacted = first["docs"]["transport"].clone();
+        assert_eq!(redacted["headers"][0]["valueRedacted"], json!(true));
+        let mut drafts = variable_drafts(&redacted, "headers");
+        assert!(drafts[0].keeps_saved_value());
+        drafts[0].value = "Bearer new".to_string();
+        let second = apply(
+            Some(&first),
+            "docs",
+            Some(&json!({ "enabled": true, "transport": {
+                "type": "http", "url": "https://mcp.example.com/mcp",
+                "headers": variables_json("docs", "docs", &drafts),
+            } })),
+            &store,
+        )
+        .unwrap();
+        let servers = session_servers(&json!({ "mcpServers": second }), &store);
+        assert_eq!(servers[0]["headers"][0]["value"], json!("Bearer new"));
+    }
+
+    #[test]
+    fn a_renamed_variable_carries_its_saved_value() {
+        let (_dir, store) = temp_store();
+        let first = apply(
+            None,
+            "docs",
+            Some(&http_with(json!([header("Authorization", "Bearer t", true)]))),
+            &store,
+        )
+        .unwrap();
+        let mut drafts = variable_drafts(&first["docs"]["transport"], "headers");
+        drafts[0].name = "X-Auth".to_string();
+        let rows = variables_json("docs", "docs", &drafts);
+        assert_eq!(
+            rows[0]["storedAs"],
+            json!({ "server": "docs", "variable": "Authorization" })
+        );
+        let second = apply(
+            Some(&first),
+            "docs",
+            Some(&json!({ "enabled": true, "transport": {
+                "type": "http", "url": "https://mcp.example.com/mcp", "headers": rows,
+            } })),
+            &store,
+        )
+        .unwrap();
+        // The old name is gone from the store, and the session gets the value.
+        assert!(store
+            .read(&secret_name(ENVIRONMENT, "docs", "header", "Authorization"))
+            .is_none());
+        let servers = session_servers(&json!({ "mcpServers": second }), &store);
+        assert_eq!(servers[0]["headers"][0]["name"], json!("X-Auth"));
+        assert_eq!(servers[0]["headers"][0]["value"], json!("Bearer t"));
+    }
+
+    #[test]
+    fn a_form_refuses_what_upstream_refuses() {
+        let drafts = |rows: Vec<VariableDraft>| rows;
+        assert_eq!(
+            variable_problem(&drafts(vec![]), "http"),
+            None
+        );
+        assert_eq!(
+            variable_problem(
+                &drafts(vec![VariableDraft {
+                    name: "  ".into(),
+                    value: "x".into(),
+                    sensitive: false,
+                    saved_as: None,
+                }]),
+                "http"
+            )
+            .as_deref(),
+            Some("A header needs a name.")
+        );
+        assert_eq!(
+            variable_problem(
+                &drafts(vec![
+                    VariableDraft {
+                        name: "X-Tenant".into(),
+                        value: "a".into(),
+                        sensitive: false,
+                        saved_as: None,
+                    },
+                    VariableDraft {
+                        name: "x-tenant".into(),
+                        value: "b".into(),
+                        sensitive: false,
+                        saved_as: None,
+                    },
+                ]),
+                "http"
+            )
+            .as_deref(),
+            Some("\"x-tenant\" is listed twice.")
+        );
+        // A secret with no value and no stored one cannot be saved.
+        assert_eq!(
+            variable_problem(
+                &drafts(vec![VariableDraft {
+                    name: "API_KEY".into(),
+                    value: String::new(),
+                    sensitive: true,
+                    saved_as: None,
+                }]),
+                "stdio"
+            )
+            .as_deref(),
+            Some("\"API_KEY\" needs a value.")
+        );
+        // The same row with a stored value behind it is fine.
+        assert_eq!(
+            variable_problem(
+                &drafts(vec![VariableDraft {
+                    name: "API_KEY".into(),
+                    value: String::new(),
+                    sensitive: true,
+                    saved_as: Some("API_KEY".into()),
+                }]),
+                "stdio"
+            ),
+            None
+        );
     }
 }

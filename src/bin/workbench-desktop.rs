@@ -3573,13 +3573,9 @@ struct SignInDialog {
     error: Option<String>,
 }
 
-/// One environment variable or header row in the server form.
-#[derive(Clone)]
-struct McpVarDraft {
-    name: String,
-    value: String,
-    sensitive: bool,
-}
+/// One environment variable or header row in the server form: the lib's own
+/// draft, so the form and the server agree on what a redacted row means.
+type McpVarDraft = workbench::mcp_config::VariableDraft;
 
 /// The Add/Edit MCP server form (T3's `McpServerDialog`): a name, a transport,
 /// the command or URL, and its variables. Nothing is saved until the server
@@ -3601,31 +3597,7 @@ struct McpForm {
 }
 
 fn mcp_variable_drafts(transport: &Value, key: &str) -> Vec<McpVarDraft> {
-    transport
-        .get(key)
-        .and_then(Value::as_array)
-        .map(|items| {
-            items
-                .iter()
-                .map(|item| McpVarDraft {
-                    name: item
-                        .get("name")
-                        .and_then(Value::as_str)
-                        .unwrap_or("")
-                        .to_string(),
-                    value: item
-                        .get("value")
-                        .and_then(Value::as_str)
-                        .unwrap_or("")
-                        .to_string(),
-                    sensitive: item
-                        .get("sensitive")
-                        .and_then(Value::as_bool)
-                        .unwrap_or(false),
-                })
-                .collect()
-        })
-        .unwrap_or_default()
+    workbench::mcp_config::variable_drafts(transport, key)
 }
 
 impl McpForm {
@@ -3692,17 +3664,13 @@ impl McpForm {
 
     /// The `{enabled, transport}` config to save, in T3's shape.
     fn config(&self) -> Value {
-        let variables: Vec<Value> = self
-            .variables
-            .iter()
-            .map(|variable| {
-                serde_json::json!({
-                    "name": variable.name.trim(),
-                    "value": variable.value,
-                    "sensitive": variable.sensitive,
-                })
-            })
-            .collect();
+        // A value the environment already keeps goes back as the empty, redacted
+        // row the read showed, so the save keeps it instead of clearing it.
+        let variables = workbench::mcp_config::variables_json(
+            self.editing.as_deref().unwrap_or(self.name.trim()),
+            self.name.trim(),
+            &self.variables,
+        );
         let transport = if self.kind == "http" {
             serde_json::json!({ "type": "http", "url": self.url.trim(), "headers": variables })
         } else {
@@ -3715,7 +3683,17 @@ impl McpForm {
                 .collect();
             serde_json::json!({ "type": "stdio", "command": self.command.trim(), "args": args, "env": variables })
         };
-        serde_json::json!({ "enabled": self.enabled, "transport": transport })
+        let mut config = serde_json::json!({ "enabled": self.enabled, "transport": transport });
+        // A rename travels with this write: the old row's secrets move with it.
+        if let Some(old) = self
+            .editing
+            .as_deref()
+            .map(str::trim)
+            .filter(|old| !old.is_empty() && *old != self.name.trim())
+        {
+            config["storedAs"] = serde_json::json!(old);
+        }
+        config
     }
 }
 
@@ -14152,12 +14130,24 @@ fn t3_footer(
                                     .hint_text(if form.kind == "http" { "X-Api-Key" } else { "API_KEY" })
                                     .desired_width(140.0),
                             );
-                            ui.add(
-                                egui::TextEdit::singleline(&mut variable.value)
-                                    .hint_text("value")
-                                    .desired_width(value_width),
-                            );
-                            ui.checkbox(&mut variable.sensitive, "secret");
+                            // A value the environment keeps comes back empty: say it
+                            // is stored rather than showing a blank field, and mask it
+                            // (T3's `keepsSavedValue` and its `type="password"` field).
+                            let saved = variable.keeps_saved_value();
+                            let mut field = egui::TextEdit::singleline(&mut variable.value)
+                                .hint_text(if saved {
+                                    "Saved. Type to replace it."
+                                } else {
+                                    "value"
+                                })
+                                .desired_width(value_width);
+                            if variable.sensitive || saved {
+                                field = field.password(true);
+                            }
+                            ui.add(field);
+                            ui.add_enabled_ui(!saved, |ui| {
+                                ui.checkbox(&mut variable.sensitive, "secret");
+                            });
                             if ui.small_button("x").clicked() {
                                 remove_row = Some(index);
                             }
@@ -14171,7 +14161,9 @@ fn t3_footer(
                 form.variables.push(McpVarDraft {
                     name: String::new(),
                     value: String::new(),
-                    sensitive: false,
+                    // T3's `newVariableDraft`: a new value is treated as a secret.
+                    sensitive: true,
+                    saved_as: None,
                 });
             }
             if let Some(error) = &form.error {
@@ -14191,7 +14183,10 @@ fn t3_footer(
                     )
                     .clicked()
                 {
-                    save = true;
+                    match workbench::mcp_config::variable_problem(&form.variables, &form.kind) {
+                        Some(problem) => form.error = Some(problem),
+                        None => save = true,
+                    }
                 }
                 if ui.button("Cancel").clicked() {
                     cancel = true;
@@ -14205,8 +14200,9 @@ fn t3_footer(
         }
         if save {
             let name = form.name.trim().to_string();
-            // A rename is two writes: store the new name, then drop the old one.
-            self.mcp_pending_remove = form.editing.clone().filter(|old| old != &name);
+            // A rename travels with the config (`storedAs`), which moves the old
+            // row's secrets and drops the old row in the same write.
+            self.mcp_pending_remove = None;
             self.mcp_form = Some(form.clone());
             self.save_mcp_server(ctx, &name, Some(form.config()));
         } else {

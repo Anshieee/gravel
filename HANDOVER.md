@@ -5674,3 +5674,70 @@ placeholder for a redacted value; project-scoped servers (the
 always `env`; and the other drivers still inject nothing (previous section).
 
 Suite after the last edit: 448 lib passed (2 ignored), 3 main, 0 desktop-local, 141 http, 3 i18n - all green via `cargo test --profile dev-fast --lib --tests`.
+
+## Run 37: a saved secret reads as stored, and worktrees designed
+
+**A sensitive value in Settings > MCP no longer looks lost.** The read path was
+already right - the settings row comes back as `{"value":"","sensitive":true,
+"valueRedacted":true}` - but the dialog drew that as an empty field, so a person
+reopening a server could not tell a stored secret from a cleared one. T3's own
+dialog does three things here (`McpServerDialog.tsx`, `keepsSavedValue` in
+`mcpServerForm.logic.ts`), and this build now does the same:
+
+- the value field's placeholder reads "Saved. Type to replace it." while the
+  environment holds the value (it is "value" otherwise);
+- the field is masked (`TextEdit::password`) whenever the row is sensitive, which
+  a redacted row always is;
+- the "secret" checkbox is disabled while the saved value is untouched - typing a
+  new value is what makes the row plain text again.
+
+The draft type moved into the lib (`mcp_config::VariableDraft`, `variable_drafts`,
+`variables_json`, `variable_problem`) so the form and the server share one rule and
+the rule is unit-tested rather than only clickable: a kept secret goes back as the
+empty redacted row, a typed value replaces it, and a renamed variable carries its
+value through `storedAs: {server, variable}` (upstream's shape; the server now
+honours it per row, not only per server rename). A save is refused client-side for
+what upstream refuses: a missing or duplicate variable name, and a sensitive value
+with nothing typed and nothing stored. A new row is sensitive by default, as T3's
+`newVariableDraft` is.
+
+**Not driven through the window this run.** The click harness these runs used
+(`scripts/parity/clickcap.py`) is not in the repo any more, and it was the thing
+that turned a label into a rectangle to click; the only rect hooks left in the
+binary are the sidebar utility icons and the paperclip. So what is proven here is
+the rule and the wire, not pixels: four lib tests pin that a redacted row reads as
+saved, that a typed value replaces it in the store, that a renamed variable carries
+its value, and that the form refuses what upstream refuses; run 36's http test
+still pins that an empty redacted row written back keeps the stored secret. The
+window proof is owed. Rebuilding a click driver is worth doing once, properly,
+before the next UI-shaped unit rather than improvising one mid-run.
+
+**Worktrees (functional unit 4): what upstream does.** Read from
+`/tmp/t3src/apps/server/src`: a thread carries `worktreePath: string | null` and an
+environment mode (`local` or `worktree`, default from `defaultThreadEnvMode` in
+server settings). Managed worktrees live under `<base>/worktrees` (overridable by
+a `worktreesDirectory` setting, absolute and never a filesystem root, with
+`previousWorktreesDirectories` remembered), laid out as managed folder / repo /
+branch. The server treats a client-supplied worktree path as untrusted and only
+recreates one matching that layout (`makeIsManagedWorktreePath`). A turn whose
+worktree has gone missing recreates it before starting, then runs the project's
+setup script once per worktree and reports "Setup script exited with N in
+'<path>'" when it fails; `WorktreeBranchSync` keeps the branch current, and removal
+goes through `removeLinkedWorktree` (a linked-worktree check, a 5 minute timeout,
+and a child process for deleting a huge `node_modules`). Storage cleanup keeps a
+worktree while its thread is running.
+
+**What this build will do next run** (not started, so nothing half-built): a thread
+created on a new branch gets `<data dir>/worktrees/<project>/<branch>` made with
+`git worktree add -b <branch> <path>`, the thread's session `cwd` becomes that
+path, `GET /api/v1/threads/<id>` reports it, and deleting the thread removes the
+worktree only when it is a linked worktree of the project and clean. Branch naming,
+the project/`local` mode switch and the setup script follow upstream's shape.
+
+**Gateway-backed drivers are their own unit.** `opencode`, `pi` and `muse` inject
+nothing because upstream hands those three the servers through T3's own gateway
+rather than argv or a config file; nothing truthful can be sent until that gateway
+exists here. `kiro`, `fx` and `antigravity` get nothing from upstream either, so
+this build's empty list already matches them. Codex and claude are done (argv
+flags, three unit tests). The remaining work is one unit: build the gateway path,
+then wire all three at once.

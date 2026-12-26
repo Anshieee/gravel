@@ -1,5 +1,35 @@
 # Handover
 
+## Run 48 (Dec 26): the queued prompt answers to the chord
+
+**Upstream's rule, from its own source.** `ctrl+shift+enter` is bound to
+`thread.steerQueuedMessage` ("Queue: Send First Queued Message" in the
+keybindings page), and `ChatView.tsx` hands it to the queued-runs control's
+`steerNext`. `composer-logic.ts` explains the rest: `useChatShortcuts` consumes
+that command whenever a queued message exists, so the composer's own table only
+reaches its normal paths when the queue is empty.
+
+**What this build had.** `composer::intent` returned `None` for every Shift
+chord unless the send shortcut needed the modifier, with a comment saying the
+queued-message chord had no surface here. The queue itself was there - the
+thread menu lists queued prompts, `Run next queued prompt` starts one, each row
+can be removed - but the keyboard path did not reach it.
+
+**What it does now.** `intent` takes `queued` and returns `SteerQueued` for
+`Mod+Shift+Enter` when plain Enter sends and a prompt is waiting.
+`steer_first_queued` then acts on the first queued prompt rather than on the
+editor's text: a live run takes it through the same multipart route the
+composer's own steer uses (`follow_up_behavior=steer`), an idle thread starts it
+through the queue's `start` route, and either way the queued copy is removed so
+the queue cannot send it twice. The editor keeps what it holds; only the newline
+egui adds for the chord is dropped.
+
+**State: written, not proved.** The source and the unit test are in, but the
+build, the drive and the suite have not run - `target/` was deleted out from
+under a build at 05:01 UTC on Dec 26, and the rebuild is deliberately waiting
+until that is understood. Treat the chord as unverified until the next run
+drives it on thread 1 of 54760.
+
 ## Run 47 (Dec 23, ~04:00 UTC): an open control keeps its page, and the ring says it is open
 
 **The dark slab was one unset field.** egui paints an open widget's frame from

@@ -38,6 +38,10 @@ pub enum ComposerIntent {
     /// `composer.sendAndNextThread`. This build has no next-thread surface, so
     /// the caller sends and leaves the advance out; named in FUNCTIONAL-UNITS.
     Next,
+    /// Send the first queued prompt now: upstream `thread.steerQueuedMessage`,
+    /// whose default binding is `ctrl+shift+enter` and whose label in the
+    /// keybindings page is "Queue: Send First Queued Message".
+    SteerQueued,
 }
 
 /// The Enter key's own state, which is all the decision reads.
@@ -96,7 +100,13 @@ pub fn requires_modifier(send_shortcut: &str, prompt: &str) -> bool {
 ///
 /// `None` means the composer keeps the keystroke, which for a multi-line editor
 /// is the newline Enter already inserted.
-pub fn intent(send_shortcut: &str, prompt: &str, chord: EnterChord, running: bool) -> Option<ComposerIntent> {
+pub fn intent(
+    send_shortcut: &str,
+    prompt: &str,
+    chord: EnterChord,
+    running: bool,
+    queued: bool,
+) -> Option<ComposerIntent> {
     if chord.alt {
         // Alt+Enter belongs to upstream's background and new-thread bindings.
         // This build has neither, and it must not send: a send on the wrong
@@ -106,10 +116,12 @@ pub fn intent(send_shortcut: &str, prompt: &str, chord: EnterChord, running: boo
     let requires_modifier = requires_modifier(send_shortcut, prompt);
     if chord.shift {
         // Once sending needs the modifier, the flip moves onto Shift. Without
-        // that, Mod+Shift+Enter is T3's steer-the-queued-message chord, which
-        // this build has no surface for.
+        // that, Mod+Shift+Enter is T3's steer-the-queued-message chord.
         if chord.modifier && requires_modifier && running {
             return Some(ComposerIntent::Alternate);
+        }
+        if chord.modifier && !requires_modifier && queued {
+            return Some(ComposerIntent::SteerQueued);
         }
         return None;
     }
@@ -216,7 +228,7 @@ mod tests {
         ];
         for (shortcut, prompt, chord, expected) in cases {
             assert_eq!(
-                intent(shortcut, prompt, chord, false),
+                intent(shortcut, prompt, chord, false, false),
                 Some(expected),
                 "shortcut {shortcut} prompt {prompt:?} chord {chord:?}"
             );
@@ -224,22 +236,22 @@ mod tests {
         // `mod-enter-multiline` holds the plain Enter back once the prompt wraps,
         // which is the whole difference between it and `mod-enter`.
         assert_eq!(
-            intent(SEND_SHORTCUT_MOD_ENTER_MULTILINE, "two\nlines", EnterChord::plain(), false),
+            intent(SEND_SHORTCUT_MOD_ENTER_MULTILINE, "two\nlines", EnterChord::plain(), false, false),
             None
         );
-        assert_eq!(intent(SEND_SHORTCUT_MOD_ENTER, "one line", EnterChord::plain(), false), None);
+        assert_eq!(intent(SEND_SHORTCUT_MOD_ENTER, "one line", EnterChord::plain(), false), None, false);
     }
 
     #[test]
     fn shift_enter_never_sends_while_enter_sends() {
         for prompt in ["one line", "two\nlines"] {
             assert_eq!(
-                intent(SEND_SHORTCUT_ENTER, prompt, EnterChord::shift(), true),
+                intent(SEND_SHORTCUT_ENTER, prompt, EnterChord::shift(), true, false),
                 None,
                 "Shift+Enter must only break the line"
             );
             assert_eq!(
-                intent(SEND_SHORTCUT_ENTER, prompt, EnterChord::modifier_shift(), true),
+                intent(SEND_SHORTCUT_ENTER, prompt, EnterChord::modifier_shift(), true, false),
                 None,
                 "Mod+Shift+Enter is the queued-message chord, not a send"
             );
@@ -252,16 +264,16 @@ mod tests {
     #[test]
     fn the_flip_is_mod_enter_while_enter_sends() {
         assert_eq!(
-            intent(SEND_SHORTCUT_ENTER, "one line", EnterChord::modifier(), true),
+            intent(SEND_SHORTCUT_ENTER, "one line", EnterChord::modifier(), true, false),
             Some(ComposerIntent::Alternate)
         );
         assert_eq!(
-            intent(SEND_SHORTCUT_ENTER, "one line", EnterChord::modifier(), false),
+            intent(SEND_SHORTCUT_ENTER, "one line", EnterChord::modifier(), false, false),
             Some(ComposerIntent::Next)
         );
         // A live turn plus the flip is still a send, never a newline.
         assert_eq!(
-            intent(SEND_SHORTCUT_ENTER, "two\nlines", EnterChord::modifier(), true),
+            intent(SEND_SHORTCUT_ENTER, "two\nlines", EnterChord::modifier(), true, false),
             Some(ComposerIntent::Alternate)
         );
     }
@@ -277,17 +289,17 @@ mod tests {
                 "two\nlines"
             };
             assert_eq!(
-                intent(shortcut, prompt, EnterChord::modifier(), true),
+                intent(shortcut, prompt, EnterChord::modifier(), true, false),
                 Some(ComposerIntent::Foreground),
                 "Mod+Enter still sends under {shortcut}"
             );
             assert_eq!(
-                intent(shortcut, prompt, EnterChord::modifier_shift(), true),
+                intent(shortcut, prompt, EnterChord::modifier_shift(), true, false),
                 Some(ComposerIntent::Alternate),
                 "Mod+Shift+Enter is the flip under {shortcut}"
             );
             assert_eq!(
-                intent(shortcut, prompt, EnterChord::modifier_shift(), false),
+                intent(shortcut, prompt, EnterChord::modifier_shift(), false, false),
                 None,
                 "with nothing running there is no opposite to do"
             );
@@ -295,12 +307,31 @@ mod tests {
         // A single-line prompt under `mod-enter-multiline` still sends on Enter,
         // so its flip is Mod+Enter for that prompt, exactly as upstream resolves it.
         assert_eq!(
-            intent(SEND_SHORTCUT_MOD_ENTER_MULTILINE, "one line", EnterChord::plain(), true),
+            intent(SEND_SHORTCUT_MOD_ENTER_MULTILINE, "one line", EnterChord::plain(), true, false),
             Some(ComposerIntent::Foreground)
         );
         assert_eq!(
-            intent(SEND_SHORTCUT_MOD_ENTER_MULTILINE, "one line", EnterChord::modifier(), true),
+            intent(SEND_SHORTCUT_MOD_ENTER_MULTILINE, "one line", EnterChord::modifier(), true, false),
             Some(ComposerIntent::Alternate)
+        );
+    }
+
+    #[test]
+    fn mod_shift_enter_sends_the_first_queued_prompt() {
+        let chord = EnterChord::modifier_shift();
+        // With plain Enter sending, Mod+Shift+Enter is upstream's
+        // `thread.steerQueuedMessage`: the queued prompt goes now.
+        assert_eq!(
+            intent(SEND_SHORTCUT_ENTER, "", chord, true, true),
+            Some(ComposerIntent::SteerQueued),
+        );
+        // An empty queue means the chord does nothing, which is what upstream's
+        // own table resolves for that context.
+        assert_eq!(intent(SEND_SHORTCUT_ENTER, "", chord, true, false), None);
+        // Under a modifier send mode the same chord is the flip, not the queue.
+        assert_eq!(
+            intent(SEND_SHORTCUT_MOD_ENTER, "", chord, true, true),
+            Some(ComposerIntent::Alternate),
         );
     }
 
@@ -315,7 +346,7 @@ mod tests {
             SEND_SHORTCUT_MOD_ENTER,
             SEND_SHORTCUT_MOD_ENTER_MULTILINE,
         ] {
-            assert_eq!(intent(shortcut, "one line", alt, true), None);
+            assert_eq!(intent(shortcut, "one line", alt, true), None, false);
         }
     }
 

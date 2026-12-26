@@ -8817,6 +8817,57 @@ impl DesktopApp {
         self.mutate(ctx, spec);
     }
 
+    /// Upstream `thread.steerQueuedMessage` ("Queue: Send First Queued
+    /// Message"): the first queued prompt goes now instead of waiting its turn.
+    /// A live run takes it as a steer, through the same multipart route the
+    /// composer's own steer uses; an idle thread starts it the way the queue's
+    /// "Run next queued prompt" button does. Either way the queued copy is
+    /// dropped, so the queue cannot send it a second time.
+    fn steer_first_queued(&mut self, ctx: &egui::Context) {
+        let Some(thread_id) = self.selected_thread else {
+            return;
+        };
+        let Some(snapshot) = self.snapshot.as_ref().filter(|snapshot| snapshot.thread.id == thread_id)
+        else {
+            return;
+        };
+        let Some(first) = snapshot.queue.first().cloned() else {
+            return;
+        };
+        let running =
+            snapshot.thread.status == "running" || self.optimistic_running == Some(thread_id);
+        if running {
+            let Some(origin) = self.origin.clone() else {
+                return;
+            };
+            if self.busy("send") || !self.ready() {
+                return;
+            }
+            self.pending.insert("send");
+            self.spawn(
+                ctx,
+                Command::SendFiles {
+                    connection_generation: self.connection_generation,
+                    origin,
+                    token: self.token.clone(),
+                    thread_id,
+                    prompt: first.prompt.clone(),
+                    files: Vec::new(),
+                    steer: true,
+                },
+            );
+        } else {
+            let mut spec = MutationSpec::new(MutationKind::QueueStart);
+            spec.thread_id = Some(thread_id);
+            self.mutate(ctx, spec);
+            return;
+        }
+        let mut spec = MutationSpec::new(MutationKind::QueueRemove);
+        spec.thread_id = Some(thread_id);
+        spec.queue_prompt_id = Some(first.id);
+        self.mutate(ctx, spec);
+    }
+
     fn try_git_stage(&mut self, ctx: &egui::Context) {
         let Some(thread_id) = self.selected_thread else {
             return;
@@ -20271,8 +20322,19 @@ fn t3_accent_button(ui: &mut egui::Ui, label: &str, pal: &t3_theme::Palette) -> 
                 shift,
                 alt,
             };
-            let intent =
-                workbench::composer::intent(&self.desk.send_shortcut, &self.composer, chord, running);
+            // Upstream's `thread.steerQueuedMessage` is only reachable while a
+            // queued prompt exists, so the decision needs to know that.
+            let queued = self
+                .snapshot
+                .as_ref()
+                .is_some_and(|snapshot| snapshot.thread.id == thread.id && !snapshot.queue.is_empty());
+            let intent = workbench::composer::intent(
+                &self.desk.send_shortcut,
+                &self.composer,
+                chord,
+                running,
+                queued,
+            );
             // The decision itself, under the same opt-in the send path uses:
             // which shortcut the composer is actually reading, which chord the
             // frame saw, and what came out of them.
@@ -20282,6 +20344,16 @@ fn t3_accent_button(ui: &mut egui::Ui, label: &str, pal: &t3_theme::Palette) -> 
                     self.desk.send_shortcut
                 );
             }
+            if intent == Some(workbench::composer::ComposerIntent::SteerQueued) {
+                // The prompt that goes is the queued one, not what the editor
+                // holds: this chord acts on the queue, so the editor keeps its
+                // text and only loses the newline egui just added.
+                if self.composer.ends_with('\n') {
+                    self.composer.pop();
+                }
+                self.steer_first_queued(ctx);
+                return;
+            }
             let alternate = match intent {
                 // `Next` is a send that would then advance to the next thread;
                 // this build has no next-thread surface, so the send happens and
@@ -20289,8 +20361,8 @@ fn t3_accent_button(ui: &mut egui::Ui, label: &str, pal: &t3_theme::Palette) -> 
                 Some(workbench::composer::ComposerIntent::Foreground)
                 | Some(workbench::composer::ComposerIntent::Next) => false,
                 Some(workbench::composer::ComposerIntent::Alternate) => true,
-                None => {
-                    // The editor keeps its newline; nothing to send.
+                Some(workbench::composer::ComposerIntent::SteerQueued) | None => {
+                    // Handled above; `None` keeps the editor's newline.
                     false
                 }
             };

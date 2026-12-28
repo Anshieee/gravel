@@ -13419,6 +13419,13 @@ fn t3_footer(
             self.model_picker_open = false;
             return;
         }
+        // The provider list names the accounts stored under each driver, so the
+        // list has to be on hand before the window draws. Settings > Providers
+        // and the new-thread form both fetch it; opening this window from a
+        // cold start otherwise drew drivers only.
+        if !self.provider_instances_fetched {
+            self.fetch_provider_instances(ctx);
+        }
         let pal = t3_theme::palette();
         let mut open = true;
         let mut apply = false;
@@ -13436,10 +13443,30 @@ fn t3_footer(
                 // eleven rows pushed the window past the top of the screen, so
                 // the list is a dropdown and the window keeps its height.
                 let providers = self.providers.clone();
+                let instances = self.provider_instances.clone();
+                // A thread's provider string names either a driver or one of
+                // the accounts stored under it, so both are listed here - the
+                // same list the new-thread dialog draws. Without the account
+                // rows a thread could not be pointed at a second signed-in
+                // account, and every thread silently ran on the driver's
+                // default.
                 let current = providers
                     .iter()
                     .find(|provider| provider.id == self.settings_provider)
                     .map(|provider| provider.label.clone())
+                    .or_else(|| {
+                        instances.iter().find_map(|instance| {
+                            let id = instance.get("id").and_then(Value::as_str)?;
+                            (id == self.settings_provider).then(|| {
+                                instance
+                                    .get("displayName")
+                                    .and_then(Value::as_str)
+                                    .filter(|name| !name.trim().is_empty())
+                                    .unwrap_or(id)
+                                    .to_string()
+                            })
+                        })
+                    })
                     .unwrap_or_else(|| self.settings_provider.clone());
                 let mut clicked_provider = None;
                 t3_select(ui, "picker_provider", current, Some(260.0), |ui| {
@@ -13456,6 +13483,39 @@ fn t3_footer(
                             {
                                 clicked_provider = Some(provider.id.clone());
                             }
+                            for instance in &instances {
+                                if instance.get("driver").and_then(Value::as_str)
+                                    != Some(provider.id.as_str())
+                                {
+                                    continue;
+                                }
+                                let Some(id) = instance.get("id").and_then(Value::as_str) else {
+                                    continue;
+                                };
+                                let name = instance
+                                    .get("displayName")
+                                    .and_then(Value::as_str)
+                                    .filter(|name| !name.trim().is_empty())
+                                    .unwrap_or(id);
+                                let available = provider.available
+                                    && instance
+                                        .get("available")
+                                        .and_then(Value::as_bool)
+                                        .unwrap_or(false);
+                                let label = if available {
+                                    format!("\u{2003}{name}")
+                                } else {
+                                    format!("\u{2003}{name} (unavailable)")
+                                };
+                                if ui
+                                    .selectable_label(self.settings_provider == id, label)
+                                    .on_hover_text(id)
+                                    .clicked()
+                                    && available
+                                {
+                                    clicked_provider = Some(id.to_string());
+                                }
+                            }
                         }
                     });
                 if let Some(provider_id) = clicked_provider {
@@ -13468,10 +13528,27 @@ fn t3_footer(
                 }
                 ui.add_space(6.0);
                 ui.label(RichText::new("Model").size(type_scale::small()).color(pal.text_muted));
-                let models = self
+                // An account runs its driver's models, so the list comes from
+                // the driver the chosen account belongs to.
+                let driver_id = self
                     .providers
                     .iter()
                     .find(|provider| provider.id == self.settings_provider)
+                    .map(|provider| provider.id.clone())
+                    .or_else(|| {
+                        self.provider_instances.iter().find_map(|instance| {
+                            let id = instance.get("id").and_then(Value::as_str)?;
+                            if id != self.settings_provider {
+                                return None;
+                            }
+                            instance.get("driver").and_then(Value::as_str).map(str::to_owned)
+                        })
+                    })
+                    .unwrap_or_else(|| self.settings_provider.clone());
+                let models = self
+                    .providers
+                    .iter()
+                    .find(|provider| provider.id == driver_id)
                     .map(|provider| provider.models.clone())
                     .unwrap_or_default();
                 if models.is_empty() {

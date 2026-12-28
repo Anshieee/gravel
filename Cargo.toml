@@ -77,3 +77,11 @@ debug-assertions = true
 # surface that swapped red and blue (accent #d84e1b arrived as #1b4ed8).
 # Vendored so the fix is reviewable and revertible.
 egui_software_backend = { path = "vendor/egui_software_backend" }
+
+# `examples/table_scroll.rs` draws with egui, which only exists under the
+# desktop feature. Without this gate a plain `cargo test` tried to build the
+# example, failed on the missing egui, and took the whole standard command
+# down with it.
+[[example]]
+name = "table_scroll"
+required-features = ["desktop"]

@@ -330,7 +330,43 @@ const AUTH_STATUS: &[(&str, &[&str])] = &[
     ("codex", &["login", "status"]),
     // Codex with approvals runs the same binary, so it shares the same sign-in.
     ("codex-app", &["login", "status"]),
+    // `opencode auth list` exits 0 whether or not a credential is stored, so
+    // this driver's answer is the count it prints, not its exit code.
+    ("opencode", &["auth", "list"]),
 ];
+
+/// `opencode auth list` decorates its answer with ANSI colour and box drawing,
+/// so the text is cleaned before anything is read out of it.
+fn strip_ansi(text: &str) -> String {
+    let mut out = String::with_capacity(text.len());
+    let mut chars = text.chars().peekable();
+    while let Some(ch) = chars.next() {
+        if ch != '\u{1b}' {
+            out.push(ch);
+            continue;
+        }
+        if chars.peek() == Some(&'[') {
+            chars.next();
+            for digit in chars.by_ref() {
+                if digit.is_ascii_alphabetic() {
+                    break;
+                }
+            }
+        }
+    }
+    out
+}
+
+/// How many credentials `opencode auth list` reported. Its count line reads
+/// `2 credentials`, so a line carrying that word and a bare number answers it.
+fn opencode_credential_count(text: &str) -> Option<usize> {
+    text.lines()
+        .find(|line| line.contains("credential"))
+        .and_then(|line| {
+            line.split_whitespace()
+                .find_map(|word| word.parse::<usize>().ok())
+        })
+}
 
 async fn auth_for(info: &ProviderInfo) -> ProviderAuth {
     auth_with_env(info, &[]).await
@@ -369,6 +405,22 @@ pub async fn auth_with_env(info: &ProviderInfo, env: &[(String, String)]) -> Pro
         .find(|line| !line.is_empty() && !line.starts_with("WARNING"))
         .unwrap_or_default()
         .to_string();
+    if info.id == "opencode" {
+        let cleaned = strip_ansi(&text);
+        let count = opencode_credential_count(&cleaned);
+        return ProviderAuth {
+            state: match count {
+                Some(n) if n > 0 => "signed_in",
+                Some(_) => "signed_out",
+                None => "unknown",
+            },
+            detail: match count {
+                Some(1) => "1 credential".to_string(),
+                Some(n) => format!("{n} credentials"),
+                None => detail,
+            },
+        };
+    }
     ProviderAuth {
         state: if output.status.success() { "signed_in" } else { "signed_out" },
         detail,
@@ -2970,5 +3022,34 @@ mod tests {
         }
 
         let _ = std::fs::remove_dir_all(&root);
+    }
+}
+
+#[cfg(test)]
+mod opencode_status_tests {
+    use super::{opencode_credential_count, strip_ansi};
+
+    #[test]
+    fn credential_count_reads_the_decorated_line() {
+        let raw = "\u{1b}[0m\n\u{250c}  Credentials /home/x/.local/share/opencode/auth.json\n\u{2502}\n\u{25cf}  OpenCode Go api\n\u{2502}\n\u{2514}  2 credentials\n\n";
+        assert_eq!(opencode_credential_count(&strip_ansi(raw)), Some(2));
+    }
+
+    #[test]
+    fn zero_credentials_is_zero_not_unknown() {
+        let raw = "\u{250c}  Credentials /tmp/a/auth.json\n\u{2502}\n\u{2514}  0 credentials\n";
+        assert_eq!(opencode_credential_count(raw), Some(0));
+    }
+
+    #[test]
+    fn one_credential_is_read_in_the_singular() {
+        let raw = "\u{250c}  Credentials /tmp/run49/oc2/auth.json\n\u{2514}  1 credential\n";
+        assert_eq!(opencode_credential_count(raw), Some(1));
+    }
+
+    #[test]
+    fn a_path_with_digits_is_not_the_count() {
+        let raw = "\u{250c}  Credentials /tmp/run49/oc2/auth.json\n\u{2514}  3 credentials\n";
+        assert_eq!(opencode_credential_count(raw), Some(3));
     }
 }

@@ -1838,6 +1838,13 @@ enum Command {
         token: Option<String>,
         language: String,
     },
+    /// `POST /api/v1/threads/{id}/side`: T3's `/side` splits a side chat off
+    /// the thread it is run in and opens it.
+    OpenSide {
+        origin: Url,
+        token: Option<String>,
+        thread_id: i64,
+    },
     Awareness {
         origin: Url,
         token: Option<String>,
@@ -2082,6 +2089,7 @@ enum Msg {
         result: std::result::Result<serde_json::Value, String>,
     },
     LanguageSaved(std::result::Result<(), String>),
+    SideOpened(std::result::Result<serde_json::Value, String>),
     Awareness(std::result::Result<Vec<AwarenessDelivery>, String>),
     AwarenessRegistered(std::result::Result<serde_json::Value, String>),
     Threads(std::result::Result<Vec<Thread>, String>),
@@ -2777,6 +2785,22 @@ fn spawn_command(
                 .await
                 .map(|_| ());
                 Msg::LanguageSaved(result)
+            }
+            Command::OpenSide {
+                origin,
+                token,
+                thread_id,
+            } => {
+                let result = post_json(
+                    &client,
+                    &origin,
+                    token.as_deref(),
+                    &format!("/threads/{thread_id}/side"),
+                    serde_json::json!({}),
+                )
+                .await
+                .map_err(|error| format!("{error:#}"));
+                Msg::SideOpened(result)
             }
             Command::AwarenessRegister {
                 origin,
@@ -6700,6 +6724,30 @@ impl DesktopApp {
         );
     }
 
+    /// T3's `/side`: split a side chat off the thread in view. The server owns
+    /// the new thread; the desktop opens it and keeps it out of the thread
+    /// list, the way T3 keeps a side chat beside its parent rather than in it.
+    fn open_side(&mut self, ctx: &egui::Context) {
+        if self.busy("side_open") {
+            return;
+        }
+        let (Some(origin), Some(thread_id)) = (self.origin.clone(), self.selected_thread) else {
+            return;
+        };
+        if std::env::var_os("WB_SIDE_DEBUG").is_some() {
+            eprintln!("side: spawning open for thread {thread_id}");
+        }
+        self.pending.insert("side_open");
+        self.spawn(
+            ctx,
+            Command::OpenSide {
+                origin,
+                token: self.token.clone(),
+                thread_id,
+            },
+        );
+    }
+
     fn refresh_lists(&mut self, ctx: &egui::Context) {
         if self.busy("connect") || self.busy("lists") {
             return;
@@ -7727,6 +7775,37 @@ impl DesktopApp {
                         self.set_error(format!(
                             "Language saved on this device, but not on the server: {error}"
                         ));
+                    }
+                }
+                Msg::SideOpened(result) => {
+                    if std::env::var_os("WB_SIDE_DEBUG").is_some() {
+                        eprintln!("side: result {result:?}");
+                    }
+                    self.pending.remove("side_open");
+                    match result {
+                        Ok(value) => {
+                            // The route answers with the snapshot it opened;
+                            // the new thread is the one to select.
+                            let opened = value
+                                .get("thread")
+                                .and_then(|thread| thread.get("id"))
+                                .and_then(|id| id.as_i64())
+                                .or_else(|| value.get("id").and_then(|id| id.as_i64()));
+                            match opened {
+                                Some(id) => {
+                                    self.selected_thread = Some(id);
+                                    self.snapshot = None;
+                                    self.refresh_lists(ctx);
+                                }
+                                None => self.set_error(
+                                    "The server opened a side chat but did not say which thread."
+                                        .to_owned(),
+                                ),
+                            }
+                        }
+                        Err(error) => {
+                            self.set_error(format!("Could not open a side chat: {error}"))
+                        }
                     }
                 }
                 Msg::AwarenessRegistered(result) => {
@@ -10231,7 +10310,7 @@ impl DesktopApp {
                     let mine: Vec<Thread> = self
                         .threads
                         .iter()
-                        .filter(|thread| thread.project_id == project.id)
+                        .filter(|thread| thread.project_id == project.id && !thread.side_chat)
                         .cloned()
                         .collect();
                     groups.push((Some(index), mine));
@@ -10242,7 +10321,7 @@ impl DesktopApp {
                 let loose: Vec<Thread> = self
                     .threads
                     .iter()
-                    .filter(|thread| !listed.contains(&thread.project_id))
+                    .filter(|thread| !listed.contains(&thread.project_id) && !thread.side_chat)
                     .cloned()
                     .collect();
                 if !loose.is_empty() {
@@ -19569,10 +19648,9 @@ fn t3_accent_button(ui: &mut egui::Ui, label: &str, pal: &t3_theme::Palette) -> 
     }
 
     /// T3's composer `/` menu. Only commands this build can actually carry out
-    /// are listed: `/model` opens the composer's own model picker and `/clear`
-    /// empties the prompt. T3 also lists provider slash commands and `/side`,
-    /// and neither has a surface here, so they are named in HANDOVER rather than
-    /// drawn as rows that would do nothing.
+    /// are listed: `/model` opens the composer's own model picker, `/clear`
+    /// empties the prompt, and `/side` splits a side chat off the thread in view
+    /// and opens it. The provider's own commands come from the snapshot.
     fn ui_composer_slash_menu(&mut self, ctx: &egui::Context, editor: egui::Rect) {
         let Some((start, query)) = mention_token(&self.composer, '/') else {
             return;
@@ -19597,6 +19675,7 @@ fn t3_accent_button(ui: &mut egui::Ui, label: &str, pal: &t3_theme::Palette) -> 
         let commands = [
             ("model", "Choose the model this thread runs on."),
             ("clear", "Clear the prompt."),
+            ("side", "Open a side chat of this thread."),
         ];
         // T3's `showSkillsInSlashMenu`: skills always answer `$`, and this
         // adds them to `/` as well when the row is on. The list is fetched by
@@ -19707,6 +19786,7 @@ fn t3_accent_button(ui: &mut egui::Ui, label: &str, pal: &t3_theme::Palette) -> 
                 match name {
                     "model" => self.model_picker_open = true,
                     "clear" => {}
+                    "side" => self.open_side(ctx),
                     _ => self.composer = format!("/{name} "),
                 }
             }

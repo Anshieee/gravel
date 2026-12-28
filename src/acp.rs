@@ -473,7 +473,30 @@ fn parse_session_update(params: &Value, state: &mut UpdateParserState) -> Vec<Ag
                 }
             }
         }
-        // available_commands_update / current_mode_update /
+        // The provider's own slash commands. T3 lists them in the composer, so
+        // they leave this layer as an event instead of being dropped here.
+        "available_commands_update" => {
+            let commands = update
+                .get("availableCommands")
+                .and_then(Value::as_array)
+                .map(|list| {
+                    list.iter()
+                        .filter_map(|entry| {
+                            let name = str_field(entry, "name")?;
+                            if name.trim().is_empty() {
+                                return None;
+                            }
+                            let description = str_field(entry, "description").unwrap_or_default();
+                            Some((name.to_string(), description.to_string()))
+                        })
+                        .collect::<Vec<_>>()
+                })
+                .unwrap_or_default();
+            if !commands.is_empty() {
+                out.push(AgentEvent::Commands(commands));
+            }
+        }
+        // current_mode_update /
         // config_option_update / session_info_update / compaction_* /
         // prompt_suggestions_update / cursor_update / subagent_update /
         // unknown future variants: no user-visible event in this layer.

@@ -511,6 +511,10 @@ pub enum AgentEvent {
     /// The provider session/thread id for this run, emitted at most once
     /// per distinct id. Persist it to resume the conversation.
     Session(String),
+    /// The commands the provider offers the composer, as (name, description).
+    /// ACP advertises these in `available_commands_update`; a provider that
+    /// offers none never sends this.
+    Commands(Vec<(String, String)>),
     /// A tool invocation (or a short tool-result summary), rendered as a
     /// single human-readable line.
     Tool(String),

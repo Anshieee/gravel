@@ -308,6 +308,19 @@ pub struct Snapshot {
     pub approvals: Vec<ApprovalRequest>,
     pub issues: Vec<ThreadIssue>,
     pub pull_requests: Vec<ThreadPullRequestLink>,
+    /// Commands the running provider advertised for the composer's slash
+    /// menu. They belong to the live session, so the store never writes them:
+    /// `App::snapshot` fills them in from the run's own report.
+    #[serde(default)]
+    pub commands: Vec<ThreadCommand>,
+}
+
+/// One command a provider advertises for the composer's slash menu, in T3's
+/// shape: the word a person types after `/`, and what it does.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct ThreadCommand {
+    pub name: String,
+    pub description: String,
 }
 
 const THREAD_COLUMNS: &str =
@@ -2036,6 +2049,7 @@ impl Store {
                 approvals: Vec::new(),
                 issues,
                 pull_requests,
+                commands: Vec::new(),
             }))
         })
     }

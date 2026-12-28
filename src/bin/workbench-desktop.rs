@@ -649,6 +649,17 @@ struct Snapshot {
     queue: Vec<QueuedPrompt>,
     #[serde(default)]
     approvals: Vec<PendingApproval>,
+    /// The commands this thread's provider advertised for the slash menu.
+    #[serde(default)]
+    commands: Vec<SnapshotCommand>,
+}
+
+/// One provider command, as the server reports it.
+#[derive(Debug, Clone, Deserialize)]
+struct SnapshotCommand {
+    name: String,
+    #[serde(default)]
+    description: String,
 }
 
 /// One issue linked to a thread (upstream `issues.linkedThreads`).
@@ -19567,11 +19578,31 @@ fn t3_accent_button(ui: &mut egui::Ui, label: &str, pal: &t3_theme::Palette) -> 
         let matches_query = |name: &str, description: &str| {
             query.is_empty() || name.contains(&query) || description.to_lowercase().contains(&query)
         };
-        let mut matches: Vec<(&str, &str, bool)> = commands
+        // The provider's own commands come first, the way T3 lists them: they
+        // are the runtime's, not this app's.
+        let provider_commands: Vec<(String, String)> = self
+            .snapshot
+            .as_ref()
+            .filter(|snapshot| snapshot.thread.id == self.selected_thread.unwrap_or(-1))
+            .map(|snapshot| {
+                snapshot
+                    .commands
+                    .iter()
+                    .map(|command| (command.name.clone(), command.description.clone()))
+                    .collect()
+            })
+            .unwrap_or_default();
+        let mut matches: Vec<(&str, &str, bool)> = provider_commands
             .iter()
             .filter(|(name, description)| matches_query(name, description))
-            .map(|(name, description)| (*name, *description, false))
+            .map(|(name, description)| (name.as_str(), description.as_str(), false))
             .collect();
+        matches.extend(
+            commands
+                .iter()
+                .filter(|(name, description)| matches_query(name, description))
+                .map(|(name, description)| (*name, *description, false)),
+        );
         for (name, description) in &skills {
             if matches_query(name, description) {
                 matches.push((name.as_str(), description.as_str(), true));

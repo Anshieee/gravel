@@ -60,6 +60,10 @@ pub(crate) struct App {
     pub(crate) capture_slots: Arc<tokio::sync::Semaphore>,
     pub(crate) previews: crate::preview::Previews,
     approvals: Arc<SyncMutex<HashMap<i64, ApprovalInbox>>>,
+    /// The commands each thread's provider advertised for the composer's slash
+    /// menu, replaced whole every time a provider reports them. They belong to
+    /// the live session, so they are never written to the store.
+    commands: Arc<SyncMutex<HashMap<i64, Vec<crate::store::ThreadCommand>>>>,
     workers: TaskTracker,
     /// Pull-request refresh signals (`pullRequests.subscribeRefreshes`):
     /// every emit bumps the revision, records the latest event for scoped
@@ -167,6 +171,7 @@ impl Server {
                     crate::preview::Previews::with_data_dir,
                 ),
                 approvals: Arc::default(),
+                commands: Arc::default(),
                 workers: TaskTracker::new(),
                 pr_refresh: broadcast::channel(64).0,
                 pr_refresh_state: Arc::default(),
@@ -543,6 +548,11 @@ impl App {
                     title: request.title.clone(),
                     details: request.details.clone(),
                 }));
+        }
+        if let Ok(commands) = self.commands.lock() {
+            if let Some(list) = commands.get(&id) {
+                snapshot.commands = list.clone();
+            }
         }
         Ok(snapshot)
     }
@@ -1387,6 +1397,16 @@ impl App {
                         self.store.add_message(id, "status", &text).map(drop)
                     }
                     AgentEvent::Session(session) => self.store.set_session(id, &session),
+                    AgentEvent::Commands(list) => {
+                        let list = list
+                            .into_iter()
+                            .map(|(name, description)| crate::store::ThreadCommand { name, description })
+                            .collect::<Vec<_>>();
+                        if let Ok(mut commands) = self.commands.lock() {
+                            commands.insert(id, list);
+                        }
+                        Ok(())
+                    }
                     AgentEvent::Usage {
                         uncached_input_tokens,
                         cached_input_tokens,

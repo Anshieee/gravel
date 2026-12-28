@@ -20315,6 +20315,34 @@ fn t3_accent_button(ui: &mut egui::Ui, label: &str, pal: &t3_theme::Palette) -> 
                 input.modifiers.alt,
             )
         });
+        // Upstream `thread.steerQueuedMessage` acts on the queue, not on the
+        // editor, so it has to work with an empty composer - which is exactly
+        // the state a prompt is in right after it was queued. `can_send` below
+        // requires text, so this chord is decided before that gate.
+        if enter_pressed && self.composer_edit_focused && modifier && shift && !alt {
+            let queued = self.snapshot.as_ref().is_some_and(|snapshot| {
+                snapshot.thread.id == thread.id && !snapshot.queue.is_empty()
+            });
+            let chord = workbench::composer::EnterChord {
+                modifier,
+                shift,
+                alt,
+            };
+            let steers = workbench::composer::intent(
+                &self.desk.send_shortcut,
+                "",
+                chord,
+                thread.status == "running",
+                queued,
+            ) == Some(workbench::composer::ComposerIntent::SteerQueued);
+            if steers {
+                if self.composer.ends_with('\n') {
+                    self.composer.pop();
+                }
+                self.steer_first_queued(ctx);
+                return;
+            }
+        }
         if enter_pressed && self.composer_edit_focused && can_send {
             let running = thread.status == "running";
             let chord = workbench::composer::EnterChord {

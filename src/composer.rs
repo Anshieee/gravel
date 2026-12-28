@@ -239,7 +239,10 @@ mod tests {
             intent(SEND_SHORTCUT_MOD_ENTER_MULTILINE, "two\nlines", EnterChord::plain(), false, false),
             None
         );
-        assert_eq!(intent(SEND_SHORTCUT_MOD_ENTER, "one line", EnterChord::plain(), false), None, false);
+        assert_eq!(
+            intent(SEND_SHORTCUT_MOD_ENTER, "one line", EnterChord::plain(), false, false),
+            None
+        );
     }
 
     #[test]
@@ -346,7 +349,7 @@ mod tests {
             SEND_SHORTCUT_MOD_ENTER,
             SEND_SHORTCUT_MOD_ENTER_MULTILINE,
         ] {
-            assert_eq!(intent(shortcut, "one line", alt, true), None, false);
+            assert_eq!(intent(shortcut, "one line", alt, true, false), None);
         }
     }
 

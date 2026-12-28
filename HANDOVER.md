@@ -24,11 +24,21 @@ through the queue's `start` route, and either way the queued copy is removed so
 the queue cannot send it twice. The editor keeps what it holds; only the newline
 egui adds for the chord is dropped.
 
-**State: written, not proved.** The source and the unit test are in, but the
-build, the drive and the suite have not run - `target/` was deleted out from
-under a build at 05:01 UTC on Dec 26, and the rebuild is deliberately waiting
-until that is understood. Treat the chord as unverified until the next run
-drives it on thread 1 of 54760.
+**Driven on Dec 28, and the drive found the gate.** The chord was first wired
+inside the composer's existing `can_send` block, which requires text in the
+editor - and the state the chord exists for is an empty editor right after a
+prompt was queued. The probe showed only two key events for a three-chord drive
+and the queue kept its prompt. The chord is now decided before that gate, on
+`enter_pressed && composer_edit_focused && modifier && shift` alone, and only
+acts when a queued prompt exists.
+
+Driven on thread 1 of 54760 with `GRAVEL_SEND_PROBE=1`: plain Enter sent
+(`intent=Some(Foreground)`, `running=false`), Ctrl+Enter on the live run queued
+(`intent=Some(Alternate)`, `steer=false`), then Ctrl+Shift+Enter with an empty
+composer took the queued prompt: the server's queue came back `[]`, run 19
+`cancelled`, run 20 `running`, and the transcript carries the queued text as a
+sent bubble. The suite has not run since the gate fix - that is the next step
+before the commit.
 
 ## Run 47 (Dec 23, ~04:00 UTC): an open control keeps its page, and the ring says it is open
 

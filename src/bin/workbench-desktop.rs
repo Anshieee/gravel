@@ -14378,6 +14378,11 @@ fn t3_footer(
             // row's secrets and drops the old row in the same write.
             self.mcp_pending_remove = None;
             self.mcp_form = Some(form.clone());
+            // The body itself, under an opt-in: a 400 from the server is only
+            // readable next to what the client actually sent.
+            if std::env::var_os("GRAVEL_MCP_PROBE").is_some() {
+                eprintln!("mcp probe: name={name:?} body={}", form.config());
+            }
             self.save_mcp_server(ctx, &name, Some(form.config()));
         } else {
             self.mcp_form = Some(form);

@@ -13069,6 +13069,7 @@ fn t3_footer(
         // Notifications, `inAppNotificationsEnabled`). This toggle gates the
         // inbox poll and its badge, so it changes what the app does rather
         // than only what it stores.
+        let inapp_desc = self.tr("gen_inapp_desc");
         ui.label(RichText::new(self.tr("settings_general_notifications")).strong());
         ui.add_space(6.0);
         let mut in_app = self.desk.in_app_notifications;
@@ -13091,7 +13092,7 @@ fn t3_footer(
         }
         ui.add_space(2.0);
         ui.label(
-            RichText::new("Show agent notifications in the app and badge the inbox.")
+            RichText::new(inapp_desc.as_str())
                 .size(type_scale::small())
                 .color(pal.text_muted),
         );
@@ -13102,6 +13103,10 @@ fn t3_footer(
         let mut changed = false;
         // The labels come from the catalogue; read them before the array takes
         // its mutable borrows of the settings they toggle.
+        let approval_desc = self.tr("gen_approval_desc");
+        let input_desc = self.tr("gen_input_desc");
+        let finished_desc = self.tr("gen_finished_desc");
+        let failed_desc = self.tr("gen_failed_desc");
         let approval_label = self.tr("gen_approval_needed");
         let input_label = self.tr("gen_waiting_input");
         let finished_label = self.tr("gen_agent_finished");
@@ -13109,22 +13114,22 @@ fn t3_footer(
         for (label, description, value) in [
             (
                 approval_label.as_str(),
-                "A run is waiting for you to approve a command.",
+                approval_desc.as_str(),
                 &mut self.desk.notify_on_approval,
             ),
             (
                 input_label.as_str(),
-                "A run has a question for you.",
+                input_desc.as_str(),
                 &mut self.desk.notify_on_input,
             ),
             (
                 finished_label.as_str(),
-                "A run completes.",
+                finished_desc.as_str(),
                 &mut self.desk.notify_on_completion,
             ),
             (
                 failed_label.as_str(),
-                "A run ends in an error.",
+                failed_desc.as_str(),
                 &mut self.desk.notify_on_failure,
             ),
         ] {

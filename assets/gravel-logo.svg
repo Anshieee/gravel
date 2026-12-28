@@ -1,0 +1,15 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 256 256" width="256" height="256" role="img" aria-label="Gravel">
+  <defs>
+    <linearGradient id="badge" x1="0" y1="0" x2="0.3" y2="1">
+      <stop offset="0" stop-color="#26211D"/>
+      <stop offset="1" stop-color="#141110"/>
+    </linearGradient>
+    <linearGradient id="stone" x1="0" y1="0" x2="0.4" y2="1">
+      <stop offset="0" stop-color="#F07038"/>
+      <stop offset="1" stop-color="#D24E17"/>
+    </linearGradient>
+  </defs>
+  <rect width="256" height="256" rx="58" fill="url(#badge)"/>
+  <path d="M183.2 72.8 A78 78 0 1 0 183.2 183.2" fill="none" stroke="url(#stone)" stroke-width="34" stroke-linecap="round"/>
+  <rect x="122" y="111" width="84" height="34" rx="6" fill="url(#stone)"/>
+</svg>

@@ -13075,7 +13075,7 @@ fn t3_footer(
         if ui
             .checkbox(
                 &mut in_app,
-                RichText::new("In-app notifications").size(type_scale::body()),
+                RichText::new(self.tr("gen_inapp_notifications")).size(type_scale::body()),
             )
             .changed()
         {
@@ -13100,24 +13100,30 @@ fn t3_footer(
         // row per registered device and phase, so switching one off means that
         // phase stops arriving for this desktop at all.
         let mut changed = false;
+        // The labels come from the catalogue; read them before the array takes
+        // its mutable borrows of the settings they toggle.
+        let approval_label = self.tr("gen_approval_needed");
+        let input_label = self.tr("gen_waiting_input");
+        let finished_label = self.tr("gen_agent_finished");
+        let failed_label = self.tr("gen_agent_failed");
         for (label, description, value) in [
             (
-                "Approval needed",
+                approval_label.as_str(),
                 "A run is waiting for you to approve a command.",
                 &mut self.desk.notify_on_approval,
             ),
             (
-                "Waiting for input",
+                input_label.as_str(),
                 "A run has a question for you.",
                 &mut self.desk.notify_on_input,
             ),
             (
-                "Agent finished",
+                finished_label.as_str(),
                 "A run completes.",
                 &mut self.desk.notify_on_completion,
             ),
             (
-                "Agent failed",
+                failed_label.as_str(),
                 "A run ends in an error.",
                 &mut self.desk.notify_on_failure,
             ),
@@ -13148,7 +13154,7 @@ fn t3_footer(
         ui.label(RichText::new(self.tr("settings_general_sidebar")).strong());
         ui.add_space(6.0);
         ui.horizontal(|ui| {
-            ui.label(RichText::new("Project order").size(type_scale::body()).color(pal.text));
+            ui.label(RichText::new(self.tr("gen_project_order")).size(type_scale::body()).color(pal.text));
             ui.add_space(12.0);
             let current = match self.desk.sidebar_project_sort.as_str() {
                 "created_at" => "Created at",
@@ -13187,7 +13193,7 @@ fn t3_footer(
         if ui
             .checkbox(
                 &mut confirm_unpin,
-                RichText::new("Confirm thread unpinning").size(type_scale::meta()),
+                RichText::new(self.tr("gen_confirm_unpin")).size(type_scale::meta()),
             )
             .changed()
         {
@@ -13205,7 +13211,7 @@ fn t3_footer(
         if ui
             .checkbox(
                 &mut confirm_archive,
-                RichText::new("Archive confirmation").size(type_scale::meta()),
+                RichText::new(self.tr("gen_archive_confirmation")).size(type_scale::meta()),
             )
             .changed()
         {
@@ -13223,7 +13229,7 @@ fn t3_footer(
         ui.label(RichText::new(self.tr("settings_general_display")).strong());
         ui.add_space(6.0);
         ui.horizontal(|ui| {
-            ui.label(RichText::new("Language").size(type_scale::body()).color(pal.text));
+            ui.label(RichText::new(self.tr("gen_language")).size(type_scale::body()).color(pal.text));
             ui.add_space(12.0);
             let current_text = if workbench::i18n::is_supported(&self.language_setting) {
                 workbench::i18n::native_language_name(&self.language_setting)
@@ -13273,7 +13279,7 @@ fn t3_footer(
         ui.add_space(12.0);
         // T3's `timestampFormat`, under General > Display beside the language.
         ui.horizontal(|ui| {
-            ui.label(RichText::new("Time format").size(type_scale::body()).color(pal.text));
+            ui.label(RichText::new(self.tr("gen_time_format")).size(type_scale::body()).color(pal.text));
             ui.add_space(12.0);
             let current = match self.desk.timestamp_format.as_str() {
                 "12-hour" => "12-hour",
@@ -13317,7 +13323,7 @@ fn t3_footer(
             .filter(|entry| !self.desk.hidden_nav_entries.iter().any(|hidden| hidden == *entry))
             .count();
         ui.horizontal(|ui| {
-            ui.label(RichText::new("Navigation entries").size(type_scale::body()).color(pal.text));
+            ui.label(RichText::new(self.tr("gen_navigation_entries")).size(type_scale::body()).color(pal.text));
             ui.add_space(12.0);
             // A menu button, not a ComboBox: this build's ComboBox popups do
             // not open on a click (the Language row and every other ComboBox in

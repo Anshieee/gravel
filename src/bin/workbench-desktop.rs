@@ -7368,6 +7368,34 @@ impl DesktopApp {
         self.open_thread(ctx, thread_id);
     }
 
+    /// The thread after `from` in the order the sidebar draws: each project's
+    /// threads in the order the server returned them, projects in the order the
+    /// sidebar shows them, then the threads whose project is not listed. This is
+    /// what `Mod+Enter` with nothing running advances to (upstream's
+    /// send-and-advance); the end of the list has no next thread, so the app
+    /// stays where it is rather than wrapping around.
+    fn next_thread_id(&self, from: i64) -> Option<i64> {
+        let mut order: Vec<i64> = Vec::new();
+        let ordered = self.ordered_projects();
+        for project in &ordered {
+            for thread in &self.threads {
+                if thread.project_id != project.id || self.settled_threads.contains(&thread.id) {
+                    continue;
+                }
+                order.push(thread.id);
+            }
+        }
+        let listed: Vec<i64> = ordered.iter().map(|project| project.id).collect();
+        for thread in &self.threads {
+            if listed.contains(&thread.project_id) || self.settled_threads.contains(&thread.id) {
+                continue;
+            }
+            order.push(thread.id);
+        }
+        let position = order.iter().position(|id| *id == from)?;
+        order.get(position + 1).copied()
+    }
+
     fn open_thread(&mut self, ctx: &egui::Context, thread_id: i64) {
         let reseeding = editor_needs_seed(
             self.settings_seeded_for,
@@ -20525,10 +20553,11 @@ fn t3_accent_button(ui: &mut egui::Ui, label: &str, pal: &t3_theme::Palette) -> 
                 self.steer_first_queued(ctx);
                 return;
             }
+            let advance = intent == Some(workbench::composer::ComposerIntent::Next);
             let alternate = match intent {
-                // `Next` is a send that would then advance to the next thread;
-                // this build has no next-thread surface, so the send happens and
-                // the advance is a named gap rather than a silent no-op.
+                // `Next` sends and then moves to the next thread, which is
+                // upstream's send-and-advance; the move happens below, once the
+                // prompt is on its way.
                 Some(workbench::composer::ComposerIntent::Foreground)
                 | Some(workbench::composer::ComposerIntent::Next) => false,
                 Some(workbench::composer::ComposerIntent::Alternate) => true,
@@ -20544,6 +20573,11 @@ fn t3_accent_button(ui: &mut egui::Ui, label: &str, pal: &t3_theme::Palette) -> 
                     self.composer.pop();
                 }
                 self.try_send_composer(ctx, alternate);
+                if advance {
+                    if let Some(next) = self.next_thread_id(thread.id) {
+                        self.select_thread(ctx, next);
+                    }
+                }
             }
         }
     }

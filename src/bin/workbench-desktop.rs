@@ -561,6 +561,10 @@ struct Thread {
     writable: bool,
     cwd: String,
     archived: bool,
+    /// A side chat is split from another thread; T3 keeps it out of the
+    /// thread list and marks it with the thread it came from.
+    #[serde(default)]
+    side_chat: bool,
     #[serde(default)]
     pinned: bool,
     #[serde(default)]
@@ -652,6 +656,9 @@ struct Snapshot {
     /// The commands this thread's provider advertised for the slash menu.
     #[serde(default)]
     commands: Vec<SnapshotCommand>,
+    /// A side chat's parent thread: the server reports it beside `thread`.
+    #[serde(default)]
+    parent_id: Option<i64>,
 }
 
 /// One provider command, as the server reports it.
@@ -17560,6 +17567,34 @@ fn shortcut_is_wired(command: &str) -> bool {
                 ui.label(format!("{access}{archived}"));
             }
         });
+        // T3 marks a side chat with the thread it was split from and gives a
+        // way back to it. T3 draws the side transcript in a pane beside its
+        // parent; until that pane lands, the side thread opens as its own
+        // thread, labelled with its parent.
+        if thread.side_chat {
+            let parent_id = self
+                .snapshot
+                .as_ref()
+                .and_then(|snapshot| snapshot.parent_id);
+            let parent_title = parent_id.and_then(|id| {
+                self.threads
+                    .iter()
+                    .find(|candidate| candidate.id == id)
+                    .map(|candidate| candidate.title.clone())
+            });
+            ui.horizontal_wrapped(|ui| {
+                ui.label(format!(
+                    "Side chat of {}",
+                    parent_title.unwrap_or_else(|| "another thread".to_owned())
+                ));
+                if let Some(parent) = parent_id {
+                    if ui.button("Back to thread").clicked() {
+                        self.selected_thread = Some(parent);
+                        self.snapshot = None;
+                    }
+                }
+            });
+        }
         ui.horizontal_wrapped(|ui| {
             ui.label(format!("Working directory: {}", thread.cwd));
             // T3 marks a thread that runs in a worktree with its branch.

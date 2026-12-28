@@ -13069,7 +13069,7 @@ fn t3_footer(
         // Notifications, `inAppNotificationsEnabled`). This toggle gates the
         // inbox poll and its badge, so it changes what the app does rather
         // than only what it stores.
-        ui.label(RichText::new("Notifications").strong());
+        ui.label(RichText::new(self.tr("settings_general_notifications")).strong());
         ui.add_space(6.0);
         let mut in_app = self.desk.in_app_notifications;
         if ui
@@ -13145,7 +13145,7 @@ fn t3_footer(
         // in the sidebar project picker and command palette". Manual is the
         // order the cards are dragged into; the other two sort the cards by a
         // timestamp, so the row changes the sidebar rather than a stored value.
-        ui.label(RichText::new("Sidebar").strong());
+        ui.label(RichText::new(self.tr("settings_general_sidebar")).strong());
         ui.add_space(6.0);
         ui.horizontal(|ui| {
             ui.label(RichText::new("Project order").size(type_scale::body()).color(pal.text));
@@ -13181,7 +13181,7 @@ fn t3_footer(
         ui.add_space(14.0);
         // T3's General > Confirmations: both switches gate a real second click
         // on the inline thread actions, not just a stored flag.
-        ui.label(RichText::new("Confirmations").strong());
+        ui.label(RichText::new(self.tr("settings_general_confirmations")).strong());
         ui.add_space(6.0);
         let mut confirm_unpin = self.desk.confirm_unpin;
         if ui
@@ -13220,7 +13220,7 @@ fn t3_footer(
         );
         ui.add_space(14.0);
         // T3 keeps the language row inside General > Display.
-        ui.label(RichText::new("Display").strong());
+        ui.label(RichText::new(self.tr("settings_general_display")).strong());
         ui.add_space(6.0);
         ui.horizontal(|ui| {
             ui.label(RichText::new("Language").size(type_scale::body()).color(pal.text));
@@ -13309,7 +13309,7 @@ fn t3_footer(
         // once anything is hidden. Settings is never in the list, and the
         // choice is saved on this device - which is the list the footer reads
         // to skip a link.
-        ui.label(RichText::new("Navigation").strong());
+        ui.label(RichText::new(self.tr("settings_general_navigation")).strong());
         ui.add_space(6.0);
         let entries = ["Pull requests", "Issues", "Usage"];
         let visible = entries

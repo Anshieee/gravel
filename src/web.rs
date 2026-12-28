@@ -3121,6 +3121,7 @@ mod tests {
             cwd: "/tmp/demo".to_string(),
             archived: false,
             pinned: false,
+            side_chat: false,
             updated_at: 1_700_000_000,
             session_id: None,
             snoozed_until: None,

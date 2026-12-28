@@ -93,6 +93,11 @@ pub struct Thread {
     pub cwd: String,
     pub archived: bool,
     pub pinned: bool,
+    /// True when this thread is a side chat of another thread (T3's
+    /// `lineage.sideChat`): a conversation kept out of the sidebar list and
+    /// shown beside its parent rather than in place of it.
+    #[serde(default)]
+    pub side_chat: bool,
     pub updated_at: i64,
     pub created_at: Option<i64>,
     pub archived_at: Option<i64>,
@@ -326,7 +331,7 @@ pub struct ThreadCommand {
 const THREAD_COLUMNS: &str =
     "id, project_id, title, provider, model, status, writable, cwd, archived, session_id,
     EXISTS(SELECT 1 FROM thread_pins WHERE thread_id = threads.id) AS pinned, updated_at,
-    snoozed_until, snoozed_at, last_visited_at, created_at, archived_at";
+    snoozed_until, snoozed_at, last_visited_at, created_at, archived_at, side_chat";
 
 impl Store {
     pub fn open(path: &Path) -> Result<Self> {
@@ -891,6 +896,7 @@ impl Store {
             "last_visited_at INTEGER NOT NULL DEFAULT 0",
             "created_at INTEGER",
             "archived_at INTEGER",
+            "side_chat INTEGER NOT NULL DEFAULT 0",
         ] {
             let name = column.split(' ').next().unwrap_or_default();
             let exists = {
@@ -902,6 +908,11 @@ impl Store {
             };
             if !exists {
                 conn.execute(&format!("ALTER TABLE threads ADD COLUMN {column}"), [])?;
+                if name == "side_chat" {
+                    // A thread created before this column existed is never a
+                    // side chat: the mark only ever arrives with a new thread.
+                    conn.execute("UPDATE threads SET side_chat = 0", [])?;
+                }
                 if name == "last_visited_at" {
                     // Legacy threads start read at their last activity.
                     conn.execute(
@@ -1815,6 +1826,37 @@ impl Store {
                 )?;
             }
             let thread = thread_from(&tx, child_id)?.context("Created thread disappeared")?;
+            tx.commit()?;
+            Ok(thread)
+        })
+    }
+
+    /// Create a side chat of `parent_id`: its own thread row, marked
+    /// `side_chat`, linked to the parent through the same delegation edge a
+    /// subagent thread uses. The caller decides the provider and model - a
+    /// side chat runs on whatever its parent runs on.
+    pub fn create_side_thread(
+        &self,
+        parent_id: i64,
+        project_id: i64,
+        title: &str,
+        provider: &str,
+        model: Option<&str>,
+        cwd: &str,
+    ) -> Result<Thread> {
+        self.query(|conn| {
+            let tx = conn.transaction()?;
+            tx.execute(
+                "INSERT INTO threads (project_id, title, provider, model, writable, cwd, updated_at, created_at, side_chat)
+                VALUES (?1, ?2, ?3, ?4, 0, ?5, ?6, ?7, 1)",
+                params![project_id, title, provider, model, cwd, timestamp(), Some(timestamp())],
+            )?;
+            let child_id = tx.last_insert_rowid();
+            tx.execute(
+                "INSERT INTO delegations (child_id, parent_id) VALUES (?1, ?2)",
+                params![child_id, parent_id],
+            )?;
+            let thread = thread_from(&tx, child_id)?.context("Created side thread disappeared")?;
             tx.commit()?;
             Ok(thread)
         })
@@ -3425,6 +3467,7 @@ fn thread_row(row: &Row<'_>) -> rusqlite::Result<Thread> {
         last_visited_at: row.get(14).unwrap_or(0),
         created_at: row.get(15).unwrap_or(None),
         archived_at: row.get(16).unwrap_or(None),
+        side_chat: row.get(17).unwrap_or(false),
     })
 }
 

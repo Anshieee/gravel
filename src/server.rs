@@ -393,6 +393,7 @@ impl Server {
             )
             .route("/api/v1/sidebar/settled", get(sidebar_settled_json))
             .route("/api/v1/threads/{id}/send", post(send_json))
+            .route("/api/v1/threads/{id}/side", post(side_thread_json))
             .route("/api/v1/threads/{id}/delegate", post(delegate_json))
             .route("/api/v1/threads/{id}/guest-share", post(create_guest_share_json))
             .route(
@@ -3353,6 +3354,32 @@ async fn delete_project_json(
     }
 }
 
+/// Open a side chat of `id`: a thread of its own, marked as a side chat and
+/// linked to the parent, so it can be shown beside the parent instead of in
+/// the sidebar list. It runs on the parent's provider and model, which is what
+/// T3's side threads do - a side chat is for asking the same agent something
+/// without leaving the conversation.
+async fn side_thread_json(
+    State(app): State<App>,
+    RoutePath(id): RoutePath<i64>,
+) -> WebResult<impl IntoResponse> {
+    let snapshot = app.snapshot(id)?;
+    let parent = snapshot.thread;
+    let title = format!("Side of {}", parent.title);
+    let thread = app
+        .store
+        .create_side_thread(
+            id,
+            parent.project_id,
+            &title,
+            &parent.provider,
+            parent.model.as_deref(),
+            &parent.cwd,
+        )
+        .map_err(ApiError::operation)?;
+    Ok((StatusCode::CREATED, Json(thread)))
+}
+
 async fn thread_json(
     State(app): State<App>,
     Json(form): Json<NewThread>,
@@ -3671,7 +3698,8 @@ fn app_thread(
         "activeProviderThreadId": thread.session_id,
         "lineage": {
             "parentThreadId": parent_id.map(id_str),
-            "relationshipToParent": parent_id.map(|_| "subagent"),
+            "relationshipToParent": parent_id
+                .map(|_| if thread.side_chat { "side-chat" } else { "subagent" }),
             "rootThreadId": id_str(thread.id),
         },
         "forkedFrom": null,

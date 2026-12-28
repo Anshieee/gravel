@@ -22856,14 +22856,19 @@ exit 0
     })
     .await?;
     assert_eq!(entry["phase"], "cancelled");
-    // Partial checkout discarded; destination preserved empty.
-    for _ in 0..50 {
-        if !slow_dest.join(".git").exists() {
-            break;
-        }
-        tokio::time::sleep(Duration::from_millis(100)).await;
+    // Partial checkout discarded; destination preserved empty. The discard runs
+    // after the cancel is acknowledged, so this waits for the directory to go
+    // rather than for a fixed number of ticks: on a loaded machine the cleanup
+    // took longer than the five seconds the old count allowed, which made this
+    // line fail one run in N and taught the reader to re-run instead of read.
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(30);
+    while slow_dest.join(".git").exists() {
+        assert!(
+            tokio::time::Instant::now() < deadline,
+            "partial clone discarded: .git was still there 30s after the cancel"
+        );
+        tokio::time::sleep(Duration::from_millis(50)).await;
     }
-    assert!(!slow_dest.join(".git").exists(), "partial clone discarded");
 
     let reply = request(&mut socket, 24, "projectClone.retry", json!({"projectId": effective_id})).await?;
     assert_eq!(reply["exit"]["value"], json!({"applied": true}), "{reply}");

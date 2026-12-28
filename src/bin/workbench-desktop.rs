@@ -5380,10 +5380,11 @@ enum SettingsSection {
     Labs,
     Diagnostics,
     Archive,
+    About,
 }
 
 impl SettingsSection {
-    const ALL: [SettingsSection; 13] = [
+    const ALL: [SettingsSection; 14] = [
         SettingsSection::General,
         SettingsSection::Appearance,
         SettingsSection::Chat,
@@ -5397,6 +5398,7 @@ impl SettingsSection {
         SettingsSection::Labs,
         SettingsSection::Diagnostics,
         SettingsSection::Archive,
+        SettingsSection::About,
     ];
 
     /// The catalog id for this section. The nav row and the page heading read
@@ -5416,6 +5418,7 @@ impl SettingsSection {
             SettingsSection::Labs => "settings_labs",
             SettingsSection::Diagnostics => "settings_diagnostics",
             SettingsSection::Archive => "settings_archive",
+            SettingsSection::About => "settings_about",
         }
     }
 
@@ -12820,7 +12823,12 @@ fn t3_footer(
                         (
                             "nav_more",
                             false,
-                            &[SettingsSection::Labs, SettingsSection::Diagnostics, SettingsSection::Archive],
+                            &[
+                                SettingsSection::Labs,
+                                SettingsSection::Diagnostics,
+                                SettingsSection::Archive,
+                                SettingsSection::About,
+                            ],
                         ),
                     ];
                     let mut first_group = true;
@@ -12905,10 +12913,63 @@ fn t3_footer(
                         SettingsSection::Labs => self.ui_settings_labs(ui, ctx),
                         SettingsSection::Diagnostics => self.ui_settings_diagnostics(ui, ctx),
                             SettingsSection::Archive => self.ui_archived_page_body(ui, ctx, false),
+                        SettingsSection::About => self.ui_settings_about(ui, ctx),
                         }
                     });
                 });
         });
+    }
+
+    /// T3's About page, in the part this build can answer honestly: what is
+    /// running, and what this build does not do. T3's About also drives the
+    /// desktop updater and the update channel, neither of which exists here,
+    /// so no control for them is drawn.
+    fn ui_settings_about(&mut self, ui: &mut egui::Ui, ctx: &egui::Context) {
+        let pal = t3_theme::palette();
+        let version = env!("CARGO_PKG_VERSION");
+        ui.add_space(18.0);
+        ui.label(RichText::new("Gravel").size(type_scale::title()));
+        ui.add_space(2.0);
+        ui.label(
+            RichText::new(format!("Version {version}"))
+                .size(type_scale::body())
+                .color(pal.text_muted),
+        );
+        ui.add_space(10.0);
+        if ui.button("Copy version").clicked() {
+            ctx.copy_text(version.to_string());
+        }
+        ui.add_space(18.0);
+        ui.label(RichText::new("Updates").strong());
+        ui.add_space(6.0);
+        ui.label(
+            RichText::new(
+                "This build has no updater. A new version arrives by replacing the binary, so \
+                 this page reports what is running instead of offering a download.",
+            )
+            .size(type_scale::body())
+            .color(pal.text_muted),
+        );
+        ui.add_space(18.0);
+        ui.label(RichText::new("Build").strong());
+        ui.add_space(6.0);
+        ui.label(
+            RichText::new(format!("{} on {}", std::env::consts::ARCH, std::env::consts::OS))
+                .size(type_scale::body())
+                .color(pal.text_muted),
+        );
+        ui.add_space(18.0);
+        ui.label(RichText::new("Licences").strong());
+        ui.add_space(6.0);
+        ui.label(
+            RichText::new(
+                "Third-party notices ship with the source this binary was built from; this \
+                 page does not bundle its own copy.",
+            )
+            .size(type_scale::body())
+            .color(pal.text_muted),
+        );
+        ui.add_space(18.0);
     }
 
     fn ui_settings_general(&mut self, ui: &mut egui::Ui, ctx: &egui::Context) {

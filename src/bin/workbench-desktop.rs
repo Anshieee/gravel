@@ -12959,27 +12959,24 @@ fn t3_footer(
         ui.label(RichText::new("Gravel").size(type_scale::title()));
         ui.add_space(2.0);
         ui.label(
-            RichText::new(format!("Version {version}"))
+            RichText::new(format!("{} {version}", self.tr("about_version")))
                 .size(type_scale::body())
                 .color(pal.text_muted),
         );
         ui.add_space(10.0);
-        if ui.button("Copy version").clicked() {
+        if ui.button(self.tr("about_copy_version")).clicked() {
             ctx.copy_text(version.to_string());
         }
         ui.add_space(18.0);
-        ui.label(RichText::new("Updates").strong());
+        ui.label(RichText::new(self.tr("about_updates")).strong());
         ui.add_space(6.0);
         ui.label(
-            RichText::new(
-                "This build has no updater. A new version arrives by replacing the binary, so \
-                 this page reports what is running instead of offering a download.",
-            )
+            RichText::new(self.tr("about_updates_body"))
             .size(type_scale::body())
             .color(pal.text_muted),
         );
         ui.add_space(18.0);
-        ui.label(RichText::new("Build").strong());
+        ui.label(RichText::new(self.tr("about_build")).strong());
         ui.add_space(6.0);
         ui.label(
             RichText::new(format!("{} on {}", std::env::consts::ARCH, std::env::consts::OS))
@@ -12987,13 +12984,10 @@ fn t3_footer(
                 .color(pal.text_muted),
         );
         ui.add_space(18.0);
-        ui.label(RichText::new("Licences").strong());
+        ui.label(RichText::new(self.tr("about_licences")).strong());
         ui.add_space(6.0);
         ui.label(
-            RichText::new(
-                "Third-party notices ship with the source this binary was built from; this \
-                 page does not bundle its own copy.",
-            )
+            RichText::new(self.tr("about_licences_body"))
             .size(type_scale::body())
             .color(pal.text_muted),
         );

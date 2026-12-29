@@ -106,6 +106,8 @@ hide a functional gap.
 | Behaviour | State | Note |
 | --- | --- | --- |
 | Sidebar search scope | NARROWER | Search matches loaded thread titles and project names only. T3 also searches thread message content and remembers recent queries, so a query that appears only in message bodies returns nothing here. |
+| `/side` and the side chat pane | MATCHED (run 49) | `/side` in the composer's slash menu POSTs `/threads/{id}/side`, and the side chat opens in T3's right-hand pane beside the thread it was split from (`sideChatPane.ts`): its title, its own transcript from a separate snapshot fetch, its own composer that sends to the side thread, and a close control. The thread list keeps side chats out of the project cards, and a side thread opened on its own still carries "Side chat of <parent>" with a way back. Verified by driving the app: `/side` created thread 5, the pane drew beside thread 1, and a message sent from the pane's composer landed on the side thread (thread 14, parent 1, turn completed). |
+| Paperclip opens the OS file dialog | PARTIAL (run 49) | The paperclip opens the real GTK chooser on a worker thread and the window keeps painting behind it, which is T3's behaviour (`dialog.showOpenDialog`). Two gaps: the click-through itself is unproven on this box because its window manager has no `_NET_ACTIVE_WINDOW`, so a harness cannot focus the chooser and type a path into it; the path-to-staged-chip half is covered by a unit test (`a_chosen_path_becomes_a_staged_attachment`) rather than a driven capture. The workspace listing that used to sit behind the paperclip is still reachable from the `@` menu. |
 
 ## Known divergences we are choosing, not missing
 

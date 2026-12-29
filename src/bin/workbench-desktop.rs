@@ -17627,15 +17627,51 @@ fn shortcut_is_wired(command: &str) -> bool {
             .map(|thread| thread.title.clone())
             .unwrap_or_else(|| "Side chat".to_owned());
         let pane_title = self.tr("58340a699c9ec941");
+        // T3's `SubagentPaneHeader` draws its header controls as icon-xs
+        // ghost-muted buttons whose aria-label is also the tooltip: lucide's
+        // X for Close and ArrowUpRight for Open in main view, in that
+        // right-to-left order, not text labels.
+        let close_label = self.tr("10da7d087cc8511f");
+        let open_label = self.tr("21eea487049664c8");
+        let pal = t3_theme::palette();
+        let mut close_pane = false;
+        let mut open_in_main = false;
         ui.horizontal(|ui| {
             ui.strong(pane_title).on_hover_text(title);
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                if ui.button(self.tr("10da7d087cc8511f")).clicked() {
-                    self.side_pane = None;
-                    self.side_snapshot = None;
-                }
+                let close = ui
+                    .add(
+                        egui::Button::new(
+                            RichText::new("\u{00d7}")
+                                .size(type_scale::lead())
+                                .color(pal.text_muted),
+                        )
+                        .frame(false)
+                        .min_size(egui::vec2(24.0, 24.0)),
+                    )
+                    .on_hover_text(close_label);
+                close_pane = close.clicked();
+                let open = ui
+                    .add(
+                        egui::Button::new(
+                            RichText::new("\u{2197}")
+                                .size(type_scale::small())
+                                .color(pal.text_muted),
+                        )
+                        .frame(false)
+                        .min_size(egui::vec2(24.0, 24.0)),
+                    )
+                    .on_hover_text(open_label);
+                open_in_main = open.clicked();
             });
         });
+        if close_pane || open_in_main {
+            self.side_pane = None;
+            self.side_snapshot = None;
+        }
+        if open_in_main {
+            self.select_thread(ctx, side_id);
+        }
         ui.separator();
         let transcript_height = (ui.available_height() - 120.0).max(120.0);
         egui::ScrollArea::vertical()

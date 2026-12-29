@@ -14351,28 +14351,37 @@ fn t3_footer(
             .get("minutes")
             .and_then(|value| value.as_i64())
             .unwrap_or_default();
-        let (count, unit) = if minutes > 0 && minutes % (24 * 60) == 0 {
+        // T3's own plural messages, one and other, so the wording carries its
+        // preposition and each locale's plural form.
+        let (count, id) = if minutes > 0 && minutes % (24 * 60) == 0 {
             (
                 minutes / (24 * 60),
                 if minutes == 24 * 60 {
-                    self.tr("1a0bf0162853daed")
+                    "1c7d050a23500052_one"
                 } else {
-                    self.tr("fa0ad46087381b40")
+                    "1c7d050a23500052"
                 },
             )
         } else if minutes > 0 && minutes % 60 == 0 {
             (
                 minutes / 60,
                 if minutes == 60 {
-                    self.tr("867635f7b1a0258b")
+                    "f228c092eb51cc3b_one"
                 } else {
-                    self.tr("1f3c5326013a2ef9")
+                    "f228c092eb51cc3b"
                 },
             )
         } else {
-            (minutes, self.tr("ab1925265e8f195c"))
+            (
+                minutes,
+                if minutes == 1 {
+                    "7df4770ed2f899a2_one"
+                } else {
+                    "7df4770ed2f899a2"
+                },
+            )
         };
-        format!("{count} {unit}")
+        workbench::i18n::t_with(self.locale, id, &[("count", &count.to_string())])
     }
 
     /// The weekday now, 0 = Sunday. Only decides whether a weekday preset reads

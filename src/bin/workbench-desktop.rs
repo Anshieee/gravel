@@ -5441,6 +5441,7 @@ enum SettingsSection {
     Appearance,
     Connect,
     Access,
+    Maintenance,
     Labs,
     Diagnostics,
     Archive,
@@ -5448,7 +5449,7 @@ enum SettingsSection {
 }
 
 impl SettingsSection {
-    const ALL: [SettingsSection; 15] = [
+    const ALL: [SettingsSection; 16] = [
         SettingsSection::General,
         SettingsSection::Appearance,
         SettingsSection::Chat,
@@ -5460,6 +5461,7 @@ impl SettingsSection {
         SettingsSection::ScheduledTasks,
         SettingsSection::Connect,
         SettingsSection::Access,
+        SettingsSection::Maintenance,
         SettingsSection::Labs,
         SettingsSection::Diagnostics,
         SettingsSection::Archive,
@@ -5481,6 +5483,7 @@ impl SettingsSection {
             SettingsSection::ScheduledTasks => "settings_scheduled_tasks",
             SettingsSection::Connect => "connect",
             SettingsSection::Access => "settings_sharing_access",
+            SettingsSection::Maintenance => "bc8eac5a8919c85d",
             SettingsSection::Labs => "settings_labs",
             SettingsSection::Diagnostics => "settings_diagnostics",
             SettingsSection::Archive => "settings_archive",
@@ -13097,6 +13100,7 @@ fn t3_footer(
                             "nav_more",
                             false,
                             &[
+                                SettingsSection::Maintenance,
                                 SettingsSection::Labs,
                                 SettingsSection::About,
                                 SettingsSection::Archive,
@@ -13151,6 +13155,9 @@ fn t3_footer(
                                 if matches!(section, SettingsSection::Threads) {
                                     self.fetch_server_settings(ctx);
                                 }
+                                if matches!(section, SettingsSection::Maintenance) {
+                                    self.fetch_server_settings(ctx);
+                                }
                                 if matches!(section, SettingsSection::Labs) {
                                     self.fetch_server_settings(ctx);
                                 }
@@ -13187,6 +13194,7 @@ fn t3_footer(
                         SettingsSection::Connect => self.ui_settings_connect(ui, ctx),
                         SettingsSection::Mcp => self.ui_settings_mcp(ui, ctx),
                         SettingsSection::Threads => self.ui_settings_threads(ui, ctx),
+                        SettingsSection::Maintenance => self.ui_settings_maintenance(ui, ctx),
                         SettingsSection::Labs => self.ui_settings_labs(ui, ctx),
                         SettingsSection::Diagnostics => self.ui_settings_diagnostics(ui, ctx),
                             SettingsSection::Archive => self.ui_archived_page_body(ui, ctx, false),
@@ -14206,6 +14214,78 @@ fn t3_footer(
     /// on. The row keeps T3's own words and says what is different here - T3
     /// sends guests through T3 Connect, this build serves the guest page from
     /// this host.
+    /// T3's Maintenance page (`MaintenanceSettingsPanel`): whether provider
+    /// CLIs are checked for newer versions, whether interrupted threads pick up
+    /// again after a restart, and whether the machine stays awake while agents
+    /// work. Each row is one setting the server already stores.
+    fn ui_settings_maintenance(&mut self, ui: &mut egui::Ui, ctx: &egui::Context) {
+        let pal = t3_theme::palette();
+        if self.server_settings.is_none() && self.settings_error.is_none() && !self.busy("settings")
+        {
+            self.fetch_server_settings(ctx);
+        }
+        let updates_heading = workbench::i18n::t(self.locale, "474db3fce8eb73f9");
+        let continue_label = workbench::i18n::t(self.locale, "57f49234792f5ab8");
+        let background_heading = workbench::i18n::t(self.locale, "786cf46a0c226dc5");
+        let awake_label = workbench::i18n::t(self.locale, "ed2b58aa84b4ca1c");
+        ui.label(
+            RichText::new(workbench::i18n::t(self.locale, "bc8eac5a8919c85d"))
+                .font(t3_theme::medium(15.0))
+                .color(pal.text),
+        );
+        ui.add_space(10.0);
+        if let Some(error) = &self.settings_error {
+            ui.colored_label(
+                Color32::from_rgb(220, 38, 38),
+                format!("Could not read the server settings: {error}"),
+            );
+            ui.add_space(8.0);
+        }
+        let settings = self.server_settings.clone().unwrap_or(serde_json::Value::Null);
+        let read_bool = |key: &str, default: bool| {
+            settings
+                .get(key)
+                .and_then(|value| value.as_bool())
+                .unwrap_or(default)
+        };
+        let enabled = !self.busy("settings") && self.server_settings.is_some();
+        let mut writes: Vec<(&'static str, bool)> = Vec::new();
+
+        ui.label(
+            RichText::new(updates_heading)
+                .font(t3_theme::medium(12.0))
+                .color(pal.text),
+        );
+        ui.add_space(4.0);
+        let mut continue_threads = read_bool("continueThreadsAfterServerUpdate", true);
+        ui.add_enabled_ui(enabled, |ui| {
+            if Self::settings_switch_row(ui, &continue_label, &mut continue_threads) {
+                writes.push(("continueThreadsAfterServerUpdate", continue_threads));
+            }
+        });
+        ui.add_space(14.0);
+
+        ui.label(
+            RichText::new(background_heading)
+                .font(t3_theme::medium(12.0))
+                .color(pal.text),
+        );
+        ui.add_space(4.0);
+        let mut awake = read_bool("keepAwakeWhileAgentsWork", true);
+        ui.add_enabled_ui(enabled, |ui| {
+            if Self::settings_switch_row(ui, &awake_label, &mut awake) {
+                writes.push(("keepAwakeWhileAgentsWork", awake));
+            }
+        });
+        if self.busy("settings") {
+            ui.add_space(6.0);
+            ui.spinner();
+        }
+        for (key, value) in writes {
+            self.set_server_setting(ctx, key, serde_json::json!(value));
+        }
+    }
+
     fn ui_settings_labs(&mut self, ui: &mut egui::Ui, ctx: &egui::Context) {
         let pal = t3_theme::palette();
         if self.server_settings.is_none() && self.settings_error.is_none() && !self.busy("settings")

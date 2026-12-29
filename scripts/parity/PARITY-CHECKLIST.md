@@ -219,6 +219,29 @@ accent fill when on and the input fill when off - instead of a checkbox. T3's
 `Switch` is the control every settings row uses, so the shape is part of the
 row, not decoration.
 
+### Maintenance page (landed run 52)
+
+T3's `MaintenanceSettingsPanel` is not storage retention - that belongs to its
+Worktrees page - it is Updates, Background activity and Diagnostics. Landed,
+each row writing one setting the server already stores:
+
+- Updates: Continue threads after restarts (`continueThreadsAfterServerUpdate`)
+- Background activity: Keep awake while agents work (`keepAwakeWhileAgentsWork`)
+
+Driven on the German fixture: the page reads "Wartung" with the groups "Updates"
+and "Hintergrundaktivität", and clicking the keep-awake switch took the server's
+`keepAwakeWhileAgentsWork` from true to false.
+
+Not landed: T3's "Check provider versions" toggle in the same Updates group has
+no field in our server settings record yet, so the row is not drawn rather than
+drawn dead. Diagnostics is a nav row of its own here, which is where T3's
+Maintenance sends you.
+
+Note for the next page: our server's own web settings UI keeps storage cleanup
+and worktree retention under `/settings/maintenance`, but T3 keeps them on its
+Worktrees page, so that is where they belong when that page is ported - not a
+second copy under Maintenance.
+
 ## Known divergences we are choosing, not missing
 
 Tracked in `T3-QUIRKS.md`: the collapsed card's bleed past the card edge (we

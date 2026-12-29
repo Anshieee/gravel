@@ -232,10 +232,14 @@ Driven on the German fixture: the page reads "Wartung" with the groups "Updates"
 and "Hintergrundaktivität", and clicking the keep-awake switch took the server's
 `keepAwakeWhileAgentsWork` from true to false.
 
-Not landed: T3's "Check provider versions" toggle in the same Updates group has
-no field in our server settings record yet, so the row is not drawn rather than
-drawn dead. Diagnostics is a nav row of its own here, which is where T3's
-Maintenance sends you.
+The Updates group's third row is drawn too, and its control is a check rather
+than T3's switch. T3's "Check provider versions" turns automatic version checks
+on and off; this server has no setting for automatic checking, but it does
+expose the check itself (`server.refreshProviders`), so the row runs that check
+and prints the server's own `checkedAt` answer beside it. Driving it on the
+German fixture turned "Anbieterversionen prüfen" into a check whose result reads
+2026-12-29T16:20:49Z. Diagnostics is a nav row of its own here, which is where
+T3's Maintenance sends you.
 
 Note for the next page: our server's own web settings UI keeps storage cleanup
 and worktree retention under `/settings/maintenance`, but T3 keeps them on its

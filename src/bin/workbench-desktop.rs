@@ -1912,6 +1912,13 @@ enum Command {
         origin: Url,
         token: Option<String>,
     },
+    /// `server.refreshProviders`: re-read the installed provider CLIs and stamp
+    /// the check time. T3's Maintenance page offers this as a switch for
+    /// automatic checks; this server exposes the one-shot check itself.
+    RefreshProviders {
+        origin: Url,
+        token: Option<String>,
+    },
     /// One `{name, config}` change to the environment's own servers
     /// (`POST /api/v1/mcp/servers`): a config sets the server, `None` removes it.
     McpServerSave {
@@ -2108,6 +2115,7 @@ enum Msg {
     Update(std::result::Result<serde_json::Value, String>),
     Skills(std::result::Result<Vec<SkillInfo>, String>),
     McpServers(std::result::Result<(Vec<serde_json::Value>, Vec<serde_json::Value>), String>),
+    ProvidersRefreshed(std::result::Result<serde_json::Value, String>),
     McpServerSaved(std::result::Result<serde_json::Value, String>),
     Files {
         thread_id: i64,
@@ -2568,6 +2576,16 @@ fn spawn_command(
             Command::Skills { origin, token } => {
                 let result = get_skills(&client, &origin, token.as_deref()).await;
                 Msg::Skills(result.map_err(|error| format!("{error:#}")))
+            }
+            Command::RefreshProviders { origin, token } => {
+                let result = ws_rpc_call(
+                    &origin,
+                    token.as_deref(),
+                    "server.refreshProviders",
+                    serde_json::json!({}),
+                )
+                .await;
+                Msg::ProvidersRefreshed(result.map_err(|error| format!("{error:#}")))
             }
             Command::McpServers { origin, token } => {
                 let result = get_mcp_servers(&client, &origin, token.as_deref()).await;
@@ -5569,6 +5587,9 @@ struct DesktopApp {
 
     // Server data.
     providers: Vec<ProviderInfo>,
+    /// When the last provider version check finished, from the server's own
+    /// `checkedAt` answer, so the Maintenance row can say when it ran.
+    providers_checked_at: Option<String>,
     /// Provider instances: a second account for one provider CLI, each with
     /// its own environment (`GET /api/v1/provider-instances`). The wizard
     /// writes through the same route.
@@ -5938,6 +5959,7 @@ impl DesktopApp {
             language_explicit,
             language_fetched: false,
             providers: Vec::new(),
+            providers_checked_at: None,
             provider_instances: Vec::new(),
             provider_instances_fetched: false,
             add_provider: None,
@@ -8059,6 +8081,29 @@ impl DesktopApp {
                     self.skills_fetched = true;
                     match result {
                         Ok(skills) => self.skills = skills,
+                        Err(message) => self.set_error(message),
+                    }
+                }
+                Msg::ProvidersRefreshed(result) => {
+                    self.pending.remove("providers_refresh");
+                    match result {
+                        Ok(value) => {
+                            let checked = value
+                                .get("providers")
+                                .and_then(|list| list.as_array())
+                                .and_then(|list| list.first())
+                                .and_then(|provider| provider.get("checkedAt"))
+                                .and_then(|at| at.as_str())
+                                .or_else(|| {
+                                    value
+                                        .as_array()
+                                        .and_then(|list| list.first())
+                                        .and_then(|provider| provider.get("checkedAt"))
+                                        .and_then(|at| at.as_str())
+                                })
+                                .map(|at| at.to_owned());
+                            self.providers_checked_at = checked;
+                        }
                         Err(message) => self.set_error(message),
                     }
                 }
@@ -14261,6 +14306,35 @@ fn t3_footer(
         ui.add_enabled_ui(enabled, |ui| {
             if Self::settings_switch_row(ui, &continue_label, &mut continue_threads) {
                 writes.push(("continueThreadsAfterServerUpdate", continue_threads));
+            }
+        });
+        // T3 offers this as a switch for automatic checks. The server exposes
+        // the check itself (`server.refreshProviders`) and no setting to turn
+        // automatic checking on or off, so the row runs the check and shows
+        // the server's own checkedAt answer rather than faking a toggle.
+        ui.add_space(6.0);
+        let check_label = workbench::i18n::t(self.locale, "be59e72e2dd9153b");
+        ui.horizontal(|ui| {
+            if ui
+                .add_enabled(
+                    enabled && !self.busy("providers_refresh"),
+                    egui::Button::new(RichText::new(check_label).size(type_scale::small())),
+                )
+                .clicked()
+            {
+                self.pending.insert("providers_refresh");
+                if let Some(origin) = self.origin.clone() {
+                    self.spawn(
+                        ctx,
+                        Command::RefreshProviders {
+                            origin,
+                            token: self.token.clone(),
+                        },
+                    );
+                }
+            }
+            if let Some(at) = self.providers_checked_at.clone() {
+                ui.label(RichText::new(at).size(type_scale::small()).color(pal.text_muted));
             }
         });
         ui.add_space(14.0);

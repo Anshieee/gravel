@@ -1918,6 +1918,13 @@ enum Command {
         origin: Url,
         token: Option<String>,
     },
+    /// `server.getStorageCleanupReport`: the last cleanup run the server
+    /// persisted, read when Settings > Worktrees is first opened. It is a
+    /// stream that sends the stored report first, so one frame is enough.
+    FetchCleanupReport {
+        origin: Url,
+        token: Option<String>,
+    },
     /// `server.runStorageCleanup`: run the server's own worktree, log and
     /// artifact cleanup now and hand back the report it wrote.
     RunStorageCleanup {
@@ -2130,6 +2137,7 @@ enum Msg {
     ProvidersRefreshed(std::result::Result<serde_json::Value, String>),
     StorageCleaned(std::result::Result<serde_json::Value, String>),
     DatabaseReclaimed(std::result::Result<serde_json::Value, String>),
+    CleanupReportFetched(std::result::Result<serde_json::Value, String>),
     McpServerSaved(std::result::Result<serde_json::Value, String>),
     Files {
         thread_id: i64,
@@ -2316,6 +2324,88 @@ async fn ws_rpc_call(
                             .await
                             .map_err(|error| format!("Could not acknowledge the server: {error}"))?;
                         continue;
+                    }
+                    if value["_tag"] == "Exit" && (value["requestId"] == 1 || value["requestId"] == "1") {
+                        let _ = socket.close(None).await;
+                        return match value.get("exit").and_then(|exit| exit.get("_tag")).and_then(Value::as_str) {
+                            Some("Success") => Ok(value["exit"]["value"].clone()),
+                            _ => Err(format!(
+                                "Server refused {tag}: {}",
+                                ws_find_defect(&value).unwrap_or_else(|| "unknown server error".to_string())
+                            )),
+                        };
+                    }
+                }
+                SocketMessage::Close(_) => break,
+                _ => {}
+            }
+        }
+        Err(format!("Server closed the {tag} connection."))
+    };
+    match tokio::time::timeout(Duration::from_secs(10), work).await {
+        Ok(result) => result,
+        Err(_) => Err(format!("The {tag} request timed out.")),
+    }
+}
+
+/// The first value of a `server.*` stream RPC over a fresh `/ws` connection.
+/// `server.getStorageCleanupReport` is a subscription: the stored report comes
+/// as the first chunk and every later run pushes a replacement, so the desktop
+/// reads that one frame and closes.
+async fn ws_stream_first(
+    origin: &Url,
+    token: Option<&str>,
+    tag: &str,
+    payload: Value,
+) -> std::result::Result<Value, String> {
+    let mut url = origin
+        .join("/ws?orchestrationProtocol=2")
+        .map_err(|error| format!("Could not resolve the settings URL: {error}"))?;
+    let scheme = if url.scheme() == "https" { "wss" } else { "ws" };
+    url.set_scheme(scheme)
+        .map_err(|()| "Could not set the settings scheme.".to_string())?;
+    let mut request = url
+        .as_str()
+        .into_client_request()
+        .map_err(|error| format!("Could not build the settings request: {error}"))?;
+    if let Some(token) = token.filter(|token| !token.trim().is_empty()) {
+        let value = HeaderValue::from_str(&format!("Bearer {token}"))
+            .map_err(|_| "Access token contains invalid characters.".to_string())?;
+        request.headers_mut().insert(AUTHORIZATION, value);
+    }
+    let envelope = serde_json::json!({
+        "_tag": "Request", "id": 1, "tag": tag, "payload": payload, "headers": [],
+    });
+    let work = async {
+        let config = WebSocketConfig::default()
+            .max_message_size(Some(MAX_RESPONSE_BYTES))
+            .max_frame_size(Some(MAX_RESPONSE_BYTES));
+        let (mut socket, _) = connect_async_with_config(request, Some(config), false)
+            .await
+            .map_err(|error| format!("Could not open the {tag} connection: {error}"))?;
+        socket
+            .send(SocketMessage::Text(envelope.to_string().into()))
+            .await
+            .map_err(|error| format!("Could not send the {tag} request: {error}"))?;
+        while let Some(message) = socket.next().await {
+            match message.map_err(|error| format!("Could not read the {tag} reply: {error}"))? {
+                SocketMessage::Text(text) => {
+                    let value: Value = serde_json::from_str(&text)
+                        .map_err(|error| format!("Invalid {tag} reply: {error}"))?;
+                    if value["_tag"] == "Ping" {
+                        socket
+                            .send(SocketMessage::Text(r#"{"_tag":"Pong"}"#.into()))
+                            .await
+                            .map_err(|error| format!("Could not acknowledge the server: {error}"))?;
+                        continue;
+                    }
+                    if value["_tag"] == "Chunk" {
+                        let _ = socket.close(None).await;
+                        return Ok(value["values"]
+                            .as_array()
+                            .and_then(|values| values.first())
+                            .cloned()
+                            .unwrap_or(Value::Null));
                     }
                     if value["_tag"] == "Exit" && (value["requestId"] == 1 || value["requestId"] == "1") {
                         let _ = socket.close(None).await;
@@ -2600,6 +2690,16 @@ fn spawn_command(
                 )
                 .await;
                 Msg::DatabaseReclaimed(result.map_err(|error| format!("{error:#}")))
+            }
+            Command::FetchCleanupReport { origin, token } => {
+                let result = ws_stream_first(
+                    &origin,
+                    token.as_deref(),
+                    "server.getStorageCleanupReport",
+                    serde_json::json!({}),
+                )
+                .await;
+                Msg::CleanupReportFetched(result.map_err(|error| format!("{error:#}")))
             }
             Command::RunStorageCleanup { origin, token } => {
                 let result = ws_rpc_call(
@@ -5630,6 +5730,8 @@ struct DesktopApp {
     /// The report the server wrote on its last storage cleanup, and the day
     /// drafts the Worktrees cleanup rows edit before they are saved.
     storage_cleanup_report: Option<serde_json::Value>,
+    /// Whether Settings > Worktrees has asked for the last stored run yet.
+    cleanup_report_fetched: bool,
     worktree_cleanup_days: String,
     logs_cleanup_days: String,
     artifacts_cleanup_days: String,
@@ -6005,6 +6107,7 @@ impl DesktopApp {
             providers: Vec::new(),
             providers_checked_at: None,
             storage_cleanup_report: None,
+            cleanup_report_fetched: false,
             worktree_cleanup_days: String::new(),
             logs_cleanup_days: String::new(),
             artifacts_cleanup_days: String::new(),
@@ -8137,6 +8240,17 @@ impl DesktopApp {
                     self.pending.remove("database_reclaim");
                     match result {
                         Ok(_) => self.notice = Some("Database space reclaimed".to_owned()),
+                        Err(message) => self.set_error(message),
+                    }
+                }
+                Msg::CleanupReportFetched(result) => {
+                    self.pending.remove("cleanup_report");
+                    self.cleanup_report_fetched = true;
+                    match result {
+                        Ok(value) if !value.is_null() => {
+                            self.storage_cleanup_report = Some(value)
+                        }
+                        Ok(_) => {}
                         Err(message) => self.set_error(message),
                     }
                 }
@@ -13757,6 +13871,20 @@ fn t3_footer(
         if self.server_settings.is_none() && self.settings_error.is_none() && !self.busy("settings")
         {
             self.fetch_server_settings(ctx);
+        }
+        // T3 shows the last cleanup run as soon as the page opens, not only
+        // after a Delete now in this session.
+        if !self.cleanup_report_fetched && !self.busy("cleanup_report") {
+            if let Some(origin) = self.origin.clone() {
+                self.pending.insert("cleanup_report");
+                self.spawn(
+                    ctx,
+                    Command::FetchCleanupReport {
+                        origin,
+                        token: self.token.clone(),
+                    },
+                );
+            }
         }
         let creation_heading = workbench::i18n::t(self.locale, "f679a90b37c71003");
         let from_remote_label = workbench::i18n::t(self.locale, "d013fecdabd3c75f");

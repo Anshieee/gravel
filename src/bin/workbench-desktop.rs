@@ -1912,6 +1912,12 @@ enum Command {
         origin: Url,
         token: Option<String>,
     },
+    /// `server.reclaimDatabaseSpace`: hand the freed database pages back to
+    /// the filesystem.
+    ReclaimDatabaseSpace {
+        origin: Url,
+        token: Option<String>,
+    },
     /// `server.runStorageCleanup`: run the server's own worktree, log and
     /// artifact cleanup now and hand back the report it wrote.
     RunStorageCleanup {
@@ -2123,6 +2129,7 @@ enum Msg {
     McpServers(std::result::Result<(Vec<serde_json::Value>, Vec<serde_json::Value>), String>),
     ProvidersRefreshed(std::result::Result<serde_json::Value, String>),
     StorageCleaned(std::result::Result<serde_json::Value, String>),
+    DatabaseReclaimed(std::result::Result<serde_json::Value, String>),
     McpServerSaved(std::result::Result<serde_json::Value, String>),
     Files {
         thread_id: i64,
@@ -2583,6 +2590,16 @@ fn spawn_command(
             Command::Skills { origin, token } => {
                 let result = get_skills(&client, &origin, token.as_deref()).await;
                 Msg::Skills(result.map_err(|error| format!("{error:#}")))
+            }
+            Command::ReclaimDatabaseSpace { origin, token } => {
+                let result = ws_rpc_call(
+                    &origin,
+                    token.as_deref(),
+                    "server.reclaimDatabaseSpace",
+                    serde_json::json!({}),
+                )
+                .await;
+                Msg::DatabaseReclaimed(result.map_err(|error| format!("{error:#}")))
             }
             Command::RunStorageCleanup { origin, token } => {
                 let result = ws_rpc_call(
@@ -5616,6 +5633,7 @@ struct DesktopApp {
     worktree_cleanup_days: String,
     logs_cleanup_days: String,
     artifacts_cleanup_days: String,
+    settled_cleanup_days: String,
     /// Provider instances: a second account for one provider CLI, each with
     /// its own environment (`GET /api/v1/provider-instances`). The wizard
     /// writes through the same route.
@@ -5990,6 +6008,7 @@ impl DesktopApp {
             worktree_cleanup_days: String::new(),
             logs_cleanup_days: String::new(),
             artifacts_cleanup_days: String::new(),
+            settled_cleanup_days: String::new(),
             provider_instances: Vec::new(),
             provider_instances_fetched: false,
             add_provider: None,
@@ -8111,6 +8130,13 @@ impl DesktopApp {
                     self.skills_fetched = true;
                     match result {
                         Ok(skills) => self.skills = skills,
+                        Err(message) => self.set_error(message),
+                    }
+                }
+                Msg::DatabaseReclaimed(result) => {
+                    self.pending.remove("database_reclaim");
+                    match result {
+                        Ok(_) => self.notice = Some("Database space reclaimed".to_owned()),
                         Err(message) => self.set_error(message),
                     }
                 }
@@ -13805,6 +13831,10 @@ fn t3_footer(
         if self.artifacts_cleanup_days.is_empty() {
             self.artifacts_cleanup_days = days_of("browserArtifactsAfterDays");
         }
+        let settled_days_label = workbench::i18n::t(self.locale, "7050cd507ede0fab");
+        if self.settled_cleanup_days.is_empty() {
+            self.settled_cleanup_days = days_of("worktreeSettledAfterDays");
+        }
         ui.horizontal(|ui| {
             ui.label(RichText::new(&worktree_days_label).size(type_scale::body()));
             ui.add_enabled(
@@ -13828,6 +13858,15 @@ fn t3_footer(
             ui.add_enabled(
                 enabled,
                 egui::TextEdit::singleline(&mut self.artifacts_cleanup_days)
+                    .desired_width(60.0)
+                    .hint_text("off"),
+            );
+        });
+        ui.horizontal(|ui| {
+            ui.label(RichText::new(&settled_days_label).size(type_scale::body()));
+            ui.add_enabled(
+                enabled,
+                egui::TextEdit::singleline(&mut self.settled_cleanup_days)
                     .desired_width(60.0)
                     .hint_text("off"),
             );
@@ -13859,6 +13898,25 @@ fn t3_footer(
                     );
                 }
             }
+            let reclaim_label = workbench::i18n::t(self.locale, "2b083cdcf213ce2f");
+            if ui
+                .add_enabled(
+                    enabled && !self.busy("database_reclaim"),
+                    egui::Button::new(RichText::new(reclaim_label).size(type_scale::small())),
+                )
+                .clicked()
+            {
+                self.pending.insert("database_reclaim");
+                if let Some(origin) = self.origin.clone() {
+                    self.spawn(
+                        ctx,
+                        Command::ReclaimDatabaseSpace {
+                            origin,
+                            token: self.token.clone(),
+                        },
+                    );
+                }
+            }
             if ui
                 .add_enabled(
                     enabled,
@@ -13883,6 +13941,10 @@ fn t3_footer(
                 map.insert(
                     "browserArtifactsAfterDays".into(),
                     parse_days(&self.artifacts_cleanup_days),
+                );
+                map.insert(
+                    "worktreeSettledAfterDays".into(),
+                    parse_days(&self.settled_cleanup_days),
                 );
             }
             writes.push(("storageCleanup", next));

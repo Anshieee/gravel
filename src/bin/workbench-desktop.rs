@@ -1918,6 +1918,13 @@ enum Command {
         origin: Url,
         token: Option<String>,
     },
+    /// `server.getDatabaseStorage`: the database's own size and the space
+    /// history cleanup freed but the file still holds. T3 draws its Database
+    /// section from this, and only when there is something to reclaim.
+    FetchDatabaseStorage {
+        origin: Url,
+        token: Option<String>,
+    },
     /// `server.getStorageCleanupReport`: the last cleanup run the server
     /// persisted, read when Settings > Worktrees is first opened. It is a
     /// stream that sends the stored report first, so one frame is enough.
@@ -2138,6 +2145,7 @@ enum Msg {
     StorageCleaned(std::result::Result<serde_json::Value, String>),
     DatabaseReclaimed(std::result::Result<serde_json::Value, String>),
     CleanupReportFetched(std::result::Result<serde_json::Value, String>),
+    DatabaseStorageFetched(std::result::Result<serde_json::Value, String>),
     McpServerSaved(std::result::Result<serde_json::Value, String>),
     Files {
         thread_id: i64,
@@ -2690,6 +2698,16 @@ fn spawn_command(
                 )
                 .await;
                 Msg::DatabaseReclaimed(result.map_err(|error| format!("{error:#}")))
+            }
+            Command::FetchDatabaseStorage { origin, token } => {
+                let result = ws_stream_first(
+                    &origin,
+                    token.as_deref(),
+                    "server.getDatabaseStorage",
+                    serde_json::json!({}),
+                )
+                .await;
+                Msg::DatabaseStorageFetched(result.map_err(|error| format!("{error:#}")))
             }
             Command::FetchCleanupReport { origin, token } => {
                 let result = ws_stream_first(
@@ -5732,6 +5750,10 @@ struct DesktopApp {
     storage_cleanup_report: Option<serde_json::Value>,
     /// Whether Settings > Worktrees has asked for the last stored run yet.
     cleanup_report_fetched: bool,
+    /// The database's size and the pages it still holds, and whether the page
+    /// has asked for them yet.
+    database_storage: Option<serde_json::Value>,
+    database_storage_fetched: bool,
     /// Settings > Worktrees drafts: the worktree location and the branch
     /// naming fields. T3 saves these on blur; this page saves them with the
     /// same Save control the cleanup rows use.
@@ -6116,6 +6138,8 @@ impl DesktopApp {
             providers_checked_at: None,
             storage_cleanup_report: None,
             cleanup_report_fetched: false,
+            database_storage: None,
+            database_storage_fetched: false,
             worktrees_directory: String::new(),
             worktree_submodules: String::new(),
             branch_naming_mode: String::new(),
@@ -8253,6 +8277,15 @@ impl DesktopApp {
                     self.pending.remove("database_reclaim");
                     match result {
                         Ok(_) => self.notice = Some("Database space reclaimed".to_owned()),
+                        Err(message) => self.set_error(message),
+                    }
+                }
+                Msg::DatabaseStorageFetched(result) => {
+                    self.pending.remove("database_storage");
+                    self.database_storage_fetched = true;
+                    match result {
+                        Ok(value) if !value.is_null() => self.database_storage = Some(value),
+                        Ok(_) => {}
                         Err(message) => self.set_error(message),
                     }
                 }
@@ -13887,6 +13920,18 @@ fn t3_footer(
         }
         // T3 shows the last cleanup run as soon as the page opens, not only
         // after a Delete now in this session.
+        if !self.database_storage_fetched && !self.busy("database_storage") {
+            if let Some(origin) = self.origin.clone() {
+                self.pending.insert("database_storage");
+                self.spawn(
+                    ctx,
+                    Command::FetchDatabaseStorage {
+                        origin,
+                        token: self.token.clone(),
+                    },
+                );
+            }
+        }
         if !self.cleanup_report_fetched && !self.busy("cleanup_report") {
             if let Some(origin) = self.origin.clone() {
                 self.pending.insert("cleanup_report");
@@ -13924,11 +13969,15 @@ fn t3_footer(
                 .color(pal.text),
         );
         ui.add_space(4.0);
+        // A draft is seeded from the server's settings only once those have
+        // arrived. Seeding on the first frame would read a null settings
+        // object and freeze the fallback: the submodule row showed Recursive
+        // while the server held top-level.
         // T3's WorktreesDirectoryRow: where new worktrees are created.
         let location_label = workbench::i18n::t(self.locale, "06488e13efb35ebc");
         let location_hint = workbench::i18n::t(self.locale, "a075d846d0c9faef");
         let location_placeholder = workbench::i18n::t(self.locale, "32cf7644d9c2ba41");
-        if self.worktrees_directory.is_empty() {
+        if self.server_settings.is_some() && self.worktrees_directory.is_empty() {
             self.worktrees_directory = settings
                 .get("worktreesDirectory")
                 .and_then(|value| value.as_str())
@@ -13962,7 +14011,7 @@ fn t3_footer(
         // then recursive, which is what this row shows until it is set.
         let submodules_label = workbench::i18n::t(self.locale, "bc2c491bd598d957");
         let submodules_hint = workbench::i18n::t(self.locale, "f57d3bd76279358a");
-        if self.worktree_submodules.is_empty() {
+        if self.server_settings.is_some() && self.worktree_submodules.is_empty() {
             self.worktree_submodules = settings
                 .get("worktreeSubmodules")
                 .and_then(|value| value.as_str())
@@ -14009,21 +14058,21 @@ fn t3_footer(
         let branches_heading = workbench::i18n::t(self.locale, "c7dc5fc7033b8b8f");
         let naming_hint = workbench::i18n::t(self.locale, "79c878a421ba4f25");
         let semantic_status = workbench::i18n::t(self.locale, "72d96966cdca1181");
-        if self.branch_naming_mode.is_empty() {
+        if self.server_settings.is_some() && self.branch_naming_mode.is_empty() {
             self.branch_naming_mode = settings
                 .get("branchNamingMode")
                 .and_then(|value| value.as_str())
                 .unwrap_or("static")
                 .to_owned();
         }
-        if self.branch_name_prefix.is_empty() {
+        if self.server_settings.is_some() && self.branch_name_prefix.is_empty() {
             self.branch_name_prefix = settings
                 .get("branchNamePrefix")
                 .and_then(|value| value.as_str())
                 .unwrap_or_default()
                 .to_owned();
         }
-        if self.branch_name_instructions.is_empty() {
+        if self.server_settings.is_some() && self.branch_name_instructions.is_empty() {
             self.branch_name_instructions = settings
                 .get("branchNameInstructions")
                 .and_then(|value| value.as_str())
@@ -14140,17 +14189,17 @@ fn t3_footer(
                 .map(|days| days.to_string())
                 .unwrap_or_default()
         };
-        if self.worktree_cleanup_days.is_empty() {
+        if self.server_settings.is_some() && self.worktree_cleanup_days.is_empty() {
             self.worktree_cleanup_days = days_of("worktreeAfterDays");
         }
-        if self.logs_cleanup_days.is_empty() {
+        if self.server_settings.is_some() && self.logs_cleanup_days.is_empty() {
             self.logs_cleanup_days = days_of("logsAfterDays");
         }
-        if self.artifacts_cleanup_days.is_empty() {
+        if self.server_settings.is_some() && self.artifacts_cleanup_days.is_empty() {
             self.artifacts_cleanup_days = days_of("browserArtifactsAfterDays");
         }
         let settled_days_label = workbench::i18n::t(self.locale, "7050cd507ede0fab");
-        if self.settled_cleanup_days.is_empty() {
+        if self.server_settings.is_some() && self.settled_cleanup_days.is_empty() {
             self.settled_cleanup_days = days_of("worktreeSettledAfterDays");
         }
         ui.horizontal(|ui| {
@@ -14210,25 +14259,6 @@ fn t3_footer(
                     self.spawn(
                         ctx,
                         Command::RunStorageCleanup {
-                            origin,
-                            token: self.token.clone(),
-                        },
-                    );
-                }
-            }
-            let reclaim_label = workbench::i18n::t(self.locale, "2b083cdcf213ce2f");
-            if ui
-                .add_enabled(
-                    enabled && !self.busy("database_reclaim"),
-                    egui::Button::new(RichText::new(reclaim_label).size(type_scale::small())),
-                )
-                .clicked()
-            {
-                self.pending.insert("database_reclaim");
-                if let Some(origin) = self.origin.clone() {
-                    self.spawn(
-                        ctx,
-                        Command::ReclaimDatabaseSpace {
                             origin,
                             token: self.token.clone(),
                         },
@@ -14338,6 +14368,68 @@ fn t3_footer(
             }
         } else {
             ui.label(RichText::new(never_label).size(type_scale::small()).color(pal.text_muted));
+        }
+        // T3's Database section: a notice, drawn only while the database still
+        // holds at least a gibibyte of pages that history cleanup freed.
+        if let Some(storage) = self.database_storage.clone() {
+            let reclaimable = storage
+                .get("reclaimableBytes")
+                .and_then(|value| value.as_u64())
+                .unwrap_or(0);
+            if reclaimable >= 1024 * 1024 * 1024 {
+                let database_heading = workbench::i18n::t(self.locale, "4a01165f8b389d92");
+                let reclaim_title = workbench::i18n::t(self.locale, "42753134eeeb6c33");
+                let reclaim_hint = workbench::i18n::t(self.locale, "28a7fc63df8afd24");
+                let reclaim_label = workbench::i18n::t(self.locale, "2b083cdcf213ce2f");
+                let amount = format!("{:.1} GiB", reclaimable as f64 / (1024.0 * 1024.0 * 1024.0));
+                let environment = settings
+                    .get("environmentName")
+                    .and_then(|value| value.as_str())
+                    .filter(|name| !name.trim().is_empty())
+                    .map(str::to_owned)
+                    .or_else(|| std::env::var("HOSTNAME").ok())
+                    .unwrap_or_default();
+                let row_title = workbench::i18n::t(self.locale, "63e94f9165c2d8be")
+                    .replace("{amount}", &amount)
+                    .replace("{environment}", &environment);
+                ui.add_space(14.0);
+                ui.label(
+                    RichText::new(database_heading)
+                        .font(t3_theme::medium(12.0))
+                        .color(pal.text),
+                );
+                ui.add_space(4.0);
+                ui.label(RichText::new(reclaim_title).size(type_scale::body()));
+                ui.label(
+                    RichText::new(reclaim_hint)
+                        .size(type_scale::small())
+                        .color(pal.text_muted),
+                );
+                ui.add_space(6.0);
+                ui.horizontal(|ui| {
+                    ui.label(RichText::new(row_title).size(type_scale::body()));
+                    if ui
+                        .add_enabled(
+                            enabled && !self.busy("database_reclaim"),
+                            egui::Button::new(
+                                RichText::new(reclaim_label).size(type_scale::small()),
+                            ),
+                        )
+                        .clicked()
+                    {
+                        self.pending.insert("database_reclaim");
+                        if let Some(origin) = self.origin.clone() {
+                            self.spawn(
+                                ctx,
+                                Command::ReclaimDatabaseSpace {
+                                    origin,
+                                    token: self.token.clone(),
+                                },
+                            );
+                        }
+                    }
+                });
+            }
         }
         if self.busy("settings") || self.busy("storage_cleanup") {
             ui.add_space(6.0);

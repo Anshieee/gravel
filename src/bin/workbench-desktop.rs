@@ -10155,10 +10155,11 @@ impl DesktopApp {
             ui.painter().rect_filled(row, 6.0, pal.chip);
         }
         let text_y = rect.top() + 11.0;
+        let settled_label = self.tr("settled");
         ui.painter().text(
             egui::pos2(rect.left() + 18.0, text_y),
             egui::Align2::LEFT_CENTER,
-            "Settled",
+            settled_label,
             t3_theme::medium(12.0),
             pal.text_muted,
         );
@@ -17852,9 +17853,9 @@ fn shortcut_is_wired(command: &str) -> bool {
             })
             .map_or("(default model)".to_owned(), |model| model);
         let access = if thread.writable {
-            "Writable"
+            self.tr("local.writable")
         } else {
-            "Read-only"
+            self.tr("read_only_dash")
         };
         let archived = if thread.archived { " · Archived" } else { "" };
         let shows = |item: &str| {
@@ -17867,10 +17868,14 @@ fn shortcut_is_wired(command: &str) -> bool {
             ui.label(format!("Thread #{}", thread.id));
             ui.colored_label(status_color(&thread.status), thread.status.clone());
             if shows("project") {
-                ui.label(format!("Project: {}", self.project_name(thread.project_id)));
+                ui.label(format!(
+                    "{}: {}",
+                    self.tr("project"),
+                    self.project_name(thread.project_id)
+                ));
             }
             if shows("provider") {
-                ui.label(format!("Provider: {} ({model})", thread.provider));
+                ui.label(format!("{}: {} ({model})", self.tr("provider"), thread.provider));
             }
             if shows("access") {
                 ui.label(format!("{access}{archived}"));

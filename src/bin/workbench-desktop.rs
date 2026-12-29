@@ -6136,6 +6136,19 @@ impl DesktopApp {
         workbench::i18n::t(self.locale, id)
     }
 
+    /// T3's run and thread statuses come from the catalog; a status the
+    /// catalog does not know falls back to the server's own word rather than
+    /// an empty cell.
+    fn status_label(&self, status: &str) -> String {
+        match status {
+            "completed" => self.tr("3c2aefa4cde218b7"),
+            "failed" => self.tr("bfec903268f98568"),
+            "running" => self.tr("ee09132fd00f7052"),
+            "idle" => self.tr("89052811c1c99cf6"),
+            _ => status.to_owned(),
+        }
+    }
+
     /// Apply a language choice: switch immediately, persist it in
     /// `<data-dir>/language`, and mirror it to the server settings
     /// (`server.updateSettings`) when connected.
@@ -17685,7 +17698,7 @@ fn shortcut_is_wired(command: &str) -> bool {
         }
         ui.add_space(6.0);
         ui.horizontal(|ui| {
-            if ui.button("Send").clicked() {
+            if ui.button(self.tr("653405e4ed498d9f")).clicked() {
                 send = true;
             }
         });
@@ -17866,7 +17879,7 @@ fn shortcut_is_wired(command: &str) -> bool {
         };
         ui.horizontal_wrapped(|ui| {
             ui.label(format!("Thread #{}", thread.id));
-            ui.colored_label(status_color(&thread.status), thread.status.clone());
+            ui.colored_label(status_color(&thread.status), self.status_label(&thread.status));
             if shows("project") {
                 ui.label(format!(
                     "{}: {}",
@@ -18132,7 +18145,7 @@ fn shortcut_is_wired(command: &str) -> bool {
             for run in &recent_runs {
                 ui.horizontal_wrapped(|ui| {
                     ui.label(format!("#{}", run.id));
-                    ui.colored_label(status_color(&run.status), run.status.clone());
+                    ui.colored_label(status_color(&run.status), self.status_label(&run.status));
                     ui.label(format!("started {}", format_run_time(run.started_at)));
                     if let Some(ended) = run.ended_at {
                         ui.label(format!("ended {}", format_run_time(ended)));
@@ -20612,6 +20625,7 @@ fn t3_accent_button(ui: &mut egui::Ui, label: &str, pal: &t3_theme::Palette) -> 
             .inner_margin(egui::Margin { left: 16, right: 6, top: 19, bottom: 8 })
             .show(ui, |ui| {
                 ui.set_width(ui.available_width());
+                let composer_placeholder = self.tr("2e90146a23faa738");
                 let resp = ui.scope(|ui| {
                     // TextEdit applies weak_text_color over the hint's RichText colour.
                     ui.visuals_mut().weak_text_color = Some(composer_muted);
@@ -20619,7 +20633,7 @@ fn t3_accent_button(ui: &mut egui::Ui, label: &str, pal: &t3_theme::Palette) -> 
                         !thread.archived,
                         egui::TextEdit::multiline(&mut self.composer).id_salt("composer")
                             .frame(egui::Frame::NONE)
-                            .hint_text(RichText::new("Ask anything. @ files, $ skills, / commands").size(type_scale::lead()))
+                            .hint_text(RichText::new(composer_placeholder.clone()).size(type_scale::lead()))
                             .desired_rows(2)
                             .desired_width(f32::INFINITY),
                     );

@@ -5548,6 +5548,16 @@ struct DesktopApp {
     new_profile_label: String,
     /// Device-local language setting (`system` or a supported locale).
     language_setting: String,
+    /// Drafts for the Threads settings page's add/edit rows, so a half-typed
+    /// preset or model name survives a repaint without writing anything.
+    threads_kind_at: bool,
+    threads_minutes: String,
+    threads_day: String,
+    threads_time: String,
+    threads_settle_days: String,
+    threads_textgen_instance: String,
+    threads_textgen_model: String,
+    threads_title_instructions: String,
     locale: &'static str,
     /// True when `--language`/env or the `<data-dir>/language` file gave
     /// an explicit choice (server settings do not override it).
@@ -5913,6 +5923,14 @@ impl DesktopApp {
             connections,
             new_profile_label: String::new(),
             language_setting,
+            threads_kind_at: false,
+            threads_minutes: String::new(),
+            threads_day: "tomorrow".to_owned(),
+            threads_time: "09:00".to_owned(),
+            threads_settle_days: String::new(),
+            threads_textgen_instance: String::new(),
+            threads_textgen_model: String::new(),
+            threads_title_instructions: String::new(),
             locale,
             language_explicit,
             language_fetched: false,
@@ -14243,13 +14261,53 @@ fn t3_footer(
         }
     }
 
+    /// T3's `Switch`: a rounded track with a round thumb, the accent fill when
+    /// on and the input fill when off. Settings rows use this instead of a
+    /// checkbox, which is what T3 draws.
+    fn settings_switch(ui: &mut egui::Ui, on: &mut bool) -> bool {
+        let pal = t3_theme::palette();
+        let (rect, response) =
+            ui.allocate_exact_size(egui::vec2(30.0, 18.0), egui::Sense::click());
+        let radius = rect.height() / 2.0;
+        let track = if *on { pal.accent } else { pal.chip };
+        ui.painter()
+            .rect_filled(rect, egui::CornerRadius::same(radius as u8), track);
+        let knob_x = if *on {
+            rect.right() - radius
+        } else {
+            rect.left() + radius
+        };
+        ui.painter()
+            .circle_filled(egui::pos2(knob_x, rect.center().y), radius - 2.0, pal.card);
+        if response.clicked() {
+            *on = !*on;
+            return true;
+        }
+        false
+    }
+
+    /// One settings row: the label on the left, T3's switch on the right.
+    fn settings_switch_row(ui: &mut egui::Ui, label: &str, on: &mut bool) -> bool {
+        let mut changed = false;
+        ui.horizontal(|ui| {
+            let width = ui.available_width();
+            ui.allocate_ui_with_layout(
+                egui::vec2((width - 40.0).max(120.0), 22.0),
+                egui::Layout::left_to_right(egui::Align::Center),
+                |ui| {
+                    ui.label(RichText::new(label).size(type_scale::body()));
+                },
+            );
+            changed = Self::settings_switch(ui, on);
+        });
+        changed
+    }
+
     /// T3's Threads page (`ThreadsSettingsPanel`): what new projects start
-    /// with, and how a thread behaves when its usage limits run out. Each
-    /// control writes one key through `server.updateSettings` and the page
-    /// re-reads the record, so a row that shows a value is a value the server
-    /// holds. Groups T3 has and this page does not - snooze presets, auto-settle
-    /// and text generation - are listed in PARITY-CHECKLIST rather than drawn
-    /// as rows with nothing behind them.
+    /// with, how a thread behaves when its usage limits run out, when idle
+    /// threads settle, and which model writes generated text. Every control
+    /// writes through `server.updateSettings` and the page re-reads the record,
+    /// so a row that shows a value is a value the server holds.
     fn ui_settings_threads(&mut self, ui: &mut egui::Ui, ctx: &egui::Context) {
         let pal = t3_theme::palette();
         if self.server_settings.is_none() && self.settings_error.is_none() && !self.busy("settings")
@@ -14261,6 +14319,9 @@ fn t3_footer(
         let limits_heading = workbench::i18n::t(self.locale, "053874d81eaeaa89");
         let snooze_label = workbench::i18n::t(self.locale, "f969738f6417c716");
         let resume_label = workbench::i18n::t(self.locale, "0b9bf3c26e587da8");
+        let settle_heading = workbench::i18n::t(self.locale, "c3f360650bc87130");
+        let settle_label = workbench::i18n::t(self.locale, "b30df6c651944a20");
+        let settle_idle_label = workbench::i18n::t(self.locale, "2cbe9321e5d8acd4");
         ui.label(
             RichText::new(workbench::i18n::t(self.locale, "3d57efc5e941cd4b"))
                 .font(t3_theme::medium(15.0))
@@ -14275,60 +14336,288 @@ fn t3_footer(
             ui.add_space(8.0);
         }
         let settings = self.server_settings.clone().unwrap_or(serde_json::Value::Null);
-        let read_bool = |key: &str| {
+        let read_bool = |key: &str, default: bool| {
             settings
                 .get(key)
                 .and_then(|value| value.as_bool())
-                .unwrap_or(false)
+                .unwrap_or(default)
         };
         let enabled = !self.busy("settings") && self.server_settings.is_some();
-        let mut writes: Vec<(&'static str, bool)> = Vec::new();
+        let mut writes: Vec<(&'static str, serde_json::Value)> = Vec::new();
 
+        // New projects.
         ui.label(
             RichText::new(new_projects)
                 .font(t3_theme::medium(12.0))
                 .color(pal.text),
         );
         ui.add_space(4.0);
-        let mut ghq = read_bool("ghqCloneLayout");
-        let ghq_before = ghq;
+        let mut ghq = read_bool("ghqCloneLayout", false);
         ui.add_enabled_ui(enabled, |ui| {
-            ui.checkbox(&mut ghq, RichText::new(ghq_label).size(type_scale::body()));
+            if Self::settings_switch_row(ui, &ghq_label, &mut ghq) {
+                writes.push(("ghqCloneLayout", serde_json::json!(ghq)));
+            }
         });
-        if ghq != ghq_before {
-            writes.push(("ghqCloneLayout", ghq));
-        }
         ui.add_space(14.0);
 
+        // Usage limits.
         ui.label(
             RichText::new(limits_heading)
                 .font(t3_theme::medium(12.0))
                 .color(pal.text),
         );
         ui.add_space(4.0);
-        let mut snooze = read_bool("snoozeLimitedThreads");
-        let snooze_before = snooze;
+        let mut snooze = read_bool("snoozeLimitedThreads", false);
         ui.add_enabled_ui(enabled, |ui| {
-            ui.checkbox(&mut snooze, RichText::new(snooze_label).size(type_scale::body()));
+            if Self::settings_switch_row(ui, &snooze_label, &mut snooze) {
+                writes.push(("snoozeLimitedThreads", serde_json::json!(snooze)));
+            }
         });
-        if snooze != snooze_before {
-            writes.push(("snoozeLimitedThreads", snooze));
+        let mut resume = read_bool("autoResumeLimitedThreads", false);
+        ui.add_enabled_ui(enabled, |ui| {
+            if Self::settings_switch_row(ui, &resume_label, &mut resume) {
+                writes.push(("autoResumeLimitedThreads", serde_json::json!(resume)));
+            }
+        });
+        ui.add_space(14.0);
+
+        // Snooze presets: the durations the thread menu offers.
+        let presets = settings
+            .get("snoozePresets")
+            .and_then(|value| value.as_array())
+            .cloned()
+            .unwrap_or_default();
+        let mut remove: Option<usize> = None;
+        for (index, preset) in presets.iter().enumerate() {
+            let kind = preset.get("kind").and_then(|value| value.as_str()).unwrap_or("after");
+            let text = if kind == "at" {
+                let day = preset.get("day").and_then(|value| value.as_str()).unwrap_or("");
+                let time = preset.get("time").and_then(|value| value.as_str()).unwrap_or("");
+                format!("{day} {time}")
+            } else {
+                let minutes = preset
+                    .get("minutes")
+                    .and_then(|value| value.as_i64())
+                    .unwrap_or_default();
+                format!("{minutes} min")
+            };
+            ui.horizontal(|ui| {
+                let width = ui.available_width();
+                ui.allocate_ui_with_layout(
+                    egui::vec2((width - 90.0).max(120.0), 22.0),
+                    egui::Layout::left_to_right(egui::Align::Center),
+                    |ui| {
+                        ui.label(RichText::new(text).size(type_scale::body()));
+                    },
+                );
+                if ui
+                    .add_enabled(
+                        enabled && presets.len() > 1,
+                        egui::Button::new(RichText::new("Remove").size(type_scale::small())),
+                    )
+                    .clicked()
+                {
+                    remove = Some(index);
+                }
+            });
         }
-        ui.add_space(6.0);
-        let mut resume = read_bool("autoResumeLimitedThreads");
-        let resume_before = resume;
-        ui.add_enabled_ui(enabled, |ui| {
-            ui.checkbox(&mut resume, RichText::new(resume_label).size(type_scale::body()));
+        ui.add_space(4.0);
+        ui.horizontal(|ui| {
+            let in_label = if self.threads_kind_at { "At" } else { "In" };
+            if ui
+                .add_enabled(
+                    enabled,
+                    egui::Button::new(RichText::new(in_label).size(type_scale::small())),
+                )
+                .on_hover_text("Snooze for a duration, or until a day and time")
+                .clicked()
+            {
+                self.threads_kind_at = !self.threads_kind_at;
+            }
+            if self.threads_kind_at {
+                ui.add_enabled(
+                    enabled,
+                    egui::TextEdit::singleline(&mut self.threads_day)
+                        .desired_width(90.0)
+                        .hint_text("tomorrow"),
+                );
+                ui.add_enabled(
+                    enabled,
+                    egui::TextEdit::singleline(&mut self.threads_time)
+                        .desired_width(70.0)
+                        .hint_text("09:00"),
+                );
+            } else {
+                ui.add_enabled(
+                    enabled,
+                    egui::TextEdit::singleline(&mut self.threads_minutes)
+                        .desired_width(80.0)
+                        .hint_text("Minutes"),
+                );
+            }
+            if ui
+                .add_enabled(
+                    enabled && presets.len() < 8,
+                    egui::Button::new(RichText::new("Add a preset").size(type_scale::small())),
+                )
+                .clicked()
+            {
+                let mut next = presets.clone();
+                if self.threads_kind_at {
+                    next.push(serde_json::json!({
+                        "kind": "at",
+                        "day": self.threads_day.trim(),
+                        "time": self.threads_time.trim(),
+                    }));
+                } else if let Ok(minutes) = self.threads_minutes.trim().parse::<i64>() {
+                    if (1..=43_200).contains(&minutes) {
+                        next.push(serde_json::json!({ "kind": "after", "minutes": minutes }));
+                    }
+                }
+                if next.len() > presets.len() {
+                    writes.push(("snoozePresets", serde_json::Value::Array(next)));
+                }
+            }
         });
-        if resume != resume_before {
-            writes.push(("autoResumeLimitedThreads", resume));
+        if let Some(index) = remove {
+            let mut next = presets.clone();
+            next.remove(index);
+            writes.push(("snoozePresets", serde_json::Value::Array(next)));
+        }
+        ui.add_space(14.0);
+
+        // Auto-settle.
+        ui.label(
+            RichText::new(settle_heading)
+                .font(t3_theme::medium(12.0))
+                .color(pal.text),
+        );
+        ui.add_space(4.0);
+        let mut on_merge = read_bool("sidebarAutoSettleOnMerge", true);
+        ui.add_enabled_ui(enabled, |ui| {
+            if Self::settings_switch_row(ui, &settle_label, &mut on_merge) {
+                writes.push(("sidebarAutoSettleOnMerge", serde_json::json!(on_merge)));
+            }
+        });
+        let idle_days = settings
+            .get("sidebarAutoSettleAfterDays")
+            .and_then(|value| value.as_i64())
+            .unwrap_or_default();
+        if self.threads_settle_days.is_empty() && idle_days > 0 {
+            self.threads_settle_days = idle_days.to_string();
+        }
+        ui.horizontal(|ui| {
+            ui.label(RichText::new(settle_idle_label).size(type_scale::body()));
+            ui.add_enabled(
+                enabled,
+                egui::TextEdit::singleline(&mut self.threads_settle_days)
+                    .desired_width(60.0)
+                    .hint_text("days"),
+            );
+            ui.label(RichText::new("days").size(type_scale::small()));
+            if ui
+                .add_enabled(
+                    enabled,
+                    egui::Button::new(RichText::new("Save").size(type_scale::small())),
+                )
+                .clicked()
+            {
+                if let Ok(days) = self.threads_settle_days.trim().parse::<i64>() {
+                    if (1..=365).contains(&days) {
+                        writes.push(("sidebarAutoSettleAfterDays", serde_json::json!(days)));
+                    }
+                }
+            }
+        });
+        ui.add_space(14.0);
+
+        // Text generation: the model that writes thread titles and other text,
+        // and the instructions it follows.
+        let selection = settings
+            .get("textGenerationModelSelection")
+            .cloned()
+            .unwrap_or(serde_json::Value::Null);
+        if self.threads_textgen_instance.is_empty() {
+            if let Some(instance) = selection.get("instanceId").and_then(|value| value.as_str()) {
+                self.threads_textgen_instance = instance.to_owned();
+            }
+        }
+        if self.threads_textgen_model.is_empty() {
+            if let Some(model) = selection.get("model").and_then(|value| value.as_str()) {
+                self.threads_textgen_model = model.to_owned();
+            }
+        }
+        if self.threads_title_instructions.is_empty() {
+            if let Some(text) = settings
+                .get("threadTitleInstructions")
+                .and_then(|value| value.as_str())
+            {
+                self.threads_title_instructions = text.to_owned();
+            }
+        }
+        ui.label(RichText::new("Text generation").font(t3_theme::medium(12.0)).color(pal.text));
+        ui.add_space(4.0);
+        ui.horizontal(|ui| {
+            ui.add_enabled(
+                enabled,
+                egui::TextEdit::singleline(&mut self.threads_textgen_instance)
+                    .desired_width(110.0)
+                    .hint_text("Provider"),
+            );
+            ui.add_enabled(
+                enabled,
+                egui::TextEdit::singleline(&mut self.threads_textgen_model)
+                    .desired_width(150.0)
+                    .hint_text("Model"),
+            );
+            if ui
+                .add_enabled(
+                    enabled,
+                    egui::Button::new(RichText::new("Save").size(type_scale::small())),
+                )
+                .clicked()
+            {
+                let instance = self.threads_textgen_instance.trim().to_owned();
+                let model = self.threads_textgen_model.trim().to_owned();
+                if !instance.is_empty() && !model.is_empty() {
+                    let mut next = selection.clone();
+                    if !next.is_object() {
+                        next = serde_json::json!({});
+                    }
+                    if let Some(map) = next.as_object_mut() {
+                        map.insert("instanceId".into(), serde_json::json!(instance));
+                        map.insert("model".into(), serde_json::json!(model));
+                    }
+                    writes.push(("textGenerationModelSelection", next));
+                }
+            }
+        });
+        ui.add_enabled_ui(enabled, |ui| {
+            ui.add(
+                egui::TextEdit::multiline(&mut self.threads_title_instructions)
+                    .desired_rows(3)
+                    .desired_width(360.0)
+                    .hint_text("Keep titles to a few words. Lead with the main subject."),
+            );
+        });
+        if ui
+            .add_enabled(
+                enabled,
+                egui::Button::new(RichText::new("Save instructions").size(type_scale::small())),
+            )
+            .clicked()
+        {
+            writes.push((
+                "threadTitleInstructions",
+                serde_json::json!(self.threads_title_instructions.clone()),
+            ));
         }
         if self.busy("settings") {
             ui.add_space(6.0);
             ui.spinner();
         }
         for (key, value) in writes {
-            self.set_server_setting(ctx, key, serde_json::json!(value));
+            self.set_server_setting(ctx, key, value);
         }
     }
 

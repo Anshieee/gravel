@@ -190,19 +190,31 @@ page elsewhere), and our "Connect" page is not T3's "Environments" - it links
 the T3 Connect account and shows what that account can see, where T3 lists
 connected environments row by row.
 
-### Threads page (landed run 51, two of five groups)
+### Threads page (landed run 51, all five groups)
 
-`ThreadsSettingsPanel` has five groups. Landed, each writing one key through
-`server.updateSettings` and re-reading the record:
+`ThreadsSettingsPanel`'s five groups, each control writing through
+`server.updateSettings` with the page re-reading the record:
 
 - New projects: Clone into host folders (`ghqCloneLayout`)
+- Snooze presets: the durations the thread menu offers, added and removed here
+  (`snoozePresets`, capped at 8, an "In <minutes>" or "At <day> <time>" preset)
 - Usage limits: Snooze until limits reset (`snoozeLimitedThreads`), Resume after
   usage limits (`autoResumeLimitedThreads`)
+- Auto-settle: Auto-settle merged threads (`sidebarAutoSettleOnMerge`) and the
+  idle window in days (`sidebarAutoSettleAfterDays`)
+- Text generation: the provider and model that write thread titles
+  (`textGenerationModelSelection`) and the title instructions
+  (`threadTitleInstructions`)
 
-Still absent, and deliberately not drawn as dead rows: the Snooze presets group
-(`snoozePresets` is in the settings record but has no editor yet), the
-Auto-settle group (the idle window and the merge rule need keys this build does
-not read yet) and Text generation (needs the provider model picker).
+One honest difference inside the presets list: T3 formats a preset as a
+sentence ("In 1 hour", "Tomorrow at 09:00") and ours prints the stored value
+("60 min", "tomorrow 09:00"). The preset itself is the same; the label is a
+formatting gap, recorded here rather than passed off as parity.
+
+Settings rows now draw T3's switch - a rounded track with a round thumb, the
+accent fill when on and the input fill when off - instead of a checkbox. T3's
+`Switch` is the control every settings row uses, so the shape is part of the
+row, not decoration.
 
 ## Known divergences we are choosing, not missing
 

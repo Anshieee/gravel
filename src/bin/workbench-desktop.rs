@@ -5577,6 +5577,8 @@ struct DesktopApp {
     side_pane: Option<i64>,
     /// That side chat's own snapshot, fetched beside the selected thread's.
     side_snapshot: Option<Snapshot>,
+    /// The pane's own composer, separate from the main one.
+    side_composer: String,
 
     last_snapshot_at: Option<Instant>,
     last_threads_at: Option<Instant>,
@@ -5922,6 +5924,7 @@ impl DesktopApp {
             snapshot: None,
             side_pane: None,
             side_snapshot: None,
+            side_composer: String::new(),
 
             last_snapshot_at: None,
             last_threads_at: None,
@@ -17605,15 +17608,74 @@ fn shortcut_is_wired(command: &str) -> bool {
                 }
             });
         ui.separator();
-        // T3 gives the pane its own composer. This build's composer is the
-        // thread view's, so the pane hands the side chat to the thread view
-        // rather than drawing a second composer that would not take typing.
-        if ui.button("Open the side chat").clicked() {
-            self.side_pane = None;
-            self.side_snapshot = None;
-            self.selected_thread = Some(side_id);
-            self.snapshot = None;
+        // T3 gives the side pane its own composer (`SideThreadPane.tsx`). It is
+        // built the way the thread view's composer is built, with a stable id
+        // salt: an auto id moves when the transcript's height changes, and the
+        // field then loses focus between frames and never takes a keystroke.
+        let mut send = false;
+        let response = egui::Frame::NONE
+            .fill(t3_theme::palette().card)
+            .stroke(egui::Stroke::new(1.0, Color32::from_rgba_unmultiplied(0, 0, 0, 18)))
+            .corner_radius(egui::CornerRadius::same(t3_theme::palette().radius_card))
+            .inner_margin(egui::Margin {
+                left: 12,
+                right: 8,
+                top: 10,
+                bottom: 8,
+            })
+            .show(ui, |ui| {
+                ui.set_width(ui.available_width());
+                ui.add(
+                    egui::TextEdit::multiline(&mut self.side_composer)
+                        .id_salt("side_composer")
+                        .frame(egui::Frame::NONE)
+                        .hint_text("Reply in the side chat")
+                        .desired_rows(2)
+                        .desired_width(f32::INFINITY),
+                )
+            })
+            .inner;
+        if std::env::var_os("WB_SIDE_DEBUG").is_some() {
+            eprintln!(
+                "side composer focus={} len={}",
+                response.has_focus(),
+                self.side_composer.len()
+            );
         }
+        ui.add_space(6.0);
+        ui.horizontal(|ui| {
+            if ui.button("Send").clicked() {
+                send = true;
+            }
+        });
+        let entered = response.has_focus()
+            && ctx.input(|input| input.key_pressed(egui::Key::Enter) && !input.modifiers.shift);
+        if send || entered {
+            self.send_side_prompt(ctx, side_id);
+        }
+    }
+
+    fn send_side_prompt(&mut self, ctx: &egui::Context, thread_id: i64) {
+        let prompt = self.side_composer.trim().to_owned();
+        if prompt.is_empty() {
+            return;
+        }
+        let Some(origin) = self.origin.clone() else {
+            return;
+        };
+        self.side_composer.clear();
+        self.spawn(
+            ctx,
+            Command::SendFiles {
+                connection_generation: self.connection_generation,
+                origin,
+                token: self.token.clone(),
+                thread_id,
+                prompt,
+                files: Vec::new(),
+                steer: false,
+            },
+        );
     }
 
     fn ui_central_main(&mut self, ui: &mut egui::Ui, ctx: &egui::Context) {

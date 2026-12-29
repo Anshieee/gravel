@@ -1838,6 +1838,13 @@ enum Command {
         token: Option<String>,
         language: String,
     },
+    /// `GET /api/v1/threads/{id}` for the side pane's thread, kept apart from
+    /// the selected thread's snapshot so the two can be drawn together.
+    SideSnapshot {
+        origin: Url,
+        token: Option<String>,
+        thread_id: i64,
+    },
     /// `POST /api/v1/threads/{id}/side`: T3's `/side` splits a side chat off
     /// the thread it is run in and opens it.
     OpenSide {
@@ -2090,6 +2097,10 @@ enum Msg {
     },
     LanguageSaved(std::result::Result<(), String>),
     SideOpened(std::result::Result<serde_json::Value, String>),
+    SideSnapshot {
+        thread_id: i64,
+        result: std::result::Result<Snapshot, String>,
+    },
     Awareness(std::result::Result<Vec<AwarenessDelivery>, String>),
     AwarenessRegistered(std::result::Result<serde_json::Value, String>),
     Threads(std::result::Result<Vec<Thread>, String>),
@@ -2785,6 +2796,16 @@ fn spawn_command(
                 .await
                 .map(|_| ());
                 Msg::LanguageSaved(result)
+            }
+            Command::SideSnapshot {
+                origin,
+                token,
+                thread_id,
+            } => {
+                let result = get_snapshot(&client, &origin, token.as_deref(), thread_id)
+                    .await
+                    .map_err(|error| format!("{error:#}"));
+                Msg::SideSnapshot { thread_id, result }
             }
             Command::OpenSide {
                 origin,
@@ -5550,6 +5571,13 @@ struct DesktopApp {
     show_archived: bool,
     selected_thread: Option<i64>,
     snapshot: Option<Snapshot>,
+    /// The side chat T3 draws in the right-hand pane: the thread `/side`
+    /// opened, shown beside the thread it was split from rather than in the
+    /// thread list.
+    side_pane: Option<i64>,
+    /// That side chat's own snapshot, fetched beside the selected thread's.
+    side_snapshot: Option<Snapshot>,
+
     last_snapshot_at: Option<Instant>,
     last_threads_at: Option<Instant>,
     /// The thread whose event stream is open, if any. Polling is the watchdog
@@ -5892,6 +5920,9 @@ impl DesktopApp {
             show_archived: false,
             selected_thread: None,
             snapshot: None,
+            side_pane: None,
+            side_snapshot: None,
+
             last_snapshot_at: None,
             last_threads_at: None,
             streamed_thread: None,
@@ -6795,7 +6826,28 @@ impl DesktopApp {
         );
     }
 
+    fn fetch_side_snapshot(&mut self, ctx: &egui::Context, thread_id: i64) {
+        if self.busy("side_snapshot") || !self.ready() {
+            return;
+        }
+        let Some(origin) = self.origin.clone() else {
+            return;
+        };
+        self.pending.insert("side_snapshot");
+        self.spawn(
+            ctx,
+            Command::SideSnapshot {
+                origin,
+                token: self.token.clone(),
+                thread_id,
+            },
+        );
+    }
+
     fn fetch_snapshot(&mut self, ctx: &egui::Context, thread_id: i64) {
+        if let Some(side) = self.side_pane {
+            self.fetch_side_snapshot(ctx, side);
+        }
         if self.busy("snapshot") || !self.ready() {
             return;
         }
@@ -7777,6 +7829,16 @@ impl DesktopApp {
                         ));
                     }
                 }
+                Msg::SideSnapshot { thread_id, result } => {
+                    self.pending.remove("side_snapshot");
+                    if self.side_pane != Some(thread_id) {
+                        continue;
+                    }
+                    match result {
+                        Ok(snapshot) => self.side_snapshot = Some(snapshot),
+                        Err(message) => self.set_error(message),
+                    }
+                }
                 Msg::SideOpened(result) => {
                     if std::env::var_os("WB_SIDE_DEBUG").is_some() {
                         eprintln!("side: result {result:?}");
@@ -7793,8 +7855,11 @@ impl DesktopApp {
                                 .or_else(|| value.get("id").and_then(|id| id.as_i64()));
                             match opened {
                                 Some(id) => {
-                                    self.selected_thread = Some(id);
-                                    self.snapshot = None;
+                                    // T3 opens the side chat in a pane beside
+                                    // the thread it came from, so the parent
+                                    // stays the thread in view.
+                                    self.side_pane = Some(id);
+                                    self.side_snapshot = None;
                                     self.refresh_lists(ctx);
                                 }
                                 None => self.set_error(
@@ -17489,6 +17554,69 @@ fn shortcut_is_wired(command: &str) -> bool {
     }
 
     fn ui_central(&mut self, ui: &mut egui::Ui, ctx: &egui::Context) {
+        self.ui_central_main(ui, ctx);
+    }
+
+    /// T3's side chat pane (`sideChatPane.ts`): the side thread's transcript
+    /// and its own composer, beside the thread it was split from.
+    fn ui_side_pane(&mut self, ui: &mut egui::Ui, ctx: &egui::Context) {
+        let Some(side_id) = self.side_pane else {
+            return;
+        };
+        let title = self
+            .threads
+            .iter()
+            .find(|thread| thread.id == side_id)
+            .map(|thread| thread.title.clone())
+            .unwrap_or_else(|| "Side chat".to_owned());
+        ui.horizontal(|ui| {
+            ui.strong(title);
+            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                if ui.button("Close").clicked() {
+                    self.side_pane = None;
+                    self.side_snapshot = None;
+                }
+            });
+        });
+        ui.separator();
+        let transcript_height = (ui.available_height() - 120.0).max(120.0);
+        egui::ScrollArea::vertical()
+            .id_salt("side_transcript")
+            .auto_shrink([false, false])
+            .max_height(transcript_height)
+            .show(ui, |ui| {
+                let Some(snapshot) = self
+                    .side_snapshot
+                    .as_ref()
+                    .filter(|snapshot| snapshot.thread.id == side_id)
+                else {
+                    ui.weak("Loading the side chat…");
+                    return;
+                };
+                if snapshot.messages.is_empty() {
+                    ui.weak(self.tr("local.no_messages_yet"));
+                    return;
+                }
+                for message in &snapshot.messages {
+                    let mine = message.role == "user";
+                    ui.weak(if mine { "You" } else { "Agent" });
+                    ui.label(&message.text);
+                    ui.add_space(8.0);
+                }
+            });
+        ui.separator();
+        // T3 gives the pane its own composer. This build's composer is the
+        // thread view's, so the pane hands the side chat to the thread view
+        // rather than drawing a second composer that would not take typing.
+        if ui.button("Open the side chat").clicked() {
+            self.side_pane = None;
+            self.side_snapshot = None;
+            self.selected_thread = Some(side_id);
+            self.snapshot = None;
+        }
+    }
+
+    fn ui_central_main(&mut self, ui: &mut egui::Ui, ctx: &egui::Context) {
         self.ui_toast(ui, ctx);
         match self.page {
             WorkspacePage::Thread => {}
@@ -21097,6 +21225,24 @@ impl egui_software_backend::App for DesktopApp {
                     .resizable(true)
                     .show(ctx, |ui| self.ui_terminal_panel(ui, ctx, id, &cwd, archived));
             }
+        }
+        // T3's side chat pane sits to the right of the thread it was split
+        // from, so the thread's own panel narrows to make room for it.
+        if self.side_pane.is_some() {
+            egui::SidePanel::right("side_chat_pane")
+                .resizable(false)
+                .exact_width(360.0)
+                .frame(
+                    egui::Frame::NONE
+                        .fill(t3_theme::palette().page)
+                        .inner_margin(egui::Margin {
+                            left: 12,
+                            right: 12,
+                            top: 8,
+                            bottom: 8,
+                        }),
+                )
+                .show(ctx, |ui| self.ui_side_pane(ui, ctx));
         }
         // A settings page is a full-page route in T3: no composer under it.
         if self.selected_thread.is_some()

@@ -13888,20 +13888,58 @@ fn t3_footer(
             writes.push(("storageCleanup", next));
         }
         if let Some(report) = self.storage_cleanup_report.clone() {
-            let removed = report
-                .get("counts")
-                .and_then(|counts| counts.get("removed"))
-                .and_then(|value| value.as_u64())
-                .unwrap_or(0);
+            // T3 lists what the run did: a count line, then the entries the
+            // server recorded - what happened to each path, why, and its size.
+            let count_of = |key: &str| {
+                report
+                    .get("counts")
+                    .and_then(|counts| counts.get(key))
+                    .and_then(|value| value.as_u64())
+                    .unwrap_or(0)
+            };
             let freed = report
                 .get("bytesFreed")
                 .and_then(|value| value.as_u64())
                 .unwrap_or(0);
             ui.label(
-                RichText::new(format!("{last_run_label} · {removed} · {freed} B"))
-                    .size(type_scale::small())
-                    .color(pal.text_muted),
+                RichText::new(format!(
+                    "{last_run_label} · {} · {} · {} · {}",
+                    count_of("removed"),
+                    count_of("kept"),
+                    count_of("failed"),
+                    Self::cleanup_bytes(freed),
+                ))
+                .size(type_scale::small())
+                .color(pal.text_muted),
             );
+            if let Some(entries) = report.get("entries").and_then(|value| value.as_array()) {
+                for entry in entries.iter().take(20) {
+                    let outcome = entry
+                        .get("outcome")
+                        .and_then(|value| value.as_str())
+                        .unwrap_or("");
+                    let path = entry
+                        .get("path")
+                        .and_then(|value| value.as_str())
+                        .unwrap_or("");
+                    let reason = entry
+                        .get("reason")
+                        .and_then(|value| value.as_str())
+                        .unwrap_or("");
+                    let bytes = entry
+                        .get("bytes")
+                        .and_then(|value| value.as_u64())
+                        .unwrap_or(0);
+                    ui.label(
+                        RichText::new(format!(
+                            "{outcome} · {path} · {reason} · {}",
+                            Self::cleanup_bytes(bytes),
+                        ))
+                        .size(type_scale::small())
+                        .color(pal.text_muted),
+                    );
+                }
+            }
         } else {
             ui.label(RichText::new(never_label).size(type_scale::small()).color(pal.text_muted));
         }
@@ -14651,6 +14689,22 @@ fn t3_footer(
             ui.spinner();
         }
     }
+
+/// A byte count the way the cleanup rows show it: whole units, one decimal.
+fn cleanup_bytes(bytes: u64) -> String {
+    const UNITS: [&str; 4] = ["B", "KB", "MB", "GB"];
+    let mut value = bytes as f64;
+    let mut unit = 0;
+    while value >= 1024.0 && unit + 1 < UNITS.len() {
+        value /= 1024.0;
+        unit += 1;
+    }
+    if unit == 0 {
+        format!("{bytes} {}", UNITS[unit])
+    } else {
+        format!("{value:.1} {}", UNITS[unit])
+    }
+}
 
     /// T3's `Switch`: a rounded track with a round thumb, the accent fill when
     /// on and the input fill when off. Settings rows use this instead of a

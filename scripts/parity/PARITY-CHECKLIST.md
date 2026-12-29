@@ -264,7 +264,11 @@ Rotated logs and Browser artifacts retention days, saved together into
 `storageCleanup`, plus "Delete now", which runs `server.runStorageCleanup` and
 prints the report's removed count and freed bytes beside the button. Driven on
 the German fixture: the section reads "Bereinigung" with the three day fields,
-and Delete now ran the cleanup and left "Letzte Ausführung · 0 · 0 B".
+and Delete now ran the cleanup. The report is drawn the way T3 draws it: a
+count line (removed, kept, failed, freed) and then one row per entry with its
+outcome, path, reason and size. With a seeded worktree directory the page read
+"Letzte Ausführung · 0 · 1 · 0 · 0 B" and "kept ·
+/tmp/run43/server/worktrees/proj/wt-probe · retention not configured · 6 B".
 
 Still to wire on this page, each with a field the server already stores: the
 worktrees directory (`worktreesDirectory`), submodules (`worktreeSubmodules`),
@@ -272,9 +276,8 @@ branch naming (`branchNamingMode`, `branchNamePrefix`,
 `branchNameInstructions`), the remaining cleanup fields
 (`worktreeSettledAfterDays`, `worktreeKeepWhen`), and
 `server.reclaimDatabaseSpace` with `server.getDatabaseStorage` and
-`server.getStorageCleanupReport` for the database figures. T3 shows the last run
-as a list of removed and kept paths; ours prints the counts only, which is a
-rough edge to finish rather than a difference to keep.
+`server.getStorageCleanupReport` for the database figures. T3's last-run list also groups by
+machine; this build shows one server's report, which is what it has.
 
 ## Known divergences we are choosing, not missing
 

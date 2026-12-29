@@ -174,6 +174,36 @@ This list is source reading, not driven pixels. The next cycle takes the first
 missing page that can be real end to end from a route we already call, then
 drives it on the fixture before it is called done.
 
+### Nav order and labels (fixed run 51)
+
+The nav was already drawn in T3's five groups (`settingsSearch.ts`
+`ALL_SETTINGS_NAV_GROUPS`), with Preferences and More hiding their headings.
+What was wrong: the agents group labelled the tools page "MCP" where T3 says
+"Tools" (`settings_mcp` now carries T3's own translation in all eleven
+locales); the connections group listed Sharing & access before Connect where T3
+lists connections before access; and the More group had About last where T3 has
+labs, about, archived. All three are fixed.
+
+Two differences stay, recorded rather than hidden: our Diagnostics page has a
+nav row of its own and T3's nav has no diagnostics entry at all (it reaches that
+page elsewhere), and our "Connect" page is not T3's "Environments" - it links
+the T3 Connect account and shows what that account can see, where T3 lists
+connected environments row by row.
+
+### Threads page (landed run 51, two of five groups)
+
+`ThreadsSettingsPanel` has five groups. Landed, each writing one key through
+`server.updateSettings` and re-reading the record:
+
+- New projects: Clone into host folders (`ghqCloneLayout`)
+- Usage limits: Snooze until limits reset (`snoozeLimitedThreads`), Resume after
+  usage limits (`autoResumeLimitedThreads`)
+
+Still absent, and deliberately not drawn as dead rows: the Snooze presets group
+(`snoozePresets` is in the settings record but has no editor yet), the
+Auto-settle group (the idle window and the merge rule need keys this build does
+not read yet) and Text generation (needs the provider model picker).
+
 ## Known divergences we are choosing, not missing
 
 Tracked in `T3-QUIRKS.md`: the collapsed card's bleed past the card edge (we

@@ -5435,6 +5435,7 @@ enum SettingsSection {
     Keybindings,
     Providers,
     Mcp,
+    Threads,
     Projects,
     ScheduledTasks,
     Appearance,
@@ -5447,13 +5448,14 @@ enum SettingsSection {
 }
 
 impl SettingsSection {
-    const ALL: [SettingsSection; 14] = [
+    const ALL: [SettingsSection; 15] = [
         SettingsSection::General,
         SettingsSection::Appearance,
         SettingsSection::Chat,
         SettingsSection::Keybindings,
         SettingsSection::Providers,
         SettingsSection::Mcp,
+        SettingsSection::Threads,
         SettingsSection::Projects,
         SettingsSection::ScheduledTasks,
         SettingsSection::Connect,
@@ -5474,6 +5476,7 @@ impl SettingsSection {
             SettingsSection::Keybindings => "settings_keybindings",
             SettingsSection::Providers => "settings_providers",
             SettingsSection::Mcp => "settings_mcp",
+            SettingsSection::Threads => "3d57efc5e941cd4b",
             SettingsSection::Projects => "settings_projects",
             SettingsSection::ScheduledTasks => "settings_scheduled_tasks",
             SettingsSection::Connect => "connect",
@@ -13062,19 +13065,24 @@ fn t3_footer(
                             &[
                                 SettingsSection::Providers,
                                 SettingsSection::Mcp,
+                                SettingsSection::Threads,
                                 SettingsSection::ScheduledTasks,
                             ],
                         ),
                         ("nav_code", true, &[SettingsSection::Projects]),
-                        ("nav_connections", true, &[SettingsSection::Access, SettingsSection::Connect]),
+                        (
+                            "nav_connections",
+                            true,
+                            &[SettingsSection::Connect, SettingsSection::Access],
+                        ),
                         (
                             "nav_more",
                             false,
                             &[
                                 SettingsSection::Labs,
-                                SettingsSection::Diagnostics,
-                                SettingsSection::Archive,
                                 SettingsSection::About,
+                                SettingsSection::Archive,
+                                SettingsSection::Diagnostics,
                             ],
                         ),
                     ];
@@ -13122,6 +13130,9 @@ fn t3_footer(
                                 if matches!(section, SettingsSection::Connect) {
                                     self.fetch_connect(ctx, false);
                                 }
+                                if matches!(section, SettingsSection::Threads) {
+                                    self.fetch_server_settings(ctx);
+                                }
                                 if matches!(section, SettingsSection::Labs) {
                                     self.fetch_server_settings(ctx);
                                 }
@@ -13157,6 +13168,7 @@ fn t3_footer(
                         SettingsSection::Access => self.ui_settings_access(ui, ctx),
                         SettingsSection::Connect => self.ui_settings_connect(ui, ctx),
                         SettingsSection::Mcp => self.ui_settings_mcp(ui, ctx),
+                        SettingsSection::Threads => self.ui_settings_threads(ui, ctx),
                         SettingsSection::Labs => self.ui_settings_labs(ui, ctx),
                         SettingsSection::Diagnostics => self.ui_settings_diagnostics(ui, ctx),
                             SettingsSection::Archive => self.ui_archived_page_body(ui, ctx, false),
@@ -14228,6 +14240,95 @@ fn t3_footer(
         if self.busy("settings") {
             ui.add_space(6.0);
             ui.spinner();
+        }
+    }
+
+    /// T3's Threads page (`ThreadsSettingsPanel`): what new projects start
+    /// with, and how a thread behaves when its usage limits run out. Each
+    /// control writes one key through `server.updateSettings` and the page
+    /// re-reads the record, so a row that shows a value is a value the server
+    /// holds. Groups T3 has and this page does not - snooze presets, auto-settle
+    /// and text generation - are listed in PARITY-CHECKLIST rather than drawn
+    /// as rows with nothing behind them.
+    fn ui_settings_threads(&mut self, ui: &mut egui::Ui, ctx: &egui::Context) {
+        let pal = t3_theme::palette();
+        if self.server_settings.is_none() && self.settings_error.is_none() && !self.busy("settings")
+        {
+            self.fetch_server_settings(ctx);
+        }
+        let new_projects = workbench::i18n::t(self.locale, "e4ca6af30278cfd4");
+        let ghq_label = workbench::i18n::t(self.locale, "0515115a707117e7");
+        let limits_heading = workbench::i18n::t(self.locale, "053874d81eaeaa89");
+        let snooze_label = workbench::i18n::t(self.locale, "f969738f6417c716");
+        let resume_label = workbench::i18n::t(self.locale, "0b9bf3c26e587da8");
+        ui.label(
+            RichText::new(workbench::i18n::t(self.locale, "3d57efc5e941cd4b"))
+                .font(t3_theme::medium(15.0))
+                .color(pal.text),
+        );
+        ui.add_space(10.0);
+        if let Some(error) = &self.settings_error {
+            ui.colored_label(
+                Color32::from_rgb(220, 38, 38),
+                format!("Could not read the server settings: {error}"),
+            );
+            ui.add_space(8.0);
+        }
+        let settings = self.server_settings.clone().unwrap_or(serde_json::Value::Null);
+        let read_bool = |key: &str| {
+            settings
+                .get(key)
+                .and_then(|value| value.as_bool())
+                .unwrap_or(false)
+        };
+        let enabled = !self.busy("settings") && self.server_settings.is_some();
+        let mut writes: Vec<(&'static str, bool)> = Vec::new();
+
+        ui.label(
+            RichText::new(new_projects)
+                .font(t3_theme::medium(12.0))
+                .color(pal.text),
+        );
+        ui.add_space(4.0);
+        let mut ghq = read_bool("ghqCloneLayout");
+        let ghq_before = ghq;
+        ui.add_enabled_ui(enabled, |ui| {
+            ui.checkbox(&mut ghq, RichText::new(ghq_label).size(type_scale::body()));
+        });
+        if ghq != ghq_before {
+            writes.push(("ghqCloneLayout", ghq));
+        }
+        ui.add_space(14.0);
+
+        ui.label(
+            RichText::new(limits_heading)
+                .font(t3_theme::medium(12.0))
+                .color(pal.text),
+        );
+        ui.add_space(4.0);
+        let mut snooze = read_bool("snoozeLimitedThreads");
+        let snooze_before = snooze;
+        ui.add_enabled_ui(enabled, |ui| {
+            ui.checkbox(&mut snooze, RichText::new(snooze_label).size(type_scale::body()));
+        });
+        if snooze != snooze_before {
+            writes.push(("snoozeLimitedThreads", snooze));
+        }
+        ui.add_space(6.0);
+        let mut resume = read_bool("autoResumeLimitedThreads");
+        let resume_before = resume;
+        ui.add_enabled_ui(enabled, |ui| {
+            ui.checkbox(&mut resume, RichText::new(resume_label).size(type_scale::body()));
+        });
+        if resume != resume_before {
+            writes.push(("autoResumeLimitedThreads", resume));
+        }
+        if self.busy("settings") {
+            ui.add_space(6.0);
+            ui.spinner();
+        }
+        for (key, value) in writes {
+            self.set_server_setting(ctx, key, serde_json::json!(value));
         }
     }
 

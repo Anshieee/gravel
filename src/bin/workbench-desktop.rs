@@ -22076,6 +22076,7 @@ mod tests {
             writable: true,
             cwd: "/repo".into(),
             archived: false,
+            side_chat: false,
             pinned: false,
             created_at: None,
             archived_at: None,

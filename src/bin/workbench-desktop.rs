@@ -5732,6 +5732,14 @@ struct DesktopApp {
     storage_cleanup_report: Option<serde_json::Value>,
     /// Whether Settings > Worktrees has asked for the last stored run yet.
     cleanup_report_fetched: bool,
+    /// Settings > Worktrees drafts: the worktree location and the branch
+    /// naming fields. T3 saves these on blur; this page saves them with the
+    /// same Save control the cleanup rows use.
+    worktrees_directory: String,
+    worktree_submodules: String,
+    branch_naming_mode: String,
+    branch_name_prefix: String,
+    branch_name_instructions: String,
     worktree_cleanup_days: String,
     logs_cleanup_days: String,
     artifacts_cleanup_days: String,
@@ -6108,6 +6116,11 @@ impl DesktopApp {
             providers_checked_at: None,
             storage_cleanup_report: None,
             cleanup_report_fetched: false,
+            worktrees_directory: String::new(),
+            worktree_submodules: String::new(),
+            branch_naming_mode: String::new(),
+            branch_name_prefix: String::new(),
+            branch_name_instructions: String::new(),
             worktree_cleanup_days: String::new(),
             logs_cleanup_days: String::new(),
             artifacts_cleanup_days: String::new(),
@@ -13911,6 +13924,30 @@ fn t3_footer(
                 .color(pal.text),
         );
         ui.add_space(4.0);
+        // T3's WorktreesDirectoryRow: where new worktrees are created.
+        let location_label = workbench::i18n::t(self.locale, "06488e13efb35ebc");
+        let location_hint = workbench::i18n::t(self.locale, "a075d846d0c9faef");
+        let location_placeholder = workbench::i18n::t(self.locale, "32cf7644d9c2ba41");
+        if self.worktrees_directory.is_empty() {
+            self.worktrees_directory = settings
+                .get("worktreesDirectory")
+                .and_then(|value| value.as_str())
+                .unwrap_or_default()
+                .to_owned();
+        }
+        ui.label(RichText::new(&location_label).size(type_scale::body()));
+        ui.add_enabled(
+            enabled,
+            egui::TextEdit::singleline(&mut self.worktrees_directory)
+                .desired_width(320.0)
+                .hint_text(&location_placeholder),
+        );
+        ui.label(
+            RichText::new(&location_hint)
+                .size(type_scale::small())
+                .color(pal.text_muted),
+        );
+        ui.add_space(12.0);
         let mut from_remote = settings
             .get("newWorktreesStartFromOrigin")
             .and_then(|value| value.as_bool())
@@ -13920,6 +13957,159 @@ fn t3_footer(
                 writes.push(("newWorktreesStartFromOrigin", serde_json::json!(from_remote)));
             }
         });
+        ui.add_space(12.0);
+        // T3's WorktreeSubmodulesRow. Null inherits the project's t3.json and
+        // then recursive, which is what this row shows until it is set.
+        let submodules_label = workbench::i18n::t(self.locale, "bc2c491bd598d957");
+        let submodules_hint = workbench::i18n::t(self.locale, "f57d3bd76279358a");
+        if self.worktree_submodules.is_empty() {
+            self.worktree_submodules = settings
+                .get("worktreeSubmodules")
+                .and_then(|value| value.as_str())
+                .unwrap_or("recursive")
+                .to_owned();
+        }
+        let submodule_label = |locale, value: &str| -> String {
+            match value {
+                "top-level" => workbench::i18n::t(locale, "6da640c1bb806b85").to_owned(),
+                "none" => workbench::i18n::t(locale, "c9b52596d9e065c0").to_owned(),
+                _ => workbench::i18n::t(locale, "a54a9f0d562e75b2").to_owned(),
+            }
+        };
+        let mut clicked_submodule: Option<String> = None;
+        ui.horizontal(|ui| {
+            ui.label(RichText::new(&submodules_label).size(type_scale::body()));
+            let current = submodule_label(self.locale, &self.worktree_submodules);
+            let chosen = self.worktree_submodules.clone();
+            ui.add_enabled_ui(enabled, |ui| {
+                t3_select(ui, "settings_worktree_submodules", current, Some(200.0), |ui| {
+                    for value in ["recursive", "top-level", "none"] {
+                        let label = submodule_label(self.locale, value);
+                        if ui.selectable_label(chosen == value, label).clicked() {
+                            clicked_submodule = Some(value.to_string());
+                        }
+                    }
+                });
+            });
+        });
+        if let Some(value) = clicked_submodule {
+            self.worktree_submodules = value.clone();
+            writes.push(("worktreeSubmodules", serde_json::json!(value)));
+        }
+        ui.label(
+            RichText::new(&submodules_hint)
+                .size(type_scale::small())
+                .color(pal.text_muted),
+        );
+        ui.add_space(14.0);
+
+        // Branches: T3's BranchNamingSettings, its own section on this page.
+        // The mode picks which naming field is shown, and the prefix or the
+        // instructions are saved with the page's Save control.
+        let branches_heading = workbench::i18n::t(self.locale, "c7dc5fc7033b8b8f");
+        let naming_hint = workbench::i18n::t(self.locale, "79c878a421ba4f25");
+        let semantic_status = workbench::i18n::t(self.locale, "72d96966cdca1181");
+        if self.branch_naming_mode.is_empty() {
+            self.branch_naming_mode = settings
+                .get("branchNamingMode")
+                .and_then(|value| value.as_str())
+                .unwrap_or("static")
+                .to_owned();
+        }
+        if self.branch_name_prefix.is_empty() {
+            self.branch_name_prefix = settings
+                .get("branchNamePrefix")
+                .and_then(|value| value.as_str())
+                .unwrap_or_default()
+                .to_owned();
+        }
+        if self.branch_name_instructions.is_empty() {
+            self.branch_name_instructions = settings
+                .get("branchNameInstructions")
+                .and_then(|value| value.as_str())
+                .unwrap_or_default()
+                .to_owned();
+        }
+        let mode_label = |locale, value: &str| -> String {
+            match value {
+                "semantic" => workbench::i18n::t(locale, "902116e86a4329e5").to_owned(),
+                "custom" => workbench::i18n::t(locale, "696d4f99ef8a6902").to_owned(),
+                _ => workbench::i18n::t(locale, "f9808ed6776e5b04").to_owned(),
+            }
+        };
+        ui.label(
+            RichText::new(branches_heading)
+                .font(t3_theme::medium(12.0))
+                .color(pal.text),
+        );
+        ui.add_space(4.0);
+        let mut clicked_mode: Option<String> = None;
+        ui.horizontal(|ui| {
+            let current = mode_label(self.locale, &self.branch_naming_mode);
+            let chosen = self.branch_naming_mode.clone();
+            ui.add_enabled_ui(enabled, |ui| {
+                t3_select(ui, "settings_branch_naming_mode", current, Some(200.0), |ui| {
+                    for value in ["static", "semantic", "custom"] {
+                        let label = mode_label(self.locale, value);
+                        if ui.selectable_label(chosen == value, label).clicked() {
+                            clicked_mode = Some(value.to_string());
+                        }
+                    }
+                });
+            });
+        });
+        if let Some(value) = clicked_mode {
+            self.branch_naming_mode = value;
+        }
+        ui.label(
+            RichText::new(&naming_hint)
+                .size(type_scale::small())
+                .color(pal.text_muted),
+        );
+        if self.branch_naming_mode == "semantic" {
+            ui.label(
+                RichText::new(&semantic_status)
+                    .size(type_scale::small())
+                    .color(pal.text_muted),
+            );
+        }
+        if self.branch_naming_mode == "static" {
+            let prefix_label = workbench::i18n::t(self.locale, "74676ac4a7cd9524");
+            let prefix_hint = workbench::i18n::t(self.locale, "19d337d9daa26d6c");
+            let prefix_placeholder = workbench::i18n::t(self.locale, "b61b6fd318d4cd4c");
+            ui.add_space(6.0);
+            ui.label(RichText::new(&prefix_label).size(type_scale::body()));
+            ui.add_enabled(
+                enabled,
+                egui::TextEdit::singleline(&mut self.branch_name_prefix)
+                    .desired_width(320.0)
+                    .hint_text(&prefix_placeholder),
+            );
+            ui.label(
+                RichText::new(&prefix_hint)
+                    .size(type_scale::small())
+                    .color(pal.text_muted),
+            );
+        }
+        if self.branch_naming_mode == "custom" {
+            let instructions_label = workbench::i18n::t(self.locale, "ea59a37d51ad7dd7");
+            let instructions_hint = workbench::i18n::t(self.locale, "a8df2967c0a42400");
+            let instructions_placeholder = workbench::i18n::t(self.locale, "dbbca9164c6ebe4b");
+            ui.add_space(6.0);
+            ui.label(RichText::new(&instructions_label).size(type_scale::body()));
+            ui.add_enabled(
+                enabled,
+                egui::TextEdit::multiline(&mut self.branch_name_instructions)
+                    .desired_rows(4)
+                    .desired_width(480.0)
+                    .hint_text(&instructions_placeholder),
+            );
+            ui.label(
+                RichText::new(&instructions_hint)
+                    .size(type_scale::small())
+                    .color(pal.text_muted),
+            );
+        }
         ui.add_space(14.0);
 
         // Cleanup: T3's StorageSettings rows, which is where the worktree, log
@@ -14076,6 +14266,22 @@ fn t3_footer(
                 );
             }
             writes.push(("storageCleanup", next));
+            writes.push((
+                "worktreesDirectory",
+                serde_json::json!(self.worktrees_directory.trim()),
+            ));
+            writes.push((
+                "branchNamingMode",
+                serde_json::json!(self.branch_naming_mode),
+            ));
+            writes.push((
+                "branchNamePrefix",
+                serde_json::json!(self.branch_name_prefix.trim()),
+            ));
+            writes.push((
+                "branchNameInstructions",
+                serde_json::json!(self.branch_name_instructions.trim()),
+            ));
         }
         if let Some(report) = self.storage_cleanup_report.clone() {
             // T3 lists what the run did: a count line, then the entries the

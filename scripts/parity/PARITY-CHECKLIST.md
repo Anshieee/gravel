@@ -206,10 +206,14 @@ connected environments row by row.
   (`textGenerationModelSelection`) and the title instructions
   (`threadTitleInstructions`)
 
-One honest difference inside the presets list: T3 formats a preset as a
-sentence ("In 1 hour", "Tomorrow at 09:00") and ours prints the stored value
-("60 min", "tomorrow 09:00"). The preset itself is the same; the label is a
-formatting gap, recorded here rather than passed off as parity.
+Preset labels follow T3's own wording: a duration reads as its count and unit
+("1 Stunde", "3 Stunden" in German) and a day preset names the day it lands on
+plus the time ("Heute Abend 18:00", "Morgen 09:00", "Montag 09:00"), with
+"Next <weekday>" when the weekday is today's. One honest difference remains: T3
+composes the duration as a sentence with the preposition ("In 3 hours") from a
+plural template its catalog carries and ours does not, so the count and unit are
+drawn without it, and a one-minute preset reads "1 Minutes" because the catalog
+has no singular for that unit.
 
 Settings rows now draw T3's switch - a rounded track with a round thumb, the
 accent fill when on and the input fill when off - instead of a checkbox. T3's

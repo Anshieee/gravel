@@ -14303,6 +14303,90 @@ fn t3_footer(
         changed
     }
 
+    /// How T3 writes a snooze preset: a duration as a count and a unit, and a
+    /// day-and-time preset as the day it lands on plus the time. T3 composes
+    /// "In 3 hours" from a plural template its catalog carries and ours does
+    /// not, so the count and unit are drawn without the preposition.
+    fn snooze_preset_label(&self, preset: &serde_json::Value) -> String {
+        let kind = preset
+            .get("kind")
+            .and_then(|value| value.as_str())
+            .unwrap_or("after");
+        if kind == "at" {
+            let day = preset.get("day").and_then(|value| value.as_str()).unwrap_or("");
+            let time = preset.get("time").and_then(|value| value.as_str()).unwrap_or("");
+            let hour = time.get(0..2).and_then(|part| part.parse::<u32>().ok());
+            let today = self.local_weekday();
+            let day_label = match day {
+                "today" => match hour {
+                    Some(hour) if hour < 12 => self.tr("8cd74f9ea1fb9909"),
+                    Some(hour) if hour < 17 => self.tr("07bd953b903252a7"),
+                    _ => self.tr("b5943dd2cffc2eaa"),
+                },
+                "tomorrow" => self.tr("e1196451c6b504c9"),
+                other => {
+                    let (weekday_key, next_key, index) = match other {
+                        "sunday" => ("6a19ec67db3fa549", "8721fa7a02392088", 0),
+                        "monday" => ("469ccff3173ec636", "7baec0e91cb4ca72", 1),
+                        "tuesday" => ("f3076e7057c87fa6", "11effed73c753917", 2),
+                        "wednesday" => ("b02b6e9e7a51aa97", "d0a666fc240c218c", 3),
+                        "thursday" => ("0dada1421f88967c", "385c8e2059f2f19d", 4),
+                        "friday" => ("4c20bbeb65e064d1", "74e399545dcd6c39", 5),
+                        "saturday" => ("32a5200d4ae4d47d", "32f47785ff4bbcbc", 6),
+                        _ => return String::new(),
+                    };
+                    if today == Some(index) {
+                        self.tr(next_key)
+                    } else {
+                        self.tr(weekday_key)
+                    }
+                }
+            };
+            if time.is_empty() {
+                return day_label;
+            }
+            return format!("{day_label} {time}");
+        }
+        let minutes = preset
+            .get("minutes")
+            .and_then(|value| value.as_i64())
+            .unwrap_or_default();
+        let (count, unit) = if minutes > 0 && minutes % (24 * 60) == 0 {
+            (
+                minutes / (24 * 60),
+                if minutes == 24 * 60 {
+                    self.tr("1a0bf0162853daed")
+                } else {
+                    self.tr("fa0ad46087381b40")
+                },
+            )
+        } else if minutes > 0 && minutes % 60 == 0 {
+            (
+                minutes / 60,
+                if minutes == 60 {
+                    self.tr("867635f7b1a0258b")
+                } else {
+                    self.tr("1f3c5326013a2ef9")
+                },
+            )
+        } else {
+            (minutes, self.tr("ab1925265e8f195c"))
+        };
+        format!("{count} {unit}")
+    }
+
+    /// The weekday now, 0 = Sunday. Only decides whether a weekday preset reads
+    /// as "Next <day>", so a few hours either side of midnight can name the
+    /// neighbouring weekday.
+    fn local_weekday(&self) -> Option<u32> {
+        let secs = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .ok()?
+            .as_secs();
+        let days = (secs / 86_400) as i64;
+        Some((((days + 4) % 7 + 7) % 7) as u32)
+    }
+
     /// T3's Threads page (`ThreadsSettingsPanel`): what new projects start
     /// with, how a thread behaves when its usage limits run out, when idle
     /// threads settle, and which model writes generated text. Every control
@@ -14389,18 +14473,7 @@ fn t3_footer(
             .unwrap_or_default();
         let mut remove: Option<usize> = None;
         for (index, preset) in presets.iter().enumerate() {
-            let kind = preset.get("kind").and_then(|value| value.as_str()).unwrap_or("after");
-            let text = if kind == "at" {
-                let day = preset.get("day").and_then(|value| value.as_str()).unwrap_or("");
-                let time = preset.get("time").and_then(|value| value.as_str()).unwrap_or("");
-                format!("{day} {time}")
-            } else {
-                let minutes = preset
-                    .get("minutes")
-                    .and_then(|value| value.as_i64())
-                    .unwrap_or_default();
-                format!("{minutes} min")
-            };
+            let text = self.snooze_preset_label(preset);
             ui.horizontal(|ui| {
                 let width = ui.available_width();
                 ui.allocate_ui_with_layout(

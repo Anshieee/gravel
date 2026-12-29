@@ -17626,8 +17626,9 @@ fn shortcut_is_wired(command: &str) -> bool {
             .find(|thread| thread.id == side_id)
             .map(|thread| thread.title.clone())
             .unwrap_or_else(|| "Side chat".to_owned());
+        let pane_title = self.tr("58340a699c9ec941");
         ui.horizontal(|ui| {
-            ui.strong(title);
+            ui.strong(pane_title).on_hover_text(title);
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                 if ui.button("Close").clicked() {
                     self.side_pane = None;
@@ -17667,6 +17668,7 @@ fn shortcut_is_wired(command: &str) -> bool {
         // salt: an auto id moves when the transcript's height changes, and the
         // field then loses focus between frames and never takes a keystroke.
         let mut send = false;
+        let pane_hint = self.tr("local.message_agent");
         let response = egui::Frame::NONE
             .fill(t3_theme::palette().card)
             .stroke(egui::Stroke::new(1.0, Color32::from_rgba_unmultiplied(0, 0, 0, 18)))
@@ -17683,7 +17685,7 @@ fn shortcut_is_wired(command: &str) -> bool {
                     egui::TextEdit::multiline(&mut self.side_composer)
                         .id_salt("side_composer")
                         .frame(egui::Frame::NONE)
-                        .hint_text("Reply in the side chat")
+                        .hint_text(pane_hint.clone())
                         .desired_rows(2)
                         .desired_width(f32::INFINITY),
                 )
@@ -20677,7 +20679,9 @@ fn t3_accent_button(ui: &mut egui::Ui, label: &str, pal: &t3_theme::Palette) -> 
                     // T3's paperclip opens the OS file dialog
                     // (`dialog.showOpenDialog`). The workspace listing stays
                     // reachable from the `@` menu.
-                    if clip.on_hover_text("Attach a file").clicked()
+                    if clip
+                        .on_hover_text(self.tr("a13e3bbafd7c8946"))
+                        .clicked()
                         && !self.busy("send") && !self.composer_image_pending && !thread.archived
                     {
                         self.pick_composer_files(ctx);

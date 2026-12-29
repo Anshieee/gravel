@@ -109,6 +109,20 @@ hide a functional gap.
 | `/side` and the side chat pane | MATCHED (run 49) | `/side` in the composer's slash menu POSTs `/threads/{id}/side`, and the side chat opens in T3's right-hand pane beside the thread it was split from (`sideChatPane.ts`): its title, its own transcript from a separate snapshot fetch, its own composer that sends to the side thread, and a close control. The thread list keeps side chats out of the project cards, and a side thread opened on its own still carries "Side chat of <parent>" with a way back. Verified by driving the app: `/side` created thread 5, the pane drew beside thread 1, and a message sent from the pane's composer landed on the side thread (thread 14, parent 1, turn completed). |
 | Paperclip opens the OS file dialog | PARTIAL (run 49) | The paperclip opens the real GTK chooser on a worker thread and the window keeps painting behind it, which is T3's behaviour (`dialog.showOpenDialog`). Two gaps: the click-through itself is unproven on this box because its window manager has no `_NET_ACTIVE_WINDOW`, so a harness cannot focus the chooser and type a path into it; the path-to-staged-chip half is covered by a unit test (`a_chosen_path_becomes_a_staged_attachment`) rather than a driven capture. The workspace listing that used to sit behind the paperclip is still reachable from the `@` menu. |
 
+## Localization (unit 8)
+
+Gravel renders what T3's catalogs key, with upstream's own translations in
+all eleven locales (`assets/i18n/*.json`, held at key parity by
+`catalogs_have_parity_across_locales`). Where T3 hardcodes English - the
+thread view's "Recent runs", "Latest user message" and the run rows'
+"Diff / restore" - Gravel draws the same English in every locale, because
+that is what T3 draws: those are parity, not gaps, and no key is invented for
+them. Wired so far: sidebar search and footer, workspace tab strip, the
+working-directory line, thread details (project, provider, access), run and
+thread statuses, the composer placeholder, and the side pane's header, hint
+and Send. The one strip label still literal is "Linked items", which has no
+upstream key either.
+
 ## Known divergences we are choosing, not missing
 
 Tracked in `T3-QUIRKS.md`: the collapsed card's bleed past the card edge (we

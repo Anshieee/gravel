@@ -5455,6 +5455,7 @@ enum SettingsSection {
     Mcp,
     Threads,
     Projects,
+    Worktrees,
     ScheduledTasks,
     Appearance,
     Connect,
@@ -5467,7 +5468,7 @@ enum SettingsSection {
 }
 
 impl SettingsSection {
-    const ALL: [SettingsSection; 16] = [
+    const ALL: [SettingsSection; 17] = [
         SettingsSection::General,
         SettingsSection::Appearance,
         SettingsSection::Chat,
@@ -5476,6 +5477,7 @@ impl SettingsSection {
         SettingsSection::Mcp,
         SettingsSection::Threads,
         SettingsSection::Projects,
+        SettingsSection::Worktrees,
         SettingsSection::ScheduledTasks,
         SettingsSection::Connect,
         SettingsSection::Access,
@@ -5498,6 +5500,7 @@ impl SettingsSection {
             SettingsSection::Mcp => "settings_mcp",
             SettingsSection::Threads => "3d57efc5e941cd4b",
             SettingsSection::Projects => "settings_projects",
+            SettingsSection::Worktrees => "643ce90b70e3e880",
             SettingsSection::ScheduledTasks => "settings_scheduled_tasks",
             SettingsSection::Connect => "connect",
             SettingsSection::Access => "settings_sharing_access",
@@ -13135,7 +13138,11 @@ fn t3_footer(
                                 SettingsSection::ScheduledTasks,
                             ],
                         ),
-                        ("nav_code", true, &[SettingsSection::Projects]),
+                        (
+                            "nav_code",
+                            true,
+                            &[SettingsSection::Projects, SettingsSection::Worktrees],
+                        ),
                         (
                             "nav_connections",
                             true,
@@ -13197,6 +13204,9 @@ fn t3_footer(
                                 if matches!(section, SettingsSection::Connect) {
                                     self.fetch_connect(ctx, false);
                                 }
+                                if matches!(section, SettingsSection::Worktrees) {
+                                    self.fetch_server_settings(ctx);
+                                }
                                 if matches!(section, SettingsSection::Threads) {
                                     self.fetch_server_settings(ctx);
                                 }
@@ -13234,6 +13244,7 @@ fn t3_footer(
                         SettingsSection::Keybindings => self.ui_settings_keybindings(ui, ctx),
                             SettingsSection::Providers => self.ui_settings_providers(ui, ctx),
                         SettingsSection::Projects => self.ui_settings_projects(ui, ctx),
+                        SettingsSection::Worktrees => self.ui_settings_worktrees(ui, ctx),
                         SettingsSection::ScheduledTasks => self.ui_settings_scheduled_tasks(ui, ctx),
                         SettingsSection::Access => self.ui_settings_access(ui, ctx),
                         SettingsSection::Connect => self.ui_settings_connect(ui, ctx),
@@ -13675,6 +13686,59 @@ fn t3_footer(
             .size(type_scale::small())
             .color(pal.text_muted),
         );
+    }
+
+    /// T3's Worktrees page (`WorktreesSettingsPanel`): how new worktrees are
+    /// created. The Creation group's start-from-remote row is here; the
+    /// directory, submodules, branch naming and cleanup rows are listed in
+    /// PARITY-CHECKLIST until their labels and fields are wired.
+    fn ui_settings_worktrees(&mut self, ui: &mut egui::Ui, ctx: &egui::Context) {
+        let pal = t3_theme::palette();
+        if self.server_settings.is_none() && self.settings_error.is_none() && !self.busy("settings")
+        {
+            self.fetch_server_settings(ctx);
+        }
+        let creation_heading = workbench::i18n::t(self.locale, "f679a90b37c71003");
+        let from_remote_label = workbench::i18n::t(self.locale, "d013fecdabd3c75f");
+        ui.label(
+            RichText::new(workbench::i18n::t(self.locale, "643ce90b70e3e880"))
+                .font(t3_theme::medium(15.0))
+                .color(pal.text),
+        );
+        ui.add_space(10.0);
+        if let Some(error) = &self.settings_error {
+            ui.colored_label(
+                Color32::from_rgb(220, 38, 38),
+                format!("Could not read the server settings: {error}"),
+            );
+            ui.add_space(8.0);
+        }
+        let settings = self.server_settings.clone().unwrap_or(serde_json::Value::Null);
+        let enabled = !self.busy("settings") && self.server_settings.is_some();
+        let mut writes: Vec<(&'static str, bool)> = Vec::new();
+
+        ui.label(
+            RichText::new(creation_heading)
+                .font(t3_theme::medium(12.0))
+                .color(pal.text),
+        );
+        ui.add_space(4.0);
+        let mut from_remote = settings
+            .get("newWorktreesStartFromOrigin")
+            .and_then(|value| value.as_bool())
+            .unwrap_or(true);
+        ui.add_enabled_ui(enabled, |ui| {
+            if Self::settings_switch_row(ui, &from_remote_label, &mut from_remote) {
+                writes.push(("newWorktreesStartFromOrigin", from_remote));
+            }
+        });
+        if self.busy("settings") {
+            ui.add_space(6.0);
+            ui.spinner();
+        }
+        for (key, value) in writes {
+            self.set_server_setting(ctx, key, serde_json::json!(value));
+        }
     }
 
     fn ui_settings_projects(&mut self, ui: &mut egui::Ui, ctx: &egui::Context) {

@@ -246,6 +246,31 @@ and worktree retention under `/settings/maintenance`, but T3 keeps them on its
 Worktrees page, so that is where they belong when that page is ported - not a
 second copy under Maintenance.
 
+### Worktrees page (started run 53)
+
+T3's `WorktreesSettingsPanel` has three groups: Creation (worktrees directory,
+start from remote, submodules), Branches (branch naming) and Cleanup (worktree
+retention and storage cleanup, from `StorageSettings.tsx`). The page exists now
+in the Code group of the nav, with the Creation group's first row landed:
+
+- Start new worktrees from remote by default (`newWorktreesStartFromOrigin`)
+
+Driven on the German fixture: the page reads "Worktrees" with the group
+"Erstellung", and clicking the switch took the server's
+`newWorktreesStartFromOrigin` from true to false.
+
+Still to wire on this page, each with a field the server already stores: the
+worktrees directory (`worktreesDirectory`), submodules (`worktreeSubmodules`),
+branch naming (`branchNamingMode`, `branchNamePrefix`,
+`branchNameInstructions`), and the Cleanup rows under `storageCleanup`
+(`worktreeAfterDays`, `worktreeSettledAfterDays`, `worktreeKeepWhen`,
+`browserArtifactsAfterDays`, `logsAfterDays`) plus the two actions the server
+exposes for that surface, `server.runStorageCleanup` and
+`server.reclaimDatabaseSpace`, with `server.getDatabaseStorage` and
+`server.getStorageCleanupReport` for the figures. Their labels are T3's keys in
+`StorageSettings.tsx`, not the plain-English ones our own web settings page uses,
+so they get copied across before the rows are drawn.
+
 ## Known divergences we are choosing, not missing
 
 Tracked in `T3-QUIRKS.md`: the collapsed card's bleed past the card edge (we

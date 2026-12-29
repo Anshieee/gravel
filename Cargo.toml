@@ -45,6 +45,9 @@ resvg = { version = "0.45", default-features = false }
 # Parses the PTY stream into a cell grid: the terminal surface is a real
 # VT screen, not a text dump.
 vt100 = "0.15"
+# The composer's paperclip opens the OS file dialog, the way T3's Electron
+# shell does, instead of a listing of the thread's workspace.
+rfd = { version = "0.16", default-features = false, features = ["gtk3"] }
 strip-ansi-escapes = "0.2"
 subtle = "2.6"
 tempfile = "3.20"

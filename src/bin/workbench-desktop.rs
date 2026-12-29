@@ -5579,6 +5579,9 @@ struct DesktopApp {
     side_snapshot: Option<Snapshot>,
     /// The pane's own composer, separate from the main one.
     side_composer: String,
+    /// A file dialog that is still open: its worker sends the chosen paths
+    /// back here so the paint loop keeps running while the chooser is up.
+    composer_pick: Option<std::sync::mpsc::Receiver<Vec<std::path::PathBuf>>>,
 
     last_snapshot_at: Option<Instant>,
     last_threads_at: Option<Instant>,
@@ -5925,6 +5928,7 @@ impl DesktopApp {
             side_pane: None,
             side_snapshot: None,
             side_composer: String::new(),
+            composer_pick: None,
 
             last_snapshot_at: None,
             last_threads_at: None,
@@ -7036,21 +7040,57 @@ impl DesktopApp {
     }
 
     fn stage_dropped_file(&mut self, ctx: &egui::Context, path: &std::path::Path) -> Result<()> {
-        use std::io::Read as _;
-        let name = path.file_name().context("File has no name")?.to_string_lossy().into_owned();
-        ensure!(std::fs::metadata(path)?.is_file(), "`{name}` is not a regular file");
-        let image = is_composer_image_path(&name);
-        let limit = if image { workbench::composer_image::MAX_IMAGE_BYTES } else { 32 * 1024 };
-        let mut bytes = Vec::new();
-        std::fs::File::open(path)?.take((limit + 1) as u64).read_to_end(&mut bytes)?;
-        ensure!(bytes.len() <= limit, "`{name}` exceeds the {limit}-byte attachment limit");
+        let (name, bytes, image) = read_composer_file(path)?;
         if image {
             self.stage_composer_image(ctx, name, bytes)?;
         } else {
-            let text = String::from_utf8(bytes).context("Attach a UTF-8 text file or a PNG or JPEG image")?;
+            let text = String::from_utf8(bytes)
+                .context("Attach a UTF-8 text file or a PNG or JPEG image")?;
             self.stage_composer_attachment(name, text);
         }
         Ok(())
+    }
+
+    /// Open the OS file dialog for the paperclip. The chooser runs on its own
+    /// thread: a modal pick on the paint thread freezes the window behind it,
+    /// and T3's window stays alive while its chooser is up. The chosen paths
+    /// come back through the channel and are staged on a later frame.
+    fn pick_composer_files(&mut self, ctx: &egui::Context) {
+        if self.composer_pick.is_some() {
+            return;
+        }
+        let (tx, rx) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            let picked = rfd::FileDialog::new()
+                .set_title("Attach files")
+                .pick_files()
+                .unwrap_or_default();
+            let _ = tx.send(picked);
+        });
+        self.composer_pick = Some(rx);
+        ctx.request_repaint();
+    }
+
+    /// Collect a chooser's answer, if it has one, without blocking the frame.
+    fn poll_composer_pick(&mut self, ctx: &egui::Context) {
+        let Some(received) = self.composer_pick.as_ref().map(|rx| rx.try_recv()) else {
+            return;
+        };
+        match received {
+            Ok(paths) => {
+                self.composer_pick = None;
+                for path in paths {
+                    if let Err(error) = self.stage_dropped_file(ctx, &path) {
+                        self.set_error(format!("{error:#}"));
+                    }
+                }
+            }
+            Err(std::sync::mpsc::TryRecvError::Empty) => {
+                // The chooser is still up: keep painting behind it.
+                ctx.request_repaint_after(std::time::Duration::from_millis(50));
+            }
+            Err(std::sync::mpsc::TryRecvError::Disconnected) => self.composer_pick = None,
+        }
     }
 
     /// Register (or update) this desktop as an awareness device, so the server
@@ -18475,7 +18515,31 @@ fn shortcut_is_wired(command: &str) -> bool {
                     WorkspaceTab::SourceControl => "Source control",
                 };
                 let response = if labels {
-                    ui.horizontal(|ui| {
+                    // A nested horizontal layout claims whatever is left of the
+                    // row, so the wrapped strip never wrapped and the last tab
+                    // was clipped at the panel edge once the side pane narrowed
+                    // the thread. Measuring the tab and allocating it at that
+                    // width lets the wrap engage.
+                    let font = ui
+                        .style()
+                        .text_styles
+                        .get(&egui::TextStyle::Button)
+                        .cloned()
+                        .unwrap_or_else(|| egui::FontId::proportional(13.0));
+                    let label_width = ui
+                        .painter()
+                        .layout_no_wrap(text.to_owned(), font, t3_theme::palette().text)
+                        .size()
+                        .x;
+                    // The glyph, its 2 px gap and the label: the strip's own
+                    // item spacing does the rest, so the tabs are no wider than
+                    // they were before and still fit one row at full width.
+                    let tab_width = label_width + if glyph.is_some() { 15.0 } else { 0.0 };
+                    let height = ui.spacing().interact_size.y;
+                    ui.allocate_ui_with_layout(
+                        egui::vec2(tab_width, height),
+                        egui::Layout::left_to_right(egui::Align::Center),
+                        |ui| {
                         if let Some(glyph) = glyph {
                             let (rect, _) =
                                 ui.allocate_exact_size(egui::vec2(13.0, 13.0), egui::Sense::hover());
@@ -18501,7 +18565,8 @@ fn shortcut_is_wired(command: &str) -> bool {
                             );
                         }
                         label.clicked()
-                    })
+                        },
+                    )
                     .inner
                 } else {
                     // The right panel is 280 px wide, so it carries the icons
@@ -20373,6 +20438,7 @@ fn t3_accent_button(ui: &mut egui::Ui, label: &str, pal: &t3_theme::Palette) -> 
     }
 
     fn ui_composer(&mut self, ui: &mut egui::Ui, ctx: &egui::Context) {
+        self.poll_composer_pick(ctx);
         let Some(selected_id) = self.selected_thread else {
             return;
         };
@@ -20582,11 +20648,13 @@ fn t3_accent_button(ui: &mut egui::Ui, label: &str, pal: &t3_theme::Palette) -> 
                         },
                         1.6,
                     );
-                    if clip.on_hover_text("Attach a file from the workspace").clicked()
+                    // T3's paperclip opens the OS file dialog
+                    // (`dialog.showOpenDialog`). The workspace listing stays
+                    // reachable from the `@` menu.
+                    if clip.on_hover_text("Attach a file").clicked()
                         && !self.busy("send") && !self.composer_image_pending && !thread.archived
                     {
-                        self.composer_attach_open = !self.composer_attach_open;
-                        self.composer_attach_armed = false;
+                        self.pick_composer_files(ctx);
                     }
                     ui.add_space(2.0);
                     ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
@@ -21951,9 +22019,50 @@ fn format_run_time(value: i64) -> String {
     format_timestamp(seconds)
 }
 
+/// Read a file the composer is about to carry: its name, its bytes, and
+/// whether it is an image, with the limits the server would enforce.
+fn read_composer_file(path: &std::path::Path) -> Result<(String, Vec<u8>, bool)> {
+    use std::io::Read as _;
+    let name = path
+        .file_name()
+        .context("File has no name")?
+        .to_string_lossy()
+        .into_owned();
+    ensure!(std::fs::metadata(path)?.is_file(), "`{name}` is not a regular file");
+    let image = is_composer_image_path(&name);
+    let limit = if image {
+        workbench::composer_image::MAX_IMAGE_BYTES
+    } else {
+        32 * 1024
+    };
+    let mut bytes = Vec::new();
+    std::fs::File::open(path)?
+        .take((limit + 1) as u64)
+        .read_to_end(&mut bytes)?;
+    ensure!(bytes.len() <= limit, "`{name}` exceeds the {limit}-byte attachment limit");
+    Ok((name, bytes, image))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// The picker hands the composer a path; this is that path becoming a
+    /// staged attachment, with the same limits a dropped file meets.
+    #[test]
+    fn a_chosen_path_becomes_a_staged_attachment() {
+        let dir = tempfile::tempdir().unwrap();
+        let notes = dir.path().join("notes.txt");
+        std::fs::write(&notes, "hello from the picker").unwrap();
+        let (name, bytes, image) = read_composer_file(&notes).unwrap();
+        assert_eq!(name, "notes.txt");
+        assert_eq!(bytes, b"hello from the picker");
+        assert!(!image);
+
+        let big = dir.path().join("big.txt");
+        std::fs::write(&big, vec![b'x'; 33 * 1024]).unwrap();
+        assert!(read_composer_file(&big).is_err());
+    }
 
     #[test]
     fn palette_commands_include_actions_and_threads() {

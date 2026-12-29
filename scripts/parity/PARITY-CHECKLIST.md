@@ -121,7 +121,9 @@ them. Wired so far: sidebar search and footer, workspace tab strip, the
 working-directory line, thread details (project, provider, access), run and
 thread statuses, the composer placeholder, and the side pane's header, hint
 and Send. The one strip label still literal is "Linked items", which has no
-upstream key either.
+upstream key either. The side pane's close control is keyed now
+(10da7d087cc8511f, "Schliessen"), but T3 draws it as an icon-xs ghost button
+with that aria-label rather than a text button, so the shape still differs.
 
 ## Known divergences we are choosing, not missing
 

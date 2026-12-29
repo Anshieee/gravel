@@ -17630,7 +17630,7 @@ fn shortcut_is_wired(command: &str) -> bool {
         ui.horizontal(|ui| {
             ui.strong(pane_title).on_hover_text(title);
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                if ui.button("Close").clicked() {
+                if ui.button(self.tr("10da7d087cc8511f")).clicked() {
                     self.side_pane = None;
                     self.side_snapshot = None;
                 }

@@ -1912,6 +1912,12 @@ enum Command {
         origin: Url,
         token: Option<String>,
     },
+    /// `server.runStorageCleanup`: run the server's own worktree, log and
+    /// artifact cleanup now and hand back the report it wrote.
+    RunStorageCleanup {
+        origin: Url,
+        token: Option<String>,
+    },
     /// `server.refreshProviders`: re-read the installed provider CLIs and stamp
     /// the check time. T3's Maintenance page offers this as a switch for
     /// automatic checks; this server exposes the one-shot check itself.
@@ -2116,6 +2122,7 @@ enum Msg {
     Skills(std::result::Result<Vec<SkillInfo>, String>),
     McpServers(std::result::Result<(Vec<serde_json::Value>, Vec<serde_json::Value>), String>),
     ProvidersRefreshed(std::result::Result<serde_json::Value, String>),
+    StorageCleaned(std::result::Result<serde_json::Value, String>),
     McpServerSaved(std::result::Result<serde_json::Value, String>),
     Files {
         thread_id: i64,
@@ -2576,6 +2583,16 @@ fn spawn_command(
             Command::Skills { origin, token } => {
                 let result = get_skills(&client, &origin, token.as_deref()).await;
                 Msg::Skills(result.map_err(|error| format!("{error:#}")))
+            }
+            Command::RunStorageCleanup { origin, token } => {
+                let result = ws_rpc_call(
+                    &origin,
+                    token.as_deref(),
+                    "server.runStorageCleanup",
+                    serde_json::json!({}),
+                )
+                .await;
+                Msg::StorageCleaned(result.map_err(|error| format!("{error:#}")))
             }
             Command::RefreshProviders { origin, token } => {
                 let result = ws_rpc_call(
@@ -5593,6 +5610,12 @@ struct DesktopApp {
     /// When the last provider version check finished, from the server's own
     /// `checkedAt` answer, so the Maintenance row can say when it ran.
     providers_checked_at: Option<String>,
+    /// The report the server wrote on its last storage cleanup, and the day
+    /// drafts the Worktrees cleanup rows edit before they are saved.
+    storage_cleanup_report: Option<serde_json::Value>,
+    worktree_cleanup_days: String,
+    logs_cleanup_days: String,
+    artifacts_cleanup_days: String,
     /// Provider instances: a second account for one provider CLI, each with
     /// its own environment (`GET /api/v1/provider-instances`). The wizard
     /// writes through the same route.
@@ -5963,6 +5986,10 @@ impl DesktopApp {
             language_fetched: false,
             providers: Vec::new(),
             providers_checked_at: None,
+            storage_cleanup_report: None,
+            worktree_cleanup_days: String::new(),
+            logs_cleanup_days: String::new(),
+            artifacts_cleanup_days: String::new(),
             provider_instances: Vec::new(),
             provider_instances_fetched: false,
             add_provider: None,
@@ -8084,6 +8111,13 @@ impl DesktopApp {
                     self.skills_fetched = true;
                     match result {
                         Ok(skills) => self.skills = skills,
+                        Err(message) => self.set_error(message),
+                    }
+                }
+                Msg::StorageCleaned(result) => {
+                    self.pending.remove("storage_cleanup");
+                    match result {
+                        Ok(value) => self.storage_cleanup_report = Some(value),
                         Err(message) => self.set_error(message),
                     }
                 }
@@ -13715,7 +13749,7 @@ fn t3_footer(
         }
         let settings = self.server_settings.clone().unwrap_or(serde_json::Value::Null);
         let enabled = !self.busy("settings") && self.server_settings.is_some();
-        let mut writes: Vec<(&'static str, bool)> = Vec::new();
+        let mut writes: Vec<(&'static str, serde_json::Value)> = Vec::new();
 
         ui.label(
             RichText::new(creation_heading)
@@ -13729,15 +13763,154 @@ fn t3_footer(
             .unwrap_or(true);
         ui.add_enabled_ui(enabled, |ui| {
             if Self::settings_switch_row(ui, &from_remote_label, &mut from_remote) {
-                writes.push(("newWorktreesStartFromOrigin", from_remote));
+                writes.push(("newWorktreesStartFromOrigin", serde_json::json!(from_remote)));
             }
         });
-        if self.busy("settings") {
+        ui.add_space(14.0);
+
+        // Cleanup: T3's StorageSettings rows, which is where the worktree, log
+        // and artifact retention lives. Each row is a day count the server
+        // already stores under `storageCleanup`; Delete now runs the server's
+        // own cleanup and prints the report it writes.
+        let cleanup_heading = workbench::i18n::t(self.locale, "9672487a555c8e95");
+        let worktree_days_label = workbench::i18n::t(self.locale, "643ce90b70e3e880");
+        let logs_days_label = workbench::i18n::t(self.locale, "6b24800eb19dce6d");
+        let artifacts_days_label = workbench::i18n::t(self.locale, "d2ec244eb75fd586");
+        let delete_label = workbench::i18n::t(self.locale, "13d078f8b571281a");
+        let last_run_label = workbench::i18n::t(self.locale, "658e08b27c9e0eeb");
+        let never_label = workbench::i18n::t(self.locale, "6614c00a9291c96a");
+        ui.label(
+            RichText::new(cleanup_heading)
+                .font(t3_theme::medium(12.0))
+                .color(pal.text),
+        );
+        ui.add_space(4.0);
+        let cleanup = settings
+            .get("storageCleanup")
+            .cloned()
+            .unwrap_or_else(|| serde_json::json!({}));
+        let days_of = |key: &str| {
+            cleanup
+                .get(key)
+                .and_then(|value| value.as_i64())
+                .map(|days| days.to_string())
+                .unwrap_or_default()
+        };
+        if self.worktree_cleanup_days.is_empty() {
+            self.worktree_cleanup_days = days_of("worktreeAfterDays");
+        }
+        if self.logs_cleanup_days.is_empty() {
+            self.logs_cleanup_days = days_of("logsAfterDays");
+        }
+        if self.artifacts_cleanup_days.is_empty() {
+            self.artifacts_cleanup_days = days_of("browserArtifactsAfterDays");
+        }
+        ui.horizontal(|ui| {
+            ui.label(RichText::new(&worktree_days_label).size(type_scale::body()));
+            ui.add_enabled(
+                enabled,
+                egui::TextEdit::singleline(&mut self.worktree_cleanup_days)
+                    .desired_width(60.0)
+                    .hint_text("off"),
+            );
+        });
+        ui.horizontal(|ui| {
+            ui.label(RichText::new(&logs_days_label).size(type_scale::body()));
+            ui.add_enabled(
+                enabled,
+                egui::TextEdit::singleline(&mut self.logs_cleanup_days)
+                    .desired_width(60.0)
+                    .hint_text("off"),
+            );
+        });
+        ui.horizontal(|ui| {
+            ui.label(RichText::new(&artifacts_days_label).size(type_scale::body()));
+            ui.add_enabled(
+                enabled,
+                egui::TextEdit::singleline(&mut self.artifacts_cleanup_days)
+                    .desired_width(60.0)
+                    .hint_text("off"),
+            );
+        });
+        let parse_days = |draft: &str| -> serde_json::Value {
+            match draft.trim().parse::<i64>() {
+                Ok(days) if days > 0 => serde_json::json!(days),
+                _ => serde_json::Value::Null,
+            }
+        };
+        let mut save_cleanup = false;
+        ui.horizontal(|ui| {
+            if ui
+                .add_enabled(
+                    enabled,
+                    egui::Button::new(RichText::new(delete_label).size(type_scale::small())),
+                )
+                .on_hover_text("Run the server's cleanup now")
+                .clicked()
+            {
+                self.pending.insert("storage_cleanup");
+                if let Some(origin) = self.origin.clone() {
+                    self.spawn(
+                        ctx,
+                        Command::RunStorageCleanup {
+                            origin,
+                            token: self.token.clone(),
+                        },
+                    );
+                }
+            }
+            if ui
+                .add_enabled(
+                    enabled,
+                    egui::Button::new(RichText::new("Save").size(type_scale::small())),
+                )
+                .clicked()
+            {
+                save_cleanup = true;
+            }
+        });
+        if save_cleanup {
+            let mut next = cleanup.clone();
+            if !next.is_object() {
+                next = serde_json::json!({});
+            }
+            if let Some(map) = next.as_object_mut() {
+                map.insert(
+                    "worktreeAfterDays".into(),
+                    parse_days(&self.worktree_cleanup_days),
+                );
+                map.insert("logsAfterDays".into(), parse_days(&self.logs_cleanup_days));
+                map.insert(
+                    "browserArtifactsAfterDays".into(),
+                    parse_days(&self.artifacts_cleanup_days),
+                );
+            }
+            writes.push(("storageCleanup", next));
+        }
+        if let Some(report) = self.storage_cleanup_report.clone() {
+            let removed = report
+                .get("counts")
+                .and_then(|counts| counts.get("removed"))
+                .and_then(|value| value.as_u64())
+                .unwrap_or(0);
+            let freed = report
+                .get("bytesFreed")
+                .and_then(|value| value.as_u64())
+                .unwrap_or(0);
+            ui.label(
+                RichText::new(format!("{last_run_label} · {removed} · {freed} B"))
+                    .size(type_scale::small())
+                    .color(pal.text_muted),
+            );
+        } else {
+            ui.label(RichText::new(never_label).size(type_scale::small()).color(pal.text_muted));
+        }
+        if self.busy("settings") || self.busy("storage_cleanup") {
             ui.add_space(6.0);
             ui.spinner();
         }
         for (key, value) in writes {
-            self.set_server_setting(ctx, key, serde_json::json!(value));
+            self.set_server_setting(ctx, key, value);
         }
     }
 

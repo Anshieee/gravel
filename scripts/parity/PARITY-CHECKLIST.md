@@ -125,6 +125,55 @@ upstream key either. The side pane's header controls are keyed and drawn as T3
 draws them: icon-xs ghost-muted buttons whose key is also the tooltip, Close
 (10da7d087cc8511f) and Open in main view (21eea487049664c8).
 
+## Unit 15 - Settings (gap list, run 50)
+
+Read from source: our `SettingsSection::ALL` in `src/bin/workbench-desktop.rs`
+against upstream's `apps/web/src/routes/_chat.settings*.tsx`. Upstream has 28
+route files but only 25 live pages - `beta`, `storage` and `integrations` are
+redirect stubs to `labs`, `maintenance` and `browser`.
+
+| Upstream page | Upstream panel | Gravel today |
+| --- | --- | --- |
+| general | `GeneralSettingsPanel` | SettingsSection::General |
+| appearance | `AppearanceSettingsPanel` | Appearance |
+| chat | `ChatSettingsPanel` | Chat |
+| keybindings | `KeybindingsSettings` | Keybindings |
+| providers | `ProviderSettingsPanel` | Providers |
+| projects | `ProjectsSettings` | Projects |
+| scheduled-tasks | `ScheduledTasksSettings` | Scheduled tasks |
+| access | `ConnectionsSettings` (access scope) | Sharing & access |
+| labs | `LabsSettingsPanel` | Labs |
+| diagnostics | `DiagnosticsSettings` | Diagnostics |
+| archived | `ArchivedThreadsPanel` | Archive |
+| about | `AboutSettingsPanel` | About |
+| tools | `ToolsSettingsPanel` (MCP servers) | MCP - same surface under a different nav label, and ours also lists skills |
+| connections | `ConnectionsSettings` | Connect - only the T3 Connect link and what it can see, no connection rows |
+| devices | `DevicesSettingsPanel` | absent |
+| browser | `BrowserSettingsPanel` | absent |
+| diffs | `DiffsSettingsPanel` | absent |
+| maintenance | `MaintenanceSettingsPanel` | absent |
+| open-source-licenses | `OpenSourceLicenses` | absent |
+| secrets | `SecretsSettings` | absent |
+| snap-shot | `SnapShotSettings` | absent |
+| source-control | `SourceControlSettings` | absent |
+| threads | `ThreadsSettingsPanel` | absent |
+| voice | `VoiceSettingsPanel` | absent (unit 16 blocked on the cloud voice account) |
+| worktrees | `WorktreesSettings` | absent |
+
+So the settings surface is 14 of upstream's 25 pages, and two of those 14 are
+the same page under another name. Twelve pages have no surface at all. Every
+page we do have is a real body, not a stub: the smallest is About and the
+largest is Providers, and each reads and writes through the routes it shows.
+The nav order and labels follow `settingsSearch.ts` where the page is shared.
+
+Two naming divergences to settle rather than record: T3's nav says "Tools" for
+the MCP server list, ours says "MCP"; and T3 splits Connections from Devices
+while ours folds both into one "Connect" page that only links the account.
+
+This list is source reading, not driven pixels. The next cycle takes the first
+missing page that can be real end to end from a route we already call, then
+drives it on the fixture before it is called done.
+
 ## Known divergences we are choosing, not missing
 
 Tracked in `T3-QUIRKS.md`: the collapsed card's bleed past the card edge (we

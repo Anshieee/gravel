@@ -13,5 +13,15 @@ cd "$(dirname "$0")/.."
 # and in a quieter run. Four threads keeps the suite fast (8s against 14s) and
 # stops the collision. Override with T3_TEST_THREADS.
 THREADS=${T3_TEST_THREADS:-4}
-cargo test --offline --profile dev-fast --lib --bins --tests "$@" -- --test-threads="$THREADS"
+# The integration tests are the ones that talk over websockets and spawn
+# shells, and on this 2-core host four of them at once starve each other:
+# terminal_multiple_ids_run_isolated_shells_over_websocket failed on its 30s
+# deadline in run 54 and passed alone in 1.07s (1 passed, 141 filtered).
+# Two threads - one per core - is the honest cap for that half. Override with
+# T3_TEST_THREADS_TESTS.
+TESTS_THREADS=${T3_TEST_THREADS_TESTS:-2}
+# `--tests` on its own would re-run the lib and bin test targets as well, so
+# the integration half is named file by file.
+cargo test --offline --profile dev-fast --lib --bins --test i18n --test desktop_local "$@" -- --test-threads="$THREADS"
+cargo test --offline --profile dev-fast --test http "$@" -- --test-threads="$TESTS_THREADS"
 cargo test --offline --profile dev-fast --features desktop --bin gravel "$@" -- --test-threads="$THREADS"

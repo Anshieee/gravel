@@ -176,6 +176,10 @@ drives it on the fixture before it is called done.
 
 ### Nav order and labels (fixed run 51)
 
+Nav order matches T3's `settingsNavGroups` (five groups; Preferences and More
+carry hidden headings). The entries still missing are pages not built yet: Diffs,
+Voice, Snapshots, Browser, Devices, Source control, Secrets, Archived.
+
 The nav was already drawn in T3's five groups (`settingsSearch.ts`
 `ALL_SETTINGS_NAV_GROUPS`), with Preferences and More hiding their headings.
 What was wrong: the agents group labelled the tools page "MCP" where T3 says

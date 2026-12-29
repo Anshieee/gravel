@@ -17905,7 +17905,11 @@ fn shortcut_is_wired(command: &str) -> bool {
             });
         }
         ui.horizontal_wrapped(|ui| {
-            ui.label(format!("Working directory: {}", thread.cwd));
+            ui.label(format!(
+                "{}: {}",
+                self.tr("local.working_directory"),
+                thread.cwd
+            ));
             // T3 marks a thread that runs in a worktree with its branch.
             if let Some(branch) = self.worktree_branch(&thread) {
                 ui.label(format!("· Worktree: {branch}"));
@@ -18505,14 +18509,17 @@ fn shortcut_is_wired(command: &str) -> bool {
                 // Literal labels: the i18n catalog has no entry for the
                 // pull-request and linked-items keys, so the strip used to
                 // render raw keys ("linked_items") next to real words.
+                // T3's own catalog carries every label but "Linked items",
+                // whose key does not exist upstream either, so that one stays
+                // a literal rather than a raw key on the strip.
                 let text = match tab {
-                    WorkspaceTab::Terminal => "Terminal",
-                    WorkspaceTab::Files => "Files",
-                    WorkspaceTab::Git => "Diff",
-                    WorkspaceTab::PullRequest => "Pull request",
-                    WorkspaceTab::LinkedItems => "Linked items",
-                    WorkspaceTab::Chat => "Chat",
-                    WorkspaceTab::SourceControl => "Source control",
+                    WorkspaceTab::Terminal => self.tr("terminal"),
+                    WorkspaceTab::Files => self.tr("files"),
+                    WorkspaceTab::Git => self.tr("diff"),
+                    WorkspaceTab::PullRequest => self.tr("pull_requests"),
+                    WorkspaceTab::LinkedItems => "Linked items".to_owned(),
+                    WorkspaceTab::Chat => self.tr("chat"),
+                    WorkspaceTab::SourceControl => self.tr("source_control"),
                 };
                 let response = if labels {
                     // A nested horizontal layout claims whatever is left of the
@@ -18556,7 +18563,7 @@ fn shortcut_is_wired(command: &str) -> bool {
                             );
                             ui.add_space(2.0);
                         }
-                        let label = ui.selectable_label(active, text);
+                        let label = ui.selectable_label(active, text.as_str());
                         if std::env::var_os("WB_TABS_DEBUG").is_some() {
                             eprintln!(
                                 "tab probe: {text} rect={:?} active={active} clicked={}",

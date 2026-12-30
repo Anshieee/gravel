@@ -1971,6 +1971,9 @@ enum Command {
         origin: Url,
         token: Option<String>,
         thread_id: i64,
+        /// T3's `diffIgnoreWhitespace`, sent as the server's own cookie: the
+        /// route reads it per request, so the setting has to travel with it.
+        ignore_whitespace: bool,
     },
     FileContent {
         origin: Url,
@@ -3107,8 +3110,16 @@ fn spawn_command(
                 origin,
                 token,
                 thread_id,
+                ignore_whitespace,
             } => {
-                let result = get_git_view(&client, &origin, token.as_deref(), thread_id).await;
+                let result = get_git_view(
+                    &client,
+                    &origin,
+                    token.as_deref(),
+                    thread_id,
+                    ignore_whitespace,
+                )
+                .await;
                 Msg::GitView {
                     thread_id,
                     result: result.map_err(|error| format!("{error:#}")),
@@ -4213,21 +4224,25 @@ async fn get_git_view(
     origin: &Url,
     token: Option<&str>,
     thread_id: i64,
+    ignore_whitespace: bool,
 ) -> Result<GitView> {
-    body_json(
-        send_request_multi(
-            client,
-            Method::GET,
-            origin,
-            token,
-            format!("/threads/{thread_id}/git"),
-            Vec::new(),
-            None,
-            Some(Duration::from_secs(60)),
+    // The route reads the whitespace choice from its own cookie on every
+    // request, so the setting has to travel with the request rather than sit
+    // in the server's store for the panel to read later.
+    let mut request = client
+        .request(Method::GET, api_url(origin, &format!("/threads/{thread_id}/git")))
+        .header(
+            "Cookie",
+            format!(
+                "workbench_diff_ignore_ws={}",
+                if ignore_whitespace { "1" } else { "0" }
+            ),
         )
-        .await?,
-    )
-    .await
+        .timeout(Duration::from_secs(60));
+    if let Some(token) = token {
+        request = request.bearer_auth(token);
+    }
+    body_json(request.send().await?).await
 }
 
 async fn get_file_content(
@@ -5602,6 +5617,7 @@ enum WorkspacePage {
 enum SettingsSection {
     General,
     Chat,
+    Diffs,
     Keybindings,
     Providers,
     Mcp,
@@ -5620,10 +5636,11 @@ enum SettingsSection {
 }
 
 impl SettingsSection {
-    const ALL: [SettingsSection; 17] = [
+    const ALL: [SettingsSection; 18] = [
         SettingsSection::General,
         SettingsSection::Appearance,
         SettingsSection::Chat,
+        SettingsSection::Diffs,
         SettingsSection::Keybindings,
         SettingsSection::Providers,
         SettingsSection::Mcp,
@@ -5647,6 +5664,7 @@ impl SettingsSection {
             SettingsSection::General => "settings_general",
             SettingsSection::Appearance => "settings_appearance",
             SettingsSection::Chat => "settings_chat",
+            SettingsSection::Diffs => "f3a2a928169c154f",
             SettingsSection::Keybindings => "settings_keybindings",
             SettingsSection::Providers => "settings_providers",
             SettingsSection::Mcp => "settings_mcp",
@@ -7252,6 +7270,12 @@ impl DesktopApp {
                 origin,
                 token: self.token.clone(),
                 thread_id,
+                ignore_whitespace: self
+                    .server_settings
+                    .as_ref()
+                    .and_then(|settings| settings.get("diffIgnoreWhitespace"))
+                    .and_then(|value| value.as_bool())
+                    .unwrap_or(false),
             },
         );
     }
@@ -13345,6 +13369,7 @@ fn t3_footer(
                                 SettingsSection::General,
                                 SettingsSection::Appearance,
                                 SettingsSection::Chat,
+                                SettingsSection::Diffs,
                                 SettingsSection::Keybindings,
                             ],
                         ),
@@ -13461,6 +13486,7 @@ fn t3_footer(
                             SettingsSection::General => self.ui_settings_general(ui, ctx),
                         SettingsSection::Appearance => self.ui_settings_appearance(ui, ctx),
                         SettingsSection::Chat => self.ui_settings_chat(ui, ctx),
+                        SettingsSection::Diffs => self.ui_settings_diffs(ui, ctx),
                         SettingsSection::Keybindings => self.ui_settings_keybindings(ui, ctx),
                             SettingsSection::Providers => self.ui_settings_providers(ui, ctx),
                         SettingsSection::Projects => self.ui_settings_projects(ui, ctx),
@@ -16956,6 +16982,60 @@ fn cleanup_bytes(bytes: u64) -> String {
                 .size(type_scale::body())
                 .color(pal.text_muted),
         );
+    }
+
+    /// T3's Diffs page. Its "Hide whitespace changes" row is real: the setting
+    /// travels with every diff request as the cookie the route reads, so
+    /// turning it off changes what the panel shows. The other three rows are
+    /// named gaps in the checklist, not drawn here: this build draws one
+    /// stacked layout, one colour scheme, and no per-file list to collapse.
+    fn ui_settings_diffs(&mut self, ui: &mut egui::Ui, ctx: &egui::Context) {
+        let pal = t3_theme::palette();
+        if self.server_settings.is_none() && self.settings_error.is_none() && !self.busy("settings")
+        {
+            self.fetch_server_settings(ctx);
+        }
+        let settings = self.server_settings.clone().unwrap_or(serde_json::Value::Null);
+        let enabled = !self.busy("settings") && self.server_settings.is_some();
+        let mut writes: Vec<(&'static str, serde_json::Value)> = Vec::new();
+        ui.label(
+            RichText::new(self.tr("f3a2a928169c154f"))
+                .font(t3_theme::medium(15.0))
+                .color(pal.text),
+        );
+        ui.add_space(10.0);
+        if let Some(error) = &self.settings_error {
+            ui.colored_label(
+                Color32::from_rgb(220, 38, 38),
+                format!("Could not read the server settings: {error}"),
+            );
+            ui.add_space(8.0);
+        }
+        let mut ignore_whitespace = settings
+            .get("diffIgnoreWhitespace")
+            .and_then(|value| value.as_bool())
+            .unwrap_or(false);
+        ui.add_enabled_ui(enabled, |ui| {
+            if Self::settings_switch_row(
+                ui,
+                &self.tr("952373cdc545df22"),
+                &mut ignore_whitespace,
+            ) {
+                writes.push((
+                    "diffIgnoreWhitespace",
+                    serde_json::json!(ignore_whitespace),
+                ));
+            }
+        });
+        ui.label(
+            RichText::new(self.tr("4bc8c3519ef58ed0"))
+                .size(type_scale::small())
+                .color(pal.text_muted),
+        );
+        ui.add_space(14.0);
+        for (key, value) in writes {
+            self.set_server_setting(ctx, key, value);
+        }
     }
 
     fn ui_settings_chat(&mut self, ui: &mut egui::Ui, ctx: &egui::Context) {

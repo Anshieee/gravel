@@ -8341,6 +8341,7 @@ fn default_server_settings() -> serde_json::Map<String, Value> {
             "environmentName": "",
             "newWorktreesStartFromOrigin": true,
             "worktreeSubmodules": null,
+            "diffIgnoreWhitespace": false,
             "addProjectBaseDirectory": "",
             "ghqCloneLayout": false,
             "textGenerationModelSelection": {

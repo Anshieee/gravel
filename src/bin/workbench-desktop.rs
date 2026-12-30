@@ -15952,14 +15952,6 @@ fn cleanup_bytes(bytes: u64) -> String {
                 .color(pal.text),
         );
         ui.add_space(2.0);
-        ui.label(
-            RichText::new(
-                "Servers this environment gives every agent. T3 keeps them in its \
-                 settings, and this build stores them in the same record.",
-            )
-            .size(type_scale::small())
-            .color(pal.text_muted),
-        );
         ui.add_space(6.0);
         if ui
             .add_enabled(
@@ -15975,9 +15967,9 @@ fn cleanup_bytes(bytes: u64) -> String {
         if self.mcp_configured.is_empty() {
             ui.label(
                 RichText::new(if self.mcp_fetched {
-                    "No servers are configured for this environment."
+                    self.tr("dd2e77252c30ab9d")
                 } else {
-                    "Reading this environment's servers..."
+                    "Reading this environment's servers...".to_string()
                 })
                 .size(type_scale::small())
                 .color(pal.text_muted),
@@ -16064,13 +16056,7 @@ fn cleanup_bytes(bytes: u64) -> String {
 
         ui.add_space(12.0);
         ui.label(
-            RichText::new("From the agents' own config files")
-                .size(type_scale::body())
-                .color(pal.text),
-        );
-        ui.add_space(2.0);
-        ui.label(
-            RichText::new("Read from each agent's own configuration files. This build does not write them; a server added above belongs to this environment instead.")
+            RichText::new(self.tr("871c4d2ef9412bb1"))
                 .size(type_scale::small())
                 .color(pal.text_muted),
         );
@@ -16078,9 +16064,9 @@ fn cleanup_bytes(bytes: u64) -> String {
         if self.mcp_servers.is_empty() {
             ui.label(
                 RichText::new(if self.mcp_fetched {
-                    "No MCP servers are configured for the agents on this host."
+                    self.tr("afa0931235ed3081")
                 } else {
-                    "Reading the agents' configuration..."
+                    "Reading the agents' configuration...".to_string()
                 })
                 .size(type_scale::small())
                 .color(pal.text_muted),

@@ -1918,6 +1918,19 @@ enum Command {
         origin: Url,
         token: Option<String>,
     },
+    /// `GET /api/voice/status` and `GET /api/voice/cloud/keys`: what speech
+    /// this server can do, and which cloud providers already hold a key.
+    VoiceState {
+        origin: Url,
+        token: Option<String>,
+    },
+    /// `POST /api/voice/cloud/{provider}/key`: store one provider's key.
+    VoiceCloudKey {
+        origin: Url,
+        token: Option<String>,
+        provider: String,
+        key: String,
+    },
     /// `server.getDatabaseStorage`: the database's own size and the space
     /// history cleanup freed but the file still holds. T3 draws its Database
     /// section from this, and only when there is something to reclaim.
@@ -2148,6 +2161,8 @@ enum Msg {
     StorageCleaned(std::result::Result<serde_json::Value, String>),
     DatabaseReclaimed(std::result::Result<serde_json::Value, String>),
     CleanupReportFetched(std::result::Result<serde_json::Value, String>),
+    VoiceState(std::result::Result<(serde_json::Value, serde_json::Value), String>),
+    VoiceCloudKeySaved(std::result::Result<serde_json::Value, String>),
     DatabaseStorageFetched(std::result::Result<serde_json::Value, String>),
     McpServerSaved(std::result::Result<serde_json::Value, String>),
     Files {
@@ -2701,6 +2716,20 @@ fn spawn_command(
                 )
                 .await;
                 Msg::DatabaseReclaimed(result.map_err(|error| format!("{error:#}")))
+            }
+            Command::VoiceState { origin, token } => {
+                let result = get_voice_state(&client, &origin, token.as_deref()).await;
+                Msg::VoiceState(result.map_err(|error| format!("{error:#}")))
+            }
+            Command::VoiceCloudKey {
+                origin,
+                token,
+                provider,
+                key,
+            } => {
+                let result =
+                    set_voice_cloud_key(&client, &origin, token.as_deref(), &provider, &key).await;
+                Msg::VoiceCloudKeySaved(result.map_err(|error| format!("{error:#}")))
             }
             Command::FetchDatabaseStorage { origin, token } => {
                 let result = ws_stream_first(
@@ -4219,6 +4248,46 @@ async fn get_snapshot(
     .await
 }
 
+async fn get_voice_state(
+    client: &Client,
+    origin: &Url,
+    token: Option<&str>,
+) -> Result<(serde_json::Value, serde_json::Value)> {
+    // The speech routes live outside the `/api/v1` surface this client
+    // otherwise speaks, so they are called at the paths the server serves.
+    let status: serde_json::Value = body_json(
+        send_upstream_request(client, Method::GET, origin, token, "/api/voice/status", None).await?,
+    )
+    .await?;
+    let keys: serde_json::Value = body_json(
+        send_upstream_request(client, Method::GET, origin, token, "/api/voice/cloud/keys", None)
+            .await?,
+    )
+    .await?;
+    Ok((status, keys))
+}
+
+async fn set_voice_cloud_key(
+    client: &Client,
+    origin: &Url,
+    token: Option<&str>,
+    provider: &str,
+    key: &str,
+) -> Result<serde_json::Value> {
+    body_json(
+        send_upstream_request(
+            client,
+            Method::POST,
+            origin,
+            token,
+            &format!("/api/voice/cloud/{provider}/key"),
+            Some(serde_json::json!({ "key": key })),
+        )
+        .await?,
+    )
+    .await
+}
+
 async fn get_git_view(
     client: &Client,
     origin: &Url,
@@ -5619,6 +5688,7 @@ enum SettingsSection {
     Chat,
     Diffs,
     Keybindings,
+    Voice,
     Providers,
     Mcp,
     Threads,
@@ -5636,12 +5706,13 @@ enum SettingsSection {
 }
 
 impl SettingsSection {
-    const ALL: [SettingsSection; 18] = [
+    const ALL: [SettingsSection; 19] = [
         SettingsSection::General,
         SettingsSection::Appearance,
         SettingsSection::Chat,
         SettingsSection::Diffs,
         SettingsSection::Keybindings,
+        SettingsSection::Voice,
         SettingsSection::Providers,
         SettingsSection::Mcp,
         SettingsSection::Threads,
@@ -5665,6 +5736,7 @@ impl SettingsSection {
             SettingsSection::Appearance => "settings_appearance",
             SettingsSection::Chat => "settings_chat",
             SettingsSection::Diffs => "f3a2a928169c154f",
+            SettingsSection::Voice => "c9fdb65e43b1029c",
             SettingsSection::Keybindings => "settings_keybindings",
             SettingsSection::Providers => "settings_providers",
             SettingsSection::Mcp => "settings_mcp",
@@ -5772,6 +5844,12 @@ struct DesktopApp {
     /// has asked for them yet.
     database_storage: Option<serde_json::Value>,
     database_storage_fetched: bool,
+    /// What speech this server can do, and which cloud providers hold a key.
+    voice_status: Option<serde_json::Value>,
+    voice_keys: Option<serde_json::Value>,
+    voice_fetched: bool,
+    /// The key drafts, one per cloud provider.
+    voice_key_drafts: std::collections::HashMap<&'static str, String>,
     /// Settings > Worktrees drafts: the worktree location and the branch
     /// naming fields. T3 saves these on blur; this page saves them with the
     /// same Save control the cleanup rows use.
@@ -6158,6 +6236,10 @@ impl DesktopApp {
             cleanup_report_fetched: false,
             database_storage: None,
             database_storage_fetched: false,
+            voice_status: None,
+            voice_keys: None,
+            voice_fetched: false,
+            voice_key_drafts: std::collections::HashMap::new(),
             worktrees_directory: String::new(),
             worktree_submodules: String::new(),
             branch_naming_mode: String::new(),
@@ -8301,6 +8383,24 @@ impl DesktopApp {
                     self.pending.remove("database_reclaim");
                     match result {
                         Ok(_) => self.notice = Some("Database space reclaimed".to_owned()),
+                        Err(message) => self.set_error(message),
+                    }
+                }
+                Msg::VoiceState(result) => {
+                    self.pending.remove("voice_state");
+                    self.voice_fetched = true;
+                    match result {
+                        Ok((status, keys)) => {
+                            self.voice_status = Some(status);
+                            self.voice_keys = Some(keys);
+                        }
+                        Err(message) => self.set_error(message),
+                    }
+                }
+                Msg::VoiceCloudKeySaved(result) => {
+                    self.pending.remove("voice_key");
+                    match result {
+                        Ok(_) => self.voice_fetched = false,
                         Err(message) => self.set_error(message),
                     }
                 }
@@ -13371,6 +13471,7 @@ fn t3_footer(
                                 SettingsSection::Chat,
                                 SettingsSection::Diffs,
                                 SettingsSection::Keybindings,
+                                SettingsSection::Voice,
                             ],
                         ),
                         (
@@ -13487,6 +13588,7 @@ fn t3_footer(
                         SettingsSection::Appearance => self.ui_settings_appearance(ui, ctx),
                         SettingsSection::Chat => self.ui_settings_chat(ui, ctx),
                         SettingsSection::Diffs => self.ui_settings_diffs(ui, ctx),
+                        SettingsSection::Voice => self.ui_settings_voice(ui, ctx),
                         SettingsSection::Keybindings => self.ui_settings_keybindings(ui, ctx),
                             SettingsSection::Providers => self.ui_settings_providers(ui, ctx),
                         SettingsSection::Projects => self.ui_settings_projects(ui, ctx),
@@ -17035,6 +17137,129 @@ fn cleanup_bytes(bytes: u64) -> String {
         ui.add_space(14.0);
         for (key, value) in writes {
             self.set_server_setting(ctx, key, value);
+        }
+    }
+
+    /// T3's Voice page. What this server can back is drawn: the transcription
+    /// status it reports, and the Cloud section whose per-provider keys are
+    /// stored in `cloudSpeechCredentials` and read back from the server. The
+    /// microphone, the dictation shortcut and the dictionary need a composer
+    /// surface this build does not have, so they are named gaps in the
+    /// checklist rather than rows that would do nothing.
+    fn ui_settings_voice(&mut self, ui: &mut egui::Ui, ctx: &egui::Context) {
+        let pal = t3_theme::palette();
+        if !self.voice_fetched && !self.busy("voice_state") {
+            if let Some(origin) = self.origin.clone() {
+                self.pending.insert("voice_state");
+                self.spawn(
+                    ctx,
+                    Command::VoiceState {
+                        origin,
+                        token: self.token.clone(),
+                    },
+                );
+            }
+        }
+        let enabled = !self.busy("voice_state") && self.voice_status.is_some();
+        ui.label(
+            RichText::new(self.tr("c9fdb65e43b1029c"))
+                .font(t3_theme::medium(15.0))
+                .color(pal.text),
+        );
+        ui.add_space(10.0);
+        ui.label(
+            RichText::new(self.tr("f48607f0cd00eb41"))
+                .font(t3_theme::medium(12.0))
+                .color(pal.text),
+        );
+        ui.add_space(4.0);
+        let reason = self
+            .voice_status
+            .as_ref()
+            .and_then(|status| status.get("reason"))
+            .and_then(|value| value.as_str())
+            .unwrap_or_default()
+            .to_owned();
+        if !reason.is_empty() {
+            ui.label(
+                RichText::new(reason)
+                    .size(type_scale::small())
+                    .color(pal.text_muted),
+            );
+        }
+        ui.add_space(14.0);
+        ui.label(
+            RichText::new(self.tr("14c2106d90e10d76"))
+                .font(t3_theme::medium(12.0))
+                .color(pal.text),
+        );
+        ui.add_space(4.0);
+        let providers = ["openai", "xai", "openrouter", "elevenlabs"];
+        let mut save: Option<(&'static str, String)> = None;
+        for provider in providers {
+            let saved = self
+                .voice_keys
+                .as_ref()
+                .and_then(|keys| keys.get(provider))
+                .and_then(|value| value.as_bool())
+                .unwrap_or(false);
+            let mut draft = self
+                .voice_key_drafts
+                .get(provider)
+                .cloned()
+                .unwrap_or_default();
+            let key_hint = self.tr("e1a304bf7c2b8eb1");
+            let save_label = self.tr("55ae05e6ccee9daa");
+            ui.horizontal(|ui| {
+                ui.allocate_ui_with_layout(
+                    egui::vec2(120.0, 22.0),
+                    egui::Layout::left_to_right(egui::Align::Center),
+                    |ui| {
+                        ui.label(RichText::new(provider).size(type_scale::body()));
+                    },
+                );
+                ui.add_enabled(
+                    enabled,
+                    egui::TextEdit::singleline(&mut draft)
+                        .password(true)
+                        .desired_width(240.0)
+                        .hint_text(key_hint.clone()),
+                );
+                if ui
+                    .add_enabled(
+                        enabled && !draft.trim().is_empty(),
+                        egui::Button::new(
+                            RichText::new(save_label.clone()).size(type_scale::small()),
+                        ),
+                    )
+                    .clicked()
+                {
+                    save = Some((provider, draft.trim().to_owned()));
+                }
+                if saved {
+                    ui.label(
+                        RichText::new("\u{2713}")
+                            .size(type_scale::small())
+                            .color(pal.accent),
+                    );
+                }
+            });
+            self.voice_key_drafts.insert(provider, draft);
+            ui.add_space(6.0);
+        }
+        if let Some((provider, key)) = save {
+            if let Some(origin) = self.origin.clone() {
+                self.pending.insert("voice_key");
+                self.spawn(
+                    ctx,
+                    Command::VoiceCloudKey {
+                        origin,
+                        token: self.token.clone(),
+                        provider: provider.to_string(),
+                        key,
+                    },
+                );
+            }
         }
     }
 

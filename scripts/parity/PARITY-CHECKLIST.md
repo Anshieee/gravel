@@ -149,19 +149,18 @@ redirect stubs to `labs`, `maintenance` and `browser`.
 | tools | `ToolsSettingsPanel` (MCP servers) | MCP - same surface under a different nav label, and ours also lists skills |
 | connections | `ConnectionsSettings` | Connect - only the T3 Connect link and what it can see, no connection rows |
 | devices | `DevicesSettingsPanel` | absent |
-| browser | `BrowserSettingsPanel` | absent |
-| diffs | `DiffsSettingsPanel` | absent |
-| maintenance | `MaintenanceSettingsPanel` | absent |
+| browser | `BrowserSettingsPanel` | Browser - Agent access writes `enableAgentBrowserAccess`; Browsing and Recordings need a browser surface this build has not got |
+| diffs | `DiffsSettingsPanel` | Diffs - the whitespace row writes through the server setting |
+| maintenance | `MaintenanceSettingsPanel` | Maintenance - Database section reads storage and reclaims it |
 | open-source-licenses | `OpenSourceLicenses` | absent |
 | secrets | `SecretsSettings` | absent |
 | snap-shot | `SnapShotSettings` | absent |
 | source-control | `SourceControlSettings` | absent |
-| threads | `ThreadsSettingsPanel` | absent |
-| voice | `VoiceSettingsPanel` | absent (unit 16 blocked on the cloud voice account) |
-| worktrees | `WorktreesSettings` | absent |
+| threads | `ThreadsSettingsPanel` | Threads - five groups, each writing through `server.updateSettings` |
+| voice | `VoiceSettingsPanel` | Voice - the server's transcription status and the cloud speech keys |
+| worktrees | `WorktreesSettings` | Worktrees - location, submodules, branch naming, last run on open |
 
-So the settings surface is 14 of upstream's 25 pages, and two of those 14 are
-the same page under another name. Twelve pages have no surface at all. Every
+So the settings surface is 20 of upstream's 25 pages, and 5 have no surface at all. Every
 page we do have is a real body, not a stub: the smallest is About and the
 largest is Providers, and each reads and writes through the routes it shows.
 The nav order and labels follow `settingsSearch.ts` where the page is shared.
@@ -177,8 +176,7 @@ drives it on the fixture before it is called done.
 ### Nav order and labels (fixed run 51)
 
 Nav order matches T3's `settingsNavGroups` (five groups; Preferences and More
-carry hidden headings). The entries still missing are pages not built yet: Diffs,
-Voice, Snapshots, Browser, Devices, Source control, Secrets, Archived.
+carry hidden headings). The entries still missing are pages not built yet: Devices, Open source licenses, Secrets, Snapshots, Source control.
 
 The nav was already drawn in T3's five groups (`settingsSearch.ts`
 `ALL_SETTINGS_NAV_GROUPS`), with Preferences and More hiding their headings.

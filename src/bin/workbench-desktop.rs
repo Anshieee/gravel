@@ -5678,6 +5678,44 @@ enum WorkspacePage {
     Settings,
 }
 
+/// Which sidebar group a page sits in. T3 hides the Preferences and More
+/// headings; the gap above the group sets them apart instead.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum NavGroup {
+    Preferences,
+    Agents,
+    Code,
+    Connections,
+    More,
+}
+
+impl NavGroup {
+    const ALL: [NavGroup; 5] = [
+        NavGroup::Preferences,
+        NavGroup::Agents,
+        NavGroup::Code,
+        NavGroup::Connections,
+        NavGroup::More,
+    ];
+
+    fn heading(self) -> &'static str {
+        match self {
+            NavGroup::Preferences => "nav_preferences",
+            NavGroup::Agents => "nav_agents",
+            NavGroup::Code => "nav_code",
+            NavGroup::Connections => "nav_connections",
+            NavGroup::More => "nav_more",
+        }
+    }
+
+    fn heading_visible(self) -> bool {
+        matches!(
+            self,
+            NavGroup::Agents | NavGroup::Code | NavGroup::Connections
+        )
+    }
+}
+
 /// T3's settings sections. Only the ones this build can honour are listed:
 /// a nav row that opens an empty page is a control that does nothing, so the
 /// rest arrive with the surfaces behind them. Labels and order follow
@@ -5692,6 +5730,7 @@ enum SettingsSection {
     Providers,
     Mcp,
     Threads,
+    Browser,
     Projects,
     Worktrees,
     ScheduledTasks,
@@ -5706,27 +5745,37 @@ enum SettingsSection {
 }
 
 impl SettingsSection {
-    const ALL: [SettingsSection; 19] = [
-        SettingsSection::General,
-        SettingsSection::Appearance,
-        SettingsSection::Chat,
-        SettingsSection::Diffs,
-        SettingsSection::Keybindings,
-        SettingsSection::Voice,
-        SettingsSection::Providers,
-        SettingsSection::Mcp,
-        SettingsSection::Threads,
-        SettingsSection::Projects,
-        SettingsSection::Worktrees,
-        SettingsSection::ScheduledTasks,
-        SettingsSection::Connect,
-        SettingsSection::Access,
-        SettingsSection::Maintenance,
-        SettingsSection::Labs,
-        SettingsSection::Diagnostics,
-        SettingsSection::Archive,
-        SettingsSection::About,
+    /// Every settings page with the sidebar group it belongs to, in T3's own
+    /// order (`settingsSearch.ts` `ALL_SETTINGS_NAV_GROUPS`). This is the only
+    /// list a page has to be added to: the rotation and the sidebar both derive
+    /// from it, so a new page cannot be left out of the nav the way it could
+    /// when the sidebar kept a second hand-written copy.
+    const REGISTRY: [(SettingsSection, NavGroup); 20] = [
+        (SettingsSection::General, NavGroup::Preferences),
+        (SettingsSection::Appearance, NavGroup::Preferences),
+        (SettingsSection::Chat, NavGroup::Preferences),
+        (SettingsSection::Diffs, NavGroup::Preferences),
+        (SettingsSection::Keybindings, NavGroup::Preferences),
+        (SettingsSection::Voice, NavGroup::Preferences),
+        (SettingsSection::Providers, NavGroup::Agents),
+        (SettingsSection::Mcp, NavGroup::Agents),
+        (SettingsSection::Threads, NavGroup::Agents),
+        (SettingsSection::Browser, NavGroup::Agents),
+        (SettingsSection::ScheduledTasks, NavGroup::Agents),
+        (SettingsSection::Projects, NavGroup::Code),
+        (SettingsSection::Worktrees, NavGroup::Code),
+        (SettingsSection::Connect, NavGroup::Connections),
+        (SettingsSection::Access, NavGroup::Connections),
+        (SettingsSection::Maintenance, NavGroup::More),
+        (SettingsSection::Labs, NavGroup::More),
+        (SettingsSection::About, NavGroup::More),
+        (SettingsSection::Archive, NavGroup::More),
+        (SettingsSection::Diagnostics, NavGroup::More),
     ];
+
+    fn all() -> impl Iterator<Item = SettingsSection> {
+        Self::REGISTRY.iter().map(|(section, _)| *section)
+    }
 
     /// The catalog id for this section. The nav row and the page heading read
     /// from the same id, so they cannot drift apart.
@@ -5741,6 +5790,7 @@ impl SettingsSection {
             SettingsSection::Providers => "settings_providers",
             SettingsSection::Mcp => "settings_mcp",
             SettingsSection::Threads => "3d57efc5e941cd4b",
+            SettingsSection::Browser => "4aade0e144617518",
             SettingsSection::Projects => "settings_projects",
             SettingsSection::Worktrees => "643ce90b70e3e880",
             SettingsSection::ScheduledTasks => "settings_scheduled_tasks",
@@ -13461,53 +13511,13 @@ fn t3_footer(
                     // hide their headings (space alone sets them apart) and
                     // Code shows its own. A group with no page in this build
                     // draws nothing, so the list never shows an empty heading.
-                    let groups: [(&str, bool, &[SettingsSection]); 5] = [
-                        (
-                            "nav_preferences",
-                            false,
-                            &[
-                                SettingsSection::General,
-                                SettingsSection::Appearance,
-                                SettingsSection::Chat,
-                                SettingsSection::Diffs,
-                                SettingsSection::Keybindings,
-                                SettingsSection::Voice,
-                            ],
-                        ),
-                        (
-                            "nav_agents",
-                            true,
-                            &[
-                                SettingsSection::Providers,
-                                SettingsSection::Mcp,
-                                SettingsSection::Threads,
-                                SettingsSection::ScheduledTasks,
-                            ],
-                        ),
-                        (
-                            "nav_code",
-                            true,
-                            &[SettingsSection::Projects, SettingsSection::Worktrees],
-                        ),
-                        (
-                            "nav_connections",
-                            true,
-                            &[SettingsSection::Connect, SettingsSection::Access],
-                        ),
-                        (
-                            "nav_more",
-                            false,
-                            &[
-                                SettingsSection::Maintenance,
-                                SettingsSection::Labs,
-                                SettingsSection::About,
-                                SettingsSection::Archive,
-                                SettingsSection::Diagnostics,
-                            ],
-                        ),
-                    ];
                     let mut first_group = true;
-                    for (heading, heading_visible, sections) in groups {
+                    for group in NavGroup::ALL {
+                        let sections: Vec<SettingsSection> = SettingsSection::REGISTRY
+                            .iter()
+                            .filter(|(_, in_group)| *in_group == group)
+                            .map(|(section, _)| *section)
+                            .collect();
                         if sections.is_empty() {
                             continue;
                         }
@@ -13515,15 +13525,15 @@ fn t3_footer(
                             ui.add_space(12.0);
                         }
                         first_group = false;
-                        if heading_visible {
+                        if group.heading_visible() {
                             ui.label(
-                                RichText::new(workbench::i18n::t(self.locale, heading))
+                                RichText::new(workbench::i18n::t(self.locale, group.heading()))
                                     .font(t3_theme::medium(11.0))
                                     .color(pal.text_muted),
                             );
                             ui.add_space(4.0);
                         }
-                        for section in sections.iter().copied() {
+                        for section in sections {
                             let selected = self.settings_section == section;
                             let (rect, response) = ui.allocate_exact_size(
                                 egui::vec2(186.0, 28.0),
@@ -13598,6 +13608,7 @@ fn t3_footer(
                         SettingsSection::Connect => self.ui_settings_connect(ui, ctx),
                         SettingsSection::Mcp => self.ui_settings_mcp(ui, ctx),
                         SettingsSection::Threads => self.ui_settings_threads(ui, ctx),
+                        SettingsSection::Browser => self.ui_settings_browser(ui, ctx),
                         SettingsSection::Maintenance => self.ui_settings_maintenance(ui, ctx),
                         SettingsSection::Labs => self.ui_settings_labs(ui, ctx),
                         SettingsSection::Diagnostics => self.ui_settings_diagnostics(ui, ctx),
@@ -17146,6 +17157,70 @@ fn cleanup_bytes(bytes: u64) -> String {
     /// microphone, the dictation shortcut and the dictionary need a composer
     /// surface this build does not have, so they are named gaps in the
     /// checklist rather than rows that would do nothing.
+    /// T3's Browser page. Agent access is the row this server backs: its own
+    /// settings surface reads `enableAgentBrowserAccess` before it lets an
+    /// agent drive a browser tab, so the switch here changes what the server
+    /// allows. The Browsing and Recordings rows configure a browser surface
+    /// this build does not have yet; they are named gaps in
+    /// PARITY-CHECKLIST.md rather than switches that would store a value
+    /// nothing reads.
+    fn ui_settings_browser(&mut self, ui: &mut egui::Ui, ctx: &egui::Context) {
+        let pal = t3_theme::palette();
+        if self.server_settings.is_none() && self.settings_error.is_none() && !self.busy("settings")
+        {
+            self.fetch_server_settings(ctx);
+        }
+        ui.label(
+            RichText::new(self.tr("4aade0e144617518"))
+                .font(t3_theme::medium(15.0))
+                .color(pal.text),
+        );
+        ui.add_space(10.0);
+        if let Some(error) = &self.settings_error {
+            ui.colored_label(
+                Color32::from_rgb(220, 38, 38),
+                format!("Could not read the server settings: {error}"),
+            );
+            ui.add_space(8.0);
+        }
+        let settings = self.server_settings.clone().unwrap_or(serde_json::Value::Null);
+        let enabled = !self.busy("settings") && self.server_settings.is_some();
+        ui.label(
+            RichText::new(self.tr("fe07417ad744e88c"))
+                .font(t3_theme::medium(12.0))
+                .color(pal.text),
+        );
+        ui.add_space(4.0);
+        let mut access = settings
+            .get("enableAgentBrowserAccess")
+            .and_then(|value| value.as_bool())
+            .unwrap_or(true);
+        let access_label = self.tr("cc274ca68179cb42");
+        let access_desc = self.tr("b8769de4131b9f99");
+        let changed = ui
+            .add_enabled(
+                enabled,
+                egui::Checkbox::new(
+                    &mut access,
+                    RichText::new(access_label).size(type_scale::body()),
+                ),
+            )
+            .changed();
+        ui.add_space(1.0);
+        ui.label(
+            RichText::new(access_desc.as_str())
+                .size(type_scale::caption())
+                .color(pal.text_muted),
+        );
+        if changed {
+            self.set_server_setting(
+                ctx,
+                "enableAgentBrowserAccess",
+                serde_json::Value::Bool(access),
+            );
+        }
+    }
+
     fn ui_settings_voice(&mut self, ui: &mut egui::Ui, ctx: &egui::Context) {
         let pal = t3_theme::palette();
         if !self.voice_fetched && !self.busy("voice_state") {

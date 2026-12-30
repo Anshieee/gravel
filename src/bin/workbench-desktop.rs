@@ -13517,6 +13517,13 @@ fn t3_footer(
                     // hide their headings (space alone sets them apart) and
                     // Code shows its own. A group with no page in this build
                     // draws nothing, so the list never shows an empty heading.
+                    // T3's sidebar scrolls its nav in place (SettingsSidebarNav's
+                    // SidebarContent), with the title above it staying put, so the
+                    // rows below the fold are reachable on a short window.
+                    egui::ScrollArea::vertical()
+                        .id_salt("settings_nav")
+                        .auto_shrink([false, false])
+                        .show(ui, |ui| {
                     let mut first_group = true;
                     for group in NavGroup::ALL {
                         let sections: Vec<SettingsSection> = SettingsSection::REGISTRY
@@ -13588,6 +13595,7 @@ fn t3_footer(
                             }
                         }
                     }
+                    });
                 },
             );
             ui.separator();

@@ -213,6 +213,17 @@ build, which have no upstream row to borrow.
 Inventing a key for our own prose is not an option - the catalogue only carries
 T3's own translations.
 
+### Settings nav scrolls in place (run 56)
+
+The nav had no scroll area: at an 800 px window the rows below `Verbinden` were
+clipped and could not be clicked at all, so Sharing & access, Maintenance,
+Labs, About, Archive and Diagnostics were unreachable on a laptop-height
+window. T3's own sidebar scrolls its content (`SidebarContent` with
+`overflow-x-hidden` in `SettingsSidebarNav.tsx`), with the title above it
+staying put, so the nav now sits in a vertical `ScrollArea` under the same
+pinned heading. Proved at 650 px: wheeling over the nav brings Freigabe &
+Zugriff and Wartung into view and the row opens (screenshot in the run log).
+
 ### Access page (run 56)
 
 T3's page is one section, `Authorized clients` (`ConnectionsSettings.tsx:1491`,

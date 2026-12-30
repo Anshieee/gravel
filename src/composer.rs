@@ -174,18 +174,13 @@ pub fn flip_chord(send_shortcut: &str, prompt: &str) -> &'static str {
 
 /// T3's Follow-ups description for the Chat settings page, which names the flip
 /// chord the current send shortcut leaves over.
-pub fn follow_up_description(send_shortcut: &str) -> &'static str {
-    match send_shortcut {
-        SEND_SHORTCUT_MOD_ENTER_MULTILINE => {
-            "Queue follow-ups while the agent runs or steer the current run. Press Ctrl + Enter for single-line prompts or Ctrl + Shift + Enter for multiline prompts to do the opposite for one message."
-        }
-        SEND_SHORTCUT_MOD_ENTER => {
-            "Queue follow-ups while the agent runs or steer the current run. Press Ctrl + Shift + Enter to do the opposite for one message."
-        }
-        _ => {
-            "Queue follow-ups while the agent runs or steer the current run. Press Ctrl + Enter to do the opposite for one message."
-        }
-    }
+pub fn follow_up_description(locale: &str, send_shortcut: &str) -> String {
+    let key = match send_shortcut {
+        SEND_SHORTCUT_MOD_ENTER_MULTILINE => "1f17a69cfdc736ab",
+        SEND_SHORTCUT_MOD_ENTER => "c799dfbe897ec20c",
+        _ => "8c117d69555d4a8d",
+    };
+    crate::i18n::t_with(locale, key, &[("modifier", "Ctrl")])
 }
 
 /// The send button's tooltip while a turn is live: what a plain click does, and
@@ -374,10 +369,10 @@ mod tests {
 
     #[test]
     fn the_copy_names_the_chord_the_shortcut_leaves_over() {
-        assert!(follow_up_description(SEND_SHORTCUT_ENTER).ends_with("Press Ctrl + Enter to do the opposite for one message."));
-        assert!(follow_up_description(SEND_SHORTCUT_MOD_ENTER)
+        assert!(follow_up_description("en", SEND_SHORTCUT_ENTER).ends_with("Press Ctrl + Enter to do the opposite for one message."));
+        assert!(follow_up_description("en", SEND_SHORTCUT_MOD_ENTER)
             .ends_with("Press Ctrl + Shift + Enter to do the opposite for one message."));
-        assert!(follow_up_description(SEND_SHORTCUT_MOD_ENTER_MULTILINE)
+        assert!(follow_up_description("en", SEND_SHORTCUT_MOD_ENTER_MULTILINE)
             .contains("Ctrl + Enter for single-line prompts or Ctrl + Shift + Enter for multiline prompts"));
         assert_eq!(flip_chord(SEND_SHORTCUT_ENTER, "a\nb"), "Ctrl+Enter");
         assert_eq!(flip_chord(SEND_SHORTCUT_MOD_ENTER, "a"), "Ctrl+Shift+Enter");

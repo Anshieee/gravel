@@ -17477,6 +17477,7 @@ fn cleanup_bytes(bytes: u64) -> String {
         // shortcut leaves over.
         ui.label(
             RichText::new(workbench::composer::follow_up_description(
+                self.locale,
                 &self.desk.send_shortcut,
             ))
             .size(type_scale::small())

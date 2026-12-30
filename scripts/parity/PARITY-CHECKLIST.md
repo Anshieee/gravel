@@ -224,6 +224,23 @@ staying put, so the nav now sits in a vertical `ScrollArea` under the same
 pinned heading. Proved at 650 px: wheeling over the nav brings Freigabe &
 Zugriff and Wartung into view and the row opens (screenshot in the run log).
 
+### Diagnostics page (run 56)
+
+T3's diagnostics is a live process table (CPU, PID, CPU time, a sampling
+window) with `Server PID`, `CPU` and `PID` column labels; ours is a summary of
+facts with labels of our own (Sampled, Descendant processes, Server CPU, Server
+memory, Host CPU, Host memory). The shape is a structural divergence and is
+recorded as one: closing it means building the table, not renaming rows.
+
+Copy from T3 so far: the `Refresh` action, `Server PID`, and the descendant
+empty state (`No live descendant processes found.`). Our description sentence
+above the button is deleted, since T3 has no such row.
+
+`scripts/parity/literal_sweep.py` does not see labels assembled as
+`("Server PID".into(), value)` tuples; that is how the remaining rows on this
+page are drawn, so it undercounts here. The labels are listed above so the
+blind spot is not silent.
+
 ### Access page (run 56)
 
 T3's page is one section, `Authorized clients` (`ConnectionsSettings.tsx:1491`,

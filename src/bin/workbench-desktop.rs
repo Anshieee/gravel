@@ -15944,12 +15944,6 @@ fn cleanup_bytes(bytes: u64) -> String {
                 .font(t3_theme::medium(15.0))
                 .color(pal.text),
         );
-        ui.add_space(4.0);
-        ui.label(
-            RichText::new("Tool servers and skills the agents on this host can use.")
-                .size(type_scale::small())
-                .color(pal.text_muted),
-        );
         ui.add_space(12.0);
 
         ui.label(
@@ -19094,7 +19088,7 @@ fn shortcut_is_wired(command: &str) -> bool {
         };
         let mut facts: Vec<(String, String)> = Vec::new();
         if let Some(pid) = value.get("serverPid").and_then(|v| v.as_u64()) {
-            facts.push(("Server PID".into(), pid.to_string()));
+            facts.push((self.tr("7497c00d5a23b600").into(), pid.to_string()));
         }
         let read_at = text("readAt");
         if !read_at.is_empty() {

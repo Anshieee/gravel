@@ -13710,15 +13710,15 @@ fn t3_footer(
             ui.label(RichText::new(self.tr("gen_project_order")).size(type_scale::body()).color(pal.text));
             ui.add_space(12.0);
             let current = match self.desk.sidebar_project_sort.as_str() {
-                "created_at" => "Created at",
-                "updated_at" => "Last user message",
-                _ => "Manual",
+                "created_at" => self.tr("a5c1aee697204304"),
+                "updated_at" => self.tr("83690272e2be1308"),
+                _ => self.tr("503855211a14e0ae"),
             };
-            Self::chevron_menu_button(ui, current, |ui| {
+            Self::chevron_menu_button(ui, &current, |ui| {
                 for (value, label) in [
-                    ("manual", "Manual"),
-                    ("created_at", "Created at"),
-                    ("updated_at", "Last user message"),
+                    ("manual", self.tr("503855211a14e0ae")),
+                    ("created_at", self.tr("a5c1aee697204304")),
+                    ("updated_at", self.tr("83690272e2be1308")),
                 ] {
                     if ui
                         .selectable_label(self.desk.sidebar_project_sort == value, label)

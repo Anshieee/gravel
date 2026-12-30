@@ -17489,7 +17489,7 @@ fn cleanup_bytes(bytes: u64) -> String {
         if ui
             .checkbox(
                 &mut skills_in_slash,
-                RichText::new("Skills in the / menu").size(type_scale::body()),
+                RichText::new(self.tr("086390aaf8ac8864")).size(type_scale::body()),
             )
             .changed()
         {
@@ -17504,9 +17504,21 @@ fn cleanup_bytes(bytes: u64) -> String {
         );
         ui.add_space(14.0);
         ui.label(RichText::new(self.tr("3a02a2fef4bc8115")).strong());
+        ui.add_space(4.0);
+        ui.label(
+            RichText::new(self.tr("9ef3a733ac26bb62"))
+                .size(type_scale::body())
+                .color(pal.text),
+        );
+        ui.add_space(4.0);
         ui.add_space(6.0);
         ui.horizontal(|ui| {
-            for (label, value) in [("Show all", "show_all"), ("Hide all", "hide_all")] {
+            let show_all = self.tr("74f2a3cac928b01b");
+        let hide_all = self.tr("729aee320c60dae6");
+        for (label, value) in [
+            (show_all.as_str(), "show_all"),
+            (hide_all.as_str(), "hide_all"),
+        ] {
                 let selected = self.desk.tool_call_visibility == value;
                 if ui.selectable_label(selected, label).clicked() {
                     self.desk.tool_call_visibility = value.to_owned();
@@ -17516,7 +17528,7 @@ fn cleanup_bytes(bytes: u64) -> String {
         });
         ui.add_space(2.0);
         ui.label(
-            RichText::new("Hide the commands, edits, and searches agents run. T3's Hide successful and Zen modes are not built here.")
+            RichText::new(self.tr("f81a46ae2bdf1781"))
                 .size(type_scale::small())
                 .color(pal.text_muted),
         );

@@ -16657,7 +16657,7 @@ fn cleanup_bytes(bytes: u64) -> String {
         );
         ui.add_space(4.0);
         ui.label(
-            RichText::new("Devices signed in to this server, and the pairing links that let another device sign in.")
+            RichText::new(self.tr("bff56e91e88129a9"))
                 .size(type_scale::small())
                 .color(pal.text_muted),
         );
@@ -16686,7 +16686,7 @@ fn cleanup_bytes(bytes: u64) -> String {
         ui.add_space(4.0);
         if self.devices.is_empty() {
             ui.label(
-                RichText::new("No devices are signed in.")
+                RichText::new(self.tr("d7b3a54919b1e460"))
                     .size(type_scale::small())
                     .color(pal.text_muted),
             );
@@ -16774,7 +16774,7 @@ fn cleanup_bytes(bytes: u64) -> String {
         ui.add_space(10.0);
         ui.separator();
         ui.add_space(10.0);
-        ui.label(RichText::new("Create a pairing link").strong());
+        ui.label(RichText::new(self.tr("ec5e89ce54bc1048")).strong());
         ui.add_space(4.0);
         ui.horizontal(|ui| {
             ui.label(RichText::new(self.tr("b4f559305d53abfa")).size(type_scale::meta()).color(pal.text));

@@ -213,6 +213,20 @@ build, which have no upstream row to borrow.
 Inventing a key for our own prose is not an option - the catalogue only carries
 T3's own translations.
 
+### Access page (run 56)
+
+T3's page is one section, `Authorized clients` (`ConnectionsSettings.tsx:1491`,
+key `a353886ba6693ab7`), holding the pairing links and the client sessions with
+their scopes, last connection and revoke actions. Ours splits the same data
+into Devices, Pairing links and a create form, which is a structural
+divergence, not a copy one.
+
+Copy now from T3: the page sentence (`Inspect pairing links and authorized
+clients.`), the empty state (`No pairing links or client sessions.`) and the
+create heading (`Create link`). Still ours in English: the `Pairing links`
+heading, which only exists because of the split above; it goes when the page is
+restructured into T3's single section.
+
 ### Threads page (landed run 51, all five groups)
 
 `ThreadsSettingsPanel`'s five groups, each control writing through

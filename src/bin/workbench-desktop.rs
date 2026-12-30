@@ -16685,6 +16685,72 @@ fn cleanup_bytes(bytes: u64) -> String {
                 .color(pal.text),
         );
         ui.add_space(10.0);
+        // T3's own sections on this page: "Colors & themes" first, then
+        // "Interface". The theme family and the light/dark choice live in the
+        // first; every control that changes layout or ink lives in the second.
+        ui.label(
+            RichText::new(self.tr("a995ac8a302b6845"))
+                .font(t3_theme::medium(12.0))
+                .color(pal.text),
+        );
+        ui.add_space(6.0);
+        ui.label(RichText::new("Theme family").strong());
+        ui.add_space(6.0);
+        ui.horizontal_wrapped(|ui| {
+            for (index, label) in t3_theme::THEME_FAMILY_LABELS.iter().enumerate() {
+                let name = t3_theme::THEME_FAMILIES[index];
+                let selected = self.desk.theme_family == name;
+                if ui.selectable_label(selected, *label).clicked() {
+                    self.desk.theme_family = name.to_owned();
+                    t3_theme::set_theme_family(name);
+                    t3_theme::apply(ui.ctx(), &t3_theme::palette());
+                    self.desk.save();
+                }
+            }
+        });
+        ui.add_space(2.0);
+        ui.label(
+            RichText::new("T3's five built-in families, each with its light and dark variant.")
+                .size(type_scale::label())
+                .color(pal.text_muted),
+        );
+        ui.add_space(14.0);
+        ui.label(RichText::new(self.tr("660d62a2c17be79f")).strong());
+        ui.add_space(6.0);
+        ui.horizontal(|ui| {
+            for (label, mode) in [("Light", "light"), ("Dark", "dark"), ("System", "system")] {
+                let selected = self.desk.theme_mode == mode;
+                let response = ui.selectable_label(selected, label);
+                if response.clicked() {
+                    if std::env::var("WB_THEME_DEBUG").as_deref() == Ok("1") {
+                        eprintln!("theme: clicked {} at {:?}", mode, response.rect);
+                    }
+                    self.desk.theme_mode = mode.to_owned();
+                    // Re-read the desktop's preference straight away rather
+                    // than showing the previous answer for a frame or two.
+                    self.system_checked = None;
+                    if mode != "system" {
+                        t3_theme::set_dark_mode(mode == "dark");
+                        t3_theme::apply(ui.ctx(), &t3_theme::palette());
+                    }
+                    self.desk.save();
+                }
+            }
+        });
+        ui.add_space(2.0);
+        ui.label(
+            RichText::new("System follows the desktop's own light or dark setting.")
+                .size(type_scale::body())
+                .color(pal.text_muted),
+        );
+        ui.add_space(14.0);
+        ui.add_space(14.0);
+        ui.label(
+            RichText::new(self.tr("ae718f151c87307e"))
+                .font(t3_theme::medium(12.0))
+                .color(pal.text),
+        );
+        ui.add_space(6.0);
         // T3's first Appearance row: contrast, 0..100, neutral at 50. It moves
         // the palette itself, so borders and muted ink change everywhere.
         ui.label(RichText::new(self.tr("8f3d078ad0b3d58a")).strong());
@@ -16750,56 +16816,6 @@ fn cleanup_bytes(bytes: u64) -> String {
         ui.label(
             RichText::new(self.tr("d63c0bde4186681f"))
                 .size(type_scale::label())
-                .color(pal.text_muted),
-        );
-        ui.add_space(14.0);
-        ui.label(RichText::new("Theme family").strong());
-        ui.add_space(6.0);
-        ui.horizontal_wrapped(|ui| {
-            for (index, label) in t3_theme::THEME_FAMILY_LABELS.iter().enumerate() {
-                let name = t3_theme::THEME_FAMILIES[index];
-                let selected = self.desk.theme_family == name;
-                if ui.selectable_label(selected, *label).clicked() {
-                    self.desk.theme_family = name.to_owned();
-                    t3_theme::set_theme_family(name);
-                    t3_theme::apply(ui.ctx(), &t3_theme::palette());
-                    self.desk.save();
-                }
-            }
-        });
-        ui.add_space(2.0);
-        ui.label(
-            RichText::new("T3's five built-in families, each with its light and dark variant.")
-                .size(type_scale::label())
-                .color(pal.text_muted),
-        );
-        ui.add_space(14.0);
-        ui.label(RichText::new(self.tr("660d62a2c17be79f")).strong());
-        ui.add_space(6.0);
-        ui.horizontal(|ui| {
-            for (label, mode) in [("Light", "light"), ("Dark", "dark"), ("System", "system")] {
-                let selected = self.desk.theme_mode == mode;
-                let response = ui.selectable_label(selected, label);
-                if response.clicked() {
-                    if std::env::var("WB_THEME_DEBUG").as_deref() == Ok("1") {
-                        eprintln!("theme: clicked {} at {:?}", mode, response.rect);
-                    }
-                    self.desk.theme_mode = mode.to_owned();
-                    // Re-read the desktop's preference straight away rather
-                    // than showing the previous answer for a frame or two.
-                    self.system_checked = None;
-                    if mode != "system" {
-                        t3_theme::set_dark_mode(mode == "dark");
-                        t3_theme::apply(ui.ctx(), &t3_theme::palette());
-                    }
-                    self.desk.save();
-                }
-            }
-        });
-        ui.add_space(2.0);
-        ui.label(
-            RichText::new("System follows the desktop's own light or dark setting.")
-                .size(type_scale::body())
                 .color(pal.text_muted),
         );
         ui.add_space(14.0);

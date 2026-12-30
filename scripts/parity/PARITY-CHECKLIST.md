@@ -223,6 +223,38 @@ accent fill when on and the input fill when off - instead of a checkbox. T3's
 `Switch` is the control every settings row uses, so the shape is part of the
 row, not decoration.
 
+### Appearance page (audited run 54)
+
+T3's Appearance is two sections: **Colors & themes** (theme, then the built-in
+family picker) and **Interface** (contrast, glass opacity, chat width, HTML
+preview width, effort display, math rendering, panel animation duration,
+environment identification, composer context, thread details). Ours now draws
+both headings in T3's order, with the theme family and the light/dark choice
+in the first and the ink and layout controls in the second.
+
+Drawn and real: contrast, glass opacity, panel animation (all three now use
+T3's slider shape: output box with its unit first, 6 px rounded rail, primary
+fill to the thumb, muted 22% after it, 1 px inset border, 16 px ringed thumb),
+chat width, sidebar row layout, effort display, composer context and thread
+details items. Each one changes the app rather than storing a flag.
+
+Ours, not T3's, and left in English on purpose because there is no upstream
+key to wire them to:
+
+- **Type size** (Small / Default / Large). T3 has no type-size control; it has
+  four font families with smoothing. Ours scales every label at once, which
+  T3 cannot do, so it is a Gravel control with Gravel wording.
+- **Theme family** and the family names. T3's theme picker is its own row with
+  artwork and variants; ours offers the same five families as plain chips.
+  Bringing it to T3's shape means building that picker, not translating these
+  labels.
+- **Design** (Light / Dark / System) and its description. T3 folds the light
+  and dark variants into its theme picker.
+
+Named gaps with no surface behind them, so no control is drawn: HTML preview
+width (this build renders no HTML in a message) and math rendering (no TeX
+layout engine).
+
 ### Maintenance page (landed run 52)
 
 T3's `MaintenanceSettingsPanel` is not storage retention - that belongs to its

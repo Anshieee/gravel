@@ -152,15 +152,15 @@ redirect stubs to `labs`, `maintenance` and `browser`.
 | browser | `BrowserSettingsPanel` | Browser - Agent access writes `enableAgentBrowserAccess`; Browsing and Recordings need a browser surface this build has not got |
 | diffs | `DiffsSettingsPanel` | Diffs - the whitespace row writes through the server setting |
 | maintenance | `MaintenanceSettingsPanel` | Maintenance - Database section reads storage and reclaims it |
-| open-source-licenses | `OpenSourceLicenses` | absent |
-| secrets | `SecretsSettings` | absent |
-| snap-shot | `SnapShotSettings` | absent |
-| source-control | `SourceControlSettings` | absent |
+| open-source-licenses | `OpenSourceLicenses` | gap: Open source licenses - a static list upstream reaches from About, not from the nav |
+| secrets | `SecretsSettings` | gap: Secrets - needs a secret provider configured on the server; this server has none |
+| snap-shot | `SnapShotSettings` | gap: Snapshots - upstream drives a macOS screen-capture bridge (permissions, sounds, a shortcut); this build has no capture surface, so the page would be switches over a capture that never happens |
+| source-control | `SourceControlSettings` | Source control & issues - Review guides writes `reviewGuidesEnabled`, the flag the server checks before it generates a guide; host tokens come from the server environment and the writing-style and merge-method rows have no consumer |
 | threads | `ThreadsSettingsPanel` | Threads - five groups, each writing through `server.updateSettings` |
 | voice | `VoiceSettingsPanel` | Voice - the server's transcription status and the cloud speech keys |
 | worktrees | `WorktreesSettings` | Worktrees - location, submodules, branch naming, last run on open |
 
-So the settings surface is 21 of upstream's 25 pages, and 4 have no surface at all. Every
+So the settings surface is 22 of upstream's 25 pages, and 3 are named gaps rather than surfaces. Every
 page we do have is a real body, not a stub: the smallest is About and the
 largest is Providers, and each reads and writes through the routes it shows.
 The nav order and labels follow `settingsSearch.ts` where the page is shared.
@@ -176,7 +176,7 @@ drives it on the fixture before it is called done.
 ### Nav order and labels (fixed run 51)
 
 Nav order matches T3's `settingsNavGroups` (five groups; Preferences and More
-carry hidden headings). The entries still missing are pages not built yet: Open source licenses, Secrets, Snapshots, Source control.
+carry hidden headings). The entries still missing are pages not built yet: Open source licenses, Secrets, Snapshots.
 
 The nav was already drawn in T3's five groups (`settingsSearch.ts`
 `ALL_SETTINGS_NAV_GROUPS`), with Preferences and More hiding their headings.

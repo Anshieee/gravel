@@ -5733,6 +5733,7 @@ enum SettingsSection {
     Browser,
     Devices,
     Projects,
+    SourceControl,
     Worktrees,
     ScheduledTasks,
     Appearance,
@@ -5751,7 +5752,7 @@ impl SettingsSection {
     /// list a page has to be added to: the rotation and the sidebar both derive
     /// from it, so a new page cannot be left out of the nav the way it could
     /// when the sidebar kept a second hand-written copy.
-    const REGISTRY: [(SettingsSection, NavGroup); 21] = [
+    const REGISTRY: [(SettingsSection, NavGroup); 22] = [
         (SettingsSection::General, NavGroup::Preferences),
         (SettingsSection::Appearance, NavGroup::Preferences),
         (SettingsSection::Chat, NavGroup::Preferences),
@@ -5765,6 +5766,7 @@ impl SettingsSection {
         (SettingsSection::Devices, NavGroup::Agents),
         (SettingsSection::ScheduledTasks, NavGroup::Agents),
         (SettingsSection::Projects, NavGroup::Code),
+        (SettingsSection::SourceControl, NavGroup::Code),
         (SettingsSection::Worktrees, NavGroup::Code),
         (SettingsSection::Connect, NavGroup::Connections),
         (SettingsSection::Access, NavGroup::Connections),
@@ -5795,6 +5797,7 @@ impl SettingsSection {
             SettingsSection::Browser => "4aade0e144617518",
             SettingsSection::Devices => "dd52aea15db9ef48",
             SettingsSection::Projects => "settings_projects",
+            SettingsSection::SourceControl => "d539069ef50b4453",
             SettingsSection::Worktrees => "643ce90b70e3e880",
             SettingsSection::ScheduledTasks => "settings_scheduled_tasks",
             SettingsSection::Connect => "connect",
@@ -13605,6 +13608,7 @@ fn t3_footer(
                         SettingsSection::Keybindings => self.ui_settings_keybindings(ui, ctx),
                             SettingsSection::Providers => self.ui_settings_providers(ui, ctx),
                         SettingsSection::Projects => self.ui_settings_projects(ui, ctx),
+                        SettingsSection::SourceControl => self.ui_settings_source_control(ui, ctx),
                         SettingsSection::Worktrees => self.ui_settings_worktrees(ui, ctx),
                         SettingsSection::ScheduledTasks => self.ui_settings_scheduled_tasks(ui, ctx),
                         SettingsSection::Access => self.ui_settings_access(ui, ctx),
@@ -17175,6 +17179,62 @@ fn cleanup_bytes(bytes: u64) -> String {
     /// the EAS/SimLock host editors describe device hosts this build has not
     /// got, so they are named gaps in PARITY-CHECKLIST.md rather than rows
     /// that would show a version they cannot install.
+    /// T3's Source control & issues page. Review guides is the row this build
+    /// backs: the server refuses to generate one unless `reviewGuidesEnabled`
+    /// is on, and its own refusal tells the reader to turn it on here, so
+    /// without this switch that message points at nothing. Host tokens are
+    /// read from the server's environment (`WORKBENCH_GITLAB_TOKEN__<host>`
+    /// and friends), not from `sourceControlHosts`, which nothing here reads;
+    /// the writing style and merge-method rows have no consumer either. Those
+    /// are named gaps in PARITY-CHECKLIST.md rather than fields that would
+    /// store a value no request uses.
+    fn ui_settings_source_control(&mut self, ui: &mut egui::Ui, ctx: &egui::Context) {
+        let pal = t3_theme::palette();
+        if self.server_settings.is_none() && self.settings_error.is_none() && !self.busy("settings")
+        {
+            self.fetch_server_settings(ctx);
+        }
+        ui.label(
+            RichText::new(self.tr("d539069ef50b4453"))
+                .font(t3_theme::medium(15.0))
+                .color(pal.text),
+        );
+        ui.add_space(10.0);
+        if let Some(error) = &self.settings_error {
+            ui.colored_label(
+                Color32::from_rgb(220, 38, 38),
+                format!("Could not read the server settings: {error}"),
+            );
+            ui.add_space(8.0);
+        }
+        let settings = self.server_settings.clone().unwrap_or(serde_json::Value::Null);
+        let ready = !self.busy("settings") && self.server_settings.is_some();
+        let mut guides = settings
+            .get("reviewGuidesEnabled")
+            .and_then(|value| value.as_bool())
+            .unwrap_or(false);
+        let guides_label = self.tr("1376d0133ea47960");
+        let guides_desc = self.tr("dbfe853f1c951250");
+        let changed = ui
+            .add_enabled(
+                ready,
+                egui::Checkbox::new(
+                    &mut guides,
+                    RichText::new(guides_label).size(type_scale::body()),
+                ),
+            )
+            .changed();
+        ui.add_space(1.0);
+        ui.label(
+            RichText::new(guides_desc.as_str())
+                .size(type_scale::caption())
+                .color(pal.text_muted),
+        );
+        if changed {
+            self.set_server_setting(ctx, "reviewGuidesEnabled", serde_json::Value::Bool(guides));
+        }
+    }
+
     fn ui_settings_devices(&mut self, ui: &mut egui::Ui, ctx: &egui::Context) {
         let pal = t3_theme::palette();
         if self.server_settings.is_none() && self.settings_error.is_none() && !self.busy("settings")

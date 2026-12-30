@@ -15224,6 +15224,83 @@ fn cleanup_bytes(bytes: u64) -> String {
     }
 
     /// One settings row: the label on the left, T3's switch on the right.
+    /// T3's `.settings-slider` control: an output box carrying the value and
+    /// its unit, then a range whose track is six pixels and fully rounded,
+    /// filled with the primary colour up to the thumb and muted at 22% after
+    /// it, under a sixteen-pixel thumb ringed in the primary colour. egui's
+    /// own Slider draws a bare handle with no rail, which reads as a broken
+    /// control rather than a style.
+    fn t3_slider(
+        ui: &mut egui::Ui,
+        value: &mut f32,
+        range: std::ops::RangeInclusive<f32>,
+        step: f32,
+        unit: &str,
+        decimals: usize,
+    ) -> bool {
+        let pal = t3_theme::palette();
+        let mut changed = false;
+        ui.horizontal(|ui| {
+            let text = format!("{:.*}{}", decimals, *value, unit);
+            let galley = ui.painter().layout_no_wrap(
+                text,
+                egui::FontId::monospace(11.0),
+                pal.text,
+            );
+            let box_size = egui::vec2(galley.size().x + 16.0, 22.0);
+            let (rect, _) = ui.allocate_exact_size(box_size, egui::Sense::hover());
+            ui.painter()
+                .rect_filled(rect, egui::CornerRadius::same(6), pal.card);
+            ui.painter().galley(
+                rect.center() - galley.size() / 2.0,
+                galley,
+                pal.text,
+            );
+            ui.add_space(8.0);
+            let (rect, response) = ui.allocate_exact_size(
+                egui::vec2(ui.available_width().clamp(120.0, 220.0), 24.0),
+                egui::Sense::click_and_drag(),
+            );
+            if (response.dragged() || response.clicked())
+                && let Some(pos) = response.interact_pointer_pos()
+            {
+                let fraction = ((pos.x - rect.left()) / rect.width()).clamp(0.0, 1.0);
+                let raw = *range.start() + fraction * (range.end() - range.start());
+                let snapped =
+                    ((raw / step).round() * step).clamp(*range.start(), *range.end());
+                if (snapped - *value).abs() > f32::EPSILON {
+                    *value = snapped;
+                    changed = true;
+                }
+            }
+            let fraction = ((*value - range.start()) / (range.end() - range.start()))
+                .clamp(0.0, 1.0);
+            let track = egui::Rect::from_center_size(
+                rect.center(),
+                egui::vec2(rect.width(), 6.0),
+            );
+            let radius = egui::CornerRadius::same(3);
+            ui.painter()
+                .rect_filled(track, radius, pal.text_muted.gamma_multiply(0.22));
+            let filled = egui::Rect::from_min_max(
+                track.min,
+                egui::pos2(track.left() + track.width() * fraction, track.bottom()),
+            );
+            ui.painter().rect_filled(filled, radius, pal.accent);
+            ui.painter().rect_stroke(
+                track,
+                radius,
+                egui::Stroke::new(1.0, pal.hairline.gamma_multiply(0.55)),
+                egui::StrokeKind::Inside,
+            );
+            let thumb = egui::pos2(track.left() + track.width() * fraction, track.center().y);
+            ui.painter().circle_filled(thumb, 8.0, pal.page);
+            ui.painter()
+                .circle_stroke(thumb, 8.0, egui::Stroke::new(2.0, pal.accent));
+        });
+        changed
+    }
+
     fn settings_switch_row(ui: &mut egui::Ui, label: &str, on: &mut bool) -> bool {
         let mut changed = false;
         ui.horizontal(|ui| {
@@ -16613,10 +16690,7 @@ fn cleanup_bytes(bytes: u64) -> String {
         ui.label(RichText::new(self.tr("8f3d078ad0b3d58a")).strong());
         ui.add_space(6.0);
         let mut contrast = self.desk.contrast;
-        if ui
-            .add(egui::Slider::new(&mut contrast, 0.0..=100.0).show_value(true))
-            .changed()
-        {
+        if Self::t3_slider(ui, &mut contrast, 0.0..=100.0, 5.0, "%", 0) {
             self.desk.contrast = contrast;
             t3_theme::set_contrast(contrast / 100.0);
             self.desk.save();
@@ -16650,10 +16724,7 @@ fn cleanup_bytes(bytes: u64) -> String {
         ui.label(RichText::new(self.tr("0652b727552bc684")).strong());
         ui.add_space(6.0);
         let mut glass = self.desk.glass_opacity;
-        if ui
-            .add(egui::Slider::new(&mut glass, 40.0..=100.0).show_value(true))
-            .changed()
-        {
+        if Self::t3_slider(ui, &mut glass, 40.0..=100.0, 5.0, "%", 0) {
             self.desk.glass_opacity = glass;
             t3_theme::set_glass_opacity(glass);
             self.desk.save();
@@ -16670,16 +16741,11 @@ fn cleanup_bytes(bytes: u64) -> String {
         // animation time, so menus and panels open at the speed it sets.
         ui.label(RichText::new(self.tr("a7bf434e6b31c8fd")).strong());
         ui.add_space(6.0);
-        ui.horizontal(|ui| {
-            let mut ms = self.desk.panel_animation_ms as f32;
-            if ui
-                .add(egui::Slider::new(&mut ms, 0.0..=400.0).step_by(25.0).suffix(" ms"))
-                .changed()
-            {
-                self.desk.panel_animation_ms = ms.round() as u32;
-                self.desk.save();
-            }
-        });
+        let mut ms = self.desk.panel_animation_ms as f32;
+        if Self::t3_slider(ui, &mut ms, 0.0..=400.0, 25.0, " ms", 0) {
+            self.desk.panel_animation_ms = ms.round() as u32;
+            self.desk.save();
+        }
         ui.add_space(2.0);
         ui.label(
             RichText::new(self.tr("d63c0bde4186681f"))

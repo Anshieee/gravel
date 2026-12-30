@@ -14606,7 +14606,7 @@ fn t3_footer(
         ui.add_space(14.0);
         if self.projects.is_empty() {
             ui.label(
-                RichText::new("No projects yet. Add one from the sidebar.")
+                RichText::new(self.tr("6392f9e0f61ae70c"))
                     .size(type_scale::meta())
                     .color(pal.text_muted),
             );
@@ -15043,7 +15043,7 @@ fn t3_footer(
         ui.separator();
         ui.add_space(12.0);
         if self.schedules.is_empty() {
-            ui.label(RichText::new("No scheduled tasks yet").strong());
+            ui.label(RichText::new(self.tr("66afbc53d179fdf9")).strong());
             ui.add_space(2.0);
             ui.label(
                 RichText::new("A task runs a prompt on a schedule, in a project checkout or a new worktree, and shows up in the sidebar as a thread when it runs.")
@@ -16737,7 +16737,7 @@ fn cleanup_bytes(bytes: u64) -> String {
         ui.add_space(4.0);
         if self.pairings.is_empty() {
             ui.label(
-                RichText::new("No pairing links are open.")
+                RichText::new(self.tr("d7b3a54919b1e460"))
                     .size(type_scale::small())
                     .color(pal.text_muted),
             );

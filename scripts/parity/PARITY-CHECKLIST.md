@@ -266,13 +266,21 @@ fill to the thumb, muted 22% after it, 1 px inset border, 16 px ringed thumb),
 chat width, sidebar row layout, effort display, composer context and thread
 details items. Each one changes the app rather than storing a flag.
 
+The theme picker is T3's, and stays. T3's own built-in themes are
+`T3_CHAT_THEME`, `GROVE_THEME`, `OCEAN_THEME`, `EMBER_THEME` and `IRIS_THEME`
+in `@t3tools/shared/themePalettes`, drawn by `ThemeLibrary` in
+`ThemeSettings.tsx`; the five chips on this page are those five themes with
+their own names, which T3 does not translate either. What T3 has beyond the
+chips - artwork, per-theme variants, importing a custom theme file - is not
+built here and is a named gap below.
+
 Rows this build had and T3 does not are deleted rather than left in English:
-**Type size** (Small / Default / Large), **Theme family** with the five family
-chips, and **Sidebar row layout** (Comfortable / Compact). Their names are kept
-here so nothing looks silently lost, and they stay in git history if they are
-wanted back; the appearance they set (type scale, family, row layout) keeps
-whatever value it last had, so nothing changes on screen for a reader who had
-already chosen one.
+**Type size** (Small / Default / Large) and **Sidebar row layout**
+(Comfortable / Compact). T3 has font sizes per surface (`Interface font size`,
+`Prompt font size`, `Code font size`, `Terminal font size` in
+`TypographySettings.tsx`), not one global scale, and it has no row-layout row
+(`SidebarNavigationSettings.tsx` only shows and hides nav entries). Their names
+are kept here so nothing looks silently lost and they stay in git history.
 
 Two divergences are kept, and only two, each because the build cannot be
 operated without it:

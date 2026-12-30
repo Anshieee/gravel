@@ -16837,6 +16837,22 @@ fn cleanup_bytes(bytes: u64) -> String {
         );
         ui.add_space(6.0);
         ui.add_space(14.0);
+        ui.label(RichText::new("Theme family").strong());
+        ui.add_space(6.0);
+        ui.horizontal_wrapped(|ui| {
+            for (index, label) in t3_theme::THEME_FAMILY_LABELS.iter().enumerate() {
+                let name = t3_theme::THEME_FAMILIES[index];
+                let selected = self.desk.theme_family == name;
+                if ui.selectable_label(selected, *label).clicked() {
+                    self.desk.theme_family = name.to_owned();
+                    t3_theme::set_theme_family(name);
+                    t3_theme::apply(ui.ctx(), &t3_theme::palette());
+                    self.desk.save();
+                }
+            }
+        });
+        ui.add_space(2.0);
+        ui.add_space(14.0);
         ui.label(RichText::new(self.tr("660d62a2c17be79f")).strong());
         ui.add_space(6.0);
         ui.horizontal(|ui| {

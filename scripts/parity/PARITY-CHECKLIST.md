@@ -192,6 +192,21 @@ page elsewhere), and our "Connect" page is not T3's "Environments" - it links
 the T3 Connect account and shows what that account can see, where T3 lists
 connected environments row by row.
 
+### Localization debt in the settings pages (measured, not typed)
+
+`scripts/parity/literal_sweep.py` counts English typed straight into the
+settings pages as Rust string literals. It is the half the catalogue check
+cannot see: a key that resolves in eleven locales is fine, a sentence that
+never reaches a locale renders in English on a German page and no test fails.
+Today the sweep reports **78** such literals.
+
+The rule for closing them, in order: where the row exists in T3, its copy is
+already keyed, so the fix is to draw T3's key instead of our sentence; where
+the sentence is our own explanation of this build and T3 has no such row, the
+fix is to delete the sentence rather than keep English on a translated page.
+Inventing a key for our own prose is not an option - the catalogue only carries
+T3's own translations.
+
 ### Threads page (landed run 51, all five groups)
 
 `ThreadsSettingsPanel`'s five groups, each control writing through

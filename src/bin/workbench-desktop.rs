@@ -13347,7 +13347,7 @@ fn t3_footer(
             if self.selected_thread.is_some() {
                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                     if ui
-                        .add(egui::Button::new(RichText::new("Refresh").size(type_scale::small())).frame(false))
+                        .add(egui::Button::new(RichText::new(self.tr("893bb44a7b9c9094")).size(type_scale::small())).frame(false))
                         .clicked()
                         && let Some(thread_id) = self.selected_thread
                     {
@@ -19062,19 +19062,13 @@ fn shortcut_is_wired(command: &str) -> bool {
                 .font(t3_theme::medium(15.0))
                 .color(pal.text),
         );
-        ui.add_space(4.0);
-        ui.label(
-            RichText::new("The server, its host and its live descendant processes, sampled on demand.")
-                .size(type_scale::small())
-                .color(pal.text_muted),
-        );
         ui.add_space(8.0);
         if !self.diagnostics_fetched {
             self.diagnostics_fetched = true;
             self.fetch_diagnostics(ctx);
         }
         if ui
-            .add(egui::Button::new(RichText::new("Refresh").size(type_scale::small())))
+            .add(egui::Button::new(RichText::new(self.tr("893bb44a7b9c9094")).size(type_scale::small())))
             .clicked()
         {
             self.fetch_diagnostics(ctx);
@@ -19156,7 +19150,7 @@ fn shortcut_is_wired(command: &str) -> bool {
         if processes.is_empty() {
             ui.add_space(6.0);
             ui.label(
-                RichText::new("No descendant processes are running.")
+                RichText::new(self.tr("c46e85ad555813b3"))
                     .size(type_scale::body())
                     .color(pal.text_muted),
             );

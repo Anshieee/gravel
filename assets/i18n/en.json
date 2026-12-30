@@ -188,6 +188,7 @@
   "browse_folders": "Browse folders",
   "browser": "Browser",
   "c3f360650bc87130": "Auto-settle",
+  "c46e85ad555813b3": "No live descendant processes found.",
   "c799dfbe897ec20c": "Queue follow-ups while the agent runs or steer the current run. Press {modifier} + Shift + Enter to do the opposite for one message.",
   "c7dc5fc7033b8b8f": "Branches",
   "c9b52596d9e065c0": "Skip",

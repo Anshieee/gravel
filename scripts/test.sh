@@ -12,7 +12,10 @@ cd "$(dirname "$0")/.."
 # core on a loaded box: the spawn itself fails, and the same test passes alone
 # and in a quieter run. Four threads keeps the suite fast (8s against 14s) and
 # stops the collision. Override with T3_TEST_THREADS.
-THREADS=${T3_TEST_THREADS:-4}
+# Four was still too many: in run 54 forge::tests::issues_via_fake_gh failed to
+# start its fake `gh` under a four-thread run and passed alone in 0.01s. Two
+# cores, two threads - the same reasoning the http half already follows.
+THREADS=${T3_TEST_THREADS:-2}
 # The integration tests are the ones that talk over websockets and spawn
 # shells, and on this 2-core host four of them at once starve each other:
 # terminal_multiple_ids_run_isolated_shells_over_websocket failed on its 30s

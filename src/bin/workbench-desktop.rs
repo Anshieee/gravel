@@ -13707,7 +13707,7 @@ fn t3_footer(
         });
         ui.add_space(4.0);
         ui.label(
-            RichText::new("Order of projects in the sidebar project picker and command palette.")
+            RichText::new(self.tr("609da998ca13521e"))
                 .size(type_scale::small())
                 .color(pal.text_muted),
         );
@@ -13729,7 +13729,7 @@ fn t3_footer(
         }
         ui.add_space(2.0);
         ui.label(
-            RichText::new("Ask before unpinning a thread from the pinned section.")
+            RichText::new(self.tr("e815f49e5abedcfd"))
                 .size(type_scale::label())
                 .color(pal.text_muted),
         );
@@ -13747,7 +13747,7 @@ fn t3_footer(
         }
         ui.add_space(2.0);
         ui.label(
-            RichText::new("Require a second click on the inline archive action before a thread is archived.")
+            RichText::new(self.tr("41210f99adeeba78"))
                 .size(type_scale::label())
                 .color(pal.text_muted),
         );
@@ -13832,7 +13832,7 @@ fn t3_footer(
         });
         ui.add_space(4.0);
         ui.label(
-            RichText::new("System default follows your browser or OS clock preference.")
+            RichText::new(self.tr("b9ebecdb8db71466"))
                 .size(type_scale::small())
                 .color(pal.text_muted),
         );
@@ -13888,7 +13888,7 @@ fn t3_footer(
             if !self.desk.hidden_nav_entries.is_empty()
                 && ui
                     .add(
-                        egui::Button::new(RichText::new("Show all").size(type_scale::small()))
+                        egui::Button::new(RichText::new(self.tr("74f2a3cac928b01b")).size(type_scale::small()))
                             .fill(Color32::TRANSPARENT)
                             .stroke(egui::Stroke::NONE),
                     )
@@ -14452,7 +14452,7 @@ fn t3_footer(
         );
         ui.add_space(4.0);
         ui.label(
-            RichText::new("Choose a project to manage its name, icon, checkouts and actions.")
+            RichText::new(self.tr("8e312c92e9aaa529"))
                 .size(type_scale::small())
                 .color(pal.text_muted),
         );
@@ -14476,10 +14476,10 @@ fn t3_footer(
             ui.add_space(8.0);
             // T3's Danger section, same wording, same destructive-outline
             // shape: the button never deletes on its own, it opens the confirm.
-            ui.label(RichText::new("Danger").strong());
+            ui.label(RichText::new(self.tr("49acdb7e15af8e7b")).strong());
             ui.add_space(2.0);
             ui.label(
-                RichText::new("Deletes the project entry and its threads. Files on disk are not touched.")
+                RichText::new(self.tr("d179fae673996bf1"))
                     .size(type_scale::small())
                     .color(pal.text_muted),
             );
@@ -14488,7 +14488,7 @@ fn t3_footer(
             let remove = ui.add_enabled(
                 !busy,
                 egui::Button::new(
-                    RichText::new("Remove project")
+                    RichText::new(self.tr("006696ad3b4cd3fd"))
                         .size(type_scale::meta())
                         .color(Color32::from_rgb(185, 28, 28)),
                 )
@@ -14539,7 +14539,7 @@ fn t3_footer(
             .default_width(300.0)
             .open(&mut open)
             .show(ctx, |ui| {
-                ui.label(RichText::new("Provider").size(type_scale::small()).color(pal.text_muted));
+                ui.label(RichText::new(self.tr("f6ee86dff72ea9ff")).size(type_scale::small()).color(pal.text_muted));
                 // T3 lists providers in a menu. Drawn as a column here the
                 // eleven rows pushed the window past the top of the screen, so
                 // the list is a dropdown and the window keeps its height.
@@ -14628,7 +14628,7 @@ fn t3_footer(
                     self.settings_provider = provider_id;
                 }
                 ui.add_space(6.0);
-                ui.label(RichText::new("Model").size(type_scale::small()).color(pal.text_muted));
+                ui.label(RichText::new(self.tr("8257030da7a4ad4e")).size(type_scale::small()).color(pal.text_muted));
                 // An account runs its driver's models, so the list comes from
                 // the driver the chosen account belongs to.
                 let driver_id = self
@@ -14671,16 +14671,17 @@ fn t3_footer(
                     }
                 }
                 ui.add_space(4.0);
+                let provider_default_hint = self.tr("1327f20ad8a52cb1");
                 ui.add(
                     egui::TextEdit::singleline(&mut self.settings_model)
                         .id_salt("picker_model")
-                        .hint_text("Provider default")
+                        .hint_text(provider_default_hint)
                         .desired_width(f32::INFINITY),
                 );
                 // T3 puts the model's reasoning levels in a column under the
                 // header that names it; the server accepts exactly these four.
                 ui.add_space(6.0);
-                ui.label(RichText::new("Effort").size(type_scale::small()).color(pal.text_muted));
+                ui.label(RichText::new(self.tr("3fbd7249c987df12")).size(type_scale::small()).color(pal.text_muted));
                 ui.horizontal_wrapped(|ui| {
                     for (value, label) in [
                         ("", "Default"),
@@ -14776,7 +14777,7 @@ fn t3_footer(
                     let remove = ui.add_enabled(
                         !busy,
                         egui::Button::new(
-                            RichText::new("Remove project")
+                            RichText::new(self.tr("006696ad3b4cd3fd"))
                                 .size(type_scale::meta())
                                 .color(Color32::from_rgb(185, 28, 28)),
                         )
@@ -14817,7 +14818,7 @@ fn t3_footer(
         if ui
             .add_enabled(
                 !self.busy("schedules"),
-                egui::Button::new(RichText::new("Refresh").size(type_scale::meta())),
+                egui::Button::new(RichText::new(self.tr("893bb44a7b9c9094")).size(type_scale::meta())),
             )
             .clicked()
         {
@@ -14832,7 +14833,7 @@ fn t3_footer(
             ui.add_space(8.0);
         }
         // Creating one, from the app rather than from curl.
-        ui.label(RichText::new("New task").strong());
+        ui.label(RichText::new(self.tr("0bb229440fb631b5")).strong());
         ui.add_space(4.0);
         ui.horizontal(|ui| {
             let selected = self
@@ -14872,7 +14873,7 @@ fn t3_footer(
         if ui
             .add_enabled(
                 thread_id.is_some() && !prompt.is_empty() && !self.busy("schedule_create"),
-                egui::Button::new(RichText::new("Create task").size(type_scale::meta())),
+                egui::Button::new(RichText::new(self.tr("732147fca729ea83")).size(type_scale::meta())),
             )
             .clicked()
         {
@@ -15159,7 +15160,7 @@ fn t3_footer(
             .unwrap_or(false);
         let before = guest_links;
         ui.add_enabled_ui(!self.busy("settings") && self.server_settings.is_some(), |ui| {
-            ui.checkbox(&mut guest_links, RichText::new("Guest links").size(type_scale::body()));
+            ui.checkbox(&mut guest_links, RichText::new(self.tr("8d64869059ad6f90")).size(type_scale::body()));
         });
         ui.add_space(2.0);
         ui.label(
@@ -15725,7 +15726,7 @@ fn cleanup_bytes(bytes: u64) -> String {
         ui.add_space(12.0);
 
         ui.label(
-            RichText::new("MCP servers")
+            RichText::new(self.tr("66029954dc3532cb"))
                 .size(type_scale::body())
                 .color(pal.text),
         );
@@ -15909,7 +15910,7 @@ fn cleanup_bytes(bytes: u64) -> String {
 
         ui.add_space(12.0);
         ui.label(
-            RichText::new("Skills")
+            RichText::new(self.tr("3625049ca3119da9"))
                 .size(type_scale::body())
                 .color(pal.text),
         );
@@ -16033,7 +16034,7 @@ fn cleanup_bytes(bytes: u64) -> String {
         .open(&mut open)
         .show(ctx, |ui| {
             ui.label(
-                RichText::new("Name")
+                RichText::new(self.tr("4614a422f1430cd7"))
                     .font(t3_theme::medium(13.0))
                     .color(pal.text),
             );
@@ -16062,7 +16063,7 @@ fn cleanup_bytes(bytes: u64) -> String {
             ui.add_space(8.0);
             if form.kind == "http" {
                 ui.label(
-                    RichText::new("URL")
+                    RichText::new(self.tr("6e7f53f8debf9323"))
                         .font(t3_theme::medium(13.0))
                         .color(pal.text),
                 );
@@ -16073,7 +16074,7 @@ fn cleanup_bytes(bytes: u64) -> String {
                 );
             } else {
                 ui.label(
-                    RichText::new("Command")
+                    RichText::new(self.tr("812f4df4864ba0f4"))
                         .font(t3_theme::medium(13.0))
                         .color(pal.text),
                 );
@@ -16084,7 +16085,7 @@ fn cleanup_bytes(bytes: u64) -> String {
                 );
                 ui.add_space(8.0);
                 ui.label(
-                    RichText::new("Arguments")
+                    RichText::new(self.tr("f01602eaa3509e7f"))
                         .font(t3_theme::medium(13.0))
                         .color(pal.text),
                 );
@@ -16242,7 +16243,7 @@ fn cleanup_bytes(bytes: u64) -> String {
             if ui
                 .add_enabled(
                     !self.busy("connect"),
-                    egui::Button::new(RichText::new("Refresh").size(type_scale::meta())),
+                    egui::Button::new(RichText::new(self.tr("893bb44a7b9c9094")).size(type_scale::meta())),
                 )
                 .clicked()
             {
@@ -16349,7 +16350,7 @@ fn cleanup_bytes(bytes: u64) -> String {
         }
         ui.add_space(12.0);
 
-        ui.label(RichText::new("Preferences").strong());
+        ui.label(RichText::new(self.tr("aba29d437ae25c42")).strong());
         ui.add_space(4.0);
         let mut publish = link
             .get("publishAgentActivity")
@@ -16363,11 +16364,11 @@ fn cleanup_bytes(bytes: u64) -> String {
         ui.add_enabled_ui(!self.busy("connect") && self.connect_link.is_some(), |ui| {
             ui.checkbox(
                 &mut publish,
-                RichText::new("Publish agent activity").size(type_scale::meta()),
+                RichText::new(self.tr("33a5b339776a29de")).size(type_scale::meta()),
             );
             ui.checkbox(
                 &mut hold,
-                RichText::new("Hold webhooks while offline").size(type_scale::meta()),
+                RichText::new(self.tr("8ff171e5aaff7018")).size(type_scale::meta()),
             );
         });
         if (publish, hold) != (was_publish, was_hold) {
@@ -16446,7 +16447,7 @@ fn cleanup_bytes(bytes: u64) -> String {
             if ui
                 .add_enabled(
                     !self.busy("access"),
-                    egui::Button::new(RichText::new("Refresh").size(type_scale::meta())),
+                    egui::Button::new(RichText::new(self.tr("893bb44a7b9c9094")).size(type_scale::meta())),
                 )
                 .clicked()
             {
@@ -16462,7 +16463,7 @@ fn cleanup_bytes(bytes: u64) -> String {
             ui.add_space(8.0);
         }
 
-        ui.label(RichText::new("Devices").strong());
+        ui.label(RichText::new(self.tr("dd52aea15db9ef48")).strong());
         ui.add_space(4.0);
         if self.devices.is_empty() {
             ui.label(
@@ -16488,7 +16489,7 @@ fn cleanup_bytes(bytes: u64) -> String {
                     if ui
                         .add_enabled(
                             !self.busy("revoke_device"),
-                            egui::Button::new(RichText::new("Revoke").size(type_scale::small())),
+                            egui::Button::new(RichText::new(self.tr("224e9839195b63b2")).size(type_scale::small())),
                         )
                         .clicked()
                     {
@@ -16534,7 +16535,7 @@ fn cleanup_bytes(bytes: u64) -> String {
                     if ui
                         .add_enabled(
                             !self.busy("revoke_pairing"),
-                            egui::Button::new(RichText::new("Revoke").size(type_scale::small())),
+                            egui::Button::new(RichText::new(self.tr("224e9839195b63b2")).size(type_scale::small())),
                         )
                         .clicked()
                     {
@@ -16557,7 +16558,7 @@ fn cleanup_bytes(bytes: u64) -> String {
         ui.label(RichText::new("Create a pairing link").strong());
         ui.add_space(4.0);
         ui.horizontal(|ui| {
-            ui.label(RichText::new("Label").size(type_scale::meta()).color(pal.text));
+            ui.label(RichText::new(self.tr("b4f559305d53abfa")).size(type_scale::meta()).color(pal.text));
             ui.add(
                 egui::TextEdit::singleline(&mut self.pairing_label)
                     .desired_width(180.0)
@@ -16579,7 +16580,7 @@ fn cleanup_bytes(bytes: u64) -> String {
             if ui
                 .add_enabled(
                     !label.is_empty() && !self.busy("issue_pairing"),
-                    egui::Button::new(RichText::new("Create link").size(type_scale::meta())),
+                    egui::Button::new(RichText::new(self.tr("ec5e89ce54bc1048")).size(type_scale::meta())),
                 )
                 .clicked()
             {
@@ -16609,7 +16610,7 @@ fn cleanup_bytes(bytes: u64) -> String {
         ui.add_space(10.0);
         // T3's first Appearance row: contrast, 0..100, neutral at 50. It moves
         // the palette itself, so borders and muted ink change everywhere.
-        ui.label(RichText::new("Contrast").strong());
+        ui.label(RichText::new(self.tr("8f3d078ad0b3d58a")).strong());
         ui.add_space(6.0);
         let mut contrast = self.desk.contrast;
         if ui
@@ -16622,7 +16623,7 @@ fn cleanup_bytes(bytes: u64) -> String {
         }
         ui.add_space(2.0);
         ui.label(
-            RichText::new("Adjust the contrast of colors and borders across the interface.")
+            RichText::new(self.tr("409e93ab18470e6c"))
                 .size(type_scale::label())
                 .color(pal.text_muted),
         );
@@ -16646,7 +16647,7 @@ fn cleanup_bytes(bytes: u64) -> String {
                 .color(pal.text_muted),
         );
         ui.add_space(14.0);
-        ui.label(RichText::new("Glass opacity").strong());
+        ui.label(RichText::new(self.tr("0652b727552bc684")).strong());
         ui.add_space(6.0);
         let mut glass = self.desk.glass_opacity;
         if ui
@@ -16659,7 +16660,7 @@ fn cleanup_bytes(bytes: u64) -> String {
         }
         ui.add_space(2.0);
         ui.label(
-            RichText::new("Higher values make menus, dialogs, and the composer more solid.")
+            RichText::new(self.tr("1ec7e7bb272d81c4"))
                 .size(type_scale::label())
                 .color(pal.text_muted),
         );
@@ -16667,7 +16668,7 @@ fn cleanup_bytes(bytes: u64) -> String {
         // T3's row pairs the slider with a "N ms" readout and a live preview;
         // the preview here is the readout, and the effect is egui's own
         // animation time, so menus and panels open at the speed it sets.
-        ui.label(RichText::new("Panel animation duration").strong());
+        ui.label(RichText::new(self.tr("a7bf434e6b31c8fd")).strong());
         ui.add_space(6.0);
         ui.horizontal(|ui| {
             let mut ms = self.desk.panel_animation_ms as f32;
@@ -16681,7 +16682,7 @@ fn cleanup_bytes(bytes: u64) -> String {
         });
         ui.add_space(2.0);
         ui.label(
-            RichText::new("Set how fast panels open and close.")
+            RichText::new(self.tr("d63c0bde4186681f"))
                 .size(type_scale::label())
                 .color(pal.text_muted),
         );
@@ -16707,7 +16708,7 @@ fn cleanup_bytes(bytes: u64) -> String {
                 .color(pal.text_muted),
         );
         ui.add_space(14.0);
-        ui.label(RichText::new("Theme").strong());
+        ui.label(RichText::new(self.tr("660d62a2c17be79f")).strong());
         ui.add_space(6.0);
         ui.horizontal(|ui| {
             for (label, mode) in [("Light", "light"), ("Dark", "dark"), ("System", "system")] {
@@ -16736,7 +16737,7 @@ fn cleanup_bytes(bytes: u64) -> String {
                 .color(pal.text_muted),
         );
         ui.add_space(14.0);
-        ui.label(RichText::new("Chat width").strong());
+        ui.label(RichText::new(self.tr("32c32aa9d218981f")).strong());
         ui.add_space(6.0);
         ui.horizontal(|ui| {
             for (value, label) in [("comfortable", "Comfortable"), ("wide", "Wide")] {
@@ -16766,7 +16767,7 @@ fn cleanup_bytes(bytes: u64) -> String {
         let compact = self.desk.sidebar_row_layout == "compact";
         ui.horizontal(|ui| {
             if ui
-                .selectable_label(!compact, RichText::new("Comfortable").size(type_scale::meta()))
+                .selectable_label(!compact, RichText::new(self.tr("fa19d6dfe885a810")).size(type_scale::meta()))
                 .clicked()
                 && compact
             {
@@ -16774,7 +16775,7 @@ fn cleanup_bytes(bytes: u64) -> String {
                 self.desk.save();
             }
             if ui
-                .selectable_label(compact, RichText::new("Compact").size(type_scale::meta()))
+                .selectable_label(compact, RichText::new(self.tr("5f99025eb98f010d")).size(type_scale::meta()))
                 .clicked()
                 && !compact
             {
@@ -16790,12 +16791,12 @@ fn cleanup_bytes(bytes: u64) -> String {
         );
         ui.add_space(14.0);
         // Upstream Appearance > `effort-display`.
-        ui.label(RichText::new("Effort display").strong());
+        ui.label(RichText::new(self.tr("ed11c79aa6b8865d")).strong());
         ui.add_space(6.0);
         let bars = self.desk.effort_display == "bars";
         ui.horizontal(|ui| {
             if ui
-                .selectable_label(!bars, RichText::new("Label").size(type_scale::meta()))
+                .selectable_label(!bars, RichText::new(self.tr("b4f559305d53abfa")).size(type_scale::meta()))
                 .clicked()
                 && bars
             {
@@ -16803,7 +16804,7 @@ fn cleanup_bytes(bytes: u64) -> String {
                 self.desk.save();
             }
             if ui
-                .selectable_label(bars, RichText::new("Bars").size(type_scale::meta()))
+                .selectable_label(bars, RichText::new(self.tr("355a2fee28a2a337")).size(type_scale::meta()))
                 .clicked()
                 && !bars
             {
@@ -16819,13 +16820,13 @@ fn cleanup_bytes(bytes: u64) -> String {
         );
         ui.add_space(14.0);
         // Upstream Appearance > `thread-details-items`.
-        ui.label(RichText::new("Advanced").strong());
+        ui.label(RichText::new(self.tr("18c4c0ec6803e392")).strong());
         ui.add_space(6.0);
         let mut strip = self.desk.persist_composer_context_strip;
         if ui
             .checkbox(
                 &mut strip,
-                RichText::new("Keep composer context visible in active threads").size(type_scale::meta()),
+                RichText::new(self.tr("b5b841f1f227da08")).size(type_scale::meta()),
             )
             .changed()
         {
@@ -16834,12 +16835,12 @@ fn cleanup_bytes(bytes: u64) -> String {
         }
         ui.add_space(2.0);
         ui.label(
-            RichText::new("Keep branch and worktree controls below the composer after a thread starts.")
+            RichText::new(self.tr("505798f02721ab9f"))
                 .size(type_scale::label())
                 .color(pal.text_muted),
         );
         ui.add_space(14.0);
-        ui.label(RichText::new("Thread details").strong());
+        ui.label(RichText::new(self.tr("3ed9c97f8d57c3ee")).strong());
         ui.add_space(6.0);
         for (item, label) in [
             ("project", "Project"),
@@ -16884,7 +16885,7 @@ fn cleanup_bytes(bytes: u64) -> String {
         );
         ui.add_space(10.0);
         // Upstream `sendShortcut` lives on the Chat page.
-        ui.label(RichText::new("Send shortcut").strong());
+        ui.label(RichText::new(self.tr("707775b217e0ff0b")).strong());
         ui.add_space(6.0);
         let current = send_shortcut_label(&self.desk.send_shortcut).to_string();
         ui.horizontal(|ui| {
@@ -16907,14 +16908,14 @@ fn cleanup_bytes(bytes: u64) -> String {
         });
         ui.add_space(4.0);
         ui.label(
-            RichText::new("Choose when Enter sends a prompt or inserts a new line")
+            RichText::new(self.tr("eeaf7e17a6924e98"))
                 .size(type_scale::small())
                 .color(pal.text_muted),
         );
         ui.add_space(14.0);
         // Upstream `followUpBehavior`, its own Follow-ups section on the Chat
         // page: what a send does while the agent is still running.
-        ui.label(RichText::new("Follow-ups").strong());
+        ui.label(RichText::new(self.tr("35e215c75ee4d42c")).strong());
         ui.add_space(6.0);
         let follow_up_label = if self.desk.follow_up_behavior == "queue" {
             "Queue"
@@ -16946,7 +16947,7 @@ fn cleanup_bytes(bytes: u64) -> String {
             .color(pal.text_muted),
         );
         ui.add_space(14.0);
-        ui.label(RichText::new("Composer").strong());
+        ui.label(RichText::new(self.tr("f5293dc1049d47c1")).strong());
         ui.add_space(6.0);
         let mut skills_in_slash = self.desk.skills_in_slash_menu;
         if ui
@@ -16961,12 +16962,12 @@ fn cleanup_bytes(bytes: u64) -> String {
         }
         ui.add_space(2.0);
         ui.label(
-            RichText::new("Also include skills in the / command menu. Skills always appear when you type $.")
+            RichText::new(self.tr("67684646fd3d0740"))
                 .size(type_scale::small())
                 .color(pal.text_muted),
         );
         ui.add_space(14.0);
-        ui.label(RichText::new("Activity").strong());
+        ui.label(RichText::new(self.tr("3a02a2fef4bc8115")).strong());
         ui.add_space(6.0);
         ui.horizontal(|ui| {
             for (label, value) in [("Show all", "show_all"), ("Hide all", "hide_all")] {
@@ -17934,7 +17935,7 @@ fn shortcut_is_wired(command: &str) -> bool {
                 );
                 ui.add_space(8.0);
                 ui.label(
-                    RichText::new("Label")
+                    RichText::new(self.tr("b4f559305d53abfa"))
                         .font(t3_theme::medium(13.0))
                         .color(pal.text),
                 );
@@ -17945,7 +17946,7 @@ fn shortcut_is_wired(command: &str) -> bool {
                 );
                 ui.add_space(10.0);
                 ui.label(
-                    RichText::new("Environment")
+                    RichText::new(self.tr("276c164b589875ce"))
                         .font(t3_theme::medium(13.0))
                         .color(pal.text),
                 );
@@ -18085,7 +18086,7 @@ fn shortcut_is_wired(command: &str) -> bool {
                 match draft.step {
                     0 => {
                         ui.label(
-                            RichText::new("Provider")
+                            RichText::new(self.tr("f6ee86dff72ea9ff"))
                                 .font(t3_theme::medium(13.0))
                                 .color(pal.text),
                         );
@@ -18111,12 +18112,12 @@ fn shortcut_is_wired(command: &str) -> bool {
                     }
                     1 => {
                         ui.label(
-                            RichText::new("Label")
+                            RichText::new(self.tr("b4f559305d53abfa"))
                                 .font(t3_theme::medium(13.0))
                                 .color(pal.text),
                         );
                         ui.label(
-                            RichText::new("Shown in the provider list.")
+                            RichText::new(self.tr("100e99f08fd3ab4b"))
                                 .size(type_scale::caption())
                                 .color(pal.text_muted),
                         );
@@ -18127,7 +18128,7 @@ fn shortcut_is_wired(command: &str) -> bool {
                         );
                         ui.add_space(8.0);
                         ui.label(
-                            RichText::new("Instance ID")
+                            RichText::new(self.tr("e628a0c1626b11b1"))
                                 .font(t3_theme::medium(13.0))
                                 .color(pal.text),
                         );
@@ -18155,7 +18156,7 @@ fn shortcut_is_wired(command: &str) -> bool {
                         );
                         ui.add_space(10.0);
                         ui.label(
-                            RichText::new("Environment")
+                            RichText::new(self.tr("276c164b589875ce"))
                                 .font(t3_theme::medium(13.0))
                                 .color(pal.text),
                         );
@@ -18216,7 +18217,7 @@ fn shortcut_is_wired(command: &str) -> bool {
                         match created {
                             Some(id) => {
                                 ui.label(
-                                    RichText::new("Account")
+                                    RichText::new(self.tr("fc4d22d805be5987"))
                                         .font(t3_theme::medium(13.0))
                                         .color(pal.text),
                                 );

@@ -15440,90 +15440,68 @@ fn cleanup_bytes(bytes: u64) -> String {
             .and_then(|value| value.as_array())
             .cloned()
             .unwrap_or_default();
+        // T3's SnoozePresetsRow: each row is the preset's own preview line and
+        // an icon-sm ghost-muted X whose aria-label names the option, not a
+        // text "Remove" button. The row's group label carries the same number.
         let mut remove: Option<usize> = None;
         for (index, preset) in presets.iter().enumerate() {
             let text = self.snooze_preset_label(preset);
-            ui.horizontal(|ui| {
-                let width = ui.available_width();
-                ui.allocate_ui_with_layout(
-                    egui::vec2((width - 90.0).max(120.0), 22.0),
-                    egui::Layout::left_to_right(egui::Align::Center),
-                    |ui| {
-                        ui.label(RichText::new(text).size(type_scale::body()));
-                    },
-                );
-                if ui
-                    .add_enabled(
-                        enabled && presets.len() > 1,
-                        egui::Button::new(RichText::new("Remove").size(type_scale::small())),
-                    )
-                    .clicked()
-                {
-                    remove = Some(index);
-                }
+            let number = (index + 1).to_string();
+            let group_label = self.tr("82d83c6a4bb63a77").replace("{number}", &number);
+            let remove_label = self.tr("278d44d3935722d1").replace("{number}", &number);
+            ui.push_id(("snooze-option", index), |ui| {
+                ui.horizontal(|ui| {
+                    let width = ui.available_width();
+                    ui.allocate_ui_with_layout(
+                        egui::vec2((width - 34.0).max(120.0), 22.0),
+                        egui::Layout::left_to_right(egui::Align::Center),
+                        |ui| {
+                            ui.label(RichText::new(text).size(type_scale::body()))
+                                .on_hover_text(&group_label);
+                        },
+                    );
+                    let response = ui
+                        .add_enabled(
+                            enabled && presets.len() > 1,
+                            egui::Button::new(
+                                RichText::new("\u{00d7}")
+                                    .size(type_scale::lead())
+                                    .color(pal.text_muted),
+                            )
+                            .frame(false)
+                            .min_size(egui::vec2(24.0, 24.0)),
+                        )
+                        .on_hover_text(&remove_label);
+                    if response.clicked() {
+                        remove = Some(index);
+                    }
+                });
             });
         }
         ui.add_space(4.0);
-        ui.horizontal(|ui| {
-            let in_label = if self.threads_kind_at { "At" } else { "In" };
-            if ui
-                .add_enabled(
-                    enabled,
-                    egui::Button::new(RichText::new(in_label).size(type_scale::small())),
-                )
-
-                .clicked()
-            {
-                self.threads_kind_at = !self.threads_kind_at;
-            }
-            if self.threads_kind_at {
-                ui.add_enabled(
-                    enabled,
-                    egui::TextEdit::singleline(&mut self.threads_day)
-                        .desired_width(90.0)
-                        .hint_text("tomorrow"),
-                );
-                ui.add_enabled(
-                    enabled,
-                    egui::TextEdit::singleline(&mut self.threads_time)
-                        .desired_width(70.0)
-                        .hint_text("09:00"),
-                );
-            } else {
-                ui.add_enabled(
-                    enabled,
-                    egui::TextEdit::singleline(&mut self.threads_minutes)
-                        .desired_width(80.0)
-                        .hint_text("Minutes"),
-                );
-            }
-            if ui
-                .add_enabled(
-                    enabled && presets.len() < 8,
-                    egui::Button::new(
-                        RichText::new(workbench::i18n::t(self.locale, "61c679fe5bf0e3ee"))
-                            .size(type_scale::small()),
-                    ),
-                )
-                .clicked()
-            {
-                let mut next = presets.clone();
-                if self.threads_kind_at {
-                    next.push(serde_json::json!({
-                        "kind": "at",
-                        "day": self.threads_day.trim(),
-                        "time": self.threads_time.trim(),
-                    }));
-                } else if let Ok(minutes) = self.threads_minutes.trim().parse::<i64>() {
-                    if (1..=43_200).contains(&minutes) {
-                        next.push(serde_json::json!({ "kind": "after", "minutes": minutes }));
-                    }
-                }
-                if next.len() > presets.len() {
-                    writes.push(("snoozePresets", serde_json::Value::Array(next)));
-                }
-            }
-        });
+        if ui
+            .add_enabled(
+                enabled && presets.len() < 8,
+                egui::Button::new(
+                    RichText::new(workbench::i18n::t(self.locale, "61c679fe5bf0e3ee"))
+                        .size(type_scale::small()),
+                ),
+            )
+            .clicked()
+        {
+            // T3 appends the next unused option from its own defaults.
+            let used: Vec<i64> = presets
+                .iter()
+                .filter_map(|preset| preset.get("minutes").and_then(|value| value.as_i64()))
+                .collect();
+            let minutes = [30i64, 60, 180, 480, 1440, 2880, 10_080]
+                .into_iter()
+                .find(|candidate| !used.contains(candidate))
+                .unwrap_or(1440);
+            let mut next = presets.clone();
+            next.push(serde_json::json!({ "kind": "after", "minutes": minutes }));
+            writes.push(("snoozePresets", serde_json::Value::Array(next)));
+        }
         if let Some(index) = remove {
             let mut next = presets.clone();
             next.remove(index);

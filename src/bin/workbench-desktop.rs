@@ -16836,21 +16836,6 @@ fn cleanup_bytes(bytes: u64) -> String {
                 .color(pal.text),
         );
         ui.add_space(6.0);
-        ui.label(RichText::new("Theme family").strong());
-        ui.add_space(6.0);
-        ui.horizontal_wrapped(|ui| {
-            for (index, label) in t3_theme::THEME_FAMILY_LABELS.iter().enumerate() {
-                let name = t3_theme::THEME_FAMILIES[index];
-                let selected = self.desk.theme_family == name;
-                if ui.selectable_label(selected, *label).clicked() {
-                    self.desk.theme_family = name.to_owned();
-                    t3_theme::set_theme_family(name);
-                    t3_theme::apply(ui.ctx(), &t3_theme::palette());
-                    self.desk.save();
-                }
-            }
-        });
-        ui.add_space(2.0);
         ui.add_space(14.0);
         ui.label(RichText::new(self.tr("660d62a2c17be79f")).strong());
         ui.add_space(6.0);
@@ -16899,20 +16884,6 @@ fn cleanup_bytes(bytes: u64) -> String {
                 .size(type_scale::label())
                 .color(pal.text_muted),
         );
-        ui.add_space(14.0);
-        ui.label(RichText::new("Type size").strong());
-        ui.add_space(6.0);
-        ui.horizontal(|ui| {
-            for (label, percent) in [("Small", 90u32), ("Default", 100u32), ("Large", 110u32)] {
-                let selected = self.desk.type_scale_percent == percent;
-                if ui.selectable_label(selected, label).clicked() {
-                    self.desk.type_scale_percent = percent;
-                    t3_theme::set_type_scale_percent(percent);
-                    self.desk.save();
-                }
-            }
-        });
-        ui.add_space(2.0);
         ui.add_space(14.0);
         ui.label(RichText::new(self.tr("0652b727552bc684")).strong());
         ui.add_space(6.0);
@@ -16968,35 +16939,6 @@ fn cleanup_bytes(bytes: u64) -> String {
             )
             .size(type_scale::body())
             .color(pal.text_muted),
-        );
-        ui.add_space(14.0);
-        // Upstream Appearance > `sidebar-row-layout`.
-        ui.label(RichText::new("Sidebar row layout").strong());
-        ui.add_space(6.0);
-        let compact = self.desk.sidebar_row_layout == "compact";
-        ui.horizontal(|ui| {
-            if ui
-                .selectable_label(!compact, RichText::new(self.tr("fa19d6dfe885a810")).size(type_scale::meta()))
-                .clicked()
-                && compact
-            {
-                self.desk.sidebar_row_layout = "comfortable".to_string();
-                self.desk.save();
-            }
-            if ui
-                .selectable_label(compact, RichText::new(self.tr("5f99025eb98f010d")).size(type_scale::meta()))
-                .clicked()
-                && !compact
-            {
-                self.desk.sidebar_row_layout = "compact".to_string();
-                self.desk.save();
-            }
-        });
-        ui.add_space(4.0);
-        ui.label(
-            RichText::new("Comfortable shows the environment line under each thread. Compact keeps the title alone.")
-                .size(type_scale::body())
-                .color(pal.text_muted),
         );
         ui.add_space(14.0);
         // Upstream Appearance > `effort-display`.

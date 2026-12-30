@@ -266,18 +266,25 @@ fill to the thumb, muted 22% after it, 1 px inset border, 16 px ringed thumb),
 chat width, sidebar row layout, effort display, composer context and thread
 details items. Each one changes the app rather than storing a flag.
 
-Ours, not T3's, and left in English on purpose because there is no upstream
-key to wire them to:
+Rows this build had and T3 does not are deleted rather than left in English:
+**Type size** (Small / Default / Large), **Theme family** with the five family
+chips, and **Sidebar row layout** (Comfortable / Compact). Their names are kept
+here so nothing looks silently lost, and they stay in git history if they are
+wanted back; the appearance they set (type scale, family, row layout) keeps
+whatever value it last had, so nothing changes on screen for a reader who had
+already chosen one.
 
-- **Type size** (Small / Default / Large). T3 has no type-size control; it has
-  four font families with smoothing. Ours scales every label at once, which
-  T3 cannot do, so it is a Gravel control with Gravel wording.
-- **Theme family** and the family names. T3's theme picker is its own row with
-  artwork and variants; ours offers the same five families as plain chips.
-  Bringing it to T3's shape means building that picker, not translating these
-  labels.
-- **Design** (Light / Dark / System) and its description. T3 folds the light
-  and dark variants into its theme picker.
+Two divergences are kept, and only two, each because the build cannot be
+operated without it:
+
+- **Design** (Light / Dark / System). T3 folds the light and dark variants into
+  its theme picker; with our family picker gone, this is the only control that
+  switches the app out of following the desktop, so deleting it would take away
+  dark mode rather than a decoration. Recorded, not translated, because the row
+  is ours.
+- **Language**. The only way to set the interface language from inside the app;
+  the command line and environment also set it, but a reader in the app has
+  nothing else.
 
 Named gaps with no surface behind them, so no control is drawn: HTML preview
 width (this build renders no HTML in a message) and math rendering (no TeX

@@ -13233,7 +13233,7 @@ fn t3_footer(
             if self.selected_thread.is_some() {
                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                     if ui
-                        .add(egui::Button::new(RichText::new("Refresh").size(type_scale::small())).frame(false))
+                        .add(egui::Button::new(RichText::new(self.tr("893bb44a7b9c9094")).size(type_scale::small())).frame(false))
                         .clicked()
                         && let Some(thread_id) = self.selected_thread
                     {
@@ -15967,7 +15967,7 @@ fn cleanup_bytes(bytes: u64) -> String {
         if ui
             .add_enabled(
                 self.mcp_fetched && !self.busy("mcp"),
-                egui::Button::new("Add server"),
+                egui::Button::new(self.tr("27b44316eab62b46")),
             )
             .clicked()
         {
@@ -18918,7 +18918,7 @@ fn shortcut_is_wired(command: &str) -> bool {
                             draft.step += 1;
                         }
                     } else if ui
-                        .add_enabled(!busy && id_error.is_none(), egui::Button::new("Add instance"))
+                        .add_enabled(!busy && id_error.is_none(), egui::Button::new(self.tr("8e7ed4a9fd24edb6")))
                         .clicked()
                     {
                         create = true;
@@ -19204,7 +19204,7 @@ fn shortcut_is_wired(command: &str) -> bool {
             return;
         }
         ui.add_space(12.0);
-        ui.label(RichText::new("Processes").strong());
+        ui.label(RichText::new(self.tr("5aaf480417b0d0a1")).strong());
         ui.add_space(6.0);
         for process in processes {
             let pid = process.get("pid").and_then(|v| v.as_u64()).unwrap_or(0);
@@ -19285,7 +19285,7 @@ fn shortcut_is_wired(command: &str) -> bool {
                     self.page = WorkspacePage::Thread;
                 }
                 ui.add_space(4.0);
-                ui.label(RichText::new("Archived").font(t3_theme::medium(15.0)).color(pal.text));
+                ui.label(RichText::new(self.tr("717fd012104018c8")).font(t3_theme::medium(15.0)).color(pal.text));
             });
             ui.add_space(10.0);
         }
@@ -19299,7 +19299,7 @@ fn shortcut_is_wired(command: &str) -> bool {
         if rows.is_empty() {
             ui.add_space(40.0);
             ui.vertical_centered(|ui| {
-                ui.label(RichText::new("No archived threads").font(t3_theme::medium(14.0)).color(pal.text));
+                ui.label(RichText::new(self.tr("e15dec65e9af7991")).font(t3_theme::medium(14.0)).color(pal.text));
                 ui.label(
                     RichText::new("Threads you archive stay here and can be restored at any time.")
                         .size(type_scale::small())
@@ -19543,7 +19543,7 @@ fn shortcut_is_wired(command: &str) -> bool {
         if !daily.is_empty() {
             ui.add_space(16.0);
             ui.label(
-                RichText::new("Daily processed tokens")
+                RichText::new(self.tr("0c581a229e4b9f18"))
                     .font(t3_theme::medium(14.0))
                     .color(pal.text),
             );
@@ -19614,7 +19614,7 @@ fn shortcut_is_wired(command: &str) -> bool {
         );
         ui.add_space(16.0);
         ui.label(
-            RichText::new("Totals")
+            RichText::new(self.tr("b3481abb98960bd9"))
                 .font(t3_theme::medium(14.0))
                 .color(pal.text),
         );

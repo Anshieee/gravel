@@ -14916,8 +14916,7 @@ fn t3_footer(
                 } else {
                     "Any archived threads are deleted from Gravel. Provider sessions are kept."
                 });
-                ui.label("This removes only the project entries, not the files on disk.");
-                ui.label("This action cannot be undone.");
+                ui.label(self.tr("0e54bead1984a4c7"));
                 ui.add_space(10.0);
                 ui.horizontal(|ui| {
                     if ui.button("Cancel").clicked() {
@@ -16810,7 +16809,6 @@ fn cleanup_bytes(bytes: u64) -> String {
         );
         ui.add_space(6.0);
         ui.add_space(14.0);
-        ui.label(RichText::new("Theme family").strong());
         ui.add_space(6.0);
         ui.horizontal_wrapped(|ui| {
             for (index, label) in t3_theme::THEME_FAMILY_LABELS.iter().enumerate() {
@@ -18225,7 +18223,7 @@ fn shortcut_is_wired(command: &str) -> bool {
                             ui.horizontal(|ui| {
                                 let busy = self.busy("provider_auth_respond");
                                 if ui
-                                    .add_enabled(!busy, egui::Button::new("Save key"))
+                                    .add_enabled(!busy, egui::Button::new(self.tr("55ae05e6ccee9daa")))
                                     .clicked()
                                 {
                                     submit_key = true;
@@ -19213,11 +19211,6 @@ fn shortcut_is_wired(command: &str) -> bool {
             ui.add_space(40.0);
             ui.vertical_centered(|ui| {
                 ui.label(RichText::new(self.tr("e15dec65e9af7991")).font(t3_theme::medium(14.0)).color(pal.text));
-                ui.label(
-                    RichText::new("Threads you archive stay here and can be restored at any time.")
-                        .size(type_scale::small())
-                        .color(pal.text_muted),
-                );
             });
             return;
         }

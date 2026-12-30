@@ -198,12 +198,18 @@ connected environments row by row.
 settings pages as Rust string literals. It is the half the catalogue check
 cannot see: a key that resolves in eleven locales is fine, a sentence that
 never reaches a locale renders in English on a German page and no test fails.
-Today the sweep reports **78** such literals.
+Today the sweep reports **68** such literals.
 
 The rule for closing them, in order: where the row exists in T3, its copy is
 already keyed, so the fix is to draw T3's key instead of our sentence; where
 the sentence is our own explanation of this build and T3 has no such row, the
 fix is to delete the sentence rather than keep English on a translated page.
+Eleven are closed so far: the projects, scheduled-tasks and pairing-links
+empty states, then Add server, Add instance, Refresh, Processes, Archived, No
+archived threads, Daily processed tokens and Totals, each drawn from T3's own
+key in all eleven locales. The rest are mostly our own explanations of this
+build, which have no upstream row to borrow.
+
 Inventing a key for our own prose is not an option - the catalogue only carries
 T3's own translations.
 

@@ -13945,11 +13945,6 @@ fn t3_footer(
             }
         });
         ui.add_space(4.0);
-        ui.label(
-            RichText::new("System default follows your OS language.")
-                .size(type_scale::small())
-                .color(pal.text_muted),
-        );
         ui.add_space(12.0);
         // T3's `timestampFormat`, under General > Display beside the language.
         ui.horizontal(|ui| {
@@ -16856,11 +16851,6 @@ fn cleanup_bytes(bytes: u64) -> String {
             }
         });
         ui.add_space(2.0);
-        ui.label(
-            RichText::new("T3's five built-in families, each with its light and dark variant.")
-                .size(type_scale::label())
-                .color(pal.text_muted),
-        );
         ui.add_space(14.0);
         ui.label(RichText::new(self.tr("660d62a2c17be79f")).strong());
         ui.add_space(6.0);
@@ -16885,11 +16875,6 @@ fn cleanup_bytes(bytes: u64) -> String {
             }
         });
         ui.add_space(2.0);
-        ui.label(
-            RichText::new("System follows the desktop's own light or dark setting.")
-                .size(type_scale::body())
-                .color(pal.text_muted),
-        );
         ui.add_space(14.0);
         ui.add_space(14.0);
         ui.label(
@@ -16928,11 +16913,6 @@ fn cleanup_bytes(bytes: u64) -> String {
             }
         });
         ui.add_space(2.0);
-        ui.label(
-            RichText::new("Scales every label, heading and line of text in the app together.")
-                .size(type_scale::small())
-                .color(pal.text_muted),
-        );
         ui.add_space(14.0);
         ui.label(RichText::new(self.tr("0652b727552bc684")).strong());
         ui.add_space(6.0);

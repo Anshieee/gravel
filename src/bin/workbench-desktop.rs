@@ -5731,6 +5731,7 @@ enum SettingsSection {
     Mcp,
     Threads,
     Browser,
+    Devices,
     Projects,
     Worktrees,
     ScheduledTasks,
@@ -5750,7 +5751,7 @@ impl SettingsSection {
     /// list a page has to be added to: the rotation and the sidebar both derive
     /// from it, so a new page cannot be left out of the nav the way it could
     /// when the sidebar kept a second hand-written copy.
-    const REGISTRY: [(SettingsSection, NavGroup); 20] = [
+    const REGISTRY: [(SettingsSection, NavGroup); 21] = [
         (SettingsSection::General, NavGroup::Preferences),
         (SettingsSection::Appearance, NavGroup::Preferences),
         (SettingsSection::Chat, NavGroup::Preferences),
@@ -5761,6 +5762,7 @@ impl SettingsSection {
         (SettingsSection::Mcp, NavGroup::Agents),
         (SettingsSection::Threads, NavGroup::Agents),
         (SettingsSection::Browser, NavGroup::Agents),
+        (SettingsSection::Devices, NavGroup::Agents),
         (SettingsSection::ScheduledTasks, NavGroup::Agents),
         (SettingsSection::Projects, NavGroup::Code),
         (SettingsSection::Worktrees, NavGroup::Code),
@@ -5791,6 +5793,7 @@ impl SettingsSection {
             SettingsSection::Mcp => "settings_mcp",
             SettingsSection::Threads => "3d57efc5e941cd4b",
             SettingsSection::Browser => "4aade0e144617518",
+            SettingsSection::Devices => "dd52aea15db9ef48",
             SettingsSection::Projects => "settings_projects",
             SettingsSection::Worktrees => "643ce90b70e3e880",
             SettingsSection::ScheduledTasks => "settings_scheduled_tasks",
@@ -13609,6 +13612,7 @@ fn t3_footer(
                         SettingsSection::Mcp => self.ui_settings_mcp(ui, ctx),
                         SettingsSection::Threads => self.ui_settings_threads(ui, ctx),
                         SettingsSection::Browser => self.ui_settings_browser(ui, ctx),
+                        SettingsSection::Devices => self.ui_settings_devices(ui, ctx),
                         SettingsSection::Maintenance => self.ui_settings_maintenance(ui, ctx),
                         SettingsSection::Labs => self.ui_settings_labs(ui, ctx),
                         SettingsSection::Diagnostics => self.ui_settings_diagnostics(ui, ctx),
@@ -17164,6 +17168,78 @@ fn cleanup_bytes(bytes: u64) -> String {
     /// this build does not have yet; they are named gaps in
     /// PARITY-CHECKLIST.md rather than switches that would store a value
     /// nothing reads.
+    /// T3's Devices page. Two switches here are backed by this server:
+    /// `enableDeviceSupport` opens the device surface and
+    /// `enableAgentDeviceAccess` lets agents drive it, which upstream keeps
+    /// off until the hub is on. The hub readiness, the tool-version rows and
+    /// the EAS/SimLock host editors describe device hosts this build has not
+    /// got, so they are named gaps in PARITY-CHECKLIST.md rather than rows
+    /// that would show a version they cannot install.
+    fn ui_settings_devices(&mut self, ui: &mut egui::Ui, ctx: &egui::Context) {
+        let pal = t3_theme::palette();
+        if self.server_settings.is_none() && self.settings_error.is_none() && !self.busy("settings")
+        {
+            self.fetch_server_settings(ctx);
+        }
+        ui.label(
+            RichText::new(self.tr("dd52aea15db9ef48"))
+                .font(t3_theme::medium(15.0))
+                .color(pal.text),
+        );
+        ui.add_space(10.0);
+        if let Some(error) = &self.settings_error {
+            ui.colored_label(
+                Color32::from_rgb(220, 38, 38),
+                format!("Could not read the server settings: {error}"),
+            );
+            ui.add_space(8.0);
+        }
+        let settings = self.server_settings.clone().unwrap_or(serde_json::Value::Null);
+        let ready = !self.busy("settings") && self.server_settings.is_some();
+        let read_bool = |key: &str| {
+            settings
+                .get(key)
+                .and_then(|value| value.as_bool())
+                .unwrap_or(false)
+        };
+        let mut hub = read_bool("enableDeviceSupport");
+        let mut agent = read_bool("enableAgentDeviceAccess");
+        let hub_label = self.tr("faf9a54c3da0cfa0");
+        let agent_label = self.tr("5be9c337d69e3d16");
+        let hub_changed = ui
+            .add_enabled(
+                ready,
+                egui::Checkbox::new(&mut hub, RichText::new(hub_label).size(type_scale::body())),
+            )
+            .changed();
+        ui.add_space(4.0);
+        let agent_changed = ui
+            .add_enabled(
+                ready && hub,
+                egui::Checkbox::new(
+                    &mut agent,
+                    RichText::new(agent_label).size(type_scale::body()),
+                ),
+            )
+            .changed();
+        if hub_changed {
+            self.set_server_setting(ctx, "enableDeviceSupport", serde_json::Value::Bool(hub));
+            if !hub {
+                self.set_server_setting(
+                    ctx,
+                    "enableAgentDeviceAccess",
+                    serde_json::Value::Bool(false),
+                );
+            }
+        } else if agent_changed {
+            self.set_server_setting(
+                ctx,
+                "enableAgentDeviceAccess",
+                serde_json::Value::Bool(agent),
+            );
+        }
+    }
+
     fn ui_settings_browser(&mut self, ui: &mut egui::Ui, ctx: &egui::Context) {
         let pal = t3_theme::palette();
         if self.server_settings.is_none() && self.settings_error.is_none() && !self.busy("settings")

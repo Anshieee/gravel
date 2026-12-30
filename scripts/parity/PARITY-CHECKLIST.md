@@ -223,6 +223,15 @@ accent fill when on and the input fill when off - instead of a checkbox. T3's
 `Switch` is the control every settings row uses, so the shape is part of the
 row, not decoration.
 
+### Diffs page (built run 54)
+
+T3's Diffs page has four rows. Ours draws two, the ones with a setting behind
+them: "Hide whitespace changes" (`diffIgnoreWhitespace`, which the diff
+request reads) and "Default diff file state" (`diffFilesCollapsed`, expanded
+or collapsed). Named gaps, not drawn: **Diff layout** (T3 offers stacked and
+side by side; this build's panel draws one stacked layout, so a select would
+change nothing) and **Diff colors** (one scheme ships here).
+
 ### Appearance page (audited run 54)
 
 T3's Appearance is two sections: **Colors & themes** (theme, then the built-in

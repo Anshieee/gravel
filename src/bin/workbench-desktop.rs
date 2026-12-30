@@ -15289,11 +15289,6 @@ fn t3_footer(
                 .color(pal.text),
         );
         ui.add_space(4.0);
-        ui.label(
-            RichText::new("Features still in beta on this server.")
-                .size(type_scale::small())
-                .color(pal.text_muted),
-        );
         ui.add_space(10.0);
         if let Some(error) = &self.settings_error {
             ui.colored_label(
@@ -16122,11 +16117,6 @@ fn cleanup_bytes(bytes: u64) -> String {
                 .color(pal.text),
         );
         ui.add_space(2.0);
-        ui.label(
-            RichText::new("What the composer's $ menu offers. A skill turned off here is not offered and is not sent to the agent.")
-                .size(type_scale::small())
-                .color(pal.text_muted),
-        );
         ui.add_space(6.0);
         if self.skills.is_empty() {
             ui.label(
@@ -16548,12 +16538,7 @@ fn cleanup_bytes(bytes: u64) -> String {
                 }
             }
             None => {
-                ui.label(
-                    RichText::new("Not checked yet. Check reachability asks this host whether T3 Connect can reach it.")
-                        .size(type_scale::small())
-                        .color(pal.text_muted),
-                );
-            }
+                    }
         }
         ui.add_space(12.0);
 
@@ -18883,11 +18868,6 @@ fn shortcut_is_wired(command: &str) -> bool {
                 .color(pal.text),
         );
         ui.add_space(4.0);
-        ui.label(
-            RichText::new("Every shortcut the app resolves, defaults merged with your overrides.")
-                .size(type_scale::small())
-                .color(pal.text_muted),
-        );
         ui.add_space(10.0);
         if !self.keybindings_fetched {
             self.keybindings_fetched = true;

@@ -17722,6 +17722,10 @@ async fn peer_links_thread_read(app: &App, payload: &Value) -> Result<Value, Str
     peer_thread_history_for(&app.store, &environment_id, &thread_id).await
 }
 
+/// The history window this build asks a linked environment for: the newest
+/// messages, starting from the top of its id space.
+const HISTORY_WINDOW: usize = 100;
+
 /// One thread's history, read from the environment that owns it over the
 /// link's credential. The linked thread is read-only here: this fetches what
 /// the other host says, it does not write to it.
@@ -17748,13 +17752,20 @@ pub(crate) async fn peer_thread_history_for(
         .redirect(reqwest::redirect::Policy::none())
         .build()
         .map_err(|error| error.to_string())?;
+    // The peer's history route pages by message id and wants the
+    // orchestration protocol header; both are what its own desktop sends.
+    // A linked thread opens at its newest turns, so the cursor is the top of
+    // the peer's id space; asking from zero would return the oldest instead.
     let url = format!(
-        "{}/api/orchestration/threads/{}/history",
+        "{}/api/orchestration/threads/{}/history?cursor={}&limit={}",
         host.trim_end_matches('/'),
-        thread_id
+        thread_id,
+        i64::MAX,
+        HISTORY_WINDOW
     );
     let response = client
         .get(&url)
+        .header("x-t3-orchestration-protocol", "2")
         .bearer_auth(credential)
         .send()
         .await

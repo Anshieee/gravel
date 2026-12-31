@@ -31,6 +31,8 @@ RENDERERS = (
     r"\.label\(",
     r"\.colored_label\(",
     r"ui\.checkbox\(",
+    r"ui\.button\(",
+    r"ui\.selectable_label\(",
     r"\.hint_text\(",
 )
 

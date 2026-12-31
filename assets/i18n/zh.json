@@ -232,6 +232,7 @@
   "dark": "深色",
   "dbbca9164c6ebe4b": "使用 julius/，后接 issue ID 和简短说明。",
   "dbfe853f1c951250": "为 pull request 添加“导览”标签页。智能体会解释改动，并指出需要审查的决策。",
+  "dc87902396b8ade4": "字母、数字、“-”或“_”。",
   "dd2e77252c30ab9d": "此环境尚未配置 MCP 服务器。",
   "dd52aea15db9ef48": "设备",
   "decline": "拒绝",

@@ -18495,8 +18495,7 @@ fn shortcut_is_wired(command: &str) -> bool {
                                     .clamp(120.0, 320.0);
                                 ui.add(
                                     egui::TextEdit::singleline(name)
-                                        .hint_text("CODEX_HOME")
-                                        .desired_width(140.0),
+                                                                                .desired_width(140.0),
                                 );
                                 ui.add(
                                     egui::TextEdit::singleline(value)
@@ -18653,7 +18652,7 @@ fn shortcut_is_wired(command: &str) -> bool {
                                 .color(pal.text),
                         );
                         ui.label(
-                            RichText::new("Letters, digits, '-', or '_'. Not a provider's own id.")
+                            RichText::new(self.tr("dc87902396b8ade4"))
                                 .size(type_scale::caption())
                                 .color(pal.text_muted),
                         );
@@ -18711,8 +18710,7 @@ fn shortcut_is_wired(command: &str) -> bool {
                                             .clamp(120.0, 320.0);
                                         ui.add(
                                             egui::TextEdit::singleline(name)
-                                                .hint_text("CODEX_HOME")
-                                                .desired_width(140.0),
+                                                                                                .desired_width(140.0),
                                         );
                                         ui.add(
                                             egui::TextEdit::singleline(value)

@@ -232,6 +232,7 @@
   "dark": "Dark",
   "dbbca9164c6ebe4b": "Use julius/ followed by the issue ID and a short description.",
   "dbfe853f1c951250": "Add a Guide tab to pull requests. An agent explains the changes and points out decisions that need review.",
+  "dc87902396b8ade4": "Letters, digits, '-', or '_'.",
   "dd2e77252c30ab9d": "No MCP servers configured on this environment.",
   "dd52aea15db9ef48": "Devices",
   "decline": "Decline",

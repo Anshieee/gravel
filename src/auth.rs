@@ -791,6 +791,7 @@ pub(crate) fn routes() -> Router<crate::server::App> {
         .route("/api/v1/peer-links", get(peer_links_index))
         .route("/api/v1/peer-links/link", post(peer_links_create))
         .route("/api/v1/peer-links/unlink", post(peer_links_remove))
+        .route("/api/v1/peer-links/threads", post(peer_links_threads))
         .route("/api/peer-links/link", post(peer_links_create))
         .route("/api/peer-links/unlink", post(peer_links_remove))
         .route("/api/connect/link-proof", post(connect_link_proof))
@@ -2082,6 +2083,22 @@ async fn peer_links_create(State(auth): State<Auth>, Json(form): Json<PeerLinkFo
     {
         Ok(value) => Json(value).into_response(),
         Err(error) => (StatusCode::BAD_REQUEST, Json(json!({ "error": error }))).into_response(),
+    }
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct PeerLinkThreadsForm {
+    environment_id: String,
+}
+
+async fn peer_links_threads(
+    State(auth): State<Auth>,
+    Json(form): Json<PeerLinkThreadsForm>,
+) -> Response {
+    match crate::ws::peer_links_threads_for(&auth.store, &form.environment_id).await {
+        Ok(value) => Json(value).into_response(),
+        Err(error) => (StatusCode::BAD_GATEWAY, Json(json!({ "error": error }))).into_response(),
     }
 }
 

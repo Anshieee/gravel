@@ -829,6 +829,7 @@ async fn handle_unary(
         "peerLinks.link" => peer_links_link(app, payload).await,
         "peerLinks.unlink" => peer_links_unlink(app, payload),
         "peerLinks.answerRequest" => peer_links_answer_request(payload),
+        "peerLinks.threads" => peer_links_threads(app, payload).await,
         "peerLinks.threadHistoryPage" => peer_links_thread_read(payload),
         "peerLinks.threadItem" => peer_links_thread_read(payload),
         "peerLinks.pairClient" => peer_links_pair_client(payload),
@@ -17638,6 +17639,56 @@ pub(crate) async fn peer_link_create(
     links.push(record.clone());
     save_peer_links_records(store, &links)?;
     Ok(json!({ "link": record }))
+}
+
+/// The threads a linked environment holds, fetched from it with the
+/// credential its pairing issued. This is the first thing a link is for: the
+/// sidebar shows those threads beside this host's own.
+async fn peer_links_threads(app: &App, payload: &Value) -> Result<Value, String> {
+    let environment_id = required_payload_id(payload, "environmentId")?;
+    peer_links_threads_for(&app.store, &environment_id).await
+}
+
+/// The same fetch, keyed by the store so the HTTP route and the websocket
+/// method share one implementation.
+pub(crate) async fn peer_links_threads_for(
+    store: &crate::store::Store,
+    environment_id: &str,
+) -> Result<Value, String> {
+    let links = peer_links_records(store);
+    let link = links
+        .iter()
+        .find(|link| {
+            link.get("environmentId").and_then(Value::as_str) == Some(environment_id)
+        })
+        .ok_or_else(|| format!("Unknown linked environment: {environment_id}"))?;
+    let host = link
+        .get("host")
+        .and_then(Value::as_str)
+        .ok_or_else(|| "that link has no host".to_string())?;
+    let credential = link
+        .get("credential")
+        .and_then(Value::as_str)
+        .ok_or_else(|| "that link has no credential".to_string())?;
+    let client = reqwest::Client::builder()
+        .timeout(std::time::Duration::from_secs(10))
+        .redirect(reqwest::redirect::Policy::none())
+        .build()
+        .map_err(|error| error.to_string())?;
+    let response = client
+        .get(format!("{}/api/v1/threads", host.trim_end_matches('/')))
+        .bearer_auth(credential)
+        .send()
+        .await
+        .map_err(|error| format!("{host} did not answer: {error}"))?;
+    let status = response.status().as_u16();
+    let body = response.text().await.unwrap_or_default();
+    if !(200..300).contains(&status) {
+        return Err(format!("the linked environment answered {status}"));
+    }
+    let value: Value = serde_json::from_str(&body)
+        .map_err(|_| "the linked environment's thread list was not JSON".to_string())?;
+    Ok(json!({ "threads": value, "environmentId": environment_id }))
 }
 
 fn peer_links_unlink(app: &App, payload: &Value) -> Result<Value, String> {

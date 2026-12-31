@@ -17724,8 +17724,8 @@ fn shortcut_is_wired(command: &str) -> bool {
                     // now rather than what a stored flag remembered.
                     if let Some(auth) = &provider.auth {
                         let line = match auth.state.as_str() {
-                            "signed_in" => Some(("Signed in", true)),
-                            "signed_out" => Some(("Not signed in", false)),
+                            "signed_in" => Some((self.tr("83be7aade7ff6360"), true)),
+                            "signed_out" => None,
                             _ => None,
                         };
                         if let Some((label, signed_in)) = line {
@@ -17827,20 +17827,24 @@ fn shortcut_is_wired(command: &str) -> bool {
                             .and_then(Value::as_str)
                             .unwrap_or_default();
                         let (text, signed_in) = match state {
-                            "signed_in" => ("Signed in".to_string(), true),
-                            "signed_out" => ("Not signed in".to_string(), false),
-                            other => (format!("Sign-in unknown ({other})"), false),
+                            "signed_in" => (self.tr("83be7aade7ff6360"), true),
+                            "signed_out" => (String::new(), false),
+                            other => (other.to_string(), false),
                         };
-                        let line = if detail.is_empty() {
+                        let line = if text.is_empty() {
+                            String::new()
+                        } else if detail.is_empty() {
                             text
                         } else {
                             format!("{text} · {detail}")
                         };
-                        ui.label(
-                            RichText::new(line)
-                                .size(type_scale::caption())
-                                .color(if signed_in { pal.text } else { pal.text_muted }),
-                        );
+                        if !line.is_empty() {
+                            ui.label(
+                                RichText::new(line)
+                                    .size(type_scale::caption())
+                                    .color(if signed_in { pal.text } else { pal.text_muted }),
+                            );
+                        }
                         let unreadable: Vec<String> = instance
                             .get("unreadableEnvironment")
                             .and_then(Value::as_array)
@@ -18755,17 +18759,24 @@ fn shortcut_is_wired(command: &str) -> bool {
                                 // Same wording as the provider cards above: the
                                 // raw state token is an API value, not a sentence.
                                 let label = match state {
-                                    "signed_in" => "Signed in",
-                                    "signed_out" => "Not signed in",
-                                    _ => "Unknown",
+                                    "signed_in" => self.tr("83be7aade7ff6360"),
+                                    "signed_out" => String::new(),
+                                    other => other.to_string(),
                                 };
-                                let line = if detail.is_empty() {
-                                    label.to_string()
+                                let line = if label.is_empty() {
+                                    String::new()
+                                } else if detail.is_empty() {
+                                    label
                                 } else {
                                     format!("{label} · {detail}")
                                 };
+                                let shown = if line.is_empty() {
+                                    id.to_string()
+                                } else {
+                                    format!("{id}: {line}")
+                                };
                                 ui.label(
-                                    RichText::new(format!("{id}: {line}"))
+                                    RichText::new(shown)
                                         .size(type_scale::small())
                                         .color(pal.text),
                                 );

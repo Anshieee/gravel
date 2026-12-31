@@ -17452,7 +17452,7 @@ fn agent_feedback_answer_request(payload: &Value) -> Result<Value, String> {
 
 /// The peer links this host has recorded, kept in the same settings blob as
 /// the connect preferences under their own key.
-fn peer_links_records(store: &crate::store::Store) -> Vec<Value> {
+pub(crate) fn peer_links_records(store: &crate::store::Store) -> Vec<Value> {
     store
         .server_settings_json()
         .ok()
@@ -17462,7 +17462,7 @@ fn peer_links_records(store: &crate::store::Store) -> Vec<Value> {
         .unwrap_or_default()
 }
 
-fn save_peer_links_records(store: &crate::store::Store, links: &[Value]) -> Result<(), String> {
+pub(crate) fn save_peer_links_records(store: &crate::store::Store, links: &[Value]) -> Result<(), String> {
     let mut stored = store
         .server_settings_json()
         .map_err(|error| error.to_string())?
@@ -17496,13 +17496,13 @@ fn peer_links_names(app: &App) -> Result<Value, String> {
 /// another: the linking client's label and the access being asked for. Scopes
 /// stay empty because the answer is a link pairing code, not the client's own
 /// credential.
-fn peer_pairing_request(label: &str, access: &str) -> Value {
+pub(crate) fn peer_pairing_request(label: &str, access: &str) -> Value {
     json!({ "scopes": [], "clientLabel": label, "link": { "access": access } })
 }
 
 /// Reads a peer-link answer. Pure so both the refusal and the accepted shapes
 /// are testable without a peer to talk to.
-fn peer_pairing_credential(status: u16, body: &str) -> Result<(String, Option<String>), String> {
+pub(crate) fn peer_pairing_credential(status: u16, body: &str) -> Result<(String, Option<String>), String> {
     if !(200..300).contains(&status) {
         return Err(format!("the other host refused the pairing code ({status})"));
     }
@@ -17528,7 +17528,24 @@ async fn peer_links_link(app: &App, payload: &Value) -> Result<Value, String> {
     let url = required_payload_id(payload, "url")?;
     let pairing_code = required_payload_id(payload, "pairingCode")?;
     let access = required_payload_id(payload, "access")?;
-    let parsed = reqwest::Url::parse(&url).map_err(|_| "url must be an absolute URL".to_string())?;
+    let label = payload.get("label").and_then(Value::as_str);
+    let environment_id = payload.get("environmentId").and_then(Value::as_str);
+    peer_link_create(&app.store, &url, &pairing_code, &access, label, environment_id).await
+}
+
+/// Links this host to another environment: the host must answer its health
+/// check and its peer-link endpoint must issue a credential for the code, and
+/// only then is a record stored. Shared by the websocket method and the HTTP
+/// route so both go through the same checks.
+pub(crate) async fn peer_link_create(
+    store: &crate::store::Store,
+    url: &str,
+    pairing_code: &str,
+    access: &str,
+    label: Option<&str>,
+    environment_id: Option<&str>,
+) -> Result<Value, String> {
+    let parsed = reqwest::Url::parse(url).map_err(|_| "url must be an absolute URL".to_string())?;
     if parsed.scheme() != "https" && parsed.host_str() != Some("127.0.0.1") && parsed.host_str() != Some("localhost") {
         return Err("url must use https unless it points at localhost".to_string());
     }
@@ -17547,26 +17564,21 @@ async fn peer_links_link(app: &App, payload: &Value) -> Result<Value, String> {
     if !answered {
         return Err(format!("{url} did not answer its health check, so nothing was linked"));
     }
-    let environment_id = payload
-        .get("environmentId")
-        .and_then(Value::as_str)
+    let environment_id = environment_id
         .map(str::trim)
         .filter(|value| !value.is_empty())
         .map(str::to_owned)
         .unwrap_or_else(|| parsed.host_str().unwrap_or("peer").to_string());
-    let label = payload
-        .get("label")
-        .and_then(Value::as_str)
+    let label = label
         .map(str::trim)
         .filter(|value| !value.is_empty())
         .map(str::to_owned)
         .unwrap_or_else(|| environment_id.clone());
-
     let pairing_url = format!("{}/api/peer-link/client-pairing", url.trim_end_matches('/'));
-    let request_body = peer_pairing_request(&label, &access);
+    let request_body = peer_pairing_request(&label, access);
     let answer = client
         .post(&pairing_url)
-        .bearer_auth(&pairing_code)
+        .bearer_auth(pairing_code)
         .json(&request_body)
         .send()
         .await
@@ -17574,7 +17586,7 @@ async fn peer_links_link(app: &App, payload: &Value) -> Result<Value, String> {
     let status = answer.status().as_u16();
     let body = answer.text().await.unwrap_or_default();
     let (credential, expires_at) = peer_pairing_credential(status, &body)?;
-    let mut links = peer_links_records(&app.store);
+    let mut links = peer_links_records(store);
     links.retain(|link| link.get("environmentId").and_then(Value::as_str) != Some(environment_id.as_str()));
     let record = json!({
         "environmentId": environment_id,
@@ -17586,7 +17598,7 @@ async fn peer_links_link(app: &App, payload: &Value) -> Result<Value, String> {
         "linkedAt": now_millis(),
     });
     links.push(record.clone());
-    save_peer_links_records(&app.store, &links)?;
+    save_peer_links_records(store, &links)?;
     Ok(json!({ "link": record }))
 }
 

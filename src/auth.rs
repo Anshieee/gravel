@@ -785,6 +785,9 @@ pub(crate) fn routes() -> Router<crate::server::App> {
             "/api/auth/connect-devices/revoke",
             post(revoke_connect_device),
         )
+        .route("/api/peer-links", get(peer_links_index))
+        .route("/api/peer-links/link", post(peer_links_create))
+        .route("/api/peer-links/unlink", post(peer_links_remove))
         .route("/api/connect/link-proof", post(connect_link_proof))
         .route("/api/connect/relay-config", post(connect_relay_config))
         .route("/api/connect/link-state", get(connect_link_state))
@@ -1984,6 +1987,65 @@ fn connect_link_state_value(auth: &Auth) -> Value {
         state["reachability"] = reachability.clone();
     }
     state
+}
+
+/// The linked environments this host has recorded, for the desktop's Connect
+/// page. The websocket method and this route read the same store.
+async fn peer_links_index(State(auth): State<Auth>) -> Response {
+    Json(json!({ "links": crate::ws::peer_links_records(&auth.store) })).into_response()
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct PeerLinkForm {
+    url: String,
+    pairing_code: String,
+    access: String,
+    #[serde(default)]
+    label: Option<String>,
+    #[serde(default)]
+    environment_id: Option<String>,
+}
+
+async fn peer_links_create(State(auth): State<Auth>, Json(form): Json<PeerLinkForm>) -> Response {
+    match crate::ws::peer_link_create(
+        &auth.store,
+        &form.url,
+        &form.pairing_code,
+        &form.access,
+        form.label.as_deref(),
+        form.environment_id.as_deref(),
+    )
+    .await
+    {
+        Ok(value) => Json(value).into_response(),
+        Err(error) => (StatusCode::BAD_REQUEST, Json(json!({ "error": error }))).into_response(),
+    }
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct PeerLinkUnlinkForm {
+    environment_id: String,
+}
+
+async fn peer_links_remove(State(auth): State<Auth>, Json(form): Json<PeerLinkUnlinkForm>) -> Response {
+    let mut links = crate::ws::peer_links_records(&auth.store);
+    let before = links.len();
+    links.retain(|link| {
+        link.get("environmentId").and_then(Value::as_str) != Some(form.environment_id.as_str())
+    });
+    let removed = links.len() != before;
+    if removed {
+        if let Err(error) = crate::ws::save_peer_links_records(&auth.store, &links) {
+            return (
+                StatusCode::INTERNAL_SERVER_ERROR,
+                Json(json!({ "error": error })),
+            )
+                .into_response();
+        }
+    }
+    Json(json!({ "removed": removed })).into_response()
 }
 
 async fn connect_link_state(State(auth): State<Auth>) -> Response {

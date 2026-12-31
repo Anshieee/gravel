@@ -830,8 +830,8 @@ async fn handle_unary(
         "peerLinks.unlink" => peer_links_unlink(app, payload),
         "peerLinks.answerRequest" => peer_links_answer_request(payload),
         "peerLinks.threads" => peer_links_threads(app, payload).await,
-        "peerLinks.threadHistoryPage" => peer_links_thread_read(payload),
-        "peerLinks.threadItem" => peer_links_thread_read(payload),
+        "peerLinks.threadHistoryPage" => peer_links_thread_read(app, payload).await,
+        "peerLinks.threadItem" => peer_links_thread_read(app, payload).await,
         "peerLinks.pairClient" => peer_links_pair_client(payload),
         "peerLinks.pairLink" => peer_links_pair_link(payload),
         "threadHandoff.options" => thread_handoff_options(app, payload),
@@ -17716,10 +17716,57 @@ fn peer_links_answer_request(payload: &Value) -> Result<Value, String> {
     Err("No peer-link request is pending for this thread".to_string())
 }
 
-fn peer_links_thread_read(payload: &Value) -> Result<Value, String> {
+async fn peer_links_thread_read(app: &App, payload: &Value) -> Result<Value, String> {
     let environment_id = required_payload_id(payload, "environmentId")?;
-    let _thread_id = required_payload_id(payload, "threadId")?;
-    Err(format!("Unknown linked environment: {environment_id}"))
+    let thread_id = required_payload_id(payload, "threadId")?;
+    peer_thread_history_for(&app.store, &environment_id, &thread_id).await
+}
+
+/// One thread's history, read from the environment that owns it over the
+/// link's credential. The linked thread is read-only here: this fetches what
+/// the other host says, it does not write to it.
+pub(crate) async fn peer_thread_history_for(
+    store: &crate::store::Store,
+    environment_id: &str,
+    thread_id: &str,
+) -> Result<Value, String> {
+    let links = peer_links_records(store);
+    let link = links
+        .iter()
+        .find(|link| link.get("environmentId").and_then(Value::as_str) == Some(environment_id))
+        .ok_or_else(|| format!("Unknown linked environment: {environment_id}"))?;
+    let host = link
+        .get("host")
+        .and_then(Value::as_str)
+        .ok_or_else(|| "that link has no host".to_string())?;
+    let credential = link
+        .get("credential")
+        .and_then(Value::as_str)
+        .ok_or_else(|| "that link has no credential".to_string())?;
+    let client = reqwest::Client::builder()
+        .timeout(std::time::Duration::from_secs(10))
+        .redirect(reqwest::redirect::Policy::none())
+        .build()
+        .map_err(|error| error.to_string())?;
+    let url = format!(
+        "{}/api/orchestration/threads/{}/history",
+        host.trim_end_matches('/'),
+        thread_id
+    );
+    let response = client
+        .get(&url)
+        .bearer_auth(credential)
+        .send()
+        .await
+        .map_err(|error| format!("{host} did not answer: {error}"))?;
+    let status = response.status().as_u16();
+    let body = response.text().await.unwrap_or_default();
+    if !(200..300).contains(&status) {
+        return Err(format!("the linked environment answered {status} for that thread"));
+    }
+    let value: Value = serde_json::from_str(&body)
+        .map_err(|_| "the linked environment's history was not JSON".to_string())?;
+    Ok(json!({ "history": value, "environmentId": environment_id, "threadId": thread_id }))
 }
 
 fn peer_links_pair_client(payload: &Value) -> Result<Value, String> {

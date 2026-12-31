@@ -14853,7 +14853,7 @@ fn t3_footer(
                     if ui.button("Apply").clicked() {
                         apply = true;
                     }
-                    if ui.button("Cancel").clicked() {
+                    if ui.button(self.tr("d15d4ce9981708e9")).clicked() {
                         cancel = true;
                     }
                 });
@@ -14919,7 +14919,7 @@ fn t3_footer(
                 ui.label(self.tr("0e54bead1984a4c7"));
                 ui.add_space(10.0);
                 ui.horizontal(|ui| {
-                    if ui.button("Cancel").clicked() {
+                    if ui.button(self.tr("d15d4ce9981708e9")).clicked() {
                         cancelled = true;
                     }
                     let busy = self.busy("remove_project");
@@ -16005,13 +16005,13 @@ fn cleanup_bytes(bytes: u64) -> String {
                         |ui| {
                             if self.mcp_removing.as_deref() == Some(name.as_str()) {
                                 if ui
-                                    .add_enabled(!self.busy("mcp"), egui::Button::new("Remove"))
+                                    .add_enabled(!self.busy("mcp"), egui::Button::new(self.tr("9fcba6ab75be131d")))
                                     .clicked()
                                 {
                                     self.save_mcp_server(ctx, &name, None);
                                     self.mcp_removing = None;
                                 }
-                                if ui.button("Cancel").clicked() {
+                                if ui.button(self.tr("d15d4ce9981708e9")).clicked() {
                                     self.mcp_removing = None;
                                 }
                                 ui.label(
@@ -16021,7 +16021,7 @@ fn cleanup_bytes(bytes: u64) -> String {
                                 );
                             } else {
                                 if ui
-                                    .add_enabled(!self.busy("mcp"), egui::Button::new("Remove"))
+                                    .add_enabled(!self.busy("mcp"), egui::Button::new(self.tr("9fcba6ab75be131d")))
                                     .clicked()
                                 {
                                     self.mcp_removing = Some(name.clone());
@@ -16389,7 +16389,7 @@ fn cleanup_bytes(bytes: u64) -> String {
                         None => save = true,
                     }
                 }
-                if ui.button("Cancel").clicked() {
+                if ui.button(self.tr("d15d4ce9981708e9")).clicked() {
                     cancel = true;
                 }
             });
@@ -17631,7 +17631,7 @@ fn shortcut_is_wired(command: &str) -> bool {
         ui.horizontal(|ui| {
             // T3 opens `AddProviderInstanceDialog` from this button; the
             // wizard is the only way to a second account without the API.
-            if ui.button("Add provider").clicked() {
+            if ui.button(self.tr("df0b1926f0b24578")).clicked() {
                 let driver = self
                     .providers
                     .iter()
@@ -17750,7 +17750,7 @@ fn shortcut_is_wired(command: &str) -> bool {
                     // the driver, so it never promises what cannot work.
                     if !provider.sign_in_methods.is_empty() {
                         ui.add_space(4.0);
-                        if ui.button("Sign in").clicked() {
+                        if ui.button(self.tr("ec21b232e0eacd4a")).clicked() {
                             sign_in_requested =
                                 Some((provider.id.clone(), provider.label.clone()));
                         }
@@ -17872,10 +17872,10 @@ fn shortcut_is_wired(command: &str) -> bool {
                             if ui.button("Edit").clicked() {
                                 edit_requested = Some(id.clone());
                             }
-                            if ui.button("Remove").clicked() {
+                            if ui.button(self.tr("9fcba6ab75be131d")).clicked() {
                                 remove_requested = Some(id.clone());
                             }
-                            if sign_in_supported && ui.button("Sign in").clicked() {
+                            if sign_in_supported && ui.button(self.tr("ec21b232e0eacd4a")).clicked() {
                                 sign_in_requested = Some((id.clone(), label.clone()));
                             }
                         });
@@ -18147,7 +18147,7 @@ fn shortcut_is_wired(command: &str) -> bool {
         let mut close = false;
         let phase = dialog.phase.clone();
         let running = matches!(phase.as_str(), "starting" | "waiting" | "verifying");
-        egui::Window::new("Sign in")
+        egui::Window::new(self.tr("ec21b232e0eacd4a"))
             .id(egui::Id::new("provider_sign_in"))
             .collapsible(false)
             .resizable(false)
@@ -18228,7 +18228,7 @@ fn shortcut_is_wired(command: &str) -> bool {
                                 {
                                     submit_key = true;
                                 }
-                                if ui.button("Cancel").clicked() {
+                                if ui.button(self.tr("d15d4ce9981708e9")).clicked() {
                                     cancel_flow = true;
                                 }
                             });
@@ -18277,7 +18277,7 @@ fn shortcut_is_wired(command: &str) -> bool {
                                 .size(type_scale::caption())
                                 .color(pal.text_muted),
                             );
-                            if ui.button("Cancel").clicked() {
+                            if ui.button(self.tr("d15d4ce9981708e9")).clicked() {
                                 cancel_flow = true;
                             }
                         }
@@ -18405,7 +18405,7 @@ fn shortcut_is_wired(command: &str) -> bool {
                     {
                         confirmed = true;
                     }
-                    if ui.button("Cancel").clicked() {
+                    if ui.button(self.tr("d15d4ce9981708e9")).clicked() {
                         cancelled = true;
                     }
                 });
@@ -18531,7 +18531,7 @@ fn shortcut_is_wired(command: &str) -> bool {
                     {
                         save = true;
                     }
-                    if ui.button("Cancel").clicked() {
+                    if ui.button(self.tr("d15d4ce9981708e9")).clicked() {
                         cancel = true;
                     }
                 });
@@ -18565,7 +18565,7 @@ fn shortcut_is_wired(command: &str) -> bool {
         let resolved = draft.resolved_instance_id();
         let id_error = validate_instance_id(&resolved, &taken);
         let env_error = environment_error(&draft.environment);
-        egui::Window::new("Add provider")
+        egui::Window::new(self.tr("df0b1926f0b24578"))
             .id(egui::Id::new("add_provider_wizard"))
             .collapsible(false)
             .resizable(false)
@@ -20107,7 +20107,7 @@ fn shortcut_is_wired(command: &str) -> bool {
                             if ui
                                 .add_enabled(
                                     !self.busy("queue_remove"),
-                                    egui::Button::new("Remove"),
+                                    egui::Button::new(self.tr("9fcba6ab75be131d")),
                                 )
                                 .clicked()
                             {

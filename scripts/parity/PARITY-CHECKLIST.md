@@ -498,3 +498,29 @@ Reading of the unit: four of the eleven are missing features rather than
 mis-measurements (top cluster, search, footer, window controls), and the
 breadcrumb sits in the wrong column. That is a scope question as much as a
 parity one, and it is recorded here rather than decided.
+
+### Settings copy divergences kept on purpose (run 48)
+
+T3 has no thread-settings surface anywhere in `apps/web/src`, so the editor
+dialog this build opens from a thread has no upstream row to copy: its heading
+("Thread settings"), its commit button ("Save settings"), its running guard
+("Wait for the run to finish before saving settings.") and its "Writable
+workspace" checkbox are ours. The dialog is load-bearing (it is how a thread's
+title, model, provider and workspace mode are changed), so it stays and its
+labels stay English rather than inventing locale keys for our own prose. They
+are counted by `literal_sweep.py` on purpose: the sweep should keep showing
+them until a T3 surface exists to copy.
+
+The Labs guest-sharing paragraph keeps one line of our own ("T3 sends guests
+through T3 Connect. This build serves the guest page from this host directly.")
+because T3's own sentence ends by telling the reader to sign in to T3 Connect,
+which this build cannot do. The first sentence is T3's, minus that clause.
+
+The Connect page is a structural divergence, not a copy one: this build shows
+one host's transport command, a reachability check and live-update settings,
+where T3 lists linked environments ("Loading linked environments…", "No linked
+environments", "Reachable", "Not answering right now.") and links them by
+pairing code. Its labels ("Transport", "One per line, so an argument can hold a
+space.", "Check reachability", "Link state", "Reachability", "Live updates" and
+the two "Not linked." sentences) are therefore ours and stay English until the
+page is rebuilt to T3's shape. They stay in the sweep count for that reason.

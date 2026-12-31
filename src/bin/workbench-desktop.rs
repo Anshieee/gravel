@@ -19507,7 +19507,7 @@ fn shortcut_is_wired(command: &str) -> bool {
         // section states that instead of drawing a bar it cannot fill: no
         // invented percentage, no placeholder quota.
         ui.label(
-            RichText::new("Limits")
+            RichText::new(self.tr("0424f7ef1bbd30f8"))
                 .font(t3_theme::medium(14.0))
                 .color(pal.text),
         );

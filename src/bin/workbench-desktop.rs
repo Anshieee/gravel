@@ -14994,12 +14994,13 @@ fn t3_footer(
                         );
                     }
                 });
-            t3_select(ui, "schedule_interval", schedule_interval_label(self.new_schedule_interval), None, |ui| {
+            let interval_locale = self.locale;
+            t3_select(ui, "schedule_interval", schedule_interval_label(interval_locale, self.new_schedule_interval), None, |ui| {
                     for seconds in [0_i64, 900, 3600, 86_400] {
                         ui.selectable_value(
                             &mut self.new_schedule_interval,
                             seconds,
-                            schedule_interval_label(seconds),
+                            schedule_interval_label(interval_locale, seconds),
                         );
                     }
                 });
@@ -23977,9 +23978,9 @@ fn send_shortcut_label(value: &str) -> &'static str {
     }
 }
 
-fn schedule_interval_label(seconds: i64) -> String {
+fn schedule_interval_label(locale: &'static str, seconds: i64) -> String {
     match seconds {
-        0 => "Once".to_string(),
+        0 => workbench::i18n::t(locale, "dac46f3c9d007f8b"),
         value if value % 86_400 == 0 => format!("Every {} day(s)", value / 86_400),
         value if value % 3600 == 0 => format!("Every {} hour(s)", value / 3600),
         value => format!("Every {} minutes", value / 60),

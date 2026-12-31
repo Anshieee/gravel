@@ -824,10 +824,10 @@ async fn handle_unary(
         "provider.chatgpt.import-profile" => chatgpt_import_profile(app, payload),
         "secrets.answerRequest" => secrets_answer_request(payload),
         "agentFeedback.answerRequest" => agent_feedback_answer_request(payload),
-        "peerLinks.list" => Ok(json!({ "links": [] })),
-        "peerLinks.names" => Ok(json!({ "links": [] })),
-        "peerLinks.link" => peer_links_link(payload),
-        "peerLinks.unlink" => peer_links_unlink(payload),
+        "peerLinks.list" => peer_links_list(app),
+        "peerLinks.names" => peer_links_names(app),
+        "peerLinks.link" => peer_links_link(app, payload).await,
+        "peerLinks.unlink" => peer_links_unlink(app, payload),
         "peerLinks.answerRequest" => peer_links_answer_request(payload),
         "peerLinks.threadHistoryPage" => peer_links_thread_read(payload),
         "peerLinks.threadItem" => peer_links_thread_read(payload),
@@ -17450,17 +17450,113 @@ fn agent_feedback_answer_request(payload: &Value) -> Result<Value, String> {
     Err("No agent feedback report is pending for this thread".to_string())
 }
 
-fn peer_links_link(payload: &Value) -> Result<Value, String> {
-    let _url = required_payload_id(payload, "url")?;
-    let _pairing_code = required_payload_id(payload, "pairingCode")?;
-    let _access = required_payload_id(payload, "access")?;
-    Err("Peer linking is not available on this server: no peer environments are configured".to_string())
+/// The peer links this host has recorded, kept in the same settings blob as
+/// the connect preferences under their own key.
+fn peer_links_records(store: &crate::store::Store) -> Vec<Value> {
+    store
+        .server_settings_json()
+        .ok()
+        .flatten()
+        .and_then(|text| serde_json::from_str::<Value>(&text).ok())
+        .and_then(|value| value.get("__peer_links").and_then(Value::as_array).cloned())
+        .unwrap_or_default()
 }
 
-fn peer_links_unlink(payload: &Value) -> Result<Value, String> {
-    let _environment_id = required_payload_id(payload, "environmentId")?;
-    // Nothing is ever linked here, so there is nothing to remove.
-    Ok(json!({ "removed": false }))
+fn save_peer_links_records(store: &crate::store::Store, links: &[Value]) -> Result<(), String> {
+    let mut stored = store
+        .server_settings_json()
+        .map_err(|error| error.to_string())?
+        .and_then(|text| serde_json::from_str::<Value>(&text).ok())
+        .and_then(|value| value.as_object().cloned())
+        .unwrap_or_default();
+    stored.insert("__peer_links".to_string(), Value::Array(links.to_vec()));
+    store
+        .set_server_settings_json(&Value::Object(stored).to_string())
+        .map_err(|error| error.to_string())
+}
+
+fn peer_links_list(app: &App) -> Result<Value, String> {
+    Ok(json!({ "links": peer_links_records(&app.store) }))
+}
+
+fn peer_links_names(app: &App) -> Result<Value, String> {
+    let links: Vec<Value> = peer_links_records(&app.store)
+        .into_iter()
+        .map(|link| {
+            json!({
+                "environmentId": link.get("environmentId").cloned().unwrap_or(Value::Null),
+                "label": link.get("label").cloned().unwrap_or(Value::Null),
+            })
+        })
+        .collect();
+    Ok(json!({ "links": links }))
+}
+
+/// A link is recorded only after the other host answers, so a stored link
+/// always means "this host replied". Nothing here claims the pairing code was
+/// proved: that needs the peer's pairing endpoint, which this build does not
+/// speak yet, and the row says so.
+async fn peer_links_link(app: &App, payload: &Value) -> Result<Value, String> {
+    let url = required_payload_id(payload, "url")?;
+    let _pairing_code = required_payload_id(payload, "pairingCode")?;
+    let _access = required_payload_id(payload, "access")?;
+    let parsed = reqwest::Url::parse(&url).map_err(|_| "url must be an absolute URL".to_string())?;
+    if parsed.scheme() != "https" && parsed.host_str() != Some("127.0.0.1") && parsed.host_str() != Some("localhost") {
+        return Err("url must use https unless it points at localhost".to_string());
+    }
+    let client = reqwest::Client::builder()
+        .timeout(std::time::Duration::from_secs(5))
+        .redirect(reqwest::redirect::Policy::none())
+        .build()
+        .map_err(|error| error.to_string())?;
+    let probe = format!("{}/healthz", url.trim_end_matches('/'));
+    let answered = client
+        .get(&probe)
+        .send()
+        .await
+        .map(|response| response.status().is_success())
+        .unwrap_or(false);
+    if !answered {
+        return Err(format!("{url} did not answer its health check, so nothing was linked"));
+    }
+    let environment_id = payload
+        .get("environmentId")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|value| !value.is_empty())
+        .map(str::to_owned)
+        .unwrap_or_else(|| parsed.host_str().unwrap_or("peer").to_string());
+    let label = payload
+        .get("label")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|value| !value.is_empty())
+        .map(str::to_owned)
+        .unwrap_or_else(|| environment_id.clone());
+    let mut links = peer_links_records(&app.store);
+    links.retain(|link| link.get("environmentId").and_then(Value::as_str) != Some(environment_id.as_str()));
+    let record = json!({
+        "environmentId": environment_id,
+        "label": label,
+        "host": url,
+        "paired": false,
+        "linkedAt": now_millis(),
+    });
+    links.push(record.clone());
+    save_peer_links_records(&app.store, &links)?;
+    Ok(json!({ "link": record }))
+}
+
+fn peer_links_unlink(app: &App, payload: &Value) -> Result<Value, String> {
+    let environment_id = required_payload_id(payload, "environmentId")?;
+    let mut links = peer_links_records(&app.store);
+    let before = links.len();
+    links.retain(|link| link.get("environmentId").and_then(Value::as_str) != Some(environment_id.as_str()));
+    let removed = links.len() != before;
+    if removed {
+        save_peer_links_records(&app.store, &links)?;
+    }
+    Ok(json!({ "removed": removed }))
 }
 
 fn peer_links_answer_request(payload: &Value) -> Result<Value, String> {
@@ -19835,4 +19931,21 @@ async fn launch_thread(
         "resumed": false,
         "sequence": snapshot_sequence(&snapshot),
     }))
+}
+
+#[cfg(test)]
+#[test]
+fn peer_links_store_round_trips_and_removes() {
+    let store = crate::store::Store::open(std::path::Path::new(":memory:")).unwrap();
+    assert!(peer_links_records(&store).is_empty());
+    let vps = json!({"environmentId":"peer-1","label":"VPS","host":"https://peer.example","paired":false,"linkedAt":1});
+    save_peer_links_records(&store, std::slice::from_ref(&vps)).unwrap();
+    assert_eq!(peer_links_records(&store), vec![vps.clone()]);
+    let laptop = json!({"environmentId":"peer-2","label":"Laptop","host":"https://two.example","paired":false,"linkedAt":2});
+    let mut both = peer_links_records(&store);
+    both.push(laptop);
+    save_peer_links_records(&store, &both).unwrap();
+    assert_eq!(peer_links_records(&store).len(), 2);
+    save_peer_links_records(&store, &[]).unwrap();
+    assert!(peer_links_records(&store).is_empty());
 }

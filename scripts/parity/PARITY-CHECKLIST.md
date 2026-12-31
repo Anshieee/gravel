@@ -524,3 +524,14 @@ pairing code. Its labels ("Transport", "One per line, so an argument can hold a
 space.", "Check reachability", "Link state", "Reachability", "Live updates" and
 the two "Not linked." sentences) are therefore ours and stay English until the
 page is rebuilt to T3's shape. They stay in the sweep count for that reason.
+
+### Named gap: linked environments (peer links)
+
+T3's Connect page lists linked environments and links them by pairing code.
+This build cannot: `peerLinks.list` and `peerLinks.names` in `src/ws.rs`
+return a hardcoded empty list, `peerLinks.link` returns "Peer linking is not
+available on this server", and `peerLinks.unlink` answers `removed: false`.
+Nothing stores a link record, so a T3-shaped list would be permanently empty
+and its Link button inert. The page therefore keeps the transport form that
+does real work (command, reachability check, link state) and this surface is
+counted as a gap until the server grows peer-link storage and pairing.

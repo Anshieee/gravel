@@ -14958,11 +14958,6 @@ fn t3_footer(
                 .color(pal.text),
         );
         ui.add_space(4.0);
-        ui.label(
-            RichText::new("A task runs a prompt on a schedule, in a project checkout or a new worktree, and shows up in the sidebar as a thread when it runs.")
-                .size(type_scale::small())
-                .color(pal.text_muted),
-        );
         ui.add_space(10.0);
         if ui
             .add_enabled(
@@ -15047,11 +15042,6 @@ fn t3_footer(
         if self.schedules.is_empty() {
             ui.label(RichText::new(self.tr("66afbc53d179fdf9")).strong());
             ui.add_space(2.0);
-            ui.label(
-                RichText::new("A task runs a prompt on a schedule, in a project checkout or a new worktree, and shows up in the sidebar as a thread when it runs.")
-                    .size(type_scale::small())
-                    .color(pal.text_muted),
-            );
             return;
         }
         let rows = self.schedules.clone();

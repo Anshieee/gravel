@@ -2054,7 +2054,7 @@ async fn peer_client_pairing(
 /// The linked environments this host has recorded, for the desktop's Connect
 /// page. The websocket method and this route read the same store.
 async fn peer_links_index(State(auth): State<Auth>) -> Response {
-    Json(json!({ "links": crate::ws::peer_links_records(&auth.store) })).into_response()
+    Json(json!({ "links": crate::ws::peer_links_with_health(&auth.store).await })).into_response()
 }
 
 #[derive(Deserialize)]

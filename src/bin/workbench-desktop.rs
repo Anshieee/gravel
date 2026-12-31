@@ -16614,11 +16614,16 @@ fn cleanup_bytes(bytes: u64) -> String {
                     let host = link.get("host").and_then(|v| v.as_str()).unwrap_or_default();
                     ui.horizontal(|ui| {
                         ui.label(RichText::new(label).size(type_scale::body()).color(pal.text));
-                        // The host only: reachability is a claim this page has
-                        // not checked, and T3 says "Reachable at" only after it
-                        // has. The check comes before that wording does.
+                        // T3's wording, earned: the server probes the host when
+                        // it lists the links, so "reachable" here means it
+                        // answered a moment ago.
+                        let state = match link.get("reachable").and_then(|v| v.as_bool()) {
+                            Some(true) => format!("{} {host}", self.tr("4082cde5252183e6")),
+                            Some(false) => self.tr("5b60debdda719afc"),
+                            None => host.to_string(),
+                        };
                         ui.label(
-                            RichText::new(host)
+                            RichText::new(state)
                                 .size(type_scale::caption())
                                 .color(pal.text_muted),
                         );

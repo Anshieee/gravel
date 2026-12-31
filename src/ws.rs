@@ -17479,6 +17479,40 @@ fn peer_links_list(app: &App) -> Result<Value, String> {
     Ok(json!({ "links": peer_links_records(&app.store) }))
 }
 
+/// Each link's host as the page needs it: the record plus whether it answers
+/// now. Probing lives here rather than in the page so the desktop does not
+/// need a second HTTP path to a host it does not hold a token for.
+pub(crate) async fn peer_links_with_health(store: &crate::store::Store) -> Vec<Value> {
+    let links = peer_links_records(store);
+    if links.is_empty() {
+        return links;
+    }
+    let client = reqwest::Client::builder()
+        .timeout(std::time::Duration::from_millis(1500))
+        .redirect(reqwest::redirect::Policy::none())
+        .build();
+    let Ok(client) = client else {
+        return links;
+    };
+    let mut out = Vec::with_capacity(links.len());
+    for mut link in links {
+        let reachable = match link.get("host").and_then(Value::as_str) {
+            Some(host) => client
+                .get(format!("{}/healthz", host.trim_end_matches('/')))
+                .send()
+                .await
+                .map(|response| response.status().is_success())
+                .unwrap_or(false),
+            None => false,
+        };
+        if let Some(object) = link.as_object_mut() {
+            object.insert("reachable".to_string(), Value::Bool(reachable));
+        }
+        out.push(link);
+    }
+    out
+}
+
 fn peer_links_names(app: &App) -> Result<Value, String> {
     let links: Vec<Value> = peer_links_records(&app.store)
         .into_iter()
@@ -17568,7 +17602,11 @@ pub(crate) async fn peer_link_create(
         .map(str::trim)
         .filter(|value| !value.is_empty())
         .map(str::to_owned)
-        .unwrap_or_else(|| parsed.host_str().unwrap_or("peer").to_string());
+        .unwrap_or_else(|| match (parsed.host_str(), parsed.port()) {
+            (Some(host), Some(port)) => format!("{host}:{port}"),
+            (Some(host), None) => host.to_string(),
+            _ => "peer".to_string(),
+        });
     let label = label
         .map(str::trim)
         .filter(|value| !value.is_empty())

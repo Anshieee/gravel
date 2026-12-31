@@ -535,3 +535,25 @@ Nothing stores a link record, so a T3-shaped list would be permanently empty
 and its Link button inert. The page therefore keeps the transport form that
 does real work (command, reachability check, link state) and this surface is
 counted as a gap until the server grows peer-link storage and pairing.
+
+### The rest of the sweep: why it stays English (run 48)
+
+`literal_sweep.py` reports 34 strings after the settings pass. They are not
+unfinished translation work; each falls in one of these groups:
+
+- Rows this build has and T3 does not, which the page cannot operate without:
+  the thread-settings dialog's labels, the Connect transport form, the
+  provider status lines ("Starting the provider's own sign-in…", "Checking the
+  account…", "Loading providers… (connect to the server first)", "Remove
+  account", "OpenAI API key"), the scheduled-task rows ("Show runs", "This
+  task has not run yet."), "By provider" and the Diagnostics rows ("Sampled",
+  "Descendant processes", "Server CPU", "Server memory", "Host CPU", "Host
+  memory"), and "No diagnostics yet.".
+- Our own second sentence where T3's own wording would be false here: the Labs
+  guest note and "This provider lists no models; enter an identifier.".
+- Data and proper nouns: "Gravel" on About, provider and model ids.
+- One line kept on purpose in both places: the editor dialog's running guard.
+
+No key is invented for any of them. A key is added only when upstream has one,
+which is why the sweep is the right shape: it shrinks when a row disappears or
+T3 grows a key, not when we write our own.

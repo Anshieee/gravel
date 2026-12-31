@@ -16600,6 +16600,12 @@ fn cleanup_bytes(bytes: u64) -> String {
             }
             Some(links) => {
                 let mut forget: Option<String> = None;
+                // T3 swaps the action's label while the request is in flight.
+                let forget_label = if self.busy("peer_link_remove") {
+                    self.tr("27f71c8c19d5b9e2")
+                } else {
+                    self.tr("fe2704928c9f0189")
+                };
                 for link in &links {
                     let id = link
                         .get("environmentId")
@@ -16633,7 +16639,7 @@ fn cleanup_bytes(bytes: u64) -> String {
                                 if ui
                                     .add_enabled(
                                         !self.busy("peer_link_remove"),
-                                        egui::Button::new(self.tr("fe2704928c9f0189")),
+                                        egui::Button::new(forget_label.clone()),
                                     )
                                     .clicked()
                                 {

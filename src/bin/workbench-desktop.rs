@@ -14984,7 +14984,7 @@ fn t3_footer(
                 .new_schedule_thread
                 .and_then(|id| self.threads.iter().find(|thread| thread.id == id))
                 .map(|thread| thread.title.clone())
-                .unwrap_or_else(|| "Choose a thread".to_string());
+                .unwrap_or_else(|| self.tr("06bdcfa05cbfd906"));
             t3_select(ui, "schedule_thread", selected, None, |ui| {
                     for thread in self.threads.clone() {
                         ui.selectable_value(
@@ -15005,10 +15005,11 @@ fn t3_footer(
                 });
         });
         ui.add_space(4.0);
+        let prompt_hint = self.tr("86d681e02962bb29");
         ui.add(
             egui::TextEdit::singleline(&mut self.new_schedule_prompt)
                 .desired_width(420.0)
-                .hint_text("What should the task ask for?"),
+                .hint_text(prompt_hint),
         );
         ui.add_space(6.0);
         let thread_id = self.new_schedule_thread;

@@ -16614,8 +16614,11 @@ fn cleanup_bytes(bytes: u64) -> String {
                     let host = link.get("host").and_then(|v| v.as_str()).unwrap_or_default();
                     ui.horizontal(|ui| {
                         ui.label(RichText::new(label).size(type_scale::body()).color(pal.text));
+                        // The host only: reachability is a claim this page has
+                        // not checked, and T3 says "Reachable at" only after it
+                        // has. The check comes before that wording does.
                         ui.label(
-                            RichText::new(format!("{} {host}", self.tr("4082cde5252183e6")))
+                            RichText::new(host)
                                 .size(type_scale::caption())
                                 .color(pal.text_muted),
                         );

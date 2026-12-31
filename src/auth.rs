@@ -401,6 +401,7 @@ pub(crate) async fn guard(State(auth): State<Auth>, mut req: Request, next: Next
                 | "/pair"
                 | "/api/v1/auth/pair/redeem"
                 | "/.well-known/t3/environment"
+                | "/api/peer-link/client-pairing"
                 | "/api/auth/session"
                 | "/api/auth/browser-session"
                 | "/oauth/mcp/register"
@@ -786,6 +787,7 @@ pub(crate) fn routes() -> Router<crate::server::App> {
             post(revoke_connect_device),
         )
         .route("/api/peer-links", get(peer_links_index))
+        .route("/api/peer-link/client-pairing", post(peer_client_pairing))
         .route("/api/v1/peer-links", get(peer_links_index))
         .route("/api/v1/peer-links/link", post(peer_links_create))
         .route("/api/v1/peer-links/unlink", post(peer_links_remove))
@@ -1990,6 +1992,63 @@ fn connect_link_state_value(auth: &Auth) -> Value {
         state["reachability"] = reachability.clone();
     }
     state
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct PeerClientPairingLink {
+    #[serde(default)]
+    access: Option<String>,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct PeerClientPairingRequest {
+    #[serde(default)]
+    scopes: Vec<String>,
+    #[serde(default)]
+    client_label: Option<String>,
+    #[serde(default)]
+    link: Option<PeerClientPairingLink>,
+}
+
+/// T3's receiving side of a peer link: another environment presents a pairing
+/// code it was given, and gets a session credential back. The code is spent by
+/// redeeming it, so one link costs one code. This route is reachable without a
+/// session (the caller has none yet), which is why it is listed as public and
+/// why the code itself is the only thing that authorises it.
+async fn peer_client_pairing(
+    State(auth): State<Auth>,
+    headers: axum::http::HeaderMap,
+    Json(body): Json<PeerClientPairingRequest>,
+) -> Result<Json<Value>, ApiError> {
+    let _ = (&body.scopes, &body.client_label);
+    let code = headers
+        .get(axum::http::header::AUTHORIZATION)
+        .and_then(|value| value.to_str().ok())
+        .and_then(|value| value.strip_prefix("Bearer "))
+        .map(str::trim)
+        .filter(|value| !value.is_empty())
+        .ok_or_else(|| ApiError::unauthorized("a pairing code is required"))?;
+    let requested = match body.link.as_ref().and_then(|link| link.access.as_deref()) {
+        Some("read-only") => Some(Grant::ReadOnly),
+        Some("read-write") | Some("full-access") | Some("approval-required") => Some(Grant::Operator),
+        _ => None,
+    };
+    let session = auth
+        .devices
+        .redeem(code, requested)
+        .map_err(ApiError::from)?
+        .ok_or_else(|| ApiError::unauthorized("that pairing code is not valid or has expired"))?;
+    let now = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|elapsed| elapsed.as_secs() as i64)
+        .unwrap_or_default();
+    let expires_at = crate::server::iso_utc(now + crate::devices::SESSION_SECONDS);
+    Ok(Json(json!({
+        "credential": session.token,
+        "expiresAt": expires_at,
+    })))
 }
 
 /// The linked environments this host has recorded, for the desktop's Connect

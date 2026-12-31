@@ -786,6 +786,9 @@ pub(crate) fn routes() -> Router<crate::server::App> {
             post(revoke_connect_device),
         )
         .route("/api/peer-links", get(peer_links_index))
+        .route("/api/v1/peer-links", get(peer_links_index))
+        .route("/api/v1/peer-links/link", post(peer_links_create))
+        .route("/api/v1/peer-links/unlink", post(peer_links_remove))
         .route("/api/peer-links/link", post(peer_links_create))
         .route("/api/peer-links/unlink", post(peer_links_remove))
         .route("/api/connect/link-proof", post(connect_link_proof))

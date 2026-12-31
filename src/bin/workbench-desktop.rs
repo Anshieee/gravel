@@ -1765,6 +1765,26 @@ enum Command {
         origin: Url,
         token: Option<String>,
     },
+    /// `GET /api/peer-links`: the environments this host has linked.
+    PeerLinks {
+        origin: Url,
+        token: Option<String>,
+    },
+    /// `POST /api/peer-links/link`: probe the host, pair with its code, and
+    /// store the link only if it issues a credential.
+    PeerLinkCreate {
+        origin: Url,
+        token: Option<String>,
+        url: String,
+        pairing_code: String,
+        access: String,
+    },
+    /// `POST /api/peer-links/unlink`: forget one linked environment.
+    PeerLinkRemove {
+        origin: Url,
+        token: Option<String>,
+        environment_id: String,
+    },
     /// `GET /api/v1/provider-instances`: every stored instance with the
     /// sign-in state its own CLI reports under that instance's environment.
     ProviderInstances {
@@ -2131,6 +2151,9 @@ enum Msg {
     Lists(std::result::Result<ListsData, String>),
     LanguageFetched(std::result::Result<String, String>),
     Keybindings(std::result::Result<serde_json::Value, String>),
+    PeerLinks(std::result::Result<serde_json::Value, String>),
+    PeerLinkCreated(std::result::Result<serde_json::Value, String>),
+    PeerLinkRemoved(std::result::Result<serde_json::Value, String>),
     ProviderInstances(std::result::Result<serde_json::Value, String>),
     ProviderInstanceCreated(std::result::Result<serde_json::Value, String>),
     ProviderInstanceMutated(std::result::Result<serde_json::Value, String>),
@@ -2822,6 +2845,46 @@ fn spawn_command(
             Command::Keybindings { origin, token } => {
                 let result = get_keybindings(&client, &origin, token.as_deref()).await;
                 Msg::Keybindings(result.map_err(|error| format!("{error:#}")))
+            }
+            Command::PeerLinks { origin, token } => {
+                let result = get_json(&client, &origin, token.as_deref(), "/peer-links").await;
+                Msg::PeerLinks(result.map_err(|error| format!("{error:#}")))
+            }
+            Command::PeerLinkCreate {
+                origin,
+                token,
+                url,
+                pairing_code,
+                access,
+            } => {
+                let result = post_json(
+                    &client,
+                    &origin,
+                    token.as_deref(),
+                    "/peer-links/link",
+                    serde_json::json!({
+                        "url": url,
+                        "pairingCode": pairing_code,
+                        "access": access,
+                    }),
+                )
+                .await;
+                Msg::PeerLinkCreated(result.map_err(|error| format!("{error:#}")))
+            }
+            Command::PeerLinkRemove {
+                origin,
+                token,
+                environment_id,
+            } => {
+                let result = post_json(
+                    &client,
+                    &origin,
+                    token.as_deref(),
+                    "/peer-links/unlink",
+                    serde_json::json!({ "environmentId": environment_id }),
+                )
+                .await;
+                Msg::PeerLinkRemoved(result.map_err(|error| format!("{error:#}")))
             }
             Command::ProviderInstances { origin, token } => {
                 let result =
@@ -6113,6 +6176,12 @@ struct DesktopApp {
     settings_error: Option<String>,
     /// `GET /api/connect/link-state`: what T3 Connect can see of this host.
     connect_link: Option<serde_json::Value>,
+    /// Linked environments as the server reports them; `None` until the page
+    /// asks once.
+    peer_links: Option<Vec<serde_json::Value>>,
+    peer_link_host: String,
+    peer_link_code: String,
+    peer_link_error: Option<String>,
     /// The last reachability probe, either from link-state or a fresh check.
     connect_reachability: Option<serde_json::Value>,
     connect_error: Option<String>,
@@ -6415,6 +6484,10 @@ impl DesktopApp {
             server_settings: None,
             settings_error: None,
             connect_link: None,
+            peer_links: None,
+            peer_link_host: String::new(),
+            peer_link_code: String::new(),
+            peer_link_error: None,
             connect_reachability: None,
             connect_error: None,
             pairing_label: String::new(),
@@ -6933,6 +7006,67 @@ impl DesktopApp {
             Command::Keybindings {
                 origin,
                 token: self.token.clone(),
+            },
+        );
+    }
+
+    fn fetch_peer_links(&mut self, ctx: &egui::Context) {
+        if self.busy("peer_links") {
+            return;
+        }
+        let Some(origin) = self.origin.clone() else {
+            return;
+        };
+        self.pending.insert("peer_links");
+        self.spawn(
+            ctx,
+            Command::PeerLinks {
+                origin,
+                token: self.token.clone(),
+            },
+        );
+    }
+
+    fn create_peer_link(&mut self, ctx: &egui::Context) {
+        if self.busy("peer_link_create") {
+            return;
+        }
+        let Some(origin) = self.origin.clone() else {
+            return;
+        };
+        let url = self.peer_link_host.trim().to_string();
+        let pairing_code = self.peer_link_code.trim().to_string();
+        if url.is_empty() || pairing_code.is_empty() {
+            self.peer_link_error = Some("A host and a pairing code are both needed.".to_string());
+            return;
+        }
+        self.pending.insert("peer_link_create");
+        self.spawn(
+            ctx,
+            Command::PeerLinkCreate {
+                origin,
+                token: self.token.clone(),
+                url,
+                pairing_code,
+                access: "read-write".to_string(),
+            },
+        );
+    }
+
+    fn remove_peer_link(&mut self, ctx: &egui::Context, environment_id: String) {
+        if self.busy("peer_link_remove") {
+            return;
+        }
+        let Some(origin) = self.origin.clone() else {
+            return;
+        };
+        self.pending.insert("peer_link_remove");
+        self.spawn(
+            ctx,
+            Command::PeerLinkRemove {
+                origin,
+                token: self.token.clone(),
+                environment_id,
             },
         );
     }
@@ -8148,6 +8282,34 @@ impl DesktopApp {
                             self.keybindings = value.as_array().cloned().unwrap_or_default();
                         }
                         Err(error) => self.error = Some(error),
+                    }
+                }
+                Msg::PeerLinks(result) => {
+                    self.pending.remove("peer_links");
+                    match result {
+                        Ok(value) => {
+                            self.peer_links =
+                                Some(value.get("links").and_then(|v| v.as_array()).cloned().unwrap_or_default());
+                        }
+                        Err(error) => self.peer_link_error = Some(error),
+                    }
+                }
+                Msg::PeerLinkCreated(result) => {
+                    self.pending.remove("peer_link_create");
+                    match result {
+                        Ok(_) => {
+                            self.peer_link_error = None;
+                            self.peer_link_code.clear();
+                            self.fetch_peer_links(ctx);
+                        }
+                        Err(error) => self.peer_link_error = Some(error),
+                    }
+                }
+                Msg::PeerLinkRemoved(result) => {
+                    self.pending.remove("peer_link_remove");
+                    match result {
+                        Ok(_) => self.fetch_peer_links(ctx),
+                        Err(error) => self.peer_link_error = Some(error),
                     }
                 }
                 Msg::ProviderInstances(result) => {
@@ -16408,11 +16570,121 @@ fn cleanup_bytes(bytes: u64) -> String {
         }
     }
 
+    /// T3's linked environments: the machines this host has linked, with the
+    /// state of each link and the way to add or forget one.
+    fn ui_settings_linked_environments(
+        &mut self,
+        ui: &mut egui::Ui,
+        ctx: &egui::Context,
+        pal: &t3_theme::Palette,
+    ) {
+        match self.peer_links.clone() {
+            None => {
+                ui.label(
+                    RichText::new(self.tr("e0817800dcff657b"))
+                        .size(type_scale::small())
+                        .color(pal.text_muted),
+                );
+            }
+            Some(links) if links.is_empty() => {
+                ui.label(
+                    RichText::new(self.tr("0b6c86f601844b68"))
+                        .size(type_scale::body())
+                        .color(pal.text),
+                );
+                ui.label(
+                    RichText::new(self.tr("d50466100b38d76a"))
+                        .size(type_scale::small())
+                        .color(pal.text_muted),
+                );
+            }
+            Some(links) => {
+                let mut forget: Option<String> = None;
+                for link in &links {
+                    let id = link
+                        .get("environmentId")
+                        .and_then(|v| v.as_str())
+                        .unwrap_or_default()
+                        .to_string();
+                    let label = link
+                        .get("label")
+                        .and_then(|v| v.as_str())
+                        .unwrap_or(id.as_str())
+                        .to_string();
+                    let host = link.get("host").and_then(|v| v.as_str()).unwrap_or_default();
+                    ui.horizontal(|ui| {
+                        ui.label(RichText::new(label).size(type_scale::body()).color(pal.text));
+                        ui.label(
+                            RichText::new(format!("{} {host}", self.tr("4082cde5252183e6")))
+                                .size(type_scale::caption())
+                                .color(pal.text_muted),
+                        );
+                        ui.with_layout(
+                            egui::Layout::right_to_left(egui::Align::Center),
+                            |ui| {
+                                if ui
+                                    .add_enabled(
+                                        !self.busy("peer_link_remove"),
+                                        egui::Button::new(self.tr("fe2704928c9f0189")),
+                                    )
+                                    .clicked()
+                                {
+                                    forget = Some(id.clone());
+                                }
+                            },
+                        );
+                    });
+                    ui.add_space(6.0);
+                }
+                if let Some(id) = forget {
+                    self.remove_peer_link(ctx, id);
+                }
+            }
+        }
+        ui.add_space(8.0);
+        ui.horizontal(|ui| {
+            ui.add(
+                egui::TextEdit::singleline(&mut self.peer_link_host)
+                    .hint_text("https://vps.example")
+                    .desired_width(240.0),
+            );
+            let code_hint = self.tr("d2a1bf41151c3ed6");
+            ui.add(
+                egui::TextEdit::singleline(&mut self.peer_link_code)
+                    .hint_text(code_hint)
+                    .desired_width(160.0),
+            );
+            if ui
+                .add_enabled(
+                    !self.busy("peer_link_create"),
+                    egui::Button::new(self.tr("2e0d5a4cbdfc4afd")),
+                )
+                .clicked()
+            {
+                self.create_peer_link(ctx);
+            }
+        });
+        if let Some(error) = self.peer_link_error.clone() {
+            ui.label(
+                RichText::new(error)
+                    .size(type_scale::caption())
+                    .color(pal.text_muted),
+            );
+        }
+    }
+
     fn ui_settings_connect(&mut self, ui: &mut egui::Ui, ctx: &egui::Context) {
         let pal = t3_theme::palette();
         if self.connect_link.is_none() && self.connect_error.is_none() && !self.busy("connect") {
             self.fetch_connect(ctx, false);
         }
+        if self.peer_links.is_none() && !self.busy("peer_links") {
+            self.fetch_peer_links(ctx);
+        }
+        self.ui_settings_linked_environments(ui, ctx, &pal);
+        ui.add_space(18.0);
+        ui.separator();
+        ui.add_space(14.0);
         ui.label(
             RichText::new(workbench::i18n::t(self.locale, "connect"))
                 .font(t3_theme::medium(15.0))

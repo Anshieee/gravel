@@ -17618,15 +17618,6 @@ fn shortcut_is_wired(command: &str) -> bool {
                 .color(pal.text),
         );
         ui.add_space(4.0);
-        ui.label(
-            RichText::new(
-                "Each provider is the vendor's own CLI, run in the thread's working directory. \
-                 It signs in itself, so there is no key to paste here. The line under each \
-                 provider is what that CLI's own status command says right now.",
-            )
-            .size(type_scale::small())
-            .color(pal.text_muted),
-        );
         ui.add_space(8.0);
         ui.horizontal(|ui| {
             // T3 opens `AddProviderInstanceDialog` from this button; the
@@ -17692,9 +17683,9 @@ fn shortcut_is_wired(command: &str) -> bool {
                                 // accent reads as a warning next to the muted
                                 // rows, so available is plain ink.
                                 let (text, color) = if provider.available {
-                                    ("Installed", pal.text)
+                                    (self.tr("a7f7db481296601d"), pal.text)
                                 } else {
-                                    ("Not installed", pal.text_muted)
+                                    (self.tr("0ff2465b58b32b0c"), pal.text_muted)
                                 };
                                 ui.label(
                                     RichText::new(text)
@@ -17709,7 +17700,11 @@ fn shortcut_is_wired(command: &str) -> bool {
                         // Some providers are found through a variable rather
                         // than a binary name (ACP agent), so this says what the
                         // server looks for instead of promising a PATH lookup.
-                        RichText::new(format!("command: `{}`", provider.command))
+                        RichText::new(format!(
+                            "{}: `{}`",
+                            self.tr("9f2be60c5c4088af"),
+                            provider.command
+                        ))
                             .size(type_scale::caption())
                             .color(pal.text_muted),
                     );

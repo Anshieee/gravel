@@ -17492,14 +17492,42 @@ fn peer_links_names(app: &App) -> Result<Value, String> {
     Ok(json!({ "links": links }))
 }
 
-/// A link is recorded only after the other host answers, so a stored link
-/// always means "this host replied". Nothing here claims the pairing code was
-/// proved: that needs the peer's pairing endpoint, which this build does not
-/// speak yet, and the row says so.
+/// The body T3's peer-link endpoint expects when one environment links to
+/// another: the linking client's label and the access being asked for. Scopes
+/// stay empty because the answer is a link pairing code, not the client's own
+/// credential.
+fn peer_pairing_request(label: &str, access: &str) -> Value {
+    json!({ "scopes": [], "clientLabel": label, "link": { "access": access } })
+}
+
+/// Reads a peer-link answer. Pure so both the refusal and the accepted shapes
+/// are testable without a peer to talk to.
+fn peer_pairing_credential(status: u16, body: &str) -> Result<(String, Option<String>), String> {
+    if !(200..300).contains(&status) {
+        return Err(format!("the other host refused the pairing code ({status})"));
+    }
+    let value: Value = serde_json::from_str(body)
+        .map_err(|_| "the other host's pairing answer was not JSON".to_string())?;
+    let credential = value
+        .get("credential")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|value| !value.is_empty())
+        .ok_or_else(|| "the other host's pairing answer carried no credential".to_string())?
+        .to_string();
+    let expires = value
+        .get("expiresAt")
+        .and_then(Value::as_str)
+        .map(str::to_owned);
+    Ok((credential, expires))
+}
+
+/// A link is recorded only after the other host answers its health check and
+/// issues a pairing credential for the code the user typed.
 async fn peer_links_link(app: &App, payload: &Value) -> Result<Value, String> {
     let url = required_payload_id(payload, "url")?;
-    let _pairing_code = required_payload_id(payload, "pairingCode")?;
-    let _access = required_payload_id(payload, "access")?;
+    let pairing_code = required_payload_id(payload, "pairingCode")?;
+    let access = required_payload_id(payload, "access")?;
     let parsed = reqwest::Url::parse(&url).map_err(|_| "url must be an absolute URL".to_string())?;
     if parsed.scheme() != "https" && parsed.host_str() != Some("127.0.0.1") && parsed.host_str() != Some("localhost") {
         return Err("url must use https unless it points at localhost".to_string());
@@ -17533,13 +17561,28 @@ async fn peer_links_link(app: &App, payload: &Value) -> Result<Value, String> {
         .filter(|value| !value.is_empty())
         .map(str::to_owned)
         .unwrap_or_else(|| environment_id.clone());
+
+    let pairing_url = format!("{}/api/peer-link/client-pairing", url.trim_end_matches('/'));
+    let request_body = peer_pairing_request(&label, &access);
+    let answer = client
+        .post(&pairing_url)
+        .bearer_auth(&pairing_code)
+        .json(&request_body)
+        .send()
+        .await
+        .map_err(|error| format!("{url} did not answer its pairing endpoint: {error}"))?;
+    let status = answer.status().as_u16();
+    let body = answer.text().await.unwrap_or_default();
+    let (credential, expires_at) = peer_pairing_credential(status, &body)?;
     let mut links = peer_links_records(&app.store);
     links.retain(|link| link.get("environmentId").and_then(Value::as_str) != Some(environment_id.as_str()));
     let record = json!({
         "environmentId": environment_id,
         "label": label,
         "host": url,
-        "paired": false,
+        "paired": true,
+        "credential": credential,
+        "credentialExpiresAt": expires_at,
         "linkedAt": now_millis(),
     });
     links.push(record.clone());
@@ -19948,4 +19991,26 @@ fn peer_links_store_round_trips_and_removes() {
     assert_eq!(peer_links_records(&store).len(), 2);
     save_peer_links_records(&store, &[]).unwrap();
     assert!(peer_links_records(&store).is_empty());
+}
+
+#[cfg(test)]
+#[test]
+fn peer_pairing_request_names_the_link_access() {
+    let body = peer_pairing_request("VPS", "read-write");
+    assert_eq!(body["clientLabel"], json!("VPS"));
+    assert_eq!(body["link"]["access"], json!("read-write"));
+    assert_eq!(body["scopes"], json!([]));
+}
+
+#[cfg(test)]
+#[test]
+fn peer_pairing_credential_reads_answers_and_refusals() {
+    let ok = peer_pairing_credential(200, r#"{"credential":"abc123","expiresAt":"2027-01-01T00:00:00Z"}"#);
+    assert_eq!(ok, Ok(("abc123".to_string(), Some("2027-01-01T00:00:00Z".to_string()))));
+    let refused = peer_pairing_credential(403, "{}");
+    assert!(refused.unwrap_err().contains("refused the pairing code (403)"));
+    let empty = peer_pairing_credential(200, r#"{"credential":"  "}"#);
+    assert!(empty.unwrap_err().contains("no credential"));
+    let not_json = peer_pairing_credential(200, "<html>");
+    assert!(not_json.unwrap_err().contains("not JSON"));
 }

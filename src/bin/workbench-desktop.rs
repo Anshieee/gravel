@@ -18876,16 +18876,17 @@ fn shortcut_is_wired(command: &str) -> bool {
                 ui.spinner();
             } else {
                 ui.label(
-                    RichText::new("No keybindings reported by the server.")
+                    RichText::new(self.tr("e56a8d51219efaa0"))
                         .size(type_scale::body())
                         .color(pal.text_muted),
                 );
             }
             return;
         }
+        let search_hint = self.tr("1e7d2b8d44b85e9a");
         ui.add(
             egui::TextEdit::singleline(&mut self.keybindings_filter)
-                .hint_text("Search shortcuts")
+                .hint_text(search_hint)
                 .desired_width(260.0),
         );
         ui.add_space(10.0);
@@ -19006,7 +19007,7 @@ fn shortcut_is_wired(command: &str) -> bool {
         if shown == 0 {
             ui.add_space(6.0);
             ui.label(
-                RichText::new("No shortcut matches that search.")
+                RichText::new(self.tr("e56a8d51219efaa0"))
                     .size(type_scale::body())
                     .color(pal.text_muted),
             );

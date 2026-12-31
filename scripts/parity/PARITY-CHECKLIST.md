@@ -557,3 +557,18 @@ unfinished translation work; each falls in one of these groups:
 No key is invented for any of them. A key is added only when upstream has one,
 which is why the sweep is the right shape: it shrinks when a row disappears or
 T3 grows a key, not when we write our own.
+
+### Linked environments: where this stands (run 48)
+
+Working, and checked against two live servers: a link is created by pairing
+(one code, one link), stored with the credential the peer issues, listed with
+a live reachability probe, removable, and it carries real data - the peer's
+thread list and a thread's history both come back over the link.
+
+Not built yet: the surface that shows them. T3 opens a linked thread in a
+read-only pane (`apps/web/src/components/chat/LinkedThreadPane.tsx`) reached
+from the environment's thread list in the sidebar, with "Thread on <label>"
+(key `39727ba5f67a4a40`) as its header and `96049c45cbd5f0e5` for a failed
+history load. This build has neither the sidebar grouping nor the pane, so a
+linked thread can be read through the API but not yet seen in the app. That is
+the next unit, and it is a feature rather than a wording fix.

@@ -1785,6 +1785,20 @@ enum Command {
         token: Option<String>,
         environment_id: String,
     },
+    /// `POST /api/v1/peer-links/thread`: one thread's turns, read from the
+    /// environment that owns it.
+    /// `POST /api/v1/peer-links/threads`: one linked environment's threads.
+    PeerThreads {
+        origin: Url,
+        token: Option<String>,
+        environment_id: String,
+    },
+    PeerThreadHistory {
+        origin: Url,
+        token: Option<String>,
+        environment_id: String,
+        thread_id: String,
+    },
     /// `GET /api/v1/provider-instances`: every stored instance with the
     /// sign-in state its own CLI reports under that instance's environment.
     ProviderInstances {
@@ -2154,6 +2168,8 @@ enum Msg {
     PeerLinks(std::result::Result<serde_json::Value, String>),
     PeerLinkCreated(std::result::Result<serde_json::Value, String>),
     PeerLinkRemoved(std::result::Result<serde_json::Value, String>),
+    PeerThreadHistory(std::result::Result<serde_json::Value, String>),
+    PeerThreads(String, std::result::Result<serde_json::Value, String>),
     ProviderInstances(std::result::Result<serde_json::Value, String>),
     ProviderInstanceCreated(std::result::Result<serde_json::Value, String>),
     ProviderInstanceMutated(std::result::Result<serde_json::Value, String>),
@@ -2870,6 +2886,43 @@ fn spawn_command(
                 )
                 .await;
                 Msg::PeerLinkCreated(result.map_err(|error| format!("{error:#}")))
+            }
+            Command::PeerThreads {
+                origin,
+                token,
+                environment_id,
+            } => {
+                let result = post_json(
+                    &client,
+                    &origin,
+                    token.as_deref(),
+                    "/peer-links/threads",
+                    serde_json::json!({ "environmentId": environment_id }),
+                )
+                .await;
+                Msg::PeerThreads(
+                    environment_id,
+                    result.map_err(|error| format!("{error:#}")),
+                )
+            }
+            Command::PeerThreadHistory {
+                origin,
+                token,
+                environment_id,
+                thread_id,
+            } => {
+                let result = post_json(
+                    &client,
+                    &origin,
+                    token.as_deref(),
+                    "/peer-links/thread",
+                    serde_json::json!({
+                        "environmentId": environment_id,
+                        "threadId": thread_id,
+                    }),
+                )
+                .await;
+                Msg::PeerThreadHistory(result.map_err(|error| format!("{error:#}")))
             }
             Command::PeerLinkRemove {
                 origin,
@@ -6182,6 +6235,13 @@ struct DesktopApp {
     peer_link_host: String,
     peer_link_code: String,
     peer_link_error: Option<String>,
+    /// The linked thread being read, if any: (environment id, thread id).
+    linked_thread: Option<(String, String)>,
+    linked_history: Option<serde_json::Value>,
+    linked_error: Option<String>,
+    /// Each linked environment's threads, once fetched: (environment id, rows).
+    linked_threads: Vec<(String, Vec<serde_json::Value>)>,
+    linked_threads_asked: Vec<String>,
     /// The last reachability probe, either from link-state or a fresh check.
     connect_reachability: Option<serde_json::Value>,
     connect_error: Option<String>,
@@ -6488,6 +6548,11 @@ impl DesktopApp {
             peer_link_host: String::new(),
             peer_link_code: String::new(),
             peer_link_error: None,
+            linked_thread: None,
+            linked_history: None,
+            linked_error: None,
+            linked_threads: Vec::new(),
+            linked_threads_asked: Vec::new(),
             connect_reachability: None,
             connect_error: None,
             pairing_label: String::new(),
@@ -7049,6 +7114,52 @@ impl DesktopApp {
                 url,
                 pairing_code,
                 access: "read-write".to_string(),
+            },
+        );
+    }
+
+    fn request_linked_threads(&mut self, ctx: &egui::Context, environment_id: String) {
+        if self.busy("peer_threads") || self.linked_threads_asked.contains(&environment_id) {
+            return;
+        }
+        let Some(origin) = self.origin.clone() else {
+            return;
+        };
+        self.linked_threads_asked.push(environment_id.clone());
+        self.pending.insert("peer_threads");
+        self.spawn(
+            ctx,
+            Command::PeerThreads {
+                origin,
+                token: self.token.clone(),
+                environment_id,
+            },
+        );
+    }
+
+    fn open_linked_thread(
+        &mut self,
+        ctx: &egui::Context,
+        environment_id: String,
+        thread_id: String,
+    ) {
+        if self.busy("peer_thread") {
+            return;
+        }
+        let Some(origin) = self.origin.clone() else {
+            return;
+        };
+        self.linked_thread = Some((environment_id.clone(), thread_id.clone()));
+        self.linked_history = None;
+        self.linked_error = None;
+        self.pending.insert("peer_thread");
+        self.spawn(
+            ctx,
+            Command::PeerThreadHistory {
+                origin,
+                token: self.token.clone(),
+                environment_id,
+                thread_id,
             },
         );
     }
@@ -8303,6 +8414,30 @@ impl DesktopApp {
                             self.fetch_peer_links(ctx);
                         }
                         Err(error) => self.peer_link_error = Some(error),
+                    }
+                }
+                Msg::PeerThreads(environment_id, result) => {
+                    self.pending.remove("peer_threads");
+                    let rows = match result {
+                        Ok(value) => value
+                            .get("threads")
+                            .and_then(|v| v.as_array())
+                            .cloned()
+                            .unwrap_or_default(),
+                        Err(_) => Vec::new(),
+                    };
+                    self.linked_threads.retain(|(id, _)| id != &environment_id);
+                    self.linked_threads.push((environment_id, rows));
+                }
+                Msg::PeerThreadHistory(result) => {
+                    self.pending.remove("peer_thread");
+                    match result {
+                        Ok(value) => {
+                            self.linked_history =
+                                Some(value.get("history").cloned().unwrap_or(serde_json::Value::Null));
+                            self.linked_error = None;
+                        }
+                        Err(error) => self.linked_error = Some(error),
                     }
                 }
                 Msg::PeerLinkRemoved(result) => {
@@ -16572,6 +16707,116 @@ fn cleanup_bytes(bytes: u64) -> String {
 
     /// T3's linked environments: the machines this host has linked, with the
     /// state of each link and the way to add or forget one.
+    /// A linked environment's thread, read-only. T3 opens these in a pane of
+    /// its own (`LinkedThreadPane.tsx`) with "Thread on <label>" as the
+    /// header; this is that pane in a window, and it cannot write.
+    fn ui_linked_thread_window(&mut self, ctx: &egui::Context) {
+        let Some((environment_id, thread_id)) = self.linked_thread.clone() else {
+            return;
+        };
+        let label = self
+            .peer_links
+            .as_ref()
+            .and_then(|links| {
+                links.iter().find(|link| {
+                    link.get("environmentId").and_then(|v| v.as_str())
+                        == Some(environment_id.as_str())
+                })
+            })
+            .and_then(|link| link.get("label"))
+            .and_then(|v| v.as_str())
+            .unwrap_or(environment_id.as_str())
+            .to_string();
+        let mut open = true;
+        egui::Window::new(label.clone())
+            // A fresh id so a size remembered from an earlier build does not
+            // keep the pane at its old, content-sized height.
+            .id(egui::Id::new(("linked-thread-pane", label.clone())))
+            .open(&mut open)
+            .anchor(egui::Align2::CENTER_CENTER, egui::vec2(0.0, 0.0))
+            .default_size(egui::vec2(560.0, 420.0))
+            .min_width(420.0)
+            .min_height(200.0)
+            .resizable(true)
+            .show(ctx, |ui| {
+                // The pane is a reading surface: give it a width worth
+                // reading even when a thread has no turns to widen it.
+                ui.set_min_width(480.0);
+                ui.label(
+                    RichText::new(self.tr("fa3ff3772d3cb1ba"))
+                        .size(type_scale::caption())
+                        .color(t3_theme::palette().text_muted),
+                );
+                if let Some(error) = self.linked_error.clone() {
+                    ui.label(
+                        RichText::new(self.tr("96049c45cbd5f0e5"))
+                            .size(type_scale::small())
+                            .color(t3_theme::palette().text_muted),
+                    );
+                    ui.label(
+                        RichText::new(error)
+                            .size(type_scale::caption())
+                            .color(t3_theme::palette().text_muted),
+                    );
+                    return;
+                }
+                let Some(history) = self.linked_history.clone() else {
+                    ui.spinner();
+                    return;
+                };
+                let messages = history
+                    .get("messages")
+                    .and_then(|v| v.as_array())
+                    .cloned()
+                    .unwrap_or_default();
+                if messages.is_empty() {
+                    ui.label(
+                        RichText::new(format!("#{thread_id}"))
+                            .size(type_scale::caption())
+                            .color(t3_theme::palette().text_muted),
+                    );
+                    // The pane keeps a readable body even when the thread has
+                    // no turns yet; a content-sized window collapses to its
+                    // title bar otherwise.
+                    ui.add_space(260.0);
+                    return;
+                }
+                egui::ScrollArea::vertical()
+                    .id_salt("desktop-linked-thread")
+                    .max_height(460.0)
+                    .show(ui, |ui| {
+                        for message in &messages {
+                            let role = message
+                                .get("role")
+                                .and_then(|v| v.as_str())
+                                .unwrap_or_default()
+                                .to_string();
+                            let text = message
+                                .get("text")
+                                .or_else(|| message.get("content"))
+                                .and_then(|v| v.as_str())
+                                .unwrap_or_default()
+                                .to_string();
+                            if role.is_empty() && text.is_empty() {
+                                continue;
+                            }
+                            ui.label(
+                                RichText::new(role).size(type_scale::caption()).color(
+                                    t3_theme::palette().text_muted,
+                                ),
+                            );
+                            ui.label(RichText::new(text).size(type_scale::body()));
+                            ui.add_space(8.0);
+                        }
+                    });
+            });
+        if !open {
+            self.linked_thread = None;
+            self.linked_history = None;
+            self.linked_error = None;
+        }
+    }
+
     fn ui_settings_linked_environments(
         &mut self,
         ui: &mut egui::Ui,
@@ -16600,6 +16845,7 @@ fn cleanup_bytes(bytes: u64) -> String {
             }
             Some(links) => {
                 let mut forget: Option<String> = None;
+                let mut open_thread: Option<(String, String)> = None;
                 // T3 swaps the action's label while the request is in flight.
                 let forget_label = if self.busy("peer_link_remove") {
                     self.tr("27f71c8c19d5b9e2")
@@ -16648,7 +16894,47 @@ fn cleanup_bytes(bytes: u64) -> String {
                             },
                         );
                     });
+                    // That environment's threads. T3 lists them in the
+                    // sidebar under the environment; until that grouping
+                    // lands, this page is where they can be opened, and they
+                    // open read-only.
+                    self.request_linked_threads(ctx, id.clone());
+                    let rows = self
+                        .linked_threads
+                        .iter()
+                        .find(|(env, _)| env == &id)
+                        .map(|(_, rows)| rows.clone())
+                        .unwrap_or_default();
+                    for row in rows {
+                        let title = row
+                            .get("title")
+                            .and_then(|v| v.as_str())
+                            .unwrap_or_default()
+                            .trim()
+                            .to_string();
+                        let thread_id = row
+                            .get("id")
+                            .map(|v| v.as_str().map(str::to_owned).unwrap_or_else(|| v.to_string()))
+                            .unwrap_or_default();
+                        if title.is_empty() || thread_id.is_empty() {
+                            continue;
+                        }
+                        if ui
+                            .add(
+                                egui::Button::new(
+                                    RichText::new(title).size(type_scale::caption()),
+                                )
+                                .frame(false),
+                            )
+                            .clicked()
+                        {
+                            open_thread = Some((id.clone(), thread_id));
+                        }
+                    }
                     ui.add_space(6.0);
+                }
+                if let Some((env, thread)) = open_thread {
+                    self.open_linked_thread(ctx, env, thread);
                 }
                 if let Some(id) = forget {
                     self.remove_peer_link(ctx, id);
@@ -23744,6 +24030,7 @@ impl egui_software_backend::App for DesktopApp {
                     });
             }
         }
+        self.ui_linked_thread_window(ctx);
         self.ui_awareness_window(ctx);
         self.ui_project_remove_window(ctx);
         self.ui_model_picker_window(ctx);

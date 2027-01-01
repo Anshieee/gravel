@@ -23561,7 +23561,10 @@ echo '{"type":"turn.completed","usage":{"input_tokens":100,"cached_input_tokens"
         }
     }
 
-    // Live turn through the fake codex records usage automatically.
+    // Live turn through the fake codex records usage automatically. Its record
+    // is stamped with the clock, so the window this test asks for has to reach
+    // past today: a fixed December end made the live codex bucket vanish the
+    // moment the date left December.
     let response = json_post(
         &http_router,
         &format!("/api/v1/threads/{}/send", thread.id),
@@ -23580,7 +23583,7 @@ echo '{"type":"turn.completed","usage":{"input_tokens":100,"cached_input_tokens"
     }
 
     let reply = request(&mut socket, 1, "server.getUsageSummary", json!({
-        "sinceDay": "2026-12-01", "untilDay": "2026-12-31", "timeZone": "UTC",
+        "sinceDay": "2026-12-01", "untilDay": "2100-01-01", "timeZone": "UTC",
     })).await?;
     assert_eq!(reply["exit"]["_tag"], "Success", "{reply}");
     let summary = &reply["exit"]["value"];
@@ -23619,7 +23622,7 @@ echo '{"type":"turn.completed","usage":{"input_tokens":100,"cached_input_tokens"
 
     // Model filter excludes the claude model entirely.
     let reply = request(&mut socket, 3, "server.getUsageSummary", json!({
-        "sinceDay": "2026-12-01", "untilDay": "2026-12-31", "timeZone": "UTC",
+        "sinceDay": "2026-12-01", "untilDay": "2100-01-01", "timeZone": "UTC",
         "modelFilter": {"exclude": [{"provider": "claude", "model": "claude-sonnet"}]},
     })).await?;
     let filtered = reply["exit"]["value"]["buckets"].as_array().expect("filtered buckets");
@@ -23628,7 +23631,7 @@ echo '{"type":"turn.completed","usage":{"input_tokens":100,"cached_input_tokens"
     // Revision round-trip: identical payload digest → notModified.
     let revision = summary["revision"].as_str().expect("revision").to_string();
     let reply = request(&mut socket, 4, "server.getUsageSummary", json!({
-        "sinceDay": "2026-12-01", "untilDay": "2026-12-31", "timeZone": "UTC",
+        "sinceDay": "2026-12-01", "untilDay": "2100-01-01", "timeZone": "UTC",
         "ifRevision": revision,
     })).await?;
     assert_eq!(reply["exit"]["value"]["notModified"], true, "{reply}");

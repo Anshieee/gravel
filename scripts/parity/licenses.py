@@ -25,7 +25,18 @@ WORKSPACE = {package["id"] for package in json.loads(ROOT.stdout)["packages"]}
 
 metadata = json.loads(
     subprocess.run(
-        ["cargo", "metadata", "--offline", "--format-version", "1"],
+        [
+            "cargo",
+            "metadata",
+            "--offline",
+            "--format-version",
+            "1",
+            # Every feature, so the desktop stack (egui, winit, the wayland and
+            # x11 crates) is in the list. Without it `cargo metadata` resolves
+            # default features only and the manifest silently missed 150 crates
+            # the binary links - caught by tests/licenses_manifest.rs.
+            "--all-features",
+        ],
         capture_output=True, text=True, check=True, cwd=".",
     ).stdout
 )
@@ -46,7 +57,14 @@ for package in metadata["packages"]:
     )
 
 entries.sort(key=lambda entry: (entry["name"].lower(), entry["version"]))
-manifest = {"generatedBy": "scripts/parity/licenses.py", "entries": entries}
+members = sorted(
+    package["name"] for package in json.loads(ROOT.stdout)["packages"]
+)
+manifest = {
+    "generatedBy": "scripts/parity/licenses.py",
+    "workspace": members,
+    "entries": entries,
+}
 with open("assets/third-party-licenses.json", "w") as handle:
     json.dump(manifest, handle, indent=1, sort_keys=True)
     handle.write("\n")

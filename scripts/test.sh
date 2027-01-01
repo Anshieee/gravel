@@ -25,6 +25,6 @@ THREADS=${T3_TEST_THREADS:-2}
 TESTS_THREADS=${T3_TEST_THREADS_TESTS:-2}
 # `--tests` on its own would re-run the lib and bin test targets as well, so
 # the integration half is named file by file.
-cargo test --offline --profile dev-fast --lib --bins --test i18n --test desktop_local "$@" -- --test-threads="$THREADS"
+cargo test --offline --profile dev-fast --lib --bins --test i18n --test desktop_local --test licenses_manifest "$@" -- --test-threads="$THREADS"
 cargo test --offline --profile dev-fast --test http "$@" -- --test-threads="$TESTS_THREADS"
 cargo test --offline --profile dev-fast --features desktop --bin gravel "$@" -- --test-threads="$THREADS"

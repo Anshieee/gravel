@@ -184,10 +184,17 @@ is in the enum and the body dispatch but deliberately absent from `REGISTRY`, an
 About's "Licences" line is the link.
 
 Our manifest is generated from the Rust dependency tree instead of npm:
-`scripts/parity/licenses.py` runs `cargo metadata --offline` and writes
-`assets/third-party-licenses.json` - 348 crates, name, version and the license
-each one declares - and the page reads it through `include_str!`. The page shows
-the search box, the count and the rows.
+`scripts/parity/licenses.py` runs `cargo metadata --offline --all-features` and
+writes `assets/third-party-licenses.json` - 494 crates, name, version and the
+license each one declares - and the page reads it through `include_str!`. The
+page shows the search box, the count and the rows. `--all-features` matters:
+without it `cargo metadata` resolves default features only and the first
+manifest silently missed the 146 desktop crates (egui, winit, the wayland and
+x11 stack), which `tests/licenses_manifest.rs` caught on its first run.
+
+That test is the staleness guard: it holds the manifest against `Cargo.lock`, so
+a dependency change that is not followed by a regenerate fails the gate with the
+missing and extra crates named, instead of the page quietly listing an old tree.
 
 Two honest differences from upstream, recorded rather than papered over: the rows
 carry license *identifiers*, not license texts (upstream's manifest bundles the
@@ -195,8 +202,7 @@ texts; ours would need every crate's LICENSE file from the registry), and the
 rows are one wrapped line rather than a collapsible panel per dependency. The
 first row layout was right-aligned and the widest license string was cut at the
 window edge - seen in pixels - so the license sits inline after the version now.
-Regenerate the manifest with the script when dependencies change; nothing checks
-it for staleness yet.
+Regenerate the manifest with the script when dependencies change.
 
 ### Nav order and labels (fixed run 51)
 

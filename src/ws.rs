@@ -835,7 +835,7 @@ async fn handle_unary(
         "peerLinks.pairClient" => peer_links_pair_client(&app.store, payload).await,
         "peerLinks.pairLink" => peer_links_pair_link(&app.store, payload).await,
         "threadHandoff.options" => thread_handoff_options(app, payload).await,
-        "threadHandoff.start" => thread_handoff_start(payload),
+        "threadHandoff.start" => thread_handoff_start(app, payload).await,
         "threadHandoff.cancel" => thread_handoff_cancel(app, payload),
         "threadHandoff.adopt" => thread_handoff_adopt(app, payload),
         "cloud.getRelayClientStatus" => cloud_get_relay_client_status(app).await,
@@ -18014,18 +18014,7 @@ async fn thread_handoff_options(app: &App, payload: &Value) -> Result<Value, Str
         .ok_or_else(|| "Thread not found".to_string())?;
     let mut options = Vec::new();
     for link in peer_links_with_health(&app.store).await {
-        let reachable = link
-            .get("reachable")
-            .and_then(Value::as_bool)
-            .unwrap_or(false);
-        let full_access = link.get("access").and_then(Value::as_str) == Some("full-access");
-        let reason = if !reachable {
-            "Not answering right now."
-        } else if !full_access {
-            "This link is read-only, so nothing can be moved over it."
-        } else {
-            "Moving a thread to another machine is not built here yet."
-        };
+        let reason = handoff_refusal(&link);
         options.push(json!({
             "environmentId": link.get("environmentId").cloned().unwrap_or(Value::Null),
             "label": link.get("label").cloned().unwrap_or(Value::Null),
@@ -18036,12 +18025,41 @@ async fn thread_handoff_options(app: &App, payload: &Value) -> Result<Value, Str
     Ok(json!({ "options": options }))
 }
 
-fn thread_handoff_start(payload: &Value) -> Result<Value, String> {
-    let _thread_id = required_payload_id(payload, "threadId")?;
+/// Why a linked environment cannot take a thread, in T3's own words. One
+/// function for both answers: `options` lists the reason beside the link and
+/// `start` refuses with the same sentence, so a client cannot read a link as
+/// missing from one route and present in the other.
+fn handoff_refusal(link: &Value) -> &'static str {
+    let reachable = link
+        .get("reachable")
+        .and_then(Value::as_bool)
+        .unwrap_or(false);
+    let full_access = link.get("access").and_then(Value::as_str) == Some("full-access");
+    if !reachable {
+        "Not answering right now."
+    } else if !full_access {
+        "This link is read-only, so nothing can be moved over it."
+    } else {
+        "Moving a thread to another machine is not built here yet."
+    }
+}
+
+async fn thread_handoff_start(app: &App, payload: &Value) -> Result<Value, String> {
+    let thread_id = parse_id(payload.get("threadId"))
+        .ok_or_else(|| "threadId required".to_string())?;
     let environment_id = required_payload_id(payload, "environmentId")?;
-    Err(format!(
-        "No linked environment {environment_id} is available for handoff"
-    ))
+    app.store
+        .thread(thread_id)
+        .map_err(|error| error.to_string())?
+        .ok_or_else(|| "Thread not found".to_string())?;
+    let link = peer_links_with_health(&app.store)
+        .await
+        .into_iter()
+        .find(|link| {
+            link.get("environmentId").and_then(Value::as_str) == Some(environment_id.as_str())
+        })
+        .ok_or_else(|| "That environment is not linked.".to_string())?;
+    Err(handoff_refusal(&link).to_string())
 }
 
 fn thread_exists(app: &App, payload: &Value) -> Result<(), String> {

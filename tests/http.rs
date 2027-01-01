@@ -11332,7 +11332,7 @@ async fn ws_sweep_peer_handoff_relay_clone_and_session_import() -> Result<()> {
     )
     .await?;
     assert!(
-        reply["exit"]["cause"][0]["defect"].as_str().unwrap().contains("No linked environment"),
+        reply["exit"]["cause"][0]["defect"].as_str().unwrap().contains("That environment is not linked."),
         "{reply}"
     );
     let reply = request(

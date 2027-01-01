@@ -728,6 +728,30 @@ handoff is about 3,700 lines across git packing (`HandoffGit.ts`), the
 which exists here. A start that half-moves a thread would be worse than the
 refusal, so it waits on that whole surface.
 
+What `start` does upstream, read from `ThreadHandoff.start`
+(`apps/server/src/peer/handoff/ThreadHandoff.ts:993`), so the gap has a spec
+rather than a size: it refuses an archived thread, a thread whose `linkOrigin` is
+fenced (moving on over a broader link would shed the limit it arrived with), and
+a thread already `pending`, `departing` or `departed`. It resolves the project on
+the *other* machine (`remoteProject`, kept on the record so a restart lands in the
+same one), mints a `handoffId` from a UUID, and then: if a turn is running it
+records `pending` with `acceptedAt` and settles when that turn ends; otherwise it
+records `departing` and calls `depart` - pack the thread's worktree into a git
+bundle (`HandoffGit`), upload it to the peer as a pending attachment, have the
+peer's `t3_thread_import` apply it in a new worktree of that project, and only
+then write `departed`. `cancel` declines a request, cancels a move waiting on its
+turn, or clears a failed one, limited by `handoffId` so a stale dismiss cannot end
+a newer move. `adopt` makes a thread that arrived fenced an ordinary thread of
+this environment.
+
+This build now refuses in one voice: `handoff_refusal` is shared by
+`threadHandoff.options` and `threadHandoff.start`, so a client asking to move a
+thread to a linked machine gets that link's own reason - "Moving a thread to
+another machine is not built here yet." for a reachable full-access link - and an
+environment that really is unknown gets upstream's "That environment is not
+linked.", where start previously claimed every environment was unknown. The test
+at `tests/http.rs` (the unlinked case) was updated to the new sentence.
+
 What `pairClient` needed, read from upstream rather than guessed
 (`apps/server/src/peer/PeerClientPairing.ts`): it is not a stub to fill in
 alone. The linking side refuses unless the link's access is `full-access`,

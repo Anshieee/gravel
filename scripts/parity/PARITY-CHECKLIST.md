@@ -617,10 +617,19 @@ Checked live between two hosts on this machine: history answers 200 with the
 link's credential and returns the peer's two turns, item answers 200 for one of
 them, stream carries the snapshot, and the app's pane draws the turns.
 
-Divergence recorded: the stream's events carry this build's own snapshot
-(`kind`, `snapshotSequence`, `projection`), which is what the guest page already
-consumes, not T3's `OrchestrationV2ThreadStreamItem` union
-(`packages/contracts/src/orchestrationV2.ts`). A T3 client reading this host over
-a link would need the exact item shapes, and that is the next piece of this
-family. After it: `peerLinks.pairClient` and the handoff routes that answer
-"Unknown linked environment".
+The stream's snapshot now carries what T3's snapshot variant carries:
+`kind`, `snapshotSequence`, `projection`, `historyCursor`, `hasMoreHistory` and
+`latestLocalTurnOrdinal` (`OrchestrationV2ThreadStreamItem` in
+`packages/contracts/src/orchestrationV2.ts`). This host emits the whole thread
+in one snapshot, so nothing older is held back and the cursor is the oldest
+message - checked live: the stream reports `historyCursor` 1 with
+`hasMoreHistory` false, and paging history from that cursor returns nothing
+older, which is the honest answer for a two-message thread.
+
+Divergences left in this family, all recorded rather than hidden: the stream
+repeats a full snapshot where T3 also sends `synchronized`, `event` and text
+delta items; the `withRecordIdTable` compact forms (`idTable`, `compactIds`,
+`compactTurnItems`, `dedupeBodies`) are not implemented; and this build's reader
+still sends the top of its message-id space as the history cursor instead of
+taking the cursor from the stream. After those: `peerLinks.pairClient` and the
+handoff routes that answer "Unknown linked environment".

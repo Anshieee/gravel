@@ -4002,12 +4002,23 @@ async fn peer_link_thread_stream(
     let thread_id = query.thread;
     let stream = async_stream::stream! {
         let mut updates = app.updates.subscribe();
+        // The snapshot carries the cursor T3's client pages history with. This
+        // build emits the whole thread in one snapshot, so nothing older is
+        // held back; the cursor is the oldest message, which is where a reader
+        // asks for what came before it.
         let opening = |app: &App| {
             app.store.snapshot(thread_id).ok().flatten().map(|snapshot| {
+                let history_cursor = snapshot
+                    .messages
+                    .first()
+                    .map(|message| id_str(message.id));
                 json!({
                     "kind": "snapshot",
                     "snapshotSequence": snapshot_sequence(&snapshot),
                     "projection": projection(&snapshot, None, 0..snapshot.messages.len()),
+                    "historyCursor": history_cursor,
+                    "hasMoreHistory": false,
+                    "latestLocalTurnOrdinal": serde_json::Value::Null,
                 })
             })
         };

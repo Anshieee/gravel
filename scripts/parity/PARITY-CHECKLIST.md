@@ -602,8 +602,16 @@ route; an absent cursor starts at the newest window, because a linked reader has
 no cursor of its own to start from. The desktop reader calls that route now
 instead of the peer's owner route.
 
-Checked live between two hosts on this machine: the linked route answers 200 with
-the link's credential and returns the peer's two turns, and the app's pane draws
-them. Still missing: `/api/links/thread/stream` and `/item` (live turns and item
-detail over the link), then `peerLinks.pairClient` and the handoff routes that
+`/api/links/thread/item` answers too, with the `{ item }` body the owner's own
+client gets from `orchestration.getTurnItem`. Both routes take T3's parameter
+names (`thread`, and `item` on the item route), and the history route refuses a
+read without a cursor exactly as T3's does; this build's reader sends the top of
+its message-id space as that cursor, since T3 hands a client an opaque cursor
+from the stream snapshot and this build does not serve the stream yet.
+
+Checked live between two hosts on this machine: history answers 200 with the
+link's credential and returns the peer's two turns, item answers 200 for one of
+them, and the app's pane draws the turns. Still missing:
+`/api/links/thread/stream` (live turns over the link, which is also where T3's
+cursor comes from), then `peerLinks.pairClient` and the handoff routes that
 answer "Unknown linked environment".

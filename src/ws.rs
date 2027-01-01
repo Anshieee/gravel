@@ -2541,7 +2541,7 @@ async fn search_thread(
     }))
 }
 
-async fn get_turn_item(
+pub(crate) async fn get_turn_item(
     app: &App,
     principal: Principal,
     payload: &Value,
@@ -17759,10 +17759,15 @@ pub(crate) async fn peer_thread_history_for(
     // Upstream's linked-thread route, not the owner's own: a linked machine
     // offers its threads at /api/links/thread/history, and it starts a reader
     // at the newest window when no cursor is given.
+    // T3's parameter is `thread`, and its history route wants a cursor: ours is
+    // a message id, so the top of the id space starts a reader at the newest
+    // window. (T3 hands a client an opaque cursor from the stream snapshot,
+    // which this build does not serve yet.)
     let url = format!(
-        "{}/api/links/thread/history?threadId={}&limit={}",
+        "{}/api/links/thread/history?thread={}&cursor={}&limit={}",
         host.trim_end_matches('/'),
         thread_id,
+        i64::MAX,
         HISTORY_WINDOW
     );
     let response = client

@@ -446,6 +446,7 @@ impl Server {
             // Upstream `PEER_LINK_THREAD_HISTORY_ROUTE`: this host's thread, read
             // by an environment linked to it over the session its pairing issued.
             .route("/api/links/thread/history", get(peer_link_thread_history))
+            .route("/api/links/thread/item", get(peer_link_thread_item))
             .merge(crate::device_host::routes())
             .merge(panels::routes())
             .merge(crate::preview::routes())
@@ -3914,9 +3915,17 @@ fn thread_history_json(
 #[derive(Deserialize)]
 #[serde(rename_all = "camelCase")]
 struct PeerLinkHistoryQuery {
-    thread_id: i64,
+    // T3's own parameter name for the linked routes is `thread`.
+    thread: i64,
     cursor: Option<String>,
     limit: Option<usize>,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct PeerLinkItemQuery {
+    thread: i64,
+    item: i64,
 }
 
 /// Upstream's `PEER_LINK_THREAD_HISTORY_ROUTE`. A linked environment reads this
@@ -3930,22 +3939,43 @@ async fn peer_link_thread_history(
     Query(query): Query<PeerLinkHistoryQuery>,
 ) -> WebResult<Json<serde_json::Value>> {
     check_protocol_header(&headers)?;
-    let cursor_id = match query
+    // T3's history route refuses a read without a cursor; a linked reader gets
+    // one from the stream snapshot, and this build's reader sends the top of
+    // the id space until that stream exists.
+    let cursor_raw = query
         .cursor
         .as_deref()
         .map(str::trim)
         .filter(|raw| !raw.is_empty())
-    {
-        Some(raw) => raw
-            .parse()
-            .map_err(|_| ApiError::bad("history cursor must be a message id"))?,
-        None => i64::MAX,
-    };
+        .ok_or_else(|| ApiError::bad("history requires a cursor"))?;
+    let cursor_id: i64 = cursor_raw
+        .parse()
+        .map_err(|_| ApiError::bad("history cursor must be a message id"))?;
     let limit = query
         .limit
         .unwrap_or(BOUNDED_WINDOW)
         .clamp(1, HISTORY_MAX_LIMIT);
-    thread_history_json(&app, query.thread_id, principal, cursor_id, limit)
+    thread_history_json(&app, query.thread, principal, cursor_id, limit)
+}
+
+/// Upstream's `PEER_LINK_THREAD_ITEM_ROUTE`: one turn item's detail, read by a
+/// linked environment. The body is the same `{ item }` the owner's own client
+/// gets from `orchestration.getTurnItem`.
+async fn peer_link_thread_item(
+    State(app): State<App>,
+    Extension(principal): Extension<Principal>,
+    headers: HeaderMap,
+    Query(query): Query<PeerLinkItemQuery>,
+) -> WebResult<Json<serde_json::Value>> {
+    check_protocol_header(&headers)?;
+    let payload = json!({
+        "threadId": id_str(query.thread),
+        "itemId": id_str(query.item),
+    });
+    let value = crate::ws::get_turn_item(&app, principal, &payload)
+        .await
+        .map_err(|error| ApiError::bad(error))?;
+    Ok(Json(value))
 }
 
 fn shell_status(status: &str) -> &'static str {

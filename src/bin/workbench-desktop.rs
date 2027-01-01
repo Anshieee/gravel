@@ -11554,6 +11554,104 @@ impl DesktopApp {
                 }
                 }
 
+                // -- A linked environment's threads ------------------------
+                // T3 gives a linked environment no section of its own: its
+                // threads are ordinary rows in the same list, each carrying the
+                // environment's label the way `SidebarThreadRow` draws its
+                // `environmentLabel`, and opening one shows the read-only pane.
+                let mut open_linked: Option<(String, String, String)> = None;
+                if self.peer_links.is_none() && !self.busy("peer_links") {
+                    self.fetch_peer_links(ctx);
+                }
+                let links: Vec<(String, String)> = self
+                    .peer_links
+                    .clone()
+                    .unwrap_or_default()
+                    .iter()
+                    .filter_map(|link| {
+                        let id = link.get("environmentId").and_then(|v| v.as_str())?.to_string();
+                        let label = link
+                            .get("label")
+                            .and_then(|v| v.as_str())
+                            .unwrap_or(&id)
+                            .to_string();
+                        Some((id, label))
+                    })
+                    .collect();
+                for (environment_id, label) in links {
+                    self.request_linked_threads(ctx, environment_id.clone());
+                    let rows = self
+                        .linked_threads
+                        .iter()
+                        .find(|(env, _)| env == &environment_id)
+                        .map(|(_, rows)| rows.clone())
+                        .unwrap_or_default();
+                    for row in rows {
+                        let title = row
+                            .get("title")
+                            .and_then(|v| v.as_str())
+                            .unwrap_or_default()
+                            .trim()
+                            .to_string();
+                        let thread_id = row
+                            .get("id")
+                            .map(|v| v.as_str().map(str::to_owned).unwrap_or_else(|| v.to_string()))
+                            .unwrap_or_default();
+                        if title.is_empty() || thread_id.is_empty() {
+                            continue;
+                        }
+                        if !query.is_empty() && !title.to_lowercase().contains(&query) {
+                            continue;
+                        }
+                        let row_width = ui.available_width();
+                        let compact_rows = self.desk.sidebar_row_layout == "compact";
+                        let (row_rect, row_response) = ui.allocate_exact_size(
+                            egui::vec2(row_width, if compact_rows { 28.0 } else { 40.0 }),
+                            egui::Sense::click(),
+                        );
+                        if row_response.hovered() {
+                            ui.painter().rect_filled(
+                                row_rect.shrink(1.0),
+                                egui::CornerRadius::same(6),
+                                Color32::from_rgb(250, 250, 250),
+                            );
+                            ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
+                        }
+                        ui.painter().text(
+                            egui::pos2(row_rect.min.x + 8.0, row_rect.min.y + 4.0),
+                            egui::Align2::LEFT_TOP,
+                            &title,
+                            t3_theme::medium(14.0),
+                            t3_theme::palette().text,
+                        );
+                        if !compact_rows {
+                            let sub_origin = egui::pos2(row_rect.min.x + 8.0, row_rect.min.y + 23.0);
+                            let icon_rect =
+                                egui::Rect::from_min_size(sub_origin, egui::vec2(13.0, 13.0));
+                            icons::paint(
+                                ui.painter(),
+                                icon_rect,
+                                icons::CLOUD,
+                                t3_theme::palette().text_muted,
+                                1.4,
+                            );
+                            ui.painter().text(
+                                egui::pos2(icon_rect.right() + 5.0, sub_origin.y + 1.0),
+                                egui::Align2::LEFT_TOP,
+                                &label,
+                                egui::FontId::proportional(11.0),
+                                t3_theme::palette().text_muted,
+                            );
+                        }
+                        if row_response.clicked() {
+                            open_linked = Some((environment_id.clone(), thread_id, title));
+                        }
+                    }
+                }
+                if let Some((environment_id, thread_id, title)) = open_linked {
+                    self.open_linked_thread(ctx, environment_id, thread_id, title);
+                }
+
                 if self.projects.is_empty()
                     && self.forms_open
                     && self.sidebar_form != Some(SidebarForm::Thread)
@@ -16869,7 +16967,6 @@ fn cleanup_bytes(bytes: u64) -> String {
             }
             Some(links) => {
                 let mut forget: Option<String> = None;
-                let mut open_thread: Option<(String, String, String)> = None;
                 // T3 swaps the action's label while the request is in flight.
                 let forget_label = if self.busy("peer_link_remove") {
                     self.tr("27f71c8c19d5b9e2")
@@ -16918,47 +17015,9 @@ fn cleanup_bytes(bytes: u64) -> String {
                             },
                         );
                     });
-                    // That environment's threads. T3 lists them in the
-                    // sidebar under the environment; until that grouping
-                    // lands, this page is where they can be opened, and they
-                    // open read-only.
-                    self.request_linked_threads(ctx, id.clone());
-                    let rows = self
-                        .linked_threads
-                        .iter()
-                        .find(|(env, _)| env == &id)
-                        .map(|(_, rows)| rows.clone())
-                        .unwrap_or_default();
-                    for row in rows {
-                        let title = row
-                            .get("title")
-                            .and_then(|v| v.as_str())
-                            .unwrap_or_default()
-                            .trim()
-                            .to_string();
-                        let thread_id = row
-                            .get("id")
-                            .map(|v| v.as_str().map(str::to_owned).unwrap_or_else(|| v.to_string()))
-                            .unwrap_or_default();
-                        if title.is_empty() || thread_id.is_empty() {
-                            continue;
-                        }
-                        if ui
-                            .add(
-                                egui::Button::new(
-                                    RichText::new(title.clone()).size(type_scale::caption()),
-                                )
-                                .frame(false),
-                            )
-                            .clicked()
-                        {
-                            open_thread = Some((id.clone(), thread_id, title.clone()));
-                        }
-                    }
-                    ui.add_space(6.0);
-                }
-                if let Some((env, thread, title)) = open_thread {
-                    self.open_linked_thread(ctx, env, thread, title);
+                    // T3's settings never lists a linked environment's
+                    // threads: they are rows in the sidebar's own list, which
+                    // is where this build puts them now.
                 }
                 if let Some(id) = forget {
                     self.remove_peer_link(ctx, id);

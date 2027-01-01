@@ -577,18 +577,19 @@ The pane draws a turn the way the thread's own timeline does: the user's words
 plain, the agent's as markdown, with no author line. The raw `user`/`assistant`
 word it used to print was ours, not a row T3 has.
 
-Still missing, and corrected against upstream: T3 does not give a linked
-environment a section of its own in the sidebar. Its sidebar aggregates the
-threads of every connected environment into one list (`Sidebar.tsx`,
-`useEnvironmentsWithScope(connectedEnvironmentIds)`, rows keyed by
-`environmentId`), and a remote thread opens as a read-only panel tab
-(`linkedThreadSurface.ts`: "A linked environment's thread as a right panel
-tab"). So the unit is: the peer's threads appear as rows in the sidebar's own
-list, and clicking one opens the pane. Until that exists, the thread rows on the
-Connect page are a divergence kept on purpose: they are the only way to operate
-this build's linked threads, and they go when the sidebar rows land.
+A linked environment's threads are rows in the sidebar's own list, drawn like
+any other row: title, the cloud mark and the environment's label underneath, the
+same 40 px row with the same hover fill, and clicking one opens the pane. That
+is T3's shape - `Sidebar.tsx` builds one list from `connectedEnvironmentIds`
+(`useEnvironmentsWithScope`) and `SidebarThreadRow` carries an
+`environmentLabel` on a row whose thread is not local - rather than a section of
+its own. The sidebar now asks for the links itself on first draw, so the rows do
+not depend on the settings page having been opened.
 
-Also missing: `LinkedEnvironmentsSettings` does not list a peer's threads at all
-(it lists links, status, reachability and Forget), so the Connect-page rows are
-ours. And the `peerLinks.pairClient` and handoff routes still answer "Unknown
-linked environment".
+The thread rows that used to sit on the Connect page are deleted:
+`LinkedEnvironmentsSettings` never lists a peer's threads, and the sidebar is
+the surface that does. The Connect page keeps what T3 keeps there - the link
+card with its status, reachability and Forget, and the pairing form.
+
+Still missing: the `peerLinks.pairClient` and handoff routes still answer
+"Unknown linked environment".

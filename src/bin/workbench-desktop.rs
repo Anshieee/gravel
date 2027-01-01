@@ -6040,6 +6040,10 @@ enum SettingsSection {
     Diagnostics,
     Archive,
     About,
+    /// Not a nav row: T3 reaches Open source licenses from About
+    /// (`SettingsSidebarNav` maps the route to `/settings/about`), so it is in
+    /// the enum and the body dispatch but not in `REGISTRY`.
+    Licenses,
 }
 
 impl SettingsSection {
@@ -6103,11 +6107,44 @@ impl SettingsSection {
             SettingsSection::Diagnostics => "settings_diagnostics",
             SettingsSection::Archive => "settings_archive",
             SettingsSection::About => "settings_about",
+            SettingsSection::Licenses => "about_licences",
         }
     }
 
     fn label(self, locale: &str) -> String {
         workbench::i18n::t(locale, self.message_id())
+    }
+}
+
+/// The generated third-party license manifest, parsed once.
+mod licenses {
+    #[derive(Debug)]
+    pub struct Entry {
+        pub name: String,
+        pub version: String,
+        pub license: String,
+    }
+
+    static ENTRIES: std::sync::OnceLock<Vec<Entry>> = std::sync::OnceLock::new();
+
+    pub fn entries() -> &'static Vec<Entry> {
+        ENTRIES.get_or_init(|| {
+            let manifest: serde_json::Value =
+                serde_json::from_str(include_str!("../../assets/third-party-licenses.json"))
+                    .unwrap_or(serde_json::Value::Null);
+            manifest["entries"]
+                .as_array()
+                .map(|rows| {
+                    rows.iter()
+                        .map(|row| Entry {
+                            name: row["name"].as_str().unwrap_or_default().to_owned(),
+                            version: row["version"].as_str().unwrap_or_default().to_owned(),
+                            license: row["license"].as_str().unwrap_or_default().to_owned(),
+                        })
+                        .collect()
+                })
+                .unwrap_or_default()
+        })
     }
 }
 
@@ -6256,6 +6293,8 @@ struct DesktopApp {
     /// The linked pane's own stream generation: opening a linked thread (or
     /// closing the pane) bumps it so the previous follow loop stops.
     linked_generation: std::sync::Arc<std::sync::atomic::AtomicU64>,
+    /// The filter on Open source licenses.
+    licenses_query: String,
     /// The window size last written to the settings file, and when.
     window_size_saved: Option<(u32, u32)>,
     window_saved_at: Option<Instant>,
@@ -6642,6 +6681,7 @@ impl DesktopApp {
             stream_retry_at: None,
             stream_generation: std::sync::Arc::new(std::sync::atomic::AtomicU64::new(0)),
             linked_generation: std::sync::Arc::new(std::sync::atomic::AtomicU64::new(0)),
+            licenses_query: String::new(),
             window_size_saved: None,
             window_saved_at: None,
             skills: Vec::new(),
@@ -14281,6 +14321,7 @@ fn t3_footer(
                         SettingsSection::Diagnostics => self.ui_settings_diagnostics(ui, ctx),
                             SettingsSection::Archive => self.ui_archived_page_body(ui, ctx, false),
                         SettingsSection::About => self.ui_settings_about(ui, ctx),
+                        SettingsSection::Licenses => self.ui_settings_licenses(ui, ctx),
                         }
                     });
                 });
@@ -14323,7 +14364,9 @@ fn t3_footer(
                 .color(pal.text_muted),
         );
         ui.add_space(18.0);
-        ui.label(RichText::new(self.tr("about_licences")).strong());
+        if ui.link(RichText::new(self.tr("about_licences")).strong()).clicked() {
+            self.settings_section = SettingsSection::Licenses;
+        }
         ui.add_space(6.0);
         ui.label(
             RichText::new(self.tr("about_licences_body"))
@@ -14331,6 +14374,63 @@ fn t3_footer(
             .color(pal.text_muted),
         );
         ui.add_space(18.0);
+    }
+
+    /// Open source licenses: every crate this build links, with the license it
+    /// declares. T3's page reads a manifest its web build generates; this reads
+    /// `assets/third-party-licenses.json`, written by `scripts/parity/licenses.py`
+    /// from `cargo metadata`. The list is what the binary ships; license *texts*
+    /// are not bundled here (upstream's manifest carries them), which the page
+    /// says rather than pretending otherwise.
+    fn ui_settings_licenses(&mut self, ui: &mut egui::Ui, _ctx: &egui::Context) {
+        let pal = t3_theme::palette();
+        ui.add_space(10.0);
+        let mut query = self.licenses_query.clone();
+        ui.horizontal(|ui| {
+            ui.add(
+                egui::TextEdit::singleline(&mut query)
+                    .hint_text(self.tr("search"))
+                    .desired_width(260.0),
+            );
+        });
+        self.licenses_query = query;
+        let needle = self.licenses_query.trim().to_lowercase();
+        let entries = licenses::entries();
+        let matching: Vec<&licenses::Entry> = entries
+            .iter()
+            .filter(|entry| needle.is_empty() || entry.name.to_lowercase().contains(&needle))
+            .collect();
+        ui.add_space(6.0);
+        ui.label(
+            RichText::new(format!("{} / {}", matching.len(), entries.len()))
+                .size(type_scale::caption())
+                .color(pal.text_muted),
+        );
+        ui.add_space(6.0);
+        egui::ScrollArea::vertical()
+            .id_salt("settings-open-source-licenses")
+            .max_height(420.0)
+            .show(ui, |ui| {
+                for entry in matching {
+                    // One wrapped row rather than a right-aligned column: the
+                    // license string is the widest thing on the page, and a
+                    // right-to-left layout pushed it past the window edge
+                    // (checked in pixels: "0BSD OR MIT OR Apache-2.0" was cut).
+                    ui.horizontal_wrapped(|ui| {
+                        ui.label(
+                            RichText::new(format!("{} {}", entry.name, entry.version))
+                                .size(type_scale::body()),
+                        );
+                        ui.label(
+                            RichText::new(&entry.license)
+                                .size(type_scale::caption())
+                                .color(pal.text_muted),
+                        );
+                    });
+                    ui.add_space(6.0);
+                }
+            });
+        ui.add_space(10.0);
     }
 
     fn ui_settings_general(&mut self, ui: &mut egui::Ui, ctx: &egui::Context) {

@@ -152,7 +152,7 @@ redirect stubs to `labs`, `maintenance` and `browser`.
 | browser | `BrowserSettingsPanel` | Browser - Agent access writes `enableAgentBrowserAccess`; Browsing and Recordings need a browser surface this build has not got |
 | diffs | `DiffsSettingsPanel` | Diffs - the whitespace row writes through the server setting |
 | maintenance | `MaintenanceSettingsPanel` | Maintenance - Database section reads storage and reclaims it |
-| open-source-licenses | `OpenSourceLicenses` | gap: Open source licenses - a static list upstream reaches from About, not from the nav |
+| open-source-licenses | `OpenSourceLicenses` | Open source licenses - every crate this build links with its declared license, reached from About, not from the nav (landed run 57) |
 | secrets | `SecretsSettings` | gap: Secrets - needs a secret provider configured on the server; this server has none |
 | snap-shot | `SnapShotSettings` | gap: Snapshots - upstream drives a macOS screen-capture bridge (permissions, sounds, a shortcut); this build has no capture surface, so the page would be switches over a capture that never happens |
 | source-control | `SourceControlSettings` | Source control & issues - Review guides writes `reviewGuidesEnabled`, the flag the server checks before it generates a guide; host tokens come from the server environment and the writing-style and merge-method rows have no consumer |
@@ -160,7 +160,7 @@ redirect stubs to `labs`, `maintenance` and `browser`.
 | voice | `VoiceSettingsPanel` | Voice - the server's transcription status and the cloud speech keys |
 | worktrees | `WorktreesSettings` | Worktrees - location, submodules, branch naming, last run on open |
 
-So the settings surface is 22 of upstream's 25 pages, and 3 are named gaps rather than surfaces. Every
+So the settings surface is 23 of upstream's 25 pages, and 2 are named gaps rather than surfaces. Every
 page we do have is a real body, not a stub: the smallest is About and the
 largest is Providers, and each reads and writes through the routes it shows.
 The nav order and labels follow `settingsSearch.ts` where the page is shared.
@@ -172,6 +172,31 @@ while ours folds both into one "Connect" page that only links the account.
 This list is source reading, not driven pixels. The next cycle takes the first
 missing page that can be real end to end from a route we already call, then
 drives it on the fixture before it is called done.
+
+### Open source licenses (landed run 57)
+
+T3's page reads a manifest its web build generates (`/third-party-licenses.json`,
+decoded by `@t3tools/shared/thirdPartyLicenses`): a search box, a filtered/total
+count, and one collapsible row per dependency with its license text. Upstream
+reaches it from About - `SettingsSidebarNav` maps `/settings/open-source-licenses`
+to `/settings/about` - so it is not a nav row here either: `SettingsSection::Licenses`
+is in the enum and the body dispatch but deliberately absent from `REGISTRY`, and
+About's "Licences" line is the link.
+
+Our manifest is generated from the Rust dependency tree instead of npm:
+`scripts/parity/licenses.py` runs `cargo metadata --offline` and writes
+`assets/third-party-licenses.json` - 348 crates, name, version and the license
+each one declares - and the page reads it through `include_str!`. The page shows
+the search box, the count and the rows.
+
+Two honest differences from upstream, recorded rather than papered over: the rows
+carry license *identifiers*, not license texts (upstream's manifest bundles the
+texts; ours would need every crate's LICENSE file from the registry), and the
+rows are one wrapped line rather than a collapsible panel per dependency. The
+first row layout was right-aligned and the widest license string was cut at the
+window edge - seen in pixels - so the license sits inline after the version now.
+Regenerate the manifest with the script when dependencies change; nothing checks
+it for staleness yet.
 
 ### Nav order and labels (fixed run 51)
 

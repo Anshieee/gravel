@@ -262,12 +262,15 @@ async fn environment_descriptor_and_auth_session_match_upstream_contract() -> Re
         "threadStop",
         "serverBrowser",
         "triage",
+        // Links are served here: this host keeps links and hands a linked
+        // environment its thread stream, history pages and item detail.
+        "peerLinks",
+        "linkThreadStream",
     ] {
         assert_eq!(capabilities[advertised], true, "missing {advertised}");
     }
     // Unimplemented subsystems are absent, not claimed.
     for absent in [
-        "peerLinks",
         "sideChats",
         "mcpApps",
         "serverSelfUpdate",

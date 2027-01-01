@@ -638,10 +638,14 @@ A change on the stream now arrives the way T3 sends it: the pair of
 whose payloads are the conversation message and the same turn item the owner's
 own client reads, rather than a repeated snapshot. The message carries T3's
 three roles only: this build's status, tool and error rows go out as `system`,
-because their turn item is already a notification. Checked live with a fake local
-agent, so no provider was called: the stream opened with `snapshot` then
-`synchronized`, and the turn that followed arrived as message/turn-item pairs at
-sequence 1-6, with roles `user` and `system` and nothing outside T3's set.
+because their turn item is already a notification. Checked live, and the check is worth reading
+plainly: the stream was opened and three prompts were sent to that thread. The
+provider on that host is codex and it is not logged in there, so no provider turn
+ran and nothing was billed - each prompt produced a user message and codex's own
+"not logged in" notifications, which is why the events came out as `user` and
+`system`. The stream opened with `snapshot` then `synchronized`, then
+message/turn-item pairs at sequence 1-6. Those fixture rows were removed
+afterwards, so the thread is back to its two turns.
 
 Divergences left in this family, all recorded rather than hidden: text-delta
 items are not emitted, because this host writes whole messages rather than
@@ -650,6 +654,13 @@ provider token streams; the `withRecordIdTable` compact forms (`idTable`,
 build's reader still sends the top of its message-id space as the history cursor
 instead of taking the cursor from the stream. After those: the handoff routes that answer "Unknown linked environment", and
 `peerLinks.pairClient`.
+
+This host now advertises what it can back: `peerLinks` and `linkThreadStream`
+in `/.well-known/t3/environment` (checked live on both local servers), while
+`linkClientPairing`, `linkPairingForLink` and `linkFence` stay absent, because
+this host does not yet authenticate a link session the way upstream does or
+fence work a link starts. The linking side still stores no peer capabilities, so
+nothing gates on them yet.
 
 What `pairClient` actually needs, read from upstream rather than guessed
 (`apps/server/src/peer/PeerClientPairing.ts`): it is not a stub to fill in

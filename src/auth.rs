@@ -960,6 +960,15 @@ pub(crate) fn environment_capabilities_value() -> Value {
         "triage": true,
         "htmlPreviewTheme": true,
         "linkedThreadRefreshes": true,
+        // What a linked environment may rely on here: this host keeps links and
+        // serves a linked thread's stream, history pages and item detail to a
+        // link's session (upstream `linkThreadStream`). The pairing flags
+        // (`linkClientPairing`, `linkPairingForLink`) stay absent until this
+        // host authenticates a link session the way upstream does, and
+        // `linkFence` stays absent because work a link starts here is not yet
+        // fenced to that link.
+        "peerLinks": true,
+        "linkThreadStream": true,
         "agentFeedback": true,
         "issueLinkedThreads": true,
     })

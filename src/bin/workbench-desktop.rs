@@ -10097,7 +10097,13 @@ impl DesktopApp {
                 self.composer_files.len()
             );
         }
-        if steer || !self.composer_files.is_empty() {
+        // While a turn is live the choice between queue and steer has to reach
+        // the server, and only the form route carries it. Sending that message
+        // down the JSON route let the server fall back to its own default and
+        // steer a run the setting said to queue (driven: follow-up probe
+        // `behavior=queue running=true steer=false`, then the live turn was
+        // cancelled and the new prompt ran).
+        if steer || running || !self.composer_files.is_empty() {
             if self.busy("send") || !self.ready() {
                 return;
             }

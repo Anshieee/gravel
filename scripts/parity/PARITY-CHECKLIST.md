@@ -669,7 +669,26 @@ Nothing consults them yet - that is what `pairClient` will do - and a link made
 before this keeps whatever it had until it is made again, since the reachability
 probe does not refresh them.
 
-What `pairClient` actually needs, read from upstream rather than guessed
+Both directions of that handshake now answer. This host's
+`/api/peer-link/client-pairing` takes two callers: a linked environment spending
+a pairing code (as before), and a client of a linked environment asking with the
+session that link issued it, which is minted a one-time credential - refused
+unless that session is full access, as upstream refuses. `peerLinks.pairClient`
+and `pairLink` read the link's access and the peer's stored capabilities, ask the
+peer with upstream's bodies (`{ scopes, clientLabel }` and `{ scopes: [],
+clientLabel, link: { access } }`), and answer upstream's typed results: a
+credential, or `unsupported` with `link_access`, `version`, `refused` or
+`unreachable`.
+
+Verified live: a link session asking for a client pairing gets a `wbp_`
+credential with an expiry, a read-only session is refused 403, and a link records
+its access beside the peer's capabilities. Not yet exercised: the caller path
+from the app, because no control reaches it yet - the Connect page has no button
+for it, so the two methods are wired and compile but nothing in the UI calls
+them. That control is the next piece, then the handoff routes that answer
+"Unknown linked environment".
+
+What `pairClient` needed, read from upstream rather than guessed
 (`apps/server/src/peer/PeerClientPairing.ts`): it is not a stub to fill in
 alone. The linking side refuses unless the link's access is `full-access`,
 resolves the peer, then requires the peer to advertise `linkClientPairing`

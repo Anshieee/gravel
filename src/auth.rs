@@ -2041,6 +2041,42 @@ async fn peer_client_pairing(
         .map(str::trim)
         .filter(|value| !value.is_empty())
         .ok_or_else(|| ApiError::unauthorized("a pairing code is required"))?;
+    // Two callers reach this route. A linked environment that was handed a
+    // pairing code spends it here; a client of a linked environment asks with
+    // the session that link already issued it, and this host mints a one-time
+    // credential for it (upstream `PeerClientPairing.issue`). Only a session at
+    // full access may ask, since a lower link must not gain what it lacks.
+    if code.starts_with("wbd_") {
+        let principal = auth
+            .resolve(code)
+            .map_err(ApiError::from)?
+            .ok_or_else(|| ApiError::unauthorized("that session is not recognized"))?;
+        if !principal.operates() {
+            return Err(ApiError::forbidden(
+                "a link below full access cannot ask for a client pairing",
+            ));
+        }
+        let label = body
+            .client_label
+            .as_deref()
+            .map(str::trim)
+            .filter(|label| !label.is_empty())
+            .unwrap_or("Linked client")
+            .to_string();
+        let grant = match body.link.as_ref().and_then(|link| link.access.as_deref()) {
+            Some("read-only") => Grant::ReadOnly,
+            _ => Grant::Operator,
+        };
+        let credential = auth.devices.issue(&label, grant).map_err(ApiError::from)?;
+        let now = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|elapsed| elapsed.as_secs() as i64)
+            .unwrap_or_default();
+        return Ok(Json(json!({
+            "credential": credential.code,
+            "expiresAt": crate::server::iso_utc(now + crate::devices::SESSION_SECONDS),
+        })));
+    }
     let requested = match body.link.as_ref().and_then(|link| link.access.as_deref()) {
         Some("read-only") => Some(Grant::ReadOnly),
         Some("read-write") | Some("full-access") | Some("approval-required") => Some(Grant::Operator),

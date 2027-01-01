@@ -832,8 +832,8 @@ async fn handle_unary(
         "peerLinks.threads" => peer_links_threads(app, payload).await,
         "peerLinks.threadHistoryPage" => peer_links_thread_read(app, payload).await,
         "peerLinks.threadItem" => peer_links_thread_read(app, payload).await,
-        "peerLinks.pairClient" => peer_links_pair_client(payload),
-        "peerLinks.pairLink" => peer_links_pair_link(payload),
+        "peerLinks.pairClient" => peer_links_pair_client(&app.store, payload).await,
+        "peerLinks.pairLink" => peer_links_pair_link(&app.store, payload).await,
         "threadHandoff.options" => thread_handoff_options(app, payload),
         "threadHandoff.start" => thread_handoff_start(payload),
         "threadHandoff.cancel" => thread_handoff_cancel(app, payload),
@@ -17639,6 +17639,7 @@ pub(crate) async fn peer_link_create(
         "credential": credential,
         "credentialExpiresAt": expires_at,
         "linkedAt": now_millis(),
+        "access": access,
         "capabilities": capabilities,
     });
     links.push(record.clone());
@@ -17816,15 +17817,115 @@ pub(crate) async fn peer_thread_history_for(
     Ok(json!({ "history": value, "environmentId": environment_id, "threadId": thread_id }))
 }
 
-fn peer_links_pair_client(payload: &Value) -> Result<Value, String> {
-    let environment_id = required_payload_id(payload, "environmentId")?;
-    Err(format!("Unknown linked environment: {environment_id}"))
+/// One link, as the client pairing methods answer about it: the fields upstream's
+/// `PeerLinkClientPairingResult` carries either way.
+fn peer_link_target(link: &Value) -> Value {
+    json!({
+        "environmentId": link.get("environmentId").cloned().unwrap_or(Value::Null),
+        "label": link.get("label").cloned().unwrap_or(Value::Null),
+        "urls": [link.get("host").cloned().unwrap_or(Value::Null)],
+    })
 }
 
-fn peer_links_pair_link(payload: &Value) -> Result<Value, String> {
+fn peer_link_unsupported(link: &Value, reason: &str) -> Value {
+    let mut target = peer_link_target(link);
+    target["type"] = json!("unsupported");
+    target["reason"] = json!(reason);
+    target
+}
+
+/// Asks a linked environment for a one-time pairing credential for a client of
+/// this one (upstream `peerLinks.pairClient`). The link must be full access, and
+/// the peer must say it serves this; anything else is answered as the typed
+/// `unsupported` result upstream uses rather than an error.
+async fn peer_links_pair_client(
+    store: &crate::store::Store,
+    payload: &Value,
+) -> Result<Value, String> {
+    peer_links_request_client_pairing(store, payload, None).await
+}
+
+/// The same request, for a link from another environment rather than for the
+/// client itself (upstream `peerLinks.pairLink`).
+async fn peer_links_pair_link(store: &crate::store::Store, payload: &Value) -> Result<Value, String> {
+    let access = required_payload_id(payload, "access")?;
+    peer_links_request_client_pairing(store, payload, Some(access)).await
+}
+
+async fn peer_links_request_client_pairing(
+    store: &crate::store::Store,
+    payload: &Value,
+    link_access: Option<String>,
+) -> Result<Value, String> {
     let environment_id = required_payload_id(payload, "environmentId")?;
-    let _access = required_payload_id(payload, "access")?;
-    Err(format!("Unknown linked environment: {environment_id}"))
+    let links = peer_links_records(store);
+    let link = links
+        .iter()
+        .find(|link| link.get("environmentId").and_then(Value::as_str) == Some(environment_id.as_str()))
+        .ok_or_else(|| format!("Unknown linked environment: {environment_id}"))?
+        .clone();
+    if link.get("access").and_then(Value::as_str) != Some("full-access") {
+        return Ok(peer_link_unsupported(&link, "link_access"));
+    }
+    let capability = if link_access.is_some() {
+        "linkPairingForLink"
+    } else {
+        "linkClientPairing"
+    };
+    let served = link
+        .get("capabilities")
+        .and_then(|capabilities| capabilities.get(capability))
+        .and_then(Value::as_bool)
+        .unwrap_or(false);
+    if !served {
+        return Ok(peer_link_unsupported(&link, "version"));
+    }
+    let host = link
+        .get("host")
+        .and_then(Value::as_str)
+        .ok_or_else(|| "that link has no host".to_string())?;
+    let credential = link
+        .get("credential")
+        .and_then(Value::as_str)
+        .ok_or_else(|| "that link has no credential".to_string())?;
+    let client = reqwest::Client::builder()
+        .timeout(std::time::Duration::from_secs(10))
+        .redirect(reqwest::redirect::Policy::none())
+        .build()
+        .map_err(|error| error.to_string())?;
+    let label = link
+        .get("label")
+        .and_then(Value::as_str)
+        .unwrap_or("client");
+    let mut body = json!({ "scopes": [], "clientLabel": label });
+    if let Some(access) = link_access {
+        body["link"] = json!({ "access": access });
+    }
+    let url = format!("{}/api/peer-link/client-pairing", host.trim_end_matches('/'));
+    let response = match client
+        .post(&url)
+        .bearer_auth(credential)
+        .json(&body)
+        .send()
+        .await
+    {
+        Ok(response) => response,
+        Err(_) => return Ok(peer_link_unsupported(&link, "unreachable")),
+    };
+    let status = response.status().as_u16();
+    let text = response.text().await.unwrap_or_default();
+    if !(200..300).contains(&status) {
+        return Ok(peer_link_unsupported(&link, "refused"));
+    }
+    let answer: Value = serde_json::from_str(&text).unwrap_or_else(|_| json!({}));
+    let Some(credential) = answer.get("credential").and_then(Value::as_str) else {
+        return Ok(peer_link_unsupported(&link, "refused"));
+    };
+    let mut result = peer_link_target(&link);
+    result["type"] = json!("credential");
+    result["credential"] = json!(credential);
+    result["expiresAt"] = answer.get("expiresAt").cloned().unwrap_or(Value::Null);
+    Ok(result)
 }
 
 async fn peer_links_subscribe_thread_stream(

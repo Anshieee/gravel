@@ -692,6 +692,17 @@ that machine once the client is paired; this build cannot open a thread on anoth
 host, so the button would either do nothing visible or claim something untrue. It
 lands when that navigation does, and not before.
 
+Handing a thread to another machine answers in upstream's shape now, honestly:
+`threadHandoff.options` lists one destination per link with the reason it cannot
+take the thread, using upstream's own words for a link that is not answering or
+is read-only. A reachable full-access link carries this build's own reason -
+"Moving a thread to another machine is not built here yet." - because that is
+true, and a destination offered without it would promise something this host
+cannot do. Checked with a real `threadHandoff.options` call over the socket: one
+option came back for the linked machine with that reason. `threadHandoff.start`
+still refuses, and upstream's import side (`threadImport`) is not built, so
+nothing moves yet.
+
 What `pairClient` needed, read from upstream rather than guessed
 (`apps/server/src/peer/PeerClientPairing.ts`): it is not a stub to fill in
 alone. The linking side refuses unless the link's access is `full-access`,

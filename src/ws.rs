@@ -834,7 +834,7 @@ async fn handle_unary(
         "peerLinks.threadItem" => peer_links_thread_read(app, payload).await,
         "peerLinks.pairClient" => peer_links_pair_client(&app.store, payload).await,
         "peerLinks.pairLink" => peer_links_pair_link(&app.store, payload).await,
-        "threadHandoff.options" => thread_handoff_options(app, payload),
+        "threadHandoff.options" => thread_handoff_options(app, payload).await,
         "threadHandoff.start" => thread_handoff_start(payload),
         "threadHandoff.cancel" => thread_handoff_cancel(app, payload),
         "threadHandoff.adopt" => thread_handoff_adopt(app, payload),
@@ -17939,15 +17939,40 @@ async fn peer_links_subscribe_thread_stream(
     Err(format!("Unknown linked environment: {environment_id}"))
 }
 
-fn thread_handoff_options(app: &App, payload: &Value) -> Result<Value, String> {
+/// The machines this thread could be moved to, one per link, each with the
+/// reason it cannot take the thread when there is one - the same shape upstream
+/// answers (`ThreadHandoffOption`). A reachable full-access link still carries a
+/// reason here: this host cannot move a thread to another machine yet, and a
+/// destination offered without that would be a promise it cannot keep.
+async fn thread_handoff_options(app: &App, payload: &Value) -> Result<Value, String> {
     let thread_id = parse_id(payload.get("threadId"))
         .ok_or_else(|| "threadId required".to_string())?;
     app.store
         .thread(thread_id)
         .map_err(|error| error.to_string())?
         .ok_or_else(|| "Thread not found".to_string())?;
-    // No peer environments are linked, so there is nowhere to hand off to.
-    Ok(json!({ "options": [] }))
+    let mut options = Vec::new();
+    for link in peer_links_with_health(&app.store).await {
+        let reachable = link
+            .get("reachable")
+            .and_then(Value::as_bool)
+            .unwrap_or(false);
+        let full_access = link.get("access").and_then(Value::as_str) == Some("full-access");
+        let reason = if !reachable {
+            "Not answering right now."
+        } else if !full_access {
+            "This link is read-only, so nothing can be moved over it."
+        } else {
+            "Moving a thread to another machine is not built here yet."
+        };
+        options.push(json!({
+            "environmentId": link.get("environmentId").cloned().unwrap_or(Value::Null),
+            "label": link.get("label").cloned().unwrap_or(Value::Null),
+            "projectId": null,
+            "reason": reason,
+        }));
+    }
+    Ok(json!({ "options": options }))
 }
 
 fn thread_handoff_start(payload: &Value) -> Result<Value, String> {

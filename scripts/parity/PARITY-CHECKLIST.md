@@ -648,6 +648,17 @@ items are not emitted, because this host writes whole messages rather than
 provider token streams; the `withRecordIdTable` compact forms (`idTable`,
 `compactIds`, `compactTurnItems`, `dedupeBodies`) are not implemented; and this
 build's reader still sends the top of its message-id space as the history cursor
-instead of taking the cursor from the stream. After those:
-`peerLinks.pairClient` and the handoff routes that answer "Unknown linked
-environment".
+instead of taking the cursor from the stream. After those: the handoff routes that answer "Unknown linked environment", and
+`peerLinks.pairClient`.
+
+What `pairClient` actually needs, read from upstream rather than guessed
+(`apps/server/src/peer/PeerClientPairing.ts`): it is not a stub to fill in
+alone. The linking side refuses unless the link's access is `full-access`,
+resolves the peer, then requires the peer to advertise `linkClientPairing`
+(and `linkPairingForLink` for `pairLink`) in its capabilities before asking;
+it answers typed `unsupported` reasons - `link_access`, `unreachable` - instead
+of an error. The request bodies are `{ scopes, clientLabel }` for `pairClient`
+and `{ scopes: [], clientLabel, link: { access } }` for `pairLink`. This build
+advertises no peer capabilities at all, so the honest unit is that handshake
+first; until then both methods keep answering "Unknown linked environment" and
+the Connect page cannot ask a peer for anything.

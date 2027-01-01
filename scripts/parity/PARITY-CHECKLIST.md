@@ -229,7 +229,7 @@ connected environments row by row.
 settings pages as Rust string literals. It is the half the catalogue check
 cannot see: a key that resolves in eleven locales is fine, a sentence that
 never reaches a locale renders in English on a German page and no test fails.
-Today the sweep reports **68** such literals.
+Today the sweep reports **32** such literals.
 
 The rule for closing them, in order: where the row exists in T3, its copy is
 already keyed, so the fix is to draw T3's key instead of our sentence; where
@@ -243,6 +243,15 @@ build, which have no upstream row to borrow.
 
 Inventing a key for our own prose is not an option - the catalogue only carries
 T3's own translations.
+
+Checked against upstream's `en.json` (run 57): of the 32 that remain, exactly one
+is an upstream key word for word - "Add variable" (`68a76cecbc1e0b6d`), now drawn
+from the catalogue in all eleven locales instead of typed, which took the sweep
+to 32 from 34. The others are either this build's own explanations ("Not linked.
+Linking is not available on this host...", "Check reachability") or fragments of
+longer upstream sentences, so borrowing a key would put a sentence on screen that
+does not mean what the row does. They stay English until either T3 grows the row
+or the explanation goes.
 
 ### Settings nav scrolls in place (run 56)
 

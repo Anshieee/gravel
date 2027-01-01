@@ -19515,7 +19515,7 @@ fn shortcut_is_wired(command: &str) -> bool {
                 if let Some(index) = remove_row {
                     draft.environment.remove(index);
                 }
-                if ui.button("Add variable").clicked() {
+                if ui.button(self.tr("68a76cecbc1e0b6d")).clicked() {
                     add_row = true;
                 }
                 if let Some(error) = &draft.error {
@@ -19726,7 +19726,7 @@ fn shortcut_is_wired(command: &str) -> bool {
                         if let Some(index) = remove_row {
                             draft.environment.remove(index);
                         }
-                        if ui.button("Add variable").clicked() {
+                        if ui.button(self.tr("68a76cecbc1e0b6d")).clicked() {
                             draft.environment.push((String::new(), String::new()));
                         }
                     }

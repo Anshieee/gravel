@@ -17625,6 +17625,10 @@ pub(crate) async fn peer_link_create(
     let status = answer.status().as_u16();
     let body = answer.text().await.unwrap_or_default();
     let (credential, expires_at) = peer_pairing_credential(status, &body)?;
+    // What the peer says it can do, kept with the link. Upstream's linking side
+    // reads a peer's capabilities before asking it for anything a link may not
+    // offer (a client pairing, for one), so the record carries them here.
+    let capabilities = peer_link_capabilities(&client, url).await;
     let mut links = peer_links_records(store);
     links.retain(|link| link.get("environmentId").and_then(Value::as_str) != Some(environment_id.as_str()));
     let record = json!({
@@ -17635,10 +17639,35 @@ pub(crate) async fn peer_link_create(
         "credential": credential,
         "credentialExpiresAt": expires_at,
         "linkedAt": now_millis(),
+        "capabilities": capabilities,
     });
     links.push(record.clone());
     save_peer_links_records(store, &links)?;
     Ok(json!({ "link": record }))
+}
+
+/// The capabilities a peer publishes in its environment descriptor, or an empty
+/// object when it does not answer that way. Nothing here is assumed: a peer from
+/// before a capability simply does not have it.
+async fn peer_link_capabilities(client: &reqwest::Client, url: &str) -> Value {
+    let descriptor = format!("{}/.well-known/t3/environment", url.trim_end_matches('/'));
+    let Ok(response) = client.get(&descriptor).send().await else {
+        return json!({});
+    };
+    if !response.status().is_success() {
+        return json!({});
+    }
+    let Ok(body) = response.text().await else {
+        return json!({});
+    };
+    let Ok(value) = serde_json::from_str::<Value>(&body) else {
+        return json!({});
+    };
+    value
+        .get("capabilities")
+        .filter(|capabilities| capabilities.is_object())
+        .cloned()
+        .unwrap_or_else(|| json!({}))
 }
 
 /// The threads a linked environment holds, fetched from it with the

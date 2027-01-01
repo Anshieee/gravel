@@ -659,8 +659,15 @@ This host now advertises what it can back: `peerLinks` and `linkThreadStream`
 in `/.well-known/t3/environment` (checked live on both local servers), while
 `linkClientPairing`, `linkPairingForLink` and `linkFence` stay absent, because
 this host does not yet authenticate a link session the way upstream does or
-fence work a link starts. The linking side still stores no peer capabilities, so
-nothing gates on them yet.
+fence work a link starts.
+
+The linking side reads the same descriptor when it makes a link, so the record
+carries the peer's capabilities beside its credential: checked live by linking
+two hosts here, the record came back with the peer's 40 capabilities, including
+`peerLinks` and `linkThreadStream` and correctly without `linkClientPairing`.
+Nothing consults them yet - that is what `pairClient` will do - and a link made
+before this keeps whatever it had until it is made again, since the reachability
+probe does not refresh them.
 
 What `pairClient` actually needs, read from upstream rather than guessed
 (`apps/server/src/peer/PeerClientPairing.ts`): it is not a stub to fill in

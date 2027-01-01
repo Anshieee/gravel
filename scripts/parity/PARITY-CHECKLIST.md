@@ -632,17 +632,20 @@ what tells a reader the snapshot is complete and the stream is live
 live: the first two events are `snapshot` with `historyCursor` 1, then
 `synchronized`.
 
-A change on the stream now arrives the way T3 sends it: a `turn-item.updated`
-domain event (`{kind: "event", sequence, event: {id, threadId, occurredAt, type,
-payload}}`) whose payload is the same turn item the owner's own client reads,
-rather than a repeated snapshot. Checked live with a fake local agent, so no
-provider was called: the stream opened with `snapshot` then `synchronized`, and
-the turn that followed arrived as three `turn-item.updated` events with sequence
-1, 2, 3.
+A change on the stream now arrives the way T3 sends it: the pair of
+`message.updated` and `turn-item.updated` domain events for each message
+(`{kind: "event", sequence, event: {id, threadId, occurredAt, type, payload}}`),
+whose payloads are the conversation message and the same turn item the owner's
+own client reads, rather than a repeated snapshot. The message carries T3's
+three roles only: this build's status, tool and error rows go out as `system`,
+because their turn item is already a notification. Checked live with a fake local
+agent, so no provider was called: the stream opened with `snapshot` then
+`synchronized`, and the turn that followed arrived as message/turn-item pairs at
+sequence 1-6, with roles `user` and `system` and nothing outside T3's set.
 
-Divergences left in this family, all recorded rather than hidden: only
-`turn-item.updated` is emitted, where T3's union also carries `message.updated`
-and text-delta items; the `withRecordIdTable` compact forms (`idTable`,
+Divergences left in this family, all recorded rather than hidden: text-delta
+items are not emitted, because this host writes whole messages rather than
+provider token streams; the `withRecordIdTable` compact forms (`idTable`,
 `compactIds`, `compactTurnItems`, `dedupeBodies`) are not implemented; and this
 build's reader still sends the top of its message-id space as the history cursor
 instead of taking the cursor from the stream. After those:

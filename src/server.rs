@@ -4057,20 +4057,70 @@ async fn peer_link_thread_stream(
                             continue;
                         }
                         last_seen = message.id;
-                        sequence += 1;
-                        let event = json!({
-                            "id": format!("{}-{}", thread_id, message.id),
+                        // T3 sends the pair: the conversation message, then the
+                        // turn item built from it, both for the same change
+                        // (ThreadStream.test.ts batches `message.updated` with
+                        // `turn-item.updated`).
+                        // T3's conversation message carries one of three roles;
+                        // this build's status, tool and error rows are the
+                        // system's, and their turn item is already a
+                        // notification.
+                        let role = match message.role.trim().to_ascii_lowercase().as_str() {
+                            "user" => "user",
+                            "assistant" => "assistant",
+                            _ => "system",
+                        };
+                        let (created_by, creation_source) = match role {
+                            "user" => ("user", "web"),
+                            "assistant" => ("agent", "provider"),
+                            _ => ("system", "web"),
+                        };
+                        let ts = iso_utc(message.created_at);
+                        let message_event = json!({
+                            "id": format!("{}-{}-message", thread_id, message.id),
                             "threadId": id_str(thread_id),
-                            "occurredAt": iso_utc(message.created_at),
-                            "type": "turn-item.updated",
-                            "payload": turn_item(message, thread_id, index, false),
+                            "occurredAt": ts,
+                            "type": "message.updated",
+                            "payload": {
+                                "id": id_str(message.id),
+                                "threadId": id_str(thread_id),
+                                "runId": null,
+                                "nodeId": null,
+                                "role": role,
+                                "text": message.text,
+                                "attachments": [],
+                                "streaming": false,
+                                "createdBy": created_by,
+                                "creationSource": creation_source,
+                                "createdAt": ts,
+                                "updatedAt": ts,
+                            },
                         });
+                        sequence += 1;
                         yield Ok::<Event, std::convert::Infallible>(
                             Event::default().data(
                                 json!({
                                     "kind": "event",
                                     "sequence": sequence,
-                                    "event": event,
+                                    "event": message_event,
+                                })
+                                .to_string(),
+                            ),
+                        );
+                        let item_event = json!({
+                            "id": format!("{}-{}", thread_id, message.id),
+                            "threadId": id_str(thread_id),
+                            "occurredAt": ts,
+                            "type": "turn-item.updated",
+                            "payload": turn_item(message, thread_id, index, false),
+                        });
+                        sequence += 1;
+                        yield Ok::<Event, std::convert::Infallible>(
+                            Event::default().data(
+                                json!({
+                                    "kind": "event",
+                                    "sequence": sequence,
+                                    "event": item_event,
                                 })
                                 .to_string(),
                             ),

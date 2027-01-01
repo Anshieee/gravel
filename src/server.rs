@@ -4031,6 +4031,17 @@ async fn peer_link_thread_stream(
         yield Ok::<Event, std::convert::Infallible>(
             Event::default().data(json!({ "kind": "synchronized" }).to_string()),
         );
+        // A change carries the new turns as `turn-item.updated` events, the way
+        // T3's stream does, rather than repeating the whole snapshot: the
+        // payload is the same turn item the owner's own client reads.
+        let mut last_seen = app
+            .store
+            .snapshot(thread_id)
+            .ok()
+            .flatten()
+            .and_then(|snapshot| snapshot.messages.last().map(|message| message.id))
+            .unwrap_or(0);
+        let mut sequence: u64 = 0;
         loop {
             tokio::select! {
                 _ = app.shutdown.cancelled() => break,
@@ -4040,8 +4051,30 @@ async fn peer_link_thread_stream(
                         Ok(_) | Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => {}
                         Err(tokio::sync::broadcast::error::RecvError::Closed) => break,
                     }
-                    if let Some(item) = opening(&app) {
-                        yield Ok::<Event, std::convert::Infallible>(Event::default().data(item.to_string()));
+                    let Ok(Some(snapshot)) = app.store.snapshot(thread_id) else { continue };
+                    for (index, message) in snapshot.messages.iter().enumerate() {
+                        if message.id <= last_seen {
+                            continue;
+                        }
+                        last_seen = message.id;
+                        sequence += 1;
+                        let event = json!({
+                            "id": format!("{}-{}", thread_id, message.id),
+                            "threadId": id_str(thread_id),
+                            "occurredAt": iso_utc(message.created_at),
+                            "type": "turn-item.updated",
+                            "payload": turn_item(message, thread_id, index, false),
+                        });
+                        yield Ok::<Event, std::convert::Infallible>(
+                            Event::default().data(
+                                json!({
+                                    "kind": "event",
+                                    "sequence": sequence,
+                                    "event": event,
+                                })
+                                .to_string(),
+                            ),
+                        );
                     }
                 }
             }

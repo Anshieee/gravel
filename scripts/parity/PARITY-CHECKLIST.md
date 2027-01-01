@@ -683,10 +683,14 @@ credential, or `unsupported` with `link_access`, `version`, `refused` or
 Verified live: a link session asking for a client pairing gets a `wbp_`
 credential with an expiry, a read-only session is refused 403, and a link records
 its access beside the peer's capabilities. Not yet exercised: the caller path
-from the app, because no control reaches it yet - the Connect page has no button
-for it, so the two methods are wired and compile but nothing in the UI calls
-them. That control is the next piece, then the handoff routes that answer
-"Unknown linked environment".
+from the app, because no control reaches it yet - the two methods are wired and
+compile but nothing in the UI calls them.
+
+The control is deliberately not drawn yet, and it waits on one dependency:
+native remote-thread navigation. T3's button exists to open the linked thread on
+that machine once the client is paired; this build cannot open a thread on another
+host, so the button would either do nothing visible or claim something untrue. It
+lands when that navigation does, and not before.
 
 What `pairClient` needed, read from upstream rather than guessed
 (`apps/server/src/peer/PeerClientPairing.ts`): it is not a stub to fill in

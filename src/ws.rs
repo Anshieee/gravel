@@ -17756,11 +17756,13 @@ pub(crate) async fn peer_thread_history_for(
     // orchestration protocol header; both are what its own desktop sends.
     // A linked thread opens at its newest turns, so the cursor is the top of
     // the peer's id space; asking from zero would return the oldest instead.
+    // Upstream's linked-thread route, not the owner's own: a linked machine
+    // offers its threads at /api/links/thread/history, and it starts a reader
+    // at the newest window when no cursor is given.
     let url = format!(
-        "{}/api/orchestration/threads/{}/history?cursor={}&limit={}",
+        "{}/api/links/thread/history?threadId={}&limit={}",
         host.trim_end_matches('/'),
         thread_id,
-        i64::MAX,
         HISTORY_WINDOW
     );
     let response = client

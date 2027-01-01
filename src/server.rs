@@ -443,6 +443,9 @@ impl Server {
                 "/api/orchestration/threads/{thread_id}/history",
                 get(orchestration_thread_history),
             )
+            // Upstream `PEER_LINK_THREAD_HISTORY_ROUTE`: this host's thread, read
+            // by an environment linked to it over the session its pairing issued.
+            .route("/api/links/thread/history", get(peer_link_thread_history))
             .merge(crate::device_host::routes())
             .merge(panels::routes())
             .merge(crate::preview::routes())
@@ -3871,14 +3874,26 @@ async fn orchestration_thread_history(
         .limit
         .unwrap_or(BOUNDED_WINDOW)
         .clamp(1, HISTORY_MAX_LIMIT);
-    let snapshot = view_snapshot(&app, thread_id, principal)?;
+    thread_history_json(&app, thread_id, principal, cursor_id, limit)
+}
+
+/// One thread's history window, shared by the owner's own client and by an
+/// environment linked to this host.
+fn thread_history_json(
+    app: &App,
+    thread_id: i64,
+    principal: Principal,
+    cursor_id: i64,
+    limit: usize,
+) -> WebResult<Json<serde_json::Value>> {
+    let snapshot = view_snapshot(app, thread_id, principal)?;
     let older_end = snapshot
         .messages
         .iter()
         .position(|message| message.id >= cursor_id)
         .unwrap_or(snapshot.messages.len());
     let start = older_end.saturating_sub(limit);
-    let path = project_path(&app, &snapshot);
+    let path = project_path(app, &snapshot);
     let range = start..older_end;
     let has_more = start > 0;
     let next_cursor = if has_more {
@@ -3894,6 +3909,43 @@ async fn orchestration_thread_history(
         "hasMoreHistory": has_more,
         "messages": projected["messages"].clone(),
     })))
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct PeerLinkHistoryQuery {
+    thread_id: i64,
+    cursor: Option<String>,
+    limit: Option<usize>,
+}
+
+/// Upstream's `PEER_LINK_THREAD_HISTORY_ROUTE`. A linked environment reads this
+/// host's thread with the session its pairing issued, and gets the same body the
+/// owner's own client gets, so a linked reader parses one shape. A linked reader
+/// starts at the newest window, so an absent cursor is not an error here.
+async fn peer_link_thread_history(
+    State(app): State<App>,
+    Extension(principal): Extension<Principal>,
+    headers: HeaderMap,
+    Query(query): Query<PeerLinkHistoryQuery>,
+) -> WebResult<Json<serde_json::Value>> {
+    check_protocol_header(&headers)?;
+    let cursor_id = match query
+        .cursor
+        .as_deref()
+        .map(str::trim)
+        .filter(|raw| !raw.is_empty())
+    {
+        Some(raw) => raw
+            .parse()
+            .map_err(|_| ApiError::bad("history cursor must be a message id"))?,
+        None => i64::MAX,
+    };
+    let limit = query
+        .limit
+        .unwrap_or(BOUNDED_WINDOW)
+        .clamp(1, HISTORY_MAX_LIMIT);
+    thread_history_json(&app, query.thread_id, principal, cursor_id, limit)
 }
 
 fn shell_status(status: &str) -> &'static str {

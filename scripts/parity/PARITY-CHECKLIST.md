@@ -591,14 +591,19 @@ The thread rows that used to sit on the Connect page are deleted:
 the surface that does. The Connect page keeps what T3 keeps there - the link
 card with its status, reachability and Forget, and the pairing form.
 
-Still missing, and specified by upstream's own contract rather than guessed: T3
-serves a linked thread from the owner at `/api/links/thread/stream`,
-`/api/links/thread/history` and `/api/links/thread/item`
-(`packages/contracts/src/peerLink.ts`, `PEER_LINK_THREAD_ROUTE_*`), signed in
-with the link's own session. This build has neither side of that route: it reads
-a peer's thread through the peer's owner route
-(`/api/orchestration/threads/{id}/history`), which works between two of our own
-servers but is not the surface T3 offers a linked environment. So the unit is
-the serving side first - `/api/links/thread/history` and `/item` answering a
-peer-link credential - then the reader switching onto it. `peerLinks.pairClient`
-and the handoff routes still answer "Unknown linked environment" after that.
+A linked environment's thread is read the way T3 reads it. Upstream serves it
+from the owner at `/api/links/thread/stream`, `/api/links/thread/history` and
+`/api/links/thread/item` (`packages/contracts/src/peerLink.ts`,
+`PEER_LINK_THREAD_ROUTE_*`), signed in with the link's own session. This host now
+serves `/api/links/thread/history` for a peer-link credential and answers with
+the same body its own client gets (`snapshotSequence`, `items`, `messages`,
+`nextCursor`, `hasMoreHistory`), sharing one implementation with the owner's
+route; an absent cursor starts at the newest window, because a linked reader has
+no cursor of its own to start from. The desktop reader calls that route now
+instead of the peer's owner route.
+
+Checked live between two hosts on this machine: the linked route answers 200 with
+the link's credential and returns the peer's two turns, and the app's pane draws
+them. Still missing: `/api/links/thread/stream` and `/item` (live turns and item
+detail over the link), then `peerLinks.pairClient` and the handoff routes that
+answer "Unknown linked environment".

@@ -23953,9 +23953,20 @@ fn t3_accent_button(ui: &mut egui::Ui, label: &str, pal: &t3_theme::Palette) -> 
                 .snapshot
                 .as_ref()
                 .is_some_and(|snapshot| snapshot.thread.id == thread.id && !snapshot.queue.is_empty());
+            // egui has already put this Enter's newline into the text by the
+            // time the chord is decided, so the prompt the rule must judge is
+            // the one before it. Without this, `mod-enter-multiline` read every
+            // single-line prompt as a multiline one and plain Enter never sent
+            // (probe: shortcut=mod-enter-multiline prompt="ml single line"
+            // intent=None; driven on the fixture, run 58).
+            let prompt_for_intent: &str = if chord.shift || chord.modifier {
+                &self.composer
+            } else {
+                self.composer.strip_suffix('\n').unwrap_or(&self.composer)
+            };
             let intent = workbench::composer::intent(
                 &self.desk.send_shortcut,
-                &self.composer,
+                prompt_for_intent,
                 chord,
                 running,
                 queued,

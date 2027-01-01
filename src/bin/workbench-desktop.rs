@@ -1799,6 +1799,17 @@ enum Command {
         environment_id: String,
         thread_id: String,
     },
+    /// `GET /api/links/thread/events`: a linked environment's thread as the
+    /// same event stream a local thread has. The host proxies the peer's own
+    /// stream, so the pane is fed by the path the timeline already uses.
+    SubscribeLinked {
+        origin: Url,
+        token: Option<String>,
+        environment_id: String,
+        thread_id: String,
+        generation: std::sync::Arc<std::sync::atomic::AtomicU64>,
+        epoch: u64,
+    },
     /// `GET /api/v1/provider-instances`: every stored instance with the
     /// sign-in state its own CLI reports under that instance's environment.
     ProviderInstances {
@@ -2169,6 +2180,19 @@ enum Msg {
     PeerLinkCreated(std::result::Result<serde_json::Value, String>),
     PeerLinkRemoved(std::result::Result<serde_json::Value, String>),
     PeerThreadHistory(std::result::Result<serde_json::Value, String>),
+    LinkedSnapshot {
+        environment_id: String,
+        thread_id: String,
+        projection: serde_json::Value,
+    },
+    LinkedEvent {
+        thread_id: String,
+        payload: serde_json::Value,
+    },
+    LinkedStreamClosed {
+        thread_id: String,
+        reason: String,
+    },
     PeerThreads(String, std::result::Result<serde_json::Value, String>),
     ProviderInstances(std::result::Result<serde_json::Value, String>),
     ProviderInstanceCreated(std::result::Result<serde_json::Value, String>),
@@ -2589,6 +2613,136 @@ async fn follow_event_stream(
     Ok(())
 }
 
+/// Write one line about the linked stream when `WB_STREAM_DEBUG` is set. The
+/// app is launched by the parity driver, which does not keep its stderr, so the
+/// lines go to a file instead.
+fn linked_debug(message: &str) {
+    if std::env::var_os("WB_STREAM_DEBUG").is_none() {
+        return;
+    }
+    use std::io::Write as _;
+    if let Ok(mut file) = std::fs::OpenOptions::new()
+        .create(true)
+        .append(true)
+        .open("/tmp/linked-debug.log")
+    {
+        let _ = writeln!(file, "{message}");
+    }
+}
+
+/// Follow a linked environment's thread stream. The host answers
+/// `/api/links/thread/events` with the peer's own frames, so a linked thread
+/// arrives as a snapshot and then one event per change, the same way a local
+/// thread's stream does.
+async fn stream_linked_thread_events(
+    client: &Client,
+    origin: &Url,
+    token: Option<&str>,
+    environment_id: &str,
+    thread_id: &str,
+    generation: std::sync::Arc<std::sync::atomic::AtomicU64>,
+    epoch: u64,
+    tx: &Sender<Msg>,
+    ctx: &egui::Context,
+) {
+    // The host's own route, not the app's `/api/v1` namespace: this is the
+    // proxy that stands in for the peer's stream, so it is addressed the way
+    // the peer-link routes are.
+    let mut url = origin.clone();
+    url.set_path("/api/links/thread/events");
+    url.query_pairs_mut()
+        .append_pair("environmentId", environment_id)
+        .append_pair("threadId", thread_id);
+    let mut request = client.get(url.clone()).timeout(STREAM_REQUEST_TIMEOUT);
+    if let Some(token) = token {
+        request = request.bearer_auth(token);
+    }
+    linked_debug(&format!(
+        "start env={environment_id} thread={thread_id} url={}",
+        url.as_str()
+    ));
+    let reason = match request.send().await {
+        Ok(response) => {
+            linked_debug(&format!("response status={}", response.status().as_u16()));
+            match follow_linked_stream(response, environment_id, thread_id, &generation, epoch, tx, ctx)
+                .await
+            {
+                Ok(()) => "the stream ended".to_owned(),
+                Err(error) => format!("{error:#}"),
+            }
+        }
+        Err(error) => format!("{error:#}"),
+    };
+    linked_debug(&format!("closed: {reason}"));
+    let _ = tx.send(Msg::LinkedStreamClosed {
+        thread_id: thread_id.to_owned(),
+        reason,
+    });
+    ctx.request_repaint();
+}
+
+/// Read the linked thread's SSE body: the snapshot replaces the pane's
+/// timeline, and each `message.updated` event is the turn the peer just wrote.
+/// `synchronized` and `system` frames carry nothing the pane draws.
+async fn follow_linked_stream(
+    mut response: reqwest::Response,
+    environment_id: &str,
+    thread_id: &str,
+    generation: &std::sync::atomic::AtomicU64,
+    epoch: u64,
+    tx: &Sender<Msg>,
+    ctx: &egui::Context,
+) -> Result<()> {
+    let mut buffer = String::new();
+    while let Some(chunk) = response.chunk().await? {
+        if generation.load(std::sync::atomic::Ordering::Relaxed) != epoch {
+            return Ok(());
+        }
+        buffer.push_str(&String::from_utf8_lossy(&chunk));
+        while let Some(end) = buffer.find("\n\n") {
+            let block = buffer[..end].to_owned();
+            buffer.drain(..end + 2);
+            for line in block.lines() {
+                let Some(data) = line.strip_prefix("data:") else {
+                    continue;
+                };
+                let data = data.trim();
+                if data.is_empty() {
+                    continue;
+                }
+                let frame: Value = serde_json::from_str(data)?;
+                linked_debug(&format!(
+                    "frame kind={} type={}",
+                    frame["kind"].as_str().unwrap_or("-"),
+                    frame["event"]["type"].as_str().unwrap_or("-")
+                ));
+                match frame["kind"].as_str() {
+                    Some("snapshot") => {
+                        let _ = tx.send(Msg::LinkedSnapshot {
+                            environment_id: environment_id.to_owned(),
+                            thread_id: thread_id.to_owned(),
+                            projection: frame["projection"].clone(),
+                        });
+                        ctx.request_repaint();
+                    }
+                    Some("event") => {
+                        let event = &frame["event"];
+                        if event["type"].as_str() == Some("message.updated") {
+                            let _ = tx.send(Msg::LinkedEvent {
+                                thread_id: thread_id.to_owned(),
+                                payload: event["payload"].clone(),
+                            });
+                            ctx.request_repaint();
+                        }
+                    }
+                    _ => {}
+                }
+            }
+        }
+    }
+    Ok(())
+}
+
 /// Follow the server's terminal stream (`GET /api/v1/threads/{id}/terminal/
 /// events`): a snapshot on connect, then a chunk of raw output per write, with
 /// `cleared` and `reset` asking for a resync. The same per-request timeout as
@@ -2727,6 +2881,29 @@ fn spawn_command(
             .await;
             return;
         }
+        if let Command::SubscribeLinked {
+            origin,
+            token,
+            environment_id,
+            thread_id,
+            generation,
+            epoch,
+        } = &command
+        {
+            stream_linked_thread_events(
+                &client,
+                origin,
+                token.as_deref(),
+                environment_id,
+                thread_id,
+                generation.clone(),
+                *epoch,
+                &tx,
+                &ctx,
+            )
+            .await;
+            return;
+        }
         let msg = match command {
             Command::Files {
                 origin,
@@ -2825,6 +3002,9 @@ fn spawn_command(
                 Msg::McpServerSaved(result.map_err(|error| format!("{error:#}")))
             }
             Command::Subscribe { .. } => unreachable!("the thread stream reports on its own"),
+            Command::SubscribeLinked { .. } => {
+                unreachable!("the linked thread stream reports on its own")
+            }
             Command::SubscribeTerminal { .. } => unreachable!("the terminal stream reports on its own"),
             Command::Connect {
                 origin,
@@ -6073,6 +6253,9 @@ struct DesktopApp {
     stream_retry_at: Option<Instant>,
     /// Bumped on every subscribe so a stream for an abandoned thread stops.
     stream_generation: std::sync::Arc<std::sync::atomic::AtomicU64>,
+    /// The linked pane's own stream generation: opening a linked thread (or
+    /// closing the pane) bumps it so the previous follow loop stops.
+    linked_generation: std::sync::Arc<std::sync::atomic::AtomicU64>,
     /// The window size last written to the settings file, and when.
     window_size_saved: Option<(u32, u32)>,
     window_saved_at: Option<Instant>,
@@ -6458,6 +6641,7 @@ impl DesktopApp {
             streamed_thread: None,
             stream_retry_at: None,
             stream_generation: std::sync::Arc::new(std::sync::atomic::AtomicU64::new(0)),
+            linked_generation: std::sync::Arc::new(std::sync::atomic::AtomicU64::new(0)),
             window_size_saved: None,
             window_saved_at: None,
             skills: Vec::new(),
@@ -7159,6 +7343,21 @@ impl DesktopApp {
         self.linked_thread_title = Some(title);
         self.linked_error = None;
         self.pending.insert("peer_thread");
+        let epoch = self
+            .linked_generation
+            .fetch_add(1, std::sync::atomic::Ordering::Relaxed)
+            + 1;
+        self.spawn(
+            ctx,
+            Command::SubscribeLinked {
+                origin: origin.clone(),
+                token: self.token.clone(),
+                environment_id: environment_id.clone(),
+                thread_id: thread_id.clone(),
+                generation: self.linked_generation.clone(),
+                epoch,
+            },
+        );
         self.spawn(
             ctx,
             Command::PeerThreadHistory {
@@ -8444,6 +8643,57 @@ impl DesktopApp {
                             self.linked_error = None;
                         }
                         Err(error) => self.linked_error = Some(error),
+                    }
+                }
+                Msg::LinkedSnapshot {
+                    environment_id,
+                    thread_id,
+                    projection,
+                } => {
+                    linked_debug(&format!(
+                        "snapshot msg env={environment_id} thread={thread_id} messages={}",
+                        projection["messages"].as_array().map(|m| m.len()).unwrap_or(0)
+                    ));
+                    if self.linked_thread.as_ref()
+                        == Some(&(environment_id, thread_id))
+                    {
+                        self.pending.remove("peer_thread");
+                        self.linked_history = Some(projection);
+                        self.linked_error = None;
+                    }
+                }
+                Msg::LinkedEvent { thread_id, payload } => {
+                    let current = self
+                        .linked_thread
+                        .as_ref()
+                        .is_some_and(|(_, open)| open == &thread_id);
+                    linked_debug(&format!(
+                        "event applied id={} current={current} open={:?}",
+                        payload["id"].as_str().unwrap_or("-"),
+                        self.linked_thread.as_ref().map(|(_, open)| open.clone())
+                    ));
+                    if current {
+                        let history = self
+                            .linked_history
+                            .get_or_insert_with(|| serde_json::json!({ "messages": [] }));
+                        let messages = history
+                            .get_mut("messages")
+                            .and_then(|value| value.as_array_mut());
+                        if let Some(messages) = messages {
+                            let id = payload["id"].clone();
+                            let at = messages
+                                .iter()
+                                .position(|message| message["id"] == id);
+                            match at {
+                                Some(index) => messages[index] = payload,
+                                None => messages.push(payload),
+                            }
+                        }
+                    }
+                }
+                Msg::LinkedStreamClosed { thread_id, reason } => {
+                    if std::env::var_os("WB_STREAM_DEBUG").is_some() {
+                        eprintln!("stream: linked thread {thread_id} closed: {reason}");
                     }
                 }
                 Msg::PeerLinkRemoved(result) => {
@@ -16932,6 +17182,10 @@ fn cleanup_bytes(bytes: u64) -> String {
                     });
             });
         if !open {
+            if self.linked_thread.is_some() {
+                self.linked_generation
+                    .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            }
             self.linked_thread = None;
             self.linked_history = None;
             self.linked_thread_title = None;

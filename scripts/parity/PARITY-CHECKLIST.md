@@ -697,9 +697,16 @@ opens the peer's `/api/links/thread/stream` and forwards the peer's own frames t
 the calling client, so a linked thread can stay live. Checked over the socket with
 a change made on the peer mid-subscription: the frames came through as
 `snapshot`, `synchronized`, then `message.updated` and `turn-item.updated` for the
-change, and the fixture rows were removed afterwards. The desktop pane still reads
-once - applying those frames in the pane is the next half, and until it lands the
-subscription is a wired method with a proven server side.
+change, and the fixture rows were removed afterwards.
+
+The desktop pane reads the host's own `/api/links/thread/events` now - a route
+that stands in for the peer's stream under this host's auth, so the app follows a
+linked thread through the path it already uses for its own
+(`GET /api/v1/threads/{id}/events`). The pane opens with the peer's snapshot and
+then draws each `message.updated` as it arrives, replacing a turn it already has
+rather than repeating it. Checked with a line sent to the peer's thread while the
+pane was open: the pane drew it, and the not-logged-in status lines that came with
+it, without being reopened, and the fixture rows were removed afterwards.
 
 That needed one dependency change, worth knowing: `reqwest` gained its `stream`
 feature so a response body can be read incrementally. The gate builds `--offline`,

@@ -448,6 +448,7 @@ impl Server {
             .route("/api/links/thread/history", get(peer_link_thread_history))
             .route("/api/links/thread/item", get(peer_link_thread_item))
             .route("/api/links/thread/stream", get(peer_link_thread_stream))
+            .route("/api/links/thread/events", get(peer_link_thread_events))
             .merge(crate::device_host::routes())
             .merge(panels::routes())
             .merge(crate::preview::routes())
@@ -3977,6 +3978,91 @@ async fn peer_link_thread_item(
         .await
         .map_err(|error| ApiError::bad(error))?;
     Ok(Json(value))
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct PeerLinkEventsQuery {
+    environment_id: String,
+    thread_id: String,
+}
+
+/// The same linked thread as `/api/links/thread/stream`, proxied for this
+/// host's own client: the desktop follows its threads at
+/// `/api/v1/threads/{id}/events`, so a linked thread is followed the same way
+/// instead of through a second kind of connection.
+async fn peer_link_thread_events(
+    State(app): State<App>,
+    Query(query): Query<PeerLinkEventsQuery>,
+) -> WebResult<Response> {
+    use futures_util::StreamExt as _;
+    let links = crate::ws::peer_links_records(&app.store);
+    let link = links
+        .iter()
+        .find(|link| {
+            link.get("environmentId").and_then(serde_json::Value::as_str)
+                == Some(query.environment_id.as_str())
+        })
+        .ok_or_else(|| ApiError::bad("unknown linked environment"))?;
+    let host = link
+        .get("host")
+        .and_then(serde_json::Value::as_str)
+        .ok_or_else(|| ApiError::bad("that link has no host"))?
+        .trim_end_matches('/')
+        .to_string();
+    let credential = link
+        .get("credential")
+        .and_then(serde_json::Value::as_str)
+        .ok_or_else(|| ApiError::bad("that link has no credential"))?
+        .to_string();
+    let url = format!(
+        "{host}/api/links/thread/stream?thread={}",
+        query.thread_id
+    );
+    let client = reqwest::Client::builder()
+        .redirect(reqwest::redirect::Policy::none())
+        .build()
+        .map_err(|error| ApiError::bad(error.to_string()))?;
+    let response = client
+        .get(&url)
+        .header("x-t3-orchestration-protocol", "2")
+        .bearer_auth(&credential)
+        .send()
+        .await
+        .map_err(|error| ApiError::bad(format!("{host} did not answer: {error}")))?;
+    if !response.status().is_success() {
+        return Err(ApiError::bad(format!(
+            "the linked environment answered {} for that thread",
+            response.status().as_u16()
+        )));
+    }
+    let stream = async_stream::stream! {
+        let mut frames = response.bytes_stream();
+        let mut buffer = String::new();
+        while let Some(chunk) = frames.next().await {
+            let Ok(chunk) = chunk else { break };
+            buffer.push_str(&String::from_utf8_lossy(&chunk));
+            while let Some(end) = buffer.find("\n\n") {
+                let block: String = buffer.drain(..end + 2).collect();
+                for line in block.lines() {
+                    let Some(data) = line.strip_prefix("data: ") else { continue };
+                    if data.trim() == "keep-alive" {
+                        continue;
+                    }
+                    yield Ok::<Event, std::convert::Infallible>(
+                        Event::default().data(data.to_string()),
+                    );
+                }
+            }
+        }
+    };
+    Ok(Sse::new(stream)
+        .keep_alive(
+            KeepAlive::new()
+                .interval(std::time::Duration::from_secs(15))
+                .text("keep-alive"),
+        )
+        .into_response())
 }
 
 #[derive(Deserialize)]

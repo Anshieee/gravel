@@ -591,5 +591,14 @@ The thread rows that used to sit on the Connect page are deleted:
 the surface that does. The Connect page keeps what T3 keeps there - the link
 card with its status, reachability and Forget, and the pairing form.
 
-Still missing: the `peerLinks.pairClient` and handoff routes still answer
-"Unknown linked environment".
+Still missing, and specified by upstream's own contract rather than guessed: T3
+serves a linked thread from the owner at `/api/links/thread/stream`,
+`/api/links/thread/history` and `/api/links/thread/item`
+(`packages/contracts/src/peerLink.ts`, `PEER_LINK_THREAD_ROUTE_*`), signed in
+with the link's own session. This build has neither side of that route: it reads
+a peer's thread through the peer's owner route
+(`/api/orchestration/threads/{id}/history`), which works between two of our own
+servers but is not the surface T3 offers a linked environment. So the unit is
+the serving side first - `/api/links/thread/history` and `/item` answering a
+peer-link credential - then the reader switching onto it. `peerLinks.pairClient`
+and the handoff routes still answer "Unknown linked environment" after that.

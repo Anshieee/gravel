@@ -447,6 +447,7 @@ impl Server {
             // by an environment linked to it over the session its pairing issued.
             .route("/api/links/thread/history", get(peer_link_thread_history))
             .route("/api/links/thread/item", get(peer_link_thread_item))
+            .route("/api/links/thread/stream", get(peer_link_thread_stream))
             .merge(crate::device_host::routes())
             .merge(panels::routes())
             .merge(crate::preview::routes())
@@ -3976,6 +3977,66 @@ async fn peer_link_thread_item(
         .await
         .map_err(|error| ApiError::bad(error))?;
     Ok(Json(value))
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct PeerLinkStreamQuery {
+    thread: i64,
+}
+
+/// Upstream's `PEER_LINK_THREAD_STREAM_ROUTE`: the owner's thread as an event
+/// stream for an environment linked to this host. Each event carries the same
+/// snapshot the owner's own subscriber gets, so a linked reader follows the
+/// thread the way it follows its own.
+async fn peer_link_thread_stream(
+    State(app): State<App>,
+    Extension(principal): Extension<Principal>,
+    headers: HeaderMap,
+    Query(query): Query<PeerLinkStreamQuery>,
+) -> WebResult<Response> {
+    check_protocol_header(&headers)?;
+    // A thread this credential cannot read is refused before the stream opens,
+    // rather than opening one that never carries anything.
+    let _ = view_snapshot(&app, query.thread, principal)?;
+    let thread_id = query.thread;
+    let stream = async_stream::stream! {
+        let mut updates = app.updates.subscribe();
+        let opening = |app: &App| {
+            app.store.snapshot(thread_id).ok().flatten().map(|snapshot| {
+                json!({
+                    "kind": "snapshot",
+                    "snapshotSequence": snapshot_sequence(&snapshot),
+                    "projection": projection(&snapshot, None, 0..snapshot.messages.len()),
+                })
+            })
+        };
+        if let Some(item) = opening(&app) {
+            yield Ok::<Event, std::convert::Infallible>(Event::default().data(item.to_string()));
+        }
+        loop {
+            tokio::select! {
+                _ = app.shutdown.cancelled() => break,
+                update = updates.recv() => {
+                    match update {
+                        Ok(updated) if updated != thread_id => continue,
+                        Ok(_) | Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => {}
+                        Err(tokio::sync::broadcast::error::RecvError::Closed) => break,
+                    }
+                    if let Some(item) = opening(&app) {
+                        yield Ok::<Event, std::convert::Infallible>(Event::default().data(item.to_string()));
+                    }
+                }
+            }
+        }
+    };
+    Ok(Sse::new(stream)
+        .keep_alive(
+            KeepAlive::new()
+                .interval(std::time::Duration::from_secs(15))
+                .text("keep-alive"),
+        )
+        .into_response())
 }
 
 fn shell_status(status: &str) -> &'static str {

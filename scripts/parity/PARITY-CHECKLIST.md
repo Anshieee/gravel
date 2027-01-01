@@ -609,9 +609,18 @@ read without a cursor exactly as T3's does; this build's reader sends the top of
 its message-id space as that cursor, since T3 hands a client an opaque cursor
 from the stream snapshot and this build does not serve the stream yet.
 
+`/api/links/thread/stream` answers too: an event stream that opens with the
+thread's snapshot and repeats it as the thread changes, kept alive every 15 s,
+and refuses a thread this credential cannot read before the stream opens.
+
 Checked live between two hosts on this machine: history answers 200 with the
 link's credential and returns the peer's two turns, item answers 200 for one of
-them, and the app's pane draws the turns. Still missing:
-`/api/links/thread/stream` (live turns over the link, which is also where T3's
-cursor comes from), then `peerLinks.pairClient` and the handoff routes that
-answer "Unknown linked environment".
+them, stream carries the snapshot, and the app's pane draws the turns.
+
+Divergence recorded: the stream's events carry this build's own snapshot
+(`kind`, `snapshotSequence`, `projection`), which is what the guest page already
+consumes, not T3's `OrchestrationV2ThreadStreamItem` union
+(`packages/contracts/src/orchestrationV2.ts`). A T3 client reading this host over
+a link would need the exact item shapes, and that is the next piece of this
+family. After it: `peerLinks.pairClient` and the handoff routes that answer
+"Unknown linked environment".

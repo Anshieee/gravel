@@ -6238,6 +6238,9 @@ struct DesktopApp {
     /// The linked thread being read, if any: (environment id, thread id).
     linked_thread: Option<(String, String)>,
     linked_history: Option<serde_json::Value>,
+    /// The linked thread's own title, so the pane is headed the way T3
+    /// heads it instead of by the machine it was read from.
+    linked_thread_title: Option<String>,
     linked_error: Option<String>,
     /// Each linked environment's threads, once fetched: (environment id, rows).
     linked_threads: Vec<(String, Vec<serde_json::Value>)>,
@@ -6550,6 +6553,7 @@ impl DesktopApp {
             peer_link_error: None,
             linked_thread: None,
             linked_history: None,
+            linked_thread_title: None,
             linked_error: None,
             linked_threads: Vec::new(),
             linked_threads_asked: Vec::new(),
@@ -7142,6 +7146,7 @@ impl DesktopApp {
         ctx: &egui::Context,
         environment_id: String,
         thread_id: String,
+        title: String,
     ) {
         if self.busy("peer_thread") {
             return;
@@ -7151,6 +7156,7 @@ impl DesktopApp {
         };
         self.linked_thread = Some((environment_id.clone(), thread_id.clone()));
         self.linked_history = None;
+        self.linked_thread_title = Some(title);
         self.linked_error = None;
         self.pending.insert("peer_thread");
         self.spawn(
@@ -16727,11 +16733,24 @@ fn cleanup_bytes(bytes: u64) -> String {
             .and_then(|v| v.as_str())
             .unwrap_or(environment_id.as_str())
             .to_string();
+        // T3 heads the pane with the thread's own title and falls back to the
+        // machine it is reading from; the machine is never the title.
+        let pane_title = self
+            .linked_thread_title
+            .as_deref()
+            .map(str::trim)
+            .filter(|title| !title.is_empty())
+            .map(str::to_owned)
+            .unwrap_or_else(|| self.tr("39727ba5f67a4a40").replace("{label}", &label));
         let mut open = true;
-        egui::Window::new(label.clone())
+        egui::Window::new(pane_title)
             // A fresh id so a size remembered from an earlier build does not
             // keep the pane at its old, content-sized height.
-            .id(egui::Id::new(("linked-thread-pane", label.clone())))
+            .id(egui::Id::new((
+                "linked-thread-pane",
+                environment_id.clone(),
+                thread_id.clone(),
+            )))
             .open(&mut open)
             .anchor(egui::Align2::CENTER_CENTER, egui::vec2(0.0, 0.0))
             .default_size(egui::vec2(560.0, 420.0))
@@ -16742,11 +16761,6 @@ fn cleanup_bytes(bytes: u64) -> String {
                 // The pane is a reading surface: give it a width worth
                 // reading even when a thread has no turns to widen it.
                 ui.set_min_width(480.0);
-                ui.label(
-                    RichText::new(self.tr("fa3ff3772d3cb1ba"))
-                        .size(type_scale::caption())
-                        .color(t3_theme::palette().text_muted),
-                );
                 if let Some(error) = self.linked_error.clone() {
                     ui.label(
                         RichText::new(self.tr("96049c45cbd5f0e5"))
@@ -16761,7 +16775,15 @@ fn cleanup_bytes(bytes: u64) -> String {
                     return;
                 }
                 let Some(history) = self.linked_history.clone() else {
-                    ui.spinner();
+                    let reading = self.tr("969a58ef2619f301").replace("{v}", &label);
+                    ui.horizontal(|ui| {
+                        ui.spinner();
+                        ui.label(
+                            RichText::new(reading)
+                                .size(type_scale::small())
+                                .color(t3_theme::palette().text_muted),
+                        );
+                    });
                     return;
                 };
                 let messages = history
@@ -16770,14 +16792,8 @@ fn cleanup_bytes(bytes: u64) -> String {
                     .cloned()
                     .unwrap_or_default();
                 if messages.is_empty() {
-                    ui.label(
-                        RichText::new(format!("#{thread_id}"))
-                            .size(type_scale::caption())
-                            .color(t3_theme::palette().text_muted),
-                    );
-                    // The pane keeps a readable body even when the thread has
-                    // no turns yet; a content-sized window collapses to its
-                    // title bar otherwise.
+                    // T3 draws an empty timeline for a thread with no turns;
+                    // the raw thread id is not a row it has.
                     ui.add_space(260.0);
                     return;
                 }
@@ -16813,6 +16829,7 @@ fn cleanup_bytes(bytes: u64) -> String {
         if !open {
             self.linked_thread = None;
             self.linked_history = None;
+            self.linked_thread_title = None;
             self.linked_error = None;
         }
     }
@@ -16845,7 +16862,7 @@ fn cleanup_bytes(bytes: u64) -> String {
             }
             Some(links) => {
                 let mut forget: Option<String> = None;
-                let mut open_thread: Option<(String, String)> = None;
+                let mut open_thread: Option<(String, String, String)> = None;
                 // T3 swaps the action's label while the request is in flight.
                 let forget_label = if self.busy("peer_link_remove") {
                     self.tr("27f71c8c19d5b9e2")
@@ -16922,19 +16939,19 @@ fn cleanup_bytes(bytes: u64) -> String {
                         if ui
                             .add(
                                 egui::Button::new(
-                                    RichText::new(title).size(type_scale::caption()),
+                                    RichText::new(title.clone()).size(type_scale::caption()),
                                 )
                                 .frame(false),
                             )
                             .clicked()
                         {
-                            open_thread = Some((id.clone(), thread_id));
+                            open_thread = Some((id.clone(), thread_id, title.clone()));
                         }
                     }
                     ui.add_space(6.0);
                 }
-                if let Some((env, thread)) = open_thread {
-                    self.open_linked_thread(ctx, env, thread);
+                if let Some((env, thread, title)) = open_thread {
+                    self.open_linked_thread(ctx, env, thread, title);
                 }
                 if let Some(id) = forget {
                     self.remove_peer_link(ctx, id);

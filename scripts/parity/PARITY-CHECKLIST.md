@@ -565,10 +565,16 @@ Working, and checked against two live servers: a link is created by pairing
 a live reachability probe, removable, and it carries real data - the peer's
 thread list and a thread's history both come back over the link.
 
-Not built yet: the surface that shows them. T3 opens a linked thread in a
-read-only pane (`apps/web/src/components/chat/LinkedThreadPane.tsx`) reached
-from the environment's thread list in the sidebar, with "Thread on <label>"
-(key `39727ba5f67a4a40`) as its header and `96049c45cbd5f0e5` for a failed
-history load. This build has neither the sidebar grouping nor the pane, so a
-linked thread can be read through the API but not yet seen in the app. That is
-the next unit, and it is a feature rather than a wording fix.
+The read-only pane exists (`ui_linked_thread_window`). Opened from a row in the
+linked environment's thread list, it is headed with the thread's own title and
+falls back to "Thread on <label>" (key `39727ba5f67a4a40`), says "Reading from
+<label>…" (`969a58ef2619f301`) while the history is in flight, uses
+`96049c45cbd5f0e5` for a failed load, and draws an empty timeline for a thread
+with no turns the way T3 does. The header is never the machine's label and the
+pane carries no subtitle of ours.
+
+Still missing, in T3's order: the thread list hangs under the environment row on
+the Connect page instead of in the sidebar grouping T3 gives it, so a linked
+thread is reachable from Settings rather than from the sidebar. The
+`peerLinks.pairClient` and handoff routes still answer "Unknown linked
+environment".

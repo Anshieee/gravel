@@ -4025,6 +4025,12 @@ async fn peer_link_thread_stream(
         if let Some(item) = opening(&app) {
             yield Ok::<Event, std::convert::Infallible>(Event::default().data(item.to_string()));
         }
+        // T3 opens a thread stream with the snapshot and then `synchronized`,
+        // which tells the reader the snapshot is complete and the stream is
+        // live from here (ThreadStream.test.ts: [snapshot, synchronized]).
+        yield Ok::<Event, std::convert::Infallible>(
+            Event::default().data(json!({ "kind": "synchronized" }).to_string()),
+        );
         loop {
             tokio::select! {
                 _ = app.shutdown.cancelled() => break,

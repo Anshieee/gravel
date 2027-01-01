@@ -626,10 +626,17 @@ message - checked live: the stream reports `historyCursor` 1 with
 `hasMoreHistory` false, and paging history from that cursor returns nothing
 older, which is the honest answer for a two-message thread.
 
-Divergences left in this family, all recorded rather than hidden: the stream
-repeats a full snapshot where T3 also sends `synchronized`, `event` and text
-delta items; the `withRecordIdTable` compact forms (`idTable`, `compactIds`,
-`compactTurnItems`, `dedupeBodies`) are not implemented; and this build's reader
-still sends the top of its message-id space as the history cursor instead of
-taking the cursor from the stream. After those: `peerLinks.pairClient` and the
-handoff routes that answer "Unknown linked environment".
+The stream opens the way T3's opens: the snapshot, then `synchronized`, which is
+what tells a reader the snapshot is complete and the stream is live
+(`ThreadStream.test.ts` expects `[snapshot, { kind: "synchronized" }]`). Checked
+live: the first two events are `snapshot` with `historyCursor` 1, then
+`synchronized`.
+
+Divergences left in this family, all recorded rather than hidden: after
+`synchronized` this host repeats a full snapshot when the thread changes where T3
+sends `event` and text-delta items; the `withRecordIdTable` compact forms
+(`idTable`, `compactIds`, `compactTurnItems`, `dedupeBodies`) are not
+implemented; and this build's reader still sends the top of its message-id space
+as the history cursor instead of taking the cursor from the stream. After those:
+`peerLinks.pairClient` and the handoff routes that answer "Unknown linked
+environment".

@@ -17928,15 +17928,76 @@ async fn peer_links_request_client_pairing(
     Ok(result)
 }
 
+/// Follows a linked environment's thread and forwards its stream to this
+/// client, so a linked thread stays live instead of being read once. The frames
+/// are the peer's own (`snapshot`, `synchronized`, `message.updated`,
+/// `turn-item.updated`), passed on as they arrive.
 async fn peer_links_subscribe_thread_stream(
-    _app: &App,
+    app: &App,
     payload: &Value,
-    _id: &Value,
-    _tx: &mpsc::Sender<String>,
+    id: &Value,
+    tx: &mpsc::Sender<String>,
 ) -> Result<(), String> {
     let environment_id = required_payload_id(payload, "environmentId")?;
-    let _thread_id = required_payload_id(payload, "threadId")?;
-    Err(format!("Unknown linked environment: {environment_id}"))
+    let thread_id = required_payload_id(payload, "threadId")?;
+    let links = peer_links_records(&app.store);
+    let link = links
+        .iter()
+        .find(|link| link.get("environmentId").and_then(Value::as_str) == Some(environment_id.as_str()))
+        .ok_or_else(|| format!("Unknown linked environment: {environment_id}"))?;
+    let host = link
+        .get("host")
+        .and_then(Value::as_str)
+        .ok_or_else(|| "that link has no host".to_string())?;
+    let credential = link
+        .get("credential")
+        .and_then(Value::as_str)
+        .ok_or_else(|| "that link has no credential".to_string())?;
+    let client = reqwest::Client::builder()
+        .redirect(reqwest::redirect::Policy::none())
+        .build()
+        .map_err(|error| error.to_string())?;
+    let url = format!(
+        "{}/api/links/thread/stream?thread={}",
+        host.trim_end_matches('/'),
+        thread_id
+    );
+    let response = client
+        .get(&url)
+        .header("x-t3-orchestration-protocol", "2")
+        .bearer_auth(credential)
+        .send()
+        .await
+        .map_err(|error| format!("{host} did not answer: {error}"))?;
+    let status = response.status().as_u16();
+    if !(200..300).contains(&status) {
+        return Err(format!("the linked environment answered {status} for that thread"));
+    }
+    let mut frames = response.bytes_stream();
+    let mut buffer = String::new();
+    loop {
+        tokio::select! {
+            _ = app.shutdown.cancelled() => return Ok(()),
+            next = frames.next() => {
+                let Some(chunk) = next else { return Ok(()) };
+                let chunk = chunk.map_err(|error| error.to_string())?;
+                buffer.push_str(&String::from_utf8_lossy(&chunk));
+                while let Some(end) = buffer.find("\n\n") {
+                    let block: String = buffer.drain(..end + 2).collect();
+                    for line in block.lines() {
+                        let Some(data) = line.strip_prefix("data: ") else { continue };
+                        if data.trim() == "keep-alive" {
+                            continue;
+                        }
+                        let Ok(value) = serde_json::from_str::<Value>(data) else { continue };
+                        tx.send(chunk_frame(id, vec![value]))
+                            .await
+                            .map_err(|_| "connection closed".to_string())?;
+                    }
+                }
+            }
+        }
+    }
 }
 
 /// The machines this thread could be moved to, one per link, each with the

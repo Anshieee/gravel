@@ -16801,28 +16801,35 @@ fn cleanup_bytes(bytes: u64) -> String {
                     .id_salt("desktop-linked-thread")
                     .max_height(460.0)
                     .show(ui, |ui| {
+                        // T3's read-only timeline draws no author line: the
+                        // user's words are plain text and the agent's are
+                        // markdown, exactly as the thread's own timeline
+                        // draws them. The raw role word is not a row T3 has.
                         for message in &messages {
                             let role = message
                                 .get("role")
                                 .and_then(|v| v.as_str())
-                                .unwrap_or_default()
-                                .to_string();
+                                .unwrap_or_default();
                             let text = message
                                 .get("text")
                                 .or_else(|| message.get("content"))
                                 .and_then(|v| v.as_str())
                                 .unwrap_or_default()
                                 .to_string();
-                            if role.is_empty() && text.is_empty() {
+                            if text.is_empty() {
                                 continue;
                             }
-                            ui.label(
-                                RichText::new(role).size(type_scale::caption()).color(
-                                    t3_theme::palette().text_muted,
-                                ),
-                            );
-                            ui.label(RichText::new(text).size(type_scale::body()));
-                            ui.add_space(8.0);
+                            if role == "assistant" {
+                                Self::t3_markdown(
+                                    ui,
+                                    &text,
+                                    t3_theme::palette().page,
+                                    workbench::assistant_text::preserves_line_breaks(&text),
+                                );
+                            } else {
+                                ui.label(RichText::new(text).size(type_scale::body()));
+                            }
+                            ui.add_space(10.0);
                         }
                     });
             });

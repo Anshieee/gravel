@@ -11013,7 +11013,7 @@ impl DesktopApp {
             }
             let can_remove = profiles.iter().any(|p| p.label == current);
             if ui
-                .add_enabled(can_remove, egui::Button::new("Remove profile"))
+                .add_enabled(can_remove, egui::Button::new(self.tr("remove_profile")))
                 .clicked()
             {
                 remove_profile = true;
@@ -11133,7 +11133,7 @@ impl DesktopApp {
             self.sidebar_search.clear();
             self.sidebar_search_index = 0;
         }
-        let input = ui.put(search_rect, egui::TextEdit::singleline(&mut self.sidebar_search).id(search_id).frame(egui::Frame::NONE).margin(egui::Margin::ZERO).font(t3_theme::medium(14.0)).hint_text(egui::RichText::new("Search").font(t3_theme::medium(14.0))));
+        let input = ui.put(search_rect, egui::TextEdit::singleline(&mut self.sidebar_search).id(search_id).frame(egui::Frame::NONE).margin(egui::Margin::ZERO).font(t3_theme::medium(14.0)).hint_text(egui::RichText::new(self.tr("search")).font(t3_theme::medium(14.0))));
         if clear {
             ui.memory_mut(|m| m.request_focus(search_id));
         }
@@ -11610,7 +11610,7 @@ impl DesktopApp {
                     }
                 }
                 if group_index == 0 && self.forms_open && self.sidebar_form != Some(SidebarForm::Thread) {
-                ui.label("Add project");
+                ui.label(self.tr("add_project"));
                 let path_response = ui.add(
                     egui::TextEdit::singleline(&mut self.new_project_path).id_salt("new_project_path")
                         .hint_text("/absolute/path/to/project")
@@ -11627,7 +11627,7 @@ impl DesktopApp {
                     && !self.busy("add_project")
                     && self.ready();
                 if ui
-                    .add_enabled(can_add, egui::Button::new("Add project"))
+                    .add_enabled(can_add, egui::Button::new(self.tr("add_project")))
                     .clicked()
                     || path_entered
                     || name_entered
@@ -11804,7 +11804,7 @@ impl DesktopApp {
                         if !settled.is_empty() {
                             ui.add_space(6.0);
                             ui.label(
-                                RichText::new("Settled")
+                                RichText::new(self.tr("settled"))
                                     .size(type_scale::caption())
                                     .color(t3_theme::palette().text_muted),
                             );
@@ -11952,7 +11952,7 @@ impl DesktopApp {
                     && self.forms_open
                     && self.sidebar_form != Some(SidebarForm::Thread)
                 {
-                ui.label("Add project");
+                ui.label(self.tr("add_project"));
                 let path_response = ui.add(
                     egui::TextEdit::singleline(&mut self.new_project_path).id_salt("new_project_path")
                         .hint_text("/absolute/path/to/project")
@@ -11969,7 +11969,7 @@ impl DesktopApp {
                     && !self.busy("add_project")
                     && self.ready();
                 if ui
-                    .add_enabled(can_add, egui::Button::new("Add project"))
+                    .add_enabled(can_add, egui::Button::new(self.tr("add_project")))
                     .clicked()
                     || path_entered
                     || name_entered
@@ -12010,7 +12010,7 @@ impl DesktopApp {
                 ui.label(self.tr("title"));
                 let title_response = ui.add(
                     egui::TextEdit::singleline(&mut self.new_thread_title).id_salt("new_thread_title")
-                        .hint_text("Thread title")
+                        .hint_text(self.tr("thread_title"))
                         .desired_width(f32::INFINITY),
                 );
                 let title_entered = enter_pressed(ui, &title_response);
@@ -13921,7 +13921,7 @@ fn t3_footer(
             }
             ui.add_space(6.0);
             ui.label(
-                RichText::new("Pull requests")
+                RichText::new(self.tr("pull_requests"))
                     .font(t3_theme::medium(14.0))
                     .color(pal.text),
             );
@@ -14037,7 +14037,7 @@ fn t3_footer(
             }
             ui.add_space(6.0);
             ui.label(
-                RichText::new("Issues")
+                RichText::new(self.tr("issues"))
                     .font(t3_theme::medium(14.0))
                     .color(pal.text),
             );
@@ -20977,7 +20977,7 @@ fn shortcut_is_wired(command: &str) -> bool {
         ui.horizontal_wrapped(|ui| {
             if running {
                 cancel_clicked = ui
-                    .add_enabled(!self.busy("cancel"), egui::Button::new("Cancel run"))
+                    .add_enabled(!self.busy("cancel"), egui::Button::new(self.tr("cancel_run")))
                     .clicked();
             }
             if !queue.is_empty() && !running && !thread.archived {
@@ -21035,7 +21035,7 @@ fn shortcut_is_wired(command: &str) -> bool {
                     egui::Button::new("Share with a guest"),
                 )
                 .clicked();
-            if ui.button("Archived threads").clicked() {
+            if ui.button(self.tr("archived_threads")).clicked() {
                 self.show_archived = true;
                 self.page = WorkspacePage::Archived;
                 self.fetch_threads(ctx);
@@ -21061,7 +21061,7 @@ fn shortcut_is_wired(command: &str) -> bool {
                         .color(t3_theme::palette().text_muted),
                 );
                 ui.label(RichText::new(&link).size(type_scale::small()).monospace());
-                if ui.button("Copy link").clicked() {
+                if ui.button(self.tr("copy_link")).clicked() {
                     ui.ctx().copy_text(link.clone());
                 }
             });
@@ -22751,7 +22751,7 @@ fn t3_accent_button(ui: &mut egui::Ui, label: &str, pal: &t3_theme::Palette) -> 
                                         .color(pal.text),
                                 );
                                 ui.label(
-                                    RichText::new("Install it and sign in. It takes about a minute.")
+                                    RichText::new(self.tr("install_it_and_sign_in_it_takes_about_a_minute"))
                                         .size(type_scale::body())
                                         .color(pal.text_muted),
                                 );

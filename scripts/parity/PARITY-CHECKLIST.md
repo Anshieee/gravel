@@ -96,6 +96,13 @@ percentage understates the work rather than overstating it.
   transition (one-shot reset keyed per message), so the table starts where
   T3 starts. The cause of the jump that made it start at the far edge is
   still unnamed; see HANDOVER.md run 3.
+- Sidebar search filters as typed and Escape restores the whole list (run 58):
+  "Advance" left only "Advance target" under its project group, and Escape
+  brought back all four rows with the field's placeholder showing again.
+- Every header tab switches content, and each one's body is real rather than a
+  stub (run 58): Terminal, Dateien, Diff, Pull Requests, Linked items, Chat and
+  Versionskontrolle each produced a different screen, and the Terminal's is the
+  no-session state with its command runner, not an empty frame.
 
 ## Functional parity (behaviour, not elements)
 

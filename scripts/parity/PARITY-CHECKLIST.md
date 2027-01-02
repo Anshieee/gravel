@@ -255,6 +255,18 @@ cannot see: a key that resolves in eleven locales is fine, a sentence that
 never reaches a locale renders in English on a German page and no test fails.
 Today the sweep reports **29** such literals.
 
+The sweep's scope is the settings surface, so it understates the debt. Run with
+`--rest` it finds **110** more English literals outside it - the thread view's
+own copy ("Before this run", "After this run", "Restore workspace", "Cancel
+run", "Back to thread"), the sidebar ("Add project", "No threads to show.
+Create one below.", "No matching threads", "Settled"), the profile and local
+server pages, the pull request and issue panels ("No open pull requests for
+this thread.", "Select a thread to see its issues."), and the server status
+line. Those are the same two cases as the settings list - T3 has a key for the
+row, or the sentence is this build's own - but they have not been sorted into
+those two piles yet. That is the i18n unit's real remaining work, and it is
+counted here rather than guessed at.
+
 The rule for closing them, in order: where the row exists in T3, its copy is
 already keyed, so the fix is to draw T3's key instead of our sentence; where
 the sentence is our own explanation of this build and T3 has no such row, the

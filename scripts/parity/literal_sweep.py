@@ -59,6 +59,19 @@ def settings_pages(lines: list[str]) -> list[tuple[int, str]]:
     return inside
 
 
+def elsewhere(lines: list[str]) -> list[tuple[int, str]]:
+    """Literals outside the settings pages: the rest of the shell."""
+    inside = {number for number, _ in settings_pages(lines)}
+    hits: list[tuple[int, str]] = []
+    for number, line in enumerate(lines, start=1):
+        if number in inside:
+            continue
+        match = PATTERN.search(line)
+        if match:
+            hits.append((number, match.group(1)))
+    return hits
+
+
 def main() -> int:
     lines = open(SOURCE, encoding="utf-8").read().splitlines()
     hits: list[tuple[int, str]] = []
@@ -71,9 +84,17 @@ def main() -> int:
         print(len(hits))
         return 0
 
+    rest = elsewhere(lines)
+    if "--rest" in sys.argv:
+        print(f"{len(rest)} English literals outside the settings pages of {SOURCE}")
+        for number, text in rest:
+            print(f"{number}\t{text}")
+        return 0
+
     print(f"{len(hits)} English literals in the settings pages of {SOURCE}")
     for number, text in hits:
         print(f"{number}\t{text}")
+    print(f"({len(rest)} more outside the settings pages; --rest lists them)")
     return 0
 
 

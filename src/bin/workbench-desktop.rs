@@ -23294,29 +23294,35 @@ fn t3_accent_button(ui: &mut egui::Ui, label: &str, pal: &t3_theme::Palette) -> 
             d.insert_temp(egui::Id::new("composer_files_menu_rect"), area.response.rect)
         });
         if let Some((path, directory)) = picked {
-            if directory {
-                // A directory is a step, not a choice: it stays inside the
-                // token with a trailing slash so the menu lists what is under
-                // it, the way T3's `@` picker walks down.
-                self.composer =
-                    format!("{}@{}", &self.composer[..start], path.trim_end_matches('/'));
-                if !self.composer.ends_with('/') {
-                    self.composer.push('/');
-                }
-                // The click landed outside the editor, so the editor lost focus
-                // and the menu's focus gate would close it on the next frame.
-                // Hand the focus back: the walk down should end with the next
-                // level listed, not with an empty menu.
-                self.composer_focus = true;
-            } else {
-                let rest = self.composer[start..].to_owned();
-                let after = rest
-                    .find(char::is_whitespace)
-                    .map_or_else(String::new, |index| rest[index..].to_owned());
-                self.composer = format!("{}{}@{path}{}", &self.composer[..start], "", after);
-                if !self.composer.ends_with(' ') && after.is_empty() {
-                    self.composer.push(' ');
-                }
+            self.apply_mention_pick(start, &path, directory);
+        }
+    }
+
+    /// Insert one `@` pick where the token started. A directory is a step, not a
+    /// choice: it stays inside the token with a trailing slash so the menu lists
+    /// what is under it, the way T3's `@` picker walks down. A file ends the
+    /// token. The menu's click and the Enter chord both land here, so the two
+    /// cannot drift apart.
+    fn apply_mention_pick(&mut self, start: usize, path: &str, directory: bool) {
+        if directory {
+            self.composer =
+                format!("{}@{}", &self.composer[..start], path.trim_end_matches('/'));
+            if !self.composer.ends_with('/') {
+                self.composer.push('/');
+            }
+            // The click landed outside the editor, so the editor lost focus and
+            // the menu's focus gate would close it on the next frame. Hand the
+            // focus back: the walk down should end with the next level listed,
+            // not with an empty menu.
+            self.composer_focus = true;
+        } else {
+            let rest = self.composer[start..].to_owned();
+            let after = rest
+                .find(char::is_whitespace)
+                .map_or_else(String::new, |index| rest[index..].to_owned());
+            self.composer = format!("{}{}@{path}{}", &self.composer[..start], "", after);
+            if !self.composer.ends_with(' ') && after.is_empty() {
+                self.composer.push(' ');
             }
         }
     }
@@ -23961,6 +23967,41 @@ fn t3_accent_button(ui: &mut egui::Ui, label: &str, pal: &t3_theme::Palette) -> 
                 shift,
                 alt,
             };
+            // The `@` menu takes Enter on its first entry, as the click does:
+            // sending "@src" to the agent instead of picking the path is not
+            // what T3 does (driven: the literal text reached the fixture).
+            // egui has already put this Enter's newline into the text, and a
+            // newline ends a mention token - so the token must be read from the
+            // prompt as it was before the chord (the same trap the send rule
+            // hit).
+            let typed = self
+                .composer
+                .strip_suffix('\n')
+                .unwrap_or(&self.composer)
+                .to_owned();
+            if let Some((start, query)) = mention_token(&typed, '@') {
+                let query = query.to_lowercase();
+                let (dir, leaf) = match query.rfind('/') {
+                    Some(index) => (query[..=index].to_owned(), query[index + 1..].to_owned()),
+                    None => (String::new(), query.clone()),
+                };
+                let listing = if dir.is_empty() {
+                    &self.composer_files_list
+                } else {
+                    &self.composer_files_sub
+                };
+                let first = listing
+                    .iter()
+                    .filter(|entry| !entry.name.starts_with('.'))
+                    .filter(|entry| leaf.is_empty() || entry.name.to_lowercase().contains(&leaf))
+                    .take(8)
+                    .next()
+                    .map(|entry| (entry.path.clone(), entry.directory));
+                if let Some((path, directory)) = first {
+                    self.apply_mention_pick(start, &path, directory);
+                    return;
+                }
+            }
             // A built-in command typed in full runs on Enter, the way the
             // menu's own entry does when clicked. Skills are left alone: their
             // names come from the provider and the menu is the place to pick

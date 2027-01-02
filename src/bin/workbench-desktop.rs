@@ -23053,17 +23053,25 @@ fn t3_accent_button(ui: &mut egui::Ui, label: &str, pal: &t3_theme::Palette) -> 
             d.insert_temp(egui::Id::new("composer_slash_menu_rect"), area.response.rect)
         });
         if let Some((name, is_skill)) = picked {
-            self.composer.clear();
-            if is_skill {
-                // A skill chosen from `/` is written the way `$` writes it.
-                self.composer = format!("${name} ");
-            } else {
-                match name {
-                    "model" => self.model_picker_open = true,
-                    "clear" => {}
-                    "side" => self.open_side(ctx),
-                    _ => self.composer = format!("/{name} "),
-                }
+            self.run_slash_pick(ctx, &name, is_skill);
+        }
+    }
+
+    /// Run one `/` menu entry. T3's menu takes Enter on the highlighted row, so
+    /// the chord path calls this too: typing `/side` and pressing Enter must do
+    /// what clicking the entry does, not send "/side" to the agent as a prompt
+    /// (driven: the literal text reached the fixture's agent that way).
+    fn run_slash_pick(&mut self, ctx: &egui::Context, name: &str, is_skill: bool) {
+        self.composer.clear();
+        if is_skill {
+            // A skill chosen from `/` is written the way `$` writes it.
+            self.composer = format!("${name} ");
+        } else {
+            match name {
+                "model" => self.model_picker_open = true,
+                "clear" => {}
+                "side" => self.open_side(ctx),
+                _ => self.composer = format!("/{name} "),
             }
         }
     }
@@ -23953,6 +23961,20 @@ fn t3_accent_button(ui: &mut egui::Ui, label: &str, pal: &t3_theme::Palette) -> 
                 shift,
                 alt,
             };
+            // A built-in command typed in full runs on Enter, the way the
+            // menu's own entry does when clicked. Skills are left alone: their
+            // names come from the provider and the menu is the place to pick
+            // them.
+            if let Some(name) = self
+                .composer
+                .trim()
+                .strip_prefix('/')
+                .filter(|name| matches!(*name, "model" | "clear" | "side"))
+                .map(str::to_owned)
+            {
+                self.run_slash_pick(ctx, &name, false);
+                return;
+            }
             // Upstream's `thread.steerQueuedMessage` is only reachable while a
             // queued prompt exists, so the decision needs to know that.
             let queued = self

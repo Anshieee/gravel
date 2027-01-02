@@ -18766,7 +18766,7 @@ fn shortcut_is_wired(command: &str) -> bool {
         if !self.provider_instances.is_empty() {
             ui.add_space(6.0);
             ui.label(
-                RichText::new("Accounts")
+                RichText::new(self.tr("8e3bdf76bd97ef90"))
                     .font(t3_theme::medium(13.0))
                     .color(pal.text),
             );

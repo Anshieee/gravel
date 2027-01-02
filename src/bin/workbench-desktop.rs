@@ -14399,7 +14399,7 @@ fn t3_footer(
         ui.horizontal(|ui| {
             ui.add(
                 egui::TextEdit::singleline(&mut query)
-                    .hint_text(search_hint)
+                    .hint_text(self.tr("search"))
                     .desired_width(260.0),
             );
         });

@@ -103,6 +103,23 @@ percentage understates the work rather than overstating it.
   stub (run 58): Terminal, Dateien, Diff, Pull Requests, Linked items, Chat and
   Versionskontrolle each produced a different screen, and the Terminal's is the
   no-session state with its command runner, not an empty frame.
+- Run diff and checkpoint restore work end to end (run 58). "Diff / restore" on
+  a run opens "Run #N diff" with the run's own working-tree patch under both
+  "Before this run" and "After this run": a run made while the tree carried an
+  uncommitted edit recorded 146 bytes on each side and the window showed that
+  patch. "Restore workspace" then reversed the recorded change (the probe line
+  was gone from README.md and `git diff HEAD` was empty afterwards) and the
+  window closed. A run over a clean tree records an empty diff, which the window
+  draws as "No output." - that is honest, not a gap: the tree had nothing to show.
+
+### Named gap: restore leaves no visible confirmation (run 58)
+
+Restore mutates the working tree, and its outcome sentence goes to `self.notice`
+(workbench-desktop.rs:9500), which only renders inside Settings -> Local server
+(workbench-desktop.rs:11102). So the dialog closes with nothing on screen saying
+the workspace changed. T3 reports such actions with a toast; we draw a toast only
+for the provider notice. Dependency: a general toast host. Until it exists the
+restore stays wired and correct, and this line is the record.
 
 ## Functional parity (behaviour, not elements)
 

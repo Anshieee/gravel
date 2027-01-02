@@ -421,6 +421,10 @@ impl Server {
             )
             .route("/api/v1/threads/{id}/cancel", post(cancel_json))
             .route("/api/v1/threads/{id}/approval", post(approval_json))
+            .route(
+                "/api/v1/threads/{id}/runtime-mode",
+                post(runtime_mode_json),
+            )
             .route("/api/v1/threads/{id}/archive", post(archive_json))
             .route("/api/v1/threads/{id}/delete", post(delete_thread_json))
             .route("/api/v1/threads/{id}/pin", post(pin_json))
@@ -2373,6 +2377,28 @@ async fn approval_json(
 ) -> WebResult<StatusCode> {
     app.decide(id, form)?;
     Ok(StatusCode::NO_CONTENT)
+}
+
+/// T3's `thread.runtime-mode.set` over HTTP, for clients that mutate through
+/// the REST surface rather than the websocket command dispatch.
+#[derive(Deserialize)]
+pub(crate) struct RuntimeModeForm {
+    #[serde(rename = "runtimeMode")]
+    pub(crate) runtime_mode: String,
+}
+
+async fn runtime_mode_json(
+    State(app): State<App>,
+    RoutePath(id): RoutePath<i64>,
+    Json(form): Json<RuntimeModeForm>,
+) -> WebResult<Json<serde_json::Value>> {
+    let thread = app.set_runtime_mode(id, &form.runtime_mode)?;
+    Ok(Json(serde_json::json!({
+        "id": thread.id.to_string(),
+        "runtimeMode": thread.runtime_mode(),
+        "writable": thread.writable,
+        "fullAccess": thread.full_access,
+    })))
 }
 
 async fn project_form(State(app): State<App>, Form(form): Form<NewProject>) -> Response {

@@ -23422,14 +23422,20 @@ fn t3_accent_button(ui: &mut egui::Ui, label: &str, pal: &t3_theme::Palette) -> 
             d.insert_temp(egui::Id::new("composer_skills_menu_rect"), area.response.rect)
         });
         if let Some(name) = picked {
-            let rest = self.composer[start..].to_owned();
-            let after = rest
-                .find(char::is_whitespace)
-                .map_or_else(String::new, |index| rest[index..].to_owned());
-            self.composer = format!("{}{}${name}{}", &self.composer[..start], "", after);
-            if !self.composer.ends_with(' ') && after.is_empty() {
-                self.composer.push(' ');
-            }
+            self.apply_skill_pick(start, &name);
+        }
+    }
+
+    /// Insert one `$` pick where the token started. The menu's click and the
+    /// Enter chord both land here, so the two cannot drift apart.
+    fn apply_skill_pick(&mut self, start: usize, name: &str) {
+        let rest = self.composer[start..].to_owned();
+        let after = rest
+            .find(char::is_whitespace)
+            .map_or_else(String::new, |index| rest[index..].to_owned());
+        self.composer = format!("{}{}${name}{}", &self.composer[..start], "", after);
+        if !self.composer.ends_with(' ') && after.is_empty() {
+            self.composer.push(' ');
         }
     }
 
@@ -23999,6 +24005,29 @@ fn t3_accent_button(ui: &mut egui::Ui, label: &str, pal: &t3_theme::Palette) -> 
                     .map(|entry| (entry.path.clone(), entry.directory));
                 if let Some((path, directory)) = first {
                     self.apply_mention_pick(start, &path, directory);
+                    return;
+                }
+            }
+            // The `$` skills menu takes Enter on its first entry, the way the
+            // `@` menu does: sending "$review" to the agent instead of writing
+            // the skill's name is not what T3 does (driven: the literal text
+            // reached the fixture).
+            if let Some((start, query)) = mention_token(&typed, '$') {
+                let query = query.to_lowercase();
+                let first = self
+                    .skills
+                    .iter()
+                    .filter(|skill| skill.enabled)
+                    .filter(|skill| {
+                        query.is_empty()
+                            || skill.name.to_lowercase().contains(&query)
+                            || skill.description.to_lowercase().contains(&query)
+                    })
+                    .take(8)
+                    .next()
+                    .map(|skill| skill.name.clone());
+                if let Some(name) = first {
+                    self.apply_skill_pick(start, &name);
                     return;
                 }
             }

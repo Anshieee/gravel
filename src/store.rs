@@ -133,6 +133,21 @@ pub struct ThreadSettings {
     pub writable: bool,
 }
 
+impl Thread {
+    /// The thread's runtime mode, named the way T3's `RuntimeMode` union
+    /// names it: the permissions chip's value and the value the snapshot
+    /// serves.
+    pub fn runtime_mode(&self) -> &'static str {
+        if self.full_access {
+            "full-access"
+        } else if self.writable {
+            "auto-accept-edits"
+        } else {
+            "approval-required"
+        }
+    }
+}
+
 #[derive(Debug, Clone, Serialize)]
 pub struct MessageImage {
     pub position: i64,
@@ -1879,6 +1894,19 @@ impl Store {
                     timestamp(),
                     id,
                 ],
+            )? == 1)
+        })
+    }
+
+    /// Set a thread's access level - 0 approval-required, 1 auto-accept
+    /// edits, 2 full access - the three runtime modes the composer's
+    /// permissions chip offers. The `writable` column carries all three.
+    pub fn set_thread_access(&self, id: i64, access: i64) -> Result<bool> {
+        self.query(|conn| {
+            Ok(conn.execute(
+                "UPDATE threads SET writable = ?1, updated_at = ?2
+                WHERE id = ?3 AND status != 'running'",
+                params![access, timestamp(), id],
             )? == 1)
         })
     }

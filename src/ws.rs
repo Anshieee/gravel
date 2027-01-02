@@ -20101,25 +20101,12 @@ async fn dispatch_command(
         }
         "thread.runtime-mode.set" => {
             let id = command_thread_id(payload)?;
-            let thread = app
-                .store
-                .thread(id)
-                .ok()
-                .flatten()
-                .ok_or_else(|| "Thread not found".to_string())?;
-            let writable =
-                payload.get("runtimeMode").and_then(Value::as_str) != Some("approval-required");
-            app.update_thread(
-                id,
-                Settings {
-                    title: thread.title,
-                    provider: thread.provider,
-                    model: thread.model,
-                    effort: None,
-                    writable,
-                },
-            )
-            .map_err(|e| e.message().to_string())?;
+            let mode = payload
+                .get("runtimeMode")
+                .and_then(Value::as_str)
+                .ok_or_else(|| "runtimeMode required".to_string())?;
+            app.set_runtime_mode(id, mode)
+                .map_err(|e| e.message().to_string())?;
             Ok(json!({ "sequence": sequence_for(app, principal, id).await }))
         }
         "thread.model-selection.set" | "provider.switch" => {

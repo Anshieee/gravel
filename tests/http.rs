@@ -4210,6 +4210,38 @@ async fn websocket_rpc_probe_projection_subscribe_and_launch() -> Result<()> {
     assert_eq!(reply["exit"]["_tag"], "Success", "{reply}");
     assert!(!store.thread(thread.id)?.expect("thread").writable);
 
+    // All three runtime modes round-trip: full access stays distinguishable
+    // from auto-accept edits after a thread has left it.
+    for mode in ["full-access", "auto-accept-edits", "approval-required"] {
+        send_json(
+            &mut socket,
+            json!({"_tag": "Request", "id": 9, "tag": "orchestration.dispatchCommand", "payload": {
+                "type": "thread.runtime-mode.set", "commandId": "dc-3",
+                "threadId": thread.id.to_string(), "runtimeMode": mode
+            }, "headers": []}),
+        )
+        .await?;
+        let reply = recv_json(&mut socket).await?;
+        assert_eq!(reply["exit"]["_tag"], "Success", "{mode}: {reply}");
+        let stored = store.thread(thread.id)?.expect("thread");
+        assert_eq!(stored.runtime_mode(), mode, "stored runtime mode");
+    }
+    // An unknown mode is a defect, not a silent downgrade.
+    send_json(
+        &mut socket,
+        json!({"_tag": "Request", "id": 9, "tag": "orchestration.dispatchCommand", "payload": {
+            "type": "thread.runtime-mode.set", "commandId": "dc-3",
+            "threadId": thread.id.to_string(), "runtimeMode": "whatever"
+        }, "headers": []}),
+    )
+    .await?;
+    let reply = recv_json(&mut socket).await?;
+    assert_eq!(reply["exit"]["_tag"], "Failure", "{reply}");
+    assert_ne!(
+        store.thread(thread.id)?.expect("thread").runtime_mode(),
+        "full-access"
+    );
+
     // thread.create mints a store thread (client ids are ignored).
     let before = store.threads(false)?.len();
     send_json(

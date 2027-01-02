@@ -856,6 +856,30 @@ impl App {
         self.thread(id)
     }
 
+    /// T3's `thread.runtime-mode.set`: the three modes map onto the store's
+    /// access levels, so full access stays distinguishable from auto-accept
+    /// edits after a thread leaves it.
+    pub(crate) fn set_runtime_mode(&self, id: i64, mode: &str) -> WebResult<Thread> {
+        let access = match mode.trim() {
+            "full-access" => 2,
+            "auto-accept-edits" => 1,
+            "approval-required" => 0,
+            _ => {
+                return Err(ApiError::bad(
+                    "Choose full access, auto-accept edits or approval required",
+                ));
+            }
+        };
+        self.thread(id)?;
+        if !self.store.set_thread_access(id, access)? {
+            return Err(ApiError::conflict(
+                "Wait for the run to finish before changing permissions",
+            ));
+        }
+        let _ = self.updates.send(id);
+        self.thread(id)
+    }
+
     pub(crate) fn archive(&self, id: i64, archived: bool) -> WebResult<Thread> {
         self.thread(id)?;
         if !self.store.archive(id, archived)? {
@@ -3595,13 +3619,7 @@ pub(crate) fn model_selection(thread: &Thread) -> serde_json::Value {
 }
 
 pub(crate) fn thread_runtime_mode(thread: &Thread) -> &'static str {
-    if thread.full_access {
-        "full-access"
-    } else if thread.writable {
-        "auto-accept-edits"
-    } else {
-        "approval-required"
-    }
+    thread.runtime_mode()
 }
 
 /// Upstream `ThreadPullRequestLink` rows for a thread projection/shell

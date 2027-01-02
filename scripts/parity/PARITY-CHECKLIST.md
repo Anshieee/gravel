@@ -267,6 +267,20 @@ row, or the sentence is this build's own - but they have not been sorted into
 those two piles yet. That is the i18n unit's real remaining work, and it is
 counted here rather than guessed at.
 
+Two batches are converted so far. Fourteen in one pass (Remove profile, Search,
+Add project, Settled, Thread title, Pull requests, Issues, Cancel run, Archived
+threads, Copy link, and the sign-in hint) and nine lines in the next (Name
+(optional) twice, Unlink, Branch, Switch branch, This folder is empty., Save
+file, Description twice). Each one is drawn with `self.tr` against an alias in
+`provenance.json` that names its upstream id, and the alias carries upstream's
+own value in all eleven locales. The outside-settings count fell 110 -> 87.
+
+What stays English, and why: "No output." lives in `ui_code_block`, a free
+function with no locale handle, so converting it means threading a locale
+through every caller; "Close terminal" collides with an existing alias for a
+different upstream key and needs its own name. The other 84 are this build's
+own sentences, with no upstream row to borrow.
+
 The rule for closing them, in order: where the row exists in T3, its copy is
 already keyed, so the fix is to draw T3's key instead of our sentence; where
 the sentence is our own explanation of this build and T3 has no such row, the

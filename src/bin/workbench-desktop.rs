@@ -11133,7 +11133,8 @@ impl DesktopApp {
             self.sidebar_search.clear();
             self.sidebar_search_index = 0;
         }
-        let input = ui.put(search_rect, egui::TextEdit::singleline(&mut self.sidebar_search).id(search_id).frame(egui::Frame::NONE).margin(egui::Margin::ZERO).font(t3_theme::medium(14.0)).hint_text(egui::RichText::new(self.tr("search")).font(t3_theme::medium(14.0))));
+        let search_hint = self.tr("search");
+        let input = ui.put(search_rect, egui::TextEdit::singleline(&mut self.sidebar_search).id(search_id).frame(egui::Frame::NONE).margin(egui::Margin::ZERO).font(t3_theme::medium(14.0)).hint_text(egui::RichText::new(search_hint).font(t3_theme::medium(14.0))));
         if clear {
             ui.memory_mut(|m| m.request_focus(search_id));
         }
@@ -11617,9 +11618,10 @@ impl DesktopApp {
                         .desired_width(f32::INFINITY),
                 );
                 let path_entered = enter_pressed(ui, &path_response);
+                let name_hint = self.tr("name_optional");
                 let name_response = ui.add(
                     egui::TextEdit::singleline(&mut self.new_project_name).id_salt("new_project_name")
-                        .hint_text("Name (optional)")
+                        .hint_text(name_hint)
                         .desired_width(f32::INFINITY),
                 );
                 let name_entered = enter_pressed(ui, &name_response);
@@ -11959,9 +11961,10 @@ impl DesktopApp {
                         .desired_width(f32::INFINITY),
                 );
                 let path_entered = enter_pressed(ui, &path_response);
+                let name_hint = self.tr("name_optional");
                 let name_response = ui.add(
                     egui::TextEdit::singleline(&mut self.new_project_name).id_salt("new_project_name")
-                        .hint_text("Name (optional)")
+                        .hint_text(name_hint)
                         .desired_width(f32::INFINITY),
                 );
                 let name_entered = enter_pressed(ui, &name_response);
@@ -12008,9 +12011,10 @@ impl DesktopApp {
                 // be used.
                 if !self.projects.is_empty() {
                 ui.label(self.tr("title"));
+                let title_hint = self.tr("thread_title");
                 let title_response = ui.add(
                     egui::TextEdit::singleline(&mut self.new_thread_title).id_salt("new_thread_title")
-                        .hint_text(self.tr("thread_title"))
+                        .hint_text(title_hint)
                         .desired_width(f32::INFINITY),
                 );
                 let title_entered = enter_pressed(ui, &title_response);
@@ -14395,7 +14399,7 @@ fn t3_footer(
         ui.horizontal(|ui| {
             ui.add(
                 egui::TextEdit::singleline(&mut query)
-                    .hint_text(self.tr("search"))
+                    .hint_text(search_hint)
                     .desired_width(260.0),
             );
         });
@@ -21816,7 +21820,7 @@ fn shortcut_is_wired(command: &str) -> bool {
                             if ui
                                 .put(
                                     unlink_rect,
-                                    egui::Button::new(RichText::new("Unlink").size(type_scale::caption()))
+                                    egui::Button::new(RichText::new(self.tr("unlink")).size(type_scale::caption()))
                                         .frame(false),
                                 )
                                 .clicked()
@@ -21967,7 +21971,7 @@ fn shortcut_is_wired(command: &str) -> bool {
             self.try_git_push(ctx);
         }
 
-        ui.label("Branch");
+        ui.label(self.tr("branch"));
         ui.horizontal_wrapped(|ui| {
             ui.add_enabled(
                 !actions_disabled,
@@ -21980,7 +21984,7 @@ fn shortcut_is_wired(command: &str) -> bool {
                     !actions_disabled
                         && !self.git_branch.trim().is_empty()
                         && !self.busy("git_action"),
-                    egui::Button::new("Switch branch"),
+                    egui::Button::new(self.tr("switch_branch")),
                 )
                 .clicked()
             {
@@ -22080,7 +22084,7 @@ fn shortcut_is_wired(command: &str) -> bool {
         let entries = self.files_entries.clone();
         ui.label(RichText::new(format!("Entries ({})", entries.len())).strong());
         if entries.is_empty() && self.files_loaded_thread == Some(thread_id) {
-            ui.label("This folder is empty.");
+            ui.label(self.tr("this_folder_is_empty"));
         }
         let mut clicked_entry: Option<(String, bool)> = None;
         egui::ScrollArea::vertical()
@@ -22121,7 +22125,7 @@ fn shortcut_is_wired(command: &str) -> bool {
                                 && self.ready()
                                 && !self.busy("file_save")
                                 && self.current_file_text.len() <= MAX_FILE_SAVE_BYTES,
-                            egui::Button::new("Save file"),
+                            egui::Button::new(self.tr("save_file")),
                         )
                         .clicked();
                     let reload_label = if dirty {
@@ -22617,7 +22621,7 @@ fn shortcut_is_wired(command: &str) -> bool {
         ui.add(
             egui::TextEdit::singleline(&mut self.forge_review_title).id_salt("forge_review_title").desired_width(f32::INFINITY),
         );
-        ui.label("Description");
+        ui.label(self.tr("description"));
         ui.add(
             egui::TextEdit::multiline(&mut self.forge_review_body).id_salt("forge_review_body")
                 .desired_rows(4)
@@ -22650,7 +22654,7 @@ fn shortcut_is_wired(command: &str) -> bool {
         ui.add(
             egui::TextEdit::singleline(&mut self.forge_issue_title).id_salt("forge_issue_title").desired_width(f32::INFINITY),
         );
-        ui.label("Description");
+        ui.label(self.tr("description"));
         ui.add(
             egui::TextEdit::multiline(&mut self.forge_issue_body).id_salt("forge_issue_body")
                 .desired_rows(4)

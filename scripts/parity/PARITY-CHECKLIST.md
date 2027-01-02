@@ -229,7 +229,7 @@ connected environments row by row.
 settings pages as Rust string literals. It is the half the catalogue check
 cannot see: a key that resolves in eleven locales is fine, a sentence that
 never reaches a locale renders in English on a German page and no test fails.
-Today the sweep reports **32** such literals.
+Today the sweep reports **30** such literals.
 
 The rule for closing them, in order: where the row exists in T3, its copy is
 already keyed, so the fix is to draw T3's key instead of our sentence; where
@@ -252,6 +252,12 @@ Linking is not available on this host...", "Check reachability") or fragments of
 longer upstream sentences, so borrowing a key would put a sentence on screen that
 does not mean what the row does. They stay English until either T3 grows the row
 or the explanation goes.
+
+Two of them went the other way in run 58: the Connect page's two "Not linked."
+sentences said more than T3 does, so the status line now draws T3's own keyed
+"Not linked" (`b585750ca136f35d`, eleven locales) instead of a sentence T3 never
+writes. What the sentences explained - this host can link but does not, or cannot
+link at all - is still on the page in its own rows.
 
 ### Settings nav scrolls in place (run 56)
 

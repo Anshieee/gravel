@@ -17492,13 +17492,13 @@ fn cleanup_bytes(bytes: u64) -> String {
             ui.label(RichText::new(format!("Linked as {who}.")).size(type_scale::meta()).color(pal.text));
         } else if linkable {
             ui.label(
-                RichText::new("Not linked. This host can link, and linking is not done here yet.")
+                RichText::new(self.tr("b585750ca136f35d"))
                     .size(type_scale::meta())
                     .color(pal.text),
             );
         } else {
             ui.label(
-                RichText::new("Not linked. Linking is not available on this host: there is no hosted account to link to, so this page does not offer a Link button.")
+                RichText::new(self.tr("b585750ca136f35d"))
                     .size(type_scale::meta())
                     .color(pal.text),
             );
